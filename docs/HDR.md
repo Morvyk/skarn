@@ -1,0 +1,101 @@
+# HDR, colour management and configuration
+
+Goals set for this milestone:
+
+1. SDR content must look identical whether an output is in SDR or HDR mode, and the
+   SDR path must stay as close to lossless as possible.
+2. Only real HDR content changes the picture, and then it must be mathematically
+   exact with respect to the metadata the client provided.
+3. Outputs (and HDR on/off) and key bindings are configured in a config file that
+   is live-reloaded.
+
+## Facts about the target machine (probed)
+
+* Primary and overlay planes accept `ABGR16161616F`/`XBGR16161616F` (FP16) and
+  `ABGR2101010`/`XBGR2101010` with the NVIDIA block-linear modifiers and linear.
+* The connector exposes `Colorspace` (`Default`, `BT2020_RGB`, `BT2020_YCC`) and
+  `HDR_OUTPUT_METADATA`.
+* The monitor's EDID CTA-861 block advertises PQ (ST 2084) and traditional SDR,
+  BT.2020 RGB colorimetry, max luminance about 1015 cd/m², max frame-average about
+  265 cd/m² and min luminance about 0.00016 cd/m².
+* NVIDIA also exposes proprietary per-plane colour properties (`NV_INPUT_COLORSPACE`,
+  `NV_PLANE_DEGAMMA_TF`, ...). Skarn does not use them: the generic path below is
+  exact by construction and works with `DrmCompositor`'s plane assignment.
+
+## Colour pipeline
+
+Every drawn element carries an *image description* (`color::ImageDescription`):
+transfer function, primaries, luminance (min, max, reference white) and optional
+mastering/CLL metadata. Every output has an *output colour state*
+(`color::OutputColorState`): the image description its framebuffer encodes plus the
+SDR white level and the transfer curve used to decode SDR content.
+
+* **SDR mode**: framebuffer `ARGB8888`/`XRGB8888` (or 10-bit), description
+  sRGB/BT.709. sRGB sources are passed through untouched (no conversion at all), so
+  8-bit SDR content is bit-exact. HDR sources shown on an SDR output are decoded,
+  scaled so that the source's reference white lands on SDR white, clipped and
+  re-encoded (a plain clip, not a tone mapper; documented limitation).
+* **HDR mode**: framebuffer `ABGR16161616F`, description PQ (ST 2084) with BT.2020
+  primaries, connector `Colorspace = BT2020_RGB` and an `HDR_OUTPUT_METADATA` blob
+  (EOTF PQ, mastering primaries/luminance and CLL from the EDID unless overridden by
+  config or by fullscreen HDR content). The fragment shaders convert each source:
+  decode with the source transfer function to linear light in cd/m² (SDR sources use
+  the configured `sdr_transfer`, gamma 2.2 by default, times `sdr_white`, 203 cd/m²
+  by default), multiply by the exact source-to-BT.2020 matrix (derived from the
+  chromaticities with a Bradford adaptation to D65), and encode with the PQ inverse
+  EOTF. FP16 storage gives about 11 bits of precision in PQ space, better than
+  10-bit PQ. Blending happens in the encoded space, like the SDR path.
+* **Passthrough**: when a source's description equals the output's, no arithmetic is
+  done at all. PQ/BT.2020 client buffers on an HDR output are therefore bit-exact and
+  eligible for direct scanout on the primary or overlay planes. Elements whose
+  description differs from the output's are wrapped so `DrmCompositor` never puts
+  them on a plane (their pixels need the shader).
+* **Cursor plane**: the compositor's cursor image is converted on the CPU to the
+  output's encoding (8-bit PQ for the ARGB8888 cursor buffer) and the element is
+  tagged as already encoded, so it is correct both on the cursor plane and when
+  composited. Client cursor surfaces on HDR outputs are composited rather than put
+  on the cursor plane.
+
+All constants and matrices live in `src/color/math.rs` with a CPU reference
+implementation that the GLSL mirrors; unit tests pin PQ/sRGB round trips and the
+BT.709 to BT.2020 matrix against published values.
+
+## Output modes
+
+`hdr = "off"` (default): SDR. `hdr = "on"`: HDR whenever the output supports it
+(PQ in the EDID, `Colorspace` and `HDR_OUTPUT_METADATA` present, FP16 on the
+primary plane). `hdr = "auto"`: SDR until an HDR surface (PQ, HLG or extended-range
+description) is visible on the output, then HDR; back to SDR a few seconds after
+the last HDR surface disappears.
+
+Switching modes: the swapchain format changes through `DrmCompositor::set_format`,
+the connector properties are committed with a separate atomic commit (with
+`ALLOW_MODESET`) at a point where no page flip is pending, buffers are reset and a
+full frame is rendered. The connector state is re-applied after session activation.
+Clients with a colour-management surface feedback object get `preferred_changed`.
+
+## wp_color_management_v1
+
+Implemented in `src/color/protocol.rs` (version 1 of the protocol; the bindings in
+wayland-protocols 0.32 are used). Supported: parametric image descriptions with
+named transfer functions (sRGB, extended sRGB, gamma 2.2/2.8, BT.1886, extended
+linear, PQ, HLG) and power curves; named primaries (sRGB, BT.2020, DCI-P3,
+Display-P3, Adobe RGB, CIE XYZ) and custom chromaticities; luminances, mastering
+display primaries/luminance, max CLL/FALL; render intent perceptual (treated as
+relative colorimetric, which is what the passthrough/clip pipeline does); output
+image descriptions; surface feedback with `preferred_changed`. ICC profiles and
+Windows scRGB are not supported and are not advertised.
+
+## Configuration
+
+`$XDG_CONFIG_HOME/skarn/config.toml` (default `~/.config/skarn/config.toml`),
+watched with inotify; every successful parse is applied immediately (outputs,
+HDR state, key bindings, cursor, keyboard). A parse error keeps the previous
+configuration and is logged. See `config.example.toml` for every key.
+
+## Logging
+
+`tracing` writes to stderr, to journald (`journalctl --user -t skarn`, or
+`journalctl -t skarn` when not run under a user manager) and to
+`$XDG_STATE_HOME/skarn/skarn.log` (`~/.local/state/skarn/skarn.log`), rotated
+daily. `RUST_LOG` controls the filter for all three.

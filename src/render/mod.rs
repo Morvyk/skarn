@@ -299,6 +299,14 @@ impl VulkanRenderer {
     }
 
     /// The name of the Vulkan physical device.
+    /// Sets how the render targets of the following frames are encoded (SDR sRGB passthrough
+    /// or PQ/BT.2020) and how SDR sources are mapped into them. Applies to every `render()`
+    /// until changed; the backend sets it before each `render_frame`.
+    pub fn set_output_color(&mut self, state: crate::color::OutputColorState) {
+        // NOTE: stub; the real implementation stores the state and derives conversions.
+        let _ = state;
+    }
+
     pub fn device_name(&self) -> &str {
         &self.device.name
     }

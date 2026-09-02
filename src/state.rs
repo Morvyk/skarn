@@ -9,6 +9,12 @@
 
 use std::{borrow::Cow, collections::HashMap, error::Error, sync::Arc, time::Duration};
 
+use crate::color::{
+    protocol::{ColorManagementHandler, ColorManagementState},
+    OutputColorState,
+};
+use crate::config::{Config, Keybind};
+
 use smithay::{
     backend::{
         input::KeyState,
@@ -251,6 +257,13 @@ pub struct Skarn {
 
     /// The KMS/DRM backend (session, devices, outputs, renderer).
     pub backend: Backend,
+
+    /// The active configuration (defaults until the config file is loaded).
+    pub config: Config,
+    /// Key bindings compiled from the configuration.
+    pub binds: Vec<Keybind>,
+    /// `wp_color_manager_v1` state.
+    pub color_management: ColorManagementState,
 }
 
 impl Skarn {
@@ -322,6 +335,8 @@ impl Skarn {
             .map_err(|err| format!("cannot initialise the keyboard: {err}"))?;
         let pointer = seat.add_pointer();
 
+        let color_management = ColorManagementState::new::<Skarn>(&dh);
+
         Ok(Skarn {
             display_handle: dh,
             handle,
@@ -354,6 +369,9 @@ impl Skarn {
             suppressed_keys: Vec::new(),
             dnd_icon: None,
             backend,
+            config: Config::default(),
+            binds: Vec::new(),
+            color_management,
         })
     }
 
@@ -706,6 +724,10 @@ impl CompositorHandler for Skarn {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        // Double-buffered colour-management state (image description) becomes current now.
+        if ColorManagementState::commit_surface(surface) {
+            ColorManagementHandler::surface_color_changed(self, surface);
+        }
 
         if !is_sync_subsurface(surface) {
             let root = root_surface(surface);
@@ -930,3 +952,24 @@ impl FractionalScaleHandler for Skarn {
     }
 }
 delegate_fractional_scale!(Skarn);
+
+impl ColorManagementHandler for Skarn {
+    fn color_management_state(&mut self) -> &mut ColorManagementState {
+        &mut self.color_management
+    }
+
+    fn output_color_state(&self, output: &Output) -> OutputColorState {
+        self.backend.output_color_state(output)
+    }
+
+    fn preferred_output(&self, surface: &WlSurface) -> Option<Output> {
+        with_states(surface, |states| {
+            smithay::desktop::utils::surface_primary_scanout_output(surface, states)
+        })
+    }
+
+    fn surface_color_changed(&mut self, surface: &WlSurface) {
+        self.schedule_repaint_for_surface(surface);
+    }
+}
+crate::delegate_color_management!(Skarn);

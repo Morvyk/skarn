@@ -506,6 +506,16 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
     }
 }
 
+impl VulkanFrame<'_, '_> {
+    /// Sets the image description of the sources drawn by the following `render_texture_*` /
+    /// `draw_solid` calls until changed. Elements wrapped by the backend call this before
+    /// drawing; unset it means sRGB SDR.
+    pub fn set_source_color(&mut self, description: crate::color::ImageDescription) {
+        // NOTE: stub; the real implementation derives the per-draw conversion.
+        let _ = description;
+    }
+}
+
 impl Frame for VulkanFrame<'_, '_> {
     type Error = VulkanError;
     type TextureId = VulkanTexture;

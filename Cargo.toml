@@ -25,6 +25,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
 xcursor = "0.3"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+inotify = "0.11"
+tracing-journald = "0.3"
+tracing-appender = "0.2"
 
 [profile.release]
 debug = 1

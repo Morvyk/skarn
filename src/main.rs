@@ -7,6 +7,8 @@
 //! Exit the compositor with Super+Shift+E.
 
 mod backend;
+mod color;
+mod config;
 mod cursor;
 mod input;
 mod render;

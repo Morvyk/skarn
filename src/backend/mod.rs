@@ -13,6 +13,7 @@
 //!
 //! The loop runs until `Super+Shift+E` (or SIGINT/SIGTERM) clears [`Skarn::running`].
 
+pub mod apply;
 pub mod device;
 pub mod render_elements;
 pub mod scanner;
@@ -106,6 +107,13 @@ pub struct Backend {
 
 impl Backend {
     /// The libseat seat name.
+    /// The current colour state of `output` (SDR when the output is unknown).
+    pub fn output_color_state(&self, output: &Output) -> crate::color::OutputColorState {
+        // NOTE: stub; the real implementation reads the per-output state.
+        let _ = output;
+        crate::color::OutputColorState::SDR
+    }
+
     pub fn seat_name(&self) -> String {
         self.session.seat()
     }
