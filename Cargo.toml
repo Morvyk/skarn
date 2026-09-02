@@ -1,0 +1,34 @@
+[package]
+name = "skarn"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Skarn: a KMS/DRM-only Wayland compositor with a custom Vulkan renderer, built on Smithay."
+license = "MIT"
+
+[dependencies]
+smithay = { version = "0.7.0", default-features = false, features = [
+    "backend_drm",
+    "backend_gbm",
+    "backend_libinput",
+    "backend_udev",
+    "backend_session_libseat",
+    "backend_vulkan",
+    "desktop",
+    "wayland_frontend",
+] }
+ash = "0.38"
+bitflags = "2"
+libc = "0.2"
+rustix = { version = "1", features = ["fs", "event", "pipe"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+xcursor = "0.3"
+
+[profile.release]
+debug = 1
+lto = "thin"
+
+[profile.dev]
+opt-level = 1
