@@ -23,6 +23,20 @@
 //! * `Frame::finish` exports the frame's fence as a `SYNC_FD`; the export resets the
 //!   `VkFence`, so only the fd and the timeline value are ever waited on.
 //!
+//! Colour pipeline (`docs/HDR.md`):
+//!
+//! * [`VulkanRenderer::set_output_color`] tells the renderer how the render targets of the
+//!   following frames are encoded (sRGB SDR by default, or PQ/BT.2020 for HDR outputs) and
+//!   how SDR content is mapped into them (SDR white level and decoding curve).
+//! * [`VulkanFrame::set_source_color`] tags the source of the *next* draw; anything not
+//!   tagged is sRGB SDR (solid colours, the clear colour, shm and untagged client buffers).
+//! * Every draw pushes a [`crate::color::math::Conversion`] (curves, scales, primaries
+//!   matrix) to the fragment shaders, which decode, convert and re-encode per pixel in
+//!   `shaders/color.glsl`. When source and output encodings agree the conversion is the
+//!   identity and the shaders touch nothing, so SDR-on-SDR and PQ-on-PQ are bit-exact.
+//! * FP16 (`Abgr16161616f`/`Xbgr16161616f`) targets and textures are first class; blending
+//!   happens in the encoded space of the target, exactly like the 8-bit path.
+//!
 //! See `docs/ARCHITECTURE.md` for the design.
 
 pub mod selftest;
@@ -60,9 +74,11 @@ use smithay::backend::SwapBuffersError;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::utils::{Physical, Rectangle, Size, Transform};
 
+use crate::color::math::{self as color_math, Conversion};
+use crate::color::{ImageDescription, OutputColorState};
 use device::{Device, DeviceSelector};
 use format::FormatSupport;
-use pipeline::{DescriptorArena, PipelineCache, Samplers};
+use pipeline::{DescriptorArena, PipelineCache, PushConstants, Samplers};
 use texture::{Retire, TargetImage, TextureInner, TextureKind};
 use upload::UploadBatch;
 
@@ -97,6 +113,8 @@ pub enum VulkanError {
     MultiPlane(usize),
     #[error("no suitable memory type")]
     NoMemoryType,
+    #[error("the device's push constant limit ({limit} bytes) is below the {needed} bytes the shaders need")]
+    PushConstantsTooSmall { limit: u32, needed: u32 },
     #[error("dma-buf import failed: {0}")]
     DmabufImport(String),
     #[error("shm buffer access failed: {0}")]
@@ -166,6 +184,10 @@ pub struct VulkanRenderer {
     retire_queue: Vec<(u64, Retire)>,
     scratch_non_opaque: Vec<Rectangle<i32, Physical>>,
     scratch_opaque: Vec<Rectangle<i32, Physical>>,
+    /// How the render targets are encoded and how SDR content is mapped into them.
+    output_color: OutputColorState,
+    /// The conversion computed for the last source description drawn (with `output_color`).
+    conversion_cache: Option<(ImageDescription, Conversion)>,
 }
 
 impl fmt::Debug for VulkanRenderer {
@@ -176,6 +198,7 @@ impl fmt::Debug for VulkanRenderer {
             .field("last_submitted", &self.last_submitted)
             .field("dmabuf_textures", &self.dmabuf_textures.len())
             .field("targets", &self.targets.len())
+            .field("output_color", &self.output_color)
             .finish_non_exhaustive()
     }
 }
@@ -204,6 +227,22 @@ impl VulkanRenderer {
         );
         for f in formats.render_formats.iter() {
             tracing::debug!(fourcc = ?f.code, modifier = ?f.modifier, "render format");
+        }
+
+        // The colour conversion parameters travel as push constants (Vulkan guarantees only
+        // 128 bytes; the shaders need 192).
+        let limit = device.limits.max_push_constants_size;
+        if limit < PushConstants::SIZE {
+            tracing::error!(
+                device = %device.name,
+                limit,
+                needed = PushConstants::SIZE,
+                "maxPushConstantsSize too small for the colour pipeline"
+            );
+            return Err(VulkanError::PushConstantsTooSmall {
+                limit,
+                needed: PushConstants::SIZE,
+            });
         }
 
         let dev = &device.device;
@@ -242,6 +281,8 @@ impl VulkanRenderer {
             retire_queue: Vec::new(),
             scratch_non_opaque: Vec::new(),
             scratch_opaque: Vec::new(),
+            output_color: OutputColorState::SDR,
+            conversion_cache: None,
         };
         // From here on `Drop` cleans up whatever has been created.
 
@@ -298,15 +339,43 @@ impl VulkanRenderer {
         self.formats.render_formats.clone()
     }
 
-    /// The name of the Vulkan physical device.
     /// Sets how the render targets of the following frames are encoded (SDR sRGB passthrough
     /// or PQ/BT.2020) and how SDR sources are mapped into them. Applies to every `render()`
-    /// until changed; the backend sets it before each `render_frame`.
-    pub fn set_output_color(&mut self, state: crate::color::OutputColorState) {
-        // NOTE: stub; the real implementation stores the state and derives conversions.
-        let _ = state;
+    /// until changed; the backend sets it before each `render_frame`. The default is
+    /// [`OutputColorState::SDR`].
+    pub fn set_output_color(&mut self, state: OutputColorState) {
+        if state == self.output_color {
+            return;
+        }
+        tracing::debug!(
+            description = %state.description,
+            sdr_white = state.sdr_white,
+            sdr_transfer = ?state.sdr_transfer,
+            "output colour state changed"
+        );
+        self.output_color = state;
+        self.conversion_cache = None;
     }
 
+    /// The current output colour state (see [`VulkanRenderer::set_output_color`]).
+    pub fn output_color(&self) -> OutputColorState {
+        self.output_color
+    }
+
+    /// The conversion from `source` to the current output encoding; the last result is cached
+    /// because consecutive draws almost always share a description.
+    pub(crate) fn conversion_for(&mut self, source: &ImageDescription) -> Conversion {
+        if let Some((cached, conversion)) = &self.conversion_cache {
+            if cached == source {
+                return *conversion;
+            }
+        }
+        let conversion = color_math::conversion(source, &self.output_color);
+        self.conversion_cache = Some((*source, conversion));
+        conversion
+    }
+
+    /// The name of the Vulkan physical device.
     pub fn device_name(&self) -> &str {
         &self.device.name
     }

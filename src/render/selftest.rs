@@ -4,7 +4,10 @@
 //! solid rectangles and textured quads, waits on the exported sync_file, reads the pixels
 //! back through `ExportMem` and checks them. Also proves zero-copy rendering by CPU-mapping a
 //! linear buffer, exercises the dma-buf texture path, partial texture updates and content
-//! preservation across frames (buffer age). Exits non-zero on any mismatch.
+//! preservation across frames (buffer age). The HDR section renders into an FP16 PQ/BT.2020
+//! target and checks the shader conversion against the CPU reference in
+//! [`crate::color::math`], the bit-exact passthrough of PQ sources and PQ content on an SDR
+//! target. Exits non-zero on any mismatch.
 
 use std::error::Error;
 use std::fmt::Display;
@@ -20,7 +23,8 @@ use smithay::backend::drm::{DrmDeviceFd, DrmNode};
 use smithay::backend::renderer::{Bind, Color32F, ExportMem, Frame, ImportDma, ImportMem, ImportMemWl, Renderer, TextureFilter};
 use smithay::utils::{Buffer as BufferCoord, DeviceFd, Physical, Rectangle, Size, Transform};
 
-use super::{VulkanError, VulkanRenderer, VulkanTarget};
+use super::{VulkanError, VulkanRenderer, VulkanTarget, VulkanTexture};
+use crate::color::{math, ImageDescription, OutputColorState, SdrTransfer, TransferFunction};
 
 const WIDTH: i32 = 256;
 const HEIGHT: i32 = 128;
@@ -51,6 +55,71 @@ impl Report {
             .all(|(a, e)| a.abs_diff(*e) <= tolerance);
         self.check(name, ok, format!("got {actual:?}, expected {expected:?} (tolerance {tolerance})"));
     }
+
+    /// Compares a float RGBA pixel (decoded FP16) against an expectation per channel.
+    fn pixel_f32(&mut self, name: &str, actual: [f32; 4], expected: [f32; 4], tolerance: f32) {
+        let ok = actual
+            .iter()
+            .zip(expected.iter())
+            .all(|(a, e)| (a - e).abs() <= tolerance);
+        self.check(
+            name,
+            ok,
+            format!("got {actual:.4?}, expected {expected:.4?} (tolerance {tolerance})"),
+        );
+    }
+}
+
+/// Converts an `f32` to IEEE 754 binary16 bits (round to nearest, ties to even).
+fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let abs = bits & 0x7fff_ffff;
+    if abs >= 0x7f80_0000 {
+        // Infinity, or a NaN (kept quiet with a non-zero payload).
+        return if abs > 0x7f80_0000 { sign | 0x7e00 } else { sign | 0x7c00 };
+    }
+    if abs >= 0x477f_f000 {
+        // 65520 and above round to infinity (65504 is the largest finite half).
+        return sign | 0x7c00;
+    }
+    if abs >= 0x3880_0000 {
+        // Normal half: rebias the exponent (127 -> 15) and round the 13 dropped mantissa bits.
+        let v = abs - 0x3800_0000;
+        let half = v >> 13;
+        let rem = v & 0x1fff;
+        let round_up = rem > 0x1000 || (rem == 0x1000 && half & 1 == 1);
+        return sign | (half + u32::from(round_up)) as u16;
+    }
+    if abs < 0x3300_0000 {
+        // Below half the smallest subnormal (2^-25): rounds to zero.
+        return sign;
+    }
+    // Subnormal half: value = m * 2^-24 with m in 1..=1023 (a carry into 0x400 is the
+    // smallest normal, which is correct).
+    let exp = (abs >> 23) as i32;
+    let mant = (abs & 0x7f_ffff) | 0x80_0000;
+    let shift = (126 - exp) as u32;
+    let m = mant >> shift;
+    let rem = mant & ((1u32 << shift) - 1);
+    let halfway = 1u32 << (shift - 1);
+    let round_up = rem > halfway || (rem == halfway && m & 1 == 1);
+    sign | (m + u32::from(round_up)) as u16
+}
+
+/// Converts IEEE 754 binary16 bits to an `f32` (exact).
+fn f16_to_f32(half: u16) -> f32 {
+    let sign = u32::from(half & 0x8000) << 16;
+    let exp = u32::from((half >> 10) & 0x1f);
+    let mant = u32::from(half & 0x3ff);
+    let bits = match exp {
+        0 if mant == 0 => sign,
+        // Subnormal: mant * 2^-24, exactly representable in f32.
+        0 => (mant as f32 * (1.0 / 16_777_216.0)).to_bits() | sign,
+        0x1f => sign | 0x7f80_0000 | (mant << 13),
+        _ => sign | ((exp + 112) << 23) | (mant << 13),
+    };
+    f32::from_bits(bits)
 }
 
 fn default_render_node() -> Option<PathBuf> {
@@ -99,16 +168,65 @@ fn pixel(data: &[u8], x: i32, y: i32) -> [u8; 4] {
     px
 }
 
+/// Copies the whole FP16 target back to the CPU (raw `Abgr16161616f` bytes, 8 per pixel).
+fn readback_f16(renderer: &mut VulkanRenderer, target: &VulkanTarget<'_>) -> Result<Vec<u8>, VulkanError> {
+    let size: Size<i32, BufferCoord> = target.dmabuf().size();
+    let mapping = renderer.copy_framebuffer(target, Rectangle::from_size(size), Fourcc::Abgr16161616f)?;
+    let data = renderer.map_texture(&mapping)?;
+    Ok(data.to_vec())
+}
+
+/// The raw half-float bits (R, G, B, A) of a pixel of an `Abgr16161616f` readback.
+fn pixel_bits_f16(data: &[u8], x: i32, y: i32) -> [u16; 4] {
+    let offset = ((y * WIDTH + x) * 8) as usize;
+    let mut px = [0u16; 4];
+    for (i, channel) in px.iter_mut().enumerate() {
+        *channel = u16::from_le_bytes([data[offset + i * 2], data[offset + i * 2 + 1]]);
+    }
+    px
+}
+
+/// A pixel of an `Abgr16161616f` readback decoded to floats (R, G, B, A).
+fn pixel_f16(data: &[u8], x: i32, y: i32) -> [f32; 4] {
+    pixel_bits_f16(data, x, y).map(f16_to_f32)
+}
+
+/// Encodes float RGBA pixels as `Abgr16161616f` bytes, returning the bytes and the bits.
+fn encode_f16(pixels: &[[f32; 4]]) -> (Vec<u8>, Vec<[u16; 4]>) {
+    let mut bytes = Vec::with_capacity(pixels.len() * 8);
+    let mut bits = Vec::with_capacity(pixels.len());
+    for px in pixels {
+        let half = px.map(f32_to_f16);
+        for h in half {
+            bytes.extend_from_slice(&h.to_le_bytes());
+        }
+        bits.push(half);
+    }
+    (bytes, bits)
+}
+
 /// Converts a float colour to the BGRA bytes of an Argb8888 pixel.
 fn bgra(r: f32, g: f32, b: f32, a: f32) -> [u8; 4] {
     let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     [to_u8(b), to_u8(g), to_u8(r), to_u8(a)]
 }
 
+/// Premultiplied source-over blending, as the pipelines do it in the target's encoding.
+fn blend_over(src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
+    let mut out = src;
+    for (o, d) in out.iter_mut().zip(dst) {
+        *o += d * (1.0 - src[3]);
+    }
+    out
+}
+
 const CLEAR: Color32F = Color32F::new(0.1, 0.2, 0.3, 1.0);
 const RED: Color32F = Color32F::new(1.0, 0.0, 0.0, 1.0);
 const GREEN: Color32F = Color32F::new(0.0, 1.0, 0.0, 1.0);
+const BLUE: Color32F = Color32F::new(0.0, 0.0, 1.0, 1.0);
 const WHITE: Color32F = Color32F::new(1.0, 1.0, 1.0, 1.0);
+/// A translucent grey (premultiplied), for blending through the solid pipeline.
+const HALF_GREY: Color32F = Color32F::new(0.25, 0.25, 0.25, 0.5);
 
 /// Runs the self test. `node` is a DRM node path (defaults to the first render node).
 pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
@@ -424,6 +542,43 @@ pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
         report.pixel("copy_texture texel (3,3) blue (RGBA)", texel(3, 3), [0, 0, 255, 255], 0);
     }
 
+    // ---- (10) HDR: FP16 PQ/BT.2020 target, conversion, passthrough, PQ on SDR ------------
+    let fp16_modifiers: Vec<Modifier> = renderer
+        .render_formats()
+        .iter()
+        .filter(|f| f.code == Fourcc::Abgr16161616f)
+        .map(|f| f.modifier)
+        .collect();
+    report.check(
+        "render formats include Abgr16161616f",
+        !fp16_modifiers.is_empty(),
+        format!("{} modifier(s)", fp16_modifiers.len()),
+    );
+    report.check(
+        "render formats include Xbgr16161616f",
+        renderer.render_formats().iter().any(|f| f.code == Fourcc::Xbgr16161616f),
+        "",
+    );
+    report.check(
+        "mem formats include Abgr16161616f",
+        renderer.mem_formats().any(|f| f == Fourcc::Abgr16161616f),
+        "",
+    );
+    if fp16_modifiers.is_empty() {
+        report.check("HDR checks", false, "skipped: no FP16 render format");
+    } else {
+        hdr_checks(
+            &mut renderer,
+            &mut report,
+            &mut scanout_alloc,
+            &fp16_modifiers,
+            &checker_tex,
+            &white_tex,
+            &mut scanout,
+            size,
+        )?;
+    }
+
     // Clean up so the renderer's cache pruning runs at least once with dead entries.
     drop(scanout_tex);
     renderer.cleanup_texture_cache()?;
@@ -432,6 +587,294 @@ pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
     if report.failed > 0 {
         return Err(format!("{} check(s) failed", report.failed).into());
     }
+    Ok(())
+}
+
+/// The HDR checks: an FP16 PQ/BT.2020 render target with (a) SDR sources converted by the
+/// shaders and compared with the CPU reference, (b) a PQ source passed through bit for bit,
+/// (d) sRGB white landing on PQ(203 cd/m²), and (e) a PQ source on the SDR target.
+#[allow(clippy::too_many_arguments)]
+fn hdr_checks(
+    renderer: &mut VulkanRenderer,
+    report: &mut Report,
+    scanout_alloc: &mut GbmAllocator<DrmDeviceFd>,
+    fp16_modifiers: &[Modifier],
+    checker_tex: &VulkanTexture,
+    white_tex: &VulkanTexture,
+    scanout: &mut Dmabuf,
+    size: Size<i32, Physical>,
+) -> Result<(), Box<dyn Error>> {
+    let hdr_state = OutputColorState::hdr(None, None, None, 203.0, SdrTransfer::Gamma22);
+    let hdr_bo = scanout_alloc.create_buffer(WIDTH as u32, HEIGHT as u32, Fourcc::Abgr16161616f, fp16_modifiers)?;
+    let mut hdr_buf: Dmabuf = hdr_bo.export()?;
+    println!(
+        "HDR buffer: {}x{} {:?} modifier {:?} (0x{:016x}) strides {:?}",
+        hdr_buf.width(),
+        hdr_buf.height(),
+        hdr_buf.format().code,
+        hdr_buf.format().modifier,
+        u64::from(hdr_buf.format().modifier),
+        hdr_buf.strides().collect::<Vec<_>>()
+    );
+
+    // The CPU reference for sRGB SDR content on this output.
+    let sdr_conv = math::conversion(&ImageDescription::SDR_SRGB, &hdr_state);
+    report.check(
+        "sRGB -> PQ/BT.2020 conversion is not a passthrough",
+        !sdr_conv.is_identity(),
+        format!("src {:?} dst {:?}", sdr_conv.src_tf, sdr_conv.dst_tf),
+    );
+    let expect = |c: Color32F| math::convert_pixel(&sdr_conv, c.components());
+    let pq_white = math::inverse_eotf(TransferFunction::Pq, 203.0 / 10000.0);
+    let pq_white_px = [pq_white, pq_white, pq_white, 1.0];
+
+    // (a) SDR sources (clear, solids, textures, blending) converted by the shaders.
+    renderer.set_output_color(hdr_state);
+    report.check(
+        "renderer reports the HDR output colour state",
+        renderer.output_color() == hdr_state,
+        format!("{}", renderer.output_color().description),
+    );
+    let frame_a = {
+        let mut target = renderer.bind(&mut hdr_buf)?;
+        let sync = {
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.clear(CLEAR, &[full_rect(size)])?;
+            frame.draw_solid(rect(10, 10, 20, 20), &[rect(0, 0, 20, 20)], RED)?;
+            frame.render_texture_from_to(
+                checker_tex,
+                buffer_rect(4.0, 4.0),
+                rect(40, 40, 32, 32),
+                &[rect(0, 0, 32, 32)],
+                &[],
+                Transform::Normal,
+                1.0,
+            )?;
+            frame.render_texture_from_to(
+                white_tex,
+                buffer_rect(2.0, 2.0),
+                rect(100, 10, 10, 10),
+                &[rect(0, 0, 10, 10)],
+                &[],
+                Transform::Normal,
+                1.0,
+            )?;
+            frame.render_texture_from_to(
+                white_tex,
+                buffer_rect(2.0, 2.0),
+                rect(120, 10, 10, 10),
+                &[rect(0, 0, 10, 10)],
+                &[],
+                Transform::Normal,
+                0.5,
+            )?;
+            frame.draw_solid(rect(140, 10, 10, 10), &[rect(0, 0, 10, 10)], HALF_GREY)?;
+            frame.finish()?
+        };
+        report.check("HDR frame A sync point wait", sync.wait().is_ok(), "");
+        readback_f16(renderer, &target)?
+    };
+    let px = |x: i32, y: i32| pixel_f16(&frame_a, x, y);
+    report.pixel_f32("HDR clear colour at (0,0) matches the CPU reference", px(0, 0), expect(CLEAR), 3e-3);
+    report.pixel_f32("HDR clear colour at (255,127)", px(255, 127), expect(CLEAR), 3e-3);
+    report.pixel_f32("HDR solid red at (15,15)", px(15, 15), expect(RED), 3e-3);
+    report.pixel_f32("HDR outside solid at (30,30)", px(30, 30), expect(CLEAR), 3e-3);
+    report.pixel_f32("HDR checker texel (0,0) red at (41,41)", px(41, 41), expect(RED), 3e-3);
+    report.pixel_f32("HDR checker texel (1,0) green at (49,41)", px(49, 41), expect(GREEN), 3e-3);
+    report.pixel_f32("HDR checker texel (3,3) blue at (71,71)", px(71, 71), expect(BLUE), 3e-3);
+    report.pixel_f32("HDR outside checker at (72,72)", px(72, 72), expect(CLEAR), 3e-3);
+    report.pixel_f32("HDR sRGB white at (105,15) is PQ(203 cd/m²)", px(105, 15), pq_white_px, 2e-3);
+    // Blending happens in the target's (PQ) encoding: converted premultiplied source over
+    // the converted clear colour.
+    report.pixel_f32(
+        "HDR premultiplied blend (white, alpha 0.5) at (125,15)",
+        px(125, 15),
+        blend_over(math::convert_pixel(&sdr_conv, [0.5, 0.5, 0.5, 0.5]), expect(CLEAR)),
+        3e-3,
+    );
+    report.pixel_f32(
+        "HDR translucent solid at (145,15)",
+        px(145, 15),
+        blend_over(expect(HALF_GREY), expect(CLEAR)),
+        3e-3,
+    );
+    // The CPU cursor conversion agrees with what the shader rendered for the same white.
+    let cursor = math::convert_argb8888(&[255, 255, 255, 255], &hdr_state);
+    let rendered = (px(105, 15)[0] * 255.0).round() as u8;
+    report.check(
+        "convert_argb8888 of opaque white matches the rendered PQ white",
+        cursor[3] == 255 && cursor[..3].iter().all(|c| c.abs_diff(rendered) <= 1),
+        format!("cursor {cursor:?}, rendered {rendered}"),
+    );
+
+    // (b) A PQ/BT.2020 FP16 source on the PQ target is a bit-exact passthrough (through the
+    // opaque and the blending pipeline), and the tag only applies to the next draw.
+    let pq_values: Vec<[f32; 4]> = vec![
+        [0.0, 0.0, 0.0, 1.0],
+        [pq_white, pq_white, pq_white, 1.0],
+        [1.0, 1.0, 1.0, 1.0],
+        [0.1234, 0.5678, 0.9012, 1.0],
+        [0.9999, 0.0001, 0.5, 1.0],
+        [0.75, 0.25, 0.0, 1.0],
+        [0.3333, 0.6667, 0.1, 1.0],
+        [0.0625, 0.125, 0.25, 1.0],
+        [0.5081, 0.5081, 0.5081, 1.0],
+        [0.42, 0.42, 0.42, 1.0],
+        [1.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+        [0.0007, 0.0007, 0.0007, 1.0],
+        [0.8, 0.9, 0.95, 1.0],
+        [0.2, 0.1, 0.05, 1.0],
+    ];
+    let (pq_bytes, pq_bits) = encode_f16(&pq_values);
+    let pq_tex = renderer.import_memory(&pq_bytes, Fourcc::Abgr16161616f, Size::from((4, 4)), false)?;
+    let frame_b = {
+        let mut target = renderer.bind(&mut hdr_buf)?;
+        let sync = {
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.set_source_color(ImageDescription::HDR_PQ_BT2020);
+            let tagged = frame.source_color();
+            frame.render_texture_from_to(
+                &pq_tex,
+                buffer_rect(4.0, 4.0),
+                rect(200, 60, 32, 32),
+                &[rect(0, 0, 32, 32)],
+                &[rect(0, 0, 32, 32)],
+                Transform::Normal,
+                1.0,
+            )?;
+            report.check(
+                "source description applies to one draw and resets to sRGB SDR",
+                tagged == ImageDescription::HDR_PQ_BT2020 && frame.source_color() == ImageDescription::SDR_SRGB,
+                format!("before {tagged}, after {}", frame.source_color()),
+            );
+            frame.set_source_color(ImageDescription::HDR_PQ_BT2020);
+            frame.render_texture_from_to(
+                &pq_tex,
+                buffer_rect(4.0, 4.0),
+                rect(200, 20, 32, 32),
+                &[rect(0, 0, 32, 32)],
+                &[],
+                Transform::Normal,
+                1.0,
+            )?;
+            // Not tagged: treated as sRGB SDR again, i.e. converted.
+            frame.render_texture_from_to(
+                white_tex,
+                buffer_rect(2.0, 2.0),
+                rect(200, 100, 10, 10),
+                &[rect(0, 0, 10, 10)],
+                &[],
+                Transform::Normal,
+                1.0,
+            )?;
+            frame.finish()?
+        };
+        report.check("HDR frame B sync point wait", sync.wait().is_ok(), "");
+        readback_f16(renderer, &target)?
+    };
+    for (name, origin_y) in [("opaque pipeline", 60), ("blending pipeline", 20)] {
+        let mut exact = 0;
+        let mut first_mismatch = String::new();
+        for ty in 0..4 {
+            for tx in 0..4 {
+                let got = pixel_bits_f16(&frame_b, 200 + tx * 8 + 4, origin_y + ty * 8 + 4);
+                let want = pq_bits[(ty * 4 + tx) as usize];
+                if got == want {
+                    exact += 1;
+                } else if first_mismatch.is_empty() {
+                    first_mismatch = format!("texel ({tx},{ty}): got {got:04x?}, expected {want:04x?}");
+                }
+            }
+        }
+        report.check(
+            &format!("HDR PQ source passthrough is bit-exact ({name}, 16 texels)"),
+            exact == 16,
+            if exact == 16 {
+                "all f16 bits equal".to_string()
+            } else {
+                format!("{exact}/16 exact; first mismatch {first_mismatch}")
+            },
+        );
+    }
+    report.pixel_f32(
+        "HDR untagged draw after a tagged one is converted again at (205,105)",
+        pixel_f16(&frame_b, 205, 105),
+        pq_white_px,
+        2e-3,
+    );
+    report.pixel_f32(
+        "HDR frame A content preserved across frames at (15,15)",
+        pixel_f16(&frame_b, 15, 15),
+        expect(RED),
+        3e-3,
+    );
+
+    // (e) A PQ source on the SDR (Argb8888) target: reference white maps to white, brighter
+    // content clips, BT.2020 red clips to sRGB red.
+    renderer.set_output_color(OutputColorState::SDR);
+    // 50% gamma-2.2 grey at SDR white, i.e. what a 128/255 sRGB pixel shows in HDR mode.
+    let grey_pq = math::inverse_eotf(
+        TransferFunction::Pq,
+        math::eotf(TransferFunction::Gamma22, 0.5) * 203.0 / 10000.0,
+    );
+    let (sdr_bytes, _) = encode_f16(&[
+        [pq_white, pq_white, pq_white, 1.0],
+        [1.0, 1.0, 1.0, 1.0],
+        [grey_pq, grey_pq, grey_pq, 1.0],
+        [pq_white, 0.0, 0.0, 1.0],
+    ]);
+    let pq_sdr_tex = renderer.import_memory(&sdr_bytes, Fourcc::Abgr16161616f, Size::from((2, 2)), false)?;
+    let frame_e = {
+        let mut target = renderer.bind(scanout)?;
+        let sync = {
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.set_source_color(ImageDescription::HDR_PQ_BT2020);
+            frame.render_texture_from_to(
+                &pq_sdr_tex,
+                buffer_rect(2.0, 2.0),
+                rect(150, 60, 16, 16),
+                &[rect(0, 0, 16, 16)],
+                &[],
+                Transform::Normal,
+                1.0,
+            )?;
+            frame.finish()?
+        };
+        report.check("SDR frame E sync point wait", sync.wait().is_ok(), "");
+        readback(renderer, &target)?
+    };
+    report.pixel(
+        "PQ 203 cd/m² on the SDR target is white at (154,64)",
+        pixel(&frame_e, 154, 64),
+        bgra(1.0, 1.0, 1.0, 1.0),
+        1,
+    );
+    report.pixel(
+        "PQ 10000 cd/m² on the SDR target clips to white at (162,64)",
+        pixel(&frame_e, 162, 64),
+        bgra(1.0, 1.0, 1.0, 1.0),
+        0,
+    );
+    report.pixel(
+        "PQ mid grey on the SDR target is 50% at (154,72)",
+        pixel(&frame_e, 154, 72),
+        bgra(0.5, 0.5, 0.5, 1.0),
+        2,
+    );
+    report.pixel(
+        "PQ BT.2020 red on the SDR target clips to sRGB red at (162,72)",
+        pixel(&frame_e, 162, 72),
+        bgra(1.0, 0.0, 0.0, 1.0),
+        2,
+    );
+    report.pixel(
+        "SDR target content preserved next to the PQ draw at (0,0)",
+        pixel(&frame_e, 0, 0),
+        bgra(0.1, 0.2, 0.3, 1.0),
+        2,
+    );
     Ok(())
 }
 
@@ -475,4 +918,66 @@ fn print_formats(renderer: &VulkanRenderer) {
     println!("dmabuf (texture) formats: {}", summarize(renderer.dmabuf_formats()));
     println!("render formats: {}", summarize(renderer.render_formats()));
     println!("mem formats: {:?}", renderer.mem_formats().collect::<Vec<_>>());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f16_known_bit_patterns() {
+        assert_eq!(f32_to_f16(0.0), 0x0000);
+        assert_eq!(f32_to_f16(-0.0), 0x8000);
+        assert_eq!(f32_to_f16(1.0), 0x3c00);
+        assert_eq!(f32_to_f16(-2.0), 0xc000);
+        assert_eq!(f32_to_f16(0.5), 0x3800);
+        assert_eq!(f32_to_f16(65504.0), 0x7bff);
+        assert_eq!(f32_to_f16(65520.0), 0x7c00);
+        assert_eq!(f32_to_f16(f32::INFINITY), 0x7c00);
+        assert_eq!(f32_to_f16(f32::NEG_INFINITY), 0xfc00);
+        assert_eq!(f32_to_f16(f32::NAN) & 0x7c00, 0x7c00);
+        assert_ne!(f32_to_f16(f32::NAN) & 0x03ff, 0);
+        // Smallest subnormal, largest subnormal, smallest normal.
+        assert_eq!(f32_to_f16(5.960_464_5e-8), 0x0001);
+        assert_eq!(f32_to_f16(6.097_555e-5), 0x03ff);
+        assert_eq!(f32_to_f16(6.103_515_6e-5), 0x0400);
+        // Below half the smallest subnormal rounds to zero; exactly half rounds to even.
+        assert_eq!(f32_to_f16(1e-9), 0x0000);
+        assert_eq!(f32_to_f16(2.980_232_2e-8), 0x0000);
+        assert_eq!(f32_to_f16(3.0e-8), 0x0001);
+        // 1/3 rounds to 0x3555 (ties-to-even on the dropped bits).
+        assert_eq!(f32_to_f16(1.0 / 3.0), 0x3555);
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0xc000), -2.0);
+        assert_eq!(f16_to_f32(0x7bff), 65504.0);
+        assert_eq!(f16_to_f32(0x0001), 5.960_464_5e-8);
+        assert_eq!(f16_to_f32(0x0400), 6.103_515_6e-5);
+        assert_eq!(f16_to_f32(0x7c00), f32::INFINITY);
+        assert!(f16_to_f32(0x7e00).is_nan());
+    }
+
+    #[test]
+    fn f16_round_trips() {
+        for bits in 0..=u16::MAX {
+            let exp = (bits >> 10) & 0x1f;
+            if exp == 0x1f {
+                continue; // inf / NaN
+            }
+            assert_eq!(f32_to_f16(f16_to_f32(bits)), bits, "bits {bits:#06x}");
+        }
+        // f32 -> f16 rounding is to nearest: within half an ulp of the half value.
+        for i in 0..2000 {
+            let v = i as f32 / 1000.0;
+            let back = f16_to_f32(f32_to_f16(v));
+            let ulp = if v < 1.0 { 2f32.powi(-11) } else { 2f32.powi(-10) };
+            assert!((back - v).abs() <= ulp / 2.0 + 1e-9, "{v} -> {back}");
+        }
+    }
+
+    #[test]
+    fn f16_pixel_encoding_is_little_endian_rgba() {
+        let (bytes, bits) = encode_f16(&[[1.0, 0.5, -2.0, 0.0]]);
+        assert_eq!(bits, vec![[0x3c00, 0x3800, 0xc000, 0x0000]]);
+        assert_eq!(bytes, vec![0x00, 0x3c, 0x00, 0x38, 0x00, 0xc0, 0x00, 0x00]);
+    }
 }

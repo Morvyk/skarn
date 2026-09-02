@@ -1,0 +1,153 @@
+// Skarn: colour conversion shared by the fragment shaders.
+//
+// Mirrors src/color/math.rs function by function; that file is the reference and its unit
+// tests pin the constants, so keep the two in sync. Every curve decodes to linear light
+// relative to its own nominal peak (PQ: 10000 cd/m², HLG: the description's peak, SDR curves:
+// reference white); `params.z` / `params.w` carry the scales that turn those into cd/m² and
+// back, and m0..m2 hold the source-to-output primaries matrix.
+#ifndef SKARN_COLOR_GLSL
+#define SKARN_COLOR_GLSL
+
+// Transfer function identifiers (color::math::TfId).
+const int TF_IDENTITY = 0;
+const int TF_SRGB = 1;
+const int TF_GAMMA22 = 2;
+const int TF_GAMMA28 = 3;
+const int TF_BT1886 = 4;
+const int TF_LINEAR = 5;
+const int TF_PQ = 6;
+const int TF_HLG = 7;
+const int TF_POWER = 8;
+
+// SMPTE ST 2084.
+const float PQ_M1 = 2610.0 / 16384.0;
+const float PQ_M2 = 2523.0 / 4096.0 * 128.0;
+const float PQ_C1 = 3424.0 / 4096.0;
+const float PQ_C2 = 2413.0 / 4096.0 * 32.0;
+const float PQ_C3 = 2392.0 / 4096.0 * 32.0;
+
+// BT.2100 HLG.
+const float HLG_A = 0.17883277;
+const float HLG_B = 0.28466892;
+const float HLG_C = 0.55991073;
+const float HLG_GAMMA = 1.2;
+const vec3 HLG_LUMA = vec3(0.2627, 0.6780, 0.0593);
+
+// Sign-preserving power curve (pow() is undefined for negative bases in GLSL).
+float signed_pow(float v, float p) {
+    return v < 0.0 ? -pow(-v, p) : pow(v, p);
+}
+
+// sRGB piecewise curve, mirrored for negatives and extended above 1.0 (extended sRGB).
+float srgb_eotf_ext(float v) {
+    float a = abs(v);
+    float lin = a <= 0.04045 ? a / 12.92 : pow((a + 0.055) / 1.055, 2.4);
+    return v < 0.0 ? -lin : lin;
+}
+
+float srgb_inverse_eotf_ext(float v) {
+    float a = abs(v);
+    float enc = a <= 0.0031308 ? a * 12.92 : 1.055 * pow(a, 1.0 / 2.4) - 0.055;
+    return v < 0.0 ? -enc : enc;
+}
+
+// PQ: encoded [0, 1] to luminance relative to 10000 cd/m².
+float pq_eotf(float v) {
+    v = clamp(v, 0.0, 1.0);
+    float vp = pow(v, 1.0 / PQ_M2);
+    float num = max(vp - PQ_C1, 0.0);
+    float den = PQ_C2 - PQ_C3 * vp;
+    return pow(num / den, 1.0 / PQ_M1);
+}
+
+float pq_inverse_eotf(float y) {
+    y = clamp(y, 0.0, 1.0);
+    float yp = pow(y, PQ_M1);
+    return pow((PQ_C1 + PQ_C2 * yp) / (1.0 + PQ_C3 * yp), PQ_M2);
+}
+
+// HLG inverse OETF: signal [0, 1] to scene-linear [0, 1].
+float hlg_inverse_oetf(float v) {
+    v = clamp(v, 0.0, 1.0);
+    return v <= 0.5 ? v * v / 3.0 : (exp((v - HLG_C) / HLG_A) + HLG_B) / 12.0;
+}
+
+float hlg_oetf(float e) {
+    e = clamp(e, 0.0, 1.0);
+    return e <= 1.0 / 12.0 ? sqrt(3.0 * e) : HLG_A * log(12.0 * e - HLG_B) + HLG_C;
+}
+
+// Achromatic HLG EOTF (inverse OETF then the OOTF, Y^1.2); colour pixels use `decode`.
+float hlg_eotf(float v) {
+    return pow(hlg_inverse_oetf(v), HLG_GAMMA);
+}
+
+float hlg_inverse_eotf(float y) {
+    return hlg_oetf(pow(clamp(y, 0.0, 1.0), 1.0 / HLG_GAMMA));
+}
+
+// One channel, encoded to linear (color::math::decode_channel).
+float decode1(int tf, float v, float p) {
+    switch (tf) {
+        case TF_SRGB: return srgb_eotf_ext(v);
+        case TF_GAMMA22: return signed_pow(v, 2.2);
+        case TF_GAMMA28: return signed_pow(v, 2.8);
+        case TF_BT1886: return signed_pow(v, 2.4);
+        case TF_PQ: return pq_eotf(v);
+        case TF_HLG: return hlg_eotf(v);
+        case TF_POWER: return signed_pow(v, p);
+        default: return v; // TF_IDENTITY, TF_LINEAR
+    }
+}
+
+// One channel, linear to encoded; everything but linear clips to [0, 1]
+// (color::math::encode_channel).
+float encode1(int tf, float v) {
+    switch (tf) {
+        case TF_SRGB: return srgb_inverse_eotf_ext(clamp(v, 0.0, 1.0));
+        case TF_GAMMA22: return pow(clamp(v, 0.0, 1.0), 1.0 / 2.2);
+        case TF_GAMMA28: return pow(clamp(v, 0.0, 1.0), 1.0 / 2.8);
+        case TF_BT1886: return pow(clamp(v, 0.0, 1.0), 1.0 / 2.4);
+        case TF_PQ: return pq_inverse_eotf(v);
+        case TF_HLG: return hlg_inverse_eotf(v);
+        case TF_POWER: return pow(clamp(v, 0.0, 1.0), 1.0 / 2.2);
+        default: return v; // TF_IDENTITY, TF_LINEAR
+    }
+}
+
+// RGB, encoded to linear relative to the curve's peak (color::math::decode_rgb). HLG applies
+// the BT.2100 OOTF with the pixel's luminance: rgb_d = Y_s^(gamma - 1) * rgb_s.
+vec3 decode(int tf, vec3 v, float p) {
+    if (tf == TF_HLG) {
+        vec3 s = vec3(hlg_inverse_oetf(v.r), hlg_inverse_oetf(v.g), hlg_inverse_oetf(v.b));
+        float ys = max(dot(HLG_LUMA, s), 0.0);
+        return s * pow(ys, HLG_GAMMA - 1.0);
+    }
+    return vec3(decode1(tf, v.r, p), decode1(tf, v.g, p), decode1(tf, v.b, p));
+}
+
+vec3 encode(int tf, vec3 v) {
+    return vec3(encode1(tf, v.r), encode1(tf, v.g), encode1(tf, v.b));
+}
+
+// Converts a premultiplied source pixel to the output encoding (color::math::convert_pixel).
+//   params  = (src_tf, dst_tf, src_scale, dst_scale)
+//   params2 = (src_power, identity flag, 0, 0)
+//   m0..m2  = rows of the row-major source-to-output primaries matrix (w unused)
+// With the identity flag set the pixel is returned untouched: no arithmetic at all.
+vec4 color_convert(vec4 c, vec4 params, vec4 params2, vec4 m0, vec4 m1, vec4 m2) {
+    if (params2.y > 0.5) {
+        return c;
+    }
+    int src_tf = int(params.x + 0.5);
+    int dst_tf = int(params.y + 0.5);
+    float a = c.a;
+    bool has_alpha = a > 0.0;
+    vec3 rgb = has_alpha ? c.rgb / a : c.rgb;
+    rgb = decode(src_tf, rgb, params2.x) * params.z;
+    rgb = vec3(dot(m0.xyz, rgb), dot(m1.xyz, rgb), dot(m2.xyz, rgb));
+    rgb = encode(dst_tf, rgb * params.w);
+    return vec4(has_alpha ? rgb * a : rgb, a);
+}
+
+#endif

@@ -12,18 +12,25 @@ use ash::vk;
 use smithay::backend::renderer::TextureFilter;
 
 use super::VulkanError;
+use crate::color::math::Conversion;
 
 const QUAD_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.vert.spv"));
 const TEXTURE_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/texture.frag.spv"));
 const SOLID_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/solid.frag.spv"));
 
-/// Push constants shared by all shaders (see `shaders/quad.vert`).
+/// Push constants shared by all shaders (see `shaders/push_constants.glsl`).
 ///
-/// Layout (112 bytes, std430-compatible, all `f32`):
+/// Layout (192 bytes, std430-compatible, all `f32`):
 /// * `mvp`: column-major `mat4` mapping the unit quad to clip space;
 /// * `uv_mat`: column-major 2x2 matrix `(m00, m10, m01, m11)` applied to the unit quad;
 /// * `uv_off`: `xy` = UV offset, `z` = alpha multiplier, `w` = 1.0 to apply the debug tint;
-/// * `color`: premultiplied solid colour (solid pipelines only).
+/// * `color`: premultiplied solid colour (solid pipelines only);
+/// * `color_params`: `(src_tf, dst_tf, src_scale, dst_scale)` of the colour conversion
+///   (`shaders/color.glsl`, mirroring [`crate::color::math`]);
+/// * `color_params2`: `(src_power, identity flag, 0, 0)`; with the flag set the shaders do no
+///   colour arithmetic at all;
+/// * `color_matrix`: the row-major 3x3 source-to-output primaries matrix, one row per `vec4`
+///   (`w` unused).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PushConstants {
@@ -31,22 +38,52 @@ pub struct PushConstants {
     pub uv_mat: [f32; 4],
     pub uv_off: [f32; 4],
     pub color: [f32; 4],
+    pub color_params: [f32; 4],
+    pub color_params2: [f32; 4],
+    pub color_matrix: [[f32; 4]; 3],
 }
 
 impl PushConstants {
     /// Byte size of the push constant block.
     pub const SIZE: u32 = std::mem::size_of::<PushConstants>() as u32;
 
-    /// Zero-initialised constants with an identity `mvp`.
+    /// Zero-initialised constants with an identity `mvp` and an identity colour conversion.
     pub fn new() -> Self {
-        PushConstants {
+        let mut pc = PushConstants {
             mvp: [
                 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
             ],
             uv_mat: [1.0, 0.0, 0.0, 1.0],
             uv_off: [0.0, 0.0, 1.0, 0.0],
             color: [0.0; 4],
-        }
+            color_params: [0.0; 4],
+            color_params2: [0.0; 4],
+            color_matrix: [[0.0; 4]; 3],
+        };
+        pc.set_conversion(&Conversion::IDENTITY);
+        pc
+    }
+
+    /// Fills the colour conversion constants from `conversion`.
+    pub fn set_conversion(&mut self, conversion: &Conversion) {
+        self.color_params = [
+            conversion.src_tf.as_f32(),
+            conversion.dst_tf.as_f32(),
+            conversion.src_scale,
+            conversion.dst_scale,
+        ];
+        self.color_params2 = [
+            conversion.src_power,
+            if conversion.identity { 1.0 } else { 0.0 },
+            0.0,
+            0.0,
+        ];
+        let m = &conversion.matrix;
+        self.color_matrix = [
+            [m[0], m[1], m[2], 0.0],
+            [m[3], m[4], m[5], 0.0],
+            [m[6], m[7], m[8], 0.0],
+        ];
     }
 
     /// The raw bytes for `vkCmdPushConstants`.
@@ -60,6 +97,48 @@ impl PushConstants {
 impl Default for PushConstants {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::math::TfId;
+
+    #[test]
+    fn push_constants_are_192_bytes_of_f32() {
+        assert_eq!(PushConstants::SIZE, 192);
+        assert_eq!(std::mem::align_of::<PushConstants>(), 4);
+        let pc = PushConstants::new();
+        assert_eq!(pc.as_bytes().len(), 192);
+        // Identity by default: flag set, curves `Identity`, unit scales, identity matrix.
+        assert_eq!(pc.color_params2[1], 1.0);
+        assert_eq!(pc.color_params, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(pc.color_matrix[0], [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(pc.color_matrix[1], [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(pc.color_matrix[2], [0.0, 0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn set_conversion_lays_out_rows_and_ids() {
+        let conversion = Conversion {
+            src_tf: TfId::Gamma22,
+            src_power: 2.2,
+            src_scale: 203.0,
+            matrix: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+            dst_tf: TfId::Pq,
+            dst_scale: 1.0 / 10000.0,
+            identity: false,
+        };
+        let mut pc = PushConstants::new();
+        pc.set_conversion(&conversion);
+        assert_eq!(pc.color_params, [2.0, 6.0, 203.0, 1.0 / 10000.0]);
+        assert_eq!(pc.color_params2, [2.2, 0.0, 0.0, 0.0]);
+        assert_eq!(pc.color_matrix[1], [4.0, 5.0, 6.0, 0.0]);
+        // The block ends with the matrix rows: byte offset 144 holds row 0.
+        let bytes = pc.as_bytes();
+        let row0 = f32::from_ne_bytes([bytes[144], bytes[145], bytes[146], bytes[147]]);
+        assert_eq!(row0, 1.0);
     }
 }
 

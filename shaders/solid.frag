@@ -1,15 +1,16 @@
 #version 450
-// Skarn: solid (premultiplied) color fill.
-layout(push_constant) uniform PushConstants {
-    mat4 mvp;
-    vec4 uv_mat;
-    vec4 uv_off;
-    vec4 color;
-} pc;
+#extension GL_GOOGLE_include_directive : require
+// Skarn: solid (premultiplied) colour fill. The colour is sRGB SDR unless the frame was told
+// otherwise and is converted to the output encoding (a no-op on SDR outputs); `clear` uses
+// the no-blend variant of this pipeline, so the clear colour is converted too.
+#include "push_constants.glsl"
+#include "color.glsl"
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_color;
 
 void main() {
-    out_color = pc.color;
+    out_color = color_convert(
+        pc.color, pc.color_params, pc.color_params2,
+        pc.color_matrix[0], pc.color_matrix[1], pc.color_matrix[2]);
 }

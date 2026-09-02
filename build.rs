@@ -1,13 +1,19 @@
 //! Compiles the GLSL shaders in `shaders/` to SPIR-V with `glslc` at build time.
 //! If `glslc` is unavailable, falls back to the committed binaries in `shaders/prebuilt/`.
 //! The renderer includes them with `include_bytes!(concat!(env!("OUT_DIR"), "/<name>.spv"))`.
+//!
+//! The shaders share code through `#include` (`GL_GOOGLE_include_directive`); the include
+//! files live next to them and are passed to `glslc` with `-I`.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Shader entry points, compiled one by one.
 const SHADERS: &[&str] = &["quad.vert", "texture.frag", "solid.frag"];
+/// Files the shaders `#include`; a change to any of them recompiles everything.
+const INCLUDES: &[&str] = &["push_constants.glsl", "color.glsl"];
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -17,6 +23,9 @@ fn main() {
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=GLSLC");
+    for name in INCLUDES {
+        println!("cargo:rerun-if-changed={}", shader_dir.join(name).display());
+    }
     let glslc = env::var("GLSLC").unwrap_or_else(|_| "glslc".to_string());
     let have_glslc = Command::new(&glslc).arg("--version").output().is_ok();
 
@@ -30,6 +39,8 @@ fn main() {
         if have_glslc {
             let status = Command::new(&glslc)
                 .args(["-O", "--target-env=vulkan1.2"])
+                .arg("-I")
+                .arg(&shader_dir)
                 .arg(&src)
                 .arg("-o")
                 .arg(&dst)

@@ -17,6 +17,8 @@ use super::math::{self, Mat3};
 use super::pipeline::{Pipelines, PushConstants};
 use super::texture::{TextureKind, VulkanTarget, VulkanTexture};
 use super::{VulkanError, VulkanRenderer};
+use crate::color::math::Conversion;
+use crate::color::ImageDescription;
 
 /// The colour subresource range used for every image.
 pub(super) const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
@@ -127,6 +129,8 @@ pub struct VulkanFrame<'frame, 'buffer> {
     used_textures: Vec<VulkanTexture>,
     /// Client dma-bufs acquired from the foreign queue family this frame (released at the end).
     foreign: Vec<VulkanTexture>,
+    /// The image description of the next draw's source (reset to sRGB SDR after every draw).
+    source_color: ImageDescription,
     finished: bool,
 }
 
@@ -136,6 +140,7 @@ impl std::fmt::Debug for VulkanFrame<'_, '_> {
             .field("output_size", &self.output_size)
             .field("transform", &self.transform)
             .field("slot", &self.slot)
+            .field("source_color", &self.source_color)
             .field("finished", &self.finished)
             .finish_non_exhaustive()
     }
@@ -249,8 +254,16 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             bound_pipeline: vk::Pipeline::null(),
             used_textures: Vec::new(),
             foreign: Vec::new(),
+            source_color: ImageDescription::SDR_SRGB,
             finished: false,
         })
+    }
+
+    /// Takes the pending source description (resetting it to sRGB SDR) and returns the
+    /// conversion into the output encoding for the draw about to be recorded.
+    fn take_conversion(&mut self) -> Conversion {
+        let source = std::mem::replace(&mut self.source_color, ImageDescription::SDR_SRGB);
+        self.renderer.conversion_for(&source)
     }
 
     fn cb_render(&self) -> vk::CommandBuffer {
@@ -333,13 +346,15 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         }
     }
 
-    /// Draws `color` over the clamped damage rectangles of `dest`.
+    /// Draws `color` (converted with `conversion`) over the clamped damage rectangles of
+    /// `dest`.
     fn draw_solid_internal(
         &mut self,
         dest: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         color: Color32F,
         blend: bool,
+        conversion: &Conversion,
     ) {
         if damage.is_empty() {
             return;
@@ -352,6 +367,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         self.bind_pipeline(pipeline);
         let mut pc = PushConstants::new();
         pc.color = color.components();
+        pc.set_conversion(conversion);
         for rect in damage {
             let rect = clamp_damage(*rect, dest.size);
             let abs = Rectangle::new(dest.loc + rect.loc, rect.size);
@@ -381,6 +397,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         self.foreign.push(texture.clone());
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_texture_rects(
         &mut self,
         pipeline: vk::Pipeline,
@@ -389,6 +406,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         tex_mat: Mat3,
         damage: &[Rectangle<i32, Physical>],
         alpha: f32,
+        conversion: &Conversion,
     ) {
         self.bind_pipeline(pipeline);
         let cb = self.cb_render();
@@ -410,6 +428,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             0.0
         };
         let mut pc = PushConstants::new();
+        pc.set_conversion(conversion);
         for rect in damage {
             let rect = clamp_damage(*rect, dest.size);
             if rect.size.w <= 0 || rect.size.h <= 0 {
@@ -507,12 +526,19 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
 }
 
 impl VulkanFrame<'_, '_> {
-    /// Sets the image description of the sources drawn by the following `render_texture_*` /
-    /// `draw_solid` calls until changed. Elements wrapped by the backend call this before
-    /// drawing; unset it means sRGB SDR.
-    pub fn set_source_color(&mut self, description: crate::color::ImageDescription) {
-        // NOTE: stub; the real implementation derives the per-draw conversion.
-        let _ = description;
+    /// Sets the image description of the source of the *next* `render_texture_*`,
+    /// `draw_solid` or `clear` call. That call consumes it and resets the description to sRGB
+    /// SDR ([`ImageDescription::SDR_SRGB`]), because Smithay draws every element with exactly
+    /// one call and elements that carry no description (solid colours, the cursor memory
+    /// buffer, shm textures) are sRGB SDR. Elements wrapped by the backend call this right
+    /// before drawing.
+    pub fn set_source_color(&mut self, description: ImageDescription) {
+        self.source_color = description;
+    }
+
+    /// The image description the next draw will be tagged with.
+    pub fn source_color(&self) -> ImageDescription {
+        self.source_color
     }
 }
 
@@ -525,11 +551,12 @@ impl Frame for VulkanFrame<'_, '_> {
     }
 
     fn clear(&mut self, color: Color32F, at: &[Rectangle<i32, Physical>]) -> Result<(), VulkanError> {
+        let conversion = self.take_conversion();
         if at.is_empty() {
             return Ok(());
         }
         let dest = Rectangle::from_size(self.output_size);
-        self.draw_solid_internal(dest, at, color, false);
+        self.draw_solid_internal(dest, at, color, false, &conversion);
         Ok(())
     }
 
@@ -539,7 +566,8 @@ impl Frame for VulkanFrame<'_, '_> {
         damage: &[Rectangle<i32, Physical>],
         color: Color32F,
     ) -> Result<(), VulkanError> {
-        self.draw_solid_internal(dst, damage, color, !color.is_opaque());
+        let conversion = self.take_conversion();
+        self.draw_solid_internal(dst, damage, color, !color.is_opaque(), &conversion);
         Ok(())
     }
 
@@ -553,6 +581,7 @@ impl Frame for VulkanFrame<'_, '_> {
         src_transform: Transform,
         alpha: f32,
     ) -> Result<(), VulkanError> {
+        let conversion = self.take_conversion();
         let tex_size = texture.size();
         if src.size.is_empty() || tex_size.is_empty() || damage.is_empty() {
             return Ok(());
@@ -602,10 +631,26 @@ impl Frame for VulkanFrame<'_, '_> {
         }
 
         if !non_opaque.is_empty() {
-            self.draw_texture_rects(self.pipelines.texture_blend, descriptor, dest, tex_mat, &non_opaque, alpha);
+            self.draw_texture_rects(
+                self.pipelines.texture_blend,
+                descriptor,
+                dest,
+                tex_mat,
+                &non_opaque,
+                alpha,
+                &conversion,
+            );
         }
         if !opaque.is_empty() {
-            self.draw_texture_rects(self.pipelines.texture_opaque, descriptor, dest, tex_mat, &opaque, alpha);
+            self.draw_texture_rects(
+                self.pipelines.texture_opaque,
+                descriptor,
+                dest,
+                tex_mat,
+                &opaque,
+                alpha,
+                &conversion,
+            );
         }
 
         self.renderer.scratch_non_opaque = non_opaque;
