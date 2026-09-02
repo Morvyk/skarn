@@ -28,6 +28,17 @@ ground truth for trait shapes.
 * Smithay 0.7 enables `IN_FENCE_FD` on NVIDIA when the driver is >= 560.35.3, so
   the render fence exported by the renderer is passed to the atomic commit and
   the CPU never blocks on GPU work.
+* Verified end to end with a standalone probe on the render node: GBM (backend
+  "nvidia") allocates `RENDERING|SCANOUT` buffers with a block-linear modifier
+  when given the full list, the dma-buf imports into a `VkImage` with explicit
+  plane layouts, dynamic rendering writes land in the buffer (checked by CPU
+  mapping a linear one), and a `SYNC_FD` exported from the submit fence signals.
+* Two traps found by that probe: asking GBM for `[LINEAR]` only with
+  `RENDERING|SCANOUT` returns a buffer whose modifier reads as `Invalid`
+  (treat as linear on import, never advertise `Invalid`), and exporting a
+  `SYNC_FD` from a `VkFence` resets the fence (copy transference), so waiting on
+  that `VkFence` afterwards blocks forever. Skarn waits on the exported fd or on a
+  timeline semaphore instead.
 
 ## Crate layout
 
@@ -225,11 +236,21 @@ type:
   compositor buffers.
 * `UdevBackend::new(seat)`; `primary_gpu(seat)`. Only the primary GPU is used in
   this milestone; other GPUs are logged and skipped.
-* `Device` = `DrmDevice` (event source: VBlank -> `frame_finished`, Error -> log),
-  `GbmDevice`, `VulkanRenderer`, connector scanner, `HashMap<crtc, Surface>`.
-* `Surface` = `Output` (global + mapped into `Space`), `DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>`,
+* `Device` = `DrmOutputManager` (wrapping the `DrmDevice`, allocator, exporter
+  and one `DrmCompositor` per CRTC; it carries the modifier fallback ladder for
+  bandwidth-limited modesets), `GbmDevice`, `VulkanRenderer`, connector scanner,
+  `HashMap<crtc, Surface>`. The DRM event source maps VBlank -> `frame_finished`
+  and logs errors.
+* `Surface` = `Output` (global + mapped into `Space`), `DrmOutput<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, FrameUserData, DrmDeviceFd>`,
   per-surface dma-buf feedback (render tranche + scanout tranche from the
   compositor's plane formats), frame scheduling timer, `pending`/`dirty` flags.
+  `FrameUserData` holds the presentation feedback and the frame's render
+  elements: each element keeps a Smithay `Buffer` clone alive, and dropping that
+  clone is what signals the client's release point, so the elements are dropped
+  in the vblank handler, after KMS has waited on the render fence.
+* Overlay planes stay enabled (anvil and cosmic-comp clear them on NVIDIA);
+  `SKARN_NO_OVERLAY_PLANES=1` is the kill switch and
+  `SKARN_DISABLE_DIRECT_SCANOUT=1` forces full composition.
 * Render: `elements = cursor element(s) ++ space_render_elements(...)`, then
   `compositor.render_frame(renderer, &elements, CLEAR_COLOR, FrameFlags::DEFAULT)`
   (DEFAULT allows primary, overlay and cursor plane scanout). If the result is
