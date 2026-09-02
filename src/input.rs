@@ -1,1 +1,359 @@
-//! input (stub; replaced by the real implementation).
+//! libinput event dispatch: keyboard (with the exit chord and VT switching), pointer motion,
+//! buttons and scrolling.
+//!
+//! The only key binding is `Super+Shift+E`, which exits the compositor. It is matched on both
+//! the layout-independent latin keysym (`e`) and the shifted keysym (`E`) so that neither the
+//! keyboard layout nor Shift/Caps Lock can break it. Intercepted key presses remember their key
+//! code so the matching release is swallowed too and clients never see half a chord.
+
+use smithay::{
+    backend::{
+        input::{
+            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyState,
+            KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+        },
+        session::Session,
+    },
+    input::{
+        keyboard::{keysyms, FilterResult, Keysym, KeysymHandle, ModifiersState},
+        pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent},
+    },
+    utils::{Logical, Point, Serial, SERIAL_COUNTER},
+};
+use tracing::{error, info, trace};
+
+use crate::state::Skarn;
+
+/// What a key press asks the compositor to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    /// Exit the compositor (`Super+Shift+E`).
+    Quit,
+    /// Switch to the given virtual terminal (`Ctrl+Alt+F1..F12`).
+    VtSwitch(i32),
+    /// The key was intercepted but nothing more happens (releases of bound keys).
+    None,
+}
+
+/// Whether the modifier state plus keysyms form the exit chord `Super+Shift+E`.
+///
+/// `raw_latin_sym` is the layout-independent level-0 keysym (`e` on a latin layout, or the
+/// latin fallback for non-latin layouts), `modified_sym` the keysym after modifiers (`E` with
+/// Shift held). Either matching is enough.
+pub fn is_exit_chord(mods: &ModifiersState, raw_latin_sym: Option<Keysym>, modified_sym: Keysym) -> bool {
+    mods.logo && mods.shift && (raw_latin_sym == Some(Keysym::e) || matches!(modified_sym, Keysym::e | Keysym::E))
+}
+
+/// Maps a pressed key to an action, if it is bound.
+pub fn key_action(mods: &ModifiersState, raw_latin_sym: Option<Keysym>, modified_sym: Keysym) -> Option<KeyAction> {
+    if is_exit_chord(mods, raw_latin_sym, modified_sym) {
+        return Some(KeyAction::Quit);
+    }
+    let raw = modified_sym.raw();
+    if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw) {
+        return Some(KeyAction::VtSwitch((raw - keysyms::KEY_XF86Switch_VT_1 + 1) as i32));
+    }
+    None
+}
+
+fn key_action_for_handle(mods: &ModifiersState, handle: &KeysymHandle<'_>) -> Option<KeyAction> {
+    key_action(mods, handle.raw_latin_sym_or_raw_current_sym(), handle.modified_sym())
+}
+
+impl Skarn {
+    /// Dispatches one input event.
+    pub fn process_input_event<B: InputBackend>(&mut self, event: InputEvent<B>) {
+        match event {
+            InputEvent::Keyboard { event } => self.on_keyboard_key::<B>(event),
+            InputEvent::PointerMotion { event } => self.on_pointer_motion::<B>(event),
+            InputEvent::PointerMotionAbsolute { event } => self.on_pointer_motion_absolute::<B>(event),
+            InputEvent::PointerButton { event } => self.on_pointer_button::<B>(event),
+            InputEvent::PointerAxis { event } => self.on_pointer_axis::<B>(event),
+            // Touch, tablets and gestures are not supported in this milestone.
+            _ => {}
+        }
+    }
+
+    fn on_keyboard_key<B: InputBackend>(&mut self, event: B::KeyboardKeyEvent) {
+        let keycode = event.key_code();
+        let key_state = event.state();
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = Event::time_msec(&event);
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        trace!(?keycode, ?key_state, "key");
+
+        let mut suppressed = std::mem::take(&mut self.suppressed_keys);
+        let action = keyboard.input::<KeyAction, _>(self, keycode, key_state, serial, time, |_, mods, handle| {
+            match key_state {
+                KeyState::Pressed => match key_action_for_handle(mods, &handle) {
+                    Some(action) => {
+                        suppressed.push(keycode);
+                        FilterResult::Intercept(action)
+                    }
+                    None => FilterResult::Forward,
+                },
+                KeyState::Released => match suppressed.iter().position(|code| *code == keycode) {
+                    Some(index) => {
+                        suppressed.remove(index);
+                        FilterResult::Intercept(KeyAction::None)
+                    }
+                    None => FilterResult::Forward,
+                },
+            }
+        });
+        self.suppressed_keys = suppressed;
+
+        match action {
+            Some(KeyAction::Quit) => {
+                info!("exit requested (Super+Shift+E)");
+                self.running = false;
+                self.loop_signal.stop();
+            }
+            Some(KeyAction::VtSwitch(vt)) => {
+                info!(vt, "switching virtual terminal");
+                if let Err(err) = self.backend.session.change_vt(vt) {
+                    error!(vt, "failed to switch virtual terminal: {err}");
+                }
+            }
+            Some(KeyAction::None) | None => {}
+        }
+    }
+
+    fn on_pointer_motion<B: InputBackend>(&mut self, event: B::PointerMotionEvent) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let pointer = self.pointer.clone();
+        let mut location = pointer.current_location();
+
+        let under = self.surface_under(location);
+        pointer.relative_motion(
+            self,
+            under,
+            &RelativeMotionEvent {
+                delta: event.delta(),
+                delta_unaccel: event.delta_unaccel(),
+                utime: event.time(),
+            },
+        );
+
+        location += event.delta();
+        location = self.clamp_to_outputs(location);
+        let under = self.surface_under(location);
+        pointer.motion(
+            self,
+            under,
+            &MotionEvent {
+                location,
+                serial,
+                time: event.time_msec(),
+            },
+        );
+        pointer.frame(self);
+        self.schedule_repaint_all();
+    }
+
+    fn on_pointer_motion_absolute<B: InputBackend>(&mut self, event: B::PointerMotionAbsoluteEvent) {
+        let serial = SERIAL_COUNTER.next_serial();
+        // Map the device's [0, 1] range over all outputs side by side (anvil's convention).
+        let max_x = self
+            .space
+            .outputs()
+            .filter_map(|o| self.space.output_geometry(o))
+            .fold(0, |acc, geometry| acc + geometry.size.w);
+        let max_y = self
+            .space
+            .outputs()
+            .filter_map(|o| self.space.output_geometry(o))
+            .map(|geometry| geometry.size.h)
+            .max()
+            .unwrap_or(0);
+        if max_x == 0 || max_y == 0 {
+            return;
+        }
+        let location = self.clamp_to_outputs((event.x_transformed(max_x), event.y_transformed(max_y)).into());
+
+        let pointer = self.pointer.clone();
+        let under = self.surface_under(location);
+        pointer.motion(
+            self,
+            under,
+            &MotionEvent {
+                location,
+                serial,
+                time: event.time_msec(),
+            },
+        );
+        pointer.frame(self);
+        self.schedule_repaint_all();
+    }
+
+    fn on_pointer_button<B: InputBackend>(&mut self, event: B::PointerButtonEvent) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let button = event.button_code();
+        let state = event.state();
+        if state == ButtonState::Pressed {
+            self.update_keyboard_focus(self.pointer.current_location(), serial);
+        }
+        let pointer = self.pointer.clone();
+        pointer.button(
+            self,
+            &ButtonEvent {
+                button,
+                state,
+                serial,
+                time: event.time_msec(),
+            },
+        );
+        pointer.frame(self);
+    }
+
+    /// Focuses and raises the window under `location` (or clears the focus when clicking the
+    /// background), unless a grab is active.
+    fn update_keyboard_focus(&mut self, location: Point<f64, Logical>, serial: Serial) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if self.pointer.is_grabbed() || keyboard.is_grabbed() {
+            return;
+        }
+
+        // A fullscreen window on the output under the pointer takes precedence.
+        let fullscreen = self.space.output_under(location).next().and_then(|output| {
+            let geometry = self.space.output_geometry(output)?;
+            let window = crate::shell::fullscreen_window(output)?;
+            window
+                .surface_under(location - geometry.loc.to_f64(), smithay::desktop::WindowSurfaceType::ALL)
+                .map(|_| window)
+        });
+        let window = fullscreen.or_else(|| self.space.element_under(location).map(|(window, _)| window.clone()));
+
+        match window {
+            Some(window) => self.focus_window(&window, serial),
+            None => {
+                for window in self.space.elements() {
+                    window.set_activated(false);
+                    if let Some(toplevel) = window.toplevel() {
+                        toplevel.send_pending_configure();
+                    }
+                }
+                keyboard.set_focus(self, None, serial);
+                self.schedule_repaint_all();
+            }
+        }
+    }
+
+    fn on_pointer_axis<B: InputBackend>(&mut self, event: B::PointerAxisEvent) {
+        let horizontal_amount = event
+            .amount(Axis::Horizontal)
+            .unwrap_or_else(|| event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.0);
+        let vertical_amount = event
+            .amount(Axis::Vertical)
+            .unwrap_or_else(|| event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.0);
+        let horizontal_v120 = event.amount_v120(Axis::Horizontal);
+        let vertical_v120 = event.amount_v120(Axis::Vertical);
+
+        let mut frame = AxisFrame::new(event.time_msec()).source(event.source());
+        if horizontal_amount != 0.0 {
+            frame = frame.relative_direction(Axis::Horizontal, event.relative_direction(Axis::Horizontal));
+            frame = frame.value(Axis::Horizontal, horizontal_amount);
+            if let Some(discrete) = horizontal_v120 {
+                frame = frame.v120(Axis::Horizontal, discrete as i32);
+            }
+        }
+        if vertical_amount != 0.0 {
+            frame = frame.relative_direction(Axis::Vertical, event.relative_direction(Axis::Vertical));
+            frame = frame.value(Axis::Vertical, vertical_amount);
+            if let Some(discrete) = vertical_v120 {
+                frame = frame.v120(Axis::Vertical, discrete as i32);
+            }
+        }
+        if event.source() == AxisSource::Finger {
+            if event.amount(Axis::Horizontal) == Some(0.0) {
+                frame = frame.stop(Axis::Horizontal);
+            }
+            if event.amount(Axis::Vertical) == Some(0.0) {
+                frame = frame.stop(Axis::Vertical);
+            }
+        }
+
+        let pointer = self.pointer.clone();
+        pointer.axis(self, frame);
+        pointer.frame(self);
+    }
+
+    /// Clamps a pointer position to the union of the output geometries.
+    ///
+    /// Outputs are laid out side by side; the x coordinate is clamped to the total width and
+    /// the y coordinate to the height of the output at that x.
+    pub fn clamp_to_outputs(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
+        let geometries: Vec<_> = self
+            .space
+            .outputs()
+            .filter_map(|o| self.space.output_geometry(o))
+            .collect();
+        if geometries.is_empty() {
+            return pos;
+        }
+        let min_x = geometries.iter().map(|g| g.loc.x).min().unwrap_or(0) as f64;
+        let max_x = geometries
+            .iter()
+            .map(|g| g.loc.x + g.size.w)
+            .max()
+            .unwrap_or(0) as f64;
+        let clamped_x = pos.x.clamp(min_x, max_x);
+        let column = geometries
+            .iter()
+            .find(|g| (g.loc.x as f64..=(g.loc.x + g.size.w) as f64).contains(&clamped_x));
+        match column {
+            Some(geometry) => {
+                let clamped_y = pos.y.clamp(geometry.loc.y as f64, (geometry.loc.y + geometry.size.h) as f64);
+                (clamped_x, clamped_y).into()
+            }
+            None => (clamped_x, pos.y).into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mods(logo: bool, shift: bool) -> ModifiersState {
+        ModifiersState {
+            logo,
+            shift,
+            ..ModifiersState::default()
+        }
+    }
+
+    #[test]
+    fn exit_chord_matches_lowercase_and_uppercase() {
+        // Latin layout, Shift held: raw is `e`, modified is `E`.
+        assert!(is_exit_chord(&mods(true, true), Some(Keysym::e), Keysym::E));
+        // Caps Lock without Shift is not the chord.
+        assert!(!is_exit_chord(&mods(true, false), Some(Keysym::e), Keysym::E));
+        // Non-latin layout with a latin fallback.
+        assert!(is_exit_chord(&mods(true, true), Some(Keysym::e), Keysym::Cyrillic_U));
+        // Non-latin layout without fallback but the modified sym happens to be E.
+        assert!(is_exit_chord(&mods(true, true), None, Keysym::E));
+        // Missing Super.
+        assert!(!is_exit_chord(&mods(false, true), Some(Keysym::e), Keysym::E));
+        // Wrong key.
+        assert!(!is_exit_chord(&mods(true, true), Some(Keysym::q), Keysym::Q));
+    }
+
+    #[test]
+    fn vt_switch_actions() {
+        assert_eq!(
+            key_action(&mods(false, false), None, Keysym::XF86_Switch_VT_1),
+            Some(KeyAction::VtSwitch(1))
+        );
+        assert_eq!(
+            key_action(&mods(false, false), None, Keysym::XF86_Switch_VT_12),
+            Some(KeyAction::VtSwitch(12))
+        );
+        assert_eq!(key_action(&mods(true, true), Some(Keysym::e), Keysym::E), Some(KeyAction::Quit));
+        assert_eq!(key_action(&mods(false, false), Some(Keysym::e), Keysym::e), None);
+    }
+}

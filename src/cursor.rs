@@ -1,1 +1,297 @@
-//! cursor (stub; replaced by the real implementation).
+//! The compositor's own pointer image.
+//!
+//! Loads the `default` cursor of the Xcursor theme named by `XCURSOR_THEME` (falling back to the
+//! theme called `default`) at the nominal size given by `XCURSOR_SIZE` (default 24). Every image
+//! of the cursor file (all sizes, all animation frames) is converted once into a
+//! [`MemoryRenderBuffer`] holding premultiplied `Argb8888` pixels, which is exactly what the
+//! Xcursor file format stores and what a KMS cursor plane wants. When no theme can be loaded a
+//! small procedurally drawn arrow (white with a black outline) is used instead.
+//!
+//! Animated cursors are supported: [`Cursor::frame`] picks the frame for a point in time and
+//! [`Cursor::next_frame_delay`] tells the backend when the image changes next.
+
+use std::time::Duration;
+
+use smithay::{
+    backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
+    utils::{Logical, Point, Transform},
+};
+use tracing::{info, warn};
+use xcursor::{
+    parser::{parse_xcursor, Image},
+    CursorTheme,
+};
+
+/// Default nominal cursor size when `XCURSOR_SIZE` is unset or invalid.
+const DEFAULT_SIZE: u32 = 24;
+
+/// One image of the pointer, ready for rendering.
+#[derive(Debug, Clone)]
+pub struct CursorFrame {
+    /// Nominal size the image was designed for (the Xcursor "size" field).
+    pub nominal_size: u32,
+    /// Width of the image in pixels.
+    pub width: u32,
+    /// Height of the image in pixels.
+    pub height: u32,
+    /// Hotspot in image pixels, relative to the top-left corner.
+    pub hotspot: Point<i32, Logical>,
+    /// How long this frame is shown before the next one; zero for static cursors.
+    pub delay: Duration,
+    /// The pixel data (premultiplied `Argb8888`) wrapped for the renderer and the cursor plane.
+    pub buffer: MemoryRenderBuffer,
+}
+
+/// The loaded pointer image with all its sizes and animation frames.
+#[derive(Debug)]
+pub struct Cursor {
+    frames: Vec<CursorFrame>,
+    size: u32,
+}
+
+impl Cursor {
+    /// Loads the cursor from the Xcursor theme selected by the environment, or the fallback.
+    pub fn load() -> Cursor {
+        let name = std::env::var("XCURSOR_THEME").unwrap_or_else(|_| "default".into());
+        let size = std::env::var("XCURSOR_SIZE")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|s| *s > 0)
+            .unwrap_or(DEFAULT_SIZE);
+
+        let images = match load_theme_images(&name) {
+            Ok(images) if !images.is_empty() => {
+                info!(theme = name, size, "loaded xcursor theme");
+                images
+            }
+            Ok(_) => {
+                warn!(theme = name, "xcursor theme has no images, using the fallback cursor");
+                vec![fallback_image()]
+            }
+            Err(err) => {
+                warn!(theme = name, "unable to load xcursor theme ({err}), using the fallback cursor");
+                vec![fallback_image()]
+            }
+        };
+
+        let frames = images.iter().map(frame_from_image).collect();
+        Cursor { frames, size }
+    }
+
+    /// Creates a cursor from the built-in arrow only (used by tests and as a last resort).
+    pub fn fallback() -> Cursor {
+        Cursor {
+            frames: vec![frame_from_image(&fallback_image())],
+            size: DEFAULT_SIZE,
+        }
+    }
+
+    /// The nominal size requested through `XCURSOR_SIZE`.
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    /// Picks the frame to show at `time` for an output scale factor of `scale`.
+    pub fn frame(&self, scale: u32, time: Duration) -> &CursorFrame {
+        let (index, _) = self.frame_index(scale, time);
+        &self.frames[index]
+    }
+
+    /// Time until the frame shown at `time` is replaced by the next animation frame, or `None`
+    /// for a static cursor.
+    pub fn next_frame_delay(&self, scale: u32, time: Duration) -> Option<Duration> {
+        let (_, remaining) = self.frame_index(scale, time);
+        remaining
+    }
+
+    /// Returns the index of the frame for `time` and the remaining display time of that frame.
+    fn frame_index(&self, scale: u32, time: Duration) -> (usize, Option<Duration>) {
+        let wanted = self.size.saturating_mul(scale.max(1));
+        let candidates = self.nearest_frames(wanted);
+        let total: u64 = candidates.iter().map(|&i| self.frames[i].delay.as_millis() as u64).sum();
+        if total == 0 || candidates.len() < 2 {
+            return (candidates[0], None);
+        }
+        let mut millis = (time.as_millis() as u64) % total;
+        for &index in &candidates {
+            let delay = self.frames[index].delay.as_millis() as u64;
+            if millis < delay {
+                return (index, Some(Duration::from_millis(delay - millis)));
+            }
+            millis -= delay;
+        }
+        (candidates[0], None)
+    }
+
+    /// Indices of all frames whose image dimensions match the nominal size closest to `wanted`.
+    fn nearest_frames(&self, wanted: u32) -> Vec<usize> {
+        let nearest = self
+            .frames
+            .iter()
+            .min_by_key(|frame| (wanted as i64 - frame.nominal_size as i64).abs())
+            .map(|frame| (frame.width, frame.height))
+            .unwrap_or((0, 0));
+        let indices: Vec<usize> = self
+            .frames
+            .iter()
+            .enumerate()
+            .filter(|(_, frame)| (frame.width, frame.height) == nearest)
+            .map(|(index, _)| index)
+            .collect();
+        if indices.is_empty() {
+            vec![0]
+        } else {
+            indices
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ThemeError {
+    #[error("the theme has no `default` cursor")]
+    NoDefaultCursor,
+    #[error("cannot read the cursor file: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("the cursor file is not a valid Xcursor file")]
+    Parse,
+}
+
+fn load_theme_images(name: &str) -> Result<Vec<Image>, ThemeError> {
+    let theme = CursorTheme::load(name);
+    let path = theme.load_icon("default").ok_or(ThemeError::NoDefaultCursor)?;
+    let data = std::fs::read(path)?;
+    let images = parse_xcursor(&data).ok_or(ThemeError::Parse)?;
+    // Only keep images whose pixel payload is consistent with their size.
+    Ok(images
+        .into_iter()
+        .filter(|image| {
+            image.width > 0
+                && image.height > 0
+                && image.pixels_rgba.len() >= (image.width * image.height * 4) as usize
+        })
+        .collect())
+}
+
+fn frame_from_image(image: &Image) -> CursorFrame {
+    // `pixels_rgba` is the raw pixel payload of the file: little-endian ARGB words, i.e. the byte
+    // order of DRM_FORMAT_ARGB8888, premultiplied.
+    let buffer = MemoryRenderBuffer::from_slice(
+        &image.pixels_rgba,
+        Fourcc::Argb8888,
+        (image.width as i32, image.height as i32),
+        1,
+        Transform::Normal,
+        None,
+    );
+    CursorFrame {
+        nominal_size: image.size,
+        width: image.width,
+        height: image.height,
+        hotspot: (image.xhot as i32, image.yhot as i32).into(),
+        delay: Duration::from_millis(u64::from(image.delay)),
+        buffer,
+    }
+}
+
+/// The built-in arrow: `X` is the black outline, `.` the white fill, anything else transparent.
+const FALLBACK_ARROW: [&str; 24] = [
+    "X                       ",
+    "XX                      ",
+    "X.X                     ",
+    "X..X                    ",
+    "X...X                   ",
+    "X....X                  ",
+    "X.....X                 ",
+    "X......X                ",
+    "X.......X               ",
+    "X........X              ",
+    "X.........X             ",
+    "X..........X            ",
+    "X......XXXXXX           ",
+    "X...X..X                ",
+    "X..X X..X               ",
+    "X.X  X..X               ",
+    "XX    X..X              ",
+    "X      X..X             ",
+    "        X..X            ",
+    "         XX             ",
+    "                        ",
+    "                        ",
+    "                        ",
+    "                        ",
+];
+
+/// Rasterises [`FALLBACK_ARROW`] into an Xcursor image (24x24, hotspot at the tip).
+fn fallback_image() -> Image {
+    let size = FALLBACK_ARROW.len() as u32;
+    let mut pixels = Vec::with_capacity((size * size * 4) as usize);
+    for row in FALLBACK_ARROW.iter() {
+        let mut columns = 0;
+        for cell in row.bytes() {
+            // Little-endian ARGB8888: B, G, R, A.
+            let (b, g, r, a) = match cell {
+                b'X' => (0, 0, 0, 255),
+                b'.' => (255, 255, 255, 255),
+                _ => (0, 0, 0, 0),
+            };
+            pixels.extend_from_slice(&[b, g, r, a]);
+            columns += 1;
+        }
+        while columns < size {
+            pixels.extend_from_slice(&[0, 0, 0, 0]);
+            columns += 1;
+        }
+    }
+    Image {
+        size,
+        width: size,
+        height: size,
+        xhot: 0,
+        yhot: 0,
+        delay: 0,
+        pixels_rgba: pixels,
+        pixels_argb: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_arrow_is_square_and_opaque_at_the_tip() {
+        let image = fallback_image();
+        assert_eq!(image.width, image.height);
+        assert_eq!(image.pixels_rgba.len(), (image.width * image.height * 4) as usize);
+        // The tip pixel (0, 0) is part of the black outline and fully opaque.
+        assert_eq!(&image.pixels_rgba[0..4], &[0, 0, 0, 255]);
+        // The bottom-right corner is transparent.
+        let last = image.pixels_rgba.len() - 4;
+        assert_eq!(&image.pixels_rgba[last..], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn static_cursor_has_no_next_frame() {
+        let cursor = Cursor::fallback();
+        let frame = cursor.frame(1, Duration::from_millis(1234));
+        assert_eq!(frame.width, 24);
+        assert_eq!(frame.hotspot, Point::from((0, 0)));
+        assert!(cursor.next_frame_delay(1, Duration::from_secs(5)).is_none());
+    }
+
+    #[test]
+    fn animated_cursor_cycles_frames_by_time() {
+        let mut first = fallback_image();
+        first.delay = 100;
+        let mut second = fallback_image();
+        second.delay = 50;
+        let cursor = Cursor {
+            frames: vec![frame_from_image(&first), frame_from_image(&second)],
+            size: DEFAULT_SIZE,
+        };
+        assert_eq!(cursor.frame_index(1, Duration::from_millis(0)), (0, Some(Duration::from_millis(100))));
+        assert_eq!(cursor.frame_index(1, Duration::from_millis(120)), (1, Some(Duration::from_millis(30))));
+        // The animation wraps around after 150 ms.
+        assert_eq!(cursor.frame_index(1, Duration::from_millis(160)), (0, Some(Duration::from_millis(90))));
+    }
+}

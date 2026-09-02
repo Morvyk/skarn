@@ -1,1 +1,928 @@
-//! state (stub; replaced by the real implementation).
+//! Global compositor state.
+//!
+//! [`Skarn`] owns the Wayland display, the desktop [`Space`], the seat and every protocol
+//! state object. All Wayland protocol handlers that are not part of the xdg-shell live here
+//! (the shell handlers are in [`crate::shell`], input dispatch in [`crate::input`] and the KMS
+//! backend under [`crate::backend`]). The per-frame bookkeeping helpers (`pre_repaint`,
+//! `post_repaint`, presentation feedback) that the backend calls around every render are also
+//! implemented here because they only touch Wayland state.
+
+use std::{borrow::Cow, collections::HashMap, error::Error, sync::Arc, time::Duration};
+
+use smithay::{
+    backend::{
+        input::KeyState,
+        renderer::{
+            element::{default_primary_scanout_output_compare, utils::select_dmabuf_feedback, RenderElementStates},
+            utils::on_commit_buffer_handler,
+            ImportDma,
+        },
+    },
+    delegate_commit_timing, delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_drm_syncobj,
+    delegate_fifo, delegate_fractional_scale, delegate_output, delegate_presentation, delegate_relative_pointer,
+    delegate_seat, delegate_shm, delegate_viewporter,
+    desktop::{
+        utils::{
+            surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
+            update_surface_primary_scanout_output, with_surfaces_surface_tree, OutputPresentationFeedback,
+        },
+        PopupKind, PopupManager, Space, Window, WindowSurface, WindowSurfaceType,
+    },
+    input::{
+        keyboard::{KeyboardTarget, Keycode, KeysymHandle, LedState, ModifiersState, XkbConfig},
+        pointer::{CursorImageStatus, CursorImageSurfaceData, PointerHandle},
+        Seat, SeatHandler, SeatState,
+    },
+    output::Output,
+    reexports::{
+        calloop::{generic::Generic, EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction},
+        wayland_server::{
+            backend::{ClientData, ClientId, DisconnectReason},
+            protocol::{wl_buffer::WlBuffer, wl_data_source::WlDataSource, wl_surface::WlSurface},
+            Client, Display, DisplayHandle, Resource,
+        },
+    },
+    utils::{Clock, IsAlive, Logical, Monotonic, Point, Serial, Time},
+    wayland::{
+        buffer::BufferHandler,
+        commit_timing::{CommitTimerBarrierStateUserData, CommitTimingManagerState},
+        compositor::{
+            add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface, with_states, BufferAssignment,
+            CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes, SurfaceData,
+        },
+        dmabuf::{get_dmabuf, DmabufFeedback, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+        drm_syncobj::{DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState},
+        fifo::{FifoBarrierCachedState, FifoManagerState},
+        fractional_scale::{with_fractional_scale, FractionalScaleHandler, FractionalScaleManagerState},
+        output::{OutputHandler, OutputManagerState},
+        presentation::PresentationState,
+        relative_pointer::RelativePointerManagerState,
+        seat::WaylandFocus,
+        selection::{
+            data_device::{
+                set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
+                ServerDndGrabHandler,
+            },
+            SelectionHandler,
+        },
+        shell::xdg::{decoration::XdgDecorationState, XdgShellState},
+        shm::{ShmHandler, ShmState},
+        socket::ListeningSocketSource,
+        viewporter::ViewporterState,
+    },
+};
+use smithay::backend::allocator::dmabuf::Dmabuf;
+use tracing::{debug, error, info, warn};
+
+use crate::backend::Backend;
+
+/// Keyboard repeat delay in milliseconds.
+const KEY_REPEAT_DELAY_MS: i32 = 600;
+/// Keyboard repeat rate in characters per second.
+const KEY_REPEAT_RATE: i32 = 25;
+
+/// Per-client data attached to every Wayland client.
+#[derive(Debug, Default)]
+pub struct ClientState {
+    /// Compositor (transaction/blocker) state of this client.
+    pub compositor_state: CompositorClientState,
+}
+
+impl ClientData for ClientState {
+    fn initialized(&self, _client_id: ClientId) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+/// A surface being dragged as a drag-and-drop icon.
+#[derive(Debug)]
+pub struct DndIcon {
+    /// The icon surface.
+    pub surface: WlSurface,
+    /// Offset of the icon relative to the pointer.
+    pub offset: Point<i32, Logical>,
+}
+
+/// Where keyboard input goes: a toplevel window or a popup that grabbed the keyboard.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum KeyboardFocusTarget {
+    /// A toplevel window (input is delivered to its xdg_toplevel surface).
+    Window(Window),
+    /// A popup holding an explicit grab.
+    Popup(PopupKind),
+}
+
+impl KeyboardFocusTarget {
+    /// The Wayland surface behind the target.
+    pub fn surface(&self) -> &WlSurface {
+        match self {
+            KeyboardFocusTarget::Window(window) => match window.underlying_surface() {
+                WindowSurface::Wayland(toplevel) => toplevel.wl_surface(),
+            },
+            KeyboardFocusTarget::Popup(popup) => popup.wl_surface(),
+        }
+    }
+}
+
+impl IsAlive for KeyboardFocusTarget {
+    fn alive(&self) -> bool {
+        match self {
+            KeyboardFocusTarget::Window(window) => window.alive(),
+            KeyboardFocusTarget::Popup(popup) => popup.alive(),
+        }
+    }
+}
+
+impl WaylandFocus for KeyboardFocusTarget {
+    fn wl_surface(&self) -> Option<Cow<'_, WlSurface>> {
+        Some(Cow::Borrowed(self.surface()))
+    }
+}
+
+impl From<Window> for KeyboardFocusTarget {
+    fn from(window: Window) -> Self {
+        KeyboardFocusTarget::Window(window)
+    }
+}
+
+impl From<PopupKind> for KeyboardFocusTarget {
+    fn from(popup: PopupKind) -> Self {
+        KeyboardFocusTarget::Popup(popup)
+    }
+}
+
+impl From<KeyboardFocusTarget> for WlSurface {
+    fn from(target: KeyboardFocusTarget) -> Self {
+        target.surface().clone()
+    }
+}
+
+impl KeyboardTarget<Skarn> for KeyboardFocusTarget {
+    fn enter(&self, seat: &Seat<Skarn>, data: &mut Skarn, keys: Vec<KeysymHandle<'_>>, serial: Serial) {
+        KeyboardTarget::enter(self.surface(), seat, data, keys, serial)
+    }
+
+    fn leave(&self, seat: &Seat<Skarn>, data: &mut Skarn, serial: Serial) {
+        KeyboardTarget::leave(self.surface(), seat, data, serial)
+    }
+
+    fn key(
+        &self,
+        seat: &Seat<Skarn>,
+        data: &mut Skarn,
+        key: KeysymHandle<'_>,
+        state: KeyState,
+        serial: Serial,
+        time: u32,
+    ) {
+        KeyboardTarget::key(self.surface(), seat, data, key, state, serial, time)
+    }
+
+    fn modifiers(&self, seat: &Seat<Skarn>, data: &mut Skarn, modifiers: ModifiersState, serial: Serial) {
+        KeyboardTarget::modifiers(self.surface(), seat, data, modifiers, serial)
+    }
+}
+
+/// The compositor.
+pub struct Skarn {
+    /// Handle to the Wayland display.
+    pub display_handle: DisplayHandle,
+    /// Handle to the calloop event loop (for inserting timers and sources).
+    pub handle: LoopHandle<'static, Skarn>,
+    /// Stops the event loop.
+    pub loop_signal: LoopSignal,
+    /// Cleared by the exit key binding; the main loop stops when it is `false`.
+    pub running: bool,
+    /// Monotonic clock used for frame timing and presentation feedback.
+    pub clock: Clock<Monotonic>,
+    /// Name of the Wayland socket (also exported as `WAYLAND_DISPLAY`).
+    pub socket_name: String,
+    /// Name of the libseat seat.
+    pub seat_name: String,
+
+    /// All mapped toplevel windows.
+    pub space: Space<Window>,
+    /// xdg popups.
+    pub popups: PopupManager,
+
+    /// `wl_compositor` state.
+    pub compositor_state: CompositorState,
+    /// `xdg_wm_base` state.
+    pub xdg_shell_state: XdgShellState,
+    /// `zxdg_decoration_manager_v1` state.
+    pub xdg_decoration_state: XdgDecorationState,
+    /// `wl_shm` state.
+    pub shm_state: ShmState,
+    /// `zwp_linux_dmabuf_v1` state (the global is created by the backend once a renderer exists).
+    pub dmabuf_state: DmabufState,
+    /// The dmabuf global, once created.
+    pub dmabuf_global: Option<DmabufGlobal>,
+    /// The default dmabuf feedback (render node + renderer formats).
+    pub dmabuf_default_feedback: Option<DmabufFeedback>,
+    /// `wp_linux_drm_syncobj_manager_v1` state, when the DRM device supports syncobj eventfds.
+    pub drm_syncobj_state: Option<DrmSyncobjState>,
+    /// `wl_output` / `xdg_output` state.
+    pub output_manager_state: OutputManagerState,
+    /// `wl_seat` state.
+    pub seat_state: SeatState<Skarn>,
+    /// `wl_data_device_manager` state.
+    pub data_device_state: DataDeviceState,
+    /// `wp_presentation` state.
+    pub presentation_state: PresentationState,
+    /// `wp_fractional_scale_manager_v1` state.
+    pub fractional_scale_state: FractionalScaleManagerState,
+    /// `wp_viewporter` state.
+    pub viewporter_state: ViewporterState,
+    /// `wp_fifo_manager_v1` state.
+    pub fifo_manager_state: FifoManagerState,
+    /// `wp_commit_timing_manager_v1` state.
+    pub commit_timing_manager_state: CommitTimingManagerState,
+
+    /// The one seat.
+    pub seat: Seat<Skarn>,
+    /// The seat's pointer.
+    pub pointer: PointerHandle<Skarn>,
+    /// What the pointer currently looks like (set by clients through `wl_pointer.set_cursor`).
+    pub cursor_status: CursorImageStatus,
+    /// Key codes whose press was intercepted by a binding; the matching release is swallowed too.
+    pub suppressed_keys: Vec<Keycode>,
+    /// The drag-and-drop icon surface while a drag is in progress.
+    pub dnd_icon: Option<DndIcon>,
+
+    /// The KMS/DRM backend (session, devices, outputs, renderer).
+    pub backend: Backend,
+}
+
+impl Skarn {
+    /// Creates the compositor state, all Wayland globals and the listening socket.
+    ///
+    /// `WAYLAND_DISPLAY` is set in the process environment so spawned clients find the socket.
+    pub fn new(
+        display: Display<Skarn>,
+        event_loop: &mut EventLoop<'static, Skarn>,
+        backend: Backend,
+    ) -> Result<Skarn, Box<dyn Error>> {
+        let dh = display.handle();
+        let handle = event_loop.handle();
+        let loop_signal = event_loop.get_signal();
+        let clock = Clock::<Monotonic>::new();
+        let seat_name = backend.seat_name();
+
+        let socket = ListeningSocketSource::new_auto()?;
+        let socket_name = socket.socket_name().to_string_lossy().into_owned();
+        handle
+            .insert_source(socket, |stream, _, state| {
+                if let Err(err) = state
+                    .display_handle
+                    .insert_client(stream, Arc::new(ClientState::default()))
+                {
+                    warn!("failed to add wayland client: {err}");
+                }
+            })
+            .map_err(|err| err.error)?;
+        handle
+            .insert_source(Generic::new(display, Interest::READ, Mode::Level), |_, display, state| {
+                // SAFETY: the display is never dropped or moved out of the source; `get_mut`
+                // only lends it out for the duration of this dispatch.
+                let dispatched = unsafe { display.get_mut().dispatch_clients(state) };
+                if let Err(err) = dispatched {
+                    error!("failed to dispatch wayland clients: {err}");
+                }
+                Ok(PostAction::Continue)
+            })
+            .map_err(|err| err.error)?;
+        std::env::set_var("WAYLAND_DISPLAY", &socket_name);
+        info!(socket = socket_name, "listening on wayland socket");
+
+        let compositor_state = CompositorState::new::<Self>(&dh);
+        let xdg_shell_state = XdgShellState::new::<Self>(&dh);
+        let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
+        let shm_state = ShmState::new::<Self>(
+            &dh,
+            [
+                smithay::reexports::wayland_server::protocol::wl_shm::Format::Argb8888,
+                smithay::reexports::wayland_server::protocol::wl_shm::Format::Xrgb8888,
+                smithay::reexports::wayland_server::protocol::wl_shm::Format::Abgr8888,
+                smithay::reexports::wayland_server::protocol::wl_shm::Format::Xbgr8888,
+            ],
+        );
+        let dmabuf_state = DmabufState::new();
+        let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
+        let mut seat_state = SeatState::new();
+        let data_device_state = DataDeviceState::new::<Self>(&dh);
+        let presentation_state = PresentationState::new::<Self>(&dh, clock.id() as u32);
+        let fractional_scale_state = FractionalScaleManagerState::new::<Self>(&dh);
+        let viewporter_state = ViewporterState::new::<Self>(&dh);
+        let fifo_manager_state = FifoManagerState::new::<Self>(&dh);
+        let commit_timing_manager_state = CommitTimingManagerState::new::<Self>(&dh);
+        RelativePointerManagerState::new::<Self>(&dh);
+
+        let mut seat = seat_state.new_wl_seat(&dh, seat_name.clone());
+        seat.add_keyboard(XkbConfig::default(), KEY_REPEAT_DELAY_MS, KEY_REPEAT_RATE)
+            .map_err(|err| format!("cannot initialise the keyboard: {err}"))?;
+        let pointer = seat.add_pointer();
+
+        Ok(Skarn {
+            display_handle: dh,
+            handle,
+            loop_signal,
+            running: true,
+            clock,
+            socket_name,
+            seat_name,
+            space: Space::default(),
+            popups: PopupManager::default(),
+            compositor_state,
+            xdg_shell_state,
+            xdg_decoration_state,
+            shm_state,
+            dmabuf_state,
+            dmabuf_global: None,
+            dmabuf_default_feedback: None,
+            drm_syncobj_state: None,
+            output_manager_state,
+            seat_state,
+            data_device_state,
+            presentation_state,
+            fractional_scale_state,
+            viewporter_state,
+            fifo_manager_state,
+            commit_timing_manager_state,
+            seat,
+            pointer,
+            cursor_status: CursorImageStatus::default_named(),
+            suppressed_keys: Vec::new(),
+            dnd_icon: None,
+            backend,
+        })
+    }
+
+    /// The window whose toplevel surface is `surface`.
+    pub fn window_for_surface(&self, surface: &WlSurface) -> Option<Window> {
+        self.space
+            .elements()
+            .find(|window| window.wl_surface().as_deref() == Some(surface))
+            .cloned()
+    }
+
+    /// The window owning `surface` (which may be a subsurface or popup of the toplevel).
+    pub fn window_for_surface_tree(&self, surface: &WlSurface) -> Option<Window> {
+        let root = root_surface(surface);
+        self.window_for_surface(&root).or_else(|| {
+            self.popups.find_popup(surface).and_then(|popup| {
+                smithay::desktop::find_popup_root_surface(&popup)
+                    .ok()
+                    .and_then(|root| self.window_for_surface(&root))
+            })
+        })
+    }
+
+    /// The surface under `pos` (global logical coordinates) and its origin.
+    ///
+    /// A fullscreen window on the output under the pointer wins over everything else.
+    pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if let Some(output) = self.space.output_under(pos).next() {
+            if let (Some(window), Some(geometry)) = (
+                crate::shell::fullscreen_window(output),
+                self.space.output_geometry(output),
+            ) {
+                if let Some((surface, loc)) =
+                    window.surface_under(pos - geometry.loc.to_f64(), WindowSurfaceType::ALL)
+                {
+                    return Some((surface, (loc + geometry.loc).to_f64()));
+                }
+            }
+        }
+        self.space.element_under(pos).and_then(|(window, location)| {
+            window
+                .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
+                .map(|(surface, loc)| (surface, (loc + location).to_f64()))
+        })
+    }
+
+    /// Gives the keyboard focus to `window` and raises it.
+    pub fn focus_window(&mut self, window: &Window, serial: Serial) {
+        self.space.raise_element(window, true);
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.set_focus(self, Some(KeyboardFocusTarget::Window(window.clone())), serial);
+        }
+        for element in self.space.elements() {
+            if let Some(toplevel) = element.toplevel() {
+                toplevel.send_pending_configure();
+            }
+        }
+        self.schedule_repaint_all();
+    }
+
+    /// Moves the keyboard focus to the topmost remaining window (or clears it).
+    pub fn refocus_topmost(&mut self, serial: Serial) {
+        let topmost = self.space.elements().next_back().cloned();
+        match topmost {
+            Some(window) => self.focus_window(&window, serial),
+            None => {
+                if let Some(keyboard) = self.seat.get_keyboard() {
+                    keyboard.set_focus(self, None, serial);
+                }
+            }
+        }
+    }
+
+    /// Releases commit-timing barriers that fall before `frame_target` for every surface shown
+    /// on `output`, and returns the earliest deadline that is still pending (so the backend can
+    /// schedule a repaint for it even when nothing else changes).
+    pub fn pre_repaint(&mut self, _output: &Output, frame_target: Time<Monotonic>) -> Option<Time<Monotonic>> {
+        let mut clients: HashMap<ClientId, Client> = HashMap::new();
+        let mut next_deadline: Option<Time<Monotonic>> = None;
+        let mut visit = |surface: &WlSurface, states: &SurfaceData| {
+            let Some(mut commit_timer) = states
+                .data_map
+                .get::<CommitTimerBarrierStateUserData>()
+                .and_then(|timer| timer.lock().ok())
+            else {
+                return;
+            };
+            if commit_timer.signal_until(frame_target) {
+                if let Some(client) = surface.client() {
+                    clients.insert(client.id(), client);
+                }
+            }
+            if let Some(deadline) = commit_timer.next_deadline() {
+                let deadline: Time<Monotonic> = deadline.into();
+                next_deadline = Some(match next_deadline {
+                    Some(current) if current <= deadline => current,
+                    _ => deadline,
+                });
+            }
+        };
+
+        for window in self.space.elements() {
+            window.with_surfaces(&mut visit);
+        }
+        if let CursorImageStatus::Surface(ref surface) = self.cursor_status {
+            with_surfaces_surface_tree(surface, &mut visit);
+        }
+        if let Some(icon) = self.dnd_icon.as_ref() {
+            with_surfaces_surface_tree(&icon.surface, &mut visit);
+        }
+
+        let dh = self.display_handle.clone();
+        for client in clients.into_values() {
+            self.client_compositor_state(&client).blocker_cleared(self, &dh);
+        }
+        next_deadline
+    }
+
+    /// Sends frame callbacks, dmabuf feedback and fractional scale hints after a frame of
+    /// `output` was rendered, and releases fifo barriers.
+    pub fn post_repaint(
+        &mut self,
+        output: &Output,
+        time: impl Into<Duration>,
+        dmabuf_feedback: Option<crate::backend::surface::SurfaceDmabufFeedback>,
+        states: &RenderElementStates,
+    ) {
+        let time = time.into();
+        let throttle = Some(Duration::from_secs(1));
+        let mut clients: HashMap<ClientId, Client> = HashMap::new();
+
+        let mut visit = |surface: &WlSurface, surface_states: &SurfaceData| {
+            let primary_scanout_output = surface_primary_scanout_output(surface, surface_states);
+            if let Some(scanout_output) = primary_scanout_output.as_ref() {
+                with_fractional_scale(surface_states, |fractional_scale| {
+                    fractional_scale.set_preferred_scale(scanout_output.current_scale().fractional_scale());
+                });
+            }
+            if primary_scanout_output
+                .as_ref()
+                .map(|scanout_output| scanout_output == output)
+                .unwrap_or(true)
+            {
+                let barrier = surface_states
+                    .cached_state
+                    .get::<FifoBarrierCachedState>()
+                    .current()
+                    .barrier
+                    .take();
+                if let Some(barrier) = barrier {
+                    barrier.signal();
+                    if let Some(client) = surface.client() {
+                        clients.insert(client.id(), client);
+                    }
+                }
+            }
+        };
+
+        for window in self.space.elements() {
+            window.with_surfaces(&mut visit);
+            if self.space.outputs_for_element(window).contains(output) {
+                window.send_frame(output, time, throttle, surface_primary_scanout_output);
+                if let Some(feedback) = dmabuf_feedback.as_ref() {
+                    window.send_dmabuf_feedback(output, surface_primary_scanout_output, |surface, _| {
+                        select_dmabuf_feedback(surface, states, &feedback.render_feedback, &feedback.scanout_feedback)
+                    });
+                }
+            }
+        }
+        if let CursorImageStatus::Surface(ref surface) = self.cursor_status {
+            with_surfaces_surface_tree(surface, &mut visit);
+            smithay::desktop::utils::send_frames_surface_tree(
+                surface,
+                output,
+                time,
+                throttle,
+                surface_primary_scanout_output,
+            );
+        }
+        if let Some(icon) = self.dnd_icon.as_ref() {
+            with_surfaces_surface_tree(&icon.surface, &mut visit);
+            smithay::desktop::utils::send_frames_surface_tree(
+                &icon.surface,
+                output,
+                time,
+                throttle,
+                surface_primary_scanout_output,
+            );
+        }
+
+        let dh = self.display_handle.clone();
+        for client in clients.into_values() {
+            self.client_compositor_state(&client).blocker_cleared(self, &dh);
+        }
+    }
+
+}
+
+/// Records on every surface which output shows most of it (for frame callbacks and
+/// fractional scale), based on the render states of the frame just rendered on `output`.
+pub fn update_primary_scanout_output(
+    space: &Space<Window>,
+    output: &Output,
+    cursor_status: &CursorImageStatus,
+    dnd_icon: Option<&DndIcon>,
+    states: &RenderElementStates,
+) {
+    let update = |surface: &WlSurface, surface_states: &SurfaceData| {
+        update_surface_primary_scanout_output(
+            surface,
+            output,
+            surface_states,
+            states,
+            default_primary_scanout_output_compare,
+        );
+    };
+    for window in space.elements() {
+        window.with_surfaces(update);
+    }
+    if let CursorImageStatus::Surface(surface) = cursor_status {
+        with_surfaces_surface_tree(surface, update);
+    }
+    if let Some(icon) = dnd_icon {
+        with_surfaces_surface_tree(&icon.surface, update);
+    }
+}
+
+/// Collects the presentation feedback callbacks of all surfaces shown on `output`.
+pub fn take_presentation_feedback(
+    space: &Space<Window>,
+    output: &Output,
+    cursor_status: &CursorImageStatus,
+    states: &RenderElementStates,
+) -> OutputPresentationFeedback {
+    let mut feedback = OutputPresentationFeedback::new(output);
+    for window in space.elements() {
+        if space.outputs_for_element(window).contains(output) {
+            window.take_presentation_feedback(&mut feedback, surface_primary_scanout_output, |surface, _| {
+                surface_presentation_feedback_flags_from_states(surface, states)
+            });
+        }
+    }
+    if let CursorImageStatus::Surface(surface) = cursor_status {
+        smithay::desktop::utils::take_presentation_feedback_surface_tree(
+            surface,
+            &mut feedback,
+            surface_primary_scanout_output,
+            |surface, _| surface_presentation_feedback_flags_from_states(surface, states),
+        );
+    }
+    feedback
+}
+
+/// Walks up the subsurface tree to the root surface.
+pub fn root_surface(surface: &WlSurface) -> WlSurface {
+    let mut root = surface.clone();
+    while let Some(parent) = get_parent(&root) {
+        root = parent;
+    }
+    root
+}
+
+// ---------------------------------------------------------------------------------------------
+// wl_compositor / wl_buffer / wl_shm
+// ---------------------------------------------------------------------------------------------
+
+impl CompositorHandler for Skarn {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor_state
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        match client.get_data::<ClientState>() {
+            Some(state) => &state.compositor_state,
+            // Every client is inserted with a `ClientState`; a client without one cannot exist.
+            None => unreachable!("wayland client without ClientState"),
+        }
+    }
+
+    fn new_surface(&mut self, surface: &WlSurface) {
+        // Explicit sync: delay applying a commit until the buffer's acquire point signalled.
+        // Buffers without an acquire point fall back to the dma-buf's implicit fences (which do
+        // nothing on NVIDIA, see docs/ARCHITECTURE.md).
+        add_pre_commit_hook::<Self, _>(surface, move |state, _dh, surface| {
+            let mut acquire_point = None;
+            let dmabuf = with_states(surface, |states| {
+                acquire_point.clone_from(
+                    &states
+                        .cached_state
+                        .get::<DrmSyncobjCachedState>()
+                        .pending()
+                        .acquire_point,
+                );
+                states
+                    .cached_state
+                    .get::<SurfaceAttributes>()
+                    .pending()
+                    .buffer
+                    .as_ref()
+                    .and_then(|assignment| match assignment {
+                        BufferAssignment::NewBuffer(buffer) => get_dmabuf(buffer).cloned().ok(),
+                        BufferAssignment::Removed => None,
+                    })
+            });
+            let Some(dmabuf) = dmabuf else {
+                return;
+            };
+            let Some(client) = surface.client() else {
+                return;
+            };
+
+            if let Some(acquire_point) = acquire_point {
+                match acquire_point.generate_blocker() {
+                    Ok((blocker, source)) => {
+                        let client = client.clone();
+                        let inserted = state.handle.insert_source(source, move |_, _, data| {
+                            let dh = data.display_handle.clone();
+                            data.client_compositor_state(&client).blocker_cleared(data, &dh);
+                            Ok(())
+                        });
+                        match inserted {
+                            Ok(_) => {
+                                add_blocker(surface, blocker);
+                                return;
+                            }
+                            Err(err) => warn!("failed to register the acquire point source: {err}"),
+                        }
+                    }
+                    Err(err) => warn!("failed to create an acquire point blocker: {err}"),
+                }
+            }
+
+            if let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ) {
+                let inserted = state.handle.insert_source(source, move |_, _, data| {
+                    let dh = data.display_handle.clone();
+                    data.client_compositor_state(&client).blocker_cleared(data, &dh);
+                    Ok(())
+                });
+                match inserted {
+                    Ok(_) => add_blocker(surface, blocker),
+                    Err(err) => warn!("failed to register the dmabuf readiness source: {err}"),
+                }
+            }
+        });
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        on_commit_buffer_handler::<Self>(surface);
+
+        if !is_sync_subsurface(surface) {
+            let root = root_surface(surface);
+            if let Some(window) = self.window_for_surface(&root) {
+                window.on_commit();
+                if &root == surface {
+                    let buffer_offset = with_states(surface, |states| {
+                        states
+                            .cached_state
+                            .get::<SurfaceAttributes>()
+                            .current()
+                            .buffer_delta
+                            .take()
+                    });
+                    if let Some(offset) = buffer_offset {
+                        if let Some(location) = self.space.element_location(&window) {
+                            self.space.map_element(window, location + offset, false);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.popups.commit(surface);
+
+        if matches!(&self.cursor_status, CursorImageStatus::Surface(cursor) if cursor == surface) {
+            with_states(surface, |states| {
+                let attributes = states
+                    .data_map
+                    .get::<CursorImageSurfaceData>()
+                    .and_then(|attrs| attrs.lock().ok());
+                if let Some(mut attributes) = attributes {
+                    let buffer_delta = states
+                        .cached_state
+                        .get::<SurfaceAttributes>()
+                        .current()
+                        .buffer_delta
+                        .take();
+                    if let Some(delta) = buffer_delta {
+                        attributes.hotspot -= delta;
+                    }
+                }
+            });
+        }
+
+        if let Some(icon) = self.dnd_icon.as_mut().filter(|icon| &icon.surface == surface) {
+            let buffer_delta = with_states(&icon.surface, |states| {
+                states
+                    .cached_state
+                    .get::<SurfaceAttributes>()
+                    .current()
+                    .buffer_delta
+                    .take()
+                    .unwrap_or_default()
+            });
+            icon.offset += buffer_delta;
+        }
+
+        crate::shell::handle_commit(self, surface);
+        self.schedule_repaint_for_surface(surface);
+    }
+}
+
+impl BufferHandler for Skarn {
+    fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+}
+
+impl ShmHandler for Skarn {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm_state
+    }
+}
+
+delegate_compositor!(Skarn);
+delegate_shm!(Skarn);
+
+// ---------------------------------------------------------------------------------------------
+// dma-buf / explicit sync
+// ---------------------------------------------------------------------------------------------
+
+impl DmabufHandler for Skarn {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+        let Some((renderer, render_node)) = self.backend.primary_renderer_mut() else {
+            warn!("dmabuf import requested before the renderer exists");
+            notifier.failed();
+            return;
+        };
+        match renderer.import_dmabuf(&dmabuf, None) {
+            Ok(_) => {
+                // Marks the buffer as importable on the render node, which is what the
+                // framebuffer exporter checks before putting a client buffer on a plane.
+                dmabuf.set_node(render_node);
+                if let Err(err) = notifier.successful::<Skarn>() {
+                    debug!("dmabuf import succeeded but the client is gone: {err}");
+                }
+            }
+            Err(err) => {
+                debug!(?dmabuf, "rejecting client dmabuf: {err}");
+                notifier.failed();
+            }
+        }
+    }
+}
+delegate_dmabuf!(Skarn);
+
+impl DrmSyncobjHandler for Skarn {
+    fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
+        self.drm_syncobj_state.as_mut()
+    }
+}
+delegate_drm_syncobj!(Skarn);
+
+// ---------------------------------------------------------------------------------------------
+// seat / selection
+// ---------------------------------------------------------------------------------------------
+
+impl SeatHandler for Skarn {
+    type KeyboardFocus = KeyboardFocusTarget;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<Skarn> {
+        &mut self.seat_state
+    }
+
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&KeyboardFocusTarget>) {
+        let dh = &self.display_handle;
+        let client = focused.and_then(|target| dh.get_client(target.surface().id()).ok());
+        set_data_device_focus(dh, seat, client);
+    }
+
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        self.cursor_status = image;
+        self.schedule_repaint_all();
+    }
+
+    fn led_state_changed(&mut self, _seat: &Seat<Self>, led_state: LedState) {
+        self.backend.update_led_state(led_state);
+    }
+}
+delegate_seat!(Skarn);
+
+impl SelectionHandler for Skarn {
+    type SelectionUserData = ();
+}
+
+impl DataDeviceHandler for Skarn {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.data_device_state
+    }
+}
+
+impl ClientDndGrabHandler for Skarn {
+    fn started(&mut self, _source: Option<WlDataSource>, icon: Option<WlSurface>, _seat: Seat<Self>) {
+        let offset = if let CursorImageStatus::Surface(ref surface) = self.cursor_status {
+            with_states(surface, |states| {
+                states
+                    .data_map
+                    .get::<CursorImageSurfaceData>()
+                    .and_then(|attrs| attrs.lock().ok().map(|attrs| attrs.hotspot))
+                    .map(|hotspot| Point::from((-hotspot.x, -hotspot.y)))
+                    .unwrap_or_default()
+            })
+        } else {
+            Point::default()
+        };
+        self.dnd_icon = icon.map(|surface| DndIcon { surface, offset });
+        self.schedule_repaint_all();
+    }
+
+    fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
+        self.dnd_icon = None;
+        self.schedule_repaint_all();
+    }
+}
+
+impl ServerDndGrabHandler for Skarn {}
+
+delegate_data_device!(Skarn);
+delegate_relative_pointer!(Skarn);
+
+// ---------------------------------------------------------------------------------------------
+// outputs / presentation / scaling / viewporter / fifo / commit timing
+// ---------------------------------------------------------------------------------------------
+
+impl OutputHandler for Skarn {}
+delegate_output!(Skarn);
+delegate_presentation!(Skarn);
+delegate_viewporter!(Skarn);
+delegate_fifo!(Skarn);
+delegate_commit_timing!(Skarn);
+
+impl FractionalScaleHandler for Skarn {
+    fn new_fractional_scale(&mut self, surface: WlSurface) {
+        // Prefer the output the surface (or its root) is scanned out on, then the output of the
+        // toplevel it belongs to, then the first output.
+        let root = root_surface(&surface);
+        with_states(&surface, |states| {
+            let output = surface_primary_scanout_output(&surface, states)
+                .or_else(|| {
+                    if root != surface {
+                        with_states(&root, |root_states| surface_primary_scanout_output(&root, root_states))
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    self.window_for_surface(&root)
+                        .and_then(|window| self.space.outputs_for_element(&window).first().cloned())
+                })
+                .or_else(|| self.space.outputs().next().cloned());
+            if let Some(output) = output {
+                with_fractional_scale(states, |fractional_scale| {
+                    fractional_scale.set_preferred_scale(output.current_scale().fractional_scale());
+                });
+            }
+        });
+    }
+}
+delegate_fractional_scale!(Skarn);
