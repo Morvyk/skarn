@@ -11,4 +11,11 @@ impl Skarn {
     pub fn apply_config(&mut self, config: &Config) {
         let _ = config;
     }
+
+    /// Toggles HDR on the named output (`"*"` = the output under the pointer): SDR becomes HDR
+    /// (when the output supports it) and HDR becomes SDR, overriding the config until the next
+    /// reload. Bound to a key through `{ toggle-hdr = "DP-1" }`.
+    pub fn toggle_hdr(&mut self, output_name: &str) {
+        let _ = output_name;
+    }
 }

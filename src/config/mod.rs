@@ -183,3 +183,11 @@ pub fn default_binds() -> Vec<Keybind> {
 pub fn compile_binds(config: &Config) -> Vec<Keybind> {
     todo!()
 }
+
+impl crate::state::Skarn {
+    /// Applies the input-related parts of `config`: key bindings, keyboard repeat, cursor
+    /// theme/size. Output settings are applied by [`crate::state::Skarn::apply_config`].
+    pub fn apply_input_config(&mut self, config: &Config) {
+        let _ = config;
+    }
+}
