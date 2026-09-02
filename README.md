@@ -141,6 +141,7 @@ buffer to prove the GPU wrote straight into the dma-buf.
 | `SKARN_NO_OVERLAY_PLANES=1` | Ignore overlay planes (anvil and cosmic-comp do this on NVIDIA by default; Skarn keeps them on) |
 | `SKARN_PRIMARY_SCANOUT_ANY=1` | Allow primary-plane scanout of client buffers whose format differs from the swapchain format |
 | `SKARN_DISABLE_10BIT=1` | Do not try 10-bit swapchain formats |
+| `SKARN_DISABLE_HDR=1` | Report every output as HDR-incapable and stay in SDR regardless of the config |
 | `SKARN_VK_VALIDATION=1` | Enable the Khronos validation layer (if installed) and log its messages |
 | `XKB_DEFAULT_LAYOUT` etc. | Keyboard layout (standard xkbcommon variables) |
 

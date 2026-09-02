@@ -209,6 +209,17 @@ Textures created by `ImportMem` are device-owned optimal-tiling images in
 The `TINT` debug flag mixes a pink tint into texture draws (via push-constant
 color alpha).
 
+### Colour pipeline (shaders/color.glsl, src/color/math.rs)
+
+Every draw carries a `Conversion` (see `docs/HDR.md`): the push constant block is
+192 bytes (`mvp`, `uv_mat`, `uv_off`, `color`, `color_params`, `color_params2`
+and a 3x4 colour matrix; `shaders/push_constants.glsl` is shared by all shaders
+through `#include`). Identity conversions skip all arithmetic so SDR content on
+an SDR output and PQ content on a PQ output are bit-exact; otherwise the fragment
+shader decodes, converts primaries and re-encodes exactly as the CPU reference in
+`math.rs` does. `VulkanRenderer::set_output_color` sets the target encoding and
+`VulkanFrame::set_source_color` tags the next draw.
+
 ### Uploads (upload.rs, ImportMem)
 
 `import_memory(data, format, size, flipped)` creates an optimal-tiling image
