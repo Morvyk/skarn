@@ -386,11 +386,11 @@ impl Skarn {
                 crate::shell::fullscreen_window(output),
                 self.space.output_geometry(output),
             ) {
-                if let Some((surface, loc)) =
-                    window.surface_under(pos - geometry.loc.to_f64(), WindowSurfaceType::ALL)
-                {
-                    return Some((surface, (loc + geometry.loc).to_f64()));
-                }
+                // Nothing else is drawn on that output, so never fall through to windows
+                // hidden behind the fullscreen one (letterbox bars stay with it).
+                return window
+                    .surface_under(pos - geometry.loc.to_f64(), WindowSurfaceType::ALL)
+                    .map(|(surface, loc)| (surface, (loc + geometry.loc).to_f64()));
             }
         }
         self.space.element_under(pos).and_then(|(window, location)| {
@@ -408,7 +408,11 @@ impl Skarn {
         }
         for element in self.space.elements() {
             if let Some(toplevel) = element.toplevel() {
-                toplevel.send_pending_configure();
+                // A toplevel that has not committed yet gets its initial configure from the
+                // commit handler, in reply to its first commit as xdg-shell requires.
+                if toplevel.is_initial_configure_sent() {
+                    toplevel.send_pending_configure();
+                }
             }
         }
         self.schedule_repaint_all();

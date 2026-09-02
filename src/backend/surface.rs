@@ -202,8 +202,10 @@ impl SurfaceData {
         self.consecutive_errors = 0;
     }
 
-    /// The timer tokens that still reference this surface.
-    fn take_timers(&mut self) -> Vec<RegistrationToken> {
+    /// The timer tokens that still reference this surface. They must be removed from the event
+    /// loop before the surface is dropped, or a stale vblank/repaint callback could fire into a
+    /// new surface created for the same CRTC.
+    pub(crate) fn take_timers(&mut self) -> Vec<RegistrationToken> {
         self.vblank_throttle_timer
             .take()
             .into_iter()
@@ -519,6 +521,13 @@ impl Skarn {
             return;
         };
 
+        // A client cursor surface that died (client exit, surface destroyed) would otherwise
+        // leave the pointer invisible until the next motion event replaces the status.
+        if matches!(&self.cursor_status, smithay::input::pointer::CursorImageStatus::Surface(s) if !smithay::utils::IsAlive::alive(s))
+        {
+            self.cursor_status = smithay::input::pointer::CursorImageStatus::default_named();
+        }
+
         let next_commit_deadline = self.pre_repaint(&output, frame_target);
         let now = self.clock.now();
         let cursor_scale = output.current_scale().integer_scale().max(1) as u32;
@@ -577,7 +586,9 @@ impl Skarn {
                     (None, None) => None,
                 };
                 if let Some(delay) = delay {
-                    let delay = delay.max(frame_duration / 4);
+                    // Bounded by one frame: while this timer is armed the surface counts as
+                    // busy, so input-driven repaints wait for it instead of rendering at once.
+                    let delay = delay.clamp(frame_duration / 4, frame_duration);
                     self.schedule_render_after(node, crtc, delay, now + delay);
                 }
             }
@@ -601,6 +612,9 @@ impl Skarn {
                             }
                         }
                         self.bump_errors_and_retry(node, crtc, frame_duration, errors);
+                        // `reset_state` disabled every connector of the device: the sibling
+                        // outputs need a full frame too, not just the one that failed.
+                        self.schedule_repaint_all();
                     }
                     RenderFailure::Other(message) => {
                         error!(output = output.name(), "rendering failed: {message}");

@@ -718,7 +718,9 @@ impl XdgShellHandler for Skarn {
         if let Some(window) = self.window_for_surface(surface.wl_surface()) {
             self.restore_geometry(&window, &surface);
         }
-        surface.send_pending_configure();
+        if surface.is_initial_configure_sent() {
+            surface.send_pending_configure();
+        }
         self.schedule_repaint_all();
     }
 
@@ -787,7 +789,9 @@ impl XdgShellHandler for Skarn {
                 }
             }
         }
-        surface.send_pending_configure();
+        if surface.is_initial_configure_sent() {
+            surface.send_pending_configure();
+        }
         self.schedule_repaint_all();
     }
 

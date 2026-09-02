@@ -704,6 +704,7 @@ impl ImportDma for VulkanRenderer {
             bpp: entry.bpp,
             kind: TextureKind::Dmabuf,
             initialized: AtomicBool::new(true),
+            first_use: AtomicBool::new(true),
         }));
         tracing::debug!(
             size = ?dmabuf.size(),

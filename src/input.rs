@@ -219,13 +219,13 @@ impl Skarn {
         }
 
         // A fullscreen window on the output under the pointer takes precedence.
-        let fullscreen = self.space.output_under(location).next().and_then(|output| {
-            let geometry = self.space.output_geometry(output)?;
-            let window = crate::shell::fullscreen_window(output)?;
-            window
-                .surface_under(location - geometry.loc.to_f64(), smithay::desktop::WindowSurfaceType::ALL)
-                .map(|_| window)
-        });
+        // A fullscreen window on the output under the pointer takes precedence, even for
+        // clicks on its letterbox bars: no other window is visible there.
+        let fullscreen = self
+            .space
+            .output_under(location)
+            .next()
+            .and_then(crate::shell::fullscreen_window);
         let window = fullscreen.or_else(|| self.space.element_under(location).map(|(window, _)| window.clone()));
 
         match window {
@@ -301,14 +301,18 @@ impl Skarn {
             .map(|g| g.loc.x + g.size.w)
             .max()
             .unwrap_or(0) as f64;
-        let clamped_x = pos.x.clamp(min_x, max_x);
+        // Smithay's `Rectangle::contains` is half-open on the far edge, so clamp to the last
+        // position strictly inside the outputs; otherwise a pointer pushed against the right or
+        // bottom screen edge would belong to no output (no cursor, no surface, focus lost).
+        let clamped_x = pos.x.clamp(min_x, (max_x - 1.0).max(min_x));
         let column = geometries
             .iter()
-            .find(|g| (g.loc.x as f64..=(g.loc.x + g.size.w) as f64).contains(&clamped_x));
+            .find(|g| (g.loc.x as f64..(g.loc.x + g.size.w) as f64).contains(&clamped_x));
         match column {
             Some(geometry) => {
-                let clamped_y = pos.y.clamp(geometry.loc.y as f64, (geometry.loc.y + geometry.size.h) as f64);
-                (clamped_x, clamped_y).into()
+                let top = geometry.loc.y as f64;
+                let bottom = ((geometry.loc.y + geometry.size.h) as f64 - 1.0).max(top);
+                (clamped_x, pos.y.clamp(top, bottom)).into()
             }
             None => (clamped_x, pos.y).into(),
         }

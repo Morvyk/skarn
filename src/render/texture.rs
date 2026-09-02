@@ -100,6 +100,9 @@ pub struct TextureInner {
     /// Uploaded textures: whether the first upload (and thus the layout transition out of
     /// `UNDEFINED`) has been recorded.
     pub(super) initialized: AtomicBool,
+    /// Dma-buf textures: `true` until the first acquire barrier, which transitions out of
+    /// `PREINITIALIZED`; later acquires start from `GENERAL`.
+    pub(super) first_use: AtomicBool,
 }
 
 impl fmt::Debug for TextureInner {

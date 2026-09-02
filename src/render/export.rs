@@ -92,8 +92,9 @@ impl TextureMapping for VulkanTextureMapping {
 
 /// Where a readback copies from.
 enum CopySource {
-    /// A dma-buf (texture or target) owned by the foreign queue family in `GENERAL`.
-    Foreign,
+    /// A dma-buf (texture or target) owned by the foreign queue family in `GENERAL`
+    /// (`PREINITIALIZED` when it has never been acquired before).
+    Foreign { first_use: bool },
     /// An uploaded texture in `SHADER_READ_ONLY_OPTIMAL`.
     Uploaded,
 }
@@ -147,8 +148,8 @@ impl VulkanRenderer {
                     &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )?;
                 let copy_layout = match source {
-                    CopySource::Foreign => {
-                        cmd_image_barrier(&dev, cb, texture_acquire_barrier(image, queue_family));
+                    CopySource::Foreign { first_use } => {
+                        cmd_image_barrier(&dev, cb, texture_acquire_barrier(image, queue_family, first_use));
                         vk::ImageLayout::GENERAL
                     }
                     CopySource::Uploaded => {
@@ -192,7 +193,7 @@ impl VulkanRenderer {
                     });
                 dev.cmd_copy_image_to_buffer(cb, image, copy_layout, buffer, &[copy]);
                 match source {
-                    CopySource::Foreign => {
+                    CopySource::Foreign { .. } => {
                         cmd_image_barrier(&dev, cb, texture_release_barrier(image, queue_family));
                     }
                     CopySource::Uploaded => {
@@ -263,14 +264,14 @@ impl ExportMem for VulkanRenderer {
         region: Rectangle<i32, BufferCoord>,
         format: Fourcc,
     ) -> Result<VulkanTextureMapping, VulkanError> {
-        // Reading back preserves the content whatever the target's history, so make sure a
-        // later `render()` does not treat it as uninitialised either.
-        target.image.first_use.store(false, Ordering::Release);
+        // The first acquire transitions out of `PREINITIALIZED`; after this read-back a later
+        // `render()` must start from `GENERAL`.
+        let first_use = target.image.first_use.swap(false, Ordering::AcqRel);
         self.copy_image_region(
             target.image.image,
             target.image.size,
             target.image.vk_format,
-            CopySource::Foreign,
+            CopySource::Foreign { first_use },
             region,
             format,
         )
@@ -283,7 +284,9 @@ impl ExportMem for VulkanRenderer {
         format: Fourcc,
     ) -> Result<VulkanTextureMapping, VulkanError> {
         let source = match texture.0.kind {
-            TextureKind::Dmabuf => CopySource::Foreign,
+            TextureKind::Dmabuf => CopySource::Foreign {
+                first_use: texture.0.first_use.swap(false, Ordering::AcqRel),
+            },
             TextureKind::Uploaded => {
                 if !texture.is_initialized() {
                     return Err(VulkanError::Other("texture has no content yet".into()));

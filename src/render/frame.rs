@@ -60,13 +60,22 @@ pub(super) unsafe fn cmd_image_barrier(device: &ash::Device, cb: vk::CommandBuff
     device.cmd_pipeline_barrier2(cb, &dep);
 }
 
-/// Acquire barrier for a client dma-buf about to be sampled (foreign -> ours, stays `GENERAL`).
+/// Acquire barrier for a client dma-buf about to be sampled (foreign -> ours, ends in `GENERAL`).
 ///
-/// The old layout is `GENERAL` even on the first use: the buffer's content must survive.
-pub(super) fn texture_acquire_barrier(image: vk::Image, queue_family: u32) -> vk::ImageMemoryBarrier2<'static> {
+/// The image is created in `PREINITIALIZED` so its content survives the first transition
+/// (`first_use`); afterwards it lives in `GENERAL` between frames.
+pub(super) fn texture_acquire_barrier(
+    image: vk::Image,
+    queue_family: u32,
+    first_use: bool,
+) -> vk::ImageMemoryBarrier2<'static> {
     image_barrier(
         image,
-        vk::ImageLayout::GENERAL,
+        if first_use {
+            vk::ImageLayout::PREINITIALIZED
+        } else {
+            vk::ImageLayout::GENERAL
+        },
         vk::ImageLayout::GENERAL,
         vk::QUEUE_FAMILY_FOREIGN_EXT,
         queue_family,
@@ -163,7 +172,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         // unknown to the compositor (buffer age 0), afterwards it must be preserved.
         let first_use = target.image.first_use.swap(false, Ordering::AcqRel);
         let old_layout = if first_use {
-            vk::ImageLayout::UNDEFINED
+            vk::ImageLayout::PREINITIALIZED
         } else {
             vk::ImageLayout::GENERAL
         };
@@ -356,12 +365,13 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         }
         let cb = self.cb_acquire();
         let queue_family = self.renderer.device.queue_family;
+        let first_use = texture.0.first_use.swap(false, Ordering::AcqRel);
         // SAFETY: `cb_acquire` is recording (outside any rendering instance).
         unsafe {
             cmd_image_barrier(
                 &self.renderer.device.device,
                 cb,
-                texture_acquire_barrier(texture.0.image, queue_family),
+                texture_acquire_barrier(texture.0.image, queue_family, first_use),
             );
         }
         self.foreign.push(texture.clone());
@@ -471,6 +481,12 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
                     // SAFETY: `vkGetFenceFdKHR` returns a new fd owned by us.
                     let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
                     return Ok(SyncPoint::from(super::sync::VulkanFence::new(fd)));
+                }
+                Ok(-1) => {
+                    // The spec allows -1 for a SYNC_FD export of an already signaled fence:
+                    // the GPU work is complete, nothing to wait for.
+                    tracing::trace!("fence already signaled at export time");
+                    return Ok(SyncPoint::signaled());
                 }
                 Ok(raw) => {
                     tracing::warn!(raw, "vkGetFenceFdKHR returned an invalid fd; waiting on the CPU instead");

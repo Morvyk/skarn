@@ -7,7 +7,7 @@
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 
 use ash::vk;
-use smithay::backend::allocator::{dmabuf::Dmabuf, Buffer as _};
+use smithay::backend::allocator::{dmabuf::Dmabuf, Buffer as _, Modifier};
 
 use super::device::Device;
 use super::format::{component_mapping, effective_modifier, FormatEntry};
@@ -43,6 +43,34 @@ pub fn import_dmabuf(
     }
     let modifier: u64 = effective_modifier(dmabuf.format().modifier).into();
 
+    // Client-controlled dimensions reach us even when smithay already posted a protocol error
+    // for them; never hand vkCreateImage an extent it is not required to reject.
+    let size = dmabuf.size();
+    let max_dim = device.limits.max_image_dimension2_d;
+    if size.w <= 0 || size.h <= 0 || size.w as u64 > u64::from(max_dim) || size.h as u64 > u64::from(max_dim) {
+        return Err(VulkanError::DmabufImport(format!(
+            "invalid dma-buf size {}x{} (device limit {max_dim})",
+            size.w, size.h
+        )));
+    }
+    if effective_modifier(dmabuf.format().modifier) == Modifier::Linear {
+        // Linear layouts can be checked for free; block-linear ones are validated by the driver
+        // (VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT).
+        let stride = u64::from(dmabuf.strides().next().unwrap_or(0));
+        let offset = u64::from(dmabuf.offsets().next().unwrap_or(0));
+        let row = size.w as u64 * entry.bpp as u64;
+        let end = stride
+            .checked_mul(size.h as u64 - 1)
+            .and_then(|v| v.checked_add(offset))
+            .and_then(|v| v.checked_add(row));
+        if stride < row || end.is_none() {
+            return Err(VulkanError::DmabufImport(format!(
+                "invalid linear layout: stride {stride} offset {offset} for {}x{} ({} bytes per pixel)",
+                size.w, size.h, entry.bpp
+            )));
+        }
+    }
+
     let layouts: Vec<vk::SubresourceLayout> = dmabuf
         .offsets()
         .zip(dmabuf.strides())
@@ -73,7 +101,9 @@ pub fn import_dmabuf(
         .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
         .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
-        .initial_layout(vk::ImageLayout::UNDEFINED)
+        // `PREINITIALIZED`: the memory already holds pixels written by someone else (a client or
+        // KMS). The first acquire barrier transitions out of it without discarding them.
+        .initial_layout(vk::ImageLayout::PREINITIALIZED)
         .push_next(&mut modifier_info)
         .push_next(&mut external_info);
 

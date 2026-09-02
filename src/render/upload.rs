@@ -228,6 +228,7 @@ impl VulkanRenderer {
                 bpp: entry.bpp,
                 kind: TextureKind::Uploaded,
                 initialized: AtomicBool::new(false),
+                first_use: AtomicBool::new(false),
             })))
         }
     }
@@ -251,11 +252,18 @@ impl VulkanRenderer {
         let size = texture.size();
         let bpp = texture.0.bpp;
         let full = Rectangle::from_size(size);
+        // Damage rectangles routinely overlap (several commits since the last import);
+        // overlapping destination regions in one copy command are invalid, so keep only the
+        // parts of each rectangle not already covered by an earlier one.
         let rects: Vec<Rectangle<i32, BufferCoord>> = rects
             .iter()
             .filter_map(|r| r.intersection(full))
             .filter(|r| r.size.w > 0 && r.size.h > 0)
-            .collect();
+            .fold(Vec::new(), |mut acc: Vec<Rectangle<i32, BufferCoord>>, r| {
+                let pieces = Rectangle::subtract_rects_many_in_place(vec![r], acc.iter().copied());
+                acc.extend(pieces.into_iter().filter(|p| p.size.w > 0 && p.size.h > 0));
+                acc
+            });
         let total: usize = rects
             .iter()
             .map(|r| r.size.w as usize * r.size.h as usize * bpp)

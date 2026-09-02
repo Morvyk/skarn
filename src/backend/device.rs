@@ -419,9 +419,13 @@ impl Skarn {
         let output_name = format!("{}-{}", connector.interface().as_str(), connector.interface_id());
         info!(?crtc, "connector {output_name} disconnected");
 
-        if let Some(surface) = device.surfaces.remove(&crtc) {
+        if let Some(mut surface) = device.surfaces.remove(&crtc) {
+            let timers = surface.take_timers();
             let output = surface.output.clone();
             drop(surface);
+            for token in timers {
+                self.handle.remove(token);
+            }
             self.space.unmap_output(&output);
         }
 
