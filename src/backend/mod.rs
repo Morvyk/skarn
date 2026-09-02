@@ -183,6 +183,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     let options = Options::from_env();
     debug!(?options, "backend options");
+
+    // Configuration: a missing file is fine, a broken one falls back to the defaults.
+    let config_path = crate::config::config_path();
+    let config = match crate::config::load(&config_path) {
+        Ok(config) => {
+            info!(path = %config_path.display(), "config loaded");
+            config
+        }
+        Err(err) => {
+            error!("cannot load the config, using the defaults: {err}");
+            crate::config::Config::default()
+        }
+    };
+    // Spawned clients are never waited for; let the kernel reap them.
+    crate::config::ignore_sigchld();
+
     let backend = Backend {
         session,
         primary_gpu,
@@ -197,6 +213,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     init_udev(&mut state, &event_loop.handle(), session_notifier)?;
     if let Err(err) = install_signal_handler(&event_loop.handle()) {
         warn!("cannot install signal handlers: {err}");
+    }
+
+    // Outputs exist now: apply the config, watch it for changes and run the startup commands.
+    state.config = config.clone();
+    state.apply_config(&config);
+    state.apply_input_config(&config);
+    if let Err(err) = crate::config::watch::install(&event_loop.handle()) {
+        warn!("config live reload is disabled: {err}");
+    }
+    for command in &config.general.startup {
+        crate::config::spawn(&crate::config::Command::Shell(command.clone()));
     }
 
     info!(socket = state.socket_name, "skarn is running; press Super+Shift+E to exit");

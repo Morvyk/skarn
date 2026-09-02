@@ -1,17 +1,31 @@
-//! Configuration file (`$XDG_CONFIG_HOME/skarn/config.toml`), key bindings and live reload.
+//! Configuration file (`$XDG_CONFIG_HOME/skarn/config.toml`), key bindings, process
+//! spawning and live reload.
 //!
-//! See `config.example.toml` and `docs/HDR.md`. NOTE: stub; the real implementation replaces
-//! the bodies while keeping this API.
+//! The file is parsed into [`Config`] with serde; every table is optional and every key has a
+//! default, so an empty (or missing) file is a valid configuration. `[binds]` chords are parsed
+//! by [`parse_keybind`] into [`Keybind`]s that [`crate::input`] matches against key presses.
+//! [`watch`] reloads the file when it changes; [`Skarn::reload_config`] is the shared reload
+//! path for the watcher and the `reload-config` action.
+//!
+//! See `config.example.toml` and `docs/HDR.md`.
 
-#![allow(unused_variables, dead_code)]
+pub mod watch;
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Mutex,
+};
 
 use serde::Deserialize;
-use smithay::input::keyboard::{Keysym, ModifiersState};
+use smithay::input::keyboard::{xkb, Keysym, ModifiersState};
+use tracing::{error, info, warn};
 
-use crate::color::{ColorMode, SdrTransfer};
+use crate::{
+    color::{ColorMode, SdrTransfer},
+    state::Skarn,
+};
 
 /// Top-level configuration.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -45,8 +59,8 @@ impl Default for GeneralConfig {
         GeneralConfig {
             cursor_theme: None,
             cursor_size: None,
-            repeat_delay: 600,
-            repeat_rate: 25,
+            repeat_delay: crate::state::KEY_REPEAT_DELAY_MS,
+            repeat_rate: crate::state::KEY_REPEAT_RATE,
             startup: Vec::new(),
         }
     }
@@ -138,6 +152,15 @@ pub enum Command {
     Argv(Vec<String>),
 }
 
+impl std::fmt::Display for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Command::Shell(line) => f.write_str(line),
+            Command::Argv(argv) => f.write_str(&argv.join(" ")),
+        }
+    }
+}
+
 /// A parsed key binding.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Keybind {
@@ -152,8 +175,35 @@ pub struct Keybind {
 
 impl Keybind {
     /// Whether the binding matches the modifier state and keysyms of a key press.
+    ///
+    /// The four bound modifiers (Super, Shift, Ctrl, Alt) must match exactly; Caps Lock and
+    /// Num Lock are ignored. The key matches when the layout-independent latin keysym
+    /// (`raw_latin_sym`, `e` on any layout that has a latin fallback) is the bound keysym, or
+    /// when the modified keysym lowered (`E` with Shift held, `e` otherwise) is. That is what
+    /// makes `Super+Shift+E` fire for both `e` and `E` and on non-latin layouts.
     pub fn matches(&self, mods: &ModifiersState, raw_latin_sym: Option<Keysym>, modified_sym: Keysym) -> bool {
-        todo!()
+        mods.logo == self.logo
+            && mods.shift == self.shift
+            && mods.ctrl == self.ctrl
+            && mods.alt == self.alt
+            && (raw_latin_sym == Some(self.keysym) || keysym_to_lower(modified_sym) == self.keysym)
+    }
+}
+
+/// The lower-case form of a keysym (`E` -> `e`, `Cyrillic_U` -> `Cyrillic_u`); keysyms without
+/// a case (`Return`, `F2`, `XF86AudioMute`) are returned unchanged.
+///
+/// Goes through the keysym's Unicode character because xkbcommon 0.8 does not wrap
+/// `xkb_keysym_to_lower`; `Keysym::key_char`/`Keysym::from_char` round-trip through the same
+/// table, so legacy (latin/cyrillic/greek) keysyms come back as legacy keysyms.
+pub fn keysym_to_lower(sym: Keysym) -> Keysym {
+    let Some(ch) = sym.key_char() else {
+        return sym;
+    };
+    let mut lower = ch.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(single), None) if single != ch => Keysym::from_char(single),
+        _ => sym,
     }
 }
 
@@ -161,33 +211,438 @@ impl Keybind {
 /// `Shift`, `Ctrl`/`Control`, `Alt`/`Mod1`; the key is an xkb keysym name (case-insensitive,
 /// e.g. `Return`, `e`, `F2`, `XF86AudioMute`).
 pub fn parse_keybind(chord: &str, action: Action) -> Result<Keybind, String> {
-    todo!()
+    let trimmed = chord.trim();
+    // `Super++` (or a bare `+`) binds the `+` key itself.
+    let (modifiers, key_name) = match trimmed.strip_suffix("++") {
+        Some(prefix) => (prefix, "plus"),
+        None if trimmed == "+" => ("", "plus"),
+        None => match trimmed.rsplit_once('+') {
+            Some((prefix, key)) => (prefix, key.trim()),
+            None => ("", trimmed),
+        },
+    };
+    if key_name.is_empty() {
+        return Err(format!("chord {chord:?} has no key"));
+    }
+    let mut bind = Keybind {
+        logo: false,
+        shift: false,
+        ctrl: false,
+        alt: false,
+        keysym: Keysym::NoSymbol,
+        action,
+    };
+    for modifier in modifiers.split('+').map(str::trim).filter(|_| !modifiers.is_empty()) {
+        match modifier.to_ascii_lowercase().as_str() {
+            "super" | "logo" | "mod4" | "win" => bind.logo = true,
+            "shift" => bind.shift = true,
+            "ctrl" | "control" => bind.ctrl = true,
+            "alt" | "mod1" | "meta" => bind.alt = true,
+            "" => return Err(format!("chord {chord:?} has an empty modifier")),
+            other => return Err(format!("chord {chord:?}: unknown modifier {other:?}")),
+        }
+    }
+    let keysym = xkb::keysym_from_name(key_name, xkb::KEYSYM_CASE_INSENSITIVE);
+    if keysym == Keysym::NoSymbol {
+        return Err(format!("chord {chord:?}: unknown key {key_name:?} (not an xkb keysym name)"));
+    }
+    bind.keysym = keysym_to_lower(keysym);
+    Ok(bind)
+}
+
+/// The name of the config file inside the config directory.
+pub const CONFIG_FILE_NAME: &str = "config.toml";
+
+/// The directory holding the config file (`$XDG_CONFIG_HOME/skarn` or `~/.config/skarn`).
+pub fn config_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .unwrap_or_else(|| PathBuf::from(".config"));
+    base.join("skarn")
 }
 
 /// The path of the config file (`$XDG_CONFIG_HOME/skarn/config.toml` or `~/.config/...`).
 pub fn config_path() -> PathBuf {
-    todo!()
+    config_dir().join(CONFIG_FILE_NAME)
 }
 
 /// Loads and parses the config file; a missing file yields the defaults.
-pub fn load(path: &std::path::Path) -> Result<Config, String> {
-    todo!()
+pub fn load(path: &Path) -> Result<Config, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(err) => return Err(format!("cannot read {}: {err}", path.display())),
+    };
+    parse(&text).map_err(|err| format!("{}: {err}", path.display()))
+}
+
+/// Parses config text; errors carry the line and column of the offending token.
+pub fn parse(text: &str) -> Result<Config, String> {
+    toml::from_str::<Config>(text).map_err(|err| match err.span() {
+        Some(span) => {
+            let (line, column) = line_column(text, span.start);
+            format!("line {line}, column {column}: {}", err.message())
+        }
+        None => err.message().to_string(),
+    })
+}
+
+/// 1-based line and column of a byte offset.
+fn line_column(text: &str, offset: usize) -> (usize, usize) {
+    let offset = offset.min(text.len());
+    let before = &text[..offset];
+    let line = before.matches('\n').count() + 1;
+    let column = before.rfind('\n').map(|nl| offset - nl - 1).unwrap_or(offset) + 1;
+    (line, column)
 }
 
 /// The built-in bindings used when the config has no `[binds]` table: `Super+Shift+E` exits.
 pub fn default_binds() -> Vec<Keybind> {
-    todo!()
+    vec![Keybind {
+        logo: true,
+        shift: true,
+        ctrl: false,
+        alt: false,
+        keysym: Keysym::e,
+        action: Action::Named(NamedAction::Exit),
+    }]
 }
 
-/// Bindings compiled from a config (or the defaults).
+/// Bindings compiled from a config (or the defaults). Invalid chords are logged and skipped.
 pub fn compile_binds(config: &Config) -> Vec<Keybind> {
-    todo!()
+    if config.binds.is_empty() {
+        return default_binds();
+    }
+    config
+        .binds
+        .iter()
+        .filter_map(|(chord, action)| match parse_keybind(chord, action.clone()) {
+            Ok(bind) => Some(bind),
+            Err(err) => {
+                error!("ignoring key binding: {err}");
+                None
+            }
+        })
+        .collect()
 }
 
-impl crate::state::Skarn {
+/// Starts `command` detached from the compositor: its own process group, no stdio, and the
+/// Wayland environment (`WAYLAND_DISPLAY` is exported by [`Skarn::new`],
+/// `XDG_SESSION_TYPE=wayland` is added, `DISPLAY` is removed because there is no X server).
+/// Failures are logged; children are reaped automatically (see [`ignore_sigchld`]).
+pub fn spawn(command: &Command) {
+    use std::os::unix::process::CommandExt;
+
+    let mut process = match command {
+        Command::Shell(line) => {
+            let mut process = std::process::Command::new("sh");
+            process.arg("-c").arg(line);
+            process
+        }
+        Command::Argv(argv) => {
+            let Some((program, args)) = argv.split_first() else {
+                warn!("ignoring empty spawn command");
+                return;
+            };
+            let mut process = std::process::Command::new(program);
+            process.args(args);
+            process
+        }
+    };
+    process
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env_remove("DISPLAY")
+        .process_group(0);
+    // SAFETY: the hook only calls `signal(2)`, which is async-signal-safe, between fork and
+    // exec; it restores the default SIGCHLD disposition because `SIG_IGN` (set by
+    // `ignore_sigchld`) survives exec and would break `wait` in the spawned program.
+    unsafe {
+        process.pre_exec(|| {
+            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    match process.spawn() {
+        Ok(child) => info!(pid = child.id(), command = %command, "spawned"),
+        Err(err) => error!(command = %command, "failed to spawn: {err}"),
+    }
+}
+
+/// Makes the kernel reap exited children so spawned processes never become zombies (the
+/// compositor never waits for them).
+pub fn ignore_sigchld() {
+    // SAFETY: `signal(2)` with `SIG_IGN` only changes the disposition of SIGCHLD; no handler
+    // code runs and no memory is shared with the kernel.
+    let previous = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+    if previous == libc::SIG_ERR {
+        warn!("cannot ignore SIGCHLD: {}", std::io::Error::last_os_error());
+    }
+}
+
+/// Cursor theme and size currently applied to the environment (`None` until the first apply).
+static APPLIED_CURSOR: Mutex<Option<(Option<String>, Option<u32>)>> = Mutex::new(None);
+
+/// Values of `XCURSOR_THEME` and `XCURSOR_SIZE` inherited from the environment at startup, so
+/// removing the keys from the config restores them.
+static INHERITED_CURSOR_ENV: Mutex<Option<(Option<String>, Option<String>)>> = Mutex::new(None);
+
+impl Skarn {
     /// Applies the input-related parts of `config`: key bindings, keyboard repeat, cursor
     /// theme/size. Output settings are applied by [`crate::state::Skarn::apply_config`].
     pub fn apply_input_config(&mut self, config: &Config) {
-        let _ = config;
+        self.binds = compile_binds(config);
+        info!(binds = self.binds.len(), "key bindings applied");
+
+        let general = &config.general;
+        if general.repeat_delay < 0 || general.repeat_rate < 0 {
+            warn!(
+                delay = general.repeat_delay,
+                rate = general.repeat_rate,
+                "ignoring negative keyboard repeat settings"
+            );
+        } else if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.change_repeat_info(general.repeat_rate, general.repeat_delay);
+        }
+
+        self.apply_cursor_config(general);
+    }
+
+    /// Reloads the cursor when the configured theme or size changed.
+    fn apply_cursor_config(&mut self, general: &GeneralConfig) {
+        let wanted = (general.cursor_theme.clone(), general.cursor_size);
+        let unchanged = APPLIED_CURSOR
+            .lock()
+            .map(|applied| applied.as_ref() == Some(&wanted))
+            .unwrap_or(false);
+        if unchanged {
+            return;
+        }
+        let inherited = INHERITED_CURSOR_ENV
+            .lock()
+            .map(|mut inherited| {
+                inherited
+                    .get_or_insert_with(|| (std::env::var("XCURSOR_THEME").ok(), std::env::var("XCURSOR_SIZE").ok()))
+                    .clone()
+            })
+            .unwrap_or((None, None));
+        set_or_restore_env("XCURSOR_THEME", general.cursor_theme.clone(), inherited.0);
+        set_or_restore_env(
+            "XCURSOR_SIZE",
+            general.cursor_size.map(|size| size.to_string()),
+            inherited.1,
+        );
+        // The first apply only reloads when the config actually overrides the environment;
+        // `Cursor::load` already ran with the inherited variables.
+        let first = APPLIED_CURSOR.lock().map(|applied| applied.is_none()).unwrap_or(true);
+        if !(first && wanted.0.is_none() && wanted.1.is_none()) {
+            self.backend.cursor = crate::cursor::Cursor::load();
+            self.schedule_repaint_all();
+        }
+        if let Ok(mut applied) = APPLIED_CURSOR.lock() {
+            *applied = Some(wanted);
+        }
+    }
+
+    /// Reloads the config file and applies it (used by the file watcher and the
+    /// `reload-config` action). A parse error is logged and the old config stays in effect.
+    pub fn reload_config(&mut self) {
+        let path = config_path();
+        match load(&path) {
+            Ok(config) => {
+                self.config = config.clone();
+                self.apply_config(&config);
+                self.apply_input_config(&config);
+                info!(path = %path.display(), "config reloaded");
+            }
+            Err(err) => error!("config not reloaded, keeping the previous one: {err}"),
+        }
+    }
+}
+
+/// Sets `name` to `value`, or restores the inherited value (removing the variable when there
+/// was none).
+fn set_or_restore_env(name: &str, value: Option<String>, inherited: Option<String>) {
+    match value.or(inherited) {
+        Some(value) => std::env::set_var(name, value),
+        None => std::env::remove_var(name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mods(logo: bool, shift: bool, ctrl: bool, alt: bool) -> ModifiersState {
+        ModifiersState {
+            logo,
+            shift,
+            ctrl,
+            alt,
+            ..ModifiersState::default()
+        }
+    }
+
+    fn exit() -> Action {
+        Action::Named(NamedAction::Exit)
+    }
+
+    #[test]
+    fn parses_modifier_aliases_and_keys() {
+        let bind = parse_keybind("Super+Return", exit()).unwrap();
+        assert!(bind.logo && !bind.shift && !bind.ctrl && !bind.alt);
+        assert_eq!(bind.keysym, Keysym::Return);
+
+        let bind = parse_keybind("Mod4+Control+Mod1+F2", exit()).unwrap();
+        assert!(bind.logo && bind.ctrl && bind.alt && !bind.shift);
+        assert_eq!(bind.keysym, Keysym::F2);
+
+        let bind = parse_keybind(" logo + SHIFT + e ", exit()).unwrap();
+        assert!(bind.logo && bind.shift);
+        assert_eq!(bind.keysym, Keysym::e);
+        // Upper-case names resolve to the lower-case keysym.
+        assert_eq!(parse_keybind("Super+Shift+E", exit()).unwrap().keysym, Keysym::e);
+        assert_eq!(parse_keybind("Super+q", exit()).unwrap().keysym, Keysym::q);
+        assert_eq!(
+            parse_keybind("xf86audiomute", exit()).unwrap().keysym,
+            Keysym::XF86_AudioMute
+        );
+        assert_eq!(parse_keybind("Super++", exit()).unwrap().keysym, Keysym::plus);
+    }
+
+    #[test]
+    fn rejects_bad_chords() {
+        assert!(parse_keybind("", exit()).is_err());
+        assert!(parse_keybind("Super+", exit()).is_err());
+        assert!(parse_keybind("Super+NoSuchKey", exit()).is_err());
+        assert!(parse_keybind("Hyper+E", exit()).is_err());
+        assert!(parse_keybind("Super++E", exit()).is_err());
+    }
+
+    #[test]
+    fn super_shift_e_matches_both_cases_and_foreign_layouts() {
+        let bind = parse_keybind("Super+Shift+E", exit()).unwrap();
+        // Latin layout, Shift held: raw is `e`, modified is `E`.
+        assert!(bind.matches(&mods(true, true, false, false), Some(Keysym::e), Keysym::E));
+        // Caps Lock without Shift is not the chord.
+        assert!(!bind.matches(&mods(true, false, false, false), Some(Keysym::e), Keysym::E));
+        // Non-latin layout with a latin fallback.
+        assert!(bind.matches(&mods(true, true, false, false), Some(Keysym::e), Keysym::Cyrillic_U));
+        // Non-latin layout without fallback but the modified sym happens to be E.
+        assert!(bind.matches(&mods(true, true, false, false), None, Keysym::E));
+        // Missing Super, extra Ctrl, wrong key.
+        assert!(!bind.matches(&mods(false, true, false, false), Some(Keysym::e), Keysym::E));
+        assert!(!bind.matches(&mods(true, true, true, false), Some(Keysym::e), Keysym::E));
+        assert!(!bind.matches(&mods(true, true, false, false), Some(Keysym::q), Keysym::Q));
+    }
+
+    #[test]
+    fn super_return_matches_exactly() {
+        let bind = parse_keybind("Super+Return", exit()).unwrap();
+        assert!(bind.matches(&mods(true, false, false, false), Some(Keysym::Return), Keysym::Return));
+        assert!(!bind.matches(&mods(true, true, false, false), Some(Keysym::Return), Keysym::Return));
+        assert!(!bind.matches(&mods(false, false, false, false), Some(Keysym::Return), Keysym::Return));
+    }
+
+    #[test]
+    fn keysym_lowering() {
+        assert_eq!(keysym_to_lower(Keysym::E), Keysym::e);
+        assert_eq!(keysym_to_lower(Keysym::e), Keysym::e);
+        assert_eq!(keysym_to_lower(Keysym::Cyrillic_U), Keysym::Cyrillic_u);
+        assert_eq!(keysym_to_lower(Keysym::Return), Keysym::Return);
+        assert_eq!(keysym_to_lower(Keysym::F2), Keysym::F2);
+        assert_eq!(keysym_to_lower(Keysym::_1), Keysym::_1);
+    }
+
+    #[test]
+    fn parses_example_config_shapes() {
+        let config = parse(
+            r#"
+[general]
+cursor_theme = "Adwaita"
+cursor_size = 32
+repeat_delay = 300
+repeat_rate = 40
+startup = ["kitty", "waybar"]
+
+[outputs."DP-1"]
+hdr = "auto"
+sdr_white = 203
+mode = "3840x2160@144"
+position = [0, 0]
+
+[binds]
+"Super+Shift+E" = "exit"
+"Super+Return" = { spawn = "kitty" }
+"Super+T" = { spawn = ["kitty", "--single-instance"] }
+"Super+Q" = "close-window"
+"Super+H" = { toggle-hdr = "*" }
+"Super+Shift+R" = "reload-config"
+"Super+F3" = { vt = 3 }
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.general.cursor_theme.as_deref(), Some("Adwaita"));
+        assert_eq!(config.general.cursor_size, Some(32));
+        assert_eq!(config.general.repeat_delay, 300);
+        assert_eq!(config.general.startup.len(), 2);
+        let output = &config.outputs["DP-1"];
+        assert_eq!(output.hdr, ColorMode::Auto);
+        assert_eq!(output.sdr_white, 203.0);
+        assert_eq!(output.mode.as_deref(), Some("3840x2160@144"));
+        assert_eq!(output.position, Some([0, 0]));
+        assert_eq!(config.binds["Super+Shift+E"], Action::Named(NamedAction::Exit));
+        assert_eq!(
+            config.binds["Super+Return"],
+            Action::Spawn {
+                spawn: Command::Shell("kitty".into())
+            }
+        );
+        assert_eq!(
+            config.binds["Super+T"],
+            Action::Spawn {
+                spawn: Command::Argv(vec!["kitty".into(), "--single-instance".into()])
+            }
+        );
+        assert_eq!(config.binds["Super+Q"], Action::Named(NamedAction::CloseWindow));
+        assert_eq!(
+            config.binds["Super+H"],
+            Action::ToggleHdr {
+                toggle_hdr: "*".into()
+            }
+        );
+        assert_eq!(config.binds["Super+Shift+R"], Action::Named(NamedAction::ReloadConfig));
+        assert_eq!(config.binds["Super+F3"], Action::Vt { vt: 3 });
+
+        let binds = compile_binds(&config);
+        assert_eq!(binds.len(), 7);
+    }
+
+    #[test]
+    fn empty_config_is_default_and_errors_carry_positions() {
+        assert_eq!(parse("").unwrap(), Config::default());
+        assert_eq!(compile_binds(&Config::default()), default_binds());
+        let err = parse("[general]\nrepeat_delay = \"fast\"\n").unwrap_err();
+        assert!(err.starts_with("line 2, column "), "{err}");
+        let err = parse("[general]\nnope = 1\n").unwrap_err();
+        assert!(err.contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn missing_file_is_default() {
+        let path = std::env::temp_dir().join("skarn-test-config-that-does-not-exist/config.toml");
+        assert_eq!(load(&path).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn line_column_counts_from_one() {
+        assert_eq!(line_column("abc", 0), (1, 1));
+        assert_eq!(line_column("abc\ndef", 4), (2, 1));
+        assert_eq!(line_column("abc\ndef", 6), (2, 3));
+        assert_eq!(line_column("abc", 99), (1, 4));
     }
 }

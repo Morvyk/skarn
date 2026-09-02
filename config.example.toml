@@ -1,0 +1,121 @@
+# Skarn configuration.
+#
+# Location: $XDG_CONFIG_HOME/skarn/config.toml (usually ~/.config/skarn/config.toml).
+# Copy this file there and edit it; Skarn watches the directory and applies every
+# successful save immediately. A file that does not parse is logged (with line and
+# column) and the previous configuration stays in effect.
+#
+# Every table and every key is optional. The values shown are the defaults unless the
+# comment says otherwise. Unknown keys are errors, so typos are caught at load time.
+
+
+# ---------------------------------------------------------------------------
+# [general]: cursor, keyboard repeat, startup commands.
+# ---------------------------------------------------------------------------
+[general]
+
+# Xcursor theme. Unset: the XCURSOR_THEME environment variable, or "default".
+# cursor_theme = "Adwaita"
+
+# Cursor size in logical pixels. Unset: XCURSOR_SIZE, or 24.
+# cursor_size = 24
+
+# Keyboard repeat: delay before the first repeat (milliseconds) and repeat rate (Hz).
+repeat_delay = 600
+repeat_rate = 25
+
+# Commands run once when Skarn starts, each through `sh -c`, detached (own process
+# group, no stdin/stdout/stderr). They inherit WAYLAND_DISPLAY and
+# XDG_SESSION_TYPE=wayland; DISPLAY is removed because there is no X server. Default:
+# nothing.
+startup = []
+# startup = ["waybar", "kitty"]
+
+
+# ---------------------------------------------------------------------------
+# [outputs."<name>"]: one table per output, keyed by the connector name (DP-1,
+# HDMI-A-1, ...). "*" holds the defaults for every output without its own table.
+# ---------------------------------------------------------------------------
+[outputs."*"]
+
+# false turns the output off.
+enabled = true
+
+# Mode as "WIDTHxHEIGHT@REFRESH" or "WIDTHxHEIGHT" (the highest refresh rate of that
+# size). Unset: the display's preferred mode.
+# mode = "3840x2160@144"
+
+# Logical position [x, y] of the top-left corner. Unset: outputs are laid out left to
+# right in connector order.
+# position = [0, 0]
+
+# Integer scale factor. Unset: 1.
+# scale = 1
+
+# "normal" | "90" | "180" | "270" | "flipped" | "flipped-90" | "flipped-180" |
+# "flipped-270". Unset: "normal".
+# transform = "normal"
+
+# HDR mode:
+#   "off"  always SDR (8/10-bit sRGB framebuffer);
+#   "on"   HDR (PQ / BT.2020, FP16 framebuffer) whenever the display supports it;
+#   "auto" SDR until an HDR surface is visible on the output, then HDR, and back to SDR
+#          auto_hdr_timeout seconds after the last HDR surface disappeared.
+hdr = "off"
+
+# Luminance of SDR reference white in HDR mode, cd/m² (ITU-R BT.2408 says 203).
+sdr_white = 203
+
+# How sRGB-tagged SDR content is decoded in HDR mode: "gamma22" reproduces what an SDR
+# display shows; "srgb" uses the piecewise sRGB curve.
+sdr_transfer = "gamma22"
+
+# Overrides of the display's EDID values used for HDR_OUTPUT_METADATA, cd/m². Unset:
+# taken from the EDID.
+# max_luminance = 1000
+# min_luminance = 0.0001
+# max_fall = 400
+
+# Seconds to stay in HDR after the last HDR surface disappeared (hdr = "auto").
+auto_hdr_timeout = 3.0
+
+# Variable refresh rate. Parsed and ignored in this milestone.
+vrr = false
+
+# A real example: the HDR monitor on DP-1 switches to HDR automatically when HDR
+# content shows up; everything else keeps the "*" defaults.
+[outputs."DP-1"]
+hdr = "auto"
+sdr_white = 203
+
+
+# ---------------------------------------------------------------------------
+# [binds]: key bindings. When this table is missing or empty the only binding is
+# "Super+Shift+E" = "exit"; as soon as it has one entry, only the listed bindings exist
+# (so keep an exit binding!). Ctrl+Alt+F1..F12 (virtual terminal switching) is built in
+# and cannot be changed.
+#
+# A chord is modifiers joined with "+" and one key: modifiers are Super (also Logo,
+# Mod4, Win), Shift, Ctrl (Control), Alt (Mod1, Meta); the key is an xkb keysym name,
+# case-insensitive (Return, e, F2, space, XF86AudioMute, ...). Bindings match the
+# layout-independent latin key, so "Super+Shift+E" works with Shift producing "E" and
+# on non-latin layouts. The first matching binding wins.
+#
+# Actions:
+#   "exit"                      quit the compositor
+#   "close-window"              ask the focused window to close
+#   "reload-config"             reload this file now
+#   { spawn = "cmd" }           run through `sh -c`
+#   { spawn = ["cmd", "arg"] }  exec directly
+#   { vt = 2 }                  switch to virtual terminal 2
+#   { toggle-hdr = "DP-1" }     toggle HDR on that output ("*" = the output under the
+#                               pointer) until the next config reload
+# ---------------------------------------------------------------------------
+[binds]
+"Super+Shift+E" = "exit"
+"Super+Return" = { spawn = "kitty" }
+"Super+Q" = "close-window"
+"Super+H" = { toggle-hdr = "*" }
+"Super+Shift+R" = "reload-config"
+# "Super+D" = { spawn = ["fuzzel"] }
+# "Super+F2" = { vt = 2 }
