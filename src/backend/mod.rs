@@ -1,8 +1,428 @@
-//! KMS/DRM backend: session, udev, DRM devices, outputs, frame scheduling and input plumbing.
+//! KMS/DRM backend: libseat session, udev device discovery, libinput and the main loop.
 //!
-//! NOTE: stub; replaced by the real implementation.
+//! [`run`] wires everything together:
+//!
+//! 1. a libseat session and the primary GPU (`SKARN_DRM_DEVICE` overrides udev's choice),
+//! 2. the compositor state ([`Skarn`]) with all Wayland globals,
+//! 3. libinput (events go to [`crate::input`]), the session notifier (pause/resume of DRM
+//!    devices and libinput) and the udev monitor (hotplug of GPUs and connectors),
+//! 4. the primary GPU ([`device::Device`]): DRM device, GBM, the Vulkan renderer, the
+//!    `DrmOutputManager` and one output per connected connector,
+//! 5. the dma-buf global with the renderer's formats and, when supported, the explicit sync
+//!    global.
+//!
+//! The loop runs until `Super+Shift+E` (or SIGINT/SIGTERM) clears [`Skarn::running`].
 
-/// Runs the compositor until it exits (Super+Shift+E) or fails.
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    todo!("backend")
+pub mod device;
+pub mod render_elements;
+pub mod scanner;
+pub mod surface;
+
+use std::{
+    collections::HashMap,
+    error::Error,
+    os::fd::AsRawFd,
+    path::PathBuf,
+    sync::atomic::{AtomicI32, Ordering},
+};
+
+use smithay::{
+    backend::{
+        drm::{DrmNode, NodeType},
+        input::{DeviceCapability, InputEvent},
+        libinput::{LibinputInputBackend, LibinputSessionInterface},
+        renderer::ImportMemWl,
+        session::{libseat::LibSeatSession, Event as SessionEvent, Session},
+        udev::{all_gpus, primary_gpu, UdevBackend, UdevEvent},
+    },
+    input::keyboard::LedState,
+    output::Output,
+    reexports::{
+        calloop::{generic::Generic, EventLoop, Interest, LoopHandle, Mode, PostAction},
+        input::Libinput,
+        rustix,
+        wayland_server::Display,
+    },
+    wayland::{
+        dmabuf::DmabufFeedbackBuilder,
+        drm_syncobj::{supports_syncobj_eventfd, DrmSyncobjState},
+    },
+};
+use tracing::{debug, error, info, warn};
+
+use crate::{cursor::Cursor, render::VulkanRenderer, state::Skarn};
+use device::{Device, OutputId};
+
+/// Runtime switches read from the environment.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    /// `SKARN_DISABLE_DIRECT_SCANOUT`: always composite, never put client buffers on planes.
+    pub disable_direct_scanout: bool,
+    /// `SKARN_NO_OVERLAY_PLANES`: hide overlay planes from the compositor (cursor plane stays).
+    pub no_overlay_planes: bool,
+    /// `SKARN_DISABLE_10BIT`: only try 8-bit swapchain formats.
+    pub disable_10bit: bool,
+    /// `SKARN_PRIMARY_SCANOUT_ANY`: allow primary-plane scanout of buffers whose format differs
+    /// from the swapchain format.
+    pub primary_scanout_any: bool,
+}
+
+impl Options {
+    /// Reads the switches from the environment. A variable counts as set unless it is empty,
+    /// `0` or `false`.
+    pub fn from_env() -> Self {
+        Options {
+            disable_direct_scanout: env_flag("SKARN_DISABLE_DIRECT_SCANOUT"),
+            no_overlay_planes: env_flag("SKARN_NO_OVERLAY_PLANES"),
+            disable_10bit: env_flag("SKARN_DISABLE_10BIT"),
+            primary_scanout_any: env_flag("SKARN_PRIMARY_SCANOUT_ANY"),
+        }
+    }
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|value| !matches!(value.trim(), "" | "0" | "false" | "no"))
+        .unwrap_or(false)
+}
+
+/// The KMS backend state owned by [`Skarn`].
+pub struct Backend {
+    /// The libseat session (device access, VT switching).
+    pub session: LibSeatSession,
+    /// The GPU everything is rendered on (render node when available).
+    pub primary_gpu: DrmNode,
+    /// The primary (KMS) node of that GPU.
+    pub primary_node: DrmNode,
+    /// Opened GPUs by primary node.
+    pub devices: HashMap<DrmNode, Device>,
+    /// The compositor's pointer image.
+    pub cursor: Cursor,
+    /// Keyboard devices, for LED updates.
+    pub keyboards: Vec<smithay::reexports::input::Device>,
+    /// Environment switches.
+    pub options: Options,
+}
+
+impl Backend {
+    /// The libseat seat name.
+    pub fn seat_name(&self) -> String {
+        self.session.seat()
+    }
+
+    /// The primary GPU's device state.
+    pub fn primary_device(&self) -> Option<&Device> {
+        self.devices.get(&self.primary_node)
+    }
+
+    /// The primary GPU's renderer and the node client buffers are imported on.
+    pub fn primary_renderer_mut(&mut self) -> Option<(&mut VulkanRenderer, DrmNode)> {
+        self.devices
+            .get_mut(&self.primary_node)
+            .map(|device| (&mut device.renderer, device.render_node))
+    }
+
+    /// Pushes the keyboard LED state to every keyboard.
+    pub fn update_led_state(&mut self, led_state: LedState) {
+        for keyboard in self.keyboards.iter_mut() {
+            keyboard.led_update(led_state.into());
+        }
+    }
+
+    /// Drops the swapchain buffers of `output` so the next frame is redrawn completely.
+    pub fn reset_buffers(&mut self, output: &Output) {
+        let Some(id) = output.user_data().get::<OutputId>() else {
+            return;
+        };
+        if let Some(surface) = self
+            .devices
+            .get_mut(&id.node)
+            .and_then(|device| device.surfaces.get_mut(&id.crtc))
+        {
+            surface.drm_output.reset_buffers();
+        }
+    }
+
+    /// Tears down outputs and devices in a well defined order (outputs, then devices, then
+    /// the session when `Backend` itself drops).
+    pub fn shutdown(&mut self, handle: &LoopHandle<'static, Skarn>) {
+        for device in self.devices.values_mut() {
+            device.surfaces.clear();
+        }
+        for (_, device) in self.devices.drain() {
+            handle.remove(device.registration_token);
+            drop(device);
+        }
+    }
+}
+
+/// Runs the compositor until it exits (Super+Shift+E, SIGINT, SIGTERM) or fails.
+pub fn run() -> Result<(), Box<dyn Error>> {
+    let mut event_loop: EventLoop<'static, Skarn> = EventLoop::try_new()?;
+    let display: Display<Skarn> = Display::new()?;
+
+    let (session, session_notifier) = LibSeatSession::new()
+        .map_err(|err| format!("cannot open a libseat session (is seatd or logind running?): {err}"))?;
+    let seat_name = session.seat();
+    info!(seat = seat_name, "libseat session opened");
+
+    let primary_gpu = select_primary_gpu(&seat_name)?;
+    let primary_node = primary_gpu
+        .node_with_type(NodeType::Primary)
+        .and_then(|node| node.ok())
+        .unwrap_or(primary_gpu);
+    info!(%primary_gpu, %primary_node, "using primary gpu");
+
+    let options = Options::from_env();
+    debug!(?options, "backend options");
+    let backend = Backend {
+        session,
+        primary_gpu,
+        primary_node,
+        devices: HashMap::new(),
+        cursor: Cursor::load(),
+        keyboards: Vec::new(),
+        options,
+    };
+
+    let mut state = Skarn::new(display, &mut event_loop, backend)?;
+    init_udev(&mut state, &event_loop.handle(), session_notifier)?;
+    if let Err(err) = install_signal_handler(&event_loop.handle()) {
+        warn!("cannot install signal handlers: {err}");
+    }
+
+    info!(socket = state.socket_name, "skarn is running; press Super+Shift+E to exit");
+    while state.running {
+        if let Err(err) = event_loop.dispatch(None, &mut state) {
+            error!("event loop error: {err}");
+            state.running = false;
+            break;
+        }
+        state.space.refresh();
+        state.popups.cleanup();
+        if let Err(err) = state.display_handle.flush_clients() {
+            warn!("failed to flush wayland clients: {err}");
+        }
+    }
+
+    info!("shutting down");
+    let handle = event_loop.handle();
+    state.backend.shutdown(&handle);
+    Ok(())
+}
+
+/// Chooses the GPU to render on: `SKARN_DRM_DEVICE`, else udev's primary GPU (its render
+/// node), else the first GPU of the seat.
+fn select_primary_gpu(seat: &str) -> Result<DrmNode, Box<dyn Error>> {
+    if let Ok(path) = std::env::var("SKARN_DRM_DEVICE") {
+        let node = DrmNode::from_path(&path).map_err(|err| format!("SKARN_DRM_DEVICE={path} is not a drm node: {err}"))?;
+        return Ok(node);
+    }
+    let from_udev = primary_gpu(seat)?.and_then(|path| {
+        let node = DrmNode::from_path(&path).ok()?;
+        node.node_with_type(NodeType::Render)
+            .and_then(|render| render.ok())
+            .or(Some(node))
+    });
+    if let Some(node) = from_udev {
+        return Ok(node);
+    }
+    let gpus: Vec<PathBuf> = all_gpus(seat)?;
+    gpus.into_iter()
+        .find_map(|path| DrmNode::from_path(path).ok())
+        .ok_or_else(|| "no GPU found on the seat".into())
+}
+
+/// Sets up libinput, the session notifier, the GPUs and the udev monitor.
+fn init_udev(
+    state: &mut Skarn,
+    handle: &LoopHandle<'static, Skarn>,
+    session_notifier: smithay::backend::session::libseat::LibSeatSessionNotifier,
+) -> Result<(), Box<dyn Error>> {
+    let seat_name = state.seat_name.clone();
+    let udev_backend = UdevBackend::new(&seat_name)?;
+
+    // libinput
+    let mut libinput_context =
+        Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(state.backend.session.clone().into());
+    libinput_context
+        .udev_assign_seat(&seat_name)
+        .map_err(|()| format!("failed to assign libinput to seat {seat_name}"))?;
+    let libinput_backend = LibinputInputBackend::new(libinput_context.clone());
+    handle
+        .insert_source(libinput_backend, |mut event, _, state| {
+            match &mut event {
+                InputEvent::DeviceAdded { device } => {
+                    info!(name = device.name(), "input device added");
+                    if device.has_capability(DeviceCapability::Keyboard.into()) {
+                        if let Some(led_state) = state.seat.get_keyboard().map(|keyboard| keyboard.led_state()) {
+                            device.led_update(led_state.into());
+                        }
+                        state.backend.keyboards.push(device.clone());
+                    }
+                }
+                InputEvent::DeviceRemoved { device } => {
+                    info!(name = device.name(), "input device removed");
+                    state.backend.keyboards.retain(|keyboard| keyboard != device);
+                }
+                _ => {}
+            }
+            state.process_input_event(event);
+        })
+        .map_err(|err| err.error)?;
+
+    // session pause/resume
+    handle
+        .insert_source(session_notifier, move |event, _, state| match event {
+            SessionEvent::PauseSession => {
+                info!("session paused");
+                libinput_context.suspend();
+                for device in state.backend.devices.values_mut() {
+                    device.drm_output_manager.pause();
+                }
+            }
+            SessionEvent::ActivateSession => {
+                info!("session activated");
+                if libinput_context.resume().is_err() {
+                    error!("failed to resume libinput");
+                }
+                let nodes: Vec<DrmNode> = state.backend.devices.keys().copied().collect();
+                for node in nodes {
+                    if let Some(device) = state.backend.devices.get_mut(&node) {
+                        // Keep the connector state (avoids a modeset flicker); test failures
+                        // caused by a foreign master are handled by resetting on demand.
+                        if let Err(err) = device.drm_output_manager.activate(false) {
+                            error!(%node, "failed to activate the drm device: {err}");
+                            continue;
+                        }
+                    }
+                    state.schedule_repaint_device(node);
+                }
+            }
+        })
+        .map_err(|err| err.error)?;
+
+    // GPUs: the primary one first (it is the only one used right now).
+    let primary_node = state.backend.primary_node;
+    let primary = udev_backend
+        .device_list()
+        .find(|(device_id, _)| *device_id == primary_node.dev_id())
+        .map(|(device_id, path)| (device_id, path.to_path_buf()));
+    match primary {
+        Some((device_id, path)) => {
+            let node = DrmNode::from_dev_id(device_id)?;
+            state
+                .device_added(node, &path)
+                .map_err(|err| format!("failed to initialise the primary GPU {}: {err}", path.display()))?;
+        }
+        None => return Err(format!("primary GPU {primary_node} was not found by udev").into()),
+    }
+    for (device_id, path) in udev_backend.device_list() {
+        if device_id == primary_node.dev_id() {
+            continue;
+        }
+        match DrmNode::from_dev_id(device_id) {
+            Ok(node) => {
+                if let Err(err) = state.device_added(node, path) {
+                    warn!("skipping device {}: {err}", path.display());
+                }
+            }
+            Err(err) => warn!("skipping device {}: {err}", path.display()),
+        }
+    }
+
+    // Formats and globals that need the renderer.
+    let Some(device) = state.backend.primary_device() else {
+        return Err("the primary GPU did not initialise".into());
+    };
+    let shm_formats: Vec<_> = device.renderer.shm_formats().collect();
+    let dmabuf_formats = device.dmabuf_formats.clone();
+    let render_node = device.render_node;
+    let drm_fd = device.drm_output_manager.device().device_fd().clone();
+    state.shm_state.update_formats(shm_formats);
+
+    let default_feedback = DmabufFeedbackBuilder::new(render_node.dev_id(), dmabuf_formats.iter().copied()).build()?;
+    let dmabuf_global = state
+        .dmabuf_state
+        .create_global_with_default_feedback::<Skarn>(&state.display_handle, &default_feedback);
+    state.dmabuf_global = Some(dmabuf_global);
+    state.dmabuf_default_feedback = Some(default_feedback);
+    info!(formats = dmabuf_formats.iter().count(), "dmabuf global created");
+
+    if supports_syncobj_eventfd(&drm_fd) {
+        state.drm_syncobj_state = Some(DrmSyncobjState::new::<Skarn>(&state.display_handle, drm_fd));
+        info!("explicit sync (linux-drm-syncobj-v1) enabled");
+    } else {
+        warn!("the drm device does not support syncobj eventfds; explicit sync is disabled");
+    }
+
+    // Hotplug.
+    handle
+        .insert_source(udev_backend, |event, _, state| match event {
+            UdevEvent::Added { device_id, path } => match DrmNode::from_dev_id(device_id) {
+                Ok(node) => {
+                    if let Err(err) = state.device_added(node, &path) {
+                        warn!("skipping hotplugged device {}: {err}", path.display());
+                    }
+                }
+                Err(err) => warn!("ignoring hotplugged device {}: {err}", path.display()),
+            },
+            UdevEvent::Changed { device_id } => {
+                if let Ok(node) = DrmNode::from_dev_id(device_id) {
+                    state.device_changed(node);
+                }
+            }
+            UdevEvent::Removed { device_id } => {
+                if let Ok(node) = DrmNode::from_dev_id(device_id) {
+                    state.device_removed(node);
+                }
+            }
+        })
+        .map_err(|err| err.error)?;
+
+    Ok(())
+}
+
+/// Write end of the self-pipe used by the signal handler (`-1` until installed).
+static SIGNAL_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_signal(_signal: libc::c_int) {
+    let fd = SIGNAL_PIPE_WRITE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = [0u8];
+        // SAFETY: write(2) is async-signal-safe and `fd` is the write end of a pipe that is
+        // kept open for the lifetime of the process.
+        unsafe {
+            libc::write(fd, byte.as_ptr().cast(), 1);
+        }
+    }
+}
+
+/// Makes SIGINT and SIGTERM stop the loop cleanly (so the VT and DRM state are restored).
+fn install_signal_handler(handle: &LoopHandle<'static, Skarn>) -> std::io::Result<()> {
+    let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)?;
+    SIGNAL_PIPE_WRITE.store(write.as_raw_fd(), Ordering::Relaxed);
+    // The write end must stay valid for as long as the handler can run.
+    std::mem::forget(write);
+
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: installs a handler that only performs an async-signal-safe write(2).
+        let previous = unsafe { libc::signal(signal, handler) };
+        if previous == libc::SIG_ERR {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+
+    handle
+        .insert_source(Generic::new(read, Interest::READ, Mode::Level), |_, read, state| {
+            let mut buffer = [0u8; 16];
+            let _ = rustix::io::read(&**read, &mut buffer);
+            info!("termination signal received");
+            state.running = false;
+            state.loop_signal.stop();
+            Ok(PostAction::Continue)
+        })
+        .map_err(|err| std::io::Error::other(err.error))?;
+    Ok(())
 }
