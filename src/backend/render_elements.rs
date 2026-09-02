@@ -6,29 +6,49 @@
 //! mapped in the [`Space`] or, when a window is fullscreen on that output, only that window on an
 //! opaque black background. The latter lets the compositor put the client buffer straight onto
 //! the primary plane (direct scanout) because nothing else has to be composited.
+//!
+//! Colour management: every element is wrapped in a [`ColorManaged`] that carries the
+//! [`ImageDescription`] of its pixels (the surface's `wp_color_management_v1` description, sRGB
+//! SDR without one). Drawing sets that description on the [`VulkanFrame`] so the shader
+//! converts into the output's encoding; when the description equals the output's the element
+//! is a *passthrough* and keeps its underlying storage, which is what makes it eligible for
+//! direct scanout on a plane. Elements that need conversion report no storage and are always
+//! composited. The compositor's own pointer image is converted on the CPU beforehand (see
+//! [`crate::backend::surface`]) and tagged as already encoded, so it stays correct both on the
+//! cursor plane and when composited; a client cursor surface that needs conversion loses its
+//! `Kind::Cursor` and is composited too.
+
+use std::collections::HashMap;
 
 use smithay::{
     backend::renderer::{
         element::{
-            memory::MemoryRenderBufferRenderElement,
+            memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
             solid::SolidColorRenderElement,
             surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
-            AsRenderElements, Kind, RenderElement,
+            AsRenderElements, Element, Id, Kind, RenderElement, UnderlyingStorage,
         },
-        Color32F, ImportAll, ImportMem, Renderer,
+        utils::{CommitCounter, DamageSet, OpaqueRegions},
+        Color32F,
     },
     desktop::{
         space::{space_render_elements, SpaceRenderElements},
+        utils::with_surfaces_surface_tree,
         Space, Window,
     },
     input::pointer::{CursorImageStatus, CursorImageSurfaceData},
     output::Output,
-    utils::{Logical, Point, Scale},
-    wayland::compositor::with_states,
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::{Buffer as BufferCoords, Logical, Physical, Point, Rectangle, Scale, Transform},
+    wayland::{compositor::with_states, seat::WaylandFocus},
 };
 use tracing::warn;
 
-use crate::{cursor::CursorFrame, render::VulkanRenderer};
+use crate::{
+    color::{protocol::ColorManagementState, ImageDescription, OutputColorState},
+    cursor::CursorFrame,
+    render::{VulkanError, VulkanFrame, VulkanRenderer},
+};
 
 /// Background colour behind the windows when nothing is fullscreen.
 pub const CLEAR_COLOR: Color32F = Color32F::new(0.10, 0.10, 0.12, 1.0);
@@ -37,29 +57,138 @@ pub const CLEAR_COLOR: Color32F = Color32F::new(0.10, 0.10, 0.12, 1.0);
 /// colours `DrmCompositor` accepts for primary-plane direct scanout of the topmost element.
 pub const CLEAR_COLOR_FULLSCREEN: Color32F = Color32F::new(0.0, 0.0, 0.0, 1.0);
 
+/// A render element tagged with the image description of its pixels.
+///
+/// See the module documentation for how the tag drives conversion and scanout eligibility.
+#[derive(Debug)]
+pub struct ColorManaged<E> {
+    inner: E,
+    source: ImageDescription,
+    passthrough: bool,
+    kind: Kind,
+}
+
+impl<E: Element> ColorManaged<E> {
+    /// Wraps `inner`, whose pixels are encoded as `source`, for an output in state `output`.
+    pub fn new(inner: E, source: ImageDescription, output: &OutputColorState) -> Self {
+        let passthrough = source.is_passthrough_for(&output.description);
+        // A cursor that needs the shader cannot go on the cursor plane (its pixels are copied
+        // there verbatim), so it is composited like any other element.
+        let kind = match inner.kind() {
+            Kind::Cursor if !passthrough => Kind::Unspecified,
+            kind => kind,
+        };
+        ColorManaged {
+            inner,
+            source,
+            passthrough,
+            kind,
+        }
+    }
+
+    /// Wraps `inner`, whose pixels are already in the output's encoding.
+    pub fn passthrough(inner: E, output: &OutputColorState) -> Self {
+        Self::new(inner, output.description, output)
+    }
+
+    /// The image description of the pixels.
+    pub fn source(&self) -> ImageDescription {
+        self.source
+    }
+
+    /// Whether the pixels are shown without conversion (and may be scanned out directly).
+    pub fn is_passthrough(&self) -> bool {
+        self.passthrough
+    }
+}
+
+impl<E: Element> Element for ColorManaged<E> {
+    fn id(&self) -> &Id {
+        self.inner.id()
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        self.inner.current_commit()
+    }
+
+    fn location(&self, scale: Scale<f64>) -> Point<i32, Physical> {
+        self.inner.location(scale)
+    }
+
+    fn src(&self) -> Rectangle<f64, BufferCoords> {
+        self.inner.src()
+    }
+
+    fn transform(&self) -> Transform {
+        self.inner.transform()
+    }
+
+    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.inner.geometry(scale)
+    }
+
+    fn damage_since(&self, scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
+        self.inner.damage_since(scale, commit)
+    }
+
+    fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        self.inner.opaque_regions(scale)
+    }
+
+    fn alpha(&self) -> f32 {
+        self.inner.alpha()
+    }
+
+    fn kind(&self) -> Kind {
+        self.kind
+    }
+}
+
+impl<E: RenderElement<VulkanRenderer>> RenderElement<VulkanRenderer> for ColorManaged<E> {
+    fn draw(
+        &self,
+        frame: &mut VulkanFrame<'_, '_>,
+        src: Rectangle<f64, BufferCoords>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), VulkanError> {
+        frame.set_source_color(self.source);
+        let result = self.inner.draw(frame, src, dst, damage, opaque_regions);
+        // Leave the frame in the default state for anything drawn without a wrapper.
+        if self.source != ImageDescription::SDR_SRGB {
+            frame.set_source_color(ImageDescription::SDR_SRGB);
+        }
+        result
+    }
+
+    fn underlying_storage(&self, renderer: &mut VulkanRenderer) -> Option<UnderlyingStorage<'_>> {
+        if self.passthrough {
+            self.inner.underlying_storage(renderer)
+        } else {
+            None
+        }
+    }
+}
+
+/// Elements of the toplevel windows mapped in the [`Space`].
+pub type SpaceElement = SpaceRenderElements<VulkanRenderer, WaylandSurfaceRenderElement<VulkanRenderer>>;
+
 smithay::backend::renderer::element::render_elements! {
-    /// Everything skarn can draw on an output. `E` is the element type of a window
-    /// (`WaylandSurfaceRenderElement<R>` for the Vulkan renderer, see [`SkarnRenderElement`]).
-    pub OutputRenderElements<R, E> where R: ImportAll + ImportMem;
+    /// Everything skarn can draw on an output (with the Vulkan renderer).
+    pub SkarnRenderElement<=VulkanRenderer>;
     /// Toplevel windows (with their popups) mapped in the [`Space`].
-    Space = SpaceRenderElements<R, E>,
-    /// A bare surface tree: a fullscreen window rendered outside the space, or a client cursor surface.
-    Surface = WaylandSurfaceRenderElement<R>,
-    /// The compositor's own pointer image (`Kind::Cursor`, eligible for the cursor plane).
-    Pointer = MemoryRenderBufferRenderElement<R>,
+    Space = ColorManaged<SpaceElement>,
+    /// A bare surface tree: a fullscreen window rendered outside the space, a client cursor
+    /// surface or a drag icon.
+    Surface = ColorManaged<WaylandSurfaceRenderElement<VulkanRenderer>>,
+    /// The compositor's own pointer image (`Kind::Cursor`, already in the output's encoding).
+    Pointer = ColorManaged<MemoryRenderBufferRenderElement<VulkanRenderer>>,
     /// Solid colour fills (borders and effects in later milestones).
     Solid = SolidColorRenderElement,
 }
 
-/// The render element type used with the Vulkan renderer.
-pub type SkarnRenderElement = OutputRenderElements<VulkanRenderer, WaylandSurfaceRenderElement<VulkanRenderer>>;
-
-impl<R, E> std::fmt::Debug for OutputRenderElements<R, E>
-where
-    R: Renderer + ImportAll + ImportMem,
-    R::TextureId: 'static,
-    E: RenderElement<R> + std::fmt::Debug,
-{
+impl std::fmt::Debug for SkarnRenderElement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Space(e) => f.debug_tuple("Space").field(e).finish(),
@@ -71,22 +200,75 @@ where
     }
 }
 
+/// The committed image descriptions of the surfaces about to be rendered, keyed by the element
+/// id the renderer derives from the surface (`Id::from_wayland_resource`). Surfaces without an
+/// explicit description are not stored; [`SurfaceDescriptions::get`] yields sRGB SDR for them.
+#[derive(Debug, Default)]
+pub struct SurfaceDescriptions {
+    map: HashMap<Id, ImageDescription>,
+}
+
+impl SurfaceDescriptions {
+    fn add(&mut self, surface: &WlSurface) {
+        if let Some(description) = ColorManagementState::surface_description(surface) {
+            self.map.insert(Id::from_wayland_resource(surface), description);
+        }
+    }
+
+    /// Records the descriptions of `surface` and its subsurfaces.
+    pub fn add_surface_tree(&mut self, surface: &WlSurface) {
+        with_surfaces_surface_tree(surface, |surface, _| self.add(surface));
+    }
+
+    /// Records the descriptions of all surfaces of `window` (including its popups).
+    pub fn add_window(&mut self, window: &Window) {
+        window.with_surfaces(|surface, _| self.add(surface));
+    }
+
+    /// The description of the surface behind element `id` (sRGB SDR when none was set).
+    pub fn get(&self, id: &Id) -> ImageDescription {
+        self.map.get(id).copied().unwrap_or(ImageDescription::SDR_SRGB)
+    }
+}
+
+/// Builds the wrapped elements of a bare surface tree (client cursor, drag icon).
+pub fn surface_tree_elements(
+    renderer: &mut VulkanRenderer,
+    surface: &WlSurface,
+    location: Point<i32, Physical>,
+    scale: Scale<f64>,
+    kind: Kind,
+    output_color: &OutputColorState,
+) -> Vec<SkarnRenderElement> {
+    let mut descriptions = SurfaceDescriptions::default();
+    descriptions.add_surface_tree(surface);
+    render_elements_from_surface_tree::<VulkanRenderer, WaylandSurfaceRenderElement<VulkanRenderer>>(
+        renderer, surface, location, scale, 1.0, kind,
+    )
+    .into_iter()
+    .map(|element| {
+        let source = descriptions.get(element.id());
+        SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color))
+    })
+    .collect()
+}
+
 /// Builds the render elements for the pointer at `location` (output-local logical coordinates).
 ///
 /// A hidden cursor yields nothing; a named cursor is drawn with the compositor's own image
-/// (`frame`); a client-provided cursor surface is rendered as a surface tree. All elements are
-/// marked [`Kind::Cursor`] so the DRM compositor may place them on the cursor plane.
-pub fn pointer_elements<R>(
-    renderer: &mut R,
+/// (`cursor_buffer`, the pixels of `frame` already converted to the output's encoding, see
+/// [`crate::backend::surface::SurfaceData::cursor_buffer`]); a client-provided cursor surface is
+/// rendered as a surface tree. Elements that are in the output's encoding are marked
+/// [`Kind::Cursor`] so the DRM compositor may place them on the cursor plane.
+pub fn pointer_elements(
+    renderer: &mut VulkanRenderer,
     cursor_status: &CursorImageStatus,
     frame: &CursorFrame,
+    cursor_buffer: &MemoryRenderBuffer,
     location: Point<f64, Logical>,
     scale: Scale<f64>,
-) -> Vec<OutputRenderElements<R, WaylandSurfaceRenderElement<R>>>
-where
-    R: Renderer + ImportAll + ImportMem,
-    R::TextureId: Clone + Send + 'static,
-{
+    output_color: &OutputColorState,
+) -> Vec<SkarnRenderElement> {
     match cursor_status {
         CursorImageStatus::Hidden => Vec::new(),
         CursorImageStatus::Named(_) => {
@@ -96,13 +278,13 @@ where
             match MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 position.to_f64(),
-                &frame.buffer,
+                cursor_buffer,
                 None,
                 None,
                 None,
                 Kind::Cursor,
             ) {
-                Ok(element) => vec![OutputRenderElements::Pointer(element)],
+                Ok(element) => vec![SkarnRenderElement::Pointer(ColorManaged::passthrough(element, output_color))],
                 Err(err) => {
                     warn!("failed to import the pointer image: {err}");
                     Vec::new()
@@ -120,40 +302,66 @@ where
             let position = (location - hotspot.to_f64())
                 .to_physical(scale)
                 .to_i32_round::<i32>();
-            render_elements_from_surface_tree(renderer, surface, position, scale, 1.0, Kind::Cursor)
+            surface_tree_elements(renderer, surface, position, scale, Kind::Cursor, output_color)
         }
     }
 }
 
-/// Assembles the complete element list for `output` and the clear colour to use.
+/// What the window elements of a frame contain, for the HDR mode decisions.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OutputContent {
+    /// A window surface with an HDR image description is visible.
+    pub hdr_content: bool,
+    /// The image description of the fullscreen window's toplevel surface, if a window is
+    /// fullscreen and its client set one.
+    pub fullscreen: Option<ImageDescription>,
+}
+
+/// Assembles the complete element list for `output`, the clear colour to use and a summary of
+/// the content.
 ///
 /// `custom` holds the elements that go on top (pointer, drag icon). If a window is fullscreen on
 /// the output only that window is rendered (see the module documentation).
-pub fn output_elements<R>(
+pub fn output_elements(
     output: &Output,
     space: &Space<Window>,
-    custom: Vec<OutputRenderElements<R, WaylandSurfaceRenderElement<R>>>,
-    renderer: &mut R,
-) -> (Vec<OutputRenderElements<R, WaylandSurfaceRenderElement<R>>>, Color32F)
-where
-    R: Renderer + ImportAll + ImportMem,
-    R::TextureId: Clone + 'static,
-{
+    custom: Vec<SkarnRenderElement>,
+    renderer: &mut VulkanRenderer,
+    output_color: &OutputColorState,
+) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
+    let mut content = OutputContent::default();
+    let mut elements = custom;
+
     if let Some(window) = crate::shell::fullscreen_window(output) {
         let scale = Scale::from(output.current_scale().fractional_scale());
-        let window_elements: Vec<WaylandSurfaceRenderElement<R>> =
-            AsRenderElements::<R>::render_elements(&window, renderer, (0, 0).into(), scale, 1.0);
-        let elements = custom
-            .into_iter()
-            .chain(window_elements.into_iter().map(OutputRenderElements::Surface))
-            .collect();
-        return (elements, CLEAR_COLOR_FULLSCREEN);
+        let mut descriptions = SurfaceDescriptions::default();
+        descriptions.add_window(&window);
+        content.fullscreen = window
+            .wl_surface()
+            .and_then(|surface| ColorManagementState::surface_description(&surface));
+        let window_elements: Vec<WaylandSurfaceRenderElement<VulkanRenderer>> =
+            AsRenderElements::<VulkanRenderer>::render_elements(&window, renderer, (0, 0).into(), scale, 1.0);
+        elements.extend(window_elements.into_iter().map(|element| {
+            let source = descriptions.get(element.id());
+            content.hdr_content |= source.is_hdr();
+            SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color))
+        }));
+        return (elements, CLEAR_COLOR_FULLSCREEN, content);
     }
 
-    let mut elements = custom;
+    // All windows, not only those the space already attributes to this output: a window that
+    // just moved here is rendered by `space_render_elements` before the next `Space::refresh`.
+    let mut descriptions = SurfaceDescriptions::default();
+    for window in space.elements() {
+        descriptions.add_window(window);
+    }
     match space_render_elements::<_, Window, _>(renderer, [space], output, 1.0) {
-        Ok(space_elements) => elements.extend(space_elements.into_iter().map(OutputRenderElements::Space)),
+        Ok(space_elements) => elements.extend(space_elements.into_iter().map(|element| {
+            let source = descriptions.get(element.id());
+            content.hdr_content |= source.is_hdr();
+            SkarnRenderElement::Space(ColorManaged::new(element, source, output_color))
+        })),
         Err(err) => warn!(output = output.name(), "cannot render space: {err:?}"),
     }
-    (elements, CLEAR_COLOR)
+    (elements, CLEAR_COLOR, content)
 }

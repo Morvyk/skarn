@@ -1,7 +1,15 @@
 //! Per-GPU state: the DRM device, its GBM device and allocator, the Vulkan renderer, the
 //! connector scanner and the outputs (one [`SurfaceData`] per CRTC).
+//!
+//! Connector setup honours the configuration ([`Skarn::output_config`]): disabled outputs are
+//! remembered in [`Device::disabled_outputs`] instead of being initialised, the mode, position,
+//! scale and transform come from the config, and the HDR capabilities (EDID, connector
+//! properties, FP16 plane and render support) are probed so `hdr = "on" | "auto"` can be applied.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use smithay::{
     backend::{
@@ -22,16 +30,18 @@ use smithay::{
     output::{Mode as WlMode, Output, PhysicalProperties, Scale},
     reexports::{
         calloop::RegistrationToken,
-        drm::control::{connector, crtc, ModeTypeFlags},
+        drm::control::{connector, crtc, Device as ControlDevice, ModeTypeFlags},
         rustix::fs::OFlags,
         wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags,
     },
-    utils::{DeviceFd, Transform},
+    utils::{DeviceFd, Logical, Point, Transform},
     wayland::dmabuf::DmabufFeedbackBuilder,
 };
 use tracing::{debug, error, info, warn};
 
 use super::{
+    apply::{output_name, parse_transform, select_mode},
+    hdr::{is_fp16, ColorChangeReason, ConnectorColorProps, OutputColor},
     render_elements::SkarnRenderElement,
     scanner::{self, DrmScanEvent, DrmScanner},
     surface::{log_swapchain_format, SkarnDrmOutputManager, SurfaceData, SurfaceDmabufFeedback},
@@ -79,6 +89,8 @@ pub struct Device {
     pub dmabuf_formats: FormatSet,
     /// Token of the DRM event source in the event loop.
     pub registration_token: RegistrationToken,
+    /// Connected connectors whose output is disabled by the configuration (`enabled = false`).
+    pub disabled_outputs: HashSet<connector::Handle>,
 }
 
 /// Errors while adding a GPU.
@@ -230,6 +242,7 @@ impl Skarn {
                 scanner: DrmScanner::new(),
                 dmabuf_formats,
                 registration_token,
+                disabled_outputs: HashSet::new(),
             },
         );
 
@@ -288,31 +301,46 @@ impl Skarn {
         self.fixup_window_positions();
     }
 
-    fn connector_connected(&mut self, node: DrmNode, connector: connector::Info, crtc: crtc::Handle) {
+    /// Creates the output for a connected connector, honouring the configuration for that
+    /// output name (or `"*"`): a disabled output is only remembered, otherwise the configured
+    /// mode, position, scale, transform and HDR mode are applied.
+    pub(crate) fn connector_connected(&mut self, node: DrmNode, connector: connector::Info, crtc: crtc::Handle) {
+        let output_name = output_name(&connector);
+        let config = self.output_config(&output_name);
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;
         };
-        let output_name = format!("{}-{}", connector.interface().as_str(), connector.interface_id());
+        if !config.enabled {
+            info!(?crtc, "connector {output_name} is disabled by the configuration");
+            device.disabled_outputs.insert(connector.handle());
+            return;
+        }
+        device.disabled_outputs.remove(&connector.handle());
         info!(?crtc, "setting up connector {output_name}");
 
-        let mode_index = connector
-            .modes()
-            .iter()
-            .position(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
-            .unwrap_or(0);
-        let Some(drm_mode) = connector.modes().get(mode_index).copied() else {
+        let Some(drm_mode) = select_mode(connector.modes(), config.mode.as_deref(), &output_name) else {
             warn!(output = output_name, "connector has no modes");
             return;
         };
         let wl_mode = WlMode::from(drm_mode);
+        let preferred_mode = connector
+            .modes()
+            .iter()
+            .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
+            .map(|mode| WlMode::from(*mode))
+            .unwrap_or(wl_mode);
 
-        let (make, model, mut planes) = {
+        let (make, model, edid_primaries, hdr_capabilities, connector_props, mut planes) = {
             let drm_device = device.drm_output_manager.device();
             let edid = scanner::connector_edid(drm_device, connector.handle())
                 .and_then(|blob| scanner::parse_edid(&blob));
             let (make, model) = edid
+                .as_ref()
                 .map(|edid| (edid.make(), edid.model()))
                 .unwrap_or_else(|| ("Unknown".to_owned(), "Unknown".to_owned()));
+            let primaries = edid.as_ref().and_then(|edid| edid.primaries);
+            let hdr = edid.as_ref().map(|edid| edid.hdr).unwrap_or_default();
+            let props = ConnectorColorProps::query(drm_device, connector.handle());
             let planes = match drm_device.planes(&crtc) {
                 Ok(planes) => planes,
                 Err(err) => {
@@ -320,7 +348,7 @@ impl Skarn {
                     return;
                 }
             };
-            (make, model, planes)
+            (make, model, primaries, hdr, props, planes)
         };
         if self.backend.options.no_overlay_planes {
             planes.overlay.clear();
@@ -332,6 +360,15 @@ impl Skarn {
             overlay = planes.overlay.len(),
             "planes available to the compositor"
         );
+        let fp16_plane = planes
+            .primary
+            .iter()
+            .any(|plane| plane.formats.iter().any(|format| is_fp16(format.code)));
+        let fp16_render = device
+            .renderer
+            .render_formats()
+            .iter()
+            .any(|format| is_fp16(format.code) && format.modifier != Modifier::Invalid);
 
         let (phys_w, phys_h) = connector.size().unwrap_or((0, 0));
         let output = Output::new(
@@ -344,18 +381,46 @@ impl Skarn {
             },
         );
         let global = output.create_global::<Skarn>(&self.display_handle);
-        // Place the new output right of the existing ones.
-        let x = self
-            .space
-            .outputs()
-            .filter_map(|o| self.space.output_geometry(o))
-            .fold(0, |acc, geometry| acc.max(geometry.loc.x + geometry.size.w));
-        let position = (x, 0).into();
-        output.set_preferred(wl_mode);
+        // The configured position, else right of the existing outputs.
+        let position: Point<i32, Logical> = match config.position {
+            Some([x, y]) => (x, y).into(),
+            None => {
+                let x = self
+                    .space
+                    .outputs()
+                    .filter_map(|o| self.space.output_geometry(o))
+                    .fold(0, |acc, geometry| acc.max(geometry.loc.x + geometry.size.w));
+                (x, 0).into()
+            }
+        };
+        let scale = match config.scale {
+            Some(scale) if scale >= 1 => scale,
+            Some(scale) => {
+                warn!(output = output_name, scale, "invalid scale, using 1");
+                1
+            }
+            None => 1,
+        };
+        let transform = match config.transform.as_deref() {
+            None => Transform::Normal,
+            Some(name) => parse_transform(name).unwrap_or_else(|| {
+                warn!(output = output_name, transform = name, "unknown transform, using normal");
+                Transform::Normal
+            }),
+        };
+        output.set_preferred(preferred_mode);
+        let mut known_modes: Vec<WlMode> = Vec::new();
+        for mode in connector.modes() {
+            let mode = WlMode::from(*mode);
+            if !known_modes.contains(&mode) {
+                output.add_mode(mode);
+                known_modes.push(mode);
+            }
+        }
         output.change_current_state(
             Some(wl_mode),
-            Some(Transform::Normal),
-            Some(Scale::Integer(1)),
+            Some(transform),
+            Some(Scale::Integer(scale)),
             Some(position),
         );
         self.space.map_output(&output, position);
@@ -381,6 +446,7 @@ impl Skarn {
             }
         };
         log_swapchain_format(&output_name, &drm_output);
+        let sdr_format = drm_output.format();
 
         let dmabuf_feedback = drm_output.with_compositor(|compositor| {
             surface_dmabuf_feedback(device.render_node, &device.dmabuf_formats, compositor.surface())
@@ -391,14 +457,30 @@ impl Skarn {
         } else {
             FrameFlags::empty()
         };
+        let mut color = OutputColor::new(
+            &config,
+            hdr_capabilities,
+            edid_primaries,
+            connector_props,
+            fp16_plane,
+            fp16_render,
+            sdr_format,
+            self.backend.options.disable_hdr,
+        );
+        // A previous DRM master may have left HDR properties on the connector: check them once
+        // the first frame is on screen.
+        color.reapply = color.props.is_some();
+        info!(output = output_name, "HDR capabilities: {}", color.describe_capabilities());
         let surface = SurfaceData::new(
             output.clone(),
+            connector.handle(),
             self.display_handle.clone(),
             global,
             drm_output,
             dmabuf_feedback,
             self.backend.options.disable_direct_scanout,
             extra_frame_flags,
+            color,
         );
         device.surfaces.insert(crtc, surface);
         info!(
@@ -406,38 +488,85 @@ impl Skarn {
             width = wl_mode.size.w,
             height = wl_mode.size.h,
             refresh_mhz = wl_mode.refresh,
+            scale,
+            ?transform,
+            ?position,
+            hdr = ?config.hdr,
             "output enabled"
         );
 
+        let desired = device
+            .surfaces
+            .get(&crtc)
+            .map(|surface| (surface.color.desired_state(), surface.color.state));
+        if let Some((desired, current)) = desired {
+            if desired != current {
+                self.request_color_state(node, crtc, desired, ColorChangeReason::Hotplug);
+            }
+        }
         self.schedule_repaint_output(&output);
     }
 
-    fn connector_disconnected(&mut self, node: DrmNode, connector: connector::Info, crtc: crtc::Handle) {
+    /// Tears the output of an unplugged connector down.
+    pub(crate) fn connector_disconnected(&mut self, node: DrmNode, connector: connector::Info, crtc: crtc::Handle) {
+        let output_name = output_name(&connector);
+        info!(?crtc, "connector {output_name} disconnected");
+        if let Some(device) = self.backend.devices.get_mut(&node) {
+            device.disabled_outputs.remove(&connector.handle());
+        }
+        self.remove_output(node, crtc);
+        self.after_output_removed(node);
+    }
+
+    /// Tears the output of `connector` down because the configuration disabled it; the
+    /// connector stays known so `enabled = true` can bring it back through
+    /// [`Skarn::connector_connected`].
+    pub(crate) fn disable_output(&mut self, node: DrmNode, connector: &connector::Info, crtc: crtc::Handle) {
+        let output_name = output_name(connector);
+        info!(?crtc, "output {output_name} disabled by the configuration");
+        if let Some(device) = self.backend.devices.get_mut(&node) {
+            device.disabled_outputs.insert(connector.handle());
+        }
+        self.remove_output(node, crtc);
+        self.after_output_removed(node);
+    }
+
+    /// Drops the surface of `crtc` (timers, HDR metadata blob, output mapping and global).
+    fn remove_output(&mut self, node: DrmNode, crtc: crtc::Handle) {
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;
         };
-        let output_name = format!("{}-{}", connector.interface().as_str(), connector.interface_id());
-        info!(?crtc, "connector {output_name} disconnected");
-
+        let device_fd = device.drm_output_manager.device().device_fd().clone();
         if let Some(mut surface) = device.surfaces.remove(&crtc) {
             let timers = surface.take_timers();
             let output = surface.output.clone();
+            if let Some(blob) = surface.color.blob.take() {
+                if let Err(err) = device_fd.destroy_property_blob(blob) {
+                    debug!(output = output.name(), "failed to destroy the HDR metadata blob: {err}");
+                }
+            }
             drop(surface);
             for token in timers {
                 self.handle.remove(token);
             }
             self.space.unmap_output(&output);
         }
+    }
 
-        // Other outputs may have fallen back to implicit modifiers to satisfy bandwidth limits.
-        if let Err(err) = device
-            .drm_output_manager
-            .try_to_restore_modifiers::<VulkanRenderer, SkarnRenderElement>(
-                &mut device.renderer,
-                &DrmOutputRenderElements::default(),
-            )
-        {
-            debug!("failed to restore explicit modifiers: {err}");
+    /// Bookkeeping after an output went away: explicit modifiers for the remaining outputs,
+    /// the pointer position and a repaint.
+    fn after_output_removed(&mut self, node: DrmNode) {
+        if let Some(device) = self.backend.devices.get_mut(&node) {
+            // Other outputs may have fallen back to implicit modifiers to satisfy bandwidth limits.
+            if let Err(err) = device
+                .drm_output_manager
+                .try_to_restore_modifiers::<VulkanRenderer, SkarnRenderElement>(
+                    &mut device.renderer,
+                    &DrmOutputRenderElements::default(),
+                )
+            {
+                debug!("failed to restore explicit modifiers: {err}");
+            }
         }
 
         let pointer_location = self.clamp_to_outputs(self.pointer.current_location());

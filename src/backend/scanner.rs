@@ -7,12 +7,16 @@
 //! * [`SimpleCrtcMapper`] assigns one CRTC to every connected connector, restoring the mapping
 //!   a previous DRM master (the TTY, a display manager) left behind whenever possible.
 //! * [`DrmScanner`] combines both and yields [`DrmScanEvent`]s, disconnects first.
-//! * [`parse_edid`] extracts the manufacturer, the product code and the monitor name from an
-//!   EDID blob so outputs can be given a meaningful make/model without a parser dependency.
+//! * [`parse_edid`] extracts the manufacturer, the product code, the monitor name, the display
+//!   chromaticities and the HDR capabilities (CTA-861 HDR static metadata and colorimetry data
+//!   blocks) from an EDID blob so outputs can be given a meaningful make/model and an HDR mode
+//!   without a parser dependency.
 
 use std::collections::HashMap;
 
 use smithay::reexports::drm::control::{connector, crtc, Device as ControlDevice};
+
+use crate::color::{Chromaticity, Primaries};
 
 /// Tracks connector states across scans.
 #[derive(Debug, Default)]
@@ -325,8 +329,38 @@ pub fn connector_edid(device: &impl ControlDevice, connector: connector::Handle)
     None
 }
 
+/// HDR capabilities advertised by the CTA-861 extension block of an EDID.
+///
+/// `pq`, `hlg` and `bt2020_rgb` come from the HDR static metadata data block (extended tag 6)
+/// and the colorimetry data block (extended tag 5). The luminances are the "desired content"
+/// values of the HDR static metadata block, decoded with the CTA-861.3 formulas
+/// (`max = 50 * 2^(v/32)`, `min = max * (v/255)^2 / 100`), in cd/m²; `None` when the display
+/// does not indicate them.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HdrCapabilities {
+    /// SMPTE ST 2084 (PQ) EOTF supported.
+    pub pq: bool,
+    /// ITU-R BT.2100 hybrid log-gamma EOTF supported.
+    pub hlg: bool,
+    /// BT.2020 RGB colorimetry supported.
+    pub bt2020_rgb: bool,
+    /// Desired content maximum luminance, cd/m².
+    pub max_luminance: Option<f32>,
+    /// Desired content maximum frame-average luminance, cd/m².
+    pub max_fall: Option<f32>,
+    /// Desired content minimum luminance, cd/m².
+    pub min_luminance: Option<f32>,
+}
+
+impl HdrCapabilities {
+    /// Whether the display can be driven in PQ / BT.2020 RGB mode.
+    pub fn supports_pq_bt2020(&self) -> bool {
+        self.pq && self.bt2020_rgb
+    }
+}
+
 /// The parts of an EDID skarn cares about.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EdidInfo {
     /// Three-letter PNP manufacturer id (e.g. `DEL`).
     pub manufacturer: String,
@@ -334,6 +368,11 @@ pub struct EdidInfo {
     pub product_code: u16,
     /// Monitor name from the `0xFC` display descriptor.
     pub name: Option<String>,
+    /// Display chromaticities (red, green, blue and white point) from the base block, when
+    /// they are plausible.
+    pub primaries: Option<Primaries>,
+    /// HDR capabilities from the CTA-861 extension (all `false`/`None` without one).
+    pub hdr: HdrCapabilities,
 }
 
 impl EdidInfo {
@@ -419,7 +458,129 @@ pub fn parse_edid(data: &[u8]) -> Option<EdidInfo> {
         manufacturer,
         product_code,
         name,
+        primaries: parse_chromaticity(data),
+        hdr: parse_cta_extensions(data),
     })
+}
+
+/// Decodes the colour characteristics of the base block (bytes 25-34): 10-bit CIE 1931 xy
+/// coordinates in units of 1/1024. Returns `None` when any coordinate is zero or out of range
+/// (uninitialised or garbage EDIDs).
+fn parse_chromaticity(data: &[u8]) -> Option<Primaries> {
+    let low_rg = data[25];
+    let low_bw = data[26];
+    let coordinate = |high: u8, low: u8| -> f32 { (((high as u16) << 2) | (low & 0x03) as u16) as f32 / 1024.0 };
+    let values = [
+        coordinate(data[27], low_rg >> 6),
+        coordinate(data[28], low_rg >> 4),
+        coordinate(data[29], low_rg >> 2),
+        coordinate(data[30], low_rg),
+        coordinate(data[31], low_bw >> 6),
+        coordinate(data[32], low_bw >> 4),
+        coordinate(data[33], low_bw >> 2),
+        coordinate(data[34], low_bw),
+    ];
+    if values.iter().any(|value| *value <= 0.0 || *value >= 1.0) {
+        return None;
+    }
+    Some(Primaries {
+        red: Chromaticity::new(values[0], values[1]),
+        green: Chromaticity::new(values[2], values[3]),
+        blue: Chromaticity::new(values[4], values[5]),
+        white: Chromaticity::new(values[6], values[7]),
+    })
+}
+
+/// CTA-861 extension block tag.
+const CTA_EXTENSION_TAG: u8 = 0x02;
+/// Data block tag of the "use extended tag" blocks.
+const CTA_TAG_EXTENDED: u8 = 7;
+/// Extended tag of the colorimetry data block.
+const CTA_EXT_TAG_COLORIMETRY: u8 = 5;
+/// Extended tag of the HDR static metadata data block.
+const CTA_EXT_TAG_HDR_STATIC_METADATA: u8 = 6;
+
+/// Walks the CTA-861 extension blocks and collects the HDR capabilities.
+fn parse_cta_extensions(data: &[u8]) -> HdrCapabilities {
+    let mut caps = HdrCapabilities::default();
+    let extensions = data[126] as usize;
+    for index in 1..=extensions {
+        let Some(block) = data.get(index * 128..(index + 1) * 128) else {
+            break;
+        };
+        // Data blocks exist from revision 3 on; byte 2 is the offset of the first detailed
+        // timing descriptor, which ends the data block collection (4 = no data blocks).
+        if block[0] != CTA_EXTENSION_TAG || block[1] < 3 {
+            continue;
+        }
+        let end = (block[2] as usize).min(128);
+        if end < 4 {
+            continue;
+        }
+        parse_cta_data_blocks(&block[4..end], &mut caps);
+    }
+    caps
+}
+
+/// Parses a CTA-861 data block collection.
+fn parse_cta_data_blocks(collection: &[u8], caps: &mut HdrCapabilities) {
+    let mut offset = 0;
+    while offset < collection.len() {
+        let header = collection[offset];
+        let tag = header >> 5;
+        let length = (header & 0x1F) as usize;
+        let Some(payload) = collection.get(offset + 1..offset + 1 + length) else {
+            break;
+        };
+        if tag == CTA_TAG_EXTENDED {
+            if let Some((&extended_tag, body)) = payload.split_first() {
+                match extended_tag {
+                    CTA_EXT_TAG_COLORIMETRY => parse_colorimetry_block(body, caps),
+                    CTA_EXT_TAG_HDR_STATIC_METADATA => parse_hdr_static_metadata_block(body, caps),
+                    _ => {}
+                }
+            }
+        }
+        offset += 1 + length;
+    }
+}
+
+/// Colorimetry data block (CTA-861-G 7.5.5): byte 1 bit 7 is BT2020RGB.
+fn parse_colorimetry_block(body: &[u8], caps: &mut HdrCapabilities) {
+    if let Some(flags) = body.first() {
+        caps.bt2020_rgb = flags & 0x80 != 0;
+    }
+}
+
+/// HDR static metadata data block (CTA-861-G 7.5.13): EOTF support flags, static metadata
+/// descriptor support and optional desired content luminances.
+fn parse_hdr_static_metadata_block(body: &[u8], caps: &mut HdrCapabilities) {
+    let Some(&eotf) = body.first() else {
+        return;
+    };
+    caps.pq = eotf & 0x04 != 0;
+    caps.hlg = eotf & 0x08 != 0;
+    // body[1] is the static metadata descriptor support (bit 0 = type 1); the luminance bytes
+    // are optional and 0 means "not indicated".
+    caps.max_luminance = body.get(2).copied().and_then(cta_max_luminance);
+    caps.max_fall = body.get(3).copied().and_then(cta_max_luminance);
+    caps.min_luminance = body
+        .get(4)
+        .copied()
+        .filter(|value| *value != 0)
+        .zip(caps.max_luminance)
+        .map(|(value, max)| cta_min_luminance(value, max));
+}
+
+/// CTA-861.3 desired content max luminance: `50 * 2^(v/32)` cd/m² (0 = not indicated).
+pub fn cta_max_luminance(value: u8) -> Option<f32> {
+    (value != 0).then(|| 50.0 * 2f32.powf(value as f32 / 32.0))
+}
+
+/// CTA-861.3 desired content min luminance: `max * (v/255)^2 / 100` cd/m².
+pub fn cta_min_luminance(value: u8, max_luminance: f32) -> f32 {
+    let ratio = value as f32 / 255.0;
+    max_luminance * ratio * ratio / 100.0
 }
 
 #[cfg(test)]
@@ -483,6 +644,106 @@ mod tests {
         let mut edid = edid_with(0x10AC, 1, None);
         edid.truncate(100);
         assert!(parse_edid(&edid).is_none());
+    }
+
+    /// Appends a CTA-861 extension block (revision 3) holding `data_blocks` to `edid`.
+    fn with_cta_extension(mut edid: Vec<u8>, data_blocks: &[u8]) -> Vec<u8> {
+        edid[126] += 1;
+        let mut block = vec![0u8; 128];
+        block[0] = 0x02;
+        block[1] = 0x03;
+        block[2] = (4 + data_blocks.len()) as u8;
+        block[4..4 + data_blocks.len()].copy_from_slice(data_blocks);
+        edid.extend_from_slice(&block);
+        edid
+    }
+
+    #[test]
+    fn base_block_without_extension_has_no_hdr() {
+        let edid = edid_with(0x10AC, 1, None);
+        let info = parse_edid(&edid).expect("valid edid");
+        assert_eq!(info.hdr, HdrCapabilities::default());
+        assert!(!info.hdr.supports_pq_bt2020());
+        // All-zero chromaticities are rejected.
+        assert_eq!(info.primaries, None);
+    }
+
+    #[test]
+    fn parses_hdr_static_metadata_and_colorimetry_blocks() {
+        // A vendor-specific block first (tag 3, 5 bytes) to make sure unrelated blocks are
+        // skipped, then colorimetry (ext tag 5) with BT2020RGB, then HDR static metadata
+        // (ext tag 6) with PQ + traditional SDR, type 1 metadata, max 139, fall 77, min 1.
+        let blocks = [
+            0x65, 0x03, 0x0C, 0x00, 0x10, 0x00, // vendor block, ignored
+            0xE3, 0x05, 0x80, 0x00, // colorimetry: BT2020RGB
+            0xE6, 0x06, 0x05, 0x01, 139, 77, 1, // HDR static metadata
+        ];
+        let edid = with_cta_extension(edid_with(0x10AC, 1, None), &blocks);
+        let info = parse_edid(&edid).expect("valid edid");
+        let hdr = info.hdr;
+        assert!(hdr.pq);
+        assert!(!hdr.hlg);
+        assert!(hdr.bt2020_rgb);
+        assert!(hdr.supports_pq_bt2020());
+        let max = hdr.max_luminance.expect("max luminance");
+        assert!((max - 1015.0).abs() < 15.0, "max luminance {max}");
+        let fall = hdr.max_fall.expect("max fall");
+        assert!((fall - 265.0).abs() < 5.0, "max fall {fall}");
+        let min = hdr.min_luminance.expect("min luminance");
+        assert!((min - 0.000156).abs() < 0.00002, "min luminance {min}");
+    }
+
+    #[test]
+    fn luminance_bytes_of_zero_mean_unknown() {
+        let blocks = [0xE6, 0x06, 0x0C, 0x01, 0, 0, 0];
+        let edid = with_cta_extension(edid_with(0x10AC, 1, None), &blocks);
+        let hdr = parse_edid(&edid).expect("valid edid").hdr;
+        assert!(hdr.pq);
+        assert!(hdr.hlg);
+        assert_eq!(hdr.max_luminance, None);
+        assert_eq!(hdr.max_fall, None);
+        assert_eq!(hdr.min_luminance, None);
+        // A short block (only the EOTF byte) is fine too.
+        let edid = with_cta_extension(edid_with(0x10AC, 1, None), &[0xE2, 0x06, 0x04]);
+        let hdr = parse_edid(&edid).expect("valid edid").hdr;
+        assert!(hdr.pq);
+        assert_eq!(hdr.max_luminance, None);
+    }
+
+    #[test]
+    fn truncated_data_block_is_ignored() {
+        // Header claims 6 bytes but only 2 follow (the DTD offset cuts it off).
+        let edid = with_cta_extension(edid_with(0x10AC, 1, None), &[0xE6, 0x06, 0x04]);
+        let hdr = parse_edid(&edid).expect("valid edid").hdr;
+        assert_eq!(hdr, HdrCapabilities::default());
+    }
+
+    #[test]
+    fn decodes_chromaticity() {
+        let mut edid = edid_with(0x10AC, 1, None);
+        // sRGB primaries: R (0.640, 0.330) G (0.300, 0.600) B (0.150, 0.060) W (0.3127, 0.3290).
+        let encode = |value: f32| -> u16 { (value * 1024.0).round() as u16 };
+        let coords = [0.640f32, 0.330, 0.300, 0.600, 0.150, 0.060, 0.3127, 0.3290].map(encode);
+        edid[25] = (((coords[0] & 3) << 6) | ((coords[1] & 3) << 4) | ((coords[2] & 3) << 2) | (coords[3] & 3)) as u8;
+        edid[26] = (((coords[4] & 3) << 6) | ((coords[5] & 3) << 4) | ((coords[6] & 3) << 2) | (coords[7] & 3)) as u8;
+        for (index, coord) in coords.iter().enumerate() {
+            edid[27 + index] = (coord >> 2) as u8;
+        }
+        let primaries = parse_edid(&edid).expect("valid edid").primaries.expect("chromaticity");
+        assert!((primaries.red.x - 0.640).abs() < 0.001);
+        assert!((primaries.green.y - 0.600).abs() < 0.001);
+        assert!((primaries.blue.x - 0.150).abs() < 0.001);
+        assert!((primaries.white.x - 0.3127).abs() < 0.001);
+        assert!((primaries.white.y - 0.3290).abs() < 0.001);
+    }
+
+    #[test]
+    fn cta_luminance_formulas() {
+        assert_eq!(cta_max_luminance(0), None);
+        assert!((cta_max_luminance(0).unwrap_or(0.0)).abs() < f32::EPSILON);
+        assert!((cta_max_luminance(32).expect("value") - 100.0).abs() < 0.01);
+        assert!((cta_max_luminance(96).expect("value") - 400.0).abs() < 0.01);
+        assert!((cta_min_luminance(255, 400.0) - 4.0).abs() < 0.001);
     }
 
     #[test]
