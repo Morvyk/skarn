@@ -683,7 +683,7 @@ impl Skarn {
                 surface.color.fullscreen_content = outcome.content.fullscreen;
                 self.post_repaint(&output, frame_target, dmabuf_feedback, &outcome.states);
                 for surface in &outcome.output_changed_surfaces {
-                    self.color_management.surface_output_changed(surface);
+                    crate::color::protocol::ColorManagementState::surface_output_changed(self, surface);
                 }
                 trace!(output = output.name(), elapsed = ?started.elapsed(), rendered = outcome.rendered, "rendered");
 

@@ -868,7 +868,7 @@ impl Skarn {
                 .unwrap_or_default()
         );
         // 4. Everyone else.
-        self.color_management.output_changed(&output, &target);
+        crate::color::protocol::ColorManagementState::output_changed(self, &output, &target);
         self.schedule_repaint_output(&output);
         true
     }
