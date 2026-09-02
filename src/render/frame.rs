@@ -62,8 +62,10 @@ pub(super) unsafe fn cmd_image_barrier(device: &ash::Device, cb: vk::CommandBuff
 
 /// Acquire barrier for a client dma-buf about to be sampled (foreign -> ours, ends in `GENERAL`).
 ///
-/// The image is created in `PREINITIALIZED` so its content survives the first transition
-/// (`first_use`); afterwards it lives in `GENERAL` between frames.
+/// The first acquire (`first_use`) transitions out of the image's initial `UNDEFINED` layout;
+/// with the foreign queue family as source the driver keeps the externally written content.
+/// Afterwards the image lives in `GENERAL` between frames, so the old layout must be `GENERAL`
+/// (VUID-VkImageMemoryBarrier2-oldLayout-01197).
 pub(super) fn texture_acquire_barrier(
     image: vk::Image,
     queue_family: u32,
@@ -72,7 +74,7 @@ pub(super) fn texture_acquire_barrier(
     image_barrier(
         image,
         if first_use {
-            vk::ImageLayout::PREINITIALIZED
+            vk::ImageLayout::UNDEFINED
         } else {
             vk::ImageLayout::GENERAL
         },
@@ -168,11 +170,13 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             height: target.dmabuf.height(),
         };
 
-        // Acquire the target from the foreign queue family. The first time the content is
-        // unknown to the compositor (buffer age 0), afterwards it must be preserved.
+        // Acquire the target from the foreign queue family. The first acquire transitions out
+        // of the initial `UNDEFINED` layout (DrmCompositor treats a never-rendered buffer as
+        // age 0 and redraws it fully anyway); afterwards the content must be preserved, so the
+        // old layout is the `GENERAL` the release barrier left it in.
         let first_use = target.image.first_use.swap(false, Ordering::AcqRel);
         let old_layout = if first_use {
-            vk::ImageLayout::PREINITIALIZED
+            vk::ImageLayout::UNDEFINED
         } else {
             vk::ImageLayout::GENERAL
         };

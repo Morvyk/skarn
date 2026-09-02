@@ -93,7 +93,7 @@ impl TextureMapping for VulkanTextureMapping {
 /// Where a readback copies from.
 enum CopySource {
     /// A dma-buf (texture or target) owned by the foreign queue family in `GENERAL`
-    /// (`PREINITIALIZED` when it has never been acquired before).
+    /// (`UNDEFINED` when it has never been acquired before).
     Foreign { first_use: bool },
     /// An uploaded texture in `SHADER_READ_ONLY_OPTIMAL`.
     Uploaded,
@@ -264,17 +264,21 @@ impl ExportMem for VulkanRenderer {
         region: Rectangle<i32, BufferCoord>,
         format: Fourcc,
     ) -> Result<VulkanTextureMapping, VulkanError> {
-        // The first acquire transitions out of `PREINITIALIZED`; after this read-back a later
-        // `render()` must start from `GENERAL`.
-        let first_use = target.image.first_use.swap(false, Ordering::AcqRel);
-        self.copy_image_region(
+        // The copy's acquire barrier performs the image's first layout transition; only once
+        // it was actually recorded and submitted may later acquires start from `GENERAL`.
+        let first_use = target.image.first_use.load(Ordering::Acquire);
+        let result = self.copy_image_region(
             target.image.image,
             target.image.size,
             target.image.vk_format,
             CopySource::Foreign { first_use },
             region,
             format,
-        )
+        );
+        if result.is_ok() {
+            target.image.first_use.store(false, Ordering::Release);
+        }
+        result
     }
 
     fn copy_texture(
@@ -285,7 +289,7 @@ impl ExportMem for VulkanRenderer {
     ) -> Result<VulkanTextureMapping, VulkanError> {
         let source = match texture.0.kind {
             TextureKind::Dmabuf => CopySource::Foreign {
-                first_use: texture.0.first_use.swap(false, Ordering::AcqRel),
+                first_use: texture.0.first_use.load(Ordering::Acquire),
             },
             TextureKind::Uploaded => {
                 if !texture.is_initialized() {
@@ -294,14 +298,18 @@ impl ExportMem for VulkanRenderer {
                 CopySource::Uploaded
             }
         };
-        self.copy_image_region(
+        let result = self.copy_image_region(
             texture.0.image,
             texture.0.size,
             texture.0.vk_format,
             source,
             region,
             format,
-        )
+        );
+        if result.is_ok() && texture.0.kind == TextureKind::Dmabuf {
+            texture.0.first_use.store(false, Ordering::Release);
+        }
+        result
     }
 
     fn can_read_texture(&mut self, _texture: &VulkanTexture) -> Result<bool, VulkanError> {

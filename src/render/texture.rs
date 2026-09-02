@@ -100,8 +100,9 @@ pub struct TextureInner {
     /// Uploaded textures: whether the first upload (and thus the layout transition out of
     /// `UNDEFINED`) has been recorded.
     pub(super) initialized: AtomicBool,
-    /// Dma-buf textures: `true` until the first acquire barrier, which transitions out of
-    /// `PREINITIALIZED`; later acquires start from `GENERAL`.
+    /// Dma-buf textures: `true` until the first acquire barrier, which transitions out of the
+    /// initial `UNDEFINED` layout (content-preserving for a foreign-queue acquire); later
+    /// acquires start from `GENERAL`.
     pub(super) first_use: AtomicBool,
 }
 
@@ -189,9 +190,10 @@ pub struct TargetImage {
     pub(super) vk_format: vk::Format,
     pub(super) fourcc: Fourcc,
     pub(super) size: Size<i32, BufferCoord>,
-    /// `true` until the first frame rendered into it. The first acquire may use
-    /// `UNDEFINED` (the content is unknown to DrmCompositor anyway: buffer age 0); later frames
-    /// preserve the content through `GENERAL`.
+    /// `true` until the first acquire barrier, which transitions out of the image's initial
+    /// `UNDEFINED` layout (DrmCompositor redraws a never-rendered buffer fully: age 0); later
+    /// acquires start from the `GENERAL` layout the release barrier leaves behind, so the
+    /// content survives between frames.
     pub(super) first_use: AtomicBool,
 }
 

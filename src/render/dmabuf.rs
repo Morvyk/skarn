@@ -101,9 +101,11 @@ pub fn import_dmabuf(
         .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
         .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
-        // `PREINITIALIZED`: the memory already holds pixels written by someone else (a client or
-        // KMS). The first acquire barrier transitions out of it without discarding them.
-        .initial_layout(vk::ImageLayout::PREINITIALIZED)
+        // Images created with external memory info must start in `UNDEFINED`
+        // (VUID-VkImageCreateInfo-pNext-01443). The first acquire barrier transitions out of
+        // `UNDEFINED` with the foreign queue family as source, which drivers treat as "written
+        // externally, keep the content"; every later acquire starts from `GENERAL`.
+        .initial_layout(vk::ImageLayout::UNDEFINED)
         .push_next(&mut modifier_info)
         .push_next(&mut external_info);
 

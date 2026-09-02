@@ -527,6 +527,14 @@ impl Skarn {
         {
             self.cursor_status = smithay::input::pointer::CursorImageStatus::default_named();
         }
+        // Likewise a drag icon whose surface died must not be walked by pre/post_repaint.
+        if self
+            .dnd_icon
+            .as_ref()
+            .is_some_and(|icon| !smithay::utils::IsAlive::alive(&icon.surface))
+        {
+            self.dnd_icon = None;
+        }
 
         let next_commit_deadline = self.pre_repaint(&output, frame_target);
         let now = self.clock.now();

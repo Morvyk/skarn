@@ -234,7 +234,11 @@ impl Skarn {
                 for window in self.space.elements() {
                     window.set_activated(false);
                     if let Some(toplevel) = window.toplevel() {
-                        toplevel.send_pending_configure();
+                        // Not-yet-committed toplevels get their initial configure (which
+                        // carries the deactivated state) from the commit handler.
+                        if toplevel.is_initial_configure_sent() {
+                            toplevel.send_pending_configure();
+                        }
                     }
                 }
                 keyboard.set_focus(self, None, serial);
