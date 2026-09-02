@@ -1,0 +1,1274 @@
+//! HDR output modes: the per-output colour bookkeeping ([`OutputColor`]) and the KMS side of
+//! switching an output between SDR and HDR.
+//!
+//! Switching an output (see `docs/HDR.md`, "Output modes"):
+//!
+//! 1. [`Skarn::request_color_state`] records the wanted [`OutputColorState`]. If a page flip is
+//!    in flight the request is parked in [`OutputColor::pending`] and applied by the vblank
+//!    handler right after `frame_submitted`; otherwise it is applied at once.
+//! 2. [`Skarn::apply_color_state`] changes the swapchain format through
+//!    `DrmCompositor::set_format` (`ABGR16161616F` for HDR, falling back to `XBGR16161616F`
+//!    and then `ABGR2101010`; the format chosen at initialisation for SDR), commits the
+//!    connector properties `Colorspace` and `HDR_OUTPUT_METADATA` with a blocking atomic commit
+//!    that allows a modeset, resets the compositor's buffers and state so the next frame is a
+//!    full one, and tells the colour-management protocol about the change. A failure of the
+//!    connector commit reverts the swapchain format; a failed target is remembered so the
+//!    content-driven paths do not retry it every frame.
+//! 3. [`Skarn::reapply_output_color`] restores the connector properties after the session was
+//!    re-activated (another DRM master may have changed them); `OutputColor::reapply` does the
+//!    same after a device reset, once a frame has been presented again.
+//!
+//! `hdr = "auto"` is driven by [`Skarn::update_auto_hdr`], called after every render with the
+//! knowledge whether an HDR surface was visible: HDR is requested as soon as one is, SDR is
+//! requested by a timer [`OutputConfig::auto_hdr_timeout`] seconds after the last one went away.
+//!
+//! The `HDR_OUTPUT_METADATA` blob mirrors `struct hdr_output_metadata` from `<linux/hdmi.h>`
+//! (32 bytes: a `u32` descriptor type followed by the 26-byte `hdr_metadata_infoframe` and two
+//! padding bytes); [`HdrOutputMetadata`] documents the layout and [`HdrOutputMetadata::to_blob`]
+//! serialises it byte by byte so no padding is ever uninitialised.
+
+use std::{fmt, io, time::Duration};
+
+use smithay::{
+    backend::{
+        allocator::{format::FormatSet, Fourcc, Modifier},
+        drm::{DrmDeviceFd, DrmNode},
+    },
+    reexports::{
+        calloop::{
+            timer::{TimeoutAction, Timer},
+            RegistrationToken,
+        },
+        drm::control::{atomic::AtomicModeReq, connector, crtc, property, AtomicCommitFlags, Device as ControlDevice},
+    },
+};
+use tracing::{debug, error, info, warn};
+
+use super::scanner::HdrCapabilities;
+use crate::{
+    color::{ColorMode, ImageDescription, MasteringDisplay, OutputColorState, Primaries, SdrTransfer},
+    config::OutputConfig,
+    state::Skarn,
+};
+
+/// `HDMI_EOTF_SMPTE_ST2084` (`<linux/hdmi.h>`): the PQ EOTF.
+pub const HDMI_EOTF_SMPTE_ST2084: u8 = 2;
+/// `HDMI_STATIC_METADATA_TYPE1` (`<linux/hdmi.h>`): CTA-861.3 static metadata type 1.
+pub const HDMI_STATIC_METADATA_TYPE1: u32 = 0;
+/// `sizeof(struct hdr_metadata_infoframe)`.
+pub const HDR_METADATA_INFOFRAME_SIZE: usize = 26;
+/// `sizeof(struct hdr_output_metadata)`: the `u32` descriptor type, the infoframe and two
+/// bytes of tail padding (the struct is 4-byte aligned).
+pub const HDR_OUTPUT_METADATA_SIZE: usize = 32;
+
+/// Maximum luminance assumed when neither the EDID nor the configuration give one, cd/m².
+pub const DEFAULT_MAX_LUMINANCE: f32 = 1000.0;
+/// Minimum luminance assumed when neither the EDID nor the configuration give one, cd/m².
+pub const DEFAULT_MIN_LUMINANCE: f32 = 0.005;
+
+/// The serialised `HDR_OUTPUT_METADATA` blob.
+pub type HdrOutputMetadataBlob = [u8; HDR_OUTPUT_METADATA_SIZE];
+
+/// `struct hdr_metadata_infoframe` (`<linux/hdmi.h>` / `drm_mode.h`), CTA-861.3 static
+/// metadata type 1. Chromaticities are in units of 0.00002 (`0xC350` = 1.0), luminances in
+/// cd/m² except the minimum, which is in units of 0.0001 cd/m².
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HdrMetadataInfoframe {
+    /// `HDMI_EOTF_*`.
+    pub eotf: u8,
+    /// `HDMI_STATIC_METADATA_TYPE1`.
+    pub metadata_type: u8,
+    /// Mastering display primaries, `[x, y]` for red, green and blue.
+    pub display_primaries: [[u16; 2]; 3],
+    /// Mastering display white point `[x, y]`.
+    pub white_point: [u16; 2],
+    /// Maximum mastering display luminance, cd/m².
+    pub max_display_mastering_luminance: u16,
+    /// Minimum mastering display luminance, 0.0001 cd/m².
+    pub min_display_mastering_luminance: u16,
+    /// Maximum content light level, cd/m² (0 = unknown).
+    pub max_cll: u16,
+    /// Maximum frame-average light level, cd/m² (0 = unknown).
+    pub max_fall: u16,
+}
+
+/// `struct hdr_output_metadata`: what the `HDR_OUTPUT_METADATA` connector property blob holds.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HdrOutputMetadata {
+    /// `HDMI_STATIC_METADATA_TYPE1`.
+    pub metadata_type: u32,
+    /// The infoframe (the only member of the kernel's union).
+    pub hdmi_metadata_type1: HdrMetadataInfoframe,
+}
+
+// The layout was verified against the headers on the target machine (see the module docs).
+const _: () = assert!(std::mem::size_of::<HdrMetadataInfoframe>() == HDR_METADATA_INFOFRAME_SIZE);
+const _: () = assert!(std::mem::size_of::<HdrOutputMetadata>() == HDR_OUTPUT_METADATA_SIZE);
+const _: () = assert!(std::mem::offset_of!(HdrOutputMetadata, hdmi_metadata_type1) == 4);
+const _: () = assert!(std::mem::offset_of!(HdrMetadataInfoframe, display_primaries) == 2);
+const _: () = assert!(std::mem::offset_of!(HdrMetadataInfoframe, white_point) == 14);
+const _: () = assert!(std::mem::offset_of!(HdrMetadataInfoframe, max_display_mastering_luminance) == 18);
+const _: () = assert!(std::mem::offset_of!(HdrMetadataInfoframe, min_display_mastering_luminance) == 20);
+const _: () = assert!(std::mem::offset_of!(HdrMetadataInfoframe, max_cll) == 22);
+const _: () = assert!(std::mem::offset_of!(HdrMetadataInfoframe, max_fall) == 24);
+
+/// Encodes a CIE xy coordinate in units of 0.00002.
+fn encode_chromaticity(value: f32) -> u16 {
+    (value * 50_000.0).round().clamp(0.0, 50_000.0) as u16
+}
+
+/// Decodes a CIE xy coordinate from units of 0.00002.
+fn decode_chromaticity(value: u16) -> f32 {
+    value as f32 / 50_000.0
+}
+
+/// Encodes a luminance in cd/m² into an unsigned 16-bit field.
+fn encode_luminance(value: f32) -> u16 {
+    value.round().clamp(0.0, u16::MAX as f32) as u16
+}
+
+/// Encodes the minimum mastering luminance in units of 0.0001 cd/m².
+fn encode_min_luminance(value: f32) -> u16 {
+    (value * 10_000.0).round().clamp(0.0, u16::MAX as f32) as u16
+}
+
+impl HdrOutputMetadata {
+    /// The metadata describing an HDR output state: EOTF PQ, the mastering display from the
+    /// state's description (primaries, min/max luminance) and its content light levels.
+    pub fn from_state(state: &OutputColorState) -> Self {
+        let description = &state.description;
+        let (primaries, min_luminance, max_luminance) = match description.mastering {
+            Some(mastering) => (mastering.primaries, mastering.min_luminance, mastering.max_luminance),
+            None => (Primaries::BT2020, description.luminance.min, description.luminance.max),
+        };
+        let xy = |c: crate::color::Chromaticity| [encode_chromaticity(c.x), encode_chromaticity(c.y)];
+        HdrOutputMetadata {
+            metadata_type: HDMI_STATIC_METADATA_TYPE1,
+            hdmi_metadata_type1: HdrMetadataInfoframe {
+                eotf: HDMI_EOTF_SMPTE_ST2084,
+                metadata_type: HDMI_STATIC_METADATA_TYPE1 as u8,
+                display_primaries: [xy(primaries.red), xy(primaries.green), xy(primaries.blue)],
+                white_point: xy(primaries.white),
+                max_display_mastering_luminance: encode_luminance(max_luminance),
+                min_display_mastering_luminance: encode_min_luminance(min_luminance),
+                max_cll: description.max_cll.map(encode_luminance).unwrap_or(0),
+                max_fall: description.max_fall.map(encode_luminance).unwrap_or(0),
+            },
+        }
+    }
+
+    /// Serialises the metadata exactly like the C struct (native endianness, zero padding).
+    pub fn to_blob(self) -> HdrOutputMetadataBlob {
+        let frame = &self.hdmi_metadata_type1;
+        let mut blob = [0u8; HDR_OUTPUT_METADATA_SIZE];
+        blob[0..4].copy_from_slice(&self.metadata_type.to_ne_bytes());
+        blob[4] = frame.eotf;
+        blob[5] = frame.metadata_type;
+        let mut offset = 6;
+        let mut put = |value: u16| {
+            blob[offset..offset + 2].copy_from_slice(&value.to_ne_bytes());
+            offset += 2;
+        };
+        for [x, y] in frame.display_primaries {
+            put(x);
+            put(y);
+        }
+        put(frame.white_point[0]);
+        put(frame.white_point[1]);
+        put(frame.max_display_mastering_luminance);
+        put(frame.min_display_mastering_luminance);
+        put(frame.max_cll);
+        put(frame.max_fall);
+        blob
+    }
+
+    /// Parses a blob read back from the kernel (`None` if it has the wrong size).
+    pub fn from_blob(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < HDR_OUTPUT_METADATA_SIZE {
+            return None;
+        }
+        let u16_at = |offset: usize| u16::from_ne_bytes([bytes[offset], bytes[offset + 1]]);
+        Some(HdrOutputMetadata {
+            metadata_type: u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            hdmi_metadata_type1: HdrMetadataInfoframe {
+                eotf: bytes[4],
+                metadata_type: bytes[5],
+                display_primaries: [
+                    [u16_at(6), u16_at(8)],
+                    [u16_at(10), u16_at(12)],
+                    [u16_at(14), u16_at(16)],
+                ],
+                white_point: [u16_at(18), u16_at(20)],
+                max_display_mastering_luminance: u16_at(22),
+                min_display_mastering_luminance: u16_at(24),
+                max_cll: u16_at(26),
+                max_fall: u16_at(28),
+            },
+        })
+    }
+}
+
+impl fmt::Display for HdrOutputMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let frame = &self.hdmi_metadata_type1;
+        let p = frame.display_primaries;
+        write!(
+            f,
+            "eotf {} type {} primaries R({:.4},{:.4}) G({:.4},{:.4}) B({:.4},{:.4}) W({:.4},{:.4}) luminance {}-{} cd/m² (min in 0.0001) max_cll {} max_fall {}",
+            frame.eotf,
+            frame.metadata_type,
+            decode_chromaticity(p[0][0]),
+            decode_chromaticity(p[0][1]),
+            decode_chromaticity(p[1][0]),
+            decode_chromaticity(p[1][1]),
+            decode_chromaticity(p[2][0]),
+            decode_chromaticity(p[2][1]),
+            decode_chromaticity(frame.white_point[0]),
+            decode_chromaticity(frame.white_point[1]),
+            frame.min_display_mastering_luminance,
+            frame.max_display_mastering_luminance,
+            frame.max_cll,
+            frame.max_fall
+        )
+    }
+}
+
+/// The connector properties needed for HDR, looked up by name once per connector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectorColorProps {
+    colorspace: property::Handle,
+    /// Enum value named `Default`.
+    colorspace_default: u64,
+    /// Enum value named `BT2020_RGB`.
+    colorspace_bt2020_rgb: u64,
+    hdr_output_metadata: property::Handle,
+}
+
+impl ConnectorColorProps {
+    /// Finds `Colorspace` (with its `Default` and `BT2020_RGB` values) and `HDR_OUTPUT_METADATA`
+    /// on `connector`; `None` when any of them is missing.
+    pub fn query(device: &impl ControlDevice, connector: connector::Handle) -> Option<Self> {
+        let props = device.get_properties(connector).ok()?;
+        let mut colorspace = None;
+        let mut hdr_output_metadata = None;
+        for (handle, _) in props.iter() {
+            let Ok(info) = device.get_property(*handle) else {
+                continue;
+            };
+            match info.name().to_str() {
+                Ok("Colorspace") => {
+                    if let property::ValueType::Enum(values) = info.value_type() {
+                        let (_, enums) = values.values();
+                        let find = |name: &str| {
+                            enums
+                                .iter()
+                                .find(|value| value.name().to_str() == Ok(name))
+                                .map(|value| value.value())
+                        };
+                        if let (Some(default), Some(bt2020)) = (find("Default"), find("BT2020_RGB")) {
+                            colorspace = Some((*handle, default, bt2020));
+                        } else {
+                            debug!("Colorspace property lacks the Default or BT2020_RGB value");
+                        }
+                    }
+                }
+                Ok("HDR_OUTPUT_METADATA") => {
+                    if matches!(info.value_type(), property::ValueType::Blob) {
+                        hdr_output_metadata = Some(*handle);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (colorspace, colorspace_default, colorspace_bt2020_rgb) = colorspace?;
+        Some(ConnectorColorProps {
+            colorspace,
+            colorspace_default,
+            colorspace_bt2020_rgb,
+            hdr_output_metadata: hdr_output_metadata?,
+        })
+    }
+
+    /// Builds a test-only [`ConnectorColorProps`] (unit tests of the mode logic).
+    #[cfg(test)]
+    pub fn fake() -> Self {
+        let handle = |id: u32| property::Handle::from(std::num::NonZeroU32::new(id).expect("non-zero"));
+        ConnectorColorProps {
+            colorspace: handle(1),
+            colorspace_default: 0,
+            colorspace_bt2020_rgb: 9,
+            hdr_output_metadata: handle(2),
+        }
+    }
+
+    /// The current `(Colorspace, HDR_OUTPUT_METADATA blob id)` values of `connector`.
+    pub fn current_values(&self, device: &impl ControlDevice, connector: connector::Handle) -> Option<(u64, u64)> {
+        let props = device.get_properties(connector).ok()?;
+        let mut colorspace = None;
+        let mut blob = None;
+        for (handle, value) in props.iter() {
+            if *handle == self.colorspace {
+                colorspace = Some(*value);
+            } else if *handle == self.hdr_output_metadata {
+                blob = Some(*value);
+            }
+        }
+        Some((colorspace?, blob?))
+    }
+
+    /// Whether the connector already carries `target` (`None` = SDR, `Some` = the HDR blob).
+    pub fn matches(&self, device: &impl ControlDevice, connector: connector::Handle, target: Option<&HdrOutputMetadataBlob>) -> bool {
+        let Some((colorspace, blob)) = self.current_values(device, connector) else {
+            return false;
+        };
+        match target {
+            None => colorspace == self.colorspace_default && blob == 0,
+            Some(bytes) => {
+                colorspace == self.colorspace_bt2020_rgb
+                    && blob != 0
+                    && device
+                        .get_property_blob(blob)
+                        .map(|current| current.as_slice() == bytes.as_slice())
+                        .unwrap_or(false)
+            }
+        }
+    }
+
+    /// Commits `target` to the connector with a blocking atomic commit that allows a modeset
+    /// (a colorspace / metadata change requires one). Returns the id of the blob the connector
+    /// now references (HDR only); the caller owns it and destroys it when it is replaced.
+    pub fn commit(
+        &self,
+        device: &DrmDeviceFd,
+        connector: connector::Handle,
+        target: Option<&HdrOutputMetadataBlob>,
+    ) -> io::Result<Option<u64>> {
+        let blob = match target {
+            Some(bytes) => match device.create_property_blob(bytes)? {
+                property::Value::Blob(id) if id != 0 => Some(id),
+                _ => return Err(io::Error::other("the kernel returned an invalid HDR metadata blob id")),
+            },
+            None => None,
+        };
+        let colorspace = if blob.is_some() {
+            self.colorspace_bt2020_rgb
+        } else {
+            self.colorspace_default
+        };
+        let mut request = AtomicModeReq::new();
+        request.add_raw_property(connector.into(), self.colorspace, colorspace);
+        request.add_raw_property(connector.into(), self.hdr_output_metadata, blob.unwrap_or(0));
+        match device.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, request) {
+            Ok(()) => Ok(blob),
+            Err(err) => {
+                if let Some(id) = blob {
+                    if let Err(destroy_err) = device.destroy_property_blob(id) {
+                        debug!("failed to destroy the unused HDR metadata blob: {destroy_err}");
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Why an output's colour state changes (logged with every change).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorChangeReason {
+    /// The configuration (startup, reload).
+    Config,
+    /// The `toggle-hdr` key binding.
+    Toggle,
+    /// `hdr = "auto"` reacting to HDR content appearing or disappearing.
+    Auto,
+    /// The metadata of the fullscreen HDR window changed.
+    Content,
+    /// The output was just connected.
+    Hotplug,
+    /// The session was re-activated or the device reset.
+    Session,
+}
+
+impl fmt::Display for ColorChangeReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ColorChangeReason::Config => "config",
+            ColorChangeReason::Toggle => "toggle",
+            ColorChangeReason::Auto => "auto",
+            ColorChangeReason::Content => "content",
+            ColorChangeReason::Hotplug => "hotplug",
+            ColorChangeReason::Session => "session",
+        })
+    }
+}
+
+/// A colour state waiting for the in-flight page flip to complete.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PendingColorState {
+    /// The state to apply.
+    pub target: OutputColorState,
+    /// Why it was requested.
+    pub reason: ColorChangeReason,
+}
+
+/// Everything colour-related the backend keeps per output.
+pub struct OutputColor {
+    /// The configured mode (`hdr = "off" | "on" | "auto"`).
+    pub mode: ColorMode,
+    /// A mode set by `toggle-hdr`; overrides [`OutputColor::mode`] until the next config reload.
+    pub override_mode: Option<ColorMode>,
+    /// The state the output is in right now (what the renderer and KMS are configured for).
+    pub state: OutputColorState,
+    /// Whether HDR can be enabled: PQ and BT.2020 RGB in the EDID, the connector properties,
+    /// FP16 on the primary plane and as a render target (and not disabled by `SKARN_DISABLE_HDR`).
+    pub hdr_capable: bool,
+    /// The display's EDID capabilities.
+    pub capabilities: HdrCapabilities,
+    /// The display's chromaticities from the EDID (used as the mastering primaries).
+    pub display_primaries: Option<Primaries>,
+    /// Luminance of SDR white in HDR mode, cd/m².
+    pub sdr_white: f32,
+    /// Curve used to decode SDR content in HDR mode.
+    pub sdr_transfer: SdrTransfer,
+    /// Config override of the display's maximum luminance.
+    pub max_luminance: Option<f32>,
+    /// Config override of the display's minimum luminance.
+    pub min_luminance: Option<f32>,
+    /// Config override of the display's maximum frame-average luminance.
+    pub max_fall: Option<f32>,
+    /// `hdr = "auto"`: how long to stay in HDR after the last HDR surface disappeared.
+    pub auto_hdr_timeout: Duration,
+    /// A requested state waiting for the page flip in flight.
+    pub pending: Option<PendingColorState>,
+    /// The `hdr = "auto"` fall-back-to-SDR timer.
+    pub auto_timer: Option<RegistrationToken>,
+    /// Whether the last render of this output showed an HDR surface.
+    pub hdr_content: bool,
+    /// The image description of the fullscreen window (source of the HDR metadata).
+    pub fullscreen_content: Option<ImageDescription>,
+    /// The `HDR_OUTPUT_METADATA` blob currently referenced by the connector.
+    pub blob: Option<u64>,
+    /// The connector properties, when the connector has them.
+    pub props: Option<ConnectorColorProps>,
+    /// The swapchain format chosen at initialisation, used again for SDR.
+    pub sdr_format: Fourcc,
+    /// The connector state must be checked (and re-committed) after the next presented frame.
+    pub reapply: bool,
+    /// A target that failed to apply; not retried by the content-driven paths.
+    pub failed: Option<OutputColorState>,
+    /// FP16 is accepted by the primary plane (logged).
+    pub fp16_plane: bool,
+    /// FP16 is a render target format of the renderer (logged).
+    pub fp16_render: bool,
+}
+
+impl OutputColor {
+    /// Creates the state for a freshly connected output (SDR until something requests HDR).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        config: &OutputConfig,
+        capabilities: HdrCapabilities,
+        display_primaries: Option<Primaries>,
+        props: Option<ConnectorColorProps>,
+        fp16_plane: bool,
+        fp16_render: bool,
+        sdr_format: Fourcc,
+        disable_hdr: bool,
+    ) -> Self {
+        let hdr_capable =
+            !disable_hdr && capabilities.supports_pq_bt2020() && props.is_some() && fp16_plane && fp16_render;
+        let mut color = OutputColor {
+            mode: ColorMode::Sdr,
+            override_mode: None,
+            state: OutputColorState::SDR,
+            hdr_capable,
+            capabilities,
+            display_primaries,
+            sdr_white: OutputColorState::DEFAULT_SDR_WHITE,
+            sdr_transfer: SdrTransfer::Gamma22,
+            max_luminance: None,
+            min_luminance: None,
+            max_fall: None,
+            auto_hdr_timeout: Duration::from_secs(3),
+            pending: None,
+            auto_timer: None,
+            hdr_content: false,
+            fullscreen_content: None,
+            blob: None,
+            props,
+            sdr_format,
+            reapply: false,
+            failed: None,
+            fp16_plane,
+            fp16_render,
+        };
+        color.apply_config(config);
+        color.state = color.sdr_state();
+        color
+    }
+
+    /// Takes the colour settings of `config` (mode, SDR mapping, metadata overrides, timeout)
+    /// and drops any `toggle-hdr` override and failure memory.
+    pub fn apply_config(&mut self, config: &OutputConfig) {
+        self.mode = config.hdr;
+        self.override_mode = None;
+        self.failed = None;
+        self.sdr_white = if config.sdr_white.is_finite() && config.sdr_white > 0.0 {
+            config.sdr_white
+        } else {
+            warn!(sdr_white = config.sdr_white, "invalid sdr_white, using the default");
+            OutputColorState::DEFAULT_SDR_WHITE
+        };
+        self.sdr_transfer = config.sdr_transfer;
+        let positive = |value: Option<f32>| value.filter(|v| v.is_finite() && *v > 0.0);
+        self.max_luminance = positive(config.max_luminance);
+        self.min_luminance = positive(config.min_luminance).or(config.min_luminance.filter(|v| *v == 0.0));
+        self.max_fall = positive(config.max_fall);
+        self.auto_hdr_timeout = if config.auto_hdr_timeout.is_finite() && config.auto_hdr_timeout >= 0.0 {
+            Duration::from_secs_f32(config.auto_hdr_timeout.min(3600.0))
+        } else {
+            Duration::from_secs(3)
+        };
+    }
+
+    /// The mode in effect: the toggle override, else the configured one.
+    pub fn effective_mode(&self) -> ColorMode {
+        self.override_mode.unwrap_or(self.mode)
+    }
+
+    /// The state that will be current once any pending request has been applied.
+    pub fn current_target(&self) -> OutputColorState {
+        self.pending.map(|pending| pending.target).unwrap_or(self.state)
+    }
+
+    /// The SDR state with the configured SDR mapping parameters.
+    pub fn sdr_state(&self) -> OutputColorState {
+        OutputColorState {
+            description: ImageDescription::SDR_SRGB,
+            sdr_white: self.sdr_white,
+            sdr_transfer: self.sdr_transfer,
+        }
+    }
+
+    /// The mastering display and light levels of the display itself: EDID values with the
+    /// configuration overrides applied.
+    fn display_metadata(&self) -> (MasteringDisplay, f32, Option<f32>) {
+        let max_luminance = self
+            .max_luminance
+            .or(self.capabilities.max_luminance)
+            .unwrap_or(DEFAULT_MAX_LUMINANCE);
+        let min_luminance = self
+            .min_luminance
+            .or(self.capabilities.min_luminance)
+            .unwrap_or(DEFAULT_MIN_LUMINANCE)
+            .min(max_luminance);
+        let mastering = MasteringDisplay {
+            primaries: self.display_primaries.unwrap_or(Primaries::BT2020),
+            min_luminance,
+            max_luminance,
+        };
+        (mastering, max_luminance, self.max_fall.or(self.capabilities.max_fall))
+    }
+
+    /// The HDR state: PQ / BT.2020 with the metadata of the fullscreen HDR window when it
+    /// carries any (mastering display and/or content light levels; missing parts are taken
+    /// from the display), else the display's own values.
+    pub fn hdr_state(&self) -> OutputColorState {
+        let (display_mastering, display_max, display_fall) = self.display_metadata();
+        let content = self.fullscreen_content.filter(|description| description.is_hdr());
+        let content_metadata = content.filter(|d| d.mastering.is_some() || d.max_cll.is_some() || d.max_fall.is_some());
+        let (mastering, max_cll, max_fall) = match content_metadata {
+            Some(content) => {
+                let mastering = content.mastering.unwrap_or(display_mastering);
+                (mastering, content.max_cll, content.max_fall)
+            }
+            None => (display_mastering, Some(display_max), display_fall),
+        };
+        OutputColorState::hdr(Some(mastering), max_cll, max_fall, self.sdr_white, self.sdr_transfer)
+    }
+
+    /// The state the output should be in according to the effective mode, the capabilities
+    /// and (for `auto`) the content shown.
+    pub fn desired_state(&self) -> OutputColorState {
+        if !self.hdr_capable {
+            return self.sdr_state();
+        }
+        match self.effective_mode() {
+            ColorMode::Sdr => self.sdr_state(),
+            ColorMode::Hdr => self.hdr_state(),
+            ColorMode::Auto => {
+                if self.hdr_content || self.current_target().is_hdr() {
+                    self.hdr_state()
+                } else {
+                    self.sdr_state()
+                }
+            }
+        }
+    }
+
+    /// Whether HDR is in use or requested.
+    pub fn wants_hdr(&self) -> bool {
+        self.current_target().is_hdr()
+    }
+
+    /// A one-line summary of the capabilities for the log.
+    pub fn describe_capabilities(&self) -> String {
+        let caps = &self.capabilities;
+        format!(
+            "pq={} hlg={} bt2020_rgb={} max_luminance={} max_fall={} min_luminance={} connector_props={} fp16_plane={} fp16_render={} hdr_capable={}",
+            caps.pq,
+            caps.hlg,
+            caps.bt2020_rgb,
+            describe_luminance(caps.max_luminance),
+            describe_luminance(caps.max_fall),
+            describe_luminance(caps.min_luminance),
+            self.props.is_some(),
+            self.fp16_plane,
+            self.fp16_render,
+            self.hdr_capable
+        )
+    }
+}
+
+fn describe_luminance(value: Option<f32>) -> String {
+    value.map(|v| format!("{v}")).unwrap_or_else(|| "unknown".into())
+}
+
+/// A one-line description of a colour state for the log.
+pub fn describe_state(state: &OutputColorState) -> String {
+    if state.is_hdr() {
+        let description = &state.description;
+        let mastering = description
+            .mastering
+            .map(|m| format!("{}-{} cd/m²", m.min_luminance, m.max_luminance))
+            .unwrap_or_else(|| "none".into());
+        format!(
+            "HDR (PQ/BT.2020, mastering {}, max_cll {}, max_fall {}, sdr_white {} cd/m², sdr_transfer {:?})",
+            mastering,
+            describe_luminance(description.max_cll),
+            describe_luminance(description.max_fall),
+            state.sdr_white,
+            state.sdr_transfer
+        )
+    } else {
+        format!(
+            "SDR (sRGB; sdr_white {} cd/m², sdr_transfer {:?} for HDR mode)",
+            state.sdr_white, state.sdr_transfer
+        )
+    }
+}
+
+/// Swapchain formats tried for HDR, best first.
+const HDR_FORMATS: &[Fourcc] = &[Fourcc::Abgr16161616f, Fourcc::Xbgr16161616f, Fourcc::Abgr2101010];
+
+/// Whether `code` is one of the FP16 formats.
+pub fn is_fp16(code: Fourcc) -> bool {
+    matches!(code, Fourcc::Abgr16161616f | Fourcc::Xbgr16161616f)
+}
+
+/// The explicit (non-`Invalid`) modifiers `formats` lists for `code`.
+fn explicit_modifiers(formats: &FormatSet, code: Fourcc) -> Vec<Modifier> {
+    formats
+        .iter()
+        .filter(|format| format.code == code && format.modifier != Modifier::Invalid)
+        .map(|format| format.modifier)
+        .collect()
+}
+
+impl Skarn {
+    /// Requests `target` for the output on `crtc`. Applied immediately when no page flip is in
+    /// flight, otherwise right after the flip completes. HDR requests on outputs that cannot do
+    /// HDR are refused with a warning.
+    pub fn request_color_state(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        target: OutputColorState,
+        reason: ColorChangeReason,
+    ) {
+        let Some(surface) = self
+            .backend
+            .devices
+            .get_mut(&node)
+            .and_then(|device| device.surfaces.get_mut(&crtc))
+        else {
+            return;
+        };
+        if target.is_hdr() && !surface.color.hdr_capable {
+            warn!(output = surface.output.name(), %reason, "HDR requested but the output does not support it");
+            return;
+        }
+        if surface.color.state == target {
+            surface.color.pending = None;
+            return;
+        }
+        if surface.frame_pending() {
+            debug!(output = surface.output.name(), %reason, "deferring the colour state change until the page flip completes");
+            surface.color.pending = Some(PendingColorState { target, reason });
+            return;
+        }
+        self.apply_color_state(node, crtc, target, reason);
+    }
+
+    /// Applies `target` now: swapchain format, connector properties, buffer reset, protocol
+    /// notification. Returns whether the output is in `target` afterwards.
+    pub(crate) fn apply_color_state(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        target: OutputColorState,
+        reason: ColorChangeReason,
+    ) -> bool {
+        let Some(device) = self.backend.devices.get_mut(&node) else {
+            return false;
+        };
+        let allocator = device.drm_output_manager.allocator().clone();
+        let render_formats = device.renderer.render_formats();
+        let device_fd = device.drm_output_manager.device().device_fd().clone();
+        let Some(surface) = device.surfaces.get_mut(&crtc) else {
+            return false;
+        };
+        let output = surface.output.clone();
+        let output_name = output.name();
+        let connector = surface.connector;
+        surface.color.pending = None;
+
+        let current = surface.color.state;
+        let was_hdr = current.is_hdr();
+        let want_hdr = target.is_hdr();
+        if want_hdr && !surface.color.hdr_capable {
+            warn!(output = output_name, %reason, "HDR requested but the output does not support it");
+            return false;
+        }
+
+        let format_change = was_hdr != want_hdr;
+        let target_blob = want_hdr.then(|| HdrOutputMetadata::from_state(&target).to_blob());
+        let current_blob = was_hdr.then(|| HdrOutputMetadata::from_state(&current).to_blob());
+        // A pending re-apply is consumed here whatever happens: a failing commit is not retried
+        // after every frame (the next session activation or state change tries again).
+        let reapply = std::mem::take(&mut surface.color.reapply);
+        let connector_props = surface.color.props.filter(|props| {
+            format_change
+                || target_blob != current_blob
+                || (reapply && !props.matches(&device_fd, connector, current_blob.as_ref()))
+        });
+        let connector_change = connector_props.is_some();
+
+        // 1. The swapchain format.
+        let previous_format = surface
+            .drm_output
+            .with_compositor(|compositor| (compositor.format(), compositor.modifiers().to_vec()));
+        let mut new_format: Option<(Fourcc, Vec<Modifier>)> = None;
+        if format_change {
+            let candidates: Vec<Fourcc> = if want_hdr {
+                HDR_FORMATS.to_vec()
+            } else {
+                vec![surface.color.sdr_format]
+            };
+            for (index, code) in candidates.iter().copied().enumerate() {
+                let modifiers = explicit_modifiers(&render_formats, code);
+                if modifiers.is_empty() {
+                    debug!(output = output_name, ?code, "renderer has no explicit modifiers for this format");
+                    continue;
+                }
+                let result = surface
+                    .drm_output
+                    .with_compositor(|compositor| compositor.set_format(allocator.clone(), code, modifiers.iter().copied()));
+                match result {
+                    Ok(()) => {
+                        if want_hdr && index > 0 {
+                            warn!(
+                                output = output_name,
+                                ?code,
+                                "preferred HDR swapchain format unavailable, falling back"
+                            );
+                        }
+                        new_format = Some((code, modifiers));
+                        break;
+                    }
+                    Err(err) => debug!(output = output_name, ?code, "swapchain format rejected: {err}"),
+                }
+            }
+            if new_format.is_none() {
+                error!(
+                    output = output_name,
+                    %reason,
+                    "cannot switch the swapchain format for {}; staying in {}",
+                    describe_state(&target),
+                    describe_state(&current)
+                );
+                surface.color.failed = Some(target);
+                return false;
+            }
+        }
+
+        // 2. The connector properties.
+        if let Some(props) = connector_props {
+            match props.commit(&device_fd, connector, target_blob.as_ref()) {
+                Ok(new_blob) => {
+                    if let Some(old) = surface.color.blob.take() {
+                        if let Err(err) = device_fd.destroy_property_blob(old) {
+                            debug!(output = output_name, "failed to destroy the previous HDR metadata blob: {err}");
+                        }
+                    }
+                    surface.color.blob = new_blob;
+                }
+                Err(err) => {
+                    error!(
+                        output = output_name,
+                        %reason,
+                        "committing the connector colour properties failed: {err}; staying in {}",
+                        describe_state(&current)
+                    );
+                    if new_format.is_some() {
+                        let (code, modifiers) = previous_format;
+                        let reverted = surface.drm_output.with_compositor(|compositor| {
+                            compositor.set_format(allocator.clone(), code, modifiers.iter().copied())
+                        });
+                        if let Err(err) = reverted {
+                            error!(output = output_name, "failed to revert the swapchain format: {err}");
+                        }
+                        surface.drm_output.reset_buffers();
+                    }
+                    surface.color.failed = Some(target);
+                    return false;
+                }
+            }
+        }
+
+        // 3. Full frame next.
+        if format_change || connector_change {
+            let reset = surface.drm_output.with_compositor(|compositor| compositor.reset_state());
+            if let Err(err) = reset {
+                warn!(output = output_name, "failed to reset the compositor state: {err}");
+            }
+            surface.drm_output.reset_buffers();
+        }
+        surface.color.state = target;
+        surface.color.failed = None;
+        if !(format_change || connector_change || target != current) {
+            // A re-apply check that found the connector as expected.
+            return true;
+        }
+        let (format, modifiers) = new_format.unwrap_or(previous_format);
+        info!(
+            output = output_name,
+            %reason,
+            ?format,
+            ?modifiers,
+            "colour state: {} -> {}{}",
+            describe_state(&current),
+            describe_state(&target),
+            target_blob
+                .as_ref()
+                .and_then(|blob| HdrOutputMetadata::from_blob(blob))
+                .map(|metadata| format!("; HDR_OUTPUT_METADATA {metadata}"))
+                .unwrap_or_default()
+        );
+        // 4. Everyone else.
+        self.color_management.output_changed(&output, &target);
+        self.schedule_repaint_output(&output);
+        true
+    }
+
+    /// Restores the connector colour properties of every output of `node` that another DRM
+    /// master may have changed (called after the session was re-activated).
+    pub fn reapply_output_color(&mut self, node: DrmNode) {
+        let Some(device) = self.backend.devices.get_mut(&node) else {
+            return;
+        };
+        let device_fd = device.drm_output_manager.device().device_fd().clone();
+        for surface in device.surfaces.values_mut() {
+            let Some(props) = surface.color.props else {
+                continue;
+            };
+            let blob = surface
+                .color
+                .state
+                .is_hdr()
+                .then(|| HdrOutputMetadata::from_state(&surface.color.state).to_blob());
+            if props.matches(&device_fd, surface.connector, blob.as_ref()) {
+                surface.color.reapply = false;
+                continue;
+            }
+            match props.commit(&device_fd, surface.connector, blob.as_ref()) {
+                Ok(new_blob) => {
+                    if let Some(old) = surface.color.blob.take() {
+                        let _ = device_fd.destroy_property_blob(old);
+                    }
+                    surface.color.blob = new_blob;
+                    surface.color.reapply = false;
+                    surface.drm_output.reset_buffers();
+                    info!(
+                        output = surface.output.name(),
+                        "re-applied the connector colour properties for {}",
+                        describe_state(&surface.color.state)
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        output = surface.output.name(),
+                        "re-applying the connector colour properties failed: {err}; retrying after the next frame"
+                    );
+                    surface.color.reapply = true;
+                }
+            }
+        }
+    }
+
+    /// Marks every output of `node` for a connector property check after its next presented
+    /// frame (used after the device state was reset).
+    pub(crate) fn mark_color_reapply(&mut self, node: DrmNode) {
+        if let Some(device) = self.backend.devices.get_mut(&node) {
+            for surface in device.surfaces.values_mut() {
+                if surface.color.props.is_some() {
+                    surface.color.reapply = true;
+                }
+            }
+        }
+    }
+
+    /// Content-driven decisions after a render of `crtc`: `hdr = "auto"` switching (with the
+    /// fall-back timer) and metadata updates for fullscreen HDR content.
+    pub(crate) fn update_auto_hdr(&mut self, node: DrmNode, crtc: crtc::Handle) {
+        let Some(surface) = self
+            .backend
+            .devices
+            .get_mut(&node)
+            .and_then(|device| device.surfaces.get_mut(&crtc))
+        else {
+            return;
+        };
+        if !surface.color.hdr_capable {
+            return;
+        }
+        let mode = surface.color.effective_mode();
+        let current = surface.color.current_target();
+        let target = surface.color.desired_state();
+        let hdr_content = surface.color.hdr_content;
+
+        let arm_timer = mode == ColorMode::Auto && !hdr_content && current.is_hdr() && surface.color.auto_timer.is_none();
+        let cancel_timer = surface.color.auto_timer.is_some() && (mode != ColorMode::Auto || hdr_content);
+        if cancel_timer {
+            if let Some(token) = surface.color.auto_timer.take() {
+                self.handle.remove(token);
+            }
+        }
+        if arm_timer {
+            self.arm_auto_hdr_timer(node, crtc);
+        }
+
+        let Some(surface) = self
+            .backend
+            .devices
+            .get_mut(&node)
+            .and_then(|device| device.surfaces.get_mut(&crtc))
+        else {
+            return;
+        };
+        if target != current && surface.color.failed != Some(target) {
+            let reason = if target.is_hdr() != current.is_hdr() {
+                if mode == ColorMode::Auto {
+                    ColorChangeReason::Auto
+                } else {
+                    ColorChangeReason::Config
+                }
+            } else {
+                ColorChangeReason::Content
+            };
+            self.request_color_state(node, crtc, target, reason);
+        }
+    }
+
+    fn arm_auto_hdr_timer(&mut self, node: DrmNode, crtc: crtc::Handle) {
+        let Some(surface) = self
+            .backend
+            .devices
+            .get_mut(&node)
+            .and_then(|device| device.surfaces.get_mut(&crtc))
+        else {
+            return;
+        };
+        let timeout = surface.color.auto_hdr_timeout;
+        let output_name = surface.output.name();
+        let timer = Timer::from_duration(timeout);
+        match self.handle.insert_source(timer, move |_, _, state| {
+            state.auto_hdr_expired(node, crtc);
+            TimeoutAction::Drop
+        }) {
+            Ok(token) => {
+                if let Some(surface) = self
+                    .backend
+                    .devices
+                    .get_mut(&node)
+                    .and_then(|device| device.surfaces.get_mut(&crtc))
+                {
+                    surface.color.auto_timer = Some(token);
+                }
+                debug!(output = output_name, ?timeout, "no HDR content visible, SDR fall-back timer armed");
+            }
+            Err(err) => error!(output = output_name, "failed to arm the auto-HDR timer: {err}"),
+        }
+    }
+
+    /// The `hdr = "auto"` timer fired: back to SDR unless HDR content came back meanwhile.
+    fn auto_hdr_expired(&mut self, node: DrmNode, crtc: crtc::Handle) {
+        let Some(surface) = self
+            .backend
+            .devices
+            .get_mut(&node)
+            .and_then(|device| device.surfaces.get_mut(&crtc))
+        else {
+            return;
+        };
+        surface.color.auto_timer = None;
+        if surface.color.effective_mode() != ColorMode::Auto || surface.color.hdr_content {
+            return;
+        }
+        if surface.color.current_target().is_hdr() {
+            let target = surface.color.sdr_state();
+            self.request_color_state(node, crtc, target, ColorChangeReason::Auto);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::{Chromaticity, Luminance, TransferFunction};
+
+    fn config(mode: ColorMode) -> OutputConfig {
+        OutputConfig {
+            hdr: mode,
+            ..OutputConfig::default()
+        }
+    }
+
+    fn capable_caps() -> HdrCapabilities {
+        HdrCapabilities {
+            pq: true,
+            hlg: false,
+            bt2020_rgb: true,
+            max_luminance: Some(1015.0),
+            max_fall: Some(265.0),
+            min_luminance: Some(0.00016),
+        }
+    }
+
+    fn capable(mode: ColorMode) -> OutputColor {
+        OutputColor::new(
+            &config(mode),
+            capable_caps(),
+            Some(Primaries::DISPLAY_P3),
+            Some(ConnectorColorProps::fake()),
+            true,
+            true,
+            Fourcc::Abgr2101010,
+            false,
+        )
+    }
+
+    #[test]
+    fn blob_layout_matches_the_kernel_struct() {
+        let metadata = HdrOutputMetadata {
+            metadata_type: 0,
+            hdmi_metadata_type1: HdrMetadataInfoframe {
+                eotf: HDMI_EOTF_SMPTE_ST2084,
+                metadata_type: 0,
+                display_primaries: [[1, 2], [3, 4], [5, 6]],
+                white_point: [7, 8],
+                max_display_mastering_luminance: 1015,
+                min_display_mastering_luminance: 2,
+                max_cll: 1015,
+                max_fall: 265,
+            },
+        };
+        let blob = metadata.to_blob();
+        assert_eq!(blob.len(), 32);
+        assert_eq!(&blob[0..4], &[0, 0, 0, 0]);
+        assert_eq!(blob[4], 2);
+        assert_eq!(blob[5], 0);
+        assert_eq!(u16::from_ne_bytes([blob[6], blob[7]]), 1);
+        assert_eq!(u16::from_ne_bytes([blob[16], blob[17]]), 6);
+        assert_eq!(u16::from_ne_bytes([blob[18], blob[19]]), 7);
+        assert_eq!(u16::from_ne_bytes([blob[22], blob[23]]), 1015);
+        assert_eq!(u16::from_ne_bytes([blob[24], blob[25]]), 2);
+        assert_eq!(u16::from_ne_bytes([blob[26], blob[27]]), 1015);
+        assert_eq!(u16::from_ne_bytes([blob[28], blob[29]]), 265);
+        assert_eq!(&blob[30..32], &[0, 0]);
+        assert_eq!(HdrOutputMetadata::from_blob(&blob), Some(metadata));
+        assert_eq!(HdrOutputMetadata::from_blob(&blob[..10]), None);
+    }
+
+    #[test]
+    fn metadata_from_state_encodes_units() {
+        let mastering = MasteringDisplay {
+            primaries: Primaries::BT2020,
+            min_luminance: 0.0001,
+            max_luminance: 4000.0,
+        };
+        let state = OutputColorState::hdr(Some(mastering), Some(1234.0), Some(400.0), 203.0, SdrTransfer::Gamma22);
+        let frame = HdrOutputMetadata::from_state(&state).hdmi_metadata_type1;
+        assert_eq!(frame.eotf, HDMI_EOTF_SMPTE_ST2084);
+        assert_eq!(frame.display_primaries[0], [35400, 14600]); // 0.708, 0.292
+        assert_eq!(frame.display_primaries[1], [8500, 39850]); // 0.170, 0.797
+        assert_eq!(frame.display_primaries[2], [6550, 2300]); // 0.131, 0.046
+        assert_eq!(frame.white_point, [15635, 16450]); // D65
+        assert_eq!(frame.max_display_mastering_luminance, 4000);
+        assert_eq!(frame.min_display_mastering_luminance, 1);
+        assert_eq!(frame.max_cll, 1234);
+        assert_eq!(frame.max_fall, 400);
+        assert_eq!(encode_chromaticity(1.0), 0xC350);
+        assert_eq!(encode_luminance(70_000.0), u16::MAX);
+        // Unknown light levels are 0.
+        let state = OutputColorState::hdr(None, None, None, 203.0, SdrTransfer::Srgb);
+        let frame = HdrOutputMetadata::from_state(&state).hdmi_metadata_type1;
+        assert_eq!(frame.max_cll, 0);
+        assert_eq!(frame.max_fall, 0);
+        assert_eq!(frame.display_primaries[0], [35400, 14600]);
+    }
+
+    #[test]
+    fn capability_gate() {
+        let mut caps = capable_caps();
+        let color = capable(ColorMode::Hdr);
+        assert!(color.hdr_capable);
+        assert!(color.desired_state().is_hdr());
+
+        caps.bt2020_rgb = false;
+        let color = OutputColor::new(&config(ColorMode::Hdr), caps, None, Some(ConnectorColorProps::fake()), true, true, Fourcc::Argb8888, false);
+        assert!(!color.hdr_capable);
+        assert!(!color.desired_state().is_hdr());
+
+        let color = OutputColor::new(&config(ColorMode::Hdr), capable_caps(), None, None, true, true, Fourcc::Argb8888, false);
+        assert!(!color.hdr_capable, "connector properties are required");
+        let color = OutputColor::new(&config(ColorMode::Hdr), capable_caps(), None, Some(ConnectorColorProps::fake()), false, true, Fourcc::Argb8888, false);
+        assert!(!color.hdr_capable, "fp16 plane support is required");
+        let color = OutputColor::new(&config(ColorMode::Hdr), capable_caps(), None, Some(ConnectorColorProps::fake()), true, true, Fourcc::Argb8888, true);
+        assert!(!color.hdr_capable, "SKARN_DISABLE_HDR wins");
+    }
+
+    #[test]
+    fn hdr_state_uses_display_values_then_content_metadata() {
+        let mut color = capable(ColorMode::Hdr);
+        let state = color.hdr_state();
+        let mastering = state.description.mastering.expect("mastering");
+        assert_eq!(mastering.primaries, Primaries::DISPLAY_P3);
+        assert!((mastering.max_luminance - 1015.0).abs() < 0.01);
+        assert!((mastering.min_luminance - 0.00016).abs() < 1e-6);
+        assert_eq!(state.description.max_cll, Some(1015.0));
+        assert_eq!(state.description.max_fall, Some(265.0));
+        assert_eq!(state.sdr_white, OutputColorState::DEFAULT_SDR_WHITE);
+
+        // Config overrides.
+        let mut cfg = config(ColorMode::Hdr);
+        cfg.max_luminance = Some(800.0);
+        cfg.max_fall = Some(300.0);
+        cfg.sdr_white = 250.0;
+        color.apply_config(&cfg);
+        let state = color.hdr_state();
+        assert_eq!(state.description.mastering.map(|m| m.max_luminance), Some(800.0));
+        assert_eq!(state.description.max_fall, Some(300.0));
+        assert_eq!(state.sdr_white, 250.0);
+
+        // Fullscreen HDR content with its own mastering metadata wins.
+        let content_mastering = MasteringDisplay {
+            primaries: Primaries {
+                red: Chromaticity::new(0.7, 0.3),
+                green: Chromaticity::new(0.2, 0.7),
+                blue: Chromaticity::new(0.15, 0.05),
+                white: Chromaticity::new(0.3127, 0.3290),
+            },
+            min_luminance: 0.0005,
+            max_luminance: 4000.0,
+        };
+        color.fullscreen_content = Some(ImageDescription {
+            transfer: TransferFunction::Pq,
+            primaries: Primaries::BT2020,
+            luminance: Luminance::PQ,
+            mastering: Some(content_mastering),
+            max_cll: Some(3000.0),
+            max_fall: None,
+        });
+        let state = color.hdr_state();
+        assert_eq!(state.description.mastering, Some(content_mastering));
+        assert_eq!(state.description.max_cll, Some(3000.0));
+        assert_eq!(state.description.max_fall, None);
+        assert_eq!(state.description.luminance.max, 4000.0);
+
+        // SDR fullscreen content does not change the metadata.
+        color.fullscreen_content = Some(ImageDescription::SDR_SRGB);
+        assert_eq!(color.hdr_state().description.mastering.map(|m| m.max_luminance), Some(800.0));
+    }
+
+    #[test]
+    fn auto_mode_follows_content_and_override() {
+        let mut color = capable(ColorMode::Auto);
+        assert_eq!(color.effective_mode(), ColorMode::Auto);
+        assert!(!color.desired_state().is_hdr());
+        color.hdr_content = true;
+        assert!(color.desired_state().is_hdr());
+        // Once in HDR it stays there until the timer requests SDR.
+        color.state = color.hdr_state();
+        color.hdr_content = false;
+        assert!(color.desired_state().is_hdr());
+        color.pending = Some(PendingColorState {
+            target: color.sdr_state(),
+            reason: ColorChangeReason::Auto,
+        });
+        assert!(!color.desired_state().is_hdr());
+        assert!(!color.wants_hdr());
+
+        // The toggle override wins until the config is re-applied.
+        color.pending = None;
+        color.state = color.sdr_state();
+        color.override_mode = Some(ColorMode::Hdr);
+        assert_eq!(color.effective_mode(), ColorMode::Hdr);
+        assert!(color.desired_state().is_hdr());
+        color.apply_config(&config(ColorMode::Sdr));
+        assert_eq!(color.override_mode, None);
+        assert!(!color.desired_state().is_hdr());
+    }
+
+    #[test]
+    fn invalid_config_values_fall_back() {
+        let mut color = capable(ColorMode::Sdr);
+        let mut cfg = config(ColorMode::Sdr);
+        cfg.sdr_white = -5.0;
+        cfg.auto_hdr_timeout = f32::NAN;
+        cfg.max_luminance = Some(0.0);
+        color.apply_config(&cfg);
+        assert_eq!(color.sdr_white, OutputColorState::DEFAULT_SDR_WHITE);
+        assert_eq!(color.auto_hdr_timeout, Duration::from_secs(3));
+        assert_eq!(color.max_luminance, None);
+        assert!(describe_state(&color.sdr_state()).starts_with("SDR (sRGB"));
+        assert!(describe_state(&color.hdr_state()).starts_with("HDR"));
+        assert!(color.describe_capabilities().contains("hdr_capable=true"));
+    }
+
+    #[test]
+    fn explicit_modifiers_skip_invalid() {
+        let formats: FormatSet = [
+            smithay::backend::allocator::Format {
+                code: Fourcc::Abgr16161616f,
+                modifier: Modifier::Linear,
+            },
+            smithay::backend::allocator::Format {
+                code: Fourcc::Abgr16161616f,
+                modifier: Modifier::Invalid,
+            },
+            smithay::backend::allocator::Format {
+                code: Fourcc::Argb8888,
+                modifier: Modifier::Linear,
+            },
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(explicit_modifiers(&formats, Fourcc::Abgr16161616f), vec![Modifier::Linear]);
+        assert!(explicit_modifiers(&formats, Fourcc::Xbgr16161616f).is_empty());
+        assert!(is_fp16(Fourcc::Xbgr16161616f));
+        assert!(!is_fp16(Fourcc::Abgr2101010));
+    }
+}

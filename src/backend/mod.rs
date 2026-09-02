@@ -15,6 +15,7 @@
 
 pub mod apply;
 pub mod device;
+pub mod hdr;
 pub mod render_elements;
 pub mod scanner;
 pub mod surface;
@@ -66,6 +67,8 @@ pub struct Options {
     /// `SKARN_PRIMARY_SCANOUT_ANY`: allow primary-plane scanout of buffers whose format differs
     /// from the swapchain format.
     pub primary_scanout_any: bool,
+    /// `SKARN_DISABLE_HDR`: report every output as HDR-incapable and stay in SDR.
+    pub disable_hdr: bool,
 }
 
 impl Options {
@@ -77,6 +80,7 @@ impl Options {
             no_overlay_planes: env_flag("SKARN_NO_OVERLAY_PLANES"),
             disable_10bit: env_flag("SKARN_DISABLE_10BIT"),
             primary_scanout_any: env_flag("SKARN_PRIMARY_SCANOUT_ANY"),
+            disable_hdr: env_flag("SKARN_DISABLE_HDR"),
         }
     }
 }
@@ -106,14 +110,17 @@ pub struct Backend {
 }
 
 impl Backend {
-    /// The libseat seat name.
     /// The current colour state of `output` (SDR when the output is unknown).
     pub fn output_color_state(&self, output: &Output) -> crate::color::OutputColorState {
-        // NOTE: stub; the real implementation reads the per-output state.
-        let _ = output;
-        crate::color::OutputColorState::SDR
+        output
+            .user_data()
+            .get::<OutputId>()
+            .and_then(|id| self.devices.get(&id.node)?.surfaces.get(&id.crtc))
+            .map(|surface| surface.color.state)
+            .unwrap_or(crate::color::OutputColorState::SDR)
     }
 
+    /// The libseat seat name.
     pub fn seat_name(&self) -> String {
         self.session.seat()
     }
@@ -331,6 +338,8 @@ fn init_udev(
                             continue;
                         }
                     }
+                    // Another master may have changed Colorspace / HDR_OUTPUT_METADATA.
+                    state.reapply_output_color(node);
                     state.schedule_repaint_device(node);
                 }
             }

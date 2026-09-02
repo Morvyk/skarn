@@ -9,8 +9,19 @@
 //!
 //! Animated cursors are supported: [`Cursor::frame`] picks the frame for a point in time and
 //! [`Cursor::next_frame_delay`] tells the backend when the image changes next.
+//!
+//! Every frame also keeps its raw pixels ([`CursorFrame::pixels`]) so the backend can convert
+//! the image to an HDR output's encoding on the CPU (the cursor plane is 8-bit and copied by
+//! `DrmCompositor` without any shader). Frames are identified by ([`Cursor::generation`],
+//! [`CursorFrame::index`]) so such converted copies can be cached per output.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use smithay::{
     backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
@@ -24,6 +35,9 @@ use xcursor::{
 
 /// Default nominal cursor size when `XCURSOR_SIZE` is unset or invalid.
 const DEFAULT_SIZE: u32 = 24;
+
+/// Counter behind [`Cursor::generation`]: every loaded cursor gets a fresh value.
+static GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// One image of the pointer, ready for rendering.
 #[derive(Debug, Clone)]
@@ -40,6 +54,13 @@ pub struct CursorFrame {
     pub delay: Duration,
     /// The pixel data (premultiplied `Argb8888`) wrapped for the renderer and the cursor plane.
     pub buffer: MemoryRenderBuffer,
+    /// The same pixels as raw bytes (little-endian premultiplied ARGB, i.e. B, G, R, A in
+    /// memory), `width * height * 4` bytes.
+    pub pixels: Arc<[u8]>,
+    /// Position of this frame in its [`Cursor`].
+    pub index: usize,
+    /// [`Cursor::generation`] of the cursor this frame belongs to.
+    pub generation: u64,
 }
 
 /// The loaded pointer image with all its sizes and animation frames.
@@ -47,15 +68,28 @@ pub struct CursorFrame {
 pub struct Cursor {
     frames: Vec<CursorFrame>,
     size: u32,
+    generation: u64,
 }
 
 impl Cursor {
-    /// Loads the cursor from the Xcursor theme selected by the environment, or the fallback.
+    /// Loads the cursor from the Xcursor theme selected by the environment (`XCURSOR_THEME`,
+    /// `XCURSOR_SIZE`), or the fallback.
     pub fn load() -> Cursor {
-        let name = std::env::var("XCURSOR_THEME").unwrap_or_else(|_| "default".into());
-        let size = std::env::var("XCURSOR_SIZE")
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
+        Self::load_theme(None, None)
+    }
+
+    /// Loads the `default` cursor of `theme` at nominal size `size`. Unset values fall back to
+    /// `XCURSOR_THEME` / `XCURSOR_SIZE`, then to the theme called `default` and 24 pixels; a
+    /// theme that cannot be loaded yields the built-in arrow.
+    pub fn load_theme(theme: Option<&str>, size: Option<u32>) -> Cursor {
+        let name = theme
+            .map(str::to_owned)
+            .or_else(|| std::env::var("XCURSOR_THEME").ok())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "default".into());
+        let size = size
+            .filter(|s| *s > 0)
+            .or_else(|| std::env::var("XCURSOR_SIZE").ok().and_then(|s| s.parse::<u32>().ok()))
             .filter(|s| *s > 0)
             .unwrap_or(DEFAULT_SIZE);
 
@@ -74,21 +108,37 @@ impl Cursor {
             }
         };
 
-        let frames = images.iter().map(frame_from_image).collect();
-        Cursor { frames, size }
+        Self::from_images(&images, size)
     }
 
     /// Creates a cursor from the built-in arrow only (used by tests and as a last resort).
     pub fn fallback() -> Cursor {
+        Self::from_images(&[fallback_image()], DEFAULT_SIZE)
+    }
+
+    fn from_images(images: &[Image], size: u32) -> Cursor {
+        let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
+        let frames = images
+            .iter()
+            .enumerate()
+            .map(|(index, image)| frame_from_image(image, index, generation))
+            .collect();
         Cursor {
-            frames: vec![frame_from_image(&fallback_image())],
-            size: DEFAULT_SIZE,
+            frames,
+            size,
+            generation,
         }
     }
 
-    /// The nominal size requested through `XCURSOR_SIZE`.
+    /// The nominal size requested through `XCURSOR_SIZE` (or the configuration).
     pub fn size(&self) -> u32 {
         self.size
+    }
+
+    /// A process-unique id of this loaded cursor; changes whenever a cursor is (re)loaded so
+    /// caches keyed by frame index can tell the images apart.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Picks the frame to show at `time` for an output scale factor of `scale`.
@@ -172,11 +222,13 @@ fn load_theme_images(name: &str) -> Result<Vec<Image>, ThemeError> {
         .collect())
 }
 
-fn frame_from_image(image: &Image) -> CursorFrame {
+fn frame_from_image(image: &Image, index: usize, generation: u64) -> CursorFrame {
     // `pixels_rgba` is the raw pixel payload of the file: little-endian ARGB words, i.e. the byte
     // order of DRM_FORMAT_ARGB8888, premultiplied.
+    let len = (image.width * image.height * 4) as usize;
+    let pixels: Arc<[u8]> = Arc::from(&image.pixels_rgba[..len.min(image.pixels_rgba.len())]);
     let buffer = MemoryRenderBuffer::from_slice(
-        &image.pixels_rgba,
+        &pixels,
         Fourcc::Argb8888,
         (image.width as i32, image.height as i32),
         1,
@@ -190,6 +242,9 @@ fn frame_from_image(image: &Image) -> CursorFrame {
         hotspot: (image.xhot as i32, image.yhot as i32).into(),
         delay: Duration::from_millis(u64::from(image.delay)),
         buffer,
+        pixels,
+        index,
+        generation,
     }
 }
 
@@ -276,7 +331,17 @@ mod tests {
         let frame = cursor.frame(1, Duration::from_millis(1234));
         assert_eq!(frame.width, 24);
         assert_eq!(frame.hotspot, Point::from((0, 0)));
+        assert_eq!(frame.index, 0);
+        assert_eq!(frame.generation, cursor.generation());
+        assert_eq!(frame.pixels.len(), 24 * 24 * 4);
         assert!(cursor.next_frame_delay(1, Duration::from_secs(5)).is_none());
+    }
+
+    #[test]
+    fn generations_are_unique() {
+        let first = Cursor::fallback();
+        let second = Cursor::fallback();
+        assert_ne!(first.generation(), second.generation());
     }
 
     #[test]
@@ -285,10 +350,8 @@ mod tests {
         first.delay = 100;
         let mut second = fallback_image();
         second.delay = 50;
-        let cursor = Cursor {
-            frames: vec![frame_from_image(&first), frame_from_image(&second)],
-            size: DEFAULT_SIZE,
-        };
+        let cursor = Cursor::from_images(&[first, second], DEFAULT_SIZE);
+        assert_eq!(cursor.frames[1].index, 1);
         assert_eq!(cursor.frame_index(1, Duration::from_millis(0)), (0, Some(Duration::from_millis(100))));
         assert_eq!(cursor.frame_index(1, Duration::from_millis(120)), (1, Some(Duration::from_millis(30))));
         // The animation wraps around after 150 ms.

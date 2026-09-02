@@ -17,8 +17,18 @@
 //! 4. A render that produces no damage does not queue a frame and the output goes idle until
 //!    the next repaint request (animated cursors and commit-timing deadlines reschedule
 //!    themselves).
+//!
+//! Colour: every surface carries an [`OutputColor`] (mode, capabilities, the current
+//! [`OutputColorState`]). Before every `render_frame` the renderer is told the output's state,
+//! the elements are wrapped with their surfaces' image descriptions (see
+//! [`crate::backend::render_elements`]) and the compositor's pointer image is converted on the
+//! CPU to the output's encoding ([`SurfaceData::cursor_buffer`]). After a render the content
+//! summary drives `hdr = "auto"` and the fullscreen metadata ([`Skarn::update_auto_hdr`]); a
+//! colour state requested while a flip is in flight is applied by [`Skarn::frame_finish`] right
+//! after `frame_submitted` (see [`crate::backend::hdr`]).
 
 use std::{
+    collections::HashMap,
     io,
     sync::Once,
     time::Duration,
@@ -26,7 +36,10 @@ use std::{
 
 use smithay::{
     backend::{
-        allocator::gbm::{GbmAllocator, GbmConvertError},
+        allocator::{
+            gbm::{GbmAllocator, GbmConvertError},
+            Fourcc,
+        },
         drm::{
             compositor::{FrameError, FrameFlags, PrimaryPlaneElement, RenderFrameError},
             exporter::gbm::{Error as GbmExportError, GbmFramebufferExporter},
@@ -35,10 +48,13 @@ use smithay::{
         },
         renderer::{
             damage::Error as OutputDamageTrackerError,
-            element::{RenderElementPresentationState, RenderElementStates},
+            element::{memory::MemoryRenderBuffer, Kind, RenderElementPresentationState, RenderElementStates},
         },
     },
-    desktop::{utils::OutputPresentationFeedback, Space, Window},
+    desktop::{
+        utils::{surface_primary_scanout_output, OutputPresentationFeedback},
+        Space, Window,
+    },
     input::pointer::CursorImageStatus,
     output::Output,
     reexports::{
@@ -46,20 +62,26 @@ use smithay::{
             timer::{TimeoutAction, Timer},
             RegistrationToken,
         },
-        drm::control::crtc,
+        drm::control::{connector, crtc},
         wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
-        wayland_server::{backend::GlobalId, protocol::wl_surface::WlSurface, DisplayHandle},
+        wayland_server::{
+            backend::{GlobalId, ObjectId},
+            protocol::wl_surface::WlSurface,
+            DisplayHandle, Resource,
+        },
     },
-    utils::{IsAlive, Logical, Monotonic, Point, Scale, Time},
+    utils::{IsAlive, Logical, Monotonic, Point, Scale, Time, Transform},
     wayland::{dmabuf::DmabufFeedback, presentation::Refresh},
 };
 use tracing::{debug, error, info, trace, warn};
 
 use super::{
     device::OutputId,
-    render_elements::{output_elements, pointer_elements, SkarnRenderElement},
+    hdr::{ColorChangeReason, OutputColor},
+    render_elements::{output_elements, pointer_elements, surface_tree_elements, OutputContent, SkarnRenderElement},
 };
 use crate::{
+    color::{math::convert_argb8888, OutputColorState},
     cursor::CursorFrame,
     render::VulkanRenderer,
     state::{take_presentation_feedback, update_primary_scanout_output, DndIcon, Skarn},
@@ -121,10 +143,24 @@ impl ScanoutStats {
     }
 }
 
+/// Converted copies of the compositor's pointer image for one output's encoding.
+///
+/// The cursor plane is `ARGB8888` and filled by a plain copy, so on an HDR output the image is
+/// converted on the CPU (`crate::color::math::convert_argb8888`) once per cursor frame and
+/// cached here; the cache is dropped whenever the cursor or the colour state changes.
+#[derive(Default)]
+struct CursorCache {
+    generation: u64,
+    state: Option<OutputColorState>,
+    frames: HashMap<usize, MemoryRenderBuffer>,
+}
+
 /// Everything the backend keeps per CRTC.
 pub struct SurfaceData {
     /// The Wayland output driven by this CRTC.
     pub output: Output,
+    /// The connector driven by this CRTC.
+    pub connector: connector::Handle,
     display_handle: DisplayHandle,
     global: Option<GlobalId>,
     /// The DRM compositor handle for this CRTC.
@@ -135,6 +171,9 @@ pub struct SurfaceData {
     pub disable_direct_scanout: bool,
     /// Extra frame flags (`ALLOW_PRIMARY_PLANE_SCANOUT_ANY` when `SKARN_PRIMARY_SCANOUT_ANY` is set).
     pub extra_frame_flags: FrameFlags,
+    /// Colour mode, capabilities and the current colour state of the output.
+    pub color: OutputColor,
+    cursor_cache: CursorCache,
     last_presentation_time: Option<Time<Monotonic>>,
     vblank_throttle_timer: Option<RegistrationToken>,
     repaint_timer: Option<RegistrationToken>,
@@ -150,23 +189,29 @@ pub struct SurfaceData {
 
 impl SurfaceData {
     /// Creates the per-CRTC state. `global` is the `wl_output` global, removed on drop.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         output: Output,
+        connector: connector::Handle,
         display_handle: DisplayHandle,
         global: GlobalId,
         drm_output: SkarnDrmOutput,
         dmabuf_feedback: Option<SurfaceDmabufFeedback>,
         disable_direct_scanout: bool,
         extra_frame_flags: FrameFlags,
+        color: OutputColor,
     ) -> Self {
         SurfaceData {
             output,
+            connector,
             display_handle,
             global: Some(global),
             drm_output,
             dmabuf_feedback,
             disable_direct_scanout,
             extra_frame_flags,
+            color,
+            cursor_cache: CursorCache::default(),
             last_presentation_time: None,
             vblank_throttle_timer: None,
             repaint_timer: None,
@@ -181,6 +226,41 @@ impl SurfaceData {
     /// Whether a render is scheduled or a frame is in flight.
     pub fn is_busy(&self) -> bool {
         self.pending_frame || self.repaint_scheduled
+    }
+
+    /// Whether a queued frame is waiting for its page flip to complete.
+    pub fn frame_pending(&self) -> bool {
+        self.pending_frame
+    }
+
+    /// The pointer image of `frame` in this output's encoding: the frame's own buffer in SDR
+    /// mode, a cached CPU-converted copy (8-bit PQ / BT.2020) in HDR mode.
+    pub fn cursor_buffer(&mut self, frame: &CursorFrame) -> MemoryRenderBuffer {
+        let state = self.color.state;
+        if !state.is_hdr() {
+            return frame.buffer.clone();
+        }
+        let cache = &mut self.cursor_cache;
+        if cache.generation != frame.generation || cache.state != Some(state) {
+            cache.frames.clear();
+            cache.generation = frame.generation;
+            cache.state = Some(state);
+        }
+        cache
+            .frames
+            .entry(frame.index)
+            .or_insert_with(|| {
+                let pixels = convert_argb8888(&frame.pixels, &state);
+                MemoryRenderBuffer::from_slice(
+                    &pixels,
+                    Fourcc::Argb8888,
+                    (frame.width as i32, frame.height as i32),
+                    1,
+                    Transform::Normal,
+                    None,
+                )
+            })
+            .clone()
     }
 
     /// Marks the output as needing a repaint; returns `true` if a render must be scheduled now.
@@ -210,6 +290,7 @@ impl SurfaceData {
             .take()
             .into_iter()
             .chain(self.repaint_timer.take())
+            .chain(self.color.auto_timer.take())
             .collect()
     }
 }
@@ -266,6 +347,10 @@ struct RenderOutcome {
     rendered: bool,
     /// Per-element presentation states of the frame.
     states: RenderElementStates,
+    /// What the window elements contained (HDR content, fullscreen description).
+    content: OutputContent,
+    /// Surfaces whose primary scanout output changed with this frame.
+    output_changed_surfaces: Vec<WlSurface>,
 }
 
 /// The parts of the compositor state a render pass reads.
@@ -275,6 +360,20 @@ struct RenderContext<'a> {
     cursor_status: &'a CursorImageStatus,
     dnd_icon: Option<&'a DndIcon>,
     cursor_frame: &'a CursorFrame,
+}
+
+/// The primary scanout output currently recorded on every surface of the windows on `output`.
+fn primary_scanout_outputs(space: &Space<Window>, output: &Output) -> HashMap<ObjectId, (WlSurface, Option<Output>)> {
+    let mut outputs = HashMap::new();
+    for window in space.elements_for_output(output) {
+        window.with_surfaces(|surface, states| {
+            outputs.insert(
+                surface.id(),
+                (surface.clone(), surface_primary_scanout_output(surface, states)),
+            );
+        });
+    }
+    outputs
 }
 
 /// Renders one frame for `surface`; the caller owns the borrows of the shared state.
@@ -288,39 +387,39 @@ fn render_frame(
         return Err(RenderFailure::Other("output is not mapped".into()));
     };
     let scale = Scale::from(output.current_scale().fractional_scale());
+    let color_state = surface.color.state;
+    renderer.set_output_color(color_state);
 
     let mut custom: Vec<SkarnRenderElement> = Vec::new();
     let pointer_location = context.pointer_location;
     if output_geometry.to_f64().contains(pointer_location) {
         let cursor_position = pointer_location - output_geometry.loc.to_f64();
+        let cursor_buffer = surface.cursor_buffer(context.cursor_frame);
         custom.extend(pointer_elements(
             renderer,
             context.cursor_status,
             context.cursor_frame,
+            &cursor_buffer,
             cursor_position,
             scale,
+            &color_state,
         ));
         if let Some(icon) = context.dnd_icon.filter(|icon| icon.surface.alive()) {
             let icon_position = (cursor_position + icon.offset.to_f64())
                 .to_physical(scale)
                 .to_i32_round::<i32>();
-            custom.extend(
-                smithay::backend::renderer::element::surface::render_elements_from_surface_tree::<
-                    VulkanRenderer,
-                    SkarnRenderElement,
-                >(
-                    renderer,
-                    &icon.surface,
-                    icon_position,
-                    scale,
-                    1.0,
-                    smithay::backend::renderer::element::Kind::Unspecified,
-                ),
-            );
+            custom.extend(surface_tree_elements(
+                renderer,
+                &icon.surface,
+                icon_position,
+                scale,
+                Kind::Unspecified,
+                &color_state,
+            ));
         }
     }
 
-    let (elements, clear_color) = output_elements(&output, context.space, custom, renderer);
+    let (elements, clear_color, content) = output_elements(&output, context.space, custom, renderer, &color_state);
 
     let frame_flags = if surface.disable_direct_scanout {
         FrameFlags::empty()
@@ -348,7 +447,13 @@ fn render_frame(
     };
     // `result` is gone: `elements` may be moved into the frame user data now.
 
+    let previous_outputs = primary_scanout_outputs(context.space, &output);
     update_primary_scanout_output(context.space, &output, context.cursor_status, context.dnd_icon, &states);
+    let output_changed_surfaces: Vec<WlSurface> = primary_scanout_outputs(context.space, &output)
+        .into_iter()
+        .filter(|(id, (_, now))| previous_outputs.get(id).map(|(_, before)| before != now).unwrap_or(true))
+        .map(|(_, (surface, _))| surface)
+        .collect();
 
     let stats = ScanoutStats::from_states(&states);
     if surface.last_scanout_stats != Some(stats) {
@@ -375,7 +480,12 @@ fn render_frame(
         surface.pending_frame = true;
     }
 
-    Ok(RenderOutcome { rendered, states })
+    Ok(RenderOutcome {
+        rendered,
+        states,
+        content,
+        output_changed_surfaces,
+    })
 }
 
 impl Skarn {
@@ -569,11 +679,18 @@ impl Skarn {
             Ok(outcome) => {
                 let dmabuf_feedback = surface.dmabuf_feedback.clone();
                 surface.consecutive_errors = 0;
+                surface.color.hdr_content = outcome.content.hdr_content;
+                surface.color.fullscreen_content = outcome.content.fullscreen;
                 self.post_repaint(&output, frame_target, dmabuf_feedback, &outcome.states);
+                for surface in &outcome.output_changed_surfaces {
+                    self.color_management.surface_output_changed(surface);
+                }
                 trace!(output = output.name(), elapsed = ?started.elapsed(), rendered = outcome.rendered, "rendered");
 
                 if outcome.rendered {
-                    // The vblank handler schedules the next render.
+                    // The vblank handler schedules the next render (and applies a colour
+                    // state the content may request now).
+                    self.update_auto_hdr(node, crtc);
                     return;
                 }
 
@@ -599,6 +716,9 @@ impl Skarn {
                     let delay = delay.clamp(frame_duration / 4, frame_duration);
                     self.schedule_render_after(node, crtc, delay, now + delay);
                 }
+                // After the scheduling above: a colour state change applied right away
+                // requests its own repaint only if none is scheduled yet.
+                self.update_auto_hdr(node, crtc);
             }
             Err(failure) => {
                 let device = self.backend.devices.get_mut(&node);
@@ -619,6 +739,9 @@ impl Skarn {
                                 error!("failed to reset the drm device: {err}");
                             }
                         }
+                        // The reset disabled every connector: check the colour properties
+                        // again once a frame is on screen.
+                        self.mark_color_reapply(node);
                         self.bump_errors_and_retry(node, crtc, frame_duration, errors);
                         // `reset_state` disabled every connector of the device: the sibling
                         // outputs need a full frame too, not just the one that failed.
@@ -728,6 +851,9 @@ impl Skarn {
         surface.last_presentation_time = Some(presented_at);
         surface.pending_frame = false;
 
+        // A colour state change requested while the flip was in flight (or a connector
+        // property check after a reset) is applied now that no frame is pending.
+        let mut color_change: Option<(OutputColorState, ColorChangeReason)> = None;
         let schedule = match surface.drm_output.frame_submitted() {
             Ok(user_data) => {
                 // Dropping `user_data` releases the previous frame's elements and buffers.
@@ -738,6 +864,11 @@ impl Skarn {
                 {
                     feedback.presented(presented_at, Refresh::fixed(frame_duration), sequence as u64, flags);
                 }
+                color_change = match surface.color.pending.take() {
+                    Some(pending) => Some((pending.target, pending.reason)),
+                    None if surface.color.reapply => Some((surface.color.state, ColorChangeReason::Session)),
+                    None => None,
+                };
                 true
             }
             Err(err) => match classify_frame_error(&err) {
@@ -758,6 +889,9 @@ impl Skarn {
 
         if !schedule {
             return;
+        }
+        if let Some((target, reason)) = color_change {
+            self.apply_color_state(node, crtc, target, reason);
         }
 
         // Render the next frame a bit before the next vblank so clients that react to the
