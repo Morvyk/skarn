@@ -1,0 +1,448 @@
+//! Graphics pipelines, the shared pipeline layout, samplers and per-frame descriptor pools.
+//!
+//! Every draw is a unit quad generated from `gl_VertexIndex` (4 vertices, triangle strip) and
+//! placed by push constants, so there is no vertex input state at all. Pipelines are created
+//! lazily per colour-attachment format because dynamic rendering bakes the attachment format
+//! into the pipeline.
+
+use std::collections::HashMap;
+use std::io::Cursor;
+
+use ash::vk;
+use smithay::backend::renderer::TextureFilter;
+
+use super::VulkanError;
+
+const QUAD_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.vert.spv"));
+const TEXTURE_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/texture.frag.spv"));
+const SOLID_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/solid.frag.spv"));
+
+/// Push constants shared by all shaders (see `shaders/quad.vert`).
+///
+/// Layout (112 bytes, std430-compatible, all `f32`):
+/// * `mvp`: column-major `mat4` mapping the unit quad to clip space;
+/// * `uv_mat`: column-major 2x2 matrix `(m00, m10, m01, m11)` applied to the unit quad;
+/// * `uv_off`: `xy` = UV offset, `z` = alpha multiplier, `w` = 1.0 to apply the debug tint;
+/// * `color`: premultiplied solid colour (solid pipelines only).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PushConstants {
+    pub mvp: [f32; 16],
+    pub uv_mat: [f32; 4],
+    pub uv_off: [f32; 4],
+    pub color: [f32; 4],
+}
+
+impl PushConstants {
+    /// Byte size of the push constant block.
+    pub const SIZE: u32 = std::mem::size_of::<PushConstants>() as u32;
+
+    /// Zero-initialised constants with an identity `mvp`.
+    pub fn new() -> Self {
+        PushConstants {
+            mvp: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+            uv_mat: [1.0, 0.0, 0.0, 1.0],
+            uv_off: [0.0, 0.0, 1.0, 0.0],
+            color: [0.0; 4],
+        }
+    }
+
+    /// The raw bytes for `vkCmdPushConstants`.
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `PushConstants` is `repr(C)` and consists solely of `f32` fields, so it has
+        // no padding and every byte is initialised.
+        unsafe { std::slice::from_raw_parts((self as *const PushConstants).cast::<u8>(), std::mem::size_of::<PushConstants>()) }
+    }
+}
+
+impl Default for PushConstants {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The four pipelines for one colour attachment format.
+#[derive(Debug, Clone, Copy)]
+pub struct Pipelines {
+    /// Textured quad with premultiplied blending.
+    pub texture_blend: vk::Pipeline,
+    /// Textured quad, blending disabled (opaque regions).
+    pub texture_opaque: vk::Pipeline,
+    /// Solid colour with premultiplied blending.
+    pub solid_blend: vk::Pipeline,
+    /// Solid colour, blending disabled (clear / opaque fills).
+    pub solid_opaque: vk::Pipeline,
+}
+
+/// Owns the pipeline layout, shader modules and the per-format pipelines.
+pub struct PipelineCache {
+    /// Descriptor set layout: one combined image sampler at binding 0.
+    pub set_layout: vk::DescriptorSetLayout,
+    /// The pipeline layout shared by every pipeline.
+    pub layout: vk::PipelineLayout,
+    vert: vk::ShaderModule,
+    texture_frag: vk::ShaderModule,
+    solid_frag: vk::ShaderModule,
+    pipelines: HashMap<vk::Format, Pipelines>,
+}
+
+fn shader_module(device: &ash::Device, spv: &[u8]) -> Result<vk::ShaderModule, VulkanError> {
+    let code = ash::util::read_spv(&mut Cursor::new(spv))
+        .map_err(|err| VulkanError::Other(format!("invalid SPIR-V: {err}")))?;
+    let info = vk::ShaderModuleCreateInfo::default().code(&code);
+    // SAFETY: `code` is valid SPIR-V produced by glslc at build time.
+    Ok(unsafe { device.create_shader_module(&info, None) }?)
+}
+
+impl PipelineCache {
+    /// Creates the layouts and shader modules.
+    pub fn new(device: &ash::Device) -> Result<Self, VulkanError> {
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let set_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        // SAFETY: valid create info.
+        let set_layout = unsafe { device.create_descriptor_set_layout(&set_layout_info, None) }?;
+
+        let ranges = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+            .offset(0)
+            .size(PushConstants::SIZE)];
+        let set_layouts = [set_layout];
+        let layout_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(&ranges);
+        // SAFETY: valid create info.
+        let layout = match unsafe { device.create_pipeline_layout(&layout_info, None) } {
+            Ok(layout) => layout,
+            Err(err) => {
+                // SAFETY: just created, unused.
+                unsafe { device.destroy_descriptor_set_layout(set_layout, None) };
+                return Err(err.into());
+            }
+        };
+
+        let mut modules = Vec::new();
+        for spv in [QUAD_VERT, TEXTURE_FRAG, SOLID_FRAG] {
+            match shader_module(device, spv) {
+                Ok(m) => modules.push(m),
+                Err(err) => {
+                    // SAFETY: none of these objects are in use yet.
+                    unsafe {
+                        for m in modules {
+                            device.destroy_shader_module(m, None);
+                        }
+                        device.destroy_pipeline_layout(layout, None);
+                        device.destroy_descriptor_set_layout(set_layout, None);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok(PipelineCache {
+            set_layout,
+            layout,
+            vert: modules[0],
+            texture_frag: modules[1],
+            solid_frag: modules[2],
+            pipelines: HashMap::new(),
+        })
+    }
+
+    /// Returns (creating on first use) the pipelines for a colour attachment format.
+    pub fn get(&mut self, device: &ash::Device, format: vk::Format) -> Result<Pipelines, VulkanError> {
+        if let Some(p) = self.pipelines.get(&format) {
+            return Ok(*p);
+        }
+        let created = self.create_all(device, format)?;
+        self.pipelines.insert(format, created);
+        Ok(created)
+    }
+
+    fn create_all(&self, device: &ash::Device, format: vk::Format) -> Result<Pipelines, VulkanError> {
+        let mut made: Vec<vk::Pipeline> = Vec::new();
+        for (frag, blend) in [
+            (self.texture_frag, true),
+            (self.texture_frag, false),
+            (self.solid_frag, true),
+            (self.solid_frag, false),
+        ] {
+            match self.create_one(device, format, frag, blend) {
+                Ok(p) => made.push(p),
+                Err(err) => {
+                    // SAFETY: freshly created and unused.
+                    unsafe {
+                        for p in made {
+                            device.destroy_pipeline(p, None);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(Pipelines {
+            texture_blend: made[0],
+            texture_opaque: made[1],
+            solid_blend: made[2],
+            solid_opaque: made[3],
+        })
+    }
+
+    fn create_one(
+        &self,
+        device: &ash::Device,
+        format: vk::Format,
+        frag: vk::ShaderModule,
+        blend: bool,
+    ) -> Result<vk::Pipeline, VulkanError> {
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(self.vert)
+                .name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(frag)
+                .name(c"main"),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly =
+            vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample =
+            vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let attachment = vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(blend)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA);
+        let attachments = [attachment];
+        let color_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+        let formats = [format];
+        let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+        let info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterization)
+            .multisample_state(&multisample)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic)
+            .layout(self.layout)
+            .push_next(&mut rendering);
+        // SAFETY: every referenced struct outlives the call.
+        match unsafe { device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) } {
+            Ok(pipelines) => Ok(pipelines[0]),
+            Err((pipelines, err)) => {
+                // SAFETY: partially created pipelines are unused.
+                unsafe {
+                    for p in pipelines {
+                        if p != vk::Pipeline::null() {
+                            device.destroy_pipeline(p, None);
+                        }
+                    }
+                }
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Destroys everything. The device must be idle.
+    pub unsafe fn destroy(&mut self, device: &ash::Device) {
+        for (_, p) in self.pipelines.drain() {
+            device.destroy_pipeline(p.texture_blend, None);
+            device.destroy_pipeline(p.texture_opaque, None);
+            device.destroy_pipeline(p.solid_blend, None);
+            device.destroy_pipeline(p.solid_opaque, None);
+        }
+        device.destroy_shader_module(self.vert, None);
+        device.destroy_shader_module(self.texture_frag, None);
+        device.destroy_shader_module(self.solid_frag, None);
+        device.destroy_pipeline_layout(self.layout, None);
+        device.destroy_descriptor_set_layout(self.set_layout, None);
+    }
+}
+
+/// The four samplers covering every (minification, magnification) filter combination.
+pub struct Samplers {
+    samplers: [vk::Sampler; 4],
+}
+
+fn vk_filter(filter: TextureFilter) -> vk::Filter {
+    match filter {
+        TextureFilter::Linear => vk::Filter::LINEAR,
+        TextureFilter::Nearest => vk::Filter::NEAREST,
+    }
+}
+
+impl Samplers {
+    /// Creates the samplers (clamp to edge, no mipmaps).
+    pub fn new(device: &ash::Device) -> Result<Self, VulkanError> {
+        let filters = [TextureFilter::Linear, TextureFilter::Nearest];
+        let mut samplers = [vk::Sampler::null(); 4];
+        for (i, slot) in samplers.iter_mut().enumerate() {
+            let min = filters[i / 2];
+            let mag = filters[i % 2];
+            let info = vk::SamplerCreateInfo::default()
+                .mag_filter(vk_filter(mag))
+                .min_filter(vk_filter(min))
+                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .min_lod(0.0)
+                .max_lod(0.0)
+                .unnormalized_coordinates(false);
+            // SAFETY: valid create info.
+            match unsafe { device.create_sampler(&info, None) } {
+                Ok(s) => *slot = s,
+                Err(err) => {
+                    // SAFETY: the samplers created so far are unused.
+                    unsafe {
+                        for s in samplers {
+                            if s != vk::Sampler::null() {
+                                device.destroy_sampler(s, None);
+                            }
+                        }
+                    }
+                    return Err(err.into());
+                }
+            }
+        }
+        Ok(Samplers { samplers })
+    }
+
+    /// The sampler for the given minification (downscale) and magnification (upscale) filters.
+    pub fn get(&self, min: TextureFilter, mag: TextureFilter) -> vk::Sampler {
+        let idx = |f: TextureFilter| match f {
+            TextureFilter::Linear => 0,
+            TextureFilter::Nearest => 1,
+        };
+        self.samplers[idx(min) * 2 + idx(mag)]
+    }
+
+    /// Destroys the samplers. The device must be idle.
+    pub unsafe fn destroy(&mut self, device: &ash::Device) {
+        for s in self.samplers {
+            device.destroy_sampler(s, None);
+        }
+    }
+}
+
+const SETS_PER_POOL: u32 = 256;
+
+/// A growable set of descriptor pools, reset wholesale when its frame slot is reused.
+pub struct DescriptorArena {
+    pools: Vec<vk::DescriptorPool>,
+    current: usize,
+}
+
+impl DescriptorArena {
+    /// Creates an empty arena (pools are created on demand).
+    pub fn new() -> Self {
+        DescriptorArena {
+            pools: Vec::new(),
+            current: 0,
+        }
+    }
+
+    fn create_pool(device: &ash::Device) -> Result<vk::DescriptorPool, VulkanError> {
+        let sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            descriptor_count: SETS_PER_POOL,
+        }];
+        let info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(SETS_PER_POOL)
+            .pool_sizes(&sizes);
+        // SAFETY: valid create info.
+        Ok(unsafe { device.create_descriptor_pool(&info, None) }?)
+    }
+
+    /// Allocates a descriptor set bound to `view`/`sampler` in `layout`.
+    pub fn alloc(
+        &mut self,
+        device: &ash::Device,
+        set_layout: vk::DescriptorSetLayout,
+        view: vk::ImageView,
+        sampler: vk::Sampler,
+        layout: vk::ImageLayout,
+    ) -> Result<vk::DescriptorSet, VulkanError> {
+        if self.pools.is_empty() {
+            self.pools.push(Self::create_pool(device)?);
+            self.current = 0;
+        }
+        let set = loop {
+            let pool = self.pools[self.current];
+            let layouts = [set_layout];
+            let info = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(pool)
+                .set_layouts(&layouts);
+            // SAFETY: valid pool and layout.
+            match unsafe { device.allocate_descriptor_sets(&info) } {
+                Ok(sets) => break sets[0],
+                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY) | Err(vk::Result::ERROR_FRAGMENTED_POOL) => {
+                    if self.current + 1 < self.pools.len() {
+                        self.current += 1;
+                    } else {
+                        self.pools.push(Self::create_pool(device)?);
+                        self.current = self.pools.len() - 1;
+                    }
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+        let image_info = [vk::DescriptorImageInfo {
+            sampler,
+            image_view: view,
+            image_layout: layout,
+        }];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&image_info);
+        // SAFETY: the set was just allocated and is not in use.
+        unsafe { device.update_descriptor_sets(&[write], &[]) };
+        Ok(set)
+    }
+
+    /// Resets every pool. The GPU must be done with the sets.
+    pub unsafe fn reset(&mut self, device: &ash::Device) {
+        for pool in &self.pools {
+            let _ = device.reset_descriptor_pool(*pool, vk::DescriptorPoolResetFlags::empty());
+        }
+        self.current = 0;
+    }
+
+    /// Destroys every pool. The device must be idle.
+    pub unsafe fn destroy(&mut self, device: &ash::Device) {
+        for pool in self.pools.drain(..) {
+            device.destroy_descriptor_pool(pool, None);
+        }
+    }
+}
+
+impl Default for DescriptorArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}

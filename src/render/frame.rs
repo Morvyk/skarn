@@ -1,0 +1,611 @@
+//! Frame recording: dynamic rendering into a bound dma-buf, quads per damage rectangle,
+//! queue-family ownership transfers and the final submit with an exportable fence.
+//!
+//! Each frame slot owns two command buffers: `cb_acquire` collects the ownership-acquire
+//! barriers for the target and for every client dma-buf sampled during the frame (barriers
+//! cannot be recorded inside a dynamic rendering instance), `cb_render` holds the rendering
+//! itself followed by the release barriers. They are submitted together, in that order.
+
+use std::sync::atomic::Ordering;
+
+use ash::vk;
+use smithay::backend::allocator::Buffer as _;
+use smithay::backend::renderer::{sync::SyncPoint, Color32F, ContextId, DebugFlags, Frame, Texture};
+use smithay::utils::{Buffer as BufferCoord, Physical, Rectangle, Size, Transform};
+
+use super::math::{self, Mat3};
+use super::pipeline::{Pipelines, PushConstants};
+use super::texture::{TextureKind, VulkanTarget, VulkanTexture};
+use super::{VulkanError, VulkanRenderer};
+
+/// The colour subresource range used for every image.
+pub(super) const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
+    aspect_mask: vk::ImageAspectFlags::COLOR,
+    base_mip_level: 0,
+    level_count: 1,
+    base_array_layer: 0,
+    layer_count: 1,
+};
+
+/// Builds a synchronization2 image barrier.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn image_barrier(
+    image: vk::Image,
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+    src_queue: u32,
+    dst_queue: u32,
+    src_stage: vk::PipelineStageFlags2,
+    src_access: vk::AccessFlags2,
+    dst_stage: vk::PipelineStageFlags2,
+    dst_access: vk::AccessFlags2,
+) -> vk::ImageMemoryBarrier2<'static> {
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(src_stage)
+        .src_access_mask(src_access)
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)
+        .old_layout(old_layout)
+        .new_layout(new_layout)
+        .src_queue_family_index(src_queue)
+        .dst_queue_family_index(dst_queue)
+        .image(image)
+        .subresource_range(COLOR_RANGE)
+}
+
+/// Records a single image barrier.
+pub(super) unsafe fn cmd_image_barrier(device: &ash::Device, cb: vk::CommandBuffer, barrier: vk::ImageMemoryBarrier2<'_>) {
+    let barriers = [barrier];
+    let dep = vk::DependencyInfo::default().image_memory_barriers(&barriers);
+    device.cmd_pipeline_barrier2(cb, &dep);
+}
+
+/// Acquire barrier for a client dma-buf about to be sampled (foreign -> ours, stays `GENERAL`).
+///
+/// The old layout is `GENERAL` even on the first use: the buffer's content must survive.
+pub(super) fn texture_acquire_barrier(image: vk::Image, queue_family: u32) -> vk::ImageMemoryBarrier2<'static> {
+    image_barrier(
+        image,
+        vk::ImageLayout::GENERAL,
+        vk::ImageLayout::GENERAL,
+        vk::QUEUE_FAMILY_FOREIGN_EXT,
+        queue_family,
+        vk::PipelineStageFlags2::NONE,
+        vk::AccessFlags2::NONE,
+        vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::TRANSFER,
+        vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::TRANSFER_READ,
+    )
+}
+
+/// Release barrier for a client dma-buf after sampling (ours -> foreign).
+pub(super) fn texture_release_barrier(image: vk::Image, queue_family: u32) -> vk::ImageMemoryBarrier2<'static> {
+    image_barrier(
+        image,
+        vk::ImageLayout::GENERAL,
+        vk::ImageLayout::GENERAL,
+        queue_family,
+        vk::QUEUE_FAMILY_FOREIGN_EXT,
+        vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::TRANSFER,
+        vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::TRANSFER_READ,
+        vk::PipelineStageFlags2::NONE,
+        vk::AccessFlags2::NONE,
+    )
+}
+
+/// Clamps a destination-relative damage rectangle into `[0, dest_size]` exactly like the GL
+/// renderer does.
+pub(super) fn clamp_damage(rect: Rectangle<i32, Physical>, dest_size: Size<i32, Physical>) -> Rectangle<i32, Physical> {
+    let loc = rect.loc.constrain(Rectangle::from_size(dest_size));
+    let size = rect.size.clamp((0, 0), (dest_size.to_point() - loc).to_size());
+    Rectangle::new(loc, size)
+}
+
+/// One frame being recorded into the slot's command buffers.
+pub struct VulkanFrame<'frame, 'buffer> {
+    renderer: &'frame mut VulkanRenderer,
+    target: &'frame mut VulkanTarget<'buffer>,
+    /// Output size after the 90/270 swap; the space `clear`/`draw_solid` rectangles live in.
+    output_size: Size<i32, Physical>,
+    transform: Transform,
+    projection: Mat3,
+    fb_extent: vk::Extent2D,
+    slot: usize,
+    pipelines: Pipelines,
+    bound_pipeline: vk::Pipeline,
+    /// Every texture drawn this frame, kept alive until the submit.
+    used_textures: Vec<VulkanTexture>,
+    /// Client dma-bufs acquired from the foreign queue family this frame (released at the end).
+    foreign: Vec<VulkanTexture>,
+    finished: bool,
+}
+
+impl std::fmt::Debug for VulkanFrame<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VulkanFrame")
+            .field("output_size", &self.output_size)
+            .field("transform", &self.transform)
+            .field("slot", &self.slot)
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
+    /// Starts a frame: prepares the slot, acquires the target and begins rendering.
+    pub(super) fn begin(
+        renderer: &'frame mut VulkanRenderer,
+        target: &'frame mut VulkanTarget<'buffer>,
+        output_size: Size<i32, Physical>,
+        transform: Transform,
+    ) -> Result<Self, VulkanError> {
+        renderer.housekeeping()?;
+        renderer.flush_uploads()?;
+
+        let slot = renderer.next_slot;
+        renderer.prepare_slot(slot)?;
+        let pipelines = renderer
+            .pipelines
+            .get(&renderer.device.device, target.image.vk_format)?;
+
+        let device = &renderer.device;
+        let dev = &device.device;
+        let (cb_acquire, cb_render) = {
+            let s = &renderer.slots[slot];
+            (s.cb_acquire, s.cb_render)
+        };
+
+        let fb_extent = vk::Extent2D {
+            width: target.dmabuf.width(),
+            height: target.dmabuf.height(),
+        };
+
+        // Acquire the target from the foreign queue family. The first time the content is
+        // unknown to the compositor (buffer age 0), afterwards it must be preserved.
+        let first_use = target.image.first_use.swap(false, Ordering::AcqRel);
+        let old_layout = if first_use {
+            vk::ImageLayout::UNDEFINED
+        } else {
+            vk::ImageLayout::GENERAL
+        };
+        // SAFETY: the slot's command buffers are in the recording state (`prepare_slot`).
+        unsafe {
+            cmd_image_barrier(
+                dev,
+                cb_acquire,
+                image_barrier(
+                    target.image.image,
+                    old_layout,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::QUEUE_FAMILY_FOREIGN_EXT,
+                    device.queue_family,
+                    vk::PipelineStageFlags2::NONE,
+                    vk::AccessFlags2::NONE,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                ),
+            );
+
+            let attachment = vk::RenderingAttachmentInfo::default()
+                .image_view(target.image.view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE);
+            let attachments = [attachment];
+            let rendering = vk::RenderingInfo::default()
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: fb_extent,
+                })
+                .layer_count(1)
+                .color_attachments(&attachments);
+            dev.cmd_begin_rendering(cb_render, &rendering);
+            dev.cmd_set_viewport(
+                cb_render,
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: fb_extent.width as f32,
+                    height: fb_extent.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            dev.cmd_set_scissor(
+                cb_render,
+                0,
+                &[vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: fb_extent,
+                }],
+            );
+        }
+
+        let output_size = math::output_size_for_transform(output_size, transform);
+        let projection = math::projection(output_size, transform);
+
+        Ok(VulkanFrame {
+            renderer,
+            target,
+            output_size,
+            transform,
+            projection,
+            fb_extent,
+            slot,
+            pipelines,
+            bound_pipeline: vk::Pipeline::null(),
+            used_textures: Vec::new(),
+            foreign: Vec::new(),
+            finished: false,
+        })
+    }
+
+    fn cb_render(&self) -> vk::CommandBuffer {
+        self.renderer.slots[self.slot].cb_render
+    }
+
+    fn cb_acquire(&self) -> vk::CommandBuffer {
+        self.renderer.slots[self.slot].cb_acquire
+    }
+
+    fn bind_pipeline(&mut self, pipeline: vk::Pipeline) {
+        if self.bound_pipeline != pipeline {
+            // SAFETY: `cb_render` is recording inside a rendering instance.
+            unsafe {
+                self.renderer.device.device.cmd_bind_pipeline(
+                    self.cb_render(),
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipeline,
+                );
+            }
+            self.bound_pipeline = pipeline;
+        }
+    }
+
+    /// The framebuffer-space bounding box of an output-space rectangle after projection.
+    fn scissor_for(&self, rect: Rectangle<i32, Physical>) -> Option<vk::Rect2D> {
+        let (x0, y0) = (rect.loc.x as f32, rect.loc.y as f32);
+        let (x1, y1) = (x0 + rect.size.w as f32, y0 + rect.size.h as f32);
+        let (fw, fh) = (self.fb_extent.width as f32, self.fb_extent.height as f32);
+        let mut min = (f32::MAX, f32::MAX);
+        let mut max = (f32::MIN, f32::MIN);
+        for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+            let (nx, ny) = self.projection.apply(x, y);
+            let fx = (nx + 1.0) * 0.5 * fw;
+            let fy = (ny + 1.0) * 0.5 * fh;
+            min = (min.0.min(fx), min.1.min(fy));
+            max = (max.0.max(fx), max.1.max(fy));
+        }
+        let clamp = |v: f32, hi: f32| v.round().clamp(0.0, hi) as i32;
+        let (x0, y0) = (clamp(min.0, fw), clamp(min.1, fh));
+        let (x1, y1) = (clamp(max.0, fw), clamp(max.1, fh));
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some(vk::Rect2D {
+            offset: vk::Offset2D { x: x0, y: y0 },
+            extent: vk::Extent2D {
+                width: (x1 - x0) as u32,
+                height: (y1 - y0) as u32,
+            },
+        })
+    }
+
+    /// Draws the unit quad mapped to `rect` (absolute output-space pixels) with `pc`.
+    fn draw_quad(&mut self, rect: Rectangle<i32, Physical>, pc: &mut PushConstants) {
+        if rect.size.w <= 0 || rect.size.h <= 0 {
+            return;
+        }
+        let Some(scissor) = self.scissor_for(rect) else {
+            return;
+        };
+        let mvp = self.projection
+            * Mat3::translation(rect.loc.x as f32, rect.loc.y as f32)
+            * Mat3::scale(rect.size.w as f32, rect.size.h as f32);
+        pc.mvp = mvp.to_mat4();
+        let cb = self.cb_render();
+        let layout = self.renderer.pipelines.layout;
+        // SAFETY: `cb` is recording inside a rendering instance with a bound pipeline.
+        unsafe {
+            let dev = &self.renderer.device.device;
+            dev.cmd_set_scissor(cb, 0, &[scissor]);
+            dev.cmd_push_constants(
+                cb,
+                layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                pc.as_bytes(),
+            );
+            dev.cmd_draw(cb, 4, 1, 0, 0);
+        }
+    }
+
+    /// Draws `color` over the clamped damage rectangles of `dest`.
+    fn draw_solid_internal(
+        &mut self,
+        dest: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        color: Color32F,
+        blend: bool,
+    ) {
+        if damage.is_empty() {
+            return;
+        }
+        let pipeline = if blend {
+            self.pipelines.solid_blend
+        } else {
+            self.pipelines.solid_opaque
+        };
+        self.bind_pipeline(pipeline);
+        let mut pc = PushConstants::new();
+        pc.color = color.components();
+        for rect in damage {
+            let rect = clamp_damage(*rect, dest.size);
+            let abs = Rectangle::new(dest.loc + rect.loc, rect.size);
+            self.draw_quad(abs, &mut pc);
+        }
+    }
+
+    /// Records the acquire barrier for a client dma-buf the first time it is used this frame.
+    fn acquire_foreign(&mut self, texture: &VulkanTexture) {
+        if texture.0.kind != TextureKind::Dmabuf {
+            return;
+        }
+        if self.foreign.iter().any(|t| std::sync::Arc::ptr_eq(&t.0, &texture.0)) {
+            return;
+        }
+        let cb = self.cb_acquire();
+        let queue_family = self.renderer.device.queue_family;
+        // SAFETY: `cb_acquire` is recording (outside any rendering instance).
+        unsafe {
+            cmd_image_barrier(
+                &self.renderer.device.device,
+                cb,
+                texture_acquire_barrier(texture.0.image, queue_family),
+            );
+        }
+        self.foreign.push(texture.clone());
+    }
+
+    fn draw_texture_rects(
+        &mut self,
+        pipeline: vk::Pipeline,
+        descriptor: vk::DescriptorSet,
+        dest: Rectangle<i32, Physical>,
+        tex_mat: Mat3,
+        damage: &[Rectangle<i32, Physical>],
+        alpha: f32,
+    ) {
+        self.bind_pipeline(pipeline);
+        let cb = self.cb_render();
+        let layout = self.renderer.pipelines.layout;
+        // SAFETY: `cb` is recording with a compatible pipeline bound.
+        unsafe {
+            self.renderer.device.device.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::GRAPHICS,
+                layout,
+                0,
+                &[descriptor],
+                &[],
+            );
+        }
+        let tint = if self.renderer.debug_flags.contains(DebugFlags::TINT) {
+            1.0
+        } else {
+            0.0
+        };
+        let mut pc = PushConstants::new();
+        for rect in damage {
+            let rect = clamp_damage(*rect, dest.size);
+            if rect.size.w <= 0 || rect.size.h <= 0 {
+                continue;
+            }
+            // UV = tex_mat * (rect.loc + pos * rect.size) with pos in the unit square.
+            let uv = tex_mat
+                * Mat3::translation(rect.loc.x as f32, rect.loc.y as f32)
+                * Mat3::scale(rect.size.w as f32, rect.size.h as f32);
+            pc.uv_mat = [uv.0[0][0], uv.0[0][1], uv.0[1][0], uv.0[1][1]];
+            pc.uv_off = [uv.0[2][0], uv.0[2][1], alpha, tint];
+            let abs = Rectangle::new(dest.loc + rect.loc, rect.size);
+            self.draw_quad(abs, &mut pc);
+        }
+    }
+
+    /// Ends the frame and submits it; idempotent (used by `finish` and `Drop`).
+    fn finish_internal(&mut self) -> Result<SyncPoint, VulkanError> {
+        if self.finished {
+            return Ok(SyncPoint::signaled());
+        }
+        self.finished = true;
+
+        let cb_render = self.cb_render();
+        let cb_acquire = self.cb_acquire();
+        let device = self.renderer.device.clone();
+        let dev = &device.device;
+        let queue_family = device.queue_family;
+
+        // SAFETY: both command buffers are recording; `cb_render` is inside a rendering instance.
+        unsafe {
+            dev.cmd_end_rendering(cb_render);
+            cmd_image_barrier(
+                dev,
+                cb_render,
+                image_barrier(
+                    self.target.image.image,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
+                    queue_family,
+                    vk::QUEUE_FAMILY_FOREIGN_EXT,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::NONE,
+                    vk::AccessFlags2::NONE,
+                ),
+            );
+            for texture in &self.foreign {
+                cmd_image_barrier(dev, cb_render, texture_release_barrier(texture.0.image, queue_family));
+            }
+            dev.end_command_buffer(cb_render)?;
+            dev.end_command_buffer(cb_acquire)?;
+        }
+
+        let fence = self.renderer.slots[self.slot].fence;
+        let value = self.renderer.submit(&[cb_acquire, cb_render], fence)?;
+        self.renderer.slots[self.slot].value = value;
+        self.renderer.next_slot = (self.slot + 1) % self.renderer.slots.len();
+
+        // The textures may be released now; their GPU objects are retired after `value`.
+        let used = std::mem::take(&mut self.used_textures);
+        let foreign = std::mem::take(&mut self.foreign);
+        drop(used);
+        drop(foreign);
+
+        if device.fence_export_supported {
+            let info = vk::FenceGetFdInfoKHR::default()
+                .fence(fence)
+                .handle_type(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
+            // SAFETY: the fence has a pending signal operation from the submit above.
+            match unsafe { device.ext_fence_fd.get_fence_fd(&info) } {
+                Ok(raw) if raw >= 0 => {
+                    // SAFETY: `vkGetFenceFdKHR` returns a new fd owned by us.
+                    let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
+                    return Ok(SyncPoint::from(super::sync::VulkanFence::new(fd)));
+                }
+                Ok(raw) => {
+                    tracing::warn!(raw, "vkGetFenceFdKHR returned an invalid fd; waiting on the CPU instead");
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "vkGetFenceFdKHR failed; waiting on the CPU instead");
+                }
+            }
+        }
+        // Never hand out a fence that is neither exportable nor waited: block instead.
+        self.renderer.wait_timeline(value)?;
+        Ok(SyncPoint::signaled())
+    }
+}
+
+impl Frame for VulkanFrame<'_, '_> {
+    type Error = VulkanError;
+    type TextureId = VulkanTexture;
+
+    fn context_id(&self) -> ContextId<VulkanTexture> {
+        self.renderer.context_id.clone()
+    }
+
+    fn clear(&mut self, color: Color32F, at: &[Rectangle<i32, Physical>]) -> Result<(), VulkanError> {
+        if at.is_empty() {
+            return Ok(());
+        }
+        let dest = Rectangle::from_size(self.output_size);
+        self.draw_solid_internal(dest, at, color, false);
+        Ok(())
+    }
+
+    fn draw_solid(
+        &mut self,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        color: Color32F,
+    ) -> Result<(), VulkanError> {
+        self.draw_solid_internal(dst, damage, color, !color.is_opaque());
+        Ok(())
+    }
+
+    fn render_texture_from_to(
+        &mut self,
+        texture: &VulkanTexture,
+        src: Rectangle<f64, BufferCoord>,
+        dest: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+        src_transform: Transform,
+        alpha: f32,
+    ) -> Result<(), VulkanError> {
+        let tex_size = texture.size();
+        if src.size.is_empty() || tex_size.is_empty() || damage.is_empty() {
+            return Ok(());
+        }
+        if !std::sync::Arc::ptr_eq(&texture.0.device, &self.renderer.device) {
+            return Err(VulkanError::Other("texture belongs to a different Vulkan device".into()));
+        }
+
+        let mut tex_mat = math::build_texture_mat(src, dest, tex_size, src_transform);
+        if texture.0.y_inverted {
+            tex_mat = math::flip_v() * tex_mat;
+        }
+
+        self.acquire_foreign(texture);
+        let sampler = self
+            .renderer
+            .samplers
+            .get(self.renderer.min_filter, self.renderer.mag_filter);
+        let set_layout = self.renderer.pipelines.set_layout;
+        let layout = texture.sample_layout();
+        let descriptor = self.renderer.slots[self.slot].descriptors.alloc(
+            &self.renderer.device.device,
+            set_layout,
+            texture.0.view,
+            sampler,
+            layout,
+        )?;
+        self.used_textures.push(texture.clone());
+
+        // Split the damage into opaque and non-opaque parts (blending off for the former),
+        // exactly like the GL renderer. Purely an optimisation: both paths are pixel-identical
+        // for opaque content.
+        let mut non_opaque = std::mem::take(&mut self.renderer.scratch_non_opaque);
+        let mut opaque = std::mem::take(&mut self.renderer.scratch_opaque);
+        non_opaque.clear();
+        opaque.clear();
+        let is_implicit_opaque = !texture.0.has_alpha && alpha == 1f32;
+        if is_implicit_opaque {
+            opaque.extend_from_slice(damage);
+        } else if alpha != 1f32 || opaque_regions.is_empty() {
+            non_opaque.extend_from_slice(damage);
+        } else {
+            non_opaque.extend_from_slice(damage);
+            opaque.extend_from_slice(damage);
+            non_opaque = Rectangle::subtract_rects_many_in_place(non_opaque, opaque_regions.iter().copied());
+            opaque = Rectangle::subtract_rects_many_in_place(opaque, non_opaque.iter().copied());
+        }
+
+        if !non_opaque.is_empty() {
+            self.draw_texture_rects(self.pipelines.texture_blend, descriptor, dest, tex_mat, &non_opaque, alpha);
+        }
+        if !opaque.is_empty() {
+            self.draw_texture_rects(self.pipelines.texture_opaque, descriptor, dest, tex_mat, &opaque, alpha);
+        }
+
+        self.renderer.scratch_non_opaque = non_opaque;
+        self.renderer.scratch_opaque = opaque;
+        Ok(())
+    }
+
+    fn transformation(&self) -> Transform {
+        self.transform
+    }
+
+    fn wait(&mut self, sync: &SyncPoint) -> Result<(), VulkanError> {
+        self.renderer.wait_sync(sync)
+    }
+
+    fn finish(mut self) -> Result<SyncPoint, VulkanError> {
+        self.finish_internal()
+    }
+}
+
+impl Drop for VulkanFrame<'_, '_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        match self.finish_internal() {
+            Ok(sync) => {
+                let _ = sync.wait();
+            }
+            Err(err) => tracing::warn!(?err, "failed to finish frame on drop"),
+        }
+    }
+}
