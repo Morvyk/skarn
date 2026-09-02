@@ -82,10 +82,10 @@ use tracing::{debug, error, info, warn};
 
 use crate::backend::Backend;
 
-/// Keyboard repeat delay in milliseconds.
-const KEY_REPEAT_DELAY_MS: i32 = 600;
-/// Keyboard repeat rate in characters per second.
-const KEY_REPEAT_RATE: i32 = 25;
+/// Default keyboard repeat delay in milliseconds (`[general] repeat_delay`).
+pub const KEY_REPEAT_DELAY_MS: i32 = 600;
+/// Default keyboard repeat rate in characters per second (`[general] repeat_rate`).
+pub const KEY_REPEAT_RATE: i32 = 25;
 
 /// Per-client data attached to every Wayland client.
 #[derive(Debug, Default)]
@@ -330,9 +330,16 @@ impl Skarn {
         let commit_timing_manager_state = CommitTimingManagerState::new::<Self>(&dh);
         RelativePointerManagerState::new::<Self>(&dh);
 
+        // Repeat settings come from the config (defaults until it is loaded and applied through
+        // `apply_input_config`).
+        let config = Config::default();
         let mut seat = seat_state.new_wl_seat(&dh, seat_name.clone());
-        seat.add_keyboard(XkbConfig::default(), KEY_REPEAT_DELAY_MS, KEY_REPEAT_RATE)
-            .map_err(|err| format!("cannot initialise the keyboard: {err}"))?;
+        seat.add_keyboard(
+            XkbConfig::default(),
+            config.general.repeat_delay,
+            config.general.repeat_rate,
+        )
+        .map_err(|err| format!("cannot initialise the keyboard: {err}"))?;
         let pointer = seat.add_pointer();
 
         let color_management = ColorManagementState::new::<Skarn>(&dh);
@@ -369,7 +376,7 @@ impl Skarn {
             suppressed_keys: Vec::new(),
             dnd_icon: None,
             backend,
-            config: Config::default(),
+            config,
             binds: Vec::new(),
             color_management,
         })

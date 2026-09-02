@@ -1,10 +1,13 @@
-//! libinput event dispatch: keyboard (with the exit chord and VT switching), pointer motion,
-//! buttons and scrolling.
+//! libinput event dispatch: keyboard (key bindings and VT switching), pointer motion, buttons
+//! and scrolling.
 //!
-//! The only key binding is `Super+Shift+E`, which exits the compositor. It is matched on both
-//! the layout-independent latin keysym (`e`) and the shifted keysym (`E`) so that neither the
-//! keyboard layout nor Shift/Caps Lock can break it. Intercepted key presses remember their key
-//! code so the matching release is swallowed too and clients never see half a chord.
+//! Key presses are matched against the compiled bindings ([`Skarn::binds`], from the config or
+//! the built-in `Super+Shift+E` = exit); the first match wins. A binding is matched on both the
+//! layout-independent latin keysym (`e`) and the lowered modified keysym (`E` with Shift) so
+//! that neither the keyboard layout nor Shift/Caps Lock can break it. The VT switch keysyms
+//! (`XF86Switch_VT_1..12`, produced by xkb for `Ctrl+Alt+F1..F12`) are always handled.
+//! Intercepted key presses remember their key code so the matching release is swallowed too
+//! and clients never see half a chord.
 
 use smithay::{
     backend::{
@@ -20,44 +23,47 @@ use smithay::{
     },
     utils::{Logical, Point, Serial, SERIAL_COUNTER},
 };
-use tracing::{error, info, trace};
+use tracing::{error, info, trace, warn};
 
-use crate::state::Skarn;
+use crate::{
+    config::{self, Action, Keybind, NamedAction},
+    state::{KeyboardFocusTarget, Skarn},
+};
 
 /// What a key press asks the compositor to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum KeyAction {
-    /// Exit the compositor (`Super+Shift+E`).
-    Quit,
+    /// A configured binding fired.
+    Bind(Action),
     /// Switch to the given virtual terminal (`Ctrl+Alt+F1..F12`).
     VtSwitch(i32),
     /// The key was intercepted but nothing more happens (releases of bound keys).
     None,
 }
 
-/// Whether the modifier state plus keysyms form the exit chord `Super+Shift+E`.
+/// Maps a pressed key to an action, if it is bound.
 ///
 /// `raw_latin_sym` is the layout-independent level-0 keysym (`e` on a latin layout, or the
 /// latin fallback for non-latin layouts), `modified_sym` the keysym after modifiers (`E` with
-/// Shift held). Either matching is enough.
-pub fn is_exit_chord(mods: &ModifiersState, raw_latin_sym: Option<Keysym>, modified_sym: Keysym) -> bool {
-    mods.logo && mods.shift && (raw_latin_sym == Some(Keysym::e) || matches!(modified_sym, Keysym::e | Keysym::E))
-}
-
-/// Maps a pressed key to an action, if it is bound.
-pub fn key_action(mods: &ModifiersState, raw_latin_sym: Option<Keysym>, modified_sym: Keysym) -> Option<KeyAction> {
-    if is_exit_chord(mods, raw_latin_sym, modified_sym) {
-        return Some(KeyAction::Quit);
-    }
+/// Shift held). The VT switch keys are checked first, then `binds` in order.
+pub fn key_action(
+    binds: &[Keybind],
+    mods: &ModifiersState,
+    raw_latin_sym: Option<Keysym>,
+    modified_sym: Keysym,
+) -> Option<KeyAction> {
     let raw = modified_sym.raw();
     if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw) {
         return Some(KeyAction::VtSwitch((raw - keysyms::KEY_XF86Switch_VT_1 + 1) as i32));
     }
-    None
+    binds
+        .iter()
+        .find(|bind| bind.matches(mods, raw_latin_sym, modified_sym))
+        .map(|bind| KeyAction::Bind(bind.action.clone()))
 }
 
-fn key_action_for_handle(mods: &ModifiersState, handle: &KeysymHandle<'_>) -> Option<KeyAction> {
-    key_action(mods, handle.raw_latin_sym_or_raw_current_sym(), handle.modified_sym())
+fn key_action_for_handle(binds: &[Keybind], mods: &ModifiersState, handle: &KeysymHandle<'_>) -> Option<KeyAction> {
+    key_action(binds, mods, handle.raw_latin_sym_or_raw_current_sym(), handle.modified_sym())
 }
 
 impl Skarn {
@@ -85,9 +91,9 @@ impl Skarn {
         trace!(?keycode, ?key_state, "key");
 
         let mut suppressed = std::mem::take(&mut self.suppressed_keys);
-        let action = keyboard.input::<KeyAction, _>(self, keycode, key_state, serial, time, |_, mods, handle| {
+        let action = keyboard.input::<KeyAction, _>(self, keycode, key_state, serial, time, |state, mods, handle| {
             match key_state {
-                KeyState::Pressed => match key_action_for_handle(mods, &handle) {
+                KeyState::Pressed => match key_action_for_handle(&state.binds, mods, &handle) {
                     Some(action) => {
                         suppressed.push(keycode);
                         FilterResult::Intercept(action)
@@ -106,18 +112,55 @@ impl Skarn {
         self.suppressed_keys = suppressed;
 
         match action {
-            Some(KeyAction::Quit) => {
-                info!("exit requested (Super+Shift+E)");
+            Some(KeyAction::Bind(action)) => self.run_action(&action),
+            Some(KeyAction::VtSwitch(vt)) => self.switch_vt(vt),
+            Some(KeyAction::None) | None => {}
+        }
+    }
+
+    /// Performs a bound action.
+    pub fn run_action(&mut self, action: &Action) {
+        match action {
+            Action::Named(NamedAction::Exit) => {
+                info!("exit requested by key binding");
                 self.running = false;
                 self.loop_signal.stop();
             }
-            Some(KeyAction::VtSwitch(vt)) => {
-                info!(vt, "switching virtual terminal");
-                if let Err(err) = self.backend.session.change_vt(vt) {
-                    error!(vt, "failed to switch virtual terminal: {err}");
-                }
+            Action::Named(NamedAction::CloseWindow) => self.close_focused_window(),
+            Action::Named(NamedAction::ReloadConfig) => {
+                info!("config reload requested by key binding");
+                self.reload_config();
             }
-            Some(KeyAction::None) | None => {}
+            Action::Spawn { spawn } => config::spawn(spawn),
+            Action::Vt { vt } => self.switch_vt(*vt),
+            Action::ToggleHdr { toggle_hdr } => {
+                info!(output = toggle_hdr, "hdr toggle requested by key binding");
+                self.toggle_hdr(toggle_hdr);
+            }
+        }
+    }
+
+    /// Asks the keyboard-focused toplevel to close (`xdg_toplevel.close`); popups and an empty
+    /// focus are ignored.
+    fn close_focused_window(&mut self) {
+        let focus = self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus());
+        match focus {
+            Some(KeyboardFocusTarget::Window(window)) => match window.toplevel() {
+                Some(toplevel) => {
+                    info!("closing the focused window");
+                    toplevel.send_close();
+                }
+                None => warn!("the focused window has no xdg toplevel to close"),
+            },
+            Some(KeyboardFocusTarget::Popup(_)) => trace!("close-window ignored: a popup has the focus"),
+            None => trace!("close-window ignored: nothing is focused"),
+        }
+    }
+
+    fn switch_vt(&mut self, vt: i32) {
+        info!(vt, "switching virtual terminal");
+        if let Err(err) = self.backend.session.change_vt(vt) {
+            error!(vt, "failed to switch virtual terminal: {err}");
         }
     }
 
@@ -327,12 +370,19 @@ impl Skarn {
 mod tests {
     use super::*;
 
+    use crate::config::{default_binds, parse_keybind, Command};
+
     fn mods(logo: bool, shift: bool) -> ModifiersState {
         ModifiersState {
             logo,
             shift,
             ..ModifiersState::default()
         }
+    }
+
+    fn is_exit_chord(mods: &ModifiersState, raw_latin_sym: Option<Keysym>, modified_sym: Keysym) -> bool {
+        key_action(&default_binds(), mods, raw_latin_sym, modified_sym)
+            == Some(KeyAction::Bind(Action::Named(NamedAction::Exit)))
     }
 
     #[test]
@@ -353,15 +403,37 @@ mod tests {
 
     #[test]
     fn vt_switch_actions() {
+        let binds = default_binds();
         assert_eq!(
-            key_action(&mods(false, false), None, Keysym::XF86_Switch_VT_1),
+            key_action(&binds, &mods(false, false), None, Keysym::XF86_Switch_VT_1),
             Some(KeyAction::VtSwitch(1))
         );
         assert_eq!(
-            key_action(&mods(false, false), None, Keysym::XF86_Switch_VT_12),
+            key_action(&binds, &mods(false, false), None, Keysym::XF86_Switch_VT_12),
             Some(KeyAction::VtSwitch(12))
         );
-        assert_eq!(key_action(&mods(true, true), Some(Keysym::e), Keysym::E), Some(KeyAction::Quit));
-        assert_eq!(key_action(&mods(false, false), Some(Keysym::e), Keysym::e), None);
+        assert_eq!(key_action(&binds, &mods(false, false), Some(Keysym::e), Keysym::e), None);
+    }
+
+    #[test]
+    fn first_matching_bind_wins_and_unbound_keys_are_forwarded() {
+        let spawn = Action::Spawn {
+            spawn: Command::Shell("kitty".into()),
+        };
+        let binds = vec![
+            parse_keybind("Super+Return", spawn.clone()).unwrap(),
+            parse_keybind("Super+Return", Action::Named(NamedAction::Exit)).unwrap(),
+            parse_keybind("Super+Shift+E", Action::Named(NamedAction::Exit)).unwrap(),
+        ];
+        assert_eq!(
+            key_action(&binds, &mods(true, false), Some(Keysym::Return), Keysym::Return),
+            Some(KeyAction::Bind(spawn))
+        );
+        assert_eq!(
+            key_action(&binds, &mods(true, true), Some(Keysym::e), Keysym::E),
+            Some(KeyAction::Bind(Action::Named(NamedAction::Exit)))
+        );
+        assert_eq!(key_action(&binds, &mods(false, false), Some(Keysym::Return), Keysym::Return), None);
+        assert_eq!(key_action(&binds, &mods(true, true), Some(Keysym::Return), Keysym::Return), None);
     }
 }

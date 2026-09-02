@@ -51,16 +51,71 @@ preferred mode and creates a Wayland socket (the name is logged and exported as 
 Clients started from another console can connect with that `WAYLAND_DISPLAY` and the same
 `XDG_RUNTIME_DIR`.
 
-Keybindings:
-
-| Chord | Action |
-|-------|--------|
-| `Super+Shift+E` | Exit the compositor (works with either keysym case; the release is swallowed too) |
-| `Ctrl+Alt+F1`..`F12` | Switch virtual terminal |
-
 Pointer: click focuses and raises a window; wheel, finger and continuous scroll are forwarded with
-v120 information. Cursor images come from the Xcursor theme (`XCURSOR_THEME`, `XCURSOR_SIZE`) or a
-built-in arrow, and go to the hardware cursor plane.
+v120 information. Cursor images come from the Xcursor theme (`[general] cursor_theme`/`cursor_size`
+in the config, else `XCURSOR_THEME`/`XCURSOR_SIZE`) or a built-in arrow, and go to the hardware
+cursor plane.
+
+## Configuration
+
+Skarn reads `$XDG_CONFIG_HOME/skarn/config.toml` (usually `~/.config/skarn/config.toml`). The file is
+optional: without it every output runs at its preferred mode in SDR and the only binding is
+`Super+Shift+E` = exit. `config.example.toml` in this repository documents every key with its default;
+copy it into place and edit it.
+
+The config directory is watched with inotify, so every successful save is applied at once (outputs,
+HDR mode and metadata, key bindings, cursor theme/size, keyboard repeat, all without restarting). A
+file that does not parse is logged with its line and column and the previous configuration stays in
+effect. `reload-config` can also be bound to a key. Unknown keys are errors, so typos are caught at
+load time.
+
+The tables, briefly (see the example file for details):
+
+| Table | Keys |
+|-------|------|
+| `[general]` | `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `startup` (commands run once through `sh -c`) |
+| `[outputs."DP-1"]` (or `"*"` for defaults) | `enabled`, `mode` (`"3840x2160@144"`), `position`, `scale`, `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` |
+| `[binds]` | `"Chord" = action` entries, see below |
+
+### Key bindings
+
+Chords are modifiers joined with `+` and one key: modifiers `Super` (`Logo`, `Mod4`, `Win`), `Shift`,
+`Ctrl` (`Control`) and `Alt` (`Mod1`, `Meta`); the key is any xkb keysym name, case-insensitive
+(`Return`, `e`, `F2`, `space`, `XF86AudioMute`). A binding matches on the layout-independent latin
+keysym as well as the (lowered) modified keysym, so `Super+Shift+E` fires whether Shift produces `E`
+or the layout is Cyrillic; the modifiers must match exactly (Caps/Num Lock are ignored). Intercepted
+presses swallow their release too, so clients never see half a chord. The first matching binding wins.
+
+```toml
+[binds]
+"Super+Shift+E" = "exit"
+"Super+Return" = { spawn = "kitty" }                 # sh -c
+"Super+D" = { spawn = ["fuzzel", "--no-icons"] }     # exec directly
+"Super+Q" = "close-window"
+"Super+H" = { toggle-hdr = "*" }                     # "*" = output under the pointer
+"Super+Shift+R" = "reload-config"
+"Super+F2" = { vt = 2 }
+```
+
+When `[binds]` has at least one entry it replaces the built-in `Super+Shift+E`, so keep an `exit`
+binding. `Ctrl+Alt+F1`..`F12` (virtual terminal switching) is built in and always available.
+
+Spawned processes are detached (own process group, stdio to `/dev/null`); the compositor never waits
+for them and SIGCHLD is ignored so they cannot become zombies. They inherit `WAYLAND_DISPLAY` and get
+`XDG_SESSION_TYPE=wayland`; `DISPLAY` is removed because there is no X server.
+
+## Logging
+
+`tracing` output goes to three places, all filtered by `RUST_LOG` (default `info,skarn=debug`):
+
+* stderr (the TTY Skarn was started from), compact format;
+* journald with the syslog identifier `skarn`: `journalctl --user -t skarn` (or `journalctl -t skarn`
+  when Skarn is not running under a user manager), skipped with a warning when the journal socket is
+  unavailable;
+* a daily-rotated file `$XDG_STATE_HOME/skarn/skarn.<date>.log` (`~/.local/state/skarn/`), with
+  `skarn.log` linking to the current one; skipped with a warning when the directory cannot be created.
+
+The config and log paths are logged at startup. `--test-renderer` logs to stderr only.
 
 ### Renderer self test (no TTY needed)
 
@@ -78,7 +133,9 @@ buffer to prove the GPU wrote straight into the dma-buf.
 
 | Variable | Effect |
 |----------|--------|
-| `RUST_LOG` | Log filter (default `info,skarn=debug`); plane assignment results are logged at debug level when they change |
+| `RUST_LOG` | Log filter for stderr, journald and the log file (default `info,skarn=debug`); plane assignment results are logged at debug level when they change |
+| `XDG_CONFIG_HOME` | Config file location (`$XDG_CONFIG_HOME/skarn/config.toml`, default `~/.config/skarn/config.toml`) |
+| `XDG_STATE_HOME` | Log file location (`$XDG_STATE_HOME/skarn/`, default `~/.local/state/skarn/`) |
 | `SKARN_DRM_DEVICE` | Path of the DRM device to use instead of udev's primary GPU |
 | `SKARN_DISABLE_DIRECT_SCANOUT=1` | Always composite; never put client buffers on planes |
 | `SKARN_NO_OVERLAY_PLANES=1` | Ignore overlay planes (anvil and cosmic-comp do this on NVIDIA by default; Skarn keeps them on) |
@@ -93,7 +150,8 @@ buffer to prove the GPU wrote straight into the dma-buf.
 src/main.rs          CLI entry
 src/state.rs         Skarn state and all Wayland protocol handlers
 src/shell.rs         xdg-shell, decorations, grabs, window placement, focus
-src/input.rs         libinput -> seat dispatch, keybindings
+src/input.rs         libinput -> seat dispatch, key binding actions
+src/config/          config file, key binding parsing, process spawning, inotify live reload
 src/cursor.rs        Xcursor loading, fallback arrow
 src/backend/         libseat session, udev, DRM devices, outputs, frame scheduling, dma-buf feedback
 src/render/          Vulkan renderer (Smithay renderer traits), shaders live in shaders/
