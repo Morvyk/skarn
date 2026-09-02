@@ -11,32 +11,70 @@
 //! * [`VulkanFence`] wraps an exported `sync_file` so `DrmCompositor` can pass the render
 //!   fence to the atomic commit as `IN_FENCE_FD` without any CPU wait.
 //!
-//! See `docs/ARCHITECTURE.md` for the design; the trait shapes below are the 0.7 contract.
+//! Synchronisation model:
 //!
-//! NOTE: this file is currently a compile-only stub; every method body is `todo!()` and is
-//! being replaced by the real implementation.
-
-#![allow(unused_variables, dead_code)]
+//! * A single timeline semaphore is signalled with an increasing value by every submit.
+//!   Frame slots (a ring of three) wait for their previous value before their command
+//!   buffers are reused; GPU objects are destroyed through a deferred queue once the timeline
+//!   has passed the last submit that could have used them.
+//! * Imported dma-bufs are owned by `VK_QUEUE_FAMILY_FOREIGN_EXT` between frames and
+//!   acquired/released around every use, which is what makes the results visible to the
+//!   display engine (NVIDIA has no implicit dma-buf synchronisation).
+//! * `Frame::finish` exports the frame's fence as a `SYNC_FD`; the export resets the
+//!   `VkFence`, so only the fd and the timeline value are ever waited on.
+//!
+//! See `docs/ARCHITECTURE.md` for the design.
 
 pub mod selftest;
 
-use std::fmt;
+mod device;
+mod dmabuf;
+mod export;
+mod format;
+mod frame;
+mod math;
+mod pipeline;
+mod sync;
+mod texture;
+mod upload;
 
+use std::collections::HashMap;
+use std::fmt;
+use std::os::fd::IntoRawFd;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+
+use ash::vk;
 use smithay::backend::allocator::{
-    dmabuf::Dmabuf,
+    dmabuf::{Dmabuf, WeakDmabuf},
     format::FormatSet,
-    Buffer as _, Format,
-    Fourcc,
+    Buffer as _, Format, Fourcc,
 };
 use smithay::backend::drm::DrmNode;
 use smithay::backend::renderer::{
-    sync::{Fence, Interrupted, SyncPoint},
-    Bind, Color32F, ContextId, DebugFlags, ExportMem, Frame, ImportDma, ImportDmaWl, ImportMem,
-    ImportMemWl, Renderer, RendererSuper, Texture, TextureFilter, TextureMapping,
+    sync::SyncPoint, Bind, ContextId, DebugFlags, ImportDma, ImportDmaWl, Renderer, RendererSuper,
+    TextureFilter,
 };
-use smithay::reexports::wayland_server::protocol::{wl_buffer, wl_shm};
-use smithay::utils::{Buffer as BufferCoord, Physical, Rectangle, Size, Transform};
-use smithay::wayland::compositor::SurfaceData;
+use smithay::backend::SwapBuffersError;
+use smithay::reexports::wayland_server::protocol::wl_shm;
+use smithay::utils::{Physical, Rectangle, Size, Transform};
+
+use device::{Device, DeviceSelector};
+use format::FormatSupport;
+use pipeline::{DescriptorArena, PipelineCache, Samplers};
+use texture::{Retire, TargetImage, TextureInner, TextureKind};
+use upload::UploadBatch;
+
+// Public API re-exports (the backend and shell modules compile against these names).
+#[allow(unused_imports)]
+pub use export::VulkanTextureMapping;
+pub use frame::VulkanFrame;
+pub use sync::VulkanFence;
+pub use texture::{VulkanTarget, VulkanTexture};
+
+/// Number of in-flight frame slots.
+const FRAME_SLOTS: usize = 3;
 
 /// Errors produced by the Vulkan renderer.
 #[derive(Debug, thiserror::Error)]
@@ -51,6 +89,8 @@ pub enum VulkanError {
     MissingExtension(&'static str),
     #[error("unsupported format {0:?}")]
     UnsupportedFormat(Fourcc),
+    #[error("unsupported wl_shm format {0:?}")]
+    UnsupportedShmFormat(wl_shm::Format),
     #[error("unsupported format/modifier {0:?}")]
     UnsupportedModifier(Format),
     #[error("multi-plane dma-bufs are not supported yet ({0} planes)")]
@@ -63,6 +103,8 @@ pub enum VulkanError {
     BufferAccess(#[from] smithay::wayland::shm::BufferAccessError),
     #[error("unexpected buffer type")]
     UnexpectedBufferType,
+    #[error("unexpected buffer size: expected at least {expected} bytes, got {actual}")]
+    UnexpectedSize { expected: usize, actual: usize },
     #[error("sync wait interrupted")]
     SyncInterrupted,
     #[error("texture mapping failed: {0}")]
@@ -71,142 +113,461 @@ pub enum VulkanError {
     Other(String),
 }
 
-/// A sampled Vulkan image (client dma-buf import or uploaded memory).
-#[derive(Clone)]
-pub struct VulkanTexture(std::sync::Arc<()>);
-
-impl fmt::Debug for VulkanTexture {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VulkanTexture").finish_non_exhaustive()
+impl From<VulkanError> for SwapBuffersError {
+    fn from(err: VulkanError) -> SwapBuffersError {
+        match err {
+            VulkanError::Vk(vk::Result::ERROR_DEVICE_LOST)
+            | VulkanError::Load(_)
+            | VulkanError::NoDeviceForNode(_)
+            | VulkanError::MissingExtension(_) => SwapBuffersError::ContextLost(Box::new(err)),
+            other => SwapBuffersError::TemporaryFailure(Box::new(other)),
+        }
     }
 }
 
-impl Texture for VulkanTexture {
-    fn width(&self) -> u32 {
-        todo!()
-    }
-    fn height(&self) -> u32 {
-        todo!()
-    }
-    fn format(&self) -> Option<Fourcc> {
-        todo!()
-    }
-}
-
-/// A render target: a dma-buf imported as a colour attachment.
-pub struct VulkanTarget<'buffer> {
-    dmabuf: &'buffer Dmabuf,
-}
-
-impl fmt::Debug for VulkanTarget<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VulkanTarget").finish_non_exhaustive()
-    }
-}
-
-impl Texture for VulkanTarget<'_> {
-    fn width(&self) -> u32 {
-        self.dmabuf.width()
-    }
-    fn height(&self) -> u32 {
-        self.dmabuf.height()
-    }
-    fn format(&self) -> Option<Fourcc> {
-        Some(self.dmabuf.format().code)
-    }
-}
-
-/// A host-visible copy of a texture or framebuffer region (`ExportMem`).
-#[derive(Debug)]
-pub struct VulkanTextureMapping {
-    size: Size<i32, BufferCoord>,
-    format: Fourcc,
-}
-
-impl Texture for VulkanTextureMapping {
-    fn width(&self) -> u32 {
-        self.size.w as u32
-    }
-    fn height(&self) -> u32 {
-        self.size.h as u32
-    }
-    fn format(&self) -> Option<Fourcc> {
-        Some(self.format)
-    }
-}
-
-impl TextureMapping for VulkanTextureMapping {
-    fn flipped(&self) -> bool {
-        false
-    }
-}
-
-/// A render-completion fence backed by an exported `sync_file` fd.
-#[derive(Debug)]
-pub struct VulkanFence {
-    fd: std::os::fd::OwnedFd,
-}
-
-impl Fence for VulkanFence {
-    fn is_signaled(&self) -> bool {
-        todo!()
-    }
-    fn wait(&self) -> Result<(), Interrupted> {
-        todo!()
-    }
-    fn is_exportable(&self) -> bool {
-        true
-    }
-    fn export(&self) -> Option<std::os::fd::OwnedFd> {
-        self.fd.try_clone().ok()
-    }
+/// One entry of the in-flight frame ring.
+pub(crate) struct FrameSlot {
+    /// Ownership-acquire barriers for the frame (submitted first).
+    cb_acquire: vk::CommandBuffer,
+    /// The rendering itself plus the release barriers.
+    cb_render: vk::CommandBuffer,
+    /// Exportable (`SYNC_FD`) fence signalled by the frame's submit.
+    fence: vk::Fence,
+    /// Timeline value of the slot's last submit (0 = never used).
+    value: u64,
+    /// Descriptor sets of the frame; reset when the slot is reused.
+    descriptors: DescriptorArena,
 }
 
 /// The renderer: one per GPU.
 pub struct VulkanRenderer {
+    device: Arc<Device>,
+    formats: FormatSupport,
     context_id: ContextId<VulkanTexture>,
     debug_flags: DebugFlags,
+    min_filter: TextureFilter,
+    mag_filter: TextureFilter,
+    command_pool: vk::CommandPool,
+    timeline: vk::Semaphore,
+    /// The highest timeline value handed to a submit so far.
+    last_submitted: u64,
+    slots: Vec<FrameSlot>,
+    next_slot: usize,
+    pipelines: PipelineCache,
+    samplers: Samplers,
+    /// Binary semaphores (imported sync fds) the next submit must wait on.
+    pending_waits: Vec<vk::Semaphore>,
+    upload: Option<UploadBatch>,
+    dmabuf_textures: HashMap<WeakDmabuf, VulkanTexture>,
+    targets: HashMap<WeakDmabuf, Arc<TargetImage>>,
+    retire_tx: Sender<Retire>,
+    retire_rx: Receiver<Retire>,
+    /// Objects waiting for the timeline to pass their value before destruction.
+    retire_queue: Vec<(u64, Retire)>,
+    scratch_non_opaque: Vec<Rectangle<i32, Physical>>,
+    scratch_opaque: Vec<Rectangle<i32, Physical>>,
 }
 
 impl fmt::Debug for VulkanRenderer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VulkanRenderer").finish_non_exhaustive()
+        f.debug_struct("VulkanRenderer")
+            .field("device", &self.device)
+            .field("context_id", &self.context_id)
+            .field("last_submitted", &self.last_submitted)
+            .field("dmabuf_textures", &self.dmabuf_textures.len())
+            .field("targets", &self.targets.len())
+            .finish_non_exhaustive()
     }
 }
 
 impl VulkanRenderer {
     /// Creates a renderer on the physical device whose DRM primary or render node matches `node`.
     pub fn new(node: &DrmNode) -> Result<Self, VulkanError> {
-        todo!()
+        let device = Device::new(DeviceSelector::Node(node))?;
+        Self::with_device(device)
     }
 
     /// Creates a renderer on the first suitable physical device (used by the self test).
     pub fn new_for_any_device() -> Result<Self, VulkanError> {
-        todo!()
+        let device = Device::new(DeviceSelector::Any)?;
+        Self::with_device(device)
+    }
+
+    fn with_device(device: Arc<Device>) -> Result<Self, VulkanError> {
+        let formats = FormatSupport::query(&device);
+        tracing::info!(
+            device = %device.name,
+            dmabuf_formats = formats.dmabuf_formats.iter().count(),
+            render_formats = formats.render_formats.iter().count(),
+            mem_formats = ?formats.mem_formats,
+            "Vulkan format support"
+        );
+        for f in formats.render_formats.iter() {
+            tracing::debug!(fourcc = ?f.code, modifier = ?f.modifier, "render format");
+        }
+
+        let dev = &device.device;
+        let pipelines = PipelineCache::new(dev)?;
+        let samplers = match Samplers::new(dev) {
+            Ok(s) => s,
+            Err(err) => {
+                let mut pipelines = pipelines;
+                // SAFETY: nothing uses the pipelines yet.
+                unsafe { pipelines.destroy(dev) };
+                return Err(err);
+            }
+        };
+
+        let (retire_tx, retire_rx) = std::sync::mpsc::channel();
+        let mut renderer = VulkanRenderer {
+            device: device.clone(),
+            formats,
+            context_id: ContextId::new(),
+            debug_flags: DebugFlags::empty(),
+            min_filter: TextureFilter::Linear,
+            mag_filter: TextureFilter::Linear,
+            command_pool: vk::CommandPool::null(),
+            timeline: vk::Semaphore::null(),
+            last_submitted: 0,
+            slots: Vec::new(),
+            next_slot: 0,
+            pipelines,
+            samplers,
+            pending_waits: Vec::new(),
+            upload: None,
+            dmabuf_textures: HashMap::new(),
+            targets: HashMap::new(),
+            retire_tx,
+            retire_rx,
+            retire_queue: Vec::new(),
+            scratch_non_opaque: Vec::new(),
+            scratch_opaque: Vec::new(),
+        };
+        // From here on `Drop` cleans up whatever has been created.
+
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(device.queue_family)
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        // SAFETY: valid create info.
+        renderer.command_pool = unsafe { dev.create_command_pool(&pool_info, None) }?;
+
+        let mut timeline_info = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let semaphore_info = vk::SemaphoreCreateInfo::default().push_next(&mut timeline_info);
+        // SAFETY: valid create info.
+        renderer.timeline = unsafe { dev.create_semaphore(&semaphore_info, None) }?;
+
+        for _ in 0..FRAME_SLOTS {
+            let cb_acquire = renderer.allocate_command_buffer()?;
+            let cb_render = renderer.allocate_command_buffer()?;
+            let mut export_info =
+                vk::ExportFenceCreateInfo::default().handle_types(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
+            let mut fence_info = vk::FenceCreateInfo::default();
+            if device.fence_export_supported {
+                fence_info = fence_info.push_next(&mut export_info);
+            }
+            // SAFETY: valid create info.
+            let fence = match unsafe { dev.create_fence(&fence_info, None) } {
+                Ok(fence) => fence,
+                Err(err) => {
+                    // SAFETY: never submitted.
+                    unsafe { dev.free_command_buffers(renderer.command_pool, &[cb_acquire, cb_render]) };
+                    return Err(err.into());
+                }
+            };
+            renderer.slots.push(FrameSlot {
+                cb_acquire,
+                cb_render,
+                fence,
+                value: 0,
+                descriptors: DescriptorArena::new(),
+            });
+        }
+
+        Ok(renderer)
     }
 
     /// The DRM render node of the underlying physical device, if it exposes one.
     pub fn render_node(&self) -> Option<DrmNode> {
-        todo!()
+        self.device.render_node
     }
 
     /// Formats (fourcc + modifier) this renderer can render into (`COLOR_ATTACHMENT`).
     pub fn render_formats(&self) -> FormatSet {
-        todo!()
+        self.formats.render_formats.clone()
+    }
+
+    /// The name of the Vulkan physical device.
+    pub fn device_name(&self) -> &str {
+        &self.device.name
+    }
+
+    /// Allocates a primary command buffer from the renderer's pool.
+    pub(crate) fn allocate_command_buffer(&self) -> Result<vk::CommandBuffer, VulkanError> {
+        let info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: valid pool.
+        let cbs = unsafe { self.device.device.allocate_command_buffers(&info) }?;
+        Ok(cbs[0])
+    }
+
+    /// Blocks until the timeline semaphore reaches `value`.
+    pub(crate) fn wait_timeline(&self, value: u64) -> Result<(), VulkanError> {
+        if value == 0 {
+            return Ok(());
+        }
+        let semaphores = [self.timeline];
+        let values = [value];
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        loop {
+            // SAFETY: valid timeline semaphore.
+            match unsafe { self.device.device.wait_semaphores(&info, u64::MAX) } {
+                Ok(()) => return Ok(()),
+                Err(vk::Result::TIMEOUT) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    /// The last timeline value the GPU has completed.
+    fn completed_value(&self) -> Result<u64, VulkanError> {
+        // SAFETY: valid timeline semaphore.
+        Ok(unsafe { self.device.device.get_semaphore_counter_value(self.timeline) }?)
+    }
+
+    /// Submits command buffers on the graphics queue, waiting on every pending imported fence
+    /// and signalling the next timeline value (returned). `fence` may be null.
+    pub(crate) fn submit(&mut self, command_buffers: &[vk::CommandBuffer], fence: vk::Fence) -> Result<u64, VulkanError> {
+        let value = self.last_submitted + 1;
+        let waits: Vec<vk::SemaphoreSubmitInfo> = self
+            .pending_waits
+            .iter()
+            .map(|&semaphore| {
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(semaphore)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            })
+            .collect();
+        let cbs: Vec<vk::CommandBufferSubmitInfo> = command_buffers
+            .iter()
+            .map(|&cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb))
+            .collect();
+        let signals = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.timeline)
+            .value(value)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let submit = vk::SubmitInfo2::default()
+            .wait_semaphore_infos(&waits)
+            .command_buffer_infos(&cbs)
+            .signal_semaphore_infos(&signals);
+        // SAFETY: every command buffer is in the executable state; the semaphores are valid.
+        let result = unsafe { self.device.device.queue_submit2(self.device.queue, &[submit], fence) };
+        match result {
+            Ok(()) => {
+                self.last_submitted = value;
+                let retire_at = value;
+                for semaphore in self.pending_waits.drain(..) {
+                    self.retire_queue.push((retire_at, Retire::Semaphore(semaphore)));
+                }
+                Ok(value)
+            }
+            Err(err) => {
+                tracing::error!(?err, "vkQueueSubmit2 failed");
+                let retire_at = self.last_submitted;
+                for semaphore in self.pending_waits.drain(..) {
+                    self.retire_queue.push((retire_at, Retire::Semaphore(semaphore)));
+                }
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Drops cache entries whose dma-buf is gone, moves dropped objects into the retire queue
+    /// and destroys everything the GPU has finished with.
+    pub(crate) fn housekeeping(&mut self) -> Result<(), VulkanError> {
+        self.prune_caches();
+        self.drain_garbage();
+        self.collect_garbage()
+    }
+
+    fn prune_caches(&mut self) {
+        self.dmabuf_textures.retain(|weak, _| !weak.is_gone());
+        self.targets.retain(|weak, _| !weak.is_gone());
+    }
+
+    /// Moves objects dropped since the last call into the retire queue. Anything dropped can
+    /// only have been used by submits up to `last_submitted`.
+    fn drain_garbage(&mut self) {
+        let value = self.last_submitted;
+        while let Ok(item) = self.retire_rx.try_recv() {
+            self.retire_queue.push((value, item));
+        }
+    }
+
+    fn collect_garbage(&mut self) -> Result<(), VulkanError> {
+        if self.retire_queue.is_empty() {
+            return Ok(());
+        }
+        let completed = self.completed_value()?;
+        let pool = self.command_pool;
+        let dev = &self.device.device;
+        self.retire_queue.retain_mut(|(value, item)| {
+            if *value <= completed {
+                let item = std::mem::replace(item, Retire::Semaphore(vk::Semaphore::null()));
+                // SAFETY: the timeline passed the last submit that referenced the object.
+                unsafe { item.destroy(dev, pool) };
+                false
+            } else {
+                true
+            }
+        });
+        Ok(())
+    }
+
+    /// Waits for the slot's previous frame, resets its command buffers, fence and descriptor
+    /// pools and starts recording.
+    pub(crate) fn prepare_slot(&mut self, index: usize) -> Result<(), VulkanError> {
+        let value = self.slots[index].value;
+        self.wait_timeline(value)?;
+        let slot = &mut self.slots[index];
+        let dev = &self.device.device;
+        // SAFETY: the slot's previous submit has completed (timeline wait above).
+        unsafe {
+            dev.reset_command_buffer(slot.cb_acquire, vk::CommandBufferResetFlags::empty())?;
+            dev.reset_command_buffer(slot.cb_render, vk::CommandBufferResetFlags::empty())?;
+            dev.reset_fences(&[slot.fence])?;
+            slot.descriptors.reset(dev);
+            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            dev.begin_command_buffer(slot.cb_acquire, &begin)?;
+            dev.begin_command_buffer(slot.cb_render, &begin)?;
+        }
+        Ok(())
+    }
+
+    /// Makes the next submit wait for `sync` on the GPU when possible, on the CPU otherwise.
+    pub(crate) fn wait_sync(&mut self, sync: &SyncPoint) -> Result<(), VulkanError> {
+        if sync.is_reached() {
+            return Ok(());
+        }
+        // Our own fences and any other exportable fence are sync_files: import them.
+        let fd = if let Some(fence) = sync.get::<VulkanFence>() {
+            fence.as_fd().try_clone_to_owned().ok()
+        } else {
+            sync.export()
+        };
+        if let Some(fd) = fd {
+            if self.device.semaphore_import_supported {
+                match self.import_sync_fd(fd) {
+                    Ok(semaphore) => {
+                        self.pending_waits.push(semaphore);
+                        return Ok(());
+                    }
+                    Err(err) => tracing::warn!(?err, "importing sync_file into a semaphore failed, waiting on the CPU"),
+                }
+            }
+        }
+        sync.wait().map_err(|_| VulkanError::SyncInterrupted)
+    }
+
+    /// Imports a sync_file into a fresh binary semaphore (temporary import).
+    fn import_sync_fd(&self, fd: std::os::fd::OwnedFd) -> Result<vk::Semaphore, VulkanError> {
+        let dev = &self.device.device;
+        // SAFETY: valid create info; the semaphore is destroyed if the import fails.
+        let semaphore = unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }?;
+        let raw = fd.into_raw_fd();
+        let info = vk::ImportSemaphoreFdInfoKHR::default()
+            .semaphore(semaphore)
+            .flags(vk::SemaphoreImportFlags::TEMPORARY)
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
+            .fd(raw);
+        // SAFETY: the fd is a sync_file we own; Vulkan takes ownership on success.
+        match unsafe { self.device.ext_semaphore_fd.import_semaphore_fd(&info) } {
+            Ok(()) => Ok(semaphore),
+            Err(err) => {
+                // SAFETY: import failed, so the fd is still ours and the semaphore unused.
+                unsafe {
+                    drop(<std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw));
+                    dev.destroy_semaphore(semaphore, None);
+                }
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Looks up a cached dma-buf import, validating that the weak key still points at `dmabuf`.
+    fn cached<T: Clone>(map: &mut HashMap<WeakDmabuf, T>, dmabuf: &Dmabuf) -> Option<T> {
+        let weak = dmabuf.weak();
+        if let Some((key, value)) = map.get_key_value(&weak) {
+            if key.upgrade().is_some_and(|d| &d == dmabuf) {
+                return Some(value.clone());
+            }
+            // Stale entry whose allocation address was reused: drop it (the GPU objects go
+            // through the retire queue).
+            map.remove(&weak);
+        }
+        None
     }
 }
 
-/// One frame being recorded into a command buffer.
-pub struct VulkanFrame<'frame, 'buffer> {
-    renderer: &'frame mut VulkanRenderer,
-    target: &'frame mut VulkanTarget<'buffer>,
-    output_size: Size<i32, Physical>,
-    transform: Transform,
-}
-
-impl fmt::Debug for VulkanFrame<'_, '_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VulkanFrame").finish_non_exhaustive()
+impl Drop for VulkanRenderer {
+    fn drop(&mut self) {
+        let dev = self.device.device.clone();
+        let pool = self.command_pool;
+        // SAFETY: the device is idle after `device_wait_idle`, so every object can be
+        // destroyed; nothing else references the pool, slots or pipelines.
+        unsafe {
+            if let Err(err) = dev.device_wait_idle() {
+                tracing::warn!(?err, "vkDeviceWaitIdle failed while dropping the renderer");
+            }
+            if let Some(batch) = self.upload.take() {
+                dev.free_command_buffers(pool, &[batch.cb]);
+                for (buffer, memory) in batch.staging {
+                    dev.destroy_buffer(buffer, None);
+                    dev.free_memory(memory, None);
+                }
+                drop(batch.textures);
+            }
+            for semaphore in self.pending_waits.drain(..) {
+                dev.destroy_semaphore(semaphore, None);
+            }
+            // Dropping the caches routes their objects through the channel.
+            self.dmabuf_textures.clear();
+            self.targets.clear();
+            while let Ok(item) = self.retire_rx.try_recv() {
+                item.destroy(&dev, pool);
+            }
+            for (_, item) in self.retire_queue.drain(..) {
+                item.destroy(&dev, pool);
+            }
+            for slot in self.slots.drain(..) {
+                let mut descriptors = slot.descriptors;
+                descriptors.destroy(&dev);
+                dev.destroy_fence(slot.fence, None);
+                dev.free_command_buffers(pool, &[slot.cb_acquire, slot.cb_render]);
+            }
+            self.pipelines.destroy(&dev);
+            self.samplers.destroy(&dev);
+            if self.timeline != vk::Semaphore::null() {
+                dev.destroy_semaphore(self.timeline, None);
+            }
+            if pool != vk::CommandPool::null() {
+                dev.destroy_command_pool(pool, None);
+            }
+        }
+        // Textures still alive elsewhere now destroy their objects directly (the device is
+        // idle and no further submits can happen); replace the receiver so their sends fail.
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let old_rx = std::mem::replace(&mut self.retire_rx, rx);
+        while let Ok(item) = old_rx.try_recv() {
+            // SAFETY: device idle.
+            unsafe { item.destroy(&dev, pool) };
+        }
+        drop(old_rx);
     }
 }
 
@@ -225,18 +586,25 @@ impl Renderer for VulkanRenderer {
     fn context_id(&self) -> ContextId<VulkanTexture> {
         self.context_id.clone()
     }
+
     fn downscale_filter(&mut self, filter: TextureFilter) -> Result<(), VulkanError> {
-        todo!()
+        self.min_filter = filter;
+        Ok(())
     }
+
     fn upscale_filter(&mut self, filter: TextureFilter) -> Result<(), VulkanError> {
-        todo!()
+        self.mag_filter = filter;
+        Ok(())
     }
+
     fn set_debug_flags(&mut self, flags: DebugFlags) {
         self.debug_flags = flags;
     }
+
     fn debug_flags(&self) -> DebugFlags {
         self.debug_flags
     }
+
     fn render<'frame, 'buffer>(
         &'frame mut self,
         framebuffer: &'frame mut VulkanTarget<'buffer>,
@@ -246,144 +614,123 @@ impl Renderer for VulkanRenderer {
     where
         'buffer: 'frame,
     {
-        todo!()
+        VulkanFrame::begin(self, framebuffer, output_size, dst_transform)
     }
+
     fn wait(&mut self, sync: &SyncPoint) -> Result<(), VulkanError> {
-        todo!()
+        self.wait_sync(sync)
     }
+
     fn cleanup_texture_cache(&mut self) -> Result<(), VulkanError> {
-        todo!()
-    }
-}
-
-impl Frame for VulkanFrame<'_, '_> {
-    type Error = VulkanError;
-    type TextureId = VulkanTexture;
-
-    fn context_id(&self) -> ContextId<VulkanTexture> {
-        self.renderer.context_id.clone()
-    }
-    fn clear(&mut self, color: Color32F, at: &[Rectangle<i32, Physical>]) -> Result<(), VulkanError> {
-        todo!()
-    }
-    fn draw_solid(
-        &mut self,
-        dst: Rectangle<i32, Physical>,
-        damage: &[Rectangle<i32, Physical>],
-        color: Color32F,
-    ) -> Result<(), VulkanError> {
-        todo!()
-    }
-    fn render_texture_from_to(
-        &mut self,
-        texture: &VulkanTexture,
-        src: Rectangle<f64, BufferCoord>,
-        dst: Rectangle<i32, Physical>,
-        damage: &[Rectangle<i32, Physical>],
-        opaque_regions: &[Rectangle<i32, Physical>],
-        src_transform: Transform,
-        alpha: f32,
-    ) -> Result<(), VulkanError> {
-        todo!()
-    }
-    fn transformation(&self) -> Transform {
-        self.transform
-    }
-    fn wait(&mut self, sync: &SyncPoint) -> Result<(), VulkanError> {
-        todo!()
-    }
-    fn finish(self) -> Result<SyncPoint, VulkanError> {
-        todo!()
+        // Uploads recorded for a frame that ended up not being rendered must not pile up.
+        self.flush_uploads()?;
+        self.housekeeping()
     }
 }
 
 impl Bind<Dmabuf> for VulkanRenderer {
     fn bind<'a>(&mut self, target: &'a mut Dmabuf) -> Result<VulkanTarget<'a>, VulkanError> {
-        todo!()
+        if let Some(image) = Self::cached(&mut self.targets, target) {
+            return Ok(VulkanTarget { dmabuf: target, image });
+        }
+        let format = target.format();
+        if !self.formats.supports_target(format) {
+            return Err(VulkanError::UnsupportedModifier(format));
+        }
+        let entry = format::format_entry(format.code).ok_or(VulkanError::UnsupportedFormat(format.code))?;
+        let planes = self.formats.planes(entry.vk, format.modifier);
+        let imported = dmabuf::import_dmabuf(&self.device, target, entry, planes, format::TARGET_USAGE)?;
+        let image = Arc::new(TargetImage {
+            device: self.device.clone(),
+            retire: self.retire_tx.clone(),
+            image: imported.image,
+            memory: imported.memory,
+            view: imported.view,
+            vk_format: entry.vk,
+            fourcc: format.code,
+            size: target.size(),
+            first_use: AtomicBool::new(true),
+        });
+        tracing::debug!(
+            size = ?target.size(),
+            fourcc = ?format.code,
+            modifier = ?format.modifier,
+            "imported dma-buf as render target"
+        );
+        self.targets.insert(target.weak(), image.clone());
+        Ok(VulkanTarget { dmabuf: target, image })
     }
+
     fn supported_formats(&self) -> Option<FormatSet> {
         Some(self.render_formats())
     }
 }
 
-impl ImportMem for VulkanRenderer {
-    fn import_memory(
-        &mut self,
-        data: &[u8],
-        format: Fourcc,
-        size: Size<i32, BufferCoord>,
-        flipped: bool,
-    ) -> Result<VulkanTexture, VulkanError> {
-        todo!()
-    }
-    fn update_memory(
-        &mut self,
-        texture: &VulkanTexture,
-        data: &[u8],
-        region: Rectangle<i32, BufferCoord>,
-    ) -> Result<(), VulkanError> {
-        todo!()
-    }
-    fn mem_formats(&self) -> Box<dyn Iterator<Item = Fourcc>> {
-        todo!()
-    }
-}
-
-impl ImportMemWl for VulkanRenderer {
-    fn import_shm_buffer(
-        &mut self,
-        buffer: &wl_buffer::WlBuffer,
-        surface: Option<&SurfaceData>,
-        damage: &[Rectangle<i32, BufferCoord>],
-    ) -> Result<VulkanTexture, VulkanError> {
-        todo!()
-    }
-    fn shm_formats(&self) -> Box<dyn Iterator<Item = wl_shm::Format>> {
-        todo!()
-    }
-}
-
 impl ImportDma for VulkanRenderer {
     fn dmabuf_formats(&self) -> FormatSet {
-        todo!()
+        self.formats.dmabuf_formats.clone()
     }
+
     fn has_dmabuf_format(&self, format: Format) -> bool {
-        self.dmabuf_formats().contains(&format)
+        self.formats.supports_texture(format)
     }
+
     fn import_dmabuf(
         &mut self,
         dmabuf: &Dmabuf,
-        damage: Option<&[Rectangle<i32, BufferCoord>]>,
+        _damage: Option<&[Rectangle<i32, smithay::utils::Buffer>]>,
     ) -> Result<VulkanTexture, VulkanError> {
-        todo!()
+        if let Some(texture) = Self::cached(&mut self.dmabuf_textures, dmabuf) {
+            return Ok(texture);
+        }
+        let format = dmabuf.format();
+        if !self.formats.supports_texture(format) {
+            return Err(VulkanError::UnsupportedModifier(format));
+        }
+        let entry = format::format_entry(format.code).ok_or(VulkanError::UnsupportedFormat(format.code))?;
+        let planes = self.formats.planes(entry.vk, format.modifier);
+        let imported = dmabuf::import_dmabuf(&self.device, dmabuf, entry, planes, format::TEXTURE_USAGE)?;
+        let texture = VulkanTexture(Arc::new(TextureInner {
+            device: self.device.clone(),
+            retire: self.retire_tx.clone(),
+            image: imported.image,
+            memory: imported.memory,
+            view: imported.view,
+            vk_format: entry.vk,
+            fourcc: format.code,
+            has_alpha: entry.has_alpha,
+            y_inverted: dmabuf.y_inverted(),
+            size: dmabuf.size(),
+            bpp: entry.bpp,
+            kind: TextureKind::Dmabuf,
+            initialized: AtomicBool::new(true),
+        }));
+        tracing::debug!(
+            size = ?dmabuf.size(),
+            fourcc = ?format.code,
+            modifier = ?format.modifier,
+            y_inverted = dmabuf.y_inverted(),
+            "imported dma-buf as texture"
+        );
+        self.dmabuf_textures.insert(dmabuf.weak(), texture.clone());
+        Ok(texture)
     }
 }
 
 impl ImportDmaWl for VulkanRenderer {}
 
-impl ExportMem for VulkanRenderer {
-    type TextureMapping = VulkanTextureMapping;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    fn copy_framebuffer(
-        &mut self,
-        target: &VulkanTarget<'_>,
-        region: Rectangle<i32, BufferCoord>,
-        format: Fourcc,
-    ) -> Result<VulkanTextureMapping, VulkanError> {
-        todo!()
-    }
-    fn copy_texture(
-        &mut self,
-        texture: &VulkanTexture,
-        region: Rectangle<i32, BufferCoord>,
-        format: Fourcc,
-    ) -> Result<VulkanTextureMapping, VulkanError> {
-        todo!()
-    }
-    fn can_read_texture(&mut self, texture: &VulkanTexture) -> Result<bool, VulkanError> {
-        Ok(true)
-    }
-    fn map_texture<'a>(&mut self, texture_mapping: &'a VulkanTextureMapping) -> Result<&'a [u8], VulkanError> {
-        todo!()
+    fn assert_send_sync<T: Send + Sync>() {}
+    fn assert_send<T: Send>() {}
+
+    #[test]
+    fn error_and_texture_are_thread_safe() {
+        assert_send_sync::<VulkanError>();
+        assert_send_sync::<VulkanTexture>();
+        assert_send_sync::<VulkanFence>();
+        assert_send::<VulkanRenderer>();
     }
 }

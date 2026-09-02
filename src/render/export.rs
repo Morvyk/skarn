@@ -1,0 +1,328 @@
+//! GPU-to-host readback (`ExportMem`), used by the self test and screencopy-style consumers.
+//!
+//! A copy records a one-shot command buffer (`vkCmdCopyImageToBuffer` into a host-visible
+//! buffer) and submits it on the timeline; [`VulkanTextureMapping`] remembers the timeline
+//! value and maps the memory lazily on first access.
+
+use std::cell::OnceCell;
+use std::fmt;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+
+use ash::vk;
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::renderer::{ExportMem, Texture, TextureMapping};
+use smithay::utils::{Buffer as BufferCoord, Rectangle, Size};
+
+use super::device::Device;
+use super::format::format_entry;
+use super::frame::{cmd_image_barrier, image_barrier, texture_acquire_barrier, texture_release_barrier};
+use super::texture::{retire, Retire, TextureKind, VulkanTarget, VulkanTexture};
+use super::{VulkanError, VulkanRenderer};
+
+/// A host-visible copy of a texture or framebuffer region.
+pub struct VulkanTextureMapping {
+    device: Arc<Device>,
+    retire: Sender<Retire>,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    size: Size<i32, BufferCoord>,
+    format: Fourcc,
+    bpp: usize,
+    /// Timeline value of the copy submission.
+    value: u64,
+    mapped: OnceCell<*const u8>,
+}
+
+impl fmt::Debug for VulkanTextureMapping {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanTextureMapping")
+            .field("size", &self.size)
+            .field("format", &self.format)
+            .field("value", &self.value)
+            .finish()
+    }
+}
+
+impl VulkanTextureMapping {
+    fn byte_len(&self) -> usize {
+        self.size.w as usize * self.size.h as usize * self.bpp
+    }
+}
+
+impl Drop for VulkanTextureMapping {
+    fn drop(&mut self) {
+        if self.mapped.get().is_some() {
+            // SAFETY: mapped by `map_texture`; unmapping before the memory is freed.
+            unsafe { self.device.device.unmap_memory(self.memory) };
+        }
+        retire(
+            &self.device,
+            &self.retire,
+            Retire::Buffer {
+                buffer: self.buffer,
+                memory: self.memory,
+            },
+        );
+    }
+}
+
+impl Texture for VulkanTextureMapping {
+    fn width(&self) -> u32 {
+        self.size.w as u32
+    }
+    fn height(&self) -> u32 {
+        self.size.h as u32
+    }
+    fn size(&self) -> Size<i32, BufferCoord> {
+        self.size
+    }
+    fn format(&self) -> Option<Fourcc> {
+        Some(self.format)
+    }
+}
+
+impl TextureMapping for VulkanTextureMapping {
+    fn flipped(&self) -> bool {
+        // Rows are returned in memory order, i.e. top-down.
+        false
+    }
+}
+
+/// Where a readback copies from.
+enum CopySource {
+    /// A dma-buf (texture or target) owned by the foreign queue family in `GENERAL`.
+    Foreign,
+    /// An uploaded texture in `SHADER_READ_ONLY_OPTIMAL`.
+    Uploaded,
+}
+
+impl VulkanRenderer {
+    fn copy_image_region(
+        &mut self,
+        image: vk::Image,
+        image_size: Size<i32, BufferCoord>,
+        image_format: vk::Format,
+        source: CopySource,
+        region: Rectangle<i32, BufferCoord>,
+        format: Fourcc,
+    ) -> Result<VulkanTextureMapping, VulkanError> {
+        let entry = format_entry(format).ok_or(VulkanError::UnsupportedFormat(format))?;
+        if entry.vk != image_format {
+            // Format conversion during readback is not supported.
+            return Err(VulkanError::UnsupportedFormat(format));
+        }
+        let bounds = Rectangle::from_size(image_size);
+        if region.size.w <= 0 || region.size.h <= 0 || !bounds.contains_rect(region) {
+            return Err(VulkanError::Other(format!(
+                "readback region {region:?} outside of image {image_size:?}"
+            )));
+        }
+
+        self.flush_uploads()?;
+
+        let len = region.size.w as usize * region.size.h as usize * entry.bpp;
+        let (buffer, memory) = self.create_host_buffer(len as vk::DeviceSize, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let dev = self.device.device.clone();
+        let queue_family = self.device.queue_family;
+
+        let cb = match self.allocate_command_buffer() {
+            Ok(cb) => cb,
+            Err(err) => {
+                // SAFETY: never used by the GPU.
+                unsafe {
+                    dev.destroy_buffer(buffer, None);
+                    dev.free_memory(memory, None);
+                }
+                return Err(err);
+            }
+        };
+
+        // SAFETY: freshly allocated command buffer; all handles are valid.
+        let recorded: Result<(), vk::Result> = unsafe {
+            (|| {
+                dev.begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+                let copy_layout = match source {
+                    CopySource::Foreign => {
+                        cmd_image_barrier(&dev, cb, texture_acquire_barrier(image, queue_family));
+                        vk::ImageLayout::GENERAL
+                    }
+                    CopySource::Uploaded => {
+                        cmd_image_barrier(
+                            &dev,
+                            cb,
+                            image_barrier(
+                                image,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                vk::QUEUE_FAMILY_IGNORED,
+                                vk::QUEUE_FAMILY_IGNORED,
+                                vk::PipelineStageFlags2::ALL_COMMANDS,
+                                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                                vk::PipelineStageFlags2::TRANSFER,
+                                vk::AccessFlags2::TRANSFER_READ,
+                            ),
+                        );
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                    }
+                };
+                let copy = vk::BufferImageCopy::default()
+                    .buffer_offset(0)
+                    .buffer_row_length(0)
+                    .buffer_image_height(0)
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_offset(vk::Offset3D {
+                        x: region.loc.x,
+                        y: region.loc.y,
+                        z: 0,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: region.size.w as u32,
+                        height: region.size.h as u32,
+                        depth: 1,
+                    });
+                dev.cmd_copy_image_to_buffer(cb, image, copy_layout, buffer, &[copy]);
+                match source {
+                    CopySource::Foreign => {
+                        cmd_image_barrier(&dev, cb, texture_release_barrier(image, queue_family));
+                    }
+                    CopySource::Uploaded => {
+                        cmd_image_barrier(
+                            &dev,
+                            cb,
+                            image_barrier(
+                                image,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                                vk::QUEUE_FAMILY_IGNORED,
+                                vk::QUEUE_FAMILY_IGNORED,
+                                vk::PipelineStageFlags2::TRANSFER,
+                                vk::AccessFlags2::TRANSFER_READ,
+                                vk::PipelineStageFlags2::ALL_COMMANDS,
+                                vk::AccessFlags2::MEMORY_READ,
+                            ),
+                        );
+                    }
+                }
+                // Make the copy visible to the host.
+                let host_barrier = vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                    .dst_access_mask(vk::AccessFlags2::HOST_READ);
+                let barriers = [host_barrier];
+                dev.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barriers));
+                dev.end_command_buffer(cb)
+            })()
+        };
+
+        let submitted = match recorded {
+            Ok(()) => self.submit(&[cb], vk::Fence::null()),
+            Err(err) => Err(err.into()),
+        };
+        match submitted {
+            Ok(value) => {
+                self.retire_queue.push((value, Retire::CommandBuffer(cb)));
+                Ok(VulkanTextureMapping {
+                    device: self.device.clone(),
+                    retire: self.retire_tx.clone(),
+                    buffer,
+                    memory,
+                    size: region.size,
+                    format,
+                    bpp: entry.bpp,
+                    value,
+                    mapped: OnceCell::new(),
+                })
+            }
+            Err(err) => {
+                let value = self.last_submitted;
+                self.retire_queue.push((value, Retire::CommandBuffer(cb)));
+                self.retire_queue.push((value, Retire::Buffer { buffer, memory }));
+                Err(err)
+            }
+        }
+    }
+}
+
+impl ExportMem for VulkanRenderer {
+    type TextureMapping = VulkanTextureMapping;
+
+    fn copy_framebuffer(
+        &mut self,
+        target: &VulkanTarget<'_>,
+        region: Rectangle<i32, BufferCoord>,
+        format: Fourcc,
+    ) -> Result<VulkanTextureMapping, VulkanError> {
+        // Reading back preserves the content whatever the target's history, so make sure a
+        // later `render()` does not treat it as uninitialised either.
+        target.image.first_use.store(false, Ordering::Release);
+        self.copy_image_region(
+            target.image.image,
+            target.image.size,
+            target.image.vk_format,
+            CopySource::Foreign,
+            region,
+            format,
+        )
+    }
+
+    fn copy_texture(
+        &mut self,
+        texture: &VulkanTexture,
+        region: Rectangle<i32, BufferCoord>,
+        format: Fourcc,
+    ) -> Result<VulkanTextureMapping, VulkanError> {
+        let source = match texture.0.kind {
+            TextureKind::Dmabuf => CopySource::Foreign,
+            TextureKind::Uploaded => {
+                if !texture.is_initialized() {
+                    return Err(VulkanError::Other("texture has no content yet".into()));
+                }
+                CopySource::Uploaded
+            }
+        };
+        self.copy_image_region(
+            texture.0.image,
+            texture.0.size,
+            texture.0.vk_format,
+            source,
+            region,
+            format,
+        )
+    }
+
+    fn can_read_texture(&mut self, _texture: &VulkanTexture) -> Result<bool, VulkanError> {
+        Ok(true)
+    }
+
+    fn map_texture<'a>(&mut self, mapping: &'a VulkanTextureMapping) -> Result<&'a [u8], VulkanError> {
+        self.wait_timeline(mapping.value)?;
+        let len = mapping.byte_len();
+        if let Some(ptr) = mapping.mapped.get() {
+            // SAFETY: mapped host-coherent memory of `len` bytes, valid while the mapping lives.
+            return Ok(unsafe { std::slice::from_raw_parts(*ptr, len) });
+        }
+        // SAFETY: host-visible memory of at least `len` bytes; the copy has completed.
+        let ptr = unsafe {
+            self.device
+                .device
+                .map_memory(mapping.memory, 0, len as vk::DeviceSize, vk::MemoryMapFlags::empty())
+        }
+        .map_err(|err| VulkanError::Mapping(format!("vkMapMemory failed: {err:?}")))?
+        .cast::<u8>()
+        .cast_const();
+        let ptr = *mapping.mapped.get_or_init(|| ptr);
+        // SAFETY: as above.
+        Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+    }
+}
