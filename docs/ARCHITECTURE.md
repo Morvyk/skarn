@@ -1,0 +1,284 @@
+# Skarn architecture
+
+Skarn is a KMS/DRM-only Wayland compositor written in Rust on top of Smithay 0.7,
+with a custom Vulkan renderer (ash 0.38). There is no winit/X11 backend and no
+EGL/GL anywhere. Direct scanout and zero-copy are first-class: every buffer the
+compositor touches is a dma-buf, client buffers go straight onto KMS planes when
+the hardware allows it, and the CPU only touches pixels when a client hands us a
+`wl_shm` buffer (which must be uploaded to the GPU once).
+
+This document is the contract between the modules. Exact Smithay 0.7 signatures
+live in the API maps produced during design (`docs/apimaps/`), which are the
+ground truth for trait shapes.
+
+## Target platform facts (probed on the development machine)
+
+* GPU: NVIDIA RTX 5090, open kernel module 610.57, Vulkan 1.4.
+* `VK_EXT_image_drm_format_modifier`, `VK_EXT_external_memory_dma_buf`,
+  `VK_KHR_external_memory_fd`, `VK_KHR_external_semaphore_fd`,
+  `VK_KHR_external_fence_fd`, `VK_EXT_queue_family_foreign`,
+  `VK_EXT_physical_device_drm`, `VK_KHR_dynamic_rendering`,
+  `VK_KHR_synchronization2`, `VK_KHR_timeline_semaphore` are all present.
+* Fences and semaphores support `SYNC_FD` export and import.
+* Max push constant size is 256 bytes.
+* Every 8/10/16-bit RGBA format supports dma-buf import for both `SAMPLED` and
+  `COLOR_ATTACHMENT` usage with the six NVIDIA block-linear modifiers
+  (`0x0300000000606010..15`, dedicated allocation required) and with
+  `DRM_FORMAT_MOD_LINEAR` (no dedicated allocation required).
+* Smithay 0.7 enables `IN_FENCE_FD` on NVIDIA when the driver is >= 560.35.3, so
+  the render fence exported by the renderer is passed to the atomic commit and
+  the CPU never blocks on GPU work.
+
+## Crate layout
+
+```
+src/
+  main.rs            CLI entry: `skarn` (run the compositor), `skarn --test-renderer`
+  state.rs           Skarn (global state), ClientState, all wayland handler impls
+  shell.rs           xdg-shell / decoration handling, window placement, focus
+  input.rs           libinput event -> seat dispatch, keybindings (Super+Shift+E)
+  cursor.rs          Xcursor loading with an embedded fallback; MemoryRenderBuffer
+  backend/
+    mod.rs           Backend: session, udev, devices, the render loop glue
+    device.rs        Per-GPU state: DrmDevice, GbmDevice, VulkanRenderer, surfaces
+    surface.rs       Per-CRTC state: Output, DrmCompositor, frame scheduling
+    scanner.rs       Minimal connector/CRTC scanner (replacement for smithay-drm-extras)
+  render/
+    mod.rs           VulkanRenderer + the Smithay trait impls (RendererSuper, Renderer,
+                     Bind<Dmabuf>, ImportDma, ImportDmaWl, ImportMem, ImportMemWl,
+                     ExportMem)
+    device.rs        Instance/physical device selection by DrmNode, logical device,
+                     queue, extension loading
+    format.rs        Fourcc <-> vk::Format table, swizzles, format/modifier queries
+    dmabuf.rs        dma-buf import (explicit plane layouts, dedicated memory)
+    texture.rs       VulkanTexture (Arc<ImageInner>), VulkanTarget
+    frame.rs         VulkanFrame: command recording, dynamic rendering, draw calls
+    pipeline.rs      Pipelines (texture, solid), pipeline layout, descriptor pool
+    sync.rs          VulkanFence (Smithay `Fence` impl), sync_fd export/import
+    upload.rs        Staging buffers for shm uploads (ImportMem)
+    selftest.rs      `--test-renderer`: render + readback on the render node, no KMS
+shaders/             GLSL sources, compiled by build.rs with glslc (prebuilt fallback)
+```
+
+## Renderer design
+
+### Types
+
+```rust
+pub struct VulkanRenderer { ... }               // one per GPU, !Send is fine
+pub struct VulkanTexture(Arc<TextureInner>);    // Clone; Texture impl
+pub struct VulkanTarget<'buf> { dmabuf: &'buf Dmabuf, image: Arc<TargetImage> }  // Framebuffer<'buf>
+pub struct VulkanFrame<'frame, 'buf> { renderer: &'frame mut VulkanRenderer, target: &'frame mut VulkanTarget<'buf>, ... }
+pub struct VulkanError (thiserror enum)
+pub struct VulkanFence { ... }                  // implements smithay::backend::renderer::sync::Fence
+```
+
+`RendererSuper`: `Error = VulkanError`, `TextureId = VulkanTexture`,
+`Framebuffer<'b> = VulkanTarget<'b>`, `Frame<'f,'b> = VulkanFrame<'f,'b>`.
+
+Constructor: `VulkanRenderer::new(node: &DrmNode) -> Result<VulkanRenderer, VulkanError>`
+selects the physical device whose `VK_EXT_physical_device_drm` primary or render
+major/minor matches the node. `VulkanRenderer::new_for_any_device()` is used by
+the self test.
+
+### Device
+
+* One graphics queue. Device extensions: image_drm_format_modifier,
+  external_memory_dma_buf, external_memory_fd, external_semaphore_fd,
+  external_fence_fd, queue_family_foreign, dynamic_rendering (or core 1.3),
+  synchronization2 (or core 1.3), timeline_semaphore (core 1.2).
+* Vulkan 1.3 core features enabled: dynamicRendering, synchronization2,
+  timelineSemaphore.
+* Command pool with `RESET_COMMAND_BUFFER`; a ring of N=3 frame slots
+  `{ command_buffer, fence(export SYNC_FD), semaphore, retire list }`. Before
+  reusing a slot, wait its fence, then destroy everything on its retire list.
+
+### Formats
+
+`format.rs` holds the fourcc -> vk::Format table copied from Smithay's
+`backend/allocator/vulkan/format.rs`. Supported for import (both sampled and
+render targets): Argb8888, Xrgb8888, Abgr8888, Xbgr8888, Argb2101010,
+Xrgb2101010, Abgr2101010, Xbgr2101010, Abgr16161616f, Xbgr16161616f (and the
+8-bit RGB/BGR variants where the table has them). Alpha-less fourccs get an image
+view with `components.a = ONE`.
+
+`ImportDma::dmabuf_formats()` and `Bind::supported_formats()` are computed at
+startup by querying `vkGetPhysicalDeviceFormatProperties2` +
+`DrmFormatModifierPropertiesListEXT` for each format, then filtering with
+`vkGetPhysicalDeviceImageFormatProperties2` (tiling DRM_FORMAT_MODIFIER_EXT,
+external handle DMA_BUF_EXT) for `SAMPLED` (import set) and `COLOR_ATTACHMENT`
+(render-target set). Both sets include LINEAR and the NVIDIA block-linear
+modifiers on the target machine. `ImportMem::mem_formats()` returns the formats
+that are `TRANSFER_DST | SAMPLED` with optimal tiling (all of the above).
+
+`ImportMemWl::shm_formats()` returns Argb8888, Xrgb8888, Abgr8888, Xbgr8888 (the
+wl_shm mandatory ones plus the ABGR pair).
+
+### dma-buf import (dmabuf.rs)
+
+Import is used for both client textures (`SAMPLED | TRANSFER_SRC`) and scanout
+render targets (`COLOR_ATTACHMENT | TRANSFER_SRC | TRANSFER_DST`):
+
+1. `vk::ImageCreateInfo` with `tiling = DRM_FORMAT_MODIFIER_EXT`, the vk format
+   for the fourcc, `sharing_mode = EXCLUSIVE`, `initial_layout = UNDEFINED`,
+   chained with `ExternalMemoryImageCreateInfo { handle_types: DMA_BUF_EXT }` and
+   `ImageDrmFormatModifierExplicitCreateInfoEXT { modifier, plane_layouts }` where
+   each `SubresourceLayout { offset, row_pitch: stride, size: 0, array_pitch: 0, depth_pitch: 0 }`
+   comes from the Dmabuf's per-plane offsets/strides.
+2. `dup()` the plane-0 fd (import consumes the fd). Query
+   `get_memory_fd_properties(DMA_BUF_EXT, fd)`; pick a memory type in
+   `memory_type_bits & image_requirements.memory_type_bits`.
+3. Allocate with `MemoryAllocateInfo` chained with `ImportMemoryFdInfoKHR` and
+   `MemoryDedicatedAllocateInfo { image }` (dedicated always; NVIDIA requires it for
+   block-linear and it is harmless for linear).
+4. `bind_image_memory`, create the image view (swizzle A=ONE for X formats).
+5. Cache: `HashMap<WeakDmabuf, Arc<...>>` per usage kind. Before each frame and in
+   `cleanup_texture_cache`, drop entries whose `WeakDmabuf::upgrade()` fails, but
+   only destroy Vulkan objects through the retire list of the current frame slot.
+
+Multi-plane fourccs (YUV) are not supported in this milestone; `import_dmabuf`
+returns `VulkanError::UnsupportedFormat`.
+
+### Layouts and queue ownership
+
+Imported images live in `GENERAL` layout and are owned by
+`QUEUE_FAMILY_FOREIGN_EXT` between frames. In every frame:
+
+* acquire barrier per used image: `src_queue = FOREIGN_EXT, dst_queue = ours`,
+  old layout `UNDEFINED` the first time the image is ever used, `GENERAL`
+  afterwards (contents must be preserved because DrmCompositor relies on buffer
+  age and only re-renders damage); new layout `GENERAL` for textures,
+  `COLOR_ATTACHMENT_OPTIMAL` for the target.
+* release barrier at the end: back to `GENERAL`, `dst_queue = FOREIGN_EXT`.
+
+Textures created by `ImportMem` are device-owned optimal-tiling images in
+`SHADER_READ_ONLY_OPTIMAL`; uploads transition TRANSFER_DST -> SHADER_READ_ONLY.
+
+### Frame recording (frame.rs)
+
+`Renderer::render(&mut self, fb, output_size, dst_transform)`:
+
+1. Pick the next frame slot (wait its fence, run its retire list, reset its
+   command buffer). If an upload batch is pending, submit it first (same queue,
+   so submission order provides the barrier semantics).
+2. Begin the command buffer, acquire barrier for the target, `cmd_begin_rendering`
+   with `load_op = LOAD, store_op = STORE`, full-target render area, viewport =
+   full target, scissor set per draw.
+3. Return `VulkanFrame` with the projection: unit quad -> pixel space of the
+   *output* (size `output_size`) -> transformed by `dst_transform` into
+   framebuffer pixel space -> NDC. Vulkan NDC has Y down, which conveniently
+   matches Wayland/Smithay's Y-down physical coordinates, so the vertical flip
+   that the GL renderer needs is *not* applied.
+
+`Frame` methods:
+
+* `clear(color, at)`: `cmd_clear_attachments` with one `ClearRect` per damage
+  rect (rects are already in framebuffer space after `dst_transform`).
+* `draw_solid(dst, damage, color)`: solid pipeline, one draw per damage rect with
+  scissor = damage ∩ dst.
+* `render_texture_from_to(texture, src, dst, damage, opaque_regions, src_transform, alpha)`:
+  bind the texture pipeline (blend `ONE, ONE_MINUS_SRC_ALPHA` premultiplied), push
+  constants `{ mvp for dst, uv matrix for src rect + src_transform, alpha }`,
+  descriptor set with the texture's image view + sampler (sampler chosen from
+  upscale/downscale filters), one draw (4 vertices, triangle strip) per damage
+  rect with scissor = damage ∩ dst. The uv math follows the GL renderer: the unit
+  quad is transformed by `src_transform.invert()` (matching Smithay's convention
+  for buffer transforms), scaled by `src.size / texture.size` and offset by
+  `src.loc / texture.size`.
+* `wait(sync)`: if `sync` wraps our `VulkanFence`, add its timeline value as a
+  wait; else if `sync.export()` gives a sync_fd, import it into a fresh binary
+  semaphore (temporary import, `SYNC_FD`) added to the submit's wait list; else
+  `sync.wait()` on the CPU.
+* `finish(self)`: end rendering, release barrier, end the command buffer, submit
+  with the slot's exportable fence, export a `SYNC_FD` from that fence
+  (`get_fence_fd`), and return `SyncPoint::from(VulkanFence { fd, fence handle, device })`.
+  `Fence::is_signaled` polls the fd (`poll` with zero timeout),
+  `wait` polls the fd until readable, `is_exportable = true`, `export = dup(fd)`.
+
+The `TINT` debug flag mixes a pink tint into texture draws (via push-constant
+color alpha).
+
+### Uploads (upload.rs, ImportMem)
+
+`import_memory(data, format, size, flipped)` creates an optimal-tiling image
+(`TRANSFER_DST | SAMPLED`), records a staging copy in the pending upload batch
+and transitions to `SHADER_READ_ONLY_OPTIMAL`. `update_memory(texture, data, region)`
+copies only the region (stride = full row of `data`, so use `buffer_row_length`).
+`import_shm_buffer(buffer, surface, damage)` uses `with_buffer_contents` and, if
+a texture for this renderer's `ContextId` is cached on the surface's `data_map`
+(a `RefCell<HashMap<ContextId<VulkanTexture>, VulkanTexture>>`, the same trick the
+GL renderer uses), updates only the damage rects.
+
+### Readback (ExportMem)
+
+`copy_framebuffer` / `copy_texture` record an image->host-visible buffer copy
+into a one-shot command buffer, submit, and hand back a `VulkanTextureMapping`
+holding the buffer. `map_texture` waits the copy fence and maps the memory. Used
+by the self test.
+
+## Backend design
+
+Modelled on Smithay's anvil `udev.rs`, restricted to KMS and a single renderer
+type:
+
+* `LibSeatSession::new()`; session events pause/activate DRM devices and reset
+  compositor buffers.
+* `UdevBackend::new(seat)`; `primary_gpu(seat)`. Only the primary GPU is used in
+  this milestone; other GPUs are logged and skipped.
+* `Device` = `DrmDevice` (event source: VBlank -> `frame_finished`, Error -> log),
+  `GbmDevice`, `VulkanRenderer`, connector scanner, `HashMap<crtc, Surface>`.
+* `Surface` = `Output` (global + mapped into `Space`), `DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>`,
+  per-surface dma-buf feedback (render tranche + scanout tranche from the
+  compositor's plane formats), frame scheduling timer, `pending`/`dirty` flags.
+* Render: `elements = cursor element(s) ++ space_render_elements(...)`, then
+  `compositor.render_frame(renderer, &elements, CLEAR_COLOR, FrameFlags::DEFAULT)`
+  (DEFAULT allows primary, overlay and cursor plane scanout). If the result is
+  not empty, `queue_frame(())`. Presentation feedback and frame callbacks follow
+  anvil's `post_repaint`. On VBlank: `frame_submitted()`, mark presentation
+  feedback, and schedule the next repaint (immediately if dirty, else idle until
+  a commit dirties the output).
+* Explicit sync: `DrmSyncobjState` is created when `supports_syncobj_eventfd`.
+* dma-buf feedback: default feedback from the render node with the renderer's
+  import formats; per-surface feedback adds a scanout tranche when the surface's
+  primary output has a compositor.
+
+## Wayland state
+
+`Skarn` implements: CompositorHandler, BufferHandler, XdgShellHandler,
+XdgDecorationHandler (always ServerSide; borders are compositor-drawn later),
+ShmHandler, DmabufHandler, DrmSyncobjHandler, SeatHandler, DataDeviceHandler
+(+ client/server dnd grab handlers), OutputHandler, PresentationHandler (via
+PresentationState), FractionalScaleHandler, ViewporterState, XdgActivation is
+omitted for now. The `desktop::Space<Window>` holds toplevels; `PopupManager`
+holds popups.
+
+## Input
+
+`LibinputInputBackend` events are dispatched in `input.rs`:
+
+* Keyboard: `keyboard.input(self, keycode, state, serial, time, |state, mods, handle| ...)`.
+  The filter intercepts `Super+Shift+E` regardless of the case of the keysym:
+  it compares `handle.modified_sym()` against both `Keysym::e` and `Keysym::E`
+  and additionally `handle.raw_latin_sym_or_raw_current_sym()` against
+  `Keysym::e`, so Shift producing an uppercase keysym cannot break the binding.
+  On press it returns `FilterResult::Intercept(Action::Quit)`; the release is
+  intercepted too so clients never see the half of a chord. Everything else is
+  forwarded.
+* Pointer: relative motion (clamped to the union of output geometries), absolute
+  motion (mapped to the output), buttons (click focuses and raises the window
+  under the cursor), axis events (v120 / discrete / continuous mapped to
+  `AxisFrame` exactly as anvil does). The cursor image status from clients is
+  honoured; otherwise the Xcursor "default" image is rendered as a
+  `MemoryRenderBufferRenderElement` with `Kind::Cursor` so DrmCompositor can put
+  it on the cursor plane.
+
+## Exit
+
+`Action::Quit` sets `running = false`; the event loop exits, surfaces and
+devices drop (restoring the VT), and `main` returns 0.
+
+## Roadmap after this milestone
+
+HDR (colorspace / HDR_OUTPUT_METADATA, 10/16-bit render targets, color management
+protocol), VRR (`DrmCompositor::use_vrr`), rounded corners / blur /
+transparency / borders (compositor-side effects render pipelines), multi-GPU.
