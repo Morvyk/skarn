@@ -133,11 +133,19 @@ pub fn import_dmabuf(
                 return Err(VulkanError::DmabufImport(format!("vkBindImageMemory failed: {err:?}")));
             }
 
+            // Colour-attachment views must use the identity component mapping
+            // (VUID-VkRenderingAttachmentInfo-imageView-06129); the alpha-as-one swizzle for
+            // `X` formats is only applied to sampled views. KMS ignores the X channel anyway.
+            let components = if usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
+                vk::ComponentMapping::default()
+            } else {
+                component_mapping(entry.has_alpha)
+            };
             let view_info = vk::ImageViewCreateInfo::default()
                 .image(image)
                 .view_type(vk::ImageViewType::TYPE_2D)
                 .format(entry.vk)
-                .components(component_mapping(entry.has_alpha))
+                .components(components)
                 .subresource_range(vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,
