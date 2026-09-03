@@ -32,24 +32,44 @@ SDR white level and the transfer curve used to decode SDR content.
 
 * **SDR mode**: framebuffer `ARGB8888`/`XRGB8888` (or 10-bit), description
   sRGB/BT.709. sRGB sources are passed through untouched (no conversion at all), so
-  8-bit SDR content is bit-exact. HDR sources shown on an SDR output are decoded,
-  scaled so that the source's reference white lands on SDR white, clipped and
-  re-encoded (a plain clip, not a tone mapper; documented limitation).
+  8-bit SDR content is bit-exact. Sources tagged `gamma22` (with sRGB primaries and a
+  plain SDR luminance range) are passed through as well when the output's
+  `sdr_transfer` is `gamma22` (the default): decoding and re-encoding with the same
+  curve is the identity and the display applies that curve itself. Every other tag
+  goes through the shader. HDR sources (PQ, HLG) shown on an SDR output are decoded,
+  scaled so that the *source's* reference white (`reference_lum`, 203 cd/m² by
+  default) lands on SDR white, clipped and re-encoded (a plain clip, not a tone
+  mapper; documented limitation). The output's `sdr_white` is an HDR-mode setting and
+  plays no part here.
 * **HDR mode**: framebuffer `ABGR16161616F`, description PQ (ST 2084) with BT.2020
   primaries, connector `Colorspace = BT2020_RGB` and an `HDR_OUTPUT_METADATA` blob
   (EOTF PQ, mastering primaries/luminance and CLL from the EDID unless overridden by
   config or by fullscreen HDR content). The fragment shaders convert each source:
-  decode with the source transfer function to linear light in cd/m² (SDR sources use
-  the configured `sdr_transfer`, gamma 2.2 by default, times `sdr_white`, 203 cd/m²
-  by default), multiply by the exact source-to-BT.2020 matrix (derived from the
-  chromaticities with a Bradford adaptation to D65), and encode with the PQ inverse
-  EOTF. FP16 storage gives about 11 bits of precision in PQ space, better than
-  10-bit PQ. Blending happens in the encoded space, like the SDR path.
-* **Passthrough**: when a source's description equals the output's, no arithmetic is
-  done at all. PQ/BT.2020 client buffers on an HDR output are therefore bit-exact and
-  eligible for direct scanout on the primary or overlay planes. Elements whose
-  description differs from the output's are wrapped so `DrmCompositor` never puts
-  them on a plane (their pixels need the shader).
+  decode with the source transfer function to linear light in cd/m² (sRGB-tagged and
+  untagged sources use the configured `sdr_transfer`, gamma 2.2 by default, times
+  `sdr_white`, 203 cd/m² by default; extended sRGB always uses the piecewise curve;
+  an SDR description whose `max_lum` exceeds its `reference_lum` is scaled by that
+  ratio so that its reference white still lands on `sdr_white`; HLG uses the BT.2100
+  OOTF with the system gamma of its peak luminance, `1.2 + 0.42 log10(peak / 1000)`),
+  multiply by the exact source-to-BT.2020 matrix (derived from the chromaticities
+  with a Bradford adaptation to D65), and encode with the PQ inverse EOTF. The
+  bounded curves (sRGB, gamma, BT.1886, power) clamp their input to `[0, 1]` before
+  decoding, so an untagged FP16 buffer with values above 1.0 looks the same in HDR
+  mode as on an 8-bit SDR framebuffer. FP16 storage gives about 11 bits of precision
+  in PQ space, better than 10-bit PQ.
+* **Blending**: blending happens in the framebuffer's encoded space, like the SDR
+  path. On an HDR output that space is PQ, so translucent (alpha < 1) SDR elements,
+  window shadows, fades and anti-aliased edges are blended in PQ rather than in the
+  gamma-2.2-ish space of SDR mode; the result differs slightly from SDR mode for
+  such pixels (opaque pixels are unaffected). Compositing in linear light or in an
+  intermediate buffer is on the roadmap.
+* **Passthrough**: when `OutputColorState::is_passthrough` accepts a source (same
+  curve and primaries as the framebuffer, or the SDR `gamma22` rule above), no
+  arithmetic is done at all. PQ/BT.2020 client buffers on an HDR output are
+  therefore bit-exact and eligible for direct scanout on the primary or overlay
+  planes. Elements the predicate rejects are wrapped so `DrmCompositor` never puts
+  them on a plane (their pixels need the shader); the renderer's identity conversion
+  and the backend's scanout eligibility come from the same predicate.
 * **Cursor plane**: the compositor's cursor image is converted on the CPU to the
   output's encoding (8-bit PQ for the ARGB8888 cursor buffer) and the element is
   tagged as already encoded, so it is correct both on the cursor plane and when
@@ -76,15 +96,30 @@ Clients with a colour-management surface feedback object get `preferred_changed`
 
 ## wp_color_management_v1
 
-Implemented in `src/color/protocol.rs` (version 1 of the protocol; the bindings in
+Implemented in `src/color/protocol/` (version 1 of the protocol; the bindings in
 wayland-protocols 0.32 are used). Supported: parametric image descriptions with
 named transfer functions (sRGB, extended sRGB, gamma 2.2/2.8, BT.1886, extended
-linear, PQ, HLG) and power curves; named primaries (sRGB, BT.2020, DCI-P3,
-Display-P3, Adobe RGB, CIE XYZ) and custom chromaticities; luminances, mastering
-display primaries/luminance, max CLL/FALL; render intent perceptual (treated as
-relative colorimetric, which is what the passthrough/clip pipeline does); output
-image descriptions; surface feedback with `preferred_changed`. ICC profiles and
-Windows scRGB are not supported and are not advertised.
+linear, PQ, HLG) and power curves, each with the default luminances the protocol
+implies for it (BT.1886: 0.01 / 100 / 100 cd/m², PQ: 0.005 / 10000 / 203, HLG:
+0.005 / 1000 / 203, otherwise 0.2 / 80 / 80); named primaries (sRGB, BT.2020,
+DCI-P3, Display-P3, Adobe RGB, CIE XYZ) and custom chromaticities; luminances,
+mastering display primaries/luminance, max CLL/FALL; render intents perceptual and
+relative (both treated as relative colorimetric, which is what the passthrough/clip
+pipeline does); output image descriptions; surface feedback with
+`preferred_changed`. ICC profiles and Windows scRGB are not supported and are not
+advertised.
+
+The surface image description is real double-buffered state, kept in smithay's
+cached surface state and applied when the commit's transaction applies (after
+explicit-sync acquire points and, for synchronized subsurfaces, with the parent's
+commit). An HDR output's image description keeps the PQ luminance range (a 10000
+cd/m² span, as `get_information` reports it) and carries the display's real range
+only as the mastering (target) luminance. Image descriptions get identity numbers
+from a bit-exact table capped at 4096 distinct descriptions; beyond that new
+descriptions fail with `unsupported`. `preferred_changed` is only sent to a feedback
+object when the identity differs from the one its client last learned about, and a
+surface that is momentarily occluded (no primary scanout output) keeps reporting the
+description of the output it was last shown on.
 
 ## Configuration
 

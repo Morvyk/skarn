@@ -19,6 +19,17 @@
 //!   HDR, and [`ColorManagementState::surface_output_changed`] when a surface's primary
 //!   scanout output changed.
 //!
+//! # Double buffering
+//!
+//! The image description set on a surface lives in smithay's cached surface state
+//! ([`ColorCachedState`]): `set_image_description` / `unset_image_description` write the
+//! *pending* state, `wl_surface.commit` snapshots it, and smithay applies the snapshot to the
+//! *current* state when the transaction it belongs to applies: after the buffer's acquire
+//! point (and any other blocker) is met, and, for synchronized subsurfaces, together with the
+//! parent's commit. `CompositorHandler::commit` runs at that point, which is when
+//! [`ColorManagementState::commit_surface`] copies the current state into the per-surface
+//! [`ColorSurfaceState::current`] the renderer reads.
+//!
 //! # What is supported
 //!
 //! Parametric image descriptions only (see [`params`] for the exact rules): the named
@@ -28,15 +39,20 @@
 //! Render intents perceptual and relative (both handled as relative colorimetric by the
 //! pipeline). ICC profiles and Windows scRGB are rejected with `unsupported_feature`.
 //!
-//! # Limitations
-//!
-//! The pending image description is applied on every `wl_surface.commit` of the surface it
-//! belongs to; for synchronized subsurfaces it is not deferred to the parent's commit.
+//! Image descriptions get identity numbers from a table of distinct descriptions
+//! ([`IdentityTable`]); the table holds at most [`MAX_IDENTITIES`] entries, beyond which new
+//! descriptions fail with `unsupported`.
 
 mod dispatch;
 pub mod params;
 
-use std::sync::{Mutex, MutexGuard};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Mutex, MutexGuard,
+    },
+};
 
 use smithay::{
     output::{Output, WeakOutput},
@@ -51,13 +67,14 @@ use smithay::{
             wp_image_description_v1::WpImageDescriptionV1,
         },
         wayland_server::{
-            backend::GlobalId, protocol::wl_surface::WlSurface, Dispatch, DisplayHandle, GlobalDispatch, Resource, Weak,
+            backend::GlobalId, protocol::wl_surface::WlSurface, Client, Dispatch, DisplayHandle, GlobalDispatch,
+            Resource, Weak,
         },
     },
     utils::IsAlive,
-    wayland::compositor::with_states,
+    wayland::compositor::{with_states, Cacheable, SurfaceData},
 };
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use self::params::ParamsBuilder;
 use super::{ImageDescription, OutputColorState};
@@ -78,12 +95,16 @@ pub const SUPPORTED_FEATURES: [Feature; 6] = [
     Feature::ExtendedTargetVolume,
 ];
 
+/// Most distinct image descriptions that get an identity number; further new descriptions
+/// fail with `unsupported`.
+pub const MAX_IDENTITIES: usize = 4096;
+
 /// Global state of the colour management protocol.
 #[derive(Debug)]
 pub struct ColorManagementState {
     global: GlobalId,
-    /// Distinct image descriptions seen so far; the identity of `identities[i]` is `i + 1`.
-    identities: Vec<ImageDescription>,
+    /// Identity numbers of the distinct image descriptions seen so far.
+    identities: IdentityTable,
     /// Live `wp_color_management_output_v1` objects (pruned lazily).
     outputs: Vec<WpColorManagementOutputV1>,
     /// Live `wp_color_management_surface_feedback_v1` objects (pruned lazily).
@@ -99,6 +120,9 @@ pub trait ColorManagementHandler {
     fn output_color_state(&self, output: &Output) -> OutputColorState;
 
     /// The output a surface is preferably shown on (its primary scanout output), if any.
+    ///
+    /// `None` also happens transiently (an occluded surface has no primary scanout output);
+    /// the protocol keeps reporting the last known output's description in that case.
     fn preferred_output(&self, surface: &WlSurface) -> Option<Output>;
 
     /// Called when a surface's committed image description changed (a repaint is needed and
@@ -157,11 +181,32 @@ pub struct SurfaceUserData {
     pub surface: Weak<WlSurface>,
 }
 
+/// The identity a feedback object's client last learned about (through `preferred_changed`
+/// or `get_preferred`), so that `preferred_changed` is only sent when the preferred
+/// description really differs from what the client already knows.
+#[derive(Debug, Default)]
+pub struct PreferredTracker(AtomicU32);
+
+impl PreferredTracker {
+    /// Records `identity` as known to the client; `true` when it differs from the previous
+    /// one (or nothing was known yet).
+    pub fn update(&self, identity: u32) -> bool {
+        self.0.swap(identity, Ordering::AcqRel) != identity
+    }
+
+    /// The identity last recorded (0 when none).
+    pub fn last(&self) -> u32 {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// User data of a `wp_color_management_surface_feedback_v1` object.
 #[derive(Debug)]
 pub struct FeedbackUserData {
     /// The surface; a dead surface makes the object inert.
     pub surface: Weak<WlSurface>,
+    /// The preferred identity the client last learned about.
+    pub preferred: PreferredTracker,
 }
 
 /// User data of a `wp_image_description_creator_params_v1` object: the parameters set so far.
@@ -182,16 +227,38 @@ pub struct ImageDescriptionUserData {
     pub information: bool,
 }
 
-/// Per-`wl_surface` colour management state, stored in the surface's `data_map` behind a
-/// [`Mutex`] ([`ColorSurfaceUserData`]).
+/// Double-buffered colour management state of a `wl_surface`, kept in the surface's
+/// `cached_state` so that it is applied exactly when the rest of the commit is.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ColorCachedState {
+    /// The image description set with `set_image_description` (`None` after an unset, or
+    /// when none was ever set).
+    pub description: Option<ImageDescription>,
+}
+
+impl Cacheable for ColorCachedState {
+    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
+        *self
+    }
+
+    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+        *into = self;
+    }
+}
+
+/// Per-`wl_surface` colour management bookkeeping, stored in the surface's `data_map` behind
+/// a [`Mutex`] ([`ColorSurfaceUserData`]).
 #[derive(Debug, Default)]
 pub struct ColorSurfaceState {
-    /// Double-buffered description set since the last commit (`Some(None)` = unset).
-    pub pending: Option<Option<ImageDescription>>,
-    /// The committed description (`None` = no description, treated as sRGB SDR).
+    /// The committed description (`None` = no description, treated as sRGB SDR); a copy of
+    /// the applied [`ColorCachedState`] taken by [`ColorManagementState::commit_surface`].
     pub current: Option<ImageDescription>,
     /// Feedback objects created for this surface.
     pub feedbacks: Vec<WpColorManagementSurfaceFeedbackV1>,
+    /// The output the surface was last known to be shown on and that output's description,
+    /// reported as the preferred description while the surface has no primary scanout output
+    /// (occluded, between frames).
+    pub preferred: Option<(WeakOutput, ImageDescription)>,
     /// The (single) `wp_color_management_surface_v1` object, if it exists.
     surface_object: Option<Weak<WpColorManagementSurfaceV1>>,
 }
@@ -205,6 +272,97 @@ impl ColorSurfaceState {
 
 /// Type stored in the `wl_surface` data map.
 pub type ColorSurfaceUserData = Mutex<ColorSurfaceState>;
+
+/// Bit-exact key of an [`ImageDescription`] (every `f32` by its bits), so descriptions can
+/// be looked up in a hash map.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct IdentityKey {
+    /// Variant tag and, for power curves, the exponent bits.
+    transfer: (u8, u32),
+    primaries: [u32; 8],
+    luminance: [u32; 3],
+    mastering: Option<([u32; 8], u32, u32)>,
+    max_cll: Option<u32>,
+    max_fall: Option<u32>,
+}
+
+impl IdentityKey {
+    fn of(d: &ImageDescription) -> Self {
+        use super::TransferFunction as Tf;
+        let primaries = |p: &super::Primaries| {
+            [
+                p.red.x.to_bits(),
+                p.red.y.to_bits(),
+                p.green.x.to_bits(),
+                p.green.y.to_bits(),
+                p.blue.x.to_bits(),
+                p.blue.y.to_bits(),
+                p.white.x.to_bits(),
+                p.white.y.to_bits(),
+            ]
+        };
+        let transfer = match d.transfer {
+            Tf::Srgb => (0, 0),
+            Tf::ExtSrgb => (1, 0),
+            Tf::Gamma22 => (2, 0),
+            Tf::Gamma28 => (3, 0),
+            Tf::Bt1886 => (4, 0),
+            Tf::ExtLinear => (5, 0),
+            Tf::Pq => (6, 0),
+            Tf::Hlg => (7, 0),
+            Tf::Power(p) => (8, p.to_bits()),
+        };
+        IdentityKey {
+            transfer,
+            primaries: primaries(&d.primaries),
+            luminance: [
+                d.luminance.min.to_bits(),
+                d.luminance.max.to_bits(),
+                d.luminance.reference_white.to_bits(),
+            ],
+            mastering: d
+                .mastering
+                .as_ref()
+                .map(|m| (primaries(&m.primaries), m.min_luminance.to_bits(), m.max_luminance.to_bits())),
+            max_cll: d.max_cll.map(f32::to_bits),
+            max_fall: d.max_fall.map(f32::to_bits),
+        }
+    }
+}
+
+/// Identity numbers of image descriptions: non-zero, unique, allocated in increasing order
+/// and equal for bit-identical descriptions. Bounded by [`MAX_IDENTITIES`].
+#[derive(Debug, Default)]
+pub struct IdentityTable {
+    identities: HashMap<IdentityKey, u32>,
+    /// The identity allocated last (0 before the first one).
+    last: u32,
+}
+
+impl IdentityTable {
+    /// The identity of `description`, allocating a new one for a description not seen before.
+    /// `None` when the table is full.
+    pub fn identity(&mut self, description: &ImageDescription) -> Option<u32> {
+        let key = IdentityKey::of(description);
+        if let Some(identity) = self.identities.get(&key) {
+            return Some(*identity);
+        }
+        if self.identities.len() >= MAX_IDENTITIES {
+            return None;
+        }
+        let identity = self.last.checked_add(1)?;
+        self.last = identity;
+        self.identities.insert(key, identity);
+        trace!(identity, "new image description {description}");
+        Some(identity)
+    }
+
+    /// Number of distinct descriptions in the table.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.identities.len()
+    }
+}
 
 /// Locks a mutex, recovering from poisoning (the state is plain data; a panic elsewhere
 /// cannot leave it inconsistent in a way that matters).
@@ -220,18 +378,59 @@ pub fn with_surface_state<T>(surface: &WlSurface, f: impl FnOnce(&mut ColorSurfa
     })
 }
 
+/// Sets the pending (double-buffered) image description of `surface`; it takes effect with
+/// the surface's next commit.
+pub(crate) fn set_pending_description(surface: &WlSurface, description: Option<ImageDescription>) {
+    with_states(surface, |states| {
+        states.cached_state.get::<ColorCachedState>().pending().description = description;
+    });
+}
+
 /// Upgrades a weak surface handle, only when the surface is still alive.
 pub(crate) fn live_surface(weak: &Weak<WlSurface>) -> Option<WlSurface> {
     weak.upgrade().ok().filter(IsAlive::alive)
 }
 
+/// The preferred description given what is known right now (`known`: the surface's current
+/// preferred output and that output's description) and what was remembered from before.
+///
+/// A known output is remembered; without one the remembered description is reported (the
+/// surface is merely occluded or between frames), and sRGB SDR only when no live output was
+/// ever known.
+fn resolve_preferred(
+    remembered: &mut Option<(WeakOutput, ImageDescription)>,
+    known: Option<(&Output, ImageDescription)>,
+) -> ImageDescription {
+    match known {
+        Some((output, description)) => {
+            *remembered = Some((output.downgrade(), description));
+            description
+        }
+        None => match remembered {
+            Some((output, description)) if output.upgrade().is_some() => *description,
+            _ => {
+                *remembered = None;
+                ImageDescription::SDR_SRGB
+            }
+        },
+    }
+}
+
 /// The description the compositor would prefer `surface` to use: the description of its
-/// preferred output, or sRGB SDR when it is not shown anywhere.
+/// preferred output (or of the output it was last shown on while it has none), or sRGB SDR
+/// when it was never shown anywhere.
 pub fn preferred_description<D: ColorManagementHandler>(state: &D, surface: &WlSurface) -> ImageDescription {
-    state
-        .preferred_output(surface)
-        .map(|output| state.output_color_state(&output).description)
-        .unwrap_or(ImageDescription::SDR_SRGB)
+    // `preferred_output` locks the surface itself: resolve it before taking our own lock.
+    let known = state.preferred_output(surface).map(|output| {
+        let description = state.output_color_state(&output).description;
+        (output, description)
+    });
+    with_surface_state(surface, |surface_state| {
+        resolve_preferred(
+            &mut surface_state.preferred,
+            known.as_ref().map(|(output, description)| (output, *description)),
+        )
+    })
 }
 
 impl ColorManagementState {
@@ -243,7 +442,7 @@ impl ColorManagementState {
         let global = display.create_global::<D, WpColorManagerV1, ()>(VERSION, ());
         ColorManagementState {
             global,
-            identities: Vec::new(),
+            identities: IdentityTable::default(),
             outputs: Vec::new(),
             feedbacks: Vec::new(),
         }
@@ -254,17 +453,10 @@ impl ColorManagementState {
         self.global.clone()
     }
 
-    /// The identity number of `description` (non-zero, stable, equal for equal descriptions).
-    pub fn identity(&mut self, description: &ImageDescription) -> u32 {
-        let index = match self.identities.iter().position(|d| d == description) {
-            Some(index) => index,
-            None => {
-                self.identities.push(*description);
-                trace!(identity = self.identities.len(), "new image description {description}");
-                self.identities.len() - 1
-            }
-        };
-        (index as u32).saturating_add(1)
+    /// The identity number of `description` (non-zero, stable, equal for equal descriptions),
+    /// or `None` when [`MAX_IDENTITIES`] distinct descriptions exist already.
+    pub fn identity(&mut self, description: &ImageDescription) -> Option<u32> {
+        self.identities.identity(description)
     }
 
     /// The committed image description of `surface`, if the client set one.
@@ -282,45 +474,55 @@ impl ColorManagementState {
     /// Use this from inside `with_states` / `with_surfaces` / `with_surface_tree_*` closures:
     /// they already hold the surface's lock, and calling [`Self::surface_description`] there
     /// would re-lock it and deadlock the compositor.
-    pub fn surface_description_in(states: &smithay::wayland::compositor::SurfaceData) -> Option<ImageDescription> {
+    pub fn surface_description_in(states: &SurfaceData) -> Option<ImageDescription> {
         states
             .data_map
             .get::<ColorSurfaceUserData>()
             .and_then(|state| lock_recover(state).current)
     }
 
-    /// Applies the pending (double-buffered) image description of `surface`. Called from the
-    /// compositor's commit handler after `on_commit_buffer_handler`. Returns `true` when the
-    /// committed description changed.
+    /// Picks up the image description smithay just applied to `surface`'s current cached
+    /// state. Called from the compositor's commit handler (which smithay invokes when the
+    /// surface's transaction applies) after `on_commit_buffer_handler`. Returns `true` when
+    /// the committed description changed.
     pub fn commit_surface(surface: &WlSurface) -> bool {
         with_states(surface, |states| {
-            let Some(state) = states.data_map.get::<ColorSurfaceUserData>() else {
+            if !states.cached_state.has::<ColorCachedState>() {
+                // No wp_color_management_surface_v1 request ever touched this surface.
                 return false;
-            };
+            }
+            let committed = states.cached_state.get::<ColorCachedState>().current().description;
+            let state = states.data_map.get_or_insert(ColorSurfaceUserData::default);
             let mut state = lock_recover(state);
-            let Some(pending) = state.pending.take() else {
-                return false;
-            };
-            let changed = state.current != pending;
+            let changed = state.current != committed;
             if changed {
-                match &pending {
+                match &committed {
                     Some(description) => debug!(surface = %surface.id(), "image description: {description}"),
                     None => debug!(surface = %surface.id(), "image description unset"),
                 }
+                state.current = committed;
             }
-            state.current = pending;
             changed
         })
     }
 
-    /// Notifies the protocol that `output`'s colour state changed: its output objects get
-    /// `image_description_changed` (followed by `wl_output.done`), and feedback objects of
-    /// surfaces whose preferred output is `output` get `preferred_changed`.
+    /// Notifies the protocol that `output`'s colour state changed: every output object of
+    /// `output` gets `image_description_changed`, then each of their clients gets one
+    /// `wl_output.done` per `wl_output`, and feedback objects of surfaces shown on `output`
+    /// (or last shown there, while occluded) get `preferred_changed` if the identity differs
+    /// from what they know.
     pub fn output_changed<D: ColorManagementHandler>(state: &mut D, output: &Output, color_state: &OutputColorState) {
         let identity = state.color_management_state().identity(&color_state.description);
+        if identity.is_none() {
+            warn!(
+                output = output.name(),
+                "no identity for the output's image description (table full); feedback objects are not notified"
+            );
+        }
         let this = state.color_management_state();
         this.prune();
-        let mut notified_clients = Vec::new();
+        // Pass 1: every output object of this output, whatever the client.
+        let mut clients: Vec<Client> = Vec::new();
         for object in &this.outputs {
             let same_output = object
                 .data::<OutputUserData>()
@@ -331,43 +533,71 @@ impl ColorManagementState {
             }
             object.image_description_changed();
             if let Some(client) = object.client() {
-                if !notified_clients.contains(&client.id()) {
-                    notified_clients.push(client.id());
-                    for wl_output in output.client_outputs(&client) {
-                        if wl_output.version() >= 2 {
-                            wl_output.done();
-                        }
-                    }
+                if !clients.iter().any(|c| c.id() == client.id()) {
+                    clients.push(client);
+                }
+            }
+        }
+        // Pass 2: one wl_output.done per wl_output per client, after all its objects' events.
+        for client in clients {
+            for wl_output in output.client_outputs(&client) {
+                if wl_output.version() >= 2 {
+                    wl_output.done();
                 }
             }
         }
 
         let feedbacks = this.feedbacks.clone();
         for feedback in feedbacks {
-            let Some(surface) = feedback
-                .data::<FeedbackUserData>()
-                .and_then(|d| live_surface(&d.surface))
-            else {
+            let Some(data) = feedback.data::<FeedbackUserData>() else {
                 continue;
             };
-            if state.preferred_output(&surface).as_ref() == Some(output) {
-                feedback.preferred_changed(identity);
+            let Some(surface) = live_surface(&data.surface) else {
+                continue;
+            };
+            let on_output = match state.preferred_output(&surface) {
+                Some(preferred) => &preferred == output,
+                None => with_surface_state(&surface, |s| {
+                    s.preferred
+                        .as_ref()
+                        .is_some_and(|(last, _)| last.upgrade().as_ref() == Some(output))
+                }),
+            };
+            if !on_output {
+                continue;
+            }
+            with_surface_state(&surface, |s| {
+                s.preferred = Some((output.downgrade(), color_state.description));
+            });
+            if let Some(identity) = identity {
+                if data.preferred.update(identity) {
+                    feedback.preferred_changed(identity);
+                }
             }
         }
     }
 
     /// Notifies the protocol that a surface's preferred output changed: its feedback objects
-    /// get `preferred_changed` with the identity of the new preferred description.
+    /// get `preferred_changed` with the identity of the new preferred description, unless
+    /// that is the identity they already know.
     pub fn surface_output_changed<D: ColorManagementHandler>(state: &mut D, surface: &WlSurface) {
         if !surface.alive() {
             return;
         }
         let description = preferred_description(state, surface);
-        let identity = state.color_management_state().identity(&description);
+        let Some(identity) = state.color_management_state().identity(&description) else {
+            warn!(surface = %surface.id(), "no identity for the preferred description (table full)");
+            return;
+        };
         with_surface_state(surface, |surface_state| {
             surface_state.feedbacks.retain(Resource::is_alive);
             for feedback in &surface_state.feedbacks {
-                feedback.preferred_changed(identity);
+                let changed = feedback
+                    .data::<FeedbackUserData>()
+                    .is_some_and(|data| data.preferred.update(identity));
+                if changed {
+                    feedback.preferred_changed(identity);
+                }
             }
         });
     }
@@ -442,4 +672,174 @@ macro_rules! __delegate_color_management_dispatch {
             ::smithay::reexports::wayland_protocols::wp::color_management::v1::server::wp_image_description_info_v1::WpImageDescriptionInfoV1: ()
         ] => $state);
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::{Luminance, MasteringDisplay, Primaries, TransferFunction};
+    use smithay::output::{PhysicalProperties, Subpixel};
+
+    fn output(name: &str) -> Output {
+        Output::new(
+            name.to_string(),
+            PhysicalProperties {
+                size: (600, 340).into(),
+                subpixel: Subpixel::Unknown,
+                make: "test".into(),
+                model: name.into(),
+            },
+        )
+    }
+
+    fn description(max: f32) -> ImageDescription {
+        let mut d = ImageDescription::SDR_SRGB;
+        d.luminance.max = max;
+        d
+    }
+
+    #[test]
+    fn identities_are_unique_monotonic_and_stable() {
+        let mut table = IdentityTable::default();
+        assert_eq!(table.len(), 0);
+        let srgb = table.identity(&ImageDescription::SDR_SRGB);
+        let pq = table.identity(&ImageDescription::HDR_PQ_BT2020);
+        assert_eq!(srgb, Some(1));
+        assert_eq!(pq, Some(2));
+        // Equal descriptions share an identity; the table does not grow.
+        assert_eq!(table.identity(&ImageDescription::SDR_SRGB), srgb);
+        assert_eq!(table.identity(&ImageDescription::HDR_PQ_BT2020), pq);
+        assert_eq!(table.len(), 2);
+        // Any field difference is a new identity, allocated in increasing order.
+        let mut previous = 2;
+        let variants = [
+            ImageDescription {
+                transfer: TransferFunction::Power(2.2),
+                ..ImageDescription::SDR_SRGB
+            },
+            ImageDescription {
+                transfer: TransferFunction::Power(2.4),
+                ..ImageDescription::SDR_SRGB
+            },
+            ImageDescription {
+                primaries: Primaries::DISPLAY_P3,
+                ..ImageDescription::SDR_SRGB
+            },
+            description(81.0),
+            ImageDescription {
+                mastering: Some(MasteringDisplay {
+                    primaries: Primaries::SRGB,
+                    min_luminance: 0.2,
+                    max_luminance: 80.0,
+                }),
+                ..ImageDescription::SDR_SRGB
+            },
+            ImageDescription {
+                max_cll: Some(80.0),
+                ..ImageDescription::SDR_SRGB
+            },
+            ImageDescription {
+                max_fall: Some(80.0),
+                ..ImageDescription::SDR_SRGB
+            },
+        ];
+        for variant in &variants {
+            let id = table.identity(variant).expect("room in the table");
+            assert_eq!(id, previous + 1, "{variant}");
+            previous = id;
+            assert_eq!(table.identity(variant), Some(id));
+        }
+        assert_eq!(table.len(), 2 + variants.len());
+        // Bit-exact: -0.0 and 0.0 are different keys, and NaN equals itself.
+        let mut zero = ImageDescription::SDR_SRGB;
+        zero.luminance.min = 0.0;
+        let mut neg_zero = ImageDescription::SDR_SRGB;
+        neg_zero.luminance.min = -0.0;
+        assert_ne!(table.identity(&zero), table.identity(&neg_zero));
+        let mut nan = ImageDescription::SDR_SRGB;
+        nan.luminance.min = f32::NAN;
+        assert_eq!(table.identity(&nan), table.identity(&nan));
+    }
+
+    #[test]
+    fn identity_table_is_capped() {
+        let mut table = IdentityTable::default();
+        for i in 0..MAX_IDENTITIES {
+            let id = table.identity(&description(100.0 + i as f32));
+            assert_eq!(id, Some(i as u32 + 1));
+        }
+        assert_eq!(table.len(), MAX_IDENTITIES);
+        // Known descriptions still resolve; a new one is refused.
+        assert_eq!(table.identity(&description(100.0)), Some(1));
+        assert_eq!(table.identity(&description(MAX_IDENTITIES as f32 + 99.0)), Some(MAX_IDENTITIES as u32));
+        assert_eq!(table.identity(&ImageDescription::HDR_PQ_BT2020), None);
+        assert_eq!(table.len(), MAX_IDENTITIES);
+    }
+
+    #[test]
+    fn preferred_tracker_reports_changes_only() {
+        let tracker = PreferredTracker::default();
+        assert_eq!(tracker.last(), 0);
+        assert!(tracker.update(3));
+        assert!(!tracker.update(3));
+        assert_eq!(tracker.last(), 3);
+        assert!(tracker.update(5));
+        assert!(tracker.update(3));
+        assert!(!tracker.update(3));
+    }
+
+    #[test]
+    fn preferred_description_survives_occlusion() {
+        let out = output("DP-1");
+        let hdr = ImageDescription::HDR_PQ_BT2020;
+        let mut remembered = None;
+        // Never shown anywhere: sRGB SDR.
+        assert_eq!(resolve_preferred(&mut remembered, None), ImageDescription::SDR_SRGB);
+        assert!(remembered.is_none());
+        // Shown on an HDR output: that output's description, and it is remembered.
+        assert_eq!(resolve_preferred(&mut remembered, Some((&out, hdr))), hdr);
+        assert!(remembered.is_some());
+        // Occluded (no primary scanout output): still the remembered description, not SDR.
+        assert_eq!(resolve_preferred(&mut remembered, None), hdr);
+        assert_eq!(resolve_preferred(&mut remembered, None), hdr);
+        // Moved to another output: that one wins and is remembered in turn.
+        let other = output("HDMI-A-1");
+        let sdr = ImageDescription::SDR_SRGB;
+        assert_eq!(resolve_preferred(&mut remembered, Some((&other, sdr))), sdr);
+        assert_eq!(resolve_preferred(&mut remembered, None), sdr);
+        assert!(remembered.as_ref().is_some_and(|(o, _)| o.upgrade().as_ref() == Some(&other)));
+        // The remembered output going away means it is unknown again.
+        drop(other);
+        assert_eq!(resolve_preferred(&mut remembered, None), ImageDescription::SDR_SRGB);
+        assert!(remembered.is_none());
+    }
+
+    #[test]
+    fn cached_state_commit_snapshots_and_merge_overwrites() {
+        let display = smithay::reexports::wayland_server::Display::<()>::new().expect("a display");
+        let dh = display.handle();
+        let mut pending = ColorCachedState::default();
+        let mut current = ColorCachedState::default();
+        assert_eq!(pending.description, None);
+        // Nothing set: committing keeps the current state at "no description".
+        Cacheable::commit(&mut pending, &dh).merge_into(&mut current, &dh);
+        assert_eq!(current.description, None);
+        // set_image_description writes the pending state; commit snapshots it (the pending
+        // state persists, like every double-buffered surface state) and merging overwrites.
+        let set = Some(description(Luminance::BT1886.max));
+        pending.description = set;
+        let snapshot = Cacheable::commit(&mut pending, &dh);
+        assert_eq!(snapshot.description, set);
+        assert_eq!(pending.description, set);
+        snapshot.merge_into(&mut current, &dh);
+        assert_eq!(current.description, set);
+        // A commit without a new request keeps the description.
+        Cacheable::commit(&mut pending, &dh).merge_into(&mut current, &dh);
+        assert_eq!(current.description, set);
+        // unset_image_description writes None; the next commit applies it.
+        pending.description = None;
+        assert_eq!(current.description, set);
+        Cacheable::commit(&mut pending, &dh).merge_into(&mut current, &dh);
+        assert_eq!(current.description, None);
+    }
 }

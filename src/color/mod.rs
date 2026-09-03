@@ -130,6 +130,12 @@ impl Luminance {
         max: 80.0,
         reference_white: 80.0,
     };
+    /// Protocol defaults for BT.1886 content (Rec. ITU-R BT.2035): 0.01 / 100 / 100.
+    pub const BT1886: Luminance = Luminance {
+        min: 0.01,
+        max: 100.0,
+        reference_white: 100.0,
+    };
     /// Protocol defaults for PQ content: 0.005 / 10000 / 203.
     pub const PQ: Luminance = Luminance {
         min: 0.005,
@@ -198,6 +204,14 @@ impl ImageDescription {
     pub fn is_passthrough_for(&self, other: &ImageDescription) -> bool {
         self.transfer == other.transfer && self.primaries == other.primaries
     }
+
+    /// Whether this description's encoded range tops out at its reference white, i.e. the
+    /// content is plain SDR (`luminance.max == reference_white`, which is what every SDR
+    /// default yields). Descriptions with a wider range are scaled by
+    /// [`math::conversion`] so that reference white still lands on SDR white.
+    pub fn is_sdr_range(&self) -> bool {
+        math::sdr_range_scale(&self.luminance) == 1.0
+    }
 }
 
 impl fmt::Display for ImageDescription {
@@ -255,6 +269,11 @@ impl OutputColorState {
     };
 
     /// An HDR (PQ / BT.2020) state with the given mastering metadata and SDR mapping.
+    ///
+    /// The description keeps the PQ luminance range (`Luminance::PQ`: the 10000 cd/m² swing
+    /// of the ST 2084 EOTF, which is what clients see through `get_information`); the
+    /// display's actual range lives only in `mastering`, and `reference_white` is the SDR
+    /// white level.
     pub fn hdr(
         mastering: Option<MasteringDisplay>,
         max_cll: Option<f32>,
@@ -266,10 +285,6 @@ impl OutputColorState {
         description.mastering = mastering;
         description.max_cll = max_cll;
         description.max_fall = max_fall;
-        if let Some(mastering) = mastering {
-            description.luminance.max = mastering.max_luminance;
-            description.luminance.min = mastering.min_luminance;
-        }
         description.luminance.reference_white = sdr_white;
         OutputColorState {
             description,
@@ -285,26 +300,32 @@ impl OutputColorState {
 
     /// Whether pixels encoded as `source` can be shown on this output without any conversion.
     ///
-    /// This is the single predicate behind both the renderer's identity conversion and the
-    /// backend's direct-scanout eligibility, so the two can never disagree:
+    /// This is the single predicate behind both the renderer's identity conversion
+    /// ([`math::conversion`] returns [`math::Conversion::IDENTITY`] exactly when this is true)
+    /// and the backend's direct-scanout eligibility, so the two can never disagree:
     ///
-    /// * same curve and same primaries as the framebuffer (PQ/BT.2020 on an HDR output, sRGB
-    ///   on an SDR output);
-    /// * on an SDR output additionally a source tagged with the very curve the output uses to
-    ///   decode SDR content (`gamma22` by default), since decoding and re-encoding with the same
-    ///   curve is the identity and the display applies that curve itself.
+    /// * on an HDR output: same curve and same primaries as the framebuffer (PQ/BT.2020);
+    ///   luminance metadata does not change absolute PQ pixel values;
+    /// * on an SDR output: same primaries, a plain SDR range (`luminance.max ==
+    ///   reference_white`, see [`ImageDescription::is_sdr_range`]) and a curve the display
+    ///   applies itself: sRGB (the framebuffer's own encoding), or the very curve the output
+    ///   uses to decode SDR content (`gamma22` by default), since decoding and re-encoding
+    ///   with the same curve is the identity. Sources tagged with a wider luminance range
+    ///   have to be scaled and go through the shader.
     pub fn is_passthrough(&self, source: &ImageDescription) -> bool {
-        if source.is_passthrough_for(&self.description) {
-            return true;
-        }
-        if self.is_hdr() || source.primaries != self.description.primaries {
+        if source.primaries != self.description.primaries {
             return false;
         }
-        match (source.transfer, self.sdr_transfer) {
-            (TransferFunction::Gamma22, SdrTransfer::Gamma22) => true,
-            (TransferFunction::Srgb, _) => true,
-            _ => false,
+        if self.is_hdr() {
+            return source.transfer == self.description.transfer;
         }
+        if !source.is_sdr_range() {
+            return false;
+        }
+        matches!(
+            (source.transfer, self.sdr_transfer),
+            (TransferFunction::Srgb, _) | (TransferFunction::Gamma22, SdrTransfer::Gamma22)
+        )
     }
 }
 
@@ -321,4 +342,134 @@ pub enum ColorMode {
     /// SDR until HDR content is visible on the output, then HDR (`hdr = "auto"`).
     #[serde(rename = "auto")]
     Auto,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hdr_output() -> OutputColorState {
+        OutputColorState::hdr(None, None, None, 203.0, SdrTransfer::Gamma22)
+    }
+
+    #[test]
+    fn hdr_state_keeps_the_pq_range_and_puts_the_display_range_in_mastering() {
+        let mastering = MasteringDisplay {
+            primaries: Primaries::BT2020,
+            min_luminance: 0.0001,
+            max_luminance: 1015.0,
+        };
+        let state = OutputColorState::hdr(Some(mastering), Some(1015.0), Some(265.0), 250.0, SdrTransfer::Srgb);
+        assert_eq!(state.description.luminance.min, Luminance::PQ.min);
+        assert_eq!(state.description.luminance.max, Luminance::PQ.max);
+        assert_eq!(state.description.luminance.reference_white, 250.0);
+        assert_eq!(state.description.mastering, Some(mastering));
+        assert_eq!(state.description.max_cll, Some(1015.0));
+        assert_eq!(state.description.max_fall, Some(265.0));
+        assert_eq!(state.sdr_white, 250.0);
+        assert!(state.is_hdr());
+        // Without mastering metadata the description is the plain HDR default.
+        let mut plain = ImageDescription::HDR_PQ_BT2020;
+        plain.luminance.reference_white = 203.0;
+        assert_eq!(hdr_output().description, plain);
+    }
+
+    #[test]
+    fn bt1886_luminance_defaults_follow_the_protocol() {
+        assert_eq!(Luminance::BT1886.min, 0.01);
+        assert_eq!(Luminance::BT1886.max, 100.0);
+        assert_eq!(Luminance::BT1886.reference_white, 100.0);
+        let bt1886 = ImageDescription {
+            transfer: TransferFunction::Bt1886,
+            luminance: Luminance::BT1886,
+            ..ImageDescription::SDR_SRGB
+        };
+        assert!(bt1886.is_sdr_range());
+        assert!(!bt1886.is_hdr());
+    }
+
+    #[test]
+    fn passthrough_on_sdr_outputs() {
+        let sdr = OutputColorState::SDR;
+        assert!(sdr.is_passthrough(&ImageDescription::SDR_SRGB));
+        // gamma22-tagged content on an output decoding SDR with gamma 2.2: identity.
+        let gamma22 = ImageDescription {
+            transfer: TransferFunction::Gamma22,
+            ..ImageDescription::SDR_SRGB
+        };
+        assert!(sdr.is_passthrough(&gamma22));
+        // ... but not when the output decodes SDR with the piecewise sRGB curve.
+        let sdr_srgb_decode = OutputColorState {
+            sdr_transfer: SdrTransfer::Srgb,
+            ..OutputColorState::SDR
+        };
+        assert!(!sdr_srgb_decode.is_passthrough(&gamma22));
+        assert!(sdr_srgb_decode.is_passthrough(&ImageDescription::SDR_SRGB));
+        // Other curves, other primaries and HDR content need the shader.
+        for transfer in [
+            TransferFunction::Gamma28,
+            TransferFunction::Bt1886,
+            TransferFunction::ExtSrgb,
+            TransferFunction::ExtLinear,
+            TransferFunction::Pq,
+            TransferFunction::Hlg,
+            TransferFunction::Power(2.2),
+        ] {
+            let source = ImageDescription {
+                transfer,
+                ..ImageDescription::SDR_SRGB
+            };
+            assert!(!sdr.is_passthrough(&source), "{transfer:?}");
+        }
+        let p3 = ImageDescription {
+            primaries: Primaries::DISPLAY_P3,
+            ..ImageDescription::SDR_SRGB
+        };
+        assert!(!sdr.is_passthrough(&p3));
+        // A wider luminance range than reference white must be scaled: not a passthrough.
+        let bright = ImageDescription {
+            transfer: TransferFunction::Gamma22,
+            luminance: Luminance {
+                min: 0.2,
+                max: 400.0,
+                reference_white: 80.0,
+            },
+            ..ImageDescription::SDR_SRGB
+        };
+        assert!(!bright.is_sdr_range());
+        assert!(!sdr.is_passthrough(&bright));
+        let bright_srgb = ImageDescription {
+            transfer: TransferFunction::Srgb,
+            ..bright
+        };
+        assert!(!sdr.is_passthrough(&bright_srgb));
+    }
+
+    #[test]
+    fn passthrough_on_hdr_outputs() {
+        let hdr = hdr_output();
+        assert!(hdr.is_passthrough(&ImageDescription::HDR_PQ_BT2020));
+        // Luminance metadata does not change PQ pixel values.
+        let mut tagged = ImageDescription::HDR_PQ_BT2020;
+        tagged.luminance.reference_white = 100.0;
+        tagged.max_cll = Some(4000.0);
+        assert!(hdr.is_passthrough(&tagged));
+        // Nothing SDR is a passthrough in HDR mode, gamma 2.2 included.
+        assert!(!hdr.is_passthrough(&ImageDescription::SDR_SRGB));
+        let gamma22 = ImageDescription {
+            transfer: TransferFunction::Gamma22,
+            ..ImageDescription::SDR_SRGB
+        };
+        assert!(!hdr.is_passthrough(&gamma22));
+        let hlg = ImageDescription {
+            transfer: TransferFunction::Hlg,
+            ..ImageDescription::HDR_PQ_BT2020
+        };
+        assert!(!hdr.is_passthrough(&hlg));
+        let p3 = ImageDescription {
+            primaries: Primaries::DISPLAY_P3,
+            ..ImageDescription::HDR_PQ_BT2020
+        };
+        assert!(!hdr.is_passthrough(&p3));
+    }
 }

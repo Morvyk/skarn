@@ -24,13 +24,10 @@ use tracing::{debug, warn};
 
 use super::{
     live_surface, lock_recover,
-    params::{
-        encode_exponent, encode_luminance, encode_min_luminance, encode_primaries, primaries_to_named,
-        transfer_to_named, Created, ParamsBuilder, SUPPORTED_PRIMARIES, SUPPORTED_TFS,
-    },
-    preferred_description, with_surface_state, ColorManagementDispatch, ColorManagementHandler, ColorManagementState,
-    CreatorParamsUserData, FeedbackUserData, ImageDescriptionUserData, OutputUserData, SurfaceUserData,
-    SUPPORTED_FEATURES, SUPPORTED_INTENTS,
+    params::{information, Created, ParamsBuilder, SUPPORTED_PRIMARIES, SUPPORTED_TFS},
+    preferred_description, set_pending_description, with_surface_state, ColorManagementDispatch,
+    ColorManagementHandler, ColorManagementState, CreatorParamsUserData, FeedbackUserData, ImageDescriptionUserData,
+    OutputUserData, PreferredTracker, SurfaceUserData, MAX_IDENTITIES, SUPPORTED_FEATURES, SUPPORTED_INTENTS,
 };
 use crate::color::ImageDescription;
 
@@ -43,6 +40,9 @@ enum Outcome {
 }
 
 /// Initialises a new image description object and sends its `ready` or `failed` event.
+///
+/// A ready description that cannot get an identity (the identity table holds
+/// [`MAX_IDENTITIES`] distinct descriptions already) fails with `unsupported` instead.
 fn init_description<D>(
     state: &mut D,
     data_init: &mut DataInit<'_, D>,
@@ -53,68 +53,65 @@ fn init_description<D>(
 where
     D: ColorManagementHandler + ColorManagementDispatch,
 {
-    match outcome {
-        Outcome::Ready(description) => {
-            let identity = state.color_management_state().identity(&description);
-            let object = data_init.init(
-                new,
-                ImageDescriptionUserData {
-                    description: Some(description),
-                    identity,
-                    information,
-                },
-            );
-            object.ready(identity);
-            object
-        }
-        Outcome::Failed(cause, message) => {
-            let object = data_init.init(
-                new,
-                ImageDescriptionUserData {
-                    description: None,
-                    identity: 0,
-                    information: false,
-                },
-            );
-            debug!(?cause, "image description failed: {message}");
-            object.failed(cause, message);
-            object
-        }
-    }
+    let (cause, message) = match outcome {
+        Outcome::Ready(description) => match state.color_management_state().identity(&description) {
+            Some(identity) => {
+                let object = data_init.init(
+                    new,
+                    ImageDescriptionUserData {
+                        description: Some(description),
+                        identity,
+                        information,
+                    },
+                );
+                object.ready(identity);
+                return object;
+            }
+            None => (
+                Cause::Unsupported,
+                format!("too many distinct image descriptions (at most {MAX_IDENTITIES})"),
+            ),
+        },
+        Outcome::Failed(cause, message) => (cause, message),
+    };
+    let object = data_init.init(
+        new,
+        ImageDescriptionUserData {
+            description: None,
+            identity: 0,
+            information: false,
+        },
+    );
+    debug!(?cause, "image description failed: {message}");
+    object.failed(cause, message);
+    object
 }
 
 /// Sends the `wp_image_description_info_v1` events describing `d`, then `done`.
 fn send_information(info: &WpImageDescriptionInfoV1, d: &ImageDescription) {
-    let p = encode_primaries(&d.primaries);
+    let values = information(d);
+    let p = values.primaries;
     info.primaries(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
-    if let Some(named) = primaries_to_named(&d.primaries) {
+    if let Some(named) = values.primaries_named {
         info.primaries_named(named);
     }
-    match transfer_to_named(d.transfer) {
-        Some(named) => info.tf_named(named),
-        None => {
-            if let crate::color::TransferFunction::Power(exponent) = d.transfer {
-                info.tf_power(encode_exponent(exponent));
-            }
-        }
+    if let Some(named) = values.tf_named {
+        info.tf_named(named);
     }
-    info.luminances(
-        encode_min_luminance(d.luminance.min),
-        encode_luminance(d.luminance.max),
-        encode_luminance(d.luminance.reference_white),
-    );
-    let (target_primaries, target_min, target_max) = match &d.mastering {
-        Some(m) => (m.primaries, m.min_luminance, m.max_luminance),
-        None => (d.primaries, d.luminance.min, d.luminance.max),
-    };
-    let t = encode_primaries(&target_primaries);
+    if let Some(exponent) = values.tf_power {
+        info.tf_power(exponent);
+    }
+    let (min, max, reference) = values.luminances;
+    info.luminances(min, max, reference);
+    let t = values.target_primaries;
     info.target_primaries(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
-    info.target_luminance(encode_min_luminance(target_min), encode_luminance(target_max));
-    if let Some(max_cll) = d.max_cll {
-        info.target_max_cll(encode_luminance(max_cll));
+    let (target_min, target_max) = values.target_luminance;
+    info.target_luminance(target_min, target_max);
+    if let Some(max_cll) = values.target_max_cll {
+        info.target_max_cll(max_cll);
     }
-    if let Some(max_fall) = d.max_fall {
-        info.target_max_fall(encode_luminance(max_fall));
+    if let Some(max_fall) = values.target_max_fall {
+        info.target_max_fall(max_fall);
     }
     info.done();
 }
@@ -203,6 +200,7 @@ where
                     id,
                     FeedbackUserData {
                         surface: surface.downgrade(),
+                        preferred: PreferredTracker::default(),
                     },
                 );
                 with_surface_state(&surface, |s| {
@@ -315,14 +313,15 @@ where
                     resource.post_error(Error::RenderIntent, format!("render intent {intent} is not supported"));
                     return;
                 }
-                with_surface_state(&surface, |s| s.pending = Some(Some(description)));
+                // Double-buffered: applied with the surface's next commit.
+                set_pending_description(&surface, Some(description));
             }
             Request::UnsetImageDescription => {
                 let Some(surface) = live_surface(&data.surface) else {
                     resource.post_error(Error::Inert, "the wl_surface was destroyed");
                     return;
                 };
-                with_surface_state(&surface, |s| s.pending = Some(None));
+                set_pending_description(&surface, None);
             }
             _ => {}
         }
@@ -331,10 +330,8 @@ where
     fn destroyed(_state: &mut D, _client: ClientId, _resource: &WpColorManagementSurfaceV1, data: &SurfaceUserData) {
         // "Destroy the object and do the same as unset_image_description."
         if let Some(surface) = live_surface(&data.surface) {
-            with_surface_state(&surface, |s| {
-                s.pending = Some(None);
-                s.surface_object = None;
-            });
+            set_pending_description(&surface, None);
+            with_surface_state(&surface, |s| s.surface_object = None);
         }
     }
 }
@@ -366,7 +363,15 @@ where
                     return;
                 };
                 let description = preferred_description(state, &surface);
-                init_description(state, data_init, image_description, Outcome::Ready(description), true);
+                let object = init_description(state, data_init, image_description, Outcome::Ready(description), true);
+                // The client now knows this identity: no `preferred_changed` until it differs.
+                if let Some(identity) = object
+                    .data::<ImageDescriptionUserData>()
+                    .map(|d| d.identity)
+                    .filter(|identity| *identity != 0)
+                {
+                    data.preferred.update(identity);
+                }
             }
             _ => {}
         }

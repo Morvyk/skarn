@@ -2,7 +2,8 @@
 //! validation with the protocol's error semantics, unit conversion and the mapping between
 //! the protocol's named transfer functions / primaries and [`crate::color`] types.
 //!
-//! Nothing here touches Wayland objects, so it is unit tested directly.
+//! Nothing here touches Wayland objects, so it is unit tested directly. [`information`] is the
+//! same in the other direction: the wire values `wp_image_description_info_v1` reports.
 
 use smithay::reexports::wayland_protocols::wp::color_management::v1::server::{
     wp_color_manager_v1::{Primaries as WpPrimaries, TransferFunction as WpTf},
@@ -158,6 +159,63 @@ pub fn primaries_are_valid(p: &Primaries) -> bool {
     // Twice the signed area of the triangle spanned by the primaries.
     let area = (p.green.x - p.red.x) * (p.blue.y - p.red.y) - (p.blue.x - p.red.x) * (p.green.y - p.red.y);
     area.abs() > 1e-6
+}
+
+/// The wire values `wp_image_description_info_v1` reports for a description, in event order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Information {
+    /// `primaries` (r, g, b, w; x then y, times 1M).
+    pub primaries: [i32; 8],
+    /// `primaries_named`, when the chromaticities are one of the supported named sets.
+    pub primaries_named: Option<WpPrimaries>,
+    /// `tf_named` for named curves.
+    pub tf_named: Option<WpTf>,
+    /// `tf_power` (exponent times 10000) for power curves.
+    pub tf_power: Option<u32>,
+    /// `luminances`: (min times 10000, max, reference white) in cd/m².
+    pub luminances: (u32, u32, u32),
+    /// `target_primaries` (the mastering display's, or the primary colour volume's).
+    pub target_primaries: [i32; 8],
+    /// `target_luminance`: (min times 10000, max) in cd/m².
+    pub target_luminance: (u32, u32),
+    /// `target_max_cll`, if known.
+    pub target_max_cll: Option<u32>,
+    /// `target_max_fall`, if known.
+    pub target_max_fall: Option<u32>,
+}
+
+/// The `wp_image_description_info_v1` values describing `d`.
+///
+/// The luminances are the description's own (for PQ the 10000 cd/m² swing of the EOTF);
+/// the target colour volume is the mastering display when there is one and the primary
+/// colour volume otherwise.
+pub fn information(d: &ImageDescription) -> Information {
+    let (tf_named, tf_power) = match transfer_to_named(d.transfer) {
+        Some(named) => (Some(named), None),
+        None => match d.transfer {
+            TransferFunction::Power(exponent) => (None, Some(encode_exponent(exponent))),
+            _ => (None, None),
+        },
+    };
+    let (target_primaries, target_min, target_max) = match &d.mastering {
+        Some(m) => (m.primaries, m.min_luminance, m.max_luminance),
+        None => (d.primaries, d.luminance.min, d.luminance.max),
+    };
+    Information {
+        primaries: encode_primaries(&d.primaries),
+        primaries_named: primaries_to_named(&d.primaries),
+        tf_named,
+        tf_power,
+        luminances: (
+            encode_min_luminance(d.luminance.min),
+            encode_luminance(d.luminance.max),
+            encode_luminance(d.luminance.reference_white),
+        ),
+        target_primaries: encode_primaries(&target_primaries),
+        target_luminance: (encode_min_luminance(target_min), encode_luminance(target_max)),
+        target_max_cll: d.max_cll.map(encode_luminance),
+        target_max_fall: d.max_fall.map(encode_luminance),
+    }
 }
 
 /// A protocol error to post on the creator object.
@@ -353,9 +411,11 @@ impl ParamsBuilder {
                 set
             }
             Some(set) => set,
+            // Named transfer functions imply their own defaults (see the protocol's `transfer_function` enum).
             None => match transfer {
                 TransferFunction::Pq => Luminance::PQ,
                 TransferFunction::Hlg => Luminance::HLG,
+                TransferFunction::Bt1886 => Luminance::BT1886,
                 _ => Luminance::SDR,
             },
         };
@@ -416,6 +476,7 @@ impl ParamsBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color::{OutputColorState, SdrTransfer};
 
     fn srgb_builder() -> ParamsBuilder {
         let mut b = ParamsBuilder::new();
@@ -621,6 +682,85 @@ mod tests {
             Created::Ready(d) => assert_eq!(d.luminance, Luminance::HLG),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn bt1886_defaults_follow_bt2035() {
+        let mut b = ParamsBuilder::new();
+        b.set_tf_named(Some(WpTf::Bt1886)).unwrap();
+        b.set_primaries_named(Some(WpPrimaries::Srgb)).unwrap();
+        // 100 cd/m² is exactly the BT.1886 default maximum, so it is a valid max_cll.
+        b.set_max_cll(100).unwrap();
+        match b.create().unwrap() {
+            Created::Ready(d) => {
+                assert_eq!(d.transfer, TransferFunction::Bt1886);
+                assert_eq!(d.luminance, Luminance::BT1886);
+                assert_eq!(d.luminance, Luminance { min: 0.01, max: 100.0, reference_white: 100.0 });
+                assert_eq!(d.max_cll, Some(100.0));
+                assert_eq!(d.mastering, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // ... whereas it exceeds the sRGB default range (80 cd/m²).
+        let mut b = srgb_builder();
+        b.set_max_cll(100).unwrap();
+        assert_eq!(b.create().unwrap_err().code, ParamsError::InvalidLuminance);
+        // Explicit luminances still win over the implied defaults.
+        let mut b = ParamsBuilder::new();
+        b.set_tf_named(Some(WpTf::Bt1886)).unwrap();
+        b.set_primaries_named(Some(WpPrimaries::Srgb)).unwrap();
+        b.set_luminances(500, 200, 100).unwrap();
+        match b.create().unwrap() {
+            Created::Ready(d) => assert_eq!(d.luminance, Luminance { min: 0.05, max: 200.0, reference_white: 100.0 }),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn information_reports_the_pq_span_and_the_mastering_range() {
+        // The output description of an HDR output: PQ luminances (10000 cd/m² span), the
+        // display's range only as the target.
+        let mastering = MasteringDisplay {
+            primaries: Primaries::BT2020,
+            min_luminance: 0.0001,
+            max_luminance: 1015.0,
+        };
+        let state = OutputColorState::hdr(Some(mastering), Some(1015.0), Some(265.0), 203.0, SdrTransfer::Gamma22);
+        let info = information(&state.description);
+        assert_eq!(info.luminances, (50, 10_000, 203));
+        assert_eq!(info.target_luminance, (1, 1015));
+        assert_eq!(info.target_primaries, encode_primaries(&Primaries::BT2020));
+        assert_eq!(info.primaries_named, Some(WpPrimaries::Bt2020));
+        assert_eq!(info.tf_named, Some(WpTf::St2084Pq));
+        assert_eq!(info.tf_power, None);
+        assert_eq!(info.target_max_cll, Some(1015));
+        assert_eq!(info.target_max_fall, Some(265));
+        // Without mastering metadata the target is the primary volume: the same span.
+        let info = information(&ImageDescription::HDR_PQ_BT2020);
+        assert_eq!(info.luminances, (50, 10_000, 203));
+        assert_eq!(info.target_luminance, (50, 10_000));
+        assert_eq!(info.target_max_cll, None);
+        // A client's PQ description with set_luminances keeps its min + 10000 span too.
+        let mut b = ParamsBuilder::new();
+        b.set_tf_named(Some(WpTf::St2084Pq)).unwrap();
+        b.set_primaries_named(Some(WpPrimaries::Bt2020)).unwrap();
+        b.set_luminances(10, 500, 100).unwrap();
+        let Created::Ready(d) = b.create().unwrap() else {
+            panic!("expected a ready description");
+        };
+        assert_eq!(information(&d).luminances, (10, 10_000, 100));
+        // Power curves and custom primaries.
+        let mut b = ParamsBuilder::new();
+        b.set_tf_power(24_000).unwrap();
+        b.set_primaries([640_000, 330_000, 300_000, 600_000, 150_000, 60_000, 312_700, 329_000]).unwrap();
+        let Created::Ready(d) = b.create().unwrap() else {
+            panic!("expected a ready description");
+        };
+        let info = information(&d);
+        assert_eq!(info.tf_named, None);
+        assert_eq!(info.tf_power, Some(24_000));
+        assert_eq!(info.primaries_named, Some(WpPrimaries::Srgb));
+        assert_eq!(info.luminances, (2000, 80, 80));
     }
 
     #[test]

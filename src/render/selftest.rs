@@ -24,7 +24,7 @@ use smithay::backend::renderer::{Bind, Color32F, ExportMem, Frame, ImportDma, Im
 use smithay::utils::{Buffer as BufferCoord, DeviceFd, Physical, Rectangle, Size, Transform};
 
 use super::{VulkanError, VulkanRenderer, VulkanTarget, VulkanTexture};
-use crate::color::{math, ImageDescription, OutputColorState, SdrTransfer, TransferFunction};
+use crate::color::{math, ImageDescription, Luminance, OutputColorState, SdrTransfer, TransferFunction};
 
 const WIDTH: i32 = 256;
 const HEIGHT: i32 = 128;
@@ -592,7 +592,8 @@ pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
 
 /// The HDR checks: an FP16 PQ/BT.2020 render target with (a) SDR sources converted by the
 /// shaders and compared with the CPU reference, (b) a PQ source passed through bit for bit,
-/// (d) sRGB white landing on PQ(203 cd/m²), and (e) a PQ source on the SDR target.
+/// (c) clamped, extended, luminance-scaled and HLG sources against the CPU reference, and
+/// (e) a PQ source on the SDR target.
 #[allow(clippy::too_many_arguments)]
 fn hdr_checks(
     renderer: &mut VulkanRenderer,
@@ -809,6 +810,145 @@ fn hdr_checks(
         pixel_f16(&frame_b, 15, 15),
         expect(RED),
         3e-3,
+    );
+
+    // (c) Metadata-driven decodes, shader against the CPU reference: an untagged FP16
+    // texture with values outside [0, 1] (clamped before the gamma 2.2 decode: brighter than
+    // white is white, negative is black), the same texture tagged extended sRGB (piecewise
+    // curve, no clamp) and tagged gamma 2.2 with max 400 / reference 80 cd/m² (scaled), and
+    // an HLG source mastered for 4000 cd/m² (system gamma 1.45 instead of 1.2).
+    let range_values: [[f32; 4]; 4] = [
+        [1.5, 1.5, 1.5, 1.0],
+        [-0.5, -0.5, -0.5, 1.0],
+        [0.1, 0.1, 0.1, 1.0],
+        [2.0, 2.0, 2.0, 1.0],
+    ];
+    let (range_bytes, _) = encode_f16(&range_values);
+    let range_tex = renderer.import_memory(&range_bytes, Fourcc::Abgr16161616f, Size::from((2, 2)), false)?;
+    let hlg_values: [[f32; 4]; 4] = [
+        [0.75, 0.75, 0.75, 1.0],
+        [0.5, 0.5, 0.5, 1.0],
+        [0.75, 0.5, 0.25, 1.0],
+        [1.0, 1.0, 1.0, 1.0],
+    ];
+    let (hlg_bytes, _) = encode_f16(&hlg_values);
+    let hlg_tex = renderer.import_memory(&hlg_bytes, Fourcc::Abgr16161616f, Size::from((2, 2)), false)?;
+    let ext_srgb = ImageDescription {
+        transfer: TransferFunction::ExtSrgb,
+        ..ImageDescription::SDR_SRGB
+    };
+    let bright_gamma22 = ImageDescription {
+        transfer: TransferFunction::Gamma22,
+        luminance: Luminance {
+            min: 0.2,
+            max: 400.0,
+            reference_white: 80.0,
+        },
+        ..ImageDescription::SDR_SRGB
+    };
+    let hlg_4000 = ImageDescription {
+        transfer: TransferFunction::Hlg,
+        luminance: Luminance {
+            max: 4000.0,
+            ..Luminance::HLG
+        },
+        ..ImageDescription::HDR_PQ_BT2020
+    };
+    let ext_conv = math::conversion(&ext_srgb, &hdr_state);
+    let bright_conv = math::conversion(&bright_gamma22, &hdr_state);
+    let hlg_conv = math::conversion(&hlg_4000, &hdr_state);
+    report.check(
+        "untagged SDR clamps, extended sRGB does not (conversion flags)",
+        sdr_conv.src_clamp && !ext_conv.src_clamp && ext_conv.src_tf == math::TfId::Srgb,
+        format!("sdr {sdr_conv:?}, ext {ext_conv:?}"),
+    );
+    report.check(
+        "HLG 4000 cd/m² conversion carries the BT.2100 system gamma",
+        (hlg_conv.src_power - 1.4529).abs() < 1e-3 && hlg_conv.src_scale == 4000.0,
+        format!("src_power {}, src_scale {}", hlg_conv.src_power, hlg_conv.src_scale),
+    );
+    let frame_c = {
+        let mut target = renderer.bind(&mut hdr_buf)?;
+        let sync = {
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            for (x, tag) in [(10, None), (40, Some(ext_srgb)), (70, Some(bright_gamma22))] {
+                if let Some(tag) = tag {
+                    frame.set_source_color(tag);
+                }
+                frame.render_texture_from_to(
+                    &range_tex,
+                    buffer_rect(2.0, 2.0),
+                    rect(x, 100, 16, 16),
+                    &[rect(0, 0, 16, 16)],
+                    &[],
+                    Transform::Normal,
+                    1.0,
+                )?;
+            }
+            frame.set_source_color(hlg_4000);
+            frame.render_texture_from_to(
+                &hlg_tex,
+                buffer_rect(2.0, 2.0),
+                rect(100, 100, 16, 16),
+                &[rect(0, 0, 16, 16)],
+                &[],
+                Transform::Normal,
+                1.0,
+            )?;
+            frame.finish()?
+        };
+        report.check("HDR frame C sync point wait", sync.wait().is_ok(), "");
+        readback_f16(renderer, &target)?
+    };
+    let texel = |x0: i32, i: usize| pixel_f16(&frame_c, x0 + (i as i32 % 2) * 8 + 4, 100 + (i as i32 / 2) * 8 + 4);
+    // Untagged: 1.5 is white, -0.5 is black, and every texel matches the CPU reference.
+    report.pixel_f32(
+        "untagged FP16 1.5 on the HDR target is clamped to PQ(203 cd/m²)",
+        texel(10, 0),
+        pq_white_px,
+        2e-3,
+    );
+    report.pixel_f32(
+        "untagged FP16 -0.5 on the HDR target is black",
+        texel(10, 1),
+        [0.0, 0.0, 0.0, 1.0],
+        1e-3,
+    );
+    for (name, x0, conv) in [
+        ("untagged (clamped gamma 2.2)", 10, &sdr_conv),
+        ("extended sRGB", 40, &ext_conv),
+        ("gamma 2.2 max 400 / ref 80", 70, &bright_conv),
+    ] {
+        for (i, value) in range_values.iter().enumerate() {
+            report.pixel_f32(
+                &format!("{name} texel {i} ({}) matches the CPU reference", value[0]),
+                texel(x0, i),
+                math::convert_pixel(conv, *value),
+                3e-3,
+            );
+        }
+    }
+    report.check(
+        "extended sRGB 2.0 renders brighter than white, 1.5 tagged bright gamma 2.2 too",
+        texel(40, 3)[0] > pq_white + 0.05 && texel(70, 0)[0] > pq_white + 0.05,
+        format!("ext {:?}, bright {:?}, white {pq_white}", texel(40, 3), texel(70, 0)),
+    );
+    for (i, value) in hlg_values.iter().enumerate() {
+        report.pixel_f32(
+            &format!("HLG 4000 cd/m² texel {i} ({:?}) matches the CPU reference", &value[..3]),
+            texel(100, i),
+            math::convert_pixel(&hlg_conv, *value),
+            3e-3,
+        );
+    }
+    // Same signal on a 1000 cd/m² HLG description decodes differently (the OOTF gamma).
+    let mut hlg_1000 = hlg_4000;
+    hlg_1000.luminance = Luminance::HLG;
+    let nominal = math::convert_pixel(&math::conversion(&hlg_1000, &hdr_state), hlg_values[0]);
+    report.check(
+        "HLG 75% at 4000 cd/m² is brighter than at 1000 cd/m² and not 4x in PQ",
+        texel(100, 0)[0] > nominal[0] + 0.02 && texel(100, 0)[0] < 0.95,
+        format!("4000: {:?}, 1000: {nominal:?}", texel(100, 0)),
     );
 
     // (e) A PQ source on the SDR (Argb8888) target: reference white maps to white, brighter

@@ -1196,7 +1196,8 @@ mod tests {
         assert_eq!(state.description.mastering, Some(content_mastering));
         assert_eq!(state.description.max_cll, Some(3000.0));
         assert_eq!(state.description.max_fall, None);
-        assert_eq!(state.description.luminance.max, 4000.0);
+        // The description keeps the PQ span; the display range lives in `mastering` only.
+        assert_eq!(state.description.luminance.max, Luminance::PQ.max);
 
         // SDR fullscreen content does not change the metadata.
         color.fullscreen_content = Some(ImageDescription::SDR_SRGB);

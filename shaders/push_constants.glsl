@@ -9,7 +9,7 @@ layout(push_constant) uniform PushConstants {
     vec4 uv_off;          // xy: uv offset, z: alpha multiplier, w: 1.0 applies the debug tint
     vec4 color;           // solid colour (premultiplied), solid.frag only
     vec4 color_params;    // src_tf, dst_tf, src_scale, dst_scale (see color.glsl)
-    vec4 color_params2;   // src_power, identity flag, unused, unused
+    vec4 color_params2;   // src_power (power exponent / HLG system gamma), identity flag, clamp flag, unused
     vec4 color_matrix[3]; // rows of the row-major source-to-output primaries matrix
 } pc;
 

@@ -7,19 +7,27 @@
 //! Conventions:
 //!
 //! * [`eotf`] decodes an encoded value to linear light *relative to the curve's own nominal
-//!   peak*: 1.0 is 10000 cd/m² for PQ, the description's `luminance.max` for HLG and SDR
-//!   reference white for every SDR-relative curve (sRGB, the power curves, extended linear).
+//!   peak*: 1.0 is 10000 cd/m² for PQ, and the description's `luminance.max` for HLG and for
+//!   every SDR-relative curve (sRGB, the power curves, extended linear), which equals
+//!   reference white for all the SDR defaults.
 //! * [`conversion`] turns those relative values into cd/m² (`src_scale`), converts the
 //!   primaries with an exact chromaticity-derived matrix (Bradford-adapted when the white
-//!   points differ) and re-encodes for the output (`dst_scale`, `dst_tf`). SDR sources land on
-//!   the output's configured SDR white; sRGB-tagged sources are decoded with the output's
-//!   `sdr_transfer` (gamma 2.2 by default) so that SDR content looks exactly as it does when
-//!   the output is in SDR mode.
-//! * A source whose curve and primaries equal the output's is a passthrough: the conversion is
-//!   flagged `identity` and neither the CPU nor the GPU path touches the pixel values.
-//! * HDR content on an SDR output is scaled so that its SDR reference white lands on the
-//!   output's SDR white and then *clipped* to the SDR range: a plain clip, not a tone mapper.
-//!   Out-of-gamut colours are clipped per channel the same way.
+//!   points differ) and re-encodes for the output (`dst_scale`, `dst_tf`). SDR-relative
+//!   sources land with their reference white on the output's configured SDR white (so a
+//!   description with `max > reference_white` is scaled up by that ratio, see
+//!   [`sdr_range_scale`]); sRGB-tagged sources are decoded with the output's `sdr_transfer`
+//!   (gamma 2.2 by default) so that SDR content looks exactly as it does when the output is
+//!   in SDR mode, while extended sRGB always uses the piecewise curve it is defined with.
+//! * The bounded curves (sRGB, the power curves, BT.1886) clamp their input to `[0, 1]`
+//!   before decoding (`src_clamp`), so an FP16 buffer with values above 1.0 looks the same
+//!   in HDR mode as it does on an 8-bit SDR framebuffer; the extended curves do not.
+//! * HLG applies the BT.2100 OOTF with the system gamma of the description's peak
+//!   luminance ([`hlg_system_gamma`]), carried to the shader in `src_power`.
+//! * A source that [`OutputColorState::is_passthrough`] accepts gets the identity conversion
+//!   (flagged `identity`); neither the CPU nor the GPU path touches those pixel values.
+//! * Absolute HDR content (PQ, HLG) on an SDR output is scaled so that the *source's*
+//!   reference white lands on SDR white and then *clipped* to the SDR range: a plain clip,
+//!   not a tone mapper. Out-of-gamut colours are clipped per channel the same way.
 
 use super::{Chromaticity, ImageDescription, Luminance, OutputColorState, Primaries, SdrTransfer, TransferFunction};
 
@@ -41,7 +49,8 @@ pub enum TfId {
     Linear = 5,
     /// SMPTE ST 2084 perceptual quantizer.
     Pq = 6,
-    /// BT.2100 hybrid log-gamma (inverse OETF plus the OOTF with system gamma 1.2).
+    /// BT.2100 hybrid log-gamma (inverse OETF plus the OOTF; the system gamma travels in
+    /// `Conversion::src_power`, see [`hlg_system_gamma`]).
     Hlg = 7,
     /// Pure power curve with the exponent carried alongside (`Conversion::src_power`).
     Power = 8,
@@ -54,7 +63,7 @@ impl TfId {
     }
 
     /// The shader identifier and the power exponent for a source transfer function decoded
-    /// with its own curve.
+    /// with its own curve (HLG gets the nominal 1000 cd/m² system gamma).
     pub fn from_transfer(tf: TransferFunction) -> (TfId, f32) {
         match tf {
             TransferFunction::Srgb | TransferFunction::ExtSrgb => (TfId::Srgb, 1.0),
@@ -63,9 +72,15 @@ impl TfId {
             TransferFunction::Bt1886 => (TfId::Bt1886, 2.4),
             TransferFunction::ExtLinear => (TfId::Linear, 1.0),
             TransferFunction::Pq => (TfId::Pq, 1.0),
-            TransferFunction::Hlg => (TfId::Hlg, 1.0),
+            TransferFunction::Hlg => (TfId::Hlg, HLG_GAMMA),
             TransferFunction::Power(p) => (TfId::Power, sane_power(p)),
         }
+    }
+
+    /// Whether the curve is bounded to `[0, 1]` by definition, so that input outside that
+    /// range must be clamped before decoding (PQ and HLG clamp inside their own formulae).
+    pub fn clamps_input(self) -> bool {
+        matches!(self, TfId::Gamma22 | TfId::Gamma28 | TfId::Bt1886 | TfId::Power)
     }
 
     /// The identifier of the curve used to decode (and, on SDR outputs, encode) SDR content.
@@ -98,6 +113,8 @@ pub const HLG_B: f32 = 0.284_668_92;
 pub const HLG_C: f32 = 0.559_910_7;
 /// HLG system gamma for the nominal 1000 cd/m² display.
 pub const HLG_GAMMA: f32 = 1.2;
+/// The peak luminance the nominal HLG system gamma belongs to, cd/m².
+pub const HLG_NOMINAL_PEAK: f32 = 1000.0;
 /// BT.2020 luminance coefficients used by the HLG OOTF.
 pub const HLG_LUMA: [f32; 3] = [0.2627, 0.6780, 0.0593];
 
@@ -113,16 +130,19 @@ pub const IDENTITY3: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
 /// Everything a draw needs to convert a source encoding into the output encoding.
 ///
-/// Pipeline (all in the fragment shader): `decode(src_tf, v) * src_scale` gives linear light
-/// in cd/m²; `matrix * rgb` converts primaries; `encode(dst_tf, rgb * dst_scale)` produces the
-/// framebuffer value. For a passthrough conversion `is_identity()` is true and the shader does
-/// no arithmetic at all.
+/// Pipeline (all in the fragment shader): `decode(src_tf, clamp?(v)) * src_scale` gives
+/// linear light in cd/m²; `matrix * rgb` converts primaries; `encode(dst_tf, rgb * dst_scale)`
+/// produces the framebuffer value. For a passthrough conversion `is_identity()` is true and
+/// the shader does no arithmetic at all.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Conversion {
     /// Curve used to decode the source.
     pub src_tf: TfId,
-    /// Exponent for `TfId::Power` sources (unused otherwise).
+    /// Exponent for `TfId::Power` sources, the OOTF system gamma for `TfId::Hlg` sources
+    /// (unused otherwise).
     pub src_power: f32,
+    /// Whether the source values are clamped to `[0, 1]` before decoding (bounded curves).
+    pub src_clamp: bool,
     /// cd/m² per decoded unit of the source.
     pub src_scale: f32,
     /// Row-major 3x3 RGB-to-RGB matrix (source primaries to output primaries).
@@ -140,6 +160,7 @@ impl Conversion {
     pub const IDENTITY: Conversion = Conversion {
         src_tf: TfId::Identity,
         src_power: 1.0,
+        src_clamp: false,
         src_scale: 1.0,
         matrix: IDENTITY3,
         dst_tf: TfId::Identity,
@@ -180,43 +201,90 @@ fn sane_hlg_peak(peak: f32) -> f32 {
     }
 }
 
-/// The curve, power exponent and scale (cd/m² per unit) a description decodes to.
-fn source_curve(source: &ImageDescription, sdr_tf: TfId, sdr_white: f32) -> (TfId, f32, f32) {
+/// A usable reference white in cd/m² (`default` when the value is nonsensical).
+fn sane_reference_white(white: f32, default: f32) -> f32 {
+    if white.is_finite() && white > 0.0 {
+        white
+    } else {
+        default
+    }
+}
+
+/// How far an SDR-relative description's encoded range extends above its reference white:
+/// `luminance.max / luminance.reference_white` (1.0 for every SDR default, and whenever the
+/// values are nonsensical). Encoded 1.0 decodes to `luminance.max`, and reference white has
+/// to land on the output's SDR white, so the decoded values are scaled by `sdr_white` times
+/// this ratio.
+pub fn sdr_range_scale(luminance: &Luminance) -> f32 {
+    let sane = |v: f32| v.is_finite() && v > 0.0;
+    if sane(luminance.max) && sane(luminance.reference_white) {
+        luminance.max / luminance.reference_white
+    } else {
+        1.0
+    }
+}
+
+/// BT.2100 HLG system gamma for a display with nominal peak luminance `peak` (cd/m²):
+/// `1.2 + 0.42 * log10(peak / 1000)`, exactly 1.2 at 1000 cd/m². Floored at 1.0 so that an
+/// absurdly low peak cannot produce a gamma below the identity OOTF.
+pub fn hlg_system_gamma(peak: f32) -> f32 {
+    let gamma = HLG_GAMMA + 0.42 * (sane_hlg_peak(peak) / HLG_NOMINAL_PEAK).log10();
+    gamma.max(1.0)
+}
+
+/// The curve, power exponent, input clamp and scale (cd/m² per unit) a description decodes
+/// to.
+fn source_curve(source: &ImageDescription, sdr_tf: TfId, sdr_white: f32) -> (TfId, f32, bool, f32) {
+    let sdr_scale = sdr_white * sdr_range_scale(&source.luminance);
     match source.transfer {
         // sRGB-tagged content is decoded the way the display would in SDR mode.
-        TransferFunction::Srgb | TransferFunction::ExtSrgb => (sdr_tf, 1.0, sdr_white),
-        TransferFunction::Pq => (TfId::Pq, 1.0, PQ_PEAK),
-        TransferFunction::Hlg => (TfId::Hlg, 1.0, sane_hlg_peak(source.luminance.max)),
+        TransferFunction::Srgb => (sdr_tf, 1.0, true, sdr_scale),
+        // Extended sRGB is defined by the piecewise curve, continued outside [0, 1].
+        TransferFunction::ExtSrgb => (TfId::Srgb, 1.0, false, sdr_scale),
+        TransferFunction::Pq => (TfId::Pq, 1.0, false, PQ_PEAK),
+        TransferFunction::Hlg => {
+            let peak = sane_hlg_peak(source.luminance.max);
+            (TfId::Hlg, hlg_system_gamma(peak), false, peak)
+        }
         other => {
             let (tf, power) = TfId::from_transfer(other);
-            (tf, power, sdr_white)
+            (tf, power, tf.clamps_input(), sdr_scale)
         }
     }
 }
 
 /// Computes the conversion from `source` pixels to `output`'s framebuffer encoding.
 ///
-/// The result is the identity when `source.is_passthrough_for(&output.description)`;
-/// otherwise the source is decoded to cd/m², converted to the output primaries and encoded
-/// with the output's curve (PQ, or the SDR curve scaled so that `output.sdr_white` becomes 1.0
-/// and everything brighter clips).
+/// The result is the identity exactly when `output.is_passthrough(source)`; otherwise the
+/// source is decoded to cd/m², converted to the output primaries and encoded with the
+/// output's curve: PQ, or the SDR curve scaled so that white becomes 1.0 and everything
+/// brighter clips. On an SDR output "white" is the output's SDR white for SDR-relative
+/// sources and the *source's* reference white for absolute (PQ, HLG) sources; the output's
+/// `sdr_white` is an HDR-mode knob and does not move HDR content around in SDR mode.
 pub fn conversion(source: &ImageDescription, output: &OutputColorState) -> Conversion {
     if output.is_passthrough(source) {
         return Conversion::IDENTITY;
     }
     let sdr_white = sane_sdr_white(output.sdr_white);
     let sdr_tf = TfId::from_sdr_transfer(output.sdr_transfer);
-    let (src_tf, src_power, src_scale) = source_curve(source, sdr_tf, sdr_white);
+    let (src_tf, src_power, src_clamp, src_scale) = source_curve(source, sdr_tf, sdr_white);
     let matrix = primaries_matrix(&source.primaries, &output.description.primaries);
+    // The luminance that becomes 1.0 on an SDR output.
+    let sdr_peak = match source.transfer {
+        TransferFunction::Pq => sane_reference_white(source.luminance.reference_white, Luminance::PQ.reference_white),
+        TransferFunction::Hlg => sane_reference_white(source.luminance.reference_white, Luminance::HLG.reference_white),
+        _ => sdr_white,
+    };
     let (dst_tf, dst_scale) = match output.description.transfer {
         TransferFunction::Pq => (TfId::Pq, 1.0 / PQ_PEAK),
         TransferFunction::Hlg => (TfId::Hlg, 1.0 / sane_hlg_peak(output.description.luminance.max)),
-        TransferFunction::Srgb | TransferFunction::ExtSrgb => (sdr_tf, 1.0 / sdr_white),
-        other => (TfId::from_transfer(other).0, 1.0 / sdr_white),
+        TransferFunction::Srgb | TransferFunction::ExtSrgb => (sdr_tf, 1.0 / sdr_peak),
+        other => (TfId::from_transfer(other).0, 1.0 / sdr_peak),
     };
     Conversion {
         src_tf,
         src_power,
+        src_clamp,
         src_scale,
         matrix,
         dst_tf,
@@ -229,8 +297,9 @@ pub fn conversion(source: &ImageDescription, output: &OutputColorState) -> Conve
 ///
 /// `rgba` is in the source encoding with premultiplied alpha; the result is in the output
 /// encoding with premultiplied alpha, unclamped. This is exactly what `shaders/color.glsl`
-/// computes: unpremultiply (pixels with zero alpha are converted as they are), decode, scale
-/// to cd/m², matrix, scale for the output, encode, re-premultiply.
+/// computes: unpremultiply (pixels with zero alpha are converted as they are), clamp to
+/// `[0, 1]` for bounded curves, decode, scale to cd/m², matrix, scale for the output, encode,
+/// re-premultiply.
 pub fn convert_pixel(conversion: &Conversion, rgba: [f32; 4]) -> [f32; 4] {
     if conversion.identity {
         return rgba;
@@ -242,6 +311,11 @@ pub fn convert_pixel(conversion: &Conversion, rgba: [f32; 4]) -> [f32; 4] {
     } else {
         [rgba[0], rgba[1], rgba[2]]
     };
+    if conversion.src_clamp {
+        for v in &mut rgb {
+            *v = v.clamp(0.0, 1.0);
+        }
+    }
     rgb = decode_rgb(conversion.src_tf, conversion.src_power, rgb);
     for v in &mut rgb {
         *v *= conversion.src_scale;
@@ -353,10 +427,16 @@ fn hlg_oetf(e: f32) -> f32 {
     }
 }
 
-/// HLG EOTF for an achromatic value: inverse OETF followed by the OOTF (`Y^1.2`), relative to
-/// the nominal peak. Colour pixels use the luminance-based OOTF in [`decode_rgb`].
+/// HLG EOTF for an achromatic value: inverse OETF followed by the OOTF (`Y^gamma`), relative
+/// to the peak `gamma` belongs to. Colour pixels use the luminance-based OOTF in
+/// [`decode_rgb`].
+fn hlg_eotf_gamma(v: f32, gamma: f32) -> f32 {
+    hlg_inverse_oetf(v).powf(gamma)
+}
+
+/// [`hlg_eotf_gamma`] with the nominal 1000 cd/m² system gamma.
 fn hlg_eotf(v: f32) -> f32 {
-    hlg_inverse_oetf(v).powf(HLG_GAMMA)
+    hlg_eotf_gamma(v, HLG_GAMMA)
 }
 
 /// Inverse of [`hlg_eotf`].
@@ -398,6 +478,7 @@ pub fn inverse_eotf(tf: TransferFunction, v: f32) -> f32 {
 }
 
 /// Decodes one channel with a shader curve identifier (`shaders/color.glsl`: `decode1`).
+/// `power` is the exponent of `TfId::Power` and the OOTF system gamma of `TfId::Hlg`.
 pub fn decode_channel(tf: TfId, power: f32, v: f32) -> f32 {
     match tf {
         TfId::Identity | TfId::Linear => v,
@@ -406,7 +487,7 @@ pub fn decode_channel(tf: TfId, power: f32, v: f32) -> f32 {
         TfId::Gamma28 => power_eotf_ext(v, 2.8),
         TfId::Bt1886 => power_eotf_ext(v, 2.4),
         TfId::Pq => pq_eotf(v),
-        TfId::Hlg => hlg_eotf(v),
+        TfId::Hlg => hlg_eotf_gamma(v, power),
         TfId::Power => power_eotf_ext(v, power),
     }
 }
@@ -428,12 +509,13 @@ pub fn encode_channel(tf: TfId, v: f32) -> f32 {
 }
 
 /// Decodes an RGB triple to linear light relative to the curve's peak (`color.glsl`:
-/// `decode`). HLG applies the BT.2100 OOTF with the pixel's luminance, `Y_s^0.2 * rgb_s`.
+/// `decode`). HLG applies the BT.2100 OOTF with the pixel's luminance,
+/// `Y_s^(gamma - 1) * rgb_s`, where `gamma` is the system gamma passed as `power`.
 pub fn decode_rgb(tf: TfId, power: f32, rgb: [f32; 3]) -> [f32; 3] {
     if tf == TfId::Hlg {
         let s = [hlg_inverse_oetf(rgb[0]), hlg_inverse_oetf(rgb[1]), hlg_inverse_oetf(rgb[2])];
         let ys = (HLG_LUMA[0] * s[0] + HLG_LUMA[1] * s[1] + HLG_LUMA[2] * s[2]).max(0.0);
-        let gain = ys.powf(HLG_GAMMA - 1.0);
+        let gain = ys.powf(power - 1.0);
         return [s[0] * gain, s[1] * gain, s[2] * gain];
     }
     [
@@ -637,7 +719,7 @@ mod tests {
         // BT.2408: HLG 75% is SDR reference white, 203 cd/m² on a 1000 cd/m² display.
         assert!(close(eotf(TransferFunction::Hlg, 0.75) * 1000.0, 203.0, 1.5));
         // The colour OOTF agrees with the scalar curve on the grey axis.
-        let grey = decode_rgb(TfId::Hlg, 1.0, [0.6, 0.6, 0.6]);
+        let grey = decode_rgb(TfId::Hlg, HLG_GAMMA, [0.6, 0.6, 0.6]);
         let scalar = eotf(TransferFunction::Hlg, 0.6);
         for c in grey {
             assert!(close(c, scalar, 1e-5));
@@ -831,9 +913,251 @@ mod tests {
         let conv = conversion(&hlg, &hdr_output());
         assert_eq!(conv.src_tf, TfId::Hlg);
         assert!(close(conv.src_scale, 1000.0, 1e-6));
+        // 1000 cd/m² is the nominal display: system gamma exactly 1.2.
+        assert_eq!(conv.src_power, HLG_GAMMA);
+        assert!(!conv.src_clamp);
         // HLG 75% is 203 cd/m², i.e. PQ 0.5807.
         let out = convert_pixel(&conv, [0.75, 0.75, 0.75, 1.0]);
         assert!(close(out[0], 0.5807, 2e-3), "{out:?}");
+    }
+
+    #[test]
+    fn hlg_system_gamma_follows_the_peak() {
+        assert_eq!(hlg_system_gamma(1000.0), 1.2);
+        // BT.2100: gamma = 1.2 + 0.42 log10(Lw / 1000); 4000 cd/m² gives 1.4529.
+        assert!(close(hlg_system_gamma(4000.0), 1.4529, 1e-4));
+        assert!(close(hlg_system_gamma(2000.0), 1.3264, 1e-4));
+        // Nonsense peaks fall back to the nominal display; tiny peaks never go below 1.
+        assert_eq!(hlg_system_gamma(f32::NAN), 1.2);
+        assert_eq!(hlg_system_gamma(0.0), 1.2);
+        assert_eq!(hlg_system_gamma(1e-6), 1.0);
+
+        let mut hlg = ImageDescription::HDR_PQ_BT2020;
+        hlg.transfer = TransferFunction::Hlg;
+        hlg.luminance = Luminance {
+            max: 4000.0,
+            ..Luminance::HLG
+        };
+        let conv = conversion(&hlg, &hdr_output());
+        let gamma = hlg_system_gamma(4000.0);
+        assert_eq!(conv.src_power, gamma);
+        assert!(close(conv.src_scale, 4000.0, 1e-6));
+        // Grey: inverse OETF then Y^gamma, times the 4000 cd/m² peak, then PQ.
+        let scene = hlg_inverse_oetf(0.75);
+        let expected = inverse_eotf(TransferFunction::Pq, scene.powf(gamma) * 4000.0 / PQ_PEAK);
+        let out = convert_pixel(&conv, [0.75, 0.75, 0.75, 1.0]);
+        assert!(close(out[0], expected, 1e-4), "{out:?} vs {expected}");
+        // The colour OOTF uses the same gamma: Y_s^(gamma - 1) gain.
+        let colour = decode_rgb(TfId::Hlg, gamma, [0.75, 0.5, 0.25]);
+        let s = [hlg_inverse_oetf(0.75), hlg_inverse_oetf(0.5), hlg_inverse_oetf(0.25)];
+        let ys = HLG_LUMA[0] * s[0] + HLG_LUMA[1] * s[1] + HLG_LUMA[2] * s[2];
+        for i in 0..3 {
+            assert!(close(colour[i], s[i] * ys.powf(gamma - 1.0), 1e-6));
+        }
+        // Brighter peak, same signal: the 4000 cd/m² picture is brighter than the 1000 one
+        // in absolute terms but its mid-tones are pushed down by the larger gamma.
+        let nominal = hlg_inverse_oetf(0.75).powf(1.2) * 1000.0;
+        assert!(scene.powf(gamma) * 4000.0 > nominal);
+        assert!(scene.powf(gamma) < scene.powf(1.2));
+    }
+
+    #[test]
+    fn hdr_on_sdr_uses_the_source_reference_white() {
+        // A PQ description anchored at 100 cd/m²: PQ(100) becomes SDR white.
+        let mut pq = ImageDescription::HDR_PQ_BT2020;
+        pq.luminance.reference_white = 100.0;
+        let conv = conversion(&pq, &OutputColorState::SDR);
+        assert!(close(conv.dst_scale, 1.0 / 100.0, 1e-9));
+        let white = inverse_eotf(TransferFunction::Pq, 100.0 / 10000.0);
+        let out = convert_pixel(&conv, [white, white, white, 1.0]);
+        for c in &out[..3] {
+            assert!(close(*c, 1.0, 1e-3), "{out:?}");
+        }
+        // PQ(203) is brighter than that white: it clips.
+        let bright = inverse_eotf(TransferFunction::Pq, 203.0 / 10000.0);
+        let out = convert_pixel(&conv, [bright, bright, bright, 1.0]);
+        assert_eq!(&out[..3], &[1.0, 1.0, 1.0]);
+        // The output's sdr_white is an HDR-mode knob: it does not move PQ content in SDR mode.
+        let output = OutputColorState {
+            sdr_white: 300.0,
+            ..OutputColorState::SDR
+        };
+        let conv = conversion(&ImageDescription::HDR_PQ_BT2020, &output);
+        assert!(close(conv.dst_scale, 1.0 / 203.0, 1e-9));
+        let out = convert_pixel(&conv, [bright, bright, bright, 1.0]);
+        for c in &out[..3] {
+            assert!(close(*c, 1.0, 1e-3), "{out:?}");
+        }
+        // Same for HLG: HLG 75% (203 cd/m² on the nominal display) is SDR white.
+        let mut hlg = ImageDescription::HDR_PQ_BT2020;
+        hlg.transfer = TransferFunction::Hlg;
+        hlg.luminance = Luminance::HLG;
+        let conv = conversion(&hlg, &output);
+        assert!(close(conv.dst_scale, 1.0 / 203.0, 1e-9));
+        let out = convert_pixel(&conv, [0.75, 0.75, 0.75, 1.0]);
+        for c in &out[..3] {
+            assert!(close(*c, 1.0, 5e-3), "{out:?}");
+        }
+        // A nonsensical reference white falls back to the protocol default.
+        pq.luminance.reference_white = f32::NAN;
+        assert!(close(conversion(&pq, &OutputColorState::SDR).dst_scale, 1.0 / 203.0, 1e-9));
+    }
+
+    #[test]
+    fn ext_srgb_decodes_with_the_piecewise_curve() {
+        let mut ext = ImageDescription::SDR_SRGB;
+        ext.transfer = TransferFunction::ExtSrgb;
+        // Gamma 2.2 is the configured SDR decode, but extended sRGB is defined by the
+        // piecewise curve: 0.1 is 0.0100 linear, not 0.1^2.2 = 0.0063.
+        let output = hdr_output();
+        assert_eq!(output.sdr_transfer, SdrTransfer::Gamma22);
+        let conv = conversion(&ext, &output);
+        assert_eq!(conv.src_tf, TfId::Srgb);
+        assert!(!conv.src_clamp);
+        assert!(close(conv.src_scale, 203.0, 1e-6));
+        assert!(close(decode_channel(conv.src_tf, conv.src_power, 0.1), 0.0100, 5e-5));
+        let out = convert_pixel(&conv, [0.1, 0.1, 0.1, 1.0]);
+        let expected = inverse_eotf(TransferFunction::Pq, 0.010_023 * 203.0 / 10000.0);
+        assert!(close(out[0], expected, 1e-4), "{out:?} vs {expected}");
+        // The extended range is not clamped: 2.0 is brighter than white and negatives keep
+        // their sign through the decode.
+        let bright = convert_pixel(&conv, [2.0, 2.0, 2.0, 1.0]);
+        let white = convert_pixel(&conv, [1.0, 1.0, 1.0, 1.0]);
+        assert!(bright[0] > white[0], "{bright:?} vs {white:?}");
+        // Plain sRGB does get the configured curve.
+        let conv = conversion(&ImageDescription::SDR_SRGB, &output);
+        assert_eq!(conv.src_tf, TfId::Gamma22);
+        assert!(conv.src_clamp);
+    }
+
+    #[test]
+    fn sdr_range_above_reference_white_is_scaled() {
+        // Defaults: exactly sdr_white, so untagged SDR is unchanged.
+        assert_eq!(sdr_range_scale(&Luminance::SDR), 1.0);
+        assert_eq!(sdr_range_scale(&Luminance::BT1886), 1.0);
+        assert_eq!(conversion(&ImageDescription::SDR_SRGB, &hdr_output()).src_scale, 203.0);
+        // gamma 2.2 with max 400 / reference 80: encoded 1.0 is five times reference white.
+        let bright = ImageDescription {
+            transfer: TransferFunction::Gamma22,
+            luminance: Luminance {
+                min: 0.2,
+                max: 400.0,
+                reference_white: 80.0,
+            },
+            ..ImageDescription::SDR_SRGB
+        };
+        assert_eq!(sdr_range_scale(&bright.luminance), 5.0);
+        let conv = conversion(&bright, &hdr_output());
+        assert!(!conv.is_identity());
+        assert_eq!(conv.src_tf, TfId::Gamma22);
+        assert!(close(conv.src_scale, 203.0 * 5.0, 1e-3));
+        let out = convert_pixel(&conv, [1.0, 1.0, 1.0, 1.0]);
+        let expected = inverse_eotf(TransferFunction::Pq, 1015.0 / 10000.0);
+        assert!(close(out[0], expected, 1e-4), "{out:?}");
+        // Reference white (0.2 linear) lands on SDR white.
+        let ref_white = 0.2f32.powf(1.0 / 2.2);
+        let out = convert_pixel(&conv, [ref_white, ref_white, ref_white, 1.0]);
+        let expected = inverse_eotf(TransferFunction::Pq, 203.0 / 10000.0);
+        assert!(close(out[0], expected, 1e-3), "{out:?}");
+        // On an SDR output the same source is not a passthrough either: reference white is
+        // white and everything above clips.
+        let conv = conversion(&bright, &OutputColorState::SDR);
+        assert!(!conv.is_identity());
+        let out = convert_pixel(&conv, [ref_white, ref_white, ref_white, 1.0]);
+        assert!(close(out[0], 1.0, 1e-3), "{out:?}");
+        assert_eq!(&convert_pixel(&conv, [1.0, 1.0, 1.0, 1.0])[..3], &[1.0, 1.0, 1.0]);
+        // Nonsense luminances degrade to the plain SDR scale.
+        let nonsense = Luminance {
+            min: 0.0,
+            max: f32::INFINITY,
+            reference_white: 0.0,
+        };
+        assert_eq!(sdr_range_scale(&nonsense), 1.0);
+    }
+
+    #[test]
+    fn bounded_curves_clamp_their_input() {
+        let output = hdr_output();
+        let conv = conversion(&ImageDescription::SDR_SRGB, &output);
+        assert!(conv.src_clamp);
+        let white = convert_pixel(&conv, [1.0, 1.0, 1.0, 1.0]);
+        // An untagged FP16 buffer with values above 1.0 looks like white, as it does on an
+        // 8-bit SDR framebuffer; negatives are black.
+        assert_eq!(convert_pixel(&conv, [1.5, 1.5, 1.5, 1.0]), white);
+        assert_eq!(convert_pixel(&conv, [-0.5, -0.5, -0.5, 1.0]), convert_pixel(&conv, [0.0, 0.0, 0.0, 1.0]));
+        // The clamp happens after unpremultiplying.
+        let half = convert_pixel(&conv, [1.0, 1.0, 1.0, 0.5]);
+        for i in 0..3 {
+            assert!(close(half[i], white[i] * 0.5, 1e-5), "{half:?}");
+        }
+        for transfer in [
+            TransferFunction::Gamma22,
+            TransferFunction::Gamma28,
+            TransferFunction::Bt1886,
+            TransferFunction::Power(3.0),
+        ] {
+            let source = ImageDescription {
+                transfer,
+                ..ImageDescription::SDR_SRGB
+            };
+            assert!(conversion(&source, &output).src_clamp, "{transfer:?}");
+        }
+        for transfer in [TransferFunction::ExtSrgb, TransferFunction::ExtLinear] {
+            let source = ImageDescription {
+                transfer,
+                ..ImageDescription::SDR_SRGB
+            };
+            let conv = conversion(&source, &output);
+            assert!(!conv.src_clamp, "{transfer:?}");
+            assert!(convert_pixel(&conv, [1.5, 1.5, 1.5, 1.0])[0] > convert_pixel(&conv, [1.0, 1.0, 1.0, 1.0])[0]);
+        }
+        let mut hlg = ImageDescription::HDR_PQ_BT2020;
+        hlg.transfer = TransferFunction::Hlg;
+        assert!(!conversion(&hlg, &output).src_clamp);
+        assert!(!conversion(&ImageDescription::HDR_PQ_BT2020, &OutputColorState::SDR).src_clamp);
+        assert!(!conversion(&ImageDescription::SDR_SRGB, &OutputColorState::SDR).src_clamp);
+    }
+
+    #[test]
+    fn identity_exactly_when_passthrough() {
+        let gamma22 = ImageDescription {
+            transfer: TransferFunction::Gamma22,
+            ..ImageDescription::SDR_SRGB
+        };
+        let outputs = [
+            OutputColorState::SDR,
+            OutputColorState {
+                sdr_transfer: SdrTransfer::Srgb,
+                ..OutputColorState::SDR
+            },
+            hdr_output(),
+            OutputColorState::hdr(None, None, None, 203.0, SdrTransfer::Srgb),
+        ];
+        let mut bright = gamma22;
+        bright.luminance.max = 400.0;
+        let mut hlg = ImageDescription::HDR_PQ_BT2020;
+        hlg.transfer = TransferFunction::Hlg;
+        let mut ext = ImageDescription::SDR_SRGB;
+        ext.transfer = TransferFunction::ExtSrgb;
+        let sources = [ImageDescription::SDR_SRGB, gamma22, bright, ImageDescription::HDR_PQ_BT2020, hlg, ext];
+        for output in &outputs {
+            for source in &sources {
+                assert_eq!(
+                    conversion(source, output).is_identity(),
+                    output.is_passthrough(source),
+                    "{source} on {}",
+                    output.description
+                );
+            }
+        }
+        // gamma22-tagged content on an SDR output decoding SDR with gamma 2.2 is an identity;
+        // on an HDR output it is converted.
+        assert!(conversion(&gamma22, &OutputColorState::SDR).is_identity());
+        assert!(!conversion(&gamma22, &outputs[1]).is_identity());
+        let conv = conversion(&gamma22, &hdr_output());
+        assert!(!conv.is_identity());
+        assert_eq!(conv.src_tf, TfId::Gamma22);
+        assert_eq!(conv.dst_tf, TfId::Pq);
     }
 
     #[test]

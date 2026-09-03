@@ -27,8 +27,9 @@ const SOLID_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/solid.frag.s
 /// * `color`: premultiplied solid colour (solid pipelines only);
 /// * `color_params`: `(src_tf, dst_tf, src_scale, dst_scale)` of the colour conversion
 ///   (`shaders/color.glsl`, mirroring [`crate::color::math`]);
-/// * `color_params2`: `(src_power, identity flag, 0, 0)`; with the flag set the shaders do no
-///   colour arithmetic at all;
+/// * `color_params2`: `(src_power, identity flag, clamp flag, 0)`; with the identity flag set
+///   the shaders do no colour arithmetic at all, with the clamp flag set they clamp the
+///   source to `[0, 1]` before decoding (bounded curves);
 /// * `color_matrix`: the row-major 3x3 source-to-output primaries matrix, one row per `vec4`
 ///   (`w` unused).
 #[repr(C)]
@@ -75,7 +76,7 @@ impl PushConstants {
         self.color_params2 = [
             conversion.src_power,
             if conversion.identity { 1.0 } else { 0.0 },
-            0.0,
+            if conversion.src_clamp { 1.0 } else { 0.0 },
             0.0,
         ];
         let m = &conversion.matrix;
@@ -124,6 +125,7 @@ mod tests {
         let conversion = Conversion {
             src_tf: TfId::Gamma22,
             src_power: 2.2,
+            src_clamp: true,
             src_scale: 203.0,
             matrix: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
             dst_tf: TfId::Pq,
@@ -133,12 +135,15 @@ mod tests {
         let mut pc = PushConstants::new();
         pc.set_conversion(&conversion);
         assert_eq!(pc.color_params, [2.0, 6.0, 203.0, 1.0 / 10000.0]);
-        assert_eq!(pc.color_params2, [2.2, 0.0, 0.0, 0.0]);
+        assert_eq!(pc.color_params2, [2.2, 0.0, 1.0, 0.0]);
         assert_eq!(pc.color_matrix[1], [4.0, 5.0, 6.0, 0.0]);
         // The block ends with the matrix rows: byte offset 144 holds row 0.
         let bytes = pc.as_bytes();
         let row0 = f32::from_ne_bytes([bytes[144], bytes[145], bytes[146], bytes[147]]);
         assert_eq!(row0, 1.0);
+        // The identity conversion sets the identity flag and clears the clamp flag.
+        pc.set_conversion(&Conversion::IDENTITY);
+        assert_eq!(pc.color_params2, [1.0, 1.0, 0.0, 0.0]);
     }
 }
 

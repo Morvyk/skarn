@@ -77,16 +77,18 @@ float hlg_oetf(float e) {
     return e <= 1.0 / 12.0 ? sqrt(3.0 * e) : HLG_A * log(12.0 * e - HLG_B) + HLG_C;
 }
 
-// Achromatic HLG EOTF (inverse OETF then the OOTF, Y^1.2); colour pixels use `decode`.
-float hlg_eotf(float v) {
-    return pow(hlg_inverse_oetf(v), HLG_GAMMA);
+// Achromatic HLG EOTF (inverse OETF then the OOTF, Y^gamma, with the system gamma of the
+// source's peak luminance, color::math::hlg_system_gamma); colour pixels use `decode`.
+float hlg_eotf_gamma(float v, float gamma) {
+    return pow(hlg_inverse_oetf(v), gamma);
 }
 
 float hlg_inverse_eotf(float y) {
     return hlg_oetf(pow(clamp(y, 0.0, 1.0), 1.0 / HLG_GAMMA));
 }
 
-// One channel, encoded to linear (color::math::decode_channel).
+// One channel, encoded to linear (color::math::decode_channel). `p` is the exponent of
+// TF_POWER and the OOTF system gamma of TF_HLG.
 float decode1(int tf, float v, float p) {
     switch (tf) {
         case TF_SRGB: return srgb_eotf_ext(v);
@@ -94,7 +96,7 @@ float decode1(int tf, float v, float p) {
         case TF_GAMMA28: return signed_pow(v, 2.8);
         case TF_BT1886: return signed_pow(v, 2.4);
         case TF_PQ: return pq_eotf(v);
-        case TF_HLG: return hlg_eotf(v);
+        case TF_HLG: return hlg_eotf_gamma(v, p);
         case TF_POWER: return signed_pow(v, p);
         default: return v; // TF_IDENTITY, TF_LINEAR
     }
@@ -116,12 +118,13 @@ float encode1(int tf, float v) {
 }
 
 // RGB, encoded to linear relative to the curve's peak (color::math::decode_rgb). HLG applies
-// the BT.2100 OOTF with the pixel's luminance: rgb_d = Y_s^(gamma - 1) * rgb_s.
+// the BT.2100 OOTF with the pixel's luminance: rgb_d = Y_s^(gamma - 1) * rgb_s, where the
+// system gamma arrives in `p`.
 vec3 decode(int tf, vec3 v, float p) {
     if (tf == TF_HLG) {
         vec3 s = vec3(hlg_inverse_oetf(v.r), hlg_inverse_oetf(v.g), hlg_inverse_oetf(v.b));
         float ys = max(dot(HLG_LUMA, s), 0.0);
-        return s * pow(ys, HLG_GAMMA - 1.0);
+        return s * pow(ys, p - 1.0);
     }
     return vec3(decode1(tf, v.r, p), decode1(tf, v.g, p), decode1(tf, v.b, p));
 }
@@ -132,9 +135,12 @@ vec3 encode(int tf, vec3 v) {
 
 // Converts a premultiplied source pixel to the output encoding (color::math::convert_pixel).
 //   params  = (src_tf, dst_tf, src_scale, dst_scale)
-//   params2 = (src_power, identity flag, 0, 0)
+//   params2 = (src_power, identity flag, clamp flag, 0)
 //   m0..m2  = rows of the row-major source-to-output primaries matrix (w unused)
-// With the identity flag set the pixel is returned untouched: no arithmetic at all.
+// With the identity flag set the pixel is returned untouched: no arithmetic at all. With the
+// clamp flag set the (unpremultiplied) source values are clamped to [0, 1] before decoding:
+// the bounded curves are only defined there, and this keeps an FP16 buffer with values above
+// 1.0 looking the same as it does on an 8-bit SDR framebuffer.
 vec4 color_convert(vec4 c, vec4 params, vec4 params2, vec4 m0, vec4 m1, vec4 m2) {
     if (params2.y > 0.5) {
         return c;
@@ -144,6 +150,9 @@ vec4 color_convert(vec4 c, vec4 params, vec4 params2, vec4 m0, vec4 m1, vec4 m2)
     float a = c.a;
     bool has_alpha = a > 0.0;
     vec3 rgb = has_alpha ? c.rgb / a : c.rgb;
+    if (params2.z > 0.5) {
+        rgb = clamp(rgb, 0.0, 1.0);
+    }
     rgb = decode(src_tf, rgb, params2.x) * params.z;
     rgb = vec3(dot(m0.xyz, rgb), dot(m1.xyz, rgb), dot(m2.xyz, rgb));
     rgb = encode(dst_tf, rgb * params.w);
