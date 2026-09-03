@@ -100,9 +100,23 @@ pub struct ClientState {
     pub compositor_state: CompositorClientState,
 }
 
+/// The process id at the other end of a client socket (`SO_PEERCRED`).
+fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<i32> {
+    use std::os::fd::AsFd;
+    rustix::net::sockopt::socket_peercred(stream.as_fd())
+        .ok()
+        .and_then(|cred| rustix::process::Pid::as_raw(Some(cred.pid)).try_into().ok())
+}
+
+/// The command name of `pid` (`/proc/<pid>/comm`), for the client log lines.
+fn process_name(pid: i32) -> Option<String> {
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    Some(comm.trim().to_owned())
+}
+
 impl ClientData for ClientState {
     fn initialized(&self, client_id: ClientId) {
-        debug!(?client_id, "wayland client connected");
+        debug!(?client_id, "wayland client initialised");
     }
 
     /// A protocol error is logged loudly: it kills the client, and the interface and message
@@ -410,12 +424,17 @@ impl Skarn {
         let socket_name = socket.socket_name().to_string_lossy().into_owned();
         handle
             .insert_source(socket, |stream, _, state| {
+                // The program behind the socket, so a client that misbehaves can be named.
+                let peer = peer_pid(&stream);
+                let program = peer.and_then(process_name);
                 if let Err(err) = state
                     .display_handle
                     .insert_client(stream, Arc::new(ClientState::default()))
                 {
                     warn!("failed to add wayland client: {err}");
+                    return;
                 }
+                info!(pid = peer, program = program.as_deref(), "wayland client connected");
             })
             .map_err(|err| err.error)?;
         handle
