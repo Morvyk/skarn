@@ -3,7 +3,8 @@
 //!
 //! The element list handed to `render_frame` is front-to-back. For every output it consists of
 //! the compositor pointer (or the client's cursor surface) followed by either the toplevel windows
-//! mapped in the [`Space`] or, when a window is fullscreen on that output, only that window on an
+//! mapped in the [`Space`] (each window's surfaces and popups, then its decoration, see
+//! [`crate::decor`]) or, when a window is fullscreen on that output, only that window on an
 //! opaque black background. The latter lets the compositor put the client buffer straight onto
 //! the primary plane (direct scanout) because nothing else has to be composited.
 //!
@@ -32,11 +33,7 @@ use smithay::{
         utils::{CommitCounter, DamageSet, OpaqueRegions},
         Color32F,
     },
-    desktop::{
-        space::{space_render_elements, SpaceRenderElements},
-        utils::with_surfaces_surface_tree,
-        Space, Window,
-    },
+    desktop::{utils::with_surfaces_surface_tree, Space, Window},
     input::pointer::{CursorImageStatus, CursorImageSurfaceData},
     output::Output,
     reexports::wayland_server::protocol::wl_surface::WlSurface,
@@ -48,6 +45,7 @@ use tracing::warn;
 use crate::{
     color::{protocol::ColorManagementState, ImageDescription, OutputColorState},
     cursor::CursorFrame,
+    decor::Decorations,
     render::{VulkanError, VulkanFrame, VulkanRenderer},
 };
 
@@ -172,29 +170,24 @@ impl<E: RenderElement<VulkanRenderer>> RenderElement<VulkanRenderer> for ColorMa
     }
 }
 
-/// Elements of the toplevel windows mapped in the [`Space`].
-pub type SpaceElement = SpaceRenderElements<VulkanRenderer, WaylandSurfaceRenderElement<VulkanRenderer>>;
-
 smithay::backend::renderer::element::render_elements! {
     /// Everything skarn can draw on an output (with the Vulkan renderer).
     pub SkarnRenderElement<=VulkanRenderer>;
-    /// Toplevel windows (with their popups) mapped in the [`Space`].
-    Space = ColorManaged<SpaceElement>,
-    /// A bare surface tree: a fullscreen window rendered outside the space, a client cursor
-    /// surface or a drag icon.
+    /// A client surface tree: a toplevel window (with its popups), a client cursor surface or
+    /// a drag icon.
     Surface = ColorManaged<WaylandSurfaceRenderElement<VulkanRenderer>>,
-    /// The compositor's own pointer image (`Kind::Cursor`, already in the output's encoding).
-    Pointer = ColorManaged<MemoryRenderBufferRenderElement<VulkanRenderer>>,
-    /// Solid colour fills (borders and effects in later milestones).
-    Solid = SolidColorRenderElement,
+    /// A texture from CPU memory: the compositor's own pointer image (`Kind::Cursor`, already
+    /// in the output's encoding), a title, an icon or a button glyph (sRGB SDR).
+    Texture = ColorManaged<MemoryRenderBufferRenderElement<VulkanRenderer>>,
+    /// Solid colour fills: titlebars, borders and button highlights (sRGB SDR).
+    Solid = ColorManaged<SolidColorRenderElement>,
 }
 
 impl std::fmt::Debug for SkarnRenderElement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Space(e) => f.debug_tuple("Space").field(e).finish(),
             Self::Surface(e) => f.debug_tuple("Surface").field(e).finish(),
-            Self::Pointer(e) => f.debug_tuple("Pointer").field(e).finish(),
+            Self::Texture(e) => f.debug_tuple("Texture").field(e).finish(),
             Self::Solid(e) => f.debug_tuple("Solid").field(e).finish(),
             Self::_GenericCatcher(_) => f.write_str("_GenericCatcher"),
         }
@@ -312,7 +305,7 @@ fn encoded_cursor_element(
     output_color: &OutputColorState,
 ) -> Vec<SkarnRenderElement> {
     match MemoryRenderBufferRenderElement::from_buffer(renderer, position.to_f64(), buffer, None, None, None, Kind::Cursor) {
-        Ok(element) => vec![SkarnRenderElement::Pointer(ColorManaged::passthrough(element, output_color))],
+        Ok(element) => vec![SkarnRenderElement::Texture(ColorManaged::passthrough(element, output_color))],
         Err(err) => {
             warn!("failed to import the pointer image: {err}");
             Vec::new()
@@ -334,10 +327,13 @@ pub struct OutputContent {
 /// the content.
 ///
 /// `custom` holds the elements that go on top (pointer, drag icon). If a window is fullscreen on
-/// the output only that window is rendered (see the module documentation).
+/// the output only that window is rendered (see the module documentation); otherwise every
+/// window of the space that overlaps the output is rendered front to back, each followed by
+/// its decoration.
 pub fn output_elements(
     output: &Output,
     space: &Space<Window>,
+    decorations: &mut Decorations,
     custom: Vec<SkarnRenderElement>,
     renderer: &mut VulkanRenderer,
     output_color: &OutputColorState,
@@ -362,19 +358,73 @@ pub fn output_elements(
         return (elements, CLEAR_COLOR_FULLSCREEN, content);
     }
 
-    // All windows, not only those the space already attributes to this output: a window that
-    // just moved here is rendered by `space_render_elements` before the next `Space::refresh`.
-    let mut descriptions = SurfaceDescriptions::default();
-    for window in space.elements() {
+    let Some(output_geometry) = space.output_geometry(output) else {
+        warn!(output = output.name(), "cannot render: the output is not mapped in the space");
+        return (elements, CLEAR_COLOR, content);
+    };
+    let scale = Scale::from(output.current_scale().fractional_scale());
+    let int_scale = output.current_scale().integer_scale().max(1);
+
+    // All windows overlapping the output by geometry, not only those the space already
+    // attributes to it: a window that just moved here must be drawn before the next
+    // `Space::refresh`. Front to back, like `Space::render_elements_for_output`.
+    for window in space.elements().rev() {
+        let (Some(bbox), Some(location)) = (space.element_bbox(window), space.element_location(window)) else {
+            continue;
+        };
+        let frame = decoration_frame(decorations, space, window);
+        let overlaps = output_geometry.overlaps(bbox)
+            || frame
+                .as_ref()
+                .map(|(rect, _)| output_geometry.overlaps(*rect))
+                .unwrap_or(false);
+        if !overlaps {
+            continue;
+        }
+        let mut descriptions = SurfaceDescriptions::default();
         descriptions.add_window(window);
-    }
-    match space_render_elements::<_, Window, _>(renderer, [space], output, 1.0) {
-        Ok(space_elements) => elements.extend(space_elements.into_iter().map(|element| {
+        let render_location = location - window.geometry().loc - output_geometry.loc;
+        let window_elements: Vec<WaylandSurfaceRenderElement<VulkanRenderer>> = AsRenderElements::<VulkanRenderer>::render_elements(
+            window,
+            renderer,
+            render_location.to_physical_precise_round(scale),
+            scale,
+            1.0,
+        );
+        elements.extend(window_elements.into_iter().map(|element| {
             let source = descriptions.get(element.id());
             content.hdr_content |= source.is_hdr();
-            SkarnRenderElement::Space(ColorManaged::new(element, source, output_color))
-        })),
-        Err(err) => warn!(output = output.name(), "cannot render space: {err:?}"),
+            SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color))
+        }));
+        if let Some((rect, layout)) = frame {
+            elements.extend(decorations.window_elements(
+                renderer,
+                window,
+                &layout,
+                rect.loc,
+                output_geometry.loc,
+                scale,
+                int_scale,
+                output_color,
+            ));
+        }
     }
     (elements, CLEAR_COLOR, content)
+}
+
+/// The frame rectangle (global logical) and layout of `window`'s decoration; `None` for
+/// fullscreen windows.
+fn decoration_frame(
+    decorations: &Decorations,
+    space: &Space<Window>,
+    window: &Window,
+) -> Option<(Rectangle<i32, Logical>, crate::decor::FrameLayout)> {
+    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+    let states = window.toplevel()?.current_state().states;
+    if states.contains(State::Fullscreen) {
+        return None;
+    }
+    let client = space.element_geometry(window)?;
+    let layout = crate::decor::FrameLayout::new(decorations.config(), client.size, states.contains(State::Maximized));
+    Some((Rectangle::new(client.loc - layout.client.loc, layout.size), layout))
 }

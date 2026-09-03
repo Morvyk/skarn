@@ -108,6 +108,12 @@ sdr_white = 203
 #   "exit"                      quit the compositor
 #   "close-window"              ask the focused window to close
 #   "reload-config"             reload this file now
+#   "toggle-maximize"           maximize the focused window / restore it
+#   "toggle-fullscreen"         fullscreen the focused window on its output / restore it
+#   "minimize-window"           hide the focused window
+#   "restore-window"            bring back the most recently minimized window
+#   "cycle-window"              focus the least recently used window (minimized ones
+#                               first), raising it; press repeatedly to walk through all
 #   { spawn = "cmd" }           run through `sh -c`
 #   { spawn = ["cmd", "arg"] }  exec directly
 #   { vt = 2 }                  switch to virtual terminal 2
@@ -120,5 +126,45 @@ sdr_white = 203
 "Super+Q" = "close-window"
 "Super+H" = { toggle-hdr = "*" }
 "Super+Shift+R" = "reload-config"
+"Super+M" = "toggle-maximize"
+"Super+F" = "toggle-fullscreen"
+"Super+N" = "minimize-window"
+"Super+Shift+N" = "restore-window"
+"Super+Tab" = "cycle-window"
 # "Super+D" = { spawn = ["fuzzel"] }
 # "Super+F2" = { vt = 2 }
+
+
+# ---------------------------------------------------------------------------
+# [decorations]: the server-side titlebar (icon left, title centre, minimize /
+# maximize / close right) and the border. Colours are "#rrggbb" or "#rrggbbaa".
+# The titlebar is dragged to move the window (double click maximizes), the border
+# to resize it. Maximized windows keep the titlebar and lose the border; fullscreen
+# windows have neither. Applied live like everything else.
+# ---------------------------------------------------------------------------
+[decorations]
+
+# Titlebar height and border width in logical pixels (the border is the resize handle;
+# 0 disables resizing from the frame).
+titlebar_height = 30
+border_width = 4
+
+# Title font: a family name ("" = the fontconfig sans-serif default), size in logical
+# pixels, bold or not.
+font = ""
+font_size = 13
+bold = false
+
+# Icon theme for windows that give a themed icon name (xdg-toplevel-icon) or none at all
+# (their .desktop file's Icon= is used). "" = the GNOME/GTK setting, then hicolor.
+icon_theme = ""
+
+# Colours of the focused window's bar and title, and of the other windows'.
+active_background = "#2b2b31"
+active_text = "#ececee"
+inactive_background = "#1e1e22"
+inactive_text = "#8c8c94"
+
+# Highlight behind the hovered minimize/maximize button, and behind the close button.
+button_hover = "#ffffff28"
+close_hover = "#e0443e"

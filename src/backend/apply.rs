@@ -199,6 +199,7 @@ impl Skarn {
         if self.config != *config {
             self.config = config.clone();
         }
+        self.apply_decorations_config(&config.decorations);
         let mut nodes: Vec<DrmNode> = self.backend.devices.keys().copied().collect();
         nodes.sort_by_key(|node| node.dev_id());
         for node in nodes {

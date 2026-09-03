@@ -1,0 +1,4 @@
+# Build for this machine's CPU (AVX2/AVX-512 etc. for the text and icon rasterisation
+# paths). The binary is not portable to older CPUs; remove this line to build a generic one.
+[build]
+rustflags = ["-C", "target-cpu=native"]

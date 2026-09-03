@@ -1,11 +1,14 @@
-//! The compositor's own pointer image.
+//! The compositor's own pointer images.
 //!
-//! Loads the `default` cursor of the Xcursor theme named by `XCURSOR_THEME` (falling back to the
-//! theme called `default`) at the nominal size given by `XCURSOR_SIZE` (default 24). Every image
-//! of the cursor file (all sizes, all animation frames) is converted once into a
-//! [`MemoryRenderBuffer`] holding premultiplied `Argb8888` pixels, which is exactly what the
-//! Xcursor file format stores and what a KMS cursor plane wants. When no theme can be loaded a
-//! small procedurally drawn arrow (white with a black outline) is used instead.
+//! Loads cursors from the Xcursor theme named by `XCURSOR_THEME` (falling back to the theme
+//! called `default`) at the nominal size given by `XCURSOR_SIZE` (default 24). The `default`
+//! arrow is loaded up front; other shapes (the resize arrows shown over window borders, see
+//! [`Cursor::icon`]) are loaded on first use by their `cursor-icon` name and its aliases and
+//! fall back to the arrow. Every image of a cursor file (all sizes, all animation frames) is
+//! converted once into a [`MemoryRenderBuffer`] holding premultiplied `Argb8888` pixels, which
+//! is exactly what the Xcursor file format stores and what a KMS cursor plane wants. When no
+//! theme can be loaded a small procedurally drawn arrow (white with a black outline) is used
+//! instead.
 //!
 //! Animated cursors are supported: [`Cursor::frame`] picks the frame for a point in time and
 //! [`Cursor::next_frame_delay`] tells the backend when the image changes next.
@@ -13,9 +16,12 @@
 //! Every frame also keeps its raw pixels ([`CursorFrame::pixels`]) so the backend can convert
 //! the image to an HDR output's encoding on the CPU (the cursor plane is 8-bit and copied by
 //! `DrmCompositor` without any shader). Frames are identified by ([`Cursor::generation`],
-//! [`CursorFrame::index`]) so such converted copies can be cached per output.
+//! [`CursorFrame::index`]) so such converted copies can be cached per output; the index is
+//! unique across all shapes of one [`Cursor`].
 
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -25,9 +31,10 @@ use std::{
 
 use smithay::{
     backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
+    input::pointer::CursorIcon,
     utils::{Logical, Point, Transform},
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use xcursor::{
     parser::{parse_xcursor, Image},
     CursorTheme,
@@ -63,10 +70,23 @@ pub struct CursorFrame {
     pub generation: u64,
 }
 
-/// The loaded pointer image with all its sizes and animation frames.
+/// One cursor shape with all its sizes and animation frames.
+#[derive(Debug)]
+struct Shape {
+    frames: Vec<CursorFrame>,
+}
+
+/// The loaded pointer images: the default arrow plus every other shape loaded so far.
 #[derive(Debug)]
 pub struct Cursor {
-    frames: Vec<CursorFrame>,
+    /// The theme the shapes come from (`None`: the built-in arrow only).
+    theme: Option<CursorTheme>,
+    theme_name: String,
+    default: Shape,
+    /// Other shapes by icon, `None` when the theme lacks the shape (the default is used).
+    shapes: RefCell<HashMap<CursorIcon, Option<Shape>>>,
+    /// Next frame index handed out (unique across shapes).
+    next_index: RefCell<usize>,
     size: u32,
     generation: u64,
 }
@@ -93,22 +113,26 @@ impl Cursor {
             .filter(|s| *s > 0)
             .unwrap_or(DEFAULT_SIZE);
 
-        let images = match load_theme_images(&name) {
+        let theme = CursorTheme::load(&name);
+        let (theme, images) = match load_shape_images(&theme, &["default", "left_ptr", "arrow"]) {
             Ok(images) if !images.is_empty() => {
                 info!(theme = name, size, "loaded xcursor theme");
-                images
+                (Some(theme), images)
             }
             Ok(_) => {
                 warn!(theme = name, "xcursor theme has no images, using the fallback cursor");
-                vec![fallback_image()]
+                (None, vec![fallback_image()])
             }
             Err(err) => {
                 warn!(theme = name, "unable to load xcursor theme ({err}), using the fallback cursor");
-                vec![fallback_image()]
+                (None, vec![fallback_image()])
             }
         };
 
-        Self::from_images(&images, size)
+        let mut cursor = Self::from_images(&images, size);
+        cursor.theme = theme;
+        cursor.theme_name = name;
+        cursor
     }
 
     /// Creates a cursor from the built-in arrow only (used by tests and as a last resort).
@@ -118,16 +142,56 @@ impl Cursor {
 
     fn from_images(images: &[Image], size: u32) -> Cursor {
         let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
-        let frames = images
+        let frames: Vec<CursorFrame> = images
             .iter()
             .enumerate()
             .map(|(index, image)| frame_from_image(image, index, generation))
             .collect();
+        let next_index = frames.len();
         Cursor {
-            frames,
+            theme: None,
+            theme_name: "default".into(),
+            default: Shape { frames },
+            shapes: RefCell::new(HashMap::new()),
+            next_index: RefCell::new(next_index),
             size,
             generation,
         }
+    }
+
+    /// Runs `f` on the shape for `icon`, loading it from the theme on first use; the default
+    /// arrow stands in for shapes the theme does not have.
+    fn with_shape<T>(&self, icon: CursorIcon, f: impl FnOnce(&Shape) -> T) -> T {
+        if icon == CursorIcon::Default {
+            return f(&self.default);
+        }
+        let mut shapes = self.shapes.borrow_mut();
+        let shape = shapes.entry(icon).or_insert_with(|| {
+            let theme = self.theme.as_ref()?;
+            let mut names = vec![icon.name()];
+            names.extend_from_slice(icon.alt_names());
+            match load_shape_images(theme, &names) {
+                Ok(images) if !images.is_empty() => {
+                    let mut next_index = self.next_index.borrow_mut();
+                    let frames = images
+                        .iter()
+                        .map(|image| {
+                            let index = *next_index;
+                            *next_index += 1;
+                            frame_from_image(image, index, self.generation)
+                        })
+                        .collect();
+                    debug!(theme = self.theme_name, icon = icon.name(), "loaded cursor shape");
+                    Some(Shape { frames })
+                }
+                Ok(_) => None,
+                Err(err) => {
+                    debug!(theme = self.theme_name, icon = icon.name(), "no cursor shape ({err}), using the arrow");
+                    None
+                }
+            }
+        });
+        f(shape.as_ref().unwrap_or(&self.default))
     }
 
     /// The nominal size requested through `XCURSOR_SIZE` (or the configuration).
@@ -141,22 +205,31 @@ impl Cursor {
         self.generation
     }
 
-    /// Picks the frame to show at `time` for an output scale factor of `scale`.
-    pub fn frame(&self, scale: u32, time: Duration) -> &CursorFrame {
-        let (index, _) = self.frame_index(scale, time);
-        &self.frames[index]
+    /// Picks the default arrow's frame to show at `time` for an output scale factor of `scale`.
+    pub fn frame(&self, scale: u32, time: Duration) -> CursorFrame {
+        self.icon(CursorIcon::Default, scale, time)
     }
 
-    /// Time until the frame shown at `time` is replaced by the next animation frame, or `None`
-    /// for a static cursor.
-    pub fn next_frame_delay(&self, scale: u32, time: Duration) -> Option<Duration> {
-        let (_, remaining) = self.frame_index(scale, time);
-        remaining
+    /// Picks the frame of `icon` to show at `time` for an output scale factor of `scale`
+    /// (the default arrow when the theme lacks the shape).
+    pub fn icon(&self, icon: CursorIcon, scale: u32, time: Duration) -> CursorFrame {
+        self.with_shape(icon, |shape| {
+            let (index, _) = shape.frame_index(self.size, scale, time);
+            shape.frames[index].clone()
+        })
     }
 
+    /// Time until the frame of `icon` shown at `time` is replaced by the next animation frame,
+    /// or `None` for a static cursor.
+    pub fn next_frame_delay(&self, icon: CursorIcon, scale: u32, time: Duration) -> Option<Duration> {
+        self.with_shape(icon, |shape| shape.frame_index(self.size, scale, time).1)
+    }
+}
+
+impl Shape {
     /// Returns the index of the frame for `time` and the remaining display time of that frame.
-    fn frame_index(&self, scale: u32, time: Duration) -> (usize, Option<Duration>) {
-        let wanted = self.size.saturating_mul(scale.max(1));
+    fn frame_index(&self, size: u32, scale: u32, time: Duration) -> (usize, Option<Duration>) {
+        let wanted = size.saturating_mul(scale.max(1));
         let candidates = self.nearest_frames(wanted);
         let total: u64 = candidates.iter().map(|&i| self.frames[i].delay.as_millis() as u64).sum();
         if total == 0 || candidates.len() < 2 {
@@ -198,17 +271,20 @@ impl Cursor {
 
 #[derive(Debug, thiserror::Error)]
 enum ThemeError {
-    #[error("the theme has no `default` cursor")]
-    NoDefaultCursor,
+    #[error("the theme has no cursor named {0:?}")]
+    NoSuchCursor(String),
     #[error("cannot read the cursor file: {0}")]
     Io(#[from] std::io::Error),
     #[error("the cursor file is not a valid Xcursor file")]
     Parse,
 }
 
-fn load_theme_images(name: &str) -> Result<Vec<Image>, ThemeError> {
-    let theme = CursorTheme::load(name);
-    let path = theme.load_icon("default").ok_or(ThemeError::NoDefaultCursor)?;
+/// Loads the images of the first of `names` the theme has.
+fn load_shape_images(theme: &CursorTheme, names: &[&str]) -> Result<Vec<Image>, ThemeError> {
+    let path = names
+        .iter()
+        .find_map(|name| theme.load_icon(name))
+        .ok_or_else(|| ThemeError::NoSuchCursor(names.join("/")))?;
     let data = std::fs::read(path)?;
     let images = parse_xcursor(&data).ok_or(ThemeError::Parse)?;
     // Only keep images whose pixel payload is consistent with their size.
@@ -334,7 +410,11 @@ mod tests {
         assert_eq!(frame.index, 0);
         assert_eq!(frame.generation, cursor.generation());
         assert_eq!(frame.pixels.len(), 24 * 24 * 4);
-        assert!(cursor.next_frame_delay(1, Duration::from_secs(5)).is_none());
+        assert!(cursor.next_frame_delay(CursorIcon::Default, 1, Duration::from_secs(5)).is_none());
+        // Without a theme every shape is the arrow.
+        let resize = cursor.icon(CursorIcon::EwResize, 1, Duration::ZERO);
+        assert_eq!(resize.index, 0);
+        assert_eq!(resize.pixels, frame.pixels);
     }
 
     #[test]
@@ -351,10 +431,12 @@ mod tests {
         let mut second = fallback_image();
         second.delay = 50;
         let cursor = Cursor::from_images(&[first, second], DEFAULT_SIZE);
-        assert_eq!(cursor.frames[1].index, 1);
-        assert_eq!(cursor.frame_index(1, Duration::from_millis(0)), (0, Some(Duration::from_millis(100))));
-        assert_eq!(cursor.frame_index(1, Duration::from_millis(120)), (1, Some(Duration::from_millis(30))));
+        let shape = &cursor.default;
+        assert_eq!(shape.frames[1].index, 1);
+        assert_eq!(shape.frame_index(DEFAULT_SIZE, 1, Duration::from_millis(0)), (0, Some(Duration::from_millis(100))));
+        assert_eq!(shape.frame_index(DEFAULT_SIZE, 1, Duration::from_millis(120)), (1, Some(Duration::from_millis(30))));
         // The animation wraps around after 150 ms.
-        assert_eq!(cursor.frame_index(1, Duration::from_millis(160)), (0, Some(Duration::from_millis(90))));
+        assert_eq!(shape.frame_index(DEFAULT_SIZE, 1, Duration::from_millis(160)), (0, Some(Duration::from_millis(90))));
+        assert_eq!(cursor.frame(1, Duration::from_millis(120)).index, 1);
     }
 }

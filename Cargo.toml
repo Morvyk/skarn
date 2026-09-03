@@ -30,10 +30,33 @@ toml = "1"
 inotify = "0.11"
 tracing-journald = "0.3"
 tracing-appender = "0.2"
+# Window decorations: text shaping/rasterisation, icon theme lookup, PNG and SVG decoding.
+cosmic-text = "0.15"
+freedesktop-icons = "0.4"
+png = "0.18"
+resvg = { version = "0.47", default-features = false }
 
+# Release: full optimisation. `debug = 1` keeps line tables for readable backtraces (no
+# runtime cost); `target-cpu=native` lives in .cargo/config.toml.
 [profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
 debug = 1
-lto = "thin"
+incremental = false
+
+# Dependencies used by the CPU paths (text rasterisation, icon decoding) also get full
+# optimisation in dev builds so a debug compositor stays usable.
+[profile.dev.package.cosmic-text]
+opt-level = 3
+[profile.dev.package.swash]
+opt-level = 3
+[profile.dev.package.resvg]
+opt-level = 3
+[profile.dev.package.tiny-skia]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
 
 [profile.dev]
 opt-level = 1

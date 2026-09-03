@@ -8,6 +8,13 @@
 //! (`XF86Switch_VT_1..12`, produced by xkb for `Ctrl+Alt+F1..F12`) are always handled.
 //! Intercepted key presses remember their key code so the matching release is swallowed too
 //! and clients never see half a chord.
+//!
+//! Pointer events over window decorations never reach a client: motion updates the hovered
+//! button and the cursor shape (resize arrows over borders), a left press on the titlebar
+//! starts a move grab (a double click toggles maximize), on a border a resize grab, and a
+//! button activates on release over it ([`Skarn::pointer_decoration_press`] and friends).
+
+use std::time::{Duration, Instant};
 
 use smithay::{
     backend::{
@@ -17,18 +24,42 @@ use smithay::{
         },
         session::Session,
     },
+    desktop::Window,
     input::{
         keyboard::{keysyms, FilterResult, Keysym, KeysymHandle, ModifiersState},
-        pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent},
+        pointer::{AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, GrabStartData, MotionEvent, RelativeMotionEvent},
     },
     utils::{Logical, Point, Serial, SERIAL_COUNTER},
 };
-use tracing::{error, info, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::{
     config::{Action, Keybind, NamedAction},
+    decor::{with_decoration, Button, DecorationHit},
+    shell::ResizeEdge,
     state::{KeyboardFocusTarget, Skarn},
 };
+
+/// The Linux input code of the left mouse button.
+const BTN_LEFT: u32 = 0x110;
+
+/// Two titlebar clicks closer than this toggle maximize.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// The cursor shape for dragging `edges`.
+fn resize_cursor(edges: ResizeEdge) -> CursorIcon {
+    match edges {
+        ResizeEdge::TOP => CursorIcon::NResize,
+        ResizeEdge::BOTTOM => CursorIcon::SResize,
+        ResizeEdge::LEFT => CursorIcon::WResize,
+        ResizeEdge::RIGHT => CursorIcon::EResize,
+        ResizeEdge::TOP_LEFT => CursorIcon::NwResize,
+        ResizeEdge::TOP_RIGHT => CursorIcon::NeResize,
+        ResizeEdge::BOTTOM_LEFT => CursorIcon::SwResize,
+        ResizeEdge::BOTTOM_RIGHT => CursorIcon::SeResize,
+        _ => CursorIcon::Default,
+    }
+}
 
 /// What a key press asks the compositor to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -131,12 +162,37 @@ impl Skarn {
                 info!("config reload requested by key binding");
                 self.reload_config();
             }
+            Action::Named(NamedAction::ToggleMaximize) => {
+                if let Some(window) = self.focused_window() {
+                    self.toggle_maximize(&window);
+                }
+            }
+            Action::Named(NamedAction::ToggleFullscreen) => {
+                if let Some(window) = self.focused_window() {
+                    self.toggle_fullscreen(&window);
+                }
+            }
+            Action::Named(NamedAction::MinimizeWindow) => {
+                if let Some(window) = self.focused_window() {
+                    self.minimize_window(&window);
+                }
+            }
+            Action::Named(NamedAction::CycleWindow) => self.cycle_window(),
+            Action::Named(NamedAction::RestoreWindow) => self.restore_last_minimized(),
             Action::Spawn(action) => self.spawn(&action.spawn),
             Action::Vt(action) => self.switch_vt(action.vt),
             Action::ToggleHdr(action) => {
                 info!(output = action.toggle_hdr, "hdr toggle requested by key binding");
                 self.toggle_hdr(&action.toggle_hdr);
             }
+        }
+    }
+
+    /// The window holding the keyboard focus (a popup counts for its parent window).
+    pub fn focused_window(&self) -> Option<Window> {
+        match self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus())? {
+            KeyboardFocusTarget::Window(window) => Some(window),
+            KeyboardFocusTarget::Popup(popup) => self.window_for_surface_tree(popup.wl_surface()),
         }
     }
 
@@ -183,6 +239,7 @@ impl Skarn {
         location += event.delta();
         location = self.clamp_to_outputs(location);
         let under = self.surface_under(location);
+        let over_surface = under.is_some();
         pointer.motion(
             self,
             under,
@@ -193,6 +250,7 @@ impl Skarn {
             },
         );
         pointer.frame(self);
+        self.update_decoration_hover(location, over_surface);
         self.schedule_repaint_all();
     }
 
@@ -218,6 +276,7 @@ impl Skarn {
 
         let pointer = self.pointer.clone();
         let under = self.surface_under(location);
+        let over_surface = under.is_some();
         pointer.motion(
             self,
             under,
@@ -228,6 +287,126 @@ impl Skarn {
             },
         );
         pointer.frame(self);
+        self.update_decoration_hover(location, over_surface);
+        self.schedule_repaint_all();
+    }
+
+    /// Tracks which decoration part is under the pointer at `location`: the hovered button
+    /// (highlight) and the cursor shape (resize arrows over borders, the arrow elsewhere).
+    /// `over_surface` says a client surface has the pointer, in which case the client owns
+    /// the cursor and no decoration is hovered.
+    pub fn update_decoration_hover(&mut self, location: Point<f64, Logical>, over_surface: bool) {
+        if self.pointer.is_grabbed() {
+            // A move/resize grab keeps its cursor shape until it ends (the release re-evaluates).
+            return;
+        }
+        let hit = if over_surface { None } else { self.decoration_under(location) };
+        let previous = self.decoration_hover.take();
+        let changed = match (&previous, &hit) {
+            (Some((a, x)), Some((b, y))) => a != b || x != y,
+            (None, None) => false,
+            _ => true,
+        };
+        if !changed {
+            self.decoration_hover = hit;
+            return;
+        }
+        if let Some((window, _)) = previous.as_ref() {
+            with_decoration(window, |deco| deco.hover = None);
+        }
+        let mut icon = CursorIcon::Default;
+        if let Some((window, hit)) = hit.as_ref() {
+            match hit {
+                DecorationHit::Button(button) => with_decoration(window, |deco| deco.hover = Some(*button)),
+                DecorationHit::Resize(edges) => icon = resize_cursor(*edges),
+                DecorationHit::Titlebar => {}
+            }
+        }
+        // Over a decoration the compositor owns the cursor shape; when the pointer leaves it
+        // for the background the arrow comes back, and a client entered afterwards sets its
+        // own (Smithay resets to the default arrow when the focus leaves a surface).
+        if hit.is_some() || (previous.is_some() && !over_surface) {
+            self.cursor_status = CursorImageStatus::Named(icon);
+        }
+        self.decoration_hover = hit;
+    }
+
+    /// A left press on a decoration: focuses the window and starts what the part does (move
+    /// grab, resize grab, button press, double-click maximize). Returns `true` if the press
+    /// was consumed.
+    fn pointer_decoration_press(&mut self, location: Point<f64, Logical>, serial: Serial) -> bool {
+        if self.pointer.is_grabbed() {
+            return false;
+        }
+        let Some((window, hit)) = self.decoration_under(location) else {
+            return false;
+        };
+        self.focus_window(&window, serial);
+        let start_data = GrabStartData {
+            focus: None,
+            button: BTN_LEFT,
+            location,
+        };
+        match hit {
+            DecorationHit::Titlebar => {
+                let now = Instant::now();
+                let double = self
+                    .last_titlebar_click
+                    .take()
+                    .map(|(last, at)| last == window && now.duration_since(at) < DOUBLE_CLICK)
+                    .unwrap_or(false);
+                if double {
+                    debug!("titlebar double click: toggling maximize");
+                    self.toggle_maximize(&window);
+                } else {
+                    self.last_titlebar_click = Some((window.clone(), now));
+                    self.begin_move(&window, start_data, serial);
+                }
+            }
+            DecorationHit::Resize(edges) => {
+                self.last_titlebar_click = None;
+                self.begin_resize(&window, start_data, edges, serial);
+            }
+            DecorationHit::Button(button) => {
+                self.last_titlebar_click = None;
+                with_decoration(&window, |deco| deco.pressed = Some(button));
+            }
+        }
+        self.schedule_repaint_all();
+        true
+    }
+
+    /// A left release: activates the pressed titlebar button if the pointer is still on it.
+    fn pointer_decoration_release(&mut self, location: Point<f64, Logical>) {
+        let pressed: Vec<(Window, Button)> = self
+            .space
+            .elements()
+            .filter_map(|window| with_decoration(window, |deco| deco.pressed.take()).map(|button| (window.clone(), button)))
+            .collect();
+        if pressed.is_empty() {
+            return;
+        }
+        let hit = if self.pointer.is_grabbed() {
+            None
+        } else {
+            self.decoration_under(location)
+        };
+        for (window, button) in pressed {
+            let released_over = matches!(&hit, Some((hit_window, DecorationHit::Button(hit_button))) if *hit_window == window && *hit_button == button);
+            if !released_over {
+                continue;
+            }
+            match button {
+                Button::Minimize => self.minimize_window(&window),
+                Button::Maximize => self.toggle_maximize(&window),
+                Button::Close => {
+                    if let Some(toplevel) = window.toplevel() {
+                        info!("close button: asking the window to close");
+                        toplevel.send_close();
+                    }
+                }
+            }
+        }
         self.schedule_repaint_all();
     }
 
@@ -235,8 +414,13 @@ impl Skarn {
         let serial = SERIAL_COUNTER.next_serial();
         let button = event.button_code();
         let state = event.state();
+        let location = self.pointer.current_location();
         if state == ButtonState::Pressed {
-            self.update_keyboard_focus(self.pointer.current_location(), serial);
+            self.update_keyboard_focus(location, serial);
+            if button == BTN_LEFT && self.pointer_decoration_press(location, serial) {
+                // The decoration consumed the press; the pointer has no focus there, so the
+                // event below reaches no client but keeps Smithay's button state consistent.
+            }
         }
         let pointer = self.pointer.clone();
         pointer.button(
@@ -249,6 +433,10 @@ impl Skarn {
             },
         );
         pointer.frame(self);
+        if state == ButtonState::Released && button == BTN_LEFT {
+            self.pointer_decoration_release(location);
+            self.update_decoration_hover(location, self.surface_under(location).is_some());
+        }
     }
 
     /// Focuses and raises the window under `location` (or clears the focus when clicking the
@@ -269,7 +457,9 @@ impl Skarn {
             .output_under(location)
             .next()
             .and_then(crate::shell::fullscreen_window);
-        let window = fullscreen.or_else(|| self.space.element_under(location).map(|(window, _)| window.clone()));
+        let window = fullscreen
+            .or_else(|| self.space.element_under(location).map(|(window, _)| window.clone()))
+            .or_else(|| self.decoration_under(location).map(|(window, _)| window));
 
         match window {
             Some(window) => self.focus_window(&window, serial),

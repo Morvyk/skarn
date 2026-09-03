@@ -42,6 +42,8 @@ pub struct Config {
     pub outputs: BTreeMap<String, OutputConfig>,
     /// Key bindings: `"Super+Return" = { spawn = "kitty" }`, `"Super+Shift+E" = "exit"`.
     pub binds: BTreeMap<String, Action>,
+    /// Titlebar and border appearance.
+    pub decorations: crate::decor::DecorationsConfig,
 }
 
 /// `[general]`.
@@ -193,6 +195,16 @@ pub enum NamedAction {
     Exit,
     CloseWindow,
     ReloadConfig,
+    /// Maximize the focused window, or restore it when it is maximized.
+    ToggleMaximize,
+    /// Make the focused window fullscreen on its output, or restore it.
+    ToggleFullscreen,
+    /// Hide the focused window (restore it with `cycle-window` or `restore-window`).
+    MinimizeWindow,
+    /// Focus the least recently used window (minimized ones first), raising it.
+    CycleWindow,
+    /// Restore the most recently minimized window.
+    RestoreWindow,
 }
 
 /// A command line: a single string is run through `sh -c`, a list is exec'd directly.
@@ -634,7 +646,7 @@ mod tests {
     #[test]
     fn parses_example_config_shapes() {
         let config = parse(
-            r#"
+            r##"
 [general]
 cursor_theme = "Adwaita"
 cursor_size = 32
@@ -656,9 +668,22 @@ position = [0, 0]
 "Super+H" = { toggle-hdr = "*" }
 "Super+Shift+R" = "reload-config"
 "Super+F3" = { vt = 3 }
-"#,
+"Super+M" = "toggle-maximize"
+"Super+Tab" = "cycle-window"
+
+[decorations]
+titlebar_height = 28
+active_background = "#123456"
+button_hover = "#ffffff40"
+"##,
         )
         .unwrap();
+        assert_eq!(config.binds["Super+M"], Action::Named(NamedAction::ToggleMaximize));
+        assert_eq!(config.binds["Super+Tab"], Action::Named(NamedAction::CycleWindow));
+        assert_eq!(config.decorations.titlebar_height, 28);
+        assert_eq!(config.decorations.active_background, crate::decor::Rgba::rgb(0x12, 0x34, 0x56));
+        assert_eq!(config.decorations.button_hover, crate::decor::Rgba::rgba(255, 255, 255, 0x40));
+        assert_eq!(config.decorations.border_width, 4);
         assert_eq!(config.general.cursor_theme.as_deref(), Some("Adwaita"));
         assert_eq!(config.general.cursor_size, Some(32));
         assert_eq!(config.general.repeat_delay, 300);
@@ -680,7 +705,9 @@ position = [0, 0]
         assert_eq!(config.binds["Super+F3"], Action::vt(3));
 
         let binds = compile_binds(&config);
-        assert_eq!(binds.len(), 7);
+        assert_eq!(binds.len(), 9);
+        assert!(parse("[decorations]\nactive_background = \"red\"\n").is_err());
+        assert!(parse("[decorations]\nnope = 1\n").is_err());
     }
 
     #[test]

@@ -12,15 +12,18 @@ Design priorities, in order:
 2. **Zero copy.** The compositor's own render target is a GBM-allocated scanout buffer imported into
    Vulkan as a colour attachment; the render fence is exported as a `sync_file` and handed to the atomic
    commit as `IN_FENCE_FD`, so the CPU never waits for the GPU.
-3. **CPU only when unavoidable.** The only pixel work on the CPU is uploading `wl_shm` buffers, and even
-   that is damage-tracked.
+3. **CPU only when unavoidable.** The pixel work on the CPU is uploading `wl_shm` buffers (damage
+   tracked) and rasterising the titlebar text, icons and button glyphs, which happens once per
+   change and is cached as a texture; every frame is composed on the GPU.
 
 Current state: the Vulkan renderer, direct scanout on primary/overlay/cursor planes, keyboard and
-pointer through Smithay, xdg-shell windows with server-side decorations, HDR output modes (FP16 PQ
-swapchain, `Colorspace`/`HDR_OUTPUT_METADATA`, `hdr = "auto"`), `wp_color_management_v1`, a
-live-reloaded config file (outputs, HDR, key bindings, cursor, keyboard) and logging to stderr,
-journald and a rotated file. See `docs/ARCHITECTURE.md` for the design, `docs/HDR.md` for the colour
-pipeline and `docs/apimaps/` for the verified Smithay 0.7 API notes the code follows.
+pointer through Smithay, xdg-shell windows with server-side decorations (titlebar with icon, title
+and minimize/maximize/close buttons, resize borders, minimize, `xdg_toplevel_icon_v1`), HDR output
+modes (FP16 PQ swapchain, `Colorspace`/`HDR_OUTPUT_METADATA`, `hdr = "auto"`),
+`wp_color_management_v1`, a live-reloaded config file (outputs, HDR, key bindings, decorations,
+cursor, keyboard) and logging to stderr, journald and a rotated file. See `docs/ARCHITECTURE.md`
+for the design, `docs/HDR.md` for the colour pipeline and `docs/apimaps/` for the verified Smithay
+0.7 API notes the code follows.
 
 ## Requirements
 
@@ -38,6 +41,10 @@ pipeline and `docs/apimaps/` for the verified Smithay 0.7 API notes the code fol
 ```sh
 cargo build --release
 ```
+
+The release profile is tuned for this machine: `opt-level = 3`, fat LTO, one codegen unit and
+`-C target-cpu=native` (from `.cargo/config.toml`, so the binary is not portable to older CPUs;
+delete that file for a generic build). Line tables are kept for readable backtraces.
 
 ## Running
 
@@ -59,6 +66,29 @@ v120 information. Cursor images come from the Xcursor theme (`[general] cursor_t
 in the config, else `XCURSOR_THEME`/`XCURSOR_SIZE`) or a built-in arrow, and go to the hardware
 cursor plane.
 
+## Window management
+
+Every window gets a server-side frame: a titlebar with the application icon on the left, the
+title in the centre and minimize, maximize and close buttons on the right, plus a thin border.
+
+* Drag the titlebar to move the window; double-click it to maximize or restore. Drag a border or
+  corner to resize (the cursor shows the direction).
+* Maximized windows fill their output minus the titlebar and lose the border; fullscreen windows
+  (`toggle-fullscreen` or the client's request) have no frame and are scanned out directly.
+* Minimized windows leave the screen (and are told they are suspended, so they stop rendering).
+  Bring them back with `cycle-window` or `restore-window`; `cycle-window` also walks through the
+  visible windows in least-recently-used order, like Alt+Tab without a switcher.
+* The icon comes from `xdg_toplevel_icon_v1` (a themed name, or pixel buffers the client
+  provides), else from the `Icon=` of the `.desktop` file matching the window's app id (looked
+  up by file name, `StartupWMClass` and the last segment of reverse-DNS ids), resolved through
+  the icon theme (`[decorations] icon_theme`, the GNOME setting or `hicolor`); PNG and SVG icons
+  are supported.
+* The title is shaped and rasterised with cosmic-text (fontconfig fonts, font fallback, emoji)
+  when it changes and cached; long titles are shortened with an ellipsis. Colours, sizes, the
+  font and the icon theme are in `[decorations]` and reload live.
+
+Clients asking for client-side decorations are told to use server-side ones.
+
 ## Configuration
 
 Skarn reads `$XDG_CONFIG_HOME/skarn/config.toml` (usually `~/.config/skarn/config.toml`). The file is
@@ -79,6 +109,7 @@ The tables, briefly (see the example file for details):
 | `[general]` | `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `startup` (commands run once through `sh -c`) |
 | `[outputs."DP-1"]` (or `"*"` for defaults) | `enabled`, `mode` (`"3840x2160@144"`), `position`, `scale`, `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` |
 | `[binds]` | `"Chord" = action` entries, see below |
+| `[decorations]` | `titlebar_height` (30), `border_width` (4), `font`, `font_size` (13), `bold`, `icon_theme`, `active_background`, `active_text`, `inactive_background`, `inactive_text`, `button_hover`, `close_hover` (`"#rrggbb[aa]"`) |
 
 ### Key bindings
 
@@ -99,6 +130,11 @@ two chords that match the same press resolve to the one that sorts first.
 "Super+Q" = "close-window"
 "Super+H" = { toggle-hdr = "*" }                     # "*" = output under the pointer
 "Super+Shift+R" = "reload-config"
+"Super+M" = "toggle-maximize"
+"Super+F" = "toggle-fullscreen"
+"Super+N" = "minimize-window"
+"Super+Shift+N" = "restore-window"
+"Super+Tab" = "cycle-window"
 "Super+F2" = { vt = 2 }
 ```
 
@@ -172,7 +208,9 @@ src/state.rs         Skarn state and all Wayland protocol handlers
 src/shell.rs         xdg-shell, decorations, grabs, window placement, focus
 src/input.rs         libinput -> seat dispatch, key binding actions
 src/config/          config file, key binding parsing, process spawning, inotify live reload
-src/cursor.rs        Xcursor loading, fallback arrow
+src/cursor.rs        Xcursor loading (arrow and resize shapes), fallback arrow
+src/decor/           titlebars and borders: layout, hit testing, text (cosmic-text), icons
+                     (xdg-toplevel-icon, .desktop files, icon themes, PNG/SVG), button glyphs
 src/backend/         libseat session, udev, DRM devices, outputs, frame scheduling, dma-buf feedback
 src/render/          Vulkan renderer (Smithay renderer traits), shaders live in shaders/
 docs/ARCHITECTURE.md Design contract between the modules
@@ -183,7 +221,8 @@ docs/apimaps/        Verified Smithay 0.7 API notes
 
 Done: the Vulkan renderer with direct scanout, xdg-shell, HDR (FP16/10-bit swapchains,
 `Colorspace`/`HDR_OUTPUT_METADATA`, `hdr = "auto"`), `wp_color_management_v1`, the live-reloaded
-config and logging.
+config and logging, server-side decorations (titlebar, buttons, borders, minimize,
+`xdg_toplevel_icon_v1`).
 
-Remaining: VRR, rounded corners, blur, transparency, borders, linear-light compositing (blending
-currently happens in the encoded space), multi-GPU.
+Remaining: VRR, rounded corners, blur, transparency, a window switcher, keyboard-driven window
+placement, linear-light compositing (blending currently happens in the encoded space), multi-GPU.

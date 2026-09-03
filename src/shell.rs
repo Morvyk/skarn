@@ -1,11 +1,13 @@
 //! xdg-shell: toplevel and popup handling, window placement, focus, move/resize grabs,
 //! maximize/fullscreen and server-side decorations.
 //!
-//! Windows are placed centred on the output under the pointer. Decorations are always
-//! server-side (`zxdg_toplevel_decoration_v1` requests for client-side decorations are
-//! answered with `ServerSide`; actual borders are drawn in a later milestone). A window that
-//! goes fullscreen is remembered on its output so the backend can render it alone and let the
-//! DRM compositor scan the client buffer out directly.
+//! Windows are placed centred (frame included) on the output under the pointer. Decorations
+//! are always server-side (`zxdg_toplevel_decoration_v1` requests for client-side decorations
+//! are answered with `ServerSide`) and drawn by [`crate::decor`]: maximized windows are sized
+//! to the output minus the titlebar, minimized windows leave the [`Space`] and wait in
+//! [`Skarn::minimized`] with their location. A window that goes fullscreen is remembered on
+//! its output so the backend can render it alone and let the DRM compositor scan the client
+//! buffer out directly.
 
 use std::cell::RefCell;
 
@@ -47,7 +49,10 @@ use smithay::{
 };
 use tracing::{debug, warn};
 
-use crate::state::{KeyboardFocusTarget, Skarn};
+use crate::{
+    decor::{client_size_for_frame, with_decoration, FrameLayout},
+    state::{KeyboardFocusTarget, MinimizedWindow, Skarn},
+};
 
 /// The Linux input code of the left mouse button.
 const BTN_LEFT: u32 = 0x110;
@@ -178,11 +183,22 @@ fn check_grab(seat: &Seat<Skarn>, surface: &WlSurface, serial: Serial) -> Option
     Some(start_data)
 }
 
-/// Interactive move started by `xdg_toplevel.move`.
+/// Interactive move started by `xdg_toplevel.move` or a titlebar drag.
 pub struct MoveSurfaceGrab {
     start_data: PointerGrabStartData<Skarn>,
     window: Window,
     initial_window_location: Point<i32, Logical>,
+}
+
+impl MoveSurfaceGrab {
+    /// A move of `window` whose geometry is at `initial_window_location` when the grab starts.
+    pub fn new(start_data: PointerGrabStartData<Skarn>, window: Window, initial_window_location: Point<i32, Logical>) -> Self {
+        MoveSurfaceGrab {
+            start_data,
+            window,
+            initial_window_location,
+        }
+    }
 }
 
 impl PointerGrab<Skarn> for MoveSurfaceGrab {
@@ -276,7 +292,8 @@ pub struct ResizeSurfaceGrab {
 }
 
 impl ResizeSurfaceGrab {
-    fn start(
+    /// Begins a resize of `window` (currently at `initial_rect`) from `edges`.
+    pub fn start(
         start_data: PointerGrabStartData<Skarn>,
         window: Window,
         edges: ResizeEdge,
@@ -439,17 +456,206 @@ impl Skarn {
             .cloned()
     }
 
-    /// Centres `window` on `area` (or the whole first output when `area` is `None`).
+    /// Centres `window` (its frame included) on `area` (or the whole first output when `area`
+    /// is `None`).
     fn centre_window(&mut self, window: &Window, area: Option<Rectangle<i32, Logical>>) {
         let area = area
             .or_else(|| self.placement_output().and_then(|o| self.space.output_geometry(&o)))
             .unwrap_or_else(|| Rectangle::from_size((800, 600).into()));
-        let size = window.geometry().size;
-        let location = Point::from((
-            area.loc.x + (area.size.w - size.w).max(0) / 2,
-            area.loc.y + (area.size.h - size.h).max(0) / 2,
+        let layout = FrameLayout::new(self.decorations.config(), window.geometry().size, false);
+        let frame = Point::from((
+            area.loc.x + (area.size.w - layout.size.w).max(0) / 2,
+            area.loc.y + (area.size.h - layout.size.h).max(0) / 2,
         ));
-        self.space.map_element(window.clone(), location, false);
+        self.space.map_element(window.clone(), frame + layout.client.loc, false);
+    }
+
+    /// The client size and location a maximized `window` gets: its output minus the titlebar.
+    fn maximized_geometry(&self, window: &Window, wl_output: Option<&wl_output::WlOutput>) -> Option<(Output, Rectangle<i32, Logical>)> {
+        let (output, geometry) = self.output_geometry_for_window(window, wl_output)?;
+        let layout = FrameLayout::new(self.decorations.config(), client_size_for_frame(self.decorations.config(), geometry.size, true), true);
+        Some((output, Rectangle::new(geometry.loc + layout.client.loc, layout.client.size)))
+    }
+
+    /// Re-sends the maximized size of `window` (after the titlebar height changed).
+    pub fn remaximize(&mut self, window: &Window) {
+        let Some(toplevel) = window.toplevel() else {
+            return;
+        };
+        if let Some((_, geometry)) = self.maximized_geometry(window, None) {
+            toplevel.with_pending_state(|state| {
+                state.size = Some(geometry.size);
+            });
+            self.space.map_element(window.clone(), geometry.loc, false);
+            if toplevel.is_initial_configure_sent() {
+                toplevel.send_pending_configure();
+            }
+        }
+    }
+
+    /// Maximizes `window` if it is not, restores it if it is.
+    pub fn toggle_maximize(&mut self, window: &Window) {
+        let Some(toplevel) = window.toplevel() else {
+            return;
+        };
+        if toplevel.current_state().states.contains(xdg_toplevel::State::Maximized) {
+            self.unmaximize_request(toplevel.clone());
+        } else {
+            self.maximize_request(toplevel.clone());
+        }
+    }
+
+    /// Makes `window` fullscreen on its output if it is not, restores it if it is.
+    pub fn toggle_fullscreen(&mut self, window: &Window) {
+        let Some(toplevel) = window.toplevel() else {
+            return;
+        };
+        if toplevel.current_state().states.contains(xdg_toplevel::State::Fullscreen) {
+            self.unfullscreen_request(toplevel.clone());
+        } else {
+            self.fullscreen_request(toplevel.clone(), None);
+        }
+    }
+
+    /// Hides `window`: it leaves the space (no frames, no input) and is told it is suspended;
+    /// the focus moves to the topmost remaining window.
+    pub fn minimize_window(&mut self, window: &Window) {
+        let Some(location) = self.space.element_location(window) else {
+            return;
+        };
+        let had_focus = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus())
+            .map(|focus| matches!(focus, KeyboardFocusTarget::Window(ref focused) if focused == window))
+            .unwrap_or(false);
+        if let Some(toplevel) = window.toplevel() {
+            if toplevel.current_state().states.contains(xdg_toplevel::State::Fullscreen) {
+                self.unfullscreen_request(toplevel.clone());
+            }
+            toplevel.with_pending_state(|state| {
+                state.states.set(xdg_toplevel::State::Suspended);
+                state.states.unset(xdg_toplevel::State::Activated);
+            });
+            if toplevel.is_initial_configure_sent() {
+                toplevel.send_pending_configure();
+            }
+        }
+        self.space.unmap_elem(window);
+        with_decoration(window, |deco| {
+            deco.hover = None;
+            deco.pressed = None;
+        });
+        self.minimized.push(MinimizedWindow {
+            window: window.clone(),
+            location,
+        });
+        debug!("window minimized");
+        if had_focus {
+            self.refocus_topmost(SERIAL_COUNTER.next_serial());
+        }
+        self.schedule_repaint_all();
+    }
+
+    /// Restores a minimized `window` at its old location and focuses it.
+    pub fn restore_window(&mut self, window: &Window) {
+        let Some(index) = self.minimized.iter().position(|minimized| &minimized.window == window) else {
+            return;
+        };
+        let minimized = self.minimized.remove(index);
+        if !window.alive() {
+            return;
+        }
+        if let Some(toplevel) = window.toplevel() {
+            toplevel.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Suspended);
+            });
+        }
+        self.space.map_element(window.clone(), minimized.location, true);
+        self.fixup_window_positions();
+        self.focus_window(window, SERIAL_COUNTER.next_serial());
+        debug!("window restored");
+    }
+
+    /// Restores the most recently minimized window.
+    pub fn restore_last_minimized(&mut self) {
+        if let Some(window) = self.minimized.last().map(|minimized| minimized.window.clone()) {
+            self.restore_window(&window);
+        }
+    }
+
+    /// Focuses the least recently used window: a minimized one first (restoring it), else the
+    /// bottom of the stack. Focusing raises it, so repeated calls cycle through all windows.
+    pub fn cycle_window(&mut self) {
+        if let Some(window) = self.minimized.first().map(|minimized| minimized.window.clone()) {
+            self.restore_window(&window);
+            return;
+        }
+        let Some(window) = self.space.elements().next().cloned() else {
+            return;
+        };
+        self.focus_window(&window, SERIAL_COUNTER.next_serial());
+    }
+
+    /// Starts an interactive move of `window` from a titlebar drag or `xdg_toplevel.move`.
+    /// A maximized window is restored first, under the pointer.
+    pub fn begin_move(&mut self, window: &Window, start_data: PointerGrabStartData<Skarn>, serial: Serial) {
+        let Some(toplevel) = window.toplevel() else {
+            return;
+        };
+        let pointer = self.pointer.clone();
+        let Some(mut initial_window_location) = self.space.element_location(window) else {
+            return;
+        };
+        if toplevel.current_state().states.contains(xdg_toplevel::State::Maximized) {
+            let saved = with_window_state(window, |state| state.saved_geometry.take());
+            toplevel.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Maximized);
+                state.size = saved.map(|rect| rect.size);
+            });
+            toplevel.send_configure();
+            // Keep the pointer on the titlebar: the restored frame is centred under it.
+            let location = pointer.current_location().to_i32_round::<i32>();
+            let width = saved.map(|rect| rect.size.w).unwrap_or(window.geometry().size.w);
+            let titlebar = self.decorations.config().titlebar_height;
+            initial_window_location = Point::from((location.x - width / 2, location.y + titlebar / 2));
+        }
+        let grab = MoveSurfaceGrab::new(start_data, window.clone(), initial_window_location);
+        pointer.set_grab(self, grab, serial, Focus::Clear);
+    }
+
+    /// Starts an interactive resize of `window` from `edges`.
+    pub fn begin_resize(&mut self, window: &Window, start_data: PointerGrabStartData<Skarn>, edges: ResizeEdge, serial: Serial) {
+        let pointer = self.pointer.clone();
+        let Some(location) = self.space.element_location(window) else {
+            return;
+        };
+        if let Some(toplevel) = window.toplevel() {
+            let states = toplevel.current_state().states;
+            if states.contains(xdg_toplevel::State::Maximized) || states.contains(xdg_toplevel::State::Fullscreen) {
+                return;
+            }
+        }
+        let initial_rect = Rectangle::new(location, window.geometry().size);
+        if let Some(grab) = ResizeSurfaceGrab::start(start_data, window.clone(), edges, initial_rect) {
+            pointer.set_grab(self, grab, serial, Focus::Clear);
+        }
+    }
+
+    /// Copies the toplevel's title into its decoration state.
+    fn refresh_window_title(&mut self, window: &Window) {
+        let Some(toplevel) = window.toplevel() else {
+            return;
+        };
+        let title = with_states(toplevel.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .and_then(|data| data.lock().ok())
+                .and_then(|data| data.title.clone())
+                .unwrap_or_default()
+        });
+        with_decoration(window, |deco| deco.title = title);
     }
 
     /// Re-places every window that is no longer on any output (after outputs changed).
@@ -554,8 +760,9 @@ impl XdgShellHandler for Skarn {
             .placement_output()
             .and_then(|output| self.space.output_geometry(&output));
         if let Some(area) = area {
+            let bounds = client_size_for_frame(self.decorations.config(), area.size, false);
             surface.with_pending_state(|state| {
-                state.bounds = Some(area.size);
+                state.bounds = Some(bounds);
             });
         }
         with_window_state(&window, |state| {
@@ -627,33 +834,10 @@ impl XdgShellHandler for Skarn {
         let Some(start_data) = check_grab(&seat, surface.wl_surface(), serial) else {
             return;
         };
-        let Some(pointer) = seat.get_pointer() else {
-            return;
-        };
         let Some(window) = self.window_for_surface(surface.wl_surface()) else {
             return;
         };
-        let Some(mut initial_window_location) = self.space.element_location(&window) else {
-            return;
-        };
-
-        // Dragging a maximized window restores it under the pointer first.
-        if surface.current_state().states.contains(xdg_toplevel::State::Maximized) {
-            surface.with_pending_state(|state| {
-                state.states.unset(xdg_toplevel::State::Maximized);
-                state.size = None;
-            });
-            surface.send_configure();
-            with_window_state(&window, |state| state.saved_geometry = None);
-            initial_window_location = pointer.current_location().to_i32_round();
-        }
-
-        let grab = MoveSurfaceGrab {
-            start_data,
-            window,
-            initial_window_location,
-        };
-        pointer.set_grab(self, grab, serial, Focus::Clear);
+        self.begin_move(&window, start_data, serial);
     }
 
     fn resize_request(
@@ -669,19 +853,10 @@ impl XdgShellHandler for Skarn {
         let Some(start_data) = check_grab(&seat, surface.wl_surface(), serial) else {
             return;
         };
-        let Some(pointer) = seat.get_pointer() else {
-            return;
-        };
         let Some(window) = self.window_for_surface(surface.wl_surface()) else {
             return;
         };
-        let Some(location) = self.space.element_location(&window) else {
-            return;
-        };
-        let initial_rect = Rectangle::new(location, window.geometry().size);
-        if let Some(grab) = ResizeSurfaceGrab::start(start_data, window, edges.into(), initial_rect) {
-            pointer.set_grab(self, grab, serial, Focus::Clear);
-        }
+        self.begin_resize(&window, start_data, edges.into(), serial);
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
@@ -691,7 +866,7 @@ impl XdgShellHandler for Skarn {
             .contains(xdg_toplevel::WmCapabilities::Maximize)
         {
             if let Some(window) = self.window_for_surface(surface.wl_surface()) {
-                if let Some((_, geometry)) = self.output_geometry_for_window(&window, None) {
+                if let Some((_, geometry)) = self.maximized_geometry(&window, None) {
                     self.save_geometry(&window);
                     surface.with_pending_state(|state| {
                         state.states.set(xdg_toplevel::State::Maximized);
@@ -795,11 +970,40 @@ impl XdgShellHandler for Skarn {
         self.schedule_repaint_all();
     }
 
-    fn minimize_request(&mut self, _surface: ToplevelSurface) {
-        // Minimizing is not supported; ignoring the request is allowed by the protocol.
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        if let Some(window) = self.window_for_surface(surface.wl_surface()) {
+            if self.space.elements().any(|mapped| *mapped == window) {
+                self.minimize_window(&window);
+            }
+        }
+    }
+
+    fn title_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(window) = self.window_for_surface(surface.wl_surface()) {
+            self.refresh_window_title(&window);
+            self.schedule_repaint_for_surface(surface.wl_surface());
+        }
+    }
+
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(window) = self.window_for_surface(surface.wl_surface()) {
+            with_decoration(&window, |deco| deco.icon_dirty = true);
+            self.refresh_window_icon(&window);
+            self.schedule_repaint_for_surface(surface.wl_surface());
+        }
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.minimized
+            .retain(|minimized| minimized.window.wl_surface().as_deref() != Some(surface.wl_surface()));
+        if self
+            .last_titlebar_click
+            .as_ref()
+            .map(|(window, _)| window.wl_surface().as_deref() == Some(surface.wl_surface()))
+            .unwrap_or(false)
+        {
+            self.last_titlebar_click = None;
+        }
         if let Some(window) = self.window_for_surface(surface.wl_surface()) {
             let had_focus = self
                 .seat
@@ -889,11 +1093,13 @@ pub fn handle_commit(state: &mut Skarn, surface: &WlSurface) {
             (place, focus)
         });
         if place {
+            state.refresh_window_title(&window);
             state.centre_window(&window, None);
         }
         if focus {
             state.focus_window(&window, SERIAL_COUNTER.next_serial());
         }
+        state.refresh_window_icon(&window);
 
         finish_resize(state, &window, surface);
         return;

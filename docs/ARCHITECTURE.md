@@ -284,6 +284,36 @@ PresentationState), FractionalScaleHandler, ViewporterState, XdgActivation is
 omitted for now. The `desktop::Space<Window>` holds toplevels; `PopupManager`
 holds popups.
 
+## Window decorations (src/decor)
+
+Decorations are server-side and drawn as ordinary render elements after each window's
+surfaces, front to back (`output_elements` in `backend/render_elements.rs` iterates the
+`Space` itself instead of `space_render_elements` so a window and its frame stay adjacent in
+z-order). The frame is `titlebar_height` above the client geometry and `border_width` on the
+other three sides; `FrameLayout` computes every rectangle in frame-local logical coordinates
+and `hit_test` maps a point to titlebar / button / resize edge. Maximized windows are sized to
+the output minus the titlebar; fullscreen windows have no frame (they keep the direct scanout
+path).
+
+Element types: `SolidColorRenderElement` for the bar, the borders and the button hover
+highlight (a `SolidColorBuffer` per part per window, so ids are stable and commit counters only
+move on change) and `MemoryRenderBufferRenderElement` for the title, the icon and the button
+glyphs. The CPU rasterises those textures only when their key changes: the title through
+cosmic-text (`decor/text.rs`, font system loaded on a thread at startup, glyph cache shared),
+the icon through `decor/icons.rs` (`xdg_toplevel_icon_v1` name or shm buffers, else the
+`.desktop` file's `Icon=`, decoded from PNG/SVG once per size) and the glyphs through the
+analytic stroke rasteriser in `decor/buttons.rs`. The GPU scales icons and glyphs into their
+slots, so one texture per source serves every size. All decoration elements are tagged sRGB
+SDR through `ColorManaged`, so HDR outputs convert them exactly like SDR windows.
+
+Input: `Skarn::decoration_under` walks the stack front to back, letting a client surface (or
+popup) above win over a frame below. Motion updates `decoration_hover` (button highlight,
+resize cursor from the Xcursor theme via `cursor.rs`), a left press focuses the window and
+starts a `MoveSurfaceGrab` / `ResizeSurfaceGrab` (shared with `xdg_toplevel.move/resize`) or
+records a pressed button that fires on release over the same button. Minimized windows are
+unmapped from the `Space`, parked in `Skarn::minimized` with their location and told they are
+`Suspended`; `cycle-window` restores them first, then walks the stack bottom-up.
+
 ## Input
 
 `LibinputInputBackend` events are dispatched in `input.rs`:

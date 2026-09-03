@@ -1,0 +1,922 @@
+//! Server-side window decorations: a titlebar with the application icon on the left, the
+//! title in the centre and minimize / maximize / close buttons on the right, plus a thin
+//! border that doubles as the resize handle.
+//!
+//! Layout: `LEFT: icon   CENTRE: title   RIGHT: minimize maximize close`.
+//!
+//! # What runs where
+//!
+//! Everything the GPU can do stays on the GPU: the bar background, the borders and the button
+//! hover highlight are [`SolidColorRenderElement`]s (no texture at all), and the icon, title
+//! and button glyphs are small textures drawn as [`MemoryRenderBufferRenderElement`]s. The CPU
+//! only rasterises those textures, and only when their inputs change:
+//!
+//! * the title text is shaped and rasterised by [`text::TextRenderer`] (cosmic-text) when the
+//!   title, the available width, the colour, the font or the output scale changes, and cached
+//!   per window ([`WindowDecoration::title`]);
+//! * the icon is decoded once per (source, size) by [`icons::IconLoader`] and cached per
+//!   window; the GPU scales it to the icon slot;
+//! * the button glyphs are drawn once per (button, size, colour) with [`buttons::render_button`]
+//!   and shared by all windows.
+//!
+//! The per-frame cost is assembling a dozen render elements per window, all damage tracked
+//! (stable ids, commit counters that only move when something changed).
+//!
+//! # Geometry
+//!
+//! A window's *client geometry* (what xdg-shell calls the window geometry) sits inside a
+//! *frame*: the titlebar of [`DecorationsConfig::titlebar_height`] logical pixels above it and
+//! [`DecorationsConfig::border_width`] on the left, right and bottom. Maximized windows keep
+//! the titlebar and lose the borders; fullscreen windows have no decoration at all. Every
+//! function in [`FrameLayout`] works in logical coordinates relative to the frame's top-left
+//! corner so the hit tests are unit-testable without a compositor.
+//!
+//! # Input
+//!
+//! [`crate::input`] asks [`crate::state::Skarn::decoration_under`] what the pointer is over:
+//! the titlebar (drag moves the window, double click toggles maximize), a button (hover
+//! highlight, click on release) or a resize edge (drag resizes, the cursor shows the matching
+//! resize arrow). Client surfaces always win over decorations of windows below them.
+//!
+//! # Colour
+//!
+//! Decorations are sRGB SDR content; on HDR outputs the shader converts them like any SDR
+//! window (see `docs/HDR.md`), so they look the same in both modes.
+
+pub mod buttons;
+pub mod icons;
+pub mod image;
+pub mod text;
+
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    sync::Arc,
+    thread::JoinHandle,
+    time::Instant,
+};
+
+use serde::Deserialize;
+use smithay::{
+    backend::renderer::element::{
+        memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+        solid::{SolidColorBuffer, SolidColorRenderElement},
+        Kind,
+    },
+    desktop::Window,
+    reexports::{
+        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_server::protocol::wl_buffer::WlBuffer,
+    },
+    utils::{Logical, Physical, Point, Rectangle, Scale, Size},
+    wayland::{
+        compositor::with_states,
+        shm::{with_buffer_contents, BufferData},
+        xdg_toplevel_icon::ToplevelIconCachedState,
+    },
+};
+use tracing::{debug, info, warn};
+
+use crate::{
+    backend::render_elements::{ColorManaged, SkarnRenderElement},
+    color::{ImageDescription, OutputColorState},
+    render::VulkanRenderer,
+    shell::ResizeEdge,
+    state::Skarn,
+};
+
+pub use buttons::Button;
+pub use image::{Image, Rgba};
+use icons::IconLoader;
+use text::{FontSpec, TextRenderer};
+
+/// `[decorations]` in the config file.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DecorationsConfig {
+    /// Height of the titlebar in logical pixels.
+    pub titlebar_height: i32,
+    /// Width of the left/right/bottom border in logical pixels (also the resize handle).
+    pub border_width: i32,
+    /// Font family of the title (`""`: the fontconfig `sans-serif` default).
+    pub font: String,
+    /// Font size of the title in logical pixels.
+    pub font_size: f32,
+    /// Whether the title is bold.
+    pub bold: bool,
+    /// Icon theme name (`""`: the GTK/GNOME setting, then `hicolor`).
+    pub icon_theme: String,
+    /// Titlebar and border colour of the focused window.
+    pub active_background: Rgba,
+    /// Titlebar and border colour of unfocused windows.
+    pub inactive_background: Rgba,
+    /// Title and button glyph colour of the focused window.
+    pub active_text: Rgba,
+    /// Title and button glyph colour of unfocused windows.
+    pub inactive_text: Rgba,
+    /// Highlight behind a hovered minimize/maximize button.
+    pub button_hover: Rgba,
+    /// Highlight behind a hovered close button.
+    pub close_hover: Rgba,
+}
+
+impl Default for DecorationsConfig {
+    fn default() -> Self {
+        DecorationsConfig {
+            titlebar_height: 30,
+            border_width: 4,
+            font: String::new(),
+            font_size: 13.0,
+            bold: false,
+            icon_theme: String::new(),
+            active_background: Rgba::rgb(0x2b, 0x2b, 0x31),
+            inactive_background: Rgba::rgb(0x1e, 0x1e, 0x22),
+            active_text: Rgba::rgb(0xec, 0xec, 0xee),
+            inactive_text: Rgba::rgb(0x8c, 0x8c, 0x94),
+            button_hover: Rgba::rgba(0xff, 0xff, 0xff, 0x28),
+            close_hover: Rgba::rgb(0xe0, 0x44, 0x3e),
+        }
+    }
+}
+
+impl DecorationsConfig {
+    /// The config with sane bounds applied (a negative or absurd value in the file must not
+    /// break layout maths).
+    fn sanitised(&self) -> DecorationsConfig {
+        DecorationsConfig {
+            titlebar_height: self.titlebar_height.clamp(12, 200),
+            border_width: self.border_width.clamp(0, 64),
+            font_size: if self.font_size.is_finite() { self.font_size.clamp(4.0, 96.0) } else { 13.0 },
+            ..self.clone()
+        }
+    }
+}
+
+/// What part of a decoration a point is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecorationHit {
+    /// The titlebar (not a button): drag to move, double click to maximize.
+    Titlebar,
+    /// One of the buttons.
+    Button(Button),
+    /// A border or corner: drag to resize.
+    Resize(ResizeEdge),
+}
+
+/// The logical layout of one window's frame, relative to the frame's top-left corner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameLayout {
+    /// Titlebar height.
+    pub titlebar_height: i32,
+    /// Border width (0 when maximized).
+    pub border: i32,
+    /// Size of the whole frame.
+    pub size: Size<i32, Logical>,
+    /// The client geometry inside the frame.
+    pub client: Rectangle<i32, Logical>,
+    /// The titlebar (full frame width, corners included).
+    pub titlebar: Rectangle<i32, Logical>,
+    /// Left, right and bottom borders (`None` when maximized).
+    pub borders: Option<[Rectangle<i32, Logical>; 3]>,
+    /// Minimize, maximize and close buttons, left to right.
+    pub buttons: [Rectangle<i32, Logical>; 3],
+    /// The icon slot.
+    pub icon: Rectangle<i32, Logical>,
+    /// The region the title may occupy (between the icon and the buttons).
+    pub title_area: Rectangle<i32, Logical>,
+}
+
+impl FrameLayout {
+    /// Lays out a frame around a client area of `client_size`.
+    pub fn new(config: &DecorationsConfig, client_size: Size<i32, Logical>, maximized: bool) -> FrameLayout {
+        let config = config.sanitised();
+        let h = config.titlebar_height;
+        let b = if maximized { 0 } else { config.border_width };
+        let client_size = Size::from((client_size.w.max(1), client_size.h.max(1)));
+        let width = client_size.w + 2 * b;
+        let height = client_size.h + h + b;
+        let client = Rectangle::new((b, h).into(), client_size);
+        let titlebar = Rectangle::new((0, 0).into(), (width, h).into());
+        let borders = (b > 0).then(|| {
+            [
+                Rectangle::new((0, h).into(), (b, client_size.h).into()),
+                Rectangle::new((b + client_size.w, h).into(), (b, client_size.h).into()),
+                Rectangle::new((0, h + client_size.h).into(), (width, b).into()),
+            ]
+        });
+        let button = Size::from((h, h));
+        let buttons = [
+            Rectangle::new((width - 3 * h, 0).into(), button),
+            Rectangle::new((width - 2 * h, 0).into(), button),
+            Rectangle::new((width - h, 0).into(), button),
+        ];
+        let pad = (h / 8).max(2);
+        let icon_size = (h - 2 * pad).max(1);
+        let icon = Rectangle::new((pad + 2, pad).into(), (icon_size, icon_size).into());
+        let title_x = icon.loc.x + icon.size.w + pad;
+        let title_end = width - 3 * h - pad;
+        let title_area = Rectangle::new((title_x, 0).into(), ((title_end - title_x).max(0), h).into());
+        FrameLayout {
+            titlebar_height: h,
+            border: b,
+            size: (width, height).into(),
+            client,
+            titlebar,
+            borders,
+            buttons,
+            icon,
+            title_area,
+        }
+    }
+
+    /// The button at `point`, if any.
+    pub fn button_at(&self, point: Point<f64, Logical>) -> Option<Button> {
+        Button::ALL
+            .iter()
+            .zip(self.buttons.iter())
+            .find(|(_, rect)| rect.to_f64().contains(point))
+            .map(|(button, _)| *button)
+    }
+
+    /// What `point` (relative to the frame origin) is on: `None` outside the frame and inside
+    /// the client area.
+    pub fn hit_test(&self, point: Point<f64, Logical>) -> Option<DecorationHit> {
+        let frame = Rectangle::from_size(self.size).to_f64();
+        if !frame.contains(point) || self.client.to_f64().contains(point) {
+            return None;
+        }
+        let (x, y) = (point.x, point.y);
+        let (w, h) = (self.size.w as f64, self.size.h as f64);
+        if self.border > 0 {
+            let b = self.border as f64;
+            let corner = (2.0 * b).max((self.titlebar_height as f64 / 2.0).min(16.0));
+            let left = x < corner;
+            let right = x >= w - corner;
+            let top = y < corner;
+            let bottom = y >= h - corner;
+            let edge = match (left, right, top, bottom) {
+                (true, _, true, _) => Some(ResizeEdge::TOP_LEFT),
+                (_, true, true, _) => Some(ResizeEdge::TOP_RIGHT),
+                (true, _, _, true) => Some(ResizeEdge::BOTTOM_LEFT),
+                (_, true, _, true) => Some(ResizeEdge::BOTTOM_RIGHT),
+                _ if x < b => Some(ResizeEdge::LEFT),
+                _ if x >= w - b => Some(ResizeEdge::RIGHT),
+                _ if y >= h - b => Some(ResizeEdge::BOTTOM),
+                _ if y < b => Some(ResizeEdge::TOP),
+                _ => None,
+            };
+            if let Some(edge) = edge {
+                return Some(DecorationHit::Resize(edge));
+            }
+        }
+        if let Some(button) = self.button_at(point) {
+            return Some(DecorationHit::Button(button));
+        }
+        if self.titlebar.to_f64().contains(point) {
+            return Some(DecorationHit::Titlebar);
+        }
+        // The rest of a border strip below the corner zones (already handled above when the
+        // border is non-zero); unreachable with borders, nothing without.
+        None
+    }
+}
+
+/// The frame rectangle (global logical coordinates) around a client geometry.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn frame_rect(config: &DecorationsConfig, client: Rectangle<i32, Logical>, maximized: bool) -> Rectangle<i32, Logical> {
+    let layout = FrameLayout::new(config, client.size, maximized);
+    Rectangle::new(client.loc - layout.client.loc, layout.size)
+}
+
+/// The size a client area must have so that its frame fills `frame_size`.
+pub fn client_size_for_frame(config: &DecorationsConfig, frame_size: Size<i32, Logical>, maximized: bool) -> Size<i32, Logical> {
+    let config = config.sanitised();
+    let b = if maximized { 0 } else { config.border_width };
+    Size::from(((frame_size.w - 2 * b).max(1), (frame_size.h - config.titlebar_height - b).max(1)))
+}
+
+/// Where a window's icon comes from, in order of preference.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IconSource {
+    /// Icon name set through `xdg_toplevel_icon_v1`.
+    pub name: Option<String>,
+    /// Pixel buffers set through `xdg_toplevel_icon_v1` (edge size in pixels, image).
+    pub buffers: Vec<(u32, Arc<Image>)>,
+    /// The toplevel's app id (looked up through its `.desktop` file).
+    pub app_id: String,
+}
+
+/// A rasterised title kept until its inputs change.
+struct CachedTitle {
+    key: (String, u32, Rgba, i32, u64),
+    buffer: MemoryRenderBuffer,
+    size: Size<i32, Logical>,
+}
+
+/// A decoded icon kept until its inputs change.
+struct CachedIcon {
+    key: (u64, u32, u64),
+    buffer: Option<MemoryRenderBuffer>,
+}
+
+/// Per-window decoration state, stored in the window's user data.
+pub struct WindowDecoration {
+    /// The button under the pointer.
+    pub hover: Option<Button>,
+    /// The button pressed with the left mouse button (activated on release over it).
+    pub pressed: Option<Button>,
+    /// The toplevel's title.
+    pub title: String,
+    /// Where the icon comes from.
+    pub icon_source: IconSource,
+    /// `xdg_toplevel_icon_v1` set a new icon; the next commit reads it.
+    pub icon_dirty: bool,
+    /// Incremented whenever [`WindowDecoration::icon_source`] changes (cache key).
+    icon_generation: u64,
+    bar: SolidColorBuffer,
+    left: SolidColorBuffer,
+    right: SolidColorBuffer,
+    bottom: SolidColorBuffer,
+    hover_background: SolidColorBuffer,
+    cached_title: Option<CachedTitle>,
+    cached_icon: Option<CachedIcon>,
+}
+
+impl Default for WindowDecoration {
+    fn default() -> Self {
+        let transparent = smithay::backend::renderer::Color32F::TRANSPARENT;
+        WindowDecoration {
+            hover: None,
+            pressed: None,
+            title: String::new(),
+            icon_source: IconSource::default(),
+            icon_dirty: true,
+            icon_generation: 0,
+            bar: SolidColorBuffer::new((1, 1), transparent),
+            left: SolidColorBuffer::new((1, 1), transparent),
+            right: SolidColorBuffer::new((1, 1), transparent),
+            bottom: SolidColorBuffer::new((1, 1), transparent),
+            hover_background: SolidColorBuffer::new((1, 1), transparent),
+            cached_title: None,
+            cached_icon: None,
+        }
+    }
+}
+
+impl WindowDecoration {
+    /// Replaces the icon source (no-op when unchanged).
+    pub fn set_icon_source(&mut self, source: IconSource) {
+        if self.icon_source != source {
+            self.icon_source = source;
+            self.icon_generation += 1;
+        }
+    }
+}
+
+type WindowDecorationCell = RefCell<WindowDecoration>;
+
+/// Runs `f` on the decoration state of `window` (created on first use).
+pub fn with_decoration<T>(window: &Window, f: impl FnOnce(&mut WindowDecoration) -> T) -> T {
+    window.user_data().insert_if_missing(WindowDecorationCell::default);
+    let cell = window
+        .user_data()
+        .get::<WindowDecorationCell>()
+        .expect("decoration state was inserted above");
+    f(&mut cell.borrow_mut())
+}
+
+/// The text renderer, loaded on a thread at startup because scanning the system fonts takes
+/// a while and nothing needs text before the first window appears.
+enum TextState {
+    Loading(JoinHandle<TextRenderer>),
+    Ready(Box<TextRenderer>),
+    Failed,
+}
+
+/// Compositor-wide decoration resources: the config, the text renderer, the icon loader and
+/// the shared button glyph cache.
+pub struct Decorations {
+    config: DecorationsConfig,
+    /// Bumped on every config change; part of every cache key.
+    generation: u64,
+    text: TextState,
+    icons: IconLoader,
+    glyphs: HashMap<(Button, bool, u32, Rgba), MemoryRenderBuffer>,
+}
+
+impl Decorations {
+    /// Creates the resources for `config` and starts loading the fonts in the background.
+    pub fn new(config: &DecorationsConfig) -> Decorations {
+        let config = config.sanitised();
+        let icons = IconLoader::new(theme_option(&config));
+        Decorations {
+            config,
+            generation: 1,
+            text: TextState::Loading(std::thread::spawn(TextRenderer::new)),
+            icons,
+            glyphs: HashMap::new(),
+        }
+    }
+
+    /// The active (sanitised) config.
+    pub fn config(&self) -> &DecorationsConfig {
+        &self.config
+    }
+
+    /// Applies a new config; returns whether anything changed (the caller repaints and
+    /// re-lays out maximized windows when the titlebar height changed).
+    pub fn set_config(&mut self, config: &DecorationsConfig) -> bool {
+        let config = config.sanitised();
+        if config == self.config {
+            return false;
+        }
+        if theme_option(&config) != theme_option(&self.config) {
+            self.icons = IconLoader::new(theme_option(&config));
+        } else {
+            self.icons.clear();
+        }
+        self.config = config;
+        self.generation += 1;
+        self.glyphs.clear();
+        true
+    }
+
+    /// The text renderer, waiting for the loader thread the first time.
+    fn text(&mut self) -> Option<&mut TextRenderer> {
+        if let TextState::Loading(_) = self.text {
+            let TextState::Loading(handle) = std::mem::replace(&mut self.text, TextState::Failed) else {
+                unreachable!()
+            };
+            let started = Instant::now();
+            match handle.join() {
+                Ok(renderer) => {
+                    debug!(waited_ms = started.elapsed().as_millis(), "text renderer ready");
+                    self.text = TextState::Ready(Box::new(renderer));
+                }
+                Err(_) => warn!("the font loader thread panicked; titles will not be drawn"),
+            }
+        }
+        match &mut self.text {
+            TextState::Ready(renderer) => Some(renderer),
+            _ => None,
+        }
+    }
+
+    fn font_spec(&self, int_scale: i32) -> FontSpec {
+        FontSpec {
+            family: (!self.config.font.trim().is_empty()).then(|| self.config.font.trim().to_owned()),
+            size_px: self.config.font_size * int_scale as f32,
+            bold: self.config.bold,
+        }
+    }
+
+    /// The glyph texture of `button` for a button slot of `size_px` pixels.
+    fn glyph(&mut self, button: Button, restore: bool, size_px: u32, color: Rgba) -> MemoryRenderBuffer {
+        let int_scale = (size_px / self.config.titlebar_height.max(1) as u32).max(1);
+        self.glyphs
+            .entry((button, restore, size_px, color))
+            .or_insert_with(|| {
+                let glyph = ((size_px as f32) * 0.34).round().max(4.0) as u32;
+                let stroke = (glyph as f32 / 9.0).max(1.0) * (int_scale as f32).sqrt();
+                buttons::render_button(button, restore, size_px, glyph, stroke, color).to_memory_buffer(int_scale as i32)
+            })
+            .clone()
+    }
+
+    /// The icon texture for `source` at `size_px`, decoded through the loader.
+    fn icon(&mut self, source: &IconSource, size_px: u32) -> Option<Arc<Image>> {
+        if let Some(name) = source.name.as_deref().filter(|name| !name.is_empty()) {
+            if let Some(image) = self.icons.load_named(name, size_px) {
+                return Some(image);
+            }
+        }
+        if !source.buffers.is_empty() {
+            let best = source
+                .buffers
+                .iter()
+                .filter(|(size, _)| *size >= size_px)
+                .min_by_key(|(size, _)| *size)
+                .or_else(|| source.buffers.iter().max_by_key(|(size, _)| *size));
+            if let Some((_, image)) = best {
+                return Some(image.clone());
+            }
+        }
+        if !source.app_id.is_empty() {
+            return self.icons.load_for_app_id(&source.app_id, size_px);
+        }
+        None
+    }
+
+    /// Builds the render elements of `window`'s decoration, front to back.
+    ///
+    /// `frame_origin` is the frame's top-left corner in global logical coordinates,
+    /// `output_origin` the output's; `scale` the output scale and `int_scale` its integer
+    /// scale (what textures are rasterised at).
+    #[allow(clippy::too_many_arguments)]
+    pub fn window_elements(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        window: &Window,
+        layout: &FrameLayout,
+        frame_origin: Point<i32, Logical>,
+        output_origin: Point<i32, Logical>,
+        scale: Scale<f64>,
+        int_scale: i32,
+        output_color: &OutputColorState,
+    ) -> Vec<SkarnRenderElement> {
+        let Some(toplevel) = window.toplevel() else {
+            return Vec::new();
+        };
+        let states = toplevel.current_state().states;
+        let active = states.contains(xdg_toplevel::State::Activated);
+        let maximized = states.contains(xdg_toplevel::State::Maximized);
+        let cfg = self.config.clone();
+        let (background, text_color) = if active {
+            (cfg.active_background, cfg.active_text)
+        } else {
+            (cfg.inactive_background, cfg.inactive_text)
+        };
+        let origin = frame_origin - output_origin;
+        let physical = |rect: Rectangle<i32, Logical>| -> Point<i32, Physical> {
+            (origin + rect.loc).to_physical_precise_round(scale)
+        };
+        let physical_f64 = |point: Point<f64, Logical>| -> Point<f64, Physical> {
+            (origin.to_f64() + point).to_physical(scale)
+        };
+        let solid = |buffer: &SolidColorBuffer, location: Point<i32, Physical>| -> SkarnRenderElement {
+            let element = SolidColorRenderElement::from_buffer(buffer, location, scale, 1.0, Kind::Unspecified);
+            SkarnRenderElement::Solid(ColorManaged::new(element, ImageDescription::SDR_SRGB, output_color))
+        };
+        let mut elements = Vec::with_capacity(12);
+
+        with_decoration(window, |deco| {
+            // Title (front-most so it is never covered by the bar).
+            let max_width_px = (layout.title_area.size.w.max(0) as u32) * int_scale as u32;
+            let title = deco.title.trim();
+            if !title.is_empty() && max_width_px > 0 {
+                let key = (title.to_owned(), max_width_px, text_color, int_scale, self.generation);
+                let stale = deco.cached_title.as_ref().map(|cached| cached.key != key).unwrap_or(true);
+                if stale {
+                    deco.cached_title = None;
+                    let spec = self.font_spec(int_scale);
+                    if let Some(image) = self.text().and_then(|text| text.render(title, &spec, max_width_px, text_color)) {
+                        let size = Size::from((
+                            (image.width as i32 + int_scale - 1) / int_scale,
+                            (image.height as i32 + int_scale - 1) / int_scale,
+                        ));
+                        deco.cached_title = Some(CachedTitle {
+                            key,
+                            buffer: image.to_memory_buffer(int_scale),
+                            size,
+                        });
+                    }
+                }
+                if let Some(cached) = deco.cached_title.as_ref() {
+                    let area = layout.title_area;
+                    let centred = (layout.size.w as f64 - cached.size.w as f64) / 2.0;
+                    let max_x = (area.loc.x + area.size.w - cached.size.w).max(area.loc.x) as f64;
+                    let x = centred.clamp(area.loc.x as f64, max_x).round();
+                    let y = ((layout.titlebar_height - cached.size.h) as f64 / 2.0).round();
+                    match MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        physical_f64((x, y).into()),
+                        &cached.buffer,
+                        None,
+                        None,
+                        Some(cached.size),
+                        Kind::Unspecified,
+                    ) {
+                        Ok(element) => elements.push(SkarnRenderElement::Texture(ColorManaged::new(
+                            element,
+                            ImageDescription::SDR_SRGB,
+                            output_color,
+                        ))),
+                        Err(err) => warn!("cannot draw the title: {err}"),
+                    }
+                }
+            }
+
+            // Icon.
+            let icon_px = (layout.icon.size.w * int_scale).max(1) as u32;
+            let icon_key = (deco.icon_generation, icon_px, self.generation);
+            let stale = deco.cached_icon.as_ref().map(|cached| cached.key != icon_key).unwrap_or(true);
+            if stale {
+                let buffer = self
+                    .icon(&deco.icon_source, icon_px)
+                    .filter(|image| !image.is_empty())
+                    .map(|image| image.to_memory_buffer(1));
+                deco.cached_icon = Some(CachedIcon { key: icon_key, buffer });
+            }
+            if let Some(buffer) = deco.cached_icon.as_ref().and_then(|cached| cached.buffer.as_ref()) {
+                match MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    physical_f64(layout.icon.loc.to_f64()),
+                    buffer,
+                    None,
+                    None,
+                    Some(layout.icon.size),
+                    Kind::Unspecified,
+                ) {
+                    Ok(element) => elements.push(SkarnRenderElement::Texture(ColorManaged::new(
+                        element,
+                        ImageDescription::SDR_SRGB,
+                        output_color,
+                    ))),
+                    Err(err) => warn!("cannot draw the window icon: {err}"),
+                }
+            }
+
+            // Button glyphs.
+            let button_px = (layout.titlebar_height * int_scale).max(1) as u32;
+            for (button, rect) in Button::ALL.iter().zip(layout.buttons.iter()) {
+                let glyph = self.glyph(*button, maximized && *button == Button::Maximize, button_px, text_color);
+                match MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    physical_f64(rect.loc.to_f64()),
+                    &glyph,
+                    None,
+                    None,
+                    Some(rect.size),
+                    Kind::Unspecified,
+                ) {
+                    Ok(element) => elements.push(SkarnRenderElement::Texture(ColorManaged::new(
+                        element,
+                        ImageDescription::SDR_SRGB,
+                        output_color,
+                    ))),
+                    Err(err) => warn!("cannot draw a titlebar button: {err}"),
+                }
+            }
+
+            // Hover highlight behind the hovered (or pressed) button.
+            if let Some(button) = deco.pressed.or(deco.hover) {
+                let index = Button::ALL.iter().position(|b| *b == button).unwrap_or(2);
+                let rect = layout.buttons[index];
+                let mut color = if button == Button::Close { cfg.close_hover } else { cfg.button_hover };
+                if deco.pressed == Some(button) && deco.hover == Some(button) {
+                    color = color.with_alpha(color.a.saturating_add(0x30));
+                }
+                deco.hover_background.update(rect.size, color.to_color32f());
+                elements.push(solid(&deco.hover_background, physical(rect)));
+            }
+
+            // Bar and borders.
+            deco.bar.update(layout.titlebar.size, background.to_color32f());
+            elements.push(solid(&deco.bar, physical(layout.titlebar)));
+            if let Some([left, right, bottom]) = layout.borders {
+                deco.left.update(left.size, background.to_color32f());
+                deco.right.update(right.size, background.to_color32f());
+                deco.bottom.update(bottom.size, background.to_color32f());
+                elements.push(solid(&deco.left, physical(left)));
+                elements.push(solid(&deco.right, physical(right)));
+                elements.push(solid(&deco.bottom, physical(bottom)));
+            }
+        });
+        elements
+    }
+}
+
+fn theme_option(config: &DecorationsConfig) -> Option<String> {
+    let theme = config.icon_theme.trim();
+    (!theme.is_empty()).then(|| theme.to_owned())
+}
+
+/// Copies a `wl_shm` icon buffer into an [`Image`] (premultiplied ARGB). Only the four 8-bit
+/// RGB formats the compositor advertises are accepted.
+pub fn image_from_shm(buffer: &WlBuffer) -> Option<Image> {
+    use smithay::reexports::wayland_server::protocol::wl_shm::Format;
+    let result = with_buffer_contents(buffer, |ptr, len, data: BufferData| {
+        let width = u32::try_from(data.width).ok()?;
+        let height = u32::try_from(data.height).ok()?;
+        let stride = usize::try_from(data.stride).ok()?;
+        let offset = usize::try_from(data.offset).ok()?;
+        if width == 0 || height == 0 || stride < width as usize * 4 {
+            return None;
+        }
+        let needed = offset.checked_add(stride.checked_mul(height as usize - 1)?)?.checked_add(width as usize * 4)?;
+        if needed > len {
+            return None;
+        }
+        // SAFETY: `ptr` points at `len` readable bytes for the duration of the closure (the
+        // shm pool is mapped) and every access below was bounds-checked against `len`.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let mut image = Image::new(width, height);
+        let row_len = width as usize * 4;
+        for y in 0..height as usize {
+            let src = &bytes[offset + y * stride..offset + y * stride + row_len];
+            let dst = &mut image.pixels[y * row_len..(y + 1) * row_len];
+            match data.format {
+                Format::Argb8888 => dst.copy_from_slice(src),
+                Format::Xrgb8888 => {
+                    dst.copy_from_slice(src);
+                    for pixel in dst.chunks_exact_mut(4) {
+                        pixel[3] = 255;
+                    }
+                }
+                Format::Abgr8888 | Format::Xbgr8888 => {
+                    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                        d[3] = if data.format == Format::Abgr8888 { s[3] } else { 255 };
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(image)
+    });
+    match result {
+        Ok(image) => image,
+        Err(err) => {
+            debug!("cannot read an icon buffer: {err}");
+            None
+        }
+    }
+}
+
+impl Skarn {
+    /// The frame rectangle (global logical coordinates) and layout of `window`, or `None` for
+    /// fullscreen and unmapped windows.
+    pub fn window_frame(&self, window: &Window) -> Option<(Rectangle<i32, Logical>, FrameLayout)> {
+        let toplevel = window.toplevel()?;
+        let states = toplevel.current_state().states;
+        if states.contains(xdg_toplevel::State::Fullscreen) {
+            return None;
+        }
+        let client = self.space.element_geometry(window)?;
+        let maximized = states.contains(xdg_toplevel::State::Maximized);
+        let layout = FrameLayout::new(self.decorations.config(), client.size, maximized);
+        Some((Rectangle::new(client.loc - layout.client.loc, layout.size), layout))
+    }
+
+    /// The decoration under `pos` (global logical coordinates), respecting stacking: a client
+    /// surface (including popups) of a window above wins over a decoration below it.
+    pub fn decoration_under(&self, pos: Point<f64, Logical>) -> Option<(Window, DecorationHit)> {
+        if let Some(output) = self.space.output_under(pos).next() {
+            if crate::shell::fullscreen_window(output).is_some() {
+                return None;
+            }
+        }
+        for window in self.space.elements().rev() {
+            if let (Some(bbox), Some(location)) = (self.space.element_bbox(window), self.space.element_location(window)) {
+                let render_location = location - window.geometry().loc;
+                if bbox.to_f64().contains(pos)
+                    && window
+                        .surface_under(pos - render_location.to_f64(), smithay::desktop::WindowSurfaceType::ALL)
+                        .is_some()
+                {
+                    return None;
+                }
+            }
+            let Some((frame, layout)) = self.window_frame(window) else {
+                continue;
+            };
+            if let Some(hit) = layout.hit_test(pos - frame.loc.to_f64()) {
+                return Some((window.clone(), hit));
+            }
+        }
+        None
+    }
+
+    /// Re-reads the `xdg_toplevel_icon_v1` state of `window` after a commit if it changed.
+    pub fn refresh_window_icon(&mut self, window: &Window) {
+        let Some(toplevel) = window.toplevel() else {
+            return;
+        };
+        let dirty = with_decoration(window, |deco| std::mem::take(&mut deco.icon_dirty));
+        if !dirty {
+            return;
+        }
+        let (name, buffers) = with_states(toplevel.wl_surface(), |states| {
+            let mut guard = states.cached_state.get::<ToplevelIconCachedState>();
+            let current = guard.current();
+            let name = current.icon_name().map(str::to_owned);
+            let buffers: Vec<(u32, Arc<Image>)> = current
+                .buffers()
+                .iter()
+                .filter_map(|(buffer, _scale)| {
+                    let image = image_from_shm(buffer)?;
+                    Some((image.width, Arc::new(image)))
+                })
+                .collect();
+            (name, buffers)
+        });
+        let app_id = with_states(toplevel.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                .and_then(|data| data.lock().ok())
+                .and_then(|data| data.app_id.clone())
+                .unwrap_or_default()
+        });
+        with_decoration(window, |deco| {
+            deco.set_icon_source(IconSource { name, buffers, app_id });
+        });
+    }
+
+    /// Applies `[decorations]` from a (re)loaded config.
+    pub fn apply_decorations_config(&mut self, config: &DecorationsConfig) {
+        if !self.decorations.set_config(config) {
+            return;
+        }
+        info!(
+            titlebar = self.decorations.config().titlebar_height,
+            border = self.decorations.config().border_width,
+            "decorations config applied"
+        );
+        // Maximized windows are sized to the output minus the titlebar: re-issue their size.
+        let maximized: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|window| {
+                window
+                    .toplevel()
+                    .map(|t| t.current_state().states.contains(xdg_toplevel::State::Maximized))
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        for window in maximized {
+            self.remaximize(&window);
+        }
+        self.schedule_repaint_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> DecorationsConfig {
+        DecorationsConfig::default()
+    }
+
+    #[test]
+    fn layout_frames_the_client_area() {
+        let layout = FrameLayout::new(&cfg(), (400, 300).into(), false);
+        assert_eq!(layout.size, Size::from((408, 334)));
+        assert_eq!(layout.client, Rectangle::new((4, 30).into(), (400, 300).into()));
+        assert_eq!(layout.titlebar.size, Size::from((408, 30)));
+        let [left, right, bottom] = layout.borders.unwrap();
+        assert_eq!(left, Rectangle::new((0, 30).into(), (4, 300).into()));
+        assert_eq!(right, Rectangle::new((404, 30).into(), (4, 300).into()));
+        assert_eq!(bottom, Rectangle::new((0, 330).into(), (408, 4).into()));
+        assert_eq!(layout.buttons[2], Rectangle::new((378, 0).into(), (30, 30).into()));
+        assert_eq!(layout.buttons[0].loc.x, 318);
+        assert!(layout.icon.loc.x > 0 && layout.icon.size.w < 30);
+        assert!(layout.title_area.loc.x > layout.icon.loc.x + layout.icon.size.w);
+        assert!(layout.title_area.loc.x + layout.title_area.size.w <= layout.buttons[0].loc.x);
+
+        let maximized = FrameLayout::new(&cfg(), (1920, 1050).into(), true);
+        assert_eq!(maximized.border, 0);
+        assert!(maximized.borders.is_none());
+        assert_eq!(maximized.size, Size::from((1920, 1080)));
+        assert_eq!(client_size_for_frame(&cfg(), (1920, 1080).into(), true), Size::from((1920, 1050)));
+        assert_eq!(client_size_for_frame(&cfg(), (408, 334).into(), false), Size::from((400, 300)));
+        assert_eq!(
+            frame_rect(&cfg(), Rectangle::new((100, 100).into(), (400, 300).into()), false),
+            Rectangle::new((96, 70).into(), (408, 334).into())
+        );
+    }
+
+    #[test]
+    fn hit_testing() {
+        let layout = FrameLayout::new(&cfg(), (400, 300).into(), false);
+        let hit = |x: f64, y: f64| layout.hit_test((x, y).into());
+        assert_eq!(hit(-1.0, 10.0), None);
+        assert_eq!(hit(200.0, 100.0), None, "inside the client area");
+        assert_eq!(hit(200.0, 15.0), Some(DecorationHit::Titlebar));
+        assert_eq!(hit(200.0, 1.0), Some(DecorationHit::Resize(ResizeEdge::TOP)));
+        assert_eq!(hit(1.0, 100.0), Some(DecorationHit::Resize(ResizeEdge::LEFT)));
+        assert_eq!(hit(406.0, 100.0), Some(DecorationHit::Resize(ResizeEdge::RIGHT)));
+        assert_eq!(hit(200.0, 332.0), Some(DecorationHit::Resize(ResizeEdge::BOTTOM)));
+        assert_eq!(hit(2.0, 2.0), Some(DecorationHit::Resize(ResizeEdge::TOP_LEFT)));
+        assert_eq!(hit(406.0, 332.0), Some(DecorationHit::Resize(ResizeEdge::BOTTOM_RIGHT)));
+        assert_eq!(hit(2.0, 332.0), Some(DecorationHit::Resize(ResizeEdge::BOTTOM_LEFT)));
+        assert_eq!(hit(390.0, 15.0), Some(DecorationHit::Button(Button::Close)));
+        assert_eq!(hit(360.0, 15.0), Some(DecorationHit::Button(Button::Maximize)));
+        assert_eq!(hit(330.0, 15.0), Some(DecorationHit::Button(Button::Minimize)));
+        // The top-right corner zone beats the close button.
+        assert_eq!(hit(407.0, 1.0), Some(DecorationHit::Resize(ResizeEdge::TOP_RIGHT)));
+
+        let maximized = FrameLayout::new(&cfg(), (1920, 1050).into(), true);
+        assert_eq!(maximized.hit_test((0.5, 0.5).into()), Some(DecorationHit::Titlebar));
+        assert_eq!(maximized.hit_test((1919.0, 10.0).into()), Some(DecorationHit::Button(Button::Close)));
+        assert_eq!(maximized.hit_test((10.0, 1079.0).into()), None);
+    }
+
+    #[test]
+    fn config_is_sanitised() {
+        let mut config = cfg();
+        config.titlebar_height = -5;
+        config.border_width = 1000;
+        config.font_size = f32::NAN;
+        let layout = FrameLayout::new(&config, (10, 10).into(), false);
+        assert_eq!(layout.titlebar_height, 12);
+        assert_eq!(layout.border, 64);
+        assert_eq!(config.sanitised().font_size, 13.0);
+        let tiny = FrameLayout::new(&cfg(), (0, 0).into(), false);
+        assert_eq!(tiny.client.size, Size::from((1, 1)));
+    }
+}

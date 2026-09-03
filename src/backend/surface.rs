@@ -520,6 +520,7 @@ struct RenderContext<'a> {
     cursor_status: &'a CursorImageStatus,
     dnd_icon: Option<&'a DndIcon>,
     cursor_frame: &'a CursorFrame,
+    decorations: &'a mut crate::decor::Decorations,
 }
 
 /// Copies the render state of the pointer element in `elements` to the id of `surface` (the
@@ -530,7 +531,7 @@ fn mirror_pointer_state(states: &mut RenderElementStates, elements: &[SkarnRende
         return;
     }
     let pointer_state = elements.iter().find_map(|element| match element {
-        SkarnRenderElement::Pointer(pointer) => states.element_render_state(pointer.id().clone()),
+        SkarnRenderElement::Texture(pointer) => states.element_render_state(pointer.id().clone()),
         _ => None,
     });
     if let Some(state) = pointer_state {
@@ -600,7 +601,8 @@ fn render_frame(
         }
     }
 
-    let (elements, clear_color, content) = output_elements(&output, context.space, custom, renderer, &color_state);
+    let (elements, clear_color, content) =
+        output_elements(&output, context.space, context.decorations, custom, renderer, &color_state);
 
     let flags = frame_flags(surface.disable_direct_scanout, surface.extra_frame_flags, color_state.is_hdr());
 
@@ -852,8 +854,12 @@ impl Skarn {
         let next_commit_deadline = self.pre_repaint(&output, frame_target);
         let now = self.clock.now();
         let cursor_scale = output.current_scale().integer_scale().max(1) as u32;
-        let cursor_frame = self.backend.cursor.frame(cursor_scale, now.into()).clone();
-        let cursor_animation = self.backend.cursor.next_frame_delay(cursor_scale, now.into());
+        let cursor_icon = match &self.cursor_status {
+            smithay::input::pointer::CursorImageStatus::Named(icon) => *icon,
+            _ => smithay::input::pointer::CursorIcon::Default,
+        };
+        let cursor_frame = self.backend.cursor.icon(cursor_icon, cursor_scale, now.into());
+        let cursor_animation = self.backend.cursor.next_frame_delay(cursor_icon, cursor_scale, now.into());
 
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;
@@ -874,6 +880,7 @@ impl Skarn {
             cursor_status: &self.cursor_status,
             dnd_icon: self.dnd_icon.as_ref(),
             cursor_frame: &cursor_frame,
+            decorations: &mut self.decorations,
         };
         let result = render_frame(surface, &mut device.renderer, context);
         let frame_duration = frame_duration(&output);

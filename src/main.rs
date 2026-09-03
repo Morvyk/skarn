@@ -10,6 +10,7 @@ mod backend;
 mod color;
 mod config;
 mod cursor;
+mod decor;
 mod input;
 mod render;
 mod shell;
@@ -161,6 +162,11 @@ fn main() -> ExitCode {
                 Ok(cfg) => {
                     let binds = config::compile_binds(&cfg);
                     eprintln!("{}: OK ({} output entries, {} bindings)", path.display(), cfg.outputs.len(), binds.len());
+                    let deco = &cfg.decorations;
+                    eprintln!(
+                        "  decorations: titlebar_height={} border_width={} font={:?} font_size={} bold={} icon_theme={:?}",
+                        deco.titlebar_height, deco.border_width, deco.font, deco.font_size, deco.bold, deco.icon_theme
+                    );
                     for (name, output) in &cfg.outputs {
                         eprintln!(
                             "  output {name}: enabled={} mode={:?} position={:?} scale={:?} transform={:?} hdr={:?} sdr_white={} sdr_transfer={:?}",
