@@ -346,6 +346,11 @@ pub struct Skarn {
     pub xwayland: Option<crate::xwayland::XWaylandState>,
     /// `xwayland_shell_v1` state (associates X11 windows with their Wayland surfaces).
     pub xwayland_shell_state: XWaylandShellState,
+    /// The window manager of the XWayland instance that exited, kept alive so a queued X
+    /// event cannot find it missing.
+    pub retired_xwm: Option<smithay::xwayland::X11Wm>,
+    /// How often XWayland has been restarted.
+    pub xwayland_restarts: u32,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -505,6 +510,8 @@ impl Skarn {
             decoration_hover: None,
             xwayland: None,
             xwayland_shell_state,
+            retired_xwm: None,
+            xwayland_restarts: 0,
         })
     }
 
@@ -628,7 +635,14 @@ impl Skarn {
 
     /// Moves the keyboard focus to the topmost remaining window (or clears it).
     pub fn refocus_topmost(&mut self, serial: Serial) {
-        let topmost = self.space.elements().next_back().cloned();
+        // Menus and tooltips (override-redirect windows) never take the keyboard focus, so
+        // they must not be picked here either: the focus would silently stay where it was.
+        let topmost = self
+            .space
+            .elements()
+            .rev()
+            .find(|window| !crate::window::is_override_redirect(window))
+            .cloned();
         match topmost {
             Some(window) => self.focus_window(&window, serial),
             None => {

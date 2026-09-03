@@ -41,6 +41,20 @@ fn log_filter(rust_log: Option<&str>) -> (EnvFilter, Option<String>) {
     }
 }
 
+/// Sends panics through `tracing` before the default hook prints them.
+///
+/// A panic message otherwise only reaches the terminal Skarn was started from, which is the
+/// one place a compositor crash makes unreadable; with this it lands in journald and the log
+/// file (`journalctl --user -t skarn`) together with a backtrace.
+fn install_panic_hook() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        tracing::error!("panic: {info}\nbacktrace:\n{backtrace}");
+        default(info);
+    }));
+}
+
 /// Where the log files go (`$XDG_STATE_HOME/skarn` or `~/.local/state/skarn`).
 fn log_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_STATE_HOME")
@@ -140,6 +154,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let quiet = !args.is_empty();
     let logging = init_logging(quiet);
+    install_panic_hook();
     for warning in &logging.warnings {
         tracing::warn!("{warning}");
     }

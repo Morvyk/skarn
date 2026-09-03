@@ -246,9 +246,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // match), then watch the file for changes and run the startup commands.
     state.apply_config(&config);
     state.apply_input_config(&config);
-    // Nothing inherits a stale DISPLAY from the login session; XWayland exports the real one
-    // when it is ready.
-    std::env::remove_var("DISPLAY");
     if config.general.xwayland {
         // After the outputs exist, so XWayland is told the scale of the first one.
         state.start_xwayland();

@@ -748,6 +748,11 @@ impl Skarn {
         debug!("window restored");
     }
 
+    /// Whether `window` is currently minimized.
+    pub fn is_minimized(&self, window: &Window) -> bool {
+        self.minimized.iter().any(|minimized| minimized.window == *window)
+    }
+
     /// Restores the most recently minimized window.
     pub fn restore_last_minimized(&mut self) {
         if let Some(window) = self.minimized.last().map(|minimized| minimized.window.clone()) {
@@ -762,7 +767,12 @@ impl Skarn {
             self.restore_window(&window);
             return;
         }
-        let Some(window) = self.space.elements().next().cloned() else {
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|window| !win::is_override_redirect(window))
+            .cloned()
+        else {
             return;
         };
         self.focus_window(&window, SERIAL_COUNTER.next_serial());

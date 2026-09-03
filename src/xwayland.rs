@@ -54,6 +54,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::{config::cursor_env, state::Skarn, window};
 
+/// How often XWayland is restarted after it exits before Skarn gives up on X11.
+const MAX_XWAYLAND_RESTARTS: u32 = 8;
+
 /// The reference DPI of an unscaled X11 screen.
 pub const BASE_DPI: f64 = 96.0;
 
@@ -193,8 +196,9 @@ impl Skarn {
         };
         state.wm = Some(wm);
         state.display = Some(display_number);
-        // Clients spawned from now on find the X server.
-        std::env::set_var("DISPLAY", format!(":{display_number}"));
+        // Clients spawned from now on are given DISPLAY (see `Skarn::child_env`); the
+        // compositor's own environment is never changed, which would race with the renderer's
+        // and the font loader's threads.
         info!(display = format!(":{display_number}"), "xwayland ready");
 
         let scale = self.xwayland_scale();
@@ -313,11 +317,26 @@ impl Skarn {
 }
 
 impl XwmHandler for Skarn {
-    fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
-        self.xwayland
+    fn xwm_state(&mut self, xwm: XwmId) -> &mut X11Wm {
+        if self
+            .xwayland
+            .as_ref()
+            .and_then(|state| state.wm.as_ref())
+            .map(|wm| wm.id() == xwm)
+            .unwrap_or(false)
+        {
+            return self
+                .xwayland
+                .as_mut()
+                .and_then(|state| state.wm.as_mut())
+                .expect("checked just above");
+        }
+        // An event from the instance that just exited: its window manager is kept alive for
+        // exactly this reason (see `disconnected`).
+        self.retired_xwm
             .as_mut()
-            .and_then(|state| state.wm.as_mut())
-            .expect("the X11 window manager is running when it dispatches events")
+            .filter(|wm| wm.id() == xwm)
+            .expect("an X11 event arrived for a window manager that never existed")
     }
 
     fn new_window(&mut self, _xwm: XwmId, _surface: X11Surface) {}
@@ -334,7 +353,13 @@ impl XwmHandler for Skarn {
         // A window that asked for a position (a dialog placing itself) keeps it; anything
         // else is centred like a Wayland toplevel, its frame included.
         if requested.loc.x != 0 || requested.loc.y != 0 {
-            self.space.map_element(window.clone(), requested.loc, true);
+            // The position the client asked for is where its frame goes, so the content is
+            // offset by the titlebar and border (as `centre_window` does).
+            let offset = self
+                .frame_layout(&window)
+                .map(|layout| layout.client.loc)
+                .unwrap_or_default();
+            self.space.map_element(window.clone(), requested.loc + offset, true);
         } else {
             self.place_new_window(&window);
         }
@@ -412,7 +437,7 @@ impl XwmHandler for Skarn {
             warn!("cannot answer an X11 configure request: {err}");
             return;
         }
-        if let Some(window) = window {
+        if let Some(window) = window.filter(|window| !self.is_minimized(window)) {
             self.space.map_element(window, geometry.loc, false);
             self.schedule_repaint_all();
         }
@@ -429,7 +454,11 @@ impl XwmHandler for Skarn {
             return;
         };
         // Override-redirect windows move themselves; managed ones only get here after our own
-        // configure, where the location already matches.
+        // configure, where the location already matches. A minimized window stays hidden: it
+        // is still mapped on the X side and can keep reporting geometry.
+        if self.is_minimized(&window) {
+            return;
+        }
         if self.space.element_location(&window) != Some(geometry.loc) {
             self.space.map_element(window, geometry.loc, false);
         }
@@ -553,13 +582,35 @@ impl XwmHandler for Skarn {
         }
     }
 
+    /// XWayland exited: it is started with `-terminate`, so this happens every time the last
+    /// X client disconnects, not only on a crash.
     fn disconnected(&mut self, _xwm: XwmId) {
-        warn!("the X11 window manager lost its connection");
-        if let Some(state) = self.xwayland.as_mut() {
-            state.wm = None;
-            state.display = None;
+        info!("xwayland exited; its windows are gone");
+        let windows: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|window| window.x11_surface().is_some())
+            .cloned()
+            .collect();
+        for window in windows {
+            self.clear_window_state(&window);
+            self.space.unmap_elem(&window);
         }
-        std::env::remove_var("DISPLAY");
+        self.minimized.retain(|minimized| minimized.window.x11_surface().is_none());
+        if let Some(mut state) = self.xwayland.take() {
+            // The window manager is kept alive rather than dropped: a queued event would
+            // otherwise find it gone and `xwm_state` has to return one.
+            self.retired_xwm = state.wm.take();
+        }
+        self.refocus_topmost(SERIAL_COUNTER.next_serial());
+        self.schedule_repaint_all();
+        // Start a fresh server so the next X application works, unless it keeps failing.
+        if self.config.general.xwayland && self.xwayland_restarts < MAX_XWAYLAND_RESTARTS {
+            self.xwayland_restarts += 1;
+            self.start_xwayland();
+        } else if self.config.general.xwayland {
+            warn!("xwayland restarted too often; X11 applications will not run any more");
+        }
     }
 }
 

@@ -405,9 +405,11 @@ pub fn compile_binds(config: &Config) -> Vec<Keybind> {
 
 /// Builds the [`std::process::Command`] for `command` and starts it detached from the
 /// compositor: its own process group, no stdio, the Wayland environment (`WAYLAND_DISPLAY` is
-/// exported by [`Skarn::new`], `DISPLAY` by [`crate::xwayland`] once XWayland is up,
-/// `XDG_SESSION_TYPE=wayland` is added) and the extra `env` pairs (the configured cursor
-/// theme and size, see [`cursor_env`]).
+/// exported by [`Skarn::new`], `XDG_SESSION_TYPE=wayland` is added) and the extra `env` pairs:
+/// the configured cursor theme and size ([`cursor_env`]) and `DISPLAY` when XWayland is
+/// running ([`Skarn::child_env`]). `DISPLAY` is removed first, so a client only ever sees the
+/// X server this compositor started: the process environment is never modified at runtime,
+/// which would race with the threads the renderer and the font loader run.
 ///
 /// A missing program is an `Err` (never a panic): with `process_group` and no `pre_exec`
 /// hook `std` uses `posix_spawn` and reports exec failures as an error. The returned
@@ -438,6 +440,7 @@ pub fn spawn_command<'a>(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .env("XDG_SESSION_TYPE", "wayland")
+        .env_remove("DISPLAY")
         .envs(env)
         .process_group(0);
     process.spawn()
@@ -496,7 +499,7 @@ impl Skarn {
     /// bind) are logged; the compositor keeps running.
     pub fn spawn(&mut self, command: &Command) {
         self.reap_children();
-        let env = cursor_env(&self.config.general);
+        let env = self.child_env();
         match spawn_command(command, env.iter().map(|(key, value)| (*key, value.as_str()))) {
             Ok(child) => {
                 info!(pid = child.id(), command = %command, "spawned");
@@ -504,6 +507,16 @@ impl Skarn {
             }
             Err(err) => error!(command = %command, "failed to spawn: {err}"),
         }
+    }
+
+    /// The environment given to spawned clients: the cursor theme and size, plus `DISPLAY`
+    /// when XWayland is running.
+    pub fn child_env(&self) -> Vec<(&'static str, String)> {
+        let mut env = cursor_env(&self.config.general);
+        if let Some(display) = self.xwayland.as_ref().and_then(|state| state.display) {
+            env.push(("DISPLAY", format!(":{display}")));
+        }
+        env
     }
 
     /// Reaps exited children (called once per main-loop turn and before every spawn).
