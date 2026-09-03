@@ -27,7 +27,7 @@ use smithay::{
         renderer::ImportDma,
         session::{libseat, Session},
     },
-    output::{Mode as WlMode, Output, PhysicalProperties, Scale},
+    output::{Mode as WlMode, Output, PhysicalProperties},
     reexports::{
         calloop::RegistrationToken,
         drm::control::{connector, crtc, Device as ControlDevice, ModeTypeFlags},
@@ -40,7 +40,7 @@ use smithay::{
 use tracing::{debug, error, info, warn};
 
 use super::{
-    apply::{output_name, parse_transform, select_mode},
+    apply::{output_name, parse_scale, parse_transform, select_mode},
     hdr::{is_fp16, ColorChangeReason, ConnectorColorProps, OutputColor},
     render_elements::SkarnRenderElement,
     scanner::{self, DrmScanEvent, DrmScanner},
@@ -393,14 +393,7 @@ impl Skarn {
                 (x, 0).into()
             }
         };
-        let scale = match config.scale {
-            Some(scale) if scale >= 1 => scale,
-            Some(scale) => {
-                warn!(output = output_name, scale, "invalid scale, using 1");
-                1
-            }
-            None => 1,
-        };
+        let scale = parse_scale(config.scale, &output_name);
         let transform = match config.transform.as_deref() {
             None => Transform::Normal,
             Some(name) => parse_transform(name).unwrap_or_else(|| {
@@ -417,12 +410,7 @@ impl Skarn {
                 known_modes.push(mode);
             }
         }
-        output.change_current_state(
-            Some(wl_mode),
-            Some(transform),
-            Some(Scale::Integer(scale)),
-            Some(position),
-        );
+        output.change_current_state(Some(wl_mode), Some(transform), Some(scale), Some(position));
         self.space.map_output(&output, position);
         output.user_data().insert_if_missing(|| OutputId { node, crtc });
 
@@ -511,7 +499,7 @@ impl Skarn {
             width = wl_mode.size.w,
             height = wl_mode.size.h,
             refresh_mhz = wl_mode.refresh,
-            scale,
+            scale = scale.fractional_scale(),
             ?transform,
             ?position,
             hdr = ?config.hdr,

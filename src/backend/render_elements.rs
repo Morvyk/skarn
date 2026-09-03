@@ -363,7 +363,6 @@ pub fn output_elements(
         return (elements, CLEAR_COLOR, content);
     };
     let scale = Scale::from(output.current_scale().fractional_scale());
-    let int_scale = output.current_scale().integer_scale().max(1);
 
     // All windows overlapping the output by geometry, not only those the space already
     // attributes to it: a window that just moved here must be drawn before the next
@@ -404,7 +403,6 @@ pub fn output_elements(
                 rect.loc,
                 output_geometry.loc,
                 scale,
-                int_scale,
                 output_color,
             ));
         }

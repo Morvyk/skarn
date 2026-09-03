@@ -520,23 +520,23 @@ impl Decorations {
         }
     }
 
-    fn font_spec(&self, int_scale: i32) -> FontSpec {
+    fn font_spec(&self, scale: f64) -> FontSpec {
         FontSpec {
             family: (!self.config.font.trim().is_empty()).then(|| self.config.font.trim().to_owned()),
-            size_px: self.config.font_size * int_scale as f32,
+            size_px: self.config.font_size * scale as f32,
             bold: self.config.bold,
         }
     }
 
-    /// The glyph texture of `button` for a button slot of `size_px` pixels.
-    fn glyph(&mut self, button: Button, restore: bool, size_px: u32, color: Rgba) -> MemoryRenderBuffer {
-        let int_scale = (size_px / self.config.titlebar_height.max(1) as u32).max(1);
+    /// The glyph texture of `button` for a button slot of `size_px` physical pixels at output
+    /// scale `scale` (the stroke width follows the scale).
+    fn glyph(&mut self, button: Button, restore: bool, size_px: u32, scale: f64, color: Rgba) -> MemoryRenderBuffer {
         self.glyphs
             .entry((button, restore, size_px, color))
             .or_insert_with(|| {
                 let glyph = ((size_px as f32) * 0.34).round().max(4.0) as u32;
-                let stroke = (glyph as f32 / 9.0).max(1.0) * (int_scale as f32).sqrt();
-                buttons::render_button(button, restore, size_px, glyph, stroke, color).to_memory_buffer(int_scale as i32)
+                let stroke = (glyph as f32 / 9.0).max(1.0) * (scale.max(1.0) as f32).sqrt();
+                buttons::render_button(button, restore, size_px, glyph, stroke, color).to_memory_buffer(1)
             })
             .clone()
     }
@@ -569,8 +569,10 @@ impl Decorations {
     /// Builds the render elements of `window`'s decoration, front to back.
     ///
     /// `frame_origin` is the frame's top-left corner in global logical coordinates,
-    /// `output_origin` the output's; `scale` the output scale and `int_scale` its integer
-    /// scale (what textures are rasterised at).
+    /// `output_origin` the output's; `scale` the output scale. Textures are rasterised at the
+    /// exact physical resolution (`logical * scale`, fractional scales included) with
+    /// buffer scale 1 and drawn through a `src`/`size` mapping, so they land 1:1 on output
+    /// pixels.
     #[allow(clippy::too_many_arguments)]
     pub fn window_elements(
         &mut self,
@@ -580,9 +582,13 @@ impl Decorations {
         frame_origin: Point<i32, Logical>,
         output_origin: Point<i32, Logical>,
         scale: Scale<f64>,
-        int_scale: i32,
         output_color: &OutputColorState,
     ) -> Vec<SkarnRenderElement> {
+        // Outputs scale uniformly; the cache keys use a fixed-point copy.
+        let sf = scale.x.max(0.1);
+        let scale_key = (sf * 1000.0).round() as i32;
+        let logical = |px: u32| -> i32 { (px as f64 / sf).ceil().max(1.0) as i32 };
+        let physical_px = |logical: i32| -> u32 { (logical.max(0) as f64 * sf).round().max(1.0) as u32 };
         let Some(toplevel) = window.toplevel() else {
             return Vec::new();
         };
@@ -610,26 +616,24 @@ impl Decorations {
 
         with_decoration(window, |deco| {
             // Title (front-most so it is never covered by the bar).
-            let max_width_px = (layout.title_area.size.w.max(0) as u32) * int_scale as u32;
+            let max_width_px = if layout.title_area.size.w > 0 { physical_px(layout.title_area.size.w) } else { 0 };
             let title = deco.title.trim();
             if !title.is_empty() && max_width_px > 0 {
-                let key = (title.to_owned(), max_width_px, text_color, int_scale, self.generation);
+                let key = (title.to_owned(), max_width_px, text_color, scale_key, self.generation);
                 let stale = deco.cached_title.as_ref().map(|cached| cached.key != key).unwrap_or(true);
                 if stale {
-                    let spec = self.font_spec(int_scale);
+                    let spec = self.font_spec(sf);
                     let rendered = self
                         .text()
                         .and_then(|text| text.render(title, &spec, max_width_px, text_color))
                         .map(|image| {
-                            let size = Size::from((
-                                (image.width as i32 + int_scale - 1) / int_scale,
-                                (image.height as i32 + int_scale - 1) / int_scale,
-                            ));
-                            (image.to_memory_buffer(int_scale), size)
+                            let size = Size::from((image.width as i32, image.height as i32));
+                            (image.to_memory_buffer(1), size)
                         });
                     deco.cached_title = Some(CachedTitle { key, rendered });
                 }
-                if let Some((buffer, size)) = deco.cached_title.as_ref().and_then(|cached| cached.rendered.as_ref()) {
+                if let Some((buffer, px)) = deco.cached_title.as_ref().and_then(|cached| cached.rendered.as_ref()) {
+                    let size = Size::from((logical(px.w as u32), logical(px.h as u32)));
                     let area = layout.title_area;
                     let centred = (layout.size.w as f64 - size.w as f64) / 2.0;
                     let max_x = (area.loc.x + area.size.w - size.w).max(area.loc.x) as f64;
@@ -640,8 +644,8 @@ impl Decorations {
                         physical_f64((x, y).into()),
                         buffer,
                         None,
-                        None,
-                        Some(*size),
+                        Some(Rectangle::from_size(px.to_f64())),
+                        Some(size),
                         Kind::Unspecified,
                     ) {
                         Ok(element) => elements.push(SkarnRenderElement::Texture(ColorManaged::new(
@@ -655,7 +659,7 @@ impl Decorations {
             }
 
             // Icon.
-            let icon_px = (layout.icon.size.w * int_scale).max(1) as u32;
+            let icon_px = physical_px(layout.icon.size.w);
             let icon_key = (deco.icon_generation, icon_px, self.generation);
             let stale = deco.cached_icon.as_ref().map(|cached| cached.key != icon_key).unwrap_or(true);
             if stale {
@@ -687,15 +691,15 @@ impl Decorations {
             }
 
             // Button glyphs.
-            let button_px = (layout.titlebar_height * int_scale).max(1) as u32;
+            let button_px = physical_px(layout.titlebar_height);
             for (button, rect) in Button::ALL.iter().zip(layout.buttons.iter()) {
-                let glyph = self.glyph(*button, maximized && *button == Button::Maximize, button_px, text_color);
+                let glyph = self.glyph(*button, maximized && *button == Button::Maximize, button_px, sf, text_color);
                 match MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     physical_f64(rect.loc.to_f64()),
                     &glyph,
                     None,
-                    None,
+                    Some(Rectangle::from_size((button_px as f64, button_px as f64).into())),
                     Some(rect.size),
                     Kind::Unspecified,
                 ) {

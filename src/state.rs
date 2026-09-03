@@ -25,9 +25,9 @@ use smithay::{
             ImportDma,
         },
     },
-    delegate_commit_timing, delegate_compositor, delegate_data_device, delegate_dmabuf, delegate_drm_syncobj,
-    delegate_fifo, delegate_fractional_scale, delegate_output, delegate_presentation, delegate_relative_pointer,
-    delegate_seat, delegate_shm, delegate_viewporter,
+    delegate_commit_timing, delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
+    delegate_drm_syncobj, delegate_fifo, delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
+    delegate_presentation, delegate_relative_pointer, delegate_seat, delegate_shm, delegate_viewporter,
     desktop::{
         utils::{
             surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
@@ -37,7 +37,7 @@ use smithay::{
     },
     input::{
         keyboard::{KeyboardTarget, Keycode, KeysymHandle, LedState, ModifiersState, XkbConfig},
-        pointer::{CursorImageStatus, CursorImageSurfaceData, PointerHandle},
+        pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData, PointerHandle},
         Seat, SeatHandler, SeatState,
     },
     output::Output,
@@ -55,8 +55,10 @@ use smithay::{
         commit_timing::{CommitTimerBarrierStateUserData, CommitTimingManagerState},
         compositor::{
             add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface, with_states, BufferAssignment,
-            CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes, SurfaceData,
+            CompositorClientState, CompositorHandler, CompositorState, RegionAttributes, SurfaceAttributes, SurfaceData,
         },
+        cursor_shape::CursorShapeManagerState,
+        pointer_constraints::{with_pointer_constraint, PointerConstraint, PointerConstraintsHandler, PointerConstraintsState},
         dmabuf::{get_dmabuf, DmabufFeedback, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
         drm_syncobj::{DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState},
         fifo::{FifoBarrierCachedState, FifoManagerState},
@@ -250,8 +252,22 @@ pub struct Skarn {
     pub seat: Seat<Skarn>,
     /// The seat's pointer.
     pub pointer: PointerHandle<Skarn>,
-    /// What the pointer currently looks like (set by clients through `wl_pointer.set_cursor`).
+    /// What the pointer looks like right now: [`Skarn::client_cursor`] unless the pointer is
+    /// over a decoration ([`Skarn::decoration_cursor`]). Recomputed by
+    /// [`Skarn::refresh_cursor_status`]; everything that draws the pointer reads this.
     pub cursor_status: CursorImageStatus,
+    /// The image the focused client asked for (`wl_pointer.set_cursor` or
+    /// `wp_cursor_shape_v1`), the single source of truth over client surfaces: it only
+    /// changes when a client asks (or when the focus leaves every surface, where Smithay
+    /// resets it to the arrow). Hidden cursors and custom surfaces stay exactly as set.
+    pub client_cursor: CursorImageStatus,
+    /// The shape the compositor shows while the pointer is over a decoration (resize arrows
+    /// on borders, the arrow on titlebars); `None` over client surfaces and the background.
+    pub decoration_cursor: Option<CursorIcon>,
+    /// `wp_cursor_shape_manager_v1` state.
+    pub cursor_shape_manager_state: CursorShapeManagerState,
+    /// `zwp_pointer_constraints_v1` state (pointer lock/confine for games).
+    pub pointer_constraints_state: PointerConstraintsState,
     /// Key codes whose press was intercepted by a binding; the matching release is swallowed too.
     pub suppressed_keys: Vec<Keycode>,
     /// The drag-and-drop icon surface while a drag is in progress.
@@ -282,6 +298,19 @@ pub struct Skarn {
     pub last_titlebar_click: Option<(Window, std::time::Instant)>,
     /// The decoration under the pointer (hover highlight, resize cursor).
     pub decoration_hover: Option<(Window, crate::decor::DecorationHit)>,
+}
+
+/// An active pointer constraint on the surface under the pointer.
+#[derive(Debug)]
+pub struct ActiveConstraint {
+    /// The constrained surface (the pointer's focus).
+    pub surface: WlSurface,
+    /// Its global origin.
+    pub origin: Point<f64, Logical>,
+    /// A lock (the pointer does not move) rather than a confinement.
+    pub locked: bool,
+    /// The region, surface-local; `None` means the whole surface.
+    pub region: Option<RegionAttributes>,
 }
 
 /// A window hidden by minimize, waiting to be restored.
@@ -355,6 +384,8 @@ impl Skarn {
         let fifo_manager_state = FifoManagerState::new::<Self>(&dh);
         let commit_timing_manager_state = CommitTimingManagerState::new::<Self>(&dh);
         RelativePointerManagerState::new::<Self>(&dh);
+        let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&dh);
+        let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
 
         // Repeat settings come from the config (defaults until it is loaded and applied through
         // `apply_input_config`).
@@ -406,6 +437,10 @@ impl Skarn {
             seat,
             pointer,
             cursor_status: CursorImageStatus::default_named(),
+            client_cursor: CursorImageStatus::default_named(),
+            decoration_cursor: None,
+            cursor_shape_manager_state,
+            pointer_constraints_state,
             suppressed_keys: Vec::new(),
             dnd_icon: None,
             backend,
@@ -452,6 +487,66 @@ impl Skarn {
             // A decoration on top of a lower window's surface: the compositor takes the pointer.
             Some(crate::decor::PointerTarget::Decoration(..)) | None => None,
         }
+    }
+
+    /// Recomputes [`Skarn::cursor_status`] from the client's cursor and the decoration override
+    /// and repaints when it changed.
+    pub fn refresh_cursor_status(&mut self) {
+        let effective = match self.decoration_cursor {
+            Some(icon) => CursorImageStatus::Named(icon),
+            None => self.client_cursor.clone(),
+        };
+        if effective != self.cursor_status {
+            self.cursor_status = effective;
+            self.schedule_repaint_all();
+        }
+    }
+
+    /// The global origin of `surface` if it is the surface under the pointer.
+    fn pointer_surface_origin(&self, surface: &WlSurface) -> Option<Point<f64, Logical>> {
+        match self.pointer_target(self.pointer.current_location()) {
+            Some(crate::decor::PointerTarget::Surface(under, origin)) if under == *surface => Some(origin),
+            _ => None,
+        }
+    }
+
+    /// Activates a pending pointer constraint of `surface` (the pointer's focus) when the
+    /// pointer at `location` is inside its region; Smithay deactivates it again when the
+    /// focus leaves the surface.
+    pub fn activate_pointer_constraint(&mut self, surface: &WlSurface, location: Point<f64, Logical>) {
+        let Some(origin) = self.pointer_surface_origin(surface) else {
+            return;
+        };
+        let local = (location - origin).to_i32_round::<i32>();
+        let pointer = self.pointer.clone();
+        let activated = with_pointer_constraint(surface, &pointer, |constraint| {
+            let Some(constraint) = constraint else {
+                return false;
+            };
+            if constraint.is_active() || !constraint.region().map(|region| region.contains(local)).unwrap_or(true) {
+                return false;
+            }
+            constraint.activate();
+            true
+        });
+        if activated {
+            debug!("pointer constraint activated");
+        }
+    }
+
+    /// The active pointer constraint of the pointer's focus, if any.
+    pub fn active_pointer_constraint(&self) -> Option<ActiveConstraint> {
+        let surface = self.pointer.current_focus()?;
+        let origin = self.pointer_surface_origin(&surface)?;
+        with_pointer_constraint(&surface, &self.pointer, |constraint| {
+            let constraint = constraint.filter(|constraint| constraint.is_active())?;
+            Some(ActiveConstraint {
+                surface: surface.clone(),
+                origin,
+                locked: matches!(*constraint, PointerConstraint::Locked(_)),
+                region: constraint.region().cloned(),
+            })
+        })
     }
 
     /// Gives the keyboard focus to `window` and raises it.
@@ -900,8 +995,8 @@ impl SeatHandler for Skarn {
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
-        self.cursor_status = image;
-        self.schedule_repaint_all();
+        self.client_cursor = image;
+        self.refresh_cursor_status();
     }
 
     fn led_state_changed(&mut self, _seat: &Seat<Self>, led_state: LedState) {
@@ -948,6 +1043,43 @@ impl ServerDndGrabHandler for Skarn {}
 
 delegate_data_device!(Skarn);
 delegate_relative_pointer!(Skarn);
+// `wp_cursor_shape_v1` also serves tablet tools; Skarn has no tablet support, so the
+// tablet side of the handler is the default (ignored).
+impl smithay::wayland::tablet_manager::TabletSeatHandler for Skarn {}
+delegate_cursor_shape!(Skarn);
+
+impl PointerConstraintsHandler for Skarn {
+    fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        // A constraint on the surface that already has the pointer takes effect at once;
+        // otherwise the next motion into the surface activates it.
+        if pointer.current_focus().as_ref() == Some(surface) {
+            let location = pointer.current_location();
+            self.activate_pointer_constraint(surface, location);
+        }
+    }
+
+    fn cursor_position_hint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>, location: Point<f64, Logical>) {
+        // A locked client says where it drew its own cursor: warp there so the pointer is
+        // at the right place once the lock ends.
+        if pointer.current_focus().as_ref() != Some(surface) {
+            return;
+        }
+        let locked = with_pointer_constraint(surface, pointer, |constraint| {
+            constraint
+                .map(|constraint| constraint.is_active() && matches!(*constraint, PointerConstraint::Locked(_)))
+                .unwrap_or(false)
+        });
+        if !locked {
+            return;
+        }
+        if let Some(origin) = self.pointer_surface_origin(surface) {
+            let target = self.clamp_to_outputs(origin + location);
+            pointer.set_location(target);
+            self.schedule_repaint_all();
+        }
+    }
+}
+delegate_pointer_constraints!(Skarn);
 
 // ---------------------------------------------------------------------------------------------
 // outputs / presentation / scaling / viewporter / fifo / commit timing

@@ -41,16 +41,20 @@ startup = []
 # false turns the output off.
 enabled = true
 
-# Mode as "WIDTHxHEIGHT@REFRESH" or "WIDTHxHEIGHT" (the highest refresh rate of that
-# size). Unset: the display's preferred mode.
-# mode = "3840x2160@144"
+# Mode as "WIDTHxHEIGHT@REFRESH", "WIDTHxHEIGHT" (the highest refresh rate of that
+# size) or "max" (the largest size at its highest refresh rate). Unset: the display's
+# preferred mode, which is often not its fastest one.
+# mode = "max"
 
 # Logical position [x, y] of the top-left corner. Unset: outputs are laid out left to
 # right in connector order.
 # position = [0, 0]
 
-# Integer scale factor. Unset: 1.
-# scale = 1
+# Scale factor, integer or fractional (1, 1.5, 2, ...; 0.5..8). Clients that support
+# wp_fractional_scale_v1 render at exactly this scale, the others at the next integer
+# and are scaled down. The compositor's own titlebars and cursor are rendered at the
+# exact scale. Unset: 1.
+# scale = 1.5
 
 # "normal" | "90" | "180" | "270" | "flipped" | "flipped-90" | "flipped-180" |
 # "flipped-270". Unset: "normal".

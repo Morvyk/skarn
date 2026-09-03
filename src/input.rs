@@ -27,7 +27,7 @@ use smithay::{
     desktop::Window,
     input::{
         keyboard::{keysyms, FilterResult, Keysym, KeysymHandle, ModifiersState},
-        pointer::{AxisFrame, ButtonEvent, CursorIcon, CursorImageStatus, GrabStartData, MotionEvent, RelativeMotionEvent},
+        pointer::{AxisFrame, ButtonEvent, CursorIcon, GrabStartData, MotionEvent, RelativeMotionEvent},
     },
     utils::{Logical, Point, Serial, SERIAL_COUNTER},
 };
@@ -223,7 +223,8 @@ impl Skarn {
     fn on_pointer_motion<B: InputBackend>(&mut self, event: B::PointerMotionEvent) {
         let serial = SERIAL_COUNTER.next_serial();
         let pointer = self.pointer.clone();
-        let mut location = pointer.current_location();
+        let old_location = pointer.current_location();
+        let mut location = old_location;
 
         let under = self.surface_under(location);
         pointer.relative_motion(
@@ -236,10 +237,42 @@ impl Skarn {
             },
         );
 
-        location += event.delta();
-        location = self.clamp_to_outputs(location);
+        // Pointer constraints (games): a locked pointer never moves (the client only gets
+        // the relative motion above); a confined one stays inside its region, sliding along
+        // the edge when the motion would leave it.
+        if let Some(constraint) = self.active_pointer_constraint() {
+            if constraint.locked {
+                pointer.frame(self);
+                return;
+            }
+            let (surface, origin, region) = (constraint.surface, constraint.origin, constraint.region);
+            let inside = |state: &Skarn, point: Point<f64, Logical>| -> bool {
+                state
+                    .surface_under(point)
+                    .map(|(under, _)| under == surface)
+                    .unwrap_or(false)
+                    && region
+                        .as_ref()
+                        .map(|region| region.contains((point - origin).to_i32_round::<i32>()))
+                        .unwrap_or(true)
+            };
+            let wanted = self.clamp_to_outputs(old_location + event.delta());
+            location = [
+                wanted,
+                (wanted.x, old_location.y).into(),
+                (old_location.x, wanted.y).into(),
+                old_location,
+            ]
+            .into_iter()
+            .find(|candidate| inside(self, *candidate))
+            .unwrap_or(old_location);
+        } else {
+            location += event.delta();
+            location = self.clamp_to_outputs(location);
+        }
         let under = self.surface_under(location);
         let over_surface = under.is_some();
+        let focus_surface = under.as_ref().map(|(surface, _)| surface.clone());
         pointer.motion(
             self,
             under,
@@ -250,6 +283,9 @@ impl Skarn {
             },
         );
         pointer.frame(self);
+        if let Some(surface) = focus_surface {
+            self.activate_pointer_constraint(&surface, location);
+        }
         self.update_decoration_hover(location, over_surface);
         self.schedule_repaint_all();
     }
@@ -275,8 +311,13 @@ impl Skarn {
         let location = self.clamp_to_outputs((event.x_transformed(max_x), event.y_transformed(max_y)).into());
 
         let pointer = self.pointer.clone();
+        if self.active_pointer_constraint().map(|constraint| constraint.locked).unwrap_or(false) {
+            // Absolute devices cannot move a locked pointer either.
+            return;
+        }
         let under = self.surface_under(location);
         let over_surface = under.is_some();
+        let focus_surface = under.as_ref().map(|(surface, _)| surface.clone());
         pointer.motion(
             self,
             under,
@@ -287,6 +328,9 @@ impl Skarn {
             },
         );
         pointer.frame(self);
+        if let Some(surface) = focus_surface {
+            self.activate_pointer_constraint(&surface, location);
+        }
         self.update_decoration_hover(location, over_surface);
         self.schedule_repaint_all();
     }
@@ -322,14 +366,11 @@ impl Skarn {
                 DecorationHit::Titlebar => {}
             }
         }
-        // Over a decoration the compositor owns the cursor shape; when the pointer leaves it
-        // the arrow comes back at once (a client entered from a decoration would otherwise
-        // keep the resize arrow until it calls `set_cursor`: Smithay only resets the image
-        // when the focus leaves a surface, not when it enters one).
-        if hit.is_some() || previous.is_some() {
-            self.cursor_status = CursorImageStatus::Named(icon);
-        }
+        // Over a decoration the compositor owns the cursor shape; anywhere else the client's
+        // own choice shows (see `Skarn::client_cursor`).
+        self.decoration_cursor = hit.as_ref().map(|_| icon);
         self.decoration_hover = hit;
+        self.refresh_cursor_status();
     }
 
     /// A left press on a decoration: focuses the window and starts what the part does (move

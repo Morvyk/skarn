@@ -205,14 +205,15 @@ impl Cursor {
         self.generation
     }
 
-    /// Picks the default arrow's frame to show at `time` for an output scale factor of `scale`.
-    pub fn frame(&self, scale: u32, time: Duration) -> CursorFrame {
+    /// Picks the default arrow's frame to show at `time` for an output scale factor of `scale`
+    /// (fractional scales pick the nearest image size).
+    pub fn frame(&self, scale: f64, time: Duration) -> CursorFrame {
         self.icon(CursorIcon::Default, scale, time)
     }
 
     /// Picks the frame of `icon` to show at `time` for an output scale factor of `scale`
     /// (the default arrow when the theme lacks the shape).
-    pub fn icon(&self, icon: CursorIcon, scale: u32, time: Duration) -> CursorFrame {
+    pub fn icon(&self, icon: CursorIcon, scale: f64, time: Duration) -> CursorFrame {
         self.with_shape(icon, |shape| {
             let (index, _) = shape.frame_index(self.size, scale, time);
             shape.frames[index].clone()
@@ -221,15 +222,16 @@ impl Cursor {
 
     /// Time until the frame of `icon` shown at `time` is replaced by the next animation frame,
     /// or `None` for a static cursor.
-    pub fn next_frame_delay(&self, icon: CursorIcon, scale: u32, time: Duration) -> Option<Duration> {
+    pub fn next_frame_delay(&self, icon: CursorIcon, scale: f64, time: Duration) -> Option<Duration> {
         self.with_shape(icon, |shape| shape.frame_index(self.size, scale, time).1)
     }
 }
 
 impl Shape {
     /// Returns the index of the frame for `time` and the remaining display time of that frame.
-    fn frame_index(&self, size: u32, scale: u32, time: Duration) -> (usize, Option<Duration>) {
-        let wanted = size.saturating_mul(scale.max(1));
+    fn frame_index(&self, size: u32, scale: f64, time: Duration) -> (usize, Option<Duration>) {
+        let scale = if scale.is_finite() { scale.max(0.25) } else { 1.0 };
+        let wanted = (size as f64 * scale).round().clamp(1.0, u32::MAX as f64) as u32;
         let candidates = self.nearest_frames(wanted);
         let total: u64 = candidates.iter().map(|&i| self.frames[i].delay.as_millis() as u64).sum();
         if total == 0 || candidates.len() < 2 {
@@ -404,15 +406,15 @@ mod tests {
     #[test]
     fn static_cursor_has_no_next_frame() {
         let cursor = Cursor::fallback();
-        let frame = cursor.frame(1, Duration::from_millis(1234));
+        let frame = cursor.frame(1.0, Duration::from_millis(1234));
         assert_eq!(frame.width, 24);
         assert_eq!(frame.hotspot, Point::from((0, 0)));
         assert_eq!(frame.index, 0);
         assert_eq!(frame.generation, cursor.generation());
         assert_eq!(frame.pixels.len(), 24 * 24 * 4);
-        assert!(cursor.next_frame_delay(CursorIcon::Default, 1, Duration::from_secs(5)).is_none());
+        assert!(cursor.next_frame_delay(CursorIcon::Default, 1.0, Duration::from_secs(5)).is_none());
         // Without a theme every shape is the arrow.
-        let resize = cursor.icon(CursorIcon::EwResize, 1, Duration::ZERO);
+        let resize = cursor.icon(CursorIcon::EwResize, 1.5, Duration::ZERO);
         assert_eq!(resize.index, 0);
         assert_eq!(resize.pixels, frame.pixels);
     }
@@ -433,10 +435,10 @@ mod tests {
         let cursor = Cursor::from_images(&[first, second], DEFAULT_SIZE);
         let shape = &cursor.default;
         assert_eq!(shape.frames[1].index, 1);
-        assert_eq!(shape.frame_index(DEFAULT_SIZE, 1, Duration::from_millis(0)), (0, Some(Duration::from_millis(100))));
-        assert_eq!(shape.frame_index(DEFAULT_SIZE, 1, Duration::from_millis(120)), (1, Some(Duration::from_millis(30))));
+        assert_eq!(shape.frame_index(DEFAULT_SIZE, 1.0, Duration::from_millis(0)), (0, Some(Duration::from_millis(100))));
+        assert_eq!(shape.frame_index(DEFAULT_SIZE, 1.0, Duration::from_millis(120)), (1, Some(Duration::from_millis(30))));
         // The animation wraps around after 150 ms.
-        assert_eq!(shape.frame_index(DEFAULT_SIZE, 1, Duration::from_millis(160)), (0, Some(Duration::from_millis(90))));
-        assert_eq!(cursor.frame(1, Duration::from_millis(120)).index, 1);
+        assert_eq!(shape.frame_index(DEFAULT_SIZE, 1.0, Duration::from_millis(160)), (0, Some(Duration::from_millis(90))));
+        assert_eq!(cursor.frame(1.0, Duration::from_millis(120)).index, 1);
     }
 }

@@ -66,6 +66,22 @@ v120 information. Cursor images come from the Xcursor theme (`[general] cursor_t
 in the config, else `XCURSOR_THEME`/`XCURSOR_SIZE`) or a built-in arrow, and go to the hardware
 cursor plane.
 
+### Cursor rules
+
+The cursor has one source of truth: over a client surface it is exactly what that client asked
+for, through `wl_pointer.set_cursor` (a custom surface, as Krita or a game's hidden cursor) or
+`wp_cursor_shape_v1` (a named shape drawn from the Xcursor theme), and nothing else changes it.
+The compositor only substitutes its own shape while the pointer is over a titlebar or border
+(resize arrows) and shows the arrow over the background. `zwp_pointer_constraints_v1` is
+supported: a client can lock the pointer in place (it then only receives relative motion, which
+is what games want) or confine it to a region; the constraint activates when the pointer is on
+the surface and ends when it leaves, and a locked client's cursor position hint is honoured on
+unlock.
+
+Outputs can use fractional scales (`scale = 1.5`): clients supporting `wp_fractional_scale_v1`
+render at that exact scale, others at the next integer and are scaled down, and the compositor
+renders its titlebars, text and cursor at the exact physical resolution.
+
 ## Window management
 
 Every window gets a server-side frame: a titlebar with the application icon on the left, the
@@ -107,7 +123,7 @@ The tables, briefly (see the example file for details):
 | Table | Keys |
 |-------|------|
 | `[general]` | `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `startup` (commands run once through `sh -c`) |
-| `[outputs."DP-1"]` (or `"*"` for defaults) | `enabled`, `mode` (`"3840x2160@144"`), `position`, `scale`, `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` |
+| `[outputs."DP-1"]` (or `"*"` for defaults) | `enabled`, `mode` (`"3840x2160@144"`, `"max"`), `position`, `scale` (`1.5`), `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` |
 | `[binds]` | `"Chord" = action` entries, see below |
 | `[decorations]` | `titlebar_height` (30), `border_width` (4), `font`, `font_size` (13), `bold`, `icon_theme`, `active_background`, `active_text`, `inactive_background`, `inactive_text`, `button_hover`, `close_hover` (`"#rrggbb[aa]"`) |
 

@@ -314,6 +314,22 @@ records a pressed button that fires on release over the same button. Minimized w
 unmapped from the `Space`, parked in `Skarn::minimized` with their location and told they are
 `Suspended`; `cycle-window` restores them first, then walks the stack bottom-up.
 
+## Cursor and pointer constraints
+
+`Skarn::client_cursor` holds what the focused client last requested (Smithay's `cursor_image`
+handler, fed by `wl_pointer.set_cursor` and `wp_cursor_shape_v1`); `Skarn::decoration_cursor`
+is set only while the pointer is over a decoration. `refresh_cursor_status` combines them into
+`cursor_status`, the only thing the render path reads. Named shapes are loaded lazily from the
+Xcursor theme (`cursor.rs`) and picked by output scale (fractional scales pick the nearest
+image size).
+
+Pointer constraints (`zwp_pointer_constraints_v1`): `activate_pointer_constraint` runs after
+every motion for the surface under the pointer and on `new_constraint` when that surface
+already has the focus (region permitting). `on_pointer_motion` sends relative motion first,
+then keeps a locked pointer in place or slides a confined one along its region/surface edge;
+Smithay deactivates constraints when the focus leaves the surface. Cursor position hints warp
+the pointer while the lock is active so it is in the right place when the lock ends.
+
 ## Input
 
 `LibinputInputBackend` events are dispatched in `input.rs`:

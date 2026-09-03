@@ -80,12 +80,13 @@ impl Default for GeneralConfig {
 pub struct OutputConfig {
     /// `false` disables the output.
     pub enabled: bool,
-    /// `"3840x2160@144"` or `"3840x2160"`; the preferred mode when unset.
+    /// `"3840x2160@144"`, `"3840x2160"` or `"max"` (largest size, fastest refresh); the
+    /// preferred mode when unset.
     pub mode: Option<String>,
     /// Logical position `[x, y]`; laid out left to right when unset.
     pub position: Option<[i32; 2]>,
-    /// Integer scale factor.
-    pub scale: Option<i32>,
+    /// Scale factor, integer or fractional (`1.5`).
+    pub scale: Option<f64>,
     /// `"normal" | "90" | "180" | "270" | "flipped" | "flipped-90" | "flipped-180" | "flipped-270"`.
     pub transform: Option<String>,
     /// `"off" | "on" | "auto"`.
@@ -659,6 +660,7 @@ hdr = "auto"
 sdr_white = 203
 mode = "3840x2160@144"
 position = [0, 0]
+scale = 1.5
 
 [binds]
 "Super+Shift+E" = "exit"
@@ -693,6 +695,8 @@ button_hover = "#ffffff40"
         assert_eq!(output.sdr_white, 203.0);
         assert_eq!(output.mode.as_deref(), Some("3840x2160@144"));
         assert_eq!(output.position, Some([0, 0]));
+        assert_eq!(output.scale, Some(1.5));
+        assert_eq!(parse("[outputs.\"*\"]\nscale = 2\n").unwrap().outputs["*"].scale, Some(2.0));
         assert_eq!(config.binds["Super+Shift+E"], Action::Named(NamedAction::Exit));
         assert_eq!(config.binds["Super+Return"], Action::spawn(Command::Shell("kitty".into())));
         assert_eq!(

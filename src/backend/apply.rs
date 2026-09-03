@@ -33,21 +33,29 @@ use crate::{
     state::Skarn,
 };
 
-/// A parsed `mode` value: `"3840x2160"` or `"3840x2160@144"` (the refresh rate may have a
-/// fractional part, e.g. `@59.94`).
+/// A parsed `mode` value: `"max"`, `"3840x2160"` or `"3840x2160@144"` (the refresh rate may
+/// have a fractional part, e.g. `@59.94`).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ModeSpec {
-    /// Width in pixels.
-    pub width: u16,
-    /// Height in pixels.
-    pub height: u16,
-    /// Refresh rate in Hz, if given.
-    pub refresh_hz: Option<f32>,
+pub enum ModeSpec {
+    /// The largest mode (most pixels), at its highest refresh rate.
+    Max,
+    /// A size, optionally with a refresh rate.
+    Exact {
+        /// Width in pixels.
+        width: u16,
+        /// Height in pixels.
+        height: u16,
+        /// Refresh rate in Hz, if given.
+        refresh_hz: Option<f32>,
+    },
 }
 
-/// Parses a `mode` value; `None` for anything that is not `WxH` or `WxH@R`.
+/// Parses a `mode` value; `None` for anything that is not `max`, `WxH` or `WxH@R`.
 pub fn parse_mode_spec(spec: &str) -> Option<ModeSpec> {
     let spec = spec.trim();
+    if spec.eq_ignore_ascii_case("max") || spec.eq_ignore_ascii_case("maximum") {
+        return Some(ModeSpec::Max);
+    }
     let (size, refresh) = match spec.split_once('@') {
         Some((size, refresh)) => (size, Some(refresh)),
         None => (spec, None),
@@ -67,11 +75,31 @@ pub fn parse_mode_spec(spec: &str) -> Option<ModeSpec> {
         }
         None => None,
     };
-    Some(ModeSpec {
+    Some(ModeSpec::Exact {
         width,
         height,
         refresh_hz,
     })
+}
+
+/// The output scale for a config value: integer scales stay integers (clients without
+/// `wp_fractional_scale_v1` get exactly that), anything else is fractional. Values outside
+/// 0.5..=8 (or non-finite) are rejected with a warning and become 1.
+pub fn parse_scale(scale: Option<f64>, output_name: &str) -> Scale {
+    match scale {
+        None => Scale::Integer(1),
+        Some(scale) if scale.is_finite() && (0.5..=8.0).contains(&scale) => {
+            if (scale - scale.round()).abs() < 1e-6 {
+                Scale::Integer(scale.round() as i32)
+            } else {
+                Scale::Fractional(scale)
+            }
+        }
+        Some(scale) => {
+            warn!(output = output_name, scale, "invalid scale (0.5..=8), using 1");
+            Scale::Integer(1)
+        }
+    }
 }
 
 /// The properties of a connector mode that matter for selection.
@@ -87,8 +115,9 @@ pub struct ModeCandidate {
     pub preferred: bool,
 }
 
-/// Picks the index of the mode to use: the preferred (else first) mode without a spec; with a
-/// spec the mode of that size with the nearest refresh rate, or the preferred/fastest mode of
+/// Picks the index of the mode to use: the preferred (else first) mode without a spec; `max`
+/// takes the mode with the most pixels and, among those, the highest refresh rate; with a
+/// size the mode of that size with the nearest refresh rate, or the preferred/fastest mode of
 /// that size when the spec has no refresh rate. `None` when no mode has the requested size (or
 /// there are no modes).
 pub fn pick_mode(candidates: &[ModeCandidate], spec: Option<&ModeSpec>) -> Option<usize> {
@@ -98,11 +127,21 @@ pub fn pick_mode(candidates: &[ModeCandidate], spec: Option<&ModeSpec>) -> Optio
             .position(|mode| mode.preferred)
             .or((!candidates.is_empty()).then_some(0));
     };
+    let (width, height, refresh_hz) = match *spec {
+        ModeSpec::Max => {
+            return candidates
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, mode)| (mode.width as u64 * mode.height as u64, mode.refresh_mhz, mode.preferred))
+                .map(|(index, _)| index);
+        }
+        ModeSpec::Exact { width, height, refresh_hz } => (width, height, refresh_hz),
+    };
     let matching = candidates
         .iter()
         .enumerate()
-        .filter(|(_, mode)| mode.width == spec.width && mode.height == spec.height);
-    match spec.refresh_hz {
+        .filter(|(_, mode)| mode.width == width && mode.height == height);
+    match refresh_hz {
         Some(hz) => {
             let wanted = (hz * 1000.0).round() as i64;
             matching
@@ -346,14 +385,7 @@ impl Skarn {
         }
 
         // Scale and transform.
-        let scale = match config.scale {
-            Some(scale) if scale >= 1 => scale,
-            Some(scale) => {
-                warn!(output = name, scale, "invalid scale, using 1");
-                1
-            }
-            None => 1,
-        };
+        let scale = parse_scale(config.scale, &name);
         let transform = match config.transform.as_deref() {
             None => Transform::Normal,
             Some(transform_name) => parse_transform(transform_name).unwrap_or_else(|| {
@@ -361,11 +393,11 @@ impl Skarn {
                 Transform::Normal
             }),
         };
-        let new_scale = (output.current_scale().integer_scale() != scale).then_some(Scale::Integer(scale));
+        let new_scale = (output.current_scale().fractional_scale() != scale.fractional_scale()).then_some(scale);
         let new_transform = (output.current_transform() != transform).then_some(transform);
         if new_scale.is_some() || new_transform.is_some() {
             output.change_current_state(None, new_transform, new_scale, None);
-            info!(output = name, scale, ?transform, "scale/transform changed (config)");
+            info!(output = name, scale = scale.fractional_scale(), ?transform, "scale/transform changed (config)");
         }
 
         // Colour.
@@ -458,7 +490,7 @@ mod tests {
     fn parses_mode_specs() {
         assert_eq!(
             parse_mode_spec("3840x2160@144"),
-            Some(ModeSpec {
+            Some(ModeSpec::Exact {
                 width: 3840,
                 height: 2160,
                 refresh_hz: Some(144.0)
@@ -466,13 +498,20 @@ mod tests {
         );
         assert_eq!(
             parse_mode_spec(" 1920X1080 "),
-            Some(ModeSpec {
+            Some(ModeSpec::Exact {
                 width: 1920,
                 height: 1080,
                 refresh_hz: None
             })
         );
-        assert_eq!(parse_mode_spec("2560x1440@59.94Hz").and_then(|m| m.refresh_hz), Some(59.94));
+        assert_eq!(parse_mode_spec(" MAX "), Some(ModeSpec::Max));
+        assert!(matches!(
+            parse_mode_spec("2560x1440@59.94Hz"),
+            Some(ModeSpec::Exact {
+                refresh_hz: Some(hz),
+                ..
+            }) if hz == 59.94
+        ));
         assert_eq!(parse_mode_spec("1920"), None);
         assert_eq!(parse_mode_spec("0x1080"), None);
         assert_eq!(parse_mode_spec("1920x1080@-5"), None);
@@ -498,10 +537,32 @@ mod tests {
         assert_eq!(pick_mode(&modes, parse_mode_spec("3840x2160@75").as_ref()), Some(0));
         // No such size.
         assert_eq!(pick_mode(&modes, parse_mode_spec("1280x720").as_ref()), None);
+        // Max: most pixels, then the fastest (not the preferred one).
+        assert_eq!(pick_mode(&modes, Some(&ModeSpec::Max)), Some(1));
+        let with_240 = [
+            mode(3840, 2160, 60.0, true),
+            mode(3840, 2160, 240.0, false),
+            mode(3840, 2160, 120.0, false),
+            mode(5120, 1440, 60.0, false),
+        ];
+        assert_eq!(pick_mode(&with_240, Some(&ModeSpec::Max)), Some(1));
+        assert_eq!(pick_mode(&with_240, None), Some(0));
         // No preferred flag: the first mode.
         let plain = [mode(1920, 1080, 60.0, false), mode(1280, 720, 60.0, false)];
         assert_eq!(pick_mode(&plain, None), Some(0));
         assert_eq!(pick_mode(&[], None), None);
+    }
+
+    #[test]
+    fn parses_scales() {
+        // `Scale` has no `PartialEq`: compare the integer and fractional views.
+        let view = |scale: Scale| (scale.integer_scale(), scale.fractional_scale());
+        assert_eq!(view(parse_scale(None, "x")), (1, 1.0));
+        assert_eq!(view(parse_scale(Some(2.0), "x")), (2, 2.0));
+        assert_eq!(view(parse_scale(Some(1.5), "x")), (2, 1.5));
+        assert_eq!(view(parse_scale(Some(0.0), "x")), (1, 1.0));
+        assert_eq!(view(parse_scale(Some(f64::NAN), "x")), (1, 1.0));
+        assert_eq!(view(parse_scale(Some(9.0), "x")), (1, 1.0));
     }
 
     #[test]

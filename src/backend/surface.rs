@@ -840,9 +840,10 @@ impl Skarn {
 
         // A client cursor surface that died (client exit, surface destroyed) would otherwise
         // leave the pointer invisible until the next motion event replaces the status.
-        if matches!(&self.cursor_status, smithay::input::pointer::CursorImageStatus::Surface(s) if !smithay::utils::IsAlive::alive(s))
+        if matches!(&self.client_cursor, smithay::input::pointer::CursorImageStatus::Surface(s) if !smithay::utils::IsAlive::alive(s))
         {
-            self.cursor_status = smithay::input::pointer::CursorImageStatus::default_named();
+            self.client_cursor = smithay::input::pointer::CursorImageStatus::default_named();
+            self.refresh_cursor_status();
         }
         // Likewise a drag icon whose surface died must not be walked by pre/post_repaint.
         if self
@@ -855,7 +856,7 @@ impl Skarn {
 
         let next_commit_deadline = self.pre_repaint(&output, frame_target);
         let now = self.clock.now();
-        let cursor_scale = output.current_scale().integer_scale().max(1) as u32;
+        let cursor_scale = output.current_scale().fractional_scale();
         let cursor_icon = match &self.cursor_status {
             smithay::input::pointer::CursorImageStatus::Named(icon) => *icon,
             _ => smithay::input::pointer::CursorIcon::Default,
