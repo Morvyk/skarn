@@ -23,6 +23,21 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 /// The log filter used when `RUST_LOG` is unset.
 const DEFAULT_LOG_FILTER: &str = "info,skarn=debug";
 
+/// The filter for `RUST_LOG = rust_log` (`None` when unset or empty): the parsed directives,
+/// or the default plus a warning to log once the subscriber exists when they do not parse.
+fn log_filter(rust_log: Option<&str>) -> (EnvFilter, Option<String>) {
+    let Some(value) = rust_log.filter(|value| !value.trim().is_empty()) else {
+        return (EnvFilter::new(DEFAULT_LOG_FILTER), None);
+    };
+    match EnvFilter::try_new(value) {
+        Ok(filter) => (filter, None),
+        Err(err) => (
+            EnvFilter::new(DEFAULT_LOG_FILTER),
+            Some(format!("RUST_LOG={value:?} is not a valid filter ({err}); using {DEFAULT_LOG_FILTER:?}")),
+        ),
+    }
+}
+
 /// Where the log files go (`$XDG_STATE_HOME/skarn` or `~/.local/state/skarn`).
 fn log_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_STATE_HOME")
@@ -48,13 +63,14 @@ struct Logging {
 /// daily-rotated file under [`log_dir`] unless `quiet` (the renderer self test) or unavailable.
 /// The returned value must live as long as the process so the file layer keeps flushing.
 fn init_logging(quiet: bool) -> Logging {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
+    let rust_log = std::env::var("RUST_LOG").ok();
+    let (filter, filter_warning) = log_filter(rust_log.as_deref());
     let stderr = tracing_subscriber::fmt::layer().compact().with_writer(std::io::stderr);
     let mut logging = Logging {
         _guard: None,
         log_dir: None,
         journald: false,
-        warnings: Vec::new(),
+        warnings: filter_warning.into_iter().collect(),
     };
     if quiet {
         tracing_subscriber::registry().with(filter).with(stderr).init();
@@ -168,5 +184,26 @@ fn main() -> ExitCode {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_rust_log_falls_back_with_a_warning() {
+        let (_, warning) = log_filter(None);
+        assert!(warning.is_none());
+        let (_, warning) = log_filter(Some("  "));
+        assert!(warning.is_none());
+        // `EnvFilter`'s Display orders directives by specificity, so compare normalised forms.
+        let (filter, warning) = log_filter(Some("info,skarn=trace"));
+        assert!(warning.is_none());
+        assert_eq!(filter.to_string(), EnvFilter::new("info,skarn=trace").to_string());
+        let (filter, warning) = log_filter(Some("skarn=notalevel"));
+        let warning = warning.expect("a malformed filter warns");
+        assert!(warning.contains("RUST_LOG"), "{warning}");
+        assert_eq!(filter.to_string(), EnvFilter::new(DEFAULT_LOG_FILTER).to_string());
     }
 }

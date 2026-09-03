@@ -318,6 +318,7 @@ impl Skarn {
         let name = output.name();
 
         // Mode.
+        let mut mode_changed = false;
         if let Some(wanted) = select_mode(connector.modes(), config.mode.as_deref(), &name) {
             let wanted_wl = WlMode::from(wanted);
             if output.current_mode() != Some(wanted_wl) {
@@ -328,6 +329,7 @@ impl Skarn {
                 );
                 match result {
                     Ok(()) => {
+                        mode_changed = true;
                         output.change_current_state(Some(wanted_wl), None, None, None);
                         info!(
                             output = name,
@@ -375,6 +377,26 @@ impl Skarn {
         let desired = surface.color.desired_state();
         if desired != surface.color.current_target() {
             self.request_color_state(node, crtc, desired, ColorChangeReason::Config);
+        }
+        if mode_changed {
+            // `use_mode`'s bandwidth fallback may have rendered empty frames on the sibling
+            // outputs with whatever colour state the shared renderer had: redraw them all.
+            self.backend.reset_device_buffers(Some(node));
+            self.schedule_repaint_device_outputs(node);
+        }
+    }
+
+    /// Requests a repaint of every output of `node` (through the normal scheduling, unlike
+    /// [`Skarn::schedule_repaint_device`] which also forgets in-flight frames).
+    pub(crate) fn schedule_repaint_device_outputs(&mut self, node: DrmNode) {
+        let outputs: Vec<Output> = self
+            .backend
+            .devices
+            .get(&node)
+            .map(|device| device.surfaces.values().map(|surface| surface.output.clone()).collect())
+            .unwrap_or_default();
+        for output in outputs {
+            self.schedule_repaint_output(&output);
         }
     }
 

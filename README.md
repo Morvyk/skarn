@@ -15,9 +15,12 @@ Design priorities, in order:
 3. **CPU only when unavoidable.** The only pixel work on the CPU is uploading `wl_shm` buffers, and even
    that is damage-tracked.
 
-Current milestone: the renderer works, keyboard and pointer are wired through Smithay, xdg-shell windows
-open with server-side decorations, and `Super+Shift+E` exits. See `docs/ARCHITECTURE.md` for the design
-and `docs/apimaps/` for the verified Smithay 0.7 API notes the code follows.
+Current state: the Vulkan renderer, direct scanout on primary/overlay/cursor planes, keyboard and
+pointer through Smithay, xdg-shell windows with server-side decorations, HDR output modes (FP16 PQ
+swapchain, `Colorspace`/`HDR_OUTPUT_METADATA`, `hdr = "auto"`), `wp_color_management_v1`, a
+live-reloaded config file (outputs, HDR, key bindings, cursor, keyboard) and logging to stderr,
+journald and a rotated file. See `docs/ARCHITECTURE.md` for the design, `docs/HDR.md` for the colour
+pipeline and `docs/apimaps/` for the verified Smithay 0.7 API notes the code follows.
 
 ## Requirements
 
@@ -84,7 +87,9 @@ Chords are modifiers joined with `+` and one key: modifiers `Super` (`Logo`, `Mo
 (`Return`, `e`, `F2`, `space`, `XF86AudioMute`). A binding matches on the layout-independent latin
 keysym as well as the (lowered) modified keysym, so `Super+Shift+E` fires whether Shift produces `E`
 or the layout is Cyrillic; the modifiers must match exactly (Caps/Num Lock are ignored). Intercepted
-presses swallow their release too, so clients never see half a chord. The first matching binding wins.
+presses swallow their release too, so clients never see half a chord. Bindings are tried in the sorted
+order of their chord strings (the table is a `BTreeMap`, not file order) and the first match wins, so
+two chords that match the same press resolve to the one that sorts first.
 
 ```toml
 [binds]
@@ -98,11 +103,15 @@ presses swallow their release too, so clients never see half a chord. The first 
 ```
 
 When `[binds]` has at least one entry it replaces the built-in `Super+Shift+E`, so keep an `exit`
-binding. `Ctrl+Alt+F1`..`F12` (virtual terminal switching) is built in and always available.
+binding; if none survives parsing the default one is added back and an error is logged.
+`Ctrl+Alt+F1`..`F12` (virtual terminal switching) is built in and always available. Unknown keys
+inside an action table (`{ spawn = "kitty", bogus = 1 }`) are parse errors.
 
-Spawned processes are detached (own process group, stdio to `/dev/null`); the compositor never waits
-for them and SIGCHLD is ignored so they cannot become zombies. They inherit `WAYLAND_DISPLAY` and get
-`XDG_SESSION_TYPE=wayland`; `DISPLAY` is removed because there is no X server.
+Spawned processes are detached (own process group, stdio to `/dev/null`) and reaped by the
+compositor once they exit, so they never become zombies; a program that cannot be started (a typo
+in a bind) is logged and nothing else happens. They inherit `WAYLAND_DISPLAY` and get
+`XDG_SESSION_TYPE=wayland` plus `XCURSOR_THEME`/`XCURSOR_SIZE` when the config sets a cursor theme or
+size; `DISPLAY` is removed because there is no X server.
 
 ## Logging
 
@@ -162,5 +171,9 @@ docs/apimaps/        Verified Smithay 0.7 API notes
 
 ## Roadmap
 
-HDR (10/16-bit swapchains, `Colorspace`/`HDR_OUTPUT_METADATA`, color management), VRR, rounded
-corners, blur, transparency, borders, multi-GPU.
+Done: the Vulkan renderer with direct scanout, xdg-shell, HDR (FP16/10-bit swapchains,
+`Colorspace`/`HDR_OUTPUT_METADATA`, `hdr = "auto"`), `wp_color_management_v1`, the live-reloaded
+config and logging.
+
+Remaining: VRR, rounded corners, blur, transparency, borders, linear-light compositing (blending
+currently happens in the encoded space), multi-GPU.

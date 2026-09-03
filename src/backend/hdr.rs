@@ -22,12 +22,22 @@
 //! knowledge whether an HDR surface was visible: HDR is requested as soon as one is, SDR is
 //! requested by a timer [`OutputConfig::auto_hdr_timeout`] seconds after the last one went away.
 //!
+//! Content metadata: the mastering display / light levels of fullscreen HDR content are
+//! adopted into [`OutputColor::content_metadata`] and kept for as long as the output stays in
+//! HDR (a window that goes away does not cost a modeset). Only a change of the encoded blob is
+//! committed, and content-driven changes closer than [`METADATA_COALESCE`] to the previous one
+//! are deferred by a timer, so a client updating its metadata on every commit cannot start a
+//! modeset storm.
+//!
 //! The `HDR_OUTPUT_METADATA` blob mirrors `struct hdr_output_metadata` from `<linux/hdmi.h>`
 //! (32 bytes: a `u32` descriptor type followed by the 26-byte `hdr_metadata_infoframe` and two
 //! padding bytes); [`HdrOutputMetadata`] documents the layout and [`HdrOutputMetadata::to_blob`]
 //! serialises it byte by byte so no padding is ever uninitialised.
 
-use std::{fmt, io, time::Duration};
+use std::{
+    fmt, io,
+    time::{Duration, Instant},
+};
 
 use smithay::{
     backend::{
@@ -65,6 +75,10 @@ pub const HDR_OUTPUT_METADATA_SIZE: usize = 32;
 pub const DEFAULT_MAX_LUMINANCE: f32 = 1000.0;
 /// Minimum luminance assumed when neither the EDID nor the configuration give one, cd/m².
 pub const DEFAULT_MIN_LUMINANCE: f32 = 0.005;
+
+/// Minimum interval between two content-driven `HDR_OUTPUT_METADATA` commits (each one is a
+/// modeset); faster changes are coalesced by a timer.
+pub const METADATA_COALESCE: Duration = Duration::from_secs(1);
 
 /// The serialised `HDR_OUTPUT_METADATA` blob.
 pub type HdrOutputMetadataBlob = [u8; HDR_OUTPUT_METADATA_SIZE];
@@ -446,8 +460,16 @@ pub struct OutputColor {
     pub auto_timer: Option<RegistrationToken>,
     /// Whether the last render of this output showed an HDR surface.
     pub hdr_content: bool,
-    /// The image description of the fullscreen window (source of the HDR metadata).
+    /// The image description of the fullscreen window in the last render, if any.
     pub fullscreen_content: Option<ImageDescription>,
+    /// The HDR description (with mastering / light-level metadata) adopted from the last
+    /// fullscreen HDR content; the source of `HDR_OUTPUT_METADATA`, kept while the output
+    /// stays in HDR and cleared when it goes back to SDR.
+    pub content_metadata: Option<ImageDescription>,
+    /// When the last content-driven metadata change was requested (coalescing).
+    pub last_content_change: Option<Instant>,
+    /// The timer applying a coalesced content-driven metadata change.
+    pub metadata_timer: Option<RegistrationToken>,
     /// The `HDR_OUTPUT_METADATA` blob currently referenced by the connector.
     pub blob: Option<u64>,
     /// The connector properties, when the connector has them.
@@ -496,6 +518,9 @@ impl OutputColor {
             auto_timer: None,
             hdr_content: false,
             fullscreen_content: None,
+            content_metadata: None,
+            last_content_change: None,
+            metadata_timer: None,
             blob: None,
             props,
             sdr_format,
@@ -572,13 +597,39 @@ impl OutputColor {
         (mastering, max_luminance, self.max_fall.or(self.capabilities.max_fall))
     }
 
-    /// The HDR state: PQ / BT.2020 with the metadata of the fullscreen HDR window when it
-    /// carries any (mastering display and/or content light levels; missing parts are taken
+    /// Records what the last render showed as the fullscreen window's description and adopts
+    /// its HDR metadata (see [`OutputColor::content_metadata`]).
+    pub fn set_fullscreen_content(&mut self, content: Option<ImageDescription>) {
+        self.fullscreen_content = content;
+        if let Some(content) = content.filter(has_content_metadata) {
+            self.content_metadata = Some(content);
+        }
+    }
+
+    /// Bookkeeping once `target` is the output's state: a return to SDR forgets the adopted
+    /// content metadata and the coalescing history, so the next HDR session starts afresh.
+    pub fn state_applied(&mut self, target: OutputColorState) {
+        self.state = target;
+        self.failed = None;
+        if !target.is_hdr() {
+            self.content_metadata = None;
+            self.last_content_change = None;
+        }
+    }
+
+    /// How long a content-driven metadata change requested at `now` has to wait so that
+    /// consecutive changes are at least [`METADATA_COALESCE`] apart (`None`: apply now).
+    pub fn content_change_delay(&self, now: Instant) -> Option<Duration> {
+        let elapsed = now.saturating_duration_since(self.last_content_change?);
+        METADATA_COALESCE.checked_sub(elapsed).filter(|remaining| !remaining.is_zero())
+    }
+
+    /// The HDR state: PQ / BT.2020 with the metadata adopted from fullscreen HDR content when
+    /// there is any (mastering display and/or content light levels; missing parts are taken
     /// from the display), else the display's own values.
     pub fn hdr_state(&self) -> OutputColorState {
         let (display_mastering, display_max, display_fall) = self.display_metadata();
-        let content = self.fullscreen_content.filter(|description| description.is_hdr());
-        let content_metadata = content.filter(|d| d.mastering.is_some() || d.max_cll.is_some() || d.max_fall.is_some());
+        let content_metadata = self.content_metadata.filter(has_content_metadata);
         let (mastering, max_cll, max_fall) = match content_metadata {
             Some(content) => {
                 let mastering = content.mastering.unwrap_or(display_mastering);
@@ -634,6 +685,17 @@ impl OutputColor {
 
 fn describe_luminance(value: Option<f32>) -> String {
     value.map(|v| format!("{v}")).unwrap_or_else(|| "unknown".into())
+}
+
+/// Whether `description` is HDR content carrying static metadata worth sending to the display.
+fn has_content_metadata(description: &ImageDescription) -> bool {
+    description.is_hdr() && (description.mastering.is_some() || description.max_cll.is_some() || description.max_fall.is_some())
+}
+
+/// Whether two states encode different `HDR_OUTPUT_METADATA` blobs (an SDR state has none).
+pub fn metadata_differs(a: &OutputColorState, b: &OutputColorState) -> bool {
+    let blob = |state: &OutputColorState| state.is_hdr().then(|| HdrOutputMetadata::from_state(state));
+    blob(a) != blob(b)
 }
 
 /// A one-line description of a colour state for the log.
@@ -838,16 +900,19 @@ impl Skarn {
             }
         }
 
-        // 3. Full frame next.
+        // 3. Full frame next. A change of the SDR mapping alone (sdr_white, sdr_transfer)
+        // touches neither the format nor the connector, but the content on screen was drawn
+        // with the old conversion and nothing damages it: reset the buffers for any change.
         if format_change || connector_change {
             let reset = surface.drm_output.with_compositor(|compositor| compositor.reset_state());
             if let Err(err) = reset {
                 warn!(output = output_name, "failed to reset the compositor state: {err}");
             }
+        }
+        if format_change || connector_change || target != current {
             surface.drm_output.reset_buffers();
         }
-        surface.color.state = target;
-        surface.color.failed = None;
+        surface.color.state_applied(target);
         if !(format_change || connector_change || target != current) {
             // A re-apply check that found the connector as expected.
             return true;
@@ -968,18 +1033,75 @@ impl Skarn {
         else {
             return;
         };
-        if target != current && surface.color.failed != Some(target) {
-            let reason = if target.is_hdr() != current.is_hdr() {
-                if mode == ColorMode::Auto {
-                    ColorChangeReason::Auto
-                } else {
-                    ColorChangeReason::Config
-                }
+        if target == current || surface.color.failed == Some(target) {
+            return;
+        }
+        if target.is_hdr() != current.is_hdr() {
+            let reason = if mode == ColorMode::Auto {
+                ColorChangeReason::Auto
             } else {
-                ColorChangeReason::Content
+                ColorChangeReason::Config
             };
             self.request_color_state(node, crtc, target, reason);
+        } else if target.is_hdr() && metadata_differs(&target, &current) {
+            // A new HDR_OUTPUT_METADATA blob is a modeset: rate-limit content-driven ones.
+            let now = Instant::now();
+            match surface.color.content_change_delay(now) {
+                Some(delay) => {
+                    if surface.color.metadata_timer.is_none() {
+                        self.arm_metadata_timer(node, crtc, delay);
+                    }
+                }
+                None => {
+                    surface.color.last_content_change = Some(now);
+                    self.request_color_state(node, crtc, target, ColorChangeReason::Content);
+                }
+            }
+        } else {
+            // Same mode, same blob: only the SDR mapping differs (configuration).
+            self.request_color_state(node, crtc, target, ColorChangeReason::Config);
         }
+    }
+
+    /// Arms the timer that applies a coalesced content metadata change after `delay`.
+    fn arm_metadata_timer(&mut self, node: DrmNode, crtc: crtc::Handle, delay: Duration) {
+        let timer = Timer::from_duration(delay);
+        let inserted = self.handle.insert_source(timer, move |_, _, state| {
+            state.metadata_timer_expired(node, crtc);
+            TimeoutAction::Drop
+        });
+        let Some(surface) = self
+            .backend
+            .devices
+            .get_mut(&node)
+            .and_then(|device| device.surfaces.get_mut(&crtc))
+        else {
+            return;
+        };
+        match inserted {
+            Ok(token) => {
+                surface.color.metadata_timer = Some(token);
+                debug!(output = surface.output.name(), ?delay, "coalescing the HDR metadata change");
+            }
+            Err(err) => error!(output = surface.output.name(), "failed to arm the metadata timer: {err}"),
+        }
+    }
+
+    /// The coalescing timer fired: apply whatever metadata the content wants now.
+    fn metadata_timer_expired(&mut self, node: DrmNode, crtc: crtc::Handle) {
+        let Some(surface) = self
+            .backend
+            .devices
+            .get_mut(&node)
+            .and_then(|device| device.surfaces.get_mut(&crtc))
+        else {
+            return;
+        };
+        surface.color.metadata_timer = None;
+        // The interval has passed (timers never fire early by more than the clock granularity);
+        // do not let a rounding error re-arm the timer instead of applying the change.
+        surface.color.last_content_change = None;
+        self.update_auto_hdr(node, crtc);
     }
 
     fn arm_auto_hdr_timer(&mut self, node: DrmNode, crtc: crtc::Handle) {
@@ -1184,14 +1306,15 @@ mod tests {
             min_luminance: 0.0005,
             max_luminance: 4000.0,
         };
-        color.fullscreen_content = Some(ImageDescription {
+        let content = ImageDescription {
             transfer: TransferFunction::Pq,
             primaries: Primaries::BT2020,
             luminance: Luminance::PQ,
             mastering: Some(content_mastering),
             max_cll: Some(3000.0),
             max_fall: None,
-        });
+        };
+        color.set_fullscreen_content(Some(content));
         let state = color.hdr_state();
         assert_eq!(state.description.mastering, Some(content_mastering));
         assert_eq!(state.description.max_cll, Some(3000.0));
@@ -1199,9 +1322,48 @@ mod tests {
         // The description keeps the PQ span; the display range lives in `mastering` only.
         assert_eq!(state.description.luminance.max, Luminance::PQ.max);
 
-        // SDR fullscreen content does not change the metadata.
-        color.fullscreen_content = Some(ImageDescription::SDR_SRGB);
+        // SDR fullscreen content (or none) keeps the adopted metadata while the output is HDR:
+        // a window going away must not cost a modeset.
+        color.state_applied(state);
+        color.set_fullscreen_content(Some(ImageDescription::SDR_SRGB));
+        assert_eq!(color.hdr_state().description.mastering, Some(content_mastering));
+        color.set_fullscreen_content(None);
+        assert_eq!(color.hdr_state().description.mastering, Some(content_mastering));
+        // HDR content without any metadata does not replace it either.
+        color.set_fullscreen_content(Some(ImageDescription::HDR_PQ_BT2020));
+        assert_eq!(color.hdr_state().description.max_cll, Some(3000.0));
+        assert!(!metadata_differs(&color.hdr_state(), &state));
+
+        // Back in SDR the adopted metadata is forgotten: the display values return.
+        color.state_applied(color.sdr_state());
+        assert_eq!(color.content_metadata, None);
         assert_eq!(color.hdr_state().description.mastering.map(|m| m.max_luminance), Some(800.0));
+        assert!(metadata_differs(&color.hdr_state(), &state));
+        assert!(!metadata_differs(&color.sdr_state(), &color.sdr_state()));
+        assert!(metadata_differs(&color.sdr_state(), &state));
+    }
+
+    #[test]
+    fn content_metadata_changes_are_coalesced() {
+        let mut color = capable(ColorMode::Hdr);
+        let start = Instant::now();
+        // No previous change: apply at once.
+        assert_eq!(color.content_change_delay(start), None);
+        color.last_content_change = Some(start);
+        let remaining = color
+            .content_change_delay(start + Duration::from_millis(200))
+            .expect("a change 200 ms later waits");
+        assert!(remaining > Duration::from_millis(790) && remaining <= Duration::from_millis(800), "{remaining:?}");
+        assert_eq!(color.content_change_delay(start + METADATA_COALESCE), None);
+        assert_eq!(color.content_change_delay(start + METADATA_COALESCE * 2), None);
+        // A clock that appears to go backwards is treated as "just changed".
+        assert_eq!(
+            color.content_change_delay(start - Duration::from_millis(1)),
+            Some(METADATA_COALESCE)
+        );
+        // Leaving HDR clears the history.
+        color.state_applied(color.sdr_state());
+        assert_eq!(color.last_content_change, None);
     }
 
     #[test]

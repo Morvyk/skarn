@@ -262,6 +262,12 @@ pub struct Skarn {
     pub config: Config,
     /// Key bindings compiled from the configuration.
     pub binds: Vec<Keybind>,
+    /// The cursor theme and size [`Backend::cursor`] was loaded with (see
+    /// [`crate::config::cursor_selection`]); a reload only happens when the config differs.
+    pub cursor_selection: crate::config::CursorSelection,
+    /// Processes started by `spawn` bindings and `[general] startup`, reaped with
+    /// [`Skarn::reap_children`] once per main-loop turn and before every spawn.
+    pub children: Vec<std::process::Child>,
     /// `wp_color_manager_v1` state.
     pub color_management: ColorManagementState,
 }
@@ -378,6 +384,8 @@ impl Skarn {
             backend,
             config,
             binds: Vec::new(),
+            cursor_selection: (None, None),
+            children: Vec::new(),
             color_management,
         })
     }
@@ -969,13 +977,20 @@ impl ColorManagementHandler for Skarn {
         self.backend.output_color_state(output)
     }
 
+    /// The output the surface was last scanned out on; while it is unmapped or briefly
+    /// occluded (no primary scanout output) the first output of the window it belongs to, so a
+    /// client is not told "SDR" on an HDR output just because a popup covered it for a frame.
     fn preferred_output(&self, surface: &WlSurface) -> Option<Output> {
-        with_states(surface, |states| {
-            smithay::desktop::utils::surface_primary_scanout_output(surface, states)
+        with_states(surface, |states| surface_primary_scanout_output(surface, states)).or_else(|| {
+            self.window_for_surface_tree(surface)
+                .and_then(|window| self.space.outputs_for_element(&window).into_iter().next())
         })
     }
 
     fn surface_color_changed(&mut self, surface: &WlSurface) {
+        // The element's commit counter does not change with its description, so the damage
+        // tracker would keep the old conversion: force a full redraw of the outputs showing it.
+        self.reset_buffers_for_surface(surface);
         self.schedule_repaint_for_surface(surface);
     }
 }

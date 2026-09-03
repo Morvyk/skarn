@@ -158,6 +158,21 @@ impl Backend {
         }
     }
 
+    /// Drops the swapchain buffers of every output of `node` (all devices when `None`), so
+    /// their next frames are redrawn completely. Used after the output manager's bandwidth
+    /// fallbacks rendered frames with an empty element list (mode set, output added or
+    /// removed) and after a colour state change that only affects the shader.
+    pub fn reset_device_buffers(&mut self, node: Option<DrmNode>) {
+        for (device_node, device) in self.devices.iter_mut() {
+            if node.is_some_and(|node| node != *device_node) {
+                continue;
+            }
+            for surface in device.surfaces.values_mut() {
+                surface.drm_output.reset_buffers();
+            }
+        }
+    }
+
     /// Tears down outputs and devices in a well defined order (outputs, then devices, then
     /// the session when `Backend` itself drops).
     pub fn shutdown(&mut self, handle: &LoopHandle<'static, Skarn>) {
@@ -203,34 +218,38 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             crate::config::Config::default()
         }
     };
-    // Spawned clients are never waited for; let the kernel reap them.
-    crate::config::ignore_sigchld();
-
+    // The cursor theme comes straight from the config (the environment is never modified).
+    let cursor_selection = crate::config::cursor_selection(&config.general);
     let backend = Backend {
         session,
         primary_gpu,
         primary_node,
         devices: HashMap::new(),
-        cursor: Cursor::load(),
+        cursor: Cursor::load_theme(cursor_selection.0.as_deref(), cursor_selection.1),
         keyboards: Vec::new(),
         options,
     };
 
     let mut state = Skarn::new(display, &mut event_loop, backend)?;
+    // The config must be in place before the outputs are created so `connector_connected`
+    // honours mode/position/enabled/HDR on its first modeset instead of a second one later.
+    state.config = config.clone();
+    state.binds = crate::config::compile_binds(&config);
+    state.cursor_selection = cursor_selection;
     init_udev(&mut state, &event_loop.handle(), session_notifier)?;
     if let Err(err) = install_signal_handler(&event_loop.handle()) {
         warn!("cannot install signal handlers: {err}");
     }
 
-    // Outputs exist now: apply the config, watch it for changes and run the startup commands.
-    state.config = config.clone();
+    // Outputs exist now: the idempotent apply pass (nothing changes when the outputs already
+    // match), then watch the file for changes and run the startup commands.
     state.apply_config(&config);
     state.apply_input_config(&config);
     if let Err(err) = crate::config::watch::install(&event_loop.handle()) {
         warn!("config live reload is disabled: {err}");
     }
     for command in &config.general.startup {
-        crate::config::spawn(&crate::config::Command::Shell(command.clone()));
+        state.spawn(&crate::config::Command::Shell(command.clone()));
     }
 
     info!(socket = state.socket_name, "skarn is running; press Super+Shift+E to exit");
@@ -242,6 +261,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         state.space.refresh();
         state.popups.cleanup();
+        // Exited clients are reaped here (cheap: one non-blocking `waitpid` per child).
+        state.reap_children();
         if let Err(err) = state.display_handle.flush_clients() {
             warn!("failed to flush wayland clients: {err}");
         }

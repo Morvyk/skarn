@@ -15,8 +15,9 @@
 //! direct scanout on a plane. Elements that need conversion report no storage and are always
 //! composited. The compositor's own pointer image is converted on the CPU beforehand (see
 //! [`crate::backend::surface`]) and tagged as already encoded, so it stays correct both on the
-//! cursor plane and when composited; a client cursor surface that needs conversion loses its
-//! `Kind::Cursor` and is composited too.
+//! cursor plane and when composited; a client's `wl_shm` cursor surface is converted the same
+//! way and keeps `Kind::Cursor`, and only a client cursor that cannot be converted on the CPU
+//! (a dma-buf) loses its `Kind::Cursor` and is composited.
 
 use std::collections::HashMap;
 
@@ -261,13 +262,17 @@ pub fn surface_tree_elements(
 /// A hidden cursor yields nothing; a named cursor is drawn with the compositor's own image
 /// (`cursor_buffer`, the pixels of `frame` already converted to the output's encoding, see
 /// [`crate::backend::surface::SurfaceData::cursor_buffer`]); a client-provided cursor surface is
-/// rendered as a surface tree. Elements that are in the output's encoding are marked
-/// [`Kind::Cursor`] so the DRM compositor may place them on the cursor plane.
+/// drawn from `client_cursor` when the backend converted its `wl_shm` buffer to the output's
+/// encoding ([`crate::backend::surface::SurfaceData::client_cursor_buffer`]), else rendered as
+/// a surface tree. Elements that are in the output's encoding are marked [`Kind::Cursor`] so
+/// the DRM compositor may place them on the cursor plane.
+#[allow(clippy::too_many_arguments)]
 pub fn pointer_elements(
     renderer: &mut VulkanRenderer,
     cursor_status: &CursorImageStatus,
     frame: &CursorFrame,
     cursor_buffer: &MemoryRenderBuffer,
+    client_cursor: Option<&MemoryRenderBuffer>,
     location: Point<f64, Logical>,
     scale: Scale<f64>,
     output_color: &OutputColorState,
@@ -278,21 +283,7 @@ pub fn pointer_elements(
             let position = (location - frame.hotspot.to_f64())
                 .to_physical(scale)
                 .to_i32_round::<i32>();
-            match MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                position.to_f64(),
-                cursor_buffer,
-                None,
-                None,
-                None,
-                Kind::Cursor,
-            ) {
-                Ok(element) => vec![SkarnRenderElement::Pointer(ColorManaged::passthrough(element, output_color))],
-                Err(err) => {
-                    warn!("failed to import the pointer image: {err}");
-                    Vec::new()
-                }
-            }
+            encoded_cursor_element(renderer, cursor_buffer, position, output_color)
         }
         CursorImageStatus::Surface(surface) => {
             let hotspot = with_states(surface, |states| {
@@ -305,7 +296,26 @@ pub fn pointer_elements(
             let position = (location - hotspot.to_f64())
                 .to_physical(scale)
                 .to_i32_round::<i32>();
-            surface_tree_elements(renderer, surface, position, scale, Kind::Cursor, output_color)
+            match client_cursor {
+                Some(converted) => encoded_cursor_element(renderer, converted, position, output_color),
+                None => surface_tree_elements(renderer, surface, position, scale, Kind::Cursor, output_color),
+            }
+        }
+    }
+}
+
+/// A [`Kind::Cursor`] element for a memory buffer already in the output's encoding.
+fn encoded_cursor_element(
+    renderer: &mut VulkanRenderer,
+    buffer: &MemoryRenderBuffer,
+    position: Point<i32, Physical>,
+    output_color: &OutputColorState,
+) -> Vec<SkarnRenderElement> {
+    match MemoryRenderBufferRenderElement::from_buffer(renderer, position.to_f64(), buffer, None, None, None, Kind::Cursor) {
+        Ok(element) => vec![SkarnRenderElement::Pointer(ColorManaged::passthrough(element, output_color))],
+        Err(err) => {
+            warn!("failed to import the pointer image: {err}");
+            Vec::new()
         }
     }
 }

@@ -25,9 +25,9 @@ repeat_delay = 600
 repeat_rate = 25
 
 # Commands run once when Skarn starts, each through `sh -c`, detached (own process
-# group, no stdin/stdout/stderr). They inherit WAYLAND_DISPLAY and
-# XDG_SESSION_TYPE=wayland; DISPLAY is removed because there is no X server. Default:
-# nothing.
+# group, no stdin/stdout/stderr, reaped when they exit). They inherit WAYLAND_DISPLAY
+# and get XDG_SESSION_TYPE=wayland and XCURSOR_THEME / XCURSOR_SIZE when set above;
+# DISPLAY is removed because there is no X server. Default: nothing.
 startup = []
 # startup = ["waybar", "kitty"]
 
@@ -92,14 +92,17 @@ sdr_white = 203
 # ---------------------------------------------------------------------------
 # [binds]: key bindings. When this table is missing or empty the only binding is
 # "Super+Shift+E" = "exit"; as soon as it has one entry, only the listed bindings exist
-# (so keep an exit binding!). Ctrl+Alt+F1..F12 (virtual terminal switching) is built in
-# and cannot be changed.
+# (so keep an exit binding; if none parses, the default one is added back and an error
+# is logged). Ctrl+Alt+F1..F12 (virtual terminal switching) is built in and cannot be
+# changed.
 #
 # A chord is modifiers joined with "+" and one key: modifiers are Super (also Logo,
 # Mod4, Win), Shift, Ctrl (Control), Alt (Mod1, Meta); the key is an xkb keysym name,
 # case-insensitive (Return, e, F2, space, XF86AudioMute, ...). Bindings match the
 # layout-independent latin key, so "Super+Shift+E" works with Shift producing "E" and
-# on non-latin layouts. The first matching binding wins.
+# on non-latin layouts. Bindings are tried in the sorted order of their chord strings
+# (not file order); the first matching one wins. Unknown keys inside an action table
+# are errors.
 #
 # Actions:
 #   "exit"                      quit the compositor
