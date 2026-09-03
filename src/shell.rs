@@ -183,20 +183,35 @@ fn check_grab(seat: &Seat<Skarn>, surface: &WlSurface, serial: Serial) -> Option
     Some(start_data)
 }
 
+/// Pointer travel (logical pixels) before a titlebar press counts as a drag.
+const DRAG_THRESHOLD: f64 = 4.0;
+
 /// Interactive move started by `xdg_toplevel.move` or a titlebar drag.
 pub struct MoveSurfaceGrab {
     start_data: PointerGrabStartData<Skarn>,
     window: Window,
     initial_window_location: Point<i32, Logical>,
+    /// The window is maximized: it is restored (under the pointer) once the pointer has
+    /// travelled [`DRAG_THRESHOLD`], so a click without a drag (a double click) leaves it alone.
+    restore_on_drag: bool,
+    /// The pointer has travelled [`DRAG_THRESHOLD`] since the press.
+    dragged: bool,
 }
 
 impl MoveSurfaceGrab {
     /// A move of `window` whose geometry is at `initial_window_location` when the grab starts.
-    pub fn new(start_data: PointerGrabStartData<Skarn>, window: Window, initial_window_location: Point<i32, Logical>) -> Self {
+    pub fn new(
+        start_data: PointerGrabStartData<Skarn>,
+        window: Window,
+        initial_window_location: Point<i32, Logical>,
+        restore_on_drag: bool,
+    ) -> Self {
         MoveSurfaceGrab {
             start_data,
             window,
             initial_window_location,
+            restore_on_drag,
+            dragged: false,
         }
     }
 }
@@ -212,6 +227,22 @@ impl PointerGrab<Skarn> for MoveSurfaceGrab {
         // No client has pointer focus while the grab is active.
         handle.motion(data, None, event);
         let delta = event.location - self.start_data.location;
+        if !self.dragged {
+            if delta.x.abs() < DRAG_THRESHOLD && delta.y.abs() < DRAG_THRESHOLD {
+                return;
+            }
+            self.dragged = true;
+            // A drag is not the first half of a double click.
+            data.last_titlebar_click = None;
+            if self.restore_on_drag {
+                self.restore_on_drag = false;
+                self.initial_window_location = data.restore_for_drag(&self.window, self.start_data.location);
+            }
+        }
+        if !data.space.elements().any(|window| *window == self.window) {
+            // Minimized (or unmapped) during the drag: nothing to move any more.
+            return;
+        }
         let new_location = self.initial_window_location.to_f64() + delta;
         data.space
             .map_element(self.window.clone(), new_location.to_i32_round(), true);
@@ -523,6 +554,14 @@ impl Skarn {
         let Some(location) = self.space.element_location(window) else {
             return;
         };
+        if self.minimized.iter().any(|minimized| minimized.window == *window) {
+            return;
+        }
+        if self.pointer.is_grabbed() {
+            // A move/resize of this (or any) window cannot continue on a hidden window.
+            let pointer = self.pointer.clone();
+            pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), self.clock.now().as_millis());
+        }
         let had_focus = self
             .seat
             .get_keyboard()
@@ -573,6 +612,12 @@ impl Skarn {
         }
         self.space.map_element(window.clone(), minimized.location, true);
         self.fixup_window_positions();
+        if let Some(toplevel) = window.toplevel() {
+            // The titlebar height may have changed while the window was hidden.
+            if toplevel.current_state().states.contains(xdg_toplevel::State::Maximized) {
+                self.remaximize(window);
+            }
+        }
         self.focus_window(window, SERIAL_COUNTER.next_serial());
         debug!("window restored");
     }
@@ -598,30 +643,37 @@ impl Skarn {
     }
 
     /// Starts an interactive move of `window` from a titlebar drag or `xdg_toplevel.move`.
-    /// A maximized window is restored first, under the pointer.
+    /// A maximized window is restored under the pointer once the drag really starts
+    /// ([`Skarn::restore_for_drag`]).
     pub fn begin_move(&mut self, window: &Window, start_data: PointerGrabStartData<Skarn>, serial: Serial) {
         let Some(toplevel) = window.toplevel() else {
             return;
         };
         let pointer = self.pointer.clone();
-        let Some(mut initial_window_location) = self.space.element_location(window) else {
+        let Some(initial_window_location) = self.space.element_location(window) else {
             return;
         };
-        if toplevel.current_state().states.contains(xdg_toplevel::State::Maximized) {
-            let saved = with_window_state(window, |state| state.saved_geometry.take());
+        let maximized = toplevel.current_state().states.contains(xdg_toplevel::State::Maximized);
+        let grab = MoveSurfaceGrab::new(start_data, window.clone(), initial_window_location, maximized);
+        pointer.set_grab(self, grab, serial, Focus::Clear);
+    }
+
+    /// Unmaximizes `window` for a titlebar drag that started at `pointer`: the restored
+    /// frame is centred horizontally under the pointer with the titlebar still under it.
+    /// Returns the geometry location the drag continues from.
+    fn restore_for_drag(&mut self, window: &Window, pointer: Point<f64, Logical>) -> Point<i32, Logical> {
+        let saved = with_window_state(window, |state| state.saved_geometry.take());
+        if let Some(toplevel) = window.toplevel() {
             toplevel.with_pending_state(|state| {
                 state.states.unset(xdg_toplevel::State::Maximized);
                 state.size = saved.map(|rect| rect.size);
             });
             toplevel.send_configure();
-            // Keep the pointer on the titlebar: the restored frame is centred under it.
-            let location = pointer.current_location().to_i32_round::<i32>();
-            let width = saved.map(|rect| rect.size.w).unwrap_or(window.geometry().size.w);
-            let titlebar = self.decorations.config().titlebar_height;
-            initial_window_location = Point::from((location.x - width / 2, location.y + titlebar / 2));
         }
-        let grab = MoveSurfaceGrab::new(start_data, window.clone(), initial_window_location);
-        pointer.set_grab(self, grab, serial, Focus::Clear);
+        let location = pointer.to_i32_round::<i32>();
+        let width = saved.map(|rect| rect.size.w).unwrap_or(window.geometry().size.w);
+        let titlebar = self.decorations.config().titlebar_height;
+        Point::from((location.x - width / 2, location.y + titlebar / 2))
     }
 
     /// Starts an interactive resize of `window` from `edges`.
@@ -1081,8 +1133,10 @@ pub fn handle_commit(state: &mut Skarn, surface: &WlSurface) {
             }
         }
 
-        // A window is considered mapped once it has a non-empty geometry (a buffer).
-        let mapped = !window.geometry().size.is_empty();
+        // A window is considered mapped once it has a non-empty geometry (a buffer). A window
+        // minimized before its first buffer stays hidden until it is restored.
+        let mapped = !window.geometry().size.is_empty()
+            && !state.minimized.iter().any(|minimized| minimized.window == window);
         let (place, focus) = with_window_state(&window, |ws| {
             let place = mapped && ws.awaiting_placement;
             let focus = mapped && ws.awaiting_focus;

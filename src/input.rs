@@ -35,7 +35,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::{
     config::{Action, Keybind, NamedAction},
-    decor::{with_decoration, Button, DecorationHit},
+    decor::{with_decoration, Button, DecorationHit, PointerTarget},
     shell::ResizeEdge,
     state::{KeyboardFocusTarget, Skarn},
 };
@@ -323,9 +323,10 @@ impl Skarn {
             }
         }
         // Over a decoration the compositor owns the cursor shape; when the pointer leaves it
-        // for the background the arrow comes back, and a client entered afterwards sets its
-        // own (Smithay resets to the default arrow when the focus leaves a surface).
-        if hit.is_some() || (previous.is_some() && !over_surface) {
+        // the arrow comes back at once (a client entered from a decoration would otherwise
+        // keep the resize arrow until it calls `set_cursor`: Smithay only resets the image
+        // when the focus leaves a surface, not when it enters one).
+        if hit.is_some() || previous.is_some() {
             self.cursor_status = CursorImageStatus::Named(icon);
         }
         self.decoration_hover = hit;
@@ -457,9 +458,11 @@ impl Skarn {
             .output_under(location)
             .next()
             .and_then(crate::shell::fullscreen_window);
-        let window = fullscreen
-            .or_else(|| self.space.element_under(location).map(|(window, _)| window.clone()))
-            .or_else(|| self.decoration_under(location).map(|(window, _)| window));
+        let window = fullscreen.or_else(|| match self.pointer_target(location) {
+            Some(PointerTarget::Surface(surface, _)) => self.window_for_surface_tree(&surface),
+            Some(PointerTarget::Decoration(window, _)) => Some(window),
+            None => None,
+        });
 
         match window {
             Some(window) => self.focus_window(&window, serial),

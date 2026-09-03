@@ -30,6 +30,9 @@ use super::image::Image;
 const FALLBACK_THEMES: [&str; 3] = ["hicolor", "Adwaita", "breeze"];
 
 /// Loads and caches icons.
+/// Upper bound on the entries of each lookup cache (results and misses).
+const MAX_CACHE_ENTRIES: usize = 512;
+
 pub struct IconLoader {
     theme: String,
     index: Option<DesktopIndex>,
@@ -73,6 +76,11 @@ impl IconLoader {
         if image.is_none() {
             tracing::debug!(name, size_px, theme = %self.theme, "icon not found");
         }
+        if self.named.len() >= MAX_CACHE_ENTRIES {
+            // Keys come from clients (icon names, app ids): never let them grow the caches
+            // without bound. Dropping everything is fine, the next lookups refill it.
+            self.named.clear();
+        }
         self.named.insert(key, image.clone());
         image
     }
@@ -93,6 +101,9 @@ impl IconLoader {
                 None
             }
         };
+        if self.apps.len() >= MAX_CACHE_ENTRIES {
+            self.apps.clear();
+        }
         self.apps.insert(key, image.clone());
         image
     }
@@ -379,7 +390,6 @@ impl DesktopIndex {
     }
 
     #[allow(dead_code)]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

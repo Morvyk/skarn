@@ -421,7 +421,7 @@ fn decoration_frame(
 ) -> Option<(Rectangle<i32, Logical>, crate::decor::FrameLayout)> {
     use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
     let states = window.toplevel()?.current_state().states;
-    if states.contains(State::Fullscreen) {
+    if states.contains(State::Fullscreen) || window.geometry().size.is_empty() {
         return None;
     }
     let client = space.element_geometry(window)?;

@@ -531,7 +531,9 @@ fn mirror_pointer_state(states: &mut RenderElementStates, elements: &[SkarnRende
         return;
     }
     let pointer_state = elements.iter().find_map(|element| match element {
-        SkarnRenderElement::Texture(pointer) => states.element_render_state(pointer.id().clone()),
+        SkarnRenderElement::Texture(pointer) if pointer.kind() == Kind::Cursor => {
+            states.element_render_state(pointer.id().clone())
+        }
         _ => None,
     });
     if let Some(state) = pointer_state {

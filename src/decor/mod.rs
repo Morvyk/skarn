@@ -58,10 +58,14 @@ use std::{
 
 use serde::Deserialize;
 use smithay::{
-    backend::renderer::element::{
-        memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
-        solid::{SolidColorBuffer, SolidColorRenderElement},
-        Kind,
+    backend::renderer::{
+        element::{
+            memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+            solid::SolidColorRenderElement,
+            Id, Kind,
+        },
+        utils::CommitCounter,
+        Color32F,
     },
     desktop::Window,
     reexports::{
@@ -295,6 +299,13 @@ pub fn client_size_for_frame(config: &DecorationsConfig, frame_size: Size<i32, L
     Size::from(((frame_size.w - 2 * b).max(1), (frame_size.h - config.titlebar_height - b).max(1)))
 }
 
+/// What is under the pointer: a client surface (with its global origin) or a decoration.
+#[derive(Debug, Clone)]
+pub enum PointerTarget {
+    Surface(smithay::reexports::wayland_server::protocol::wl_surface::WlSurface, Point<f64, Logical>),
+    Decoration(Window, DecorationHit),
+}
+
 /// Where a window's icon comes from, in order of preference.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IconSource {
@@ -306,17 +317,65 @@ pub struct IconSource {
     pub app_id: String,
 }
 
-/// A rasterised title kept until its inputs change.
+/// A rasterised title kept until its inputs change (`None`: nothing could be rendered, also
+/// cached so a title that does not fit is not re-shaped every frame).
 struct CachedTitle {
     key: (String, u32, Rgba, i32, u64),
-    buffer: MemoryRenderBuffer,
-    size: Size<i32, Logical>,
+    rendered: Option<(MemoryRenderBuffer, Size<i32, Logical>)>,
 }
 
-/// A decoded icon kept until its inputs change.
+/// A decoded icon kept until its inputs change (`None`: no icon).
 struct CachedIcon {
     key: (u64, u32, u64),
-    buffer: Option<MemoryRenderBuffer>,
+    buffer: Option<(MemoryRenderBuffer, Size<i32, Logical>)>,
+}
+
+/// Icon buffers larger than this edge (pixels) are ignored: a client must not make the
+/// compositor copy and upload gigabytes through `xdg_toplevel_icon_v1`.
+pub const MAX_ICON_EDGE: u32 = 1024;
+
+/// A solid-colour rectangle with a stable render element id and a commit counter that only
+/// moves when the size or colour changes, so the damage tracker redraws it only then.
+///
+/// Unlike `SolidColorBuffer` + `from_buffer` (which round the location and the size
+/// separately) the element geometry is built from the rounded far edge as well, so at
+/// fractional output scales the bar meets the client surface without a seam.
+struct SolidPart {
+    id: Id,
+    commit: CommitCounter,
+    size: Size<i32, Logical>,
+    color: Color32F,
+}
+
+impl SolidPart {
+    fn new() -> SolidPart {
+        SolidPart {
+            id: Id::new(),
+            commit: CommitCounter::default(),
+            size: Size::from((1, 1)),
+            color: Color32F::TRANSPARENT,
+        }
+    }
+
+    fn update(&mut self, size: Size<i32, Logical>, color: Color32F) {
+        if size != self.size || color != self.color {
+            self.size = size;
+            self.color = color;
+            self.commit.increment();
+        }
+    }
+
+    /// The element for the part at `rect` (frame-local logical), given the frame origin
+    /// relative to the output and the output scale.
+    fn element(&self, origin: Point<i32, Logical>, rect: Rectangle<i32, Logical>, scale: Scale<f64>) -> SolidColorRenderElement {
+        let top_left = (origin + rect.loc).to_f64().to_physical(scale).to_i32_round();
+        let bottom_right = (origin + rect.loc + rect.size.to_point())
+            .to_f64()
+            .to_physical(scale)
+            .to_i32_round();
+        let geometry = Rectangle::<i32, Physical>::from_extremities(top_left, bottom_right);
+        SolidColorRenderElement::new(self.id.clone(), geometry, self.commit, self.color, Kind::Unspecified)
+    }
 }
 
 /// Per-window decoration state, stored in the window's user data.
@@ -333,18 +392,17 @@ pub struct WindowDecoration {
     pub icon_dirty: bool,
     /// Incremented whenever [`WindowDecoration::icon_source`] changes (cache key).
     icon_generation: u64,
-    bar: SolidColorBuffer,
-    left: SolidColorBuffer,
-    right: SolidColorBuffer,
-    bottom: SolidColorBuffer,
-    hover_background: SolidColorBuffer,
+    bar: SolidPart,
+    left: SolidPart,
+    right: SolidPart,
+    bottom: SolidPart,
+    hover_background: SolidPart,
     cached_title: Option<CachedTitle>,
     cached_icon: Option<CachedIcon>,
 }
 
 impl Default for WindowDecoration {
     fn default() -> Self {
-        let transparent = smithay::backend::renderer::Color32F::TRANSPARENT;
         WindowDecoration {
             hover: None,
             pressed: None,
@@ -352,11 +410,11 @@ impl Default for WindowDecoration {
             icon_source: IconSource::default(),
             icon_dirty: true,
             icon_generation: 0,
-            bar: SolidColorBuffer::new((1, 1), transparent),
-            left: SolidColorBuffer::new((1, 1), transparent),
-            right: SolidColorBuffer::new((1, 1), transparent),
-            bottom: SolidColorBuffer::new((1, 1), transparent),
-            hover_background: SolidColorBuffer::new((1, 1), transparent),
+            bar: SolidPart::new(),
+            left: SolidPart::new(),
+            right: SolidPart::new(),
+            bottom: SolidPart::new(),
+            hover_background: SolidPart::new(),
             cached_title: None,
             cached_icon: None,
         }
@@ -483,9 +541,10 @@ impl Decorations {
             .clone()
     }
 
-    /// The icon texture for `source` at `size_px`, decoded through the loader.
+    /// The icon image for `source` at `size_px`, decoded through the loader.
     fn icon(&mut self, source: &IconSource, size_px: u32) -> Option<Arc<Image>> {
-        if let Some(name) = source.name.as_deref().filter(|name| !name.is_empty()) {
+        // The protocol name is a theme icon name; a path from a client is not followed.
+        if let Some(name) = source.name.as_deref().filter(|name| !name.is_empty() && !name.contains('/')) {
             if let Some(image) = self.icons.load_named(name, size_px) {
                 return Some(image);
             }
@@ -537,15 +596,15 @@ impl Decorations {
             (cfg.inactive_background, cfg.inactive_text)
         };
         let origin = frame_origin - output_origin;
-        let physical = |rect: Rectangle<i32, Logical>| -> Point<i32, Physical> {
-            (origin + rect.loc).to_physical_precise_round(scale)
-        };
         let physical_f64 = |point: Point<f64, Logical>| -> Point<f64, Physical> {
             (origin.to_f64() + point).to_physical(scale)
         };
-        let solid = |buffer: &SolidColorBuffer, location: Point<i32, Physical>| -> SkarnRenderElement {
-            let element = SolidColorRenderElement::from_buffer(buffer, location, scale, 1.0, Kind::Unspecified);
-            SkarnRenderElement::Solid(ColorManaged::new(element, ImageDescription::SDR_SRGB, output_color))
+        let solid = |part: &SolidPart, rect: Rectangle<i32, Logical>| -> SkarnRenderElement {
+            SkarnRenderElement::Solid(ColorManaged::new(
+                part.element(origin, rect, scale),
+                ImageDescription::SDR_SRGB,
+                output_color,
+            ))
         };
         let mut elements = Vec::with_capacity(12);
 
@@ -557,33 +616,32 @@ impl Decorations {
                 let key = (title.to_owned(), max_width_px, text_color, int_scale, self.generation);
                 let stale = deco.cached_title.as_ref().map(|cached| cached.key != key).unwrap_or(true);
                 if stale {
-                    deco.cached_title = None;
                     let spec = self.font_spec(int_scale);
-                    if let Some(image) = self.text().and_then(|text| text.render(title, &spec, max_width_px, text_color)) {
-                        let size = Size::from((
-                            (image.width as i32 + int_scale - 1) / int_scale,
-                            (image.height as i32 + int_scale - 1) / int_scale,
-                        ));
-                        deco.cached_title = Some(CachedTitle {
-                            key,
-                            buffer: image.to_memory_buffer(int_scale),
-                            size,
+                    let rendered = self
+                        .text()
+                        .and_then(|text| text.render(title, &spec, max_width_px, text_color))
+                        .map(|image| {
+                            let size = Size::from((
+                                (image.width as i32 + int_scale - 1) / int_scale,
+                                (image.height as i32 + int_scale - 1) / int_scale,
+                            ));
+                            (image.to_memory_buffer(int_scale), size)
                         });
-                    }
+                    deco.cached_title = Some(CachedTitle { key, rendered });
                 }
-                if let Some(cached) = deco.cached_title.as_ref() {
+                if let Some((buffer, size)) = deco.cached_title.as_ref().and_then(|cached| cached.rendered.as_ref()) {
                     let area = layout.title_area;
-                    let centred = (layout.size.w as f64 - cached.size.w as f64) / 2.0;
-                    let max_x = (area.loc.x + area.size.w - cached.size.w).max(area.loc.x) as f64;
+                    let centred = (layout.size.w as f64 - size.w as f64) / 2.0;
+                    let max_x = (area.loc.x + area.size.w - size.w).max(area.loc.x) as f64;
                     let x = centred.clamp(area.loc.x as f64, max_x).round();
-                    let y = ((layout.titlebar_height - cached.size.h) as f64 / 2.0).round();
+                    let y = ((layout.titlebar_height - size.h) as f64 / 2.0).round();
                     match MemoryRenderBufferRenderElement::from_buffer(
                         renderer,
                         physical_f64((x, y).into()),
-                        &cached.buffer,
+                        buffer,
                         None,
                         None,
-                        Some(cached.size),
+                        Some(*size),
                         Kind::Unspecified,
                     ) {
                         Ok(element) => elements.push(SkarnRenderElement::Texture(ColorManaged::new(
@@ -604,16 +662,18 @@ impl Decorations {
                 let buffer = self
                     .icon(&deco.icon_source, icon_px)
                     .filter(|image| !image.is_empty())
-                    .map(|image| image.to_memory_buffer(1));
+                    .map(|image| (image.to_memory_buffer(1), Size::from((image.width as i32, image.height as i32))));
                 deco.cached_icon = Some(CachedIcon { key: icon_key, buffer });
             }
-            if let Some(buffer) = deco.cached_icon.as_ref().and_then(|cached| cached.buffer.as_ref()) {
+            if let Some((buffer, size)) = deco.cached_icon.as_ref().and_then(|cached| cached.buffer.as_ref()) {
+                // `src` covers the whole texture (any resolution) and `size` is the slot: the
+                // GPU scales the icon into it.
                 match MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     physical_f64(layout.icon.loc.to_f64()),
                     buffer,
                     None,
-                    None,
+                    Some(Rectangle::from_size(size.to_f64())),
                     Some(layout.icon.size),
                     Kind::Unspecified,
                 ) {
@@ -657,19 +717,19 @@ impl Decorations {
                     color = color.with_alpha(color.a.saturating_add(0x30));
                 }
                 deco.hover_background.update(rect.size, color.to_color32f());
-                elements.push(solid(&deco.hover_background, physical(rect)));
+                elements.push(solid(&deco.hover_background, rect));
             }
 
             // Bar and borders.
             deco.bar.update(layout.titlebar.size, background.to_color32f());
-            elements.push(solid(&deco.bar, physical(layout.titlebar)));
+            elements.push(solid(&deco.bar, layout.titlebar));
             if let Some([left, right, bottom]) = layout.borders {
                 deco.left.update(left.size, background.to_color32f());
                 deco.right.update(right.size, background.to_color32f());
                 deco.bottom.update(bottom.size, background.to_color32f());
-                elements.push(solid(&deco.left, physical(left)));
-                elements.push(solid(&deco.right, physical(right)));
-                elements.push(solid(&deco.bottom, physical(bottom)));
+                elements.push(solid(&deco.left, left));
+                elements.push(solid(&deco.right, right));
+                elements.push(solid(&deco.bottom, bottom));
             }
         });
         elements
@@ -682,7 +742,7 @@ fn theme_option(config: &DecorationsConfig) -> Option<String> {
 }
 
 /// Copies a `wl_shm` icon buffer into an [`Image`] (premultiplied ARGB). Only the four 8-bit
-/// RGB formats the compositor advertises are accepted.
+/// RGB formats the compositor advertises are accepted, and only up to [`MAX_ICON_EDGE`].
 pub fn image_from_shm(buffer: &WlBuffer) -> Option<Image> {
     use smithay::reexports::wayland_server::protocol::wl_shm::Format;
     let result = with_buffer_contents(buffer, |ptr, len, data: BufferData| {
@@ -691,6 +751,10 @@ pub fn image_from_shm(buffer: &WlBuffer) -> Option<Image> {
         let stride = usize::try_from(data.stride).ok()?;
         let offset = usize::try_from(data.offset).ok()?;
         if width == 0 || height == 0 || stride < width as usize * 4 {
+            return None;
+        }
+        if width > MAX_ICON_EDGE || height > MAX_ICON_EDGE {
+            debug!(width, height, "ignoring an oversized icon buffer");
             return None;
         }
         let needed = offset.checked_add(stride.checked_mul(height as usize - 1)?)?.checked_add(width as usize * 4)?;
@@ -737,11 +801,11 @@ pub fn image_from_shm(buffer: &WlBuffer) -> Option<Image> {
 
 impl Skarn {
     /// The frame rectangle (global logical coordinates) and layout of `window`, or `None` for
-    /// fullscreen and unmapped windows.
+    /// fullscreen windows and windows without a buffer (not mapped yet, or unmapped).
     pub fn window_frame(&self, window: &Window) -> Option<(Rectangle<i32, Logical>, FrameLayout)> {
         let toplevel = window.toplevel()?;
         let states = toplevel.current_state().states;
-        if states.contains(xdg_toplevel::State::Fullscreen) {
+        if states.contains(xdg_toplevel::State::Fullscreen) || window.geometry().size.is_empty() {
             return None;
         }
         let client = self.space.element_geometry(window)?;
@@ -750,33 +814,47 @@ impl Skarn {
         Some((Rectangle::new(client.loc - layout.client.loc, layout.size), layout))
     }
 
-    /// The decoration under `pos` (global logical coordinates), respecting stacking: a client
-    /// surface (including popups) of a window above wins over a decoration below it.
-    pub fn decoration_under(&self, pos: Point<f64, Logical>) -> Option<(Window, DecorationHit)> {
+    /// What the pointer is over at `pos` (global logical coordinates), walking the stack
+    /// front to back: for every window its surfaces (popups included) are tested first, then
+    /// its frame, so a titlebar lying over a lower window's client area receives the pointer
+    /// and a client surface above a frame wins over it. A fullscreen window on the output
+    /// takes everything (its letterbox bars included).
+    pub fn pointer_target(&self, pos: Point<f64, Logical>) -> Option<PointerTarget> {
+        use smithay::desktop::WindowSurfaceType;
         if let Some(output) = self.space.output_under(pos).next() {
-            if crate::shell::fullscreen_window(output).is_some() {
-                return None;
+            if let (Some(window), Some(geometry)) =
+                (crate::shell::fullscreen_window(output), self.space.output_geometry(output))
+            {
+                return window
+                    .surface_under(pos - geometry.loc.to_f64(), WindowSurfaceType::ALL)
+                    .map(|(surface, loc)| PointerTarget::Surface(surface, (loc + geometry.loc).to_f64()));
             }
         }
         for window in self.space.elements().rev() {
-            if let (Some(bbox), Some(location)) = (self.space.element_bbox(window), self.space.element_location(window)) {
-                let render_location = location - window.geometry().loc;
-                if bbox.to_f64().contains(pos)
-                    && window
-                        .surface_under(pos - render_location.to_f64(), smithay::desktop::WindowSurfaceType::ALL)
-                        .is_some()
-                {
-                    return None;
-                }
-            }
-            let Some((frame, layout)) = self.window_frame(window) else {
+            let (Some(bbox), Some(location)) = (self.space.element_bbox(window), self.space.element_location(window)) else {
                 continue;
             };
-            if let Some(hit) = layout.hit_test(pos - frame.loc.to_f64()) {
-                return Some((window.clone(), hit));
+            let render_location = location - window.geometry().loc;
+            if bbox.to_f64().contains(pos) {
+                if let Some((surface, loc)) = window.surface_under(pos - render_location.to_f64(), WindowSurfaceType::ALL) {
+                    return Some(PointerTarget::Surface(surface, (loc + render_location).to_f64()));
+                }
+            }
+            if let Some((frame, layout)) = self.window_frame(window) {
+                if let Some(hit) = layout.hit_test(pos - frame.loc.to_f64()) {
+                    return Some(PointerTarget::Decoration(window.clone(), hit));
+                }
             }
         }
         None
+    }
+
+    /// The decoration under `pos`, if a decoration (and not a client surface) is on top there.
+    pub fn decoration_under(&self, pos: Point<f64, Logical>) -> Option<(Window, DecorationHit)> {
+        match self.pointer_target(pos) {
+            Some(PointerTarget::Decoration(window, hit)) => Some((window, hit)),
+            _ => None,
+        }
     }
 
     /// Re-reads the `xdg_toplevel_icon_v1` state of `window` after a commit if it changed.

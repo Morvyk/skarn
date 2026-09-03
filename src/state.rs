@@ -33,7 +33,7 @@ use smithay::{
             surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
             update_surface_primary_scanout_output, with_surfaces_surface_tree, OutputPresentationFeedback,
         },
-        PopupKind, PopupManager, Space, Window, WindowSurface, WindowSurfaceType,
+        PopupKind, PopupManager, Space, Window, WindowSurface,
     },
     input::{
         keyboard::{KeyboardTarget, Keycode, KeysymHandle, LedState, ModifiersState, XkbConfig},
@@ -447,23 +447,11 @@ impl Skarn {
     ///
     /// A fullscreen window on the output under the pointer wins over everything else.
     pub fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
-        if let Some(output) = self.space.output_under(pos).next() {
-            if let (Some(window), Some(geometry)) = (
-                crate::shell::fullscreen_window(output),
-                self.space.output_geometry(output),
-            ) {
-                // Nothing else is drawn on that output, so never fall through to windows
-                // hidden behind the fullscreen one (letterbox bars stay with it).
-                return window
-                    .surface_under(pos - geometry.loc.to_f64(), WindowSurfaceType::ALL)
-                    .map(|(surface, loc)| (surface, (loc + geometry.loc).to_f64()));
-            }
+        match self.pointer_target(pos) {
+            Some(crate::decor::PointerTarget::Surface(surface, origin)) => Some((surface, origin)),
+            // A decoration on top of a lower window's surface: the compositor takes the pointer.
+            Some(crate::decor::PointerTarget::Decoration(..)) | None => None,
         }
-        self.space.element_under(pos).and_then(|(window, location)| {
-            window
-                .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
-                .map(|(surface, loc)| (surface, (loc + location).to_f64()))
-        })
     }
 
     /// Gives the keyboard focus to `window` and raises it.
