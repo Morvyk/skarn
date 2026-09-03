@@ -295,6 +295,25 @@ and `hit_test` maps a point to titlebar / button / resize edge. Maximized window
 the output minus the titlebar; fullscreen windows have no frame (they keep the direct scanout
 path).
 
+Rounded corners are a per-draw clip in the shaders rather than a stencil or a mask texture:
+`CornerClip` (a rectangle plus four radii, in the frame's physical space) travels in the push
+constants, the vertex shader hands the fragment its position in that space, and
+`shaders/rounded.glsl` turns the signed distance to the rounded box into a coverage factor
+that scales the converted premultiplied colour. Because the rectangle is independent of the
+quad being drawn, the clip survives however the damage tracker splits a window up. A clipped
+draw always uses a blending pipeline (writing zeroes with blending off would punch a hole),
+reports no underlying storage (so it is composited instead of scanned out) and subtracts its
+corner squares from the element's opaque regions. `ColorManaged::with_corner` attaches it, so
+every element type can be rounded.
+
+The frame is a border ring: `border_width` around the titlebar and the client area, drawn as
+four strips plus four corner patches, all clipped to the frame's outer rounded rectangle. The
+patches fill the gap between the outer arc and the inner one; the border is deliberately not a
+filled rectangle behind the window, so a translucent client shows the desktop through it
+rather than the border colour. The titlebar is clipped to its top corners, the client surfaces
+to the bottom ones (only elements contained in the client rectangle, so popups and oversized
+subsurfaces are left alone).
+
 Element types: `SolidColorRenderElement` for the bar, the borders and the button hover
 highlight (a `SolidColorBuffer` per part per window, so ids are stable and commit counters only
 move on change) and `MemoryRenderBufferRenderElement` for the title, the icon and the button
@@ -313,6 +332,16 @@ starts a `MoveSurfaceGrab` / `ResizeSurfaceGrab` (shared with `xdg_toplevel.move
 records a pressed button that fires on release over the same button. Minimized windows are
 unmapped from the `Space`, parked in `Skarn::minimized` with their location and told they are
 `Suspended`; `cycle-window` restores them first, then walks the stack bottom-up.
+
+## Variable refresh rate (src/backend/vrr.rs)
+
+`VrrState` holds the configured `VrrMode` (`off`/`on`/`auto`), the connector's `VrrSupport`
+queried once at initialisation, and the last value handed to the DRM compositor. `vrr::apply`
+runs at the start of every `render_frame`, before the elements are composed, so the frame it
+produces is committed with the new mode; it only touches `DrmCompositor::use_vrr` when the
+desired value actually changes, because a change can trigger a modeset. `auto` follows
+`shell::fullscreen_window(output).is_some()`. A driver that refuses the change is logged once
+and not retried until the desired value changes again.
 
 ## Cursor and pointer constraints
 

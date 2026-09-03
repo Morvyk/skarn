@@ -83,14 +83,21 @@ sdr_transfer = "gamma22"
 # Seconds to stay in HDR after the last HDR surface disappeared (hdr = "auto").
 auto_hdr_timeout = 3.0
 
-# Variable refresh rate. Parsed and ignored in this milestone.
-vrr = false
+# Variable refresh rate (adaptive sync / FreeSync / G-Sync), if the display and the
+# connector support it:
+#   "off"   fixed refresh rate;
+#   "on"    always adaptive;
+#   "auto"  adaptive while a window is fullscreen on this output, fixed otherwise.
+# "auto" is usually what you want: games and video get adaptive sync while the desktop
+# keeps a steady rate. Booleans (true/false) are accepted as "on"/"off".
+vrr = "off"
 
 # A real example: the HDR monitor on DP-1 switches to HDR automatically when HDR
 # content shows up; everything else keeps the "*" defaults.
 [outputs."DP-1"]
 hdr = "auto"
 sdr_white = 203
+vrr = "auto"
 
 
 # ---------------------------------------------------------------------------
@@ -148,10 +155,19 @@ sdr_white = 203
 # ---------------------------------------------------------------------------
 [decorations]
 
-# Titlebar height and border width in logical pixels (the border is the resize handle;
-# 0 disables resizing from the frame).
+# Titlebar height and border width in logical pixels. The border surrounds the whole
+# frame (above the titlebar too) and is the resize handle: dragging it resizes the
+# window, and a 12 px zone at each end of a side resizes diagonally. 0 removes the
+# border and with it resizing from the frame.
 titlebar_height = 30
 border_width = 4
+
+# Radius of the window's outer corners in logical pixels; 0 for square windows. The
+# titlebar's top corners and the client area's bottom corners are rounded with the
+# radius minus the border width, so the border keeps its thickness around the curve.
+# Fullscreen windows are never rounded (they are scanned out directly); a rounded
+# window is composited instead of being put straight on a display plane.
+corner_radius = 10
 
 # Title font: a family name ("" = the fontconfig sans-serif default), size in logical
 # pixels, bold or not.
@@ -172,3 +188,7 @@ inactive_text = "#8c8c94"
 # Highlight behind the hovered minimize/maximize button, and behind the close button.
 button_hover = "#ffffff28"
 close_hover = "#e0443e"
+
+# Border colour of the focused window and of the others.
+active_border = "#4c5a78"
+inactive_border = "#26262c"

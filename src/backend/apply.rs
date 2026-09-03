@@ -400,6 +400,12 @@ impl Skarn {
             info!(output = name, scale = scale.fractional_scale(), ?transform, "scale/transform changed (config)");
         }
 
+        // Variable refresh rate (applied with the next frame).
+        if surface.vrr.mode != config.vrr {
+            info!(output = name, vrr = %config.vrr, "vrr mode changed (config)");
+            surface.vrr.mode = config.vrr;
+        }
+
         // Colour.
         surface.color.apply_config(config);
         if surface.color.effective_mode() != ColorMode::Auto {

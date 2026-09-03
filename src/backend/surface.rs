@@ -274,6 +274,8 @@ pub struct SurfaceData {
     needs_repaint: bool,
     consecutive_errors: u32,
     last_scanout_stats: Option<ScanoutStats>,
+    /// Variable refresh rate mode and state.
+    pub vrr: crate::backend::vrr::VrrState,
 }
 
 impl SurfaceData {
@@ -289,6 +291,7 @@ impl SurfaceData {
         disable_direct_scanout: bool,
         extra_frame_flags: FrameFlags,
         color: OutputColor,
+        vrr: crate::backend::vrr::VrrState,
     ) -> Self {
         SurfaceData {
             output,
@@ -300,6 +303,7 @@ impl SurfaceData {
             disable_direct_scanout,
             extra_frame_flags,
             color,
+            vrr,
             cursor_cache: CursorCache::default(),
             client_cursor_cache: None,
             last_presentation_time: None,
@@ -565,6 +569,9 @@ fn render_frame(
     let Some(output_geometry) = context.space.output_geometry(&output) else {
         return Err(RenderFailure::Other("output is not mapped".into()));
     };
+    // Before composing: the frame this produces is committed with the new refresh rate mode.
+    let fullscreen = crate::shell::fullscreen_window(&output).is_some();
+    crate::backend::vrr::apply(&mut surface.vrr, &surface.drm_output, &output.name(), fullscreen);
     let scale = Scale::from(output.current_scale().fractional_scale());
     let color_state = surface.color.state;
     renderer.set_output_color(color_state);

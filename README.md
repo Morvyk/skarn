@@ -82,15 +82,27 @@ Outputs can use fractional scales (`scale = 1.5`): clients supporting `wp_fracti
 render at that exact scale, others at the next integer and are scaled down, and the compositor
 renders its titlebars, text and cursor at the exact physical resolution.
 
+### Variable refresh rate
+
+`vrr` per output is `"off"`, `"on"` or `"auto"`. `"auto"` turns adaptive sync on while a window
+is fullscreen on that output and back off afterwards, which keeps the desktop at a steady rate
+and gives games and video players adaptive sync. The connector's support is logged at startup;
+on displays where switching needs a modeset it happens with the next frame after the change.
+
 ## Window management
 
 Every window gets a server-side frame: a titlebar with the application icon on the left, the
-title in the centre and minimize, maximize and close buttons on the right, plus a thin border.
+title in the centre and minimize, maximize and close buttons on the right, inside a border
+that surrounds the whole window. The outer corners are rounded (`corner_radius`), and so are
+the titlebar's top corners and the client area's bottom ones, cut by the shader with an
+antialiased edge; the border keeps its thickness around the curve.
 
 * Drag the titlebar to move the window; double-click it to maximize or restore. Drag a border or
   corner to resize (the cursor shows the direction).
 * Maximized windows fill their output minus the titlebar and lose the border; fullscreen windows
-  (`toggle-fullscreen` or the client's request) have no frame and are scanned out directly.
+  (`toggle-fullscreen` or the client's request) have no frame, no rounding and are scanned out
+  directly. Rounding a window means its buffer has to be composited rather than put straight on
+  a display plane, so set `corner_radius = 0` if you want scanout for every window.
 * Minimized windows leave the screen (and are told they are suspended, so they stop rendering).
   Bring them back with `cycle-window` or `restore-window`; `cycle-window` also walks through the
   visible windows in least-recently-used order, like Alt+Tab without a switcher.
@@ -123,9 +135,9 @@ The tables, briefly (see the example file for details):
 | Table | Keys |
 |-------|------|
 | `[general]` | `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `startup` (commands run once through `sh -c`) |
-| `[outputs."DP-1"]` (or `"*"` for defaults) | `enabled`, `mode` (`"3840x2160@144"`, `"max"`), `position`, `scale` (`1.5`), `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` |
+| `[outputs."DP-1"]` (or `"*"` for defaults) | `enabled`, `mode` (`"3840x2160@144"`, `"max"`), `position`, `scale` (`1.5`), `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` (`"off"`/`"on"`/`"auto"`) |
 | `[binds]` | `"Chord" = action` entries, see below |
-| `[decorations]` | `titlebar_height` (30), `border_width` (4), `font`, `font_size` (13), `bold`, `icon_theme`, `active_background`, `active_text`, `inactive_background`, `inactive_text`, `button_hover`, `close_hover` (`"#rrggbb[aa]"`) |
+| `[decorations]` | `titlebar_height` (30), `border_width` (4), `corner_radius` (10), `font`, `font_size` (13), `bold`, `icon_theme`, `active_background`, `active_text`, `inactive_background`, `inactive_text`, `active_border`, `inactive_border`, `button_hover`, `close_hover` (`"#rrggbb[aa]"`) |
 
 ### Key bindings
 
@@ -237,8 +249,9 @@ docs/apimaps/        Verified Smithay 0.7 API notes
 
 Done: the Vulkan renderer with direct scanout, xdg-shell, HDR (FP16/10-bit swapchains,
 `Colorspace`/`HDR_OUTPUT_METADATA`, `hdr = "auto"`), `wp_color_management_v1`, the live-reloaded
-config and logging, server-side decorations (titlebar, buttons, borders, minimize,
-`xdg_toplevel_icon_v1`).
+config and logging, server-side decorations (titlebar, buttons, borders, rounded corners,
+minimize, `xdg_toplevel_icon_v1`), fractional scaling, `wp_cursor_shape_v1`, pointer
+constraints, variable refresh rate.
 
-Remaining: VRR, rounded corners, blur, transparency, a window switcher, keyboard-driven window
+Remaining: blur, per-window transparency rules, a window switcher, keyboard-driven window
 placement, linear-light compositing (blending currently happens in the encoded space), multi-GPU.

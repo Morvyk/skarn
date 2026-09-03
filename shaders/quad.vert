@@ -8,10 +8,13 @@
 #include "push_constants.glsl"
 
 layout(location = 0) out vec2 v_uv;
+// The fragment's position in the frame's physical space, for the rounded-corner clip.
+layout(location = 1) out vec2 v_pos;
 
 void main() {
     vec2 pos = vec2(float(gl_VertexIndex & 1), float((gl_VertexIndex >> 1) & 1));
     gl_Position = pc.mvp * vec4(pos, 0.0, 1.0);
     mat2 m = mat2(pc.uv_mat.xy, pc.uv_mat.zw);
     v_uv = m * pos + pc.uv_off.xy;
+    v_pos = pc.quad_rect.xy + pos * pc.quad_rect.zw;
 }

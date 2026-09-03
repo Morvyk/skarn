@@ -131,7 +131,73 @@ pub struct VulkanFrame<'frame, 'buffer> {
     foreign: Vec<VulkanTexture>,
     /// The image description of the next draw's source (reset to sRGB SDR after every draw).
     source_color: ImageDescription,
+    /// The rounded rectangle the next draw is clipped to (cleared after every draw).
+    corner_clip: Option<CornerClip>,
     finished: bool,
+}
+
+/// A rounded rectangle a draw is clipped to: everything outside it is cut away with a
+/// one-pixel antialiased edge.
+///
+/// The rectangle lives in the frame's physical coordinate space (the space destination
+/// rectangles use), so it is independent of the quads the damage tracker produces: a window
+/// keeps its rounded corners however its damage is split up.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CornerClip {
+    /// The rounded rectangle.
+    pub rect: Rectangle<i32, Physical>,
+    /// Corner radii in physical pixels: top-left, top-right, bottom-right, bottom-left.
+    pub radii: [f32; 4],
+}
+
+impl CornerClip {
+    /// A clip with the same radius on every corner.
+    pub fn uniform(rect: Rectangle<i32, Physical>, radius: f32) -> CornerClip {
+        CornerClip {
+            rect,
+            radii: [radius; 4],
+        }
+    }
+
+    /// Whether the clip actually cuts anything away.
+    pub fn rounds(&self) -> bool {
+        !self.rect.is_empty() && self.radii.iter().any(|radius| *radius > 0.0)
+    }
+
+    /// The corner squares the clip cuts into: the areas that are no longer fully opaque.
+    /// Radii are clamped to half the rectangle, as the shader does.
+    pub fn corner_squares(&self) -> [Rectangle<i32, Physical>; 4] {
+        let limit = (self.rect.size.w.min(self.rect.size.h) as f32 / 2.0).max(0.0);
+        let size = |radius: f32| radius.clamp(0.0, limit).ceil() as i32;
+        let (x, y) = (self.rect.loc.x, self.rect.loc.y);
+        let (w, h) = (self.rect.size.w, self.rect.size.h);
+        let [tl, tr, br, bl] = [size(self.radii[0]), size(self.radii[1]), size(self.radii[2]), size(self.radii[3])];
+        [
+            Rectangle::new((x, y).into(), (tl, tl).into()),
+            Rectangle::new((x + w - tr, y).into(), (tr, tr).into()),
+            Rectangle::new((x + w - br, y + h - br).into(), (br, br).into()),
+            Rectangle::new((x, y + h - bl).into(), (bl, bl).into()),
+        ]
+    }
+
+    /// The push constant values for this clip (or none at all).
+    fn push(clip: Option<CornerClip>, pc: &mut PushConstants) {
+        match clip.filter(CornerClip::rounds) {
+            Some(clip) => {
+                pc.corner_rect = [
+                    clip.rect.loc.x as f32,
+                    clip.rect.loc.y as f32,
+                    clip.rect.size.w as f32,
+                    clip.rect.size.h as f32,
+                ];
+                pc.corner_radii = clip.radii;
+            }
+            None => {
+                pc.corner_rect = [0.0; 4];
+                pc.corner_radii = [0.0; 4];
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for VulkanFrame<'_, '_> {
@@ -255,6 +321,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             used_textures: Vec::new(),
             foreign: Vec::new(),
             source_color: ImageDescription::SDR_SRGB,
+            corner_clip: None,
             finished: false,
         })
     }
@@ -264,6 +331,11 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
     fn take_conversion(&mut self) -> Conversion {
         let source = std::mem::replace(&mut self.source_color, ImageDescription::SDR_SRGB);
         self.renderer.conversion_for(&source)
+    }
+
+    /// Takes the pending corner clip (clearing it) for the draw about to be recorded.
+    fn take_clip(&mut self) -> Option<CornerClip> {
+        self.corner_clip.take().filter(CornerClip::rounds)
     }
 
     fn cb_render(&self) -> vk::CommandBuffer {
@@ -325,6 +397,12 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         let Some(scissor) = self.scissor_for(rect) else {
             return;
         };
+        pc.quad_rect = [
+            rect.loc.x as f32,
+            rect.loc.y as f32,
+            rect.size.w as f32,
+            rect.size.h as f32,
+        ];
         let mvp = self.projection
             * Mat3::translation(rect.loc.x as f32, rect.loc.y as f32)
             * Mat3::scale(rect.size.w as f32, rect.size.h as f32);
@@ -355,11 +433,14 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         color: Color32F,
         blend: bool,
         conversion: &Conversion,
+        clip: Option<CornerClip>,
     ) {
         if damage.is_empty() {
             return;
         }
-        let pipeline = if blend {
+        // A clipped draw must blend: the cut-away pixels are written as fully transparent
+        // and would punch a hole through everything below with blending off.
+        let pipeline = if blend || clip.is_some() {
             self.pipelines.solid_blend
         } else {
             self.pipelines.solid_opaque
@@ -368,6 +449,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         let mut pc = PushConstants::new();
         pc.color = color.components();
         pc.set_conversion(conversion);
+        CornerClip::push(clip, &mut pc);
         for rect in damage {
             let rect = clamp_damage(*rect, dest.size);
             let abs = Rectangle::new(dest.loc + rect.loc, rect.size);
@@ -407,6 +489,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         damage: &[Rectangle<i32, Physical>],
         alpha: f32,
         conversion: &Conversion,
+        clip: Option<CornerClip>,
     ) {
         self.bind_pipeline(pipeline);
         let cb = self.cb_render();
@@ -429,6 +512,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         };
         let mut pc = PushConstants::new();
         pc.set_conversion(conversion);
+        CornerClip::push(clip, &mut pc);
         for rect in damage {
             let rect = clamp_damage(*rect, dest.size);
             if rect.size.w <= 0 || rect.size.h <= 0 {
@@ -532,6 +616,12 @@ impl VulkanFrame<'_, '_> {
     /// one call and elements that carry no description (solid colours, the cursor memory
     /// buffer, shm textures) are sRGB SDR. Elements wrapped by the backend call this right
     /// before drawing.
+    /// Clips the next draw to a rounded rectangle (see [`CornerClip`]); cleared afterwards,
+    /// like [`VulkanFrame::set_source_color`].
+    pub fn set_corner_clip(&mut self, clip: Option<CornerClip>) {
+        self.corner_clip = clip;
+    }
+
     pub fn set_source_color(&mut self, description: ImageDescription) {
         self.source_color = description;
     }
@@ -552,11 +642,13 @@ impl Frame for VulkanFrame<'_, '_> {
 
     fn clear(&mut self, color: Color32F, at: &[Rectangle<i32, Physical>]) -> Result<(), VulkanError> {
         let conversion = self.take_conversion();
+        // The background is never rounded; drop a clip left over from a cancelled draw.
+        let _ = self.take_clip();
         if at.is_empty() {
             return Ok(());
         }
         let dest = Rectangle::from_size(self.output_size);
-        self.draw_solid_internal(dest, at, color, false, &conversion);
+        self.draw_solid_internal(dest, at, color, false, &conversion, None);
         Ok(())
     }
 
@@ -567,7 +659,8 @@ impl Frame for VulkanFrame<'_, '_> {
         color: Color32F,
     ) -> Result<(), VulkanError> {
         let conversion = self.take_conversion();
-        self.draw_solid_internal(dst, damage, color, !color.is_opaque(), &conversion);
+        let clip = self.take_clip();
+        self.draw_solid_internal(dst, damage, color, !color.is_opaque(), &conversion, clip);
         Ok(())
     }
 
@@ -582,6 +675,7 @@ impl Frame for VulkanFrame<'_, '_> {
         alpha: f32,
     ) -> Result<(), VulkanError> {
         let conversion = self.take_conversion();
+        let clip = self.take_clip();
         let tex_size = texture.size();
         if src.size.is_empty() || tex_size.is_empty() || damage.is_empty() {
             return Ok(());
@@ -618,8 +712,12 @@ impl Frame for VulkanFrame<'_, '_> {
         let mut opaque = std::mem::take(&mut self.renderer.scratch_opaque);
         non_opaque.clear();
         opaque.clear();
-        let is_implicit_opaque = !texture.0.has_alpha && alpha == 1f32;
-        if is_implicit_opaque {
+        // A clipped draw always blends (see `draw_solid_internal`), so none of its damage
+        // may take the opaque path.
+        let is_implicit_opaque = !texture.0.has_alpha && alpha == 1f32 && clip.is_none();
+        if clip.is_some() {
+            non_opaque.extend_from_slice(damage);
+        } else if is_implicit_opaque {
             opaque.extend_from_slice(damage);
         } else if alpha != 1f32 || opaque_regions.is_empty() {
             non_opaque.extend_from_slice(damage);
@@ -639,6 +737,7 @@ impl Frame for VulkanFrame<'_, '_> {
                 &non_opaque,
                 alpha,
                 &conversion,
+                clip,
             );
         }
         if !opaque.is_empty() {
@@ -650,6 +749,7 @@ impl Frame for VulkanFrame<'_, '_> {
                 &opaque,
                 alpha,
                 &conversion,
+                None,
             );
         }
 

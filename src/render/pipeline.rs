@@ -42,6 +42,14 @@ pub struct PushConstants {
     pub color_params: [f32; 4],
     pub color_params2: [f32; 4],
     pub color_matrix: [[f32; 4]; 3],
+    /// Origin and size of the quad being drawn, in the frame's physical space (the vertex
+    /// shader turns it into the fragment position the rounded-corner clip needs).
+    pub quad_rect: [f32; 4],
+    /// Origin and size of the rounded rectangle to clip the draw to.
+    pub corner_rect: [f32; 4],
+    /// Corner radii in pixels: top-left, top-right, bottom-right, bottom-left. All zero
+    /// means no clipping.
+    pub corner_radii: [f32; 4],
 }
 
 impl PushConstants {
@@ -60,6 +68,9 @@ impl PushConstants {
             color_params: [0.0; 4],
             color_params2: [0.0; 4],
             color_matrix: [[0.0; 4]; 3],
+            quad_rect: [0.0; 4],
+            corner_rect: [0.0; 4],
+            corner_radii: [0.0; 4],
         };
         pc.set_conversion(&Conversion::IDENTITY);
         pc
@@ -107,11 +118,11 @@ mod tests {
     use crate::color::math::TfId;
 
     #[test]
-    fn push_constants_are_192_bytes_of_f32() {
-        assert_eq!(PushConstants::SIZE, 192);
+    fn push_constants_are_240_bytes_of_f32() {
+        assert_eq!(PushConstants::SIZE, 240);
         assert_eq!(std::mem::align_of::<PushConstants>(), 4);
         let pc = PushConstants::new();
-        assert_eq!(pc.as_bytes().len(), 192);
+        assert_eq!(pc.as_bytes().len(), 240);
         // Identity by default: flag set, curves `Identity`, unit scales, identity matrix.
         assert_eq!(pc.color_params2[1], 1.0);
         assert_eq!(pc.color_params, [0.0, 0.0, 1.0, 1.0]);

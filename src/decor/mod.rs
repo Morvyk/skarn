@@ -84,7 +84,7 @@ use tracing::{debug, info, warn};
 use crate::{
     backend::render_elements::{ColorManaged, SkarnRenderElement},
     color::{ImageDescription, OutputColorState},
-    render::VulkanRenderer,
+    render::{CornerClip, VulkanRenderer},
     shell::ResizeEdge,
     state::Skarn,
 };
@@ -100,8 +100,10 @@ use text::{FontSpec, TextRenderer};
 pub struct DecorationsConfig {
     /// Height of the titlebar in logical pixels.
     pub titlebar_height: i32,
-    /// Width of the left/right/bottom border in logical pixels (also the resize handle).
+    /// Width of the border around the frame in logical pixels (also the resize handle).
     pub border_width: i32,
+    /// Radius of the frame's outer corners in logical pixels (0 = square).
+    pub corner_radius: i32,
     /// Font family of the title (`""`: the fontconfig `sans-serif` default).
     pub font: String,
     /// Font size of the title in logical pixels.
@@ -122,6 +124,10 @@ pub struct DecorationsConfig {
     pub button_hover: Rgba,
     /// Highlight behind a hovered close button.
     pub close_hover: Rgba,
+    /// Border colour of the focused window.
+    pub active_border: Rgba,
+    /// Border colour of unfocused windows.
+    pub inactive_border: Rgba,
 }
 
 impl Default for DecorationsConfig {
@@ -129,6 +135,7 @@ impl Default for DecorationsConfig {
         DecorationsConfig {
             titlebar_height: 30,
             border_width: 4,
+            corner_radius: 10,
             font: String::new(),
             font_size: 13.0,
             bold: false,
@@ -139,6 +146,8 @@ impl Default for DecorationsConfig {
             inactive_text: Rgba::rgb(0x8c, 0x8c, 0x94),
             button_hover: Rgba::rgba(0xff, 0xff, 0xff, 0x28),
             close_hover: Rgba::rgb(0xe0, 0x44, 0x3e),
+            active_border: Rgba::rgb(0x4c, 0x5a, 0x78),
+            inactive_border: Rgba::rgb(0x26, 0x26, 0x2c),
         }
     }
 }
@@ -150,6 +159,7 @@ impl DecorationsConfig {
         DecorationsConfig {
             titlebar_height: self.titlebar_height.clamp(12, 200),
             border_width: self.border_width.clamp(0, 64),
+            corner_radius: self.corner_radius.clamp(0, 64),
             font_size: if self.font_size.is_finite() { self.font_size.clamp(4.0, 96.0) } else { 13.0 },
             ..self.clone()
         }
@@ -168,20 +178,44 @@ pub enum DecorationHit {
 }
 
 /// The logical layout of one window's frame, relative to the frame's top-left corner.
+///
+/// The frame is a border of `border` logical pixels around the titlebar and the client area:
+///
+/// ```text
+/// +--------------------------------------+  <- border (top strip)
+/// |  icon   title            _  []  x    |  <- titlebar, top corners rounded
+/// |                                      |
+/// |            client surface            |  <- bottom corners rounded
+/// +--------------------------------------+  <- border (bottom strip)
+/// ```
+///
+/// The outer corners of the frame are rounded with [`FrameLayout::radius`], the titlebar's
+/// top corners and the client's bottom corners with [`FrameLayout::inner_radius`] (the outer
+/// radius minus the border width), so the border keeps a constant thickness around the curve.
+/// The border is drawn as four strips plus four corner patches rather than one rectangle
+/// behind the window, so a translucent client shows the desktop through it, not the border
+/// colour.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameLayout {
     /// Titlebar height.
     pub titlebar_height: i32,
     /// Border width (0 when maximized).
     pub border: i32,
+    /// Radius of the frame's outer corners.
+    pub radius: i32,
+    /// Radius of the titlebar's top corners and the client's bottom corners.
+    pub inner_radius: i32,
     /// Size of the whole frame.
     pub size: Size<i32, Logical>,
     /// The client geometry inside the frame.
     pub client: Rectangle<i32, Logical>,
-    /// The titlebar (full frame width, corners included).
+    /// The titlebar, inside the border.
     pub titlebar: Rectangle<i32, Logical>,
-    /// Left, right and bottom borders (`None` when maximized).
-    pub borders: Option<[Rectangle<i32, Logical>; 3]>,
+    /// Border strips: top, bottom, left, right (`None` when maximized).
+    pub borders: Option<[Rectangle<i32, Logical>; 4]>,
+    /// Squares filling the frame corners between the outer and the inner rounding; drawn in
+    /// the border colour behind the titlebar and the client (`None` without a rounded border).
+    pub corner_patches: Option<[Rectangle<i32, Logical>; 4]>,
     /// Minimize, maximize and close buttons, left to right.
     pub buttons: [Rectangle<i32, Logical>; 3],
     /// The icon slot.
@@ -198,39 +232,75 @@ impl FrameLayout {
         let b = if maximized { 0 } else { config.border_width };
         let client_size = Size::from((client_size.w.max(1), client_size.h.max(1)));
         let width = client_size.w + 2 * b;
-        let height = client_size.h + h + b;
-        let client = Rectangle::new((b, h).into(), client_size);
-        let titlebar = Rectangle::new((0, 0).into(), (width, h).into());
+        let height = client_size.h + h + 2 * b;
+        let radius = config.corner_radius.clamp(0, width.min(height) / 2);
+        let inner_radius = (radius - b).max(0);
+        let client = Rectangle::new((b, b + h).into(), client_size);
+        let titlebar = Rectangle::new((b, b).into(), (client_size.w, h).into());
         let borders = (b > 0).then(|| {
             [
-                Rectangle::new((0, h).into(), (b, client_size.h).into()),
-                Rectangle::new((b + client_size.w, h).into(), (b, client_size.h).into()),
-                Rectangle::new((0, h + client_size.h).into(), (width, b).into()),
+                Rectangle::new((0, 0).into(), (width, b).into()),
+                Rectangle::new((0, height - b).into(), (width, b).into()),
+                Rectangle::new((0, b).into(), (b, height - 2 * b).into()),
+                Rectangle::new((width - b, b).into(), (b, height - 2 * b).into()),
+            ]
+        });
+        // The patch covers the corner square the strips leave open between the outer arc and
+        // the inner one; it is exactly the outer radius wide (border + inner radius).
+        let patch = b + inner_radius;
+        let corner_patches = (b > 0 && radius > 0).then(|| {
+            let size = Size::from((patch, patch));
+            [
+                Rectangle::new((0, 0).into(), size),
+                Rectangle::new((width - patch, 0).into(), size),
+                Rectangle::new((width - patch, height - patch).into(), size),
+                Rectangle::new((0, height - patch).into(), size),
             ]
         });
         let button = Size::from((h, h));
+        let right = b + client_size.w;
         let buttons = [
-            Rectangle::new((width - 3 * h, 0).into(), button),
-            Rectangle::new((width - 2 * h, 0).into(), button),
-            Rectangle::new((width - h, 0).into(), button),
+            Rectangle::new((right - 3 * h, b).into(), button),
+            Rectangle::new((right - 2 * h, b).into(), button),
+            Rectangle::new((right - h, b).into(), button),
         ];
         let pad = (h / 8).max(2);
         let icon_size = (h - 2 * pad).max(1);
-        let icon = Rectangle::new((pad + 2, pad).into(), (icon_size, icon_size).into());
+        let icon = Rectangle::new((b + pad + 2, b + pad).into(), (icon_size, icon_size).into());
         let title_x = icon.loc.x + icon.size.w + pad;
-        let title_end = width - 3 * h - pad;
-        let title_area = Rectangle::new((title_x, 0).into(), ((title_end - title_x).max(0), h).into());
+        let title_end = right - 3 * h - pad;
+        let title_area = Rectangle::new((title_x, b).into(), ((title_end - title_x).max(0), h).into());
         FrameLayout {
             titlebar_height: h,
             border: b,
+            radius,
+            inner_radius,
             size: (width, height).into(),
             client,
             titlebar,
             borders,
+            corner_patches,
             buttons,
             icon,
             title_area,
         }
+    }
+
+    /// Corner radii of the frame's outer edge (all four corners).
+    pub fn outer_radii(&self) -> [f32; 4] {
+        [self.radius as f32; 4]
+    }
+
+    /// Corner radii of the titlebar: rounded at the top, square where the client meets it.
+    pub fn titlebar_radii(&self) -> [f32; 4] {
+        let r = self.inner_radius as f32;
+        [r, r, 0.0, 0.0]
+    }
+
+    /// Corner radii of the client area: square at the top, rounded at the bottom.
+    pub fn client_radii(&self) -> [f32; 4] {
+        let r = self.inner_radius as f32;
+        [0.0, 0.0, r, r]
     }
 
     /// The button at `point`, if any.
@@ -251,27 +321,26 @@ impl FrameLayout {
         }
         let (x, y) = (point.x, point.y);
         let (w, h) = (self.size.w as f64, self.size.h as f64);
-        if self.border > 0 {
-            let b = self.border as f64;
-            let corner = (2.0 * b).max((self.titlebar_height as f64 / 2.0).min(16.0));
+        let b = self.border as f64;
+        // The border ring resizes; the corner zones only extend along the ring, so they never
+        // eat into the titlebar where the buttons are.
+        if b > 0.0 && (x < b || x >= w - b || y < b || y >= h - b) {
+            let corner = (b.max(12.0)).min(w / 2.0).min(h / 2.0);
             let left = x < corner;
             let right = x >= w - corner;
             let top = y < corner;
             let bottom = y >= h - corner;
             let edge = match (left, right, top, bottom) {
-                (true, _, true, _) => Some(ResizeEdge::TOP_LEFT),
-                (_, true, true, _) => Some(ResizeEdge::TOP_RIGHT),
-                (true, _, _, true) => Some(ResizeEdge::BOTTOM_LEFT),
-                (_, true, _, true) => Some(ResizeEdge::BOTTOM_RIGHT),
-                _ if x < b => Some(ResizeEdge::LEFT),
-                _ if x >= w - b => Some(ResizeEdge::RIGHT),
-                _ if y >= h - b => Some(ResizeEdge::BOTTOM),
-                _ if y < b => Some(ResizeEdge::TOP),
-                _ => None,
+                (true, _, true, _) => ResizeEdge::TOP_LEFT,
+                (_, true, true, _) => ResizeEdge::TOP_RIGHT,
+                (true, _, _, true) => ResizeEdge::BOTTOM_LEFT,
+                (_, true, _, true) => ResizeEdge::BOTTOM_RIGHT,
+                _ if x < b => ResizeEdge::LEFT,
+                _ if x >= w - b => ResizeEdge::RIGHT,
+                _ if y < b => ResizeEdge::TOP,
+                _ => ResizeEdge::BOTTOM,
             };
-            if let Some(edge) = edge {
-                return Some(DecorationHit::Resize(edge));
-            }
+            return Some(DecorationHit::Resize(edge));
         }
         if let Some(button) = self.button_at(point) {
             return Some(DecorationHit::Button(button));
@@ -279,8 +348,6 @@ impl FrameLayout {
         if self.titlebar.to_f64().contains(point) {
             return Some(DecorationHit::Titlebar);
         }
-        // The rest of a border strip below the corner zones (already handled above when the
-        // border is non-zero); unreachable with borders, nothing without.
         None
     }
 }
@@ -296,7 +363,26 @@ pub fn frame_rect(config: &DecorationsConfig, client: Rectangle<i32, Logical>, m
 pub fn client_size_for_frame(config: &DecorationsConfig, frame_size: Size<i32, Logical>, maximized: bool) -> Size<i32, Logical> {
     let config = config.sanitised();
     let b = if maximized { 0 } else { config.border_width };
-    Size::from(((frame_size.w - 2 * b).max(1), (frame_size.h - config.titlebar_height - b).max(1)))
+    Size::from((
+        (frame_size.w - 2 * b).max(1),
+        (frame_size.h - config.titlebar_height - 2 * b).max(1),
+    ))
+}
+
+/// A logical rectangle at `origin` in physical output coordinates. Both corners are rounded
+/// (rather than the location and the size separately) so neighbouring parts share an edge at
+/// fractional scales instead of leaving a seam.
+pub fn physical_rect(
+    origin: Point<i32, Logical>,
+    rect: Rectangle<i32, Logical>,
+    scale: Scale<f64>,
+) -> Rectangle<i32, Physical> {
+    let top_left = (origin + rect.loc).to_f64().to_physical(scale).to_i32_round();
+    let bottom_right = (origin + rect.loc + rect.size.to_point())
+        .to_f64()
+        .to_physical(scale)
+        .to_i32_round();
+    Rectangle::<i32, Physical>::from_extremities(top_left, bottom_right)
 }
 
 /// What is under the pointer: a client surface (with its global origin) or a decoration.
@@ -368,12 +454,7 @@ impl SolidPart {
     /// The element for the part at `rect` (frame-local logical), given the frame origin
     /// relative to the output and the output scale.
     fn element(&self, origin: Point<i32, Logical>, rect: Rectangle<i32, Logical>, scale: Scale<f64>) -> SolidColorRenderElement {
-        let top_left = (origin + rect.loc).to_f64().to_physical(scale).to_i32_round();
-        let bottom_right = (origin + rect.loc + rect.size.to_point())
-            .to_f64()
-            .to_physical(scale)
-            .to_i32_round();
-        let geometry = Rectangle::<i32, Physical>::from_extremities(top_left, bottom_right);
+        let geometry = physical_rect(origin, rect, scale);
         SolidColorRenderElement::new(self.id.clone(), geometry, self.commit, self.color, Kind::Unspecified)
     }
 }
@@ -393,9 +474,10 @@ pub struct WindowDecoration {
     /// Incremented whenever [`WindowDecoration::icon_source`] changes (cache key).
     icon_generation: u64,
     bar: SolidPart,
-    left: SolidPart,
-    right: SolidPart,
-    bottom: SolidPart,
+    /// Border strips: top, bottom, left, right.
+    borders: [SolidPart; 4],
+    /// Corner patches filling the gap between the outer and the inner rounding.
+    patches: [SolidPart; 4],
     hover_background: SolidPart,
     cached_title: Option<CachedTitle>,
     cached_icon: Option<CachedIcon>,
@@ -411,9 +493,8 @@ impl Default for WindowDecoration {
             icon_dirty: true,
             icon_generation: 0,
             bar: SolidPart::new(),
-            left: SolidPart::new(),
-            right: SolidPart::new(),
-            bottom: SolidPart::new(),
+            borders: std::array::from_fn(|_| SolidPart::new()),
+            patches: std::array::from_fn(|_| SolidPart::new()),
             hover_background: SolidPart::new(),
             cached_title: None,
             cached_icon: None,
@@ -596,21 +677,25 @@ impl Decorations {
         let active = states.contains(xdg_toplevel::State::Activated);
         let maximized = states.contains(xdg_toplevel::State::Maximized);
         let cfg = self.config.clone();
-        let (background, text_color) = if active {
-            (cfg.active_background, cfg.active_text)
+        let (background, text_color, border_color) = if active {
+            (cfg.active_background, cfg.active_text, cfg.active_border)
         } else {
-            (cfg.inactive_background, cfg.inactive_text)
+            (cfg.inactive_background, cfg.inactive_text, cfg.inactive_border)
         };
         let origin = frame_origin - output_origin;
         let physical_f64 = |point: Point<f64, Logical>| -> Point<f64, Physical> {
             (origin.to_f64() + point).to_physical(scale)
         };
-        let solid = |part: &SolidPart, rect: Rectangle<i32, Logical>| -> SkarnRenderElement {
-            SkarnRenderElement::Solid(ColorManaged::new(
-                part.element(origin, rect, scale),
-                ImageDescription::SDR_SRGB,
-                output_color,
-            ))
+        let physical = |rect: Rectangle<i32, Logical>| -> Rectangle<i32, Physical> { physical_rect(origin, rect, scale) };
+        let clip = |rect: Rectangle<i32, Physical>, radii: [f32; 4]| -> Option<CornerClip> {
+            let radii = radii.map(|radius| radius * sf as f32);
+            Some(CornerClip { rect, radii }).filter(CornerClip::rounds)
+        };
+        let solid = |part: &SolidPart, rect: Rectangle<i32, Logical>, corner: Option<CornerClip>| -> SkarnRenderElement {
+            SkarnRenderElement::Solid(
+                ColorManaged::new(part.element(origin, rect, scale), ImageDescription::SDR_SRGB, output_color)
+                    .with_corner(corner),
+            )
         };
         let mut elements = Vec::with_capacity(12);
 
@@ -721,19 +806,34 @@ impl Decorations {
                     color = color.with_alpha(color.a.saturating_add(0x30));
                 }
                 deco.hover_background.update(rect.size, color.to_color32f());
-                elements.push(solid(&deco.hover_background, rect));
+                // The close button reaches the titlebar's rounded top-right corner.
+                let radii = if button == Button::Close {
+                    [0.0, layout.inner_radius as f32, 0.0, 0.0]
+                } else {
+                    [0.0; 4]
+                };
+                elements.push(solid(&deco.hover_background, rect, clip(physical(rect), radii)));
             }
 
-            // Bar and borders.
+            // The titlebar, with its top corners rounded.
             deco.bar.update(layout.titlebar.size, background.to_color32f());
-            elements.push(solid(&deco.bar, layout.titlebar));
-            if let Some([left, right, bottom]) = layout.borders {
-                deco.left.update(left.size, background.to_color32f());
-                deco.right.update(right.size, background.to_color32f());
-                deco.bottom.update(bottom.size, background.to_color32f());
-                elements.push(solid(&deco.left, left));
-                elements.push(solid(&deco.right, right));
-                elements.push(solid(&deco.bottom, bottom));
+            elements.push(solid(
+                &deco.bar,
+                layout.titlebar,
+                clip(physical(layout.titlebar), layout.titlebar_radii()),
+            ));
+
+            // The border: four strips plus, when the frame is rounded, four corner patches
+            // that fill the gap between the outer arc and the titlebar/client arc. All of
+            // them are clipped to the frame's rounded outline.
+            let frame_clip = clip(physical(Rectangle::from_size(layout.size)), layout.outer_radii());
+            for (part, rect) in deco.borders.iter_mut().zip(layout.borders.iter().flatten()) {
+                part.update(rect.size, border_color.to_color32f());
+                elements.push(solid(part, *rect, frame_clip));
+            }
+            for (part, rect) in deco.patches.iter_mut().zip(layout.corner_patches.iter().flatten()) {
+                part.update(rect.size, border_color.to_color32f());
+                elements.push(solid(part, *rect, frame_clip));
             }
         });
         elements
@@ -936,34 +1036,64 @@ mod tests {
 
     #[test]
     fn layout_frames_the_client_area() {
+        // Default: 30 px titlebar, 4 px border all round, 10 px outer radius.
         let layout = FrameLayout::new(&cfg(), (400, 300).into(), false);
-        assert_eq!(layout.size, Size::from((408, 334)));
-        assert_eq!(layout.client, Rectangle::new((4, 30).into(), (400, 300).into()));
-        assert_eq!(layout.titlebar.size, Size::from((408, 30)));
-        let [left, right, bottom] = layout.borders.unwrap();
-        assert_eq!(left, Rectangle::new((0, 30).into(), (4, 300).into()));
-        assert_eq!(right, Rectangle::new((404, 30).into(), (4, 300).into()));
-        assert_eq!(bottom, Rectangle::new((0, 330).into(), (408, 4).into()));
-        assert_eq!(layout.buttons[2], Rectangle::new((378, 0).into(), (30, 30).into()));
-        assert_eq!(layout.buttons[0].loc.x, 318);
-        assert!(layout.icon.loc.x > 0 && layout.icon.size.w < 30);
+        assert_eq!(layout.size, Size::from((408, 338)));
+        assert_eq!(layout.client, Rectangle::new((4, 34).into(), (400, 300).into()));
+        assert_eq!(layout.titlebar, Rectangle::new((4, 4).into(), (400, 30).into()));
+        let [top, bottom, left, right] = layout.borders.unwrap();
+        assert_eq!(top, Rectangle::new((0, 0).into(), (408, 4).into()));
+        assert_eq!(bottom, Rectangle::new((0, 334).into(), (408, 4).into()));
+        assert_eq!(left, Rectangle::new((0, 4).into(), (4, 330).into()));
+        assert_eq!(right, Rectangle::new((404, 4).into(), (4, 330).into()));
+        // The border keeps its width around the curve: patch = border + inner radius.
+        assert_eq!(layout.radius, 10);
+        assert_eq!(layout.inner_radius, 6);
+        let [tl, tr, br, bl] = layout.corner_patches.unwrap();
+        assert_eq!(tl, Rectangle::new((0, 0).into(), (10, 10).into()));
+        assert_eq!(tr, Rectangle::new((398, 0).into(), (10, 10).into()));
+        assert_eq!(br, Rectangle::new((398, 328).into(), (10, 10).into()));
+        assert_eq!(bl, Rectangle::new((0, 328).into(), (10, 10).into()));
+        assert_eq!(layout.titlebar_radii(), [6.0, 6.0, 0.0, 0.0]);
+        assert_eq!(layout.client_radii(), [0.0, 0.0, 6.0, 6.0]);
+        assert_eq!(layout.outer_radii(), [10.0; 4]);
+
+        assert_eq!(layout.buttons[2], Rectangle::new((374, 4).into(), (30, 30).into()));
+        assert_eq!(layout.buttons[0].loc.x, 314);
+        assert!(layout.icon.loc.x > layout.border && layout.icon.size.w < 30);
         assert!(layout.title_area.loc.x > layout.icon.loc.x + layout.icon.size.w);
         assert!(layout.title_area.loc.x + layout.title_area.size.w <= layout.buttons[0].loc.x);
 
         let maximized = FrameLayout::new(&cfg(), (1920, 1050).into(), true);
         assert_eq!(maximized.border, 0);
         assert!(maximized.borders.is_none());
+        assert!(maximized.corner_patches.is_none(), "no border, no gap to fill");
+        assert_eq!(maximized.inner_radius, maximized.radius);
         assert_eq!(maximized.size, Size::from((1920, 1080)));
+        assert_eq!(maximized.client, Rectangle::new((0, 30).into(), (1920, 1050).into()));
         assert_eq!(client_size_for_frame(&cfg(), (1920, 1080).into(), true), Size::from((1920, 1050)));
-        assert_eq!(client_size_for_frame(&cfg(), (408, 334).into(), false), Size::from((400, 300)));
+        assert_eq!(client_size_for_frame(&cfg(), (408, 338).into(), false), Size::from((400, 300)));
         assert_eq!(
             frame_rect(&cfg(), Rectangle::new((100, 100).into(), (400, 300).into()), false),
-            Rectangle::new((96, 70).into(), (408, 334).into())
+            Rectangle::new((96, 66).into(), (408, 338).into())
         );
+
+        // A square frame has no patches and no inner rounding.
+        let square = FrameLayout::new(
+            &DecorationsConfig {
+                corner_radius: 0,
+                ..cfg()
+            },
+            (400, 300).into(),
+            false,
+        );
+        assert!(square.corner_patches.is_none());
+        assert_eq!(square.titlebar_radii(), [0.0; 4]);
     }
 
     #[test]
     fn hit_testing() {
+        // Frame 408x338: border band of 4 px, titlebar at y 4..34, client at (4,34)-(404,334).
         let layout = FrameLayout::new(&cfg(), (400, 300).into(), false);
         let hit = |x: f64, y: f64| layout.hit_test((x, y).into());
         assert_eq!(hit(-1.0, 10.0), None);
@@ -972,15 +1102,19 @@ mod tests {
         assert_eq!(hit(200.0, 1.0), Some(DecorationHit::Resize(ResizeEdge::TOP)));
         assert_eq!(hit(1.0, 100.0), Some(DecorationHit::Resize(ResizeEdge::LEFT)));
         assert_eq!(hit(406.0, 100.0), Some(DecorationHit::Resize(ResizeEdge::RIGHT)));
-        assert_eq!(hit(200.0, 332.0), Some(DecorationHit::Resize(ResizeEdge::BOTTOM)));
+        assert_eq!(hit(200.0, 336.0), Some(DecorationHit::Resize(ResizeEdge::BOTTOM)));
         assert_eq!(hit(2.0, 2.0), Some(DecorationHit::Resize(ResizeEdge::TOP_LEFT)));
-        assert_eq!(hit(406.0, 332.0), Some(DecorationHit::Resize(ResizeEdge::BOTTOM_RIGHT)));
-        assert_eq!(hit(2.0, 332.0), Some(DecorationHit::Resize(ResizeEdge::BOTTOM_LEFT)));
+        assert_eq!(hit(406.0, 336.0), Some(DecorationHit::Resize(ResizeEdge::BOTTOM_RIGHT)));
+        assert_eq!(hit(2.0, 336.0), Some(DecorationHit::Resize(ResizeEdge::BOTTOM_LEFT)));
+        // The corner zone follows the border band, so the buttons stay fully clickable.
         assert_eq!(hit(390.0, 15.0), Some(DecorationHit::Button(Button::Close)));
         assert_eq!(hit(360.0, 15.0), Some(DecorationHit::Button(Button::Maximize)));
         assert_eq!(hit(330.0, 15.0), Some(DecorationHit::Button(Button::Minimize)));
-        // The top-right corner zone beats the close button.
+        assert_eq!(hit(402.0, 15.0), Some(DecorationHit::Button(Button::Close)));
         assert_eq!(hit(407.0, 1.0), Some(DecorationHit::Resize(ResizeEdge::TOP_RIGHT)));
+        // Past the 12 px corner zone the right edge resizes horizontally only.
+        assert_eq!(hit(407.0, 15.0), Some(DecorationHit::Resize(ResizeEdge::RIGHT)));
+        assert_eq!(hit(407.0, 200.0), Some(DecorationHit::Resize(ResizeEdge::RIGHT)));
 
         let maximized = FrameLayout::new(&cfg(), (1920, 1050).into(), true);
         assert_eq!(maximized.hit_test((0.5, 0.5).into()), Some(DecorationHit::Titlebar));
@@ -994,10 +1128,15 @@ mod tests {
         config.titlebar_height = -5;
         config.border_width = 1000;
         config.font_size = f32::NAN;
+        config.corner_radius = 500;
         let layout = FrameLayout::new(&config, (10, 10).into(), false);
         assert_eq!(layout.titlebar_height, 12);
         assert_eq!(layout.border, 64);
         assert_eq!(config.sanitised().font_size, 13.0);
+        // The radius never exceeds half the frame.
+        assert_eq!(layout.size, Size::from((138, 150)));
+        assert_eq!(layout.radius, 64);
+        assert!(layout.radius <= layout.size.w.min(layout.size.h) / 2);
         let tiny = FrameLayout::new(&cfg(), (0, 0).into(), false);
         assert_eq!(tiny.client.size, Size::from((1, 1)));
     }

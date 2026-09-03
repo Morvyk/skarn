@@ -103,8 +103,8 @@ pub struct OutputConfig {
     pub max_fall: Option<f32>,
     /// Seconds to stay in HDR after the last HDR surface disappeared (`hdr = "auto"`).
     pub auto_hdr_timeout: f32,
-    /// Variable refresh rate (later milestone; parsed and ignored for now).
-    pub vrr: bool,
+    /// `"off" | "on" | "auto"` (`auto` = while a window is fullscreen on the output).
+    pub vrr: crate::backend::vrr::VrrMode,
 }
 
 impl Default for OutputConfig {
@@ -122,7 +122,7 @@ impl Default for OutputConfig {
             min_luminance: None,
             max_fall: None,
             auto_hdr_timeout: 3.0,
-            vrr: false,
+            vrr: crate::backend::vrr::VrrMode::Off,
         }
     }
 }
@@ -661,6 +661,7 @@ sdr_white = 203
 mode = "3840x2160@144"
 position = [0, 0]
 scale = 1.5
+vrr = "auto"
 
 [binds]
 "Super+Shift+E" = "exit"
@@ -696,6 +697,7 @@ button_hover = "#ffffff40"
         assert_eq!(output.mode.as_deref(), Some("3840x2160@144"));
         assert_eq!(output.position, Some([0, 0]));
         assert_eq!(output.scale, Some(1.5));
+        assert_eq!(output.vrr, crate::backend::vrr::VrrMode::Auto);
         assert_eq!(parse("[outputs.\"*\"]\nscale = 2\n").unwrap().outputs["*"].scale, Some(2.0));
         assert_eq!(config.binds["Super+Shift+E"], Action::Named(NamedAction::Exit));
         assert_eq!(config.binds["Super+Return"], Action::spawn(Command::Shell("kitty".into())));

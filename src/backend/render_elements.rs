@@ -46,7 +46,7 @@ use crate::{
     color::{protocol::ColorManagementState, ImageDescription, OutputColorState},
     cursor::CursorFrame,
     decor::Decorations,
-    render::{VulkanError, VulkanFrame, VulkanRenderer},
+    render::{CornerClip, VulkanError, VulkanFrame, VulkanRenderer},
 };
 
 /// Background colour behind the windows when nothing is fullscreen.
@@ -65,6 +65,8 @@ pub struct ColorManaged<E> {
     source: ImageDescription,
     passthrough: bool,
     kind: Kind,
+    /// The rounded rectangle the element is clipped to (window and titlebar corners).
+    corner: Option<CornerClip>,
 }
 
 impl<E: Element> ColorManaged<E> {
@@ -82,7 +84,24 @@ impl<E: Element> ColorManaged<E> {
             source,
             passthrough,
             kind,
+            corner: None,
         }
+    }
+
+    /// Clips the element to a rounded rectangle. A clipped element cannot be scanned out
+    /// directly (its corners have to be cut away by the shader) and is no longer fully
+    /// opaque in its corner squares.
+    pub fn with_corner(mut self, corner: Option<CornerClip>) -> Self {
+        let corner = corner.filter(CornerClip::rounds);
+        if corner.is_some() {
+            // Same reason as a non-passthrough cursor: the cursor plane copies pixels
+            // verbatim and cannot round them.
+            if self.kind == Kind::Cursor {
+                self.kind = Kind::Unspecified;
+            }
+        }
+        self.corner = corner;
+        self
     }
 
     /// Wraps `inner`, whose pixels are already in the output's encoding.
@@ -131,7 +150,18 @@ impl<E: Element> Element for ColorManaged<E> {
     }
 
     fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
-        self.inner.opaque_regions(scale)
+        let regions = self.inner.opaque_regions(scale);
+        let Some(corner) = self.corner else {
+            return regions;
+        };
+        // Opaque regions are relative to the element's location; the clip is absolute.
+        let origin = self.inner.geometry(scale).loc;
+        let squares = corner
+            .corner_squares()
+            .into_iter()
+            .filter(|square| !square.is_empty())
+            .map(|square| Rectangle::new(square.loc - origin, square.size));
+        OpaqueRegions::from_slice(&Rectangle::subtract_rects_many(regions, squares))
     }
 
     fn alpha(&self) -> f32 {
@@ -153,16 +183,18 @@ impl<E: RenderElement<VulkanRenderer>> RenderElement<VulkanRenderer> for ColorMa
         opaque_regions: &[Rectangle<i32, Physical>],
     ) -> Result<(), VulkanError> {
         frame.set_source_color(self.source);
+        frame.set_corner_clip(self.corner);
         let result = self.inner.draw(frame, src, dst, damage, opaque_regions);
         // Leave the frame in the default state for anything drawn without a wrapper.
         if self.source != ImageDescription::SDR_SRGB {
             frame.set_source_color(ImageDescription::SDR_SRGB);
         }
+        frame.set_corner_clip(None);
         result
     }
 
     fn underlying_storage(&self, renderer: &mut VulkanRenderer) -> Option<UnderlyingStorage<'_>> {
-        if self.passthrough {
+        if self.passthrough && self.corner.is_none() {
             self.inner.underlying_storage(renderer)
         } else {
             None
@@ -327,11 +359,13 @@ fn encoded_cursor_element(
     }
 }
 
-/// What the window elements of a frame contain, for the HDR mode decisions.
+/// What the window elements of a frame contain, for the HDR and VRR mode decisions.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct OutputContent {
     /// A window surface with an HDR image description is visible.
     pub hdr_content: bool,
+    /// A window is fullscreen on the output (drives `vrr = "auto"`).
+    pub fullscreen_window: bool,
     /// The image description of the fullscreen window's toplevel surface, if a window is
     /// fullscreen and its client set one.
     pub fullscreen: Option<ImageDescription>,
@@ -356,6 +390,7 @@ pub fn output_elements(
     let mut elements = custom;
 
     if let Some(window) = crate::shell::fullscreen_window(output) {
+        content.fullscreen_window = true;
         let scale = Scale::from(output.current_scale().fractional_scale());
         let mut descriptions = SurfaceDescriptions::default();
         descriptions.add_window(&window);
@@ -397,6 +432,14 @@ pub fn output_elements(
         let mut descriptions = SurfaceDescriptions::default();
         descriptions.add_window(window);
         let render_location = location - window.geometry().loc - output_geometry.loc;
+        // The client area's bottom corners are rounded to match the frame. Only elements that
+        // lie inside the client rectangle are clipped: a popup or a subsurface reaching out of
+        // the window must not be cut off by it.
+        let client_clip = frame.as_ref().and_then(|(rect, layout)| {
+            let client = crate::decor::physical_rect(rect.loc - output_geometry.loc, layout.client, scale);
+            let radii = layout.client_radii().map(|radius| radius * scale.x as f32);
+            Some(CornerClip { rect: client, radii }).filter(CornerClip::rounds)
+        });
         let window_elements: Vec<WaylandSurfaceRenderElement<VulkanRenderer>> = AsRenderElements::<VulkanRenderer>::render_elements(
             window,
             renderer,
@@ -407,7 +450,11 @@ pub fn output_elements(
         elements.extend(window_elements.into_iter().map(|element| {
             let source = descriptions.get(element.id());
             content.hdr_content |= source.is_hdr();
-            SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color))
+            let corner = client_clip.filter(|clip| {
+                let geometry = element.geometry(scale);
+                geometry.is_empty() || clip.rect.contains_rect(geometry)
+            });
+            SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color).with_corner(corner))
         }));
         if let Some((rect, layout)) = frame {
             elements.extend(decorations.window_elements(

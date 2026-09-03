@@ -19,6 +19,7 @@ pub mod hdr;
 pub mod render_elements;
 pub mod scanner;
 pub mod surface;
+pub mod vrr;
 
 use std::{
     collections::HashMap,

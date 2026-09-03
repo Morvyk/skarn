@@ -482,6 +482,9 @@ impl Skarn {
         } else {
             FrameFlags::empty()
         };
+        let vrr_support = crate::backend::vrr::query_support(&drm_output, connector.handle(), &output_name);
+        let vrr = crate::backend::vrr::VrrState::new(config.vrr, vrr_support);
+        info!(output = output_name, vrr = %config.vrr, support = vrr.support_str(), "variable refresh rate");
         let surface = SurfaceData::new(
             output.clone(),
             connector.handle(),
@@ -492,6 +495,7 @@ impl Skarn {
             self.backend.options.disable_direct_scanout,
             extra_frame_flags,
             color,
+            vrr,
         );
         device.surfaces.insert(crtc, surface);
         info!(

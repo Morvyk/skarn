@@ -9,9 +9,11 @@
 // (color.glsl); a passthrough conversion returns the sampled value bit for bit.
 #include "push_constants.glsl"
 #include "color.glsl"
+#include "rounded.glsl"
 
 layout(set = 0, binding = 0) uniform sampler2D u_tex;
 layout(location = 0) in vec2 v_uv;
+layout(location = 1) in vec2 v_pos;
 layout(location = 0) out vec4 out_color;
 
 void main() {
@@ -19,7 +21,10 @@ void main() {
     if (pc.uv_off.w > 0.5) {
         c = vec4(0.0, 0.2, 0.0, 0.2) + c * 0.8;
     }
+    // The rounded-corner mask is applied to the converted (premultiplied) colour, i.e. in
+    // the space the blend happens in; a rounded draw always uses the blending pipeline.
     out_color = color_convert(
         c, pc.color_params, pc.color_params2,
-        pc.color_matrix[0], pc.color_matrix[1], pc.color_matrix[2]);
+        pc.color_matrix[0], pc.color_matrix[1], pc.color_matrix[2])
+        * rounded_coverage(v_pos, pc.corner_rect, pc.corner_radii);
 }

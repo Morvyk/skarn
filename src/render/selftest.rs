@@ -23,7 +23,7 @@ use smithay::backend::drm::{DrmDeviceFd, DrmNode};
 use smithay::backend::renderer::{Bind, Color32F, ExportMem, Frame, ImportDma, ImportMem, ImportMemWl, Renderer, TextureFilter};
 use smithay::utils::{Buffer as BufferCoord, DeviceFd, Physical, Rectangle, Size, Transform};
 
-use super::{VulkanError, VulkanRenderer, VulkanTarget, VulkanTexture};
+use super::{CornerClip, VulkanError, VulkanRenderer, VulkanTarget, VulkanTexture};
 use crate::color::{math, ImageDescription, Luminance, OutputColorState, SdrTransfer, TransferFunction};
 
 const WIDTH: i32 = 256;
@@ -522,6 +522,67 @@ pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
         report.pixel("frame 8 (_90) untouched pixel at (5,5)", pixel(&frame6, 5, 5), bgra(0.1, 0.2, 0.3, 1.0), 2);
         report.pixel("frame 8 (_90) untouched pixel at (5,120)", pixel(&frame6, 5, 120), bgra(0.1, 0.2, 0.3, 1.0), 2);
     }
+
+    // ---- (8b) rounded-corner clip -------------------------------------------------------
+    // A solid and a texture are clipped to a rounded rectangle: the corner outside the arc is
+    // cut away (the background shows), the inside is untouched, and the edge is antialiased.
+    let rounded = {
+        let mut target = renderer.bind(&mut scanout)?;
+        let sync = {
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.clear(CLEAR, &[full_rect(size)])?;
+            // A 40x40 white square with a radius of 16 on every corner.
+            frame.set_corner_clip(Some(CornerClip::uniform(rect(10, 10, 40, 40), 16.0)));
+            frame.draw_solid(rect(10, 10, 40, 40), &[rect(0, 0, 40, 40)], WHITE)?;
+            // Radii of zero must leave the draw alone.
+            frame.set_corner_clip(Some(CornerClip::uniform(rect(60, 10, 40, 40), 0.0)));
+            frame.draw_solid(rect(60, 10, 40, 40), &[rect(0, 0, 40, 40)], WHITE)?;
+            // The clip lasts for one draw only.
+            frame.draw_solid(rect(110, 10, 20, 20), &[rect(0, 0, 20, 20)], WHITE)?;
+            // A texture clipped at its bottom corners only, drawn in two damage rectangles to
+            // prove the clip does not depend on how the damage is split.
+            frame.set_corner_clip(Some(CornerClip {
+                rect: rect(10, 60, 32, 32),
+                radii: [0.0, 0.0, 12.0, 12.0],
+            }));
+            frame.render_texture_from_to(
+                &white_tex,
+                buffer_rect(2.0, 2.0),
+                rect(10, 60, 32, 32),
+                &[rect(0, 0, 32, 16), rect(0, 16, 32, 16)],
+                &[rect(0, 0, 32, 32)],
+                Transform::Normal,
+                1.0,
+            )?;
+            frame.finish()?
+        };
+        report.check("rounded frame sync point wait", sync.wait().is_ok(), "");
+        readback(&mut renderer, &target)?
+    };
+    let background = bgra(0.1, 0.2, 0.3, 1.0);
+    let white = bgra(1.0, 1.0, 1.0, 1.0);
+    report.pixel("rounded solid: cut corner at (11,11)", pixel(&rounded, 11, 11), background, 2);
+    report.pixel("rounded solid: cut corner at (48,48)", pixel(&rounded, 48, 48), background, 2);
+    report.pixel("rounded solid: centre at (30,30)", pixel(&rounded, 30, 30), white, 0);
+    report.pixel("rounded solid: mid-edge kept at (30,11)", pixel(&rounded, 30, 11), white, 0);
+    report.pixel("rounded solid: inside the arc at (16,16)", pixel(&rounded, 16, 16), white, 0);
+    // Somewhere in the corner square a pixel must be partially covered (blue channel between
+    // the background's 76 and white's 255): the arc is antialiased, not a hard staircase.
+    let partial = (10..27)
+        .flat_map(|x| (10..27).map(move |y| (x, y)))
+        .map(|(x, y)| pixel(&rounded, x, y)[0])
+        .find(|blue| *blue > 90 && *blue < 240);
+    report.check(
+        "rounded solid: the corner arc is antialiased",
+        partial.is_some(),
+        format!("partially covered pixel: {partial:?}"),
+    );
+    report.pixel("zero radii: corner untouched at (61,11)", pixel(&rounded, 61, 11), white, 0);
+    report.pixel("clip is per draw: corner at (111,11)", pixel(&rounded, 111, 11), white, 0);
+    report.pixel("rounded texture: square top-left at (11,61)", pixel(&rounded, 11, 61), white, 0);
+    report.pixel("rounded texture: cut bottom-left at (11,90)", pixel(&rounded, 11, 90), background, 2);
+    report.pixel("rounded texture: cut bottom-right at (40,90)", pixel(&rounded, 40, 90), background, 2);
+    report.pixel("rounded texture: centre at (26,76)", pixel(&rounded, 26, 76), white, 0);
 
     // ---- (9) shm-style import formats and copy_texture ----------------------------------
     let shm_formats: Vec<_> = renderer.shm_formats().collect();
