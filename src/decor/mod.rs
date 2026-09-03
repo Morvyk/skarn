@@ -196,8 +196,10 @@ pub enum DecorationHit {
 /// Maximized windows have neither a border nor rounded corners (and fullscreen windows have
 /// no frame at all), so their client buffers stay eligible for direct scanout.
 /// The border is drawn as four strips plus four corner patches rather than one rectangle
-/// behind the window, so a translucent client shows the desktop through it, not the border
-/// colour.
+/// behind the window, so a translucent client shows the desktop through it and not the border
+/// colour. The two bottom patches are the exception: they fill the gap between the outer and
+/// the inner arc, and reach under the client's rounded corner by the inner radius, so the
+/// border wraps that corner instead of leaving a notch of desktop in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameLayout {
     /// Titlebar height.
@@ -733,7 +735,7 @@ impl Decorations {
                     let centred = (layout.size.w as f64 - size.w as f64) / 2.0;
                     let max_x = (area.loc.x + area.size.w - size.w).max(area.loc.x) as f64;
                     let x = centred.clamp(area.loc.x as f64, max_x).round();
-                    let y = ((layout.titlebar_height - size.h) as f64 / 2.0).round();
+                    let y = layout.titlebar.loc.y as f64 + ((layout.titlebar_height - size.h) as f64 / 2.0).round();
                     match MemoryRenderBufferRenderElement::from_buffer(
                         renderer,
                         physical_f64((x, y).into()),
@@ -1015,8 +1017,15 @@ impl Skarn {
         info!(
             titlebar = self.decorations.config().titlebar_height,
             border = self.decorations.config().border_width,
+            radius = self.decorations.config().corner_radius,
             "decorations config applied"
         );
+        // Colours and radii do not change any element's size or commit counter, so the
+        // damage tracker would keep the old pixels: redraw every output completely.
+        let outputs: Vec<smithay::output::Output> = self.space.outputs().cloned().collect();
+        for output in outputs {
+            self.backend.reset_buffers(&output);
+        }
         // Maximized windows are sized to the output minus the titlebar: re-issue their size.
         let maximized: Vec<Window> = self
             .space

@@ -452,7 +452,11 @@ pub fn output_elements(
             content.hdr_content |= source.is_hdr();
             let corner = client_clip.filter(|clip| {
                 let geometry = element.geometry(scale);
-                geometry.is_empty() || clip.rect.contains_rect(geometry)
+                // Surface elements round their location and size separately while the clip
+                // rounds both corners, so at fractional scales the two can differ by a
+                // pixel; a popup that really sticks out is further out than that.
+                let tolerance = Rectangle::new(clip.rect.loc - Point::from((1, 1)), clip.rect.size + Size::from((2, 2)));
+                geometry.is_empty() || tolerance.contains_rect(geometry)
             });
             SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color).with_corner(corner))
         }));

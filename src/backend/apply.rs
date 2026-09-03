@@ -404,6 +404,7 @@ impl Skarn {
         if surface.vrr.mode != config.vrr {
             info!(output = name, vrr = %config.vrr, "vrr mode changed (config)");
             surface.vrr.mode = config.vrr;
+            surface.vrr.reset();
         }
 
         // Colour.

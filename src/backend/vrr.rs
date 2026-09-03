@@ -102,8 +102,11 @@ pub struct VrrState {
     pub mode: VrrMode,
     /// What the connector reported at initialisation.
     pub support: VrrSupport,
-    /// What was last asked of the DRM compositor (`None`: nothing yet).
+    /// What the DRM compositor last accepted (`None`: nothing yet).
     applied: Option<bool>,
+    /// The value whose last attempt failed; retried once anything else changes so a single
+    /// transient error (a commit while the session is paused) cannot wedge VRR off.
+    failed: Option<bool>,
 }
 
 impl VrrState {
@@ -113,7 +116,16 @@ impl VrrState {
             mode,
             support,
             applied: None,
+            failed: None,
         }
+    }
+
+    /// Forgets what was applied, so the next frame asks for the current state again. Called
+    /// when the session comes back (the kernel state may have been reset behind our back) and
+    /// when the configured mode changes.
+    pub fn reset(&mut self) {
+        self.applied = None;
+        self.failed = None;
     }
 
     /// Whether the connector can do VRR at all.
@@ -122,8 +134,21 @@ impl VrrState {
     }
 
     /// Whether VRR should be enabled right now.
+    ///
+    /// `auto` only switches on connectors where the driver reports a clean switch: on HDMI
+    /// the kernel flickers the display when `VRR_ENABLED` changes, which is the opposite of
+    /// what an automatic mode should do. `on` is an explicit choice and accepts it.
     pub fn desired(&self, fullscreen: bool) -> bool {
-        self.supported() && self.mode.wants(fullscreen)
+        match self.mode {
+            VrrMode::Off => false,
+            VrrMode::On => self.supported(),
+            VrrMode::Auto => matches!(self.support, VrrSupport::Supported) && fullscreen,
+        }
+    }
+
+    /// Whether the configured mode can ever turn VRR on for this connector.
+    pub fn usable(&self) -> bool {
+        self.desired(true)
     }
 
     /// Human-readable description of the connector's support, for the log.
@@ -153,7 +178,7 @@ pub fn query_support(drm_output: &SkarnDrmOutput, connector: connector::Handle, 
 /// because a change can trigger a modeset on the next commit.
 pub fn apply(state: &mut VrrState, drm_output: &SkarnDrmOutput, output_name: &str, fullscreen: bool) {
     let wanted = state.desired(fullscreen);
-    if state.applied == Some(wanted) {
+    if state.applied == Some(wanted) || state.failed == Some(wanted) {
         return;
     }
     let result = drm_output.with_compositor(|compositor| {
@@ -165,6 +190,7 @@ pub fn apply(state: &mut VrrState, drm_output: &SkarnDrmOutput, output_name: &st
     match result {
         Ok(()) => {
             state.applied = Some(wanted);
+            state.failed = None;
             info!(
                 output = output_name,
                 vrr = wanted,
@@ -173,8 +199,9 @@ pub fn apply(state: &mut VrrState, drm_output: &SkarnDrmOutput, output_name: &st
             );
         }
         Err(err) => {
-            // Remember the attempt so a display that refuses VRR is not retried every frame.
-            state.applied = Some(wanted);
+            // Not retried every frame, but remembered separately from `applied` so the next
+            // mode change or session activation tries again (see `VrrState::reset`).
+            state.failed = Some(wanted);
             warn!(output = output_name, vrr = wanted, "cannot change the refresh rate mode: {err}");
         }
     }
@@ -208,6 +235,16 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_attempt_is_retried_after_a_reset() {
+        let mut state = VrrState::new(VrrMode::On, VrrSupport::Supported);
+        state.failed = Some(true);
+        assert!(state.desired(false));
+        state.reset();
+        assert_eq!(state.failed, None);
+        assert_eq!(state.applied, None);
+    }
+
+    #[test]
     fn auto_follows_fullscreen_and_support() {
         assert!(!VrrMode::Off.wants(true));
         assert!(VrrMode::On.wants(false));
@@ -220,8 +257,14 @@ mod tests {
         let state = VrrState::new(VrrMode::Auto, VrrSupport::Supported);
         assert!(state.desired(true));
         assert!(!state.desired(false));
+        // `on` is an explicit choice and accepts a connector that flickers when switching;
+        // `auto` does not, because it would flicker on every fullscreen toggle.
         let state = VrrState::new(VrrMode::On, VrrSupport::RequiresModeset);
         assert!(state.desired(false));
+        assert!(state.usable());
         assert_eq!(state.support_str(), "supported (needs a modeset to switch)");
+        let state = VrrState::new(VrrMode::Auto, VrrSupport::RequiresModeset);
+        assert!(!state.desired(true));
+        assert!(!state.usable());
     }
 }

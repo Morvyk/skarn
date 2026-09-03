@@ -20,7 +20,7 @@ const SOLID_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/solid.frag.s
 
 /// Push constants shared by all shaders (see `shaders/push_constants.glsl`).
 ///
-/// Layout (192 bytes, std430-compatible, all `f32`):
+/// Layout (240 bytes, std430-compatible, all `f32`):
 /// * `mvp`: column-major `mat4` mapping the unit quad to clip space;
 /// * `uv_mat`: column-major 2x2 matrix `(m00, m10, m01, m11)` applied to the unit quad;
 /// * `uv_off`: `xy` = UV offset, `z` = alpha multiplier, `w` = 1.0 to apply the debug tint;

@@ -310,7 +310,8 @@ The frame is a border ring: `border_width` around the titlebar and the client ar
 four strips plus four corner patches, all clipped to the frame's outer rounded rectangle. The
 patches fill the gap between the outer arc and the inner one; the border is deliberately not a
 filled rectangle behind the window, so a translucent client shows the desktop through it
-rather than the border colour. The titlebar is clipped to its top corners, the client surfaces
+rather than the border colour (except inside the two bottom corner squares, where the patch
+reaches under the client's rounded corner so the border wraps it without a notch). The titlebar is clipped to its top corners, the client surfaces
 to the bottom ones (only elements contained in the client rectangle, so popups and oversized
 subsurfaces are left alone).
 

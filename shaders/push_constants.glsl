@@ -1,5 +1,5 @@
 // Skarn: the push constant block shared by every stage of every pipeline.
-// Must match `render::pipeline::PushConstants` (192 bytes, all 32-bit floats).
+// Must match `render::pipeline::PushConstants` (240 bytes, all 32-bit floats).
 #ifndef SKARN_PUSH_CONSTANTS_GLSL
 #define SKARN_PUSH_CONSTANTS_GLSL
 

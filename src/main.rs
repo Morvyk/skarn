@@ -164,12 +164,18 @@ fn main() -> ExitCode {
                     eprintln!("{}: OK ({} output entries, {} bindings)", path.display(), cfg.outputs.len(), binds.len());
                     let deco = &cfg.decorations;
                     eprintln!(
-                        "  decorations: titlebar_height={} border_width={} font={:?} font_size={} bold={} icon_theme={:?}",
-                        deco.titlebar_height, deco.border_width, deco.font, deco.font_size, deco.bold, deco.icon_theme
+                        "  decorations: titlebar_height={} border_width={} corner_radius={} font={:?} font_size={} bold={} icon_theme={:?}",
+                        deco.titlebar_height,
+                        deco.border_width,
+                        deco.corner_radius,
+                        deco.font,
+                        deco.font_size,
+                        deco.bold,
+                        deco.icon_theme
                     );
                     for (name, output) in &cfg.outputs {
                         eprintln!(
-                            "  output {name}: enabled={} mode={:?} position={:?} scale={:?} transform={:?} hdr={:?} sdr_white={} sdr_transfer={:?}",
+                            "  output {name}: enabled={} mode={:?} position={:?} scale={:?} transform={:?} hdr={:?} sdr_white={} sdr_transfer={:?} vrr={}",
                             output.enabled,
                             output.mode,
                             output.position,
@@ -177,7 +183,8 @@ fn main() -> ExitCode {
                             output.transform,
                             output.hdr,
                             output.sdr_white,
-                            output.sdr_transfer
+                            output.sdr_transfer,
+                            output.vrr
                         );
                     }
                     for bind in &binds {

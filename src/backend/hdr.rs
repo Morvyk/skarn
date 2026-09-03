@@ -1047,6 +1047,8 @@ impl Skarn {
         let device_fd = device.drm_output_manager.device().device_fd().clone();
         let mut requests: Vec<(crtc::Handle, String, OutputColorState, ColorChangeReason)> = Vec::new();
         for (crtc, surface) in device.surfaces.iter_mut() {
+            // The kernel's VRR state may have been reset while the session was away.
+            surface.vrr.reset();
             surface.color.failed = None;
             let (target, reason) = match surface.color.pending.take() {
                 Some(pending) => (pending.target, pending.reason),

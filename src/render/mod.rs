@@ -230,7 +230,7 @@ impl VulkanRenderer {
         }
 
         // The colour conversion parameters travel as push constants (Vulkan guarantees only
-        // 128 bytes; the shaders need 192).
+        // 128 bytes; the shaders need 240).
         let limit = device.limits.max_push_constants_size;
         if limit < PushConstants::SIZE {
             tracing::error!(
