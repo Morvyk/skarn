@@ -482,13 +482,7 @@ fn decoration_frame(
     space: &Space<Window>,
     window: &Window,
 ) -> Option<(Rectangle<i32, Logical>, crate::decor::FrameLayout)> {
-    if !crate::window::wants_decorations(window)
-        || crate::window::is_fullscreen(window)
-        || window.geometry().size.is_empty()
-    {
-        return None;
-    }
+    let layout = crate::decor::frame_layout_for(decorations.config(), window)?;
     let client = space.element_geometry(window)?;
-    let layout = crate::decor::FrameLayout::new(decorations.config(), client.size, crate::window::is_maximized(window));
     Some((Rectangle::new(client.loc - layout.client.loc, layout.size), layout))
 }

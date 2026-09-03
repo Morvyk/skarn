@@ -560,9 +560,8 @@ impl XwmHandler for Skarn {
             debug!("move request without a pointer");
             return;
         };
-        debug!("x11 move request");
         let serial = SERIAL_COUNTER.next_serial();
-        self.begin_move(&window, start_data, serial);
+        self.begin_client_move(&window, start_data, serial);
     }
 
     // ---- selections (clipboard bridging) --------------------------------------------------

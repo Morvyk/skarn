@@ -228,9 +228,18 @@ pub struct FrameLayout {
 
 impl FrameLayout {
     /// Lays out a frame around a client area of `client_size`.
-    pub fn new(config: &DecorationsConfig, client_size: Size<i32, Logical>, maximized: bool) -> FrameLayout {
+    ///
+    /// `titlebar` is false for a window that draws its own decorations: it keeps the border,
+    /// which is what makes it resizable with the pointer, but gets no titlebar, no buttons
+    /// and square corners (its own rounding and shadow are already part of its surface).
+    pub fn new(
+        config: &DecorationsConfig,
+        client_size: Size<i32, Logical>,
+        maximized: bool,
+        titlebar: bool,
+    ) -> FrameLayout {
         let config = config.sanitised();
-        let h = config.titlebar_height;
+        let h = if titlebar { config.titlebar_height } else { 0 };
         let b = if maximized { 0 } else { config.border_width };
         let client_size = Size::from((client_size.w.max(1), client_size.h.max(1)));
         let width = client_size.w + 2 * b;
@@ -238,7 +247,7 @@ impl FrameLayout {
         // A maximized window is square, like a fullscreen one: its edges are the screen's,
         // so there is nothing to round, and a square client area keeps its buffer eligible
         // for direct scanout.
-        let radius = if maximized {
+        let radius = if maximized || !titlebar {
             0
         } else {
             config.corner_radius.clamp(0, width.min(height) / 2)
@@ -274,7 +283,7 @@ impl FrameLayout {
             Rectangle::new((right - h, b).into(), button),
         ];
         let pad = (h / 8).max(2);
-        let icon_size = (h - 2 * pad).max(1);
+        let icon_size = (h - 2 * pad).max(0);
         let icon = Rectangle::new((b + pad + 2, b + pad).into(), (icon_size, icon_size).into());
         let title_x = icon.loc.x + icon.size.w + pad;
         let title_end = right - 3 * h - pad;
@@ -361,10 +370,31 @@ impl FrameLayout {
     }
 }
 
+/// The frame of `window` for its current state, or `None` when it has none: a fullscreen
+/// window, an override-redirect window (an X11 menu or tooltip), one that has not mapped a
+/// buffer yet, or a self-decorated window when the border is switched off.
+///
+/// A window that draws its own decorations still gets the border, so it can be resized with
+/// the pointer like any other; only the titlebar is left to the client.
+pub fn frame_layout_for(config: &DecorationsConfig, window: &Window) -> Option<FrameLayout> {
+    if crate::window::is_fullscreen(window)
+        || crate::window::is_override_redirect(window)
+        || window.geometry().size.is_empty()
+    {
+        return None;
+    }
+    let titlebar = crate::window::wants_decorations(window);
+    let maximized = crate::window::is_maximized(window);
+    if !titlebar && (maximized || config.sanitised().border_width == 0) {
+        return None;
+    }
+    Some(FrameLayout::new(config, window.geometry().size, maximized, titlebar))
+}
+
 /// The frame rectangle (global logical coordinates) around a client geometry.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn frame_rect(config: &DecorationsConfig, client: Rectangle<i32, Logical>, maximized: bool) -> Rectangle<i32, Logical> {
-    let layout = FrameLayout::new(config, client.size, maximized);
+    let layout = FrameLayout::new(config, client.size, maximized, true);
     Rectangle::new(client.loc - layout.client.loc, layout.size)
 }
 
@@ -703,10 +733,15 @@ impl Decorations {
             )
         };
         let mut elements = Vec::with_capacity(12);
+        let has_titlebar = layout.titlebar_height > 0;
 
         with_decoration(window, |deco| {
             // Title (front-most so it is never covered by the bar).
-            let max_width_px = if layout.title_area.size.w > 0 { physical_px(layout.title_area.size.w) } else { 0 };
+            let max_width_px = if has_titlebar && layout.title_area.size.w > 0 {
+                physical_px(layout.title_area.size.w)
+            } else {
+                0
+            };
             let title = deco.title.trim();
             if !title.is_empty() && max_width_px > 0 {
                 let key = (title.to_owned(), max_width_px, text_color, scale_key, self.generation);
@@ -749,7 +784,7 @@ impl Decorations {
             }
 
             // Icon.
-            let icon_px = physical_px(layout.icon.size.w);
+            let icon_px = if has_titlebar { physical_px(layout.icon.size.w) } else { 0 };
             let icon_key = (deco.icon_generation, icon_px, self.generation);
             let stale = deco.cached_icon.as_ref().map(|cached| cached.key != icon_key).unwrap_or(true);
             if stale {
@@ -759,7 +794,12 @@ impl Decorations {
                     .map(|image| (image.to_memory_buffer(1), Size::from((image.width as i32, image.height as i32))));
                 deco.cached_icon = Some(CachedIcon { key: icon_key, buffer });
             }
-            if let Some((buffer, size)) = deco.cached_icon.as_ref().and_then(|cached| cached.buffer.as_ref()) {
+            if let Some((buffer, size)) = deco
+                .cached_icon
+                .as_ref()
+                .filter(|_| has_titlebar)
+                .and_then(|cached| cached.buffer.as_ref())
+            {
                 // `src` covers the whole texture (any resolution) and `size` is the slot: the
                 // GPU scales the icon into it.
                 match MemoryRenderBufferRenderElement::from_buffer(
@@ -782,7 +822,7 @@ impl Decorations {
 
             // Button glyphs.
             let button_px = physical_px(layout.titlebar_height);
-            for (button, rect) in Button::ALL.iter().zip(layout.buttons.iter()) {
+            for (button, rect) in Button::ALL.iter().zip(layout.buttons.iter()).filter(|_| has_titlebar) {
                 let glyph = self.glyph(*button, maximized && *button == Button::Maximize, button_px, sf, text_color);
                 match MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
@@ -821,12 +861,14 @@ impl Decorations {
             }
 
             // The titlebar, with its top corners rounded.
-            deco.bar.update(layout.titlebar.size, background.to_color32f());
-            elements.push(solid(
-                &deco.bar,
-                layout.titlebar,
-                clip(physical(layout.titlebar), layout.titlebar_radii()),
-            ));
+            if has_titlebar {
+                deco.bar.update(layout.titlebar.size, background.to_color32f());
+                elements.push(solid(
+                    &deco.bar,
+                    layout.titlebar,
+                    clip(physical(layout.titlebar), layout.titlebar_radii()),
+                ));
+            }
 
             // The border: four strips plus, when the frame is rounded, four corner patches
             // that fill the gap between the outer arc and the titlebar/client arc. All of
@@ -912,7 +954,7 @@ impl Skarn {
     /// The frame rectangle (global logical coordinates) and layout of `window`, or `None` for
     /// fullscreen windows and windows without a buffer (not mapped yet, or unmapped).
     pub fn window_frame(&self, window: &Window) -> Option<(Rectangle<i32, Logical>, FrameLayout)> {
-        let layout = self.frame_layout(window)?;
+        let layout = frame_layout_for(self.decorations.config(), window)?;
         let client = self.space.element_geometry(window)?;
         Some((Rectangle::new(client.loc - layout.client.loc, layout.size), layout))
     }
@@ -1033,7 +1075,7 @@ mod tests {
     #[test]
     fn layout_frames_the_client_area() {
         // Default: 30 px titlebar, 4 px border all round, 10 px outer radius.
-        let layout = FrameLayout::new(&cfg(), (400, 300).into(), false);
+        let layout = FrameLayout::new(&cfg(), (400, 300).into(), false, true);
         assert_eq!(layout.size, Size::from((408, 338)));
         assert_eq!(layout.client, Rectangle::new((4, 34).into(), (400, 300).into()));
         assert_eq!(layout.titlebar, Rectangle::new((4, 4).into(), (400, 30).into()));
@@ -1060,7 +1102,7 @@ mod tests {
         assert!(layout.title_area.loc.x > layout.icon.loc.x + layout.icon.size.w);
         assert!(layout.title_area.loc.x + layout.title_area.size.w <= layout.buttons[0].loc.x);
 
-        let maximized = FrameLayout::new(&cfg(), (1920, 1050).into(), true);
+        let maximized = FrameLayout::new(&cfg(), (1920, 1050).into(), true, true);
         assert_eq!(maximized.border, 0);
         assert!(maximized.borders.is_none());
         assert!(maximized.corner_patches.is_none(), "no border, no gap to fill");
@@ -1086,15 +1128,35 @@ mod tests {
             },
             (400, 300).into(),
             false,
+            true,
         );
         assert!(square.corner_patches.is_none());
         assert_eq!(square.titlebar_radii(), [0.0; 4]);
     }
 
     #[test]
+    fn a_self_decorated_window_keeps_only_the_border() {
+        let layout = FrameLayout::new(&cfg(), (400, 300).into(), false, false);
+        assert_eq!(layout.titlebar_height, 0);
+        assert_eq!(layout.size, Size::from((408, 308)));
+        assert_eq!(layout.client, Rectangle::new((4, 4).into(), (400, 300).into()));
+        // Square: the client rounds its own corners and draws its own shadow.
+        assert_eq!(layout.radius, 0);
+        assert!(layout.corner_patches.is_none());
+        assert!(layout.borders.is_some(), "the border is what makes it resizable");
+        // The border resizes; there is no titlebar to drag and no buttons to press.
+        assert_eq!(
+            layout.hit_test((200.0, 1.0).into()),
+            Some(DecorationHit::Resize(ResizeEdge::TOP))
+        );
+        assert_eq!(layout.hit_test((200.0, 150.0).into()), None);
+        assert_eq!(layout.button_at((404.0, 2.0).into()), None);
+    }
+
+    #[test]
     fn hit_testing() {
         // Frame 408x338: border band of 4 px, titlebar at y 4..34, client at (4,34)-(404,334).
-        let layout = FrameLayout::new(&cfg(), (400, 300).into(), false);
+        let layout = FrameLayout::new(&cfg(), (400, 300).into(), false, true);
         let hit = |x: f64, y: f64| layout.hit_test((x, y).into());
         assert_eq!(hit(-1.0, 10.0), None);
         assert_eq!(hit(200.0, 100.0), None, "inside the client area");
@@ -1116,7 +1178,7 @@ mod tests {
         assert_eq!(hit(407.0, 15.0), Some(DecorationHit::Resize(ResizeEdge::RIGHT)));
         assert_eq!(hit(407.0, 200.0), Some(DecorationHit::Resize(ResizeEdge::RIGHT)));
 
-        let maximized = FrameLayout::new(&cfg(), (1920, 1050).into(), true);
+        let maximized = FrameLayout::new(&cfg(), (1920, 1050).into(), true, true);
         assert_eq!(maximized.hit_test((0.5, 0.5).into()), Some(DecorationHit::Titlebar));
         assert_eq!(maximized.hit_test((1919.0, 10.0).into()), Some(DecorationHit::Button(Button::Close)));
         assert_eq!(maximized.hit_test((10.0, 1079.0).into()), None);
@@ -1129,7 +1191,7 @@ mod tests {
         config.border_width = 1000;
         config.font_size = f32::NAN;
         config.corner_radius = 500;
-        let layout = FrameLayout::new(&config, (10, 10).into(), false);
+        let layout = FrameLayout::new(&config, (10, 10).into(), false, true);
         assert_eq!(layout.titlebar_height, 12);
         assert_eq!(layout.border, 64);
         assert_eq!(config.sanitised().font_size, 13.0);
@@ -1137,7 +1199,7 @@ mod tests {
         assert_eq!(layout.size, Size::from((138, 150)));
         assert_eq!(layout.radius, 64);
         assert!(layout.radius <= layout.size.w.min(layout.size.h) / 2);
-        let tiny = FrameLayout::new(&cfg(), (0, 0).into(), false);
+        let tiny = FrameLayout::new(&cfg(), (0, 0).into(), false, true);
         assert_eq!(tiny.client.size, Size::from((1, 1)));
     }
 }

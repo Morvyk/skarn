@@ -373,6 +373,8 @@ pub struct Skarn {
     pub last_titlebar_click: Option<(Window, std::time::Instant)>,
     /// The decoration under the pointer (hover highlight, resize cursor).
     pub decoration_hover: Option<(Window, crate::decor::DecorationHit)>,
+    /// The interactive move or resize the pointer is running.
+    pub interactive: Option<crate::shell::Interactive>,
     /// XWayland, once started (`None` when it could not be launched).
     pub xwayland: Option<crate::xwayland::XWaylandState>,
     /// `xwayland_shell_v1` state (associates X11 windows with their Wayland surfaces).
@@ -544,6 +546,7 @@ impl Skarn {
             minimized: Vec::new(),
             last_titlebar_click: None,
             decoration_hover: None,
+            interactive: None,
             xwayland: None,
             xwayland_shell_state,
             retired_xwm: None,

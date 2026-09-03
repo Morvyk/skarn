@@ -158,7 +158,8 @@ vrr = "auto"
 # Clients that draw their own decorations keep them: a window is only given a Skarn
 # titlebar if it asks for server-side decorations (or is an X11 window that does not
 # say otherwise). GTK and Electron windows therefore keep their header bars instead
-# of getting a second titlebar on top.
+# of getting a second titlebar on top. They still get the border below, so they can
+# be resized by dragging an edge; set border_width = 0 to leave them bare.
 # The titlebar is dragged to move the window (double click maximizes), the border
 # to resize it. Maximized windows keep the titlebar and lose the border; fullscreen
 # windows have neither. Applied live like everything else.

@@ -450,6 +450,14 @@ impl Skarn {
         let button = event.button_code();
         let state = event.state();
         let location = self.pointer.current_location();
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let target = match self.pointer_target(location) {
+                Some(PointerTarget::Surface(_, origin)) => format!("surface at {:?}, local {:?}", origin, location - origin),
+                Some(PointerTarget::Decoration(_, hit)) => format!("decoration {hit:?}"),
+                None => "nothing".into(),
+            };
+            debug!(?state, button, ?location, target, "pointer button");
+        }
         if state == ButtonState::Pressed {
             self.update_keyboard_focus(location, serial);
             if button == BTN_LEFT && self.pointer_decoration_press(location, serial) {

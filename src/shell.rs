@@ -187,6 +187,14 @@ fn check_grab(seat: &Seat<Skarn>, surface: &WlSurface, serial: Serial) -> Option
 /// Pointer travel (logical pixels) before a titlebar press counts as a drag.
 const DRAG_THRESHOLD: f64 = 4.0;
 
+/// The interactive operation the pointer is running, so a client that repeats its move or
+/// resize request during the drag does not restart it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Interactive {
+    Move(Window),
+    Resize(Window),
+}
+
 /// Interactive move started by `xdg_toplevel.move` or a titlebar drag.
 pub struct MoveSurfaceGrab {
     start_data: PointerGrabStartData<Skarn>,
@@ -197,6 +205,11 @@ pub struct MoveSurfaceGrab {
     restore_on_drag: bool,
     /// The pointer has travelled [`DRAG_THRESHOLD`] since the press.
     dragged: bool,
+    /// Wait for [`DRAG_THRESHOLD`] before moving. A titlebar press has to, so that a double
+    /// click is not read as a drag; a client that asks to be moved has already decided.
+    threshold: bool,
+    /// The first actual move was logged.
+    logged: bool,
 }
 
 impl MoveSurfaceGrab {
@@ -206,6 +219,7 @@ impl MoveSurfaceGrab {
         window: Window,
         initial_window_location: Point<i32, Logical>,
         restore_on_drag: bool,
+        threshold: bool,
     ) -> Self {
         MoveSurfaceGrab {
             start_data,
@@ -213,6 +227,8 @@ impl MoveSurfaceGrab {
             initial_window_location,
             restore_on_drag,
             dragged: false,
+            threshold,
+            logged: false,
         }
     }
 }
@@ -229,7 +245,7 @@ impl PointerGrab<Skarn> for MoveSurfaceGrab {
         handle.motion(data, None, event);
         let delta = event.location - self.start_data.location;
         if !self.dragged {
-            if delta.x.abs() < DRAG_THRESHOLD && delta.y.abs() < DRAG_THRESHOLD {
+            if self.threshold && delta.x.abs() < DRAG_THRESHOLD && delta.y.abs() < DRAG_THRESHOLD {
                 return;
             }
             self.dragged = true;
@@ -242,9 +258,14 @@ impl PointerGrab<Skarn> for MoveSurfaceGrab {
         }
         if !data.space.elements().any(|window| *window == self.window) {
             // Minimized (or unmapped) during the drag: nothing to move any more.
+            debug!("move grab: the window left the space");
             return;
         }
         let new_location = self.initial_window_location.to_f64() + delta;
+        if !self.logged {
+            self.logged = true;
+            debug!(?delta, ?new_location, "move grab moving the window");
+        }
         data.space
             .map_element(self.window.clone(), new_location.to_i32_round(), true);
         // X clients need to know where they ended up (they place their own menus).
@@ -313,7 +334,10 @@ impl PointerGrab<Skarn> for MoveSurfaceGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut Skarn) {}
+    fn unset(&mut self, data: &mut Skarn) {
+        debug!(dragged = self.dragged, "move grab ended");
+        data.interactive = None;
+    }
 }
 
 /// Interactive resize started by `xdg_toplevel.resize`.
@@ -481,7 +505,9 @@ impl PointerGrab<Skarn> for ResizeSurfaceGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut Skarn) {}
+    fn unset(&mut self, data: &mut Skarn) {
+        data.interactive = None;
+    }
 }
 
 impl Skarn {
@@ -514,17 +540,10 @@ impl Skarn {
         self.configure_x11_from_space(window);
     }
 
-    /// The frame layout of `window` for its current state, or `None` when it has no
-    /// server-side decoration (a client that draws its own, or a fullscreen window).
+    /// The frame layout of `window` for its current state (see
+    /// [`crate::decor::frame_layout_for`]).
     pub fn frame_layout(&self, window: &Window) -> Option<FrameLayout> {
-        if !wants_decorations(window) || win::is_fullscreen(window) {
-            return None;
-        }
-        Some(FrameLayout::new(
-            self.decorations.config(),
-            window.geometry().size,
-            win::is_maximized(window),
-        ))
+        crate::decor::frame_layout_for(self.decorations.config(), window)
     }
 
     /// Places a newly mapped window (centred on the output under the pointer).
@@ -582,7 +601,7 @@ impl Skarn {
             return Some((output, geometry));
         }
         let config = self.decorations.config();
-        let layout = FrameLayout::new(config, client_size_for_frame(config, geometry.size, true), true);
+        let layout = FrameLayout::new(config, client_size_for_frame(config, geometry.size, true), true, true);
         Some((output, Rectangle::new(geometry.loc + layout.client.loc, layout.client.size)))
     }
 
@@ -788,16 +807,44 @@ impl Skarn {
     /// A maximized window is restored under the pointer once the drag really starts
     /// ([`Skarn::restore_for_drag`]).
     pub fn begin_move(&mut self, window: &Window, start_data: PointerGrabStartData<Skarn>, serial: Serial) {
+        self.begin_move_inner(window, start_data, serial, true)
+    }
+
+    /// [`Skarn::begin_move`] for a move a client asked for: it decided the drag started, so
+    /// there is no threshold to wait for, and a request it repeats during the drag must not
+    /// restart the grab (which would keep resetting the anchor and never move the window).
+    pub fn begin_client_move(&mut self, window: &Window, start_data: PointerGrabStartData<Skarn>, serial: Serial) {
+        if matches!(&self.interactive, Some(Interactive::Move(moving)) if moving == window) {
+            return;
+        }
+        self.begin_move_inner(window, start_data, serial, false)
+    }
+
+    fn begin_move_inner(
+        &mut self,
+        window: &Window,
+        start_data: PointerGrabStartData<Skarn>,
+        serial: Serial,
+        threshold: bool,
+    ) {
         if win::is_override_redirect(window) {
             return;
         }
         let pointer = self.pointer.clone();
         let Some(initial_window_location) = self.space.element_location(window) else {
+            debug!("move request for a window that is not mapped");
             return;
         };
         let maximized = win::is_maximized(window);
-        let grab = MoveSurfaceGrab::new(start_data, window.clone(), initial_window_location, maximized);
+        debug!(
+            anchor = ?start_data.location,
+            window_at = ?initial_window_location,
+            maximized,
+            "move grab started"
+        );
+        let grab = MoveSurfaceGrab::new(start_data, window.clone(), initial_window_location, maximized, threshold);
         pointer.set_grab(self, grab, serial, Focus::Clear);
+        self.interactive = Some(Interactive::Move(window.clone()));
     }
 
     /// Unmaximizes `window` for a titlebar drag that started at `pointer`: the restored
@@ -815,6 +862,10 @@ impl Skarn {
 
     /// Starts an interactive resize of `window` from `edges`.
     pub fn begin_resize(&mut self, window: &Window, start_data: PointerGrabStartData<Skarn>, edges: ResizeEdge, serial: Serial) {
+        // A client repeating its request during the drag must not restart the grab.
+        if matches!(&self.interactive, Some(Interactive::Resize(resizing)) if resizing == window) {
+            return;
+        }
         let pointer = self.pointer.clone();
         let Some(location) = self.space.element_location(window) else {
             return;
@@ -825,6 +876,7 @@ impl Skarn {
         let initial_rect = Rectangle::new(location, window.geometry().size);
         if let Some(grab) = ResizeSurfaceGrab::start(start_data, window.clone(), edges, initial_rect) {
             pointer.set_grab(self, grab, serial, Focus::Clear);
+            self.interactive = Some(Interactive::Resize(window.clone()));
         }
     }
 
@@ -1005,7 +1057,7 @@ impl XdgShellHandler for Skarn {
         let Some(window) = self.window_for_surface(surface.wl_surface()) else {
             return;
         };
-        self.begin_move(&window, start_data, serial);
+        self.begin_client_move(&window, start_data, serial);
     }
 
     fn resize_request(

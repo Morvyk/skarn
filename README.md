@@ -122,7 +122,8 @@ its client asks for server-side decorations, which is what `xdg-decoration` mean
 compositor and client do not negotiate, clients continue to self-decorate": GTK and Electron
 windows keep their header bars instead of getting a second titlebar, and their own buttons and
 title drag work through the compositor's move, resize, maximize and close paths. X11 windows
-follow their Motif hints the same way.
+follow their Motif hints the same way. They still get the border, so they can be resized by
+dragging an edge like any other window; only the titlebar is left to the client.
 
 ## X11 applications (XWayland)
 
