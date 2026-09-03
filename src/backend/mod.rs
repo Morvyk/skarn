@@ -266,6 +266,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         state.space.refresh();
         state.popups.cleanup();
+        // Events that destroy the object they are sent on cannot be sent from the request
+        // that created it (see `ColorManagementState::pending_information`).
+        state.color_management.flush_information();
         // Exited clients are reaped here (cheap: one non-blocking `waitpid` per child).
         state.reap_children();
         if let Err(err) = state.display_handle.flush_clients() {

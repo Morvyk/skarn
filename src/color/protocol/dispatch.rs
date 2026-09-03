@@ -88,7 +88,10 @@ where
 }
 
 /// Sends the `wp_image_description_info_v1` events describing `d`, then `done`.
-fn send_information(info: &WpImageDescriptionInfoV1, d: &ImageDescription) {
+///
+/// `done` is a destructor event, so this must never run inside the request that created the
+/// object: see [`ColorManagementState::pending_information`].
+pub(super) fn send_information(info: &WpImageDescriptionInfoV1, d: &ImageDescription) {
     let values = information(d);
     let p = values.primaries;
     info.primaries(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
@@ -487,7 +490,7 @@ where
     D: ColorManagementHandler + ColorManagementDispatch,
 {
     fn request(
-        _state: &mut D,
+        state: &mut D,
         _client: &Client,
         resource: &WpImageDescriptionV1,
         request: wp_image_description_v1::Request,
@@ -508,7 +511,11 @@ where
                     return;
                 }
                 let info = data_init.init(information, ());
-                send_information(&info, description);
+                // Queued, not sent: the last event is `done`, a destructor, and destroying
+                // the object here would pull it out from under the Wayland backend, which is
+                // still about to attach this object's data.
+                let description = *description;
+                state.color_management_state().queue_information(info, description);
             }
             _ => {}
         }

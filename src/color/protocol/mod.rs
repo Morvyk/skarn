@@ -109,6 +109,14 @@ pub struct ColorManagementState {
     outputs: Vec<WpColorManagementOutputV1>,
     /// Live `wp_color_management_surface_feedback_v1` objects (pruned lazily).
     feedbacks: Vec<WpColorManagementSurfaceFeedbackV1>,
+    /// `wp_image_description_info_v1` objects waiting for their events.
+    ///
+    /// The information is deliberately not sent from the request handler that creates the
+    /// object: the last of those events is `done`, which is a *destructor* event, so sending
+    /// it there destroys an object the Wayland backend is still about to attach data to,
+    /// which panics inside the backend. It is sent from the event loop instead, once the
+    /// request has been dispatched ([`ColorManagementState::flush_information`]).
+    pending_information: Vec<(WpImageDescriptionInfoV1, ImageDescription)>,
 }
 
 /// Compositor callbacks required by the protocol implementation.
@@ -445,6 +453,7 @@ impl ColorManagementState {
             identities: IdentityTable::default(),
             outputs: Vec::new(),
             feedbacks: Vec::new(),
+            pending_information: Vec::new(),
         }
     }
 
@@ -609,6 +618,22 @@ impl ColorManagementState {
     }
 
     /// Registers a new output object.
+    /// Queues the events describing `description` on `info`; see
+    /// [`ColorManagementState::pending_information`].
+    pub(crate) fn queue_information(&mut self, info: WpImageDescriptionInfoV1, description: ImageDescription) {
+        self.pending_information.push((info, description));
+    }
+
+    /// Sends the queued `wp_image_description_info_v1` events. Called once per event loop
+    /// iteration, outside the request dispatch that created the objects.
+    pub fn flush_information(&mut self) {
+        for (info, description) in self.pending_information.drain(..) {
+            if info.is_alive() {
+                dispatch::send_information(&info, &description);
+            }
+        }
+    }
+
     pub(crate) fn add_output(&mut self, object: WpColorManagementOutputV1) {
         self.prune();
         self.outputs.push(object);
