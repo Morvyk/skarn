@@ -73,8 +73,9 @@ SDR white level and the transfer curve used to decode SDR content.
 * **Cursor plane**: the compositor's cursor image is converted on the CPU to the
   output's encoding (8-bit PQ for the ARGB8888 cursor buffer) and the element is
   tagged as already encoded, so it is correct both on the cursor plane and when
-  composited. Client cursor surfaces on HDR outputs are composited rather than put
-  on the cursor plane.
+  composited. A client's `wl_shm` cursor surface is converted on the CPU the same
+  way (cached per buffer) and keeps the cursor plane; only a dma-buf client cursor,
+  which cannot be converted on the CPU, is composited instead.
 
 All constants and matrices live in `src/color/math.rs` with a CPU reference
 implementation that the GLSL mirrors; unit tests pin PQ/sRGB round trips and the
