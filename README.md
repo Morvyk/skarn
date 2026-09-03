@@ -126,6 +126,16 @@ size; `DISPLAY` is removed because there is no X server.
 
 The config and log paths are logged at startup. `--test-renderer` logs to stderr only.
 
+### Checking a config file
+
+```sh
+skarn --check-config                      # ~/.config/skarn/config.toml
+skarn --check-config path/to/config.toml
+```
+
+Parses the file exactly as the compositor does and prints the outputs and bindings it
+understood, or the error with its line and column. Exit status 1 on failure.
+
 ### Renderer self test (no TTY needed)
 
 ```sh

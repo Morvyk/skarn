@@ -152,8 +152,54 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("--check-config") => {
+            let path = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(config::config_path);
+            match config::load(&path) {
+                Ok(cfg) => {
+                    let binds = config::compile_binds(&cfg);
+                    eprintln!("{}: OK ({} output entries, {} bindings)", path.display(), cfg.outputs.len(), binds.len());
+                    for (name, output) in &cfg.outputs {
+                        eprintln!(
+                            "  output {name}: enabled={} mode={:?} position={:?} scale={:?} transform={:?} hdr={:?} sdr_white={} sdr_transfer={:?}",
+                            output.enabled,
+                            output.mode,
+                            output.position,
+                            output.scale,
+                            output.transform,
+                            output.hdr,
+                            output.sdr_white,
+                            output.sdr_transfer
+                        );
+                    }
+                    for bind in &binds {
+                        let mut chord = Vec::new();
+                        if bind.logo {
+                            chord.push("Super");
+                        }
+                        if bind.ctrl {
+                            chord.push("Ctrl");
+                        }
+                        if bind.alt {
+                            chord.push("Alt");
+                        }
+                        if bind.shift {
+                            chord.push("Shift");
+                        }
+                        eprintln!("  bind {}+{:?} -> {:?}", chord.join("+"), bind.keysym, bind.action);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("{}: {err}", path.display());
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("--help") | Some("-h") => {
-            eprintln!("usage: skarn [--test-renderer [/dev/dri/renderD128]]");
+            eprintln!("usage: skarn [--test-renderer [/dev/dri/renderD128]] [--check-config [path]]");
             ExitCode::SUCCESS
         }
         Some(other) => {
