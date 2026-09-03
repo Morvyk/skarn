@@ -201,7 +201,7 @@ fn source_curve(source: &ImageDescription, sdr_tf: TfId, sdr_white: f32) -> (TfI
 /// with the output's curve (PQ, or the SDR curve scaled so that `output.sdr_white` becomes 1.0
 /// and everything brighter clips).
 pub fn conversion(source: &ImageDescription, output: &OutputColorState) -> Conversion {
-    if source.is_passthrough_for(&output.description) {
+    if output.is_passthrough(source) {
         return Conversion::IDENTITY;
     }
     let sdr_white = sane_sdr_white(output.sdr_white);

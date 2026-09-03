@@ -71,7 +71,7 @@ pub struct ColorManaged<E> {
 impl<E: Element> ColorManaged<E> {
     /// Wraps `inner`, whose pixels are encoded as `source`, for an output in state `output`.
     pub fn new(inner: E, source: ImageDescription, output: &OutputColorState) -> Self {
-        let passthrough = source.is_passthrough_for(&output.description);
+        let passthrough = output.is_passthrough(&source);
         // A cursor that needs the shader cannot go on the cursor plane (its pixels are copied
         // there verbatim), so it is composited like any other element.
         let kind = match inner.kind() {
@@ -209,20 +209,23 @@ pub struct SurfaceDescriptions {
 }
 
 impl SurfaceDescriptions {
-    fn add(&mut self, surface: &WlSurface) {
-        if let Some(description) = ColorManagementState::surface_description(surface) {
+    /// Records one surface. `states` comes from the tree walk, which already holds the
+    /// surface's lock: reading through `surface_description(&WlSurface)` here would re-lock it
+    /// and deadlock the compositor.
+    fn add(&mut self, surface: &WlSurface, states: &smithay::wayland::compositor::SurfaceData) {
+        if let Some(description) = ColorManagementState::surface_description_in(states) {
             self.map.insert(Id::from_wayland_resource(surface), description);
         }
     }
 
     /// Records the descriptions of `surface` and its subsurfaces.
     pub fn add_surface_tree(&mut self, surface: &WlSurface) {
-        with_surfaces_surface_tree(surface, |surface, _| self.add(surface));
+        with_surfaces_surface_tree(surface, |surface, states| self.add(surface, states));
     }
 
     /// Records the descriptions of all surfaces of `window` (including its popups).
     pub fn add_window(&mut self, window: &Window) {
-        window.with_surfaces(|surface, _| self.add(surface));
+        window.with_surfaces(|surface, states| self.add(surface, states));
     }
 
     /// The description of the surface behind element `id` (sRGB SDR when none was set).

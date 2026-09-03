@@ -274,12 +274,19 @@ impl ColorManagementState {
         if !surface.alive() {
             return None;
         }
-        with_states(surface, |states| {
-            states
-                .data_map
-                .get::<ColorSurfaceUserData>()
-                .and_then(|state| lock_recover(state).current)
-        })
+        with_states(surface, Self::surface_description_in)
+    }
+
+    /// The committed image description read from a surface's `SurfaceData`.
+    ///
+    /// Use this from inside `with_states` / `with_surfaces` / `with_surface_tree_*` closures:
+    /// they already hold the surface's lock, and calling [`Self::surface_description`] there
+    /// would re-lock it and deadlock the compositor.
+    pub fn surface_description_in(states: &smithay::wayland::compositor::SurfaceData) -> Option<ImageDescription> {
+        states
+            .data_map
+            .get::<ColorSurfaceUserData>()
+            .and_then(|state| lock_recover(state).current)
     }
 
     /// Applies the pending (double-buffered) image description of `surface`. Called from the

@@ -282,6 +282,30 @@ impl OutputColorState {
     pub fn is_hdr(&self) -> bool {
         self.description.transfer == TransferFunction::Pq
     }
+
+    /// Whether pixels encoded as `source` can be shown on this output without any conversion.
+    ///
+    /// This is the single predicate behind both the renderer's identity conversion and the
+    /// backend's direct-scanout eligibility, so the two can never disagree:
+    ///
+    /// * same curve and same primaries as the framebuffer (PQ/BT.2020 on an HDR output, sRGB
+    ///   on an SDR output);
+    /// * on an SDR output additionally a source tagged with the very curve the output uses to
+    ///   decode SDR content (`gamma22` by default), since decoding and re-encoding with the same
+    ///   curve is the identity and the display applies that curve itself.
+    pub fn is_passthrough(&self, source: &ImageDescription) -> bool {
+        if source.is_passthrough_for(&self.description) {
+            return true;
+        }
+        if self.is_hdr() || source.primaries != self.description.primaries {
+            return false;
+        }
+        match (source.transfer, self.sdr_transfer) {
+            (TransferFunction::Gamma22, SdrTransfer::Gamma22) => true,
+            (TransferFunction::Srgb, _) => true,
+            _ => false,
+        }
+    }
 }
 
 /// Requested HDR behaviour of an output (config `hdr = "off" | "on" | "auto"`).
