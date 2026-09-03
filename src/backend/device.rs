@@ -426,6 +426,43 @@ impl Skarn {
         self.space.map_output(&output, position);
         output.user_data().insert_if_missing(|| OutputId { node, crtc });
 
+        // The SDR swapchain format is only known after `initialize_output`; a placeholder
+        // until then (nothing below reads it).
+        let mut color = OutputColor::new(
+            &config,
+            hdr_capabilities,
+            edid_primaries,
+            connector_props,
+            fp16_plane,
+            fp16_render,
+            Fourcc::Argb8888,
+            self.backend.options.disable_hdr,
+        );
+        info!(output = output_name, "HDR capabilities: {}", color.describe_capabilities());
+        // A previous DRM master (or a previous life of this output: unplugged, disabled) may
+        // have left HDR properties on the connector; the check after the first presented frame
+        // (`reapply`) would only fix that after one wrongly signalled frame. The connector is
+        // detached right now, so putting it in order is a cheap commit. Only an output that
+        // stays SDR needs it: one that wants HDR is switched, properties included, right after
+        // `initialize_output` and before its first frame.
+        color.reapply = color.props.is_some();
+        {
+            let drm_device = device.drm_output_manager.device();
+            let desired = color.desired_state();
+            if let Some(props) = color.props.filter(|_| !desired.is_hdr() && drm_device.is_active()) {
+                let device_fd = drm_device.device_fd().clone();
+                if !props.matches(&device_fd, connector.handle(), None) {
+                    match props.commit(&device_fd, connector.handle(), None) {
+                        Ok(_) => info!(output = output_name, "stale HDR connector properties reset to SDR"),
+                        Err(err) => warn!(
+                            output = output_name,
+                            "failed to reset the stale HDR connector properties: {err}; retrying after the first frame"
+                        ),
+                    }
+                }
+            }
+        }
+
         let drm_output = match device
             .drm_output_manager
             .initialize_output::<VulkanRenderer, SkarnRenderElement>(
@@ -446,7 +483,7 @@ impl Skarn {
             }
         };
         log_swapchain_format(&output_name, &drm_output);
-        let sdr_format = drm_output.format();
+        color.sdr_format = drm_output.format();
 
         let dmabuf_feedback = drm_output.with_compositor(|compositor| {
             surface_dmabuf_feedback(device.render_node, &device.dmabuf_formats, compositor.surface())
@@ -457,20 +494,6 @@ impl Skarn {
         } else {
             FrameFlags::empty()
         };
-        let mut color = OutputColor::new(
-            &config,
-            hdr_capabilities,
-            edid_primaries,
-            connector_props,
-            fp16_plane,
-            fp16_render,
-            sdr_format,
-            self.backend.options.disable_hdr,
-        );
-        // A previous DRM master may have left HDR properties on the connector: check them once
-        // the first frame is on screen.
-        color.reapply = color.props.is_some();
-        info!(output = output_name, "HDR capabilities: {}", color.describe_capabilities());
         let surface = SurfaceData::new(
             output.clone(),
             connector.handle(),
@@ -534,15 +557,34 @@ impl Skarn {
         self.after_output_removed(node);
     }
 
-    /// Drops the surface of `crtc` (timers, HDR metadata blob, output mapping and global).
+    /// Drops the surface of `crtc` (timers, HDR metadata blob, output mapping and global),
+    /// leaving the connector in SDR.
     fn remove_output(&mut self, node: DrmNode, crtc: crtc::Handle) {
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;
         };
+        let device_active = device.drm_output_manager.device().is_active();
         let device_fd = device.drm_output_manager.device().device_fd().clone();
         if let Some(mut surface) = device.surfaces.remove(&crtc) {
             let timers = surface.take_timers();
             let output = surface.output.clone();
+            // smithay's surface drop only detaches the CRTC and the planes: Colorspace and
+            // HDR_OUTPUT_METADATA would stay on the connector and drive whatever is plugged in
+            // next (or this output once re-enabled) with HDR signalling until the check after
+            // its first frame. Reset them while the CRTC is still ours.
+            if let Some(props) = surface.color.props {
+                if !device_active {
+                    debug!(output = output.name(), "device inactive, leaving the connector colour properties as they are");
+                } else if !props.matches(&device_fd, surface.connector, None) {
+                    match props.commit(&device_fd, surface.connector, None) {
+                        Ok(_) => info!(output = output.name(), "connector colour properties reset to SDR"),
+                        Err(err) => warn!(
+                            output = output.name(),
+                            "failed to reset the connector colour properties to SDR: {err}"
+                        ),
+                    }
+                }
+            }
             if let Some(blob) = surface.color.blob.take() {
                 if let Err(err) = device_fd.destroy_property_blob(blob) {
                     debug!(output = output.name(), "failed to destroy the HDR metadata blob: {err}");

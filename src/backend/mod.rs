@@ -359,9 +359,12 @@ fn init_udev(
                             continue;
                         }
                     }
-                    // Another master may have changed Colorspace / HDR_OUTPUT_METADATA.
-                    state.reapply_output_color(node);
+                    // Forget the in-flight frame first, so the colour requests parked while
+                    // the device was inactive are applied at once (before the first frame),
+                    // then restore Colorspace / HDR_OUTPUT_METADATA another master may have
+                    // changed.
                     state.schedule_repaint_device(node);
+                    state.reapply_output_color(node);
                 }
             }
         })

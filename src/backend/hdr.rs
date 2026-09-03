@@ -12,11 +12,21 @@
 //!    connector properties `Colorspace` and `HDR_OUTPUT_METADATA` with a blocking atomic commit
 //!    that allows a modeset, resets the compositor's buffers and state so the next frame is a
 //!    full one, and tells the colour-management protocol about the change. A failure of the
-//!    connector commit reverts the swapchain format; a failed target is remembered so the
-//!    content-driven paths do not retry it every frame.
-//! 3. [`Skarn::reapply_output_color`] restores the connector properties after the session was
-//!    re-activated (another DRM master may have changed them); `OutputColor::reapply` does the
-//!    same after a device reset, once a frame has been presented again.
+//!    connector commit reverts the swapchain format; a failed target is remembered in
+//!    [`OutputColor::failed`] so the content-driven paths do not retry it every frame. While the
+//!    session is paused (the device is inactive or another master holds it) nothing can be
+//!    committed: such a request is parked in `pending` instead of being marked as failed and is
+//!    retried on activation.
+//! 3. [`Skarn::reapply_output_color`] runs after the session was re-activated: it forgets the
+//!    failure memory, retries the parked request (or whatever the mode wants now) and restores
+//!    the connector properties of the outputs that keep their state (another DRM master may
+//!    have changed them); `OutputColor::reapply` does the same check after a device reset, once
+//!    a frame has been presented again.
+//! 4. [`Skarn::fall_back_to_sdr`] is the escape hatch when the driver accepts the HDR
+//!    configuration in `TEST_ONLY` commits but rejects the real ones: after
+//!    [`HDR_FALLBACK_ERRORS`](super::surface::HDR_FALLBACK_ERRORS) consecutive failed frames the
+//!    output goes back to SDR and the HDR state is remembered as failed until a config reload,
+//!    `toggle-hdr` or the next session activation retries it explicitly.
 //!
 //! `hdr = "auto"` is driven by [`Skarn::update_auto_hdr`], called after every render with the
 //! knowledge whether an HDR surface was visible: HDR is requested as soon as one is, SDR is
@@ -54,7 +64,10 @@ use smithay::{
 };
 use tracing::{debug, error, info, warn};
 
-use super::scanner::HdrCapabilities;
+use super::{
+    scanner::HdrCapabilities,
+    surface::{classify_frame_error, SkarnFrameError},
+};
 use crate::{
     color::{ColorMode, ImageDescription, MasteringDisplay, OutputColorState, Primaries, SdrTransfer},
     config::OutputConfig,
@@ -403,6 +416,8 @@ pub enum ColorChangeReason {
     Hotplug,
     /// The session was re-activated or the device reset.
     Session,
+    /// The driver kept rejecting frames in HDR: back to SDR (see [`Skarn::fall_back_to_sdr`]).
+    Fallback,
 }
 
 impl fmt::Display for ColorChangeReason {
@@ -414,6 +429,7 @@ impl fmt::Display for ColorChangeReason {
             ColorChangeReason::Content => "content",
             ColorChangeReason::Hotplug => "hotplug",
             ColorChangeReason::Session => "session",
+            ColorChangeReason::Fallback => "fallback",
         })
     }
 }
@@ -478,7 +494,9 @@ pub struct OutputColor {
     pub sdr_format: Fourcc,
     /// The connector state must be checked (and re-committed) after the next presented frame.
     pub reapply: bool,
-    /// A target that failed to apply; not retried by the content-driven paths.
+    /// A target that failed to apply; not retried by the content-driven paths (see
+    /// [`OutputColor::is_failed`]). Cleared by a config reload, `toggle-hdr`, a successful
+    /// state change and a session activation.
     pub failed: Option<OutputColorState>,
     /// FP16 is accepted by the primary plane (logged).
     pub fp16_plane: bool,
@@ -664,6 +682,16 @@ impl OutputColor {
         self.current_target().is_hdr()
     }
 
+    /// Whether `target` must not be retried by the content-driven paths because it (or, for an
+    /// HDR target, any HDR state) failed to apply: a driver that rejects HDR does not accept it
+    /// with different metadata either, and the adopted content metadata changes the exact
+    /// state whenever a fullscreen window comes and goes.
+    pub fn is_failed(&self, target: &OutputColorState) -> bool {
+        self.failed
+            .as_ref()
+            .is_some_and(|failed| failed == target || (failed.is_hdr() && target.is_hdr()))
+    }
+
     /// A one-line summary of the capabilities for the log.
     pub fn describe_capabilities(&self) -> String {
         let caps = &self.capabilities;
@@ -739,6 +767,19 @@ fn explicit_modifiers(formats: &FormatSet, code: Fourcc) -> Vec<Modifier> {
         .collect()
 }
 
+/// Whether a connector property commit failed only because this process is not the DRM
+/// master right now (`EACCES`: the session is being paused, another master owns the device).
+/// Such a failure says nothing about the target and is retried, not remembered as failed.
+fn commit_error_is_transient(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+}
+
+/// Whether a swapchain format change failed for a transient reason (the device is inactive or
+/// another master holds it) rather than because the format is unusable.
+fn format_error_is_transient(err: &SkarnFrameError) -> bool {
+    classify_frame_error(err).is_transient()
+}
+
 impl Skarn {
     /// Requests `target` for the output on `crtc`. Applied immediately when no page flip is in
     /// flight, otherwise right after the flip completes. HDR requests on outputs that cannot do
@@ -776,6 +817,13 @@ impl Skarn {
 
     /// Applies `target` now: swapchain format, connector properties, buffer reset, protocol
     /// notification. Returns whether the output is in `target` afterwards.
+    ///
+    /// While the DRM device is inactive (the session is paused: a late vblank applying a parked
+    /// request, a config reload or the auto-HDR timer while another VT is active) nothing is
+    /// committed and the request is parked in [`OutputColor::pending`] for the session
+    /// activation ([`Skarn::reapply_output_color`]). The same goes for a commit that fails
+    /// because the master was lost in the meantime: such failures are never remembered in
+    /// [`OutputColor::failed`], only real rejections of the target are.
     pub(crate) fn apply_color_state(
         &mut self,
         node: DrmNode,
@@ -789,12 +837,21 @@ impl Skarn {
         let allocator = device.drm_output_manager.allocator().clone();
         let render_formats = device.renderer.render_formats();
         let device_fd = device.drm_output_manager.device().device_fd().clone();
+        let device_active = device.drm_output_manager.device().is_active();
         let Some(surface) = device.surfaces.get_mut(&crtc) else {
             return false;
         };
         let output = surface.output.clone();
         let output_name = output.name();
         let connector = surface.connector;
+        if !device_active {
+            // `OutputColor::reapply` is left alone as well: the check runs after activation.
+            if target != surface.color.state {
+                debug!(output = output_name, %reason, "device inactive, parking the colour state change until the session is activated");
+                surface.color.pending = Some(PendingColorState { target, reason });
+            }
+            return false;
+        }
         surface.color.pending = None;
 
         let current = surface.color.state;
@@ -829,6 +886,7 @@ impl Skarn {
             } else {
                 vec![surface.color.sdr_format]
             };
+            let mut transient_failure = false;
             for (index, code) in candidates.iter().copied().enumerate() {
                 let modifiers = explicit_modifiers(&render_formats, code);
                 if modifiers.is_empty() {
@@ -850,10 +908,29 @@ impl Skarn {
                         new_format = Some((code, modifiers));
                         break;
                     }
-                    Err(err) => debug!(output = output_name, ?code, "swapchain format rejected: {err}"),
+                    Err(err) => {
+                        if format_error_is_transient(&err) {
+                            // The device was lost underneath us: no other format is going
+                            // to fare better, and none of them is at fault.
+                            transient_failure = true;
+                            debug!(output = output_name, ?code, "swapchain format change rejected transiently: {err}");
+                            break;
+                        }
+                        debug!(output = output_name, ?code, "swapchain format rejected: {err}");
+                    }
                 }
             }
             if new_format.is_none() {
+                if transient_failure {
+                    warn!(
+                        output = output_name,
+                        %reason,
+                        "the device is not available for the swapchain format change to {}; retrying after the next frame or session activation",
+                        describe_state(&target)
+                    );
+                    surface.color.pending = Some(PendingColorState { target, reason });
+                    return false;
+                }
                 error!(
                     output = output_name,
                     %reason,
@@ -878,12 +955,21 @@ impl Skarn {
                     surface.color.blob = new_blob;
                 }
                 Err(err) => {
-                    error!(
-                        output = output_name,
-                        %reason,
-                        "committing the connector colour properties failed: {err}; staying in {}",
-                        describe_state(&current)
-                    );
+                    let transient = commit_error_is_transient(&err);
+                    if transient {
+                        warn!(
+                            output = output_name,
+                            %reason,
+                            "committing the connector colour properties failed: {err}; retrying after the next frame or session activation"
+                        );
+                    } else {
+                        error!(
+                            output = output_name,
+                            %reason,
+                            "committing the connector colour properties failed: {err}; staying in {}",
+                            describe_state(&current)
+                        );
+                    }
                     if new_format.is_some() {
                         let (code, modifiers) = previous_format;
                         let reverted = surface.drm_output.with_compositor(|compositor| {
@@ -894,7 +980,11 @@ impl Skarn {
                         }
                         surface.drm_output.reset_buffers();
                     }
-                    surface.color.failed = Some(target);
+                    if transient {
+                        surface.color.pending = Some(PendingColorState { target, reason });
+                    } else {
+                        surface.color.failed = Some(target);
+                    }
                     return false;
                 }
             }
@@ -904,6 +994,9 @@ impl Skarn {
         // touches neither the format nor the connector, but the content on screen was drawn
         // with the old conversion and nothing damages it: reset the buffers for any change.
         if format_change || connector_change {
+            // Kept on purpose although smithay leaks one MODE_ID blob per `reset_state` whose
+            // mode is unchanged: the reset guarantees a full modeset for the first frame after
+            // a swapchain pixel-format change, which NVIDIA needs to pick the new format up.
             let reset = surface.drm_output.with_compositor(|compositor| compositor.reset_state());
             if let Err(err) = reset {
                 warn!(output = output_name, "failed to reset the compositor state: {err}");
@@ -938,14 +1031,34 @@ impl Skarn {
         true
     }
 
-    /// Restores the connector colour properties of every output of `node` that another DRM
-    /// master may have changed (called after the session was re-activated).
+    /// Brings the colour state of every output of `node` back in order after the session was
+    /// re-activated: the failure memory is dropped (a resume retries once), a request parked
+    /// while the device was inactive (or, without one, whatever the mode wants now) is applied,
+    /// and the connector properties of the outputs that keep their state are restored if
+    /// another DRM master changed them.
+    ///
+    /// Must run after [`Skarn::schedule_repaint_device`] forgot the in-flight frame, so the
+    /// requests are applied at once and the first frame after the resume is drawn in the right
+    /// state.
     pub fn reapply_output_color(&mut self, node: DrmNode) {
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;
         };
         let device_fd = device.drm_output_manager.device().device_fd().clone();
-        for surface in device.surfaces.values_mut() {
+        let mut requests: Vec<(crtc::Handle, String, OutputColorState, ColorChangeReason)> = Vec::new();
+        for (crtc, surface) in device.surfaces.iter_mut() {
+            surface.color.failed = None;
+            let (target, reason) = match surface.color.pending.take() {
+                Some(pending) => (pending.target, pending.reason),
+                None => (surface.color.desired_state(), ColorChangeReason::Session),
+            };
+            if target != surface.color.state {
+                // The change commits the connector anyway; make it check the properties even
+                // when neither the format nor the metadata differ (SDR mapping only).
+                surface.color.reapply = surface.color.props.is_some();
+                requests.push((*crtc, surface.output.name(), target, reason));
+                continue;
+            }
             let Some(props) = surface.color.props else {
                 continue;
             };
@@ -981,10 +1094,22 @@ impl Skarn {
                 }
             }
         }
+        for (crtc, output_name, target, reason) in requests {
+            info!(
+                output = output_name,
+                %reason,
+                "retrying the colour state change to {} after the session activation",
+                describe_state(&target)
+            );
+            self.request_color_state(node, crtc, target, reason);
+        }
     }
 
     /// Marks every output of `node` for a connector property check after its next presented
     /// frame (used after the device state was reset).
+    ///
+    /// The failure memory is kept: a reset caused by a driver rejecting HDR (see
+    /// [`Skarn::fall_back_to_sdr`]) must not make the content-driven paths retry HDR right away.
     pub(crate) fn mark_color_reapply(&mut self, node: DrmNode) {
         if let Some(device) = self.backend.devices.get_mut(&node) {
             for surface in device.surfaces.values_mut() {
@@ -992,6 +1117,45 @@ impl Skarn {
                     surface.color.reapply = true;
                 }
             }
+        }
+    }
+
+    /// The driver rejected `error` frames in a row while the output on `crtc` is in HDR (the
+    /// `TEST_ONLY` commit of the switch passed, the real commits do not): go back to SDR and
+    /// remember the HDR state as failed so `hdr = "auto" | "on"` and the content metadata do
+    /// not flip straight back. A config reload, `toggle-hdr` or the next session activation
+    /// retries HDR explicitly. Nothing happens for an output that is not in HDR.
+    pub(crate) fn fall_back_to_sdr(&mut self, node: DrmNode, crtc: crtc::Handle, error: &str) {
+        let Some(surface) = self
+            .backend
+            .devices
+            .get_mut(&node)
+            .and_then(|device| device.surfaces.get_mut(&crtc))
+        else {
+            return;
+        };
+        let hdr_target = surface.color.state;
+        if !hdr_target.is_hdr() {
+            return;
+        }
+        let sdr = surface.color.sdr_state();
+        error!(
+            output = surface.output.name(),
+            "the driver rejects the HDR configuration ({error}); falling back to {} until a config reload, toggle-hdr or session activation retries HDR",
+            describe_state(&sdr)
+        );
+        if let Some(token) = surface.color.auto_timer.take() {
+            self.handle.remove(token);
+        }
+        self.request_color_state(node, crtc, sdr, ColorChangeReason::Fallback);
+        if let Some(surface) = self
+            .backend
+            .devices
+            .get_mut(&node)
+            .and_then(|device| device.surfaces.get_mut(&crtc))
+        {
+            // After `state_applied` cleared it: the HDR state is what must not be retried.
+            surface.color.failed = Some(hdr_target);
         }
     }
 
@@ -1033,7 +1197,7 @@ impl Skarn {
         else {
             return;
         };
-        if target == current || surface.color.failed == Some(target) {
+        if target == current || surface.color.is_failed(&target) {
             return;
         }
         if target.is_hdr() != current.is_hdr() {
@@ -1409,6 +1573,50 @@ mod tests {
         assert!(describe_state(&color.sdr_state()).starts_with("SDR (sRGB"));
         assert!(describe_state(&color.hdr_state()).starts_with("HDR"));
         assert!(color.describe_capabilities().contains("hdr_capable=true"));
+    }
+
+    #[test]
+    fn failed_hdr_blocks_every_hdr_target() {
+        let mut color = capable(ColorMode::Auto);
+        assert!(!color.is_failed(&color.hdr_state()));
+        // A failed HDR state blocks HDR with other metadata too, but not SDR.
+        let content = ImageDescription {
+            mastering: Some(MasteringDisplay {
+                primaries: Primaries::BT2020,
+                min_luminance: 0.001,
+                max_luminance: 4000.0,
+            }),
+            ..ImageDescription::HDR_PQ_BT2020
+        };
+        color.failed = Some(color.hdr_state());
+        color.set_fullscreen_content(Some(content));
+        assert_ne!(color.hdr_state(), color.failed.expect("failed"));
+        assert!(color.is_failed(&color.hdr_state()));
+        assert!(!color.is_failed(&color.sdr_state()));
+        // A failed SDR state only blocks that exact state.
+        let mut sdr = color.sdr_state();
+        color.failed = Some(sdr);
+        assert!(color.is_failed(&sdr));
+        sdr.sdr_white += 1.0;
+        assert!(!color.is_failed(&sdr));
+        assert!(!color.is_failed(&color.hdr_state()));
+        // A successful change and a config reload forget it.
+        color.state_applied(color.hdr_state());
+        assert_eq!(color.failed, None);
+        color.failed = Some(color.hdr_state());
+        color.apply_config(&config(ColorMode::Auto));
+        assert_eq!(color.failed, None);
+    }
+
+    #[test]
+    fn transient_errors_are_not_failures() {
+        assert!(commit_error_is_transient(&io::Error::from(io::ErrorKind::PermissionDenied)));
+        assert!(!commit_error_is_transient(&io::Error::from(io::ErrorKind::InvalidInput)));
+        assert!(!commit_error_is_transient(&io::Error::other("rejected")));
+        use smithay::backend::drm::{compositor::FrameError, DrmError};
+        assert!(format_error_is_transient(&FrameError::DrmError(DrmError::DeviceInactive)));
+        assert!(!format_error_is_transient(&FrameError::DrmError(DrmError::NoPlane)));
+        assert_eq!(ColorChangeReason::Fallback.to_string(), "fallback");
     }
 
     #[test]

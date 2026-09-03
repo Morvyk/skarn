@@ -107,7 +107,21 @@ pub type SkarnDrmOutput =
 pub type SkarnDrmOutputManager =
     DrmOutputManager<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, FrameUserData, DrmDeviceFd>;
 
-type SkarnFrameError = FrameError<io::Error, GbmConvertError, GbmExportError>;
+/// The error type of the DRM compositor's frame operations (`set_format`, `queue_frame`...).
+pub(super) type SkarnFrameError = FrameError<io::Error, GbmConvertError, GbmExportError>;
+
+/// Consecutive failed renders or page flips of an output in HDR after which it falls back to
+/// SDR ([`Skarn::fall_back_to_sdr`]): a driver may accept the HDR configuration in the
+/// `TEST_ONLY` commit of the switch and still reject the real commits, and the recovery loop
+/// (device reset, retry) would otherwise never leave the blank screen.
+pub const HDR_FALLBACK_ERRORS: u32 = 3;
+
+/// Whether an output in HDR (`hdr`) whose render just failed for the `consecutive_errors`th
+/// time in a row should fall back to SDR. Transient failures (inactive device, lost master)
+/// are not counted by the caller.
+pub fn hdr_fallback_due(hdr: bool, consecutive_errors: u32) -> bool {
+    hdr && consecutive_errors >= HDR_FALLBACK_ERRORS
+}
 type SkarnRenderFrameError = RenderFrameError<io::Error, GbmConvertError, GbmExportError, crate::render::VulkanError>;
 
 /// Data attached to every queued frame and handed back by `frame_submitted`.
@@ -442,7 +456,7 @@ impl Drop for SurfaceData {
 }
 
 /// Why a render or page flip did not succeed.
-enum RenderFailure {
+pub(super) enum RenderFailure {
     /// The session is paused; rendering resumes on activation.
     DeviceInactive,
     /// Transient (`EACCES` while another master is active, swapchain exhausted): retry later.
@@ -453,7 +467,15 @@ enum RenderFailure {
     Other(String),
 }
 
-fn classify_frame_error(err: &SkarnFrameError) -> RenderFailure {
+impl RenderFailure {
+    /// Whether the failure says nothing about what was attempted (the device is inactive or
+    /// not ours right now) and the same operation is expected to succeed later.
+    pub(super) fn is_transient(&self) -> bool {
+        matches!(self, RenderFailure::DeviceInactive | RenderFailure::Retry)
+    }
+}
+
+pub(super) fn classify_frame_error(err: &SkarnFrameError) -> RenderFailure {
     match err {
         FrameError::DrmError(DrmError::DeviceInactive) => RenderFailure::DeviceInactive,
         FrameError::DrmError(DrmError::Access(DrmAccessError { source, .. }))
@@ -905,6 +927,7 @@ impl Skarn {
                 let device = self.backend.devices.get_mut(&node);
                 let surface = device.as_ref().and_then(|d| d.surfaces.get(&crtc));
                 let errors = surface.map(|s| s.consecutive_errors).unwrap_or(0);
+                let hdr = surface.map(|s| s.color.state.is_hdr()).unwrap_or(false);
                 match failure {
                     RenderFailure::DeviceInactive => {
                         debug!(output = output.name(), "device inactive, waiting for session activation");
@@ -927,10 +950,18 @@ impl Skarn {
                         // `reset_state` disabled every connector of the device: the sibling
                         // outputs need a full frame too, not just the one that failed.
                         self.schedule_repaint_all();
+                        // An HDR configuration the driver keeps rejecting at commit time would
+                        // loop through reset and retry forever: give up on HDR instead.
+                        if hdr_fallback_due(hdr, errors.saturating_add(1)) {
+                            self.fall_back_to_sdr(node, crtc, "atomic test failed repeatedly");
+                        }
                     }
                     RenderFailure::Other(message) => {
                         error!(output = output.name(), "rendering failed: {message}");
                         self.bump_errors_and_retry(node, crtc, frame_duration, errors);
+                        if hdr_fallback_due(hdr, errors.saturating_add(1)) {
+                            self.fall_back_to_sdr(node, crtc, &message);
+                        }
                     }
                 }
             }
@@ -1118,6 +1149,31 @@ mod tests {
         assert!(forced.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY));
         // Direct scanout disabled: nothing, whatever the mode.
         assert_eq!(frame_flags(true, FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY, true), FrameFlags::empty());
+    }
+
+    #[test]
+    fn hdr_falls_back_after_repeated_failures() {
+        // The first two failures keep retrying, the third one gives up on HDR.
+        for errors in 1..HDR_FALLBACK_ERRORS {
+            assert!(!hdr_fallback_due(true, errors), "{errors} errors");
+        }
+        assert!(hdr_fallback_due(true, HDR_FALLBACK_ERRORS));
+        // A fallback whose SDR switch did not apply keeps being requested.
+        assert!(hdr_fallback_due(true, HDR_FALLBACK_ERRORS + 1));
+        assert!(hdr_fallback_due(true, u32::MAX));
+        // Nothing to fall back from in SDR, however long the failure streak.
+        assert!(!hdr_fallback_due(false, HDR_FALLBACK_ERRORS));
+        assert!(!hdr_fallback_due(false, u32::MAX));
+        assert!(!hdr_fallback_due(true, 0));
+    }
+
+    #[test]
+    fn transient_failures_are_classified() {
+        assert!(classify_frame_error(&FrameError::DrmError(DrmError::DeviceInactive)).is_transient());
+        assert!(classify_frame_error(&FrameError::NoFreeSlotsError).is_transient());
+        assert!(!classify_frame_error(&FrameError::DrmError(DrmError::NoPlane)).is_transient());
+        assert!(!RenderFailure::TestFailed.is_transient());
+        assert!(!RenderFailure::Other("rejected".into()).is_transient());
     }
 
     fn shm(format: wl_shm::Format, width: i32, height: i32, stride: i32, offset: i32) -> BufferData {
