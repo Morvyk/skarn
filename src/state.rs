@@ -105,7 +105,7 @@ fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<i32> {
     use std::os::fd::AsFd;
     rustix::net::sockopt::socket_peercred(stream.as_fd())
         .ok()
-        .and_then(|cred| rustix::process::Pid::as_raw(Some(cred.pid)).try_into().ok())
+        .map(|cred| rustix::process::Pid::as_raw(Some(cred.pid)))
 }
 
 /// The command name of `pid` (`/proc/<pid>/comm`), for the client log lines.
