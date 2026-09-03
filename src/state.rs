@@ -101,8 +101,25 @@ pub struct ClientState {
 }
 
 impl ClientData for ClientState {
-    fn initialized(&self, _client_id: ClientId) {}
-    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+    fn initialized(&self, client_id: ClientId) {
+        debug!(?client_id, "wayland client connected");
+    }
+
+    /// A protocol error is logged loudly: it kills the client, and the interface and message
+    /// say which request the compositor rejected.
+    fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
+        match reason {
+            DisconnectReason::ProtocolError(err) => error!(
+                ?client_id,
+                interface = err.object_interface,
+                code = err.code,
+                object = err.object_id,
+                "wayland client killed by a protocol error: {}",
+                err.message
+            ),
+            reason => debug!(?client_id, ?reason, "wayland client disconnected"),
+        }
+    }
 }
 
 /// A surface being dragged as a drag-and-drop icon.
@@ -1041,7 +1058,9 @@ impl DmabufHandler for Skarn {
                 }
             }
             Err(err) => {
-                debug!(?dmabuf, "rejecting client dmabuf: {err}");
+                // Rejecting tells the client its buffer is unusable; for `create_immed` that
+                // is a protocol error, so it also kills the client.
+                warn!(?dmabuf, "rejecting client dmabuf: {err}");
                 notifier.failed();
             }
         }

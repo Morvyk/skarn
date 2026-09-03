@@ -21,7 +21,7 @@ smithay = { version = "0.7.0", default-features = false, features = [
 ash = "0.38"
 bitflags = "2"
 libc = "0.2"
-rustix = { version = "1", features = ["fs", "event", "pipe"] }
+rustix = { version = "1", features = ["fs", "event", "pipe", "stdio"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"

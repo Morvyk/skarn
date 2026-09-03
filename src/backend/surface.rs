@@ -453,6 +453,13 @@ impl SurfaceData {
 
 impl Drop for SurfaceData {
     fn drop(&mut self) {
+        // Removing the global locks the Wayland state. If this drop runs while the thread is
+        // already unwinding from a panic, that lock may be poisoned by the very panic being
+        // unwound, and panicking here would turn a recoverable crash into an abort (with a
+        // core dump and no useful message). The display is being torn down anyway.
+        if std::thread::panicking() {
+            return;
+        }
         if let Some(global) = self.global.take() {
             self.display_handle.remove_global::<Skarn>(global);
         }

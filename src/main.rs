@@ -21,7 +21,7 @@ mod xwayland;
 use std::{path::PathBuf, process::ExitCode};
 
 use tracing_appender::non_blocking::WorkerGuard;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer};
 
 /// The log filter used when `RUST_LOG` is unset.
 const DEFAULT_LOG_FILTER: &str = "info,skarn=debug";
@@ -55,6 +55,67 @@ fn install_panic_hook() {
     }));
 }
 
+/// The terminal Skarn was started from, kept open after the process's own stderr has been
+/// redirected into the log (see [`capture_stderr`]).
+#[derive(Clone)]
+struct Terminal(std::sync::Arc<std::fs::File>);
+
+impl std::io::Write for &Terminal {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Terminal {
+    type Writer = &'a Terminal;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self
+    }
+}
+
+/// Redirects the process's stderr into the log and returns the real terminal to keep writing
+/// to.
+///
+/// Everything that bypasses `tracing` writes to stderr: the panic handler's own output, the
+/// Vulkan driver, xkbcommon, libinput and every other C library Skarn links. On a compositor
+/// that terminal is the one place nobody can read afterwards, so stderr is replaced with a
+/// pipe that a thread turns into log records (journald and the log file), and the original
+/// file descriptor is handed back so those records still appear on the terminal too.
+fn capture_stderr() -> Result<Terminal, String> {
+    use std::io::{BufRead, BufReader};
+    use std::os::fd::{AsFd, FromRawFd, IntoRawFd, OwnedFd};
+
+    let terminal = rustix::io::dup(std::io::stderr().as_fd()).map_err(|err| format!("cannot duplicate stderr: {err}"))?;
+    let (read, write) = rustix::pipe::pipe().map_err(|err| format!("cannot create a pipe: {err}"))?;
+    rustix::stdio::dup2_stderr(write.as_fd()).map_err(|err| format!("cannot redirect stderr: {err}"))?;
+    drop(write);
+
+    let reader: OwnedFd = read;
+    std::thread::Builder::new()
+        .name("stderr".into())
+        .spawn(move || {
+            // SAFETY: `reader` is an owned pipe end, turned into the `File` that owns it.
+            let file = unsafe { std::fs::File::from_raw_fd(reader.into_raw_fd()) };
+            for line in BufReader::new(file).lines() {
+                match line {
+                    Ok(line) if line.trim().is_empty() => {}
+                    Ok(line) => tracing::warn!(target: "stderr", "{line}"),
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(|err| format!("cannot start the stderr reader: {err}"))?;
+
+    // SAFETY: `terminal` is an owned duplicate of the original stderr.
+    let file = unsafe { std::fs::File::from_raw_fd(terminal.into_raw_fd()) };
+    Ok(Terminal(std::sync::Arc::new(file)))
+}
+
 /// Where the log files go (`$XDG_STATE_HOME/skarn` or `~/.local/state/skarn`).
 fn log_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_STATE_HOME")
@@ -82,7 +143,6 @@ struct Logging {
 fn init_logging(quiet: bool) -> Logging {
     let rust_log = std::env::var("RUST_LOG").ok();
     let (filter, filter_warning) = log_filter(rust_log.as_deref());
-    let stderr = tracing_subscriber::fmt::layer().compact().with_writer(std::io::stderr);
     let mut logging = Logging {
         _guard: None,
         log_dir: None,
@@ -90,9 +150,29 @@ fn init_logging(quiet: bool) -> Logging {
         warnings: filter_warning.into_iter().collect(),
     };
     if quiet {
+        let stderr = tracing_subscriber::fmt::layer().compact().with_writer(std::io::stderr);
         tracing_subscriber::registry().with(filter).with(stderr).init();
         return logging;
     }
+
+    // The compositor's stderr goes into the log; the terminal layer writes to the real
+    // terminal so the two do not feed each other.
+    let terminal = match capture_stderr() {
+        Ok(terminal) => Some(terminal),
+        Err(err) => {
+            logging
+                .warnings
+                .push(format!("stderr is not captured into the log: {err}"));
+            None
+        }
+    };
+    let stderr = match terminal {
+        Some(terminal) => tracing_subscriber::fmt::layer().compact().with_writer(terminal).boxed(),
+        None => tracing_subscriber::fmt::layer()
+            .compact()
+            .with_writer(std::io::stderr)
+            .boxed(),
+    };
 
     let journald = match tracing_journald::layer() {
         Ok(layer) => {
