@@ -26,10 +26,11 @@
 //!
 //! A window's *client geometry* (what xdg-shell calls the window geometry) sits inside a
 //! *frame*: the titlebar of [`DecorationsConfig::titlebar_height`] logical pixels above it and
-//! [`DecorationsConfig::border_width`] on the left, right and bottom. Maximized windows keep
-//! the titlebar and lose the borders; fullscreen windows have no decoration at all. Every
-//! function in [`FrameLayout`] works in logical coordinates relative to the frame's top-left
-//! corner so the hit tests are unit-testable without a compositor.
+//! a border of [`DecorationsConfig::border_width`] all round. Maximized windows keep the
+//! titlebar but lose the border and the rounded corners, so their buffers can still be
+//! scanned out; fullscreen windows have no decoration at all. Every function in
+//! [`FrameLayout`] works in logical coordinates relative to the frame's top-left corner so
+//! the hit tests are unit-testable without a compositor.
 //!
 //! # Input
 //!
@@ -192,6 +193,8 @@ pub enum DecorationHit {
 /// The outer corners of the frame are rounded with [`FrameLayout::radius`], the titlebar's
 /// top corners and the client's bottom corners with [`FrameLayout::inner_radius`] (the outer
 /// radius minus the border width), so the border keeps a constant thickness around the curve.
+/// Maximized windows have neither a border nor rounded corners (and fullscreen windows have
+/// no frame at all), so their client buffers stay eligible for direct scanout.
 /// The border is drawn as four strips plus four corner patches rather than one rectangle
 /// behind the window, so a translucent client shows the desktop through it, not the border
 /// colour.
@@ -233,7 +236,14 @@ impl FrameLayout {
         let client_size = Size::from((client_size.w.max(1), client_size.h.max(1)));
         let width = client_size.w + 2 * b;
         let height = client_size.h + h + 2 * b;
-        let radius = config.corner_radius.clamp(0, width.min(height) / 2);
+        // A maximized window is square, like a fullscreen one: its edges are the screen's,
+        // so there is nothing to round, and a square client area keeps its buffer eligible
+        // for direct scanout.
+        let radius = if maximized {
+            0
+        } else {
+            config.corner_radius.clamp(0, width.min(height) / 2)
+        };
         let inner_radius = (radius - b).max(0);
         let client = Rectangle::new((b, b + h).into(), client_size);
         let titlebar = Rectangle::new((b, b).into(), (client_size.w, h).into());
@@ -1068,7 +1078,11 @@ mod tests {
         assert_eq!(maximized.border, 0);
         assert!(maximized.borders.is_none());
         assert!(maximized.corner_patches.is_none(), "no border, no gap to fill");
-        assert_eq!(maximized.inner_radius, maximized.radius);
+        // Square, so the client buffer can still go straight onto a plane.
+        assert_eq!(maximized.radius, 0);
+        assert_eq!(maximized.inner_radius, 0);
+        assert_eq!(maximized.client_radii(), [0.0; 4]);
+        assert_eq!(maximized.titlebar_radii(), [0.0; 4]);
         assert_eq!(maximized.size, Size::from((1920, 1080)));
         assert_eq!(maximized.client, Rectangle::new((0, 30).into(), (1920, 1050).into()));
         assert_eq!(client_size_for_frame(&cfg(), (1920, 1080).into(), true), Size::from((1920, 1050)));

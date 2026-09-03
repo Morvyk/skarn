@@ -165,8 +165,8 @@ border_width = 4
 # Radius of the window's outer corners in logical pixels; 0 for square windows. The
 # titlebar's top corners and the client area's bottom corners are rounded with the
 # radius minus the border width, so the border keeps its thickness around the curve.
-# Fullscreen windows are never rounded (they are scanned out directly); a rounded
-# window is composited instead of being put straight on a display plane.
+# Fullscreen and maximized windows are never rounded, so their buffers can still be
+# put straight on a display plane; a rounded window has to be composited instead.
 corner_radius = 10
 
 # Title font: a family name ("" = the fontconfig sans-serif default), size in logical

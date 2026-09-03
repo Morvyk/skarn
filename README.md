@@ -99,10 +99,11 @@ antialiased edge; the border keeps its thickness around the curve.
 
 * Drag the titlebar to move the window; double-click it to maximize or restore. Drag a border or
   corner to resize (the cursor shows the direction).
-* Maximized windows fill their output minus the titlebar and lose the border; fullscreen windows
-  (`toggle-fullscreen` or the client's request) have no frame, no rounding and are scanned out
-  directly. Rounding a window means its buffer has to be composited rather than put straight on
-  a display plane, so set `corner_radius = 0` if you want scanout for every window.
+* Maximized windows fill their output minus the titlebar and lose the border and the rounded
+  corners; fullscreen windows (`toggle-fullscreen` or the client's request) have no frame at
+  all. Both keep square edges so their buffers can still go straight onto a display plane.
+  Rounding a window means compositing it instead, so set `corner_radius = 0` if you want
+  direct scanout for every window.
 * Minimized windows leave the screen (and are told they are suspended, so they stop rendering).
   Bring them back with `cycle-window` or `restore-window`; `cycle-window` also walks through the
   visible windows in least-recently-used order, like Alt+Tab without a switcher.
