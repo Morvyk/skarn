@@ -504,7 +504,10 @@ impl Skarn {
                 self.request_color_state(node, crtc, desired, ColorChangeReason::Hotplug);
             }
         }
-        self.schedule_repaint_output(&output);
+        // `initialize_output`'s bandwidth fallback may have re-created the sibling outputs'
+        // compositors and rendered empty frames on them: redraw every output of the device.
+        self.backend.reset_device_buffers(Some(node));
+        self.schedule_repaint_device_outputs(node);
     }
 
     /// Tears the output of an unplugged connector down.
@@ -566,6 +569,11 @@ impl Skarn {
                 )
             {
                 debug!("failed to restore explicit modifiers: {err}");
+            }
+            // Whether it succeeded or not, the attempt rendered frames with an empty element
+            // list on the remaining outputs: redraw them completely.
+            for surface in device.surfaces.values_mut() {
+                surface.drm_output.reset_buffers();
             }
         }
 

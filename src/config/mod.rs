@@ -7,15 +7,21 @@
 //! [`watch`] reloads the file when it changes; [`Skarn::reload_config`] is the shared reload
 //! path for the watcher and the `reload-config` action.
 //!
+//! Processes started by `spawn` actions and `[general] startup` are detached (own process
+//! group, no stdio) but their [`Child`] handles are kept in [`Skarn::children`] and reaped with
+//! `try_wait` ([`Skarn::reap_children`]) once per main-loop turn and before every spawn, so
+//! exited clients never linger as zombies and a missing program is a logged error rather than
+//! a crash (ignoring `SIGCHLD` would make `std`'s exec-failure path panic).
+//!
 //! See `config.example.toml` and `docs/HDR.md`.
 
 pub mod watch;
 
 use std::{
     collections::BTreeMap,
+    io,
     path::{Path, PathBuf},
-    process::Stdio,
-    sync::Mutex,
+    process::{Child, Stdio},
 };
 
 use serde::Deserialize;
@@ -119,20 +125,65 @@ impl Default for OutputConfig {
 }
 
 /// What a key binding does.
+///
+/// The inline-table forms are newtype structs with `deny_unknown_fields`, so a typo next to
+/// the action key (`{ spawn = "kitty", bogus = 1 }`) is a parse error instead of being
+/// silently ignored.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "kebab-case", untagged)]
+#[serde(untagged)]
 pub enum Action {
     /// A bare string: `"exit"`, `"close-window"`, `"reload-config"`.
     Named(NamedAction),
     /// `{ spawn = "kitty" }` or `{ spawn = ["kitty", "--single-instance"] }`.
-    Spawn { spawn: Command },
+    Spawn(SpawnAction),
     /// `{ vt = 2 }`.
-    Vt { vt: i32 },
+    Vt(VtAction),
     /// `{ toggle-hdr = "DP-1" }` (or `"*"` for the output under the pointer).
-    ToggleHdr {
-        #[serde(rename = "toggle-hdr")]
-        toggle_hdr: String,
-    },
+    ToggleHdr(ToggleHdrAction),
+}
+
+impl Action {
+    /// The `exit` action.
+    pub const EXIT: Action = Action::Named(NamedAction::Exit);
+
+    /// `{ spawn = ... }`.
+    pub fn spawn(command: Command) -> Action {
+        Action::Spawn(SpawnAction { spawn: command })
+    }
+
+    /// `{ vt = ... }`.
+    pub fn vt(vt: i32) -> Action {
+        Action::Vt(VtAction { vt })
+    }
+
+    /// `{ toggle-hdr = ... }`.
+    pub fn toggle_hdr(output: impl Into<String>) -> Action {
+        Action::ToggleHdr(ToggleHdrAction {
+            toggle_hdr: output.into(),
+        })
+    }
+}
+
+/// `{ spawn = "kitty" }`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnAction {
+    pub spawn: Command,
+}
+
+/// `{ vt = 2 }`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct VtAction {
+    pub vt: i32,
+}
+
+/// `{ toggle-hdr = "DP-1" }`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ToggleHdrAction {
+    #[serde(rename = "toggle-hdr")]
+    pub toggle_hdr: String,
 }
 
 /// Bare-string actions.
@@ -311,11 +362,14 @@ pub fn default_binds() -> Vec<Keybind> {
 }
 
 /// Bindings compiled from a config (or the defaults). Invalid chords are logged and skipped.
+/// Bindings are matched in the order of the `[binds]` table's keys (sorted, as `BTreeMap`
+/// keeps them). A `[binds]` table without a surviving `exit` binding gets the default one
+/// appended (and an error logged) so the compositor can always be left from the keyboard.
 pub fn compile_binds(config: &Config) -> Vec<Keybind> {
     if config.binds.is_empty() {
         return default_binds();
     }
-    config
+    let mut binds: Vec<Keybind> = config
         .binds
         .iter()
         .filter_map(|(chord, action)| match parse_keybind(chord, action.clone()) {
@@ -325,14 +379,27 @@ pub fn compile_binds(config: &Config) -> Vec<Keybind> {
                 None
             }
         })
-        .collect()
+        .collect();
+    if !binds.iter().any(|bind| bind.action == Action::EXIT) {
+        error!("[binds] has no usable \"exit\" binding; adding the default Super+Shift+E = exit");
+        binds.extend(default_binds());
+    }
+    binds
 }
 
-/// Starts `command` detached from the compositor: its own process group, no stdio, and the
-/// Wayland environment (`WAYLAND_DISPLAY` is exported by [`Skarn::new`],
-/// `XDG_SESSION_TYPE=wayland` is added, `DISPLAY` is removed because there is no X server).
-/// Failures are logged; children are reaped automatically (see [`ignore_sigchld`]).
-pub fn spawn(command: &Command) {
+/// Builds the [`std::process::Command`] for `command` and starts it detached from the
+/// compositor: its own process group, no stdio, the Wayland environment (`WAYLAND_DISPLAY` is
+/// exported by [`Skarn::new`], `XDG_SESSION_TYPE=wayland` is added, `DISPLAY` is removed
+/// because there is no X server) and the extra `env` pairs (the configured cursor theme and
+/// size, see [`cursor_env`]).
+///
+/// A missing program is an `Err` (never a panic): with `process_group` and no `pre_exec`
+/// hook `std` uses `posix_spawn` and reports exec failures as an error. The returned
+/// [`Child`] must be kept and reaped ([`Skarn::reap_children`]).
+pub fn spawn_command<'a>(
+    command: &Command,
+    env: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> io::Result<Child> {
     use std::os::unix::process::CommandExt;
 
     let mut process = match command {
@@ -343,8 +410,7 @@ pub fn spawn(command: &Command) {
         }
         Command::Argv(argv) => {
             let Some((program, args)) = argv.split_first() else {
-                warn!("ignoring empty spawn command");
-                return;
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty spawn command"));
             };
             let mut process = std::process::Command::new(program);
             process.args(args);
@@ -357,41 +423,79 @@ pub fn spawn(command: &Command) {
         .stderr(Stdio::null())
         .env("XDG_SESSION_TYPE", "wayland")
         .env_remove("DISPLAY")
+        .envs(env)
         .process_group(0);
-    // SAFETY: the hook only calls `signal(2)`, which is async-signal-safe, between fork and
-    // exec; it restores the default SIGCHLD disposition because `SIG_IGN` (set by
-    // `ignore_sigchld`) survives exec and would break `wait` in the spawned program.
-    unsafe {
-        process.pre_exec(|| {
-            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
-            Ok(())
-        });
-    }
-    match process.spawn() {
-        Ok(child) => info!(pid = child.id(), command = %command, "spawned"),
-        Err(err) => error!(command = %command, "failed to spawn: {err}"),
-    }
+    process.spawn()
 }
 
-/// Makes the kernel reap exited children so spawned processes never become zombies (the
-/// compositor never waits for them).
-pub fn ignore_sigchld() {
-    // SAFETY: `signal(2)` with `SIG_IGN` only changes the disposition of SIGCHLD; no handler
-    // code runs and no memory is shared with the kernel.
-    let previous = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
-    if previous == libc::SIG_ERR {
-        warn!("cannot ignore SIGCHLD: {}", std::io::Error::last_os_error());
+/// The `XCURSOR_THEME` / `XCURSOR_SIZE` pairs handed to spawned clients for `general`: only
+/// the configured values (unset keys leave the inherited environment alone).
+pub fn cursor_env(general: &GeneralConfig) -> Vec<(&'static str, String)> {
+    let mut env = Vec::new();
+    if let Some(theme) = general.cursor_theme.as_ref().filter(|theme| !theme.is_empty()) {
+        env.push(("XCURSOR_THEME", theme.clone()));
     }
+    if let Some(size) = general.cursor_size.filter(|size| *size > 0) {
+        env.push(("XCURSOR_SIZE", size.to_string()));
+    }
+    env
 }
 
-/// Cursor theme and size currently applied to the environment (`None` until the first apply).
-static APPLIED_CURSOR: Mutex<Option<(Option<String>, Option<u32>)>> = Mutex::new(None);
+/// Reaps the exited children of `children` with `try_wait`, keeping the running ones.
+/// Returns how many were reaped. Exit statuses are logged (debug for success, warn otherwise).
+pub fn reap_children(children: &mut Vec<Child>) -> usize {
+    let before = children.len();
+    children.retain_mut(|child| match child.try_wait() {
+        Ok(None) => true,
+        Ok(Some(status)) => {
+            if status.success() {
+                tracing::debug!(pid = child.id(), "child exited");
+            } else {
+                warn!(pid = child.id(), %status, "child exited");
+            }
+            false
+        }
+        Err(err) => {
+            warn!(pid = child.id(), "cannot wait for child: {err}");
+            false
+        }
+    });
+    before - children.len()
+}
 
-/// Values of `XCURSOR_THEME` and `XCURSOR_SIZE` inherited from the environment at startup, so
-/// removing the keys from the config restores them.
-static INHERITED_CURSOR_ENV: Mutex<Option<(Option<String>, Option<String>)>> = Mutex::new(None);
+/// The cursor theme and size a loaded [`crate::cursor::Cursor`] was built from, kept on
+/// [`Skarn`] so a config reload only reloads the cursor when they change.
+pub type CursorSelection = (Option<String>, Option<u32>);
+
+/// The cursor selection of `general` (`None` values fall back to the environment when loading).
+pub fn cursor_selection(general: &GeneralConfig) -> CursorSelection {
+    (
+        general.cursor_theme.clone().filter(|theme| !theme.is_empty()),
+        general.cursor_size.filter(|size| *size > 0),
+    )
+}
 
 impl Skarn {
+    /// Starts `command` detached (see [`spawn_command`]) with the configured cursor
+    /// environment, reaping exited children first. Failures (a missing program, a typo in a
+    /// bind) are logged; the compositor keeps running.
+    pub fn spawn(&mut self, command: &Command) {
+        self.reap_children();
+        let env = cursor_env(&self.config.general);
+        match spawn_command(command, env.iter().map(|(key, value)| (*key, value.as_str()))) {
+            Ok(child) => {
+                info!(pid = child.id(), command = %command, "spawned");
+                self.children.push(child);
+            }
+            Err(err) => error!(command = %command, "failed to spawn: {err}"),
+        }
+    }
+
+    /// Reaps exited children (called once per main-loop turn and before every spawn).
+    pub fn reap_children(&mut self) {
+        reap_children(&mut self.children);
+    }
+
     /// Applies the input-related parts of `config`: key bindings, keyboard repeat, cursor
     /// theme/size. Output settings are applied by [`crate::state::Skarn::apply_config`].
     pub fn apply_input_config(&mut self, config: &Config) {
@@ -412,40 +516,18 @@ impl Skarn {
         self.apply_cursor_config(general);
     }
 
-    /// Reloads the cursor when the configured theme or size changed.
+    /// Reloads the cursor when the configured theme or size differs from the loaded one
+    /// ([`Skarn::cursor_selection`]). The process environment is never touched: the theme is
+    /// passed to [`crate::cursor::Cursor::load_theme`] directly and to clients through
+    /// [`cursor_env`].
     fn apply_cursor_config(&mut self, general: &GeneralConfig) {
-        let wanted = (general.cursor_theme.clone(), general.cursor_size);
-        let unchanged = APPLIED_CURSOR
-            .lock()
-            .map(|applied| applied.as_ref() == Some(&wanted))
-            .unwrap_or(false);
-        if unchanged {
+        let wanted = cursor_selection(general);
+        if self.cursor_selection == wanted {
             return;
         }
-        let inherited = INHERITED_CURSOR_ENV
-            .lock()
-            .map(|mut inherited| {
-                inherited
-                    .get_or_insert_with(|| (std::env::var("XCURSOR_THEME").ok(), std::env::var("XCURSOR_SIZE").ok()))
-                    .clone()
-            })
-            .unwrap_or((None, None));
-        set_or_restore_env("XCURSOR_THEME", general.cursor_theme.clone(), inherited.0);
-        set_or_restore_env(
-            "XCURSOR_SIZE",
-            general.cursor_size.map(|size| size.to_string()),
-            inherited.1,
-        );
-        // The first apply only reloads when the config actually overrides the environment;
-        // `Cursor::load` already ran with the inherited variables.
-        let first = APPLIED_CURSOR.lock().map(|applied| applied.is_none()).unwrap_or(true);
-        if !(first && wanted.0.is_none() && wanted.1.is_none()) {
-            self.backend.cursor = crate::cursor::Cursor::load();
-            self.schedule_repaint_all();
-        }
-        if let Ok(mut applied) = APPLIED_CURSOR.lock() {
-            *applied = Some(wanted);
-        }
+        self.backend.cursor = crate::cursor::Cursor::load_theme(wanted.0.as_deref(), wanted.1);
+        self.cursor_selection = wanted;
+        self.schedule_repaint_all();
     }
 
     /// Reloads the config file and applies it (used by the file watcher and the
@@ -461,15 +543,6 @@ impl Skarn {
             }
             Err(err) => error!("config not reloaded, keeping the previous one: {err}"),
         }
-    }
-}
-
-/// Sets `name` to `value`, or restores the inherited value (removing the variable when there
-/// was none).
-fn set_or_restore_env(name: &str, value: Option<String>, inherited: Option<String>) {
-    match value.or(inherited) {
-        Some(value) => std::env::set_var(name, value),
-        None => std::env::remove_var(name),
     }
 }
 
@@ -596,27 +669,15 @@ position = [0, 0]
         assert_eq!(output.mode.as_deref(), Some("3840x2160@144"));
         assert_eq!(output.position, Some([0, 0]));
         assert_eq!(config.binds["Super+Shift+E"], Action::Named(NamedAction::Exit));
-        assert_eq!(
-            config.binds["Super+Return"],
-            Action::Spawn {
-                spawn: Command::Shell("kitty".into())
-            }
-        );
+        assert_eq!(config.binds["Super+Return"], Action::spawn(Command::Shell("kitty".into())));
         assert_eq!(
             config.binds["Super+T"],
-            Action::Spawn {
-                spawn: Command::Argv(vec!["kitty".into(), "--single-instance".into()])
-            }
+            Action::spawn(Command::Argv(vec!["kitty".into(), "--single-instance".into()]))
         );
         assert_eq!(config.binds["Super+Q"], Action::Named(NamedAction::CloseWindow));
-        assert_eq!(
-            config.binds["Super+H"],
-            Action::ToggleHdr {
-                toggle_hdr: "*".into()
-            }
-        );
+        assert_eq!(config.binds["Super+H"], Action::toggle_hdr("*"));
         assert_eq!(config.binds["Super+Shift+R"], Action::Named(NamedAction::ReloadConfig));
-        assert_eq!(config.binds["Super+F3"], Action::Vt { vt: 3 });
+        assert_eq!(config.binds["Super+F3"], Action::vt(3));
 
         let binds = compile_binds(&config);
         assert_eq!(binds.len(), 7);
@@ -636,6 +697,77 @@ position = [0, 0]
     fn missing_file_is_default() {
         let path = std::env::temp_dir().join("skarn-test-config-that-does-not-exist/config.toml");
         assert_eq!(load(&path).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn unknown_keys_in_inline_actions_are_errors() {
+        assert!(parse("[binds]\n\"Super+Return\" = { spawn = \"kitty\", bogus = 1 }\n").is_err());
+        assert!(parse("[binds]\n\"Super+F2\" = { vt = 2, spawn = \"kitty\" }\n").is_err());
+        assert!(parse("[binds]\n\"Super+H\" = { toggle-hdr = \"*\", vt = 1 }\n").is_err());
+        assert!(parse("[binds]\n\"Super+H\" = { nope = 1 }\n").is_err());
+        assert!(parse("[binds]\n\"Super+H\" = \"no-such-action\"\n").is_err());
+        // The well-formed shapes still parse.
+        let config = parse("[binds]\n\"Super+Return\" = { spawn = \"kitty\" }\n\"Super+F2\" = { vt = 2 }\n").unwrap();
+        assert_eq!(config.binds["Super+F2"], Action::vt(2));
+    }
+
+    #[test]
+    fn binds_without_exit_get_the_default_exit_bind() {
+        let config = parse("[binds]\n\"Super+Return\" = { spawn = \"kitty\" }\n").unwrap();
+        let binds = compile_binds(&config);
+        assert_eq!(binds.len(), 2);
+        assert_eq!(binds[0].action, Action::spawn(Command::Shell("kitty".into())));
+        assert_eq!(binds[1], default_binds()[0]);
+        // An exit bind that fails to parse does not count.
+        let config = parse("[binds]\n\"Super+Return\" = { spawn = \"kitty\" }\n\"Hyper+Q\" = \"exit\"\n").unwrap();
+        assert_eq!(compile_binds(&config).len(), 2);
+        // A surviving exit bind is left alone.
+        let config = parse("[binds]\n\"Super+Q\" = \"exit\"\n").unwrap();
+        let binds = compile_binds(&config);
+        assert_eq!(binds.len(), 1);
+        assert_eq!(binds[0].keysym, Keysym::q);
+    }
+
+    #[test]
+    fn spawning_a_missing_program_is_an_error_not_a_panic() {
+        let command = Command::Argv(vec!["/nonexistent/skarn-no-such-program".into(), "--flag".into()]);
+        let err = spawn_command(&command, [("XCURSOR_THEME", "Adwaita")]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(spawn_command(&Command::Argv(Vec::new()), []).is_err());
+    }
+
+    #[test]
+    fn spawned_children_are_reaped_and_get_the_cursor_env() {
+        let command = Command::Argv(vec!["/bin/sh".into(), "-c".into(), "exit 3".into()]);
+        let child = spawn_command(&command, []).unwrap();
+        let mut children = vec![child];
+        // Wait until the child exited, then reap it through the same path the loop uses.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while reap_children(&mut children) == 0 {
+            assert!(std::time::Instant::now() < deadline, "the child never exited");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(children.is_empty());
+
+        let general = GeneralConfig {
+            cursor_theme: Some("Adwaita".into()),
+            cursor_size: Some(32),
+            ..GeneralConfig::default()
+        };
+        assert_eq!(
+            cursor_env(&general),
+            vec![("XCURSOR_THEME", "Adwaita".to_string()), ("XCURSOR_SIZE", "32".to_string())]
+        );
+        assert_eq!(cursor_selection(&general), (Some("Adwaita".into()), Some(32)));
+        assert!(cursor_env(&GeneralConfig::default()).is_empty());
+        assert_eq!(cursor_selection(&GeneralConfig::default()), (None, None));
+        let empty = GeneralConfig {
+            cursor_theme: Some(String::new()),
+            cursor_size: Some(0),
+            ..GeneralConfig::default()
+        };
+        assert!(cursor_env(&empty).is_empty());
+        assert_eq!(cursor_selection(&empty), (None, None));
     }
 
     #[test]

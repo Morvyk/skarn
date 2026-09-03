@@ -71,7 +71,11 @@ the last HDR surface disappears.
 Switching modes: the swapchain format changes through `DrmCompositor::set_format`,
 the connector properties are committed with a separate atomic commit (with
 `ALLOW_MODESET`) at a point where no page flip is pending, buffers are reset and a
-full frame is rendered. The connector state is re-applied after session activation.
+full frame is rendered. While an output is in HDR mode every frame is rendered with
+`ALLOW_PRIMARY_PLANE_SCANOUT_ANY` (the FP16 swapchain never matches a client's 10-bit
+PQ buffers, and the primary plane accepts both), so a fullscreen PQ/BT.2020 window is
+still scanned out directly; `SKARN_PRIMARY_SCANOUT_ANY=1` forces the flag in SDR too.
+The connector state is re-applied after session activation.
 Clients with a colour-management surface feedback object get `preferred_changed`.
 
 ## wp_color_management_v1

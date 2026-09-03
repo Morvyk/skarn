@@ -2,7 +2,7 @@
 //! and scrolling.
 //!
 //! Key presses are matched against the compiled bindings ([`Skarn::binds`], from the config or
-//! the built-in `Super+Shift+E` = exit); the first match wins. A binding is matched on both the
+//! the built-in `Super+Shift+E` = exit) in the order `[binds]` keys sort; the first match wins. A binding is matched on both the
 //! layout-independent latin keysym (`e`) and the lowered modified keysym (`E` with Shift) so
 //! that neither the keyboard layout nor Shift/Caps Lock can break it. The VT switch keysyms
 //! (`XF86Switch_VT_1..12`, produced by xkb for `Ctrl+Alt+F1..F12`) are always handled.
@@ -26,7 +26,7 @@ use smithay::{
 use tracing::{error, info, trace, warn};
 
 use crate::{
-    config::{self, Action, Keybind, NamedAction},
+    config::{Action, Keybind, NamedAction},
     state::{KeyboardFocusTarget, Skarn},
 };
 
@@ -131,11 +131,11 @@ impl Skarn {
                 info!("config reload requested by key binding");
                 self.reload_config();
             }
-            Action::Spawn { spawn } => config::spawn(spawn),
-            Action::Vt { vt } => self.switch_vt(*vt),
-            Action::ToggleHdr { toggle_hdr } => {
-                info!(output = toggle_hdr, "hdr toggle requested by key binding");
-                self.toggle_hdr(toggle_hdr);
+            Action::Spawn(action) => self.spawn(&action.spawn),
+            Action::Vt(action) => self.switch_vt(action.vt),
+            Action::ToggleHdr(action) => {
+                info!(output = action.toggle_hdr, "hdr toggle requested by key binding");
+                self.toggle_hdr(&action.toggle_hdr);
             }
         }
     }
@@ -417,9 +417,7 @@ mod tests {
 
     #[test]
     fn first_matching_bind_wins_and_unbound_keys_are_forwarded() {
-        let spawn = Action::Spawn {
-            spawn: Command::Shell("kitty".into()),
-        };
+        let spawn = Action::spawn(Command::Shell("kitty".into()));
         let binds = vec![
             parse_keybind("Super+Return", spawn.clone()).unwrap(),
             parse_keybind("Super+Return", Action::Named(NamedAction::Exit)).unwrap(),

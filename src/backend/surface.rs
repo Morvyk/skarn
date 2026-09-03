@@ -22,10 +22,14 @@
 //! [`OutputColorState`]). Before every `render_frame` the renderer is told the output's state,
 //! the elements are wrapped with their surfaces' image descriptions (see
 //! [`crate::backend::render_elements`]) and the compositor's pointer image is converted on the
-//! CPU to the output's encoding ([`SurfaceData::cursor_buffer`]). After a render the content
-//! summary drives `hdr = "auto"` and the fullscreen metadata ([`Skarn::update_auto_hdr`]); a
-//! colour state requested while a flip is in flight is applied by [`Skarn::frame_finish`] right
-//! after `frame_submitted` (see [`crate::backend::hdr`]).
+//! CPU to the output's encoding ([`SurfaceData::cursor_buffer`]); a client's `wl_shm` cursor
+//! surface gets the same treatment ([`SurfaceData::client_cursor_buffer`]) so it stays on the
+//! cursor plane and does not block direct scanout of a fullscreen HDR window. In HDR mode the
+//! FP16 swapchain never matches a client's 10-bit PQ buffers, so the frame flags allow
+//! primary-plane scanout of any format ([`frame_flags`]). After a render the content summary
+//! drives `hdr = "auto"` and the fullscreen metadata ([`Skarn::update_auto_hdr`]); a colour
+//! state requested while a flip is in flight is applied by [`Skarn::frame_finish`] right after
+//! `frame_submitted` (see [`crate::backend::hdr`]).
 
 use std::{
     collections::HashMap,
@@ -48,7 +52,10 @@ use smithay::{
         },
         renderer::{
             damage::Error as OutputDamageTrackerError,
-            element::{memory::MemoryRenderBuffer, Kind, RenderElementPresentationState, RenderElementStates},
+            element::{
+                memory::MemoryRenderBuffer, Element, Id, Kind, RenderElementPresentationState, RenderElementStates,
+            },
+            utils::{CommitCounter, RendererSurfaceStateUserData},
         },
     },
     desktop::{
@@ -66,12 +73,17 @@ use smithay::{
         wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
         wayland_server::{
             backend::{GlobalId, ObjectId},
-            protocol::wl_surface::WlSurface,
+            protocol::{wl_buffer::WlBuffer, wl_shm, wl_surface::WlSurface},
             DisplayHandle, Resource,
         },
     },
     utils::{IsAlive, Logical, Monotonic, Point, Scale, Time, Transform},
-    wayland::{dmabuf::DmabufFeedback, presentation::Refresh},
+    wayland::{
+        compositor::{get_children, with_states},
+        dmabuf::DmabufFeedback,
+        presentation::Refresh,
+        shm::{with_buffer_contents, BufferData},
+    },
 };
 use tracing::{debug, error, info, trace, warn};
 
@@ -81,7 +93,7 @@ use super::{
     render_elements::{output_elements, pointer_elements, surface_tree_elements, OutputContent, SkarnRenderElement},
 };
 use crate::{
-    color::{math::convert_argb8888, OutputColorState},
+    color::{math::convert_argb8888, protocol::ColorManagementState, ImageDescription, OutputColorState},
     cursor::CursorFrame,
     render::VulkanRenderer,
     state::{take_presentation_feedback, update_primary_scanout_output, DndIcon, Skarn},
@@ -155,6 +167,68 @@ struct CursorCache {
     frames: HashMap<usize, MemoryRenderBuffer>,
 }
 
+/// The CPU-converted copy of a client's `wl_shm` cursor buffer in one output's encoding.
+///
+/// A single entry (a seat shows one cursor surface at a time), keyed by the surface, the
+/// buffer, the buffer's commit (object ids are reused once destroyed) and the colour state;
+/// replaced as soon as any of them changes.
+struct ClientCursorCache {
+    surface: ObjectId,
+    buffer: ObjectId,
+    commit: CommitCounter,
+    state: OutputColorState,
+    converted: MemoryRenderBuffer,
+}
+
+/// The pixels of a `wl_shm` `ARGB8888`/`XRGB8888` buffer as a tightly packed `ARGB8888`
+/// image (`width * height * 4` bytes, stride removed, `XRGB` alpha forced opaque). `None`
+/// for other formats or a buffer description that does not fit `bytes`.
+fn tight_argb8888(bytes: &[u8], data: &BufferData) -> Option<Vec<u8>> {
+    let opaque = match data.format {
+        wl_shm::Format::Argb8888 => false,
+        wl_shm::Format::Xrgb8888 => true,
+        _ => return None,
+    };
+    let width = usize::try_from(data.width).ok().filter(|w| *w > 0)?;
+    let height = usize::try_from(data.height).ok().filter(|h| *h > 0)?;
+    let stride = usize::try_from(data.stride).ok()?;
+    let offset = usize::try_from(data.offset).ok()?;
+    let row_bytes = width.checked_mul(4)?;
+    if stride < row_bytes {
+        return None;
+    }
+    let last_row = offset.checked_add(stride.checked_mul(height - 1)?)?;
+    if last_row.checked_add(row_bytes)? > bytes.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(row_bytes * height);
+    for row in 0..height {
+        let start = offset + row * stride;
+        out.extend_from_slice(&bytes[start..start + row_bytes]);
+    }
+    if opaque {
+        for px in out.chunks_exact_mut(4) {
+            px[3] = 0xff;
+        }
+    }
+    Some(out)
+}
+
+/// The frame flags for one render: nothing when direct scanout is disabled; otherwise the
+/// defaults plus the environment override, plus `ALLOW_PRIMARY_PLANE_SCANOUT_ANY` in HDR mode
+/// (the FP16 swapchain never matches a client's 10-bit PQ buffers, and the plane accepts
+/// both, so a fullscreen HDR window can still be scanned out directly).
+pub fn frame_flags(disable_direct_scanout: bool, extra: FrameFlags, hdr: bool) -> FrameFlags {
+    if disable_direct_scanout {
+        return FrameFlags::empty();
+    }
+    let mut flags = FrameFlags::DEFAULT | extra;
+    if hdr {
+        flags |= FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY;
+    }
+    flags
+}
+
 /// Everything the backend keeps per CRTC.
 pub struct SurfaceData {
     /// The Wayland output driven by this CRTC.
@@ -174,6 +248,7 @@ pub struct SurfaceData {
     /// Colour mode, capabilities and the current colour state of the output.
     pub color: OutputColor,
     cursor_cache: CursorCache,
+    client_cursor_cache: Option<ClientCursorCache>,
     last_presentation_time: Option<Time<Monotonic>>,
     vblank_throttle_timer: Option<RegistrationToken>,
     repaint_timer: Option<RegistrationToken>,
@@ -212,6 +287,7 @@ impl SurfaceData {
             extra_frame_flags,
             color,
             cursor_cache: CursorCache::default(),
+            client_cursor_cache: None,
             last_presentation_time: None,
             vblank_throttle_timer: None,
             repaint_timer: None,
@@ -263,6 +339,67 @@ impl SurfaceData {
             .clone()
     }
 
+    /// A client cursor `surface` converted on the CPU to this output's encoding, so it can go
+    /// on the cursor plane like the compositor's own image (cached per buffer commit).
+    ///
+    /// `None` when the surface needs no conversion (it is drawn as a surface tree, which is
+    /// eligible for the cursor plane as is), when it cannot be converted here (dma-buf
+    /// buffers, non-sRGB descriptions, subsurfaces: those are composited) or when the
+    /// surface has no buffer.
+    pub fn client_cursor_buffer(&mut self, surface: &WlSurface) -> Option<MemoryRenderBuffer> {
+        let state = self.color.state;
+        if !surface.alive() {
+            return None;
+        }
+        let (buffer, commit, scale, transform) = with_states(surface, |states| {
+            let source = ColorManagementState::surface_description_in(states).unwrap_or(ImageDescription::SDR_SRGB);
+            if state.is_passthrough(&source) || source != ImageDescription::SDR_SRGB {
+                return None;
+            }
+            let renderer_state = states.data_map.get::<RendererSurfaceStateUserData>()?.lock().ok()?;
+            let buffer: &WlBuffer = renderer_state.buffer()?;
+            Some((
+                buffer.clone(),
+                renderer_state.current_commit(),
+                renderer_state.buffer_scale(),
+                renderer_state.buffer_transform(),
+            ))
+        })?;
+        if !get_children(surface).is_empty() {
+            return None;
+        }
+        let key = (surface.id(), buffer.id());
+        if let Some(cache) = self.client_cursor_cache.as_ref() {
+            if cache.surface == key.0 && cache.buffer == key.1 && cache.commit == commit && cache.state == state {
+                return Some(cache.converted.clone());
+            }
+        }
+        let (pixels, width, height) = with_buffer_contents(&buffer, |ptr, len, data| {
+            // SAFETY: `with_buffer_contents` maps the pool for the duration of the closure and
+            // guarantees `ptr` points to `len` readable bytes; the slice is only read and does
+            // not outlive the closure.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+            tight_argb8888(bytes, &data).map(|pixels| (pixels, data.width, data.height))
+        })
+        .ok()??;
+        let converted = MemoryRenderBuffer::from_slice(
+            &convert_argb8888(&pixels, &state),
+            Fourcc::Argb8888,
+            (width, height),
+            scale.max(1),
+            transform,
+            None,
+        );
+        self.client_cursor_cache = Some(ClientCursorCache {
+            surface: key.0,
+            buffer: key.1,
+            commit,
+            state,
+            converted: converted.clone(),
+        });
+        Some(converted)
+    }
+
     /// Marks the output as needing a repaint; returns `true` if a render must be scheduled now.
     pub fn request_repaint(&mut self) -> bool {
         self.needs_repaint = true;
@@ -291,6 +428,7 @@ impl SurfaceData {
             .into_iter()
             .chain(self.repaint_timer.take())
             .chain(self.color.auto_timer.take())
+            .chain(self.color.metadata_timer.take())
             .collect()
     }
 }
@@ -362,6 +500,22 @@ struct RenderContext<'a> {
     cursor_frame: &'a CursorFrame,
 }
 
+/// Copies the render state of the pointer element in `elements` to the id of `surface` (the
+/// client cursor surface it was converted from), unless the surface has a state of its own.
+fn mirror_pointer_state(states: &mut RenderElementStates, elements: &[SkarnRenderElement], surface: &WlSurface) {
+    let surface_id = Id::from_wayland_resource(surface);
+    if states.states.contains_key(&surface_id) {
+        return;
+    }
+    let pointer_state = elements.iter().find_map(|element| match element {
+        SkarnRenderElement::Pointer(pointer) => states.element_render_state(pointer.id().clone()),
+        _ => None,
+    });
+    if let Some(state) = pointer_state {
+        states.states.insert(surface_id, state);
+    }
+}
+
 /// The primary scanout output currently recorded on every surface of the windows on `output`.
 fn primary_scanout_outputs(space: &Space<Window>, output: &Output) -> HashMap<ObjectId, (WlSurface, Option<Output>)> {
     let mut outputs = HashMap::new();
@@ -392,14 +546,19 @@ fn render_frame(
 
     let mut custom: Vec<SkarnRenderElement> = Vec::new();
     let pointer_location = context.pointer_location;
+    let mut client_cursor: Option<MemoryRenderBuffer> = None;
     if output_geometry.to_f64().contains(pointer_location) {
         let cursor_position = pointer_location - output_geometry.loc.to_f64();
         let cursor_buffer = surface.cursor_buffer(context.cursor_frame);
+        if let CursorImageStatus::Surface(cursor_surface) = context.cursor_status {
+            client_cursor = surface.client_cursor_buffer(cursor_surface);
+        }
         custom.extend(pointer_elements(
             renderer,
             context.cursor_status,
             context.cursor_frame,
             &cursor_buffer,
+            client_cursor.as_ref(),
             cursor_position,
             scale,
             &color_state,
@@ -421,16 +580,12 @@ fn render_frame(
 
     let (elements, clear_color, content) = output_elements(&output, context.space, custom, renderer, &color_state);
 
-    let frame_flags = if surface.disable_direct_scanout {
-        FrameFlags::empty()
-    } else {
-        FrameFlags::DEFAULT | surface.extra_frame_flags
-    };
+    let flags = frame_flags(surface.disable_direct_scanout, surface.extra_frame_flags, color_state.is_hdr());
 
     let (rendered, states) = {
         let result = surface
             .drm_output
-            .render_frame(renderer, &elements, clear_color, frame_flags)
+            .render_frame(renderer, &elements, clear_color, flags)
             .map_err(|err| classify_render_error(&err))?;
         if result.needs_sync() {
             static WARN_ONCE: Once = Once::new();
@@ -446,6 +601,14 @@ fn render_frame(
         (!result.is_empty, result.states)
     };
     // `result` is gone: `elements` may be moved into the frame user data now.
+
+    // A converted client cursor is drawn from a memory buffer with its own element id: mirror
+    // its state under the surface's id so the surface keeps its primary scanout output (frame
+    // callbacks at full rate) and its presentation feedback flags.
+    let mut states = states;
+    if let (Some(_), CursorImageStatus::Surface(cursor_surface)) = (client_cursor.as_ref(), context.cursor_status) {
+        mirror_pointer_state(&mut states, &elements, cursor_surface);
+    }
 
     let previous_outputs = primary_scanout_outputs(context.space, &output);
     update_primary_scanout_output(context.space, &output, context.cursor_status, context.dnd_icon, &states);
@@ -537,6 +700,24 @@ impl Skarn {
                 }
             }
             None => self.schedule_repaint_all(),
+        }
+    }
+
+    /// Drops the swapchain buffers of the outputs showing `surface` (all outputs when
+    /// unknown) so their next frame is redrawn completely; used when something the damage
+    /// tracker cannot see changed, such as the surface's image description.
+    pub fn reset_buffers_for_surface(&mut self, surface: &WlSurface) {
+        let outputs = self
+            .window_for_surface_tree(surface)
+            .map(|window| self.space.outputs_for_element(&window))
+            .filter(|outputs| !outputs.is_empty());
+        match outputs {
+            Some(outputs) => {
+                for output in outputs {
+                    self.backend.reset_buffers(&output);
+                }
+            }
+            None => self.backend.reset_device_buffers(None),
         }
     }
 
@@ -680,7 +861,7 @@ impl Skarn {
                 let dmabuf_feedback = surface.dmabuf_feedback.clone();
                 surface.consecutive_errors = 0;
                 surface.color.hdr_content = outcome.content.hdr_content;
-                surface.color.fullscreen_content = outcome.content.fullscreen;
+                surface.color.set_fullscreen_content(outcome.content.fullscreen);
                 self.post_repaint(&output, frame_target, dmabuf_feedback, &outcome.states);
                 for surface in &outcome.output_changed_surfaces {
                     crate::color::protocol::ColorManagementState::surface_output_changed(self, surface);
@@ -918,4 +1099,60 @@ pub fn log_swapchain_format(output_name: &str, drm_output: &SkarnDrmOutput) {
         (compositor.format(), compositor.modifiers().to_vec())
     });
     info!(output = output_name, ?format, ?modifiers, "primary plane swapchain");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hdr_frames_allow_primary_scanout_of_any_format() {
+        let sdr = frame_flags(false, FrameFlags::empty(), false);
+        assert_eq!(sdr, FrameFlags::DEFAULT);
+        assert!(!sdr.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY));
+        let hdr = frame_flags(false, FrameFlags::empty(), true);
+        assert!(hdr.contains(FrameFlags::DEFAULT));
+        assert!(hdr.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY));
+        // The environment override applies to SDR as well.
+        let forced = frame_flags(false, FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY, false);
+        assert!(forced.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY));
+        // Direct scanout disabled: nothing, whatever the mode.
+        assert_eq!(frame_flags(true, FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY, true), FrameFlags::empty());
+    }
+
+    fn shm(format: wl_shm::Format, width: i32, height: i32, stride: i32, offset: i32) -> BufferData {
+        BufferData {
+            offset,
+            width,
+            height,
+            stride,
+            format,
+        }
+    }
+
+    #[test]
+    fn shm_cursor_pixels_are_packed_respecting_stride_and_format() {
+        // 2x2 image, stride 12 (one pixel of padding per row), offset 4.
+        let mut pool = vec![0xee; 4];
+        for row in 0..2u8 {
+            for col in 0..2u8 {
+                pool.extend_from_slice(&[row * 16 + col, 0x22, 0x33, 0x40 + row]);
+            }
+            pool.extend_from_slice(&[0xaa; 4]);
+        }
+        let argb = tight_argb8888(&pool, &shm(wl_shm::Format::Argb8888, 2, 2, 12, 4)).expect("argb");
+        assert_eq!(argb, vec![0, 0x22, 0x33, 0x40, 1, 0x22, 0x33, 0x40, 16, 0x22, 0x33, 0x41, 17, 0x22, 0x33, 0x41]);
+        let xrgb = tight_argb8888(&pool, &shm(wl_shm::Format::Xrgb8888, 2, 2, 12, 4)).expect("xrgb");
+        assert!(xrgb.chunks_exact(4).all(|px| px[3] == 0xff));
+        assert_eq!(&xrgb[0..3], &[0, 0x22, 0x33]);
+        // Rejected: other formats, a stride shorter than a row, a buffer past the pool end,
+        // empty images, negative values.
+        assert!(tight_argb8888(&pool, &shm(wl_shm::Format::Abgr8888, 2, 2, 12, 4)).is_none());
+        assert!(tight_argb8888(&pool, &shm(wl_shm::Format::Argb8888, 2, 2, 4, 4)).is_none());
+        assert!(tight_argb8888(&pool, &shm(wl_shm::Format::Argb8888, 2, 3, 12, 4)).is_none());
+        assert!(tight_argb8888(&pool, &shm(wl_shm::Format::Argb8888, 0, 2, 12, 4)).is_none());
+        assert!(tight_argb8888(&pool, &shm(wl_shm::Format::Argb8888, 2, 2, 12, -4)).is_none());
+        // Exactly fitting is fine.
+        assert!(tight_argb8888(&pool[..24], &shm(wl_shm::Format::Argb8888, 2, 2, 12, 4)).is_some());
+    }
 }
