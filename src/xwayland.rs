@@ -20,7 +20,8 @@
 //!
 //! The scale follows the first output's; it is applied when XWayland starts and again whenever
 //! the configuration changes it (existing windows are reconfigured, which X clients handle as
-//! an ordinary resize).
+//! an ordinary resize). With several outputs at different scales the X clients still see one
+//! DPI, as X11 has no notion of a per-output scale.
 //!
 //! # Clipboard
 //!
@@ -216,6 +217,7 @@ impl Skarn {
             return;
         }
         state.apply_scale(scale, cursor);
+        self.update_xwayland_primary_output();
         let windows: Vec<Window> = self
             .space
             .elements()
@@ -228,6 +230,17 @@ impl Skarn {
             }
         }
         self.schedule_repaint_all();
+    }
+
+    /// Tells the X server which output is primary, so X clients (games especially) pick the
+    /// right one when they go fullscreen.
+    pub fn update_xwayland_primary_output(&mut self) {
+        let primary = self.space.outputs().next().cloned();
+        if let Some(wm) = self.xwm() {
+            if let Err(err) = wm.set_randr_primary_output(primary.as_ref()) {
+                debug!("cannot set the primary X11 output: {err}");
+            }
+        }
     }
 
     /// Publishes the cursor theme to X clients (they read it from XSETTINGS).

@@ -939,7 +939,9 @@ impl CompositorHandler for Skarn {
                     });
                     if let Some(offset) = buffer_offset {
                         if let Some(location) = self.space.element_location(&window) {
-                            self.space.map_element(window, location + offset, false);
+                            self.space.map_element(window.clone(), location + offset, false);
+                            // An X client has to be told where it ended up.
+                            self.configure_x11_from_space(&window);
                         }
                     }
                 }

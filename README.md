@@ -133,12 +133,13 @@ windows) are left to place themselves and are never decorated or focused. The cl
 bridged both ways, so copy and paste works between X11 and Wayland clients. `DISPLAY` is
 exported to everything Skarn spawns once the server is up.
 
-X11 has no per-window scale factor, so Skarn runs XWayland at the scale of the first output and
+X11 has one DPI for the whole screen, so Skarn runs XWayland at the scale of the first output and
 tells X clients about it as a DPI: a scale of 1.5 becomes 144 dpi (96 × 1.5), published through
 XSETTINGS, which GTK, Qt and Chromium read. The client draws 1.5× larger in pixels and the
 compositor maps those pixels straight onto output pixels, so X11 windows are as sharp as native
 ones and the same size as a Wayland window asking for the same logical size. Change `scale` and
-save: the DPI follows and the X windows are reconfigured.
+save: the DPI follows and the X windows are reconfigured. With several outputs at different
+scales, X clients still see the first one's DPI.
 
 ## Configuration
 
