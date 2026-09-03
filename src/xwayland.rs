@@ -366,7 +366,14 @@ impl XwmHandler for Skarn {
         self.configure_x11_from_space(&window);
         self.refresh_window_icon(&window);
         self.focus_window(&window, SERIAL_COUNTER.next_serial());
-        debug!(title = window::title(&window), "x11 window mapped");
+        debug!(
+            title = window::title(&window),
+            class = window::app_id(&window),
+            decorated = window::wants_decorations(&window),
+            override_redirect = window::is_override_redirect(&window),
+            geometry = ?self.space.element_bbox(&window),
+            "x11 window mapped"
+        );
     }
 
     fn map_window_notify(&mut self, _xwm: XwmId, surface: X11Surface) {
@@ -481,6 +488,7 @@ impl XwmHandler for Skarn {
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        debug!("x11 maximize request");
         if let Some(window) = self.window_for_x11(&surface) {
             self.maximize_window(&window);
         }
@@ -505,6 +513,7 @@ impl XwmHandler for Skarn {
     }
 
     fn minimize_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        debug!("x11 minimize request");
         if let Some(window) = self.window_for_x11(&surface) {
             if self.space.elements().any(|mapped| *mapped == window) {
                 self.minimize_window(&window);
@@ -520,11 +529,14 @@ impl XwmHandler for Skarn {
 
     fn resize_request(&mut self, _xwm: XwmId, surface: X11Surface, _button: u32, edges: smithay::xwayland::xwm::ResizeEdge) {
         let Some(window) = self.window_for_x11(&surface) else {
+            debug!("resize request for an unknown X11 window");
             return;
         };
         let Some(start_data) = self.pointer_grab_start_data() else {
+            debug!("resize request without a pointer");
             return;
         };
+        debug!(?edges, "x11 resize request");
         let edges = match edges {
             smithay::xwayland::xwm::ResizeEdge::Top => crate::shell::ResizeEdge::TOP,
             smithay::xwayland::xwm::ResizeEdge::Bottom => crate::shell::ResizeEdge::BOTTOM,
@@ -541,11 +553,14 @@ impl XwmHandler for Skarn {
 
     fn move_request(&mut self, _xwm: XwmId, surface: X11Surface, _button: u32) {
         let Some(window) = self.window_for_x11(&surface) else {
+            debug!("move request for an unknown X11 window");
             return;
         };
         let Some(start_data) = self.pointer_grab_start_data() else {
+            debug!("move request without a pointer");
             return;
         };
+        debug!("x11 move request");
         let serial = SERIAL_COUNTER.next_serial();
         self.begin_move(&window, start_data, serial);
     }

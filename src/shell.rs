@@ -555,16 +555,22 @@ impl Skarn {
         }
     }
 
-    /// Grab data for a move or resize a client asked for, with no pointer focus (the
-    /// compositor owns the pointer during the grab).
+    /// Grab data for a move or resize a client asked for.
+    ///
+    /// A client sends the request while the button that started the drag is still held, so
+    /// the pointer already carries the implicit grab from that press: its start data is what
+    /// the move has to continue from. The focus is cleared because the compositor owns the
+    /// pointer for the rest of the drag.
     pub fn pointer_grab_start_data(&self) -> Option<PointerGrabStartData<Skarn>> {
-        if self.pointer.is_grabbed() {
-            return None;
-        }
-        Some(PointerGrabStartData {
+        let pointer = self.seat.get_pointer()?;
+        let start_data = pointer.grab_start_data().unwrap_or(PointerGrabStartData {
             focus: None,
             button: BTN_LEFT,
-            location: self.pointer.current_location(),
+            location: pointer.current_location(),
+        });
+        Some(PointerGrabStartData {
+            focus: None,
+            ..start_data
         })
     }
 
