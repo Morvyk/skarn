@@ -31,7 +31,7 @@ use smithay::{
     },
     utils::{Logical, Point, Serial, SERIAL_COUNTER},
 };
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, error, info, trace};
 
 use crate::{
     config::{Action, Keybind, NamedAction},
@@ -201,13 +201,10 @@ impl Skarn {
     fn close_focused_window(&mut self) {
         let focus = self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus());
         match focus {
-            Some(KeyboardFocusTarget::Window(window)) => match window.toplevel() {
-                Some(toplevel) => {
-                    info!("closing the focused window");
-                    toplevel.send_close();
-                }
-                None => warn!("the focused window has no xdg toplevel to close"),
-            },
+            Some(KeyboardFocusTarget::Window(window)) => {
+                info!("closing the focused window");
+                crate::window::send_close(&window);
+            }
             Some(KeyboardFocusTarget::Popup(_)) => trace!("close-window ignored: a popup has the focus"),
             None => trace!("close-window ignored: nothing is focused"),
         }
@@ -440,10 +437,8 @@ impl Skarn {
                 Button::Minimize => self.minimize_window(&window),
                 Button::Maximize => self.toggle_maximize(&window),
                 Button::Close => {
-                    if let Some(toplevel) = window.toplevel() {
-                        info!("close button: asking the window to close");
-                        toplevel.send_close();
-                    }
+                    info!("close button: asking the window to close");
+                    crate::window::send_close(&window);
                 }
             }
         }
@@ -508,13 +503,9 @@ impl Skarn {
             None => {
                 for window in self.space.elements() {
                     window.set_activated(false);
-                    if let Some(toplevel) = window.toplevel() {
-                        // Not-yet-committed toplevels get their initial configure (which
-                        // carries the deactivated state) from the commit handler.
-                        if toplevel.is_initial_configure_sent() {
-                            toplevel.send_pending_configure();
-                        }
-                    }
+                    // Not-yet-committed toplevels get their initial configure (which carries
+                    // the deactivated state) from the commit handler.
+                    crate::window::send_configure(window, false);
                 }
                 keyboard.set_focus(self, None, serial);
                 self.schedule_repaint_all();

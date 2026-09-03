@@ -24,10 +24,15 @@
 repeat_delay = 600
 repeat_rate = 25
 
+# Run XWayland so X11 applications work. They are ordinary windows: same titlebar,
+# same key bindings, same rounded corners. X clients are told the output scale as a
+# DPI (a scale of 1.5 becomes 144 dpi) so they render sharp rather than upscaled.
+xwayland = true
+
 # Commands run once when Skarn starts, each through `sh -c`, detached (own process
-# group, no stdin/stdout/stderr, reaped when they exit). They inherit WAYLAND_DISPLAY
-# and get XDG_SESSION_TYPE=wayland and XCURSOR_THEME / XCURSOR_SIZE when set above;
-# DISPLAY is removed because there is no X server. Default: nothing.
+# group, no stdin/stdout/stderr, reaped when they exit). They inherit WAYLAND_DISPLAY,
+# DISPLAY (once XWayland is up), XDG_SESSION_TYPE=wayland and XCURSOR_THEME /
+# XCURSOR_SIZE when set above. Default: nothing.
 startup = []
 # startup = ["waybar", "kitty"]
 
@@ -149,6 +154,11 @@ vrr = "auto"
 # ---------------------------------------------------------------------------
 # [decorations]: the server-side titlebar (icon left, title centre, minimize /
 # maximize / close right) and the border. Colours are "#rrggbb" or "#rrggbbaa".
+#
+# Clients that draw their own decorations keep them: a window is only given a Skarn
+# titlebar if it asks for server-side decorations (or is an X11 window that does not
+# say otherwise). GTK and Electron windows therefore keep their header bars instead
+# of getting a second titlebar on top.
 # The titlebar is dragged to move the window (double click maximizes), the border
 # to resize it. Maximized windows keep the titlebar and lose the border; fullscreen
 # windows have neither. Applied live like everything else.

@@ -246,6 +246,8 @@ impl Skarn {
         }
         self.layout_outputs();
         self.fixup_window_positions();
+        // X11 clients render at the output scale as a DPI (see `crate::xwayland`).
+        self.update_xwayland_scale();
         let pointer_location = self.clamp_to_outputs(self.pointer.current_location());
         self.pointer.set_location(pointer_location);
         self.schedule_repaint_all();

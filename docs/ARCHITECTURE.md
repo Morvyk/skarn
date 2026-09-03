@@ -334,6 +334,31 @@ records a pressed button that fires on release over the same button. Minimized w
 unmapped from the `Space`, parked in `Skarn::minimized` with their location and told they are
 `Suspended`; `cycle-window` restores them first, then walks the stack bottom-up.
 
+## Windows and XWayland (src/window.rs, src/xwayland.rs)
+
+The `Space` holds `smithay::desktop::Window`s that may be xdg-shell toplevels or X11 windows;
+`src/window.rs` is the only module that matches on which. Everything else (placement, grabs,
+maximize/fullscreen/minimize, decorations, input) calls those helpers, so an X11 window follows
+exactly the same paths as a Wayland one.
+
+`src/xwayland.rs` starts XWayland after the outputs exist, runs the `X11Wm` and implements
+`XwmHandler`. Managed windows are mapped into the space like Wayland toplevels (centred, then
+`X11Surface::configure` tells the X server where they ended up, which X clients need for their
+own menus); override-redirect windows are mapped where they ask and never decorated, focused or
+moved. Selections are bridged in both directions through `SelectionHandler` and the XWM's
+selection callbacks.
+
+Scaling uses Smithay's client scale: `CompositorClientState::set_client_scale(s)` makes the
+XWayland client's pixels count as `1/s` logical units, so `X11Surface::configure` sends pixel
+sizes of `logical * s` and the surface's buffer maps 1:1 onto output pixels. The matching DPI
+(`96 * s`) is published through XSETTINGS, which is how GTK and Qt learn to draw larger. Both
+are re-applied when the configuration changes the scale.
+
+Decorations follow what the client negotiated: `window::Decorations` is stored in the toplevel's
+surface data by the `xdg-decoration` handler (a client that never creates a decoration object
+self-decorates, as the protocol says), and X11 windows follow `_MOTIF_WM_HINTS`. A window that
+decorates itself gets no frame, no rounding and keeps direct scanout.
+
 ## Variable refresh rate (src/backend/vrr.rs)
 
 `VrrState` holds the configured `VrrMode` (`off`/`on`/`auto`), the connector's `VrrSupport`

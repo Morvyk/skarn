@@ -33,8 +33,9 @@ use smithay::{
             surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
             update_surface_primary_scanout_output, with_surfaces_surface_tree, OutputPresentationFeedback,
         },
-        PopupKind, PopupManager, Space, Window, WindowSurface,
+        PopupKind, PopupManager, Space, Window,
     },
+    xwayland::{X11Surface, XWaylandClientData},
     input::{
         keyboard::{KeyboardTarget, Keycode, KeysymHandle, LedState, ModifiersState, XkbConfig},
         pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData, PointerHandle},
@@ -72,13 +73,14 @@ use smithay::{
                 set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
                 ServerDndGrabHandler,
             },
-            SelectionHandler,
+            SelectionHandler, SelectionSource, SelectionTarget,
         },
         shell::xdg::{decoration::XdgDecorationState, XdgShellState},
         shm::{ShmHandler, ShmState},
         socket::ListeningSocketSource,
         viewporter::ViewporterState,
         xdg_toplevel_icon::{XdgToplevelIconHandler, XdgToplevelIconManager},
+        xwayland_shell::XWaylandShellState,
     },
 };
 use smithay::backend::allocator::dmabuf::Dmabuf;
@@ -123,13 +125,30 @@ pub enum KeyboardFocusTarget {
 }
 
 impl KeyboardFocusTarget {
-    /// The Wayland surface behind the target.
-    pub fn surface(&self) -> &WlSurface {
+    /// The Wayland surface behind the target. An X11 window has none until XWayland has
+    /// associated one with it.
+    pub fn surface(&self) -> Option<WlSurface> {
         match self {
-            KeyboardFocusTarget::Window(window) => match window.underlying_surface() {
-                WindowSurface::Wayland(toplevel) => toplevel.wl_surface(),
-            },
-            KeyboardFocusTarget::Popup(popup) => popup.wl_surface(),
+            KeyboardFocusTarget::Window(window) => window.wl_surface().map(|surface| surface.into_owned()),
+            KeyboardFocusTarget::Popup(popup) => Some(popup.wl_surface().clone()),
+        }
+    }
+
+    /// Whether the target is `window`.
+    pub fn same_window(&self, window: &Window) -> bool {
+        matches!(self, KeyboardFocusTarget::Window(focused) if focused == window)
+    }
+
+    /// Whether the target is an X11 window.
+    pub fn is_x11(&self) -> bool {
+        matches!(self, KeyboardFocusTarget::Window(window) if window.x11_surface().is_some())
+    }
+
+    /// The X11 surface behind the target, if it is an X11 window.
+    fn x11_surface(&self) -> Option<&X11Surface> {
+        match self {
+            KeyboardFocusTarget::Window(window) => window.x11_surface(),
+            KeyboardFocusTarget::Popup(_) => None,
         }
     }
 }
@@ -145,7 +164,10 @@ impl IsAlive for KeyboardFocusTarget {
 
 impl WaylandFocus for KeyboardFocusTarget {
     fn wl_surface(&self) -> Option<Cow<'_, WlSurface>> {
-        Some(Cow::Borrowed(self.surface()))
+        match self {
+            KeyboardFocusTarget::Window(window) => window.wl_surface(),
+            KeyboardFocusTarget::Popup(popup) => Some(Cow::Borrowed(popup.wl_surface())),
+        }
     }
 }
 
@@ -161,19 +183,33 @@ impl From<PopupKind> for KeyboardFocusTarget {
     }
 }
 
+/// Only used by Smithay's popup grabs, whose root is always an xdg-shell window (an X11
+/// window can never be the root of an `xdg_popup`).
 impl From<KeyboardFocusTarget> for WlSurface {
     fn from(target: KeyboardFocusTarget) -> Self {
-        target.surface().clone()
+        target
+            .surface()
+            .expect("a popup grab's root always has a wayland surface")
     }
 }
 
+/// Keyboard events go to the X11 window itself for X clients (XWayland needs the focus
+/// change, not just the surface) and to the Wayland surface otherwise.
 impl KeyboardTarget<Skarn> for KeyboardFocusTarget {
     fn enter(&self, seat: &Seat<Skarn>, data: &mut Skarn, keys: Vec<KeysymHandle<'_>>, serial: Serial) {
-        KeyboardTarget::enter(self.surface(), seat, data, keys, serial)
+        match (self.x11_surface(), self.surface()) {
+            (Some(x11), _) => KeyboardTarget::enter(x11, seat, data, keys, serial),
+            (None, Some(surface)) => KeyboardTarget::enter(&surface, seat, data, keys, serial),
+            (None, None) => {}
+        }
     }
 
     fn leave(&self, seat: &Seat<Skarn>, data: &mut Skarn, serial: Serial) {
-        KeyboardTarget::leave(self.surface(), seat, data, serial)
+        match (self.x11_surface(), self.surface()) {
+            (Some(x11), _) => KeyboardTarget::leave(x11, seat, data, serial),
+            (None, Some(surface)) => KeyboardTarget::leave(&surface, seat, data, serial),
+            (None, None) => {}
+        }
     }
 
     fn key(
@@ -185,11 +221,19 @@ impl KeyboardTarget<Skarn> for KeyboardFocusTarget {
         serial: Serial,
         time: u32,
     ) {
-        KeyboardTarget::key(self.surface(), seat, data, key, state, serial, time)
+        match (self.x11_surface(), self.surface()) {
+            (Some(x11), _) => KeyboardTarget::key(x11, seat, data, key, state, serial, time),
+            (None, Some(surface)) => KeyboardTarget::key(&surface, seat, data, key, state, serial, time),
+            (None, None) => {}
+        }
     }
 
     fn modifiers(&self, seat: &Seat<Skarn>, data: &mut Skarn, modifiers: ModifiersState, serial: Serial) {
-        KeyboardTarget::modifiers(self.surface(), seat, data, modifiers, serial)
+        match (self.x11_surface(), self.surface()) {
+            (Some(x11), _) => KeyboardTarget::modifiers(x11, seat, data, modifiers, serial),
+            (None, Some(surface)) => KeyboardTarget::modifiers(&surface, seat, data, modifiers, serial),
+            (None, None) => {}
+        }
     }
 }
 
@@ -298,6 +342,10 @@ pub struct Skarn {
     pub last_titlebar_click: Option<(Window, std::time::Instant)>,
     /// The decoration under the pointer (hover highlight, resize cursor).
     pub decoration_hover: Option<(Window, crate::decor::DecorationHit)>,
+    /// XWayland, once started (`None` when it could not be launched).
+    pub xwayland: Option<crate::xwayland::XWaylandState>,
+    /// `xwayland_shell_v1` state (associates X11 windows with their Wayland surfaces).
+    pub xwayland_shell_state: XWaylandShellState,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -400,6 +448,7 @@ impl Skarn {
         let pointer = seat.add_pointer();
 
         let color_management = ColorManagementState::new::<Skarn>(&dh);
+        let xwayland_shell_state = XWaylandShellState::new::<Skarn>(&dh);
         let mut toplevel_icon_manager = XdgToplevelIconManager::new::<Skarn>(&dh);
         // The sizes clients are asked to provide: the titlebar icon slot at scale 1 and 2 for
         // common titlebar heights, plus the usual theme sizes.
@@ -454,6 +503,8 @@ impl Skarn {
             minimized: Vec::new(),
             last_titlebar_click: None,
             decoration_hover: None,
+            xwayland: None,
+            xwayland_shell_state,
         })
     }
 
@@ -557,19 +608,21 @@ impl Skarn {
 
     /// Gives the keyboard focus to `window` and raises it.
     pub fn focus_window(&mut self, window: &Window, serial: Serial) {
+        // X11 menus and tooltips manage their own focus; the compositor never takes it away
+        // from the window that opened them.
+        if crate::window::is_override_redirect(window) {
+            return;
+        }
         self.space.raise_element(window, true);
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, Some(KeyboardFocusTarget::Window(window.clone())), serial);
         }
         for element in self.space.elements() {
-            if let Some(toplevel) = element.toplevel() {
-                // A toplevel that has not committed yet gets its initial configure from the
-                // commit handler, in reply to its first commit as xdg-shell requires.
-                if toplevel.is_initial_configure_sent() {
-                    toplevel.send_pending_configure();
-                }
-            }
+            // A toplevel that has not committed yet gets its initial configure from the
+            // commit handler, in reply to its first commit as xdg-shell requires.
+            crate::window::send_configure(element, false);
         }
+        self.raise_x11_window(window);
         self.schedule_repaint_all();
     }
 
@@ -785,6 +838,11 @@ impl CompositorHandler for Skarn {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        // XWayland connects with its own client data, which carries the scale that maps X11
+        // pixels to logical coordinates (see `crate::xwayland`).
+        if let Some(state) = client.get_data::<XWaylandClientData>() {
+            return &state.compositor_state;
+        }
         match client.get_data::<ClientState>() {
             Some(state) => &state.compositor_state,
             // Every client is inserted with a `ClientState`; a client without one cannot exist.
@@ -997,7 +1055,9 @@ impl SeatHandler for Skarn {
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&KeyboardFocusTarget>) {
         let dh = &self.display_handle;
-        let client = focused.and_then(|target| dh.get_client(target.surface().id()).ok());
+        let client = focused
+            .and_then(|target| target.surface())
+            .and_then(|surface| dh.get_client(surface.id()).ok());
         set_data_device_focus(dh, seat, client);
     }
 
@@ -1014,6 +1074,23 @@ delegate_seat!(Skarn);
 
 impl SelectionHandler for Skarn {
     type SelectionUserData = ();
+
+    /// A Wayland client took the selection: offer it to the X clients too.
+    fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
+        crate::xwayland::wayland_selection_changed(self, ty, source);
+    }
+
+    /// A Wayland client wants to read a selection owned by an X client.
+    fn send_selection(
+        &mut self,
+        ty: SelectionTarget,
+        mime_type: String,
+        fd: std::os::fd::OwnedFd,
+        seat: Seat<Self>,
+        _user_data: &(),
+    ) {
+        crate::xwayland::wayland_selection_requested(self, ty, mime_type, fd, seat);
+    }
 }
 
 impl DataDeviceHandler for Skarn {

@@ -69,10 +69,7 @@ use smithay::{
         Color32F,
     },
     desktop::Window,
-    reexports::{
-        wayland_protocols::xdg::shell::server::xdg_toplevel,
-        wayland_server::protocol::wl_buffer::WlBuffer,
-    },
+    reexports::wayland_server::protocol::wl_buffer::WlBuffer,
     utils::{Logical, Physical, Point, Rectangle, Scale, Size},
     wayland::{
         compositor::with_states,
@@ -682,12 +679,8 @@ impl Decorations {
         let scale_key = (sf * 1000.0).round() as i32;
         let logical = |px: u32| -> i32 { (px as f64 / sf).ceil().max(1.0) as i32 };
         let physical_px = |logical: i32| -> u32 { (logical.max(0) as f64 * sf).round().max(1.0) as u32 };
-        let Some(toplevel) = window.toplevel() else {
-            return Vec::new();
-        };
-        let states = toplevel.current_state().states;
-        let active = states.contains(xdg_toplevel::State::Activated);
-        let maximized = states.contains(xdg_toplevel::State::Maximized);
+        let active = crate::window::is_activated(window);
+        let maximized = crate::window::is_maximized(window);
         let cfg = self.config.clone();
         let (background, text_color, border_color) = if active {
             (cfg.active_background, cfg.active_text, cfg.active_border)
@@ -919,14 +912,8 @@ impl Skarn {
     /// The frame rectangle (global logical coordinates) and layout of `window`, or `None` for
     /// fullscreen windows and windows without a buffer (not mapped yet, or unmapped).
     pub fn window_frame(&self, window: &Window) -> Option<(Rectangle<i32, Logical>, FrameLayout)> {
-        let toplevel = window.toplevel()?;
-        let states = toplevel.current_state().states;
-        if states.contains(xdg_toplevel::State::Fullscreen) || window.geometry().size.is_empty() {
-            return None;
-        }
+        let layout = self.frame_layout(window)?;
         let client = self.space.element_geometry(window)?;
-        let maximized = states.contains(xdg_toplevel::State::Maximized);
-        let layout = FrameLayout::new(self.decorations.config(), client.size, maximized);
         Some((Rectangle::new(client.loc - layout.client.loc, layout.size), layout))
     }
 
@@ -973,16 +960,16 @@ impl Skarn {
         }
     }
 
-    /// Re-reads the `xdg_toplevel_icon_v1` state of `window` after a commit if it changed.
+    /// Re-reads the icon of `window` after a commit if it changed: the `xdg_toplevel_icon_v1`
+    /// state for a Wayland window, and the application id (the class for an X11 window) in
+    /// every case.
     pub fn refresh_window_icon(&mut self, window: &Window) {
-        let Some(toplevel) = window.toplevel() else {
-            return;
-        };
         let dirty = with_decoration(window, |deco| std::mem::take(&mut deco.icon_dirty));
         if !dirty {
             return;
         }
-        let (name, buffers) = with_states(toplevel.wl_surface(), |states| {
+        let (name, buffers) = match window.toplevel() {
+            Some(toplevel) => with_states(toplevel.wl_surface(), |states| {
             let mut guard = states.cached_state.get::<ToplevelIconCachedState>();
             let current = guard.current();
             let name = current.icon_name().map(str::to_owned);
@@ -994,16 +981,11 @@ impl Skarn {
                     Some((image.width, Arc::new(image)))
                 })
                 .collect();
-            (name, buffers)
-        });
-        let app_id = with_states(toplevel.wl_surface(), |states| {
-            states
-                .data_map
-                .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
-                .and_then(|data| data.lock().ok())
-                .and_then(|data| data.app_id.clone())
-                .unwrap_or_default()
-        });
+                (name, buffers)
+            }),
+            None => (None, Vec::new()),
+        };
+        let app_id = crate::window::app_id(window);
         with_decoration(window, |deco| {
             deco.set_icon_source(IconSource { name, buffers, app_id });
         });
@@ -1030,12 +1012,7 @@ impl Skarn {
         let maximized: Vec<Window> = self
             .space
             .elements()
-            .filter(|window| {
-                window
-                    .toplevel()
-                    .map(|t| t.current_state().states.contains(xdg_toplevel::State::Maximized))
-                    .unwrap_or(false)
-            })
+            .filter(|window| crate::window::is_maximized(window))
             .cloned()
             .collect();
         for window in maximized {

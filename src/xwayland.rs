@@ -1,0 +1,610 @@
+//! XWayland: X11 clients as first-class windows.
+//!
+//! An X11 window is put in the same [`Space`](smithay::desktop::Space) as a Wayland one and
+//! goes through the same code everywhere else: the same titlebar and border ([`crate::decor`]),
+//! the same move, resize, maximize, fullscreen, minimize and close paths ([`crate::shell`]),
+//! the same key bindings. [`crate::window`] is the only place that knows which protocol a
+//! window speaks.
+//!
+//! # Scaling
+//!
+//! X11 has no per-window scale factor: a client draws in pixels and looks up one global DPI.
+//! Skarn therefore runs XWayland at the scale of the primary output and tells X clients about
+//! it as a DPI: an output scale of 1.5 becomes 144 dots per inch (96 × 1.5), published through
+//! XSETTINGS, which is what GTK and Qt read. The client then draws its window 1.5× larger in
+//! pixels, and Smithay's [client scale](smithay::wayland::compositor::CompositorClientState::set_client_scale)
+//! maps those pixels back: the window's size in the compositor's logical coordinates is the
+//! pixel size divided by 1.5, so one client pixel lands on exactly one output pixel. X11
+//! windows are therefore as sharp as native ones instead of being upscaled, and they are the
+//! same size as a Wayland window asking for the same logical size.
+//!
+//! The scale follows the first output's; it is applied when XWayland starts and again whenever
+//! the configuration changes it (existing windows are reconfigured, which X clients handle as
+//! an ordinary resize).
+//!
+//! # Clipboard
+//!
+//! Selections are bridged both ways, so copy and paste works between X11 and Wayland clients:
+//! an X client taking the selection publishes its mime types to the Wayland clients, and a
+//! Wayland client's selection is offered to X clients.
+
+use std::{os::fd::OwnedFd, process::Stdio};
+
+use smithay::{
+    desktop::Window,
+    input::Seat,
+    reexports::wayland_server::{protocol::wl_surface::WlSurface, Client},
+    utils::{Logical, Rectangle, SERIAL_COUNTER},
+    wayland::{
+        selection::{
+            data_device::{
+                clear_data_device_selection, request_data_device_client_selection, set_data_device_selection,
+            },
+            SelectionSource, SelectionTarget,
+        },
+        xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
+    },
+    xwayland::{
+        xwm::{settings::Value, Reorder, WmWindowProperty, XwmId},
+        X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler,
+    },
+};
+use tracing::{debug, error, info, warn};
+
+use crate::{config::cursor_env, state::Skarn, window};
+
+/// The reference DPI of an unscaled X11 screen.
+pub const BASE_DPI: f64 = 96.0;
+
+/// The DPI X clients are told about for an output scale of `scale`.
+pub fn dpi_for_scale(scale: f64) -> f64 {
+    let scale = if scale.is_finite() { scale.clamp(0.25, 8.0) } else { 1.0 };
+    BASE_DPI * scale
+}
+
+/// Everything the compositor keeps for its XWayland instance.
+#[derive(Debug)]
+pub struct XWaylandState {
+    /// The Wayland client XWayland connects as (its compositor state carries the scale).
+    pub client: Client,
+    /// The X11 window manager, once XWayland is up.
+    pub wm: Option<X11Wm>,
+    /// The X display number (`:1`), once XWayland is up.
+    pub display: Option<u32>,
+    /// The scale X clients are rendering at.
+    pub scale: f64,
+}
+
+impl XWaylandState {
+    /// Applies `scale` to the client (so its pixels map to logical coordinates) and publishes
+    /// the matching DPI to X clients.
+    fn apply_scale(&mut self, scale: f64, cursor: Option<(String, u32)>) {
+        self.scale = scale;
+        if let Some(data) = self.client.get_data::<smithay::xwayland::XWaylandClientData>() {
+            data.compositor_state.set_client_scale(scale);
+        }
+        let Some(wm) = self.wm.as_mut() else {
+            return;
+        };
+        let dpi = dpi_for_scale(scale);
+        // XSETTINGS carries DPI in 1024ths, and the GTK scaling factor stays at 1: the DPI
+        // already accounts for the scale, doubling it again would make everything huge.
+        let mut settings = vec![
+            ("Xft/DPI".to_string(), Value::Integer((dpi * 1024.0).round() as i32)),
+            ("Gdk/UnscaledDPI".to_string(), Value::Integer((dpi * 1024.0).round() as i32)),
+            ("Gdk/WindowScalingFactor".to_string(), Value::Integer(1)),
+        ];
+        if let Some((theme, size)) = cursor {
+            settings.push(("Gtk/CursorThemeName".to_string(), Value::String(theme)));
+            settings.push(("Gtk/CursorThemeSize".to_string(), Value::Integer(size as i32)));
+        }
+        match wm.set_xsettings(settings.into_iter()) {
+            Ok(()) => info!(scale, dpi, "xwayland scale applied"),
+            Err(err) => warn!("cannot publish the X11 settings: {err}"),
+        }
+    }
+}
+
+impl Skarn {
+    /// The scale X clients run at: the first output's, falling back to the configuration.
+    pub fn xwayland_scale(&self) -> f64 {
+        self.space
+            .outputs()
+            .next()
+            .map(|output| output.current_scale().fractional_scale())
+            .unwrap_or(1.0)
+    }
+
+    /// The cursor theme and size passed to X clients through XSETTINGS.
+    fn xwayland_cursor(&self) -> Option<(String, u32)> {
+        let general = &self.config.general;
+        let theme = general
+            .cursor_theme
+            .clone()
+            .filter(|theme| !theme.is_empty())
+            .or_else(|| std::env::var("XCURSOR_THEME").ok())?;
+        Some((theme, general.cursor_size.unwrap_or(24)))
+    }
+
+    /// Starts XWayland. Failures are logged and leave the compositor running without X11
+    /// support (a missing `Xwayland` binary is not fatal).
+    pub fn start_xwayland(&mut self) {
+        if self.xwayland.is_some() {
+            return;
+        }
+        let env: Vec<(String, String)> = cursor_env(&self.config.general)
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect();
+        let spawned = XWayland::spawn(
+            &self.display_handle,
+            None,
+            env,
+            true,
+            Stdio::null(),
+            Stdio::null(),
+            |_user_data| {},
+        );
+        let (xwayland, client) = match spawned {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!("xwayland not started ({err}); X11 applications will not run");
+                return;
+            }
+        };
+
+        let inserted = self.handle.insert_source(xwayland, move |event, _, state| match event {
+            XWaylandEvent::Ready {
+                x11_socket,
+                display_number,
+            } => state.xwayland_ready(x11_socket, display_number),
+            XWaylandEvent::Error => {
+                error!("xwayland failed to start; X11 applications will not run");
+                state.xwayland = None;
+            }
+        });
+        if let Err(err) = inserted {
+            warn!("cannot watch xwayland: {err}");
+            return;
+        }
+        self.xwayland = Some(XWaylandState {
+            client,
+            wm: None,
+            display: None,
+            scale: 1.0,
+        });
+        debug!("xwayland starting");
+    }
+
+    /// Starts the X11 window manager once XWayland is listening.
+    fn xwayland_ready(&mut self, x11_socket: std::os::unix::net::UnixStream, display_number: u32) {
+        let Some(state) = self.xwayland.as_mut() else {
+            return;
+        };
+        let client = state.client.clone();
+        let wm = match X11Wm::start_wm(self.handle.clone(), x11_socket, client) {
+            Ok(wm) => wm,
+            Err(err) => {
+                error!("cannot start the X11 window manager: {err}");
+                self.xwayland = None;
+                return;
+            }
+        };
+        state.wm = Some(wm);
+        state.display = Some(display_number);
+        // Clients spawned from now on find the X server.
+        std::env::set_var("DISPLAY", format!(":{display_number}"));
+        info!(display = format!(":{display_number}"), "xwayland ready");
+
+        let scale = self.xwayland_scale();
+        let cursor = self.xwayland_cursor();
+        if let Some(state) = self.xwayland.as_mut() {
+            state.apply_scale(scale, cursor);
+        }
+        self.update_xwayland_cursor();
+    }
+
+    /// Re-applies the scale (and DPI) after the output configuration changed, reconfiguring
+    /// the X11 windows so their pixel size follows.
+    pub fn update_xwayland_scale(&mut self) {
+        let scale = self.xwayland_scale();
+        let cursor = self.xwayland_cursor();
+        let Some(state) = self.xwayland.as_mut() else {
+            return;
+        };
+        if (state.scale - scale).abs() < f64::EPSILON && state.wm.is_some() {
+            return;
+        }
+        state.apply_scale(scale, cursor);
+        let windows: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|window| window.x11_surface().is_some())
+            .cloned()
+            .collect();
+        for window in windows {
+            if let Some(rect) = self.space.element_bbox(&window) {
+                window::configure_x11(&window, Some(rect));
+            }
+        }
+        self.schedule_repaint_all();
+    }
+
+    /// Publishes the cursor theme to X clients (they read it from XSETTINGS).
+    pub fn update_xwayland_cursor(&mut self) {
+        let scale = self.xwayland_scale();
+        let cursor = self.xwayland_cursor();
+        if let Some(state) = self.xwayland.as_mut() {
+            if state.wm.is_some() {
+                state.apply_scale(scale, cursor);
+            }
+        }
+    }
+
+    /// The X11 window manager, if XWayland is running.
+    fn xwm(&mut self) -> Option<&mut X11Wm> {
+        self.xwayland.as_mut().and_then(|state| state.wm.as_mut())
+    }
+
+    /// The window backed by `surface`, mapped or minimized.
+    fn window_for_x11(&self, surface: &X11Surface) -> Option<Window> {
+        self.space
+            .elements()
+            .chain(self.minimized.iter().map(|minimized| &minimized.window))
+            .find(|window| window.x11_surface() == Some(surface))
+            .cloned()
+    }
+
+    /// Tells the X server where the window ended up (X clients need absolute coordinates, for
+    /// instance to place their own menus).
+    pub fn configure_x11_from_space(&self, window: &Window) {
+        if window.x11_surface().is_none() {
+            return;
+        }
+        if let Some(rect) = self.space.element_bbox(window) {
+            window::configure_x11(window, Some(rect));
+        }
+    }
+
+    /// Raises an X11 window in the X stacking order so its own menus land above it.
+    pub fn raise_x11_window(&mut self, window: &Window) {
+        let Some(surface) = window.x11_surface().cloned() else {
+            return;
+        };
+        if let Some(wm) = self.xwm() {
+            if let Err(err) = wm.raise_window(&surface) {
+                debug!("cannot raise the X11 window: {err}");
+            }
+        }
+    }
+
+    /// Removes an X11 window from the compositor (unmapped or destroyed).
+    fn remove_x11_window(&mut self, surface: &X11Surface) {
+        let Some(window) = self.window_for_x11(surface) else {
+            return;
+        };
+        let had_focus = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus())
+            .map(|focus| focus.same_window(&window))
+            .unwrap_or(false);
+        self.minimized.retain(|minimized| minimized.window != window);
+        self.clear_window_state(&window);
+        self.space.unmap_elem(&window);
+        if had_focus {
+            self.refocus_topmost(SERIAL_COUNTER.next_serial());
+        }
+        self.schedule_repaint_all();
+    }
+}
+
+impl XwmHandler for Skarn {
+    fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
+        self.xwayland
+            .as_mut()
+            .and_then(|state| state.wm.as_mut())
+            .expect("the X11 window manager is running when it dispatches events")
+    }
+
+    fn new_window(&mut self, _xwm: XwmId, _surface: X11Surface) {}
+
+    fn new_override_redirect_window(&mut self, _xwm: XwmId, _surface: X11Surface) {}
+
+    fn map_window_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        if let Err(err) = surface.set_mapped(true) {
+            warn!("cannot map the X11 window: {err}");
+            return;
+        }
+        let requested = surface.geometry();
+        let window = Window::new_x11_window(surface);
+        // A window that asked for a position (a dialog placing itself) keeps it; anything
+        // else is centred like a Wayland toplevel, its frame included.
+        if requested.loc.x != 0 || requested.loc.y != 0 {
+            self.space.map_element(window.clone(), requested.loc, true);
+        } else {
+            self.place_new_window(&window);
+        }
+        self.configure_x11_from_space(&window);
+        self.refresh_window_icon(&window);
+        self.focus_window(&window, SERIAL_COUNTER.next_serial());
+        debug!(title = window::title(&window), "x11 window mapped");
+    }
+
+    fn map_window_notify(&mut self, _xwm: XwmId, surface: X11Surface) {
+        if let Some(window) = self.window_for_x11(&surface) {
+            self.configure_x11_from_space(&window);
+            self.schedule_repaint_all();
+        }
+    }
+
+    fn mapped_override_redirect_window(&mut self, _xwm: XwmId, surface: X11Surface) {
+        // Menus, tooltips and drag icons: they place themselves and are never managed.
+        let location = surface.geometry().loc;
+        let window = Window::new_x11_window(surface);
+        self.space.map_element(window, location, false);
+        self.schedule_repaint_all();
+    }
+
+    fn unmapped_window(&mut self, _xwm: XwmId, surface: X11Surface) {
+        self.remove_x11_window(&surface);
+        if !surface.is_override_redirect() {
+            if let Err(err) = surface.set_mapped(false) {
+                debug!("cannot unmap the X11 window: {err}");
+            }
+        }
+    }
+
+    fn destroyed_window(&mut self, _xwm: XwmId, surface: X11Surface) {
+        self.remove_x11_window(&surface);
+    }
+
+    fn configure_request(
+        &mut self,
+        _xwm: XwmId,
+        surface: X11Surface,
+        x: Option<i32>,
+        y: Option<i32>,
+        w: Option<u32>,
+        h: Option<u32>,
+        _reorder: Option<Reorder>,
+    ) {
+        let window = self.window_for_x11(&surface);
+        // A managed window keeps the position the compositor gave it; an unmapped one (or one
+        // that is not in the space yet) may place itself.
+        let mapped = window.as_ref().and_then(|window| self.space.element_bbox(window));
+        let mut geometry = mapped.unwrap_or_else(|| surface.geometry());
+        if mapped.is_none() {
+            if let Some(x) = x {
+                geometry.loc.x = x;
+            }
+            if let Some(y) = y {
+                geometry.loc.y = y;
+            }
+        }
+        // Maximized and fullscreen windows are sized by the compositor.
+        let managed_size = window
+            .as_ref()
+            .map(|window| window::is_maximized(window) || window::is_fullscreen(window))
+            .unwrap_or(false);
+        if !managed_size {
+            if let Some(w) = w {
+                geometry.size.w = (w as i32).max(1);
+            }
+            if let Some(h) = h {
+                geometry.size.h = (h as i32).max(1);
+            }
+        }
+        if let Err(err) = surface.configure(Some(geometry)) {
+            warn!("cannot answer an X11 configure request: {err}");
+            return;
+        }
+        if let Some(window) = window {
+            self.space.map_element(window, geometry.loc, false);
+            self.schedule_repaint_all();
+        }
+    }
+
+    fn configure_notify(
+        &mut self,
+        _xwm: XwmId,
+        surface: X11Surface,
+        geometry: Rectangle<i32, Logical>,
+        _above: Option<u32>,
+    ) {
+        let Some(window) = self.window_for_x11(&surface) else {
+            return;
+        };
+        // Override-redirect windows move themselves; managed ones only get here after our own
+        // configure, where the location already matches.
+        if self.space.element_location(&window) != Some(geometry.loc) {
+            self.space.map_element(window, geometry.loc, false);
+        }
+        self.schedule_repaint_all();
+    }
+
+    fn property_notify(&mut self, _xwm: XwmId, surface: X11Surface, property: WmWindowProperty) {
+        let Some(window) = self.window_for_x11(&surface) else {
+            return;
+        };
+        match property {
+            WmWindowProperty::Title => self.refresh_window_title(&window),
+            WmWindowProperty::Class => {
+                crate::decor::with_decoration(&window, |deco| deco.icon_dirty = true);
+                self.refresh_window_icon(&window);
+            }
+            _ => return,
+        }
+        self.schedule_repaint_all();
+    }
+
+    fn maximize_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        if let Some(window) = self.window_for_x11(&surface) {
+            self.maximize_window(&window);
+        }
+    }
+
+    fn unmaximize_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        if let Some(window) = self.window_for_x11(&surface) {
+            self.unmaximize_window(&window);
+        }
+    }
+
+    fn fullscreen_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        if let Some(window) = self.window_for_x11(&surface) {
+            self.fullscreen_window_request(&window, None);
+        }
+    }
+
+    fn unfullscreen_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        if let Some(window) = self.window_for_x11(&surface) {
+            self.unfullscreen_window(&window);
+        }
+    }
+
+    fn minimize_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        if let Some(window) = self.window_for_x11(&surface) {
+            if self.space.elements().any(|mapped| *mapped == window) {
+                self.minimize_window(&window);
+            }
+        }
+    }
+
+    fn unminimize_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        if let Some(window) = self.window_for_x11(&surface) {
+            self.restore_window(&window);
+        }
+    }
+
+    fn resize_request(&mut self, _xwm: XwmId, surface: X11Surface, _button: u32, edges: smithay::xwayland::xwm::ResizeEdge) {
+        let Some(window) = self.window_for_x11(&surface) else {
+            return;
+        };
+        let Some(start_data) = self.pointer_grab_start_data() else {
+            return;
+        };
+        let edges = match edges {
+            smithay::xwayland::xwm::ResizeEdge::Top => crate::shell::ResizeEdge::TOP,
+            smithay::xwayland::xwm::ResizeEdge::Bottom => crate::shell::ResizeEdge::BOTTOM,
+            smithay::xwayland::xwm::ResizeEdge::Left => crate::shell::ResizeEdge::LEFT,
+            smithay::xwayland::xwm::ResizeEdge::Right => crate::shell::ResizeEdge::RIGHT,
+            smithay::xwayland::xwm::ResizeEdge::TopLeft => crate::shell::ResizeEdge::TOP_LEFT,
+            smithay::xwayland::xwm::ResizeEdge::TopRight => crate::shell::ResizeEdge::TOP_RIGHT,
+            smithay::xwayland::xwm::ResizeEdge::BottomLeft => crate::shell::ResizeEdge::BOTTOM_LEFT,
+            smithay::xwayland::xwm::ResizeEdge::BottomRight => crate::shell::ResizeEdge::BOTTOM_RIGHT,
+        };
+        let serial = SERIAL_COUNTER.next_serial();
+        self.begin_resize(&window, start_data, edges, serial);
+    }
+
+    fn move_request(&mut self, _xwm: XwmId, surface: X11Surface, _button: u32) {
+        let Some(window) = self.window_for_x11(&surface) else {
+            return;
+        };
+        let Some(start_data) = self.pointer_grab_start_data() else {
+            return;
+        };
+        let serial = SERIAL_COUNTER.next_serial();
+        self.begin_move(&window, start_data, serial);
+    }
+
+    // ---- selections (clipboard bridging) --------------------------------------------------
+
+    fn allow_selection_access(&mut self, _xwm: XwmId, _selection: SelectionTarget) -> bool {
+        // Only while an X11 window has the keyboard focus, so an X client cannot read the
+        // clipboard in the background.
+        self.seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus())
+            .map(|focus| focus.is_x11())
+            .unwrap_or(false)
+    }
+
+    fn send_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_type: String, fd: OwnedFd) {
+        // An X client wants to read a selection owned by a Wayland client.
+        if let Err(err) = request_data_device_client_selection(&self.seat, mime_type, fd) {
+            debug!(?selection, "cannot hand the selection to the X client: {err}");
+        }
+    }
+
+    fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        // An X client took the selection: offer it to the Wayland clients.
+        if selection == SelectionTarget::Clipboard {
+            set_data_device_selection(&self.display_handle, &self.seat, mime_types, ());
+        }
+    }
+
+    fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
+        if selection == SelectionTarget::Clipboard {
+            clear_data_device_selection(&self.display_handle, &self.seat);
+        }
+    }
+
+    fn disconnected(&mut self, _xwm: XwmId) {
+        warn!("the X11 window manager lost its connection");
+        if let Some(state) = self.xwayland.as_mut() {
+            state.wm = None;
+            state.display = None;
+        }
+        std::env::remove_var("DISPLAY");
+    }
+}
+
+impl XWaylandShellHandler for Skarn {
+    fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
+        &mut self.xwayland_shell_state
+    }
+
+    fn surface_associated(&mut self, _xwm: XwmId, _wl_surface: WlSurface, surface: X11Surface) {
+        // The window now has content; make sure its frame is drawn with the real title.
+        if let Some(window) = self.window_for_x11(&surface) {
+            self.refresh_window_title(&window);
+            self.refresh_window_icon(&window);
+            self.schedule_repaint_all();
+        }
+    }
+}
+smithay::delegate_xwayland_shell!(Skarn);
+
+/// Bridges a Wayland client's selection to the X clients.
+pub fn wayland_selection_changed(state: &mut Skarn, ty: SelectionTarget, source: Option<SelectionSource>) {
+    let Some(wm) = state.xwayland.as_mut().and_then(|x| x.wm.as_mut()) else {
+        return;
+    };
+    let mime_types = source.map(|source| source.mime_types());
+    if let Err(err) = wm.new_selection(ty, mime_types) {
+        debug!(?ty, "cannot offer the selection to X clients: {err}");
+    }
+}
+
+/// Hands a selection owned by an X client to a Wayland client.
+pub fn wayland_selection_requested(
+    state: &mut Skarn,
+    ty: SelectionTarget,
+    mime_type: String,
+    fd: OwnedFd,
+    _seat: Seat<Skarn>,
+) {
+    let handle = state.handle.clone();
+    let Some(wm) = state.xwayland.as_mut().and_then(|x| x.wm.as_mut()) else {
+        return;
+    };
+    if let Err(err) = wm.send_selection(ty, mime_type, fd, handle) {
+        debug!(?ty, "cannot read the X selection: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpi_follows_the_scale() {
+        assert_eq!(dpi_for_scale(1.0), 96.0);
+        assert_eq!(dpi_for_scale(1.5), 144.0);
+        assert_eq!(dpi_for_scale(2.0), 192.0);
+        // Nonsense values fall back to an unscaled screen.
+        assert_eq!(dpi_for_scale(f64::NAN), 96.0);
+        assert_eq!(dpi_for_scale(0.0), 24.0);
+    }
+}

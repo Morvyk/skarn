@@ -60,6 +60,8 @@ pub struct GeneralConfig {
     pub repeat_rate: i32,
     /// Command run once at startup (e.g. a terminal or a bar).
     pub startup: Vec<String>,
+    /// Run XWayland so X11 applications work (`DISPLAY` is exported to clients).
+    pub xwayland: bool,
 }
 
 impl Default for GeneralConfig {
@@ -70,6 +72,7 @@ impl Default for GeneralConfig {
             repeat_delay: crate::state::KEY_REPEAT_DELAY_MS,
             repeat_rate: crate::state::KEY_REPEAT_RATE,
             startup: Vec::new(),
+            xwayland: true,
         }
     }
 }
@@ -402,9 +405,9 @@ pub fn compile_binds(config: &Config) -> Vec<Keybind> {
 
 /// Builds the [`std::process::Command`] for `command` and starts it detached from the
 /// compositor: its own process group, no stdio, the Wayland environment (`WAYLAND_DISPLAY` is
-/// exported by [`Skarn::new`], `XDG_SESSION_TYPE=wayland` is added, `DISPLAY` is removed
-/// because there is no X server) and the extra `env` pairs (the configured cursor theme and
-/// size, see [`cursor_env`]).
+/// exported by [`Skarn::new`], `DISPLAY` by [`crate::xwayland`] once XWayland is up,
+/// `XDG_SESSION_TYPE=wayland` is added) and the extra `env` pairs (the configured cursor
+/// theme and size, see [`cursor_env`]).
 ///
 /// A missing program is an `Err` (never a panic): with `process_group` and no `pre_exec`
 /// hook `std` uses `posix_spawn` and reports exec failures as an error. The returned
@@ -435,7 +438,6 @@ pub fn spawn_command<'a>(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .env("XDG_SESSION_TYPE", "wayland")
-        .env_remove("DISPLAY")
         .envs(env)
         .process_group(0);
     process.spawn()
@@ -540,6 +542,7 @@ impl Skarn {
         }
         self.backend.cursor = crate::cursor::Cursor::load_theme(wanted.0.as_deref(), wanted.1);
         self.cursor_selection = wanted;
+        self.update_xwayland_cursor();
         self.schedule_repaint_all();
     }
 
@@ -691,6 +694,8 @@ button_hover = "#ffffff40"
         assert_eq!(config.general.cursor_size, Some(32));
         assert_eq!(config.general.repeat_delay, 300);
         assert_eq!(config.general.startup.len(), 2);
+        assert!(config.general.xwayland, "xwayland is on unless the config turns it off");
+        assert!(!parse("[general]\nxwayland = false\n").unwrap().general.xwayland);
         let output = &config.outputs["DP-1"];
         assert_eq!(output.hdr, ColorMode::Auto);
         assert_eq!(output.sdr_white, 203.0);

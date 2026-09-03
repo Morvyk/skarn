@@ -16,6 +16,7 @@ smithay = { version = "0.7.0", default-features = false, features = [
     "backend_vulkan",
     "desktop",
     "wayland_frontend",
+    "xwayland",
 ] }
 ash = "0.38"
 bitflags = "2"

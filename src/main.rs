@@ -15,6 +15,8 @@ mod input;
 mod render;
 mod shell;
 mod state;
+mod window;
+mod xwayland;
 
 use std::{path::PathBuf, process::ExitCode};
 
@@ -162,6 +164,7 @@ fn main() -> ExitCode {
                 Ok(cfg) => {
                     let binds = config::compile_binds(&cfg);
                     eprintln!("{}: OK ({} output entries, {} bindings)", path.display(), cfg.outputs.len(), binds.len());
+                    eprintln!("  general: xwayland={}", cfg.general.xwayland);
                     let deco = &cfg.decorations;
                     eprintln!(
                         "  decorations: titlebar_height={} border_width={} corner_radius={} font={:?} font_size={} bold={} icon_theme={:?}",

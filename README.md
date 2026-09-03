@@ -17,8 +17,9 @@ Design priorities, in order:
    change and is cached as a texture; every frame is composed on the GPU.
 
 Current state: the Vulkan renderer, direct scanout on primary/overlay/cursor planes, keyboard and
-pointer through Smithay, xdg-shell windows with server-side decorations (titlebar with icon, title
-and minimize/maximize/close buttons, resize borders, minimize, `xdg_toplevel_icon_v1`), HDR output
+pointer through Smithay, xdg-shell and XWayland windows with server-side decorations (titlebar with
+icon, title and minimize/maximize/close buttons, resize borders, rounded corners, minimize,
+`xdg_toplevel_icon_v1`), HDR output
 modes (FP16 PQ swapchain, `Colorspace`/`HDR_OUTPUT_METADATA`, `hdr = "auto"`),
 `wp_color_management_v1`, a live-reloaded config file (outputs, HDR, key bindings, decorations,
 cursor, keyboard) and logging to stderr, journald and a rotated file. See `docs/ARCHITECTURE.md`
@@ -116,7 +117,28 @@ antialiased edge; the border keeps its thickness around the curve.
   when it changes and cached; long titles are shortened with an ellipsis. Colours, sizes, the
   font and the icon theme are in `[decorations]` and reload live.
 
-Clients asking for client-side decorations are told to use server-side ones.
+Windows that draw their own decorations keep them. A window is only given a Skarn titlebar when
+its client asks for server-side decorations, which is what `xdg-decoration` means by "if
+compositor and client do not negotiate, clients continue to self-decorate": GTK and Electron
+windows keep their header bars instead of getting a second titlebar, and their own buttons and
+title drag work through the compositor's move, resize, maximize and close paths. X11 windows
+follow their Motif hints the same way.
+
+## X11 applications (XWayland)
+
+`[general] xwayland` (on by default) starts XWayland, and X11 windows then behave exactly like
+Wayland ones: the same titlebar and border, the same buttons, the same key bindings, the same
+move, resize, maximize, fullscreen and minimize paths. Menus and tooltips (override-redirect
+windows) are left to place themselves and are never decorated or focused. The clipboard is
+bridged both ways, so copy and paste works between X11 and Wayland clients. `DISPLAY` is
+exported to everything Skarn spawns once the server is up.
+
+X11 has no per-window scale factor, so Skarn runs XWayland at the scale of the first output and
+tells X clients about it as a DPI: a scale of 1.5 becomes 144 dpi (96 × 1.5), published through
+XSETTINGS, which GTK, Qt and Chromium read. The client draws 1.5× larger in pixels and the
+compositor maps those pixels straight onto output pixels, so X11 windows are as sharp as native
+ones and the same size as a Wayland window asking for the same logical size. Change `scale` and
+save: the DPI follows and the X windows are reconfigured.
 
 ## Configuration
 
@@ -135,7 +157,7 @@ The tables, briefly (see the example file for details):
 
 | Table | Keys |
 |-------|------|
-| `[general]` | `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `startup` (commands run once through `sh -c`) |
+| `[general]` | `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `xwayland` (true), `startup` (commands run once through `sh -c`) |
 | `[outputs."DP-1"]` (or `"*"` for defaults) | `enabled`, `mode` (`"3840x2160@144"`, `"max"`), `position`, `scale` (`1.5`), `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` (`"off"`/`"on"`/`"auto"`) |
 | `[binds]` | `"Chord" = action` entries, see below |
 | `[decorations]` | `titlebar_height` (30), `border_width` (4), `corner_radius` (10), `font`, `font_size` (13), `bold`, `icon_theme`, `active_background`, `active_text`, `inactive_background`, `inactive_text`, `active_border`, `inactive_border`, `button_hover`, `close_hover` (`"#rrggbb[aa]"`) |
@@ -240,6 +262,8 @@ src/config/          config file, key binding parsing, process spawning, inotify
 src/cursor.rs        Xcursor loading (arrow and resize shapes), fallback arrow
 src/decor/           titlebars and borders: layout, hit testing, text (cosmic-text), icons
                      (xdg-toplevel-icon, .desktop files, icon themes, PNG/SVG), button glyphs
+src/window.rs        the one place that knows whether a window is xdg-shell or X11
+src/xwayland.rs      XWayland: the X11 window manager, DPI/scale, clipboard bridging
 src/backend/         libseat session, udev, DRM devices, outputs, frame scheduling, dma-buf feedback
 src/render/          Vulkan renderer (Smithay renderer traits), shaders live in shaders/
 docs/ARCHITECTURE.md Design contract between the modules
@@ -248,11 +272,11 @@ docs/apimaps/        Verified Smithay 0.7 API notes
 
 ## Roadmap
 
-Done: the Vulkan renderer with direct scanout, xdg-shell, HDR (FP16/10-bit swapchains,
+Done: the Vulkan renderer with direct scanout, xdg-shell, XWayland, HDR (FP16/10-bit swapchains,
 `Colorspace`/`HDR_OUTPUT_METADATA`, `hdr = "auto"`), `wp_color_management_v1`, the live-reloaded
 config and logging, server-side decorations (titlebar, buttons, borders, rounded corners,
 minimize, `xdg_toplevel_icon_v1`), fractional scaling, `wp_cursor_shape_v1`, pointer
-constraints, variable refresh rate.
+constraints, variable refresh rate, client-side decoration support.
 
 Remaining: blur, per-window transparency rules, a window switcher, keyboard-driven window
 placement, linear-light compositing (blending currently happens in the encoded space), multi-GPU.

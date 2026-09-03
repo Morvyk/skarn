@@ -482,12 +482,13 @@ fn decoration_frame(
     space: &Space<Window>,
     window: &Window,
 ) -> Option<(Rectangle<i32, Logical>, crate::decor::FrameLayout)> {
-    use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
-    let states = window.toplevel()?.current_state().states;
-    if states.contains(State::Fullscreen) || window.geometry().size.is_empty() {
+    if !crate::window::wants_decorations(window)
+        || crate::window::is_fullscreen(window)
+        || window.geometry().size.is_empty()
+    {
         return None;
     }
     let client = space.element_geometry(window)?;
-    let layout = crate::decor::FrameLayout::new(decorations.config(), client.size, states.contains(State::Maximized));
+    let layout = crate::decor::FrameLayout::new(decorations.config(), client.size, crate::window::is_maximized(window));
     Some((Rectangle::new(client.loc - layout.client.loc, layout.size), layout))
 }
