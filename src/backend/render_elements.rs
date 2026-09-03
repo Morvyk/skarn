@@ -37,7 +37,7 @@ use smithay::{
     input::pointer::{CursorImageStatus, CursorImageSurfaceData},
     output::Output,
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{Buffer as BufferCoords, Logical, Physical, Point, Rectangle, Scale, Transform},
+    utils::{Buffer as BufferCoords, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
     wayland::{compositor::with_states, seat::WaylandFocus},
 };
 use tracing::warn;
@@ -273,10 +273,17 @@ pub fn pointer_elements(
     match cursor_status {
         CursorImageStatus::Hidden => Vec::new(),
         CursorImageStatus::Named(_) => {
-            let position = (location - frame.hotspot.to_f64())
-                .to_physical(scale)
-                .to_i32_round::<i32>();
-            encoded_cursor_element(renderer, cursor_buffer, position, output_color)
+            // The image was picked for this scale (`Cursor::icon`), so it is drawn 1:1 in
+            // physical pixels: the hotspot is in image pixels, and `src`/`size` map the whole
+            // texture to its physical size (rounded to whole logical pixels at fractional
+            // scales).
+            let position = location.to_physical(scale) - frame.hotspot.to_f64().to_physical(Scale::from(1.0));
+            let px = Size::<i32, BufferCoords>::from((frame.width as i32, frame.height as i32));
+            let logical = Size::<i32, Logical>::from((
+                (frame.width as f64 / scale.x).round().max(1.0) as i32,
+                (frame.height as f64 / scale.y).round().max(1.0) as i32,
+            ));
+            encoded_cursor_element(renderer, cursor_buffer, position.to_i32_round(), Some((px, logical)), output_color)
         }
         CursorImageStatus::Surface(surface) => {
             let hotspot = with_states(surface, |states| {
@@ -290,7 +297,7 @@ pub fn pointer_elements(
                 .to_physical(scale)
                 .to_i32_round::<i32>();
             match client_cursor {
-                Some(converted) => encoded_cursor_element(renderer, converted, position, output_color),
+                Some(converted) => encoded_cursor_element(renderer, converted, position, None, output_color),
                 None => surface_tree_elements(renderer, surface, position, scale, Kind::Cursor, output_color),
             }
         }
@@ -298,13 +305,20 @@ pub fn pointer_elements(
 }
 
 /// A [`Kind::Cursor`] element for a memory buffer already in the output's encoding.
+/// `mapping` = (texture size in pixels, logical size to draw it at) for buffers whose own
+/// scale is not the output's; `None` draws the buffer at its own scale.
 fn encoded_cursor_element(
     renderer: &mut VulkanRenderer,
     buffer: &MemoryRenderBuffer,
     position: Point<i32, Physical>,
+    mapping: Option<(Size<i32, BufferCoords>, Size<i32, Logical>)>,
     output_color: &OutputColorState,
 ) -> Vec<SkarnRenderElement> {
-    match MemoryRenderBufferRenderElement::from_buffer(renderer, position.to_f64(), buffer, None, None, None, Kind::Cursor) {
+    let (src, size) = match mapping {
+        Some((px, logical)) => (Some(Rectangle::from_size(px.to_f64().to_logical(1.0, Transform::Normal))), Some(logical)),
+        None => (None, None),
+    };
+    match MemoryRenderBufferRenderElement::from_buffer(renderer, position.to_f64(), buffer, None, src, size, Kind::Cursor) {
         Ok(element) => vec![SkarnRenderElement::Texture(ColorManaged::passthrough(element, output_color))],
         Err(err) => {
             warn!("failed to import the pointer image: {err}");

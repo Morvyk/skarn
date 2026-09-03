@@ -514,6 +514,12 @@ impl Skarn {
     /// pointer at `location` is inside its region; Smithay deactivates it again when the
     /// focus leaves the surface.
     pub fn activate_pointer_constraint(&mut self, surface: &WlSurface, location: Point<f64, Logical>) {
+        // Only the surface holding the pointer focus may be constrained: during a grab that
+        // cleared the focus (window move, drag and drop) the surface under the pointer is
+        // not focused and must not be told it is locked.
+        if self.pointer.current_focus().as_ref() != Some(surface) {
+            return;
+        }
         let Some(origin) = self.pointer_surface_origin(surface) else {
             return;
         };
@@ -884,7 +890,8 @@ impl CompositorHandler for Skarn {
 
         self.popups.commit(surface);
 
-        if matches!(&self.cursor_status, CursorImageStatus::Surface(cursor) if cursor == surface) {
+        // The client's cursor surface, whether or not a decoration override shows right now.
+        if matches!(&self.client_cursor, CursorImageStatus::Surface(cursor) if cursor == surface) {
             with_states(surface, |states| {
                 let attributes = states
                     .data_map
@@ -1017,7 +1024,7 @@ impl DataDeviceHandler for Skarn {
 
 impl ClientDndGrabHandler for Skarn {
     fn started(&mut self, _source: Option<WlDataSource>, icon: Option<WlSurface>, _seat: Seat<Self>) {
-        let offset = if let CursorImageStatus::Surface(ref surface) = self.cursor_status {
+        let offset = if let CursorImageStatus::Surface(ref surface) = self.client_cursor {
             with_states(surface, |states| {
                 states
                     .data_map
@@ -1074,6 +1081,21 @@ impl PointerConstraintsHandler for Skarn {
         }
         if let Some(origin) = self.pointer_surface_origin(surface) {
             let target = self.clamp_to_outputs(origin + location);
+            // A hint outside the surface (a game's bug, or exactly on the far edge) would
+            // make the next motion leave the surface and break the lock: ignore it.
+            let on_surface = matches!(
+                self.pointer_target(target),
+                Some(crate::decor::PointerTarget::Surface(under, _)) if under == *surface
+            );
+            let in_region = with_pointer_constraint(surface, pointer, |constraint| {
+                constraint
+                    .and_then(|constraint| constraint.region().map(|region| region.contains((target - origin).to_i32_round::<i32>())))
+                    .unwrap_or(true)
+            });
+            if !on_surface || !in_region {
+                debug!("ignoring a cursor position hint outside the locked surface");
+                return;
+            }
             pointer.set_location(target);
             self.schedule_repaint_all();
         }

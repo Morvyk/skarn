@@ -240,11 +240,14 @@ impl Skarn {
         // Pointer constraints (games): a locked pointer never moves (the client only gets
         // the relative motion above); a confined one stays inside its region, sliding along
         // the edge when the motion would leave it.
-        if let Some(constraint) = self.active_pointer_constraint() {
-            if constraint.locked {
-                pointer.frame(self);
-                return;
-            }
+        let constraint = self.active_pointer_constraint();
+        if constraint.as_ref().map(|constraint| constraint.locked).unwrap_or(false) {
+            pointer.frame(self);
+            return;
+        }
+        let wanted = self.clamp_to_outputs(old_location + event.delta());
+        location = wanted;
+        if let Some(constraint) = constraint {
             let (surface, origin, region) = (constraint.surface, constraint.origin, constraint.region);
             let inside = |state: &Skarn, point: Point<f64, Logical>| -> bool {
                 state
@@ -256,19 +259,14 @@ impl Skarn {
                         .map(|region| region.contains((point - origin).to_i32_round::<i32>()))
                         .unwrap_or(true)
             };
-            let wanted = self.clamp_to_outputs(old_location + event.delta());
-            location = [
-                wanted,
-                (wanted.x, old_location.y).into(),
-                (old_location.x, wanted.y).into(),
-                old_location,
-            ]
-            .into_iter()
-            .find(|candidate| inside(self, *candidate))
-            .unwrap_or(old_location);
-        } else {
-            location += event.delta();
-            location = self.clamp_to_outputs(location);
+            // A pointer that is already outside the region (the client shrank it) is not
+            // held: the motion goes through and the focus change unconfines it.
+            if inside(self, old_location) {
+                location = [wanted, (wanted.x, old_location.y).into(), (old_location.x, wanted.y).into()]
+                    .into_iter()
+                    .find(|candidate| inside(self, *candidate))
+                    .unwrap_or(old_location);
+            }
         }
         let under = self.surface_under(location);
         let over_surface = under.is_some();
