@@ -109,7 +109,8 @@ antialiased edge; the border keeps its thickness around the curve.
   Bring them back with `cycle-window` or `restore-window`; `cycle-window` also walks through the
   visible windows in least-recently-used order, like Alt+Tab without a switcher.
 * The icon comes from `xdg_toplevel_icon_v1` (a themed name, or pixel buffers the client
-  provides), else from the `Icon=` of the `.desktop` file matching the window's app id (looked
+  provides, copied out of the buffer as it arrives so a client that frees it early is not
+  disconnected), else from the `Icon=` of the `.desktop` file matching the window's app id (looked
   up by file name, `StartupWMClass` and the last segment of reverse-DNS ids), resolved through
   the icon theme (`[decorations] icon_theme`, the GNOME setting or `hicolor`); PNG and SVG icons
   are supported.

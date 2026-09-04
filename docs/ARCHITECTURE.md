@@ -326,6 +326,13 @@ analytic stroke rasteriser in `decor/buttons.rs`. The GPU scales icons and glyph
 slots, so one texture per source serves every size. All decoration elements are tagged sRGB
 SDR through `ColorManaged`, so HDR outputs convert them exactly like SDR windows.
 
+`xdg_toplevel_icon_v1` is implemented in tree (`decor/toplevel_icon.rs`) rather than taken from
+Smithay. Smithay's version watches every icon buffer and raises the protocol error the standard
+allows when a client destroys one before the icon object, which disconnects Chromium and
+everything built on it the moment it sets a window icon. Skarn copies the pixels in `add_buffer`
+and never looks at the client's buffer again, so the rule has nothing left to enforce; the
+`invalid_buffer` and `immutable` errors the protocol requires are still raised.
+
 Input: `Skarn::decoration_under` walks the stack front to back, letting a client surface (or
 popup) above win over a frame below. Motion updates `decoration_hover` (button highlight,
 resize cursor from the Xcursor theme via `cursor.rs`), a left press focuses the window and

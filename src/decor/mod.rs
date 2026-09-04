@@ -48,6 +48,7 @@ pub mod buttons;
 pub mod icons;
 pub mod image;
 pub mod text;
+pub mod toplevel_icon;
 
 use std::{
     cell::RefCell,
@@ -71,11 +72,7 @@ use smithay::{
     desktop::Window,
     reexports::wayland_server::protocol::wl_buffer::WlBuffer,
     utils::{Logical, Physical, Point, Rectangle, Scale, Size},
-    wayland::{
-        compositor::with_states,
-        shm::{with_buffer_contents, BufferData},
-        xdg_toplevel_icon::ToplevelIconCachedState,
-    },
+    wayland::shm::{with_buffer_contents, BufferData},
 };
 use tracing::{debug, info, warn};
 
@@ -1017,21 +1014,13 @@ impl Skarn {
         if !dirty {
             return;
         }
-        let (name, buffers) = match window.toplevel() {
-            Some(toplevel) => with_states(toplevel.wl_surface(), |states| {
-            let mut guard = states.cached_state.get::<ToplevelIconCachedState>();
-            let current = guard.current();
-            let name = current.icon_name().map(str::to_owned);
-            let buffers: Vec<(u32, Arc<Image>)> = current
-                .buffers()
-                .iter()
-                .filter_map(|(buffer, _scale)| {
-                    let image = image_from_shm(buffer)?;
-                    Some((image.width, Arc::new(image)))
-                })
-                .collect();
-                (name, buffers)
-            }),
+        // The pixels were copied when the client added them (see `decor::toplevel_icon`),
+        // so this only picks up the icon the last commit made current.
+        let icon = window
+            .toplevel()
+            .and_then(|toplevel| toplevel_icon::icon_of(toplevel.wl_surface()));
+        let (name, buffers) = match icon {
+            Some(icon) => (icon.name.clone(), icon.images()),
             None => (None, Vec::new()),
         };
         let app_id = crate::window::app_id(window);

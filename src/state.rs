@@ -44,6 +44,7 @@ use smithay::{
     output::Output,
     reexports::{
         calloop::{generic::Generic, EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction},
+        wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1,
         wayland_server::{
             backend::{ClientData, ClientId, DisconnectReason},
             protocol::{wl_buffer::WlBuffer, wl_data_source::WlDataSource, wl_surface::WlSurface},
@@ -79,7 +80,6 @@ use smithay::{
         shm::{ShmHandler, ShmState},
         socket::ListeningSocketSource,
         viewporter::ViewporterState,
-        xdg_toplevel_icon::{XdgToplevelIconHandler, XdgToplevelIconManager},
         xwayland_shell::XWaylandShellState,
     },
 };
@@ -363,8 +363,6 @@ pub struct Skarn {
     pub children: Vec<std::process::Child>,
     /// `wp_color_manager_v1` state.
     pub color_management: ColorManagementState,
-    /// `xdg_toplevel_icon_manager_v1` global.
-    pub toplevel_icon_manager: XdgToplevelIconManager,
     /// Window decoration resources (fonts, icons, config).
     pub decorations: Decorations,
     /// Minimized windows: unmapped from the space with the location they return to.
@@ -492,12 +490,9 @@ impl Skarn {
 
         let color_management = ColorManagementState::new::<Skarn>(&dh);
         let xwayland_shell_state = XWaylandShellState::new::<Skarn>(&dh);
-        let mut toplevel_icon_manager = XdgToplevelIconManager::new::<Skarn>(&dh);
-        // The sizes clients are asked to provide: the titlebar icon slot at scale 1 and 2 for
-        // common titlebar heights, plus the usual theme sizes.
-        for size in [16, 22, 24, 32, 48, 64] {
-            toplevel_icon_manager.add_icon_size(size);
-        }
+        // `xdg_toplevel_icon_v1` is implemented in tree (see `decor::toplevel_icon`), so a
+        // client that frees an icon buffer early is not disconnected for it.
+        dh.create_global::<Skarn, XdgToplevelIconManagerV1, _>(1, ());
         let decorations = Decorations::new(&config.decorations);
 
         Ok(Skarn {
@@ -541,7 +536,6 @@ impl Skarn {
             cursor_selection: (None, None),
             children: Vec::new(),
             color_management,
-            toplevel_icon_manager,
             decorations,
             minimized: Vec::new(),
             last_titlebar_click: None,
@@ -1276,16 +1270,6 @@ impl FractionalScaleHandler for Skarn {
     }
 }
 delegate_fractional_scale!(Skarn);
-
-impl XdgToplevelIconHandler for Skarn {
-    fn set_icon(&mut self, _toplevel: smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel, wl_surface: WlSurface) {
-        // The icon becomes current with the next commit; `handle_commit` reads it then.
-        if let Some(window) = self.window_for_surface(&wl_surface) {
-            crate::decor::with_decoration(&window, |deco| deco.icon_dirty = true);
-        }
-    }
-}
-smithay::delegate_xdg_toplevel_icon!(Skarn);
 
 impl ColorManagementHandler for Skarn {
     fn color_management_state(&mut self) -> &mut ColorManagementState {
