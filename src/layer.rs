@@ -70,11 +70,23 @@ impl Skarn {
         Some(work_area(geometry, layer_map_for_output(output).non_exclusive_zone()))
     }
 
-    /// The output whose layer map holds `surface`, with the surface itself.
+    /// The output whose layer map holds `surface`, with the surface itself. Matches the layer
+    /// surfaces' own trees and their popups.
     pub fn layer_for_surface(&self, surface: &WlSurface) -> Option<(Output, LayerSurface)> {
+        self.layer_for_surface_type(surface, WindowSurfaceType::ALL)
+    }
+
+    /// As [`Skarn::layer_for_surface`], for one kind of surface: `TOPLEVEL` matches a layer
+    /// surface and its subsurfaces but not its popups, which are ordinary xdg popups and are
+    /// configured through [`crate::shell::handle_commit`] like any other.
+    pub fn layer_for_surface_type(
+        &self,
+        surface: &WlSurface,
+        surface_type: WindowSurfaceType,
+    ) -> Option<(Output, LayerSurface)> {
         self.space.outputs().find_map(|output| {
             let map = layer_map_for_output(output);
-            let layer = map.layer_for_surface(surface, WindowSurfaceType::ALL)?;
+            let layer = map.layer_for_surface(surface, surface_type)?;
             Some((output.clone(), layer.clone()))
         })
     }
@@ -236,7 +248,9 @@ delegate_layer_shell!(Skarn);
 /// Handles a commit on a layer surface: sends the initial configure, re-runs the layout and
 /// hands over the keyboard when the surface asks for it. Returns whether `surface` was one.
 pub fn handle_commit(state: &mut Skarn, surface: &WlSurface) -> bool {
-    let Some((output, layer)) = state.layer_for_surface(surface) else {
+    // Popups of a layer surface are left to the xdg-shell path: they need their own initial
+    // configure, and swallowing their commit here would leave them waiting for it forever.
+    let Some((output, layer)) = state.layer_for_surface_type(surface, WindowSurfaceType::TOPLEVEL) else {
         return false;
     };
     let initial_configure_sent = smithay::wayland::compositor::with_states(surface, |states| {

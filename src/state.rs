@@ -690,6 +690,21 @@ impl Skarn {
     }
 
     /// Moves the keyboard focus to the topmost remaining window (or clears it).
+    /// Gives the keyboard back to the topmost window when whatever held it is gone (a client
+    /// that crashed with the focus, a layer surface whose output was unplugged). Called once
+    /// per loop turn, next to the space and layer-map cleanups.
+    pub fn refresh_focus(&mut self) {
+        let dead = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus())
+            .map(|focus| !focus.alive())
+            .unwrap_or(false);
+        if dead {
+            self.refocus_topmost(smithay::utils::SERIAL_COUNTER.next_serial());
+        }
+    }
+
     pub fn refocus_topmost(&mut self, serial: Serial) {
         // A launcher or lock screen holding the keyboard keeps it: it is above the windows
         // and asked for exclusive interactivity.
