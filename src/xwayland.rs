@@ -188,7 +188,18 @@ impl Skarn {
             display: None,
             scale: 1.0,
         });
-        debug!("xwayland starting");
+        // The scale has to be on the client before XWayland connects. Every output sends its
+        // logical size when the client binds `zxdg_output_v1`, converted with whatever scale
+        // the client had at that moment, and XWayland turns that size into the X screen and
+        // the modes X clients can pick: a scale applied later would leave X at the logical
+        // size (a 4K output at 1.5 would offer 2560x1440 as its largest mode). It is applied
+        // again in `xwayland_ready`, which is the first moment XSETTINGS can carry the DPI.
+        let scale = self.xwayland_scale();
+        let cursor = self.xwayland_cursor();
+        if let Some(state) = self.xwayland.as_mut() {
+            state.apply_scale(scale, cursor);
+        }
+        debug!(scale, "xwayland starting");
     }
 
     /// Starts the X11 window manager once XWayland is listening.
@@ -232,6 +243,12 @@ impl Skarn {
             return;
         }
         state.apply_scale(scale, cursor);
+        // An output's logical size is per client (X clients count in pixels), and it is only
+        // re-sent when the output's state changes, so ask every output to send it again;
+        // otherwise XWayland keeps the screen size it was given at bind time.
+        for output in self.space.outputs().cloned().collect::<Vec<_>>() {
+            output.change_current_state(None, None, None, None);
+        }
         self.update_xwayland_primary_output();
         let windows: Vec<Window> = self
             .space

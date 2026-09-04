@@ -357,7 +357,11 @@ selection callbacks.
 
 Scaling uses Smithay's client scale: `CompositorClientState::set_client_scale(s)` makes the
 XWayland client's pixels count as `1/s` logical units, so `X11Surface::configure` sends pixel
-sizes of `logical * s` and the surface's buffer maps 1:1 onto output pixels. The matching DPI
+sizes of `logical * s` and the surface's buffer maps 1:1 onto output pixels. The scale is set on
+the client the moment it is created, before XWayland connects: an output sends its logical size
+when the client binds `zxdg_output_v1`, converted with the scale the client had then, and that
+size becomes the X screen and the largest mode X clients (games) can pick. A later change
+re-sends it by asking every output for its state again. The matching DPI
 (`96 * s`) is published through XSETTINGS, which is how GTK and Qt learn to draw larger. Both
 are re-applied when the configuration changes the scale.
 
