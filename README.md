@@ -63,7 +63,10 @@ Clients started from another console can connect with that `WAYLAND_DISPLAY` and
 `XDG_RUNTIME_DIR`.
 
 Pointer: click focuses and raises a window; wheel, finger and continuous scroll are forwarded with
-v120 information. Cursor images come from the Xcursor theme (`[general] cursor_theme`/`cursor_size`
+v120 information. `[input] accel_profile` picks libinput's acceleration (`"adaptive"`, its default,
+or `"flat"` for raw 1:1 motion) and `accel_speed` the speed within it (-1 to 1, 0 being the
+device's own rate); both apply to every pointing device, including one plugged in later, and are
+re-applied on reload. Cursor images come from the Xcursor theme (`[general] cursor_theme`/`cursor_size`
 in the config, else `XCURSOR_THEME`/`XCURSOR_SIZE`) or a built-in arrow, and go to the hardware
 cursor plane.
 
@@ -162,6 +165,7 @@ The tables, briefly (see the example file for details):
 |-------|------|
 | `[general]` | `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `xwayland` (true), `startup` (commands run once through `sh -c`) |
 | `[outputs."DP-1"]` (or `"*"` for defaults) | `enabled`, `mode` (`"3840x2160@144"`, `"max"`), `position`, `scale` (`1.5`), `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` (`"off"`/`"on"`/`"auto"`) |
+| `[input]` | `accel_profile` (`"adaptive"`/`"flat"`), `accel_speed` (-1 to 1, 0) |
 | `[binds]` | `"Chord" = action` entries, see below |
 | `[decorations]` | `titlebar_height` (30), `border_width` (4), `corner_radius` (10), `font`, `font_size` (13), `bold`, `icon_theme`, `active_background`, `active_text`, `inactive_background`, `inactive_text`, `active_border`, `inactive_border`, `button_hover`, `close_hover` (`"#rrggbb[aa]"`) |
 

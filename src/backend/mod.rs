@@ -106,6 +106,8 @@ pub struct Backend {
     pub cursor: Cursor,
     /// Keyboard devices, for LED updates.
     pub keyboards: Vec<smithay::reexports::input::Device>,
+    /// Pointing devices, so `[input]` can be re-applied when the config is reloaded.
+    pub pointers: Vec<smithay::reexports::input::Device>,
     /// Environment switches.
     pub options: Options,
 }
@@ -228,6 +230,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         devices: HashMap::new(),
         cursor: Cursor::load_theme(cursor_selection.0.as_deref(), cursor_selection.1),
         keyboards: Vec::new(),
+        pointers: Vec::new(),
         options,
     };
 
@@ -331,10 +334,15 @@ fn init_udev(
                         }
                         state.backend.keyboards.push(device.clone());
                     }
+                    if device.has_capability(DeviceCapability::Pointer.into()) {
+                        crate::config::apply_device_config(device, &state.config.input);
+                        state.backend.pointers.push(device.clone());
+                    }
                 }
                 InputEvent::DeviceRemoved { device } => {
                     info!(name = device.name(), "input device removed");
                     state.backend.keyboards.retain(|keyboard| keyboard != device);
+                    state.backend.pointers.retain(|pointer| pointer != device);
                 }
                 _ => {}
             }

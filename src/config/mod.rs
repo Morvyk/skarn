@@ -25,8 +25,11 @@ use std::{
 };
 
 use serde::Deserialize;
-use smithay::input::keyboard::{xkb, Keysym, ModifiersState};
-use tracing::{error, info, warn};
+use smithay::{
+    input::keyboard::{xkb, Keysym, ModifiersState},
+    reexports::input::{AccelProfile, Device as InputDevice},
+};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     color::{ColorMode, SdrTransfer},
@@ -44,6 +47,89 @@ pub struct Config {
     pub binds: BTreeMap<String, Action>,
     /// Titlebar and border appearance.
     pub decorations: crate::decor::DecorationsConfig,
+    /// Pointer behaviour.
+    pub input: InputConfig,
+}
+
+/// `[input]`: how libinput treats pointing devices.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct InputConfig {
+    /// Pointer acceleration profile.
+    pub accel_profile: PointerAccel,
+    /// Pointer speed from -1 (slowest) to 1 (fastest); 0 is the device's own rate, which
+    /// with the flat profile means one device unit gives one pixel of motion.
+    pub accel_speed: f64,
+}
+
+/// Pointer acceleration profile (`[input] accel_profile`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub enum PointerAccel {
+    /// libinput's default: the pointer travels further the faster the device is moved, so
+    /// the same hand movement crosses more of the screen when made quickly.
+    #[default]
+    #[serde(rename = "adaptive", alias = "default")]
+    Adaptive,
+    /// No acceleration: pointer motion follows the device exactly, which with
+    /// `accel_speed = 0` is 1:1. What games and drawing applications expect.
+    #[serde(rename = "flat", alias = "none", alias = "linear", alias = "raw")]
+    Flat,
+}
+
+impl PointerAccel {
+    /// The libinput profile.
+    pub fn profile(&self) -> AccelProfile {
+        match self {
+            PointerAccel::Adaptive => AccelProfile::Adaptive,
+            PointerAccel::Flat => AccelProfile::Flat,
+        }
+    }
+
+    /// The config spelling, for the log.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PointerAccel::Adaptive => "adaptive",
+            PointerAccel::Flat => "flat",
+        }
+    }
+}
+
+impl InputConfig {
+    /// The speed clamped to the range libinput accepts; anything outside it (or a NaN from a
+    /// malformed file) is rejected by `config_accel_set_speed`.
+    pub fn speed(&self) -> f64 {
+        if self.accel_speed.is_finite() {
+            self.accel_speed.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Applies `[input]` to one libinput device.
+///
+/// Devices without a configurable acceleration (a touchscreen, a tablet with absolute
+/// coordinates) are left alone, and so is a profile the device does not offer: libinput would
+/// only return an error, and the device keeps working with its default.
+pub fn apply_device_config(device: &mut InputDevice, config: &InputConfig) {
+    if !device.config_accel_is_available() {
+        return;
+    }
+    let profile = config.accel_profile.profile();
+    if device.config_accel_profiles().contains(&profile) {
+        if let Err(err) = device.config_accel_set_profile(profile) {
+            warn!(device = device.name(), "cannot set the pointer acceleration profile: {err:?}");
+        }
+    } else {
+        debug!(
+            device = device.name(),
+            profile = config.accel_profile.as_str(),
+            "the device has no such acceleration profile"
+        );
+    }
+    if let Err(err) = device.config_accel_set_speed(config.speed()) {
+        warn!(device = device.name(), "cannot set the pointer speed: {err:?}");
+    }
 }
 
 /// `[general]`.
@@ -542,6 +628,21 @@ impl Skarn {
         }
 
         self.apply_cursor_config(general);
+        self.apply_pointer_config(&config.input);
+    }
+
+    /// Applies `[input]` to every pointing device currently attached (a device plugged in
+    /// later is configured when it appears, see `crate::backend`).
+    pub fn apply_pointer_config(&mut self, config: &InputConfig) {
+        for device in self.backend.pointers.iter_mut() {
+            apply_device_config(device, config);
+        }
+        info!(
+            profile = config.accel_profile.as_str(),
+            speed = config.speed(),
+            devices = self.backend.pointers.len(),
+            "pointer acceleration applied"
+        );
     }
 
     /// Reloads the cursor when the configured theme or size differs from the loaded one
@@ -591,6 +692,29 @@ mod tests {
 
     fn exit() -> Action {
         Action::Named(NamedAction::Exit)
+    }
+
+    #[test]
+    fn pointer_acceleration_parses_and_is_bounded() {
+        let config = parse("[input]\naccel_profile = \"flat\"\naccel_speed = 0.0\n").unwrap();
+        assert_eq!(config.input.accel_profile, PointerAccel::Flat);
+        assert_eq!(config.input.accel_profile.profile(), AccelProfile::Flat);
+        assert_eq!(config.input.speed(), 0.0);
+
+        // The default is libinput's own behaviour, so a config without [input] changes nothing.
+        let default = Config::default();
+        assert_eq!(default.input.accel_profile, PointerAccel::Adaptive);
+        assert_eq!(default.input.speed(), 0.0);
+        assert_eq!(parse("").unwrap().input, default.input);
+
+        // libinput only takes -1..=1, and a malformed speed must not reach it.
+        assert_eq!(parse("[input]\naccel_speed = 4.0\n").unwrap().input.speed(), 1.0);
+        assert_eq!(parse("[input]\naccel_speed = -9.5\n").unwrap().input.speed(), -1.0);
+        assert_eq!(parse("[input]\naccel_speed = nan\n").unwrap().input.speed(), 0.0);
+
+        assert_eq!(parse("[input]\naccel_profile = \"linear\"\n").unwrap().input.accel_profile, PointerAccel::Flat);
+        assert!(parse("[input]\naccel_profile = \"turbo\"\n").is_err());
+        assert!(parse("[input]\nspeed = 1\n").is_err(), "unknown keys are rejected");
     }
 
     #[test]

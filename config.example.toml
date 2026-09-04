@@ -38,6 +38,26 @@ startup = []
 
 
 # ---------------------------------------------------------------------------
+# [input]: pointing devices (mice, touchpads, trackballs). Applied to every
+# device that has a configurable acceleration, including ones plugged in later,
+# and re-applied on reload.
+# ---------------------------------------------------------------------------
+[input]
+
+# Pointer acceleration profile:
+#   "adaptive" (libinput's default) - the pointer travels further the faster the
+#              device is moved, so a quick flick crosses the screen;
+#   "flat"     - no acceleration at all: the pointer follows the device exactly.
+#              With accel_speed = 0 that is raw 1:1 motion, which is what games
+#              and drawing applications want.
+accel_profile = "adaptive"
+
+# Pointer speed, -1 (slowest) to 1 (fastest). 0 is the device's own rate, and is
+# the only value that leaves flat motion truly 1:1.
+accel_speed = 0.0
+
+
+# ---------------------------------------------------------------------------
 # [outputs."<name>"]: one table per output, keyed by the connector name (DP-1,
 # HDMI-A-1, ...). "*" holds the defaults for every output without its own table.
 # ---------------------------------------------------------------------------

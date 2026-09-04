@@ -405,7 +405,11 @@ the pointer while the lock is active so it is in the right place when the lock e
 
 ## Input
 
-`LibinputInputBackend` events are dispatched in `input.rs`:
+`LibinputInputBackend` events are dispatched in `input.rs`. Device configuration is applied where
+the devices appear (`backend::init_udev`): a pointing device is given `[input]` through
+`config::apply_device_config` as it is added and kept in `Backend::pointers`, so a reload can
+re-apply it (`Skarn::apply_pointer_config`). A device whose acceleration is not configurable, or
+which does not offer the requested profile, is left with its own defaults rather than errored at.
 
 * Keyboard: `keyboard.input(self, keycode, state, serial, time, |state, mods, handle| ...)`.
   The filter intercepts `Super+Shift+E` regardless of the case of the keysym:
