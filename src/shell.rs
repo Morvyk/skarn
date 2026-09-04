@@ -195,6 +195,28 @@ pub enum Interactive {
     Resize(Window),
 }
 
+/// Ends an interactive move or resize on the button release that finished it.
+///
+/// The grab is ended first, which restores the pointer focus, so that when the grab was
+/// started by the client itself (`xdg_toplevel.move`, `_NET_WM_MOVERESIZE`) the release can
+/// be forwarded to it: that client already received the press, and a press without a release
+/// leaves it (an X11 client in particular, through XWayland's button state) believing the
+/// button is still down, after which every click on it is read as another drag. A grab
+/// started from a titlebar or border of ours has no such client press to balance, so nothing
+/// is forwarded.
+fn end_grab(
+    grab: &mut dyn PointerGrab<Skarn>,
+    data: &mut Skarn,
+    handle: &mut PointerInnerHandle<'_, Skarn>,
+    event: &ButtonEvent,
+    notify_client: bool,
+) {
+    handle.unset_grab(grab, data, event.serial, event.time, true);
+    if notify_client {
+        handle.button(data, event);
+    }
+}
+
 /// Interactive move started by `xdg_toplevel.move` or a titlebar drag.
 pub struct MoveSurfaceGrab {
     start_data: PointerGrabStartData<Skarn>,
@@ -284,10 +306,12 @@ impl PointerGrab<Skarn> for MoveSurfaceGrab {
     }
 
     fn button(&mut self, data: &mut Skarn, handle: &mut PointerInnerHandle<'_, Skarn>, event: &ButtonEvent) {
-        handle.button(data, event);
-        if !handle.current_pressed().contains(&BTN_LEFT) {
-            handle.unset_grab(self, data, event.serial, event.time, true);
+        if handle.current_pressed().contains(&BTN_LEFT) {
+            handle.button(data, event);
+            return;
         }
+        let notify = self.start_data.focus.is_some();
+        end_grab(self, data, handle, event, notify);
     }
 
     fn axis(&mut self, data: &mut Skarn, handle: &mut PointerInnerHandle<'_, Skarn>, details: AxisFrame) {
@@ -442,11 +466,12 @@ impl PointerGrab<Skarn> for ResizeSurfaceGrab {
     }
 
     fn button(&mut self, data: &mut Skarn, handle: &mut PointerInnerHandle<'_, Skarn>, event: &ButtonEvent) {
-        handle.button(data, event);
         if handle.current_pressed().contains(&BTN_LEFT) {
+            handle.button(data, event);
             return;
         }
-        handle.unset_grab(self, data, event.serial, event.time, true);
+        let notify = self.start_data.focus.is_some();
+        end_grab(self, data, handle, event, notify);
 
         win::set_resizing(&self.window, false);
         win::set_size(&self.window, Some(self.last_window_size), data.space.element_bbox(&self.window));

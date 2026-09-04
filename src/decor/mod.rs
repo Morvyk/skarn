@@ -230,8 +230,9 @@ impl FrameLayout {
     /// Lays out a frame around a client area of `client_size`.
     ///
     /// `titlebar` is false for a window that draws its own decorations: it keeps the border,
-    /// which is what makes it resizable with the pointer, but gets no titlebar, no buttons
-    /// and square corners (its own rounding and shadow are already part of its surface).
+    /// which is what makes it resizable with the pointer, but gets no titlebar and no
+    /// buttons. Its frame is still rounded, so the border follows the same outline as every
+    /// other window instead of squaring off around a rounded client.
     pub fn new(
         config: &DecorationsConfig,
         client_size: Size<i32, Logical>,
@@ -247,7 +248,7 @@ impl FrameLayout {
         // A maximized window is square, like a fullscreen one: its edges are the screen's,
         // so there is nothing to round, and a square client area keeps its buffer eligible
         // for direct scanout.
-        let radius = if maximized || !titlebar {
+        let radius = if maximized {
             0
         } else {
             config.corner_radius.clamp(0, width.min(height) / 2)
@@ -315,10 +316,16 @@ impl FrameLayout {
         [r, r, 0.0, 0.0]
     }
 
-    /// Corner radii of the client area: square at the top, rounded at the bottom.
+    /// Corner radii of the client area: square where the titlebar meets it, rounded at the
+    /// bottom. A frame without a titlebar (a self-decorated window) is rounded all round,
+    /// so its client follows the same outline as the border.
     pub fn client_radii(&self) -> [f32; 4] {
         let r = self.inner_radius as f32;
-        [0.0, 0.0, r, r]
+        if self.titlebar_height > 0 {
+            [0.0, 0.0, r, r]
+        } else {
+            [r; 4]
+        }
     }
 
     /// The button at `point`, if any.
@@ -1140,9 +1147,11 @@ mod tests {
         assert_eq!(layout.titlebar_height, 0);
         assert_eq!(layout.size, Size::from((408, 308)));
         assert_eq!(layout.client, Rectangle::new((4, 4).into(), (400, 300).into()));
-        // Square: the client rounds its own corners and draws its own shadow.
-        assert_eq!(layout.radius, 0);
-        assert!(layout.corner_patches.is_none());
+        // Rounded like any other frame: the border curves around the client instead of
+        // squaring off around its rounded corners.
+        assert_eq!(layout.radius, cfg().corner_radius);
+        assert_eq!(layout.client_radii(), [layout.inner_radius as f32; 4]);
+        assert!(layout.corner_patches.is_some(), "the border wraps all four corners");
         assert!(layout.borders.is_some(), "the border is what makes it resizable");
         // The border resizes; there is no titlebar to drag and no buttons to press.
         assert_eq!(
