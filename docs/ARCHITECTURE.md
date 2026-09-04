@@ -403,6 +403,25 @@ then keeps a locked pointer in place or slides a confined one along its region/s
 Smithay deactivates constraints when the focus leaves the surface. Cursor position hints warp
 the pointer while the lock is active so it is in the right place when the lock ends.
 
+## Layer shell (src/layer.rs)
+
+`WlrLayerShellState` plus the `WlrLayerShellHandler` implementation. A new surface is mapped
+into the `LayerMap` of its output (Smithay keeps one per output in its user data), and
+`Skarn::arrange_layers` re-runs the layout and re-fits maximized windows whenever that map
+changes — on map, unmap, commit, and after an output's mode or scale changes.
+
+`Skarn::work_area` is the output geometry minus the exclusive zones, and is what
+`maximized_geometry` and `centre_window` use instead of the raw output rectangle. Rendering
+order comes from `layer::ABOVE` and `layer::BELOW`, which `output_elements` places around the
+window list; the fullscreen path adds only the overlay layer, and adds nothing when that layer
+is empty so the window keeps its plane. `Skarn::layer_target` puts the same order into
+`pointer_target`, and `KeyboardFocusTarget::Layer` carries the keyboard focus of an `exclusive`
+or clicked `on_demand` surface (`Skarn::refocus_layers`, which `refocus_topmost` defers to).
+
+Frame callbacks, dmabuf feedback, presentation feedback and the primary scanout output are sent
+for layer surfaces alongside the windows in `pre_repaint`/`post_repaint`: a bar whose frame
+callbacks are forgotten stops drawing after its first frame.
+
 ## Input
 
 `LibinputInputBackend` events are dispatched in `input.rs`. Device configuration is applied where

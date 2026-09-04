@@ -592,6 +592,12 @@ impl Skarn {
             for token in timers {
                 self.handle.remove(token);
             }
+            // The panels and wallpapers of an output that is going away are told to close,
+            // so their clients can put them somewhere else instead of waiting for a
+            // configure from a surface that no longer has anywhere to be.
+            for layer in smithay::desktop::layer_map_for_output(&output).layers() {
+                layer.layer_surface().send_close();
+            }
             self.space.unmap_output(&output);
         }
     }

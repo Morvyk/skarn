@@ -729,6 +729,11 @@ impl Skarn {
 
     /// Requests a repaint of the outputs showing `surface` (all outputs when unknown).
     pub fn schedule_repaint_for_surface(&mut self, surface: &WlSurface) {
+        // A layer surface belongs to exactly one output.
+        if let Some((output, _)) = self.layer_for_surface(surface) {
+            self.schedule_repaint_output(&output);
+            return;
+        }
         let outputs = self
             .window_for_surface_tree(surface)
             .map(|window| self.space.outputs_for_element(&window))

@@ -129,6 +129,20 @@ title drag work through the compositor's move, resize, maximize and close paths.
 follow their Motif hints the same way. They still get the border, rounded like every other
 window's, so they can be resized by dragging an edge; only the titlebar is left to the client.
 
+## Panels, launchers and wallpapers (layer shell)
+
+`zwlr_layer_shell_v1` surfaces are drawn around the windows: `overlay` (notifications, on-screen
+displays) above everything, `top` (panels, launchers) above the windows, `bottom` and
+`background` (docks, wallpapers) below them. What a panel reserves for itself with an exclusive
+zone is taken out of the *work area*: maximized windows fill what is left, and new windows are
+centred in it, so a bar is never covered. A fullscreen window covers every layer except the
+overlay, and while nothing is on that layer it still goes straight to the display's plane.
+
+Keyboard focus follows `keyboard_interactivity`: a surface asking for `exclusive` (a launcher,
+a lock screen) is given the keyboard while it is mapped and cannot lose it to a click
+elsewhere; `on_demand` takes it when clicked; `none` never receives keys. When the surface goes
+away the focus returns to the topmost window.
+
 ## X11 applications (XWayland)
 
 `[general] xwayland` (on by default) starts XWayland, and X11 windows then behave exactly like
@@ -283,7 +297,8 @@ Done: the Vulkan renderer with direct scanout, xdg-shell, XWayland, HDR (FP16/10
 `Colorspace`/`HDR_OUTPUT_METADATA`, `hdr = "auto"`), `wp_color_management_v1`, the live-reloaded
 config and logging, server-side decorations (titlebar, buttons, borders, rounded corners,
 minimize, `xdg_toplevel_icon_v1`), fractional scaling, `wp_cursor_shape_v1`, pointer
-constraints, variable refresh rate, client-side decoration support.
+constraints, variable refresh rate, client-side decoration support, `zwlr_layer_shell_v1`
+(bars, launchers, wallpapers, notifications).
 
 Remaining: blur, per-window transparency rules, a window switcher, keyboard-driven window
 placement, linear-light compositing (blending currently happens in the encoded space), multi-GPU.

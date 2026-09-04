@@ -214,6 +214,7 @@ impl Skarn {
         match self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus())? {
             KeyboardFocusTarget::Window(window) => Some(window),
             KeyboardFocusTarget::Popup(popup) => self.window_for_surface_tree(popup.wl_surface()),
+            KeyboardFocusTarget::Layer(_) => None,
         }
     }
 
@@ -227,6 +228,7 @@ impl Skarn {
                 crate::window::send_close(&window);
             }
             Some(KeyboardFocusTarget::Popup(_)) => trace!("close-window ignored: a popup has the focus"),
+            Some(KeyboardFocusTarget::Layer(_)) => trace!("close-window ignored: a layer surface has the focus"),
             None => trace!("close-window ignored: nothing is focused"),
         }
     }
@@ -522,7 +524,23 @@ impl Skarn {
             return;
         }
 
-        // A fullscreen window on the output under the pointer takes precedence.
+        // A launcher (an `exclusive` layer surface) keeps the keyboard while it is up: a
+        // click elsewhere must not take it away.
+        if self.exclusive_layer().is_some() {
+            return;
+        }
+        let target = self.pointer_target(location);
+        // A click on a panel or a launcher goes to it, never to a window behind it; it only
+        // takes the keyboard if it asked to be able to (`on_demand`).
+        if let Some(PointerTarget::Surface(surface, _)) = &target {
+            if let Some((_, layer)) = self.layer_for_surface(surface) {
+                if layer.can_receive_keyboard_focus() {
+                    self.focus_layer(&layer, serial);
+                }
+                return;
+            }
+        }
+
         // A fullscreen window on the output under the pointer takes precedence, even for
         // clicks on its letterbox bars: no other window is visible there.
         let fullscreen = self
@@ -530,7 +548,7 @@ impl Skarn {
             .output_under(location)
             .next()
             .and_then(crate::shell::fullscreen_window);
-        let window = fullscreen.or_else(|| match self.pointer_target(location) {
+        let window = fullscreen.or_else(|| match target {
             Some(PointerTarget::Surface(surface, _)) => self.window_for_surface_tree(&surface),
             Some(PointerTarget::Decoration(window, _)) => Some(window),
             None => None,

@@ -268,6 +268,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             break;
         }
         state.space.refresh();
+        for output in state.space.outputs() {
+            smithay::desktop::layer_map_for_output(output).cleanup();
+        }
         state.popups.cleanup();
         // Events that destroy the object they are sent on cannot be sent from the request
         // that created it (see `ColorManagementState::pending_information`).

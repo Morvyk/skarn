@@ -550,7 +550,7 @@ impl Skarn {
     /// is `None`).
     fn centre_window(&mut self, window: &Window, area: Option<Rectangle<i32, Logical>>) {
         let area = area
-            .or_else(|| self.placement_output().and_then(|o| self.space.output_geometry(&o)))
+            .or_else(|| self.placement_output().and_then(|output| self.work_area(&output)))
             .unwrap_or_else(|| Rectangle::from_size((800, 600).into()));
         let size = window.geometry().size;
         let (frame_size, offset) = match self.frame_layout(window) {
@@ -620,7 +620,12 @@ impl Skarn {
 
     /// The client size and location a maximized `window` gets: its output minus the titlebar.
     fn maximized_geometry(&self, window: &Window, wl_output: Option<&wl_output::WlOutput>) -> Option<(Output, Rectangle<i32, Logical>)> {
-        let (output, geometry) = self.output_geometry_for_window(window, wl_output)?;
+        let (output, mut geometry) = self.output_geometry_for_window(window, wl_output)?;
+        // Everything a panel has not claimed for itself (`zwlr_layer_shell_v1` exclusive
+        // zones), so a maximized window does not cover the bar.
+        if let Some(area) = self.work_area(&output) {
+            geometry = area;
+        }
         if !wants_decorations(window) {
             // The client decorates itself: it gets the whole output.
             return Some((output, geometry));
@@ -935,11 +940,14 @@ impl Skarn {
         }
     }
 
-    fn unconstrain_popup(&self, popup: &PopupSurface) {
+    pub fn unconstrain_popup(&self, popup: &PopupSurface) {
         let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else {
             return;
         };
         let Some(window) = self.window_for_surface(&root) else {
+            // A popup of a layer surface (a launcher's menu): it is constrained to the
+            // output the surface is on, relative to where that surface sits.
+            self.unconstrain_layer_popup(popup, &root);
             return;
         };
         let mut outputs = self.space.outputs_for_element(&window);
@@ -962,6 +970,27 @@ impl Skarn {
         let mut target = outputs_geometry;
         target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
         target.loc -= window_geometry.loc;
+        popup.with_pending_state(|state| {
+            state.geometry = state.positioner.get_unconstrained_geometry(target);
+        });
+    }
+
+    /// Keeps a layer surface's popup inside its output.
+    fn unconstrain_layer_popup(&self, popup: &PopupSurface, root: &WlSurface) {
+        let Some((output, layer)) = self.layer_for_surface(root) else {
+            return;
+        };
+        let Some(output_geometry) = self.space.output_geometry(&output) else {
+            return;
+        };
+        let Some(layer_geometry) = smithay::desktop::layer_map_for_output(&output).layer_geometry(&layer) else {
+            return;
+        };
+        // The positioner works relative to the parent surface, and the layer map's geometry
+        // is output-local, so the target is the output rectangle with both offsets removed.
+        let mut target = Rectangle::from_size(output_geometry.size);
+        target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
+        target.loc -= layer_geometry.loc;
         popup.with_pending_state(|state| {
             state.geometry = state.positioner.get_unconstrained_geometry(target);
         });
@@ -1262,6 +1291,9 @@ delegate_xdg_decoration!(Skarn);
 /// Shell work to do on every `wl_surface.commit`: initial configures, first placement and
 /// focus of new windows, and finishing interactive resizes.
 pub fn handle_commit(state: &mut Skarn, surface: &WlSurface) {
+    if crate::layer::handle_commit(state, surface) {
+        return;
+    }
     if let Some(window) = state.window_for_surface(surface) {
         if let Some(toplevel) = window.toplevel() {
             let initial_configure_sent = with_states(surface, |states| {

@@ -12,6 +12,7 @@ mod config;
 mod cursor;
 mod decor;
 mod input;
+mod layer;
 mod render;
 mod shell;
 mod state;

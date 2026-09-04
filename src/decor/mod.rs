@@ -970,6 +970,11 @@ impl Skarn {
     /// takes everything (its letterbox bars included).
     pub fn pointer_target(&self, pos: Point<f64, Logical>) -> Option<PointerTarget> {
         use smithay::desktop::WindowSurfaceType;
+        // The overlay layer is above everything, a fullscreen window included (see
+        // `crate::layer`).
+        if let Some(target) = self.layer_target(&crate::layer::ABOVE[..1], pos) {
+            return Some(target);
+        }
         if let Some(output) = self.space.output_under(pos).next() {
             if let (Some(window), Some(geometry)) =
                 (crate::shell::fullscreen_window(output), self.space.output_geometry(output))
@@ -978,6 +983,10 @@ impl Skarn {
                     .surface_under(pos - geometry.loc.to_f64(), WindowSurfaceType::ALL)
                     .map(|(surface, loc)| PointerTarget::Surface(surface, (loc + geometry.loc).to_f64()));
             }
+        }
+        // Panels and launchers are above the windows.
+        if let Some(target) = self.layer_target(&crate::layer::ABOVE[1..], pos) {
+            return Some(target);
         }
         for window in self.space.elements().rev() {
             let (Some(bbox), Some(location)) = (self.space.element_bbox(window), self.space.element_location(window)) else {
@@ -995,7 +1004,8 @@ impl Skarn {
                 }
             }
         }
-        None
+        // Docks and the wallpaper, below every window.
+        self.layer_target(&crate::layer::BELOW, pos)
     }
 
     /// The decoration under `pos`, if a decoration (and not a client surface) is on top there.

@@ -479,6 +479,12 @@ impl Skarn {
             }
             next_x = next_x.max(location.x + geometry.size.w);
         }
+        // The panels are laid out against the output's size, which a mode or scale change
+        // moves; the windows follow the work area that comes out of it.
+        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        for output in outputs {
+            self.arrange_layers(&output);
+        }
     }
 }
 

@@ -33,7 +33,7 @@ use smithay::{
         utils::{CommitCounter, DamageSet, OpaqueRegions},
         Color32F,
     },
-    desktop::{utils::with_surfaces_surface_tree, Space, Window},
+    desktop::{layer_map_for_output, utils::with_surfaces_surface_tree, LayerMap, Space, Window},
     input::pointer::{CursorImageStatus, CursorImageSurfaceData},
     output::Output,
     reexports::wayland_server::protocol::wl_surface::WlSurface,
@@ -371,6 +371,42 @@ pub struct OutputContent {
     pub fullscreen: Option<ImageDescription>,
 }
 
+/// The elements of the layer surfaces of `map` that are on one of `layers`, front to back.
+///
+/// `layers` is a set rather than one layer so that the caller keeps the stacking order the map
+/// gives (overlay above top, and within a layer the most recently mapped in front).
+fn layer_elements(
+    map: &LayerMap,
+    layers: &[smithay::wayland::shell::wlr_layer::Layer],
+    renderer: &mut VulkanRenderer,
+    scale: Scale<f64>,
+    output_color: &OutputColorState,
+    content: &mut OutputContent,
+) -> Vec<SkarnRenderElement> {
+    let mut elements = Vec::new();
+    for surface in map.layers().rev().filter(|surface| layers.contains(&surface.layer())) {
+        let Some(geometry) = map.layer_geometry(surface) else {
+            continue;
+        };
+        let mut descriptions = SurfaceDescriptions::default();
+        surface.with_surfaces(|surface, states| descriptions.add(surface, states));
+        let surface_elements: Vec<WaylandSurfaceRenderElement<VulkanRenderer>> =
+            AsRenderElements::<VulkanRenderer>::render_elements(
+                surface,
+                renderer,
+                geometry.loc.to_physical_precise_round(scale),
+                scale,
+                1.0,
+            );
+        elements.extend(surface_elements.into_iter().map(|element| {
+            let source = descriptions.get(element.id());
+            content.hdr_content |= source.is_hdr();
+            SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color))
+        }));
+    }
+    elements
+}
+
 /// Assembles the complete element list for `output`, the clear colour to use and a summary of
 /// the content.
 ///
@@ -392,6 +428,17 @@ pub fn output_elements(
     if let Some(window) = crate::shell::fullscreen_window(output) {
         content.fullscreen_window = true;
         let scale = Scale::from(output.current_scale().fractional_scale());
+        // A fullscreen window covers the panels and the wallpaper, but never the overlay
+        // layer: a notification or a lock screen has to stay visible. With nothing on that
+        // layer the list holds only the window, which is what lets it go straight to a plane.
+        elements.extend(layer_elements(
+            &layer_map_for_output(output),
+            &crate::layer::ABOVE[..1],
+            renderer,
+            scale,
+            output_color,
+            &mut content,
+        ));
         let mut descriptions = SurfaceDescriptions::default();
         descriptions.add_window(&window);
         content.fullscreen = window
@@ -412,6 +459,10 @@ pub fn output_elements(
         return (elements, CLEAR_COLOR, content);
     };
     let scale = Scale::from(output.current_scale().fractional_scale());
+    let map = layer_map_for_output(output);
+    elements.extend(layer_elements(&map, &crate::layer::ABOVE, renderer, scale, output_color, &mut content));
+    let below = layer_elements(&map, &crate::layer::BELOW, renderer, scale, output_color, &mut content);
+    drop(map);
 
     // All windows overlapping the output by geometry, not only those the space already
     // attributes to it: a window that just moved here must be drawn before the next
@@ -472,6 +523,7 @@ pub fn output_elements(
             ));
         }
     }
+    elements.extend(below);
     (elements, CLEAR_COLOR, content)
 }
 

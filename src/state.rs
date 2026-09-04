@@ -153,6 +153,8 @@ pub enum KeyboardFocusTarget {
     Window(Window),
     /// A popup holding an explicit grab.
     Popup(PopupKind),
+    /// A layer surface that asked for the keyboard (a launcher, a lock screen).
+    Layer(smithay::desktop::LayerSurface),
 }
 
 impl KeyboardFocusTarget {
@@ -162,6 +164,7 @@ impl KeyboardFocusTarget {
         match self {
             KeyboardFocusTarget::Window(window) => window.wl_surface().map(|surface| surface.into_owned()),
             KeyboardFocusTarget::Popup(popup) => Some(popup.wl_surface().clone()),
+            KeyboardFocusTarget::Layer(layer) => Some(layer.wl_surface().clone()),
         }
     }
 
@@ -179,7 +182,7 @@ impl KeyboardFocusTarget {
     fn x11_surface(&self) -> Option<&X11Surface> {
         match self {
             KeyboardFocusTarget::Window(window) => window.x11_surface(),
-            KeyboardFocusTarget::Popup(_) => None,
+            KeyboardFocusTarget::Popup(_) | KeyboardFocusTarget::Layer(_) => None,
         }
     }
 }
@@ -189,6 +192,7 @@ impl IsAlive for KeyboardFocusTarget {
         match self {
             KeyboardFocusTarget::Window(window) => window.alive(),
             KeyboardFocusTarget::Popup(popup) => popup.alive(),
+            KeyboardFocusTarget::Layer(layer) => layer.alive(),
         }
     }
 }
@@ -198,6 +202,7 @@ impl WaylandFocus for KeyboardFocusTarget {
         match self {
             KeyboardFocusTarget::Window(window) => window.wl_surface(),
             KeyboardFocusTarget::Popup(popup) => Some(Cow::Borrowed(popup.wl_surface())),
+            KeyboardFocusTarget::Layer(layer) => Some(Cow::Borrowed(layer.wl_surface())),
         }
     }
 }
@@ -294,6 +299,8 @@ pub struct Skarn {
     pub compositor_state: CompositorState,
     /// `xdg_wm_base` state.
     pub xdg_shell_state: XdgShellState,
+    /// `zwlr_layer_shell_v1` state (panels, launchers, wallpapers).
+    pub layer_shell_state: smithay::wayland::shell::wlr_layer::WlrLayerShellState,
     /// `zxdg_decoration_manager_v1` state.
     pub xdg_decoration_state: XdgDecorationState,
     /// `wl_shm` state.
@@ -454,6 +461,7 @@ impl Skarn {
         info!(socket = socket_name, "listening on wayland socket");
 
         let compositor_state = CompositorState::new::<Self>(&dh);
+        let layer_shell_state = smithay::wayland::shell::wlr_layer::WlrLayerShellState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
         let shm_state = ShmState::new::<Self>(
@@ -519,6 +527,7 @@ impl Skarn {
             space: Space::default(),
             popups: PopupManager::default(),
             compositor_state,
+            layer_shell_state,
             xdg_shell_state,
             xdg_decoration_state,
             shm_state,
@@ -682,6 +691,12 @@ impl Skarn {
 
     /// Moves the keyboard focus to the topmost remaining window (or clears it).
     pub fn refocus_topmost(&mut self, serial: Serial) {
+        // A launcher or lock screen holding the keyboard keeps it: it is above the windows
+        // and asked for exclusive interactivity.
+        if let Some(layer) = self.exclusive_layer() {
+            self.focus_layer(&layer, serial);
+            return;
+        }
         // Menus and tooltips (override-redirect windows) never take the keyboard focus, so
         // they must not be picked here either: the focus would silently stay where it was.
         let topmost = self
@@ -730,6 +745,11 @@ impl Skarn {
 
         for window in self.space.elements() {
             window.with_surfaces(&mut visit);
+        }
+        for output in self.space.outputs() {
+            for layer in smithay::desktop::layer_map_for_output(output).layers() {
+                layer.with_surfaces(&mut visit);
+            }
         }
         if let CursorImageStatus::Surface(ref surface) = self.cursor_status {
             with_surfaces_surface_tree(surface, &mut visit);
@@ -796,6 +816,17 @@ impl Skarn {
                 }
             }
         }
+        // Panels, launchers and the wallpaper: without their frame callbacks a bar stops
+        // drawing after its first frame.
+        for layer in smithay::desktop::layer_map_for_output(output).layers() {
+            layer.with_surfaces(&mut visit);
+            layer.send_frame(output, time, throttle, surface_primary_scanout_output);
+            if let Some(feedback) = dmabuf_feedback.as_ref() {
+                layer.send_dmabuf_feedback(output, surface_primary_scanout_output, |surface, _| {
+                    select_dmabuf_feedback(surface, states, &feedback.render_feedback, &feedback.scanout_feedback)
+                });
+            }
+        }
         if let CursorImageStatus::Surface(ref surface) = self.cursor_status {
             with_surfaces_surface_tree(surface, &mut visit);
             smithay::desktop::utils::send_frames_surface_tree(
@@ -846,6 +877,9 @@ pub fn update_primary_scanout_output(
     for window in space.elements() {
         window.with_surfaces(update);
     }
+    for layer in smithay::desktop::layer_map_for_output(output).layers() {
+        layer.with_surfaces(update);
+    }
     if let CursorImageStatus::Surface(surface) = cursor_status {
         with_surfaces_surface_tree(surface, update);
     }
@@ -868,6 +902,11 @@ pub fn take_presentation_feedback(
                 surface_presentation_feedback_flags_from_states(surface, states)
             });
         }
+    }
+    for layer in smithay::desktop::layer_map_for_output(output).layers() {
+        layer.take_presentation_feedback(&mut feedback, surface_primary_scanout_output, |surface, _| {
+            surface_presentation_feedback_flags_from_states(surface, states)
+        });
     }
     if let CursorImageStatus::Surface(surface) = cursor_status {
         smithay::desktop::utils::take_presentation_feedback_surface_tree(
