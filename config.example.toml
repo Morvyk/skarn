@@ -24,6 +24,19 @@
 repeat_delay = 600
 repeat_rate = 25
 
+# Keyboard layout (xkb). Unset: taken from the system, in the order a session would -
+# the XKB_DEFAULT_* environment variables, /etc/X11/xorg.conf.d/00-keyboard.conf (what
+# `localectl set-x11-keymap` writes), /etc/default/keyboard, then /etc/vconsole.conf;
+# the first that names a layout is used whole. Setting keyboard_layout here means the
+# others are not taken from the system either, so give the variant and options with it.
+# Several layouts can be listed and switched between with an option:
+#   keyboard_layout = "us,se"
+#   keyboard_options = "grp:alt_shift_toggle"
+# keyboard_layout = "se"
+# keyboard_variant = "nodeadkeys"
+# keyboard_model = "pc105"
+# keyboard_options = "caps:escape"
+
 # Run XWayland so X11 applications work. They are ordinary windows: same titlebar,
 # same key bindings, same rounded corners. X clients are told the output scale as a
 # DPI (a scale of 1.5 becomes 144 dpi) so they render sharp rather than upscaled.

@@ -353,6 +353,8 @@ pub struct Skarn {
 
     /// The active configuration (defaults until the config file is loaded).
     pub config: Config,
+    /// The xkb settings the keymap was built from, so a reload only rebuilds it on a change.
+    pub keyboard_settings: crate::config::keyboard::XkbSettings,
     /// Key bindings compiled from the configuration.
     pub binds: Vec<Keybind>,
     /// The cursor theme and size [`Backend::cursor`] was loaded with (see
@@ -480,11 +482,22 @@ impl Skarn {
         // `apply_input_config`).
         let config = Config::default();
         let mut seat = seat_state.new_wl_seat(&dh, seat_name.clone());
+        // The layout the system is set up for; the config's replaces it in
+        // `apply_input_config`, once it has been loaded.
+        let keyboard_settings = crate::config::keyboard::detect();
         seat.add_keyboard(
-            XkbConfig::default(),
+            keyboard_settings.xkb_config(),
             config.general.repeat_delay,
             config.general.repeat_rate,
         )
+        .or_else(|err| {
+            warn!("cannot use the detected keyboard layout ({err}); falling back to the xkb default");
+            seat.add_keyboard(
+                XkbConfig::default(),
+                config.general.repeat_delay,
+                config.general.repeat_rate,
+            )
+        })
         .map_err(|err| format!("cannot initialise the keyboard: {err}"))?;
         let pointer = seat.add_pointer();
 
@@ -532,6 +545,7 @@ impl Skarn {
             dnd_icon: None,
             backend,
             config,
+            keyboard_settings,
             binds: Vec::new(),
             cursor_selection: (None, None),
             children: Vec::new(),

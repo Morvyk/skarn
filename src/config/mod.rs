@@ -15,6 +15,7 @@
 //!
 //! See `config.example.toml` and `docs/HDR.md`.
 
+pub mod keyboard;
 pub mod watch;
 
 use std::{
@@ -144,6 +145,17 @@ pub struct GeneralConfig {
     pub repeat_delay: i32,
     /// Key repeat rate in Hz.
     pub repeat_rate: i32,
+    /// xkb layout(s), comma separated (`"se"`, `"us,se"`). Unset: taken from the system, see
+    /// [`keyboard::detect`].
+    pub keyboard_layout: Option<String>,
+    /// xkb variant(s), one per layout (`"nodeadkeys"`).
+    pub keyboard_variant: Option<String>,
+    /// xkb model (`"pc105"`).
+    pub keyboard_model: Option<String>,
+    /// xkb options, comma separated (`"caps:escape,grp:alt_shift_toggle"`).
+    pub keyboard_options: Option<String>,
+    /// xkb rules file (`"evdev"`); almost never set.
+    pub keyboard_rules: Option<String>,
     /// Command run once at startup (e.g. a terminal or a bar).
     pub startup: Vec<String>,
     /// Run XWayland so X11 applications work (`DISPLAY` is exported to clients).
@@ -157,6 +169,11 @@ impl Default for GeneralConfig {
             cursor_size: None,
             repeat_delay: crate::state::KEY_REPEAT_DELAY_MS,
             repeat_rate: crate::state::KEY_REPEAT_RATE,
+            keyboard_layout: None,
+            keyboard_variant: None,
+            keyboard_model: None,
+            keyboard_options: None,
+            keyboard_rules: None,
             startup: Vec::new(),
             xwayland: true,
         }
@@ -626,6 +643,7 @@ impl Skarn {
         } else if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.change_repeat_info(general.repeat_rate, general.repeat_delay);
         }
+        self.apply_keyboard_layout(general);
 
         self.apply_cursor_config(general);
         self.apply_pointer_config(&config.input);
@@ -643,6 +661,26 @@ impl Skarn {
             devices = self.backend.pointers.len(),
             "pointer acceleration applied"
         );
+    }
+
+    /// Compiles and installs the keymap for `[general] keyboard_layout` and friends (the
+    /// system's layout when they are unset). A layout xkb cannot compile is logged and the
+    /// previous keymap stays: an unusable keyboard would leave no way to fix the config.
+    fn apply_keyboard_layout(&mut self, general: &GeneralConfig) {
+        let settings = keyboard::settings(general);
+        if self.keyboard_settings == settings {
+            return;
+        }
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let config = settings.xkb_config();
+        if let Err(err) = keyboard.set_xkb_config(self, config) {
+            error!("keeping the previous keyboard layout: {} cannot be compiled ({err})", settings.describe());
+            return;
+        }
+        info!("keyboard layout: {}", settings.describe());
+        self.keyboard_settings = settings;
     }
 
     /// Reloads the cursor when the configured theme or size differs from the loaded one

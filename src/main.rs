@@ -260,6 +260,7 @@ fn main() -> ExitCode {
                     let binds = config::compile_binds(&cfg);
                     eprintln!("{}: OK ({} output entries, {} bindings)", path.display(), cfg.outputs.len(), binds.len());
                     eprintln!("  general: xwayland={}", cfg.general.xwayland);
+                    eprintln!("  keyboard: {}", config::keyboard::settings(&cfg.general).describe());
                     eprintln!(
                         "  input: accel_profile={} accel_speed={}",
                         cfg.input.accel_profile.as_str(),
