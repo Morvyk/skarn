@@ -150,6 +150,19 @@ pub fn is_activated(window: &Window) -> bool {
     }
 }
 
+/// The rectangle an X11 window's client believes it has, in logical coordinates (Smithay
+/// divides the X pixel geometry by the client's scale). `None` for a Wayland window.
+///
+/// This is what the X server was told, so a difference between it and the size the window's
+/// buffer is drawn at means the application is laying itself out for a different rectangle
+/// than the one the pointer is mapped onto.
+pub fn x11_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> {
+    match window.underlying_surface() {
+        WindowSurface::Wayland(_) => None,
+        WindowSurface::X11(surface) => Some(surface.geometry()),
+    }
+}
+
 /// Whether the window is maximized.
 pub fn is_maximized(window: &Window) -> bool {
     match window.underlying_surface() {

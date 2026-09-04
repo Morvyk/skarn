@@ -61,7 +61,18 @@ const MAX_XWAYLAND_RESTARTS: u32 = 8;
 pub const BASE_DPI: f64 = 96.0;
 
 /// The DPI X clients are told about for an output scale of `scale`.
+///
+/// `SKARN_XWAYLAND_DPI` overrides it, for an application that draws itself at the DPI but
+/// places its click targets as if it were 96: telling it 96 leaves its interface small but
+/// consistent. The pointer mapping does not change with it, only what X clients are told.
 pub fn dpi_for_scale(scale: f64) -> f64 {
+    if let Some(dpi) = std::env::var("SKARN_XWAYLAND_DPI")
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|dpi| dpi.is_finite() && (24.0..=768.0).contains(dpi))
+    {
+        return dpi;
+    }
     let scale = if scale.is_finite() { scale.clamp(0.25, 8.0) } else { 1.0 };
     BASE_DPI * scale
 }

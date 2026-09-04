@@ -22,6 +22,7 @@ use smithay::{
             AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent, KeyState,
             KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
         },
+        renderer::utils::with_renderer_surface_state,
         session::Session,
     },
     desktop::Window,
@@ -29,7 +30,9 @@ use smithay::{
         keyboard::{keysyms, FilterResult, Keysym, KeysymHandle, ModifiersState},
         pointer::{AxisFrame, ButtonEvent, CursorIcon, GrabStartData, MotionEvent, RelativeMotionEvent},
     },
+    reexports::wayland_server::{protocol::wl_surface::WlSurface, Resource},
     utils::{Logical, Point, Serial, SERIAL_COUNTER},
+    wayland::compositor::CompositorHandler,
 };
 use tracing::{debug, error, info, trace};
 
@@ -45,6 +48,24 @@ const BTN_LEFT: u32 = 0x110;
 
 /// Two titlebar clicks closer than this toggle maximize.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// How a surface's pixels map onto logical coordinates, for the pointer log.
+///
+/// The pointer position a client is given is its surface-local logical position multiplied by
+/// the client's scale (1 for a Wayland client, the output scale for an XWayland one, whose
+/// pixels count as `1/scale` logical units). An X11 application that reacts to the pointer in
+/// the wrong place is either being sent the wrong coordinate, which shows up here as a buffer
+/// whose size is not `logical * scale`, or is mapping a correct one wrongly itself.
+fn surface_mapping(state: &Skarn, surface: &WlSurface, local: Point<f64, Logical>) -> String {
+    let scale = surface
+        .client()
+        .map(|client| state.client_compositor_state(&client).client_scale())
+        .unwrap_or(1.0);
+    let (buffer, dst) = with_renderer_surface_state(surface, |data| (data.buffer_size(), data.view().map(|view| view.dst)))
+        .unwrap_or_default();
+    let sent = (local.x * scale, local.y * scale);
+    format!("sent as {sent:?} px, buffer {buffer:?}, drawn at {dst:?} logical, client scale {scale}")
+}
 
 /// The cursor shape for dragging `edges`.
 fn resize_cursor(edges: ResizeEdge) -> CursorIcon {
@@ -452,7 +473,16 @@ impl Skarn {
         let location = self.pointer.current_location();
         if tracing::enabled!(tracing::Level::DEBUG) {
             let target = match self.pointer_target(location) {
-                Some(PointerTarget::Surface(_, origin)) => format!("surface at {:?}, local {:?}", origin, location - origin),
+                Some(PointerTarget::Surface(surface, origin)) => {
+                    let local = location - origin;
+                    let window = self.window_for_surface_tree(&surface);
+                    let geometry = window.as_ref().and_then(|window| self.space.element_geometry(window));
+                    let x11 = window.as_ref().and_then(crate::window::x11_geometry);
+                    format!(
+                        "surface at {origin:?}, local {local:?}, {}, window {geometry:?}, x11 {x11:?}",
+                        surface_mapping(self, &surface, local)
+                    )
+                }
                 Some(PointerTarget::Decoration(_, hit)) => format!("decoration {hit:?}"),
                 None => "nothing".into(),
             };
