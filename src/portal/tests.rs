@@ -891,6 +891,14 @@ fn a_dialog_client_needs_a_connected_unix_stream_socket() {
  */
 
 #[test]
+fn variables_too_long_for_one_event_are_not_exported() {
+    assert!(protocol::exportable("XCURSOR_THEME", &"x".repeat(protocol::MAX_EXPORTED - 13)));
+    assert!(!protocol::exportable("XCURSOR_THEME", &"x".repeat(protocol::MAX_EXPORTED - 12)));
+    // An empty value (unset) always fits.
+    assert!(protocol::exportable("DISPLAY", ""));
+}
+
+#[test]
 fn strings_over_4096_bytes_are_too_long() {
     let longest = "x".repeat(MAX_STRING);
     let too_long = "x".repeat(MAX_STRING + 1);

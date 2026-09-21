@@ -191,9 +191,23 @@ pub fn send_identity(manager: &SkarnPortalManagerV1, output: &Output) {
     manager.output_identity(output.name(), identity.make, identity.model, identity.serial);
 }
 
+/// The most a variable's name and value together may take in an `export_environment` event.
+/// The client's buffer holds 4096 bytes per message, and an event that does not fit ends the
+/// portal's connection instead of arriving.
+pub const MAX_EXPORTED: usize = 4000;
+
+/// Whether the variable `name=value` fits in one `export_environment` event.
+pub(super) fn exportable(name: &str, value: &str) -> bool {
+    name.len() + value.len() <= MAX_EXPORTED
+}
+
 /// Sends `vars` to `manager` as one export batch; an empty value unsets the variable.
 pub fn send_env(manager: &SkarnPortalManagerV1, vars: &[(String, String)]) {
     for (name, value) in vars {
+        if !exportable(name, value) {
+            warn!(variable = name, bytes = value.len(), "not exported to the portal: the value is too long");
+            continue;
+        }
         manager.export_environment(name.clone(), value.clone());
     }
     manager.export_environment_done();
