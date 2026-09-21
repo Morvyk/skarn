@@ -27,10 +27,12 @@
 //! | Request                   | Until its feature exists                                          |
 //! |---------------------------|-------------------------------------------------------------------|
 //! | `create_screencast_picker`| checked like a picker; `show` answers `cancelled(unavailable)`    |
-//! | `create_workspace_source` | a capture source of the workspace, whose sessions stop at once   |
 //! | `register_shortcut`       | `rejected(unavailable)`                                           |
 //! | `create_shortcuts_dialog` | checked like a dialog; `show` answers `cancelled(unavailable)`    |
 //! | `create_dialog_client`    | an unprivileged client without a parent, `parent(0, "")`         |
+//!
+//! `create_workspace_source` makes a capture source of the workspace, which the capture
+//! subsystem captures like any other ([`crate::capture::views`]).
 //!
 //! A dialog client is accepted like any client of the display socket, with the role
 //! [`ClientRole::PortalDialog`]: it may list windows but never capture or see this protocol.
@@ -328,8 +330,7 @@ impl<D: PortalHandler> Dispatch<SkarnPortalManagerV1, ManagerData, D> for Portal
                     .insert(picker.id(), PickerRequest::default());
             }
             Request::CreateWorkspaceSource { source } => {
-                // The capture subsystem does the rest: until it captures the workspace, sessions
-                // on this source stop at once.
+                // The capture subsystem does the rest.
                 init_source(data_init, source, CaptureSource::Workspace);
                 debug!(client = ?client.id(), "workspace capture source created");
             }

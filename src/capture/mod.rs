@@ -20,10 +20,10 @@
 //! per main-loop turn after the space and the focus were refreshed: syncing the toplevel list,
 //! keeping the constraints of every capturing session in step with its source (which stops the
 //! sessions of a source that went away, a closed window's for instance), dropping what the
-//! renderer kept for sessions that ended, drawing the frames of window captures, and telling
-//! [`Skarn::on_capture_sessions_changed`] when the set of sessions changed; workspace captures,
-//! cursor sessions and thumbnails join it later. Event sites only mark what changed, so a burst
-//! of events costs one pass, and a pass with nothing to do (a clean list, no session capturing)
+//! renderer kept for sessions that ended, drawing the frames of window and workspace captures,
+//! and telling [`Skarn::on_capture_sessions_changed`] when the set of sessions changed; cursor
+//! sessions and thumbnails join it later. Event sites only mark what changed, so a burst of
+//! events costs one pass, and a pass with nothing to do (a clean list, no session capturing)
 //! returns at once.
 //!
 //! # Windows
@@ -34,18 +34,27 @@
 //! ([`geometry::ResizeDebounce`]), and until then the window is letterboxed into the buffers
 //! they have. Every window with a session keeps that state here, keyed by its identifier.
 //!
+//! # The workspace
+//!
+//! The portal's "All monitors" is the workspace source: every output in the global layout, in
+//! their bounding box, at the largest output scale (lowered so that no side exceeds 8192 pixels,
+//! [`geometry::WORKSPACE_MAX_SIDE`]), with opaque black where no output is. It is composed of a
+//! mirror of each output ([`views`]), so that every part of it shows exactly what one screen
+//! shows. Its sessions get new constraints whenever an output is added, removed, moved,
+//! rescaled or changes mode, and stop once there is no output at all.
+//!
 //! # Rendering
 //!
 //! Captures are drawn, never copied from what the display scanned out, and are always 8-bit
 //! sRGB, upright, at the source's native resolution ([`scene`]). An output is captured in its
 //! own repaint, right after its frame was queued ([`Skarn::capture_after_output_render`]), a
-//! window in the capture pass when its client committed ([`Skarn::capture_windows`]): a pending
-//! frame is drawn when the source shows something the session has not delivered yet
+//! window in the capture pass when its client committed ([`Skarn::capture_windows`]), the
+//! workspace in the capture pass when an output's mirror changed ([`Skarn::capture_workspace`]):
+//! a pending frame is drawn when the source shows something the session has not delivered yet
 //! ([`pipeline`]), straight into the client's dma-buf or through a staging texture read back
 //! into its shm buffer, and is `ready` once the GPU is done with it ([`render`]). The renderer
 //! answers frames through the API of [`session`] ([`CaptureState::pending_frame`],
-//! [`CaptureState::frame_ready`], [`CaptureState::frame_failed`]). The workspace is not captured
-//! yet: its frames fail as a runtime error (`failed(unknown)`), which the client may retry.
+//! [`CaptureState::frame_ready`], [`CaptureState::frame_failed`]).
 
 pub mod geometry;
 pub mod pipeline;
@@ -56,6 +65,7 @@ pub mod scene;
 pub mod session;
 pub mod source;
 pub mod toplevels;
+pub mod views;
 
 #[cfg(test)]
 mod tests;
@@ -120,6 +130,10 @@ pub struct CaptureState {
     windows: HashMap<ToplevelId, CapturedWindow>,
     /// When the frames of window captures are drawn.
     schedule: render::WindowSchedule,
+    /// The mirrors of the outputs, while a session captures the workspace.
+    mirrors: views::Mirrors,
+    /// When the frames of workspace captures are drawn.
+    workspace: render::WorkspaceSchedule,
 }
 
 /// What is kept for a window that sessions capture.
@@ -164,6 +178,8 @@ impl CaptureState {
             in_flight: HashMap::new(),
             windows: HashMap::new(),
             schedule: render::WindowSchedule::default(),
+            mirrors: views::Mirrors::default(),
+            workspace: render::WorkspaceSchedule::default(),
         }
     }
 
@@ -212,12 +228,15 @@ impl CaptureState {
 
     /// `output` is about to go away: the sessions capturing it stop (their pending frames fail
     /// with `stopped`) and what the renderer kept for them goes. A frame the GPU is still
-    /// drawing for one of them finishes without being delivered.
+    /// drawing for one of them finishes without being delivered. Its mirror goes too; the
+    /// workspace's sessions get the constraints of the outputs that remain in the next capture
+    /// pass.
     pub fn output_removed(&mut self, output: &Output) {
         for session in self.output_sessions(output) {
             self.stop_session(session);
             self.renders.remove(&session);
         }
+        self.mirrors.remove(output);
     }
 
     /// The image sessions that capture `output`.
@@ -309,11 +328,12 @@ impl Skarn {
         }
         // After the constraints: a frame is drawn at the size its session has now.
         self.capture_windows();
+        self.capture_workspace();
         protocol::report_session_changes(self);
     }
 
-    /// How `source` is captured right now; `None` when it is gone, or for the workspace, which
-    /// cannot be captured yet. A window's geometry is the one it has now, which its sessions'
+    /// How `source` is captured right now; `None` when it is gone (the workspace is gone while
+    /// there is no output). A window's geometry is the one it has now, which its sessions'
     /// buffers may not have yet ([`Skarn::window_buffer_size`]).
     fn capture_geometry(&self, source: &CaptureSource) -> Option<SourceGeometry> {
         match source {
@@ -332,7 +352,11 @@ impl Skarn {
                 let scale = self.window_scale(&place, last);
                 Some(SourceGeometry::toplevel(place.area, scale, self.capture_max_side()))
             }
-            CaptureSource::Workspace | CaptureSource::Invalid => None,
+            CaptureSource::Workspace => SourceGeometry::workspace(self.space.outputs().filter_map(|output| {
+                let area = self.space.output_geometry(output)?;
+                Some((area, output.current_scale().fractional_scale()))
+            })),
+            CaptureSource::Invalid => None,
         }
     }
 
@@ -435,8 +459,12 @@ impl CaptureHandler for Skarn {
             // Drawn by the capture pass that ends this loop turn when urgent, else once the
             // window's client commits.
             Some(CaptureSource::Toplevel(_)) => self.capture.schedule.frame_pending(session, urgent),
-            // The workspace is not captured yet: a runtime error the client may retry.
-            _ => {
+            // Drawn by the capture pass that ends this loop turn when urgent (once every output
+            // has a mirror, or the wait for them is over), else once a mirror changes.
+            Some(CaptureSource::Workspace) => self.capture.workspace.frame_pending(session, urgent),
+            // A session on an invalid source stopped at once and never captures; nothing should
+            // arrive here, but a frame that did would never end: a runtime error.
+            Some(CaptureSource::Invalid) | None => {
                 if let Some(pending) = self.capture.pending_frame(session) {
                     self.capture.frame_failed(pending.frame, FailureReason::Unknown);
                 }

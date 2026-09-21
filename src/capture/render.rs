@@ -28,6 +28,15 @@
 //! urgent, as a repaint does for an output. A session is drawn at most every
 //! [`MIN_WINDOW_FRAME_INTERVAL`]; the pass runs again when one it held back is due.
 //!
+//! The workspace is composed in the capture pass too ([`Skarn::capture_workspace`]), from the
+//! mirrors of the outputs ([`super::views`]). While a session captures the workspace, every
+//! repaint of an output brings its mirror up to date in the output hook, frame pending or not,
+//! and the pass draws the pending workspace frames when a mirror changed (or the pointer moved,
+//! for a session that paints it) and the probe finds something new. A mirror that changed while
+//! a session had no frame waiting makes its next frame urgent. A session is drawn at most every
+//! [`MIN_WORKSPACE_FRAME_INTERVAL`]. While an output has no mirror yet, frames wait for it, at
+//! most [`MIRROR_WAIT`](super::views::MIRROR_WAIT), and the output is asked to repaint.
+//!
 //! The display sends a covered or off-screen window its frame callbacks once a second at most,
 //! or never, and most clients only draw when they have one: its stream would stall. Once a frame
 //! of such a window is ready, the window gets its callbacks from the capture
@@ -59,7 +68,8 @@
 //! frame is shown (for a window, the time it was drawn). Until
 //! then the frame keeps its target and the scene it was drawn from: the scene's elements hold the
 //! client buffers, whose explicit-sync release points must not fire while the GPU still reads
-//! them.
+//! them. A mirror's render delivers no frame, but reads the same buffers: its scene is kept until
+//! its own `sync_file` is readable ([`Skarn::capture_keep`]).
 //!
 //! Whatever fails after the probe found something (a dma-buf the driver refuses: the frame fails
 //! with `buffer_constraints`; a failed render, readback or copy: `unknown`) drops the session's
@@ -109,15 +119,15 @@ use tracing::{debug, trace, warn};
 
 use super::{
     geometry::SourceGeometry,
-    pipeline::ScenePipeline,
+    pipeline::{PaintElement, ScenePipeline},
     scene::{self, CapturePointer, CaptureScene},
     session::{CaptureBuffer, FrameId, PendingFrame, SessionId, SessionKind},
     source::CaptureSource,
     toplevels::ToplevelId,
+    views::{SceneView, MIRROR_WAIT},
     CaptureState, WindowPlace,
 };
 use crate::{
-    backend::render_elements::SkarnRenderElement,
     color::OutputColorState,
     render::{PendingReadback, VulkanError, VulkanRenderer, VulkanTexture, VulkanTextureMapping},
     state::Skarn,
@@ -127,6 +137,11 @@ use crate::{
 /// for frames at its stream's rate), so this only bounds what a client asking for frames in a
 /// busy loop costs.
 pub const MIN_WINDOW_FRAME_INTERVAL: Duration = Duration::from_millis(4);
+
+/// How often a session on the workspace is drawn at most. The mirrors change at most once per
+/// refresh of their outputs, but the pointer a session paints moves with every input event, and
+/// a workspace frame is the largest capture there is.
+pub const MIN_WORKSPACE_FRAME_INTERVAL: Duration = Duration::from_millis(4);
 
 /// Identifies a capture the GPU is drawing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -138,7 +153,8 @@ pub struct SessionRender {
     pipeline: ScenePipeline,
     /// Where frames for shm buffers are drawn before they are read back.
     staging: Option<Staging>,
-    /// When a frame was last submitted (window sessions, for [`MIN_WINDOW_FRAME_INTERVAL`]).
+    /// When a frame was last submitted (window and workspace sessions, for
+    /// [`MIN_WINDOW_FRAME_INTERVAL`] and [`MIN_WORKSPACE_FRAME_INTERVAL`]).
     drawn: Option<Instant>,
 }
 
@@ -206,7 +222,7 @@ enum Failure {
 }
 
 /// What the pending frames of one source are drawn from: an output repaint's scene, or a
-/// window's in the capture pass.
+/// window's or the workspace's in the capture pass.
 struct CapturePass {
     node: DrmNode,
     scene: Rc<CaptureScene>,
@@ -256,11 +272,38 @@ impl WindowSchedule {
     }
 }
 
+/// When the frames of workspace captures are drawn ([`Skarn::capture_workspace`]).
+#[derive(Debug, Default)]
+pub struct WorkspaceSchedule {
+    /// Workspace sessions whose pending frame the next pass draws if it shows something new, even
+    /// though no mirror changed: urgent frames, and frames the rate limit or the wait for the
+    /// mirrors held back.
+    due: HashSet<SessionId>,
+    /// Where the pointer was and what it showed at the last pass, while a workspace session
+    /// paints it.
+    pointer: Option<(Point<f64, Logical>, CursorImageStatus)>,
+    /// Until when frames wait for the mirrors of outputs that have none yet; kept once passed
+    /// until every output has one, so that an output that cannot repaint is waited for once.
+    mirror_wait: Option<Instant>,
+}
+
+impl WorkspaceSchedule {
+    /// A frame of the workspace session `session` became pending: an urgent one is drawn by the
+    /// next pass, the others wait until a mirror changes.
+    pub fn frame_pending(&mut self, session: SessionId, urgent: bool) {
+        if urgent {
+            self.due.insert(session);
+        }
+    }
+}
+
 impl Skarn {
     /// The output hook: `render_surface` calls it for the output of `node`/`crtc` once the
     /// output's frame is queued (or failed to be, unless the session is inactive). Draws the
     /// pending frames of the sessions capturing that output that have something new to show;
-    /// their content is the frame shown at `frame_target`.
+    /// their content is the frame shown at `frame_target`. While a session captures the
+    /// workspace, it also brings the output's mirror up to date, whether a frame is pending or
+    /// not: an output that goes idle afterwards would otherwise leave its mirror stale.
     pub fn capture_after_output_render(&mut self, node: DrmNode, crtc: crtc::Handle, frame_target: Duration) {
         let Some(output) = self
             .backend
@@ -271,12 +314,10 @@ impl Skarn {
         else {
             return;
         };
-        let sessions = self.capture.output_sessions(&output);
-        if sessions.is_empty() {
-            return;
-        }
+        // The workspace is composed on the primary GPU, the one it renders every output on.
+        let mirror = node == self.backend.primary_node && self.capture.is_capturing(&CaptureSource::Workspace);
         let mut frames: Vec<PendingFrame> = Vec::new();
-        for session in sessions {
+        for session in self.capture.output_sessions(&output) {
             match self.capture.pending_frame(session) {
                 Some(frame) => frames.push(frame),
                 // What this repaint changed is new to the session's next frame, which may be
@@ -284,7 +325,7 @@ impl Skarn {
                 None => self.capture.mark_stale(session),
             }
         }
-        if frames.is_empty() {
+        if frames.is_empty() && !mirror {
             return;
         }
         let (Some(geometry), Some(area)) = (
@@ -304,7 +345,7 @@ impl Skarn {
         for frame in outdated {
             self.capture.mark_stale(frame.session);
         }
-        if frames.is_empty() {
+        if frames.is_empty() && !mirror {
             return;
         }
 
@@ -344,9 +385,50 @@ impl Skarn {
             .into_iter()
             .filter_map(|frame| draw_frame(&mut self.capture, renderer, &pass, frame))
             .collect();
+        // The mirror is what the output shows, without the pointer: the workspace draws that
+        // itself, over every output.
+        let mut mirrored = None;
+        if mirror {
+            let elements = pass.scene.elements(false);
+            let clear = pass.scene.clear();
+            match self.capture.mirrors.update(renderer, &output, geometry.size, geometry.scale, &elements, clear) {
+                Ok(sync) => mirrored = sync.map(|sync| fence_fd(&sync)),
+                Err(err) => warn!(output = output.name(), "cannot mirror the output for workspace captures: {err}"),
+            }
+        }
         renderer.set_output_color(display_color);
         for (id, fence) in submitted {
             self.capture_watch(id, fence);
+        }
+        if let Some(fence) = mirrored {
+            self.capture_keep(fence, &pass.scene);
+        }
+    }
+
+    /// Keeps `scene` until `fence` is readable (at once without a fence: the GPU is done
+    /// already). A render that delivers no frame, a mirror's, still reads the client buffers
+    /// the scene's elements hold, whose explicit-sync release points must not fire before the
+    /// GPU is done with them. The event loop holds the scene: the source that watches the fence
+    /// owns it and drops it once the fence is readable, which wakes the loop.
+    fn capture_keep(&mut self, fence: Option<OwnedFd>, scene: &Rc<CaptureScene>) {
+        let Some(fence) = fence else {
+            return;
+        };
+        let kept = scene.clone();
+        let source = Generic::new(fence, Interest::READ, Mode::OneShot);
+        let inserted = self.handle.insert_source(source, move |_, _, _| {
+            // Released when the source is removed, which drops this callback.
+            let _ = &kept;
+            Ok(PostAction::Remove)
+        });
+        if let Err(err) = inserted {
+            // The buffers must stay until the GPU is done: wait here instead.
+            warn!("cannot watch a mirror's fence, waiting for it: {}", err.error);
+            let fence = err.inserted.unwrap();
+            let mut fds = [PollFd::new(&fence, PollFlags::IN)];
+            if let Err(err) = poll(&mut fds, None) {
+                warn!("waiting for a mirror's fence failed: {err}");
+            }
         }
     }
 
@@ -612,6 +694,172 @@ impl Skarn {
         }
     }
 
+    /// The workspace half of the capture pass (see the module documentation): draws the pending
+    /// frames of workspace sessions when a mirror changed, the pointer moved or changed for a
+    /// session that paints it, the frame is urgent or was held back, or the session's damage
+    /// tracking does not fit the workspace any more; the probe then decides whether there is
+    /// anything to draw. Drops the mirrors with the last workspace session.
+    pub(super) fn capture_workspace(&mut self) {
+        let sessions: Vec<(SessionId, bool)> = self
+            .capture
+            .sessions()
+            .filter(|session| session.is_live())
+            .filter_map(|session| match (&session.source, session.kind) {
+                (CaptureSource::Workspace, SessionKind::Image { paint_cursors }) => Some((session.id, paint_cursors)),
+                _ => None,
+            })
+            .collect();
+        if sessions.is_empty() {
+            if !self.capture.mirrors.is_empty() {
+                self.capture.mirrors.clear();
+            }
+            self.capture.workspace = WorkspaceSchedule::default();
+            return;
+        }
+        // Nothing is drawn while the session is paused (another VT has the GPU); the outputs
+        // repaint, and so bring their mirrors up to date, when it becomes active again.
+        if !self.backend.session.is_active() {
+            return;
+        }
+        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        self.capture.mirrors.retain(&outputs);
+        let mirrors_changed = self.capture.mirrors.take_changed();
+        let schedule = &mut self.capture.workspace;
+        schedule.due.retain(|due| sessions.iter().any(|(session, _)| session == due));
+        let paints = sessions.iter().any(|(_, paint_cursors)| *paint_cursors);
+        let pointer = paints.then(|| (self.pointer.current_location(), self.cursor_status.clone()));
+        let pointer_changed = std::mem::replace(&mut schedule.pointer, pointer.clone()) != pointer;
+
+        let now = Instant::now();
+        let waiting = self.wait_for_mirrors(&outputs, now);
+        let Some(geometry) = self.capture_geometry(&CaptureSource::Workspace) else {
+            return;
+        };
+        let mut frames: Vec<PendingFrame> = Vec::new();
+        for (session, paint_cursors) in sessions {
+            let changed = mirrors_changed || (paint_cursors && pointer_changed);
+            let Some(frame) = self.capture.pending_frame(session) else {
+                // What changed is new to the session's next frame, which must not wait for the
+                // workspace to change once more.
+                if changed {
+                    self.capture.mark_stale(session);
+                }
+                continue;
+            };
+            // The constraints were brought up to date earlier in this pass, which failed a
+            // pending frame whose buffer no longer fits.
+            let constraints = self.capture.session(session).and_then(|session| session.constraints.as_ref());
+            if !constraints.is_some_and(|constraints| constraints.size == geometry.buffer_size()) {
+                continue;
+            }
+            let render = self.capture.renders.get(&session);
+            let fits = render.is_some_and(|render| render.pipeline.fits(geometry.size, geometry.scale));
+            if !changed && fits && !self.capture.workspace.due.contains(&session) {
+                continue;
+            }
+            if waiting {
+                // The pass runs again when the mirrors come or the wait is over.
+                self.capture.workspace.due.insert(session);
+                continue;
+            }
+            let next = render
+                .and_then(|render| render.drawn)
+                .map(|drawn| drawn + MIN_WORKSPACE_FRAME_INTERVAL)
+                .filter(|next| *next > now);
+            if let Some(next) = next {
+                self.capture.workspace.due.insert(session);
+                self.capture_wake_at(next);
+                continue;
+            }
+            self.capture.workspace.due.remove(&session);
+            frames.push(frame);
+        }
+        if !frames.is_empty() {
+            self.draw_workspace_frames(frames, &outputs, geometry, now);
+        }
+    }
+
+    /// Whether workspace frames wait for the mirrors of `outputs` at `now`: while an output has
+    /// no mirror yet, for [`MIRROR_WAIT`] at most since this found it missing. The outputs
+    /// without one are asked to repaint then, which makes their mirrors, and the pass runs again
+    /// when the wait is over; an output still without a mirror by then is black in the frames.
+    fn wait_for_mirrors(&mut self, outputs: &[Output], now: Instant) -> bool {
+        let missing: Vec<&Output> = outputs
+            .iter()
+            .filter(|output| self.capture.mirrors.get(output).is_none())
+            .collect();
+        if missing.is_empty() {
+            self.capture.workspace.mirror_wait = None;
+            return false;
+        }
+        if let Some(deadline) = self.capture.workspace.mirror_wait {
+            return now < deadline;
+        }
+        let deadline = now + MIRROR_WAIT;
+        self.capture.workspace.mirror_wait = Some(deadline);
+        for output in missing {
+            self.schedule_repaint_output(output);
+        }
+        self.capture_wake_at(deadline);
+        true
+    }
+
+    /// Draws `frames` (pending frames of workspace sessions) on the primary GPU from one scene
+    /// of the mirrors of `outputs`, as `geometry` places them, at `now`.
+    fn draw_workspace_frames(
+        &mut self,
+        frames: Vec<PendingFrame>,
+        outputs: &[Output],
+        geometry: SourceGeometry,
+        now: Instant,
+    ) {
+        let node = self.backend.primary_node;
+        let presented: Duration = self.clock.now().into();
+        let pointer = CapturePointer {
+            cursor: &self.backend.cursor,
+            status: &self.cursor_status,
+            location: self.pointer.current_location(),
+            // A dragged icon is in the mirrors, as the outputs show it.
+            dnd_icon: None,
+            now: presented,
+        };
+        let mirrors: Vec<(Rectangle<i32, Logical>, &SceneView)> = outputs
+            .iter()
+            .filter_map(|output| Some((self.space.output_geometry(output)?, self.capture.mirrors.get(output)?)))
+            .collect();
+        let Some(device) = self.backend.devices.get_mut(&node) else {
+            return;
+        };
+        let renderer = &mut device.renderer;
+        // Captures are sRGB SDR whatever an output shows; the next output render sets its own
+        // state again, but nothing else should find the renderer changed behind its back.
+        let display_color = renderer.output_color();
+        renderer.set_output_color(OutputColorState::SDR);
+        let scene = scene::workspace_scene(renderer, &mirrors, &geometry, Some(&pointer));
+        let pass = CapturePass {
+            node,
+            scene: Rc::new(scene),
+            size: geometry.size,
+            scale: geometry.scale,
+            presented,
+            window: None,
+        };
+        let mut submitted: Vec<(InFlightId, Option<OwnedFd>)> = Vec::new();
+        for frame in frames {
+            let session = frame.session;
+            if let Some(capture) = draw_frame(&mut self.capture, renderer, &pass, frame) {
+                if let Some(render) = self.capture.renders.get_mut(&session) {
+                    render.drawn = Some(now);
+                }
+                submitted.push(capture);
+            }
+        }
+        renderer.set_output_color(display_color);
+        for (id, fence) in submitted {
+            self.capture_watch(id, fence);
+        }
+    }
+
     /// Runs the capture pass again at `deadline` at the latest, even if no event comes by then: a
     /// resize settling and a frame the rate limit held back must not wait for the next input
     /// event or commit. One timer serves every such deadline; an earlier one replaces it.
@@ -758,13 +1006,13 @@ fn draw_frame(
     let elements = pass.scene.elements(frame.paint_cursors);
     let clear = pass.scene.clear();
     // Nothing new: the frame waits for the source to change.
-    let new = render.pipeline.probe(elements, clear)?;
+    let new = render.pipeline.probe(&elements, clear)?;
     let client: Vec<Rectangle<i32, Physical>> = frame.damage.iter().copied().map(as_physical).collect();
     let buffer_id = frame.buffer.id();
     let stale = render.pipeline.history.stale(&buffer_id, &client, &new);
     let drawn = match &frame.target {
-        CaptureBuffer::Dmabuf(dmabuf) => draw_dmabuf(renderer, render, dmabuf, elements, clear, stale),
-        CaptureBuffer::Shm(format) => draw_shm(renderer, render, &frame.buffer, *format, elements, clear, stale),
+        CaptureBuffer::Dmabuf(dmabuf) => draw_dmabuf(renderer, render, dmabuf, &elements, clear, stale),
+        CaptureBuffer::Shm(format) => draw_shm(renderer, render, &frame.buffer, *format, &elements, clear, stale),
     };
     match drawn {
         Ok((target, fence)) => {
@@ -830,7 +1078,7 @@ fn draw_dmabuf(
     renderer: &mut VulkanRenderer,
     render: &mut SessionRender,
     dmabuf: &Dmabuf,
-    elements: &[SkarnRenderElement],
+    elements: &[PaintElement<'_>],
     clear: Color32F,
     stale: Vec<Rectangle<i32, Physical>>,
 ) -> Result<(Target, Option<OwnedFd>), Failure> {
@@ -856,7 +1104,7 @@ fn draw_shm(
     render: &mut SessionRender,
     buffer: &WlBuffer,
     format: wl_shm::Format,
-    elements: &[SkarnRenderElement],
+    elements: &[PaintElement<'_>],
     clear: Color32F,
     stale: Vec<Rectangle<i32, Physical>>,
 ) -> Result<(Target, Option<OwnedFd>), Failure> {
@@ -997,7 +1245,16 @@ mod tests {
     };
 
     use super::*;
-    use crate::{backend::render_elements::ColorManaged, capture::pipeline::DamageHistory, color::ImageDescription};
+    use crate::{
+        backend::render_elements::{ColorManaged, SkarnRenderElement},
+        capture::pipeline::DamageHistory,
+        color::ImageDescription,
+    };
+
+    /// `elements` as the painter takes them.
+    fn paint_list(elements: &[SkarnRenderElement]) -> Vec<PaintElement<'_>> {
+        elements.iter().map(PaintElement::Scene).collect()
+    }
 
     fn data(width: i32, height: i32, stride: i32, offset: i32) -> BufferData {
         BufferData {
@@ -1104,7 +1361,7 @@ mod tests {
             let stale = history.stale(&index, &[], &new);
             {
                 let mut target = renderer.bind(&mut targets[index]).unwrap();
-                let _ = pipeline.paint(&mut renderer, &mut target, &elements, clear, stale).unwrap();
+                let _ = pipeline.paint(&mut renderer, &mut target, &paint_list(&elements), clear, stale).unwrap();
             }
             history.record(index, new);
             let whole = Rectangle::from_size(texture_size);
@@ -1128,7 +1385,7 @@ mod tests {
             let inject = if frame == 0 { vec![Rectangle::from_size(size)] } else { Vec::new() };
             {
                 let mut target = renderer.bind(&mut staging).unwrap();
-                let _ = pipeline.paint(&mut renderer, &mut target, &elements, clear, inject).unwrap();
+                let _ = pipeline.paint(&mut renderer, &mut target, &paint_list(&elements), clear, inject).unwrap();
             }
             history.record(index, new);
             let region = stale.into_iter().reduce(Rectangle::merge).map(as_buffer).unwrap();
@@ -1167,7 +1424,7 @@ mod tests {
         {
             let mut target = renderer.bind(&mut staging).unwrap();
             let whole = vec![Rectangle::from_size(size)];
-            let _ = old.paint(&mut renderer, &mut target, &elements, clear, whole).unwrap();
+            let _ = old.paint(&mut renderer, &mut target, &paint_list(&elements), clear, whole).unwrap();
         }
 
         // Only the square, elsewhere, drawn by a pipeline for another scale without any injected
@@ -1189,7 +1446,7 @@ mod tests {
         assert_eq!(new.probe(&elements, clear), Some(vec![Rectangle::from_size(size)]));
         {
             let mut target = renderer.bind(&mut staging).unwrap();
-            let _ = new.paint(&mut renderer, &mut target, &elements, clear, Vec::new()).unwrap();
+            let _ = new.paint(&mut renderer, &mut target, &paint_list(&elements), clear, Vec::new()).unwrap();
         }
         let mapping = renderer
             .copy_texture(&staging, Rectangle::from_size(texture_size), Fourcc::Argb8888)

@@ -1,16 +1,23 @@
-//! `capture-probe`: captures an output, a window or the pointer through ext-image-copy-capture-v1
-//! and reports what the compositor does, frame by frame.
+//! `capture-probe`: captures an output, a window, the whole workspace or the pointer through
+//! ext-image-copy-capture-v1 and reports what the compositor does, frame by frame.
 //!
 //! ```text
 //! capture-probe                                         list what can be captured
 //! capture-probe --output DP-1                           one frame into shm, written to DP-1-0000.png
 //! capture-probe --output DP-1 --dmabuf --frames 600     a GBM dma-buf stream, as the portal captures
 //! capture-probe --toplevel ID --frames 10 --save all    a window, by its identifier from the list
+//! capture-probe --workspace                             every output at once, into workspace-0000.png
 //! capture-probe --output DP-1 --cursor --frames 20      the pointer's images and positions
 //! ```
 //!
 //! (`cargo run --example capture-probe -- …`, or `target/debug/examples/capture-probe` after
 //! `cargo build --examples`, from a terminal inside the Skarn session.)
+//!
+//! The workspace, the portal's "All monitors", has no source manager of its own: its source comes
+//! from `skarn_portal_manager_v1.create_workspace_source`, which Skarn shows only to the portal it
+//! started, and to other clients too when it was started with `SKARN_ALLOW_UNPRIVILEGED_PORTAL=1`
+//! (a development switch; Skarn logs an error for every such bind). `--workspace` binds that
+//! manager for the one request and prints the capabilities it reports.
 //!
 //! The probe is a plain Wayland client, like grim or a screen recorder. It opens one capture
 //! session on the chosen source and captures `--frames` frames one after the other, asking for
@@ -75,6 +82,7 @@ use rustix::{
     fs::{Dev, MemfdFlags, SeekFrom},
     io::Errno,
 };
+use skarn_protocols::portal::v1::client::skarn_portal_manager_v1::{self, Capability, SkarnPortalManagerV1};
 use wayland_client::{
     backend::WaylandError,
     globals::{registry_queue_init, BindError, GlobalList, GlobalListContents},
@@ -114,7 +122,7 @@ use wayland_protocols::{
 };
 
 const USAGE: &str = "\
-usage: capture-probe [--output NAME | --toplevel ID] [options]
+usage: capture-probe [--output NAME | --toplevel ID | --workspace] [options]
 
 Without a source the probe lists the outputs and windows it can capture.
 
@@ -122,6 +130,8 @@ sources:
   --output NAME      an output, by its wl_output name (DP-1, HDMI-A-1, ...)
   --toplevel ID      a window, by its identifier in the toplevel list, or by its app id when
                      exactly one listed window has that app id
+  --workspace        every output at once, in the global layout (the portal's \"All monitors\");
+                     needs Skarn started with SKARN_ALLOW_UNPRIVILEGED_PORTAL=1
 
 options:
   --shm              capture into shm buffers (the default)
@@ -148,6 +158,13 @@ const CAPTURE_GLOBALS: [&str; 3] = [
 /// Why Skarn hides a capture global, appended to the message when one is missing.
 const CAPTURE_HINT: &str = ". Skarn shows the capture globals to the portal, and to other unsandboxed clients only \
 while `[capture] clients = \"unsandboxed\"` (the default); sandboxed (Flatpak) clients never see them";
+
+/// The portal's manager, which makes the workspace source.
+const PORTAL_MANAGER: &str = "skarn_portal_manager_v1";
+
+/// Why Skarn hides the portal's manager, appended to the message when it is missing.
+const PORTAL_HINT: &str = ". Skarn shows it to the portal it started, and to other unsandboxed clients only when it \
+was started with SKARN_ALLOW_UNPRIVILEGED_PORTAL=1 in its environment";
 
 /// How long the probe waits on the connection before it looks at Ctrl-C and the idle note again.
 const POLL_TIMEOUT: Timespec = Timespec {
@@ -203,14 +220,15 @@ fn main() -> ExitCode {
  * The command line
  */
 
-/// What to capture. (The workspace, the portal's "All monitors", has no source manager: its
-/// source comes from the private portal protocol, which a `--workspace` would have to speak.)
+/// What to capture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
     /// An output, by its `wl_output` name.
     Output(String),
     /// A window of the toplevel list, by its identifier or by an app id only it has.
     Toplevel(String),
+    /// Every output at once, through the portal's manager.
+    Workspace,
 }
 
 /// Which delivered frames are written as PNGs.
@@ -290,15 +308,17 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         };
         match name.as_str() {
             "--help" | "-h" => return Ok(Command::Help),
-            "--output" | "--toplevel" => {
-                let value = value("a name")?;
+            "--output" | "--toplevel" | "--workspace" => {
+                let target = match name.as_str() {
+                    "--output" => Target::Output(value("a name")?),
+                    "--toplevel" => Target::Toplevel(value("a name")?),
+                    _ if inline.is_some() => return Err("--workspace takes no value".to_owned()),
+                    _ => Target::Workspace,
+                };
                 if parsed.target.is_some() {
-                    return Err("give one source: --output or --toplevel, once".to_owned());
+                    return Err("give one source: --output, --toplevel or --workspace, once".to_owned());
                 }
-                parsed.target = Some(match name.as_str() {
-                    "--output" => Target::Output(value),
-                    _ => Target::Toplevel(value),
-                });
+                parsed.target = Some(target);
                 continue;
             }
             "--format" => {
@@ -338,7 +358,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
 
     if let (None, Some(option)) = (&parsed.target, capture_option) {
         return Err(format!(
-            "{option} needs a source, --output NAME or --toplevel ID (without one the probe lists the sources)"
+            "{option} needs a source, --output NAME, --toplevel ID or --workspace (without one the probe lists the \
+             sources)"
         ));
     }
     if shm && parsed.dmabuf {
@@ -1261,6 +1282,9 @@ struct Output {
     description: String,
     /// The current mode: width, height and refresh in mHz.
     mode: Option<(i32, i32, i32)>,
+    /// Where it is in the global layout (logical pixels).
+    position: (i32, i32),
+    /// The scale rounded up to a whole number (`wl_output` has no other).
     scale: i32,
     transform: WEnum<wl_output::Transform>,
 }
@@ -1271,8 +1295,9 @@ impl Output {
             Some((width, height, refresh)) => format!("{width}x{height} @ {:.3} Hz", f64::from(refresh) / 1000.0),
             None => "no mode".to_owned(),
         };
+        let (x, y) = self.position;
         format!(
-            "{:<10} {mode}, scale {}, transform {}  {:?}",
+            "{:<10} {mode}, at {x},{y}, scale {}, transform {}  {:?}",
             self.name,
             self.scale,
             transform_name(self.transform),
@@ -1363,6 +1388,8 @@ struct State {
     created: Option<Option<WlBuffer>>,
     /// Cursor session events so far.
     cursor_events: u64,
+    /// What the portal's manager said Skarn implements, once it said.
+    capabilities: Option<WEnum<Capability>>,
     /// Something the compositor sent that breaks the protocol; it ends the run.
     problem: Option<String>,
 }
@@ -1379,7 +1406,25 @@ impl State {
             frame: FrameEvents::default(),
             created: None,
             cursor_events: 0,
+            capabilities: None,
             problem: None,
+        }
+    }
+}
+
+/// Only the capabilities matter; the output identities and the session environment Skarn sends
+/// every manager are the portal's business.
+impl Dispatch<SkarnPortalManagerV1, ()> for State {
+    fn event(
+        state: &mut State,
+        _manager: &SkarnPortalManagerV1,
+        event: skarn_portal_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<State>,
+    ) {
+        if let skarn_portal_manager_v1::Event::Capabilities { flags } = event {
+            state.capabilities = Some(flags);
         }
     }
 }
@@ -1411,7 +1456,10 @@ impl Dispatch<WlOutput, usize> for State {
             return;
         };
         match event {
-            wl_output::Event::Geometry { transform, .. } => output.transform = transform,
+            wl_output::Event::Geometry { x, y, transform, .. } => {
+                output.position = (x, y);
+                output.transform = transform;
+            }
             wl_output::Event::Mode {
                 flags: WEnum::Value(flags),
                 width,
@@ -1785,6 +1833,7 @@ impl Probe {
                 name: String::new(),
                 description: String::new(),
                 mode: None,
+                position: (0, 0),
                 scale: 1,
                 transform: WEnum::Value(wl_output::Transform::Normal),
             });
@@ -1841,6 +1890,26 @@ impl Probe {
                     format!("window-{}", window.app_id)
                 };
                 Ok((source, label, Some(index)))
+            }
+            Target::Workspace => {
+                let manager: SkarnPortalManagerV1 = self.bind(1..=1, PORTAL_HINT)?;
+                // The capabilities come first on a bind; this roundtrip brings them too.
+                self.load_outputs()?;
+                println!("source: workspace, every output in the global layout:");
+                for output in &self.state.outputs {
+                    println!("  {}", output.describe());
+                }
+                match self.state.capabilities {
+                    Some(WEnum::Value(flags)) if flags.contains(Capability::WorkspaceSource) => {}
+                    capabilities => println!(
+                        "note: Skarn does not report the workspace_source capability ({capabilities:?}): its workspace \
+                         sources capture nothing, and the session will stop at once"
+                    ),
+                }
+                let source = manager.create_workspace_source(&self.qh, ());
+                // Sources outlive their manager.
+                manager.destroy();
+                Ok((source, "workspace".to_owned(), None))
             }
         }
     }
@@ -1998,6 +2067,12 @@ fn list() -> Result<(), Stop> {
     }
     if probe.state.outputs.is_empty() {
         println!("  none");
+    }
+
+    println!("\nworkspace (--workspace):");
+    match probe.offers(PORTAL_MANAGER) {
+        Some(_) => println!("  every output at once, through {PORTAL_MANAGER}"),
+        None => println!("  {PORTAL_MANAGER} is not offered to this client{PORTAL_HINT}"),
     }
 
     println!("\nwindows (--toplevel IDENTIFIER, or APP_ID when only one window has it):");
@@ -2373,6 +2448,10 @@ impl<'a> Run<'a> {
             "Skarn stopped the cursor's capture session without a frame (a compositor without cursor capture stops \
              it at once)"
                 .to_owned()
+        } else if self.args.target == Some(Target::Workspace) && probe.state.session.batches == 0 {
+            "Skarn stopped the workspace session at once: a Skarn without the workspace_source capability captures \
+             nothing through workspace sources, and there is no workspace without an output"
+                .to_owned()
         } else if probe.state.session.batches == 0 {
             "Skarn stopped the session at once: the source is gone, or this client may not capture (`[capture] clients \
              = \"portal\"`)"
@@ -2466,6 +2545,9 @@ mod tests {
         assert_eq!(args.target, Some(Target::Toplevel("org.gnome.Nautilus".to_owned())));
         assert_eq!(args.format, Some(Layout::Abgr8888));
         assert_eq!(args.out, PathBuf::from("/tmp/shots"));
+        let args = run(&["--dmabuf", "--workspace", "--paint-cursors"]).unwrap();
+        assert_eq!(args.target, Some(Target::Workspace));
+        assert!(args.dmabuf && args.paint_cursors);
     }
 
     #[test]
@@ -2475,6 +2557,9 @@ mod tests {
             assert!(err.contains(needle), "{args:?}: {err}");
         };
         refused(&["--output", "DP-1", "--toplevel", "abc"], "one source");
+        refused(&["--workspace", "--output", "DP-1"], "one source");
+        refused(&["--workspace", "--workspace"], "one source");
+        refused(&["--workspace=all"], "takes no value");
         refused(&["--output"], "--output needs a name");
         refused(&["--frames", "2"], "needs a source");
         refused(&["--output", "DP-1", "--linear"], "--linear needs --dmabuf");

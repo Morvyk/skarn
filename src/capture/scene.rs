@@ -23,12 +23,19 @@
 //! overlap it are drawn over it where they are on screen ([`companions`]), or its menus would
 //! never show in a capture. The pointer comes first when it is over the window, except for a
 //! minimized window, which is on no output.
+//!
+//! The workspace's scene is every output's mirror (a texture holding what the output shows,
+//! [`super::views`]) where the output is in the global layout, at the workspace's scale, with
+//! opaque black between them ([`workspace_scene`]). The pointer comes first; a dragged icon is
+//! in the mirrors already.
 
 use std::time::Duration;
 
 use smithay::{
     backend::renderer::{
-        element::{surface::WaylandSurfaceRenderElement, AsRenderElements, Element, Kind},
+        element::{
+            surface::WaylandSurfaceRenderElement, texture::TextureRenderElement, AsRenderElements, Element, Kind,
+        },
         Color32F,
     },
     desktop::{Space, Window},
@@ -37,7 +44,7 @@ use smithay::{
     utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale},
 };
 
-use super::geometry::SourceGeometry;
+use super::{geometry::SourceGeometry, pipeline::PaintElement, views::SceneView};
 use crate::{
     backend::render_elements::{
         capture_pointer_elements, output_elements_at, surface_tree_elements, ColorManaged, SkarnRenderElement,
@@ -46,7 +53,7 @@ use crate::{
     color::OutputColorState,
     cursor::Cursor,
     decor::Decorations,
-    render::VulkanRenderer,
+    render::{VulkanRenderer, VulkanTexture},
     state::DndIcon,
 };
 
@@ -57,18 +64,23 @@ pub(crate) struct CaptureScene {
     elements: Vec<SkarnRenderElement>,
     /// How many of `elements` are the pointer's.
     pointer_len: usize,
+    /// Views drawn behind the elements: the mirrors of the outputs, for the workspace.
+    textures: Vec<TextureRenderElement<VulkanTexture>>,
     /// What shows where no element does.
     clear: Color32F,
 }
 
 impl CaptureScene {
-    /// The elements to draw: with the pointer for a session that paints cursors, else without.
-    pub fn elements(&self, paint_cursors: bool) -> &[SkarnRenderElement] {
-        if paint_cursors {
-            &self.elements
+    /// The elements to draw, front to back: with the pointer for a session that paints cursors,
+    /// else without.
+    pub fn elements(&self, paint_cursors: bool) -> Vec<PaintElement<'_>> {
+        let elements = if paint_cursors {
+            &self.elements[..]
         } else {
             &self.elements[self.pointer_len..]
-        }
+        };
+        let textures = self.textures.iter().map(PaintElement::Texture);
+        elements.iter().map(PaintElement::Scene).chain(textures).collect()
     }
 
     /// The clear colour.
@@ -82,6 +94,7 @@ impl CaptureScene {
         CaptureScene {
             elements,
             pointer_len: 0,
+            textures: Vec::new(),
             clear,
         }
     }
@@ -139,6 +152,7 @@ pub(crate) fn output_scene(
     CaptureScene {
         elements,
         pointer_len,
+        textures: Vec::new(),
         clear,
     }
 }
@@ -185,7 +199,47 @@ pub(crate) fn window_scene(
     CaptureScene {
         elements,
         pointer_len,
+        textures: Vec::new(),
         clear: Color32F::TRANSPARENT,
+    }
+}
+
+/// The scene of the workspace as `geometry` draws it: each of `mirrors` (the mirror of an output,
+/// with the output's area in the global layout) where its output is, at the workspace's scale,
+/// over opaque black, which is what the gaps between outputs and an output without a mirror
+/// show. `pointer` goes in front of everything; `None` leaves it out.
+pub(crate) fn workspace_scene(
+    renderer: &mut VulkanRenderer,
+    mirrors: &[(Rectangle<i32, Logical>, &SceneView)],
+    geometry: &SourceGeometry,
+    pointer: Option<&CapturePointer<'_>>,
+) -> CaptureScene {
+    let elements = match pointer {
+        Some(pointer) => capture_pointer_elements(
+            renderer,
+            pointer.cursor,
+            pointer.status,
+            pointer.location,
+            geometry.origin,
+            geometry.scale,
+            pointer.now,
+        ),
+        None => Vec::new(),
+    };
+    let textures = mirrors
+        .iter()
+        .map(|(area, mirror)| {
+            // The workspace tracker scales the logical size by the workspace's scale, so outputs
+            // that touch in the layout touch in the buffer, whatever their own scales.
+            let location = (area.loc.to_f64() - geometry.origin).to_physical(geometry.scale);
+            mirror.element(location, area.size)
+        })
+        .collect();
+    CaptureScene {
+        pointer_len: elements.len(),
+        elements,
+        textures,
+        clear: Color32F::BLACK,
     }
 }
 
