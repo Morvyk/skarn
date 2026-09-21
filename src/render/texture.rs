@@ -81,6 +81,11 @@ pub enum TextureKind {
     /// Uploaded from memory: owned by our queue, layout `SHADER_READ_ONLY_OPTIMAL` once
     /// initialised.
     Uploaded,
+    /// Created by `Offscreen<VulkanTexture>` and rendered into through `Bind<VulkanTexture>`:
+    /// device-local, optimal tiling, owned by our queue. Layout `UNDEFINED` until a frame has
+    /// rendered into it, `SHADER_READ_ONLY_OPTIMAL` between uses (`COLOR_ATTACHMENT_OPTIMAL`
+    /// only while a frame records into it).
+    Offscreen,
 }
 
 /// Shared state of a [`VulkanTexture`].
@@ -98,7 +103,9 @@ pub struct TextureInner {
     pub(super) bpp: usize,
     pub(super) kind: TextureKind,
     /// Uploaded textures: whether the first upload (and thus the layout transition out of
-    /// `UNDEFINED`) has been recorded.
+    /// `UNDEFINED`) has been recorded. Offscreen textures: whether a frame rendering into them
+    /// has been submitted, i.e. whether they hold content and rest in
+    /// `SHADER_READ_ONLY_OPTIMAL`.
     pub(super) initialized: AtomicBool,
     /// Dma-buf textures: `true` until the first acquire barrier, which transitions out of the
     /// initial `UNDEFINED` layout (content-preserving for a foreign-queue acquire); later
@@ -132,10 +139,12 @@ impl Drop for TextureInner {
     }
 }
 
-/// A sampled Vulkan image (client dma-buf import or uploaded memory).
+/// A sampled Vulkan image (client dma-buf import, uploaded memory or offscreen render
+/// target).
 ///
 /// Cloning is cheap (reference counted); the GPU objects are released after the last clone
-/// is dropped and the GPU has finished using them.
+/// is dropped and the GPU has finished using them. Clones share the image, so rendering into
+/// an offscreen texture through one clone changes what every clone samples.
 #[derive(Clone)]
 pub struct VulkanTexture(pub(super) Arc<TextureInner>);
 
@@ -150,18 +159,24 @@ impl VulkanTexture {
     pub(super) fn sample_layout(&self) -> vk::ImageLayout {
         match self.0.kind {
             TextureKind::Dmabuf => vk::ImageLayout::GENERAL,
-            TextureKind::Uploaded => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            TextureKind::Uploaded | TextureKind::Offscreen => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
         }
     }
 
-    /// Marks the uploaded texture as initialised, returning the previous state.
+    /// Marks the uploaded or offscreen texture as initialised, returning the previous state.
     pub(super) fn mark_initialized(&self) -> bool {
         self.0.initialized.swap(true, Ordering::AcqRel)
     }
 
-    /// Whether the texture's upload has been recorded at least once.
+    /// Whether the texture's upload has been recorded, or a frame rendering into it
+    /// submitted, at least once.
     pub(super) fn is_initialized(&self) -> bool {
         self.0.initialized.load(Ordering::Acquire)
+    }
+
+    /// Whether both handles refer to the same image.
+    pub(super) fn same_image(&self, other: &VulkanTexture) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -221,42 +236,117 @@ impl Drop for TargetImage {
     }
 }
 
-/// A render target: a dma-buf imported as a colour attachment.
+/// What a [`VulkanTarget`] renders into.
+pub(super) enum TargetBacking<'buffer> {
+    /// A dma-buf imported as a colour attachment (`Bind<Dmabuf>`): owned by the foreign queue
+    /// family between frames, like a client dma-buf.
+    Dmabuf {
+        /// The bind-time borrow of the dma-buf.
+        dmabuf: &'buffer Dmabuf,
+        /// The cached import.
+        image: Arc<TargetImage>,
+    },
+    /// An offscreen texture (`Bind<VulkanTexture>`): owned by our queue throughout.
+    Texture(&'buffer VulkanTexture),
+}
+
+/// A render target: a dma-buf imported as a colour attachment, or an offscreen texture.
 ///
-/// Holds the bind-time borrow of the dma-buf plus a handle to the cached import; dropping it
-/// frees nothing (the cache entry lives until the dma-buf is gone).
+/// Holds the bind-time borrow of the dma-buf plus a handle to the cached import, or the borrow
+/// of the texture; dropping it frees nothing (the cache entry lives until the dma-buf is gone,
+/// the texture until its last handle is dropped).
 pub struct VulkanTarget<'buffer> {
-    pub(super) dmabuf: &'buffer Dmabuf,
-    pub(super) image: Arc<TargetImage>,
+    pub(super) backing: TargetBacking<'buffer>,
 }
 
 impl fmt::Debug for VulkanTarget<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VulkanTarget")
-            .field("dmabuf", &self.dmabuf)
-            .field("image", &self.image)
-            .finish()
+        match &self.backing {
+            TargetBacking::Dmabuf { dmabuf, image } => f
+                .debug_struct("VulkanTarget")
+                .field("dmabuf", dmabuf)
+                .field("image", image)
+                .finish(),
+            TargetBacking::Texture(texture) => f.debug_struct("VulkanTarget").field("texture", texture).finish(),
+        }
+    }
+}
+
+impl<'buffer> VulkanTarget<'buffer> {
+    /// A target rendering into a dma-buf through its cached import.
+    pub(super) fn from_dmabuf(dmabuf: &'buffer Dmabuf, image: Arc<TargetImage>) -> Self {
+        VulkanTarget {
+            backing: TargetBacking::Dmabuf { dmabuf, image },
+        }
+    }
+
+    /// A target rendering into an offscreen texture.
+    pub(super) fn from_texture(texture: &'buffer VulkanTexture) -> Self {
+        VulkanTarget {
+            backing: TargetBacking::Texture(texture),
+        }
     }
 }
 
 impl VulkanTarget<'_> {
-    /// The dma-buf this target renders into.
-    pub fn dmabuf(&self) -> &Dmabuf {
-        self.dmabuf
+    /// The dma-buf this target renders into (`None` for an offscreen texture).
+    pub fn dmabuf(&self) -> Option<&Dmabuf> {
+        match &self.backing {
+            TargetBacking::Dmabuf { dmabuf, .. } => Some(dmabuf),
+            TargetBacking::Texture(_) => None,
+        }
+    }
+
+    /// The offscreen texture this target renders into (`None` for a dma-buf).
+    pub(super) fn texture(&self) -> Option<&VulkanTexture> {
+        match &self.backing {
+            TargetBacking::Dmabuf { .. } => None,
+            TargetBacking::Texture(texture) => Some(texture),
+        }
+    }
+
+    /// The colour attachment view of the image (identity swizzle for both backings).
+    pub(super) fn view(&self) -> vk::ImageView {
+        match &self.backing {
+            TargetBacking::Dmabuf { image, .. } => image.view,
+            TargetBacking::Texture(texture) => texture.0.view,
+        }
+    }
+
+    /// The image's Vulkan format (selects the pipelines).
+    pub(super) fn vk_format(&self) -> vk::Format {
+        match &self.backing {
+            TargetBacking::Dmabuf { image, .. } => image.vk_format,
+            TargetBacking::Texture(texture) => texture.0.vk_format,
+        }
+    }
+
+    /// The size of the image as a render area.
+    pub(super) fn extent(&self) -> vk::Extent2D {
+        vk::Extent2D {
+            width: self.width(),
+            height: self.height(),
+        }
     }
 }
 
 impl Texture for VulkanTarget<'_> {
     fn width(&self) -> u32 {
-        self.dmabuf.width()
+        self.size().w as u32
     }
     fn height(&self) -> u32 {
-        self.dmabuf.height()
+        self.size().h as u32
     }
     fn size(&self) -> Size<i32, BufferCoord> {
-        self.dmabuf.size()
+        match &self.backing {
+            TargetBacking::Dmabuf { dmabuf, .. } => dmabuf.size(),
+            TargetBacking::Texture(texture) => texture.0.size,
+        }
     }
     fn format(&self) -> Option<Fourcc> {
-        Some(self.dmabuf.format().code)
+        match &self.backing {
+            TargetBacking::Dmabuf { dmabuf, .. } => Some(dmabuf.format().code),
+            TargetBacking::Texture(texture) => Some(texture.0.fourcc),
+        }
     }
 }

@@ -3,6 +3,11 @@
 //! A copy records a one-shot command buffer (`vkCmdCopyImageToBuffer` into a host-visible
 //! buffer) and submits it on the timeline; [`VulkanTextureMapping`] remembers the timeline
 //! value and maps the memory lazily on first access.
+//!
+//! Anything the renderer holds can be read back: dma-bufs (client textures and bound targets,
+//! acquired from the foreign queue family for the copy) and optimal-tiling textures of our own
+//! queue (uploaded ones, and offscreen ones whether bound as a target or not, moved to
+//! `TRANSFER_SRC_OPTIMAL` for the copy and back).
 
 use std::cell::OnceCell;
 use std::fmt;
@@ -18,7 +23,7 @@ use smithay::utils::{Buffer as BufferCoord, Rectangle, Size};
 use super::device::Device;
 use super::format::format_entry;
 use super::frame::{cmd_image_barrier, image_barrier, texture_acquire_barrier, texture_release_barrier};
-use super::texture::{retire, Retire, TextureKind, VulkanTarget, VulkanTexture};
+use super::texture::{retire, Retire, TargetBacking, TextureKind, VulkanTarget, VulkanTexture};
 use super::{VulkanError, VulkanRenderer};
 
 /// A host-visible copy of a texture or framebuffer region.
@@ -95,8 +100,9 @@ enum CopySource {
     /// A dma-buf (texture or target) owned by the foreign queue family in `GENERAL`
     /// (`UNDEFINED` when it has never been acquired before).
     Foreign { first_use: bool },
-    /// An uploaded texture in `SHADER_READ_ONLY_OPTIMAL`.
-    Uploaded,
+    /// An optimal-tiling image of our queue (an uploaded or offscreen texture, the latter
+    /// possibly bound as a target) resting in `SHADER_READ_ONLY_OPTIMAL`.
+    Optimal,
 }
 
 impl VulkanRenderer {
@@ -152,7 +158,7 @@ impl VulkanRenderer {
                         cmd_image_barrier(&dev, cb, texture_acquire_barrier(image, queue_family, first_use));
                         vk::ImageLayout::GENERAL
                     }
-                    CopySource::Uploaded => {
+                    CopySource::Optimal => {
                         cmd_image_barrier(
                             &dev,
                             cb,
@@ -196,7 +202,7 @@ impl VulkanRenderer {
                     CopySource::Foreign { .. } => {
                         cmd_image_barrier(&dev, cb, texture_release_barrier(image, queue_family));
                     }
-                    CopySource::Uploaded => {
+                    CopySource::Optimal => {
                         cmd_image_barrier(
                             &dev,
                             cb,
@@ -264,19 +270,24 @@ impl ExportMem for VulkanRenderer {
         region: Rectangle<i32, BufferCoord>,
         format: Fourcc,
     ) -> Result<VulkanTextureMapping, VulkanError> {
+        let image = match &target.backing {
+            TargetBacking::Dmabuf { image, .. } => image,
+            // An offscreen target is its texture: same image, same layouts.
+            TargetBacking::Texture(texture) => return self.copy_texture(texture, region, format),
+        };
         // The copy's acquire barrier performs the image's first layout transition; only once
         // it was actually recorded and submitted may later acquires start from `GENERAL`.
-        let first_use = target.image.first_use.load(Ordering::Acquire);
+        let first_use = image.first_use.load(Ordering::Acquire);
         let result = self.copy_image_region(
-            target.image.image,
-            target.image.size,
-            target.image.vk_format,
+            image.image,
+            image.size,
+            image.vk_format,
             CopySource::Foreign { first_use },
             region,
             format,
         );
         if result.is_ok() {
-            target.image.first_use.store(false, Ordering::Release);
+            image.first_use.store(false, Ordering::Release);
         }
         result
     }
@@ -291,11 +302,12 @@ impl ExportMem for VulkanRenderer {
             TextureKind::Dmabuf => CopySource::Foreign {
                 first_use: texture.0.first_use.load(Ordering::Acquire),
             },
-            TextureKind::Uploaded => {
+            TextureKind::Uploaded | TextureKind::Offscreen => {
+                // Neither uploaded nor rendered into yet: still in `UNDEFINED`.
                 if !texture.is_initialized() {
                     return Err(VulkanError::Other("texture has no content yet".into()));
                 }
-                CopySource::Uploaded
+                CopySource::Optimal
             }
         };
         let result = self.copy_image_region(

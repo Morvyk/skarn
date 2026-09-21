@@ -4,9 +4,11 @@
 //! `DrmCompositor` can drive it for KMS output while every buffer stays a dma-buf:
 //!
 //! * [`VulkanRenderer`] owns the Vulkan device, queue, pipelines and caches.
-//! * [`VulkanTexture`] is a sampled image (an imported client dma-buf or an uploaded shm buffer).
+//! * [`VulkanTexture`] is a sampled image (an imported client dma-buf, an uploaded shm buffer,
+//!   or an offscreen texture from `Offscreen<VulkanTexture>`).
 //! * [`VulkanTarget`] is a render target bound from a dma-buf (`Bind<Dmabuf>`), i.e. a
-//!   GBM-allocated scanout buffer imported as a colour attachment.
+//!   GBM-allocated scanout buffer imported as a colour attachment, or from an offscreen
+//!   texture (`Bind<VulkanTexture>`), which later frames can sample.
 //! * [`VulkanFrame`] records one frame into a command buffer with dynamic rendering.
 //! * [`VulkanFence`] wraps an exported `sync_file` so `DrmCompositor` can pass the render
 //!   fence to the atomic commit as `IN_FENCE_FD` without any CPU wait.
@@ -21,6 +23,9 @@
 //! * Imported dma-bufs are owned by `VK_QUEUE_FAMILY_FOREIGN_EXT` between frames and
 //!   acquired/released around every use, which is what makes the results visible to the
 //!   display engine (NVIDIA has no implicit dma-buf synchronisation).
+//! * Uploaded and offscreen textures stay on our queue and rest in `SHADER_READ_ONLY_OPTIMAL`
+//!   between uses; the layout transitions around an upload, a render into an offscreen
+//!   texture or a readback are the only synchronisation they need.
 //! * `Frame::finish` exports the frame's fence as a `SYNC_FD`; the export resets the
 //!   `VkFence`, so only the fd and the timeline value are ever waited on.
 //!
@@ -48,6 +53,7 @@ mod export;
 mod format;
 mod frame;
 mod math;
+mod offscreen;
 mod pipeline;
 mod sync;
 mod texture;
@@ -259,6 +265,7 @@ impl VulkanRenderer {
             dmabuf_formats = formats.dmabuf_formats.iter().count(),
             render_formats = formats.render_formats.iter().count(),
             mem_formats = ?formats.mem_formats,
+            offscreen_formats = ?formats.offscreen_formats,
             "Vulkan format support"
         );
         for f in formats.render_formats.iter() {
@@ -789,7 +796,7 @@ impl Renderer for VulkanRenderer {
 impl Bind<Dmabuf> for VulkanRenderer {
     fn bind<'a>(&mut self, target: &'a mut Dmabuf) -> Result<VulkanTarget<'a>, VulkanError> {
         if let Some(image) = Self::cached(&mut self.targets, target) {
-            return Ok(VulkanTarget { dmabuf: target, image });
+            return Ok(VulkanTarget::from_dmabuf(target, image));
         }
         let format = target.format();
         if !self.formats.supports_target(format) {
@@ -816,7 +823,7 @@ impl Bind<Dmabuf> for VulkanRenderer {
             "imported dma-buf as render target"
         );
         self.targets.insert(target.weak(), image.clone());
-        Ok(VulkanTarget { dmabuf: target, image })
+        Ok(VulkanTarget::from_dmabuf(target, image))
     }
 
     fn supported_formats(&self) -> Option<FormatSet> {
