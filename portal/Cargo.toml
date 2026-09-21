@@ -39,6 +39,16 @@ futures-util = { version = "0.3", default-features = false }
 # The version Skarn uses.
 calloop = "0.14"
 bitflags = "2"
+# The media thread's Wayland connection as a source of its calloop loop.
+calloop-wayland-source = "0.4"
+# PipeWire, whose loop runs inside the media thread's. `DONT_FIXATE` (dma-buf modifier
+# negotiation) needs 0.3.33's API; 0.3.49 is what the design verified.
+pipewire = { version = "0.10.1", features = ["v0_3_49"] }
 
 [dev-dependencies]
 tempfile = "3"
+# The fake Skarn of the tests: the server half of the protocols the media thread speaks, served
+# in-process over a socket pair as Skarn serves the portal.
+skarn-protocols = { path = "../protocols", features = ["client", "server"] }
+wayland-server = "0.31.14"
+wayland-protocols = { version = "0.32.13", features = ["client", "server", "staging", "unstable"] }

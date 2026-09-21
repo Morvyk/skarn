@@ -16,6 +16,7 @@ pub mod dbus;
 pub mod logging;
 pub mod media;
 pub mod paths;
+pub mod pipewire;
 pub mod runtime_state;
 
 use std::process::ExitCode;

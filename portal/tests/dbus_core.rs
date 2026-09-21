@@ -555,7 +555,7 @@ async fn the_binary_serves_until_sigterm() {
     std::fs::write(&record, format!("{SESSION}\n")).unwrap();
     let mut signals = closed_signals(&client).await;
 
-    let (mut skarn, portal_end) = FakeSkarn::new();
+    let (skarn, portal_end) = FakeSkarn::new();
     let mut child = portal(&dirs)
         .env("WAYLAND_SOCKET", "0")
         .env("DBUS_SESSION_BUS_ADDRESS", bus.address())
@@ -564,8 +564,8 @@ async fn the_binary_serves_until_sigterm() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let answered = tokio::task::spawn_blocking(move || skarn.answer_sync().map(|()| skarn));
-    let _skarn = within("the portal's sync", answered).await.unwrap().unwrap();
+    let answered = tokio::task::spawn_blocking(move || skarn.wait_bound().map(|()| skarn));
+    let _skarn = within("the portal's bind", answered).await.unwrap().unwrap();
 
     assert_eq!(next_closed(&mut signals).await, SESSION);
     let deadline = Instant::now() + PATIENCE;
@@ -594,7 +594,7 @@ async fn the_binary_exits_3_when_the_name_stays_taken() {
     std::fs::create_dir_all(record.parent().unwrap()).unwrap();
     std::fs::write(&record, format!("{SESSION}\n")).unwrap();
 
-    let (mut skarn, portal_end) = FakeSkarn::new();
+    let (skarn, portal_end) = FakeSkarn::new();
     let mut child = portal(&dirs)
         .env("WAYLAND_SOCKET", "0")
         .env("DBUS_SESSION_BUS_ADDRESS", bus.address())
@@ -603,8 +603,8 @@ async fn the_binary_exits_3_when_the_name_stays_taken() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let answered = tokio::task::spawn_blocking(move || skarn.answer_sync().map(|()| skarn));
-    let _skarn = within("the portal's sync", answered).await.unwrap().unwrap();
+    let answered = tokio::task::spawn_blocking(move || skarn.wait_bound().map(|()| skarn));
+    let _skarn = within("the portal's bind", answered).await.unwrap().unwrap();
 
     let status = wait_exit(&mut child).await;
     assert_eq!(status.code(), Some(3), "stderr:\n{}", stderr_of(&mut child));
@@ -615,7 +615,7 @@ async fn the_binary_exits_3_when_the_name_stays_taken() {
 #[tokio::test]
 async fn the_binary_exits_2_without_a_session_bus() {
     let dirs = Dirs::new();
-    let (mut skarn, portal_end) = FakeSkarn::new();
+    let (skarn, portal_end) = FakeSkarn::new();
     let mut child = portal(&dirs)
         .env("WAYLAND_SOCKET", "0")
         .env("SKARN_PORTAL_LOG", "off")
@@ -623,8 +623,8 @@ async fn the_binary_exits_2_without_a_session_bus() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let answered = tokio::task::spawn_blocking(move || skarn.answer_sync().map(|()| skarn));
-    let _skarn = within("the portal's sync", answered).await.unwrap().unwrap();
+    let answered = tokio::task::spawn_blocking(move || skarn.wait_bound().map(|()| skarn));
+    let _skarn = within("the portal's bind", answered).await.unwrap().unwrap();
     let status = wait_exit(&mut child).await;
     assert_eq!(status.code(), Some(2), "stderr:\n{}", stderr_of(&mut child));
 }

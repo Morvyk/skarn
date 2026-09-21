@@ -100,8 +100,8 @@ fn dev_without_a_compositor_exits_1() {
 }
 
 /// Started as Skarn starts it, the portal takes its connection from `WAYLAND_SOCKET`, starts
-/// logging, checks that the compositor answers, serves on the session bus while the connection
-/// is open and exits 0 once Skarn closes it.
+/// logging, binds Skarn's globals, serves on the session bus while the connection is open, tells
+/// Skarn once that it is ready, and exits 0 once Skarn closes the connection.
 ///
 /// The binary under test is a debug build, so `connect` asserts that no thread existed when it
 /// took the socket (a panic would exit 101). The log filter comes from `SKARN_PORTAL_LOG`, and
@@ -111,7 +111,7 @@ fn dev_without_a_compositor_exits_1() {
 fn started_by_skarn_it_runs_until_the_connection_closes() {
     let dirs = Dirs::new();
     let bus = PrivateBus::start();
-    let (mut skarn, portal_end) = FakeSkarn::new();
+    let (skarn, portal_end) = FakeSkarn::new();
     let mut child = portal(&dirs)
         .env("WAYLAND_SOCKET", "0")
         .env("DBUS_SESSION_BUS_ADDRESS", bus.address())
@@ -123,15 +123,14 @@ fn started_by_skarn_it_runs_until_the_connection_closes() {
         .spawn()
         .expect("spawn xdg-desktop-portal-skarn");
 
-    // wl_display.sync, sent once logging is up.
-    if let Err(err) = skarn.answer_sync() {
-        let _ = child.kill();
-        let output = child.wait_with_output().unwrap();
-        panic!(
-            "no request from the portal ({err}); it exited with {}:\n{}",
-            output.status,
-            stderr(&output)
-        );
+    // The media thread binds the globals once logging is up; the D-Bus side sends ready once it
+    // owns its name.
+    for request in ["bind skarn_portal_manager_v1 1", "ready"] {
+        if let Err(err) = skarn.wait_for(request) {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!("{err}; the portal exited with {}:\n{}", output.status, stderr(&output));
+        }
     }
     let log_dir = dirs.log_dir();
     assert!(
@@ -140,12 +139,13 @@ fn started_by_skarn_it_runs_until_the_connection_closes() {
         log_dir.display()
     );
 
-    // Answered, the portal serves until Skarn goes.
+    // Ready, the portal serves until Skarn goes, and says so only once.
     std::thread::sleep(Duration::from_millis(300));
     assert!(
         child.try_wait().unwrap().is_none(),
         "the portal exited while Skarn was still there"
     );
+    assert_eq!(skarn.count("ready"), 1, "{:?}", skarn.requests());
 
     drop(skarn);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -167,4 +167,39 @@ fn started_by_skarn_it_runs_until_the_connection_closes() {
         log, "",
         "SKARN_PORTAL_LOG=off, yet the portal logged (RUST_LOG=trace read?)"
     );
+}
+
+/// `debug model` prints what the media thread sees: each output with its geometry and the
+/// identity Skarn sent for it, and the windows. It needs no session bus.
+#[test]
+fn debug_model_lists_outputs_with_identity_and_toplevels() {
+    let dirs = Dirs::new();
+    let (skarn, portal_end) = FakeSkarn::new();
+    let output = run(portal(&dirs)
+        .args(["debug", "model"])
+        .env("WAYLAND_SOCKET", "0")
+        .env("SKARN_PORTAL_LOG", "off")
+        .stdin(Stdio::from(portal_end)));
+    assert_eq!(output.status.code(), Some(0), "stderr:\n{}", stderr(&output));
+    let model = stdout(&output);
+    for line in [
+        "capture: monitors, windows",
+        "skarn_portal_manager_v1: capabilities none",
+        "outputs:",
+        "  DP-1: Test Monitor (DP-1)",
+        "    logical 1920x1080 at 0,0; mode 1920x1080 @ 60.000 Hz; scale 1; transform normal",
+        r#"    identity: make "DEL", model "DELL U2723QE", serial "7XK2F83""#,
+        "  HDMI-A-1: Test Monitor (HDMI-A-1)",
+        "    logical 1920x1080 at 1920,0; mode 1920x1080 @ 60.000 Hz; scale 1; transform normal",
+        "    identity: none",
+        "toplevels:",
+        r#"  f3a9c0de5b7a4e1f: app_id "org.gnome.Nautilus", title "Home""#,
+    ] {
+        assert!(
+            model.lines().any(|printed| printed == line),
+            "{line:?} missing from:\n{model}"
+        );
+    }
+    // A tool, not the portal: it never says ready.
+    assert_eq!(skarn.count("ready"), 0, "{:?}", skarn.requests());
 }
