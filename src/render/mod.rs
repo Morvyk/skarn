@@ -22,7 +22,10 @@
 //!   timeline has passed the last submit that could have used them.
 //! * Imported dma-bufs are owned by `VK_QUEUE_FAMILY_FOREIGN_EXT` between frames and
 //!   acquired/released around every use, which is what makes the results visible to the
-//!   display engine (NVIDIA has no implicit dma-buf synchronisation).
+//!   display engine (NVIDIA has no implicit dma-buf synchronisation). A readback of a dma-buf
+//!   also waits on the GPU for every earlier submit, which may have rendered into it: the
+//!   barriers of a release to the foreign queue family and a later acquire from it do not
+//!   order the two on their own.
 //! * Uploaded and offscreen textures stay on our queue and rest in `SHADER_READ_ONLY_OPTIMAL`
 //!   between uses; the layout transitions around an upload, a render into an offscreen
 //!   texture or a readback are the only synchronisation they need.
@@ -524,8 +527,28 @@ impl VulkanRenderer {
     /// Submits command buffers on the graphics queue, waiting on every pending imported fence
     /// and signalling the next timeline value (returned). `fence` may be null.
     pub(crate) fn submit(&mut self, command_buffers: &[vk::CommandBuffer], fence: vk::Fence) -> Result<u64, VulkanError> {
+        self.submit_after_earlier(command_buffers, fence, vk::PipelineStageFlags2::NONE)
+    }
+
+    /// [`Self::submit`], with the `after_earlier` stages of the command buffers also waiting
+    /// on the GPU until every earlier submit has completed (the timeline value of the last
+    /// one). `NONE` waits for nothing, which is [`Self::submit`].
+    ///
+    /// Barriers alone cannot order a use of a dma-buf after an earlier submit that handed it
+    /// to the foreign queue family: the release has an empty second scope, the acquire an
+    /// empty first scope, and whatever sits between them is meant to be the foreign side's
+    /// own synchronisation. When there is none, because the image never left our queue in
+    /// between, this wait takes its place. An acquire recorded into the command buffers must
+    /// name the same stages as its first scope, so the ownership transfer itself happens after
+    /// the wait.
+    pub(crate) fn submit_after_earlier(
+        &mut self,
+        command_buffers: &[vk::CommandBuffer],
+        fence: vk::Fence,
+        after_earlier: vk::PipelineStageFlags2,
+    ) -> Result<u64, VulkanError> {
         let value = self.last_submitted + 1;
-        let waits: Vec<vk::SemaphoreSubmitInfo> = self
+        let mut waits: Vec<vk::SemaphoreSubmitInfo> = self
             .pending_waits
             .iter()
             .map(|&semaphore| {
@@ -534,6 +557,16 @@ impl VulkanRenderer {
                     .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
             })
             .collect();
+        if !after_earlier.is_empty() && self.last_submitted > 0 {
+            // A timeline semaphore may be waited on and signalled by one submit as long as the
+            // signal is the higher value; the earlier submits on the queue signal this one.
+            waits.push(
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.timeline)
+                    .value(self.last_submitted)
+                    .stage_mask(after_earlier),
+            );
+        }
         let cbs: Vec<vk::CommandBufferSubmitInfo> = command_buffers
             .iter()
             .map(|&cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb))

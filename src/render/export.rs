@@ -8,9 +8,10 @@
 //! and once that is readable mapping the copy no longer waits.
 //!
 //! Anything the renderer holds can be read back: dma-bufs (client textures and bound targets,
-//! acquired from the foreign queue family for the copy) and optimal-tiling textures of our own
-//! queue (uploaded ones, and offscreen ones whether bound as a target or not, moved to
-//! `TRANSFER_SRC_OPTIMAL` for the copy and back).
+//! acquired from the foreign queue family for the copy, which waits on the GPU for every
+//! earlier submit first) and optimal-tiling textures of our own queue (uploaded ones, and
+//! offscreen ones whether bound as a target or not, moved to `TRANSFER_SRC_OPTIMAL` for the
+//! copy and back).
 
 use std::cell::OnceCell;
 use std::fmt;
@@ -109,6 +110,27 @@ enum CopySource {
     Optimal,
 }
 
+/// The stages of a dma-buf readback that wait for every earlier submit
+/// ([`VulkanRenderer::submit_after_earlier`]): the copy's.
+///
+/// When a frame renders into a dma-buf and a copy reads it back, the frame's release to the
+/// foreign queue family is followed by the copy's acquire from it on our own queue, with
+/// nothing on a foreign side in between to order the two: without the wait the copy could read
+/// pixels the frame is still writing (synchronisation validation reports a read after write).
+/// The wait covers every earlier submit rather than the last one that used this image because
+/// a dma-buf can be imported more than once (as a target and as a texture), each import its
+/// own image over the same memory. It is a GPU-side wait only, and only readbacks of dma-bufs
+/// have it: the display path never reads back.
+const FOREIGN_COPY_WAIT: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::TRANSFER;
+
+/// Acquire barrier for a dma-buf about to be read back (foreign -> ours, ends in `GENERAL`):
+/// [`texture_acquire_barrier`] with the wait for earlier submits ([`FOREIGN_COPY_WAIT`]) as
+/// its first scope, so that the ownership transfer and the layout it starts from are those
+/// the earlier submits left behind.
+fn readback_acquire_barrier(image: vk::Image, queue_family: u32, first_use: bool) -> vk::ImageMemoryBarrier2<'static> {
+    texture_acquire_barrier(image, queue_family, first_use).src_stage_mask(FOREIGN_COPY_WAIT)
+}
+
 /// An asynchronous readback ([`VulkanRenderer::copy_texture_async`]) in flight.
 #[derive(Debug)]
 pub struct PendingReadback {
@@ -175,7 +197,7 @@ impl VulkanRenderer {
                 )?;
                 let copy_layout = match source {
                     CopySource::Foreign { first_use } => {
-                        cmd_image_barrier(&dev, cb, texture_acquire_barrier(image, queue_family, first_use));
+                        cmd_image_barrier(&dev, cb, readback_acquire_barrier(image, queue_family, first_use));
                         vk::ImageLayout::GENERAL
                     }
                     CopySource::Optimal => {
@@ -252,8 +274,13 @@ impl VulkanRenderer {
             })()
         };
 
+        let after_earlier = match source {
+            CopySource::Foreign { .. } => FOREIGN_COPY_WAIT,
+            // Ordered after earlier renders into it by its layout barriers alone.
+            CopySource::Optimal => vk::PipelineStageFlags2::NONE,
+        };
         let submitted = match recorded {
-            Ok(()) => self.submit(&[cb], fence),
+            Ok(()) => self.submit_after_earlier(&[cb], fence, after_earlier),
             Err(err) => Err(err.into()),
         };
         match submitted {
@@ -322,9 +349,9 @@ impl VulkanRenderer {
     /// returns at once, because the fence signals from the same submit as the timeline value
     /// it waits for. Mapping earlier works too, but blocks until the copy is done.
     ///
-    /// The copy is ordered after every frame submitted into the texture before it by the
-    /// texture's layout barriers alone, so a render into a staging texture can be read back
-    /// right after it was submitted.
+    /// The copy is ordered after every frame submitted into the texture before it (by the
+    /// texture's layout barriers, or for a dma-buf by a GPU wait for earlier submits), so a
+    /// render into a staging texture can be read back right after it was submitted.
     ///
     /// `format` must have the texture's byte layout: nothing is converted. An `X` fourcc
     /// reads its `A` sibling (`Xrgb8888` from `Argb8888`, `Xbgr8888` from `Abgr8888`): the
@@ -423,5 +450,32 @@ impl ExportMem for VulkanRenderer {
         let ptr = *mapping.mapped.get_or_init(|| ptr);
         // SAFETY: as above.
         Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dma_buf_readback_acquires_after_its_wait_for_earlier_submits() {
+        let image = vk::Image::null();
+        for first_use in [true, false] {
+            let readback = readback_acquire_barrier(image, 0, first_use);
+            let frame = texture_acquire_barrier(image, 0, first_use);
+            // The wait's second scope and the acquire's first scope overlap: the ownership
+            // transfer happens after everything submitted before the copy, a frame's release
+            // of the same image included.
+            assert!(readback.src_stage_mask.intersects(FOREIGN_COPY_WAIT));
+            // The copy itself runs in the stages that wait, after the acquire.
+            assert!(readback.dst_stage_mask.contains(FOREIGN_COPY_WAIT));
+            assert!(readback.dst_access_mask.contains(vk::AccessFlags2::TRANSFER_READ));
+            // Otherwise the same transfer as a frame's: from the foreign queue family into
+            // `GENERAL`, out of `UNDEFINED` only the first time.
+            assert_eq!(readback.old_layout, frame.old_layout);
+            assert_eq!(readback.new_layout, vk::ImageLayout::GENERAL);
+            assert_eq!(readback.src_queue_family_index, vk::QUEUE_FAMILY_FOREIGN_EXT);
+            assert_eq!(readback.dst_queue_family_index, 0);
+        }
     }
 }
