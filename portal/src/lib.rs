@@ -11,8 +11,10 @@
 //! The entry point is `main.rs`; everything else lives in this library so that the tests in
 //! `tests/` can run the D-Bus side against a private bus and a fake media thread.
 
+pub mod capture;
 pub mod cli;
 pub mod dbus;
+pub mod debug;
 pub mod logging;
 pub mod media;
 pub mod paths;

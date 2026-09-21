@@ -4581,6 +4581,7 @@ dependencies = [
  "calloop-wayland-source 0.4.1",
  "futures-util",
  "pipewire",
+ "rustix 1.1.4",
  "skarn-protocols",
  "tempfile",
  "tokio",

@@ -30,7 +30,8 @@ Debug tools, without D-Bus (they connect through WAYLAND_SOCKET or WAYLAND_DISPL
   capture             capture N frames (default 1) into shm buffers and write the last one
                       to FILE.ppm; --cursor paints the pointer into them
   stream              publish a PipeWire stream, print its node id and run until Ctrl-C
-  SOURCE is one of --output NAME, --workspace and --window APP_ID.
+  SOURCE is one of --output NAME, --workspace and --window ID, where ID is a window's
+  identifier (see debug model) or an app id only one window has.
 
 Environment:
   SKARN_PORTAL_LOG         log filter in RUST_LOG syntax (default
@@ -109,7 +110,7 @@ pub enum Source {
     Output(String),
     /// `--workspace`: all outputs together, as the "All monitors" stream.
     Workspace,
-    /// `--window APP_ID`: a window by its app id.
+    /// `--window ID`: a window by its toplevel identifier, or by an app id only one window has.
     Window(String),
 }
 
@@ -126,7 +127,7 @@ pub enum CursorMode {
 }
 
 /// The error for a debug tool without exactly one source.
-const ONE_SOURCE: &str = "give exactly one of --output NAME, --workspace and --window APP_ID";
+const ONE_SOURCE: &str = "give exactly one of --output NAME, --workspace and --window ID";
 
 /// Parses the arguments after the program name.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
