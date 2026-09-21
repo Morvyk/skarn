@@ -1,0 +1,8 @@
+application/pdf:x-office-document
+application/gzip:package-x-generic
+application/x-compressed-tar:package-x-generic
+application/x-shellscript:text-x-script
+application/x-sharedlib:application-x-executable
+image/svg+xml:image-x-generic
+inode/directory:folder
+text/html:text-html

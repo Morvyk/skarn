@@ -33,6 +33,12 @@ use skarn_file_chooser::ipc::{self, Request, RequestError, Response, Warning};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+// The dialog's parts. Until the dialog itself is written, only their unit tests use them.
+#[cfg_attr(not(test), allow(dead_code))]
+mod mime;
+#[cfg_attr(not(test), allow(dead_code))]
+mod model;
+
 /// The log filter used when `SKARN_FILE_CHOOSER_LOG` is unset.
 const DEFAULT_LOG_FILTER: &str = "warn,skarn_file_chooser=info";
 

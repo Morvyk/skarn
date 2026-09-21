@@ -1,0 +1,3 @@
+# A cycle, which a broken package could install: lookups must still end.
+application/x-loop-a application/x-loop-b
+application/x-loop-b application/x-loop-a

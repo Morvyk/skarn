@@ -1,0 +1,9 @@
+application/x-compressed-tar application/x-gzip
+application/x-shellscript application/x-executable
+application/x-shellscript text/plain
+application/x-sharedlib application/x-executable
+application/xml text/plain
+image/svg+xml application/xml
+text/x-chdr text/x-csrc
+text/x-c++src text/x-csrc
+text/markdown text/plain
