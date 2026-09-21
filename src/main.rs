@@ -1,8 +1,10 @@
 //! Skarn: a KMS/DRM-only Wayland compositor with a custom Vulkan renderer, built on Smithay.
 //!
 //! Usage:
-//!   skarn                      run the compositor (from a TTY)
-//!   skarn --test-renderer [N]  render + read back a test frame on render node N (no KMS needed)
+//!   skarn                         run the compositor (from a TTY)
+//!   skarn --test-renderer [N]     render + read back a test frame on render node N (no KMS needed)
+//!   skarn --ui-preview [out-dir]  render Skarn's dialogs offscreen, check them and write PNGs
+//!                                 (no KMS needed)
 //!
 //! Exit the compositor with Super+Shift+E (or the `exit` binding in the config).
 
@@ -256,6 +258,16 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("--ui-preview") => match ui::preview::run(args.get(1).map(String::as_str)) {
+            Ok(dir) => {
+                eprintln!("ui preview: PASS (PNGs in {})", dir.display());
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("ui preview: FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Some("--check-config") => {
             let path = args
                 .get(1)
@@ -331,7 +343,9 @@ fn main() -> ExitCode {
             }
         }
         Some("--help") | Some("-h") => {
-            eprintln!("usage: skarn [--test-renderer [/dev/dri/renderD128]] [--check-config [path]]");
+            eprintln!(
+                "usage: skarn [--test-renderer [/dev/dri/renderD128]] [--check-config [path]] [--ui-preview [out-dir]]"
+            );
             ExitCode::SUCCESS
         }
         Some(other) => {
