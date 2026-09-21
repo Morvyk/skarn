@@ -35,10 +35,13 @@ impl Skarn {
         self.capture.output_removed(output);
     }
 
-    /// Capture thumbnails changed (in the capture pass or an output's repaint).
-    // Called by the thumbnails once they exist.
-    #[allow(dead_code)]
-    pub fn on_capture_thumbnails_updated(&mut self) {}
+    /// Capture thumbnails changed: the capture pass drew at least one of them.
+    pub fn on_capture_thumbnails_updated(&mut self) {
+        // The debug strip shows every thumbnail on every output.
+        if crate::capture::views::debug_thumbnails() {
+            self.schedule_repaint_all();
+        }
+    }
 
     /// The set of image capture sessions changed (created, stopped or destroyed; not cursor
     /// sessions or thumbnails). Called from Skarn's `CaptureHandler::capture_sessions_changed`,
