@@ -20,6 +20,7 @@ mod portal;
 mod render;
 mod shell;
 mod state;
+mod ui;
 mod window;
 mod xwayland;
 

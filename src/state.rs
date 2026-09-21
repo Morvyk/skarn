@@ -21,6 +21,7 @@ use crate::color::{
 use crate::config::{Config, Keybind};
 use crate::decor::Decorations;
 use crate::portal::PortalState;
+use crate::ui::Ui;
 
 use smithay::{
     backend::{
@@ -300,8 +301,9 @@ pub struct Skarn {
     pub seat: Seat<Skarn>,
     /// The seat's pointer.
     pub pointer: PointerHandle<Skarn>,
-    /// What the pointer looks like right now: [`Skarn::client_cursor`] unless the pointer is
-    /// over a decoration ([`Skarn::decoration_cursor`]). Recomputed by
+    /// What the pointer looks like right now: [`Skarn::client_cursor`] unless the compositor's
+    /// UI ([`Skarn::ui_cursor`]) or a decoration under the pointer
+    /// ([`Skarn::decoration_cursor`]) overrides it, the UI first. Recomputed by
     /// [`Skarn::refresh_cursor_status`]; everything that draws the pointer reads this.
     pub cursor_status: CursorImageStatus,
     /// The image the focused client asked for (`wl_pointer.set_cursor` or
@@ -312,6 +314,9 @@ pub struct Skarn {
     /// The shape the compositor shows while the pointer is over a decoration (resize arrows
     /// on borders, the arrow on titlebars); `None` over client surfaces and the background.
     pub decoration_cursor: Option<CursorIcon>,
+    /// The shape the compositor's UI shows while one of its dialogs is up (wherever the pointer
+    /// is: the dialog holds the pointer); `None` otherwise.
+    pub ui_cursor: Option<CursorIcon>,
     /// `wp_cursor_shape_manager_v1` state.
     pub cursor_shape_manager_state: CursorShapeManagerState,
     /// `zwp_pointer_constraints_v1` state (pointer lock/confine for games).
@@ -345,6 +350,8 @@ pub struct Skarn {
     /// xdg-desktop-portal-skarn: its process, the session environment, the startup gate (see
     /// [`crate::portal`]).
     pub portal: PortalState,
+    /// The dialogs the compositor draws itself (see [`crate::ui`]).
+    pub ui: Ui,
     /// Minimized windows: unmapped from the space with the location they return to.
     pub minimized: Vec<MinimizedWindow>,
     /// The last left click on a titlebar, for double-click detection.
@@ -515,6 +522,7 @@ impl Skarn {
             cursor_status: CursorImageStatus::default_named(),
             client_cursor: CursorImageStatus::default_named(),
             decoration_cursor: None,
+            ui_cursor: None,
             cursor_shape_manager_state,
             pointer_constraints_state,
             suppressed_keys: Vec::new(),
@@ -529,6 +537,7 @@ impl Skarn {
             decorations,
             capture,
             portal,
+            ui: Ui::default(),
             minimized: Vec::new(),
             last_titlebar_click: None,
             decoration_hover: None,
@@ -572,10 +581,10 @@ impl Skarn {
         }
     }
 
-    /// Recomputes [`Skarn::cursor_status`] from the client's cursor and the decoration override
-    /// and repaints when it changed.
+    /// Recomputes [`Skarn::cursor_status`] from the client's cursor and the UI and decoration
+    /// overrides and repaints when it changed.
     pub fn refresh_cursor_status(&mut self) {
-        let effective = match self.decoration_cursor {
+        let effective = match self.ui_cursor.or(self.decoration_cursor) {
             Some(icon) => CursorImageStatus::Named(icon),
             None => self.client_cursor.clone(),
         };
