@@ -22,7 +22,7 @@ required-features = ["ui"]
 [features]
 default = ["ui"]
 # The dialog: everything only the binary uses.
-ui = ["dep:iced", "dep:glob", "dep:tracing", "dep:tracing-subscriber"]
+ui = ["dep:iced", "dep:glob", "dep:tracing", "dep:tracing-subscriber", "dep:chrono"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -43,3 +43,9 @@ iced = { version = "0.14", optional = true, default-features = false, features =
 glob = { version = "0.3", optional = true }
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter"] }
+# The list's dates, in local time (the system's time zone database, as every other program).
+chrono = { version = "0.4", optional = true, default-features = false, features = ["clock", "std"] }
+
+[dev-dependencies]
+# Folders to scan in the scanner's tests.
+tempfile = "3"
