@@ -558,11 +558,8 @@ fn debug_stream_plays_until_interrupted() {
     let frame = consumer.frame();
     assert_eq!(frame.pixels, pattern((64, 32)));
 
-    let status = std::process::Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    // Ctrl-C.
+    rustix::process::kill_process(rustix::process::Pid::from_child(&child), rustix::process::Signal::INT).unwrap();
     assert_eq!(exit_code(&mut child), Some(0));
     consumer.state("Paused");
     wait_count(&skarn, "ext_image_copy_capture_session_v1.destroy DP-1", 1);

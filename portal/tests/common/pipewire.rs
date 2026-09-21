@@ -14,6 +14,7 @@
 use std::cell::RefCell;
 use std::io::ErrorKind;
 use std::mem::size_of;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -128,9 +129,11 @@ impl Drop for PrivatePipeWire {
     }
 }
 
-/// Starts `pipewire` with the configuration in `dir`, its socket there too.
+/// Starts `pipewire` with the configuration in `dir`, its socket there too. It dies with the
+/// thread that started it, should the test process crash before it kills it.
 fn spawn(dir: &Path) -> std::io::Result<Child> {
-    Command::new("pipewire")
+    let mut command = Command::new("pipewire");
+    command
         .arg("-c")
         .arg(dir.join("pipewire.conf"))
         .env("PIPEWIRE_RUNTIME_DIR", dir)
@@ -138,8 +141,14 @@ fn spawn(dir: &Path) -> std::io::Result<Child> {
         .env_remove("PIPEWIRE_DEBUG")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    // SAFETY: prctl is async-signal-safe, as the child between fork and exec requires.
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL)).map_err(Into::into)
+        });
+    }
+    command.spawn()
 }
 
 /// What the consumer saw.
