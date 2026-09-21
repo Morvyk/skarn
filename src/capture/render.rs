@@ -17,9 +17,25 @@
 //! otherwise it waits for the next repaint. An idle screen thus costs a capturing client nothing
 //! and gets it no frames.
 //!
+//! A window is captured in the capture pass instead ([`Skarn::capture_windows`]), which runs
+//! once per main-loop turn: a window is often not on screen at all (covered, moved off every
+//! output, minimized), and then no repaint shows it. What a window shows changes when its client
+//! commits, so the compositor's commit handler reports every committing client
+//! ([`CaptureState::client_committed`]), and the pass draws the pending frames of the windows
+//! of those clients (and of the windows a pointer drawn into their captures moved over) when the
+//! probe finds something new. A commit while a session has no frame waiting makes its next frame
+//! urgent, as a repaint does for an output. A session is drawn at most every
+//! [`MIN_WINDOW_FRAME_INTERVAL`]; the pass runs again when one it held back is due.
+//!
+//! The display sends a covered or off-screen window its frame callbacks once a second at most,
+//! or never, and most clients only draw when they have one: its stream would stall. Once a frame
+//! of such a window is ready, the window gets its callbacks from the capture
+//! ([`Skarn::capture_frame_callbacks`]), so the capturing client's pace drives it. A minimized
+//! window gets none: it is suspended, and its stream shows its last frame until it is restored.
+//!
 //! # How
 //!
-//! The output's scene is built once per repaint, in SDR ([`scene`]), and every
+//! The source's scene is built once per repaint or pass, in SDR ([`scene`]), and every
 //! pending frame is drawn from it:
 //!
 //! * a **dma-buf** is rendered into directly (`Bind<Dmabuf>`; the renderer keeps the import
@@ -34,43 +50,63 @@
 //! frame may only be `ready` once the GPU has finished it. The render's (or readback's)
 //! `sync_file` goes into the event loop, and [`Skarn::capture_gpu_done`] finishes the frame when
 //! it is readable: it copies an shm frame into its buffer, then sends `ready` with the probe's
-//! damage and the time the output's frame is shown. Until then the frame keeps its target and
-//! the scene it was drawn from: the scene's elements hold the client buffers, whose explicit-sync
-//! release points must not fire while the GPU still reads them.
+//! damage and the time the output's frame is shown (for a window, the time it was drawn). Until
+//! then the frame keeps its target and the scene it was drawn from: the scene's elements hold the
+//! client buffers, whose explicit-sync release points must not fire while the GPU still reads
+//! them.
 //!
 //! Whatever fails after the probe found something (a dma-buf the driver refuses: the frame fails
 //! with `buffer_constraints`; a failed render, readback or copy: `unknown`) drops the session's
 //! pipeline, so its next frame is drawn and reported whole, and makes that frame urgent.
 
-use std::{os::fd::OwnedFd, rc::Rc, time::Duration};
+use std::{
+    collections::HashSet,
+    os::fd::OwnedFd,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use smithay::{
     backend::{
         allocator::{dmabuf::Dmabuf, Fourcc},
         drm::DrmNode,
         renderer::{sync::SyncPoint, Bind, Color32F, ExportMem, Offscreen, Texture},
+        session::Session as _,
     },
+    desktop::{utils::surface_primary_scanout_output, Window},
+    input::pointer::CursorImageStatus,
     reexports::{
-        calloop::{generic::Generic, Interest, Mode, PostAction},
+        calloop::{
+            generic::Generic,
+            timer::{TimeoutAction, Timer},
+            Interest, Mode, PostAction, RegistrationToken,
+        },
         drm::control::crtc,
         wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason,
         wayland_server::{
+            backend::ClientId,
             protocol::{wl_buffer::WlBuffer, wl_shm},
             Resource,
         },
     },
-    utils::{Buffer, Physical, Rectangle, Scale, Size},
-    wayland::shm::{with_buffer_contents_mut, BufferData},
+    utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size},
+    wayland::{
+        compositor::with_states,
+        seat::WaylandFocus,
+        shm::{with_buffer_contents_mut, BufferData},
+    },
 };
 use rustix::event::{poll, PollFd, PollFlags};
 use tracing::{debug, trace, warn};
 
 use super::{
+    geometry::SourceGeometry,
     pipeline::ScenePipeline,
     scene::{self, CapturePointer, CaptureScene},
-    session::{CaptureBuffer, FrameId, PendingFrame, SessionId},
+    session::{CaptureBuffer, FrameId, PendingFrame, SessionId, SessionKind},
     source::CaptureSource,
-    CaptureState,
+    toplevels::ToplevelId,
+    CaptureState, WindowPlace,
 };
 use crate::{
     backend::render_elements::SkarnRenderElement,
@@ -78,6 +114,11 @@ use crate::{
     render::{PendingReadback, VulkanError, VulkanRenderer, VulkanTexture, VulkanTextureMapping},
     state::Skarn,
 };
+
+/// How often a session on a window is drawn at most. Consumers pace themselves (the portal asks
+/// for frames at its stream's rate), so this only bounds what a client asking for frames in a
+/// busy loop costs.
+pub const MIN_WINDOW_FRAME_INTERVAL: Duration = Duration::from_millis(4);
 
 /// Identifies a capture the GPU is drawing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -89,6 +130,8 @@ pub struct SessionRender {
     pipeline: ScenePipeline,
     /// Where frames for shm buffers are drawn before they are read back.
     staging: Option<Staging>,
+    /// When a frame was last submitted (window sessions, for [`MIN_WINDOW_FRAME_INTERVAL`]).
+    drawn: Option<Instant>,
 }
 
 impl SessionRender {
@@ -96,6 +139,7 @@ impl SessionRender {
         SessionRender {
             pipeline: ScenePipeline::new(size, scale),
             staging: None,
+            drawn: None,
         }
     }
 }
@@ -125,6 +169,9 @@ pub struct InFlight {
     /// The scene it was drawn from. Its elements hold the client buffers it samples, which are
     /// released (and their release points signalled) only when the GPU is done.
     _scene: Rc<CaptureScene>,
+    /// The window captured, which may need its frame callbacks from the capture once the frame
+    /// is ready ([`Skarn::capture_frame_callbacks`]); `None` for outputs and minimized windows.
+    window: Option<Window>,
 }
 
 /// Where a capture is drawn.
@@ -149,14 +196,55 @@ enum Failure {
     Render(VulkanError),
 }
 
-/// One output repaint's worth of captures.
-struct OutputPass {
+/// What the pending frames of one source are drawn from: an output repaint's scene, or a
+/// window's in the capture pass.
+struct CapturePass {
     node: DrmNode,
     scene: Rc<CaptureScene>,
+    /// The buffer size.
     size: Size<i32, Physical>,
+    /// The scale the scene's elements were built at.
     scale: Scale<f64>,
-    /// When the repainted frame is shown.
+    /// When the content is shown: the repainted frame's presentation, or when a window was drawn.
     presented: Duration,
+    /// The window captured, for its frame callbacks ([`InFlight::window`]).
+    window: Option<Window>,
+}
+
+/// When the frames of window captures are drawn ([`Skarn::capture_windows`]).
+#[derive(Debug, Default)]
+pub struct WindowSchedule {
+    /// Whether some session captures a window: commits are only recorded then.
+    watching: bool,
+    /// The clients that committed a surface since the last pass.
+    committed: HashSet<ClientId>,
+    /// Window sessions whose pending frame the next pass draws if it shows something new, even
+    /// though nothing reported a change: urgent frames, and frames the rate limit held back.
+    due: HashSet<SessionId>,
+    /// Where the pointer was and what it showed at the last pass, while a window session paints
+    /// it.
+    pointer: Option<(Point<f64, Logical>, CursorImageStatus)>,
+    /// The timer that runs the capture pass at the instant it holds, unless something else does
+    /// first.
+    wake: Option<(Instant, RegistrationToken)>,
+}
+
+impl WindowSchedule {
+    /// `client` committed a surface: the windows of that client may show something new.
+    pub fn client_committed(&mut self, client: &ClientId) {
+        if self.watching {
+            self.committed.insert(client.clone());
+        }
+    }
+
+    /// A frame of the window session `session` became pending: an urgent one is drawn by the
+    /// next pass, the others wait until the window changes.
+    pub fn frame_pending(&mut self, session: SessionId, urgent: bool) {
+        self.watching = true;
+        if urgent {
+            self.due.insert(session);
+        }
+    }
 }
 
 impl Skarn {
@@ -235,12 +323,13 @@ impl Skarn {
             &pointer,
             geometry.scale,
         );
-        let pass = OutputPass {
+        let pass = CapturePass {
             node,
             scene: Rc::new(scene),
             size: geometry.size,
             scale: geometry.scale,
             presented: frame_target,
+            window: None,
         };
         let submitted: Vec<(InFlightId, Option<OwnedFd>)> = frames
             .into_iter()
@@ -301,6 +390,9 @@ impl Skarn {
             Ok(()) => {
                 trace!(session = entry.session.0, "capture frame done");
                 self.capture.frame_ready(entry.frame, &entry.damage, entry.presented);
+                if let Some(window) = &entry.window {
+                    self.capture_frame_callbacks(window);
+                }
             }
             Err(err) => {
                 debug!(session = entry.session.0, "capture into an shm buffer failed: {err}");
@@ -311,6 +403,238 @@ impl Skarn {
             }
         }
     }
+
+    /// The window half of the capture pass (see the module documentation): draws the pending
+    /// frames of window sessions whose window may show something new, and makes the next frame
+    /// of the others urgent when their window changed while they had none waiting.
+    ///
+    /// A pending frame is looked at when its window's client committed since the last pass, when
+    /// the pointer moved or changed for a session that paints it, when it is urgent or was held
+    /// back, and when the session's damage tracking does not fit the window any more (a new
+    /// size or scale, or the letterboxing of a resize); the probe then decides whether there is
+    /// anything to draw.
+    pub(super) fn capture_windows(&mut self) {
+        let sessions: Vec<(SessionId, ToplevelId, bool)> = self
+            .capture
+            .sessions()
+            .filter(|session| session.is_live())
+            .filter_map(|session| match (&session.source, session.kind) {
+                (CaptureSource::Toplevel(identifier), SessionKind::Image { paint_cursors }) => {
+                    Some((session.id, identifier.clone(), paint_cursors))
+                }
+                _ => None,
+            })
+            .collect();
+        let schedule = &mut self.capture.schedule;
+        schedule.watching = !sessions.is_empty();
+        if sessions.is_empty() {
+            schedule.committed.clear();
+            schedule.due.clear();
+            schedule.pointer = None;
+            return;
+        }
+        // Nothing is drawn while the session is paused (another VT has the GPU); what changed
+        // meanwhile is still recorded when it becomes active again.
+        if !self.backend.session.is_active() {
+            return;
+        }
+        schedule.due.retain(|due| sessions.iter().any(|(session, ..)| session == due));
+        let committed = std::mem::take(&mut schedule.committed);
+        // Where the pointer is and what it shows, and what it was at the last pass, while a
+        // session paints it.
+        let paints = sessions.iter().any(|(_, _, paint_cursors)| *paint_cursors);
+        let pointer = paints.then(|| (self.pointer.current_location(), self.cursor_status.clone()));
+        let last_pointer = std::mem::replace(&mut schedule.pointer, pointer.clone());
+        let pointer_changed = pointer != last_pointer;
+
+        let now = Instant::now();
+        let mut frames: Vec<WindowFrame> = Vec::new();
+        for (session, identifier, paint_cursors) in sessions {
+            let Some(place) = self.window_place(&identifier) else {
+                continue;
+            };
+            let client = place.window.wl_surface().and_then(|surface| surface.client());
+            // The pointer only shows over the window (never over a minimized one): a change
+            // matters where it is or was over it.
+            let over = |pointer: &Option<(Point<f64, Logical>, CursorImageStatus)>| {
+                pointer
+                    .as_ref()
+                    .is_some_and(|(location, _)| place.area.to_f64().contains(*location))
+            };
+            let pointer_changed =
+                paint_cursors && pointer_changed && !place.minimized && (over(&pointer) || over(&last_pointer));
+            let changed = client.is_some_and(|client| committed.contains(&client.id())) || pointer_changed;
+            let Some(frame) = self.capture.pending_frame(session) else {
+                // What changed is new to the session's next frame, which must not wait for the
+                // window to change once more.
+                if changed {
+                    self.capture.mark_stale(session);
+                }
+                continue;
+            };
+            let Some(geometry) = self.window_frame_geometry(session, &identifier) else {
+                continue;
+            };
+            let render = self.capture.renders.get(&session);
+            let fits = render.is_some_and(|render| render.pipeline.fits(geometry.size, geometry.content_scale()));
+            if !changed && fits && !self.capture.schedule.due.contains(&session) {
+                continue;
+            }
+            let next = render
+                .and_then(|render| render.drawn)
+                .map(|drawn| drawn + MIN_WINDOW_FRAME_INTERVAL)
+                .filter(|next| *next > now);
+            if let Some(next) = next {
+                self.capture.schedule.due.insert(session);
+                self.capture_wake_at(next);
+                continue;
+            }
+            self.capture.schedule.due.remove(&session);
+            let companions = if place.minimized {
+                Vec::new()
+            } else {
+                scene::companions(&self.space, &place.window, place.area)
+            };
+            frames.push(WindowFrame {
+                frame,
+                place,
+                geometry,
+                companions,
+            });
+        }
+        if !frames.is_empty() {
+            self.draw_window_frames(frames, now);
+        }
+    }
+
+    /// How the pending frame of `session`, a session on the window `identifier`, is drawn: the
+    /// window as it is now, letterboxed into the session's buffers while its sessions do not
+    /// have its size yet.
+    fn window_frame_geometry(&self, session: SessionId, identifier: &ToplevelId) -> Option<SourceGeometry> {
+        let geometry = self.capture_geometry(&CaptureSource::Toplevel(identifier.clone()))?;
+        let size = self.capture.session(session)?.constraints.as_ref()?.size;
+        Some(geometry.letterboxed((size.w, size.h).into()))
+    }
+
+    /// Draws `frames` (pending frames of window sessions that may show something new) on the
+    /// primary GPU, each window's scene built once for its sessions, at `now`.
+    fn draw_window_frames(&mut self, frames: Vec<WindowFrame>, now: Instant) {
+        let node = self.backend.primary_node;
+        let presented: Duration = self.clock.now().into();
+        let pointer = CapturePointer {
+            cursor: &self.backend.cursor,
+            status: &self.cursor_status,
+            location: self.pointer.current_location(),
+            // A dragged icon belongs to the screen, not to the window under it.
+            dnd_icon: None,
+            now: presented,
+        };
+        let Some(device) = self.backend.devices.get_mut(&node) else {
+            return;
+        };
+        let renderer = &mut device.renderer;
+        // Captures are sRGB SDR whatever an output shows; the next output render sets its own
+        // state again, but nothing else should find the renderer changed behind its back.
+        let display_color = renderer.output_color();
+        renderer.set_output_color(OutputColorState::SDR);
+        let mut scenes: Vec<(Window, SourceGeometry, Rc<CaptureScene>)> = Vec::new();
+        let mut submitted: Vec<(InFlightId, Option<OwnedFd>)> = Vec::new();
+        for WindowFrame {
+            frame,
+            place,
+            geometry,
+            companions,
+        } in frames
+        {
+            let built = scenes
+                .iter()
+                .find(|(window, built, _)| *window == place.window && *built == geometry)
+                .map(|(_, _, scene)| scene.clone());
+            let scene = built.unwrap_or_else(|| {
+                let pointer = (!place.minimized).then_some(&pointer);
+                let scene = scene::window_scene(renderer, &place.window, place.area, &companions, &geometry, pointer);
+                let scene = Rc::new(scene);
+                scenes.push((place.window.clone(), geometry, scene.clone()));
+                scene
+            });
+            let pass = CapturePass {
+                node,
+                scene,
+                size: geometry.size,
+                scale: geometry.content_scale(),
+                presented,
+                // A minimized window is suspended: it freezes on its last frame.
+                window: (!place.minimized).then_some(place.window),
+            };
+            let session = frame.session;
+            if let Some(capture) = draw_frame(&mut self.capture, renderer, &pass, frame) {
+                if let Some(render) = self.capture.renders.get_mut(&session) {
+                    render.drawn = Some(now);
+                }
+                submitted.push(capture);
+            }
+        }
+        renderer.set_output_color(display_color);
+        for (id, fence) in submitted {
+            self.capture_watch(id, fence);
+        }
+    }
+
+    /// Runs the capture pass again at `deadline` at the latest, even if no event comes by then: a
+    /// resize settling and a frame the rate limit held back must not wait for the next input
+    /// event or commit. One timer serves every such deadline; an earlier one replaces it.
+    pub(super) fn capture_wake_at(&mut self, deadline: Instant) {
+        let schedule = &mut self.capture.schedule;
+        if schedule.wake.as_ref().is_some_and(|(armed, _)| *armed <= deadline) {
+            return;
+        }
+        if let Some((_, token)) = schedule.wake.take() {
+            self.handle.remove(token);
+        }
+        // The pass runs after every event the loop dispatches, this timer's included.
+        let inserted = self.handle.insert_source(Timer::from_deadline(deadline), |_, _, state| {
+            state.capture.schedule.wake = None;
+            TimeoutAction::Drop
+        });
+        match inserted {
+            Ok(token) => self.capture.schedule.wake = Some((deadline, token)),
+            Err(err) => warn!("cannot schedule the capture pass: {}", err.error),
+        }
+    }
+
+    /// A frame of `window` was delivered: when the display shows the window nowhere (it is
+    /// covered, off-screen or on no output), the window gets its frame callbacks from here. The
+    /// display sends such a window its callbacks once a second at most, or never when it is on
+    /// no output, and a client that waits for them before drawing would stall its stream; this
+    /// way the capturing client's pace drives it. A window the display shows draws at the
+    /// display's pace, which the capture follows.
+    fn capture_frame_callbacks(&self, window: &Window) {
+        // Minimized or closed meanwhile.
+        if self.space.element_location(window).is_none() {
+            return;
+        }
+        let Some(surface) = window.wl_surface() else {
+            return;
+        };
+        let shown = with_states(&surface, |states| surface_primary_scanout_output(&surface, states)).is_some();
+        if shown {
+            return;
+        }
+        let Some(output) = self.space.outputs().next().cloned() else {
+            return;
+        };
+        window.send_frame(&output, self.clock.now(), None, |_, _| Some(output.clone()));
+    }
+}
+
+/// A pending frame of a window session the capture pass draws.
+struct WindowFrame {
+    frame: PendingFrame,
+    place: WindowPlace,
+    /// How it is drawn ([`Skarn::window_frame_geometry`]).
+    geometry: SourceGeometry,
+    /// The X11 windows drawn over it ([`scene::companions`]).
+    companions: Vec<(Window, Point<i32, Logical>)>,
 }
 
 /// Draws `frame` from `pass`'s scene if the scene shows something the session has not
@@ -319,7 +643,7 @@ impl Skarn {
 fn draw_frame(
     capture: &mut CaptureState,
     renderer: &mut VulkanRenderer,
-    pass: &OutputPass,
+    pass: &CapturePass,
     frame: PendingFrame,
 ) -> Option<(InFlightId, Option<OwnedFd>)> {
     if !frame.buffer.is_alive() {
@@ -332,11 +656,14 @@ fn draw_frame(
         .entry(frame.session)
         .or_insert_with(|| SessionRender::new(pass.size, pass.scale));
     if !render.pipeline.fits(pass.size, pass.scale) {
-        *render = SessionRender::new(pass.size, pass.scale);
+        // Damage tracking starts over, and the first frame is drawn whole. A staging texture
+        // of the buffer size is kept: a window being resized is drawn into buffers of the same
+        // size at a new scale with every step.
+        render.pipeline = ScenePipeline::new(pass.size, pass.scale);
     }
     let elements = pass.scene.elements(frame.paint_cursors);
     let clear = pass.scene.clear();
-    // Nothing new: the frame waits for the output to change.
+    // Nothing new: the frame waits for the source to change.
     let new = render.pipeline.probe(elements, clear)?;
     let client: Vec<Rectangle<i32, Physical>> = frame.damage.iter().copied().map(as_physical).collect();
     let buffer_id = frame.buffer.id();
@@ -358,6 +685,7 @@ fn draw_frame(
                 presented: pass.presented,
                 target,
                 _scene: pass.scene.clone(),
+                window: pass.window.clone(),
             };
             capture.in_flight.insert(id, entry);
             Some((id, fence))
@@ -704,6 +1032,60 @@ mod tests {
         }
     }
 
+    /// A window resized while its sessions keep their buffer size is drawn at a new scale, by a
+    /// new pipeline, into the staging texture the session kept: the new pipeline's first frame
+    /// is drawn whole, so nothing of the old frames remains.
+    #[test]
+    #[ignore = "needs a Vulkan device: cargo test -- --ignored"]
+    fn a_new_pipeline_redraws_a_kept_staging_texture_whole() {
+        let mut renderer = VulkanRenderer::new_for_any_device().expect("a Vulkan device");
+        renderer.set_output_color(OutputColorState::SDR);
+        let size: Size<i32, Physical> = (64, 48).into();
+        let texture_size: Size<i32, Buffer> = (64, 48).into();
+        let clear = Color32F::new(0.0, 0.0, 0.0, 1.0);
+        let (square, background) = (Id::new(), Id::new());
+        let mut staging = renderer.create_buffer(Fourcc::Argb8888, texture_size).unwrap();
+
+        let mut old = ScenePipeline::new(size, Scale::from(1.0));
+        let elements = gpu_scene(0, &square, &background);
+        let _ = old.probe(&elements, clear).expect("the first frame");
+        {
+            let mut target = renderer.bind(&mut staging).unwrap();
+            let whole = vec![Rectangle::from_size(size)];
+            let _ = old.paint(&mut renderer, &mut target, &elements, clear, whole).unwrap();
+        }
+
+        // Only the square, elsewhere, drawn by a pipeline for another scale without any injected
+        // damage, as an shm frame into a current staging texture is. Nothing covers where the
+        // square was: only a whole redraw clears it.
+        let mut new = ScenePipeline::new(size, Scale::from(2.0));
+        let element = SolidColorRenderElement::new(
+            square.clone(),
+            Rectangle::new((40, 30).into(), (10, 10).into()),
+            CommitCounter::default(),
+            Color32F::new(1.0, 0.0, 0.0, 1.0),
+            Kind::Unspecified,
+        );
+        let elements = vec![SkarnRenderElement::Solid(ColorManaged::new(
+            element,
+            ImageDescription::SDR_SRGB,
+            &OutputColorState::SDR,
+        ))];
+        assert_eq!(new.probe(&elements, clear), Some(vec![Rectangle::from_size(size)]));
+        {
+            let mut target = renderer.bind(&mut staging).unwrap();
+            let _ = new.paint(&mut renderer, &mut target, &elements, clear, Vec::new()).unwrap();
+        }
+        let mapping = renderer
+            .copy_texture(&staging, Rectangle::from_size(texture_size), Fourcc::Argb8888)
+            .unwrap();
+        let pixels = renderer.map_texture(&mapping).unwrap();
+        let at = |x: usize, y: usize| &pixels[y * 64 * 4 + x * 4..y * 64 * 4 + x * 4 + 4];
+        assert_eq!(at(5, 5), [0, 0, 0, 255], "the old square and background are cleared");
+        assert_eq!(at(60, 5), [0, 0, 0, 255], "the old background is cleared");
+        assert_eq!(at(45, 35), [0, 0, 255, 255], "the square is where it is now");
+    }
+
     #[test]
     fn staging_textures_have_the_shm_byte_order_with_alpha() {
         use wl_shm::Format;
@@ -716,5 +1098,31 @@ mod tests {
         for format in super::super::session::IMAGE_SHM_FORMATS {
             assert!(shm_fourccs(format).is_some(), "{format:?}");
         }
+    }
+
+    #[test]
+    fn commits_count_only_while_windows_are_captured() {
+        use smithay::reexports::wayland_server::Display;
+
+        use crate::client::{test_client, ClientState};
+
+        let display = Display::<Skarn>::new().unwrap();
+        let (client, _stream) = test_client(&display, ClientState::default());
+        let mut schedule = WindowSchedule::default();
+
+        // No window captured: commits cost nothing.
+        schedule.client_committed(&client.id());
+        assert!(schedule.committed.is_empty());
+
+        // A window session's first frame is urgent: drawn by the next pass whatever changes.
+        schedule.frame_pending(SessionId(7), true);
+        assert!(schedule.due.contains(&SessionId(7)));
+        // From then on, commits are recorded for the pass.
+        schedule.client_committed(&client.id());
+        assert!(schedule.committed.contains(&client.id()));
+
+        // A later frame waits for its window to change.
+        schedule.frame_pending(SessionId(8), false);
+        assert!(!schedule.due.contains(&SessionId(8)));
     }
 }
