@@ -12,6 +12,7 @@
 //! through `skarn_portal_v1` ([`protocol`]): Skarn tells it what it implements, the identities
 //! of the outputs and the environment, and answers what it asks for.
 
+pub mod parent;
 pub mod protocol;
 pub mod supervisor;
 

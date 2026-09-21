@@ -163,6 +163,25 @@ pub fn x11_geometry(window: &Window) -> Option<Rectangle<i32, Logical>> {
     }
 }
 
+/// The id of an X11 window: the window its application created and knows, which is what it
+/// passes around (as a portal `parent_window`, for instance), not the frame Smithay reparents it
+/// into. `None` for a Wayland window.
+pub fn x11_window_id(window: &Window) -> Option<u32> {
+    match window.underlying_surface() {
+        WindowSurface::Wayland(_) => None,
+        WindowSurface::X11(surface) => Some(surface.window_id()),
+    }
+}
+
+/// The id of the window an X11 window belongs to (`WM_TRANSIENT_FOR`, which dialogs and most
+/// menus set). `None` for a Wayland window and an X11 window without one.
+pub fn x11_transient_for(window: &Window) -> Option<u32> {
+    match window.underlying_surface() {
+        WindowSurface::Wayland(_) => None,
+        WindowSurface::X11(surface) => surface.is_transient_for(),
+    }
+}
+
 /// Whether the window is maximized.
 pub fn is_maximized(window: &Window) -> bool {
     match window.underlying_surface() {
