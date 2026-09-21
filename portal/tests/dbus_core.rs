@@ -1,0 +1,630 @@
+//! The D-Bus core on a private bus: the name claim, Request and Session objects, the sender
+//! check, lenient options, the session record, and the binary's exit codes.
+//!
+//! The portal interfaces arrive with later packages, so a test interface stands in for them: its
+//! methods take a request `handle` and use the core as ScreenCast, GlobalShortcuts and
+//! FileChooser will.
+
+mod common;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::*;
+use tokio::sync::mpsc;
+use xdg_desktop_portal_skarn::Exit;
+use xdg_desktop_portal_skarn::dbus::options::{self, Options, Response, Results};
+use xdg_desktop_portal_skarn::dbus::session::SessionState;
+use xdg_desktop_portal_skarn::dbus::{self, BUS_NAME, PORTAL_PATH, PortalCore, request, session};
+use xdg_desktop_portal_skarn::media::api::{MediaCommand, MediaEvent, MediaHandle, SessionKey};
+use zbus::fdo::{self, RequestNameFlags};
+use zbus::message::Header;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{Connection, interface};
+
+/// The test interface's name.
+const TEST_INTERFACE: &str = "org.freedesktop.impl.portal.SkarnTest";
+
+const HANDLE: &str = "/org/freedesktop/portal/desktop/request/1_42/t1";
+const SESSION: &str = "/org/freedesktop/portal/desktop/session/1_42/s1";
+const OTHER_SESSION: &str = "/org/freedesktop/portal/desktop/session/1_42/s2";
+
+/// Stands in for the portal interfaces.
+struct TestInterface {
+    core: Arc<PortalCore>,
+    /// Told the handle of every request once its object exists.
+    exported: mpsc::UnboundedSender<String>,
+}
+
+#[interface(name = "org.freedesktop.impl.portal.SkarnTest")]
+impl TestInterface {
+    /// Opens a session, like the CreateSession methods.
+    #[zbus(out_args("response", "results"))]
+    async fn create_session(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        handle: OwnedObjectPath,
+        session_handle: OwnedObjectPath,
+        app_id: String,
+    ) -> fdo::Result<(u32, Results)> {
+        self.core.check_sender(&hdr)?;
+        let request = self.core.export_request(&handle, None).await?;
+        let state = TestSession {
+            media: self.core.media().clone(),
+        };
+        self.core.create_session(&session_handle, &app_id, state).await?;
+        request.finish().await;
+        Ok(Response::Success.reply())
+    }
+
+    /// Waits until the request is closed, like a method that shows a picker; `session_handle`
+    /// "/" for none.
+    #[zbus(out_args("response", "results"))]
+    async fn wait(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        handle: OwnedObjectPath,
+        session_handle: OwnedObjectPath,
+    ) -> fdo::Result<(u32, Results)> {
+        self.core.check_sender(&hdr)?;
+        let session = (session_handle.as_str() != "/").then_some(session_handle.as_str());
+        let request = self.core.export_request(&handle, session).await?;
+        self.exported.send(handle.to_string()).unwrap();
+        let reply = match request.run(std::future::pending::<()>()).await {
+            Some(()) => unreachable!(),
+            None => Response::Cancelled.reply(),
+        };
+        request.finish().await;
+        Ok(reply)
+    }
+
+    /// Answers at once with what it could read of `options`.
+    #[zbus(out_args("response", "results"))]
+    async fn echo(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        handle: OwnedObjectPath,
+        options: Options,
+    ) -> fdo::Result<(u32, Results)> {
+        self.core.check_sender(&hdr)?;
+        let request = self.core.export_request(&handle, None).await?;
+        let mut results = Results::new();
+        if let Some(number) = options::get::<u32>(&options, "number") {
+            options::insert(&mut results, "number", number);
+        }
+        if let Some(text) = options::get::<String>(&options, "text") {
+            options::insert(&mut results, "text", text);
+        }
+        if let Some(filters) = options::get::<Vec<(String, Vec<(u32, String)>)>>(&options, "filters") {
+            options::insert(&mut results, "filters", filters.len() as u32);
+        }
+        // Dropping the guard instead of finishing it removes the object too.
+        drop(request);
+        Ok(options::success(results))
+    }
+}
+
+/// A session of the test interface: closing it stops "its casts", as a ScreenCast session does.
+struct TestSession {
+    media: MediaHandle,
+}
+
+impl SessionState for TestSession {
+    fn close(self: Box<Self>, key: &SessionKey) {
+        let _ = self.media.send(MediaCommand::StopCasts { session: key.clone() });
+    }
+}
+
+/// A test portal with the test interface served; the returned receiver hears of exported
+/// requests.
+async fn portal_with_test_interface(
+    bus: &PrivateBus,
+    config: dbus::Config,
+) -> (TestPortal, mpsc::UnboundedReceiver<String>) {
+    let portal = TestPortal::new(bus, config).await;
+    let (exported, requests) = mpsc::unbounded_channel();
+    let interface = TestInterface {
+        core: portal.core.clone(),
+        exported,
+    };
+    assert!(
+        portal
+            .core
+            .connection()
+            .object_server()
+            .at(PORTAL_PATH, interface)
+            .await
+            .unwrap()
+    );
+    (portal, requests)
+}
+
+fn path(path: &str) -> OwnedObjectPath {
+    OwnedObjectPath::try_from(path).unwrap()
+}
+
+/// Calls the test interface's CreateSession.
+async fn create_session(client: &Connection, handle: &str, session: &str) -> zbus::Result<(u32, Results)> {
+    call(
+        client,
+        PORTAL_PATH,
+        TEST_INTERFACE,
+        "CreateSession",
+        &(path(handle), path(session), "org.example.App"),
+    )
+    .await
+}
+
+/// Calls `method` without arguments on the object at `path`.
+async fn call_on(client: &Connection, path: &str, interface: &str, method: &str) -> zbus::Result<()> {
+    call(client, path, interface, method, &()).await
+}
+
+/// The Session object's `version`, or the error when there is no object.
+async fn session_version(client: &Connection, session: &str) -> zbus::Result<u32> {
+    let value: OwnedValue = call(
+        client,
+        session,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        &(session::INTERFACE, "version"),
+    )
+    .await?;
+    Ok(u32::try_from(value).unwrap())
+}
+
+/// The session record's paths.
+fn recorded(dirs: &Dirs) -> Vec<String> {
+    std::fs::read_to_string(dirs.session_record())
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn owner_of(client: &Connection, name: &'static str) -> Option<String> {
+    let bus = fdo::DBusProxy::new(client).await.unwrap();
+    bus.get_name_owner(name.try_into().unwrap())
+        .await
+        .ok()
+        .map(|owner| owner.to_string())
+}
+
+#[tokio::test]
+async fn the_name_is_claimed_before_ready() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let mut portal = TestPortal::new(&bus, config(None)).await;
+    portal.start().await;
+    let unique = portal.core.connection().unique_name().unwrap().to_string();
+    assert_eq!(owner_of(&client, BUS_NAME).await, Some(unique));
+
+    portal.stop();
+    assert_eq!(portal.exit().await, Exit::Normal);
+    assert!(matches!(portal.media.command().await, MediaCommand::Shutdown));
+}
+
+/// A name that stays taken through the retries belongs to another live instance: exit 3,
+/// without `ready` and without touching that instance's session record.
+#[tokio::test]
+async fn a_name_that_stays_taken_is_exit_3() {
+    let bus = PrivateBus::start();
+    let holder = bus.connect().await;
+    holder.request_name(BUS_NAME).await.unwrap();
+    let dirs = Dirs::new();
+    let record = dirs.session_record();
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&record, format!("{SESSION}\n")).unwrap();
+    let mut signals = closed_signals(&holder).await;
+
+    let mut portal = TestPortal::new(&bus, config(Some(record.parent().unwrap().into()))).await;
+    let started = Instant::now();
+    portal.run();
+    assert_eq!(portal.exit().await, Exit::NameTaken);
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "gave up after {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(portal.media.command().await, MediaCommand::Shutdown),
+        "no Ready"
+    );
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), format!("{SESSION}\n"));
+    no_closed(&mut signals).await;
+}
+
+/// A previous instance that is still exiting frees the name during the retries.
+#[tokio::test]
+async fn a_name_freed_during_the_retries_is_claimed() {
+    let bus = PrivateBus::start();
+    let holder = bus.connect().await;
+    holder.request_name(BUS_NAME).await.unwrap();
+    let mut portal = TestPortal::new(&bus, config(None)).await;
+    portal.run();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(portal.media.try_command().is_none(), "ready while the name was taken");
+    holder.release_name(BUS_NAME).await.unwrap();
+    portal.ready().await;
+    let unique = portal.core.connection().unique_name().unwrap().to_string();
+    assert_eq!(owner_of(&holder, BUS_NAME).await, Some(unique));
+}
+
+#[tokio::test]
+async fn request_close_cancels_the_method_with_response_1() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let (mut portal, mut requests) = portal_with_test_interface(&bus, config(None)).await;
+    portal.start().await;
+
+    let pending = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            call::<_, (u32, Results)>(&client, PORTAL_PATH, TEST_INTERFACE, "Wait", &(path(HANDLE), path("/"))).await
+        })
+    };
+    assert_eq!(within("the request", requests.recv()).await.unwrap(), HANDLE);
+    call_on(&client, HANDLE, request::INTERFACE, "Close").await.unwrap();
+    let (response, results) = within("the reply", pending).await.unwrap().unwrap();
+    assert_eq!((response, results.len()), (1, 0));
+
+    // The method removed its Request object when it returned.
+    let err = call_on(&client, HANDLE, request::INTERFACE, "Close").await.unwrap_err();
+    assert_eq!(error_name(&err), "org.freedesktop.DBus.Error.UnknownObject");
+}
+
+/// A method that returns removes its Request object, also when it just drops the guard, and
+/// reads its options leniently.
+#[tokio::test]
+async fn options_are_read_leniently_and_the_request_goes_away() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let (mut portal, _requests) = portal_with_test_interface(&bus, config(None)).await;
+    portal.start().await;
+
+    let filters = vec![("Images".to_owned(), vec![(0u32, "*.png".to_owned())])];
+    let options: HashMap<&str, Value> = HashMap::from([
+        ("number", Value::from(7u32)),
+        // The wrong type: ignored, not an error.
+        ("text", Value::from(3u32)),
+        ("filters", Value::from(filters)),
+        ("unknown", Value::from("ignored")),
+    ]);
+    let (response, results): (u32, Results) =
+        call(&client, PORTAL_PATH, TEST_INTERFACE, "Echo", &(path(HANDLE), options))
+            .await
+            .unwrap();
+    assert_eq!(response, 0);
+    assert_eq!(u32::try_from(&results["number"]), Ok(7));
+    assert!(!results.contains_key("text"));
+    assert_eq!(u32::try_from(&results["filters"]), Ok(1));
+
+    // The dropped guard removes the object on a task of its own.
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let err = call_on(&client, HANDLE, request::INTERFACE, "Close").await.unwrap_err();
+        if error_name(&err) == "org.freedesktop.DBus.Error.UnknownObject" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the request object stayed: {err}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// `Session.Close` from the frontend answers at once, releases the session (its casts stop),
+/// removes the object and the record entry, and emits no `Closed`: the frontend asked.
+#[tokio::test]
+async fn session_close_answers_at_once_and_releases_the_session() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let dirs = Dirs::new();
+    let config = config(Some(dirs.session_record().parent().unwrap().into()));
+    let (mut portal, _requests) = portal_with_test_interface(&bus, config).await;
+    portal.start().await;
+    let mut signals = closed_signals(&client).await;
+
+    assert_eq!(create_session(&client, HANDLE, SESSION).await.unwrap().0, 0);
+    assert_eq!(session_version(&client, SESSION).await.unwrap(), 1);
+    assert_eq!(recorded(&dirs), [SESSION]);
+    assert_eq!(
+        portal.core.sessions().app_id(SESSION).as_deref(),
+        Some("org.example.App")
+    );
+    // The creating request is gone.
+    let err = call_on(&client, HANDLE, request::INTERFACE, "Close").await.unwrap_err();
+    assert_eq!(error_name(&err), "org.freedesktop.DBus.Error.UnknownObject");
+
+    let started = Instant::now();
+    call_on(&client, SESSION, session::INTERFACE, "Close").await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "Close took {:?}",
+        started.elapsed()
+    );
+    match portal.media.command().await {
+        MediaCommand::StopCasts { session } => assert_eq!(&*session, SESSION),
+        command => panic!("expected StopCasts, got {command:?}"),
+    }
+    let deadline = Instant::now() + PATIENCE;
+    while session_version(&client, SESSION).await.is_ok() {
+        assert!(Instant::now() < deadline, "the session object stayed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(portal.core.sessions().is_empty());
+    assert_eq!(recorded(&dirs), Vec::<String>::new());
+    no_closed(&mut signals).await;
+
+    // A second session at the same handle is fine now; one at a taken handle is not.
+    assert_eq!(create_session(&client, "/r/2", SESSION).await.unwrap().0, 0);
+    let err = create_session(&client, "/r/3", SESSION).await.unwrap_err();
+    assert_eq!(error_name(&err), "org.freedesktop.DBus.Error.InvalidArgs");
+    assert_eq!(portal.core.sessions().len(), 1);
+}
+
+/// A session the portal ends itself emits `Closed`, and cancels the requests of the session.
+#[tokio::test]
+async fn the_portal_ending_a_session_emits_closed_and_cancels_its_requests() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let (mut portal, mut requests) = portal_with_test_interface(&bus, config(None)).await;
+    portal.start().await;
+    let mut signals = closed_signals(&client).await;
+
+    create_session(&client, "/r/1", SESSION).await.unwrap();
+    let pending = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            call::<_, (u32, Results)>(
+                &client,
+                PORTAL_PATH,
+                TEST_INTERFACE,
+                "Wait",
+                &(path(HANDLE), path(SESSION)),
+            )
+            .await
+        })
+    };
+    within("the request", requests.recv()).await.unwrap();
+
+    portal.core.close_session(SESSION, true).await;
+    assert_eq!(next_closed(&mut signals).await, SESSION);
+    let (response, _) = within("the reply", pending).await.unwrap().unwrap();
+    assert_eq!(response, 1, "the session's request was not cancelled");
+    assert!(matches!(portal.media.command().await, MediaCommand::StopCasts { .. }));
+    let err = session_version(&client, SESSION).await.unwrap_err();
+    assert_eq!(error_name(&err), "org.freedesktop.DBus.Error.UnknownObject");
+
+    // Closing it again, from either side, does nothing.
+    portal.core.close_session(SESSION, true).await;
+    no_closed(&mut signals).await;
+    assert!(portal.media.try_command().is_none());
+}
+
+/// Only the owner of org.freedesktop.portal.Desktop may call: the portal methods and the
+/// Request and Session objects alike.
+#[tokio::test]
+async fn only_the_frontend_may_call() {
+    let bus = PrivateBus::start();
+    let stranger = bus.connect().await;
+    let frontend = bus.connect().await;
+    let config = dbus::Config {
+        allow_any_sender: false,
+        ..config(None)
+    };
+    let (mut portal, mut requests) = portal_with_test_interface(&bus, config).await;
+    portal.start().await;
+    let denied = "org.freedesktop.DBus.Error.AccessDenied";
+
+    // No frontend yet: nobody may call.
+    let err = create_session(&frontend, "/r/1", SESSION).await.unwrap_err();
+    assert_eq!(error_name(&err), denied);
+
+    frontend
+        .request_name_with_flags("org.freedesktop.portal.Desktop", RequestNameFlags::DoNotQueue.into())
+        .await
+        .unwrap();
+    // The portal follows the owner through NameOwnerChanged.
+    let deadline = Instant::now() + PATIENCE;
+    while let Err(err) = create_session(&frontend, "/r/1", SESSION).await {
+        assert_eq!(error_name(&err), denied);
+        assert!(Instant::now() < deadline, "the frontend stayed refused");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(portal.core.sessions().contains(SESSION));
+
+    // Others still may not: not the methods, not the frontend's sessions and requests.
+    let err = create_session(&stranger, "/r/2", OTHER_SESSION).await.unwrap_err();
+    assert_eq!(error_name(&err), denied);
+    let err = call_on(&stranger, SESSION, session::INTERFACE, "Close")
+        .await
+        .unwrap_err();
+    assert_eq!(error_name(&err), denied);
+    let pending = {
+        let frontend = frontend.clone();
+        tokio::spawn(async move {
+            call::<_, (u32, Results)>(
+                &frontend,
+                PORTAL_PATH,
+                TEST_INTERFACE,
+                "Wait",
+                &(path(HANDLE), path("/")),
+            )
+            .await
+        })
+    };
+    within("the request", requests.recv()).await.unwrap();
+    let err = call_on(&stranger, HANDLE, request::INTERFACE, "Close")
+        .await
+        .unwrap_err();
+    assert_eq!(error_name(&err), denied);
+    assert!(portal.core.sessions().contains(SESSION));
+    assert!(!pending.is_finished());
+    // Property reads are not checked.
+    assert_eq!(session_version(&stranger, SESSION).await.unwrap(), 1);
+
+    call_on(&frontend, HANDLE, request::INTERFACE, "Close").await.unwrap();
+    assert_eq!(within("the reply", pending).await.unwrap().unwrap().0, 1);
+
+    // Once the frontend is gone, its unique name is refused too.
+    frontend.release_name("org.freedesktop.portal.Desktop").await.unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while create_session(&frontend, "/r/3", OTHER_SESSION).await.is_ok() {
+        portal.core.close_session(OTHER_SESSION, false).await;
+        assert!(Instant::now() < deadline, "the old frontend stayed allowed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Sessions a crashed instance recorded get `Closed` once the name is claimed, before `ready`;
+/// the record then lists only live sessions.
+#[tokio::test]
+async fn stale_sessions_are_closed_after_the_claim() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let dirs = Dirs::new();
+    let record = dirs.session_record();
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&record, format!("{SESSION}\nnot a path\n{OTHER_SESSION}\n")).unwrap();
+    let mut signals = closed_signals(&client).await;
+
+    let (mut portal, _requests) = portal_with_test_interface(&bus, config(Some(record.parent().unwrap().into()))).await;
+    portal.start().await;
+    let mut closed = vec![next_closed(&mut signals).await, next_closed(&mut signals).await];
+    closed.sort();
+    assert_eq!(closed, [SESSION, OTHER_SESSION]);
+    no_closed(&mut signals).await;
+    assert_eq!(recorded(&dirs), Vec::<String>::new());
+
+    create_session(&client, "/r/1", OTHER_SESSION).await.unwrap();
+    assert_eq!(recorded(&dirs), [OTHER_SESSION]);
+}
+
+/// When Skarn closes the connection, every session gets `Closed`, the media thread is told to
+/// shut down, the record goes away and the portal exits normally.
+#[tokio::test]
+async fn skarn_leaving_closes_every_session() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let dirs = Dirs::new();
+    let config = config(Some(dirs.session_record().parent().unwrap().into()));
+    let (mut portal, _requests) = portal_with_test_interface(&bus, config).await;
+    portal.start().await;
+    let mut signals = closed_signals(&client).await;
+    create_session(&client, "/r/1", SESSION).await.unwrap();
+    create_session(&client, "/r/2", OTHER_SESSION).await.unwrap();
+    assert_eq!(recorded(&dirs), [SESSION, OTHER_SESSION]);
+
+    portal.media.emit(MediaEvent::Disconnected);
+    assert_eq!(portal.exit().await, Exit::Normal);
+    let mut closed = vec![next_closed(&mut signals).await, next_closed(&mut signals).await];
+    closed.sort();
+    assert_eq!(closed, [SESSION, OTHER_SESSION]);
+    for _ in 0..2 {
+        assert!(matches!(portal.media.command().await, MediaCommand::StopCasts { .. }));
+    }
+    assert!(matches!(portal.media.command().await, MediaCommand::Shutdown));
+    assert!(!dirs.session_record().exists());
+}
+
+#[tokio::test]
+async fn a_failed_media_thread_is_fatal() {
+    let bus = PrivateBus::start();
+    let mut portal = TestPortal::new(&bus, config(None)).await;
+    portal.start().await;
+    // Events the D-Bus side has no handler for yet change nothing.
+    portal
+        .media
+        .emit(MediaEvent::Environment(vec![("DISPLAY".into(), ":0".into())]));
+    portal
+        .media
+        .emit(MediaEvent::Fatal("the Wayland connection failed".into()));
+    assert_eq!(portal.exit().await, Exit::Fatal);
+}
+
+/// The binary, started as Skarn starts it, with a stale record and a private bus: it closes the
+/// stale session, owns the name, and exits 0 on SIGTERM, removing its record.
+#[tokio::test]
+async fn the_binary_serves_until_sigterm() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let dirs = Dirs::new();
+    let record = dirs.session_record();
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&record, format!("{SESSION}\n")).unwrap();
+    let mut signals = closed_signals(&client).await;
+
+    let (mut skarn, portal_end) = FakeSkarn::new();
+    let mut child = portal(&dirs)
+        .env("WAYLAND_SOCKET", "0")
+        .env("DBUS_SESSION_BUS_ADDRESS", bus.address())
+        .env("SKARN_PORTAL_LOG", "off")
+        .stdin(std::process::Stdio::from(portal_end))
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let answered = tokio::task::spawn_blocking(move || skarn.answer_sync().map(|()| skarn));
+    let _skarn = within("the portal's sync", answered).await.unwrap().unwrap();
+
+    assert_eq!(next_closed(&mut signals).await, SESSION);
+    let deadline = Instant::now() + PATIENCE;
+    while owner_of(&client, BUS_NAME).await.is_none() {
+        assert!(Instant::now() < deadline, "the portal did not claim its name");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let status = wait_exit(&mut child).await;
+    assert_eq!(status.code(), Some(0), "stderr:\n{}", stderr_of(&mut child));
+    assert!(!record.exists(), "the record stayed");
+}
+
+/// The binary exits 3 when another instance keeps the name, and leaves that instance's record.
+#[tokio::test]
+async fn the_binary_exits_3_when_the_name_stays_taken() {
+    let bus = PrivateBus::start();
+    let holder = bus.connect().await;
+    holder.request_name(BUS_NAME).await.unwrap();
+    let dirs = Dirs::new();
+    let record = dirs.session_record();
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&record, format!("{SESSION}\n")).unwrap();
+
+    let (mut skarn, portal_end) = FakeSkarn::new();
+    let mut child = portal(&dirs)
+        .env("WAYLAND_SOCKET", "0")
+        .env("DBUS_SESSION_BUS_ADDRESS", bus.address())
+        .env("SKARN_PORTAL_LOG", "off")
+        .stdin(std::process::Stdio::from(portal_end))
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let answered = tokio::task::spawn_blocking(move || skarn.answer_sync().map(|()| skarn));
+    let _skarn = within("the portal's sync", answered).await.unwrap().unwrap();
+
+    let status = wait_exit(&mut child).await;
+    assert_eq!(status.code(), Some(3), "stderr:\n{}", stderr_of(&mut child));
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), format!("{SESSION}\n"));
+}
+
+/// Without a session bus the binary exits 2, which Skarn does not restart.
+#[tokio::test]
+async fn the_binary_exits_2_without_a_session_bus() {
+    let dirs = Dirs::new();
+    let (mut skarn, portal_end) = FakeSkarn::new();
+    let mut child = portal(&dirs)
+        .env("WAYLAND_SOCKET", "0")
+        .env("SKARN_PORTAL_LOG", "off")
+        .stdin(std::process::Stdio::from(portal_end))
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let answered = tokio::task::spawn_blocking(move || skarn.answer_sync().map(|()| skarn));
+    let _skarn = within("the portal's sync", answered).await.unwrap().unwrap();
+    let status = wait_exit(&mut child).await;
+    assert_eq!(status.code(), Some(2), "stderr:\n{}", stderr_of(&mut child));
+}
