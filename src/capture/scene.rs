@@ -75,6 +75,16 @@ impl CaptureScene {
     pub fn clear(&self) -> Color32F {
         self.clear
     }
+
+    /// A scene of `elements` (front to back) without the pointer, over `clear`.
+    #[cfg(test)]
+    pub fn for_test(elements: Vec<SkarnRenderElement>, clear: Color32F) -> Self {
+        CaptureScene {
+            elements,
+            pointer_len: 0,
+            clear,
+        }
+    }
 }
 
 /// The pointer as captures draw it.

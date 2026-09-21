@@ -18,14 +18,26 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
-    os::{fd::AsFd, unix::net::UnixStream},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     rc::Rc,
     sync::Arc,
     time::Duration,
 };
 
+use rustix::event::{poll, PollFd, PollFlags};
+
 use smithay::{
-    backend::allocator::{dmabuf::Dmabuf, Format, Fourcc, Modifier},
+    backend::{
+        allocator::{dmabuf::Dmabuf, Format, Fourcc, Modifier},
+        renderer::{
+            element::{solid::SolidColorRenderElement, Id, Kind},
+            utils::CommitCounter,
+            Color32F,
+        },
+    },
     delegate_dmabuf, delegate_output, delegate_seat, delegate_shm,
     input::{Seat, SeatHandler, SeatState},
     output::{Mode, Output, PhysicalProperties, Subpixel},
@@ -40,7 +52,7 @@ use smithay::{
             Client, Display, Resource,
         },
     },
-    utils::{Rectangle, Size, Transform},
+    utils::{Physical, Rectangle, Scale, Size, Transform},
     wayland::{
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
@@ -87,13 +99,18 @@ use super::{
     geometry::SourceGeometry,
     policy::CapturePolicy,
     protocol::{self, CaptureHandler},
+    render::{self as capture_render, InFlightId, SessionRender},
+    scene::CaptureScene,
     session::{Constraints, DmabufConstraints, SessionId, SessionKind},
     source::{self as capture_source, CaptureSource},
     toplevels::{Listing, ToplevelTracker, ToplevelWindow, MAX_TEXT},
     CaptureState,
 };
 use crate::{
+    backend::render_elements::{ColorManaged, SkarnRenderElement},
     client::{test_client, ClientRole, ClientState, ForeignClientData},
+    color::{ImageDescription, OutputColorState},
+    render::VulkanRenderer,
     state::Skarn,
 };
 
@@ -1313,6 +1330,109 @@ fn damage_of_a_frame_destroyed_in_flight_is_carried_over() {
         [Event::Damage(0, 0, 100, 100), Event::Damage(500, 500, 10, 10)],
         "the carried damage, and the new damage it does not cover"
     );
+}
+
+#[test]
+fn a_frame_destroyed_in_flight_makes_its_session_start_over() {
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+    let first = captured_frame(&mut harness, &mut peer, &session);
+    let (id, _) = harness.last_pending();
+    harness.render(id, &[], Duration::ZERO);
+    first.destroy();
+
+    // The renderer draws the next frame, which found something new, and keeps its damage
+    // tracking for the session.
+    let cancelled = captured_frame(&mut harness, &mut peer, &session);
+    assert_eq!(harness.last_pending(), (id, false), "waits for a change");
+    let in_flight = harness.state.capture.pending_frame(id).unwrap().frame;
+    harness.state.capture.frame_in_flight(in_flight);
+    let render = SessionRender::new((1920, 1080).into(), Scale::from(1.0));
+    harness.state.capture.renders.insert(id, render);
+    assert!(harness.state.capture.delivers(in_flight));
+
+    // The client gives up on it while the GPU draws it: the tracking, which took the change as
+    // delivered, goes, and the next frame does not wait for another change.
+    cancelled.destroy();
+    peer.sync(&mut harness);
+    assert!(!harness.state.capture.renders.contains_key(&id), "the next frame is drawn whole");
+    assert!(!harness.state.capture.delivers(in_flight), "nothing is written into its buffer");
+    captured_frame(&mut harness, &mut peer, &session);
+    assert_eq!(harness.last_pending(), (id, true), "the next frame is urgent");
+}
+
+/// A solid element, `color` over `rect`, as a scene holds one.
+fn solid(rect: Rectangle<i32, Physical>, color: Color32F) -> SkarnRenderElement {
+    let element = SolidColorRenderElement::new(Id::new(), rect, CommitCounter::default(), color, Kind::Unspecified);
+    SkarnRenderElement::Solid(ColorManaged::new(element, ImageDescription::SDR_SRGB, &OutputColorState::SDR))
+}
+
+/// Waits until the GPU is done with the captures `drawn` holds.
+fn wait_for(drawn: impl IntoIterator<Item = Option<(InFlightId, Option<OwnedFd>)>>) {
+    for fence in drawn.into_iter().flatten().filter_map(|(_, fence)| fence) {
+        let mut fds = [PollFd::new(&fence, PollFlags::IN)];
+        poll(&mut fds, None).unwrap();
+    }
+}
+
+/// On a scene that never changes, a session's first frame is drawn, and destroyed by its client
+/// while the GPU draws it. The next frame is still the session's first one to be delivered: it
+/// is drawn at once, not when the scene changes.
+#[test]
+#[ignore = "needs a Vulkan device: cargo test -- --ignored"]
+fn the_frame_after_one_destroyed_in_flight_is_drawn_on_an_unchanged_scene() {
+    let mut renderer = VulkanRenderer::new_for_any_device().expect("a Vulkan device");
+    renderer.set_output_color(OutputColorState::SDR);
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+    let square = solid(Rectangle::new((100, 100).into(), (64, 64).into()), Color32F::new(1.0, 0.0, 0.0, 1.0));
+    let scene = Rc::new(CaptureScene::for_test(vec![square], Color32F::new(0.0, 0.0, 1.0, 1.0)));
+    let size = (1920, 1080).into();
+
+    let first = captured_frame(&mut harness, &mut peer, &session);
+    let (id, urgent) = harness.last_pending();
+    assert!(urgent, "the first frame");
+    let pending = harness.state.capture.pending_frame(id).unwrap();
+    let drawn = capture_render::draw_test_frame(&mut harness.state.capture, &mut renderer, &scene, size, pending);
+    assert!(drawn.is_some(), "the first frame is drawn");
+    first.destroy();
+    peer.sync(&mut harness);
+
+    let next = captured_frame(&mut harness, &mut peer, &session);
+    assert_eq!(harness.last_pending(), (id, true));
+    let pending = harness.state.capture.pending_frame(id).unwrap();
+    let frame = pending.frame;
+    let redrawn = capture_render::draw_test_frame(&mut harness.state.capture, &mut renderer, &scene, size, pending);
+    assert!(redrawn.is_some(), "drawn although the scene did not change");
+    assert!(harness.state.capture.delivers(frame));
+    assert!(peer.take(&next).is_empty(), "in flight");
+    wait_for([drawn, redrawn]);
+}
+
+#[test]
+fn only_frames_still_delivered_are_written_into() {
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+    let frame = captured_frame(&mut harness, &mut peer, &session);
+    let (id, _) = harness.last_pending();
+    let pending = harness.state.capture.pending_frame(id).unwrap().frame;
+    assert!(!harness.state.capture.delivers(pending), "not drawn yet");
+    harness.state.capture.frame_in_flight(pending);
+    assert!(harness.state.capture.delivers(pending), "being drawn");
+
+    // The output goes away while the GPU draws: the frame failed, and its buffer is the
+    // client's again.
+    let output = harness.output.clone();
+    harness.state.capture.output_removed(&output);
+    harness.display.flush_clients().unwrap();
+    peer.receive();
+    assert_eq!(peer.take(&frame), [Event::Failed(FailureReason::Stopped)]);
+    assert!(!harness.state.capture.delivers(pending));
+    // The renderer finishing it sends nothing more.
+    harness.state.capture.frame_ready(pending, &[], Duration::ZERO);
+    harness.display.flush_clients().unwrap();
+    peer.receive();
+    assert!(peer.take(&frame).is_empty());
 }
 
 #[test]

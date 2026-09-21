@@ -49,15 +49,17 @@
 //! NVIDIA has no implicit synchronisation of dma-bufs, and the protocol carries no fences: a
 //! frame may only be `ready` once the GPU has finished it. The render's (or readback's)
 //! `sync_file` goes into the event loop, and [`Skarn::capture_gpu_done`] finishes the frame when
-//! it is readable: it copies an shm frame into its buffer, then sends `ready` with the probe's
-//! damage and the time the output's frame is shown (for a window, the time it was drawn). Until
+//! it is readable: it copies an shm frame into its buffer (unless the frame failed or its client
+//! destroyed it meanwhile), then sends `ready` with the probe's damage and the time the output's
+//! frame is shown (for a window, the time it was drawn). Until
 //! then the frame keeps its target and the scene it was drawn from: the scene's elements hold the
 //! client buffers, whose explicit-sync release points must not fire while the GPU still reads
 //! them.
 //!
 //! Whatever fails after the probe found something (a dma-buf the driver refuses: the frame fails
 //! with `buffer_constraints`; a failed render, readback or copy: `unknown`) drops the session's
-//! pipeline, so its next frame is drawn and reported whole, and makes that frame urgent.
+//! pipeline, so its next frame is drawn and reported whole, and makes that frame urgent. So does
+//! a frame the client destroys while the GPU draws it: the probe took its changes as delivered.
 
 use std::{
     collections::HashSet,
@@ -135,7 +137,7 @@ pub struct SessionRender {
 }
 
 impl SessionRender {
-    fn new(size: Size<i32, Physical>, scale: Scale<f64>) -> Self {
+    pub(super) fn new(size: Size<i32, Physical>, scale: Scale<f64>) -> Self {
         SessionRender {
             pipeline: ScenePipeline::new(size, scale),
             staging: None,
@@ -369,28 +371,35 @@ impl Skarn {
 
     /// The GPU finished capture `id`: an shm frame is copied into its buffer, and the frame is
     /// `ready`, or fails when that did not work. Dropping the entry releases what it held.
+    ///
+    /// A frame that is no longer delivered is not copied: one that failed meanwhile (its session
+    /// stopped because its output went away or its client lost access) or that its client
+    /// destroyed. The client may have reused its buffer already, and no damage tracking counts
+    /// the buffer as holding the frame: a stopped session has none, and a destroyed frame took
+    /// its session's with it (`CaptureState::remove_frame`).
     fn capture_gpu_done(&mut self, id: InFlightId) {
         let Some(entry) = self.capture.in_flight.remove(&id) else {
             return;
         };
+        let delivered = self.capture.delivers(entry.frame);
         let copied = match &entry.target {
-            Target::Dmabuf { .. } => Ok(()),
-            // The copy is made even for a frame the client destroyed meanwhile: the buffer's
-            // history counts it as holding this frame.
             Target::Shm {
                 buffer,
                 region,
                 readback,
-            } => match self.backend.devices.get_mut(&entry.node) {
+            } if delivered => match self.backend.devices.get_mut(&entry.node) {
                 Some(device) => copy_into_shm(&mut device.renderer, readback, buffer, *region),
                 None => Err("the GPU is gone".to_owned()),
             },
+            _ => Ok(()),
         };
         match copied {
             Ok(()) => {
-                trace!(session = entry.session.0, "capture frame done");
+                trace!(session = entry.session.0, delivered, "capture frame done");
+                // Carries the damage of a destroyed frame over and forgets it; nothing for one
+                // that failed.
                 self.capture.frame_ready(entry.frame, &entry.damage, entry.presented);
-                if let Some(window) = &entry.window {
+                if let Some(window) = entry.window.as_ref().filter(|_| delivered) {
                     self.capture_frame_callbacks(window);
                 }
             }
@@ -707,6 +716,27 @@ fn draw_frame(
             None
         }
     }
+}
+
+/// Draws `frame` from `scene`, drawn for buffers of `size` at scale 1, as the output hook and
+/// the capture pass do, on `renderer`'s device.
+#[cfg(test)]
+pub(super) fn draw_test_frame(
+    capture: &mut CaptureState,
+    renderer: &mut VulkanRenderer,
+    scene: &Rc<CaptureScene>,
+    size: Size<i32, Physical>,
+    frame: PendingFrame,
+) -> Option<(InFlightId, Option<OwnedFd>)> {
+    let pass = CapturePass {
+        node: renderer.render_node().expect("the renderer's render node"),
+        scene: scene.clone(),
+        size,
+        scale: Scale::from(1.0),
+        presented: Duration::ZERO,
+        window: None,
+    };
+    draw_frame(capture, renderer, &pass, frame)
 }
 
 /// Renders into the client's `dmabuf`, redrawing `stale` besides what changed since the
