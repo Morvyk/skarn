@@ -247,7 +247,10 @@ impl VulkanRenderer {
         rects: &[Rectangle<i32, BufferCoord>],
     ) -> Result<(), VulkanError> {
         if texture.0.kind != TextureKind::Uploaded {
-            return Err(VulkanError::Other("cannot upload into a dma-buf backed texture".into()));
+            // Dma-buf and offscreen textures get their pixels from their buffer or a render.
+            return Err(VulkanError::Other(
+                "cannot upload into this texture: only uploaded textures accept uploads".into(),
+            ));
         }
         let size = texture.size();
         let bpp = texture.0.bpp;
@@ -430,7 +433,7 @@ impl ImportMem for VulkanRenderer {
         region: Rectangle<i32, BufferCoord>,
     ) -> Result<(), VulkanError> {
         if texture.0.kind != TextureKind::Uploaded {
-            return Err(VulkanError::Other("update_memory on a dma-buf backed texture".into()));
+            return Err(VulkanError::Other("update_memory: only uploaded textures accept uploads".into()));
         }
         let size = texture.size();
         let bpp = texture.0.bpp;
