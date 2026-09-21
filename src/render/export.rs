@@ -1,11 +1,12 @@
 //! GPU-to-host readback (`ExportMem`), used by the self test and screencopy-style consumers.
 //!
 //! A copy records a one-shot command buffer (`vkCmdCopyImageToBuffer` into a host-visible
-//! buffer) and submits it on the timeline; [`VulkanTextureMapping`] remembers the timeline
-//! value and maps the memory lazily on first access, waiting for the copy if it has not
-//! completed yet. [`VulkanRenderer::copy_texture_async`] is the same copy for callers that
-//! must never wait (captures into shm buffers): it also hands back an exported `sync_file`,
-//! and once that is readable mapping the copy no longer waits.
+//! buffer, in memory the CPU caches when the device has any: [`READBACK_MEMORY`]) and submits it
+//! on the timeline; [`VulkanTextureMapping`] remembers the timeline value and maps the memory
+//! lazily on first access, waiting for the copy if it has not completed yet.
+//! [`VulkanRenderer::copy_texture_async`] is the same copy for callers that must never wait
+//! (captures into shm buffers): it also hands back an exported `sync_file`, and once that is
+//! readable mapping the copy no longer waits.
 //!
 //! Anything the renderer holds can be read back: dma-bufs (client textures and bound targets,
 //! acquired from the foreign queue family for the copy, which waits on the GPU for every
@@ -25,11 +26,29 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::{ExportMem, Texture, TextureMapping};
 use smithay::utils::{Buffer as BufferCoord, Rectangle, Size};
 
-use super::device::Device;
+use super::device::{memory_flags, Device};
 use super::format::format_entry;
 use super::frame::{cmd_image_barrier, image_barrier, texture_acquire_barrier, texture_release_barrier};
 use super::texture::{retire, Retire, TargetBacking, TextureKind, VulkanTarget, VulkanTexture};
+use super::upload::HostBuffer;
 use super::{VulkanError, VulkanRenderer};
+
+/// The memory readbacks are copied into, in order of preference. The CPU reads a readback
+/// (a capture into an shm buffer copies it out on the compositor thread), and reads from memory
+/// it does not cache, the write-combined memory the first host-coherent type usually is on a
+/// discrete GPU, go over the bus one by one: a 4K frame took about 100 ms to read that way on
+/// an RTX 5090, and 2 ms from cached memory. Cached and coherent memory is best; cached memory
+/// that is not coherent needs its mapped range invalidated before it is read
+/// ([`ExportMem::map_texture`] does that); uncached memory is the last resort.
+pub(super) const READBACK_MEMORY: [vk::MemoryPropertyFlags; 3] = [
+    memory_flags(&[
+        vk::MemoryPropertyFlags::HOST_VISIBLE,
+        vk::MemoryPropertyFlags::HOST_COHERENT,
+        vk::MemoryPropertyFlags::HOST_CACHED,
+    ]),
+    memory_flags(&[vk::MemoryPropertyFlags::HOST_VISIBLE, vk::MemoryPropertyFlags::HOST_CACHED]),
+    memory_flags(&[vk::MemoryPropertyFlags::HOST_VISIBLE, vk::MemoryPropertyFlags::HOST_COHERENT]),
+];
 
 /// A host-visible copy of a texture or framebuffer region.
 pub struct VulkanTextureMapping {
@@ -37,6 +56,14 @@ pub struct VulkanTextureMapping {
     retire: Sender<Retire>,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
+    /// The size of `memory`, which bounds the range mapped.
+    allocation: vk::DeviceSize,
+    /// The properties of the memory type `memory` is of.
+    flags: vk::MemoryPropertyFlags,
+    /// `memory` is host-coherent: once the copy has completed, the host sees what it wrote.
+    /// Otherwise the mapped range is invalidated before it is read. The self test clears it to
+    /// run the invalidation on devices whose cached memory is coherent.
+    pub(super) coherent: bool,
     size: Size<i32, BufferCoord>,
     format: Fourcc,
     bpp: usize,
@@ -59,6 +86,20 @@ impl VulkanTextureMapping {
     fn byte_len(&self) -> usize {
         self.size.w as usize * self.size.h as usize * self.bpp
     }
+
+    /// The properties of the memory the copy went to.
+    pub(super) fn memory_flags(&self) -> vk::MemoryPropertyFlags {
+        self.flags
+    }
+}
+
+/// How much of a readback's memory is mapped (and invalidated, for memory that is not
+/// host-coherent): its `len` bytes, rounded up to `atom` (`nonCoherentAtomSize`), which an
+/// invalidated range must be a multiple of unless it ends where the allocation of `allocation`
+/// bytes does. Never more than the allocation.
+fn mapped_span(len: vk::DeviceSize, atom: vk::DeviceSize, allocation: vk::DeviceSize) -> vk::DeviceSize {
+    let atom = atom.max(1);
+    len.div_ceil(atom).saturating_mul(atom).min(allocation)
 }
 
 impl Drop for VulkanTextureMapping {
@@ -172,7 +213,12 @@ impl VulkanRenderer {
         self.flush_uploads()?;
 
         let len = region.size.w as usize * region.size.h as usize * entry.bpp;
-        let (buffer, memory) = self.create_host_buffer(len as vk::DeviceSize, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let HostBuffer {
+            buffer,
+            memory,
+            allocation,
+            flags,
+        } = self.create_host_buffer(len as vk::DeviceSize, vk::BufferUsageFlags::TRANSFER_DST, &READBACK_MEMORY)?;
         let dev = self.device.device.clone();
         let queue_family = self.device.queue_family;
 
@@ -291,6 +337,9 @@ impl VulkanRenderer {
                     retire: self.retire_tx.clone(),
                     buffer,
                     memory,
+                    allocation,
+                    flags,
+                    coherent: flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT),
                     size: region.size,
                     format,
                     bpp: entry.bpp,
@@ -435,18 +484,36 @@ impl ExportMem for VulkanRenderer {
         self.wait_timeline(mapping.value)?;
         let len = mapping.byte_len();
         if let Some(ptr) = mapping.mapped.get() {
-            // SAFETY: mapped host-coherent memory of `len` bytes, valid while the mapping lives.
+            // SAFETY: mapped memory of at least `len` bytes that the host sees the copy in,
+            // valid while the mapping lives.
             return Ok(unsafe { std::slice::from_raw_parts(*ptr, len) });
         }
-        // SAFETY: host-visible memory of at least `len` bytes; the copy has completed.
+        let dev = &self.device.device;
+        let span = mapped_span(
+            len as vk::DeviceSize,
+            self.device.limits.non_coherent_atom_size,
+            mapping.allocation,
+        );
+        // SAFETY: host-visible memory of `allocation` bytes, at least `span`; the copy has
+        // completed. The range invalidated is the range mapped.
         let ptr = unsafe {
-            self.device
-                .device
-                .map_memory(mapping.memory, 0, len as vk::DeviceSize, vk::MemoryMapFlags::empty())
-        }
-        .map_err(|err| VulkanError::Mapping(format!("vkMapMemory failed: {err:?}")))?
-        .cast::<u8>()
-        .cast_const();
+            let ptr = dev
+                .map_memory(mapping.memory, 0, span, vk::MemoryMapFlags::empty())
+                .map_err(|err| VulkanError::Mapping(format!("vkMapMemory failed: {err:?}")))?;
+            if !mapping.coherent {
+                // The copy's barrier made its writes available to the host; memory the host
+                // caches without coherence must drop what it cached of the range first.
+                let range = vk::MappedMemoryRange::default()
+                    .memory(mapping.memory)
+                    .offset(0)
+                    .size(span);
+                if let Err(err) = dev.invalidate_mapped_memory_ranges(&[range]) {
+                    dev.unmap_memory(mapping.memory);
+                    return Err(VulkanError::Mapping(format!("vkInvalidateMappedMemoryRanges failed: {err:?}")));
+                }
+            }
+            ptr.cast::<u8>().cast_const()
+        };
         let ptr = *mapping.mapped.get_or_init(|| ptr);
         // SAFETY: as above.
         Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
@@ -455,7 +522,65 @@ impl ExportMem for VulkanRenderer {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{device::preferred_memory_type, upload::STAGING_MEMORY};
     use super::*;
+
+    use vk::MemoryPropertyFlags as M;
+
+    fn memory_types(flags: &[vk::MemoryPropertyFlags]) -> Vec<vk::MemoryType> {
+        flags
+            .iter()
+            .map(|flags| vk::MemoryType::default().property_flags(*flags))
+            .collect()
+    }
+
+    /// The memory types of an RTX 5090: uncached (write-combined) system memory before the
+    /// cached one, then the BAR.
+    fn nvidia() -> Vec<vk::MemoryType> {
+        memory_types(&[
+            M::empty(),
+            M::DEVICE_LOCAL,
+            M::HOST_VISIBLE | M::HOST_COHERENT,
+            M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED,
+            M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT,
+        ])
+    }
+
+    #[test]
+    fn readbacks_go_to_cached_memory_and_uploads_to_write_combined_memory() {
+        let cached = M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED;
+        assert_eq!(preferred_memory_type(&nvidia(), !0, &READBACK_MEMORY), Some((3, cached)));
+        let uncached = M::HOST_VISIBLE | M::HOST_COHERENT;
+        assert_eq!(preferred_memory_type(&nvidia(), !0, &STAGING_MEMORY), Some((2, uncached)));
+        // A buffer the cached type cannot hold goes to the uncached one.
+        assert_eq!(preferred_memory_type(&nvidia(), !(1 << 3), &READBACK_MEMORY), Some((2, uncached)));
+    }
+
+    #[test]
+    fn cached_memory_that_is_not_coherent_comes_before_uncached_memory() {
+        let types = memory_types(&[
+            M::DEVICE_LOCAL,
+            M::HOST_VISIBLE | M::HOST_COHERENT,
+            M::HOST_VISIBLE | M::HOST_CACHED,
+        ]);
+        let found = preferred_memory_type(&types, !0, &READBACK_MEMORY);
+        assert_eq!(found, Some((2, M::HOST_VISIBLE | M::HOST_CACHED)));
+        // Nothing the host can see: no readback.
+        let device_only = memory_types(&[M::DEVICE_LOCAL, M::empty()]);
+        assert_eq!(preferred_memory_type(&device_only, !0, &READBACK_MEMORY), None);
+    }
+
+    #[test]
+    fn the_mapped_range_is_whole_atoms_within_the_allocation() {
+        // Rounded up to the atom.
+        assert_eq!(mapped_span(100, 64, 4096), 128);
+        assert_eq!(mapped_span(128, 64, 4096), 128);
+        // Up to the end of an allocation that is no whole number of atoms.
+        assert_eq!(mapped_span(4090, 64, 4092), 4092);
+        // An atom of 1 (or a bogus 0) maps exactly what was copied.
+        assert_eq!(mapped_span(33_177_600, 1, 33_177_600), 33_177_600);
+        assert_eq!(mapped_span(100, 0, 4096), 100);
+    }
 
     #[test]
     fn a_dma_buf_readback_acquires_after_its_wait_for_earlier_submits() {

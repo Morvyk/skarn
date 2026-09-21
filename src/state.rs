@@ -1078,6 +1078,14 @@ impl CompositorHandler for Skarn {
         crate::shell::handle_commit(self, surface);
         self.schedule_repaint_for_surface(surface);
     }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        // A destroyed surface (a subsurface, a popup's, an X11 window's) disappears without a
+        // commit of its parent: captures of its client's windows are looked at again.
+        if let Some(client) = surface.client() {
+            self.capture.client_committed(&client.id());
+        }
+    }
 }
 
 impl BufferHandler for Skarn {

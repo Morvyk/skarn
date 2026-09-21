@@ -1245,7 +1245,12 @@ impl XdgShellHandler for Skarn {
         self.schedule_repaint_all();
     }
 
-    fn popup_destroyed(&mut self, _surface: PopupSurface) {
+    fn popup_destroyed(&mut self, surface: PopupSurface) {
+        // The client need not commit anything else for its window to look different: captures
+        // of its windows are looked at again.
+        if let Some(client) = surface.wl_surface().client() {
+            self.capture.client_committed(&client.id());
+        }
         self.schedule_repaint_all();
     }
 }

@@ -10,8 +10,9 @@
 //! target. The offscreen section renders into textures (`Offscreen`/`Bind<VulkanTexture>`),
 //! samples them into a dma-buf without waiting in between, redraws part of one and reads
 //! texture targets back. The asynchronous readback section reads a texture back right behind
-//! a slow frame into it and watches the returned `sync_file`, and checks the byte order of
-//! every shm fourcc. The last section renders 32 frames back to back behind a slow one, so
+//! a slow frame into it and watches the returned `sync_file`, checks the byte order of every
+//! shm fourcc, checks that readbacks go to memory the CPU caches and times reading a whole 4K
+//! frame back. The last section renders 32 frames back to back behind a slow one, so
 //! the frame slot ring has to grow instead of stalling the CPU, and checks every frame's
 //! pixels. Exits non-zero on any mismatch.
 
@@ -22,6 +23,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ash::vk;
 use rustix::event::Timespec;
 use smithay::backend::allocator::{
     dmabuf::{AsDmabuf, Dmabuf, DmabufMappingMode, DmabufSyncFlags},
@@ -666,8 +668,10 @@ pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
     // ---- (11) offscreen textures: render, sample into a dma-buf, redraw part, read back ---
     offscreen_checks(&mut renderer, &mut report, &checker_tex, &mut scanout, size)?;
 
-    // ---- (12) asynchronous readback: sync_file behind a slow frame, shm byte orders -------
+    // ---- (12) asynchronous readback: sync_file behind a slow frame, shm byte orders, and the
+    // memory readbacks go to, with a 4K readback timed ---------------------------------------
     async_readback_checks(&mut renderer, &mut report)?;
+    readback_memory_checks(&mut renderer, &mut report)?;
 
     // ---- (13) growable frame-slot ring: 32 frames back to back behind a slow one ---------
     slot_ring_checks(&mut renderer, &mut report, &gbm, &checker_tex, size)?;
@@ -1530,6 +1534,103 @@ fn async_readback_checks(renderer: &mut VulkanRenderer, report: &mut Report) -> 
         outside.is_err() && no_content.is_err(),
         format!("{outside:?}; {no_content:?}"),
     );
+    Ok(())
+}
+
+/// The size of the readback [`readback_memory_checks`] times: a whole 3840 × 2160 frame, what
+/// an shm capture of a 4K output reads back on its first frame and on every fully damaged one.
+const TIMED_READBACK: (i32, i32) = (3840, 2160);
+/// How often the readback is timed.
+const TIMED_READBACKS: usize = 5;
+
+/// The memory readbacks go to. The CPU reads them (a capture into an shm buffer copies the
+/// readback out on the compositor thread), so they go to memory it caches whenever the device
+/// has some. Times what an shm capture of a whole 4K frame costs: `copy_texture_async`, the
+/// wait for its `sync_file`, `map_texture` and reading every byte of the mapping into ordinary
+/// memory. The read dominates: from uncached (write-combined) memory it took about 100 ms on an
+/// RTX 5090, from cached memory 1.3 ms. The bytes read must be the frame's, also through the
+/// invalidation that memory which is cached but not coherent needs (forced here, as most
+/// devices' cached memory is coherent).
+fn readback_memory_checks(renderer: &mut VulkanRenderer, report: &mut Report) -> Result<(), Box<dyn Error>> {
+    let (width, height) = TIMED_READBACK;
+    let mut texture = renderer.create_buffer(Fourcc::Argb8888, Size::from((width, height)))?;
+    let sync = {
+        let mut target = renderer.bind(&mut texture)?;
+        let mut frame = renderer.render(&mut target, Size::from((width, height)), Transform::Normal)?;
+        frame.clear(Color32F::new(0.6, 0.4, 0.2, 0.8), &[rect(0, 0, width, height)])?;
+        frame.clear(Color32F::new(0.0, 0.0, 1.0, 1.0), &[rect(width - 16, height - 16, 16, 16)])?;
+        frame.finish()?
+    };
+    report.check("timed readback: frame sync point wait", sync.wait().is_ok(), "");
+
+    let whole = Rectangle::from_size((width, height).into());
+    let mut out = vec![0u8; width as usize * height as usize * 4];
+    let mut runs: Vec<(Duration, Duration, Duration)> = Vec::new();
+    for _ in 0..TIMED_READBACKS {
+        let started = Instant::now();
+        let pending = renderer.copy_texture_async(&texture, whole, Fourcc::Argb8888)?;
+        let done = readback_done(&pending, FENCE_TIMEOUT)?;
+        let copied = started.elapsed();
+        let started = Instant::now();
+        let data = renderer.map_texture(&pending.mapping)?;
+        let mapped = started.elapsed();
+        let started = Instant::now();
+        out.copy_from_slice(data);
+        std::hint::black_box(&out);
+        let read = started.elapsed();
+        if !done {
+            report.check("timed readback: the sync_file becomes readable", false, "timed out");
+            return Ok(());
+        }
+        runs.push((copied, mapped, read));
+    }
+    let median = |pick: fn(&(Duration, Duration, Duration)) -> Duration| {
+        let mut times: Vec<Duration> = runs.iter().map(pick).collect();
+        times.sort();
+        times[times.len() / 2]
+    };
+    println!(
+        "timing  {width}x{height} readback ({} MB), median of {TIMED_READBACKS}: copy + sync_file {:.2?}, \
+         map_texture {:.2?}, read {:.2?} (reads: {:?})",
+        out.len() / 1_000_000,
+        median(|run| run.0),
+        median(|run| run.1),
+        median(|run| run.2),
+        runs.iter().map(|run| run.2).collect::<Vec<_>>(),
+    );
+    let beige = [51, 102, 153, 204];
+    report.pixel("timed readback: the first texel", pixel_in(&out, width, 0, 0), beige, 1);
+    report.pixel("timed readback: the middle texel", pixel_in(&out, width, width / 2, height / 2), beige, 1);
+    let blue = bgra(0.0, 0.0, 1.0, 1.0);
+    report.pixel("timed readback: the last texel", pixel_in(&out, width, width - 1, height - 1), blue, 0);
+
+    // Cached memory whenever the device has host-visible memory it caches.
+    let properties = &renderer.device.memory_properties;
+    let cached = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED;
+    let has_cached = properties.memory_types[..properties.memory_type_count as usize]
+        .iter()
+        .any(|memory| memory.property_flags.contains(cached));
+    let small = Rectangle::new((width - 20, height - 20).into(), (20, 20).into());
+    let mut pending = renderer.copy_texture_async(&texture, small, Fourcc::Argb8888)?;
+    let flags = pending.mapping.memory_flags();
+    report.check(
+        "readbacks go to memory the CPU caches when the device has any",
+        flags.contains(cached) || !has_cached,
+        format!("{flags:?} (the device has cached host-visible memory: {has_cached})"),
+    );
+    // The invalidation memory that is cached but not coherent needs, on whatever memory the
+    // readback went to: a region whose size is no multiple of the atom size, ending at the
+    // texture's last texel.
+    pending.mapping.coherent = false;
+    let done = readback_done(&pending, FENCE_TIMEOUT);
+    let data = renderer.map_texture(&pending.mapping)?;
+    report.check(
+        "a readback mapped with an invalidation completes and has the region's size",
+        matches!(done, Ok(true)) && data.len() == 20 * 20 * 4,
+        format!("readable {done:?}, {} bytes", data.len()),
+    );
+    report.pixel("invalidated readback: beige outside the blue corner", pixel_in(data, 20, 0, 0), beige, 1);
+    report.pixel("invalidated readback: the blue corner", pixel_in(data, 20, 19, 19), blue, 0);
     Ok(())
 }
 

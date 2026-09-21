@@ -470,6 +470,17 @@ impl Device {
         })
     }
 
+    /// The memory type within `type_bits` for the first of `preferences` any type has all flags
+    /// of, with that type's flags ([`preferred_memory_type`]).
+    pub fn find_preferred_memory_type(
+        &self,
+        type_bits: u32,
+        preferences: &[vk::MemoryPropertyFlags],
+    ) -> Option<(u32, vk::MemoryPropertyFlags)> {
+        let count = self.memory_properties.memory_type_count as usize;
+        preferred_memory_type(&self.memory_properties.memory_types[..count], type_bits, preferences)
+    }
+
     /// The DRM format modifiers the device supports for `format` (two-call enumeration).
     pub fn drm_format_modifiers(&self, format: vk::Format) -> Vec<vk::DrmFormatModifierPropertiesEXT> {
         // SAFETY: standard two-call pattern; the vector outlives the second call.
@@ -539,6 +550,34 @@ impl Device {
         }
         Some(features)
     }
+}
+
+/// The union of `flags`, in a constant (`|` is not `const`).
+pub const fn memory_flags(flags: &[vk::MemoryPropertyFlags]) -> vk::MemoryPropertyFlags {
+    let mut raw = 0;
+    let mut i = 0;
+    while i < flags.len() {
+        raw |= flags[i].as_raw();
+        i += 1;
+    }
+    vk::MemoryPropertyFlags::from_raw(raw)
+}
+
+/// The index and flags of the memory type among `types` (the device's, in its order) allowed by
+/// `type_bits` that has every flag of the earliest of `preferences` any of them has; the first
+/// such type when several do. `None` when none has the flags of any preference.
+pub fn preferred_memory_type(
+    types: &[vk::MemoryType],
+    type_bits: u32,
+    preferences: &[vk::MemoryPropertyFlags],
+) -> Option<(u32, vk::MemoryPropertyFlags)> {
+    preferences.iter().find_map(|wanted| {
+        types
+            .iter()
+            .zip(0u32..)
+            .find(|(memory, index)| type_bits & (1 << index) != 0 && memory.property_flags.contains(*wanted))
+            .map(|(memory, index)| (index, memory.property_flags))
+    })
 }
 
 impl Drop for Device {

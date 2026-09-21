@@ -11,18 +11,33 @@
 //! What is covered: the constraints batch and its order, every protocol error of the protocol,
 //! sessions that stop (at once, when their source goes away, when their client loses access,
 //! on request), buffers that do not match, who sees the manager, frames that complete (and the
-//! damage of one destroyed while it was rendered), the cursor session stub, and when the
-//! handler hears that the set of sessions changed.
+//! damage of one destroyed while it was rendered), the cursor session stub, when the handler
+//! hears that the set of sessions changed, and that the toplevel list keeps its clients however
+//! long a window's title is.
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
-    os::{fd::AsFd, unix::net::UnixStream},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
+    rc::Rc,
     sync::Arc,
     time::Duration,
 };
 
+use rustix::event::{poll, PollFd, PollFlags};
+
 use smithay::{
-    backend::allocator::{dmabuf::Dmabuf, Format, Fourcc, Modifier},
+    backend::{
+        allocator::{dmabuf::Dmabuf, Format, Fourcc, Modifier},
+        renderer::{
+            element::{solid::SolidColorRenderElement, Id, Kind},
+            utils::CommitCounter,
+            Color32F,
+        },
+    },
     delegate_dmabuf, delegate_output, delegate_seat, delegate_shm,
     input::{Seat, SeatHandler, SeatState},
     output::{Mode, Output, PhysicalProperties, Subpixel},
@@ -37,7 +52,7 @@ use smithay::{
             Client, Display, Resource,
         },
     },
-    utils::{Rectangle, Size, Transform},
+    utils::{Physical, Rectangle, Scale, Size, Transform},
     wayland::{
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
@@ -59,7 +74,7 @@ use wayland_client::{
 use wayland_protocols::{
     ext::{
         foreign_toplevel_list::v1::client::{
-            ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+            ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
             ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1},
         },
         image_capture_source::v1::client::{
@@ -84,12 +99,18 @@ use super::{
     geometry::SourceGeometry,
     policy::CapturePolicy,
     protocol::{self, CaptureHandler},
+    render::{self as capture_render, InFlightId, SessionRender},
+    scene::CaptureScene,
     session::{Constraints, DmabufConstraints, SessionId, SessionKind},
     source::{self as capture_source, CaptureSource},
+    toplevels::{Listing, ToplevelTracker, ToplevelWindow, MAX_TEXT},
     CaptureState,
 };
 use crate::{
+    backend::render_elements::{ColorManaged, SkarnRenderElement},
     client::{test_client, ClientRole, ClientState, ForeignClientData},
+    color::{ImageDescription, OutputColorState},
+    render::VulkanRenderer,
     state::Skarn,
 };
 
@@ -110,7 +131,9 @@ struct TestState {
     dmabuf: DmabufState,
     seat_state: SeatState<TestState>,
     _seat: Seat<TestState>,
-    toplevels: ForeignToplevelListState,
+    /// The toplevel list, which the tests fill through [`ToplevelTracker::sync`] or directly
+    /// through its protocol state.
+    toplevels: ToplevelTracker<TestWindow, TestState>,
     /// The outputs the compositor shows; an output source of any other output is gone.
     shown: Vec<Output>,
     /// The listed windows by identifier, with the size they are captured at.
@@ -208,10 +231,45 @@ impl CompositorHandler for TestState {
 
 impl ForeignToplevelListHandler for TestState {
     fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
-        &mut self.toplevels
+        self.toplevels.list_state()
     }
 }
 smithay::delegate_foreign_toplevel_list!(TestState);
+
+/// A managed X11 window of the toplevel list: its title and app id can change while the list
+/// holds a clone.
+#[derive(Clone, Debug)]
+struct TestWindow(Rc<RefCell<(String, String)>>);
+
+impl TestWindow {
+    fn new(title: &str, app_id: &str) -> Self {
+        TestWindow(Rc::new(RefCell::new((title.into(), app_id.into()))))
+    }
+
+    fn set_title(&self, title: &str) {
+        self.0.borrow_mut().0 = title.into();
+    }
+}
+
+impl PartialEq for TestWindow {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl ToplevelWindow for TestWindow {
+    fn listing(&self) -> Listing {
+        Listing::X11 { override_redirect: false }
+    }
+
+    fn title(&self) -> String {
+        self.0.borrow().0.clone()
+    }
+
+    fn app_id(&self) -> String {
+        self.0.borrow().1.clone()
+    }
+}
 
 /// The display serving [`TestState`].
 struct Harness {
@@ -281,7 +339,7 @@ impl Harness {
             dmabuf,
             seat_state,
             _seat: seat,
-            toplevels: ForeignToplevelListState::new::<TestState>(&dh),
+            toplevels: ToplevelTracker::new(&dh),
             shown: vec![output.clone()],
             windows: HashMap::new(),
             render_device: DmabufConstraints::new(DEVICE, &render_formats).map(Arc::new),
@@ -362,6 +420,8 @@ struct Seen {
     globals: Vec<(u32, String, u32)>,
     syncs: usize,
     toplevels: Vec<ExtForeignToplevelHandleV1>,
+    /// Every title and app id the toplevel handles received.
+    toplevel_texts: Vec<(ObjectId, String, String)>,
     events: Vec<(ObjectId, Event)>,
 }
 
@@ -410,6 +470,24 @@ impl wayland_client::Dispatch<ExtForeignToplevelListV1, ()> for Seen {
     wayland_client::event_created_child!(Seen, ExtForeignToplevelListV1, [
         ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, ()),
     ]);
+}
+
+impl wayland_client::Dispatch<ExtForeignToplevelHandleV1, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        handle: &ExtForeignToplevelHandleV1,
+        event: ext_foreign_toplevel_handle_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        use ext_foreign_toplevel_handle_v1::Event as E;
+        match event {
+            E::Title { title } => seen.toplevel_texts.push((handle.id(), "title".into(), title)),
+            E::AppId { app_id } => seen.toplevel_texts.push((handle.id(), "app_id".into(), app_id)),
+            _ => {}
+        }
+    }
 }
 
 impl wayland_client::Dispatch<ExtImageCopyCaptureSessionV1, ()> for Seen {
@@ -488,7 +566,6 @@ wayland_client::delegate_noop!(Seen: ignore WlSeat);
 wayland_client::delegate_noop!(Seen: ignore WlPointer);
 wayland_client::delegate_noop!(Seen: ignore ZwpLinuxDmabufV1);
 wayland_client::delegate_noop!(Seen: ignore ZwpLinuxBufferParamsV1);
-wayland_client::delegate_noop!(Seen: ignore ExtForeignToplevelHandleV1);
 wayland_client::delegate_noop!(Seen: ExtOutputImageCaptureSourceManagerV1);
 wayland_client::delegate_noop!(Seen: ExtForeignToplevelImageCaptureSourceManagerV1);
 wayland_client::delegate_noop!(Seen: ExtImageCaptureSourceV1);
@@ -558,6 +635,33 @@ impl Peer {
             let _ = guard.read();
         }
         self.queue.dispatch_pending(&mut self.seen).unwrap();
+    }
+
+    /// Disconnects the client: the compositor sees it gone at its next dispatch. The socket is
+    /// shut down, not only closed: a child another test forks holds a copy of it until it
+    /// executes its program (close-on-exec closes it only then), and while it does, a closed
+    /// socket is still open to the compositor.
+    fn disconnect(self) {
+        let backend = self.conn.backend();
+        rustix::net::shutdown(backend.poll_fd(), rustix::net::Shutdown::Both).expect("shut the socket down");
+    }
+
+    /// Whether the compositor still serves this client: a client it disconnected is gone once
+    /// the display dispatched.
+    fn connected(&self, harness: &mut Harness) -> bool {
+        harness.dispatch();
+        let handle = harness.display.handle().backend_handle();
+        handle.get_client_data(self.client.id()).is_ok()
+    }
+
+    /// The texts (`title` or `app_id`) the toplevel handles received, in order.
+    fn toplevel_texts(&self, what: &str) -> Vec<&str> {
+        self.seen
+            .toplevel_texts
+            .iter()
+            .filter(|(_, kind, _)| kind == what)
+            .map(|(_, _, text)| text.as_str())
+            .collect()
     }
 
     /// Whether the registry announced the manager.
@@ -919,12 +1023,12 @@ fn a_session_on_an_invalid_source_is_stopped_at_once() {
     let manager: ExtImageCopyCaptureManagerV1 = peer.bind(&mut harness, 1);
     let toplevel_manager: ExtForeignToplevelImageCaptureSourceManagerV1 = peer.bind(&mut harness, 1);
     let _list: ExtForeignToplevelListV1 = peer.bind(&mut harness, 1);
-    let handle = harness.state.toplevels.new_toplevel::<TestState>("Editor", "org.example.Editor");
+    let handle = harness.state.toplevels.list_state().new_toplevel::<TestState>("Editor", "org.example.Editor");
     peer.sync(&mut harness);
     let listed = peer.seen.toplevels.pop().expect("the list announced the window");
 
     // The window closed before the source was made: the source is invalid.
-    harness.state.toplevels.remove_toplevel(&handle);
+    harness.state.toplevels.list_state().remove_toplevel(&handle);
     peer.sync(&mut harness);
     let source = toplevel_manager.create_source(&listed, &peer.qh, ());
     let session = peer.session(&manager, &source, Options::empty());
@@ -941,7 +1045,7 @@ fn sessions_stop_when_their_source_goes_away() {
     // A window session, too.
     let toplevel_manager: ExtForeignToplevelImageCaptureSourceManagerV1 = peer.bind(&mut harness, 1);
     let _list: ExtForeignToplevelListV1 = peer.bind(&mut harness, 1);
-    let handle = harness.state.toplevels.new_toplevel::<TestState>("Editor", "org.example.Editor");
+    let handle = harness.state.toplevels.list_state().new_toplevel::<TestState>("Editor", "org.example.Editor");
     harness.state.windows.insert(handle.identifier(), (1280, 800).into());
     peer.sync(&mut harness);
     let listed = peer.seen.toplevels.pop().unwrap();
@@ -962,7 +1066,7 @@ fn sessions_stop_when_their_source_goes_away() {
 
     // The window closes.
     harness.state.windows.clear();
-    harness.state.toplevels.remove_toplevel(&handle);
+    harness.state.toplevels.list_state().remove_toplevel(&handle);
     harness.capture_pass();
     peer.receive();
     assert_eq!(peer.take(&window_session), [Event::Stopped]);
@@ -987,6 +1091,34 @@ fn a_frame_outlives_its_session_and_fails_when_captured() {
     frame.capture();
     peer.sync(&mut harness);
     assert_eq!(peer.take(&frame), [Event::Failed(FailureReason::Stopped)]);
+}
+
+#[test]
+fn a_pending_frame_fails_when_its_session_is_destroyed() {
+    let mut harness = Harness::new();
+    let (mut peer, manager, session) = live_session(&mut harness, Options::empty());
+    let frame = captured_frame(&mut harness, &mut peer, &session);
+    let (id, _) = harness.last_pending();
+    // The client destroys the session and waits for the frame before it frees the buffer.
+    session.destroy();
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&frame), [Event::Failed(FailureReason::Stopped)]);
+    assert!(harness.state.capture.pending_frame(id).is_none());
+
+    // One being rendered is delivered.
+    let source = peer.output_source(&mut harness);
+    let session = peer.session(&manager, &source, Options::empty());
+    let frame = captured_frame(&mut harness, &mut peer, &session);
+    let (id, _) = harness.last_pending();
+    let in_flight = harness.state.capture.pending_frame(id).unwrap().frame;
+    harness.state.capture.frame_in_flight(in_flight);
+    session.destroy();
+    peer.sync(&mut harness);
+    assert!(peer.take(&frame).is_empty());
+    harness.state.capture.frame_ready(in_flight, &[], Duration::ZERO);
+    harness.display.flush_clients().unwrap();
+    peer.receive();
+    assert_eq!(peer.take(&frame).last(), Some(&Event::Ready));
 }
 
 #[test]
@@ -1238,6 +1370,109 @@ fn damage_of_a_frame_destroyed_in_flight_is_carried_over() {
 }
 
 #[test]
+fn a_frame_destroyed_in_flight_makes_its_session_start_over() {
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+    let first = captured_frame(&mut harness, &mut peer, &session);
+    let (id, _) = harness.last_pending();
+    harness.render(id, &[], Duration::ZERO);
+    first.destroy();
+
+    // The renderer draws the next frame, which found something new, and keeps its damage
+    // tracking for the session.
+    let cancelled = captured_frame(&mut harness, &mut peer, &session);
+    assert_eq!(harness.last_pending(), (id, false), "waits for a change");
+    let in_flight = harness.state.capture.pending_frame(id).unwrap().frame;
+    harness.state.capture.frame_in_flight(in_flight);
+    let render = SessionRender::new((1920, 1080).into(), Scale::from(1.0));
+    harness.state.capture.renders.insert(id, render);
+    assert!(harness.state.capture.delivers(in_flight));
+
+    // The client gives up on it while the GPU draws it: the tracking, which took the change as
+    // delivered, goes, and the next frame does not wait for another change.
+    cancelled.destroy();
+    peer.sync(&mut harness);
+    assert!(!harness.state.capture.renders.contains_key(&id), "the next frame is drawn whole");
+    assert!(!harness.state.capture.delivers(in_flight), "nothing is written into its buffer");
+    captured_frame(&mut harness, &mut peer, &session);
+    assert_eq!(harness.last_pending(), (id, true), "the next frame is urgent");
+}
+
+/// A solid element, `color` over `rect`, as a scene holds one.
+fn solid(rect: Rectangle<i32, Physical>, color: Color32F) -> SkarnRenderElement {
+    let element = SolidColorRenderElement::new(Id::new(), rect, CommitCounter::default(), color, Kind::Unspecified);
+    SkarnRenderElement::Solid(ColorManaged::new(element, ImageDescription::SDR_SRGB, &OutputColorState::SDR))
+}
+
+/// Waits until the GPU is done with the captures `drawn` holds.
+fn wait_for(drawn: impl IntoIterator<Item = Option<(InFlightId, Option<OwnedFd>)>>) {
+    for fence in drawn.into_iter().flatten().filter_map(|(_, fence)| fence) {
+        let mut fds = [PollFd::new(&fence, PollFlags::IN)];
+        poll(&mut fds, None).unwrap();
+    }
+}
+
+/// On a scene that never changes, a session's first frame is drawn, and destroyed by its client
+/// while the GPU draws it. The next frame is still the session's first one to be delivered: it
+/// is drawn at once, not when the scene changes.
+#[test]
+#[ignore = "needs a Vulkan device: cargo test -- --ignored"]
+fn the_frame_after_one_destroyed_in_flight_is_drawn_on_an_unchanged_scene() {
+    let mut renderer = VulkanRenderer::new_for_any_device().expect("a Vulkan device");
+    renderer.set_output_color(OutputColorState::SDR);
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+    let square = solid(Rectangle::new((100, 100).into(), (64, 64).into()), Color32F::new(1.0, 0.0, 0.0, 1.0));
+    let scene = Rc::new(CaptureScene::for_test(vec![square], Color32F::new(0.0, 0.0, 1.0, 1.0)));
+    let size = (1920, 1080).into();
+
+    let first = captured_frame(&mut harness, &mut peer, &session);
+    let (id, urgent) = harness.last_pending();
+    assert!(urgent, "the first frame");
+    let pending = harness.state.capture.pending_frame(id).unwrap();
+    let drawn = capture_render::draw_test_frame(&mut harness.state.capture, &mut renderer, &scene, size, pending);
+    assert!(drawn.is_some(), "the first frame is drawn");
+    first.destroy();
+    peer.sync(&mut harness);
+
+    let next = captured_frame(&mut harness, &mut peer, &session);
+    assert_eq!(harness.last_pending(), (id, true));
+    let pending = harness.state.capture.pending_frame(id).unwrap();
+    let frame = pending.frame;
+    let redrawn = capture_render::draw_test_frame(&mut harness.state.capture, &mut renderer, &scene, size, pending);
+    assert!(redrawn.is_some(), "drawn although the scene did not change");
+    assert!(harness.state.capture.delivers(frame));
+    assert!(peer.take(&next).is_empty(), "in flight");
+    wait_for([drawn, redrawn]);
+}
+
+#[test]
+fn only_frames_still_delivered_are_written_into() {
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+    let frame = captured_frame(&mut harness, &mut peer, &session);
+    let (id, _) = harness.last_pending();
+    let pending = harness.state.capture.pending_frame(id).unwrap().frame;
+    assert!(!harness.state.capture.delivers(pending), "not drawn yet");
+    harness.state.capture.frame_in_flight(pending);
+    assert!(harness.state.capture.delivers(pending), "being drawn");
+
+    // The output goes away while the GPU draws: the frame failed, and its buffer is the
+    // client's again.
+    let output = harness.output.clone();
+    harness.state.capture.output_removed(&output);
+    harness.display.flush_clients().unwrap();
+    peer.receive();
+    assert_eq!(peer.take(&frame), [Event::Failed(FailureReason::Stopped)]);
+    assert!(!harness.state.capture.delivers(pending));
+    // The renderer finishing it sends nothing more.
+    harness.state.capture.frame_ready(pending, &[], Duration::ZERO);
+    harness.display.flush_clients().unwrap();
+    peer.receive();
+    assert!(peer.take(&frame).is_empty());
+}
+
+#[test]
 fn failures_reach_the_client() {
     let mut harness = Harness::new();
     let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
@@ -1346,9 +1581,59 @@ fn the_handler_hears_of_created_stopped_and_destroyed_sessions() {
     peer.session(&manager, &source, Options::empty());
     peer.sync(&mut harness);
     assert_eq!((harness.state.changes, harness.state.capture.active_sessions()), (5, 1));
-    drop(peer);
+    peer.disconnect();
     harness.dispatch();
     assert_eq!(harness.state.capture.active_sessions(), 0);
     assert_eq!(harness.state.capture.sessions().count(), 0);
     assert_eq!(harness.state.changes, 7, "one for each of its two sessions");
+}
+
+/*
+ * The toplevel list
+ */
+
+/// An event carries at most 4096 bytes; a title of 4084 is the first one past that. A list
+/// client the compositor sent a longer one to would be disconnected, and so would every client
+/// binding the list later, which gets every title again.
+#[test]
+fn long_titles_and_app_ids_disconnect_no_list_client() {
+    let mut harness = Harness::new();
+    let mut bound = harness.connect(ClientState::default());
+    let _list: ExtForeignToplevelListV1 = bound.bind(&mut harness, 1);
+    bound.sync(&mut harness);
+
+    // X11 windows, whose title and class have no such limit: one just past it, one far past it
+    // in three-byte characters (clipped where the last whole one ends).
+    let near = TestWindow::new(&"t".repeat(4084), &"c".repeat(4084));
+    let euros = format!("xy{}", "€".repeat(1666));
+    assert_eq!(euros.len(), 5000);
+    let far = TestWindow::new(&euros, &"c".repeat(5000));
+    harness.state.toplevels.sync([&near, &far]);
+    bound.sync(&mut harness);
+    assert!(bound.connected(&mut harness), "the bound client stays connected");
+    assert_eq!(bound.seen.toplevels.len(), 2);
+    let lengths = |peer: &Peer, what| peer.toplevel_texts(what).iter().map(|text| text.len()).collect::<Vec<_>>();
+    assert_eq!(lengths(&bound, "title"), [MAX_TEXT, 1022]);
+    assert_eq!(lengths(&bound, "app_id"), [MAX_TEXT, MAX_TEXT]);
+    assert!(euros.starts_with(bound.toplevel_texts("title")[1]));
+
+    // A window retitled past the limit.
+    bound.seen.toplevel_texts.clear();
+    let retitled = "r".repeat(4084);
+    near.set_title(&retitled);
+    harness.state.toplevels.sync([&near, &far]);
+    bound.sync(&mut harness);
+    assert!(bound.connected(&mut harness));
+    assert_eq!(bound.toplevel_texts("title"), [&retitled[..MAX_TEXT]]);
+
+    // A client that binds later gets every title and app id again.
+    let mut later = harness.connect(ClientState::default());
+    let _list: ExtForeignToplevelListV1 = later.bind(&mut harness, 1);
+    later.sync(&mut harness);
+    assert!(later.connected(&mut harness), "the later client stays connected");
+    assert_eq!(later.seen.toplevels.len(), 2);
+    assert_eq!(lengths(&later, "title"), [MAX_TEXT, 1022]);
+    assert_eq!(lengths(&later, "app_id"), [MAX_TEXT, MAX_TEXT]);
+    bound.sync(&mut harness);
+    assert!(bound.connected(&mut harness));
 }

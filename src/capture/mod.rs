@@ -131,6 +131,8 @@ struct CapturedWindow {
     resize: ResizeDebounce,
     /// The scale it was last captured at, which it keeps while it is on no output.
     scale: f64,
+    /// When the capture last sent it frame callbacks while it was hidden.
+    callbacks: render::CallbackPace,
 }
 
 /// Where a captured window is.
@@ -249,8 +251,11 @@ impl CaptureState {
         });
     }
 
-    /// A surface of `client` committed (called for every commit). While sessions capture
-    /// windows, the next capture pass looks at the pending frames of that client's windows.
+    /// A surface of `client` committed (called for every commit), or something else changed
+    /// what its windows show without a commit: a popup or a surface was destroyed, an X11 menu
+    /// was mapped, moved or unmapped (XWayland is the client of every X11 window). While sessions
+    /// capture windows, the next capture pass looks at the pending frames of that client's
+    /// windows, and the probe decides whether they show anything new.
     pub fn client_committed(&mut self, client: &ClientId) {
         self.schedule.client_committed(client);
     }
@@ -389,6 +394,7 @@ impl Skarn {
             .or_insert_with(|| CapturedWindow {
                 resize: ResizeDebounce::new(geometry.size),
                 scale: geometry.scale.x,
+                callbacks: render::CallbackPace::default(),
             });
         captured.scale = geometry.scale.x;
         let (size, settles) = captured.resize.update(geometry.size, Instant::now());

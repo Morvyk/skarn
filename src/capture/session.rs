@@ -12,15 +12,23 @@
 //!    │                    │                              │
 //!    └── stopped session, └── source gone, constraints   └── session stopped: failed(stopped)
 //!        buffer mismatch:     changed and the buffer no
-//!        failed at once       longer matches: failed
+//!        failed at once       longer matches, session
+//!                             stopped or destroyed: failed
 //! ```
 //!
 //! The renderer finds frames to draw with [`CaptureState::pending_frame`], marks one it submitted
 //! with [`CaptureState::frame_in_flight`] and ends it with [`CaptureState::frame_ready`] or
 //! [`CaptureState::frame_failed`]. A client may destroy a frame at any time. If it does while the
-//! frame is rendered, the result is thrown away, but the damage it would have reported is carried
-//! to the session's next `ready`: the renderer computed that damage against its last delivered
-//! frame, and a client that never saw it would otherwise miss those changes.
+//! frame is rendered, the result is thrown away, and the session starts over: the probe that
+//! found what that frame shows took it as delivered, so the renderer's damage tracking for the
+//! session goes and its next frame is urgent, drawn and reported whole even if the source never
+//! changes again. The damage the frame would have reported is carried to the session's next
+//! `ready` as well.
+//!
+//! A frame outlives its session: destroying a session does not affect its frames. One still being
+//! built fails with `stopped` when it is captured, one waiting for the renderer fails with
+//! `stopped` at once (the renderer finds pending frames only through their session), and one
+//! being rendered is delivered.
 //!
 //! A stopped session never captures again: it sent `stopped`, its unfinished frames failed with
 //! `stopped`, and every later capture on it fails the same way. Sessions stop when their source
@@ -480,12 +488,18 @@ impl CaptureState {
         self.sessions.insert(session.id, session);
     }
 
-    /// The client destroyed `session` (or disconnected). Its frames stay: they fail with
-    /// `stopped` when captured.
+    /// The client destroyed `session` (or disconnected). Its frames stay: one still being built
+    /// fails with `stopped` when it is captured, one waiting for the renderer fails with `stopped`
+    /// now (nothing would ever find it again), and one being rendered is delivered.
     pub(super) fn remove_session(&mut self, session: SessionId) {
-        if let Some(session) = self.sessions.remove(&session) {
-            if session.is_image() {
+        if let Some(removed) = self.sessions.remove(&session) {
+            if removed.is_image() {
                 self.sessions_changed = true;
+            }
+        }
+        for record in self.frames.values_mut() {
+            if record.session == session && record.state == FrameState::Pending {
+                record.fail(FailureReason::Stopped);
             }
         }
     }
@@ -553,17 +567,28 @@ impl CaptureState {
     }
 
     /// The client destroyed `frame` (or disconnected). A frame being rendered is kept until the
-    /// renderer is done with it, so its damage can be carried over.
+    /// renderer is done with it, so its damage can be carried over, and its session starts over:
+    /// the probe that drew the frame took what changed as delivered, and on a source that no
+    /// longer changes the next frame would wait for a change forever, even as the session's first
+    /// one. The renderer's state for the session goes, so that frame is drawn and reported whole,
+    /// and it is urgent. The next frame's `capture` always comes after this: a session has one
+    /// frame object at a time.
     pub(super) fn remove_frame(&mut self, frame: FrameId) {
         let Some(record) = self.frames.get(&frame) else {
             return;
         };
-        if let Some(session) = self.sessions.get_mut(&record.session) {
-            if session.frame == Some(frame) {
-                session.frame = None;
+        let (session, in_flight) = (record.session, record.state == FrameState::InFlight);
+        if let Some(entry) = self.sessions.get_mut(&session) {
+            if entry.frame == Some(frame) {
+                entry.frame = None;
+            }
+            if in_flight {
+                entry.stale = true;
             }
         }
-        if record.state != FrameState::InFlight {
+        if in_flight {
+            self.renders.remove(&session);
+        } else {
             self.frames.remove(&frame);
         }
     }
@@ -617,6 +642,16 @@ impl CaptureState {
             damage: record.damage.clone(),
             paint_cursors: matches!(session.kind, SessionKind::Image { paint_cursors: true }),
         })
+    }
+
+    /// Whether the renderer still delivers `frame` once the GPU is done with it: it is in flight,
+    /// and neither failed meanwhile (its session stopped) nor was destroyed by its client. Only
+    /// such a frame's buffer may still be written: a client may reuse its buffer once the frame
+    /// failed or it destroyed the frame.
+    pub fn delivers(&self, frame: FrameId) -> bool {
+        self.frames
+            .get(&frame)
+            .is_some_and(|record| record.state == FrameState::InFlight && record.resource.is_alive())
     }
 
     /// The renderer submitted `frame`: it is no longer pending, and is delivered even if the
