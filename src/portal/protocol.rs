@@ -1,0 +1,675 @@
+//! `skarn_portal_manager_v1` and the objects it creates: what the portal asks of Skarn, and what
+//! Skarn tells it.
+//!
+//! # Who sees the manager
+//!
+//! Only the portal Skarn spawned ([`ClientRole::Portal`]). `SKARN_ALLOW_UNPRIVILEGED_PORTAL=1`
+//! ([`super::allow_unprivileged_portal`]) shows it to regular clients as well, so the portal or
+//! `portal-probe` can run from a terminal, and every such bind is logged as an error. Sandboxed
+//! clients, dialog clients and XWayland never see it; binding it anyway (the name of a global is
+//! the same for every client) is the usual `wl_registry` error.
+//!
+//! # A bind
+//!
+//! Every bind gets, in this order: `capabilities` ([`PortalState::capabilities`]), one
+//! `output_identity` per output, and the whole session environment, built afresh for it, as one
+//! export batch (`export_environment` ... `export_environment_done`). Afterwards the manager gets
+//! the identity of every output that appears ([`PortalState::output_added`]) and each change of
+//! the environment as a batch ([`Supervisor::set_env`](super::supervisor::Supervisor::set_env)).
+//! The first `ready` of a manager releases the startup commands; a second one is the
+//! `already_ready` error.
+//!
+//! # Requests of features Skarn does not have yet
+//!
+//! Every request is answered whether its feature exists or not, so the portal never waits for
+//! nothing; the capabilities tell it beforehand what works.
+//!
+//! | Request                   | Until its feature exists                                          |
+//! |---------------------------|-------------------------------------------------------------------|
+//! | `create_screencast_picker`| checked like a picker; `show` answers `cancelled(unavailable)`    |
+//! | `create_workspace_source` | a capture source of the workspace, whose sessions stop at once   |
+//! | `register_shortcut`       | `rejected(unavailable)`                                           |
+//! | `create_shortcuts_dialog` | checked like a dialog; `show` answers `cancelled(unavailable)`    |
+//! | `create_dialog_client`    | an unprivileged client without a parent, `parent(0, "")`         |
+//!
+//! A dialog client is accepted like any client of the display socket, with the role
+//! [`ClientRole::PortalDialog`]: it may list windows but never capture or see this protocol.
+//! `query_toplevel` is answered from the toplevel list.
+//!
+//! # Errors
+//!
+//! Only malformed requests are protocol errors, which end the portal's connection (the
+//! supervisor restarts it): a string argument longer than [`MAX_STRING`] bytes (`invalid_string`
+//! of the request's interface), a second `ready`, a `create_dialog_client` fd that is not a
+//! connected unix stream socket, a request after a picker's or shortcuts dialog's `show`, source
+//! types without a known bit, a shortcuts row id used twice and more than [`MAX_ROWS`] rows.
+//! Unknown bits of a bitfield argument are ignored, and an unknown `mode` or `persist_mode` counts
+//! as the enum's value 0 (logged); neither is an error. Anything that depends on the
+//! compositor's state is answered with an event.
+//!
+//! wayland-server hands strings over as UTF-8 (converted lossily), so only their length is
+//! checked. It also reads each request into a buffer of 4096 bytes, and a request that does not
+//! fit ends the connection before it is dispatched: in practice a string too long for this
+//! protocol never arrives, and the check only keeps the limit the protocol states.
+//!
+//! # The compositor's side
+//!
+//! The dispatch is generic over the compositor state through [`PortalHandler`], as the capture
+//! protocols' is, so the in-process tests (`src/portal/tests.rs`) drive it with a fake
+//! compositor. [`crate::delegate_portal!`] delegates the protocol's objects to [`PortalState`].
+
+use std::{
+    collections::HashSet,
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+
+use rustix::net::{sockopt, AddressFamily, SocketType};
+use skarn_protocols::portal::v1::server::{
+    skarn_portal_dialog_v1::{self, SkarnPortalDialogV1},
+    skarn_portal_manager_v1::{self, DialogFlags, SkarnPortalManagerV1},
+    skarn_screencast_picker_v1::{self, PersistMode, SkarnScreencastPickerV1},
+    skarn_shortcut_v1::{self, RejectReason, SkarnShortcutV1},
+    skarn_shortcuts_dialog_v1::{self, Mode, SkarnShortcutsDialogV1},
+};
+use smithay::{
+    output::Output,
+    reexports::{
+        wayland_protocols::ext::image_capture_source::v1::server::ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+        wayland_server::{
+            backend::{ClientId, GlobalId},
+            Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
+        },
+    },
+    utils::{Logical, Size},
+};
+use tracing::{debug, error, info, warn};
+
+use super::{PortalState, ALLOW_UNPRIVILEGED_ENV};
+use crate::{
+    backend::scanner::OutputIdentity,
+    capture::{init_source, source::CaptureSourceData, CaptureSource},
+    client::{client_role, is_portal_client, ClientRole, ClientState, DialogId},
+    state::Skarn,
+};
+
+/// Version of `skarn_portal_manager_v1`. Every interface of the protocol is version 1 and stays
+/// so (see the `skarn-protocols` crate).
+const VERSION: u32 = 1;
+
+/// The longest string argument, in bytes.
+pub const MAX_STRING: usize = 4096;
+
+/// The most rows a shortcuts dialog may have.
+pub const MAX_ROWS: usize = 128;
+
+/// What the portal protocol needs from the compositor state.
+pub trait PortalHandler:
+    GlobalDispatch<SkarnPortalManagerV1, ManagerGlobalData>
+    + Dispatch<SkarnPortalManagerV1, ManagerData>
+    + Dispatch<SkarnScreencastPickerV1, ()>
+    + Dispatch<SkarnShortcutV1, ()>
+    + Dispatch<SkarnShortcutsDialogV1, ()>
+    + Dispatch<SkarnPortalDialogV1, DialogId>
+    + Dispatch<ExtImageCaptureSourceV1, CaptureSourceData>
+    + 'static
+{
+    /// The portal state.
+    fn portal_state(&mut self) -> &mut PortalState;
+
+    /// The outputs there are, whose identities a new manager gets.
+    fn portal_outputs(&self) -> Vec<Output>;
+
+    /// Builds the exported environment afresh, just before a new manager gets it.
+    fn portal_refresh_env(&mut self);
+
+    /// A manager sent its first `ready`: the portal serves.
+    fn portal_ready(&mut self);
+
+    /// The size of the listed toplevel `identifier`: its client area (window geometry, without
+    /// Skarn's decorations) in logical pixels. `None` when the list has no such toplevel.
+    fn portal_toplevel_size(&self, identifier: &str) -> Option<Size<i32, Logical>>;
+}
+
+/// Global data of `skarn_portal_manager_v1`.
+#[derive(Debug)]
+pub struct ManagerGlobalData {
+    /// The development switch: regular clients see the manager too.
+    pub allow_unprivileged: bool,
+}
+
+impl ManagerGlobalData {
+    /// Whether `client` sees the manager: the portal, and regular clients with the development
+    /// switch. Never sandboxed clients, dialog clients or XWayland.
+    pub fn can_view(&self, client: &Client) -> bool {
+        is_portal_client(client)
+            || (self.allow_unprivileged && matches!(client_role(client), Some(ClientRole::Regular)))
+    }
+}
+
+/// User data of a `skarn_portal_manager_v1`.
+#[derive(Debug, Default)]
+pub struct ManagerData {
+    /// Whether this manager sent `ready`.
+    ready: AtomicBool,
+}
+
+/// What Skarn keeps of a screencast picker the portal created.
+///
+/// Until Skarn has a picker the configuration is only checked, and `show` answers
+/// `cancelled(unavailable)`; the picker will keep what it needs here.
+#[derive(Debug, Default)]
+pub struct PickerRequest {
+    /// `show` was sent: the configuration is over.
+    shown: bool,
+}
+
+/// What Skarn keeps of a shortcuts dialog the portal created.
+///
+/// Until Skarn has the dialog the rows are only checked, and `show` answers
+/// `cancelled(unavailable)`.
+#[derive(Debug, Default)]
+pub struct ShortcutsDialogRequest {
+    /// The ids of the rows added so far.
+    rows: HashSet<String>,
+    /// `show` was sent: no more rows.
+    shown: bool,
+}
+
+/// Creates the `skarn_portal_manager_v1` global. `allow_unprivileged` is the development switch
+/// ([`super::allow_unprivileged_portal`]).
+pub fn create_global<D: PortalHandler>(dh: &DisplayHandle, allow_unprivileged: bool) -> GlobalId {
+    dh.create_global::<D, SkarnPortalManagerV1, _>(VERSION, ManagerGlobalData { allow_unprivileged })
+}
+
+/// Sends `output`'s identity to `manager`: empty strings for an output without a usable EDID.
+pub fn send_identity(manager: &SkarnPortalManagerV1, output: &Output) {
+    let identity = output.user_data().get::<OutputIdentity>().cloned().unwrap_or_default();
+    manager.output_identity(output.name(), identity.make, identity.model, identity.serial);
+}
+
+/// Sends `vars` to `manager` as one export batch; an empty value unsets the variable.
+pub fn send_env(manager: &SkarnPortalManagerV1, vars: &[(String, String)]) {
+    for (name, value) in vars {
+        manager.export_environment(name.clone(), value.clone());
+    }
+    manager.export_environment_done();
+    let names: Vec<&str> = vars.iter().map(|(name, _)| name.as_str()).collect();
+    debug!(manager = ?manager.id(), variables = names.join(" "), "session environment sent to the portal");
+}
+
+/// Whether every string argument of a request is at most [`MAX_STRING`] bytes long. When one is
+/// not, `code` (the `invalid_string` error of the request's interface) is posted on `resource`,
+/// which ends the client, and the request goes no further.
+fn strings_fit(resource: &impl Resource, code: impl Into<u32>, strings: &[(&str, &str)]) -> bool {
+    match too_long(strings) {
+        None => true,
+        Some((name, len)) => {
+            resource.post_error(code, format!("{name} is {len} bytes long, more than {MAX_STRING}"));
+            false
+        }
+    }
+}
+
+/// The first of `strings` (named) that is longer than [`MAX_STRING`] bytes, with its length.
+pub(super) fn too_long<'a>(strings: &[(&'a str, &str)]) -> Option<(&'a str, usize)> {
+    strings
+        .iter()
+        .find(|(_, value)| value.len() > MAX_STRING)
+        .map(|(name, value)| (*name, value.len()))
+}
+
+/// The known bits of a bitfield argument: unknown ones are ignored, never an error.
+fn known_bits<F: bitflags::Flags<Bits = u32>>(value: WEnum<F>) -> F {
+    match value {
+        WEnum::Value(flags) => flags,
+        WEnum::Unknown(bits) => F::from_bits_truncate(bits),
+    }
+}
+
+/// `fd` as a stream, if it is a connected unix stream socket, as `create_dialog_client` requires;
+/// otherwise what it is instead.
+fn dialog_socket(fd: OwnedFd) -> Result<UnixStream, String> {
+    let kind = sockopt::socket_type(&fd).map_err(|err| format!("the fd is not a socket ({err})"))?;
+    if kind != SocketType::STREAM {
+        return Err(format!("the fd is a socket of type {kind:?}, not a stream socket"));
+    }
+    let domain = sockopt::socket_domain(&fd).map_err(|err| format!("the socket has no domain ({err})"))?;
+    if domain != AddressFamily::UNIX {
+        return Err(format!("the socket is of the family {domain:?}, not a unix socket"));
+    }
+    rustix::net::getpeername(&fd).map_err(|err| format!("the socket is not connected ({err})"))?;
+    Ok(UnixStream::from(fd))
+}
+
+/*
+ * skarn_portal_manager_v1
+ */
+
+impl<D: PortalHandler> GlobalDispatch<SkarnPortalManagerV1, ManagerGlobalData, D> for PortalState {
+    fn bind(
+        state: &mut D,
+        _dh: &DisplayHandle,
+        client: &Client,
+        resource: New<SkarnPortalManagerV1>,
+        _global_data: &ManagerGlobalData,
+        data_init: &mut DataInit<'_, D>,
+    ) {
+        let manager = data_init.init(resource, ManagerData::default());
+        if is_portal_client(client) {
+            debug!(client = ?client.id(), manager = ?manager.id(), "portal manager bound");
+        } else {
+            let program = client
+                .get_data::<ClientState>()
+                .and_then(|data| data.program.as_deref());
+            error!(
+                client = ?client.id(),
+                program,
+                "{ALLOW_UNPRIVILEGED_ENV}=1: a client other than the portal bound the portal manager"
+            );
+        }
+        let capabilities = state.portal_state().capabilities();
+        manager.capabilities(capabilities);
+        for output in state.portal_outputs() {
+            send_identity(&manager, &output);
+        }
+        state.portal_refresh_env();
+        state.portal_state().supervisor.manager_bound(manager);
+    }
+
+    fn can_view(client: Client, global_data: &ManagerGlobalData) -> bool {
+        global_data.can_view(&client)
+    }
+}
+
+impl<D: PortalHandler> Dispatch<SkarnPortalManagerV1, ManagerData, D> for PortalState {
+    fn request(
+        state: &mut D,
+        client: &Client,
+        manager: &SkarnPortalManagerV1,
+        request: skarn_portal_manager_v1::Request,
+        data: &ManagerData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, D>,
+    ) {
+        use skarn_portal_manager_v1::{Error, Request};
+        match request {
+            Request::Ready => {
+                if data.ready.swap(true, Ordering::Relaxed) {
+                    manager.post_error(Error::AlreadyReady, "ready was sent twice");
+                    return;
+                }
+                info!(client = ?client.id(), "the portal is ready");
+                state.portal_state().supervisor.portal_ready();
+                state.portal_ready();
+            }
+            Request::CreateScreencastPicker { id } => {
+                let picker = data_init.init(id, ());
+                state
+                    .portal_state()
+                    .pickers
+                    .insert(picker.id(), PickerRequest::default());
+            }
+            Request::CreateWorkspaceSource { source } => {
+                // The capture subsystem does the rest: until it captures the workspace, sessions
+                // on this source stop at once.
+                init_source(data_init, source, CaptureSource::Workspace);
+                debug!(client = ?client.id(), "workspace capture source created");
+            }
+            Request::RegisterShortcut {
+                id,
+                app_id,
+                shortcut_id,
+                trigger,
+            } => {
+                let grab = data_init.init(id, ());
+                let strings = [
+                    ("app_id", &*app_id),
+                    ("shortcut_id", &*shortcut_id),
+                    ("trigger", &*trigger),
+                ];
+                if !strings_fit(manager, Error::InvalidString, &strings) {
+                    return;
+                }
+                // No global shortcuts yet.
+                debug!(app_id, shortcut_id, trigger, "shortcut grab rejected");
+                grab.rejected(RejectReason::Unavailable);
+            }
+            Request::CreateShortcutsDialog {
+                id,
+                app_id,
+                app_name,
+                parent_window,
+                mode,
+            } => {
+                let dialog = data_init.init(id, ());
+                let strings = [
+                    ("app_id", &*app_id),
+                    ("app_name", &*app_name),
+                    ("parent_window", &*parent_window),
+                ];
+                if !strings_fit(manager, Error::InvalidString, &strings) {
+                    return;
+                }
+                if let WEnum::Unknown(mode) = mode {
+                    warn!(
+                        app_id,
+                        mode,
+                        "unknown shortcuts dialog mode, handled as {:?}",
+                        Mode::Bind
+                    );
+                }
+                let dialogs = &mut state.portal_state().shortcuts_dialogs;
+                dialogs.insert(dialog.id(), ShortcutsDialogRequest::default());
+            }
+            Request::CreateDialogClient {
+                id,
+                socket,
+                parent_window,
+                flags,
+            } => {
+                let portal = state.portal_state();
+                portal.last_dialog += 1;
+                let dialog_id = portal.last_dialog;
+                let dialog = data_init.init(id, dialog_id);
+                if !strings_fit(manager, Error::InvalidString, &[("parent_window", &parent_window)]) {
+                    return;
+                }
+                let socket = match dialog_socket(socket) {
+                    Ok(socket) => socket,
+                    Err(why) => {
+                        manager.post_error(Error::InvalidSocket, why);
+                        return;
+                    }
+                };
+                let modal = known_bits(flags).contains(DialogFlags::Modal);
+                insert_dialog_client(dh, client, socket, dialog_id, &parent_window, modal);
+                // Nothing parents dialogs yet: the client's windows are ordinary windows.
+                dialog.parent(0, String::new());
+            }
+            Request::QueryToplevel { identifier } => {
+                if !strings_fit(manager, Error::InvalidString, &[("identifier", &identifier)]) {
+                    return;
+                }
+                let size = state.portal_toplevel_size(&identifier).unwrap_or_default();
+                manager.toplevel_info(identifier, size.w, size.h);
+            }
+            // The objects it created stay.
+            Request::Destroy => {}
+            _ => {}
+        }
+    }
+
+    fn destroyed(state: &mut D, _client: ClientId, manager: &SkarnPortalManagerV1, _data: &ManagerData) {
+        state.portal_state().supervisor.manager_gone(&manager.id());
+    }
+}
+
+/// Inserts `socket`, handed in by `portal` through `create_dialog_client`, as the dialog client
+/// `dialog`: an unprivileged client like one of the display socket. Its program is unknown (the
+/// socket's peer credentials name the portal, which created it). A failure is logged; the
+/// portal still gets its `parent` answer and sees its dialog process fail to connect.
+fn insert_dialog_client(
+    dh: &DisplayHandle,
+    portal: &Client,
+    socket: UnixStream,
+    dialog: DialogId,
+    parent_window: &str,
+    modal: bool,
+) {
+    let data = Arc::new(ClientState::with_role(ClientRole::PortalDialog { dialog }));
+    match dh.clone().insert_client(socket, data.clone()) {
+        Ok(client) => info!(
+            client = ?client.id(),
+            portal = ?portal.id(),
+            dialog,
+            parent_window,
+            modal,
+            role = %data.role,
+            "wayland client connected"
+        ),
+        Err(err) => warn!(dialog, "cannot add the portal's dialog client: {err}"),
+    }
+}
+
+/*
+ * skarn_screencast_picker_v1
+ */
+
+impl<D: PortalHandler> Dispatch<SkarnScreencastPickerV1, (), D> for PortalState {
+    fn request(
+        state: &mut D,
+        _client: &Client,
+        picker: &SkarnScreencastPickerV1,
+        request: skarn_screencast_picker_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, D>,
+    ) {
+        use skarn_screencast_picker_v1::{CancelReason, Error, Request};
+        let Some(configured) = state.portal_state().pickers.get_mut(&picker.id()) else {
+            return;
+        };
+        // Cleaned up in `destroyed`, which a disconnect reaches as well.
+        if matches!(request, Request::Destroy) {
+            return;
+        }
+        if configured.shown {
+            picker.post_error(Error::AlreadyShown, "the picker was shown already");
+            return;
+        }
+        match request {
+            Request::SetApp { app_id, app_name } => {
+                strings_fit(
+                    picker,
+                    Error::InvalidString,
+                    &[("app_id", &app_id), ("app_name", &app_name)],
+                );
+            }
+            Request::SetParentWindow { parent_window } => {
+                strings_fit(picker, Error::InvalidString, &[("parent_window", &parent_window)]);
+            }
+            Request::SetSourceTypes { types } => {
+                if known_bits(types).is_empty() {
+                    let bits = match types {
+                        WEnum::Value(types) => types.bits(),
+                        WEnum::Unknown(bits) => bits,
+                    };
+                    picker.post_error(
+                        Error::InvalidSourceTypes,
+                        format!("source types {bits:#x} without a known type"),
+                    );
+                }
+            }
+            Request::SetPersist {
+                mode: WEnum::Unknown(mode),
+                ..
+            } => {
+                warn!(mode, "unknown persist mode, handled as {:?}", PersistMode::None);
+            }
+            Request::PreselectOutput { name } => {
+                strings_fit(picker, Error::InvalidString, &[("name", &name)]);
+            }
+            Request::PreselectToplevel { identifier } => {
+                strings_fit(picker, Error::InvalidString, &[("identifier", &identifier)]);
+            }
+            Request::Show => {
+                configured.shown = true;
+                debug!(picker = ?picker.id(), "screencast picker cancelled: no picker yet");
+                picker.cancelled(CancelReason::Unavailable);
+            }
+            // Nothing to check.
+            Request::SetMultiple { .. }
+            | Request::SetCursorVisible { .. }
+            | Request::SetPersist { .. }
+            | Request::PreselectWorkspace => {}
+            _ => {}
+        }
+    }
+
+    fn destroyed(state: &mut D, _client: ClientId, picker: &SkarnScreencastPickerV1, _data: &()) {
+        state.portal_state().pickers.remove(&picker.id());
+    }
+}
+
+/*
+ * skarn_shortcut_v1
+ */
+
+impl<D: PortalHandler> Dispatch<SkarnShortcutV1, (), D> for PortalState {
+    fn request(
+        _state: &mut D,
+        _client: &Client,
+        _grab: &SkarnShortcutV1,
+        _request: skarn_shortcut_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, D>,
+    ) {
+        // `destroy` is the only request, and a rejected grab holds nothing.
+    }
+}
+
+/*
+ * skarn_shortcuts_dialog_v1
+ */
+
+impl<D: PortalHandler> Dispatch<SkarnShortcutsDialogV1, (), D> for PortalState {
+    fn request(
+        state: &mut D,
+        _client: &Client,
+        dialog: &SkarnShortcutsDialogV1,
+        request: skarn_shortcuts_dialog_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, D>,
+    ) {
+        use skarn_shortcuts_dialog_v1::{CancelReason, Error, Request};
+        let Some(configured) = state.portal_state().shortcuts_dialogs.get_mut(&dialog.id()) else {
+            return;
+        };
+        // Cleaned up in `destroyed`, which a disconnect reaches as well.
+        if matches!(request, Request::Destroy) {
+            return;
+        }
+        if configured.shown {
+            dialog.post_error(Error::AlreadyShown, "the shortcuts dialog was shown already");
+            return;
+        }
+        match request {
+            Request::AddShortcut {
+                shortcut_id,
+                description,
+                preferred_trigger,
+                current_trigger,
+                flags: _,
+            } => {
+                let strings = [
+                    ("shortcut_id", &*shortcut_id),
+                    ("description", &*description),
+                    ("preferred_trigger", preferred_trigger.as_deref().unwrap_or_default()),
+                    ("current_trigger", current_trigger.as_deref().unwrap_or_default()),
+                ];
+                if !strings_fit(dialog, Error::InvalidString, &strings) {
+                    return;
+                }
+                if configured.rows.contains(&shortcut_id) {
+                    dialog.post_error(Error::DuplicateId, format!("a second row {shortcut_id:?}"));
+                    return;
+                }
+                if configured.rows.len() >= MAX_ROWS {
+                    dialog.post_error(Error::TooMany, format!("more than {MAX_ROWS} rows"));
+                    return;
+                }
+                configured.rows.insert(shortcut_id);
+            }
+            Request::Show => {
+                configured.shown = true;
+                let rows = configured.rows.len();
+                debug!(dialog = ?dialog.id(), rows, "shortcuts dialog cancelled: no dialog yet");
+                dialog.cancelled(CancelReason::Unavailable);
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(state: &mut D, _client: ClientId, dialog: &SkarnShortcutsDialogV1, _data: &()) {
+        state.portal_state().shortcuts_dialogs.remove(&dialog.id());
+    }
+}
+
+/*
+ * skarn_portal_dialog_v1
+ */
+
+impl<D: PortalHandler> Dispatch<SkarnPortalDialogV1, DialogId, D> for PortalState {
+    fn request(
+        _state: &mut D,
+        _client: &Client,
+        _dialog: &SkarnPortalDialogV1,
+        _request: skarn_portal_dialog_v1::Request,
+        _data: &DialogId,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, D>,
+    ) {
+        // `destroy` is the only request, and a dialog without a parent has no relationship to
+        // end. Its client stays until its process exits.
+    }
+}
+
+impl PortalHandler for Skarn {
+    fn portal_state(&mut self) -> &mut PortalState {
+        &mut self.portal
+    }
+
+    fn portal_outputs(&self) -> Vec<Output> {
+        self.space.outputs().cloned().collect()
+    }
+
+    fn portal_refresh_env(&mut self) {
+        self.refresh_portal_env();
+    }
+
+    fn portal_ready(&mut self) {
+        self.release_startup_gate("the portal is ready");
+    }
+
+    fn portal_toplevel_size(&self, identifier: &str) -> Option<Size<i32, Logical>> {
+        // The window geometry is the client area wherever the window is, minimized included.
+        self.capture
+            .toplevel(identifier)
+            .map(|toplevel| toplevel.window.geometry().size)
+    }
+}
+
+/// Delegates the dispatch of `skarn_portal_manager_v1` and the objects it creates to
+/// [`PortalState`]. The state implements [`PortalHandler`]; the workspace source is the capture
+/// subsystem's (`crate::delegate_capture!`).
+#[macro_export]
+macro_rules! delegate_portal {
+    ($ty: ty) => {
+        ::smithay::reexports::wayland_server::delegate_global_dispatch!($ty: [
+            ::skarn_protocols::portal::v1::server::skarn_portal_manager_v1::SkarnPortalManagerV1: $crate::portal::protocol::ManagerGlobalData
+        ] => $crate::portal::PortalState);
+        ::smithay::reexports::wayland_server::delegate_dispatch!($ty: [
+            ::skarn_protocols::portal::v1::server::skarn_portal_manager_v1::SkarnPortalManagerV1: $crate::portal::protocol::ManagerData
+        ] => $crate::portal::PortalState);
+        ::smithay::reexports::wayland_server::delegate_dispatch!($ty: [
+            ::skarn_protocols::portal::v1::server::skarn_screencast_picker_v1::SkarnScreencastPickerV1: ()
+        ] => $crate::portal::PortalState);
+        ::smithay::reexports::wayland_server::delegate_dispatch!($ty: [
+            ::skarn_protocols::portal::v1::server::skarn_shortcut_v1::SkarnShortcutV1: ()
+        ] => $crate::portal::PortalState);
+        ::smithay::reexports::wayland_server::delegate_dispatch!($ty: [
+            ::skarn_protocols::portal::v1::server::skarn_shortcuts_dialog_v1::SkarnShortcutsDialogV1: ()
+        ] => $crate::portal::PortalState);
+        ::smithay::reexports::wayland_server::delegate_dispatch!($ty: [
+            ::skarn_protocols::portal::v1::server::skarn_portal_dialog_v1::SkarnPortalDialogV1: $crate::client::DialogId
+        ] => $crate::portal::PortalState);
+    };
+}
+
+crate::delegate_portal!(Skarn);

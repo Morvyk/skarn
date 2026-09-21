@@ -77,8 +77,6 @@ pub enum CaptureSource {
     Toplevel(ToplevelId),
     /// Every output, composed in the global layout. Only
     /// `skarn_portal_manager_v1.create_workspace_source` makes one.
-    // Made by the portal protocol, which does not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     Workspace,
     /// Made from an inert object: the `wl_output` of an output that is gone, or a toplevel handle
     /// the list closed. Sessions on it are stopped at once.

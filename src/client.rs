@@ -64,8 +64,6 @@ pub enum ClientRole {
     /// xdg-desktop-portal-skarn, inserted by the supervisor over a socketpair (`WAYLAND_SOCKET`).
     Portal,
     /// A socket handed in by `create_dialog_client` (the file chooser). Unprivileged.
-    // Inserted by the portal protocol, which does not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     PortalDialog { dialog: DialogId },
     /// Connected through a `wp_security_context_v1` listener (Flatpak, …).
     Sandboxed(SecurityContext),
@@ -142,8 +140,6 @@ pub fn client_role(client: &Client) -> Option<&ClientRole> {
 }
 
 /// Whether `client` is xdg-desktop-portal-skarn.
-// The portal protocol's global filter is the first caller; it does not exist yet.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn is_portal_client(client: &Client) -> bool {
     matches!(client_role(client), Some(ClientRole::Portal))
 }

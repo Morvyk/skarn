@@ -44,6 +44,8 @@ skarn-protocols = { path = "protocols", features = ["server"] }
 [dev-dependencies]
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+# The portal protocol's tests (src/portal/tests.rs) speak it as the portal does.
+skarn-protocols = { path = "protocols", features = ["server", "client"] }
 # examples/capture-probe.rs allocates its dma-bufs with GBM, as the portal does. The version
 # Smithay uses, so one crate instance.
 gbm = { version = "0.18", default-features = false }
