@@ -3,25 +3,39 @@
 //!
 //! A stream connects with one `EnumFormat` per layout it can deliver, the preferred first: raw
 //! video of exactly the capture's buffer size, a variable frame rate (`framerate` 0/1) and a
-//! `maxFramerate` from 1 up to the source's refresh. The consumer picks one and PipeWire hands it
-//! back as the `Format`; the stream then asks for its buffers (`Buffers`: shm memfds of
-//! `width × 4`-byte rows, which the portal allocates itself) and the metadata it fills in every
-//! buffer (`Meta`: the header with the timestamp, the damage, the transform).
+//! `maxFramerate` from 1 up to the source's refresh. The layouts it can deliver as dma-bufs come
+//! first, each with the modifiers it can be allocated with (`VIDEO_modifier`, `MANDATORY`, so
+//! that a consumer that knows no modifiers never takes them, and `DONT_FIXATE`, so that PipeWire
+//! leaves the choice among them to the stream), then the layouts it delivers as memfds, without
+//! a modifier. The consumer picks one and PipeWire hands it back as the `Format` ([`Chosen`]):
+//!
+//! * with modifiers still to choose from (those both sides take), the stream allocates a buffer
+//!   with them and offers that layout again with the one modifier the allocation got, alone and
+//!   before everything else ([`fixated_format`]); the consumer then chooses that;
+//! * with a fixed modifier, the stream asks for dma-bufs (`Buffers` of one block per plane);
+//! * without a modifier, for memfds of `width × 4`-byte rows.
+//!
+//! The portal allocates the buffers itself either way, and asks for the metadata it fills in
+//! every buffer (`Meta`: the header with the timestamp, the damage, the transform).
 //!
 //! Pods are built as [`Object`]s and serialised to bytes, which must outlive the call that
 //! hands them to PipeWire ([`pods`]).
 
 use std::io::Cursor;
 use std::mem::size_of;
+use std::rc::Rc;
 
 use ::pipewire::spa;
 use spa::param::video::VideoInfoRaw;
+use spa::pod::deserialize::PodDeserializer;
 use spa::pod::serialize::PodSerializer;
-use spa::pod::{ChoiceValue, Object, Pod, Property, Value};
+use spa::pod::{ChoiceValue, Object, Pod, PodPropFlags, Property, PropertyFlags, Value};
 use spa::sys;
 use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle};
 
 use super::formats::{self, PixelFormat};
+use crate::capture::constraints::MOD_INVALID;
+use crate::capture::dmabuf::Device;
 use crate::capture::shm::BYTES_PER_PIXEL;
 
 /// How many buffers a stream asks for: one in Skarn's hands (a capture waits there until the
@@ -31,10 +45,31 @@ pub const BUFFERS: (i32, i32, i32) = (3, 2, 8);
 /// The most damage rectangles a buffer carries; more are merged into the last one.
 pub const MAX_DAMAGE_RECTS: usize = 16;
 
-/// What a stream offers: the layouts, the preferred first, of one size, at up to a rate.
+/// The layouts a stream offers as dma-bufs, and the device they are allocated on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmabufOffer {
+    pub device: Rc<Device>,
+    /// Each layout with the modifiers it can be allocated with, the preferred layout first.
+    pub formats: Vec<(&'static PixelFormat, Vec<u64>)>,
+}
+
+impl DmabufOffer {
+    /// The modifiers offered for `format`; none if it is not offered as dma-bufs.
+    pub fn modifiers(&self, format: &PixelFormat) -> &[u64] {
+        self.formats
+            .iter()
+            .find(|(offered, _)| *offered == format)
+            .map_or(&[], |(_, modifiers)| modifiers)
+    }
+}
+
+/// What a stream offers: the layouts as dma-bufs, then as memfds, the preferred first, of one
+/// size, at up to a rate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
-    pub formats: Vec<&'static PixelFormat>,
+    /// `None`: memfds only.
+    pub dmabuf: Option<DmabufOffer>,
+    pub shm: Vec<&'static PixelFormat>,
     /// Width and height in pixels: the capture's buffer size.
     pub size: (u32, u32),
     /// The highest `maxFramerate` a consumer may choose, and the default.
@@ -42,16 +77,28 @@ pub struct Offer {
 }
 
 impl Offer {
-    /// One `EnumFormat` per layout, serialised.
+    /// One `EnumFormat` per layout, the dma-buf ones first, serialised.
     pub fn enum_formats(&self) -> Vec<Vec<u8>> {
-        self.formats
+        let dmabuf = self.dmabuf.iter().flat_map(|dmabuf| &dmabuf.formats);
+        let dmabuf =
+            dmabuf.filter_map(|(format, modifiers)| dmabuf_enum_format(format, self.size, self.max_fps, modifiers));
+        let shm = self
+            .shm
             .iter()
-            .map(|format| serialize(&enum_format(format, self.size, self.max_fps)))
-            .collect()
+            .map(|format| enum_format(format, self.size, self.max_fps));
+        dmabuf.chain(shm).map(|object| serialize(&object)).collect()
+    }
+
+    /// The same offer without dma-bufs.
+    pub fn shm_only(&self) -> Offer {
+        Offer {
+            dmabuf: None,
+            ..self.clone()
+        }
     }
 }
 
-/// What a consumer chose.
+/// What a consumer chose, fixed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Negotiated {
     pub format: &'static PixelFormat,
@@ -59,18 +106,30 @@ pub struct Negotiated {
     pub size: (u32, u32),
     /// The `maxFramerate` it fixed, rounded up to whole frames a second; `None` if it fixed none.
     pub max_fps: Option<u32>,
+    /// The modifier of dma-bufs; `None` for memfds.
+    pub modifier: Option<u64>,
 }
 
 impl Negotiated {
-    /// Bytes per row of a buffer.
+    /// Bytes per row of a memfd.
     pub fn stride(&self) -> u32 {
         self.size.0 * BYTES_PER_PIXEL
     }
 
-    /// Bytes of a whole buffer.
+    /// Bytes of a whole memfd.
     pub fn data_len(&self) -> u32 {
         self.stride() * self.size.1
     }
+}
+
+/// A `Format` a consumer chose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Chosen {
+    /// Everything is fixed: the buffers follow.
+    Fixed(Negotiated),
+    /// A dma-buf layout whose modifier is the stream's to choose (`DONT_FIXATE`) among these,
+    /// which the consumer takes too, its preferred first. The format's `modifier` is `None`.
+    Modifiers(Negotiated, Vec<u64>),
 }
 
 fn property(key: u32, value: Value) -> Property {
@@ -81,7 +140,7 @@ fn id(value: u32) -> Value {
     Value::Id(Id(value))
 }
 
-/// The `EnumFormat` of `format` in buffers of `size`, at up to `max_fps` frames a second.
+/// The `EnumFormat` of `format` in memfds of `size`, at up to `max_fps` frames a second.
 pub fn enum_format(format: &PixelFormat, (width, height): (u32, u32), max_fps: u32) -> Object {
     let max_fps = max_fps.max(1);
     Object {
@@ -115,38 +174,114 @@ pub fn enum_format(format: &PixelFormat, (width, height): (u32, u32), max_fps: u
     }
 }
 
-/// The `Buffers` param for memfds holding `negotiated`'s frames: one block of `width × 4`-byte
-/// rows each.
-pub fn shm_buffers(negotiated: &Negotiated) -> Object {
+/// `object` with the modifier property `value`, flagged `flags`, after its format.
+fn with_modifier(mut object: Object, flags: PropertyFlags, value: Value) -> Object {
+    let at = object
+        .properties
+        .iter()
+        .position(|property| property.key == sys::SPA_FORMAT_VIDEO_format)
+        .map_or(object.properties.len(), |index| index + 1);
+    object.properties.insert(
+        at,
+        Property {
+            key: sys::SPA_FORMAT_VIDEO_modifier,
+            flags,
+            value,
+        },
+    );
+    object
+}
+
+/// The `EnumFormat` of `format` as dma-bufs with one of `modifiers`, the first preferred, among
+/// which the stream chooses (`MANDATORY | DONT_FIXATE`); `None` without a modifier to offer.
+/// INVALID is never offered.
+pub fn dmabuf_enum_format(format: &PixelFormat, size: (u32, u32), max_fps: u32, modifiers: &[u64]) -> Option<Object> {
+    let modifiers: Vec<i64> = modifiers
+        .iter()
+        .filter(|modifier| **modifier != MOD_INVALID)
+        .map(|modifier| *modifier as i64)
+        .collect();
+    let default = *modifiers.first()?;
+    // Every modifier among the alternatives, the default too: that is how PipeWire's own
+    // producers and consumers list them, and how an intersection keeps them all.
+    let choice = Value::Choice(ChoiceValue::Long(Choice(
+        ChoiceFlags::empty(),
+        ChoiceEnum::Enum {
+            default,
+            alternatives: modifiers,
+        },
+    )));
+    Some(with_modifier(
+        enum_format(format, size, max_fps),
+        PropertyFlags::MANDATORY | PropertyFlags::DONT_FIXATE,
+        choice,
+    ))
+}
+
+/// The `EnumFormat` of `format` as dma-bufs with `modifier` alone (`MANDATORY` only): what the
+/// stream offers first once it chose the modifier.
+pub fn fixated_format(format: &PixelFormat, size: (u32, u32), max_fps: u32, modifier: u64) -> Object {
+    with_modifier(
+        enum_format(format, size, max_fps),
+        PropertyFlags::MANDATORY,
+        Value::Long(modifier as i64),
+    )
+}
+
+fn int(value: u32) -> Value {
+    Value::Int(i32::try_from(value).unwrap_or(i32::MAX))
+}
+
+/// A `Buffers` param: [`BUFFERS`] buffers of `blocks` datas of `data_type` each, with `sizes`
+/// (size and stride) when the stream decides them.
+fn buffers(blocks: u32, data_type: u32, sizes: Vec<Property>) -> Object {
     let (default, min, max) = BUFFERS;
-    let int = |value: u32| Value::Int(i32::try_from(value).unwrap_or(i32::MAX));
+    let mut properties = vec![
+        property(
+            sys::SPA_PARAM_BUFFERS_buffers,
+            Value::Choice(ChoiceValue::Int(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Range { default, min, max },
+            ))),
+        ),
+        property(sys::SPA_PARAM_BUFFERS_blocks, int(blocks)),
+    ];
+    properties.extend(sizes);
+    properties.push(property(sys::SPA_PARAM_BUFFERS_align, Value::Int(16)));
+    properties.push(property(
+        sys::SPA_PARAM_BUFFERS_dataType,
+        Value::Choice(ChoiceValue::Int(Choice(
+            ChoiceFlags::empty(),
+            ChoiceEnum::Flags {
+                default: 1 << data_type,
+                flags: Vec::new(),
+            },
+        ))),
+    ));
     Object {
         type_: sys::SPA_TYPE_OBJECT_ParamBuffers,
         id: sys::SPA_PARAM_Buffers,
-        properties: vec![
-            property(
-                sys::SPA_PARAM_BUFFERS_buffers,
-                Value::Choice(ChoiceValue::Int(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Range { default, min, max },
-                ))),
-            ),
-            property(sys::SPA_PARAM_BUFFERS_blocks, Value::Int(1)),
+        properties,
+    }
+}
+
+/// The `Buffers` param for memfds holding `negotiated`'s frames: one block of `width × 4`-byte
+/// rows each.
+pub fn shm_buffers(negotiated: &Negotiated) -> Object {
+    buffers(
+        1,
+        sys::SPA_DATA_MemFd,
+        vec![
             property(sys::SPA_PARAM_BUFFERS_size, int(negotiated.data_len())),
             property(sys::SPA_PARAM_BUFFERS_stride, int(negotiated.stride())),
-            property(sys::SPA_PARAM_BUFFERS_align, Value::Int(16)),
-            property(
-                sys::SPA_PARAM_BUFFERS_dataType,
-                Value::Choice(ChoiceValue::Int(Choice(
-                    ChoiceFlags::empty(),
-                    ChoiceEnum::Flags {
-                        default: 1 << sys::SPA_DATA_MemFd,
-                        flags: Vec::new(),
-                    },
-                ))),
-            ),
         ],
-    }
+    )
+}
+
+/// The `Buffers` param for dma-bufs of `planes` planes: one block each, whose size and stride
+/// the allocator decides.
+pub fn dmabuf_buffers(planes: u32) -> Object {
+    buffers(planes.max(1), sys::SPA_DATA_DmaBuf, Vec::new())
 }
 
 /// A `Meta` param for metadata of `type_`, `size` bytes (or a range of sizes).
@@ -189,21 +324,51 @@ pub fn metas() -> [Object; 3] {
     ]
 }
 
-/// The params a stream sets once `negotiated` is fixed: its buffers, then its metadata.
-pub fn after_format(negotiated: &Negotiated) -> Vec<Vec<u8>> {
-    let mut params = vec![serialize(&shm_buffers(negotiated))];
+/// The params a stream sets once `negotiated` is fixed: its buffers (dma-bufs of `planes`
+/// planes when it has a modifier, else memfds), then its metadata.
+pub fn after_format(negotiated: &Negotiated, planes: u32) -> Vec<Vec<u8>> {
+    let buffers = match negotiated.modifier {
+        Some(_) => dmabuf_buffers(planes),
+        None => shm_buffers(negotiated),
+    };
+    let mut params = vec![serialize(&buffers)];
     params.extend(metas().iter().map(serialize));
     params
 }
 
-/// Reads the `Format` a consumer chose. Fails for a layout the portal did not offer (or cannot
-/// capture into through shm) or an empty size.
-pub fn parse_format(pod: &Pod) -> Result<Negotiated, String> {
+/// The modifiers a `VIDEO_modifier` value names, in order and each once: a single one, or a
+/// list to choose from.
+fn modifiers(value: Value) -> Result<Vec<u64>, String> {
+    let listed = match value {
+        Value::Long(modifier) => vec![modifier],
+        Value::Choice(ChoiceValue::Long(Choice(_, ChoiceEnum::None(modifier)))) => vec![modifier],
+        Value::Choice(ChoiceValue::Long(Choice(_, ChoiceEnum::Enum { default, alternatives }))) => {
+            std::iter::once(default).chain(alternatives).collect()
+        }
+        other => return Err(format!("the modifier is {other:?}, not one or a list of 64-bit values")),
+    };
+    let mut modifiers: Vec<u64> = Vec::new();
+    for modifier in listed.into_iter().map(|modifier| modifier as u64) {
+        if !modifiers.contains(&modifier) {
+            modifiers.push(modifier);
+        }
+    }
+    Ok(modifiers)
+}
+
+/// Reads the `Format` a consumer chose. Fails for a layout the portal did not offer (a 10-bit
+/// one without a modifier: those never go through shm), an empty size, or a modifier that is no
+/// 64-bit value, INVALID, or several left to choose from by nobody.
+pub fn parse_format(pod: &Pod) -> Result<Chosen, String> {
     let mut info = VideoInfoRaw::new();
     info.parse(pod)
         .map_err(|err| format!("the format is not raw video: {err}"))?;
+    let modifier = pod
+        .as_object()
+        .ok()
+        .and_then(|object| object.find_prop(Id(sys::SPA_FORMAT_VIDEO_modifier)));
     let format = formats::by_video(info.format())
-        .filter(|format| format.shm_capable())
+        .filter(|format| modifier.is_some() || format.shm_capable())
         .ok_or_else(|| format!("the format is {:?}, which the portal does not offer", info.format()))?;
     let size = info.size();
     if size.width == 0 || size.height == 0 {
@@ -211,11 +376,39 @@ pub fn parse_format(pod: &Pod) -> Result<Negotiated, String> {
     }
     let rate = info.max_framerate();
     let max_fps = (rate.num > 0 && rate.denom > 0).then(|| rate.num.div_ceil(rate.denom));
-    Ok(Negotiated {
+    let negotiated = Negotiated {
         format,
         size: (size.width, size.height),
         max_fps,
-    })
+        modifier: None,
+    };
+    let Some(modifier) = modifier else {
+        return Ok(Chosen::Fixed(negotiated));
+    };
+    // The deserialiser wants the value padded to 8 bytes, as it is inside the object.
+    let mut bytes = modifier.value().as_bytes().to_vec();
+    bytes.resize(bytes.len().next_multiple_of(8), 0);
+    let (_, value) =
+        PodDeserializer::deserialize_any_from(&bytes).map_err(|err| format!("the modifier cannot be read: {err:?}"))?;
+    let mut candidates = modifiers(value)?;
+    candidates.retain(|modifier| *modifier != MOD_INVALID);
+    if modifier.flags().contains(PodPropFlags::DONT_FIXATE) {
+        if candidates.is_empty() {
+            return Err("the format has no modifier but INVALID to choose from".into());
+        }
+        return Ok(Chosen::Modifiers(negotiated, candidates));
+    }
+    match candidates[..] {
+        [modifier] => Ok(Chosen::Fixed(Negotiated {
+            modifier: Some(modifier),
+            ..negotiated
+        })),
+        [] => Err("the format's modifier is INVALID".into()),
+        _ => Err(format!(
+            "the format leaves {} modifiers to choose from",
+            candidates.len()
+        )),
+    }
 }
 
 /// `object` as the bytes of a pod.
@@ -237,10 +430,9 @@ pub fn pods(params: &[Vec<u8>]) -> Vec<&Pod> {
 #[cfg(test)]
 mod tests {
     use spa::param::video::VideoFormat;
-    use spa::pod::PodPropFlags;
-    use spa::pod::deserialize::PodDeserializer;
 
     use super::*;
+    use crate::capture::dmabuf::testing::{BLOCK_LINEAR, nvidia};
     use crate::pipewire::formats::FORMATS;
 
     /// Parses `bytes` back into a value.
@@ -267,10 +459,23 @@ mod tests {
         formats::by_video(VideoFormat::BGRx).unwrap()
     }
 
+    fn bgra() -> &'static PixelFormat {
+        formats::by_video(VideoFormat::BGRA).unwrap()
+    }
+
+    /// The format `pod` fixes, which must be fixed.
+    fn fixed(pod: &[u8]) -> Result<Negotiated, String> {
+        match parse_format(Pod::from_bytes(pod).unwrap())? {
+            Chosen::Fixed(negotiated) => Ok(negotiated),
+            chosen => panic!("not fixed: {chosen:?}"),
+        }
+    }
+
     #[test]
     fn enum_formats_offer_one_layout_each_at_the_capture_size() {
         let offer = Offer {
-            formats: vec![bgrx(), formats::by_video(VideoFormat::RGBA).unwrap()],
+            dmabuf: None,
+            shm: vec![bgrx(), formats::by_video(VideoFormat::RGBA).unwrap()],
             size: (1920, 1080),
             max_fps: 144,
         };
@@ -327,10 +532,80 @@ mod tests {
                 max: Fraction { num: 144, denom: 1 },
             }
         );
-        // Neither a shm format nor a modifier is anything a consumer must not fixate.
+        // A memfd layout has no modifier, which a consumer that knows none could not take.
         assert_eq!(find(&pods[0], sys::SPA_FORMAT_VIDEO_modifier), None);
         // At least one frame a second.
         assert_eq!(enum_format(bgrx(), (8, 8), 0), enum_format(bgrx(), (8, 8), 1));
+    }
+
+    /// dma-buf layouts come first, each with its modifiers for the stream to choose among,
+    /// and never INVALID; the memfd layouts follow.
+    #[test]
+    fn dmabuf_layouts_come_first_with_their_modifiers() {
+        let (device, _) = nvidia((226 << 8) | 128);
+        let offer = Offer {
+            dmabuf: Some(DmabufOffer {
+                device: Rc::new(device),
+                formats: vec![
+                    (bgrx(), vec![BLOCK_LINEAR, MOD_INVALID, 0]),
+                    // Nothing left to offer: left out.
+                    (bgra(), vec![MOD_INVALID]),
+                ],
+            }),
+            shm: vec![bgrx(), bgra()],
+            size: (64, 32),
+            max_fps: 60,
+        };
+        assert_eq!(
+            offer.dmabuf.as_ref().unwrap().modifiers(bgrx()),
+            [BLOCK_LINEAR, MOD_INVALID, 0]
+        );
+        assert_eq!(
+            offer
+                .dmabuf
+                .as_ref()
+                .unwrap()
+                .modifiers(formats::by_video(VideoFormat::RGBx).unwrap()),
+            []
+        );
+        let pods = offer.enum_formats();
+        assert_eq!(pods.len(), 3, "one dma-buf layout and two memfd ones");
+        assert_eq!(
+            find(&pods[0], sys::SPA_FORMAT_VIDEO_format).unwrap().1,
+            id(sys::SPA_VIDEO_FORMAT_BGRx)
+        );
+        let (flags, value) = find(&pods[0], sys::SPA_FORMAT_VIDEO_modifier).expect("a modifier");
+        assert_eq!(flags, PodPropFlags::MANDATORY | PodPropFlags::DONT_FIXATE);
+        assert_eq!(
+            value,
+            Value::Choice(ChoiceValue::Long(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Enum {
+                    default: BLOCK_LINEAR as i64,
+                    alternatives: vec![BLOCK_LINEAR as i64, 0],
+                }
+            ))),
+            "INVALID left out"
+        );
+        // The rest is what a memfd layout says.
+        let mut object = parse(&pods[0]);
+        object
+            .properties
+            .retain(|property| property.key != sys::SPA_FORMAT_VIDEO_modifier);
+        assert_eq!(object, enum_format(bgrx(), (64, 32), 60));
+        for pod in &pods[1..] {
+            assert_eq!(find(pod, sys::SPA_FORMAT_VIDEO_modifier), None);
+        }
+        assert_eq!(offer.shm_only().enum_formats(), pods[1..]);
+        assert!(dmabuf_enum_format(bgrx(), (64, 32), 60, &[]).is_none());
+
+        // Once the stream chose: that modifier alone, which the consumer must take as it is.
+        let fixated = serialize(&fixated_format(bgrx(), (64, 32), 60, BLOCK_LINEAR));
+        assert_eq!(
+            find(&fixated, sys::SPA_FORMAT_VIDEO_modifier),
+            Some((PodPropFlags::MANDATORY, Value::Long(BLOCK_LINEAR as i64)))
+        );
+        assert_eq!(parse(&fixated).id, sys::SPA_PARAM_EnumFormat);
     }
 
     #[test]
@@ -339,6 +614,7 @@ mod tests {
             format: bgrx(),
             size: (1920, 1080),
             max_fps: Some(60),
+            modifier: None,
         };
         assert_eq!((negotiated.stride(), negotiated.data_len()), (7680, 7680 * 1080));
         let bytes = serialize(&shm_buffers(&negotiated));
@@ -370,6 +646,47 @@ mod tests {
         };
         assert_eq!(default, 1 << sys::SPA_DATA_MemFd, "memfds only");
         assert!(flags.is_empty());
+    }
+
+    /// dma-bufs: a block per plane, and the size and stride left to the allocator.
+    #[test]
+    fn dmabuf_buffers_have_a_block_per_plane() {
+        let bytes = serialize(&dmabuf_buffers(2));
+        let value = |key| find(&bytes, key).map(|(_, value)| value);
+        assert_eq!(value(sys::SPA_PARAM_BUFFERS_blocks), Some(Value::Int(2)));
+        assert_eq!(value(sys::SPA_PARAM_BUFFERS_size), None);
+        assert_eq!(value(sys::SPA_PARAM_BUFFERS_stride), None);
+        assert_eq!(
+            value(sys::SPA_PARAM_BUFFERS_dataType),
+            Some(Value::Choice(ChoiceValue::Int(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Flags {
+                    default: 1 << sys::SPA_DATA_DmaBuf,
+                    flags: Vec::new(),
+                }
+            )))),
+            "dma-bufs only"
+        );
+        assert_eq!(
+            serialize(&dmabuf_buffers(0)),
+            serialize(&dmabuf_buffers(1)),
+            "at least one"
+        );
+
+        let negotiated = Negotiated {
+            format: bgrx(),
+            size: (64, 32),
+            max_fps: None,
+            modifier: Some(BLOCK_LINEAR),
+        };
+        let after = after_format(&negotiated, 1);
+        assert_eq!(after.len(), 4);
+        assert_eq!(after[0], serialize(&dmabuf_buffers(1)));
+        let shm = Negotiated {
+            modifier: None,
+            ..negotiated
+        };
+        assert_eq!(after_format(&shm, 1)[0], serialize(&shm_buffers(&shm)));
     }
 
     #[test]
@@ -414,15 +731,22 @@ mod tests {
             format: bgrx(),
             size: (4, 4),
             max_fps: None,
+            modifier: None,
         };
-        let after = after_format(&negotiated);
+        let after = after_format(&negotiated, 1);
         assert_eq!(after.len(), 4);
         assert_eq!(parse(&after[0]).id, sys::SPA_PARAM_Buffers, "the buffers first");
         assert_eq!(pods(&after).len(), 4);
     }
 
-    /// The fixed format a consumer sends back, as PipeWire's own pod builder would.
-    fn chosen(video: u32, size: (u32, u32), max: Option<Fraction>) -> Vec<u8> {
+    /// The format a consumer sends back, as PipeWire's own pod builder would, with `modifier`
+    /// flagged as given.
+    fn chosen_with(
+        video: u32,
+        size: (u32, u32),
+        max: Option<Fraction>,
+        modifier: Option<(PropertyFlags, Value)>,
+    ) -> Vec<u8> {
         let mut properties = vec![
             property(sys::SPA_FORMAT_mediaType, id(sys::SPA_MEDIA_TYPE_video)),
             property(sys::SPA_FORMAT_mediaSubtype, id(sys::SPA_MEDIA_SUBTYPE_raw)),
@@ -442,11 +766,22 @@ mod tests {
         if let Some(max) = max {
             properties.push(property(sys::SPA_FORMAT_VIDEO_maxFramerate, Value::Fraction(max)));
         }
+        if let Some((flags, value)) = modifier {
+            properties.push(Property {
+                key: sys::SPA_FORMAT_VIDEO_modifier,
+                flags,
+                value,
+            });
+        }
         serialize(&Object {
             type_: sys::SPA_TYPE_OBJECT_Format,
             id: sys::SPA_PARAM_Format,
             properties,
         })
+    }
+
+    fn chosen(video: u32, size: (u32, u32), max: Option<Fraction>) -> Vec<u8> {
+        chosen_with(video, size, max, None)
     }
 
     #[test]
@@ -456,9 +791,10 @@ mod tests {
             (640, 480),
             Some(Fraction { num: 60, denom: 1 }),
         );
-        let negotiated = parse_format(Pod::from_bytes(&pod).unwrap()).unwrap();
+        let negotiated = fixed(&pod).unwrap();
         assert_eq!(negotiated.format.video, VideoFormat::BGRA);
         assert_eq!((negotiated.size, negotiated.max_fps), ((640, 480), Some(60)));
+        assert_eq!(negotiated.modifier, None, "memfds");
 
         // 30000/1001 is just under 30: rounded up, so the pace never falls below it.
         let pod = chosen(
@@ -469,32 +805,93 @@ mod tests {
                 denom: 1001,
             }),
         );
-        let negotiated = parse_format(Pod::from_bytes(&pod).unwrap()).unwrap();
+        let negotiated = fixed(&pod).unwrap();
         assert_eq!(negotiated.format.video, VideoFormat::RGBx);
         assert_eq!(negotiated.max_fps, Some(30));
 
         let pod = chosen(sys::SPA_VIDEO_FORMAT_BGRx, (8, 2), None);
-        assert_eq!(parse_format(Pod::from_bytes(&pod).unwrap()).unwrap().max_fps, None);
+        assert_eq!(fixed(&pod).unwrap().max_fps, None);
+    }
+
+    /// A dma-buf layout comes back first with the modifiers both sides take, for the stream to
+    /// choose, then with the one it chose.
+    #[test]
+    fn a_chosen_modifier_is_read_back() {
+        let list = |modifiers: &[u64]| {
+            Value::Choice(ChoiceValue::Long(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Enum {
+                    default: modifiers[0] as i64,
+                    alternatives: modifiers.iter().map(|modifier| *modifier as i64).collect(),
+                },
+            )))
+        };
+        let open = PropertyFlags::MANDATORY | PropertyFlags::DONT_FIXATE;
+        let pod = chosen_with(
+            sys::SPA_VIDEO_FORMAT_BGRx,
+            (64, 32),
+            None,
+            Some((open, list(&[BLOCK_LINEAR, MOD_INVALID, 0]))),
+        );
+        let Chosen::Modifiers(negotiated, candidates) = parse_format(Pod::from_bytes(&pod).unwrap()).unwrap() else {
+            panic!("the stream chooses");
+        };
+        assert_eq!(candidates, [BLOCK_LINEAR, 0], "the default once, INVALID never");
+        assert_eq!((negotiated.format, negotiated.modifier), (bgrx(), None));
+
+        let pod = chosen_with(
+            sys::SPA_VIDEO_FORMAT_BGRx,
+            (64, 32),
+            None,
+            Some((PropertyFlags::MANDATORY, Value::Long(BLOCK_LINEAR as i64))),
+        );
+        assert_eq!(fixed(&pod).unwrap().modifier, Some(BLOCK_LINEAR));
+        // A single value in a choice is as fixed.
+        let pod = chosen_with(
+            sys::SPA_VIDEO_FORMAT_BGRx,
+            (64, 32),
+            None,
+            Some((
+                PropertyFlags::MANDATORY,
+                Value::Choice(ChoiceValue::Long(Choice(ChoiceFlags::empty(), ChoiceEnum::None(0)))),
+            )),
+        );
+        assert_eq!(fixed(&pod).unwrap().modifier, Some(0));
+        // 10 bits a channel travel as dma-bufs.
+        let pod = chosen_with(
+            sys::SPA_VIDEO_FORMAT_xRGB_210LE,
+            (64, 32),
+            None,
+            Some((PropertyFlags::MANDATORY, Value::Long(0))),
+        );
+        assert_eq!(fixed(&pod).unwrap().format.video, VideoFormat::xRGB_210LE);
+
+        for (flags, value, error) in [
+            (PropertyFlags::MANDATORY, Value::Long(MOD_INVALID as i64), "INVALID"),
+            (open, list(&[MOD_INVALID]), "INVALID"),
+            (PropertyFlags::MANDATORY, list(&[0, BLOCK_LINEAR]), "2 modifiers"),
+            (PropertyFlags::MANDATORY, Value::Int(0), "64-bit"),
+        ] {
+            let pod = chosen_with(sys::SPA_VIDEO_FORMAT_BGRx, (64, 32), None, Some((flags, value)));
+            let err = parse_format(Pod::from_bytes(&pod).unwrap()).unwrap_err();
+            assert!(err.contains(error), "{err}");
+        }
     }
 
     #[test]
     fn formats_the_portal_did_not_offer_are_refused() {
         let pod = chosen(sys::SPA_VIDEO_FORMAT_I420, (8, 8), None);
-        let err = parse_format(Pod::from_bytes(&pod).unwrap()).unwrap_err();
+        let err = fixed(&pod).unwrap_err();
         assert!(err.contains("does not offer"), "{err}");
         // 10-bit layouts never travel through shm.
         let pod = chosen(sys::SPA_VIDEO_FORMAT_xRGB_210LE, (8, 8), None);
-        assert!(parse_format(Pod::from_bytes(&pod).unwrap()).is_err());
+        assert!(fixed(&pod).is_err());
         let pod = chosen(sys::SPA_VIDEO_FORMAT_BGRx, (0, 8), None);
-        assert!(
-            parse_format(Pod::from_bytes(&pod).unwrap())
-                .unwrap_err()
-                .contains("0x8")
-        );
+        assert!(fixed(&pod).unwrap_err().contains("0x8"));
         // Every 8-bit layout of the table is accepted.
         for format in FORMATS.iter().filter(|format| format.shm_capable()) {
             let pod = chosen(format.video.as_raw(), (8, 8), None);
-            assert_eq!(parse_format(Pod::from_bytes(&pod).unwrap()).unwrap().format, format);
+            assert_eq!(fixed(&pod).unwrap().format, format);
         }
     }
 }

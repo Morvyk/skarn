@@ -7,11 +7,11 @@
 //! into, and afterwards the union of the damage of every frame delivered into another buffer
 //! since. [`Slots::delivered`] keeps that account.
 //!
-//! A buffer's pixels live in [`Memory`]: a memfd (`shm.rs`) for now, a GBM dma-buf later. Where
-//! a buffer comes from is its owner's business: the capture engine allocates its own for the
-//! debug tools, a PipeWire stream allocates them when it negotiated them and hands them to the
-//! capture. The `wl_buffer` is optional because a dma-buf is imported asynchronously: a slot
-//! without one waits.
+//! A buffer's pixels live in [`Memory`]: a memfd (`shm.rs`) or a GBM dma-buf (`dmabuf.rs`).
+//! Where a buffer comes from is its owner's business: the capture engine allocates its own shm
+//! buffers for the debug tools, a PipeWire stream allocates them when it negotiated them and
+//! hands them to the capture. The `wl_buffer` is optional because a dma-buf is imported
+//! asynchronously: a slot without one waits until Skarn made it.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -19,6 +19,7 @@ use std::fmt;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 
 use super::constraints::Constraints;
+use super::dmabuf::DmabufBuffer;
 use super::shm::ShmBuffer;
 
 /// A rectangle in buffer pixels, as damage events and requests carry it.
@@ -162,6 +163,8 @@ impl Damage {
 pub enum Memory {
     /// A memfd shared through `wl_shm`.
     Shm(ShmBuffer),
+    /// A dma-buf imported through linux-dmabuf, never read by the portal.
+    Dmabuf(DmabufBuffer),
 }
 
 impl Memory {
@@ -169,6 +172,15 @@ impl Memory {
     pub fn fourcc(&self) -> u32 {
         match self {
             Memory::Shm(buffer) => buffer.fourcc(),
+            Memory::Dmabuf(buffer) => buffer.fourcc(),
+        }
+    }
+
+    /// Width and height in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Memory::Shm(buffer) => buffer.size(),
+            Memory::Dmabuf(buffer) => buffer.size(),
         }
     }
 }
@@ -195,9 +207,27 @@ impl BufferSlot {
         }
     }
 
+    /// A dma-buf, never written into, whose `wl_buffer` Skarn has yet to make
+    /// ([`set_wl_buffer`](BufferSlot::set_wl_buffer)).
+    pub fn dmabuf(buffer: DmabufBuffer) -> Self {
+        BufferSlot {
+            size: buffer.size(),
+            wl_buffer: None,
+            memory: Memory::Dmabuf(buffer),
+            damage: Damage::Full,
+        }
+    }
+
     /// The buffer to attach, once the compositor has it.
     pub fn wl_buffer(&self) -> Option<&WlBuffer> {
         self.wl_buffer.as_ref()
+    }
+
+    /// The compositor made the buffer's `wl_buffer`: it can be captured into.
+    pub fn set_wl_buffer(&mut self, wl_buffer: WlBuffer) {
+        if let Some(old) = self.wl_buffer.replace(wl_buffer) {
+            old.destroy();
+        }
     }
 
     pub fn memory(&self) -> &Memory {
@@ -215,11 +245,12 @@ impl BufferSlot {
     }
 
     /// Whether the compositor accepts this buffer under `constraints`: the size matches, and so
-    /// does the format.
+    /// does the format (for a dma-buf, with its modifier and on its device).
     pub fn fits(&self, constraints: &Constraints) -> bool {
         self.size == constraints.size
             && match &self.memory {
                 Memory::Shm(buffer) => constraints.offers_shm(buffer.format()),
+                Memory::Dmabuf(buffer) => constraints.offers_dmabuf(buffer.dev(), buffer.fourcc(), buffer.modifier()),
             }
     }
 }
@@ -267,6 +298,10 @@ impl Slots {
 
     pub fn get(&self, key: SlotKey) -> Option<&BufferSlot> {
         self.slots.get(&key)
+    }
+
+    pub fn get_mut(&mut self, key: SlotKey) -> Option<&mut BufferSlot> {
+        self.slots.get_mut(&key)
     }
 
     pub fn len(&self) -> usize {
@@ -441,5 +476,41 @@ mod tests {
         constraints.size = (101, 50);
         assert!(!buffer.fits(&constraints), "resized");
         assert_eq!(buffer.memory().fourcc(), u32::from_le_bytes(*b"XR24"));
+        assert_eq!(buffer.memory().size(), SIZE);
+    }
+
+    /// A dma-buf fits by its layout, modifier and device, and is captured into only once its
+    /// `wl_buffer` exists.
+    #[test]
+    fn dmabufs_fit_by_layout_modifier_and_device() {
+        use super::super::constraints::DmabufFormat;
+        use super::super::dmabuf::testing::{BLOCK_LINEAR, XR24, nvidia};
+
+        const NODE: u64 = (226 << 8) | 128;
+        let (device, _) = nvidia(NODE);
+        let slot = BufferSlot::dmabuf(device.allocate(XR24, SIZE, &[BLOCK_LINEAR]).unwrap());
+        assert!(slot.wl_buffer().is_none(), "imported later");
+        assert_eq!(slot.damage(), &Damage::Full);
+        assert_eq!((slot.size(), slot.memory().fourcc()), (SIZE, XR24));
+        let mut constraints = Constraints {
+            size: SIZE,
+            shm_formats: vec![Format::Xrgb8888.into()],
+            dmabuf_device: Some(NODE),
+            dmabuf_formats: vec![DmabufFormat {
+                fourcc: XR24,
+                modifiers: vec![0, BLOCK_LINEAR],
+            }],
+        };
+        assert!(slot.fits(&constraints));
+        constraints.dmabuf_formats[0].modifiers = vec![0];
+        assert!(!slot.fits(&constraints), "modifier withdrawn");
+        constraints.dmabuf_formats[0].modifiers = vec![BLOCK_LINEAR];
+        constraints.dmabuf_device = Some(NODE + 1);
+        assert!(!slot.fits(&constraints), "another device");
+        constraints.dmabuf_device = None;
+        assert!(!slot.fits(&constraints), "shm only");
+        let mut slots = Slots::default();
+        let key = slots.insert(slot);
+        assert!(slots.get_mut(key).is_some_and(|slot| slot.wl_buffer().is_none()));
     }
 }

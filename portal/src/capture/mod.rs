@@ -27,9 +27,10 @@
 //!
 //! Buffers come from one of two places ([`Allocation`]). The engine allocates its own shm
 //! buffers for each set of constraints for the debug tools; a PipeWire stream allocates its
-//! buffers itself when it negotiated them and adds them to the capture ([`cast`]). Either way
-//! the owner of the capture holds a frame's buffer from the [`CaptureEvent::Frame`] until it
-//! releases it.
+//! buffers itself when it negotiated them, memfds or dma-bufs ([`dmabuf`]), and adds them to the
+//! capture ([`cast`]). A dma-buf waits until Skarn imported it; a failed import is its owner's
+//! news. Either way the owner of the capture holds a frame's buffer from the
+//! [`CaptureEvent::Frame`] until it releases it.
 //!
 //! The engine runs on the media thread's time: its owner calls [`CaptureEngine::tick`] after
 //! every dispatch, sleeps no longer than [`CaptureEngine::next_wakeup`], and takes what happened
@@ -41,6 +42,7 @@
 pub mod buffers;
 pub mod cast;
 pub mod constraints;
+pub mod dmabuf;
 pub mod frame;
 pub mod pacing;
 pub mod shm;
@@ -49,6 +51,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_output::Transform;
 use wayland_client::protocol::wl_shm::{Format, WlShm};
 use wayland_client::{Connection, Dispatch, QueueHandle};
@@ -60,11 +63,13 @@ use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_captu
 use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_session_v1::{
     self, ExtImageCopyCaptureSessionV1,
 };
+use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 
 use crate::media::MediaState;
 use crate::media::api::{CastError, SourceRef};
-use buffers::{BufferSlot, Rect, SlotKey, Slots};
+use buffers::{BufferSlot, Memory, Rect, SlotKey, Slots};
 use constraints::{Constraints, ConstraintsBuilder};
+use dmabuf::{DmabufBuffer, ImportData};
 use frame::{Failure, Frame, FrameData, InFlight, Outcome};
 use pacing::Pacer;
 use shm::ShmBuffer;
@@ -116,6 +121,9 @@ pub enum CaptureEvent {
     Constraints(Constraints),
     /// A frame is ready. Its buffer is the owner's until it releases it.
     Frame(Frame),
+    /// Skarn refused to import the dma-buf of this buffer ([`CaptureEngine::add_dmabuf`]),
+    /// which is never captured into.
+    ImportFailed(SlotKey),
     /// The capture ended; the owner stops it once nothing uses its buffers any more.
     Ended(CaptureEnd),
 }
@@ -648,6 +656,51 @@ impl CaptureEngine {
             Ok(())
         });
         Some(key)
+    }
+
+    /// Adds a dma-buf the owner allocated to capture `id` ([`Allocation::External`]) and asks
+    /// Skarn to import it through `linux_dmabuf`: it is free, but captured into only once Skarn
+    /// made its `wl_buffer`. A failed import is reported ([`CaptureEvent::ImportFailed`]).
+    pub fn add_dmabuf(
+        &mut self,
+        id: CaptureId,
+        buffer: DmabufBuffer,
+        linux_dmabuf: &ZwpLinuxDmabufV1,
+        now: Instant,
+    ) -> Option<SlotKey> {
+        let key = self.add_buffer(id, BufferSlot::dmabuf(buffer), now)?;
+        let slot = self.captures.get(&id)?.slots.get(key)?;
+        if let Memory::Dmabuf(buffer) = slot.memory() {
+            buffer.import(linux_dmabuf, &self.qh, ImportData { capture: id, slot: key });
+        }
+        Some(key)
+    }
+
+    /// Skarn answered the import of a dma-buf ([`CaptureEngine::add_dmabuf`]): with its
+    /// `wl_buffer`, which may be captured into from now on, or with `None`, which is news for
+    /// the owner. A buffer taken out meanwhile has its `wl_buffer` destroyed at once.
+    pub(crate) fn imported(&mut self, data: ImportData, wl_buffer: Option<WlBuffer>, now: Instant) {
+        let ImportData { capture: id, slot: key } = data;
+        let slot = self
+            .captures
+            .get_mut(&id)
+            .filter(|capture| !capture.is_ended())
+            .and_then(|capture| capture.slots.get_mut(key));
+        match (slot, wl_buffer) {
+            (Some(slot), Some(wl_buffer)) => {
+                slot.set_wl_buffer(wl_buffer);
+                self.act(id, now, |capture, cx| {
+                    capture.try_capture(cx);
+                    Ok(())
+                });
+            }
+            (None, Some(wl_buffer)) => wl_buffer.destroy(),
+            (Some(_), None) => {
+                tracing::debug!(capture = id, "Skarn refused to import {key}");
+                self.events.push_back((id, CaptureEvent::ImportFailed(key)));
+            }
+            (None, None) => {}
+        }
     }
 
     /// Takes buffer `key` out of capture `id`, giving up on a frame captured into it.

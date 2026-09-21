@@ -7,13 +7,18 @@
 //! a node. Tests skip themselves when there is no `pipewire` binary.
 //!
 //! The consumer runs on a thread of its own with its own PipeWire loop, like an application:
-//! it offers the four 8-bit layouts, takes memfd buffers with the header, damage and transform
+//! it offers the four 8-bit layouts ([`Wants`]: as dma-bufs with the modifiers it takes, the
+//! way OBS offers them, and as memfds), takes buffers with the header, damage and transform
 //! metadata, and reports what it sees ([`Seen`]): the formats it negotiated, and every frame
-//! with its metadata and a copy of its pixels.
+//! with its metadata and a copy of its pixels. It reads a dma-buf through its fd, which works
+//! for the stand-in GPU's memfds (`gpu.rs`) and leaves a real GPU's frames without pixels.
 
 use std::cell::RefCell;
+use std::fs::File;
 use std::io::ErrorKind;
 use std::mem::size_of;
+use std::os::fd::BorrowedFd;
+use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -27,8 +32,9 @@ use pw::properties::properties;
 use pw::spa;
 use pw::stream::{StreamFlags, StreamRc, StreamState};
 use spa::param::video::VideoInfoRaw;
+use spa::pod::deserialize::PodDeserializer;
 use spa::pod::serialize::PodSerializer;
-use spa::pod::{ChoiceValue, Object, Pod, Property, Value};
+use spa::pod::{ChoiceValue, Object, Pod, PodPropFlags, Property, PropertyFlags, Value};
 use spa::sys;
 use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Id, Rectangle};
 
@@ -156,6 +162,8 @@ fn spawn(dir: &Path) -> std::io::Result<Child> {
 pub enum Seen {
     /// Its stream reached a state (`Paused`, `Streaming`, `Error(…)`, …).
     State(String),
+    /// A dma-buf format whose modifier the producer is still to choose, among these.
+    Unfixed(Vec<u64>),
     /// The format was fixed.
     Format(Format),
     Frame(Received),
@@ -169,6 +177,39 @@ pub struct Format {
     pub size: (u32, u32),
     pub framerate: (u32, u32),
     pub max_framerate: (u32, u32),
+    /// The dma-buf modifier; `None` for memfds.
+    pub modifier: Option<u64>,
+}
+
+/// What the consumer offers.
+#[derive(Clone, Debug)]
+pub struct Wants {
+    /// The most frames a second it asks for.
+    pub max_fps: u32,
+    /// The dma-buf modifiers it takes, its preferred first; none takes no dma-bufs.
+    pub modifiers: Vec<u64>,
+    /// Whether it takes memfds too, after the dma-bufs.
+    pub shm: bool,
+}
+
+impl Wants {
+    /// memfds only, as the consumers of applications without dma-buf support.
+    pub fn shm(max_fps: u32) -> Self {
+        Wants {
+            max_fps,
+            modifiers: Vec::new(),
+            shm: true,
+        }
+    }
+
+    /// dma-bufs with `modifiers`, and memfds if `shm`.
+    pub fn dmabuf(max_fps: u32, modifiers: &[u64], shm: bool) -> Self {
+        Wants {
+            max_fps,
+            modifiers: modifiers.to_vec(),
+            shm,
+        }
+    }
 }
 
 /// One frame the consumer got.
@@ -180,8 +221,11 @@ pub struct Received {
     /// `x, y, width, height`, up to the end marker.
     pub damage: Vec<(i32, i32, u32, u32)>,
     pub transform: Option<u32>,
-    /// The first data's type: memfd.
+    /// The first data's type: memfd or dma-buf.
     pub data_type: u32,
+    /// The first data's flags.
+    pub data_flags: u32,
+    pub offset: u32,
     pub stride: i32,
     pub format: Format,
     /// The frame as `0xRRGGBB` per pixel, row after row.
@@ -197,14 +241,19 @@ pub struct Consumer {
 }
 
 impl Consumer {
-    /// Plays node `node` of `pipewire`, asking for at most `max_fps` frames a second.
+    /// Plays node `node` of `pipewire` in memfds, asking for at most `max_fps` frames a second.
     pub fn start(pipewire: &PrivatePipeWire, node: u32, max_fps: u32) -> Consumer {
+        Consumer::start_with(pipewire, node, Wants::shm(max_fps))
+    }
+
+    /// Plays node `node` of `pipewire` as `wants` says.
+    pub fn start_with(pipewire: &PrivatePipeWire, node: u32, wants: Wants) -> Consumer {
         let socket = pipewire.socket().to_str().unwrap().to_owned();
         let (seen_tx, seen) = mpsc::channel();
         let (quit, quit_rx) = pw::channel::channel::<()>();
         let thread = std::thread::Builder::new()
             .name("pw-consumer".into())
-            .spawn(move || consume(&socket, node, max_fps, seen_tx, quit_rx))
+            .spawn(move || consume(&socket, node, &wants, seen_tx, quit_rx))
             .unwrap();
         Consumer {
             seen,
@@ -332,8 +381,33 @@ fn property(key: u32, value: Value) -> Property {
     Property::new(key, value)
 }
 
-/// The consumer's offer: any 8-bit layout of any size, any frame rate up to `max_fps`.
-fn enum_format(max_fps: u32) -> Vec<u8> {
+/// The consumer's offer: any 8-bit layout of any size, any frame rate up to `max_fps`, as
+/// dma-bufs with the modifiers it takes (the producer to choose among them), then as memfds.
+fn enum_formats(wants: &Wants) -> Vec<Vec<u8>> {
+    let mut formats = Vec::new();
+    if let Some(first) = wants.modifiers.first() {
+        let mut object = enum_format(wants.max_fps);
+        object.properties.push(Property {
+            key: sys::SPA_FORMAT_VIDEO_modifier,
+            flags: PropertyFlags::MANDATORY | PropertyFlags::DONT_FIXATE,
+            value: Value::Choice(ChoiceValue::Long(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Enum {
+                    default: *first as i64,
+                    alternatives: wants.modifiers.iter().map(|modifier| *modifier as i64).collect(),
+                },
+            ))),
+        });
+        formats.push(serialize(object));
+    }
+    if wants.shm {
+        formats.push(serialize(enum_format(wants.max_fps)));
+    }
+    formats
+}
+
+/// Any 8-bit layout of any size, any frame rate up to `max_fps`.
+fn enum_format(max_fps: u32) -> Object {
     let videos = [
         sys::SPA_VIDEO_FORMAT_BGRx,
         sys::SPA_VIDEO_FORMAT_BGRA,
@@ -341,7 +415,7 @@ fn enum_format(max_fps: u32) -> Vec<u8> {
         sys::SPA_VIDEO_FORMAT_RGBA,
     ];
     let fraction = |num| Fraction { num, denom: 1 };
-    serialize(Object {
+    Object {
         type_: sys::SPA_TYPE_OBJECT_Format,
         id: sys::SPA_PARAM_EnumFormat,
         properties: vec![
@@ -394,12 +468,17 @@ fn enum_format(max_fps: u32) -> Vec<u8> {
                 ))),
             ),
         ],
-    })
+    }
 }
 
-/// What the consumer asks of the buffers once the format is fixed: memfds, and the header,
-/// damage and transform metadata.
-fn buffer_params() -> Vec<Vec<u8>> {
+/// What the consumer asks of the buffers once a format is chosen: dma-bufs for a format with a
+/// modifier, else memfds, and the header, damage and transform metadata.
+fn buffer_params(dmabuf: bool) -> Vec<Vec<u8>> {
+    let data_type = if dmabuf {
+        sys::SPA_DATA_DmaBuf
+    } else {
+        sys::SPA_DATA_MemFd
+    };
     let meta = |type_: u32, size: Value| {
         serialize(Object {
             type_: sys::SPA_TYPE_OBJECT_ParamMeta,
@@ -420,8 +499,8 @@ fn buffer_params() -> Vec<Vec<u8>> {
                 Value::Choice(ChoiceValue::Int(Choice(
                     ChoiceFlags::empty(),
                     ChoiceEnum::Flags {
-                        default: 1 << sys::SPA_DATA_MemFd,
-                        flags: vec![1 << sys::SPA_DATA_MemFd],
+                        default: 1 << data_type,
+                        flags: vec![1 << data_type],
                     },
                 ))),
             )],
@@ -450,6 +529,28 @@ fn buffer_params() -> Vec<Vec<u8>> {
 
 fn pods(params: &[Vec<u8>]) -> Vec<&Pod> {
     params.iter().map(|bytes| Pod::from_bytes(bytes).unwrap()).collect()
+}
+
+/// The modifier of a format: none, the modifiers still to choose from (`Err`), or the one chosen.
+fn modifier(pod: &Pod) -> Option<Result<u64, Vec<u64>>> {
+    let prop = pod.as_object().unwrap().find_prop(Id(sys::SPA_FORMAT_VIDEO_modifier))?;
+    let (_, value) = PodDeserializer::deserialize_any_from(prop.value().as_bytes()).unwrap();
+    let modifiers: Vec<u64> = match value {
+        Value::Long(modifier) | Value::Choice(ChoiceValue::Long(Choice(_, ChoiceEnum::None(modifier)))) => {
+            vec![modifier as u64]
+        }
+        Value::Choice(ChoiceValue::Long(Choice(_, ChoiceEnum::Enum { default, alternatives }))) => {
+            std::iter::once(default)
+                .chain(alternatives)
+                .map(|modifier| modifier as u64)
+                .collect()
+        }
+        other => panic!("a modifier of {other:?}"),
+    };
+    Some(match modifiers[..] {
+        [modifier] if !prop.flags().contains(PodPropFlags::DONT_FIXATE) => Ok(modifier),
+        _ => Err(modifiers),
+    })
 }
 
 /// Where red, green and blue sit in a pixel of SPA format `video`.
@@ -502,13 +603,28 @@ unsafe fn read(buffer: *mut pw::sys::pw_buffer, format: Format) -> Received {
         let (width, height) = format.size;
         let [red, green, blue] = rgb_offsets(format.video);
         let mut pixels = Vec::new();
-        if !data.data.is_null() {
-            let bytes =
-                std::slice::from_raw_parts(data.data.cast::<u8>().add(chunk.offset as usize), chunk.size as usize);
-            for row in bytes.chunks(chunk.stride as usize).take(height as usize) {
-                for pixel in row[..width as usize * 4].chunks_exact(4) {
-                    pixels.push(u32::from_be_bytes([0, pixel[red], pixel[green], pixel[blue]]));
-                }
+        let bytes = if !data.data.is_null() {
+            Some(
+                std::slice::from_raw_parts(data.data.cast::<u8>().add(chunk.offset as usize), chunk.size as usize)
+                    .to_vec(),
+            )
+        } else if data.type_ == sys::SPA_DATA_DmaBuf && data.fd >= 0 {
+            // A dma-buf of the stand-in GPU is a memfd; a real one reads nothing.
+            let file = File::from(BorrowedFd::borrow_raw(data.fd as i32).try_clone_to_owned().unwrap());
+            let mut bytes = vec![0; chunk.size as usize];
+            file.read_exact_at(&mut bytes, u64::from(chunk.offset))
+                .ok()
+                .map(|()| bytes)
+        } else {
+            None
+        };
+        for row in bytes
+            .iter()
+            .flat_map(|bytes| bytes.chunks(chunk.stride as usize))
+            .take(height as usize)
+        {
+            for pixel in row[..width as usize * 4].chunks_exact(4) {
+                pixels.push(u32::from_be_bytes([0, pixel[red], pixel[green], pixel[blue]]));
             }
         }
         Received {
@@ -517,6 +633,8 @@ unsafe fn read(buffer: *mut pw::sys::pw_buffer, format: Format) -> Received {
             damage,
             transform,
             data_type: data.type_,
+            data_flags: data.flags,
+            offset: chunk.offset,
             stride: chunk.stride,
             format,
             pixels,
@@ -525,7 +643,7 @@ unsafe fn read(buffer: *mut pw::sys::pw_buffer, format: Format) -> Received {
 }
 
 /// The consumer's thread: plays `target` until told to quit.
-fn consume(socket: &str, target: u32, max_fps: u32, seen: mpsc::Sender<Seen>, quit: pw::channel::Receiver<()>) {
+fn consume(socket: &str, target: u32, wants: &Wants, seen: mpsc::Sender<Seen>, quit: pw::channel::Receiver<()>) {
     let mainloop = pw::main_loop::MainLoopRc::new(None).unwrap();
     let context = pw::context::ContextRc::new(&mainloop, None).unwrap();
     let core = context
@@ -591,15 +709,23 @@ fn consume(socket: &str, target: u32, max_fps: u32, seen: mpsc::Sender<Seen>, qu
             let mut info = VideoInfoRaw::new();
             info.parse(pod).unwrap();
             let (size, rate, max) = (info.size(), info.framerate(), info.max_framerate());
-            let format = Format {
-                video: info.format().as_raw(),
-                size: (size.width, size.height),
-                framerate: (rate.num, rate.denom),
-                max_framerate: (max.num, max.denom),
-            };
-            data.format = Some(format);
-            let _ = data.seen.send(Seen::Format(format));
-            let params = buffer_params();
+            let modifier = modifier(pod);
+            // Asked for either way, as OBS does: the producer sets its own only once it chose.
+            let params = buffer_params(modifier.is_some());
+            if let Some(Err(candidates)) = modifier {
+                data.format = None;
+                let _ = data.seen.send(Seen::Unfixed(candidates));
+            } else {
+                let format = Format {
+                    video: info.format().as_raw(),
+                    size: (size.width, size.height),
+                    framerate: (rate.num, rate.denom),
+                    max_framerate: (max.num, max.denom),
+                    modifier: modifier.map(Result::unwrap),
+                };
+                data.format = Some(format);
+                let _ = data.seen.send(Seen::Format(format));
+            }
             stream.update_params(&mut pods(&params)).unwrap();
         })
         .process(|stream, data| {
@@ -618,14 +744,9 @@ fn consume(socket: &str, target: u32, max_fps: u32, seen: mpsc::Sender<Seen>, qu
         })
         .register()
         .unwrap();
-    let format = enum_format(max_fps);
+    let formats = enum_formats(wants);
     stream
-        .connect(
-            Direction::Input,
-            None,
-            StreamFlags::MAP_BUFFERS,
-            &mut pods(std::slice::from_ref(&format)),
-        )
+        .connect(Direction::Input, None, StreamFlags::MAP_BUFFERS, &mut pods(&formats))
         .unwrap();
     let quit_loop = Rc::new(RefCell::new(Some(mainloop.clone())));
     let _quit = quit.attach(mainloop.loop_(), move |()| {

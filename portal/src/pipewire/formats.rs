@@ -7,8 +7,8 @@
 //!
 //! The 8-bit layouts are what shm captures use, opaque ones first for a monitor and ones with
 //! alpha first for a window (`capture/shm.rs` has both orders). The 10-bit ones only ever travel
-//! as dma-bufs the GPU could allocate, after every 8-bit one: a consumer that takes the first
-//! format it understands must not end up with a layout it handles worse.
+//! as dma-bufs the GPU could allocate, after every 8-bit one ([`dmabuf_order`]): a consumer that
+//! takes the first format it understands must not end up with a layout it handles worse.
 
 use ::pipewire::spa::param::video::VideoFormat;
 use wayland_client::protocol::wl_shm::Format;
@@ -138,6 +138,18 @@ pub fn shm_formats(constraints: &Constraints, preference: &[Format]) -> Vec<&'st
         .collect()
 }
 
+/// The order to offer layouts in as dma-bufs: the 8-bit ones of `preference` (a `capture::shm`
+/// order), then the 10-bit ones, with alpha first when `preference` puts alpha first.
+pub fn dmabuf_order(preference: &[Format]) -> Vec<&'static PixelFormat> {
+    let mut order: Vec<&'static PixelFormat> = preference.iter().filter_map(|format| by_shm(*format)).collect();
+    let alpha_first = order.first().is_some_and(|format| format.alpha);
+    let mut deep: Vec<&'static PixelFormat> = FORMATS.iter().filter(|format| format.deep).collect();
+    // Stable: the table's order among the opaque ones and among those with alpha.
+    deep.sort_by_key(|format| format.alpha != alpha_first);
+    order.extend(deep);
+    order
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -201,6 +213,37 @@ mod tests {
             4,
             "BGRA, RGBA and the two 10-bit ones with alpha"
         );
+    }
+
+    /// dma-bufs in the same order as shm, then the 10-bit layouts, alpha first for a window.
+    #[test]
+    fn dmabuf_offers_put_ten_bits_last() {
+        let videos =
+            |preference| -> Vec<VideoFormat> { dmabuf_order(preference).iter().map(|format| format.video).collect() };
+        assert_eq!(
+            videos(OPAQUE_FIRST),
+            [
+                VideoFormat::BGRx,
+                VideoFormat::RGBx,
+                VideoFormat::BGRA,
+                VideoFormat::RGBA,
+                VideoFormat::xRGB_210LE,
+                VideoFormat::xBGR_210LE,
+                VideoFormat::ARGB_210LE,
+                VideoFormat::ABGR_210LE,
+            ]
+        );
+        assert_eq!(
+            videos(ALPHA_FIRST)[3..],
+            [
+                VideoFormat::RGBx,
+                VideoFormat::ARGB_210LE,
+                VideoFormat::ABGR_210LE,
+                VideoFormat::xRGB_210LE,
+                VideoFormat::xBGR_210LE,
+            ]
+        );
+        assert_eq!(videos(ALPHA_FIRST)[0], VideoFormat::BGRA);
     }
 
     #[test]

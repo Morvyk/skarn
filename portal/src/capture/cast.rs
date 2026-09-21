@@ -5,16 +5,27 @@
 //!
 //! ```text
 //! StartCasts ─▶ capture ──first constraints──▶ stream offering their size ──Paused──▶ node id
-//!   (Start answered) ─▶ a consumer chooses a format ─▶ buffers (memfds) ─▶ Streaming ─▶ frames
+//!   (Start answered) ─▶ a consumer chooses a format ─▶ buffers (dma-bufs or memfds)
+//!   ─▶ Streaming ─▶ frames
 //! ```
 //!
-//! Every PipeWire buffer is one `wl_buffer` of the capture: the stream allocates the memfd when
-//! PipeWire adds the buffer, and the capture gets it as a buffer of its own the first time the
-//! stream dequeues it. The capture only ever writes into buffers the stream holds; a frame goes
-//! to the consumer with its metadata (the presentation time, the damage, the transform), and when
-//! the consumer gives the buffer back, the capture may write into it again. While no consumer
-//! runs the stream, what comes back is kept, so the capture soon has nothing to write into and
-//! stops; the damage of frames the consumer never got goes with the next one it gets.
+//! A stream offers the layouts Skarn renders into as dma-bufs first, with the modifiers a test
+//! allocation on Skarn's render node proved (`dmabuf.rs`), then those it accepts in shm as
+//! memfds: a consumer that takes dma-bufs gets them, any other memfds. Every PipeWire buffer is
+//! one `wl_buffer` of the capture: the stream allocates its memory when PipeWire adds the
+//! buffer, and the capture gets it as a buffer of its own the first time the stream dequeues it
+//! (a dma-buf once Skarn imported it). The capture only ever writes into buffers the stream
+//! holds; a frame goes to the consumer with its metadata (the presentation time, the damage, the
+//! transform), and when the consumer gives the buffer back, the capture may write into it again.
+//! While no consumer runs the stream, what comes back is kept, so the capture soon has nothing
+//! to write into and stops; the damage of frames the consumer never got goes with the next one
+//! it gets.
+//!
+//! When dma-bufs fail, a cast gives up on them for good and offers memfds only, which makes
+//! PipeWire and the consumer replace the buffers: when no buffer can be allocated in the layout
+//! and with the modifiers the consumer took, or when Skarn refuses to import one
+//! (`SKARN_PORTAL_TEST_FAIL_IMPORT=1` makes every import fail). `SKARN_PORTAL_FORCE_SHM=1` keeps
+//! dma-bufs out of every offer.
 //!
 //! New constraints (a mode or scale change, a resized window) make the stream offer the new
 //! size, at most every [`Throttle::RENEGOTIATION`]: a window being resized updates four times a
@@ -36,12 +47,14 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 use wayland_client::protocol::wl_shm::{Format, WlShm};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 
-use super::buffers::{BufferSlot, Damage, SlotKey};
+use super::buffers::{BufferSlot, Damage, Memory, SlotKey};
 use super::constraints::Constraints;
+use super::dmabuf::{Devices, FAIL_IMPORT_ENV};
 use super::frame::Frame;
 use super::pacing::{self, MAX_FPS, Throttle};
-use super::shm::{self, ShmBuffer};
+use super::shm;
 use super::{Allocation, CaptureEnd, CaptureEngine, CaptureEvent, CaptureId, CaptureOptions};
 use crate::media::MediaState;
 use crate::media::api::{
@@ -52,7 +65,7 @@ use crate::media::model::Model;
 use crate::pipewire::PipeWire;
 use crate::pipewire::formats;
 use crate::pipewire::meta::FrameMeta;
-use crate::pipewire::params::Offer;
+use crate::pipewire::params::{DmabufOffer, Offer};
 use crate::pipewire::stream::{BufferId, Change, Node, State, Stream};
 
 /// How long a new stream has to get its node in PipeWire's graph before Start gives up.
@@ -107,7 +120,7 @@ enum Place {
 #[derive(Debug)]
 struct PwBuffer {
     /// The memory, until the capture has it as a buffer of its own.
-    memory: Option<ShmBuffer>,
+    memory: Option<Memory>,
     /// The capture's buffer, once it has it.
     slot: Option<SlotKey>,
     place: Place,
@@ -177,6 +190,8 @@ struct Cast {
     missed: Damage,
     /// Start was answered with this cast: its end is news for the D-Bus side.
     started: bool,
+    /// dma-bufs failed: the stream offers memfds only.
+    dmabuf_broken: bool,
 }
 
 /// What the casts act on besides themselves.
@@ -185,6 +200,10 @@ pub struct CastCx<'a> {
     /// `None` without a PipeWire loop.
     pub pipewire: Option<&'a mut PipeWire>,
     pub shm: Option<&'a WlShm>,
+    /// What Skarn imports dma-bufs through; `None`: memfds only.
+    pub linux_dmabuf: Option<&'a ZwpLinuxDmabufV1>,
+    /// Where dma-bufs are allocated.
+    pub dmabuf: &'a mut Devices,
     pub model: &'a Model,
     pub events: &'a EventSender,
     pub now: Instant,
@@ -194,6 +213,34 @@ impl Cast {
     /// The stream's size, once it offers one.
     fn size(&self) -> Option<(u32, u32)> {
         self.stream.as_ref().map(|stream| stream.offer().size)
+    }
+
+    /// Gives up on dma-bufs for good, for `reason`: the stream offers memfds only from now on,
+    /// which makes PipeWire replace its buffers.
+    fn fall_back_to_shm(&mut self, reason: &str) -> Result<(), Ending> {
+        if self.dmabuf_broken {
+            return Ok(());
+        }
+        self.dmabuf_broken = true;
+        tracing::warn!(cast = self.id, "dma-bufs failed, streaming memfds instead: {reason}");
+        if let Some(offer) = &mut self.next_offer {
+            offer.dmabuf = None;
+        }
+        let Some(stream) = &mut self.stream else {
+            return Ok(());
+        };
+        let offer = stream.offer();
+        if offer.dmabuf.is_none() {
+            return Ok(());
+        }
+        if offer.shm.is_empty() {
+            return Err(Ending::capture(CaptureEnd::Failed(format!(
+                "dma-bufs failed ({reason}), and Skarn offers no shm format the portal streams"
+            ))));
+        }
+        stream
+            .set_offer(offer.shm_only())
+            .map_err(|err| Ending::stream(format!("PipeWire refused the memfd formats: {err}")))
     }
 
     /// Whether the stream exists without a node yet.
@@ -278,20 +325,22 @@ impl Cast {
                     cx.capture.remove_buffer(self.capture, slot, cx.now);
                 }
             }
+            Change::DmabufFailed(reason) => return self.fall_back_to_shm(&reason),
             Change::Failed(reason) => return Err(Ending::stream(reason)),
         }
         Ok(())
     }
 
     /// Lets the capture write into `buffer`, which the stream holds: named to Skarn the first
-    /// time, released after that.
+    /// time (a dma-buf is imported, and written into once Skarn made its `wl_buffer`), released
+    /// after that.
     fn hand_to_capture(&mut self, buffer: BufferId, cx: &mut CastCx) -> Result<(), Ending> {
         let Some(entry) = self.buffers.get_mut(&buffer) else {
             return Ok(());
         };
         match (entry.slot, entry.memory.take()) {
             (Some(slot), _) => cx.capture.release(self.capture, slot, cx.now),
-            (None, Some(memory)) => {
+            (None, Some(Memory::Shm(memory))) => {
                 let shm = cx
                     .shm
                     .ok_or_else(|| Ending::capture(CaptureEnd::Failed("Skarn offers no wl_shm".into())))?;
@@ -300,29 +349,65 @@ impl Cast {
                     .capture
                     .add_buffer(self.capture, BufferSlot::shm(memory, wl_buffer), cx.now);
             }
+            (None, Some(Memory::Dmabuf(dmabuf))) => {
+                let linux_dmabuf = match cx.linux_dmabuf {
+                    Some(linux_dmabuf) if !cx.dmabuf.fail_import() => linux_dmabuf,
+                    refused => {
+                        // Kept until PipeWire removes the buffer, which still names its fds.
+                        entry.memory = Some(Memory::Dmabuf(dmabuf));
+                        let reason = match refused {
+                            Some(_) => format!("{FAIL_IMPORT_ENV} fails every import"),
+                            None => "Skarn offers no linux-dmabuf to import it through".into(),
+                        };
+                        return self.fall_back_to_shm(&reason);
+                    }
+                };
+                entry.slot = cx.capture.add_dmabuf(self.capture, dmabuf, linux_dmabuf, cx.now);
+            }
             (None, None) => return Ok(()),
         }
         entry.place = Place::Capture;
         Ok(())
     }
 
+    /// The layouts to offer as dma-bufs under `constraints`: those Skarn renders into, in the
+    /// cast's order, each with the modifiers that allocate on its device. None when dma-bufs
+    /// failed before or are forced off, or when Skarn cannot import them.
+    fn dmabuf_offer(&self, constraints: &Constraints, cx: &mut CastCx) -> Option<DmabufOffer> {
+        if self.dmabuf_broken || cx.linux_dmabuf.is_none() || constraints.dmabuf_formats.is_empty() {
+            return None;
+        }
+        let device = cx.dmabuf.get(constraints.dmabuf_device?)?;
+        let formats: Vec<_> = formats::dmabuf_order(self.preference)
+            .into_iter()
+            .filter_map(|format| {
+                let offered = constraints.dmabuf_modifiers(format.fourcc);
+                let modifiers = cx.dmabuf.allocatable(&device, format.fourcc, offered);
+                (!modifiers.is_empty()).then_some((format, modifiers))
+            })
+            .collect();
+        (!formats.is_empty()).then_some(DmabufOffer { device, formats })
+    }
+
     /// The capture's constraints (the first or new ones): the stream is made with them, or
     /// offers them once the throttle lets it.
     fn constraints(&mut self, constraints: &Constraints, cx: &mut CastCx) -> Result<(), Ending> {
-        let formats = formats::shm_formats(constraints, self.preference);
-        if formats.is_empty() {
+        let shm = formats::shm_formats(constraints, self.preference);
+        let dmabuf = self.dmabuf_offer(constraints, cx);
+        if shm.is_empty() && dmabuf.is_none() {
             let offered: Vec<String> = constraints
                 .shm_formats
                 .iter()
                 .map(|code| shm::shm_name(*code))
                 .collect();
             return Err(Ending::capture(CaptureEnd::Failed(format!(
-                "Skarn offers no shm format the portal streams (offered: {})",
+                "Skarn offers no shm format the portal streams (offered: {}), and no dma-buf layout it can allocate",
                 offered.join(" ")
             ))));
         }
         let offer = Offer {
-            formats,
+            dmabuf,
+            shm,
             size: constraints.size,
             max_fps: self.max_fps,
         };
@@ -343,7 +428,7 @@ impl Cast {
                 self.throttle.request(cx.now);
                 self.throttle.fire(cx.now);
             }
-            Some(stream) if *stream.offer() != offer => {
+            Some(stream) if stream.offer() != offer => {
                 tracing::debug!(
                     cast = self.id,
                     "new constraints ({}x{}): renegotiating",
@@ -547,6 +632,7 @@ impl Casts {
                         cast.frame(frame, cx);
                         Ok(())
                     }
+                    CaptureEvent::ImportFailed(_) => cast.fall_back_to_shm("Skarn refused to import a dma-buf"),
                     CaptureEvent::Ended(end) => Err(Ending::capture(end)),
                 };
                 if let Err(ending) = outcome {
@@ -806,6 +892,7 @@ impl MediaState {
                 streaming: false,
                 missed: Damage::Full,
                 started: false,
+                dmabuf_broken: false,
             },
         );
         Ok(id)

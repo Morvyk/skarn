@@ -43,6 +43,7 @@ use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_tople
 
 use crate::capture::CaptureEngine;
 use crate::capture::cast::{CastCx, Casts};
+use crate::capture::dmabuf::Devices;
 use crate::pipewire::PipeWire;
 use api::{
     Capabilities, CastError, CursorModes, DialogParent, EventSender, MediaCommand, MediaEnd, MediaEvent, PickOutcome,
@@ -102,7 +103,8 @@ fn dispatch_ended(err: DispatchError) -> Ended {
 /// command gets it.
 ///
 /// The casts come before the captures and PipeWire, so that they go first: their streams let go
-/// of the captures' memfds before those close, and before the connection they run on.
+/// of the captures' memfds and dma-bufs before those close, and before the connection they run
+/// on.
 #[derive(Debug)]
 pub struct MediaState {
     wayland: Wayland,
@@ -110,6 +112,8 @@ pub struct MediaState {
     portal: SkarnPortal,
     casts: Casts,
     capture: CaptureEngine,
+    /// Where the streams' dma-bufs are allocated.
+    dmabuf: Devices,
     /// Where events for the D-Bus side go.
     events: EventSender,
     /// The PipeWire loop, once the thread's loop runs (debug tools that do not stream have none).
@@ -130,6 +134,7 @@ impl MediaState {
             portal: SkarnPortal::default(),
             casts: Casts::default(),
             capture: CaptureEngine::new(qh),
+            dmabuf: Devices::from_env(),
             events,
             pipewire: None,
             pipewire_remote: None,
@@ -167,12 +172,20 @@ impl MediaState {
         &self.casts
     }
 
+    /// Where the streams' dma-bufs are allocated, for the tests to put a stand-in GPU there or
+    /// to set the knobs the environment sets otherwise.
+    pub fn dmabuf_mut(&mut self) -> &mut Devices {
+        &mut self.dmabuf
+    }
+
     /// The casts and, borrowed apart, what they act on at `now`.
     pub(crate) fn cast_parts(&mut self, now: Instant) -> (&mut Casts, CastCx<'_>) {
         let cx = CastCx {
             capture: &mut self.capture,
             pipewire: self.pipewire.as_mut(),
             shm: self.wayland.shm.as_ref(),
+            linux_dmabuf: self.wayland.dmabuf.as_ref(),
+            dmabuf: &mut self.dmabuf,
             model: &self.model,
             events: &self.events,
             now,

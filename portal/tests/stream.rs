@@ -1,27 +1,34 @@
 //! Casts end to end: the media thread against a fake Skarn in the test process
-//! (`common/skarn.rs`) and a private PipeWire daemon with a consumer of its own
-//! (`common/pipewire.rs`). StartCasts answers with the node; the consumer links to it and gets
-//! the capture's frames in memfd buffers, with the header, damage and transform metadata; a
-//! resized source renegotiates; the source's end, StopCasts and the daemon's end take the cast
-//! down. Then `debug stream` as a user runs it.
+//! (`common/skarn.rs`), a stand-in GPU (`common/gpu.rs`) and a private PipeWire daemon with a
+//! consumer of its own (`common/pipewire.rs`). StartCasts answers with the node; the consumer
+//! links to it and gets the capture's frames in memfd buffers, or in dma-bufs when it takes
+//! modifiers, with the header, damage and transform metadata; a resized source renegotiates;
+//! failed dma-bufs fall back to memfds; the source's end, StopCasts and the daemon's end take
+//! the cast down. Then `debug stream` as a user runs it.
 //!
-//! Nothing reaches the desktop's compositor or PipeWire: the fake serves one end of a socket
-//! pair, and the daemon's socket lives in a temporary directory. Without a `pipewire` binary
-//! the tests that need the daemon skip themselves.
+//! Nothing reaches the desktop's compositor, PipeWire or GPU: the fake serves one end of a
+//! socket pair, the daemon's socket lives in a temporary directory, and dma-bufs are the
+//! stand-in GPU's memfds. Only the ignored test at the end allocates on this machine's GPU.
+//! Without a `pipewire` binary the tests that need the daemon skip themselves.
 
 mod common;
 
 use std::io::{BufRead, BufReader};
+use std::path::Path;
 use std::process::{Child, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ::pipewire::spa::sys;
-use common::pipewire::{Consumer, Format, PrivatePipeWire, Seen};
-use common::skarn::{FakeSkarn, Output, Setup, Window, frame_time, pattern};
+use common::gpu::{self, FakeGpu};
+use common::pipewire::{Consumer, Format, PrivatePipeWire, Seen, Wants};
+use common::skarn::{
+    self, BLOCK_LINEAR, FakeSkarn, NOT_A_GPU, Output, RENDER_NODE, Setup, Window, XR24, frame_time, pattern,
+};
 use common::{Dirs, PATIENCE, portal};
 use tokio::sync::oneshot;
 use wayland_client::Connection;
+use xdg_desktop_portal_skarn::capture::dmabuf::{Devices, MOD_LINEAR, open_gbm};
 use xdg_desktop_portal_skarn::media::api::{
     self, CastError, CastRequest, CursorMode, EndReason, MediaCommand, MediaEvent, MediaEvents, MediaHandle,
     PersistedSource, SourceRef, SourceTypes, StreamInfo,
@@ -49,37 +56,60 @@ fn setup() -> Setup {
     }
 }
 
-/// The fake Skarn, the media thread streaming to a private daemon, and the daemon.
+/// The fake Skarn, the media thread streaming to a private daemon with dma-bufs of the
+/// stand-in GPU, and the daemon.
 struct Run {
     skarn: FakeSkarn,
+    gpu: FakeGpu,
     media: MediaHandle,
     events: MediaEvents,
     thread: Option<JoinHandle<Result<(), Ended>>>,
     pipewire: PrivatePipeWire,
 }
 
+/// The stand-in GPU: Skarn's render node, allocating what Skarn renders into.
+fn fake_gpu() -> FakeGpu {
+    FakeGpu::new(RENDER_NODE, &skarn::DMABUF_FORMATS)
+}
+
 impl Run {
     /// Starts everything, or `None` when the daemon cannot run here.
     fn start(setup: Setup) -> Option<Run> {
-        let pipewire = PrivatePipeWire::start()?;
-        let remote = pipewire.socket().to_str().unwrap().to_owned();
-        Some(Run::with_remote(setup, remote, pipewire))
+        Run::start_with(setup, |_| {})
     }
 
-    fn with_remote(setup: Setup, remote: String, pipewire: PrivatePipeWire) -> Run {
+    /// Starts everything with the dma-buf knobs as `configure` sets them.
+    fn start_with(setup: Setup, configure: impl FnOnce(&mut Devices) + Send + 'static) -> Option<Run> {
+        let pipewire = PrivatePipeWire::start()?;
+        let remote = pipewire.socket().to_str().unwrap().to_owned();
+        Some(Run::with_remote(setup, remote, pipewire, configure))
+    }
+
+    fn with_remote(
+        setup: Setup,
+        remote: String,
+        pipewire: PrivatePipeWire,
+        configure: impl FnOnce(&mut Devices) + Send + 'static,
+    ) -> Run {
         let (skarn, portal_end) = FakeSkarn::start(setup);
         let (media, events, end) = api::channels();
+        let gpu = fake_gpu();
+        let opener = gpu.clone();
         // The media side is not Send: it is made on its thread, as media::spawn makes it.
         let thread = std::thread::Builder::new()
             .name("media".into())
             .spawn(move || {
                 let mut loop_side = Media::connect(Connection::from_socket(portal_end).unwrap(), end.events)?;
                 loop_side.set_pipewire_remote(Some(remote));
+                let devices = loop_side.state_mut().dmabuf_mut();
+                devices.set_opener(move |device| opener.open(device));
+                configure(devices);
                 loop_side.run(end.commands)
             })
             .unwrap();
         Run {
             skarn,
+            gpu,
             media,
             events,
             thread: Some(thread),
@@ -196,6 +226,7 @@ fn bgrx(size: (u32, u32), max_fps: u32) -> Format {
         size,
         framerate: (0, 1),
         max_framerate: (max_fps, 1),
+        modifier: None,
     }
 }
 
@@ -427,7 +458,7 @@ fn a_failed_start_takes_its_casts_down() {
 
     let pipewire = PrivatePipeWire::start().unwrap();
     let nowhere = pipewire.socket().with_file_name("nowhere");
-    let run = Run::with_remote(setup(), nowhere.to_str().unwrap().to_owned(), pipewire);
+    let run = Run::with_remote(setup(), nowhere.to_str().unwrap().to_owned(), pipewire, |_| {});
     match run.start_casts("/session/1", &[output("DP-1")], CursorMode::Hidden) {
         Err(CastError::NoPipeWire(_)) => {}
         other => panic!("expected no PipeWire, got {other:?}"),
@@ -469,12 +500,316 @@ fn the_end_of_pipewire_ends_every_cast() {
 }
 
 /*
+ * dma-bufs
+ */
+
+/// What Skarn logs for the import of a stand-in GPU's dma-buf of `size` with `modifier`.
+fn import(size: (u32, u32), modifier: u64) -> String {
+    format!(
+        "import {}x{} XR24 {modifier:#x} stride {} offset {}",
+        size.0,
+        size.1,
+        gpu::stride(size.0),
+        gpu::OFFSET
+    )
+}
+
+/// How many requests the fake received that start with `prefix`.
+fn count_prefixed(skarn: &FakeSkarn, prefix: &str) -> usize {
+    skarn
+        .requests()
+        .iter()
+        .filter(|request| request.starts_with(prefix))
+        .count()
+}
+
+/// A consumer that takes dma-bufs gets them. The stream offers the layouts Skarn renders into
+/// with the modifiers the GPU proved; the consumer takes block-linear and LINEAR, the stream
+/// allocates with both and fixes what the GPU chose (block-linear), and the consumer takes that.
+/// Every PipeWire buffer is then a dma-buf Skarn imported and writes the frames into, at the
+/// GPU's offset and stride, and the consumer reads them from there. A resized source goes
+/// through the same round again.
+#[test]
+fn a_consumer_that_takes_modifiers_gets_dmabufs() {
+    let Some(run) = Run::start(setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("HDMI-A-1")], CursorMode::Hidden)
+        .unwrap();
+    // Every layout Skarn offers was proved once, before the stream offered it.
+    assert_eq!(run.gpu.opened(), 1);
+    assert_eq!(
+        run.gpu.allocations(),
+        ["XR24 64x64 0x0", "XR24 64x64 0x300000000606014", "AR24 64x64 0x0"]
+    );
+
+    let wants = Wants::dmabuf(1000, &[BLOCK_LINEAR, MOD_LINEAR], true);
+    let consumer = Consumer::start_with(&run.pipewire, infos[0].node_id, wants);
+    let candidates = loop {
+        match consumer.next() {
+            Seen::Unfixed(candidates) => break candidates,
+            Seen::Format(format) => panic!("fixed before the stream chose: {format:?}"),
+            _ => {}
+        }
+    };
+    assert!(
+        candidates.contains(&BLOCK_LINEAR) && candidates.contains(&MOD_LINEAR),
+        "{candidates:x?}"
+    );
+    let format = consumer.format();
+    assert_eq!(
+        format,
+        Format {
+            modifier: Some(BLOCK_LINEAR),
+            ..bgrx((48, 24), 144)
+        }
+    );
+    let frame = consumer.frame();
+    assert_eq!(
+        (frame.data_type, frame.data_flags),
+        (sys::SPA_DATA_DmaBuf, sys::SPA_DATA_FLAG_READABLE),
+        "readable, never mappable"
+    );
+    assert_eq!(
+        (frame.offset, frame.stride),
+        (gpu::OFFSET, gpu::stride(48) as i32),
+        "the GPU's layout"
+    );
+    assert_eq!(frame.damage, [(0, 0, 48, 24)]);
+    assert_eq!(frame.pixels, pattern((48, 24)));
+    let buffers = run.skarn.count(&import((48, 24), BLOCK_LINEAR));
+    assert!((2..=8).contains(&buffers), "{buffers} buffers");
+    assert_eq!(count_prefixed(&run.skarn, "create_pool"), 0, "no shm");
+    assert_eq!(count_prefixed(&run.skarn, "import"), buffers);
+    // The params go once Skarn answered.
+    wait_count(&run.skarn, "zwp_linux_buffer_params_v1.destroy", buffers);
+
+    run.skarn
+        .with(|skarn, _| skarn.paint("HDMI-A-1", [4, 4, 8, 8], 0xff0000));
+    let second = consumer.frame();
+    assert_eq!(second.damage, [(4, 4, 8, 8)]);
+    assert_eq!(second.pixels, image(&run.skarn, "HDMI-A-1"));
+
+    run.skarn.with(|skarn, _| skarn.resize_source("HDMI-A-1", (32, 16)));
+    let format = consumer.format();
+    assert_eq!((format.size, format.modifier), ((32, 16), Some(BLOCK_LINEAR)));
+    let frame = consumer.frame();
+    assert_eq!((frame.data_type, frame.stride), (sys::SPA_DATA_DmaBuf, 256));
+    assert_eq!(frame.pixels, pattern((32, 16)));
+    wait_count(&run.skarn, "wl_buffer.destroy 48x24", buffers);
+    assert!(run.skarn.count(&import((32, 16), BLOCK_LINEAR)) >= 2);
+}
+
+/// A consumer that takes LINEAR alone gets LINEAR. The GPU reports INVALID for a buffer asked
+/// for as LINEAR alone, as older NVIDIA drivers do: INVALID reaches neither the consumer nor
+/// Skarn.
+#[test]
+fn a_linear_only_consumer_gets_linear() {
+    let Some(run) = Run::start(setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Hidden)
+        .unwrap();
+    let wants = Wants::dmabuf(1000, &[MOD_LINEAR], false);
+    let consumer = Consumer::start_with(&run.pipewire, infos[0].node_id, wants);
+    assert_eq!(
+        consumer.format(),
+        Format {
+            modifier: Some(MOD_LINEAR),
+            ..bgrx((64, 32), 60)
+        }
+    );
+    let frame = consumer.frame();
+    assert_eq!(frame.data_type, sys::SPA_DATA_DmaBuf);
+    assert_eq!(frame.pixels, pattern((64, 32)));
+    assert!(run.skarn.count(&import((64, 32), MOD_LINEAR)) >= 2);
+    assert_eq!(
+        count_prefixed(&run.skarn, "import"),
+        run.skarn.count(&import((64, 32), MOD_LINEAR))
+    );
+}
+
+/// SKARN_PORTAL_FORCE_SHM: no dma-buf is offered, so a consumer that takes both gets memfds,
+/// and the GPU is never opened.
+#[test]
+fn forced_shm_offers_no_dmabufs() {
+    let Some(run) = Run::start_with(setup(), |devices| devices.set_force_shm(true)) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Hidden)
+        .unwrap();
+    let wants = Wants::dmabuf(1000, &[BLOCK_LINEAR, MOD_LINEAR], true);
+    let consumer = Consumer::start_with(&run.pipewire, infos[0].node_id, wants);
+    assert_eq!(consumer.format(), bgrx((64, 32), 60));
+    let frame = consumer.frame();
+    assert_eq!(frame.data_type, sys::SPA_DATA_MemFd);
+    assert_eq!(frame.pixels, pattern((64, 32)));
+    assert_eq!(run.gpu.opened(), 0);
+    assert_eq!(count_prefixed(&run.skarn, "import"), 0);
+}
+
+/// Waits until `consumer` negotiated memfds after dma-bufs, and checks the frames that follow.
+fn falls_back_to_memfds(run: &Run, consumer: &Consumer) {
+    let format = loop {
+        match consumer.next() {
+            Seen::Format(format) if format.modifier.is_none() => break format,
+            Seen::Frame(frame) if frame.data_type == sys::SPA_DATA_DmaBuf => {
+                panic!("a dma-buf frame arrived although dma-bufs failed")
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(format, bgrx((64, 32), 60));
+    let frame = consumer.frame();
+    assert_eq!(frame.data_type, sys::SPA_DATA_MemFd);
+    assert_eq!(frame.pixels, pattern((64, 32)));
+    assert!(run.skarn.count("create_buffer 64x32 stride 256 Xrgb8888") >= 2);
+    // The connection lives on: no protocol error ended it.
+    assert_eq!(run.skarn.count("disconnected"), 0);
+    run.skarn.with(|skarn, _| skarn.paint("DP-1", [0, 0, 4, 4], 0x00ff00));
+    assert_eq!(consumer.frame().pixels, image(&run.skarn, "DP-1"));
+}
+
+/// Skarn refuses to import the dma-bufs (`failed`): the stream falls back to memfds for good,
+/// which the consumer negotiates, and the frames come; new constraints keep to memfds.
+#[test]
+fn a_refused_import_falls_back_to_shm() {
+    let Some(run) = Run::start(setup()) else {
+        return;
+    };
+    run.skarn.with(|skarn, _| skarn.fail_imports = true);
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Hidden)
+        .unwrap();
+    let wants = Wants::dmabuf(1000, &[BLOCK_LINEAR, MOD_LINEAR], true);
+    let consumer = Consumer::start_with(&run.pipewire, infos[0].node_id, wants);
+    assert_eq!(consumer.format().modifier, Some(BLOCK_LINEAR));
+    falls_back_to_memfds(&run, &consumer);
+    assert!(run.skarn.count(&import((64, 32), BLOCK_LINEAR)) >= 1);
+
+    run.skarn.with(|skarn, _| skarn.resize_source("DP-1", (32, 16)));
+    let format = consumer.format();
+    assert_eq!((format.size, format.modifier), ((32, 16), None));
+}
+
+/// SKARN_PORTAL_TEST_FAIL_IMPORT: every import fails without asking Skarn, and the stream falls
+/// back to memfds as it does when Skarn refuses one.
+#[test]
+fn the_failed_import_knob_falls_back_to_shm() {
+    let Some(run) = Run::start_with(setup(), |devices| devices.set_fail_import(true)) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Hidden)
+        .unwrap();
+    let wants = Wants::dmabuf(1000, &[BLOCK_LINEAR, MOD_LINEAR], true);
+    let consumer = Consumer::start_with(&run.pipewire, infos[0].node_id, wants);
+    assert_eq!(consumer.format().modifier, Some(BLOCK_LINEAR));
+    falls_back_to_memfds(&run, &consumer);
+    assert_eq!(count_prefixed(&run.skarn, "import"), 0, "Skarn was asked nothing");
+}
+
+/// The GPU no longer allocates what it proved (it ran out of memory), when the stream fixes the
+/// modifier or when PipeWire adds the buffers: the stream falls back to memfds either way.
+#[test]
+fn a_failed_allocation_falls_back_to_shm() {
+    // The test allocation that fixes the modifier fails, then the first buffer.
+    for allocations in [0, 1] {
+        let Some(run) = Run::start(setup()) else {
+            return;
+        };
+        let infos = run
+            .start_casts("/session/1", &[output("DP-1")], CursorMode::Hidden)
+            .unwrap();
+        let probed = run.gpu.allocations().len();
+        run.gpu.refuse_after(allocations);
+        let wants = Wants::dmabuf(1000, &[BLOCK_LINEAR, MOD_LINEAR], true);
+        let consumer = Consumer::start_with(&run.pipewire, infos[0].node_id, wants);
+        falls_back_to_memfds(&run, &consumer);
+        assert_eq!(run.gpu.allocations().len(), probed + allocations);
+        assert_eq!(count_prefixed(&run.skarn, "import"), 0);
+    }
+}
+
+/// On this machine's GPU, with the portal's own GBM: a consumer that takes NVIDIA's
+/// block-linear modifiers and LINEAR negotiates the block-linear one GBM picks for a 1080p
+/// buffer (on NVIDIA, `0x0300000000606014`), and one that takes LINEAR alone gets LINEAR; both
+/// get dma-bufs Skarn imported, which neither the fake Skarn nor the consumer can read. It
+/// needs a render node, so it runs only on request:
+/// `cargo test -p xdg-desktop-portal-skarn --test stream -- --ignored`.
+#[test]
+#[ignore = "needs a GPU render node"]
+fn consumers_negotiate_modifiers_on_this_gpu() {
+    let node = (128..192)
+        .map(|minor| std::path::PathBuf::from(format!("/dev/dri/renderD{minor}")))
+        .find(|path| path.exists())
+        .expect("a render node");
+    let device = rustix::fs::stat(&node).unwrap().st_rdev;
+    let nvidia = open_gbm(device, Path::new("/sys"))
+        .unwrap()
+        .describe()
+        .starts_with("GBM (nvidia)");
+    let mut modifiers: Vec<u64> = (0x10..=0x15).map(|log2| 0x0300_0000_0060_6000 | log2).collect();
+    modifiers.push(MOD_LINEAR);
+    let mut setup = setup();
+    setup.outputs[0].mode = (1920, 1080);
+    setup.dmabuf_device = device;
+    setup.dmabuf_formats = vec![(XR24, modifiers.clone())];
+    let Some(pipewire) = PrivatePipeWire::start() else {
+        return;
+    };
+    let remote = pipewire.socket().to_str().unwrap().to_owned();
+    let run = Run::with_remote(setup, remote, pipewire, |devices| {
+        devices.set_opener(|device| open_gbm(device, Path::new("/sys")));
+    });
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1"), output("HDMI-A-1")], CursorMode::Hidden)
+        .unwrap();
+
+    let tiled = Consumer::start_with(&run.pipewire, infos[0].node_id, Wants::dmabuf(1000, &modifiers, false));
+    let format = tiled.format();
+    let modifier = format.modifier.expect("dma-bufs");
+    println!("1920x1080: {modifier:#018x}");
+    if nvidia {
+        assert_eq!(modifier, BLOCK_LINEAR);
+    } else {
+        assert!(modifiers.contains(&modifier));
+    }
+    let frame = tiled.frame();
+    assert_eq!(frame.data_type, sys::SPA_DATA_DmaBuf);
+    let imported = format!(
+        "import 1920x1080 XR24 {modifier:#x} stride {} offset {}",
+        frame.stride, frame.offset
+    );
+    assert!(run.skarn.count(&imported) >= 2, "{:?}", run.skarn.requests());
+
+    let linear = Consumer::start_with(
+        &run.pipewire,
+        infos[1].node_id,
+        Wants::dmabuf(1000, &[MOD_LINEAR], false),
+    );
+    assert_eq!(linear.format().modifier, Some(MOD_LINEAR));
+    let frame = linear.frame();
+    assert_eq!(frame.data_type, sys::SPA_DATA_DmaBuf);
+    assert!(frame.stride >= 48 * 4);
+    assert!(count_prefixed(&run.skarn, "import 48x24 XR24 0x0 ") >= 2);
+}
+
+/*
  * debug stream
  */
 
-/// Starts `debug stream ARGS` on the fake's socket, streaming to `pipewire`.
+/// Starts `debug stream ARGS` on the fake's socket, streaming to `pipewire`. The portal in its
+/// own process has no stand-in GPU: the fake names a device that is none, so that it streams
+/// memfds rather than allocate on this machine's GPU.
 fn debug_stream(dirs: &Dirs, pipewire: &PrivatePipeWire, args: &[&str], env: &[(&str, &str)]) -> (FakeSkarn, Child) {
-    let (skarn, portal_end) = FakeSkarn::start(setup());
+    let (skarn, portal_end) = FakeSkarn::start(Setup {
+        dmabuf_device: NOT_A_GPU,
+        ..setup()
+    });
     let mut command = portal(dirs);
     command
         .args(["debug", "stream"])

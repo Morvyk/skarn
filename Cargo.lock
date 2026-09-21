@@ -4715,6 +4715,7 @@ dependencies = [
  "calloop 0.14.4",
  "calloop-wayland-source 0.4.1",
  "futures-util",
+ "gbm",
  "pipewire",
  "rustix 1.1.4",
  "skarn-protocols",

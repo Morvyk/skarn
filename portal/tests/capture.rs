@@ -104,7 +104,9 @@ fn next_frame(media: &mut Media, id: CaptureId) -> Frame {
 /// The pixels of buffer `slot`, as `0xRRGGBB` like the fake's images.
 fn pixels(media: &Media, id: CaptureId, slot: SlotKey) -> Vec<u32> {
     let slot = media.state().capture().capture(id).unwrap().slot(slot).unwrap();
-    let Memory::Shm(buffer) = slot.memory();
+    let Memory::Shm(buffer) = slot.memory() else {
+        panic!("{slot:?} is not in shm");
+    };
     let [red, green, blue] = shm::rgb_offsets(buffer.format()).unwrap();
     let data = buffer.read().unwrap();
     data.chunks_exact(4)
@@ -159,7 +161,9 @@ fn constraints_arrive_as_a_batch_and_bring_own_buffers() {
     assert_eq!(capture.constraints(), Some(constraints));
     assert_eq!(capture.slots().len(), 2);
     for (_, slot) in capture.slots().iter() {
-        let Memory::Shm(buffer) = slot.memory();
+        let Memory::Shm(buffer) = slot.memory() else {
+            panic!("own buffers are shm buffers");
+        };
         assert_eq!(
             (buffer.size(), buffer.format()),
             ((64, 32), Format::Xrgb8888),
