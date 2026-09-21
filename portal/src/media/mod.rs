@@ -5,8 +5,8 @@
 //! commands and receives its events, both defined in [`api`]. The thread owns the connection
 //! Skarn handed down (taken from the environment before any thread existed), binds Skarn's
 //! globals, keeps the [`Model`] of its outputs and windows, speaks `skarn_portal_v1`
-//! (`skarn_portal.rs`) and runs the PipeWire loop inside its own, so that Wayland, PipeWire and
-//! their buffers meet on one thread without locks.
+//! (`skarn_portal.rs`), runs the captures ([`CaptureEngine`]) and runs the PipeWire loop inside
+//! its own, so that Wayland, PipeWire and their buffers meet on one thread without locks.
 //!
 //! [`spawn`] returns once Skarn has answered the startup roundtrips: the capabilities are then
 //! known, which the D-Bus side must fix before it claims its name, and the first environment
@@ -32,12 +32,15 @@ use std::time::{Duration, Instant};
 use calloop::EventLoop;
 use calloop::channel::{self, Channel};
 use calloop_wayland_source::WaylandSource;
+use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::io::Errno;
 use wayland_client::backend::WaylandError;
 use wayland_client::globals::{GlobalError, registry_queue_init};
 use wayland_client::protocol::wl_output::WlOutput;
-use wayland_client::{Connection, DispatchError, EventQueue, Proxy};
+use wayland_client::{Connection, DispatchError, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1;
 
+use crate::capture::CaptureEngine;
 use crate::pipewire::PipeWire;
 use api::{
     Capabilities, CastError, CursorModes, DialogParent, EventSender, MediaCommand, MediaEnd, MediaEvent, PickOutcome,
@@ -100,6 +103,7 @@ pub struct MediaState {
     wayland: Wayland,
     model: Model,
     portal: SkarnPortal,
+    capture: CaptureEngine,
     /// Where events for the D-Bus side go.
     events: EventSender,
     /// The PipeWire loop, once the thread's loop runs (debug tools that do not stream have none).
@@ -109,11 +113,13 @@ pub struct MediaState {
 }
 
 impl MediaState {
-    fn new(events: EventSender) -> Self {
+    /// The state of a connection whose objects are made on `qh`.
+    fn new(events: EventSender, qh: QueueHandle<MediaState>) -> Self {
         MediaState {
             wayland: Wayland::default(),
             model: Model::default(),
             portal: SkarnPortal::default(),
+            capture: CaptureEngine::new(qh),
             events,
             pipewire: None,
             running: true,
@@ -133,6 +139,16 @@ impl MediaState {
     /// Skarn's portal manager.
     pub fn portal(&self) -> &SkarnPortal {
         &self.portal
+    }
+
+    /// The captures.
+    pub fn capture(&self) -> &CaptureEngine {
+        &self.capture
+    }
+
+    /// The captures, for their owners to act on.
+    pub fn capture_mut(&mut self) -> &mut CaptureEngine {
+        &mut self.capture
     }
 
     /// The `wl_output` of the output named `name`.
@@ -293,8 +309,8 @@ impl Media {
             GlobalError::Backend(err) => wayland_ended(err),
             err => Ended::Failed(format!("cannot list Skarn's globals: {err}")),
         })?;
-        let mut state = MediaState::new(events);
         let qh = queue.handle();
+        let mut state = MediaState::new(events, qh.clone());
         // Outputs last, so that the xdg-output manager is there for them.
         let mut found = globals.contents().clone_list();
         found.sort_by_key(|global| global.interface == WlOutput::interface().name);
@@ -354,6 +370,40 @@ impl Media {
         self.queue.roundtrip(&mut self.state).map(drop).map_err(dispatch_ended)
     }
 
+    /// Sends what is queued, waits up to `timeout` (`None`: for good) for Skarn's next events
+    /// and handles them: the loop of the tools that run no calloop loop, which call
+    /// [`CaptureEngine::tick`] between two of these.
+    pub fn dispatch(&mut self, timeout: Option<Duration>) -> Result<(), Ended> {
+        // Events an earlier read brought come first.
+        if self.queue.dispatch_pending(&mut self.state).map_err(dispatch_ended)? > 0 {
+            return Ok(());
+        }
+        match self.queue.flush() {
+            Err(WaylandError::Io(err)) if err.kind() == ErrorKind::WouldBlock => {}
+            flushed => flushed.map_err(wayland_ended)?,
+        }
+        if let Some(guard) = self.queue.prepare_read() {
+            // A timeout too long for a timespec is as good as none.
+            let timeout = timeout.and_then(|timeout| Timespec::try_from(timeout).ok());
+            let mut fds = [PollFd::from_borrowed_fd(guard.connection_fd(), PollFlags::IN)];
+            match rustix::event::poll(&mut fds, timeout.as_ref()) {
+                // Dropping the guard gives up the read.
+                Ok(0) | Err(Errno::INTR) => return Ok(()),
+                Ok(_) => match guard.read() {
+                    Err(WaylandError::Io(err)) if err.kind() == ErrorKind::WouldBlock => {}
+                    read => {
+                        read.map_err(wayland_ended)?;
+                    }
+                },
+                Err(err) => return Err(Ended::Failed(format!("cannot wait on the Wayland connection: {err}"))),
+            }
+        }
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map(drop)
+            .map_err(dispatch_ended)
+    }
+
     /// Runs the thread's loop on this thread, with the PipeWire loop inside it, until
     /// [`MediaCommand::Shutdown`] or until the D-Bus side drops `commands`' senders (`Ok`), or
     /// until the connection ends (`Err`).
@@ -389,7 +439,12 @@ impl Media {
         }
 
         while state.running {
-            let dispatched = event_loop.dispatch(None, &mut state);
+            // The captures' deadlines and paced frames wake the loop too.
+            let timeout = state
+                .capture
+                .next_wakeup()
+                .map(|at| at.saturating_duration_since(Instant::now()));
+            let dispatched = event_loop.dispatch(timeout, &mut state);
             // The Wayland source reports a failed read or write, but not a protocol error Skarn
             // raised, which leaves the connection dead all the same: the connection knows both.
             if let Some(err) = connection.backend().last_error() {
@@ -398,6 +453,10 @@ impl Media {
             if let Err(err) = dispatched {
                 return Err(Ended::Failed(format!("the media thread's loop failed: {err}")));
             }
+            // Passed deadlines and paced frames. The requests this makes go out when the loop
+            // next polls: the Wayland source flushes before it sleeps. (The streams that start
+            // captures on this thread take their events; there are none yet.)
+            state.capture.tick(Instant::now());
         }
         Ok(())
     }

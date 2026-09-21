@@ -3,14 +3,24 @@
 //!
 //! The compositor is a stub in the manner of `protocols/tests/roundtrip.rs`: its outputs,
 //! windows, identities and environment come from the test ([`Setup`], then [`FakeSkarn::with`]),
-//! and it logs what the portal asks of it (binds with their versions, `ready`, queries) for the
-//! test to check. Dropping it is Skarn exiting: the display goes, and with it the socket.
+//! and it logs what the portal asks of it (binds with their versions, `ready`, queries, capture
+//! requests) for the test to check. Dropping it is Skarn exiting: the display goes, and with it
+//! the socket.
+//!
+//! Captures behave as Skarn's do. Every source has an image of its own (a gradient, see
+//! [`pattern`]) that the test paints on ([`Skarn::paint`]). A session's first frame is answered
+//! at once, later ones only once the source changed; a frame writes into the client's shm buffer
+//! only what the client said the buffer lacks and what changed since the previous frame, so a
+//! client that keeps its damage wrong ends up with wrong pixels. The test can also answer frames
+//! itself, fail them, stop sessions and resize sources.
 
+use std::fs::File;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use calloop::channel::{self, Sender};
 use calloop::generic::Generic;
@@ -22,10 +32,13 @@ use wayland_protocols::ext::foreign_toplevel_list::v1::server::{
 };
 use wayland_protocols::ext::image_capture_source::v1::server::{
     ext_foreign_toplevel_image_capture_source_manager_v1::{self, ExtForeignToplevelImageCaptureSourceManagerV1},
+    ext_image_capture_source_v1::{self, ExtImageCaptureSourceV1},
     ext_output_image_capture_source_manager_v1::{self, ExtOutputImageCaptureSourceManagerV1},
 };
-use wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_manager_v1::{
-    self, ExtImageCopyCaptureManagerV1,
+use wayland_protocols::ext::image_copy_capture::v1::server::{
+    ext_image_copy_capture_frame_v1::{self, ExtImageCopyCaptureFrameV1, FailureReason},
+    ext_image_copy_capture_manager_v1::{self, ExtImageCopyCaptureManagerV1},
+    ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
 };
 use wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1};
 use wayland_protocols::xdg::xdg_output::zv1::server::{
@@ -33,9 +46,11 @@ use wayland_protocols::xdg::xdg_output::zv1::server::{
     zxdg_output_v1::{self, ZxdgOutputV1},
 };
 use wayland_server::backend::{ClientData, ClientId, DisconnectReason, GlobalId};
+use wayland_server::protocol::wl_buffer::{self, WlBuffer};
 use wayland_server::protocol::wl_output::{self, WlOutput};
 use wayland_server::protocol::wl_shm::{self, WlShm};
-use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource};
+use wayland_server::protocol::wl_shm_pool::{self, WlShmPool};
+use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource, WEnum};
 
 use super::PATIENCE;
 
@@ -137,6 +152,14 @@ pub struct Skarn {
     handles: Vec<(String, ExtForeignToplevelHandleV1)>,
     lists: Vec<ExtForeignToplevelListV1>,
     pub managers: Vec<SkarnPortalManagerV1>,
+    /// Every capture session the portal created and has not destroyed.
+    sessions: Vec<CaptureSession>,
+    last_session: u64,
+    /// Answer captures by themselves, as Skarn does: the first at once, later ones when the
+    /// source changed. Off, only [`Skarn::deliver`] answers them.
+    pub answer_captures: bool,
+    /// Send no constraints to new sessions.
+    pub withhold_constraints: bool,
     log: Log,
 }
 
@@ -303,6 +326,15 @@ impl FakeSkarn {
             .expect("the fake Skarn did not run the action");
     }
 
+    /// Runs `action` on the server thread and returns what it returned.
+    pub fn query<T: Send + 'static>(&self, action: impl FnOnce(&mut Skarn, &DisplayHandle) -> T + Send + 'static) -> T {
+        let (answer, answered) = mpsc::sync_channel(1);
+        self.with(move |skarn, dh| {
+            let _ = answer.send(action(skarn, dh));
+        });
+        answered.recv().unwrap()
+    }
+
     /// Everything the portal asked so far, in order.
     pub fn requests(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
@@ -406,6 +438,10 @@ fn serve(setup: Setup, socket: UnixStream, log: Log, actions: channel::Channel<R
             handles: Vec::new(),
             lists: Vec::new(),
             managers: Vec::new(),
+            sessions: Vec::new(),
+            last_session: 0,
+            answer_captures: true,
+            withhold_constraints: false,
             log,
         },
         running: true,
@@ -469,15 +505,6 @@ macro_rules! unexpected_requests {
 }
 
 unexpected_requests!(ZwpLinuxDmabufV1, zwp_linux_dmabuf_v1);
-unexpected_requests!(
-    ExtOutputImageCaptureSourceManagerV1,
-    ext_output_image_capture_source_manager_v1
-);
-unexpected_requests!(
-    ExtForeignToplevelImageCaptureSourceManagerV1,
-    ext_foreign_toplevel_image_capture_source_manager_v1
-);
-unexpected_requests!(ExtImageCopyCaptureManagerV1, ext_image_copy_capture_manager_v1);
 
 impl GlobalDispatch<WlShm, ()> for Skarn {
     fn bind(
@@ -497,15 +524,611 @@ impl GlobalDispatch<WlShm, ()> for Skarn {
 
 impl Dispatch<WlShm, ()> for Skarn {
     fn request(
-        _state: &mut Skarn,
+        state: &mut Skarn,
         _client: &Client,
         _shm: &WlShm,
         request: wl_shm::Request,
         _data: &(),
         _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        match request {
+            wl_shm::Request::CreatePool { id, fd, size } => {
+                data_init.init(id, Arc::new(File::from(fd)));
+                state.log(format!("create_pool {size}"));
+            }
+            wl_shm::Request::Release => {}
+            request => panic!("the fake Skarn does not implement {request:?}"),
+        }
+    }
+}
+
+/*
+ * Captures
+ */
+
+/// `/dev/dri/renderD128`, the `dmabuf_device` of every session.
+pub const RENDER_NODE: u64 = (226 << 8) | 128;
+
+/// The dma-buf formats of every session: XRGB8888 as LINEAR and NVIDIA block-linear, ARGB8888
+/// as LINEAR.
+pub const DMABUF_FORMATS: [(u32, &[u64]); 2] = [
+    (u32::from_le_bytes(*b"XR24"), &[0, 0x0300_0000_0060_6014]),
+    (u32::from_le_bytes(*b"AR24"), &[0]),
+];
+
+/// The shm formats of every session, in Skarn's order.
+pub const SHM_FORMATS: [wl_shm::Format; 4] = [
+    wl_shm::Format::Xrgb8888,
+    wl_shm::Format::Argb8888,
+    wl_shm::Format::Xbgr8888,
+    wl_shm::Format::Abgr8888,
+];
+
+/// The presentation time of a session's frame `seq`: 1000 s, then 60 frames a second.
+pub fn frame_time(seq: u64) -> Duration {
+    Duration::from_secs(1000) + Duration::from_nanos(16_666_667) * seq as u32
+}
+
+/// What a source shows until it is painted on: a gradient, `0xRRGGBB` for every pixel, row
+/// after row.
+pub fn pattern((width, height): (i32, i32)) -> Vec<u32> {
+    let mut image = Vec::new();
+    for y in 0..height as u32 {
+        for x in 0..width as u32 {
+            image.push((((x * 4) & 0xff) << 16) | (((y * 4) & 0xff) << 8) | 0x80);
+        }
+    }
+    image
+}
+
+/// A `wl_buffer` of an shm pool.
+pub struct BufferData {
+    pool: Arc<File>,
+    offset: i32,
+    size: (i32, i32),
+    stride: i32,
+    format: WEnum<wl_shm::Format>,
+}
+
+impl BufferData {
+    /// Writes the pixels of `rect` of `image` (a picture of this buffer's size) into the buffer.
+    fn write(&self, image: &[u32], rect: [i32; 4]) {
+        let [x, y, width, height] = rect;
+        let (buffer_width, buffer_height) = self.size;
+        let (left, top) = (x.max(0), y.max(0));
+        let (right, bottom) = ((x + width).min(buffer_width), (y + height).min(buffer_height));
+        let rgb_first = matches!(
+            self.format,
+            WEnum::Value(wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888)
+        );
+        for row in top..bottom {
+            let mut bytes = Vec::new();
+            for column in left..right {
+                let pixel = image[(row * buffer_width + column) as usize];
+                let [blue, green, red, _] = pixel.to_le_bytes();
+                if rgb_first {
+                    bytes.extend_from_slice(&[red, green, blue, 0xff]);
+                } else {
+                    bytes.extend_from_slice(&[blue, green, red, 0xff]);
+                }
+            }
+            let offset = self.offset + row * self.stride + left * 4;
+            self.pool.write_all_at(&bytes, offset as u64).unwrap();
+        }
+    }
+}
+
+/// A `wl_shm` format as the log names it.
+fn format_name(format: WEnum<wl_shm::Format>) -> String {
+    match format {
+        WEnum::Value(format) => format!("{format:?}"),
+        WEnum::Unknown(code) => format!("{code:#x}"),
+    }
+}
+
+/// A rectangle as the log names it.
+fn rect_name([x, y, width, height]: [i32; 4]) -> String {
+    format!("{x},{y} {width}x{height}")
+}
+
+/// One capture session.
+pub struct CaptureSession {
+    id: u64,
+    resource: ExtImageCopyCaptureSessionV1,
+    /// The output's name or the window's identifier.
+    source: String,
+    size: (i32, i32),
+    stopped: bool,
+    delivered: u64,
+    /// What the source shows.
+    image: Vec<u32>,
+    /// What changed on the source since the session's last frame.
+    damage: Vec<[i32; 4]>,
+    frame: Option<CaptureFrame>,
+}
+
+/// The one frame of a session.
+struct CaptureFrame {
+    resource: ExtImageCopyCaptureFrameV1,
+    buffer: Option<WlBuffer>,
+    /// What the client said the buffer lacks.
+    damage: Vec<[i32; 4]>,
+    /// `capture` came.
+    captured: bool,
+    /// `ready` or `failed` went out.
+    done: bool,
+}
+
+impl CaptureFrame {
+    fn fail(&mut self, reason: FailureReason) {
+        self.resource.failed(reason);
+        self.done = true;
+    }
+
+    /// Captured and not answered yet.
+    fn pending(&self) -> bool {
+        self.captured && !self.done
+    }
+}
+
+impl CaptureSession {
+    /// Sends the constraints as Skarn does: the size, the shm formats, the dma-buf device and
+    /// formats, done.
+    fn send_constraints(&self) {
+        let (width, height) = self.size;
+        self.resource.buffer_size(width as u32, height as u32);
+        for format in SHM_FORMATS {
+            self.resource.shm_format(format);
+        }
+        self.resource.dmabuf_device(RENDER_NODE.to_ne_bytes().to_vec());
+        for (fourcc, modifiers) in DMABUF_FORMATS {
+            let modifiers = modifiers.iter().flat_map(|modifier| modifier.to_ne_bytes()).collect();
+            self.resource.dmabuf_format(fourcc, modifiers);
+        }
+        self.resource.done();
+    }
+
+    /// Whether the frame's buffer fits the constraints.
+    fn buffer_fits(&self) -> bool {
+        let Some(frame) = &self.frame else {
+            return false;
+        };
+        let data = frame.buffer.as_ref().and_then(|buffer| buffer.data::<BufferData>());
+        data.is_some_and(|data| {
+            data.size == self.size && matches!(data.format, WEnum::Value(format) if SHM_FORMATS.contains(&format))
+        })
+    }
+
+    /// Answers the pending frame: writes what the client said its buffer lacks and what
+    /// changed since the last frame, then sends the metadata and `ready`.
+    fn ready(&mut self) {
+        let Some(frame) = self.frame.as_mut().filter(|frame| frame.pending()) else {
+            return;
+        };
+        let full = [0, 0, self.size.0, self.size.1];
+        let damage = if self.delivered == 0 {
+            vec![full]
+        } else {
+            std::mem::take(&mut self.damage)
+        };
+        let buffer = frame.buffer.as_ref().unwrap().data::<BufferData>().unwrap();
+        for rect in frame.damage.iter().chain(&damage) {
+            buffer.write(&self.image, *rect);
+        }
+        frame.resource.transform(wl_output::Transform::Normal);
+        for [x, y, width, height] in &damage {
+            frame.resource.damage(*x, *y, *width, *height);
+        }
+        let presented = frame_time(self.delivered);
+        let secs = presented.as_secs();
+        frame
+            .resource
+            .presentation_time((secs >> 32) as u32, secs as u32, presented.subsec_nanos());
+        frame.resource.ready();
+        frame.done = true;
+        self.delivered += 1;
+        self.damage.clear();
+    }
+}
+
+impl Skarn {
+    /// The size of source `name`: an output's mode, a window's size.
+    fn source_size(&self, name: &str) -> Option<(i32, i32)> {
+        let output = self.output(name).map(|output| output.mode);
+        output.or_else(|| {
+            self.setup
+                .windows
+                .iter()
+                .find(|window| window.identifier == name)
+                .map(|window| window.size)
+        })
+    }
+
+    /// The live sessions of source `name`.
+    fn sessions_of<'a>(&'a mut self, name: &'a str) -> impl Iterator<Item = &'a mut CaptureSession> + 'a {
+        self.sessions
+            .iter_mut()
+            .filter(move |session| session.source == name && !session.stopped)
+    }
+
+    /// Paints `rect` of source `name` in `color` (`0xRRGGBB`). Its sessions' next frames report
+    /// the change, and a frame that waited for one is answered.
+    pub fn paint(&mut self, name: &str, rect: [i32; 4], color: u32) {
+        let answer = self.answer_captures;
+        for session in self.sessions_of(name) {
+            let (width, height) = session.size;
+            let [x, y, rect_width, rect_height] = rect;
+            for row in y.max(0)..(y + rect_height).min(height) {
+                for column in x.max(0)..(x + rect_width).min(width) {
+                    session.image[(row * width + column) as usize] = color;
+                }
+            }
+            session.damage.push(rect);
+            if answer {
+                session.ready();
+            }
+        }
+    }
+
+    /// Answers the pending frame of source `name`, changed or not.
+    pub fn deliver(&mut self, name: &str) {
+        for session in self.sessions_of(name) {
+            session.ready();
+        }
+    }
+
+    /// Fails the pending frame of source `name`.
+    pub fn fail_frame(&mut self, name: &str, reason: FailureReason) {
+        for session in self.sessions_of(name) {
+            if let Some(frame) = session.frame.as_mut().filter(|frame| frame.pending()) {
+                frame.fail(reason);
+            }
+        }
+    }
+
+    /// Stops the sessions of source `name`, as when it goes away: `stopped`, and a pending
+    /// frame fails with `stopped`.
+    pub fn stop_capture(&mut self, name: &str) {
+        for session in self.sessions_of(name) {
+            session.resource.stopped();
+            session.stopped = true;
+            if let Some(frame) = session.frame.as_mut().filter(|frame| frame.pending()) {
+                frame.fail(FailureReason::Stopped);
+            }
+        }
+    }
+
+    /// Resizes source `name`: its sessions get new constraints, a new image and full damage,
+    /// and a pending frame whose buffer no longer fits fails with `buffer_constraints`, after
+    /// the constraints, as Skarn does it.
+    pub fn resize_source(&mut self, name: &str, size: (i32, i32)) {
+        for output in self.setup.outputs.iter_mut().filter(|output| output.name == name) {
+            output.mode = size;
+        }
+        for window in self.setup.windows.iter_mut().filter(|window| window.identifier == name) {
+            window.size = size;
+        }
+        for session in self.sessions_of(name) {
+            session.size = size;
+            session.image = pattern(size);
+            session.damage = vec![[0, 0, size.0, size.1]];
+            session.send_constraints();
+            if session.frame.as_ref().is_some_and(CaptureFrame::pending) && !session.buffer_fits() {
+                session.frame.as_mut().unwrap().fail(FailureReason::BufferConstraints);
+            }
+        }
+    }
+
+    /// Sends the constraints of source `name`'s sessions again, unchanged.
+    pub fn send_constraints(&mut self, name: &str) {
+        for session in self.sessions_of(name) {
+            session.send_constraints();
+        }
+    }
+
+    /// What source `name` shows, as its newest session sees it.
+    pub fn image(&self, name: &str) -> Vec<u32> {
+        let session = self.sessions.iter().rev().find(|session| session.source == name);
+        session.expect("a capture session of the source").image.clone()
+    }
+
+    /// `capture` of the frame of session `id`: fails at once on a stopped session or with a
+    /// buffer that does not fit, else it is answered at once for a session's first frame or a
+    /// changed source.
+    fn capture(&mut self, id: u64) {
+        let answer = self.answer_captures;
+        let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) else {
+            return;
+        };
+        let stopped = session.stopped;
+        let fits = session.buffer_fits();
+        let Some(frame) = session.frame.as_mut() else {
+            return;
+        };
+        let Some(buffer) = &frame.buffer else {
+            frame.resource.post_error(
+                ext_image_copy_capture_frame_v1::Error::NoBuffer,
+                "capture without a buffer",
+            );
+            return;
+        };
+        frame.captured = true;
+        let data = buffer.data::<BufferData>();
+        let described = data.map_or("a foreign buffer".into(), |data| {
+            format!("{}x{} {}", data.size.0, data.size.1, format_name(data.format))
+        });
+        let damage: Vec<String> = frame.damage.iter().copied().map(rect_name).collect();
+        let damage = if damage.is_empty() {
+            "none".into()
+        } else {
+            damage.join("; ")
+        };
+        let line = format!("capture {} into {described}, damage {damage}", session.source);
+        if stopped {
+            frame.fail(FailureReason::Stopped);
+        } else if !fits {
+            frame.fail(FailureReason::BufferConstraints);
+        } else if answer && (session.delivered == 0 || !session.damage.is_empty()) {
+            session.ready();
+        }
+        self.log(line);
+    }
+}
+
+impl Dispatch<ExtOutputImageCaptureSourceManagerV1, ()> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        _manager: &ExtOutputImageCaptureSourceManagerV1,
+        request: ext_output_image_capture_source_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        use ext_output_image_capture_source_manager_v1::Request;
+        match request {
+            Request::CreateSource { source, output } => {
+                let name = output.data::<String>().cloned().unwrap_or_default();
+                state.log(format!("create_source output {name}"));
+                data_init.init(source, name);
+            }
+            Request::Destroy => state.log("ext_output_image_capture_source_manager_v1.destroy".into()),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtForeignToplevelImageCaptureSourceManagerV1, ()> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        _manager: &ExtForeignToplevelImageCaptureSourceManagerV1,
+        request: ext_foreign_toplevel_image_capture_source_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        use ext_foreign_toplevel_image_capture_source_manager_v1::Request;
+        match request {
+            Request::CreateSource {
+                source,
+                toplevel_handle,
+            } => {
+                let identifier = toplevel_handle.data::<String>().cloned().unwrap_or_default();
+                state.log(format!("create_source toplevel {identifier}"));
+                data_init.init(source, identifier);
+            }
+            Request::Destroy => state.log("ext_foreign_toplevel_image_capture_source_manager_v1.destroy".into()),
+            _ => {}
+        }
+    }
+}
+
+/// The data is what the source captures: the output's name or the window's identifier.
+impl Dispatch<ExtImageCaptureSourceV1, String> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        _source: &ExtImageCaptureSourceV1,
+        request: ext_image_capture_source_v1::Request,
+        name: &String,
+        _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, Skarn>,
     ) {
-        panic!("the fake Skarn does not implement {request:?}");
+        if let ext_image_capture_source_v1::Request::Destroy = request {
+            state.log(format!("ext_image_capture_source_v1.destroy {name}"));
+        }
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        _manager: &ExtImageCopyCaptureManagerV1,
+        request: ext_image_copy_capture_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        use ext_image_copy_capture_manager_v1::{Options, Request};
+        match request {
+            Request::CreateSession {
+                session,
+                source,
+                options,
+            } => {
+                let name = source.data::<String>().cloned().unwrap_or_default();
+                let paint_cursors = matches!(options, WEnum::Value(options) if options.contains(Options::PaintCursors));
+                state.last_session += 1;
+                let id = state.last_session;
+                let resource = data_init.init(session, id);
+                let flag = if paint_cursors { " paint_cursors" } else { "" };
+                state.log(format!("create_session {name}{flag}"));
+                let size = state.source_size(&name);
+                let mut session = CaptureSession {
+                    id,
+                    resource,
+                    source: name,
+                    size: size.unwrap_or((1, 1)),
+                    stopped: false,
+                    delivered: 0,
+                    image: pattern(size.unwrap_or((1, 1))),
+                    damage: Vec::new(),
+                    frame: None,
+                };
+                if size.is_none() {
+                    // A source that is gone gives a session that is stopped at once.
+                    session.resource.stopped();
+                    session.stopped = true;
+                } else if !state.withhold_constraints {
+                    session.send_constraints();
+                }
+                state.sessions.push(session);
+            }
+            Request::Destroy => state.log("ext_image_copy_capture_manager_v1.destroy".into()),
+            request => panic!("the fake Skarn does not implement {request:?}"),
+        }
+    }
+}
+
+/// The data is the session's id.
+impl Dispatch<ExtImageCopyCaptureSessionV1, u64> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        _session: &ExtImageCopyCaptureSessionV1,
+        request: ext_image_copy_capture_session_v1::Request,
+        id: &u64,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        use ext_image_copy_capture_session_v1::Request;
+        match request {
+            Request::CreateFrame { frame } => {
+                let resource = data_init.init(frame, *id);
+                let Some(session) = state.sessions.iter_mut().find(|session| session.id == *id) else {
+                    return;
+                };
+                if session.frame.is_some() {
+                    session.resource.post_error(
+                        ext_image_copy_capture_session_v1::Error::DuplicateFrame,
+                        "the session has a frame already",
+                    );
+                    return;
+                }
+                session.frame = Some(CaptureFrame {
+                    resource,
+                    buffer: None,
+                    damage: Vec::new(),
+                    captured: false,
+                    done: false,
+                });
+            }
+            Request::Destroy => {
+                if let Some(index) = state.sessions.iter().position(|session| session.id == *id) {
+                    let session = state.sessions.remove(index);
+                    state.log(format!("ext_image_copy_capture_session_v1.destroy {}", session.source));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The data is the session's id.
+impl Dispatch<ExtImageCopyCaptureFrameV1, u64> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        resource: &ExtImageCopyCaptureFrameV1,
+        request: ext_image_copy_capture_frame_v1::Request,
+        id: &u64,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        use ext_image_copy_capture_frame_v1::Request;
+        let session = state.sessions.iter_mut().find(|session| session.id == *id);
+        let frame = session.and_then(|session| {
+            let is_this = session.frame.as_ref().is_some_and(|frame| frame.resource == *resource);
+            if is_this && matches!(request, Request::Destroy) {
+                session.frame = None;
+            }
+            session.frame.as_mut().filter(|_| is_this)
+        });
+        match request {
+            Request::Destroy => state.log("ext_image_copy_capture_frame_v1.destroy".into()),
+            Request::AttachBuffer { buffer } => {
+                if let Some(frame) = frame {
+                    frame.buffer = Some(buffer);
+                }
+            }
+            Request::DamageBuffer { x, y, width, height } => {
+                if let Some(frame) = frame {
+                    frame.damage.push([x, y, width, height]);
+                }
+            }
+            Request::Capture => state.capture(*id),
+            _ => {}
+        }
+    }
+}
+
+/// The data is the pool's memory.
+impl Dispatch<WlShmPool, Arc<File>> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        _pool: &WlShmPool,
+        request: wl_shm_pool::Request,
+        pool: &Arc<File>,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        match request {
+            wl_shm_pool::Request::CreateBuffer {
+                id,
+                offset,
+                width,
+                height,
+                stride,
+                format,
+            } => {
+                state.log(format!(
+                    "create_buffer {width}x{height} stride {stride} {}",
+                    format_name(format)
+                ));
+                data_init.init(
+                    id,
+                    BufferData {
+                        pool: pool.clone(),
+                        offset,
+                        size: (width, height),
+                        stride,
+                        format,
+                    },
+                );
+            }
+            wl_shm_pool::Request::Destroy => {}
+            request => panic!("the fake Skarn does not implement {request:?}"),
+        }
+    }
+}
+
+impl Dispatch<WlBuffer, BufferData> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        _buffer: &WlBuffer,
+        request: wl_buffer::Request,
+        data: &BufferData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        if let wl_buffer::Request::Destroy = request {
+            state.log(format!("wl_buffer.destroy {}x{}", data.size.0, data.size.1));
+        }
     }
 }
 

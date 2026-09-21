@@ -17,8 +17,8 @@ use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 use wayland_client::{ConnectError, Connection};
 use xdg_desktop_portal_skarn::media::api::MediaEvent;
-use xdg_desktop_portal_skarn::media::{self, Ended, Media, api};
-use xdg_desktop_portal_skarn::{Exit, cli, dbus, env_flag, logging, paths, session_env};
+use xdg_desktop_portal_skarn::media::{self, Ended, api};
+use xdg_desktop_portal_skarn::{Exit, cli, dbus, debug, env_flag, logging, paths, session_env};
 
 /// How long the exit waits for the media thread to let go of its streams and objects.
 const MEDIA_PATIENCE: Duration = Duration::from_secs(1);
@@ -170,23 +170,6 @@ fn serve(connection: Connection, via: &str, options: cli::ServeOptions) -> Exit 
     exit
 }
 
-/// `debug model`: what the media thread sees of Skarn, printed after the startup roundtrips.
-/// It runs on this thread; no media thread, loop or D-Bus is involved.
-fn debug_model(connection: Connection) -> Exit {
-    // The environment batch goes nowhere: nobody applies it here.
-    let (_media, _unread, media_end) = api::channels();
-    match Media::connect(connection, media_end.events) {
-        Ok(media) => {
-            print!("{}", media.state());
-            Exit::Normal
-        }
-        Err(err) => {
-            tracing::error!("debug model: {err}");
-            Exit::Fatal
-        }
-    }
-}
-
 /// Everything after the command line: connect, start logging, work.
 fn run(command: cli::Command) -> Exit {
     let (connection, via) = match connect(command.needs_skarn()) {
@@ -221,12 +204,8 @@ fn run(command: cli::Command) -> Exit {
     // flushed after the last record.
     match command {
         cli::Command::Serve(options) => serve(connection, via, options),
-        cli::Command::Debug(cli::DebugTool::Model) => debug_model(connection),
-        cli::Command::Debug(tool) => {
-            // The capture engine and the streams these tools drive do not exist yet.
-            tracing::error!("debug {} is not available in this version", tool.name());
-            Exit::Fatal
-        }
+        // On this thread; no media thread, loop or D-Bus is involved.
+        cli::Command::Debug(tool) => debug::run(connection, tool),
         // Answered in `main` without connecting.
         cli::Command::Help | cli::Command::Version => Exit::Normal,
     }

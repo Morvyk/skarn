@@ -44,6 +44,9 @@ calloop-wayland-source = "0.4"
 # PipeWire, whose loop runs inside the media thread's. `DONT_FIXATE` (dma-buf modifier
 # negotiation) needs 0.3.33's API; 0.3.49 is what the design verified.
 pipewire = { version = "0.10.1", features = ["v0_3_49"] }
+# The capture engine's shm buffers (memfds), CLOCK_MONOTONIC for frame timestamps, and the poll
+# of the debug tools' loop. The version Skarn uses.
+rustix = { version = "1", features = ["event", "fs", "time"] }
 
 [dev-dependencies]
 tempfile = "3"
