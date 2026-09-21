@@ -446,6 +446,17 @@ impl VulkanRenderer {
         self.formats.render_formats.clone()
     }
 
+    /// The longest side of an image this renderer renders into, offscreen texture or imported
+    /// dma-buf: the device's image and framebuffer limits (window captures stay within it).
+    pub fn max_target_side(&self) -> i32 {
+        let limits = &self.device.limits;
+        let side = limits
+            .max_image_dimension2_d
+            .min(limits.max_framebuffer_width)
+            .min(limits.max_framebuffer_height);
+        i32::try_from(side).unwrap_or(i32::MAX)
+    }
+
     /// Sets how the render targets of the following frames are encoded (SDR sRGB passthrough
     /// or PQ/BT.2020) and how SDR sources are mapped into them. Applies to every `render()`
     /// until changed; the backend sets it before each `render_frame`. The default is
