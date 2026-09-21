@@ -12,7 +12,7 @@
 use std::{borrow::Cow, collections::HashMap, error::Error, time::Duration};
 
 use crate::capture::CaptureState;
-use crate::client::{client_role, may_create_security_contexts, ClientRole, ClientState};
+use crate::client::{client_role, may_create_security_contexts, ClientRole, ClientState, RetryingListener};
 use crate::color::{
     protocol::{ColorManagementHandler, ColorManagementState},
     OutputColorState,
@@ -397,8 +397,11 @@ impl Skarn {
 
         let socket = ListeningSocketSource::new_auto()?;
         let socket_name = socket.socket_name().to_string_lossy().into_owned();
+        // An `accept` error (Skarn out of file descriptors, …) must not end the main loop.
         handle
-            .insert_source(socket, |stream, _, state| state.accept_client(stream, ClientRole::Regular))
+            .insert_source(RetryingListener::new(socket), |stream, _, state| {
+                state.accept_client(stream, ClientRole::Regular)
+            })
             .map_err(|err| err.error)?;
         handle
             .insert_source(Generic::new(display, Interest::READ, Mode::Level), |_, display, state| {
