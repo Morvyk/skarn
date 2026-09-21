@@ -2,3 +2,4 @@
 //! file probes, so it is tested without a window (04 §7.1).
 
 pub mod filter;
+pub mod path;

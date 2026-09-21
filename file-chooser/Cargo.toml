@@ -22,7 +22,7 @@ required-features = ["ui"]
 [features]
 default = ["ui"]
 # The dialog: everything only the binary uses.
-ui = ["dep:iced", "dep:glob", "dep:tracing", "dep:tracing-subscriber"]
+ui = ["dep:iced", "dep:glob", "dep:tracing", "dep:tracing-subscriber", "dep:dirs", "dep:roxmltree"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -41,5 +41,9 @@ iced = { version = "0.14", optional = true, default-features = false, features =
 ] }
 # Glob patterns: the MIME database's complex globs and the applications' file filters.
 glob = { version = "0.3", optional = true }
+# The sidebar's places: the home and user directories (user-dirs.dirs) and KDE's
+# user-places.xbel.
+dirs = { version = "6", optional = true }
+roxmltree = { version = "0.21", optional = true }
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter"] }

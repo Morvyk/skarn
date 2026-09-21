@@ -38,6 +38,8 @@ use tracing_subscriber::EnvFilter;
 mod mime;
 #[cfg_attr(not(test), allow(dead_code))]
 mod model;
+#[cfg_attr(not(test), allow(dead_code))]
+mod places;
 
 /// The log filter used when `SKARN_FILE_CHOOSER_LOG` is unset.
 const DEFAULT_LOG_FILTER: &str = "warn,skarn_file_chooser=info";

@@ -1,0 +1,202 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE xbel>
+<!-- KDE's places for a user whose home is /home/u, as Dolphin writes them, with an entry of
+     every kind the file chooser drops or keeps. src/places.rs reads it in its tests. -->
+<xbel xmlns:bookmark="http://www.freedesktop.org/standards/desktop-bookmarks" xmlns:kdepriv="http://www.kde.org/kdepriv" xmlns:mime="http://www.freedesktop.org/standards/shared-mime-info">
+ <info>
+  <metadata owner="http://www.kde.org">
+   <kde_places_version>4</kde_places_version>
+   <GroupState-Places-IsHidden>false</GroupState-Places-IsHidden>
+   <GroupState-Remote-IsHidden>false</GroupState-Remote-IsHidden>
+   <GroupState-Devices-IsHidden>false</GroupState-Devices-IsHidden>
+   <withBaloo>true</withBaloo>
+  </metadata>
+ </info>
+ <!-- KDE's system places: the same folders as the file chooser's Places section. -->
+ <bookmark href="file:///home/u">
+  <title>Home</title>
+  <info>
+   <metadata owner="http://freedesktop.org">
+    <bookmark:icon name="user-home"/>
+   </metadata>
+   <metadata owner="http://www.kde.org">
+    <ID>1700000000/0</ID>
+    <isSystemItem>true</isSystemItem>
+   </metadata>
+  </info>
+ </bookmark>
+ <bookmark href="file:///home/u/Desktop">
+  <title>Desktop</title>
+  <info>
+   <metadata owner="http://freedesktop.org">
+    <bookmark:icon name="user-desktop"/>
+   </metadata>
+   <metadata owner="http://www.kde.org">
+    <ID>1700000000/1</ID>
+    <isSystemItem>true</isSystemItem>
+   </metadata>
+  </info>
+ </bookmark>
+ <bookmark href="file:///mnt/data/Documents/">
+  <title>Documents</title>
+  <info>
+   <metadata owner="http://freedesktop.org">
+    <bookmark:icon name="folder-documents"/>
+   </metadata>
+   <metadata owner="http://www.kde.org">
+    <ID>1700000000/2</ID>
+    <isSystemItem>true</isSystemItem>
+   </metadata>
+  </info>
+ </bookmark>
+ <!-- Places that are no local folders. -->
+ <bookmark href="remote:/">
+  <title>Network</title>
+  <info>
+   <metadata owner="http://freedesktop.org">
+    <bookmark:icon name="folder-network"/>
+   </metadata>
+   <metadata owner="http://www.kde.org">
+    <ID>1700000000/3</ID>
+    <isSystemItem>true</isSystemItem>
+   </metadata>
+  </info>
+ </bookmark>
+ <bookmark href="trash:/">
+  <title>Trash</title>
+  <info>
+   <metadata owner="http://freedesktop.org">
+    <bookmark:icon name="user-trash"/>
+   </metadata>
+   <metadata owner="http://www.kde.org">
+    <ID>1700000000/4</ID>
+    <isSystemItem>true</isSystemItem>
+   </metadata>
+  </info>
+ </bookmark>
+ <bookmark href="recentlyused:/files">
+  <title>Recent Files</title>
+  <info>
+   <metadata owner="http://freedesktop.org">
+    <bookmark:icon name="document-open-recent"/>
+   </metadata>
+   <metadata owner="http://www.kde.org">
+    <ID>1700000000/5</ID>
+    <isSystemItem>true</isSystemItem>
+   </metadata>
+  </info>
+ </bookmark>
+ <!-- The user's own places. -->
+ <bookmark href="file:///mnt/data/My%20Projects">
+  <title>
+   Projects
+  </title>
+  <info>
+   <metadata owner="http://freedesktop.org">
+    <bookmark:icon name="folder-development"/>
+   </metadata>
+   <metadata owner="http://www.kde.org">
+    <ID>1700000100/0</ID>
+   </metadata>
+  </info>
+ </bookmark>
+ <bookmark href="file:///srv/hidden">
+  <title>Hidden</title>
+  <info>
+   <metadata owner="http://www.kde.org">
+    <ID>1700000100/1</ID>
+    <IsHidden>true</IsHidden>
+   </metadata>
+  </info>
+ </bookmark>
+ <bookmark href="file:///srv/shown">
+  <title>Shown</title>
+  <info>
+   <metadata owner="http://www.kde.org">
+    <ID>1700000100/2</ID>
+    <IsHidden>false</IsHidden>
+    <OnlyInApp/>
+   </metadata>
+  </info>
+ </bookmark>
+ <bookmark href="file:///srv/dolphin-only">
+  <title>Dolphin only</title>
+  <info>
+   <metadata owner="http://www.kde.org">
+    <ID>1700000100/3</ID>
+    <OnlyInApp>dolphin</OnlyInApp>
+   </metadata>
+  </info>
+ </bookmark>
+ <bookmark href="file:///srv/chooser-only">
+  <title>Chooser only</title>
+  <info>
+   <metadata owner="http://www.kde.org">
+    <ID>1700000100/4</ID>
+    <OnlyInApp>skarn-file-chooser</OnlyInApp>
+   </metadata>
+  </info>
+ </bookmark>
+ <!-- Only KDE's metadata counts: this IsHidden is someone else's. -->
+ <bookmark href="file:///srv/other-owner">
+  <title>Other owner</title>
+  <info>
+   <metadata owner="http://freedesktop.org">
+    <IsHidden>true</IsHidden>
+   </metadata>
+  </info>
+ </bookmark>
+ <bookmark href="sftp://server/home/u">
+  <title>Server</title>
+  <info>
+   <metadata owner="http://www.kde.org">
+    <ID>1700000100/5</ID>
+   </metadata>
+  </info>
+ </bookmark>
+ <bookmark href="file://server/share">
+  <title>Another host</title>
+ </bookmark>
+ <!-- A device as older KDE versions stored it: no URL, a UDI. -->
+ <bookmark href="">
+  <title>USB stick</title>
+  <info>
+   <metadata owner="http://www.kde.org">
+    <UDI>/org/freedesktop/UDisks2/block_devices/sdb1</UDI>
+   </metadata>
+  </info>
+ </bookmark>
+ <!-- The same folder as a GTK bookmark in src/places.rs's tests. -->
+ <bookmark href="file:///srv/music">
+  <title>Tunes</title>
+ </bookmark>
+ <bookmark href="file:///srv/untitled">
+  <title/>
+ </bookmark>
+ <folder>
+  <title>A folder</title>
+  <bookmark href="file:///srv/nested">
+   <title>Nested</title>
+  </bookmark>
+ </folder>
+ <bookmark href="file:///srv/r%26d">
+  <title>R&amp;D</title>
+ </bookmark>
+ <bookmark href="file:///">
+  <title>Root</title>
+  <info>
+   <metadata owner="http://freedesktop.org">
+    <bookmark:icon name="folder-root"/>
+   </metadata>
+  </info>
+ </bookmark>
+ <!-- Devices as current KDE versions store them. -->
+ <separator>
+  <info>
+   <metadata owner="http://www.kde.org">
+    <UDI>/org/freedesktop/UDisks2/block_devices/sda</UDI>
+    <isSystemItem>true</isSystemItem>
+   </metadata>
+  </info>
+ </separator>
+</xbel>
