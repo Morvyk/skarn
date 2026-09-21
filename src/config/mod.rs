@@ -33,6 +33,7 @@ use smithay::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
+    capture::policy::CapturePolicy,
     color::{ColorMode, SdrTransfer},
     state::Skarn,
 };
@@ -50,6 +51,28 @@ pub struct Config {
     pub decorations: crate::decor::DecorationsConfig,
     /// Pointer behaviour.
     pub input: InputConfig,
+    /// Screen capture and sharing.
+    pub capture: CaptureConfig,
+}
+
+/// `[capture]`: who may capture the screen directly, and whether sharing is shown.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CaptureConfig {
+    /// Which clients may use the capture protocols without the portal and its picker
+    /// (see [`crate::capture::policy`]).
+    pub clients: CapturePolicy,
+    /// Show an indicator on every output while an application captures the screen.
+    pub indicator: bool,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        CaptureConfig {
+            clients: CapturePolicy::Unsandboxed,
+            indicator: true,
+        }
+    }
 }
 
 /// `[input]`: how libinput treats pointing devices.
@@ -753,6 +776,37 @@ mod tests {
         assert_eq!(parse("[input]\naccel_profile = \"linear\"\n").unwrap().input.accel_profile, PointerAccel::Flat);
         assert!(parse("[input]\naccel_profile = \"turbo\"\n").is_err());
         assert!(parse("[input]\nspeed = 1\n").is_err(), "unknown keys are rejected");
+    }
+
+    #[test]
+    fn capture_table_parses_and_defaults_to_direct_capture_with_an_indicator() {
+        // Without [capture], unsandboxed tools capture directly and sharing is shown.
+        let default = Config::default().capture;
+        assert_eq!(default.clients, CapturePolicy::Unsandboxed);
+        assert!(default.indicator);
+        assert_eq!(parse("").unwrap().capture, default);
+        assert_eq!(parse("[capture]\n").unwrap().capture, default);
+
+        let config = parse("[capture]\nclients = \"portal\"\nindicator = false\n").unwrap();
+        assert_eq!(config.capture.clients, CapturePolicy::Portal);
+        assert!(!config.capture.indicator);
+        assert_eq!(
+            parse("[capture]\nclients = \"unsandboxed\"\n").unwrap().capture.clients,
+            CapturePolicy::Unsandboxed
+        );
+
+        assert!(parse("[capture]\nclients = \"everyone\"\n").is_err());
+        assert!(parse("[capture]\nclients = \"Portal\"\n").is_err(), "spellings are lower-case");
+        assert!(parse("[capture]\nindicator = \"yes\"\n").is_err());
+        assert!(parse("[capture]\npolicy = \"portal\"\n").is_err(), "unknown keys are rejected");
+    }
+
+    #[test]
+    fn the_example_config_parses() {
+        let config = parse(include_str!("../../config.example.toml")).unwrap();
+        assert_eq!(config.capture, CaptureConfig::default());
+        assert_eq!(config.general, GeneralConfig::default());
+        assert_eq!(config.input, InputConfig::default());
     }
 
     #[test]

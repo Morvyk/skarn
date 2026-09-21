@@ -1,0 +1,322 @@
+//! Who is at the other end of a Wayland connection.
+//!
+//! Every client Skarn inserts carries a [`ClientState`] whose [`ClientRole`] is chosen by the
+//! code that accepted the connection and never changes afterwards; nothing a client sends can
+//! raise it. The privileged protocols and the capture policy ([`crate::capture::policy`]) decide
+//! from the role alone:
+//!
+//! * [`ClientRole::Regular`]: connected to the listening socket (`WAYLAND_DISPLAY`).
+//! * [`ClientRole::Portal`]: xdg-desktop-portal-skarn, which Skarn spawns itself and hands one
+//!   end of a socket pair (`WAYLAND_SOCKET`). There is no second listening socket and no pid
+//!   check: the socket pair is the privilege.
+//! * [`ClientRole::PortalDialog`]: a socket the portal passes in for a dialog it runs (the file
+//!   chooser). Unprivileged: it may list windows like a regular client but never capture, and
+//!   its windows are parented to the application that asked for the dialog.
+//! * [`ClientRole::Sandboxed`]: connected through a `wp_security_context_v1` listener.
+//!
+//! XWayland is the one client without a role: Smithay inserts it with its own
+//! `XWaylandClientData`, and every check treats a missing role as the least privileged.
+//!
+//! # wp_security_context_v1
+//!
+//! A sandbox engine (Flatpak) cannot rely on Skarn telling its applications apart from native
+//! ones by their socket: they would all connect to `WAYLAND_DISPLAY`. Instead the engine, a
+//! regular client itself, creates a listening socket, attaches the sandbox's name and the
+//! application id to it through the protocol and mounts it into the sandbox as the
+//! application's display. Skarn accepts connections on that socket for as long as the engine
+//! keeps the context's close fd open, and every client that connects through it is
+//! [`ClientRole::Sandboxed`]. The manager global is only shown to regular clients and the
+//! portal: a sandboxed client must not be able to hand itself (or anyone) a fresh context, and
+//! dialog clients and XWayland have no use for one.
+
+use std::{fmt, os::unix::net::UnixStream, sync::Arc};
+
+use smithay::reexports::calloop::ping::Ping;
+use smithay::reexports::wayland_server::{
+    backend::{ClientData, ClientId, DisconnectReason},
+    Client,
+};
+use smithay::wayland::compositor::CompositorClientState;
+use smithay::wayland::security_context::{SecurityContext, SecurityContextHandler, SecurityContextListenerSource};
+use tracing::{debug, error, info, warn};
+
+use crate::state::Skarn;
+
+/// Id of a dialog link created by `skarn_portal_manager_v1.create_dialog_client`.
+pub type DialogId = u64;
+
+/// Who is at the other end of a Wayland connection. Set only by Skarn when it inserts the client.
+#[derive(Debug, Clone, Default)]
+pub enum ClientRole {
+    /// Connected to the listening socket (`WAYLAND_DISPLAY`).
+    #[default]
+    Regular,
+    /// xdg-desktop-portal-skarn, inserted by the supervisor over a socketpair (`WAYLAND_SOCKET`).
+    // Inserted by the portal supervisor, which does not exist yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Portal,
+    /// A socket handed in by `create_dialog_client` (the file chooser). Unprivileged.
+    // Inserted by the portal protocol, which does not exist yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    PortalDialog { dialog: DialogId },
+    /// Connected through a `wp_security_context_v1` listener (Flatpak, …).
+    Sandboxed(SecurityContext),
+}
+
+/// The kind of role, for the log (`role=sandboxed`). The sandbox's own names are logged as
+/// separate fields where a client connects, so they are quoted like any client-chosen string.
+impl fmt::Display for ClientRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ClientRole::Regular => "regular",
+            ClientRole::Portal => "portal",
+            ClientRole::PortalDialog { .. } => "portal-dialog",
+            ClientRole::Sandboxed(_) => "sandboxed",
+        })
+    }
+}
+
+/// Per-client data of every client Skarn inserts (XWayland keeps `XWaylandClientData`).
+#[derive(Debug, Default)]
+pub struct ClientState {
+    /// Compositor (transaction/blocker) state of this client.
+    pub compositor_state: CompositorClientState,
+    /// Who is at the other end of the connection (privileged protocols and the capture policy
+    /// check this).
+    pub role: ClientRole,
+    /// Pinged from `ClientData::disconnected`; only set for the portal's client, whose
+    /// supervisor has to notice a disconnect even when the process lingers.
+    pub disconnect: Option<Ping>,
+    /// `/proc/<pid>/comm` of the peer for clients that connected to a listening socket (the
+    /// display socket or a security-context listener), `"xdg-desktop-portal-skarn"` for the
+    /// portal, `None` for dialog clients (SO_PEERCRED of the portal's socketpair names the portal).
+    pub program: Option<String>,
+}
+
+impl ClientState {
+    /// The state of a new client with `role`.
+    pub fn with_role(role: ClientRole) -> Self {
+        Self {
+            role,
+            ..Default::default()
+        }
+    }
+}
+
+impl ClientData for ClientState {
+    fn initialized(&self, client_id: ClientId) {
+        debug!(?client_id, "wayland client initialised");
+    }
+
+    /// A protocol error is logged loudly: it kills the client, and the interface and message
+    /// say which request the compositor rejected.
+    fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
+        match reason {
+            DisconnectReason::ProtocolError(err) => error!(
+                ?client_id,
+                interface = err.object_interface,
+                code = err.code,
+                object = err.object_id,
+                "wayland client killed by a protocol error: {}",
+                err.message
+            ),
+            reason => debug!(?client_id, ?reason, "wayland client disconnected"),
+        }
+        if let Some(ping) = &self.disconnect {
+            ping.ping();
+        }
+    }
+}
+
+/// The role of `client`; `None` for XWayland (its data is `XWaylandClientData`).
+pub fn client_role(client: &Client) -> Option<&ClientRole> {
+    client.get_data::<ClientState>().map(|state| &state.role)
+}
+
+/// Whether `client` is xdg-desktop-portal-skarn.
+// The portal protocol's global filter is the first caller; it does not exist yet.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn is_portal_client(client: &Client) -> bool {
+    matches!(client_role(client), Some(ClientRole::Portal))
+}
+
+/// Whether a client with `role` may see `wp_security_context_manager_v1`. Sandboxed clients
+/// must not (Smithay's filter contract: a context created from inside a sandbox would escape
+/// it), and neither dialog clients nor XWayland have any business creating sandboxes.
+pub fn may_create_security_contexts(role: Option<&ClientRole>) -> bool {
+    matches!(role, Some(ClientRole::Regular | ClientRole::Portal))
+}
+
+/// The process id at the other end of a client socket (`SO_PEERCRED`).
+pub(crate) fn peer_pid(stream: &UnixStream) -> Option<i32> {
+    use std::os::fd::AsFd;
+    rustix::net::sockopt::socket_peercred(stream.as_fd())
+        .ok()
+        .map(|cred| rustix::process::Pid::as_raw(Some(cred.pid)))
+}
+
+/// The command name of `pid` (`/proc/<pid>/comm`), for the client log lines.
+pub(crate) fn process_name(pid: i32) -> Option<String> {
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    Some(comm.trim().to_owned())
+}
+
+impl Skarn {
+    /// Inserts a client that connected to one of Skarn's listening sockets (the display socket
+    /// or a security-context listener) with `role`, and logs who it is: the program behind the
+    /// socket, so a client that misbehaves can be named, and its role, so a sandboxed
+    /// application can be told from a native one.
+    pub fn accept_client(&mut self, stream: UnixStream, role: ClientRole) {
+        let pid = peer_pid(&stream);
+        let data = Arc::new(ClientState {
+            program: pid.and_then(process_name),
+            ..ClientState::with_role(role)
+        });
+        let client = match self.display_handle.insert_client(stream, data.clone()) {
+            Ok(client) => client,
+            Err(err) => {
+                warn!(role = %data.role, "failed to add wayland client: {err}");
+                return;
+            }
+        };
+        let sandbox = match &data.role {
+            ClientRole::Sandboxed(context) => Some(context),
+            _ => None,
+        };
+        info!(
+            client = ?client.id(),
+            pid,
+            program = data.program.as_deref(),
+            role = %data.role,
+            sandbox_engine = sandbox.and_then(|context| context.sandbox_engine.as_deref()),
+            app_id = sandbox.and_then(|context| context.app_id.as_deref()),
+            "wayland client connected"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// wp_security_context_v1
+// ---------------------------------------------------------------------------------------------
+
+impl SecurityContextHandler for Skarn {
+    /// A sandbox engine committed a context: listen on its socket until the engine closes the
+    /// context's close fd (the listener source then removes itself), and insert everything that
+    /// connects as [`ClientRole::Sandboxed`] with the context's names.
+    fn context_created(&mut self, source: SecurityContextListenerSource, context: SecurityContext) {
+        info!(
+            sandbox_engine = context.sandbox_engine.as_deref(),
+            app_id = context.app_id.as_deref(),
+            instance_id = context.instance_id.as_deref(),
+            creator = ?context.creator_client_id,
+            "security context created"
+        );
+        let inserted = self.handle.insert_source(source, move |stream, _, state| {
+            state.accept_client(stream, ClientRole::Sandboxed(context.clone()));
+        });
+        if let Err(err) = inserted {
+            warn!("cannot listen on a security context socket: {}", err.error);
+        }
+    }
+}
+smithay::delegate_security_context!(Skarn);
+
+/// Client data that is not a [`ClientState`], standing in for XWayland's in tests.
+#[cfg(test)]
+pub(crate) struct ForeignClientData;
+
+#[cfg(test)]
+impl ClientData for ForeignClientData {}
+
+/// A client inserted into `display` with `data`, for tests that need a real [`Client`] to
+/// classify. The returned stream is the client's end; keep it alive with the client.
+#[cfg(test)]
+pub(crate) fn test_client<D: 'static>(
+    display: &smithay::reexports::wayland_server::Display<D>,
+    data: impl ClientData + 'static,
+) -> (Client, UnixStream) {
+    let (server, peer) = UnixStream::pair().expect("socket pair");
+    let client = display
+        .handle()
+        .insert_client(server, Arc::new(data))
+        .expect("insert test client");
+    (client, peer)
+}
+
+#[cfg(test)]
+mod tests {
+    use smithay::reexports::wayland_server::Display;
+
+    use super::*;
+
+    fn sandboxed(creator: ClientId) -> ClientRole {
+        ClientRole::Sandboxed(SecurityContext {
+            sandbox_engine: Some("org.flatpak".into()),
+            app_id: Some("org.example.App".into()),
+            instance_id: Some("1234".into()),
+            creator_client_id: creator,
+        })
+    }
+
+    #[test]
+    fn roles_are_read_back_from_the_client() {
+        let display = Display::<()>::new().unwrap();
+        let (regular, _a) = test_client(&display, ClientState::default());
+        let (portal, _b) = test_client(&display, ClientState::with_role(ClientRole::Portal));
+        let (dialog, _c) = test_client(&display, ClientState::with_role(ClientRole::PortalDialog { dialog: 7 }));
+        let (sandbox, _d) = test_client(&display, ClientState::with_role(sandboxed(regular.id())));
+        let (xwayland, _e) = test_client(&display, ForeignClientData);
+
+        assert!(matches!(client_role(&regular), Some(ClientRole::Regular)));
+        assert!(matches!(client_role(&portal), Some(ClientRole::Portal)));
+        assert!(matches!(client_role(&dialog), Some(ClientRole::PortalDialog { dialog: 7 })));
+        assert!(matches!(
+            client_role(&sandbox),
+            Some(ClientRole::Sandboxed(context)) if context.app_id.as_deref() == Some("org.example.App")
+        ));
+        assert!(client_role(&xwayland).is_none());
+
+        assert!(is_portal_client(&portal));
+        for other in [&regular, &dialog, &sandbox, &xwayland] {
+            assert!(!is_portal_client(other));
+        }
+    }
+
+    #[test]
+    fn only_regular_clients_and_the_portal_create_security_contexts() {
+        let display = Display::<()>::new().unwrap();
+        let (regular, _peer) = test_client(&display, ClientState::default());
+        assert!(may_create_security_contexts(Some(&ClientRole::Regular)));
+        assert!(may_create_security_contexts(Some(&ClientRole::Portal)));
+        // No nesting: a sandboxed client never sees the manager.
+        assert!(!may_create_security_contexts(Some(&sandboxed(regular.id()))));
+        assert!(!may_create_security_contexts(Some(&ClientRole::PortalDialog { dialog: 1 })));
+        // XWayland (no ClientState).
+        assert!(!may_create_security_contexts(None));
+    }
+
+    #[test]
+    fn roles_log_as_their_kind() {
+        let display = Display::<()>::new().unwrap();
+        let (regular, _peer) = test_client(&display, ClientState::default());
+        assert_eq!(ClientRole::Regular.to_string(), "regular");
+        assert_eq!(ClientRole::Portal.to_string(), "portal");
+        assert_eq!(ClientRole::PortalDialog { dialog: 3 }.to_string(), "portal-dialog");
+        assert_eq!(sandboxed(regular.id()).to_string(), "sandboxed");
+    }
+
+    #[test]
+    fn a_new_client_state_is_a_regular_client_without_extras() {
+        let state = ClientState::default();
+        assert!(matches!(state.role, ClientRole::Regular));
+        assert!(state.disconnect.is_none());
+        assert!(state.program.is_none());
+    }
+
+    #[test]
+    fn the_peer_of_a_socket_pair_is_this_process() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        assert_eq!(peer_pid(&ours), Some(std::process::id() as i32));
+        assert!(process_name(std::process::id() as i32).is_some_and(|name| !name.is_empty()));
+    }
+}

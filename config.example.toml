@@ -246,3 +246,24 @@ close_hover = "#e0443e"
 # Border colour of the focused window and of the others.
 active_border = "#4c5a78"
 inactive_border = "#26262c"
+
+
+# ---------------------------------------------------------------------------
+# [capture]: screen capture and sharing. Screenshot and recording tools use the
+# capture protocols (ext-image-copy-capture-v1); applications that go through
+# xdg-desktop-portal (browsers, OBS, Flatpak apps) are asked which output or window
+# to share by the portal's picker instead.
+# ---------------------------------------------------------------------------
+[capture]
+
+# Who may use the capture protocols directly, without the portal and its picker:
+#   "unsandboxed"  every client that did not connect through a sandbox's security
+#                  context: grim, wl-screenrec, OBS's wlrobs, ...;
+#   "portal"       only xdg-desktop-portal-skarn, so every capture asks first.
+# Sandboxed applications (Flatpak) and X11 applications never see these protocols;
+# the portal always does.
+clients = "unsandboxed"
+
+# Show a small "screen is being shared" indicator on every output while an
+# application captures the screen. It never appears in the capture itself.
+indicator = true

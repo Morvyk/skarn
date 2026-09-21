@@ -7,6 +7,8 @@
 //! Exit the compositor with Super+Shift+E (or the `exit` binding in the config).
 
 mod backend;
+mod capture;
+mod client;
 mod color;
 mod config;
 mod cursor;
@@ -266,6 +268,11 @@ fn main() -> ExitCode {
                         "  input: accel_profile={} accel_speed={}",
                         cfg.input.accel_profile.as_str(),
                         cfg.input.speed()
+                    );
+                    eprintln!(
+                        "  capture: clients={} indicator={}",
+                        cfg.capture.clients.as_str(),
+                        cfg.capture.indicator
                     );
                     let deco = &cfg.decorations;
                     eprintln!(
