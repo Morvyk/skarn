@@ -19,22 +19,31 @@
 //! Work that does not belong to one output's repaint runs in [`Skarn::capture_refresh`], once
 //! per main-loop turn after the space and the focus were refreshed. Today that is syncing the
 //! toplevel list, keeping the constraints of every capturing session in step with its source
-//! (which stops the sessions of a source that went away), and telling
-//! [`Skarn::on_capture_sessions_changed`] when the set of sessions changed; window and workspace
-//! captures, cursor sessions and thumbnails join it later. Event sites only mark what changed,
-//! so a burst of events costs one pass, and a pass with nothing to do (a clean list, no session
-//! capturing) returns at once.
+//! (which stops the sessions of a source that went away), dropping what the renderer kept for
+//! sessions that ended, and telling [`Skarn::on_capture_sessions_changed`] when the set of
+//! sessions changed; window and workspace captures, cursor sessions and thumbnails join it
+//! later. Event sites only mark what changed, so a burst of events costs one pass, and a pass
+//! with nothing to do (a clean list, no session capturing) returns at once.
 //!
 //! # Rendering
 //!
-//! Nothing renders captures yet: a captured frame fails as a runtime error (`failed(unknown)`),
-//! which the client may retry. The renderer will answer frames through the API of [`session`]
+//! Captures are drawn, never copied from what the display scanned out, and are always 8-bit
+//! sRGB, upright, at the source's native resolution ([`scene`]). An output is captured in its
+//! own repaint, right after its frame was queued ([`Skarn::capture_after_output_render`]): a
+//! pending frame of a session on that output is drawn when the output shows something the
+//! session has not delivered yet ([`pipeline`]), straight into the client's dma-buf or through
+//! a staging texture read back into its shm buffer, and is `ready` once the GPU is done with it
+//! ([`render`]). The renderer answers frames through the API of [`session`]
 //! ([`CaptureState::pending_frame`], [`CaptureState::frame_ready`],
-//! [`CaptureState::frame_failed`]).
+//! [`CaptureState::frame_failed`]). Windows and the workspace are not captured yet: their frames
+//! fail as a runtime error (`failed(unknown)`), which the client may retry.
 
 pub mod geometry;
+pub mod pipeline;
 pub mod policy;
 pub mod protocol;
+pub mod render;
+pub mod scene;
 pub mod session;
 pub mod source;
 pub mod toplevels;
@@ -94,6 +103,11 @@ pub struct CaptureState {
     /// Where captures may be dma-bufs and in which layouts: the renderer's device and render
     /// formats. `None` offers shm only.
     render_device: Option<Arc<DmabufConstraints>>,
+    /// What the capture renderer keeps per session between frames: its damage tracking and,
+    /// for shm buffers, a staging texture.
+    renders: HashMap<SessionId, render::SessionRender>,
+    /// Captures the GPU is still drawing.
+    in_flight: HashMap<render::InFlightId, render::InFlight>,
 }
 
 impl CaptureState {
@@ -112,6 +126,8 @@ impl CaptureState {
             last_id: 0,
             sessions_changed: false,
             render_device: None,
+            renders: HashMap::new(),
+            in_flight: HashMap::new(),
         }
     }
 
@@ -158,6 +174,34 @@ impl CaptureState {
         self.render_device = DmabufConstraints::new(node.dev_id(), formats).map(Arc::new);
     }
 
+    /// `output` is about to go away: the sessions capturing it stop (their pending frames fail
+    /// with `stopped`) and what the renderer kept for them goes. A frame the GPU is still
+    /// drawing for one of them finishes without being delivered.
+    pub fn output_removed(&mut self, output: &Output) {
+        for session in self.output_sessions(output) {
+            self.stop_session(session);
+            self.renders.remove(&session);
+        }
+    }
+
+    /// The image sessions that capture `output`.
+    fn output_sessions(&self, output: &Output) -> Vec<SessionId> {
+        self.sessions
+            .values()
+            .filter(|session| session.is_live())
+            .filter(|session| matches!(&session.source, CaptureSource::Output(source) if source == output))
+            .map(|session| session.id)
+            .collect()
+    }
+
+    /// Drops what the renderer kept for sessions that stopped or were destroyed (a staging
+    /// texture of an shm session is a whole frame of video memory).
+    fn prune_renders(&mut self) {
+        let sessions = &self.sessions;
+        self.renders
+            .retain(|session, _| sessions.get(session).is_some_and(Session::is_live));
+    }
+
     /// Every listed toplevel, in the order they were listed (the picker sorts for itself).
     // Read by the picker, which does not exist yet.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -201,6 +245,9 @@ impl Skarn {
             // After the list was synced, so a window that closed stops its sessions in this pass.
             protocol::refresh_constraints(self);
         }
+        if !self.capture.renders.is_empty() {
+            self.capture.prune_renders();
+        }
         protocol::report_session_changes(self);
     }
 
@@ -241,18 +288,6 @@ impl Skarn {
             .or_else(|| self.space.outputs().next())
             .map_or(1.0, |output| output.current_scale().fractional_scale())
     }
-
-    /// The dma-buf part of image session constraints: the primary renderer's device and formats.
-    fn capture_render_device(&mut self) -> Option<Arc<DmabufConstraints>> {
-        // Read from the renderer the first time a session asks. The render node only changes
-        // with the GPU, which Skarn does not switch while it runs.
-        if self.capture.render_device.is_none() {
-            if let Some(device) = self.backend.primary_device() {
-                self.capture.set_render_device(device.render_node, &device.renderer.render_formats());
-            }
-        }
-        self.capture.render_device.clone()
-    }
 }
 
 impl CaptureHandler for Skarn {
@@ -266,13 +301,27 @@ impl CaptureHandler for Skarn {
             return None;
         };
         let geometry = self.capture_geometry(source)?;
-        Some(Constraints::image(geometry.buffer_size(), self.capture_render_device()))
+        // The primary renderer's device and formats, registered when the GPU was added.
+        Some(Constraints::image(geometry.buffer_size(), self.capture.render_device.clone()))
     }
 
-    fn capture_frame_pending(&mut self, session: SessionId, _urgent: bool) {
-        // Nothing renders captures yet: the frame fails as a runtime error the client may retry.
-        if let Some(pending) = self.capture.pending_frame(session) {
-            self.capture.frame_failed(pending.frame, FailureReason::Unknown);
+    fn capture_frame_pending(&mut self, session: SessionId, urgent: bool) {
+        let source = self.capture.session(session).map(|session| session.source.clone());
+        match source {
+            // Drawn in the output's next repaint; an urgent frame asks for that repaint now,
+            // the others wait until something on the output changes.
+            Some(CaptureSource::Output(output)) => {
+                if let Some(output) = output.upgrade().filter(|_| urgent) {
+                    self.schedule_repaint_output(&output);
+                }
+            }
+            // Windows and the workspace are not captured yet: a runtime error the client may
+            // retry.
+            _ => {
+                if let Some(pending) = self.capture.pending_frame(session) {
+                    self.capture.frame_failed(pending.frame, FailureReason::Unknown);
+                }
+            }
         }
     }
 

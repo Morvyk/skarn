@@ -176,8 +176,6 @@ pub enum CaptureBuffer {
     /// A dma-buf, rendered into directly.
     Dmabuf(Dmabuf),
     /// An shm buffer of this format, read back into.
-    // Read by the capture renderer, which does not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     Shm(wl_shm::Format),
 }
 
@@ -593,7 +591,7 @@ fn building(frames: &mut HashMap<FrameId, FrameRecord>, frame: FrameId) -> Resul
  * The renderer's side.
  */
 
-// Called by the capture renderer, which does not exist yet.
+// Partly for consumers that do not exist yet (the sharing indicator, a "stop sharing" binding).
 #[cfg_attr(not(test), allow(dead_code))]
 impl CaptureState {
     /// The session `session`.

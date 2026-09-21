@@ -185,6 +185,9 @@ impl Skarn {
         let renderer = VulkanRenderer::new(&node).map_err(DeviceAddError::Renderer)?;
         let render_node = renderer.render_node().unwrap_or(node);
         info!(%node, render_node = %render_node, "Vulkan renderer initialised");
+        // Screen captures render on this GPU: their sessions offer dma-bufs on its render node,
+        // in the layouts the renderer can render into.
+        self.capture.set_render_device(render_node, &renderer.render_formats());
 
         let registration_token = self
             .handle
@@ -558,6 +561,15 @@ impl Skarn {
     /// Drops the surface of `crtc` (timers, HDR metadata blob, output mapping and global),
     /// leaving the connector in SDR.
     fn remove_output(&mut self, node: DrmNode, crtc: crtc::Handle) {
+        let output = self
+            .backend
+            .devices
+            .get(&node)
+            .and_then(|device| device.surfaces.get(&crtc))
+            .map(|surface| surface.output.clone());
+        if let Some(output) = output {
+            self.on_output_removed(&output);
+        }
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;
         };

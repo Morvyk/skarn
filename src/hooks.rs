@@ -31,9 +31,9 @@ impl Skarn {
     pub fn on_output_added(&mut self, _output: &Output) {}
 
     /// An output is about to be removed (start of `remove_output`; also for `enabled = false`).
-    // Called from `remove_output` once captures of outputs exist.
-    #[allow(dead_code)]
-    pub fn on_output_removed(&mut self, _output: &Output) {}
+    pub fn on_output_removed(&mut self, output: &Output) {
+        self.capture.output_removed(output);
+    }
 
     /// Capture thumbnails changed (in the capture pass or an output's repaint).
     // Called by the thumbnails once they exist.
