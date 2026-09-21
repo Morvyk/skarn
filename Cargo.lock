@@ -3172,9 +3172,11 @@ dependencies = [
  "glob",
  "iced",
  "roxmltree 0.21.1",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "tempfile",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]
