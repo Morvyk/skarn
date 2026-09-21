@@ -62,8 +62,6 @@ pub enum ClientRole {
     #[default]
     Regular,
     /// xdg-desktop-portal-skarn, inserted by the supervisor over a socketpair (`WAYLAND_SOCKET`).
-    // Inserted by the portal supervisor, which does not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     Portal,
     /// A socket handed in by `create_dialog_client` (the file chooser). Unprivileged.
     // Inserted by the portal protocol, which does not exist yet.

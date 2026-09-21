@@ -9,7 +9,9 @@
 //! 4. the primary GPU ([`device::Device`]): DRM device, GBM, the Vulkan renderer, the
 //!    `DrmOutputManager` and one output per connected connector,
 //! 5. the dma-buf global with the renderer's formats and, when supported, the explicit sync
-//!    global.
+//!    global,
+//! 6. XWayland, the portal ([`crate::portal`]) and the `[general] startup` commands, which
+//!    wait for the portal to be ready.
 //!
 //! The loop runs until `Super+Shift+E` (or SIGINT/SIGTERM) clears [`Skarn::running`].
 
@@ -246,19 +248,21 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
 
     // Outputs exist now: the idempotent apply pass (nothing changes when the outputs already
-    // match), then watch the file for changes and run the startup commands.
+    // match), then start the portal, watch the file for changes and run the startup commands.
     state.apply_config(&config);
     state.apply_input_config(&config);
     if config.general.xwayland {
         // After the outputs exist, so XWayland is told the scale of the first one.
         state.start_xwayland();
     }
+    // After XWayland, whose DISPLAY the portal exports once it is known. `apply_config` above
+    // only recorded `[general] portal`.
+    state.start_portal();
     if let Err(err) = crate::config::watch::install(&event_loop.handle()) {
         warn!("config live reload is disabled: {err}");
     }
-    for command in &config.general.startup {
-        state.spawn(&crate::config::Command::Shell(command.clone()));
-    }
+    // The startup commands wait for the portal (2 s at most), so they can use it at once.
+    state.arm_startup_gate(config.general.startup.clone());
 
     info!(socket = state.socket_name, "skarn is running; press Super+Shift+E to exit");
     while state.running {
@@ -287,6 +291,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
 
     info!("shutting down");
+    state.stop_portal();
     let handle = event_loop.handle();
     state.backend.shutdown(&handle);
     Ok(())
