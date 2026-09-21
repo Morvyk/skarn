@@ -42,6 +42,10 @@ mod model;
 mod places;
 #[cfg_attr(not(test), allow(dead_code))]
 mod scan;
+#[cfg_attr(not(test), allow(dead_code))]
+mod state_store;
+#[cfg_attr(not(test), allow(dead_code))]
+mod theme;
 
 /// The log filter used when `SKARN_FILE_CHOOSER_LOG` is unset.
 const DEFAULT_LOG_FILTER: &str = "warn,skarn_file_chooser=info";
