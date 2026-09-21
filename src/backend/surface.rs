@@ -91,6 +91,7 @@ use tracing::{debug, error, info, trace, warn};
 use super::{
     device::OutputId,
     hdr::{ColorChangeReason, OutputColor},
+    overlay::{overlay_elements, OverlayContext},
     render_elements::{output_elements, pointer_elements, surface_tree_elements, OutputContent, SkarnRenderElement},
 };
 use crate::{
@@ -533,6 +534,10 @@ struct RenderContext<'a> {
     dnd_icon: Option<&'a DndIcon>,
     cursor_frame: &'a CursorFrame,
     decorations: &'a mut crate::decor::Decorations,
+    // For the overlays; the context is gone before the output's captures render, which need
+    // the capture state mutably.
+    ui: &'a mut crate::ui::Ui,
+    capture: &'a crate::capture::CaptureState,
 }
 
 /// Copies the render state of the pointer element in `elements` to the id of `surface` (the
@@ -617,6 +622,14 @@ fn render_frame(
             ));
         }
     }
+    // Skarn's own overlays: behind the pointer, in front of every client. Captures build their
+    // own lists and never see them.
+    let mut overlay = OverlayContext {
+        ui: context.ui,
+        capture: context.capture,
+        decorations: &mut *context.decorations,
+    };
+    custom.extend(overlay_elements(&mut overlay, &output, renderer, scale, &color_state));
 
     let (elements, clear_color, content) =
         output_elements(&output, context.space, context.decorations, custom, renderer, &color_state);
@@ -904,6 +917,8 @@ impl Skarn {
             dnd_icon: self.dnd_icon.as_ref(),
             cursor_frame: &cursor_frame,
             decorations: &mut self.decorations,
+            ui: &mut self.ui,
+            capture: &self.capture,
         };
         let result = render_frame(surface, &mut device.renderer, context);
         let frame_duration = frame_duration(&output);

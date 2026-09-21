@@ -18,6 +18,7 @@
 pub mod apply;
 pub mod device;
 pub mod hdr;
+pub mod overlay;
 pub mod render_elements;
 pub mod scanner;
 pub mod surface;

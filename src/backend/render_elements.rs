@@ -2,7 +2,8 @@
 //! and the per-output element assembly.
 //!
 //! The element list handed to `render_frame` is front-to-back. For every output it consists of
-//! the compositor pointer (or the client's cursor surface) followed by either the toplevel windows
+//! the compositor pointer (or the client's cursor surface), the drag icon and Skarn's own
+//! overlays (see [`crate::backend::overlay`]), followed by either the toplevel windows
 //! mapped in the [`Space`] (each window's surfaces and popups, then its decoration, see
 //! [`crate::decor`]) or, when a window is fullscreen on that output, only that window on an
 //! opaque black background. The latter lets the compositor put the client buffer straight onto
@@ -24,6 +25,7 @@
 //! with [`output_elements_at`], at a scale of their own and in [`OutputColorState::SDR`], and
 //! take the pointer from [`capture_pointer_elements`], which draws the unconverted image: the
 //! display's converted copy holds PQ-encoded pixels on an HDR output and would come out wrong.
+//! The overlays are never part of them: they only exist in the display's `custom` list.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -33,6 +35,7 @@ use smithay::{
             memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
             solid::SolidColorRenderElement,
             surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
+            texture::TextureRenderElement,
             AsRenderElements, Element, Id, Kind, RenderElement, UnderlyingStorage,
         },
         utils::{CommitCounter, DamageSet, OpaqueRegions},
@@ -51,7 +54,7 @@ use crate::{
     color::{protocol::ColorManagementState, ImageDescription, OutputColorState},
     cursor::{Cursor, CursorFrame},
     decor::Decorations,
-    render::{CornerClip, VulkanError, VulkanFrame, VulkanRenderer},
+    render::{CornerClip, VulkanError, VulkanFrame, VulkanRenderer, VulkanTexture},
 };
 
 /// Background colour behind the windows when nothing is fullscreen.
@@ -218,6 +221,8 @@ smithay::backend::renderer::element::render_elements! {
     Texture = ColorManaged<MemoryRenderBufferRenderElement<VulkanRenderer>>,
     /// Solid colour fills: titlebars, borders and button highlights (sRGB SDR).
     Solid = ColorManaged<SolidColorRenderElement>,
+    /// A live thumbnail (capture subsystem texture, sRGB SDR).
+    Thumbnail = ColorManaged<TextureRenderElement<VulkanTexture>>,
 }
 
 impl std::fmt::Debug for SkarnRenderElement {
@@ -226,6 +231,7 @@ impl std::fmt::Debug for SkarnRenderElement {
             Self::Surface(e) => f.debug_tuple("Surface").field(e).finish(),
             Self::Texture(e) => f.debug_tuple("Texture").field(e).finish(),
             Self::Solid(e) => f.debug_tuple("Solid").field(e).finish(),
+            Self::Thumbnail(e) => f.debug_tuple("Thumbnail").field(e).finish(),
             Self::_GenericCatcher(_) => f.write_str("_GenericCatcher"),
         }
     }
@@ -476,10 +482,10 @@ pub fn output_elements(
 /// Assembles the complete element list for `output` drawn at `scale` for the colour state
 /// `output_color`, the clear colour to use and a summary of the content.
 ///
-/// `custom` holds the elements that go on top (pointer, drag icon). If a window is fullscreen on
-/// the output only that window is rendered (see the module documentation); otherwise every
-/// window of the space that overlaps the output is rendered front to back, each followed by
-/// its decoration.
+/// `custom` holds the elements that go on top (pointer, drag icon, overlays). If a window is
+/// fullscreen on the output only that window is rendered (see the module documentation);
+/// otherwise every window of the space that overlaps the output is rendered front to back,
+/// each followed by its decoration.
 ///
 /// Locations are physical pixels at `scale` relative to the output's top-left corner, so a scale
 /// other than the output's draws the same layout at another resolution. The display passes the

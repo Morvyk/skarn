@@ -1,5 +1,6 @@
 //! Application icons for the titlebars: icon-theme lookup, PNG decoding, SVG rasterisation and
-//! the `.desktop` file index that maps an xdg `app_id` to an icon name.
+//! the `.desktop` file index that maps an xdg `app_id` to an icon name (and to the
+//! application's name, which the compositor's own dialogs show).
 //!
 //! All of this runs on the CPU and touches the file system, so it is only ever done once per
 //! (icon, size): [`IconLoader`] caches every result, including failures, and the compositor
@@ -10,9 +11,10 @@
 //!   configured theme, then in `hicolor`, `Adwaita` and `breeze` as fallbacks.
 //! * PNGs are decoded at their native size (the GPU scales them; lookups ask for a size at
 //!   least as large as needed). SVGs are rasterised with resvg to exactly the requested size.
-//! * The desktop-file index is built lazily on the first [`IconLoader::load_for_app_id`] by one
-//!   pass over the `applications/` directories of the XDG data dirs (plus flatpak exports),
-//!   reading only the `Icon` and `StartupWMClass` keys of each `[Desktop Entry]`.
+//! * The desktop-file index is built lazily on the first [`IconLoader::load_for_app_id`] (or
+//!   [`IconLoader::app_name`]) by one pass over the `applications/` directories of the XDG data
+//!   dirs (plus flatpak exports), reading only the `Icon`, `Name` and `StartupWMClass` keys of
+//!   each `[Desktop Entry]`.
 
 use std::{
     collections::HashMap,
@@ -92,8 +94,7 @@ impl IconLoader {
         if let Some(cached) = self.apps.get(&key) {
             return cached.clone();
         }
-        let index = self.index.get_or_insert_with(|| DesktopIndex::scan(&DesktopIndex::default_dirs()));
-        let icon_name = index.icon_for(app_id).map(str::to_owned);
+        let icon_name = self.index().icon_for(app_id).map(str::to_owned);
         let image = match icon_name {
             Some(icon) => self.load_named(&icon, size_px),
             None => {
@@ -106,6 +107,17 @@ impl IconLoader {
         }
         self.apps.insert(key, image.clone());
         image
+    }
+
+    /// The name of the application with the given xdg `app_id`, from its `.desktop` file (see
+    /// [`DesktopIndex::name_for`]). The desktop-file index is built on the first call.
+    pub fn app_name(&mut self, app_id: &str) -> Option<String> {
+        self.index().name_for(app_id).map(str::to_owned)
+    }
+
+    /// The desktop-file index, built on first use.
+    fn index(&mut self) -> &DesktopIndex {
+        self.index.get_or_insert_with(|| DesktopIndex::scan(&DesktopIndex::default_dirs()))
     }
 
     /// Drops every cached image and the desktop-file index.
@@ -302,12 +314,15 @@ struct DesktopEntry {
     /// File stem (no directory, no `.desktop`).
     stem: String,
     /// `Icon=` value.
-    icon: String,
+    icon: Option<String>,
+    /// `Name=` value (the untranslated one), escapes resolved.
+    name: Option<String>,
     /// `StartupWMClass=` value, lower-cased.
     wm_class: Option<String>,
 }
 
-/// An index of the `.desktop` files that carry an `Icon=`, in data-dir priority order.
+/// An index of the `.desktop` files that carry an `Icon=` or a `Name=`, in data-dir priority
+/// order.
 #[derive(Debug, Default)]
 pub struct DesktopIndex {
     entries: Vec<DesktopEntry>,
@@ -383,7 +398,7 @@ impl DesktopIndex {
         DesktopIndex { entries }
     }
 
-    /// Number of indexed entries (those with an icon).
+    /// Number of indexed entries (those with an icon or a name).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -401,6 +416,18 @@ impl DesktopIndex {
     /// segment of the desktop file's name (`dolphin` -> `org.kde.dolphin.desktop`); then the
     /// same again with a `.desktop` suffix or a trailing `-suffix` removed from the id.
     pub fn icon_for(&self, app_id: &str) -> Option<&str> {
+        self.lookup(app_id, |entry| entry.icon.as_deref())
+    }
+
+    /// The `Name=` of the best matching desktop file for `app_id` (`Firefox` for `firefox`),
+    /// matched like [`DesktopIndex::icon_for`] among the files that have a name. The
+    /// untranslated name: the compositor's dialogs are in English.
+    pub fn name_for(&self, app_id: &str) -> Option<&str> {
+        self.lookup(app_id, |entry| entry.name.as_deref())
+    }
+
+    /// The `field` of the best matching entry that has one (see [`DesktopIndex::icon_for`]).
+    fn lookup<'a>(&'a self, app_id: &str, field: impl Fn(&'a DesktopEntry) -> Option<&'a str>) -> Option<&'a str> {
         let app_id = app_id.trim();
         if app_id.is_empty() {
             return None;
@@ -414,10 +441,10 @@ impl DesktopIndex {
                 candidates.push(head);
             }
         }
-        candidates.into_iter().find_map(|candidate| self.find(candidate))
+        candidates.into_iter().find_map(|candidate| self.find(candidate, &field))
     }
 
-    fn find(&self, id: &str) -> Option<&str> {
+    fn find<'a>(&'a self, id: &str, field: &impl Fn(&'a DesktopEntry) -> Option<&'a str>) -> Option<&'a str> {
         let lower = id.to_ascii_lowercase();
         let last_segment = |s: &str| s.rsplit('.').next().unwrap_or(s).to_owned();
         let last = last_segment(&lower);
@@ -435,13 +462,37 @@ impl DesktopIndex {
         ];
         steps
             .iter()
-            .find_map(|matches| self.entries.iter().find(|e| matches(e)))
-            .map(|e| e.icon.as_str())
+            .find_map(|matches| self.entries.iter().filter(|e| matches(e)).find_map(field))
     }
 }
 
+/// A `.desktop` string value with its escapes (`\s`, `\n`, `\t`, `\r`, `\\`) resolved. The
+/// value is a one-line label, so the line breaks and tabs become spaces.
+fn unescape_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s' | 'n' | 't' | 'r') => out.push(' '),
+            Some('\\') => out.push('\\'),
+            // Not an escape of a string value: kept as written.
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 /// Parses the `[Desktop Entry]` group of one `.desktop` file. `prefix` is the subdirectory
-/// name (joined to the id with `-`) or empty. Files without an `Icon=` yield `None`.
+/// name (joined to the id with `-`) or empty. Files with neither an `Icon=` nor a `Name=`
+/// yield `None`.
 fn parse_desktop_file(path: &Path, prefix: &str) -> Option<DesktopEntry> {
     let stem = path
         .file_name()
@@ -460,6 +511,7 @@ fn parse_desktop_file(path: &Path, prefix: &str) -> Option<DesktopEntry> {
     let mut in_entry = false;
     let mut seen_entry = false;
     let mut icon = None;
+    let mut name = None;
     let mut wm_class = None;
     for line in contents.lines() {
         let line = line.trim();
@@ -479,13 +531,17 @@ fn parse_desktop_file(path: &Path, prefix: &str) -> Option<DesktopEntry> {
         };
         match key.trim_end() {
             "Icon" => icon = Some(value.trim().to_owned()).filter(|v| !v.is_empty()),
+            // `Name[de]=` and the other translations are keys of their own.
+            "Name" => name = Some(unescape_value(value.trim()).trim().to_owned()).filter(|v| !v.is_empty()),
             "StartupWMClass" => {
                 wm_class = Some(value.trim().to_ascii_lowercase()).filter(|v| !v.is_empty());
             }
             _ => {}
         }
     }
-    let icon = icon?;
+    if icon.is_none() && name.is_none() {
+        return None;
+    }
     let id = if prefix.is_empty() {
         stem.to_owned()
     } else {
@@ -495,6 +551,7 @@ fn parse_desktop_file(path: &Path, prefix: &str) -> Option<DesktopEntry> {
         id,
         stem: stem.to_owned(),
         icon,
+        name,
         wm_class,
     })
 }
@@ -653,7 +710,8 @@ mod tests {
         fs::write(dir.join("garbage.desktop"), [0xff, 0xfe, 0x00]).unwrap();
 
         let index = DesktopIndex::scan(&[dir.clone(), PathBuf::from("/nonexistent/applications")]);
-        assert_eq!(index.len(), 2);
+        // `noicon.desktop` is kept for its name.
+        assert_eq!(index.len(), 3);
         assert_eq!(index.icon_for("org.example.Foo"), Some("foo-icon"));
         assert_eq!(index.icon_for("org.example.foo"), Some("foo-icon"));
         assert_eq!(index.icon_for("fooclass"), Some("foo-icon"));
@@ -669,5 +727,56 @@ mod tests {
         assert_eq!(index.icon_for("nothing"), None);
         assert_eq!(index.icon_for(""), None);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn desktop_index_names_app_ids() {
+        let dir = std::env::temp_dir().join(format!("skarn-desktop-names-{}", std::process::id()));
+        let sub = dir.join("kde");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(
+            dir.join("org.example.Foo.desktop"),
+            "[Desktop Entry]\nName[de]=Fuh\nName=Foo Editor\nGenericName=Text Editor\nIcon=foo-icon\n\
+             StartupWMClass=FooClass\n\n[Desktop Action New]\nName=New Window\n",
+        )
+        .unwrap();
+        // A name without an icon, and escapes in the value.
+        fs::write(dir.join("noicon.desktop"), "[Desktop Entry]\nName = No\\sicon\\\\here \n").unwrap();
+        // An icon without a name: an icon lookup finds it, a name lookup skips it.
+        fs::write(dir.join("org.example.Quiet.desktop"), "[Desktop Entry]\nIcon=quiet-icon\nName=\n").unwrap();
+        fs::write(dir.join("zz.Quiet.desktop"), "[Desktop Entry]\nName=Quiet Too\n").unwrap();
+        fs::write(sub.join("bar.desktop"), "[Desktop Entry]\nName=Bar\\tBaz\nIcon=bar-icon\n").unwrap();
+        // Keys outside `[Desktop Entry]` and files with neither key count for nothing.
+        fs::write(dir.join("nothing.desktop"), "[Desktop Entry]\nExec=nothing\n[Other]\nName=Nope\n").unwrap();
+        fs::write(dir.join("readme.txt"), "Name=Not a desktop file\n").unwrap();
+
+        let index = DesktopIndex::scan(std::slice::from_ref(&dir));
+        assert_eq!(index.len(), 5);
+        // Matched like icons: the id, case-insensitively, the WM class, the reverse-DNS tail,
+        // with a `.desktop` suffix or a `-suffix`.
+        assert_eq!(index.name_for("org.example.Foo"), Some("Foo Editor"));
+        assert_eq!(index.name_for("ORG.EXAMPLE.FOO"), Some("Foo Editor"));
+        assert_eq!(index.name_for("FooClass"), Some("Foo Editor"));
+        assert_eq!(index.name_for("foo"), Some("Foo Editor"));
+        assert_eq!(index.name_for("com.other.Foo"), Some("Foo Editor"));
+        assert_eq!(index.name_for("org.example.Foo.desktop"), Some("Foo Editor"));
+        assert_eq!(index.name_for("org.example.Foo-2"), Some("Foo Editor"));
+        assert_eq!(index.name_for(" org.example.Foo "), Some("Foo Editor"));
+        assert_eq!(index.name_for("noicon"), Some("No icon\\here"));
+        assert_eq!(index.name_for("kde-bar"), Some("Bar Baz"));
+        assert_eq!(index.icon_for("noicon"), None);
+        // `org.example.Quiet` has no name; the tail `quiet` finds the next file that has one,
+        // while the icon still comes from the file itself.
+        assert_eq!(index.icon_for("org.example.Quiet"), Some("quiet-icon"));
+        assert_eq!(index.name_for("org.example.Quiet"), Some("Quiet Too"));
+        assert_eq!(index.name_for("nothing"), None);
+        assert_eq!(index.name_for("readme"), None);
+        assert_eq!(index.name_for(""), None);
+        assert_eq!(index.name_for("   "), None);
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(unescape_value(r"a\sb\nc\td\re\\f"), "a b c d e\\f");
+        assert_eq!(unescape_value(r"50\% off\"), r"50\% off\");
+        assert_eq!(unescape_value("Grüße"), "Grüße");
     }
 }
