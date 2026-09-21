@@ -9,6 +9,8 @@
 //! Who may see which global is [`policy`]'s business: the portal always captures, regular
 //! clients as `[capture] clients` says, sandboxed clients, dialog clients and XWayland never.
 //! The window list ([`toplevels`]) is shown to every client but sandboxed ones and XWayland.
+//! What a capture shows is named by a capture source ([`source`]): an output, a window of that
+//! list, or every output at once for the portal.
 //!
 //! # The capture pass
 //!
@@ -19,6 +21,7 @@
 //! returns at once.
 
 pub mod policy;
+pub mod source;
 pub mod toplevels;
 
 use std::sync::Arc;
@@ -29,6 +32,11 @@ use tracing::info;
 use crate::state::Skarn;
 use policy::{CapturePolicy, PolicyCell};
 use toplevels::{ToplevelInfo, ToplevelTracker, ToplevelWindow};
+
+// What `skarn_portal_manager_v1.create_workspace_source` calls; the portal protocol does not
+// exist yet.
+#[cfg_attr(not(test), allow(unused_imports))]
+pub use source::{init_source, CaptureSource};
 
 /// All screen capture state.
 #[derive(Debug)]
@@ -43,10 +51,10 @@ pub struct CaptureState {
 impl CaptureState {
     /// Creates the capture state and its globals under `policy`.
     pub fn new(dh: &DisplayHandle, policy: CapturePolicy) -> Self {
-        CaptureState {
-            policy: Arc::new(PolicyCell::new(policy)),
-            toplevels: ToplevelTracker::new(dh),
-        }
+        let policy = Arc::new(PolicyCell::new(policy));
+        let toplevels = ToplevelTracker::new(dh);
+        source::create_globals::<Skarn>(dh, &policy);
+        CaptureState { policy, toplevels }
     }
 
     /// The current `[capture] clients` policy.
@@ -73,7 +81,7 @@ impl CaptureState {
     }
 
     /// The listed toplevel with `identifier` (as the list sent it to clients).
-    // Read by capture sources and the portal protocol, which do not exist yet.
+    // Read by capture sessions and the portal protocol, which do not exist yet.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn toplevel(&self, identifier: &str) -> Option<ToplevelInfo<'_>> {
         self.toplevels.get(identifier)

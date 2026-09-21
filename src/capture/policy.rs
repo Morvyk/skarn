@@ -146,15 +146,12 @@ impl PolicyCell {
 /// Global data of every capture global: its `GlobalDispatch::can_view` is
 /// [`CaptureGlobalData::can_view`]. wayland-server neither announces a global to a client that
 /// cannot view it nor lets that client bind it.
-// Created with the capture globals, which do not exist yet.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct CaptureGlobalData {
     /// The policy of [`crate::capture::CaptureState`].
     pub policy: Arc<PolicyCell>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl CaptureGlobalData {
     /// Whether `client` may see the global under the current policy.
     pub fn can_view(&self, client: &Client) -> bool {
