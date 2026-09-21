@@ -897,6 +897,8 @@ mod tests {
         assert_eq!(config.capture, CaptureConfig::default());
         assert_eq!(config.general, GeneralConfig::default());
         assert_eq!(config.input, InputConfig::default());
+        // The file chooser copies these defaults and checks them against the example.
+        assert_eq!(config.decorations, crate::decor::DecorationsConfig::default());
     }
 
     #[test]
