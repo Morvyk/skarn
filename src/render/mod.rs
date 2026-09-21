@@ -4,9 +4,11 @@
 //! `DrmCompositor` can drive it for KMS output while every buffer stays a dma-buf:
 //!
 //! * [`VulkanRenderer`] owns the Vulkan device, queue, pipelines and caches.
-//! * [`VulkanTexture`] is a sampled image (an imported client dma-buf or an uploaded shm buffer).
+//! * [`VulkanTexture`] is a sampled image (an imported client dma-buf, an uploaded shm buffer,
+//!   or an offscreen texture from `Offscreen<VulkanTexture>`).
 //! * [`VulkanTarget`] is a render target bound from a dma-buf (`Bind<Dmabuf>`), i.e. a
-//!   GBM-allocated scanout buffer imported as a colour attachment.
+//!   GBM-allocated scanout buffer imported as a colour attachment, or from an offscreen
+//!   texture (`Bind<VulkanTexture>`), which later frames can sample.
 //! * [`VulkanFrame`] records one frame into a command buffer with dynamic rendering.
 //! * [`VulkanFence`] wraps an exported `sync_file` so `DrmCompositor` can pass the render
 //!   fence to the atomic commit as `IN_FENCE_FD` without any CPU wait.
@@ -21,8 +23,15 @@
 //! * Imported dma-bufs are owned by `VK_QUEUE_FAMILY_FOREIGN_EXT` between frames and
 //!   acquired/released around every use, which is what makes the results visible to the
 //!   display engine (NVIDIA has no implicit dma-buf synchronisation).
+//! * Uploaded and offscreen textures stay on our queue and rest in `SHADER_READ_ONLY_OPTIMAL`
+//!   between uses; the layout transitions around an upload, a render into an offscreen
+//!   texture or a readback are the only synchronisation they need.
 //! * `Frame::finish` exports the frame's fence as a `SYNC_FD`; the export resets the
 //!   `VkFence`, so only the fd and the timeline value are ever waited on.
+//! * An asynchronous readback ([`VulkanRenderer::copy_texture_async`]) is submitted with a
+//!   fence of its own, exported the same way for the event loop to watch. The fence signals
+//!   from the same submit as the copy's timeline value, so mapping the copy once the fd is
+//!   readable does not wait.
 //!
 //! Colour pipeline (`docs/HDR.md`):
 //!
@@ -48,6 +57,7 @@ mod export;
 mod format;
 mod frame;
 mod math;
+mod offscreen;
 mod pipeline;
 mod sync;
 mod texture;
@@ -55,7 +65,7 @@ mod upload;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::os::fd::IntoRawFd;
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
@@ -85,7 +95,7 @@ use upload::UploadBatch;
 
 // Public API re-exports (the backend and shell modules compile against these names).
 #[allow(unused_imports)]
-pub use export::VulkanTextureMapping;
+pub use export::{PendingReadback, VulkanTextureMapping};
 pub use frame::{CornerClip, VulkanFrame};
 pub use sync::VulkanFence;
 pub use texture::{VulkanTarget, VulkanTexture};
@@ -259,6 +269,7 @@ impl VulkanRenderer {
             dmabuf_formats = formats.dmabuf_formats.iter().count(),
             render_formats = formats.render_formats.iter().count(),
             mem_formats = ?formats.mem_formats,
+            offscreen_formats = ?formats.offscreen_formats,
             "Vulkan format support"
         );
         for f in formats.render_formats.iter() {
@@ -356,19 +367,12 @@ impl VulkanRenderer {
                 return Err(err);
             }
         };
-        let mut export_info =
-            vk::ExportFenceCreateInfo::default().handle_types(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
-        let mut fence_info = vk::FenceCreateInfo::default();
-        if self.device.fence_export_supported {
-            fence_info = fence_info.push_next(&mut export_info);
-        }
-        // SAFETY: valid create info.
-        let fence = match unsafe { dev.create_fence(&fence_info, None) } {
+        let fence = match self.create_fence() {
             Ok(fence) => fence,
             Err(err) => {
                 // SAFETY: never submitted.
                 unsafe { dev.free_command_buffers(self.command_pool, &[cb_acquire, cb_render]) };
-                return Err(err.into());
+                return Err(err);
             }
         };
         Ok(FrameSlot {
@@ -378,6 +382,55 @@ impl VulkanRenderer {
             value: 0,
             descriptors: DescriptorArena::new(),
         })
+    }
+
+    /// Creates an unsignalled fence that can be exported as a `SYNC_FD` when the device
+    /// supports it (see [`Self::export_fence`]).
+    fn create_fence(&self) -> Result<vk::Fence, VulkanError> {
+        let mut export_info =
+            vk::ExportFenceCreateInfo::default().handle_types(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
+        let mut fence_info = vk::FenceCreateInfo::default();
+        if self.device.fence_export_supported {
+            fence_info = fence_info.push_next(&mut export_info);
+        }
+        // SAFETY: valid create info.
+        Ok(unsafe { self.device.device.create_fence(&fence_info, None) }?)
+    }
+
+    /// Exports `fence`, signalled by the submit that signals timeline `value`, as a
+    /// `sync_file`. The export resets the fence (copy transference), so from then on only the
+    /// fd and the timeline value may be waited on.
+    ///
+    /// `None` means nothing is left to wait for: the fence had signalled before the export,
+    /// or it could not be exported and this waited for the timeline instead. A submit is never
+    /// handed out with neither a fence nor a completed wait.
+    pub(crate) fn export_fence(&self, fence: vk::Fence, value: u64) -> Result<Option<OwnedFd>, VulkanError> {
+        if self.device.fence_export_supported {
+            let info = vk::FenceGetFdInfoKHR::default()
+                .fence(fence)
+                .handle_type(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
+            // SAFETY: the fence has a pending signal operation from the submit of `value`.
+            match unsafe { self.device.ext_fence_fd.get_fence_fd(&info) } {
+                Ok(raw) if raw >= 0 => {
+                    // SAFETY: `vkGetFenceFdKHR` returns a new fd owned by us.
+                    return Ok(Some(unsafe { OwnedFd::from_raw_fd(raw) }));
+                }
+                Ok(-1) => {
+                    // The spec allows -1 for a SYNC_FD export of an already signaled fence:
+                    // the GPU work is complete, nothing to wait for.
+                    tracing::trace!("fence already signaled at export time");
+                    return Ok(None);
+                }
+                Ok(raw) => {
+                    tracing::warn!(raw, "vkGetFenceFdKHR returned an invalid fd; waiting on the CPU instead");
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "vkGetFenceFdKHR failed; waiting on the CPU instead");
+                }
+            }
+        }
+        self.wait_timeline(value)?;
+        Ok(None)
     }
 
     /// The DRM render node of the underlying physical device, if it exposes one.
@@ -633,7 +686,7 @@ impl VulkanRenderer {
     }
 
     /// Imports a sync_file into a fresh binary semaphore (temporary import).
-    fn import_sync_fd(&self, fd: std::os::fd::OwnedFd) -> Result<vk::Semaphore, VulkanError> {
+    fn import_sync_fd(&self, fd: OwnedFd) -> Result<vk::Semaphore, VulkanError> {
         let dev = &self.device.device;
         // SAFETY: valid create info; the semaphore is destroyed if the import fails.
         let semaphore = unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }?;
@@ -649,7 +702,7 @@ impl VulkanRenderer {
             Err(err) => {
                 // SAFETY: import failed, so the fd is still ours and the semaphore unused.
                 unsafe {
-                    drop(<std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw));
+                    drop(OwnedFd::from_raw_fd(raw));
                     dev.destroy_semaphore(semaphore, None);
                 }
                 Err(err.into())
@@ -789,7 +842,7 @@ impl Renderer for VulkanRenderer {
 impl Bind<Dmabuf> for VulkanRenderer {
     fn bind<'a>(&mut self, target: &'a mut Dmabuf) -> Result<VulkanTarget<'a>, VulkanError> {
         if let Some(image) = Self::cached(&mut self.targets, target) {
-            return Ok(VulkanTarget { dmabuf: target, image });
+            return Ok(VulkanTarget::from_dmabuf(target, image));
         }
         let format = target.format();
         if !self.formats.supports_target(format) {
@@ -816,7 +869,7 @@ impl Bind<Dmabuf> for VulkanRenderer {
             "imported dma-buf as render target"
         );
         self.targets.insert(target.weak(), image.clone());
-        Ok(VulkanTarget { dmabuf: target, image })
+        Ok(VulkanTarget::from_dmabuf(target, image))
     }
 
     fn supported_formats(&self) -> Option<FormatSet> {

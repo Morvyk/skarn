@@ -1,4 +1,5 @@
-//! Pixel format tables and the format/modifier capability queries done once at start-up.
+//! Pixel format tables and the format/modifier capability queries done once at start-up
+//! (dma-buf imports, render targets, uploads and offscreen textures).
 //!
 //! DRM fourccs describe little-endian packed pixels; Vulkan's non-`PACK` formats are byte
 //! ordered and `PACK32` formats are host-endian words. On the little-endian hosts we target the
@@ -101,6 +102,24 @@ pub const UPLOAD_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
         | vk::ImageUsageFlags::TRANSFER_SRC.as_raw(),
 );
 
+/// Image usage used for offscreen (`Offscreen<VulkanTexture>`) textures: rendered into,
+/// sampled, read back and written by transfers.
+pub const OFFSCREEN_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw()
+        | vk::ImageUsageFlags::SAMPLED.as_raw()
+        | vk::ImageUsageFlags::TRANSFER_SRC.as_raw()
+        | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
+);
+
+/// The optimal-tiling format features [`OFFSCREEN_USAGE`] needs, blending included.
+const OFFSCREEN_FEATURES: vk::FormatFeatureFlags = vk::FormatFeatureFlags::from_raw(
+    vk::FormatFeatureFlags::COLOR_ATTACHMENT.as_raw()
+        | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND.as_raw()
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE.as_raw()
+        | vk::FormatFeatureFlags::TRANSFER_SRC.as_raw()
+        | vk::FormatFeatureFlags::TRANSFER_DST.as_raw(),
+);
+
 /// Everything the physical device told us about format support.
 #[derive(Debug, Default)]
 pub struct FormatSupport {
@@ -110,6 +129,10 @@ pub struct FormatSupport {
     pub render_formats: FormatSet,
     /// Fourccs usable for optimal-tiling uploads (`ImportMem`).
     pub mem_formats: Vec<Fourcc>,
+    /// Fourccs usable for optimal-tiling offscreen textures (`Offscreen<VulkanTexture>`). Only
+    /// fourccs with alpha: a colour attachment view cannot carry the `a = ONE` swizzle an `X`
+    /// fourcc is sampled with, and one view serves both uses.
+    pub offscreen_formats: Vec<Fourcc>,
     /// Memory-plane count per `(VkFormat, modifier)`.
     pub plane_count: HashMap<(vk::Format, u64), u32>,
     /// `(VkFormat, modifier)` pairs whose dma-buf import requires a dedicated allocation
@@ -135,6 +158,10 @@ impl FormatSupport {
             let upload_features = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST;
             if props.optimal_tiling_features.contains(upload_features) {
                 support.mem_formats.push(entry.fourcc);
+            }
+            // Optimal tiling (offscreen render targets).
+            if entry.has_alpha && props.optimal_tiling_features.contains(OFFSCREEN_FEATURES) {
+                support.offscreen_formats.push(entry.fourcc);
             }
 
             for m in device.drm_format_modifiers(entry.vk) {
