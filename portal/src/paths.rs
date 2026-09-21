@@ -60,13 +60,10 @@ pub fn config_dir() -> Option<PathBuf> {
 /// its open sessions so that the next instance can close those a crashed one left behind. There
 /// is no fallback without an absolute `XDG_RUNTIME_DIR`: the directory must be private to the
 /// user and gone after logout, which only the runtime directory guarantees.
-// Used by the session records, which do not exist yet.
-#[allow(dead_code)]
 pub fn runtime_dir() -> Option<PathBuf> {
     runtime_dir_in(std::env::var_os("XDG_RUNTIME_DIR"))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn runtime_dir_in(xdg_runtime_dir: Option<OsString>) -> Option<PathBuf> {
     xdg_runtime_dir
         .map(PathBuf::from)

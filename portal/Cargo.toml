@@ -7,6 +7,12 @@ license = "MIT"
 publish = false
 description = "xdg-desktop-portal backend for the Skarn compositor"
 
+# The library holds everything but the entry point, so that the tests in tests/ can run the
+# D-Bus side against a private bus and a fake media thread.
+[lib]
+name = "xdg_desktop_portal_skarn"
+path = "src/lib.rs"
+
 [[bin]]
 name = "xdg-desktop-portal-skarn"
 path = "src/main.rs"
@@ -23,6 +29,16 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-journald = "0.3"
 tracing-appender = "0.2"
+# The D-Bus side: zbus on a tokio current-thread runtime, with cancellation tokens for the
+# requests and sessions it serves.
+zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal"] }
+tokio-util = "0.7"
+futures-util = { version = "0.3", default-features = false }
+# The media thread runs a calloop loop; the D-Bus side sends it commands on a calloop channel.
+# The version Skarn uses.
+calloop = "0.14"
+bitflags = "2"
 
 [dev-dependencies]
 tempfile = "3"
