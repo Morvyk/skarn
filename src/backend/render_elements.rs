@@ -344,7 +344,6 @@ pub fn pointer_elements(
 /// size and position the screen does. A hidden pointer yields nothing; whether the pointer is
 /// over the captured area at all is up to the caller.
 // Called from the capture scene only (`src/capture/scene.rs`).
-#[allow(dead_code)]
 pub fn capture_pointer_elements(
     renderer: &mut VulkanRenderer,
     cursor: &Cursor,

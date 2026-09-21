@@ -31,9 +31,9 @@ impl Skarn {
     pub fn on_output_added(&mut self, _output: &Output) {}
 
     /// An output is about to be removed (start of `remove_output`; also for `enabled = false`).
-    // Called from `remove_output` once captures of outputs exist.
-    #[allow(dead_code)]
-    pub fn on_output_removed(&mut self, _output: &Output) {}
+    pub fn on_output_removed(&mut self, output: &Output) {
+        self.capture.output_removed(output);
+    }
 
     /// Capture thumbnails changed (in the capture pass or an output's repaint).
     // Called by the thumbnails once they exist.
@@ -41,9 +41,8 @@ impl Skarn {
     pub fn on_capture_thumbnails_updated(&mut self) {}
 
     /// The set of image capture sessions changed (created, stopped or destroyed; not cursor
-    /// sessions or thumbnails). The sharing indicator needs it: on an idle screen nothing else
-    /// repaints to show or hide it.
-    // Called from the capture protocol's handler once capture sessions exist.
-    #[allow(dead_code)]
+    /// sessions or thumbnails). Called from Skarn's `CaptureHandler::capture_sessions_changed`,
+    /// in a request that created or destroyed a session or in the capture pass. The sharing
+    /// indicator needs it: on an idle screen nothing else repaints to show or hide it.
     pub fn on_capture_sessions_changed(&mut self) {}
 }

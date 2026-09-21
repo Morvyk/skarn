@@ -1,0 +1,1354 @@
+//! The capture protocols as a client sees them, in one process.
+//!
+//! [`TestState`] is a small compositor with what captures are made of (an output, `wl_shm`,
+//! linux-dmabuf, a seat with a pointer, a toplevel list) and a fake [`CaptureHandler`]: its
+//! sources have scripted constraints, it records the frames that became pending and counts
+//! [`CaptureHandler::capture_sessions_changed`]. The tests play the renderer themselves through
+//! the render-side API of [`CaptureState`]. Clients are wayland-client connections over socket
+//! pairs, inserted with the [`ClientState`] (and so the role) a real client would have; both
+//! ends run on the test thread and take turns until the answer to a `wl_display.sync` arrives.
+//!
+//! What is covered: the constraints batch and its order, every protocol error of the protocol,
+//! sessions that stop (at once, when their source goes away, when their client loses access,
+//! on request), buffers that do not match, who sees the manager, frames that complete (and the
+//! damage of one destroyed while it was rendered), the cursor session stub, and when the
+//! handler hears that the set of sessions changed.
+
+use std::{
+    collections::HashMap,
+    os::{fd::AsFd, unix::net::UnixStream},
+    sync::Arc,
+    time::Duration,
+};
+
+use smithay::{
+    backend::allocator::{dmabuf::Dmabuf, Format, Fourcc, Modifier},
+    delegate_dmabuf, delegate_output, delegate_seat, delegate_shm,
+    input::{Seat, SeatHandler, SeatState},
+    output::{Mode, Output, PhysicalProperties, Subpixel},
+    reexports::{
+        wayland_protocols::ext::image_copy_capture::v1::server::{
+            ext_image_copy_capture_frame_v1::FailureReason as ServerFailure,
+            ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1 as ServerSession,
+        },
+        wayland_server::{
+            backend::ClientData,
+            protocol::{wl_buffer, wl_shm as server_shm, wl_surface::WlSurface},
+            Client, Display, Resource,
+        },
+    },
+    utils::{Rectangle, Size, Transform},
+    wayland::{
+        buffer::BufferHandler,
+        compositor::{CompositorClientState, CompositorHandler, CompositorState},
+        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+        foreign_toplevel_list::{ForeignToplevelListHandler, ForeignToplevelListState},
+        output::OutputHandler,
+        security_context::SecurityContext,
+        shm::{ShmHandler, ShmState},
+    },
+};
+use wayland_client::{
+    backend::{protocol::ProtocolError, ObjectId},
+    protocol::{
+        wl_buffer::WlBuffer, wl_callback::WlCallback, wl_output, wl_output::WlOutput, wl_pointer::WlPointer,
+        wl_registry::WlRegistry, wl_seat::WlSeat, wl_shm, wl_shm::WlShm, wl_shm_pool::WlShmPool,
+    },
+    Connection, DispatchError, EventQueue, Proxy, QueueHandle,
+};
+use wayland_protocols::{
+    ext::{
+        foreign_toplevel_list::v1::client::{
+            ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+            ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1},
+        },
+        image_capture_source::v1::client::{
+            ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
+            ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+            ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
+        },
+        image_copy_capture::v1::client::{
+            ext_image_copy_capture_cursor_session_v1::{self, ExtImageCopyCaptureCursorSessionV1},
+            ext_image_copy_capture_frame_v1::{self, ExtImageCopyCaptureFrameV1, FailureReason},
+            ext_image_copy_capture_manager_v1::{self, ExtImageCopyCaptureManagerV1, Options},
+            ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
+        },
+    },
+    wp::linux_dmabuf::zv1::client::{
+        zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
+        zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+    },
+};
+
+use super::{
+    geometry::SourceGeometry,
+    policy::CapturePolicy,
+    protocol::{self, CaptureHandler},
+    session::{Constraints, DmabufConstraints, SessionId, SessionKind},
+    source::{self as capture_source, CaptureSource},
+    CaptureState,
+};
+use crate::{
+    client::{test_client, ClientRole, ClientState, ForeignClientData},
+    state::Skarn,
+};
+
+const MANAGER: &str = "ext_image_copy_capture_manager_v1";
+/// The `dmabuf_device` the fake renderer offers.
+const DEVICE: libc::dev_t = 0xe280;
+/// A block-linear NVIDIA modifier, as the renderer lists them.
+const NV_BLOCK: Modifier = Modifier::Unrecognized(0x0300_0000_0060_6014);
+
+/*
+ * The compositor
+ */
+
+/// A compositor whose sources are scripted.
+struct TestState {
+    capture: CaptureState,
+    shm: ShmState,
+    dmabuf: DmabufState,
+    seat_state: SeatState<TestState>,
+    _seat: Seat<TestState>,
+    toplevels: ForeignToplevelListState,
+    /// The outputs the compositor shows; an output source of any other output is gone.
+    shown: Vec<Output>,
+    /// The listed windows by identifier, with the size they are captured at.
+    windows: HashMap<String, Size<i32, smithay::utils::Buffer>>,
+    /// What the fake renderer offers for dma-bufs (`None`: shm only).
+    render_device: Option<Arc<DmabufConstraints>>,
+    /// Every `capture_frame_pending` call: the session and whether it was urgent.
+    pending: Vec<(SessionId, bool)>,
+    /// How often `capture_sessions_changed` was called.
+    changes: usize,
+}
+
+impl CaptureHandler for TestState {
+    fn capture_state(&mut self) -> &mut CaptureState {
+        &mut self.capture
+    }
+
+    fn capture_constraints(&mut self, source: &CaptureSource, kind: &SessionKind) -> Option<Constraints> {
+        let size = match source {
+            CaptureSource::Output(output) => {
+                let output = output.upgrade().filter(|output| self.shown.contains(output))?;
+                let mode = output.current_mode()?;
+                let scale = output.current_scale().fractional_scale();
+                SourceGeometry::output((0, 0).into(), mode.size, output.current_transform(), scale).buffer_size()
+            }
+            CaptureSource::Toplevel(identifier) => *self.windows.get(&**identifier)?,
+            CaptureSource::Workspace | CaptureSource::Invalid => return None,
+        };
+        match kind {
+            SessionKind::Image { .. } => Some(Constraints::image(size, self.render_device.clone())),
+            SessionKind::Cursor(_) => None,
+        }
+    }
+
+    fn capture_frame_pending(&mut self, session: SessionId, urgent: bool) {
+        self.pending.push((session, urgent));
+    }
+
+    fn capture_sessions_changed(&mut self) {
+        self.changes += 1;
+    }
+}
+crate::delegate_capture!(TestState);
+
+impl ShmHandler for TestState {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm
+    }
+}
+delegate_shm!(TestState);
+
+impl BufferHandler for TestState {
+    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
+}
+
+impl DmabufHandler for TestState {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf
+    }
+
+    /// Any dma-buf is fine: nothing imports it.
+    fn dmabuf_imported(&mut self, _global: &DmabufGlobal, _dmabuf: Dmabuf, notifier: ImportNotifier) {
+        let _ = notifier.successful::<TestState>();
+    }
+}
+delegate_dmabuf!(TestState);
+
+impl SeatHandler for TestState {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<Self> {
+        &mut self.seat_state
+    }
+}
+delegate_seat!(TestState);
+
+impl OutputHandler for TestState {}
+delegate_output!(TestState);
+
+/// Binding a `wl_output` reads the client's scale from its compositor state; nothing else of
+/// the compositor is used.
+impl CompositorHandler for TestState {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        unreachable!("these tests have no surfaces")
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client.get_data::<ClientState>().expect("a client with a ClientState").compositor_state
+    }
+
+    fn commit(&mut self, _surface: &WlSurface) {}
+}
+
+impl ForeignToplevelListHandler for TestState {
+    fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
+        &mut self.toplevels
+    }
+}
+smithay::delegate_foreign_toplevel_list!(TestState);
+
+/// The display serving [`TestState`].
+struct Harness {
+    display: Display<TestState>,
+    state: TestState,
+    /// `DP-1`, 1920 × 1080, shown.
+    output: Output,
+    /// Where [`CaptureState::new`] put the globals it creates for Skarn. No client connects to
+    /// it: the globals under test are created for [`TestState`] on `display`.
+    _skarn: Display<Skarn>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let display = Display::<TestState>::new().unwrap();
+        let dh = display.handle();
+        let skarn = Display::<Skarn>::new().unwrap();
+        let capture = CaptureState::new(&skarn.handle(), CapturePolicy::default());
+        capture_source::create_globals::<TestState>(&dh, &capture.policy);
+        protocol::create_global::<TestState>(&dh, &capture.policy);
+
+        // An extra format no session offers, for buffers that do not match.
+        let shm = ShmState::new::<TestState>(
+            &dh,
+            [server_shm::Format::Abgr8888, server_shm::Format::Xbgr8888, server_shm::Format::Rgb565],
+        );
+        let mut dmabuf = DmabufState::new();
+        let importable = [Fourcc::Xrgb8888, Fourcc::Argb8888, Fourcc::Abgr8888].into_iter().flat_map(|code| {
+            [Modifier::Linear, Modifier::Invalid, NV_BLOCK]
+                .into_iter()
+                .map(move |modifier| Format { code, modifier })
+        });
+        dmabuf.create_global::<TestState>(&dh, importable);
+        let mut seat_state = SeatState::new();
+        let mut seat = seat_state.new_wl_seat(&dh, "seat0");
+        seat.add_pointer();
+
+        let output = Output::new(
+            "DP-1".into(),
+            PhysicalProperties {
+                size: (600, 340).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Skarn".into(),
+                model: "Test".into(),
+            },
+        );
+        let mode = Mode {
+            size: (1920, 1080).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(Some(mode), None, None, None);
+        output.set_preferred(mode);
+        output.create_global::<TestState>(&dh);
+
+        let render_formats = [
+            (Fourcc::Xrgb8888, Modifier::Linear),
+            (Fourcc::Xrgb8888, NV_BLOCK),
+            (Fourcc::Argb8888, Modifier::Linear),
+            (Fourcc::Argb8888, Modifier::Invalid),
+        ]
+        .into_iter()
+        .map(|(code, modifier)| Format { code, modifier })
+        .collect();
+        let state = TestState {
+            capture,
+            shm,
+            dmabuf,
+            seat_state,
+            _seat: seat,
+            toplevels: ForeignToplevelListState::new::<TestState>(&dh),
+            shown: vec![output.clone()],
+            windows: HashMap::new(),
+            render_device: DmabufConstraints::new(DEVICE, &render_formats).map(Arc::new),
+            pending: Vec::new(),
+            changes: 0,
+        };
+        Harness {
+            display,
+            state,
+            output,
+            _skarn: skarn,
+        }
+    }
+
+    /// A client with `data` (its role).
+    fn connect(&mut self, data: impl ClientData + 'static) -> Peer {
+        let (client, stream) = test_client(&self.display, data);
+        Peer::new(client, stream)
+    }
+
+    /// Handles what the clients sent and sends the answers.
+    fn dispatch(&mut self) {
+        self.display.dispatch_clients(&mut self.state).unwrap();
+        self.display.flush_clients().unwrap();
+    }
+
+    /// What Skarn's capture pass does for sessions: constraints follow the sources, and the
+    /// handler hears of the sessions that stopped.
+    fn capture_pass(&mut self) {
+        if self.state.capture.has_live_sessions() {
+            protocol::refresh_constraints(&mut self.state);
+        }
+        protocol::report_session_changes(&mut self.state);
+        self.display.flush_clients().unwrap();
+    }
+
+    /// Plays the renderer: takes the pending frame of `session` and finishes it with `damage`
+    /// at `presented`.
+    fn render(&mut self, session: SessionId, damage: &[Rectangle<i32, smithay::utils::Buffer>], presented: Duration) {
+        let frame = self.state.capture.pending_frame(session).expect("a pending frame").frame;
+        self.state.capture.frame_in_flight(frame);
+        self.state.capture.frame_ready(frame, damage, presented);
+        self.display.flush_clients().unwrap();
+    }
+
+    /// The session the last `capture_frame_pending` was for, and whether it was urgent.
+    fn last_pending(&self) -> (SessionId, bool) {
+        *self.state.pending.last().expect("a frame became pending")
+    }
+}
+
+/*
+ * The client
+ */
+
+/// What a client received, in order.
+#[derive(Clone, Debug, PartialEq)]
+enum Event {
+    BufferSize(u32, u32),
+    ShmFormat(wl_shm::Format),
+    DmabufDevice(libc::dev_t),
+    DmabufFormat(Fourcc, Vec<Modifier>),
+    Done,
+    Stopped,
+    Transform(wl_output::Transform),
+    Damage(i32, i32, i32, i32),
+    PresentationTime(u32, u32, u32),
+    Ready,
+    Failed(FailureReason),
+    /// Any event of a cursor session.
+    Cursor,
+}
+
+/// The client's state: the globals it was told about and every capture event, with the object
+/// it was for.
+#[derive(Default)]
+struct Seen {
+    globals: Vec<(u32, String, u32)>,
+    syncs: usize,
+    toplevels: Vec<ExtForeignToplevelHandleV1>,
+    events: Vec<(ObjectId, Event)>,
+}
+
+impl wayland_client::Dispatch<WlRegistry, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _registry: &WlRegistry,
+        event: wayland_client::protocol::wl_registry::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wayland_client::protocol::wl_registry::Event::Global { name, interface, version } = event {
+            seen.globals.push((name, interface, version));
+        }
+    }
+}
+
+impl wayland_client::Dispatch<WlCallback, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _callback: &WlCallback,
+        _event: wayland_client::protocol::wl_callback::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        seen.syncs += 1;
+    }
+}
+
+impl wayland_client::Dispatch<ExtForeignToplevelListV1, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _list: &ExtForeignToplevelListV1,
+        event: ext_foreign_toplevel_list_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } = event {
+            seen.toplevels.push(toplevel);
+        }
+    }
+
+    wayland_client::event_created_child!(Seen, ExtForeignToplevelListV1, [
+        ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl wayland_client::Dispatch<ExtImageCopyCaptureSessionV1, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        session: &ExtImageCopyCaptureSessionV1,
+        event: ext_image_copy_capture_session_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        use ext_image_copy_capture_session_v1::Event as E;
+        let event = match event {
+            E::BufferSize { width, height } => Event::BufferSize(width, height),
+            E::ShmFormat { format } => Event::ShmFormat(format.into_result().unwrap()),
+            E::DmabufDevice { device } => Event::DmabufDevice(libc::dev_t::from_ne_bytes(device.try_into().unwrap())),
+            E::DmabufFormat { format, modifiers } => Event::DmabufFormat(
+                Fourcc::try_from(format).unwrap(),
+                modifiers
+                    .chunks_exact(8)
+                    .map(|bytes| Modifier::from(u64::from_ne_bytes(bytes.try_into().unwrap())))
+                    .collect(),
+            ),
+            E::Done => Event::Done,
+            E::Stopped => Event::Stopped,
+            event => panic!("unexpected session event {event:?}"),
+        };
+        seen.events.push((session.id(), event));
+    }
+}
+
+impl wayland_client::Dispatch<ExtImageCopyCaptureFrameV1, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        frame: &ExtImageCopyCaptureFrameV1,
+        event: ext_image_copy_capture_frame_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        use ext_image_copy_capture_frame_v1::Event as E;
+        let event = match event {
+            E::Transform { transform } => Event::Transform(transform.into_result().unwrap()),
+            E::Damage { x, y, width, height } => Event::Damage(x, y, width, height),
+            E::PresentationTime {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+            } => Event::PresentationTime(tv_sec_hi, tv_sec_lo, tv_nsec),
+            E::Ready => Event::Ready,
+            E::Failed { reason } => Event::Failed(reason.into_result().unwrap()),
+            event => panic!("unexpected frame event {event:?}"),
+        };
+        seen.events.push((frame.id(), event));
+    }
+}
+
+impl wayland_client::Dispatch<ExtImageCopyCaptureCursorSessionV1, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        cursor: &ExtImageCopyCaptureCursorSessionV1,
+        _event: ext_image_copy_capture_cursor_session_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        seen.events.push((cursor.id(), Event::Cursor));
+    }
+}
+
+wayland_client::delegate_noop!(Seen: ignore WlShm);
+wayland_client::delegate_noop!(Seen: WlShmPool);
+wayland_client::delegate_noop!(Seen: ignore WlBuffer);
+wayland_client::delegate_noop!(Seen: ignore WlOutput);
+wayland_client::delegate_noop!(Seen: ignore WlSeat);
+wayland_client::delegate_noop!(Seen: ignore WlPointer);
+wayland_client::delegate_noop!(Seen: ignore ZwpLinuxDmabufV1);
+wayland_client::delegate_noop!(Seen: ignore ZwpLinuxBufferParamsV1);
+wayland_client::delegate_noop!(Seen: ignore ExtForeignToplevelHandleV1);
+wayland_client::delegate_noop!(Seen: ExtOutputImageCaptureSourceManagerV1);
+wayland_client::delegate_noop!(Seen: ExtForeignToplevelImageCaptureSourceManagerV1);
+wayland_client::delegate_noop!(Seen: ExtImageCaptureSourceV1);
+wayland_client::delegate_noop!(Seen: ExtImageCopyCaptureManagerV1);
+
+/// One client connection.
+struct Peer {
+    client: Client,
+    conn: Connection,
+    queue: EventQueue<Seen>,
+    qh: QueueHandle<Seen>,
+    registry: WlRegistry,
+    seen: Seen,
+}
+
+impl Peer {
+    fn new(client: Client, stream: UnixStream) -> Self {
+        let conn = Connection::from_socket(stream).expect("client connection");
+        let queue = conn.new_event_queue();
+        let qh = queue.handle();
+        let registry = conn.display().get_registry(&qh, ());
+        Peer {
+            client,
+            conn,
+            queue,
+            qh,
+            registry,
+            seen: Seen::default(),
+        }
+    }
+
+    /// Sends what is queued and returns once everything the compositor answered has been
+    /// dispatched; the protocol error that killed the client, if one did.
+    fn roundtrip(&mut self, harness: &mut Harness) -> Result<(), ProtocolError> {
+        let syncs = self.seen.syncs;
+        let _callback = self.conn.display().sync(&self.qh, ());
+        for _ in 0..16 {
+            let _ = self.conn.flush();
+            harness.dispatch();
+            match self.queue.blocking_dispatch(&mut self.seen) {
+                Ok(_) => {}
+                Err(DispatchError::Backend(_)) => {
+                    return Err(self.conn.protocol_error().expect("the client was killed by a protocol error"));
+                }
+                Err(err) => panic!("client dispatch: {err}"),
+            }
+            if self.seen.syncs > syncs {
+                return Ok(());
+            }
+        }
+        panic!("the compositor never answered wl_display.sync");
+    }
+
+    /// A roundtrip that must not kill the client.
+    fn sync(&mut self, harness: &mut Harness) {
+        if let Err(err) = self.roundtrip(harness) {
+            panic!("unexpected protocol error: {err:?}");
+        }
+    }
+
+    /// Reads what the compositor sent without sending anything (it sent it on its own, from
+    /// the capture pass or the renderer).
+    fn receive(&mut self) {
+        let _ = self.conn.flush();
+        if let Some(guard) = self.queue.prepare_read() {
+            // Nothing to read is fine.
+            let _ = guard.read();
+        }
+        self.queue.dispatch_pending(&mut self.seen).unwrap();
+    }
+
+    /// Whether the registry announced the manager.
+    fn sees_manager(&mut self, harness: &mut Harness) -> bool {
+        self.sync(harness);
+        self.seen.globals.iter().any(|(_, interface, _)| interface == MANAGER)
+    }
+
+    /// Binds the global `interface`.
+    fn bind<I: Proxy + 'static>(&mut self, harness: &mut Harness, version: u32) -> I
+    where
+        Seen: wayland_client::Dispatch<I, ()>,
+    {
+        if self.seen.globals.is_empty() {
+            self.sync(harness);
+        }
+        let name = I::interface().name;
+        let (global, _, _) = self
+            .seen
+            .globals
+            .iter()
+            .find(|(_, interface, _)| interface == name)
+            .unwrap_or_else(|| panic!("{name} is not listed"));
+        self.registry.bind(*global, version, &self.qh, ())
+    }
+
+    /// The events `object` received since they were last taken.
+    fn take(&mut self, object: &impl Proxy) -> Vec<Event> {
+        let id = object.id();
+        let (taken, rest) = std::mem::take(&mut self.seen.events)
+            .into_iter()
+            .partition(|(object, _)| *object == id);
+        self.seen.events = rest;
+        taken.into_iter().map(|(_, event)| event).collect()
+    }
+
+    /// A source for the output `DP-1`.
+    fn output_source(&mut self, harness: &mut Harness) -> ExtImageCaptureSourceV1 {
+        let output: WlOutput = self.bind(harness, 4);
+        let manager: ExtOutputImageCaptureSourceManagerV1 = self.bind(harness, 1);
+        manager.create_source(&output, &self.qh, ())
+    }
+
+    /// A session on `source` with `options`.
+    fn session(
+        &mut self,
+        manager: &ExtImageCopyCaptureManagerV1,
+        source: &ExtImageCaptureSourceV1,
+        options: Options,
+    ) -> ExtImageCopyCaptureSessionV1 {
+        manager.create_session(source, options, &self.qh, ())
+    }
+
+    /// An shm buffer of `width` × `height` in `format`.
+    fn shm_buffer(&mut self, harness: &mut Harness, width: i32, height: i32, format: wl_shm::Format) -> WlBuffer {
+        let shm: WlShm = self.bind(harness, 1);
+        let fd = rustix::fs::memfd_create("skarn-test-shm", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let size = width * height * 4;
+        rustix::fs::ftruncate(&fd, size as u64).unwrap();
+        let pool = shm.create_pool(fd.as_fd(), size, &self.qh, ());
+        let buffer = pool.create_buffer(0, width, height, width * 4, format, &self.qh, ());
+        pool.destroy();
+        buffer
+    }
+
+    /// A single-plane dma-buf (over a memfd, nothing reads it) of `width` × `height`.
+    fn dmabuf_buffer(
+        &mut self,
+        harness: &mut Harness,
+        size: (i32, i32),
+        fourcc: Fourcc,
+        modifier: Modifier,
+        flags: zwp_linux_buffer_params_v1::Flags,
+    ) -> WlBuffer {
+        let linux_dmabuf: ZwpLinuxDmabufV1 = self.bind(harness, 3);
+        let (width, height) = size;
+        let fd = rustix::fs::memfd_create("skarn-test-dmabuf", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        rustix::fs::ftruncate(&fd, (width * height * 4) as u64).unwrap();
+        let params = linux_dmabuf.create_params(&self.qh, ());
+        let modifier = u64::from(modifier);
+        params.add(fd.as_fd(), 0, 0, width as u32 * 4, (modifier >> 32) as u32, modifier as u32);
+        params.create_immed(width, height, fourcc as u32, flags, &self.qh, ())
+    }
+}
+
+/// The session id the compositor gave `session`.
+fn session_id(harness: &Harness, peer: &Peer, session: &ExtImageCopyCaptureSessionV1) -> SessionId {
+    let resource = peer
+        .client
+        .object_from_protocol_id::<ServerSession>(&harness.display.handle(), session.id().protocol_id())
+        .expect("the session exists");
+    resource.data::<protocol::SessionData>().unwrap().id
+}
+
+/// Asserts that `result` is the protocol error `code` of `interface`.
+fn assert_error(result: Result<(), ProtocolError>, interface: &str, code: u32) {
+    let err = result.expect_err("a protocol error");
+    assert_eq!((err.object_interface.as_str(), err.code), (interface, code), "{}", err.message);
+}
+
+/// The constraints batch of a 1920 × 1080 image session with the fake renderer's dma-bufs.
+fn full_batch(width: u32, height: u32) -> Vec<Event> {
+    vec![
+        Event::BufferSize(width, height),
+        Event::ShmFormat(wl_shm::Format::Xrgb8888),
+        Event::ShmFormat(wl_shm::Format::Argb8888),
+        Event::ShmFormat(wl_shm::Format::Xbgr8888),
+        Event::ShmFormat(wl_shm::Format::Abgr8888),
+        Event::DmabufDevice(DEVICE),
+        Event::DmabufFormat(Fourcc::Xrgb8888, vec![Modifier::Linear, NV_BLOCK]),
+        Event::DmabufFormat(Fourcc::Argb8888, vec![Modifier::Linear]),
+        Event::Done,
+    ]
+}
+
+/// A regular client with the manager bound and a live session on `DP-1`.
+fn live_session(
+    harness: &mut Harness,
+    options: Options,
+) -> (Peer, ExtImageCopyCaptureManagerV1, ExtImageCopyCaptureSessionV1) {
+    let mut peer = harness.connect(ClientState::default());
+    let manager: ExtImageCopyCaptureManagerV1 = peer.bind(harness, 1);
+    let source = peer.output_source(harness);
+    let session = peer.session(&manager, &source, options);
+    peer.sync(harness);
+    assert_eq!(peer.take(&session).first(), Some(&Event::BufferSize(1920, 1080)));
+    (peer, manager, session)
+}
+
+/// A frame of `session` captured into a fitting shm buffer.
+fn captured_frame(
+    harness: &mut Harness,
+    peer: &mut Peer,
+    session: &ExtImageCopyCaptureSessionV1,
+) -> ExtImageCopyCaptureFrameV1 {
+    let buffer = peer.shm_buffer(harness, 1920, 1080, wl_shm::Format::Xrgb8888);
+    let frame = session.create_frame(&peer.qh, ());
+    frame.attach_buffer(&buffer);
+    frame.damage_buffer(0, 0, 1920, 1080);
+    frame.capture();
+    peer.sync(harness);
+    frame
+}
+
+fn sandboxed(creator: &Client) -> ClientState {
+    ClientState::with_role(ClientRole::Sandboxed(SecurityContext {
+        sandbox_engine: Some("org.flatpak".into()),
+        app_id: Some("org.example.App".into()),
+        instance_id: None,
+        creator_client_id: creator.id(),
+    }))
+}
+
+fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, smithay::utils::Buffer> {
+    Rectangle::new((x, y).into(), (w, h).into())
+}
+
+/*
+ * Constraints
+ */
+
+#[test]
+fn constraints_are_one_batch_in_order() {
+    let mut harness = Harness::new();
+    let mut peer = harness.connect(ClientState::default());
+    let manager: ExtImageCopyCaptureManagerV1 = peer.bind(&mut harness, 1);
+    let source = peer.output_source(&mut harness);
+    let session = peer.session(&manager, &source, Options::empty());
+    peer.sync(&mut harness);
+    // buffer_size, the shm formats, dmabuf_device, the dma-buf formats (Invalid is never
+    // offered, a fourcc with nothing else is left out), done.
+    assert_eq!(peer.take(&session), full_batch(1920, 1080));
+
+    // Without a renderer: shm only.
+    harness.state.render_device = None;
+    let shm_only = peer.session(&manager, &source, Options::PaintCursors);
+    peer.sync(&mut harness);
+    assert_eq!(
+        peer.take(&shm_only),
+        [
+            Event::BufferSize(1920, 1080),
+            Event::ShmFormat(wl_shm::Format::Xrgb8888),
+            Event::ShmFormat(wl_shm::Format::Argb8888),
+            Event::ShmFormat(wl_shm::Format::Xbgr8888),
+            Event::ShmFormat(wl_shm::Format::Abgr8888),
+            Event::Done,
+        ]
+    );
+    let id = session_id(&harness, &peer, &shm_only);
+    assert_eq!(
+        harness.state.capture.session(id).unwrap().kind,
+        SessionKind::Image { paint_cursors: true },
+        "paint_cursors is recorded for the renderer"
+    );
+}
+
+#[test]
+fn constraints_follow_the_source() {
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+
+    // Nothing changed: nothing is sent.
+    harness.capture_pass();
+    peer.sync(&mut harness);
+    assert!(peer.take(&session).is_empty());
+
+    // A pending frame into a 1920 × 1080 buffer, then the output's mode changes.
+    let pending = captured_frame(&mut harness, &mut peer, &session);
+    let mode = Mode {
+        size: (2560, 1440).into(),
+        refresh: 60_000,
+    };
+    harness.output.change_current_state(Some(mode), None, None, None);
+    harness.capture_pass();
+    peer.receive();
+    assert_eq!(peer.take(&session), full_batch(2560, 1440));
+    assert_eq!(peer.take(&pending), [Event::Failed(FailureReason::BufferConstraints)]);
+    pending.destroy();
+
+    // A frame being rendered when the output is rotated is still delivered: its buffer matched
+    // when it was drawn.
+    let buffer = peer.shm_buffer(&mut harness, 2560, 1440, wl_shm::Format::Argb8888);
+    let frame = session.create_frame(&peer.qh, ());
+    frame.attach_buffer(&buffer);
+    frame.capture();
+    peer.sync(&mut harness);
+    let (id, _) = harness.last_pending();
+    let taken = harness.state.capture.pending_frame(id).unwrap();
+    harness.state.capture.frame_in_flight(taken.frame);
+    harness
+        .output
+        .change_current_state(None, Some(Transform::_90), None, None);
+    harness.capture_pass();
+    peer.receive();
+    assert_eq!(peer.take(&session)[0], Event::BufferSize(1440, 2560), "the buffer is upright");
+    assert!(peer.take(&frame).is_empty(), "the frame in flight did not fail");
+    harness.state.capture.frame_ready(taken.frame, &[], Duration::from_millis(16));
+    harness.display.flush_clients().unwrap();
+    peer.receive();
+    assert_eq!(peer.take(&frame).last(), Some(&Event::Ready));
+}
+
+/*
+ * Protocol errors
+ */
+
+#[test]
+fn unknown_options_are_a_protocol_error() {
+    let mut harness = Harness::new();
+    let mut peer = harness.connect(ClientState::default());
+    let manager: ExtImageCopyCaptureManagerV1 = peer.bind(&mut harness, 1);
+    let source = peer.output_source(&mut harness);
+    peer.session(&manager, &source, Options::from_bits_retain(0b10));
+    let invalid_option = ext_image_copy_capture_manager_v1::Error::InvalidOption as u32;
+    assert_error(peer.roundtrip(&mut harness), MANAGER, invalid_option);
+    assert_eq!(harness.state.capture.sessions().count(), 0, "the session was never opened");
+}
+
+#[test]
+fn a_second_frame_is_a_protocol_error() {
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+    let first = session.create_frame(&peer.qh, ());
+    peer.sync(&mut harness);
+    // After the first one was destroyed, a new one is fine ...
+    first.destroy();
+    session.create_frame(&peer.qh, ());
+    peer.sync(&mut harness);
+    // ... while it lives, not.
+    session.create_frame(&peer.qh, ());
+    let duplicate = ext_image_copy_capture_session_v1::Error::DuplicateFrame as u32;
+    assert_error(peer.roundtrip(&mut harness), "ext_image_copy_capture_session_v1", duplicate);
+}
+
+#[test]
+fn frame_requests_after_capture_are_protocol_errors() {
+    let already_captured = ext_image_copy_capture_frame_v1::Error::AlreadyCaptured as u32;
+    type Misuse = fn(&ExtImageCopyCaptureFrameV1, &WlBuffer);
+    let misuses: [(&str, Misuse); 3] = [
+        ("attach_buffer", |frame, buffer| frame.attach_buffer(buffer)),
+        ("damage_buffer", |frame, _| frame.damage_buffer(0, 0, 1, 1)),
+        ("capture", |frame, _| frame.capture()),
+    ];
+    for (request, misuse) in misuses {
+        let mut harness = Harness::new();
+        let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+        let frame = captured_frame(&mut harness, &mut peer, &session);
+        let buffer = peer.shm_buffer(&mut harness, 1920, 1080, wl_shm::Format::Xrgb8888);
+        misuse(&frame, &buffer);
+        let result = peer.roundtrip(&mut harness);
+        assert!(result.is_err(), "{request} after capture");
+        assert_error(result, "ext_image_copy_capture_frame_v1", already_captured);
+    }
+
+    // Also when the capture failed at once (on a stopped session).
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+    harness.state.capture.stop_all();
+    let frame = captured_frame(&mut harness, &mut peer, &session);
+    assert_eq!(peer.take(&frame), [Event::Failed(FailureReason::Stopped)]);
+    frame.capture();
+    assert_error(peer.roundtrip(&mut harness), "ext_image_copy_capture_frame_v1", already_captured);
+}
+
+#[test]
+fn invalid_damage_is_a_protocol_error() {
+    let invalid_damage = ext_image_copy_capture_frame_v1::Error::InvalidBufferDamage as u32;
+    for (x, y, width, height) in [(-1, 0, 10, 10), (0, -1, 10, 10), (0, 0, 0, 10), (0, 0, 10, -5)] {
+        let mut harness = Harness::new();
+        let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+        let frame = session.create_frame(&peer.qh, ());
+        // Damage beyond the buffer is fine (it is clipped).
+        frame.damage_buffer(1000, 1000, 5000, 5000);
+        peer.sync(&mut harness);
+        frame.damage_buffer(x, y, width, height);
+        assert_error(peer.roundtrip(&mut harness), "ext_image_copy_capture_frame_v1", invalid_damage);
+    }
+}
+
+#[test]
+fn capture_without_a_buffer_is_a_protocol_error() {
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+    let frame = session.create_frame(&peer.qh, ());
+    frame.damage_buffer(0, 0, 10, 10);
+    frame.capture();
+    let no_buffer = ext_image_copy_capture_frame_v1::Error::NoBuffer as u32;
+    assert_error(peer.roundtrip(&mut harness), "ext_image_copy_capture_frame_v1", no_buffer);
+}
+
+/*
+ * Stopped sessions
+ */
+
+#[test]
+fn a_session_on_a_gone_source_is_stopped_at_once() {
+    let mut harness = Harness::new();
+    let mut peer = harness.connect(ClientState::default());
+    let manager: ExtImageCopyCaptureManagerV1 = peer.bind(&mut harness, 1);
+
+    // An output the compositor no longer shows (it may still be alive elsewhere).
+    let source = peer.output_source(&mut harness);
+    harness.state.shown.clear();
+    let session = peer.session(&manager, &source, Options::empty());
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&session), [Event::Stopped], "stopped, and never constraints");
+
+    // Frames can still be created on it; their capture fails.
+    let frame = captured_frame(&mut harness, &mut peer, &session);
+    assert_eq!(peer.take(&frame), [Event::Failed(FailureReason::Stopped)]);
+    assert!(harness.state.pending.is_empty());
+    assert_eq!(harness.state.capture.active_sessions(), 0);
+}
+
+#[test]
+fn a_session_on_an_invalid_source_is_stopped_at_once() {
+    let mut harness = Harness::new();
+    let mut peer = harness.connect(ClientState::default());
+    let manager: ExtImageCopyCaptureManagerV1 = peer.bind(&mut harness, 1);
+    let toplevel_manager: ExtForeignToplevelImageCaptureSourceManagerV1 = peer.bind(&mut harness, 1);
+    let _list: ExtForeignToplevelListV1 = peer.bind(&mut harness, 1);
+    let handle = harness.state.toplevels.new_toplevel::<TestState>("Editor", "org.example.Editor");
+    peer.sync(&mut harness);
+    let listed = peer.seen.toplevels.pop().expect("the list announced the window");
+
+    // The window closed before the source was made: the source is invalid.
+    harness.state.toplevels.remove_toplevel(&handle);
+    peer.sync(&mut harness);
+    let source = toplevel_manager.create_source(&listed, &peer.qh, ());
+    let session = peer.session(&manager, &source, Options::empty());
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&session), [Event::Stopped]);
+}
+
+#[test]
+fn sessions_stop_when_their_source_goes_away() {
+    let mut harness = Harness::new();
+    let (mut peer, manager, session) = live_session(&mut harness, Options::empty());
+    let frame = captured_frame(&mut harness, &mut peer, &session);
+
+    // A window session, too.
+    let toplevel_manager: ExtForeignToplevelImageCaptureSourceManagerV1 = peer.bind(&mut harness, 1);
+    let _list: ExtForeignToplevelListV1 = peer.bind(&mut harness, 1);
+    let handle = harness.state.toplevels.new_toplevel::<TestState>("Editor", "org.example.Editor");
+    harness.state.windows.insert(handle.identifier(), (1280, 800).into());
+    peer.sync(&mut harness);
+    let listed = peer.seen.toplevels.pop().unwrap();
+    let source = toplevel_manager.create_source(&listed, &peer.qh, ());
+    let window_session = peer.session(&manager, &source, Options::empty());
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&window_session)[0], Event::BufferSize(1280, 800));
+    assert_eq!(harness.state.capture.active_sessions(), 2);
+
+    // The output is unplugged: stopped, then the pending frame fails.
+    harness.state.shown.clear();
+    harness.capture_pass();
+    peer.receive();
+    let events: Vec<Event> = peer.seen.events.iter().map(|(_, event)| event.clone()).collect();
+    assert_eq!(events, [Event::Stopped, Event::Failed(FailureReason::Stopped)]);
+    peer.seen.events.clear();
+    frame.destroy();
+
+    // The window closes.
+    harness.state.windows.clear();
+    harness.state.toplevels.remove_toplevel(&handle);
+    harness.capture_pass();
+    peer.receive();
+    assert_eq!(peer.take(&window_session), [Event::Stopped]);
+    assert_eq!(harness.state.capture.active_sessions(), 0);
+
+    // Stopped for good, even if the output comes back.
+    harness.state.shown.push(harness.output.clone());
+    harness.capture_pass();
+    peer.receive();
+    assert!(peer.take(&session).is_empty());
+}
+
+#[test]
+fn a_frame_outlives_its_session_and_fails_when_captured() {
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+    let frame = session.create_frame(&peer.qh, ());
+    session.destroy();
+    peer.sync(&mut harness);
+    let buffer = peer.shm_buffer(&mut harness, 1920, 1080, wl_shm::Format::Xrgb8888);
+    frame.attach_buffer(&buffer);
+    frame.capture();
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&frame), [Event::Failed(FailureReason::Stopped)]);
+}
+
+#[test]
+fn stop_all_stops_every_image_session() {
+    let mut harness = Harness::new();
+    let (mut peer, manager, first) = live_session(&mut harness, Options::empty());
+    let source = peer.output_source(&mut harness);
+    let second = peer.session(&manager, &source, Options::PaintCursors);
+    peer.sync(&mut harness);
+    peer.take(&second);
+    assert_eq!(harness.state.capture.active_sessions(), 2);
+    let output = CaptureSource::Output(harness.output.downgrade());
+    assert!(harness.state.capture.is_capturing(&output));
+
+    harness.state.capture.stop_all();
+    harness.capture_pass();
+    peer.receive();
+    assert_eq!(peer.take(&first), [Event::Stopped]);
+    assert_eq!(peer.take(&second), [Event::Stopped]);
+    assert_eq!(harness.state.capture.active_sessions(), 0);
+    assert!(!harness.state.capture.is_capturing(&output));
+}
+
+/*
+ * Buffers that do not match
+ */
+
+#[test]
+fn shm_buffers_must_match_the_constraints() {
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+    let buffers = [
+        peer.shm_buffer(&mut harness, 1280, 720, wl_shm::Format::Xrgb8888),
+        peer.shm_buffer(&mut harness, 1920, 1080, wl_shm::Format::Rgb565),
+    ];
+    for buffer in buffers {
+        let frame = session.create_frame(&peer.qh, ());
+        frame.attach_buffer(&buffer);
+        frame.capture();
+        peer.sync(&mut harness);
+        assert_eq!(peer.take(&frame), [Event::Failed(FailureReason::BufferConstraints)]);
+        frame.destroy();
+    }
+    // Every offered format fits.
+    let offered = [wl_shm::Format::Xrgb8888, wl_shm::Format::Argb8888, wl_shm::Format::Xbgr8888, wl_shm::Format::Abgr8888];
+    for format in offered {
+        let buffer = peer.shm_buffer(&mut harness, 1920, 1080, format);
+        let frame = session.create_frame(&peer.qh, ());
+        frame.attach_buffer(&buffer);
+        frame.capture();
+        peer.sync(&mut harness);
+        assert!(peer.take(&frame).is_empty(), "{format:?} is pending");
+        let (id, _) = harness.last_pending();
+        assert!(harness.state.capture.pending_frame(id).is_some());
+        frame.destroy();
+        peer.sync(&mut harness);
+    }
+    assert!(harness.state.capture.frames.is_empty(), "destroyed frames are gone");
+}
+
+#[test]
+fn dmabufs_must_match_the_constraints() {
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+    let none = zwp_linux_buffer_params_v1::Flags::empty();
+    let cases = [
+        // Implicit modifiers are never offered, even for a fourcc and size that fit.
+        ((1920, 1080), Fourcc::Argb8888, Modifier::Invalid, none, false),
+        ((1920, 1080), Fourcc::Argb8888, NV_BLOCK, none, false),
+        ((1920, 1080), Fourcc::Abgr8888, Modifier::Linear, none, false),
+        ((1920, 1088), Fourcc::Xrgb8888, NV_BLOCK, none, false),
+        ((1920, 1080), Fourcc::Xrgb8888, Modifier::Linear, zwp_linux_buffer_params_v1::Flags::YInvert, false),
+        ((1920, 1080), Fourcc::Xrgb8888, NV_BLOCK, none, true),
+        ((1920, 1080), Fourcc::Argb8888, Modifier::Linear, none, true),
+    ];
+    for (size, fourcc, modifier, flags, fits) in cases {
+        let buffer = peer.dmabuf_buffer(&mut harness, size, fourcc, modifier, flags);
+        let frame = session.create_frame(&peer.qh, ());
+        frame.attach_buffer(&buffer);
+        frame.capture();
+        peer.sync(&mut harness);
+        let expected = if fits {
+            vec![]
+        } else {
+            vec![Event::Failed(FailureReason::BufferConstraints)]
+        };
+        assert_eq!(peer.take(&frame), expected, "{size:?} {fourcc:?} {modifier:?} {flags:?}");
+        frame.destroy();
+    }
+
+    // A session that offers shm only takes no dma-buf.
+    harness.state.render_device = None;
+    let manager: ExtImageCopyCaptureManagerV1 = peer.bind(&mut harness, 1);
+    let source = peer.output_source(&mut harness);
+    let shm_only = peer.session(&manager, &source, Options::empty());
+    let buffer = peer.dmabuf_buffer(&mut harness, (1920, 1080), Fourcc::Xrgb8888, Modifier::Linear, none);
+    let frame = shm_only.create_frame(&peer.qh, ());
+    frame.attach_buffer(&buffer);
+    frame.capture();
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&frame), [Event::Failed(FailureReason::BufferConstraints)]);
+}
+
+#[test]
+fn a_destroyed_buffer_is_a_runtime_error() {
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+    let buffer = peer.shm_buffer(&mut harness, 1920, 1080, wl_shm::Format::Xrgb8888);
+    let frame = session.create_frame(&peer.qh, ());
+    frame.attach_buffer(&buffer);
+    buffer.destroy();
+    frame.capture();
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&frame), [Event::Failed(FailureReason::Unknown)]);
+}
+
+/*
+ * Who sees the manager
+ */
+
+#[test]
+fn the_manager_is_shown_per_role_and_policy() {
+    let mut harness = Harness::new();
+    let creator = harness.connect(ClientState::default());
+    for policy in [CapturePolicy::Unsandboxed, CapturePolicy::Portal] {
+        harness.state.capture.set_policy(policy);
+        let peers = [
+            ("regular", harness.connect(ClientState::default()), policy == CapturePolicy::Unsandboxed),
+            ("portal", harness.connect(ClientState::with_role(ClientRole::Portal)), true),
+            (
+                "portal dialog",
+                harness.connect(ClientState::with_role(ClientRole::PortalDialog { dialog: 1 })),
+                false,
+            ),
+            ("sandboxed", harness.connect(sandboxed(&creator.client)), false),
+            ("xwayland", harness.connect(ForeignClientData), false),
+        ];
+        for (role, mut peer, sees) in peers {
+            assert_eq!(peer.sees_manager(&mut harness), sees, "{role} under {policy:?}");
+        }
+    }
+}
+
+#[test]
+fn clients_that_lose_access_stop_capturing() {
+    let mut harness = Harness::new();
+    let (mut regular, regular_manager, regular_session) = live_session(&mut harness, Options::empty());
+    let mut portal = harness.connect(ClientState::with_role(ClientRole::Portal));
+    let portal_manager: ExtImageCopyCaptureManagerV1 = portal.bind(&mut harness, 1);
+    let source = portal.output_source(&mut harness);
+    let portal_session = portal.session(&portal_manager, &source, Options::empty());
+    portal.sync(&mut harness);
+    portal.take(&portal_session);
+    // Made while the regular client still saw the source manager.
+    let late_source = regular.output_source(&mut harness);
+    regular.sync(&mut harness);
+    let changes = harness.state.changes;
+
+    // A reload to `clients = "portal"`.
+    harness.state.capture.set_policy(CapturePolicy::Portal);
+    harness.capture_pass();
+    regular.receive();
+    portal.receive();
+    assert_eq!(regular.take(&regular_session), [Event::Stopped]);
+    assert!(portal.take(&portal_session).is_empty(), "the portal captures on");
+    assert_eq!(harness.state.changes, changes + 1, "the capture pass reported it");
+    assert_eq!(harness.state.capture.active_sessions(), 1);
+
+    // The regular client still has the manager, but a new session stops at once.
+    let late = regular.session(&regular_manager, &late_source, Options::empty());
+    regular.sync(&mut harness);
+    assert_eq!(regular.take(&late), [Event::Stopped]);
+}
+
+/*
+ * Frames
+ */
+
+#[test]
+fn a_ready_frame_reports_transform_damage_and_time() {
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::PaintCursors);
+    let frame = captured_frame(&mut harness, &mut peer, &session);
+    let (id, urgent) = harness.last_pending();
+    assert!(urgent, "the first frame is produced at once");
+    let pending = harness.state.capture.pending_frame(id).unwrap();
+    assert!(pending.paint_cursors);
+    assert_eq!(pending.damage, [rect(0, 0, 1920, 1080)], "the client's damage");
+
+    // The renderer reports little damage, but the first frame always carries all of it.
+    let presented = Duration::new((1 << 32) + 5, 123);
+    harness.render(id, &[rect(10, 10, 5, 5)], presented);
+    peer.receive();
+    assert_eq!(
+        peer.take(&frame),
+        [
+            Event::Transform(wl_output::Transform::Normal),
+            Event::Damage(0, 0, 1920, 1080),
+            Event::PresentationTime(1, 5, 123),
+            Event::Ready,
+        ]
+    );
+    frame.destroy();
+
+    // The next one waits for a change, and reports what changed.
+    let frame = captured_frame(&mut harness, &mut peer, &session);
+    assert_eq!(harness.last_pending(), (id, false));
+    harness.render(id, &[rect(10, 10, 5, 5), rect(-5, 1070, 20, 20)], presented);
+    peer.receive();
+    let events = peer.take(&frame);
+    assert_eq!(events[1..3], [Event::Damage(10, 10, 5, 5), Event::Damage(0, 1070, 15, 10)]);
+    frame.destroy();
+
+    // The source changed while no frame was pending: the next capture is urgent again.
+    harness.state.capture.mark_stale(id);
+    captured_frame(&mut harness, &mut peer, &session);
+    assert_eq!(harness.last_pending(), (id, true));
+}
+
+#[test]
+fn damage_of_a_frame_destroyed_in_flight_is_carried_over() {
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+    let first = captured_frame(&mut harness, &mut peer, &session);
+    let (id, _) = harness.last_pending();
+    harness.render(id, &[], Duration::ZERO);
+    first.destroy();
+
+    // The client gives up on a frame while the GPU draws it.
+    let cancelled = captured_frame(&mut harness, &mut peer, &session);
+    let in_flight = harness.state.capture.pending_frame(id).unwrap().frame;
+    harness.state.capture.frame_in_flight(in_flight);
+    cancelled.destroy();
+    peer.sync(&mut harness);
+    // A new frame is allowed although the old one is still being drawn.
+    let next = captured_frame(&mut harness, &mut peer, &session);
+    harness.state.capture.frame_ready(in_flight, &[rect(0, 0, 100, 100)], Duration::ZERO);
+    assert!(!harness.state.capture.frames.contains_key(&in_flight), "dropped once the renderer is done");
+
+    // Its damage is reported with the next frame.
+    harness.render(id, &[rect(500, 500, 10, 10), rect(20, 20, 10, 10)], Duration::ZERO);
+    peer.receive();
+    assert!(peer.take(&cancelled).is_empty());
+    assert_eq!(
+        peer.take(&next)[1..3],
+        [Event::Damage(0, 0, 100, 100), Event::Damage(500, 500, 10, 10)],
+        "the carried damage, and the new damage it does not cover"
+    );
+}
+
+#[test]
+fn failures_reach_the_client() {
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+    let frame = captured_frame(&mut harness, &mut peer, &session);
+    let (id, _) = harness.last_pending();
+    let pending = harness.state.capture.pending_frame(id).unwrap().frame;
+    harness.state.capture.frame_failed(pending, ServerFailure::Unknown);
+    harness.display.flush_clients().unwrap();
+    peer.receive();
+    assert_eq!(peer.take(&frame), [Event::Failed(FailureReason::Unknown)]);
+    assert!(harness.state.capture.pending_frame(id).is_none());
+    // Ending it twice sends nothing more.
+    harness.state.capture.frame_ready(pending, &[], Duration::ZERO);
+    harness.display.flush_clients().unwrap();
+    peer.receive();
+    assert!(peer.take(&frame).is_empty());
+}
+
+#[test]
+fn frames_in_flight_end_with_their_session() {
+    let mut harness = Harness::new();
+    let (mut peer, _manager, session) = live_session(&mut harness, Options::empty());
+    let frame = captured_frame(&mut harness, &mut peer, &session);
+    let (id, _) = harness.last_pending();
+    let in_flight = harness.state.capture.pending_frame(id).unwrap().frame;
+    harness.state.capture.frame_in_flight(in_flight);
+
+    // The session stops while the GPU draws: stopped, then the frame fails.
+    harness.state.capture.stop_session(id);
+    harness.display.flush_clients().unwrap();
+    peer.receive();
+    let events: Vec<Event> = peer.seen.events.drain(..).map(|(_, event)| event).collect();
+    assert_eq!(events, [Event::Stopped, Event::Failed(FailureReason::Stopped)]);
+
+    // The renderer finishing it later sends nothing, and forgets the frame once the client
+    // destroyed it.
+    harness.state.capture.frame_ready(in_flight, &[], Duration::ZERO);
+    harness.display.flush_clients().unwrap();
+    peer.receive();
+    assert!(peer.take(&frame).is_empty());
+    frame.destroy();
+    peer.sync(&mut harness);
+    assert!(harness.state.capture.frames.is_empty());
+}
+
+/*
+ * Cursor sessions
+ */
+
+#[test]
+fn a_cursor_capture_session_is_stopped_at_once() {
+    let mut harness = Harness::new();
+    let mut peer = harness.connect(ClientState::default());
+    let manager: ExtImageCopyCaptureManagerV1 = peer.bind(&mut harness, 1);
+    let seat: WlSeat = peer.bind(&mut harness, 5);
+    let pointer = seat.get_pointer(&peer.qh, ());
+    let source = peer.output_source(&mut harness);
+    let cursor = manager.create_pointer_cursor_session(&source, &pointer, &peer.qh, ());
+    let session = cursor.get_capture_session(&peer.qh, ());
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&session), [Event::Stopped], "no constraints, stopped");
+    assert!(peer.take(&cursor).is_empty(), "the cursor never enters");
+    assert_eq!(harness.state.changes, 0, "not an image session");
+    assert_eq!(harness.state.capture.active_sessions(), 0);
+
+    let frame = captured_frame(&mut harness, &mut peer, &session);
+    assert_eq!(peer.take(&frame), [Event::Failed(FailureReason::Stopped)]);
+
+    cursor.get_capture_session(&peer.qh, ());
+    let duplicate = ext_image_copy_capture_cursor_session_v1::Error::DuplicateSession as u32;
+    assert_error(peer.roundtrip(&mut harness), "ext_image_copy_capture_cursor_session_v1", duplicate);
+}
+
+/*
+ * The handler hears of session changes
+ */
+
+#[test]
+fn the_handler_hears_of_created_stopped_and_destroyed_sessions() {
+    let mut harness = Harness::new();
+    let (mut peer, manager, session) = live_session(&mut harness, Options::empty());
+    assert_eq!(harness.state.changes, 1, "created");
+
+    let id = session_id(&harness, &peer, &session);
+    harness.state.capture.update_constraints(id, None);
+    assert_eq!(harness.state.changes, 1, "stops outside a request wait for the capture pass");
+    harness.capture_pass();
+    assert_eq!(harness.state.changes, 2, "stopped");
+    harness.capture_pass();
+    assert_eq!(harness.state.changes, 2, "once");
+
+    session.destroy();
+    peer.sync(&mut harness);
+    assert_eq!(harness.state.changes, 3, "destroyed");
+
+    // A session stopped at once is created all the same.
+    harness.state.shown.clear();
+    let source = peer.output_source(&mut harness);
+    peer.session(&manager, &source, Options::empty());
+    peer.sync(&mut harness);
+    assert_eq!(harness.state.changes, 4);
+
+    // A disconnect destroys what the client had.
+    harness.state.shown.push(harness.output.clone());
+    let source = peer.output_source(&mut harness);
+    peer.session(&manager, &source, Options::empty());
+    peer.sync(&mut harness);
+    assert_eq!((harness.state.changes, harness.state.capture.active_sessions()), (5, 1));
+    drop(peer);
+    harness.dispatch();
+    assert_eq!(harness.state.capture.active_sessions(), 0);
+    assert_eq!(harness.state.capture.sessions().count(), 0);
+    assert_eq!(harness.state.changes, 7, "one for each of its two sessions");
+}

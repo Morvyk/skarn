@@ -9,7 +9,8 @@
 //!    is not empty, `queue_frame` with a [`FrameUserData`] holding the presentation feedback
 //!    and the render elements. The elements keep the client buffers alive: explicit-sync
 //!    release points fire when the last buffer reference drops, so they must not drop before
-//!    the frame reached the screen.
+//!    the frame reached the screen. Screen captures of the output are drawn next
+//!    ([`Skarn::capture_after_output_render`]), once the frame is queued, so they never delay it.
 //! 3. The page-flip completion (`DrmEvent::VBlank`) calls [`Skarn::frame_finish`], which calls
 //!    `frame_submitted`, delivers presentation feedback, drops the previous frame's elements and
 //!    schedules the next render `0.6 * frame_duration` later (leaving clients most of the frame
@@ -917,6 +918,9 @@ impl Skarn {
                 for surface in &outcome.output_changed_surfaces {
                     crate::color::protocol::ColorManagementState::surface_output_changed(self, surface);
                 }
+                // Captures of the output draw what this frame shows, behind it on the GPU: the
+                // frame is queued already, so they never delay its flip.
+                self.capture_after_output_render(node, crtc, frame_target.into());
                 trace!(output = output.name(), elapsed = ?started.elapsed(), rendered = outcome.rendered, "rendered");
 
                 if outcome.rendered {
@@ -953,6 +957,11 @@ impl Skarn {
                 self.update_auto_hdr(node, crtc);
             }
             Err(failure) => {
+                // Captures render whether or not the display took the frame, but not while the
+                // session is paused.
+                if !matches!(failure, RenderFailure::DeviceInactive) {
+                    self.capture_after_output_render(node, crtc, frame_target.into());
+                }
                 let device = self.backend.devices.get_mut(&node);
                 let surface = device.as_ref().and_then(|d| d.surfaces.get(&crtc));
                 let errors = surface.map(|s| s.consecutive_errors).unwrap_or(0);

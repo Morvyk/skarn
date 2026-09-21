@@ -39,6 +39,12 @@ resvg = { version = "0.47", default-features = false }
 # skarn_portal_v1, the private protocol spoken with xdg-desktop-portal-skarn.
 skarn-protocols = { path = "protocols", features = ["server"] }
 
+# The in-process capture protocol harness (src/capture/tests.rs) talks to the compositor as a
+# wayland-client client. Same minor versions as Smithay's, so one crate instance each.
+[dev-dependencies]
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+
 # The root package is a member implicitly. There are no default members: a plain `cargo build`
 # builds Skarn alone, `cargo build --workspace` everything side by side in target/<profile>/.
 [workspace]
