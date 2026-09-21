@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Skarn
+Comment=KMS/DRM-only Wayland compositor
+Exec=skarn
+DesktopNames=skarn
