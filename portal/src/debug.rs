@@ -427,6 +427,8 @@ impl Run {
                     }
                     state.capture_mut().release(id, frame.slot, Instant::now());
                 }
+                // Only buffers a stream brings are imported.
+                CaptureEvent::ImportFailed(key) => return Err(format!("Skarn refused to import {key}")),
                 CaptureEvent::Ended(CaptureEnd::Stopped) => {
                     return Err(
                         "Skarn stopped the capture: the source went away (an output unplugged, a window closed), or \
@@ -495,8 +497,12 @@ impl Image {
             .capture(id)
             .and_then(|capture| capture.slot(frame.slot))
             .ok_or("the frame's buffer is gone")?;
-        let Memory::Shm(buffer) = slot.memory();
-        Image::from_shm(buffer).map_err(|err| format!("cannot read the frame: {err}"))
+        match slot.memory() {
+            Memory::Shm(buffer) => Image::from_shm(buffer).map_err(|err| format!("cannot read the frame: {err}")),
+            // `debug capture` captures into shm buffers of its own: the portal never reads a
+            // dma-buf.
+            Memory::Dmabuf(_) => Err("the frame is in a dma-buf, which the portal never reads".into()),
+        }
     }
 
     fn from_shm(buffer: &ShmBuffer) -> std::io::Result<Image> {

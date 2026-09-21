@@ -212,8 +212,11 @@ fn ask_pick(media: &MediaHandle) -> PickOutcome {
 /// capability, so that no D-Bus method waits for good.
 #[test]
 fn later_features_are_answered_unavailable() {
-    let (_skarn, media, _events, _thread) = start(Setup::default());
+    let (skarn, media, _events, _thread) = start(Setup::default());
+    // Pickers work (tests/screencast.rs): Skarn without the picker capability answers them
+    // unavailable.
     assert_eq!(ask_pick(&media), PickOutcome::Unavailable);
+    assert_eq!(skarn.count("picker show"), 1);
 
     let (reply, answer) = oneshot::channel();
     let key = ShortcutKey {

@@ -9,10 +9,20 @@
 //!
 //! Captures behave as Skarn's do. Every source has an image of its own (a gradient, see
 //! [`pattern`]) that the test paints on ([`Skarn::paint`]). A session's first frame is answered
-//! at once, later ones only once the source changed; a frame writes into the client's shm buffer
+//! at once, later ones only once the source changed; a frame writes into the client's buffer
 //! only what the client said the buffer lacks and what changed since the previous frame, so a
 //! client that keeps its damage wrong ends up with wrong pixels. The test can also answer frames
 //! itself, fail them, stop sessions and resize sources.
+//!
+//! Screencast pickers are answered as [`Skarn::picker_answer`] says: by default as Skarn
+//! without a picker answers them, `cancelled(unavailable)`; the requests that described them are
+//! logged.
+//!
+//! Buffers are shm buffers or dma-bufs imported through `zwp_linux_buffer_params_v1.create`,
+//! which the fake answers with `created`, or with `failed` while [`Skarn::fail_imports`] is set.
+//! The tests' dma-bufs are memfds from a stand-in GPU (`gpu.rs`), which the fake writes like shm
+//! buffers, at their planes' offsets and strides; a real one cannot be written, and is left as
+//! it is.
 
 use std::fs::File;
 use std::os::fd::OwnedFd;
@@ -26,6 +36,7 @@ use calloop::channel::{self, Sender};
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, Mode, PostAction};
 use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::{self, Capability, SkarnPortalManagerV1};
+use skarn_protocols::portal::v1::server::skarn_screencast_picker_v1::{self, CancelReason, SkarnScreencastPickerV1};
 use wayland_protocols::ext::foreign_toplevel_list::v1::server::{
     ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
     ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1},
@@ -40,6 +51,7 @@ use wayland_protocols::ext::image_copy_capture::v1::server::{
     ext_image_copy_capture_manager_v1::{self, ExtImageCopyCaptureManagerV1},
     ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
 };
+use wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1};
 use wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1};
 use wayland_protocols::xdg::xdg_output::zv1::server::{
     zxdg_output_manager_v1::{self, ZxdgOutputManagerV1},
@@ -115,6 +127,10 @@ pub struct Setup {
     pub windows: Vec<Window>,
     /// The first export batch, sent on every bind of the manager; `None` sends none.
     pub environment: Option<Vec<(String, String)>>,
+    /// The `dmabuf_device` of every session.
+    pub dmabuf_device: u64,
+    /// The dma-buf formats of every session, with their modifiers.
+    pub dmabuf_formats: Vec<(u32, Vec<u64>)>,
 }
 
 impl Default for Setup {
@@ -139,6 +155,11 @@ impl Default for Setup {
                 .map(|(name, value)| (name.to_owned(), value.to_owned()))
                 .to_vec(),
             ),
+            dmabuf_device: RENDER_NODE,
+            dmabuf_formats: DMABUF_FORMATS
+                .iter()
+                .map(|(fourcc, modifiers)| (*fourcc, modifiers.to_vec()))
+                .collect(),
         }
     }
 }
@@ -160,6 +181,12 @@ pub struct Skarn {
     pub answer_captures: bool,
     /// Send no constraints to new sessions.
     pub withhold_constraints: bool,
+    /// Answer dma-buf imports with `failed`.
+    pub fail_imports: bool,
+    /// How screencast pickers are answered when shown.
+    pub picker_answer: PickerAnswer,
+    /// The pickers shown and not answered ([`PickerAnswer::Wait`]).
+    pickers: Vec<SkarnScreencastPickerV1>,
     log: Log,
 }
 
@@ -442,6 +469,9 @@ fn serve(setup: Setup, socket: UnixStream, log: Log, actions: channel::Channel<R
             last_session: 0,
             answer_captures: true,
             withhold_constraints: false,
+            fail_imports: false,
+            picker_answer: PickerAnswer::default(),
+            pickers: Vec::new(),
             log,
         },
         running: true,
@@ -480,31 +510,6 @@ plain_global!(ZwpLinuxDmabufV1);
 plain_global!(ExtOutputImageCaptureSourceManagerV1);
 plain_global!(ExtForeignToplevelImageCaptureSourceManagerV1);
 plain_global!(ExtImageCopyCaptureManagerV1);
-
-/// Requests the media thread does not make yet: logged, and, for their new objects, fatal to
-/// the stub.
-macro_rules! unexpected_requests {
-    ($interface:ty, $module:ident) => {
-        impl Dispatch<$interface, ()> for Skarn {
-            fn request(
-                state: &mut Skarn,
-                _client: &Client,
-                _resource: &$interface,
-                request: $module::Request,
-                _data: &(),
-                _dh: &DisplayHandle,
-                _data_init: &mut DataInit<'_, Skarn>,
-            ) {
-                match request {
-                    $module::Request::Destroy => state.log(format!("{}.destroy", <$interface>::interface().name)),
-                    request => panic!("the fake Skarn does not implement {request:?}"),
-                }
-            }
-        }
-    };
-}
-
-unexpected_requests!(ZwpLinuxDmabufV1, zwp_linux_dmabuf_v1);
 
 impl GlobalDispatch<WlShm, ()> for Skarn {
     fn bind(
@@ -547,15 +552,22 @@ impl Dispatch<WlShm, ()> for Skarn {
  * Captures
  */
 
-/// `/dev/dri/renderD128`, the `dmabuf_device` of every session.
+/// `/dev/dri/renderD128`, the `dmabuf_device` of every session unless the setup says otherwise.
 pub const RENDER_NODE: u64 = (226 << 8) | 128;
 
-/// The dma-buf formats of every session: XRGB8888 as LINEAR and NVIDIA block-linear, ARGB8888
-/// as LINEAR.
-pub const DMABUF_FORMATS: [(u32, &[u64]); 2] = [
-    (u32::from_le_bytes(*b"XR24"), &[0, 0x0300_0000_0060_6014]),
-    (u32::from_le_bytes(*b"AR24"), &[0]),
-];
+/// `/dev/null`: a `dmabuf_device` that is no GPU, for a portal in a process of its own, which
+/// has no stand-in GPU and would otherwise allocate on this machine's.
+pub const NOT_A_GPU: u64 = (1 << 8) | 3;
+
+/// NVIDIA's block-linear modifier for 16-row blocks.
+pub const BLOCK_LINEAR: u64 = 0x0300_0000_0060_6014;
+
+/// XRGB8888 as a DRM fourcc.
+pub const XR24: u32 = u32::from_le_bytes(*b"XR24");
+
+/// The dma-buf formats of every session unless the setup says otherwise: XRGB8888 as LINEAR and
+/// NVIDIA block-linear, ARGB8888 as LINEAR.
+pub const DMABUF_FORMATS: [(u32, &[u64]); 2] = [(XR24, &[0, BLOCK_LINEAR]), (u32::from_le_bytes(*b"AR24"), &[0])];
 
 /// The shm formats of every session, in Skarn's order.
 pub const SHM_FORMATS: [wl_shm::Format; 4] = [
@@ -582,13 +594,23 @@ pub fn pattern((width, height): (i32, i32)) -> Vec<u32> {
     image
 }
 
-/// A `wl_buffer` of an shm pool.
+/// What a `wl_buffer` is.
+#[derive(Clone, Copy, Debug)]
+pub enum BufferFormat {
+    /// A buffer of an shm pool.
+    Shm(WEnum<wl_shm::Format>),
+    /// An imported dma-buf.
+    Dmabuf { fourcc: u32, modifier: u64 },
+}
+
+/// A `wl_buffer`: of an shm pool, or an imported dma-buf of one plane.
 pub struct BufferData {
+    /// The pool, or the plane's fd.
     pool: Arc<File>,
     offset: i32,
     size: (i32, i32),
     stride: i32,
-    format: WEnum<wl_shm::Format>,
+    format: BufferFormat,
 }
 
 impl BufferData {
@@ -598,10 +620,13 @@ impl BufferData {
         let (buffer_width, buffer_height) = self.size;
         let (left, top) = (x.max(0), y.max(0));
         let (right, bottom) = ((x + width).min(buffer_width), (y + height).min(buffer_height));
-        let rgb_first = matches!(
-            self.format,
-            WEnum::Value(wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888)
-        );
+        let rgb_first = match self.format {
+            BufferFormat::Shm(format) => matches!(
+                format,
+                WEnum::Value(wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888)
+            ),
+            BufferFormat::Dmabuf { fourcc, .. } => [*b"XB24", *b"AB24"].map(u32::from_le_bytes).contains(&fourcc),
+        };
         for row in top..bottom {
             let mut bytes = Vec::new();
             for column in left..right {
@@ -614,16 +639,27 @@ impl BufferData {
                 }
             }
             let offset = self.offset + row * self.stride + left * 4;
-            self.pool.write_all_at(&bytes, offset as u64).unwrap();
+            let written = self.pool.write_all_at(&bytes, offset as u64);
+            // A real GPU's dma-buf cannot be written through its fd: its pixels are left as they
+            // are.
+            if matches!(self.format, BufferFormat::Shm(_)) {
+                written.unwrap();
+            }
         }
     }
 }
 
-/// A `wl_shm` format as the log names it.
-fn format_name(format: WEnum<wl_shm::Format>) -> String {
+/// A DRM fourcc as its four characters.
+fn fourcc_name(fourcc: u32) -> String {
+    String::from_utf8_lossy(&fourcc.to_le_bytes()).into_owned()
+}
+
+/// A buffer's format as the log names it: the `wl_shm` format, or the fourcc and modifier.
+fn format_name(format: BufferFormat) -> String {
     match format {
-        WEnum::Value(format) => format!("{format:?}"),
-        WEnum::Unknown(code) => format!("{code:#x}"),
+        BufferFormat::Shm(WEnum::Value(format)) => format!("{format:?}"),
+        BufferFormat::Shm(WEnum::Unknown(code)) => format!("{code:#x}"),
+        BufferFormat::Dmabuf { fourcc, modifier } => format!("{} {modifier:#x}", fourcc_name(fourcc)),
     }
 }
 
@@ -639,6 +675,8 @@ pub struct CaptureSession {
     /// The output's name or the window's identifier.
     source: String,
     size: (i32, i32),
+    /// The `dmabuf_device` and dma-buf formats it offers.
+    dmabuf: (u64, Vec<(u32, Vec<u64>)>),
     stopped: bool,
     delivered: u64,
     /// What the source shows.
@@ -681,10 +719,11 @@ impl CaptureSession {
         for format in SHM_FORMATS {
             self.resource.shm_format(format);
         }
-        self.resource.dmabuf_device(RENDER_NODE.to_ne_bytes().to_vec());
-        for (fourcc, modifiers) in DMABUF_FORMATS {
+        let (device, formats) = &self.dmabuf;
+        self.resource.dmabuf_device(device.to_ne_bytes().to_vec());
+        for (fourcc, modifiers) in formats {
             let modifiers = modifiers.iter().flat_map(|modifier| modifier.to_ne_bytes()).collect();
-            self.resource.dmabuf_format(fourcc, modifiers);
+            self.resource.dmabuf_format(*fourcc, modifiers);
         }
         self.resource.done();
     }
@@ -696,7 +735,16 @@ impl CaptureSession {
         };
         let data = frame.buffer.as_ref().and_then(|buffer| buffer.data::<BufferData>());
         data.is_some_and(|data| {
-            data.size == self.size && matches!(data.format, WEnum::Value(format) if SHM_FORMATS.contains(&format))
+            data.size == self.size
+                && match data.format {
+                    BufferFormat::Shm(WEnum::Value(format)) => SHM_FORMATS.contains(&format),
+                    BufferFormat::Shm(WEnum::Unknown(_)) => false,
+                    BufferFormat::Dmabuf { fourcc, modifier } => self
+                        .dmabuf
+                        .1
+                        .iter()
+                        .any(|(offered, modifiers)| *offered == fourcc && modifiers.contains(&modifier)),
+                }
         })
     }
 
@@ -972,6 +1020,7 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for Skarn {
                     resource,
                     source: name,
                     size: size.unwrap_or((1, 1)),
+                    dmabuf: (state.setup.dmabuf_device, state.setup.dmabuf_formats.clone()),
                     stopped: false,
                     delivered: 0,
                     image: pattern(size.unwrap_or((1, 1))),
@@ -1097,7 +1146,7 @@ impl Dispatch<WlShmPool, Arc<File>> for Skarn {
             } => {
                 state.log(format!(
                     "create_buffer {width}x{height} stride {stride} {}",
-                    format_name(format)
+                    format_name(BufferFormat::Shm(format))
                 ));
                 data_init.init(
                     id,
@@ -1106,12 +1155,112 @@ impl Dispatch<WlShmPool, Arc<File>> for Skarn {
                         offset,
                         size: (width, height),
                         stride,
-                        format,
+                        format: BufferFormat::Shm(format),
                     },
                 );
             }
             wl_shm_pool::Request::Destroy => {}
             request => panic!("the fake Skarn does not implement {request:?}"),
+        }
+    }
+}
+
+impl Dispatch<ZwpLinuxDmabufV1, ()> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        _dmabuf: &ZwpLinuxDmabufV1,
+        request: zwp_linux_dmabuf_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        match request {
+            zwp_linux_dmabuf_v1::Request::CreateParams { params_id } => {
+                data_init.init(params_id, Mutex::new(Vec::new()));
+            }
+            zwp_linux_dmabuf_v1::Request::Destroy => state.log("zwp_linux_dmabuf_v1.destroy".into()),
+            request => panic!("the fake Skarn does not implement {request:?}"),
+        }
+    }
+}
+
+/// One plane `add`ed to the params.
+pub struct PlaneData {
+    fd: OwnedFd,
+    index: u32,
+    offset: u32,
+    stride: u32,
+    modifier: u64,
+}
+
+/// The data is the planes added so far.
+impl Dispatch<ZwpLinuxBufferParamsV1, Mutex<Vec<PlaneData>>> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        client: &Client,
+        params: &ZwpLinuxBufferParamsV1,
+        request: zwp_linux_buffer_params_v1::Request,
+        planes: &Mutex<Vec<PlaneData>>,
+        dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        use zwp_linux_buffer_params_v1::Request;
+        match request {
+            Request::Add {
+                fd,
+                plane_idx,
+                offset,
+                stride,
+                modifier_hi,
+                modifier_lo,
+            } => planes.lock().unwrap().push(PlaneData {
+                fd,
+                index: plane_idx,
+                offset,
+                stride,
+                modifier: (u64::from(modifier_hi) << 32) | u64::from(modifier_lo),
+            }),
+            Request::Create {
+                width,
+                height,
+                format,
+                flags: _,
+            } => {
+                let planes = std::mem::take(&mut *planes.lock().unwrap());
+                let [plane] = &planes[..] else {
+                    panic!("the fake Skarn imports single-plane dma-bufs, not {}", planes.len());
+                };
+                assert_eq!(plane.index, 0);
+                state.log(format!(
+                    "import {width}x{height} {} {:#x} stride {} offset {}",
+                    fourcc_name(format),
+                    plane.modifier,
+                    plane.stride,
+                    plane.offset
+                ));
+                if state.fail_imports {
+                    params.failed();
+                    return;
+                }
+                let data = BufferData {
+                    pool: Arc::new(File::from(plane.fd.try_clone().unwrap())),
+                    offset: plane.offset as i32,
+                    size: (width, height),
+                    stride: plane.stride as i32,
+                    format: BufferFormat::Dmabuf {
+                        fourcc: format,
+                        modifier: plane.modifier,
+                    },
+                };
+                let buffer = client
+                    .create_resource::<WlBuffer, BufferData, Skarn>(dh, 1, data)
+                    .unwrap();
+                params.created(&buffer);
+            }
+            Request::CreateImmed { .. } => panic!("the portal must never import with create_immed"),
+            Request::Destroy => state.log("zwp_linux_buffer_params_v1.destroy".into()),
+            _ => {}
         }
     }
 }
@@ -1321,7 +1470,7 @@ impl Dispatch<SkarnPortalManagerV1, ()> for Skarn {
         request: skarn_portal_manager_v1::Request,
         _data: &(),
         _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, Skarn>,
+        data_init: &mut DataInit<'_, Skarn>,
     ) {
         use skarn_portal_manager_v1::Request;
         match request {
@@ -1331,6 +1480,10 @@ impl Dispatch<SkarnPortalManagerV1, ()> for Skarn {
                     manager.post_error(skarn_portal_manager_v1::Error::AlreadyReady, "ready was sent twice");
                 }
                 state.log("ready".into());
+            }
+            Request::CreateScreencastPicker { id } => {
+                data_init.init(id, ());
+                state.log("create_screencast_picker".into());
             }
             Request::QueryToplevel { identifier } => {
                 let size = state
@@ -1345,6 +1498,143 @@ impl Dispatch<SkarnPortalManagerV1, ()> for Skarn {
             Request::Destroy => state.log("skarn_portal_manager_v1.destroy".into()),
             request => panic!("the fake Skarn does not implement {request:?}"),
         }
+    }
+}
+
+/*
+ * Screencast pickers
+ */
+
+/// One source the user of a fake picker shares.
+#[derive(Clone, Debug)]
+pub enum Picked {
+    /// An output, by name.
+    Output(String),
+    /// A window, by identifier, with its logical size.
+    Toplevel(String, (i32, i32)),
+    Workspace,
+}
+
+/// How the fake answers a screencast picker once it is shown.
+#[derive(Clone, Debug, Default)]
+pub enum PickerAnswer {
+    /// `cancelled(unavailable)`, as Skarn does before it has a picker.
+    #[default]
+    Unavailable,
+    /// Not at all: the picker stays up until the test answers it ([`Skarn::answer_pickers`])
+    /// or the portal destroys it.
+    Wait,
+    /// The user shares `sources` (the `selected_*` events in this order), then `done`.
+    Share {
+        sources: Vec<Picked>,
+        cursor_visible: bool,
+        remember: bool,
+    },
+    /// The picker is cancelled for `reason`.
+    Cancel(CancelReason),
+}
+
+impl PickerAnswer {
+    /// The user shares output `name` with the switches as they started.
+    pub fn output(name: &str) -> Self {
+        PickerAnswer::Share {
+            sources: vec![Picked::Output(name.into())],
+            cursor_visible: false,
+            remember: false,
+        }
+    }
+
+    /// Answers `picker` this way; returns false for [`PickerAnswer::Wait`], which does not.
+    fn send(&self, picker: &SkarnScreencastPickerV1) -> bool {
+        match self {
+            PickerAnswer::Unavailable => picker.cancelled(CancelReason::Unavailable),
+            PickerAnswer::Wait => return false,
+            PickerAnswer::Share {
+                sources,
+                cursor_visible,
+                remember,
+            } => {
+                for source in sources {
+                    match source {
+                        Picked::Output(name) => picker.selected_output(name.clone()),
+                        Picked::Toplevel(identifier, (width, height)) => {
+                            picker.selected_toplevel(identifier.clone(), *width, *height)
+                        }
+                        Picked::Workspace => picker.selected_workspace(),
+                    }
+                }
+                picker.done((*cursor_visible).into(), (*remember).into());
+            }
+            PickerAnswer::Cancel(reason) => picker.cancelled(*reason),
+        }
+        true
+    }
+}
+
+impl Skarn {
+    /// Answers the pickers that wait with `answer`.
+    pub fn answer_pickers(&mut self, answer: PickerAnswer) {
+        for picker in std::mem::take(&mut self.pickers) {
+            answer.send(&picker);
+        }
+    }
+
+    /// How many pickers wait for an answer.
+    pub fn waiting_pickers(&self) -> usize {
+        self.pickers.len()
+    }
+}
+
+/// An enum argument as the log names it.
+fn enum_name<T: std::fmt::Debug>(value: WEnum<T>) -> String {
+    match value {
+        WEnum::Value(value) => format!("{value:?}"),
+        WEnum::Unknown(raw) => format!("{raw:#x}"),
+    }
+}
+
+/// A picker logs its configuration and is answered when shown.
+impl Dispatch<SkarnScreencastPickerV1, ()> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        picker: &SkarnScreencastPickerV1,
+        request: skarn_screencast_picker_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        use skarn_screencast_picker_v1::Request;
+        let line = match request {
+            Request::SetApp { app_id, app_name } => format!("set_app {app_id:?} {app_name:?}"),
+            Request::SetParentWindow { parent_window } => format!("set_parent_window {parent_window:?}"),
+            Request::SetSourceTypes { types } => {
+                let bits = match types {
+                    WEnum::Value(types) => types.bits(),
+                    WEnum::Unknown(raw) => raw,
+                };
+                format!("set_source_types {bits}")
+            }
+            Request::SetMultiple { multiple } => format!("set_multiple {multiple}"),
+            Request::SetCursorVisible { visible } => format!("set_cursor_visible {visible}"),
+            Request::SetPersist { mode, remember } => format!("set_persist {} {remember}", enum_name(mode)),
+            Request::PreselectOutput { name } => format!("preselect_output {name}"),
+            Request::PreselectToplevel { identifier } => format!("preselect_toplevel {identifier}"),
+            Request::PreselectWorkspace => "preselect_workspace".into(),
+            Request::Show => {
+                if !state.picker_answer.send(picker) {
+                    state.pickers.push(picker.clone());
+                }
+                "show".into()
+            }
+            Request::Destroy => {
+                state.pickers.retain(|known| known != picker);
+                state.log("skarn_screencast_picker_v1.destroy".into());
+                return;
+            }
+            _ => return,
+        };
+        state.log(format!("picker {line}"));
     }
 }
 

@@ -4,17 +4,22 @@
 //! (`DRIVER | ALLOC_BUFFERS`), offering what [`Offer`] says. PipeWire then runs it through its
 //! states: `Paused` once the node exists (its id and `object.serial` are what Start reports),
 //! and, once a consumer linked to it, `param_changed(Format)` with the format the consumer
-//! chose; the stream answers with its buffer and metadata params ([`params::after_format`]).
-//! PipeWire adds the buffers, and for each one the stream makes a memfd of a whole frame and
-//! hands PipeWire its fd ([`Change::BufferAdded`] gives the memory to the cast, which names it
+//! chose. For a dma-buf layout whose modifier is left to the stream (`DONT_FIXATE`), the stream
+//! allocates a buffer with the modifiers both sides take and offers the layout again with the
+//! modifier it got, first (see `params.rs`); the consumer chooses anew. For a fixed format the
+//! stream answers with its buffer and metadata params ([`params::after_format`]). PipeWire adds
+//! the buffers, and for each one the stream allocates a whole frame, a memfd or a dma-buf, and
+//! hands PipeWire its fds ([`Change::BufferAdded`] gives the memory to the cast, which names it
 //! to Skarn as the `wl_buffer` the capture writes into). Then the stream is `Streaming`.
 //!
 //! Buffers go round: the cast [dequeues](Stream::dequeue) one, has the capture write a frame
 //! into it, and [queues](Stream::queue) it with its metadata ([`meta`]), which also starts the
 //! graph cycle that hands it to the consumer (`trigger_process`: the stream is the driver, and
 //! nothing runs a cycle otherwise). The consumer gives it back, and it can be dequeued again.
-//! A new [offer](Stream::set_offer) (the capture's size changed) makes the consumer choose
-//! afresh; PipeWire then removes the buffers and adds new ones.
+//! A new [offer](Stream::set_offer) (the capture's size changed, or dma-bufs failed) makes the
+//! consumer choose afresh; PipeWire then removes the buffers and adds new ones. A dma-buf that
+//! cannot be allocated is not the stream's to fix: it says so ([`Change::DmabufFailed`]), and
+//! the cast offers memfds only from then on.
 //!
 //! The node is `node.reliable`. Consumers whose `process` does not run on PipeWire's realtime
 //! thread (most applications) are asynchronous followers since PipeWire 1.2: they read what the
@@ -27,16 +32,16 @@
 //! PipeWire's callbacks run inside its loop iteration and get only this stream's [`Shared`]
 //! state (03 §5.4): they record what happened as [`Change`]s, which the cast takes and acts on
 //! once the iteration returned, with the whole media state at hand. Inside a callback the
-//! stream only answers PipeWire (`update_params`), and never holds its state borrowed while it
-//! calls PipeWire, which may call back at once: `trigger_process` runs the stream's cycle
-//! before it returns.
+//! stream only answers PipeWire (`update_params`) and allocates buffers, and never holds its
+//! state borrowed while it calls PipeWire, which may call back at once: `trigger_process` runs
+//! the stream's cycle before it returns.
 //!
 //! Dropped, the stream goes in the order 03 §5.4 rule 4 sets: its listener, then the
-//! connection to its node, then the stream itself. The memfds are the cast's to close after
-//! that.
+//! connection to its node, then the stream itself. The buffers' memory is the cast's to close
+//! after that.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::os::fd::AsRawFd;
 use std::ptr::{self, NonNull};
@@ -49,7 +54,9 @@ use pw::spa::utils::Direction;
 use pw::stream::{StreamFlags, StreamListener, StreamRc, StreamState};
 
 use super::meta::{self, FrameMeta};
-use super::params::{self, Negotiated, Offer};
+use super::params::{self, Chosen, Negotiated, Offer};
+use crate::capture::buffers::Memory;
+use crate::capture::dmabuf::{DmabufBuffer, modifier_name};
 use crate::capture::shm::ShmBuffer;
 
 /// A PipeWire buffer of a stream, from its `add_buffer` to its `remove_buffer`.
@@ -95,11 +102,14 @@ pub enum Change {
     State(State),
     /// A consumer chose a format; `None`: the format was cleared, its buffers go.
     Format(Option<Negotiated>),
-    /// PipeWire added a buffer, whose memory the stream made and whose fd PipeWire hands on.
+    /// PipeWire added a buffer, whose memory the stream made and whose fds PipeWire hands on.
     /// The memory must stay open until the buffer is removed.
-    BufferAdded(BufferId, ShmBuffer),
+    BufferAdded(BufferId, Memory),
     /// PipeWire removed a buffer: it can go, with its memory.
     BufferRemoved(BufferId),
+    /// A dma-buf could not be allocated in the modifiers a consumer takes, or in what PipeWire
+    /// asked for: the stream is to offer memfds only.
+    DmabufFailed(String),
     /// The stream cannot go on: its buffers could not be made, or the chosen format not read.
     Failed(String),
 }
@@ -111,27 +121,44 @@ impl fmt::Debug for Change {
             Change::Format(negotiated) => write!(f, "Format({negotiated:?})"),
             Change::BufferAdded(id, memory) => write!(f, "BufferAdded({id:?}, {:?})", memory.size()),
             Change::BufferRemoved(id) => write!(f, "BufferRemoved({id:?})"),
+            Change::DmabufFailed(reason) => write!(f, "DmabufFailed({reason:?})"),
             Change::Failed(reason) => write!(f, "Failed({reason:?})"),
         }
     }
 }
 
+/// Where a data's frame lies in its memory: what `add_buffer` set in its chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Layout {
+    offset: u32,
+    size: u32,
+    stride: i32,
+}
+
 /// What the callbacks keep: all they may touch.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Shared {
     changes: Vec<Change>,
+    /// What the stream offers, with the device of its dma-bufs.
+    offer: Offer,
     negotiated: Option<Negotiated>,
     /// Whether the stream is `Streaming`.
     streaming: bool,
     node: Option<Node>,
     /// The buffers the stream holds: dequeued, and neither queued nor removed since.
     dequeued: HashSet<BufferId>,
+    /// The layout of every data of every buffer, restored before a buffer is queued.
+    layouts: HashMap<BufferId, Vec<Layout>>,
 }
 
 impl Shared {
     fn fail(&mut self, reason: String) {
         tracing::warn!("{reason}");
         self.changes.push(Change::Failed(reason));
+    }
+
+    fn dmabuf_failed(&mut self, reason: String) {
+        self.changes.push(Change::DmabufFailed(reason));
     }
 }
 
@@ -141,13 +168,11 @@ pub struct Stream {
     /// `None` once dropped, which it is first.
     listener: Option<StreamListener<Rc<RefCell<Shared>>>>,
     shared: Rc<RefCell<Shared>>,
-    offer: Offer,
 }
 
 impl fmt::Debug for Stream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Stream")
-            .field("offer", &self.offer)
             .field("shared", &self.shared)
             .finish_non_exhaustive()
     }
@@ -169,21 +194,7 @@ impl Stream {
                 "node.reliable" => "true",
             },
         )?;
-        let shared = Rc::new(RefCell::new(Shared::default()));
-        let listener = stream
-            .add_local_listener_with_user_data(shared.clone())
-            .state_changed(state_changed)
-            .param_changed(param_changed)
-            .add_buffer(add_buffer)
-            .remove_buffer(remove_buffer)
-            .register()?;
         let formats = offer.enum_formats();
-        stream.connect(
-            Direction::Output,
-            None,
-            StreamFlags::DRIVER | StreamFlags::ALLOC_BUFFERS,
-            &mut params::pods(&formats),
-        )?;
         tracing::debug!(
             "PipeWire stream {description:?} offers {}x{} at up to {} frames a second in {}",
             offer.size.0,
@@ -191,11 +202,32 @@ impl Stream {
             offer.max_fps,
             format_names(&offer)
         );
+        let shared = Rc::new(RefCell::new(Shared {
+            changes: Vec::new(),
+            offer,
+            negotiated: None,
+            streaming: false,
+            node: None,
+            dequeued: HashSet::new(),
+            layouts: HashMap::new(),
+        }));
+        let listener = stream
+            .add_local_listener_with_user_data(shared.clone())
+            .state_changed(state_changed)
+            .param_changed(param_changed)
+            .add_buffer(add_buffer)
+            .remove_buffer(remove_buffer)
+            .register()?;
+        stream.connect(
+            Direction::Output,
+            None,
+            StreamFlags::DRIVER | StreamFlags::ALLOC_BUFFERS,
+            &mut params::pods(&formats),
+        )?;
         Ok(Stream {
             stream,
             listener: Some(listener),
             shared,
-            offer,
         })
     }
 
@@ -205,15 +237,14 @@ impl Stream {
     }
 
     /// What the stream offers.
-    pub fn offer(&self) -> &Offer {
-        &self.offer
+    pub fn offer(&self) -> Offer {
+        self.shared.borrow().offer.clone()
     }
 
     /// Offers `offer` instead: consumers choose a format afresh, and PipeWire replaces the
     /// buffers when the format changes.
     pub fn set_offer(&mut self, offer: Offer) -> Result<(), pw::Error> {
         let formats = offer.enum_formats();
-        self.stream.update_params(&mut params::pods(&formats))?;
         tracing::debug!(
             "PipeWire stream renegotiates: {}x{} at up to {} frames a second in {}",
             offer.size.0,
@@ -221,7 +252,9 @@ impl Stream {
             offer.max_fps,
             format_names(&offer)
         );
-        self.offer = offer;
+        // Set first: PipeWire may call back with a format of the new offer before it returns.
+        self.shared.borrow_mut().offer = offer;
+        self.stream.update_params(&mut params::pods(&formats))?;
         Ok(())
     }
 
@@ -247,22 +280,31 @@ impl Stream {
     /// graph cycle that delivers it. Returns false, doing nothing, for a buffer the stream does
     /// not hold (removed, or queued already).
     pub fn queue(&self, buffer: BufferId, meta: &FrameMeta) -> bool {
-        if !self.shared.borrow_mut().dequeued.remove(&buffer) {
-            return false;
-        }
+        let layouts = {
+            let mut shared = self.shared.borrow_mut();
+            if !shared.dequeued.remove(&buffer) {
+                return false;
+            }
+            shared.layouts.get(&buffer).cloned().unwrap_or_default()
+        };
         let raw = buffer.0.as_ptr();
         // SAFETY: the buffer was added and not removed, and the stream holds it: its spa_buffer,
         // datas and metas are PipeWire's valid memory, and nobody else touches them now.
         unsafe {
             let spa_buffer = (*raw).buffer;
-            if let Some(data) = spa_buffer.as_ref().filter(|spa| spa.n_datas > 0).map(|spa| spa.datas)
-                && let Some(chunk) = (*data).chunk.as_mut()
-            {
-                // The whole frame, in the layout `add_buffer` gave it (a consumer may have
-                // written into the chunk meanwhile).
-                chunk.offset = 0;
-                chunk.size = (*data).maxsize;
-                chunk.flags = sys::SPA_CHUNK_FLAG_NONE as i32;
+            if let Some(spa) = spa_buffer.as_ref() {
+                for (index, layout) in layouts.iter().enumerate().take(spa.n_datas as usize) {
+                    // The whole frame, in the layout `add_buffer` gave it (a consumer may have
+                    // written into the chunk meanwhile).
+                    if let Some(chunk) = (*spa.datas.add(index)).chunk.as_mut() {
+                        *chunk = sys::spa_chunk {
+                            offset: layout.offset,
+                            size: layout.size,
+                            stride: layout.stride,
+                            flags: sys::SPA_CHUNK_FLAG_NONE as i32,
+                        };
+                    }
+                }
             }
             meta::write(spa_buffer, meta);
             self.stream.queue_raw_buffer(raw);
@@ -286,9 +328,19 @@ impl Drop for Stream {
     }
 }
 
-/// The layouts of `offer` for the log.
+/// The layouts of `offer` for the log: the dma-buf ones with their modifiers, then the memfd
+/// ones.
 fn format_names(offer: &Offer) -> String {
-    let names: Vec<String> = offer.formats.iter().map(|format| format.name()).collect();
+    let mut names: Vec<String> = Vec::new();
+    for (format, modifiers) in offer.dmabuf.iter().flat_map(|dmabuf| &dmabuf.formats) {
+        let modifiers: Vec<String> = modifiers.iter().map(|modifier| modifier_name(*modifier)).collect();
+        names.push(format!("{} ({})", format.name(), modifiers.join(", ")));
+    }
+    if !names.is_empty() {
+        names.insert(0, "dma-bufs".into());
+        names.push("then memfds".into());
+    }
+    names.extend(offer.shm.iter().map(|format| format.name()));
     names.join(" ")
 }
 
@@ -327,7 +379,11 @@ fn param_changed(
         return;
     };
     let negotiated = match params::parse_format(pod) {
-        Ok(negotiated) => negotiated,
+        Ok(Chosen::Fixed(negotiated)) => negotiated,
+        Ok(Chosen::Modifiers(negotiated, candidates)) => {
+            fix_modifier(stream, shared, &negotiated, &candidates);
+            return;
+        }
         Err(err) => {
             shared
                 .borrow_mut()
@@ -335,24 +391,91 @@ fn param_changed(
             return;
         }
     };
+    let memory = negotiated.modifier.map_or("memfds".into(), |modifier| {
+        format!("dma-bufs with modifier {}", modifier_name(modifier))
+    });
     tracing::info!(
-        "a consumer chose {} {}x{} at up to {} frames a second",
+        "a consumer chose {} {}x{} in {memory} at up to {} frames a second",
         negotiated.format.name(),
         negotiated.size.0,
         negotiated.size.1,
         negotiated.max_fps.map_or("any number of".into(), |fps| fps.to_string())
     );
-    {
+    let planes = {
         let mut shared = shared.borrow_mut();
         shared.negotiated = Some(negotiated);
         shared.changes.push(Change::Format(Some(negotiated)));
-    }
+        let device = shared.offer.dmabuf.as_ref().map(|dmabuf| dmabuf.device.clone());
+        match (negotiated.modifier, device) {
+            (Some(modifier), Some(device)) => device.plane_count(negotiated.format.fourcc, modifier),
+            _ => 1,
+        }
+    };
     // Not borrowed: PipeWire may call back while it takes these.
-    let after = params::after_format(&negotiated);
+    let after = params::after_format(&negotiated, planes);
     if let Err(err) = stream.update_params(&mut params::pods(&after)) {
         shared
             .borrow_mut()
             .fail(format!("PipeWire refused the stream's buffer params: {err}"));
+    }
+}
+
+/// A consumer took `negotiated`'s layout as dma-bufs with any of `candidates`: allocates a buffer
+/// of its size with those the stream offers too, and offers the layout with the modifier it got,
+/// alone and first, before everything it offered, for the consumer to choose anew. When none
+/// allocates, the stream offers memfds only from now on, and says so at once, from within this
+/// callback: answered later, PipeWire 1.6 left the link without a format.
+fn fix_modifier(
+    stream: &pw::stream::Stream,
+    shared: &mut Rc<RefCell<Shared>>,
+    negotiated: &Negotiated,
+    candidates: &[u64],
+) {
+    let (offer, fixed) = {
+        let mut shared = shared.borrow_mut();
+        shared.negotiated = None;
+        let offer = shared.offer.clone();
+        let fixed = match &offer.dmabuf {
+            Some(dmabuf) => {
+                let offered = dmabuf.modifiers(negotiated.format);
+                let candidates: Vec<u64> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|modifier| offered.contains(modifier))
+                    .collect();
+                // A test allocation: the buffers come once the consumer took the modifier.
+                dmabuf
+                    .device
+                    .allocate(negotiated.format.fourcc, negotiated.size, &candidates)
+                    .map(|buffer| buffer.modifier())
+            }
+            None => Err("a consumer chose dma-bufs, which the stream does not offer".into()),
+        };
+        if let Err(reason) = &fixed {
+            shared.offer = offer.shm_only();
+            shared.dmabuf_failed(reason.clone());
+        }
+        (offer, fixed)
+    };
+    // Not borrowed: PipeWire may call back while it takes these.
+    let formats = match fixed {
+        Ok(modifier) => {
+            tracing::debug!(
+                "a consumer takes {} as dma-bufs: the modifier is {}",
+                negotiated.format.name(),
+                modifier_name(modifier)
+            );
+            let fixated = params::fixated_format(negotiated.format, negotiated.size, offer.max_fps, modifier);
+            let mut formats = vec![params::serialize(&fixated)];
+            formats.extend(offer.enum_formats());
+            formats
+        }
+        Err(_) => offer.shm_only().enum_formats(),
+    };
+    if let Err(err) = stream.update_params(&mut params::pods(&formats)) {
+        shared
+            .borrow_mut()
+            .fail(format!("PipeWire refused the stream's formats: {err}"));
     }
 }
 
@@ -365,10 +488,37 @@ fn add_buffer(_stream: &pw::stream::Stream, shared: &mut Rc<RefCell<Shared>>, bu
         shared.fail("PipeWire added a buffer before a format was chosen".into());
         return;
     };
-    // SAFETY: PipeWire hands a valid buffer whose datas it allocated, ours to fill in now.
-    match unsafe { attach_memfd(buffer, &negotiated) } {
-        Ok(memory) => shared.changes.push(Change::BufferAdded(id, memory)),
-        Err(err) => shared.fail(err),
+    let Some(modifier) = negotiated.modifier else {
+        // SAFETY: PipeWire hands a valid buffer whose datas it allocated, ours to fill in now.
+        match unsafe { attach_memfd(buffer, &negotiated) } {
+            Ok((memory, layout)) => {
+                shared.layouts.insert(id, vec![layout]);
+                shared.changes.push(Change::BufferAdded(id, Memory::Shm(memory)));
+            }
+            Err(err) => shared.fail(err),
+        }
+        return;
+    };
+    let Some(device) = shared.offer.dmabuf.as_ref().map(|dmabuf| dmabuf.device.clone()) else {
+        shared.dmabuf_failed("PipeWire added a dma-buf to a stream that offers none".into());
+        return;
+    };
+    // Its data is left as it is when this fails: the renegotiation to memfds follows at once,
+    // and the consumer drops a buffer without an fd.
+    let dmabuf = match device.allocate(negotiated.format.fourcc, negotiated.size, &[modifier]) {
+        Ok(dmabuf) => dmabuf,
+        Err(reason) => {
+            shared.dmabuf_failed(reason);
+            return;
+        }
+    };
+    // SAFETY: as above.
+    match unsafe { attach_dmabuf(buffer, &dmabuf) } {
+        Ok(layouts) => {
+            shared.layouts.insert(id, layouts);
+            shared.changes.push(Change::BufferAdded(id, Memory::Dmabuf(dmabuf)));
+        }
+        Err(reason) => shared.dmabuf_failed(reason),
     }
 }
 
@@ -376,17 +526,62 @@ fn remove_buffer(_stream: &pw::stream::Stream, shared: &mut Rc<RefCell<Shared>>,
     let Some(id) = NonNull::new(buffer).map(BufferId) else {
         return;
     };
-    // SAFETY: the buffer is valid until this callback returns; its fd is ours and closes when
-    // the cast drops the memory, so PipeWire must not think it still names it.
+    // SAFETY: the buffer is valid until this callback returns; its fds are ours and close when
+    // the cast drops the memory, so PipeWire must not think it still names them.
     unsafe {
-        let spa_buffer = (*buffer).buffer;
-        if let Some(spa_buffer) = spa_buffer.as_ref().filter(|spa| spa.n_datas > 0) {
-            (*spa_buffer.datas).fd = -1;
+        if let Some(spa_buffer) = (*buffer).buffer.as_ref() {
+            for index in 0..spa_buffer.n_datas as usize {
+                (*spa_buffer.datas.add(index)).fd = -1;
+            }
         }
     }
     let mut shared = shared.borrow_mut();
     shared.dequeued.remove(&id);
+    shared.layouts.remove(&id);
     shared.changes.push(Change::BufferRemoved(id));
+}
+
+/// The datas of `buffer`, which PipeWire is adding.
+///
+/// # Safety
+///
+/// `buffer` must be a buffer PipeWire is adding, with its datas and chunks allocated, and
+/// nothing else may touch them while the slice lives.
+unsafe fn datas<'a>(buffer: *mut pw::sys::pw_buffer) -> Result<&'a mut [sys::spa_data], String> {
+    // SAFETY: the caller vouches for the buffer.
+    unsafe {
+        let spa_buffer = (*buffer)
+            .buffer
+            .as_ref()
+            .ok_or("PipeWire added a buffer without memory")?;
+        if spa_buffer.n_datas == 0 || spa_buffer.datas.is_null() {
+            return Err("PipeWire added a buffer without data".into());
+        }
+        Ok(std::slice::from_raw_parts_mut(
+            spa_buffer.datas,
+            spa_buffer.n_datas as usize,
+        ))
+    }
+}
+
+/// Names `memory` in `data` as `type_`, with the chunk of `layout`.
+fn fill(data: &mut sys::spa_data, type_: u32, flags: u32, fd: i64, layout: Layout) {
+    data.type_ = type_;
+    data.flags = flags;
+    data.fd = fd;
+    data.mapoffset = 0;
+    data.maxsize = layout.size;
+    data.data = ptr::null_mut();
+    // SAFETY: PipeWire allocated the chunk with the data.
+    if let Some(chunk) = unsafe { data.chunk.as_mut() } {
+        // Never an empty chunk: some consumers take size 0 for "no data" (xdg-desktop-portal-wlr).
+        *chunk = sys::spa_chunk {
+            offset: layout.offset,
+            size: layout.size,
+            stride: layout.stride,
+            flags: sys::SPA_CHUNK_FLAG_NONE as i32,
+        };
+    }
 }
 
 /// Makes the memfd of a frame in `negotiated`'s format and names it in `buffer`'s first data,
@@ -395,18 +590,12 @@ fn remove_buffer(_stream: &pw::stream::Stream, shared: &mut Rc<RefCell<Shared>>,
 /// # Safety
 ///
 /// `buffer` must be a buffer PipeWire is adding, with its datas and chunks allocated.
-unsafe fn attach_memfd(buffer: *mut pw::sys::pw_buffer, negotiated: &Negotiated) -> Result<ShmBuffer, String> {
+unsafe fn attach_memfd(
+    buffer: *mut pw::sys::pw_buffer,
+    negotiated: &Negotiated,
+) -> Result<(ShmBuffer, Layout), String> {
     // SAFETY: the caller vouches for the buffer.
-    let data = unsafe {
-        let spa_buffer = (*buffer)
-            .buffer
-            .as_ref()
-            .ok_or("PipeWire added a buffer without memory")?;
-        if spa_buffer.n_datas == 0 {
-            return Err("PipeWire added a buffer without data".into());
-        }
-        &mut *spa_buffer.datas
-    };
+    let data = &mut unsafe { datas(buffer) }?[0];
     if data.type_ & (1 << sys::SPA_DATA_MemFd) == 0 {
         return Err(format!(
             "PipeWire wants buffers of the data types {:#x}, not memfds",
@@ -416,21 +605,59 @@ unsafe fn attach_memfd(buffer: *mut pw::sys::pw_buffer, negotiated: &Negotiated)
     let (width, height) = negotiated.size;
     let memory = ShmBuffer::new(width, height, negotiated.format.shm)
         .map_err(|err| format!("cannot make a {width}x{height} buffer for PipeWire: {err}"))?;
-    data.type_ = sys::SPA_DATA_MemFd;
-    data.flags = sys::SPA_DATA_FLAG_READABLE | sys::SPA_DATA_FLAG_MAPPABLE;
-    data.fd = i64::from(memory.fd().as_raw_fd());
-    data.mapoffset = 0;
-    data.maxsize = memory.data_len() as u32;
-    data.data = ptr::null_mut();
-    // SAFETY: PipeWire allocated the chunk with the data.
-    if let Some(chunk) = unsafe { data.chunk.as_mut() } {
-        // Never an empty chunk: some consumers take size 0 for "no data" (xdg-desktop-portal-wlr).
-        *chunk = sys::spa_chunk {
-            offset: 0,
-            size: data.maxsize,
-            stride: memory.stride() as i32,
-            flags: sys::SPA_CHUNK_FLAG_NONE as i32,
-        };
+    let layout = Layout {
+        offset: 0,
+        size: memory.data_len() as u32,
+        stride: memory.stride() as i32,
+    };
+    fill(
+        data,
+        sys::SPA_DATA_MemFd,
+        sys::SPA_DATA_FLAG_READABLE | sys::SPA_DATA_FLAG_MAPPABLE,
+        i64::from(memory.fd().as_raw_fd()),
+        layout,
+    );
+    Ok((memory, layout))
+}
+
+/// Names the planes of `dmabuf` in `buffer`'s datas, one each, which must accept dma-bufs. They
+/// are readable, not mappable: nobody should read a dma-buf through the CPU.
+///
+/// # Safety
+///
+/// `buffer` must be a buffer PipeWire is adding, with its datas and chunks allocated.
+unsafe fn attach_dmabuf(buffer: *mut pw::sys::pw_buffer, dmabuf: &DmabufBuffer) -> Result<Vec<Layout>, String> {
+    // SAFETY: the caller vouches for the buffer.
+    let datas = unsafe { datas(buffer) }?;
+    if datas.len() != dmabuf.planes().len() {
+        return Err(format!(
+            "PipeWire made buffers of {} datas for dma-bufs of {} planes",
+            datas.len(),
+            dmabuf.planes().len()
+        ));
     }
-    Ok(memory)
+    if let Some(data) = datas.iter().find(|data| data.type_ & (1 << sys::SPA_DATA_DmaBuf) == 0) {
+        return Err(format!(
+            "PipeWire wants buffers of the data types {:#x}, not dma-bufs",
+            data.type_
+        ));
+    }
+    let height = dmabuf.size().1;
+    let mut layouts = Vec::new();
+    for (data, plane) in datas.iter_mut().zip(dmabuf.planes()) {
+        let layout = Layout {
+            offset: plane.offset,
+            size: plane.stride * height,
+            stride: plane.stride as i32,
+        };
+        fill(
+            data,
+            sys::SPA_DATA_DmaBuf,
+            sys::SPA_DATA_FLAG_READABLE,
+            i64::from(plane.fd.as_raw_fd()),
+            layout,
+        );
+        layouts.push(layout);
+    }
+    Ok(layouts)
 }

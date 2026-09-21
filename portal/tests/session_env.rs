@@ -261,17 +261,6 @@ impl PublicScreenCast {
     }
 }
 
-/// The ScreenCast interface of the portal, as ScreenCast will serve it.
-struct ImplScreenCast;
-
-#[interface(name = "org.freedesktop.impl.portal.ScreenCast")]
-impl ImplScreenCast {
-    #[zbus(property, name = "version")]
-    fn version(&self) -> u32 {
-        5
-    }
-}
-
 /// Not a test of its own: the body of a [`FakeService`], which runs this binary with only this
 /// function selected and `SKARN_TEST_OWN` set. Returns at once in a normal test run.
 #[test]
@@ -536,9 +525,10 @@ async fn services_on_another_display_are_restarted() {
 }
 
 /// A frontend that reports ScreenCast version 0 started while nobody owned the portal's name:
-/// it is restarted once the portal serves ScreenCast, whatever its environment. The frontend
-/// that replaces it, and xdg-desktop-portal-gtk, which reports no version, are healthy: a
-/// restart of the portal does not restart them, although they started before it.
+/// it is restarted, whatever its environment, since the portal serves ScreenCast before it
+/// looks at the frontend (before that, every frontend reports 0). The frontend that replaces
+/// it, and xdg-desktop-portal-gtk, which reports no version, are healthy: a restart of the
+/// portal does not restart them, although they started before it.
 #[tokio::test]
 async fn only_a_frontend_that_saw_no_backend_is_restarted_across_portal_restarts() {
     let bus = PrivateBus::start();
@@ -549,13 +539,6 @@ async fn only_a_frontend_that_saw_no_backend_is_restarted_across_portal_restarts
     systemd.runs(frontend.pid(), "xdg-desktop-portal.service").await;
 
     let mut portal = TestPortal::new(&bus, session_config(&FIRST_BATCH)).await;
-    portal
-        .core
-        .connection()
-        .object_server()
-        .at(PORTAL_PATH, ImplScreenCast)
-        .await
-        .unwrap();
     portal.run();
     assert_eq!(systemd.call().await, first_batch_set());
     assert_eq!(systemd.call().await, Call::Subscribe);
@@ -573,26 +556,6 @@ async fn only_a_frontend_that_saw_no_backend_is_restarted_across_portal_restarts
     portal.stop();
     assert_eq!(portal.exit().await, Exit::Normal);
     drop(portal);
-    let mut portal = TestPortal::new(&bus, session_config(&FIRST_BATCH)).await;
-    portal
-        .core
-        .connection()
-        .object_server()
-        .at(PORTAL_PATH, ImplScreenCast)
-        .await
-        .unwrap();
-    portal.start().await;
-    assert_eq!(systemd.received(), [first_batch_set()]);
-}
-
-/// Before the portal serves ScreenCast every frontend reports version 0, so the version is no
-/// criterion then.
-#[tokio::test]
-async fn version_0_counts_only_while_the_portal_serves_screencast() {
-    let bus = PrivateBus::start();
-    let mut systemd = FakeSystemd::start(&bus).await;
-    let frontend = FakeService::start(&bus, Service::Frontend, &OURS, Some(0)).await;
-    systemd.runs(frontend.pid(), "xdg-desktop-portal.service").await;
     let mut portal = TestPortal::new(&bus, session_config(&FIRST_BATCH)).await;
     portal.start().await;
     assert_eq!(systemd.received(), [first_batch_set()]);

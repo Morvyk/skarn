@@ -20,6 +20,7 @@ pub mod media;
 pub mod paths;
 pub mod pipewire;
 pub mod runtime_state;
+pub mod screencast;
 pub mod session_env;
 
 use std::process::ExitCode;

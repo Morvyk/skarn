@@ -6,9 +6,9 @@
 //! `done`, and each batch replaces the last one entirely: a format missing from the new batch
 //! is withdrawn. [`ConstraintsBuilder`] collects the events, [`Constraints`] is a complete batch.
 //!
-//! The dma-buf part is kept for the dma-buf path; captures use shm for now. Skarn sends the
-//! device as a `dev_t` in native byte order and never `DRM_FORMAT_MOD_INVALID` among the
-//! modifiers; whatever breaks that is dropped with a warning rather than trusted.
+//! Skarn sends the dma-buf device as a `dev_t` in native byte order and never
+//! `DRM_FORMAT_MOD_INVALID` among the modifiers; whatever breaks that is dropped with a warning
+//! rather than trusted.
 
 use std::fmt;
 
@@ -50,6 +50,19 @@ impl Constraints {
     pub fn shm_format(&self, preference: &[Format]) -> Option<Format> {
         preference.iter().copied().find(|format| self.offers_shm(*format))
     }
+
+    /// The modifiers the compositor accepts for dma-bufs of `fourcc`, in the order they came.
+    pub fn dmabuf_modifiers(&self, fourcc: u32) -> &[u64] {
+        self.dmabuf_formats
+            .iter()
+            .find(|format| format.fourcc == fourcc)
+            .map_or(&[], |format| &format.modifiers)
+    }
+
+    /// Whether dma-bufs of `fourcc` with `modifier`, allocated on the device `dev`, are accepted.
+    pub fn offers_dmabuf(&self, dev: u64, fourcc: u32, modifier: u64) -> bool {
+        self.dmabuf_device == Some(dev) && self.dmabuf_modifiers(fourcc).contains(&modifier)
+    }
 }
 
 /// On one line, for the log and the debug tools.
@@ -79,12 +92,12 @@ impl fmt::Display for Constraints {
 }
 
 /// The major number of a Linux `dev_t` (glibc's encoding).
-fn device_major(device: u64) -> u64 {
+pub fn device_major(device: u64) -> u64 {
     ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0x0000_0fff)
 }
 
 /// The minor number of a Linux `dev_t` (glibc's encoding).
-fn device_minor(device: u64) -> u64 {
+pub fn device_minor(device: u64) -> u64 {
     ((device >> 12) & 0xffff_ff00) | (device & 0x0000_00ff)
 }
 
@@ -284,12 +297,20 @@ mod tests {
     }
 
     #[test]
-    fn the_shm_format_follows_the_preference() {
+    fn formats_follow_the_preference_and_the_offer() {
         let mut builder = ConstraintsBuilder::default();
         skarn_batch(&mut builder);
         let constraints = builder.done().unwrap();
         assert_eq!(constraints.shm_format(OPAQUE_FIRST), Some(Format::Xrgb8888));
         assert_eq!(constraints.shm_format(ALPHA_FIRST), Some(Format::Argb8888));
+        assert_eq!(constraints.dmabuf_modifiers(XR24), [0, BLOCK_LINEAR]);
+        assert_eq!(constraints.dmabuf_modifiers(u32::from_le_bytes(*b"XB24")), []);
+        assert!(constraints.offers_dmabuf(RENDER_NODE, XR24, BLOCK_LINEAR));
+        assert!(
+            !constraints.offers_dmabuf(RENDER_NODE, AR24, BLOCK_LINEAR),
+            "not for that layout"
+        );
+        assert!(!constraints.offers_dmabuf(RENDER_NODE + 1, XR24, 0), "another device");
 
         let only_abgr = Constraints {
             shm_formats: vec![Format::Abgr8888.into(), Format::Rgb565.into()],
