@@ -637,6 +637,15 @@ impl Peer {
         self.queue.dispatch_pending(&mut self.seen).unwrap();
     }
 
+    /// Disconnects the client: the compositor sees it gone at its next dispatch. The socket is
+    /// shut down, not only closed: a child another test forks holds a copy of it until it
+    /// executes its program (close-on-exec closes it only then), and while it does, a closed
+    /// socket is still open to the compositor.
+    fn disconnect(self) {
+        let backend = self.conn.backend();
+        rustix::net::shutdown(backend.poll_fd(), rustix::net::Shutdown::Both).expect("shut the socket down");
+    }
+
     /// Whether the compositor still serves this client: a client it disconnected is gone once
     /// the display dispatched.
     fn connected(&self, harness: &mut Harness) -> bool {
@@ -1572,7 +1581,7 @@ fn the_handler_hears_of_created_stopped_and_destroyed_sessions() {
     peer.session(&manager, &source, Options::empty());
     peer.sync(&mut harness);
     assert_eq!((harness.state.changes, harness.state.capture.active_sessions()), (5, 1));
-    drop(peer);
+    peer.disconnect();
     harness.dispatch();
     assert_eq!(harness.state.capture.active_sessions(), 0);
     assert_eq!(harness.state.capture.sessions().count(), 0);

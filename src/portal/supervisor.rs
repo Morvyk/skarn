@@ -1379,7 +1379,10 @@ mod tests {
         event_loop.dispatch(Some(Duration::ZERO), &mut pinged).unwrap();
         assert!(!pinged, "connected");
 
-        // The portal's end closes (it exited, or passed the socket on and dropped it).
+        // The portal's end closes (it exited, or passed the socket on and dropped it). Shut down,
+        // not only dropped: a child another test forks holds a copy of the socket until it
+        // executes its program, and until then a dropped end is still open to the display.
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
         drop(peer);
         display.dispatch_clients(&mut ()).unwrap();
         event_loop.dispatch(Some(secs(1)), &mut pinged).unwrap();
