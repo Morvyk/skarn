@@ -5,10 +5,12 @@
 //! task of its own, so a Start waiting for the picker holds up nothing else, and all state is
 //! shared through the [`PortalCore`]. The media thread is reached only through its channels.
 //!
-//! The startup order matters to the frontend, which copies the interfaces' properties once,
-//! when it first sees the name: the interfaces are served before the name is claimed. Then the
-//! sessions a crashed instance left open are closed, and only then does Skarn hear `ready` and
-//! start the applications that might call the portal.
+//! The startup order matters to the frontend, which keeps the environment it was started with,
+//! and copies the interfaces' properties once, when it first sees the name. So Skarn's
+//! environment is exported first (a frontend activated for the name finds Skarn), and the
+//! interfaces are served before the name is claimed. Then the sessions a crashed instance left
+//! open are closed, a frontend left behind by another session is restarted, and only then does
+//! Skarn hear `ready` and start the applications that might call the portal.
 
 pub mod options;
 pub mod request;
@@ -29,6 +31,7 @@ use zbus::names::BusName;
 use crate::Exit;
 use crate::media::api::{Capabilities, MediaCommand, MediaEvent, MediaEvents, MediaHandle};
 use crate::runtime_state::SessionRecords;
+use crate::session_env;
 use sender::SenderCheck;
 use session::SessionTable;
 
@@ -52,6 +55,12 @@ pub struct Config {
     pub capabilities: Capabilities,
     /// Where the session record lives ([`crate::paths::runtime_dir`]); none records nothing.
     pub runtime_dir: Option<PathBuf>,
+    /// The first environment batch Skarn sent (an empty value unsets), exported before the name
+    /// is claimed. Later batches arrive as media events.
+    pub environment: Vec<(String, String)>,
+    /// Whether a frontend or xdg-desktop-portal-gtk started for another session is restarted
+    /// once the name is claimed; off with `SKARN_PORTAL_NO_XDP_RESTART=1`.
+    pub restart_stale_frontend: bool,
 }
 
 /// What every interface of the D-Bus side shares.
@@ -61,6 +70,10 @@ pub struct PortalCore {
     capabilities: Capabilities,
     sessions: SessionTable,
     sender: SenderCheck,
+    /// [`Config::environment`], exported by the start.
+    environment: Vec<(String, String)>,
+    /// [`Config::restart_stale_frontend`].
+    restart_stale_frontend: bool,
 }
 
 impl PortalCore {
@@ -82,6 +95,8 @@ impl PortalCore {
             capabilities: config.capabilities,
             sessions: SessionTable::new(SessionRecords::new(config.runtime_dir)),
             sender,
+            environment: config.environment,
+            restart_stale_frontend: config.restart_stale_frontend,
         }))
     }
 
@@ -161,14 +176,16 @@ pub async fn run(core: Arc<PortalCore>, mut events: MediaEvents, stop: impl Futu
                         tracing::warn!("lost the bus name {BUS_NAME}");
                         break Exit::Normal;
                     }
+                    // The bus may come back (a restarted bus daemon), so Skarn is to restart
+                    // the portal; should it stay gone, the next start exits 2.
                     None => {
                         tracing::error!("the session bus connection closed");
-                        break Exit::NoSessionBus;
+                        break Exit::Fatal;
                     }
                 },
                 event = events.recv() => match event {
                     Some(event) => {
-                        if let Some(exit) = handle_event(event) {
+                        if let Some(exit) = handle_event(&core, event).await {
                             break exit;
                         }
                     }
@@ -184,11 +201,11 @@ pub async fn run(core: Arc<PortalCore>, mut events: MediaEvents, stop: impl Futu
     exit
 }
 
-/// Serves the interfaces, claims the name, closes stale sessions and sends `ready`. Returns the
-/// stream that reports the loss of the name. The session environment (applied before the
-/// interfaces are served) and the restart of a stale frontend (after the stale sessions are
-/// closed) join this order once they exist.
+/// Exports the first environment batch, serves the interfaces, claims the name, closes stale
+/// sessions, restarts a stale frontend and sends `ready`. Returns the stream that reports the
+/// loss of the name.
 async fn start(core: &Arc<PortalCore>) -> Result<fdo::NameLostStream, Exit> {
+    session_env::apply(core.connection(), &core.environment).await;
     if let Err(err) = serve_interfaces(core).await {
         tracing::error!("cannot serve the portal interfaces: {err}");
         return Err(Exit::NoSessionBus);
@@ -201,10 +218,25 @@ async fn start(core: &Arc<PortalCore>) -> Result<fdo::NameLostStream, Exit> {
     claim_name(core.connection()).await?;
     tracing::info!("serving as {BUS_NAME}");
     core.reap_stale_sessions().await;
+    restart_stale_frontend(core).await;
     if core.media().send(MediaCommand::Ready).is_err() {
         tracing::warn!("cannot tell Skarn that the portal is ready: the media thread is gone");
     }
     Ok(name_lost)
+}
+
+/// Restarts a frontend or xdg-desktop-portal-gtk started for another session, or before the
+/// portal owned its name (D38). Without a display Skarn exported there is nothing to compare
+/// with, and a restart would not lead to Skarn (`--dev` without Skarn's portal protocol).
+async fn restart_stale_frontend(core: &PortalCore) {
+    if !core.restart_stale_frontend {
+        tracing::info!("{}: not checking the frontend", session_env::NO_RESTART_ENV);
+        return;
+    }
+    match session_env::exported_display(&core.environment) {
+        Some(display) => session_env::restart_stale(core.connection(), display).await,
+        None => tracing::debug!("no WAYLAND_DISPLAY was exported: not checking the frontend"),
+    }
 }
 
 fn bus_failed(err: zbus::Error) -> Exit {
@@ -268,8 +300,12 @@ async fn name_owner(conn: &Connection) -> Option<String> {
 }
 
 /// Acts on one event of the media thread; `Some` ends the portal with that exit.
-fn handle_event(event: MediaEvent) -> Option<Exit> {
+async fn handle_event(core: &PortalCore, event: MediaEvent) -> Option<Exit> {
     match event {
+        MediaEvent::Environment(batch) => {
+            session_env::apply(core.connection(), &batch).await;
+            None
+        }
         MediaEvent::Disconnected => {
             tracing::info!("Skarn closed the Wayland connection");
             Some(Exit::Normal)
@@ -278,8 +314,8 @@ fn handle_event(event: MediaEvent) -> Option<Exit> {
             tracing::error!("the media thread failed: {reason}");
             Some(Exit::Fatal)
         }
-        // Streams end in ScreenCast, shortcut events go to GlobalShortcuts, dialog parents to
-        // FileChooser and environment batches to the session environment, once they exist.
+        // Streams end in ScreenCast, shortcut events go to GlobalShortcuts and dialog parents to
+        // FileChooser, once they exist.
         event => {
             tracing::debug!("no handler for {event:?}");
             None

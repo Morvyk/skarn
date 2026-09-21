@@ -17,7 +17,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use wayland_client::backend::WaylandError;
 use wayland_client::{ConnectError, Connection, DispatchError};
 use xdg_desktop_portal_skarn::media::api::{self, EventSender, MediaEnd, MediaEvent};
-use xdg_desktop_portal_skarn::{Exit, cli, dbus, logging, paths};
+use xdg_desktop_portal_skarn::{Exit, cli, dbus, env_flag, logging, paths, session_env};
 
 /// The number of threads of this process (`Threads:` in `/proc/self/status`).
 fn thread_count() -> Option<usize> {
@@ -160,9 +160,12 @@ fn serve(connection: Connection, via: &str, options: cli::ServeOptions) -> Exit 
     };
     let config = dbus::Config {
         allow_any_sender: options.allow_any_sender,
-        // Without the portal protocol bound, the compositor offers nothing yet.
+        // Without the portal protocol bound, the compositor offers nothing yet, and has sent no
+        // environment to export.
         capabilities: Default::default(),
         runtime_dir: paths::runtime_dir(),
+        environment: Vec::new(),
+        restart_stale_frontend: !env_flag(session_env::NO_RESTART_ENV),
     };
     runtime.block_on(async move {
         let stop = match terminated() {

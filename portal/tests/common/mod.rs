@@ -2,15 +2,16 @@
 //! test's runtime, and the portal binary started as Skarn starts it.
 //!
 //! No test touches the user's session bus or compositor: every bus is a `dbus-daemon` of the
-//! test's own, configured without service directories so that nothing can be activated on it,
-//! and every binary gets an `XDG_RUNTIME_DIR` and a `DBUS_SESSION_BUS_ADDRESS` of its own.
+//! test's own, configured without service directories so that nothing can be activated on it
+//! (or with one of the test's own), and every binary gets an `XDG_RUNTIME_DIR` and a
+//! `DBUS_SESSION_BUS_ADDRESS` of its own.
 
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,8 +51,21 @@ pub struct PrivateBus {
 impl PrivateBus {
     /// Starts one. It needs `dbus-daemon` (the reference implementation) in `PATH`.
     pub fn start() -> Self {
+        Self::start_with(None)
+    }
+
+    /// Starts one that activates the services of the `.service` files in `services` (and no
+    /// others), for tests of the activation environment.
+    pub fn with_services(services: &Path) -> Self {
+        Self::start_with(Some(services))
+    }
+
+    fn start_with(services: Option<&Path>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("bus.conf");
+        let servicedir = services
+            .map(|services| format!("<servicedir>{}</servicedir>", services.display()))
+            .unwrap_or_default();
         std::fs::write(
             &config,
             format!(
@@ -61,6 +75,7 @@ impl PrivateBus {
   <type>session</type>
   <listen>unix:path={}</listen>
   <auth>EXTERNAL</auth>
+  {servicedir}
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/>
     <allow eavesdrop="true"/>
@@ -72,13 +87,17 @@ impl PrivateBus {
             ),
         )
         .unwrap();
-        let mut daemon = Command::new("dbus-daemon")
+        let mut daemon = Command::new("dbus-daemon");
+        daemon
             .arg(format!("--config-file={}", config.display()))
             .args(["--nofork", "--nopidfile", "--nosyslog", "--print-address"])
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("the D-Bus tests need dbus-daemon");
+            .stdout(Stdio::piped());
+        if services.is_some() {
+            // It reports every activation there.
+            daemon.stderr(Stdio::null());
+        }
+        let mut daemon = daemon.spawn().expect("the D-Bus tests need dbus-daemon");
         let mut address = String::new();
         BufReader::new(daemon.stdout.take().unwrap())
             .read_line(&mut address)

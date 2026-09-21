@@ -533,13 +533,23 @@ async fn a_failed_media_thread_is_fatal() {
     let bus = PrivateBus::start();
     let mut portal = TestPortal::new(&bus, config(None)).await;
     portal.start().await;
-    // Events the D-Bus side has no handler for yet change nothing.
+    // An environment batch goes to the (private) bus, and does not end the portal.
     portal
         .media
         .emit(MediaEvent::Environment(vec![("DISPLAY".into(), ":0".into())]));
     portal
         .media
         .emit(MediaEvent::Fatal("the Wayland connection failed".into()));
+    assert_eq!(portal.exit().await, Exit::Fatal);
+}
+
+/// Losing the session bus while serving is exit 1, which Skarn restarts: the bus may come back.
+#[tokio::test]
+async fn losing_the_session_bus_is_fatal() {
+    let bus = PrivateBus::start();
+    let mut portal = TestPortal::new(&bus, config(None)).await;
+    portal.start().await;
+    drop(bus);
     assert_eq!(portal.exit().await, Exit::Fatal);
 }
 
