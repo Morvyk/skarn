@@ -31,8 +31,12 @@
 //! The display sends a covered or off-screen window its frame callbacks once a second at most,
 //! or never, and most clients only draw when they have one: its stream would stall. Once a frame
 //! of such a window is ready, the window gets its callbacks from the capture
-//! ([`Skarn::capture_frame_callbacks`]), so the capturing client's pace drives it. A minimized
-//! window gets none: it is suspended, and its stream shows its last frame until it is restored.
+//! ([`Skarn::capture_frame_callbacks`]), so the capturing client's pace drives it. It also gets
+//! them when the pass finds nothing new for a pending frame of it: a client may commit only to
+//! ask for its next callback (Firefox does whenever it has nothing new to draw), and would never
+//! draw again without it. Those come at most once per refresh of the output they are sent for,
+//! so a client asking again at once does not keep the pass busy. A minimized window gets none:
+//! it is suspended, and its stream shows its last frame until it is restored.
 //!
 //! # How
 //!
@@ -78,6 +82,7 @@ use smithay::{
     },
     desktop::{utils::surface_primary_scanout_output, Window},
     input::pointer::CursorImageStatus,
+    output::Output,
     reexports::{
         calloop::{
             generic::Generic,
@@ -172,9 +177,10 @@ pub struct InFlight {
     /// The scene it was drawn from. Its elements hold the client buffers it samples, which are
     /// released (and their release points signalled) only when the GPU is done.
     _scene: Rc<CaptureScene>,
-    /// The window captured, which may need its frame callbacks from the capture once the frame
-    /// is ready ([`Skarn::capture_frame_callbacks`]); `None` for outputs and minimized windows.
-    window: Option<Window>,
+    /// The window captured and its identifier, as the window may need its frame callbacks from
+    /// the capture once the frame is ready ([`Skarn::capture_frame_callbacks`]); `None` for
+    /// outputs and minimized windows.
+    window: Option<(ToplevelId, Window)>,
 }
 
 /// Where a capture is drawn.
@@ -211,7 +217,7 @@ struct CapturePass {
     /// When the content is shown: the repainted frame's presentation, or when a window was drawn.
     presented: Duration,
     /// The window captured, for its frame callbacks ([`InFlight::window`]).
-    window: Option<Window>,
+    window: Option<(ToplevelId, Window)>,
 }
 
 /// When the frames of window captures are drawn ([`Skarn::capture_windows`]).
@@ -400,8 +406,8 @@ impl Skarn {
                 // Carries the damage of a destroyed frame over and forgets it; nothing for one
                 // that failed.
                 self.capture.frame_ready(entry.frame, &entry.damage, entry.presented);
-                if let Some(window) = entry.window.as_ref().filter(|_| delivered) {
-                    self.capture_frame_callbacks(window);
+                if let Some((identifier, window)) = entry.window.as_ref().filter(|_| delivered) {
+                    self.capture_frame_callbacks(identifier, window);
                 }
             }
             Err(err) => {
@@ -507,6 +513,7 @@ impl Skarn {
             };
             frames.push(WindowFrame {
                 frame,
+                identifier,
                 place,
                 geometry,
                 companions,
@@ -549,8 +556,11 @@ impl Skarn {
         renderer.set_output_color(OutputColorState::SDR);
         let mut scenes: Vec<(Window, SourceGeometry, Rc<CaptureScene>)> = Vec::new();
         let mut submitted: Vec<(InFlightId, Option<OwnedFd>)> = Vec::new();
+        // Sessions on windows that are not minimized whose pending frame found nothing new.
+        let mut idle: Vec<(SessionId, ToplevelId, Window)> = Vec::new();
         for WindowFrame {
             frame,
+            identifier,
             place,
             geometry,
             companions,
@@ -574,19 +584,31 @@ impl Skarn {
                 scale: geometry.content_scale(),
                 presented,
                 // A minimized window is suspended: it freezes on its last frame.
-                window: (!place.minimized).then_some(place.window),
+                window: (!place.minimized).then_some((identifier, place.window)),
             };
-            let session = frame.session;
-            if let Some(capture) = draw_frame(&mut self.capture, renderer, &pass, frame) {
-                if let Some(render) = self.capture.renders.get_mut(&session) {
-                    render.drawn = Some(now);
+            let (session, pending) = (frame.session, frame.frame);
+            match draw_frame(&mut self.capture, renderer, &pass, frame) {
+                Some(capture) => {
+                    if let Some(render) = self.capture.renders.get_mut(&session) {
+                        render.drawn = Some(now);
+                    }
+                    submitted.push(capture);
                 }
-                submitted.push(capture);
+                // Nothing new (the frame did not fail): it waits for the window to change.
+                None if self.capture.pending_frame(session).is_some_and(|frame| frame.frame == pending) => {
+                    if let Some((identifier, window)) = pass.window {
+                        idle.push((session, identifier, window));
+                    }
+                }
+                None => {}
             }
         }
         renderer.set_output_color(display_color);
         for (id, fence) in submitted {
             self.capture_watch(id, fence);
+        }
+        for (session, identifier, window) in idle {
+            self.capture_idle_callbacks(session, &identifier, &window, now);
         }
     }
 
@@ -612,34 +634,96 @@ impl Skarn {
         }
     }
 
-    /// A frame of `window` was delivered: when the display shows the window nowhere (it is
-    /// covered, off-screen or on no output), the window gets its frame callbacks from here. The
-    /// display sends such a window its callbacks once a second at most, or never when it is on
-    /// no output, and a client that waits for them before drawing would stall its stream; this
-    /// way the capturing client's pace drives it. A window the display shows draws at the
-    /// display's pace, which the capture follows.
-    fn capture_frame_callbacks(&self, window: &Window) {
-        // Minimized or closed meanwhile.
-        if self.space.element_location(window).is_none() {
-            return;
-        }
-        let Some(surface) = window.wl_surface() else {
+    /// A frame of `window` (listed as `identifier`) was delivered: when the display shows the
+    /// window nowhere (it is covered, off-screen or on no output), the window gets its frame
+    /// callbacks from here. The display sends such a window its callbacks once a second at most,
+    /// or never when it is on no output, and a client that waits for them before drawing would
+    /// stall its stream; this way the capturing client's pace drives it. A window the display
+    /// shows draws at the display's pace, which the capture follows.
+    fn capture_frame_callbacks(&mut self, identifier: &ToplevelId, window: &Window) {
+        let Some(output) = self.hidden_window_output(window) else {
             return;
         };
+        if let Some(captured) = self.capture.windows.get_mut(identifier) {
+            captured.callbacks.sent(Instant::now());
+        }
+        window.send_frame(&output, self.clock.now(), None, |_, _| Some(output.clone()));
+    }
+
+    /// The pending frame of `session`, a session on `window` (listed as `identifier`), found
+    /// nothing new at `now`. Its client may have committed only to ask for its next frame
+    /// callback, and a hidden window gets that only from the capture: it gets its callbacks as
+    /// after a delivered frame, but at most once per refresh of the output they are sent for.
+    /// When that is too early, the session stays due and the pass runs again once it may.
+    fn capture_idle_callbacks(&mut self, session: SessionId, identifier: &ToplevelId, window: &Window, now: Instant) {
+        let Some(output) = self.hidden_window_output(window) else {
+            return;
+        };
+        let interval = callback_interval(output.current_mode().map_or(0, |mode| mode.refresh));
+        let paced = self
+            .capture
+            .windows
+            .get_mut(identifier)
+            .map(|captured| captured.callbacks.try_send(now, interval));
+        if let Some(Err(next)) = paced {
+            self.capture.schedule.due.insert(session);
+            self.capture_wake_at(next);
+            return;
+        }
+        window.send_frame(&output, self.clock.now(), None, |_, _| Some(output.clone()));
+    }
+
+    /// The output a hidden `window` gets its frame callbacks from the capture for; `None` when
+    /// the display shows the window (it draws at the display's pace), and for a window that is
+    /// minimized or closed.
+    fn hidden_window_output(&self, window: &Window) -> Option<Output> {
+        self.space.element_location(window)?;
+        let surface = window.wl_surface()?;
         let shown = with_states(&surface, |states| surface_primary_scanout_output(&surface, states)).is_some();
         if shown {
-            return;
+            return None;
         }
-        let Some(output) = self.space.outputs().next().cloned() else {
-            return;
-        };
-        window.send_frame(&output, self.clock.now(), None, |_, _| Some(output.clone()));
+        self.space.outputs().next().cloned()
+    }
+}
+
+/// How often a hidden captured window gets frame callbacks from the capture when it has nothing
+/// new to show: once per refresh of an output of `refresh` mHz, as the display would send them
+/// (60 Hz when the mode does not say), and never more often than a window session is drawn.
+pub fn callback_interval(refresh: i32) -> Duration {
+    let refresh = if refresh > 0 { refresh } else { 60_000 };
+    Duration::from_nanos(1_000_000_000_000 / refresh as u64).max(MIN_WINDOW_FRAME_INTERVAL)
+}
+
+/// When the capture last sent a hidden captured window its frame callbacks, to pace those it
+/// sends while the window has nothing new to show.
+#[derive(Debug, Default)]
+pub struct CallbackPace {
+    last: Option<Instant>,
+}
+
+impl CallbackPace {
+    /// Callbacks were sent at `now`, after a delivered frame (the capturing client paces those).
+    pub fn sent(&mut self, now: Instant) {
+        self.last = Some(now);
+    }
+
+    /// Whether callbacks may be sent at `now`, at most once per `interval`: `Ok` counts them as
+    /// sent, `Err` holds the instant they may be sent at.
+    pub fn try_send(&mut self, now: Instant, interval: Duration) -> Result<(), Instant> {
+        if let Some(next) = self.last.map(|last| last + interval).filter(|next| *next > now) {
+            return Err(next);
+        }
+        self.last = Some(now);
+        Ok(())
     }
 }
 
 /// A pending frame of a window session the capture pass draws.
 struct WindowFrame {
     frame: PendingFrame,
+    /// The window's identifier in the list.
+    identifier: ToplevelId,
     place: WindowPlace,
     /// How it is drawn ([`Skarn::window_frame_geometry`]).
     geometry: SourceGeometry,
@@ -1129,6 +1213,29 @@ mod tests {
         for format in super::super::session::IMAGE_SHM_FORMATS {
             assert!(shm_fourccs(format).is_some(), "{format:?}");
         }
+    }
+
+    #[test]
+    fn idle_callbacks_come_once_per_refresh() {
+        let refresh = callback_interval(60_000);
+        assert_eq!(refresh, Duration::from_nanos(16_666_666));
+        assert_eq!(callback_interval(144_000), Duration::from_nanos(6_944_444));
+        assert_eq!(callback_interval(0), refresh, "a mode without a rate counts as 60 Hz");
+        assert_eq!(callback_interval(1_000_000), MIN_WINDOW_FRAME_INTERVAL, "not faster than windows are drawn");
+
+        let start = Instant::now();
+        let mut pace = CallbackPace::default();
+        assert_eq!(pace.try_send(start, refresh), Ok(()), "the first ones at once");
+        // Asked again at once, and again before the refresh is over: held until it is.
+        let next = start + refresh;
+        assert_eq!(pace.try_send(start, refresh), Err(next));
+        assert_eq!(pace.try_send(start + refresh / 2, refresh), Err(next));
+        assert_eq!(pace.try_send(next, refresh), Ok(()));
+        // Callbacks after a delivered frame count too.
+        let delivered = next + refresh * 3;
+        pace.sent(delivered);
+        assert_eq!(pace.try_send(delivered + refresh / 4, refresh), Err(delivered + refresh));
+        assert_eq!(pace.try_send(delivered + refresh * 2, refresh), Ok(()), "long after: at once");
     }
 
     #[test]

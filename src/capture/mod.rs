@@ -131,6 +131,8 @@ struct CapturedWindow {
     resize: ResizeDebounce,
     /// The scale it was last captured at, which it keeps while it is on no output.
     scale: f64,
+    /// When the capture last sent it frame callbacks while it was hidden.
+    callbacks: render::CallbackPace,
 }
 
 /// Where a captured window is.
@@ -392,6 +394,7 @@ impl Skarn {
             .or_insert_with(|| CapturedWindow {
                 resize: ResizeDebounce::new(geometry.size),
                 scale: geometry.scale.x,
+                callbacks: render::CallbackPace::default(),
             });
         captured.scale = geometry.scale.x;
         let (size, settles) = captured.resize.update(geometry.size, Instant::now());
