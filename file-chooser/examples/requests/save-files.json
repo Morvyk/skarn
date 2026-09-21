@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "kind": "save_files",
+  "title": "Export",
+  "options": {
+    "current_folder": "/tmp",
+    "files": ["report.pdf", "notes.txt", [100, 97, 116, 97, 255, 46, 98, 105, 110]]
+  }
+}
