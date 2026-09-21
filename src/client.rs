@@ -31,11 +31,17 @@
 //!
 //! The listening socket is whatever file descriptor the engine sent, and nothing checks what
 //! it is. A listener that fails is therefore closed on its own ([`GuardedListener`]) rather
-//! than allowed to take the compositor's event loop down with it.
+//! than allowed to take the compositor's event loop down with it. The display socket cannot be
+//! closed like that: it rests after a failed `accept` and listens again ([`RetryingListener`]).
 
-use std::{fmt, io, os::unix::net::UnixStream, sync::Arc};
+use std::{fmt, io, os::unix::net::UnixStream, sync::Arc, time::Duration};
 
-use smithay::reexports::calloop::{self, ping::Ping, EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
+use smithay::reexports::calloop::{
+    self,
+    ping::Ping,
+    timer::{TimeoutAction, Timer},
+    EventSource, Poll, PostAction, Readiness, Token, TokenFactory,
+};
 use smithay::reexports::wayland_server::{
     backend::{ClientData, ClientId, DisconnectReason},
     Client,
@@ -289,6 +295,135 @@ impl<S: EventSource<Error = io::Error>> EventSource for GuardedListener<S> {
     }
 }
 
+/// How long the display socket rests after a failed `accept` ([`RetryingListener`]).
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+/// The display socket (`WAYLAND_DISPLAY`), kept listening through `accept` errors.
+///
+/// Smithay's `ListeningSocketSource` returns every `accept` error from `process_events` just
+/// like a security context's listener ([`GuardedListener`]), and the error would end Skarn's
+/// main loop the same way. On the display socket such an error nearly always passes: Skarn is
+/// out of file descriptors (`EMFILE`, `ENFILE`) or memory, or a client gave up on its
+/// connection before it was accepted. Unlike a sandbox's listener the display socket is how
+/// every new client gets in, so it is never given up: the error is logged and the socket rests
+/// for [`ACCEPT_RETRY`] before it listens again. The connection that could not be accepted
+/// stays in the backlog, so a level-triggered socket that kept listening would wake the loop at
+/// once and fail the same way, spinning for as long as the descriptors stay short.
+///
+/// A rest is the listener unregistered and a timer registered in its place, both inside this
+/// one source, which switches between them through `PostAction::Reregister`.
+pub(crate) struct RetryingListener<S> {
+    inner: S,
+    /// Whether `inner` is registered with the loop, i.e. not resting.
+    listening: bool,
+    /// The timer ending the rest while resting.
+    resting: Option<Timer>,
+    /// Failed `accept`s since the socket last worked, so a storm is logged once, not per rest.
+    failures: u32,
+}
+
+impl<S> RetryingListener<S> {
+    /// Guards `inner`, the display socket.
+    pub(crate) fn new(inner: S) -> Self {
+        RetryingListener {
+            inner,
+            listening: false,
+            resting: None,
+            failures: 0,
+        }
+    }
+}
+
+impl<S: EventSource<Error = io::Error>> EventSource for RetryingListener<S> {
+    type Event = S::Event;
+    type Metadata = S::Metadata;
+    type Ret = S::Ret;
+    type Error = io::Error;
+
+    fn process_events<F>(&mut self, readiness: Readiness, token: Token, callback: F) -> io::Result<PostAction>
+    where
+        F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+    {
+        if let Some(timer) = &mut self.resting {
+            let mut over = false;
+            timer.process_events(readiness, token, |_, _| {
+                over = true;
+                TimeoutAction::Drop
+            })?;
+            if !over {
+                return Ok(PostAction::Continue);
+            }
+            // Listen again (`reregister`): a connection still waiting is accepted, or the
+            // same error starts the next rest.
+            self.resting = None;
+            return Ok(PostAction::Reregister);
+        }
+        match self.inner.process_events(readiness, token, callback) {
+            Ok(action) => {
+                if self.failures > 0 {
+                    info!(failures = self.failures, "accepting wayland clients again");
+                    self.failures = 0;
+                }
+                Ok(action)
+            }
+            Err(err) => {
+                if self.failures == 0 {
+                    warn!(
+                        "cannot accept a wayland client, retrying every {} ms: {err}",
+                        ACCEPT_RETRY.as_millis()
+                    );
+                } else {
+                    debug!(failures = self.failures, "still cannot accept a wayland client: {err}");
+                }
+                self.failures = self.failures.saturating_add(1);
+                self.resting = Some(Timer::from_duration(ACCEPT_RETRY));
+                Ok(PostAction::Reregister)
+            }
+        }
+    }
+
+    fn register(&mut self, poll: &mut Poll, token_factory: &mut TokenFactory) -> calloop::Result<()> {
+        match &mut self.resting {
+            Some(timer) => timer.register(poll, token_factory),
+            None => {
+                self.inner.register(poll, token_factory)?;
+                self.listening = true;
+                Ok(())
+            }
+        }
+    }
+
+    fn reregister(&mut self, poll: &mut Poll, token_factory: &mut TokenFactory) -> calloop::Result<()> {
+        match &mut self.resting {
+            Some(timer) => {
+                if self.listening {
+                    self.inner.unregister(poll)?;
+                    self.listening = false;
+                }
+                timer.reregister(poll, token_factory)
+            }
+            None if self.listening => self.inner.reregister(poll, token_factory),
+            None => {
+                // The rest is over; its timer fired and is gone.
+                self.inner.register(poll, token_factory)?;
+                self.listening = true;
+                Ok(())
+            }
+        }
+    }
+
+    fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+        if let Some(timer) = &mut self.resting {
+            timer.unregister(poll)?;
+        }
+        if self.listening {
+            self.inner.unregister(poll)?;
+            self.listening = false;
+        }
+        Ok(())
+    }
+}
+
 /// Client data that is not a [`ClientState`], standing in for XWayland's in tests.
 #[cfg(test)]
 pub(crate) struct ForeignClientData;
@@ -313,7 +448,7 @@ pub(crate) fn test_client<D: 'static>(
 
 #[cfg(test)]
 mod tests {
-    use std::{io::Write, os::fd::OwnedFd, os::unix::net::UnixListener, time::Duration};
+    use std::{io::Write, os::fd::OwnedFd, os::unix::net::UnixListener, time::Instant};
 
     use calloop::{generic::Generic, EventLoop, Interest, Mode};
     use smithay::reexports::wayland_server::Display;
@@ -443,5 +578,104 @@ mod tests {
         let (ours, _theirs) = UnixStream::pair().unwrap();
         assert_eq!(peer_pid(&ours), Some(std::process::id() as i32));
         assert!(process_name(std::process::id() as i32).is_some_and(|name| !name.is_empty()));
+    }
+
+    /// What the display socket's loop sees: `accept` attempts and clients accepted.
+    #[derive(Default)]
+    struct Accepts {
+        attempts: u32,
+        accepted: u32,
+    }
+
+    /// Puts `listener` into `event_loop` the way the display socket goes into Skarn's: kept
+    /// listening through errors, accepting inside `process_events` like Smithay's socket source
+    /// and returning its error. Attempts for which `emfile` holds fail with `EMFILE` before they
+    /// get to `accept`, as they would with Skarn out of file descriptors.
+    fn listen_retrying(
+        event_loop: &EventLoop<'static, Accepts>,
+        listener: UnixListener,
+        emfile: impl Fn(u32) -> bool + 'static,
+    ) {
+        listener.set_nonblocking(true).unwrap();
+        let source = Generic::new(listener, Interest::READ, Mode::Level);
+        event_loop
+            .handle()
+            .insert_source(RetryingListener::new(source), move |_, listener, accepts| {
+                accepts.attempts += 1;
+                if emfile(accepts.attempts) {
+                    return Err(rustix::io::Errno::MFILE.into());
+                }
+                loop {
+                    match listener.accept() {
+                        Ok(_) => accepts.accepted += 1,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(PostAction::Continue),
+                        Err(err) => return Err(err),
+                    }
+                }
+            })
+            .unwrap();
+    }
+
+    /// Dispatches `event_loop` until `done` holds, for at most two seconds.
+    fn dispatch_until(
+        event_loop: &mut EventLoop<'static, Accepts>,
+        accepts: &mut Accepts,
+        done: impl Fn(&Accepts) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !done(accepts) && Instant::now() < deadline {
+            event_loop.dispatch(Some(ACCEPT_RETRY), accepts).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failing_display_socket_rests_between_attempts_and_is_never_removed() {
+        // A connected socket with data waiting polls readable for ever, and every `accept` on
+        // it fails (EINVAL): an error that does not go away, like a long EMFILE storm.
+        let (not_a_listener, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(b"x").unwrap();
+        let mut event_loop = EventLoop::<Accepts>::try_new().unwrap();
+        listen_retrying(&event_loop, UnixListener::from(OwnedFd::from(not_a_listener)), |_| false);
+
+        let mut accepts = Accepts::default();
+        let start = Instant::now();
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut accepts)
+            .expect("the accept error stays inside the listener");
+        assert_eq!(accepts.attempts, 1);
+        // Still readable, but resting: no attempt until the rest is over.
+        for _ in 0..3 {
+            event_loop.dispatch(Some(Duration::ZERO), &mut accepts).unwrap();
+        }
+        assert_eq!(accepts.attempts, 1, "the socket rests instead of failing in a loop");
+
+        dispatch_until(&mut event_loop, &mut accepts, |accepts| accepts.attempts == 2);
+        assert_eq!(accepts.attempts, 2, "the socket listens again after its rest");
+        assert!(start.elapsed() >= ACCEPT_RETRY);
+        dispatch_until(&mut event_loop, &mut accepts, |accepts| accepts.attempts == 3);
+        assert_eq!(accepts.attempts, 3, "the socket keeps coming back");
+    }
+
+    #[test]
+    fn the_display_socket_accepts_the_waiting_client_after_a_failed_accept() {
+        let dir = std::env::temp_dir().join(format!("skarn-test-display-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("socket");
+        let _ = std::fs::remove_file(&path);
+        let mut event_loop = EventLoop::<Accepts>::try_new().unwrap();
+        listen_retrying(&event_loop, UnixListener::bind(&path).unwrap(), |attempt| attempt == 1);
+
+        let mut accepts = Accepts::default();
+        let _first = UnixStream::connect(&path).unwrap();
+        event_loop.dispatch(Some(Duration::ZERO), &mut accepts).unwrap();
+        assert_eq!((accepts.attempts, accepts.accepted), (1, 0));
+        // The connection waits in the backlog through the rest and is accepted after it.
+        dispatch_until(&mut event_loop, &mut accepts, |accepts| accepts.accepted == 1);
+        assert_eq!((accepts.attempts, accepts.accepted), (2, 1));
+        // Back to normal: the next client is accepted at once.
+        let _second = UnixStream::connect(&path).unwrap();
+        event_loop.dispatch(Some(Duration::ZERO), &mut accepts).unwrap();
+        assert_eq!((accepts.attempts, accepts.accepted), (3, 2));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
