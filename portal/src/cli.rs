@@ -37,6 +37,8 @@ Environment:
   SKARN_PORTAL_LOG         log filter in RUST_LOG syntax (default
                            info,xdg_desktop_portal_skarn=debug); RUST_LOG is not read
   SKARN_PORTAL_LOG_STDERR  1: log to stderr even when it is not a terminal
+  SKARN_PORTAL_MAX_FPS     N: offer streams at most N frames a second (default: the source's
+                           refresh, at most 240)
 
 Exit status: 0 Skarn closed the connection, a signal, or the bus name was lost; 1 a fatal
 error; 2 no session bus; 3 the bus name belongs to another running instance.

@@ -27,15 +27,19 @@
 //!
 //! Buffers come from one of two places ([`Allocation`]). The engine allocates its own shm
 //! buffers for each set of constraints for the debug tools; a PipeWire stream allocates its
-//! buffers itself when it negotiated them and adds them to the capture. Either way the owner of
-//! the capture holds a frame's buffer from the [`CaptureEvent::Frame`] until it releases it.
+//! buffers itself when it negotiated them and adds them to the capture ([`cast`]). Either way
+//! the owner of the capture holds a frame's buffer from the [`CaptureEvent::Frame`] until it
+//! releases it.
 //!
 //! The engine runs on the media thread's time: its owner calls [`CaptureEngine::tick`] after
 //! every dispatch, sleeps no longer than [`CaptureEngine::next_wakeup`], and takes what happened
-//! with [`CaptureEngine::take_events`]. An ended capture keeps its buffers until its owner
-//! [stops](CaptureEngine::stop) it, so that a stream still using their memory lets go first.
+//! with [`CaptureEngine::take_events`]; on the media thread's loop that is the casts' service,
+//! which hands each event to the cast that owns the capture. An ended capture keeps its buffers
+//! until its owner [stops](CaptureEngine::stop) it, so that a stream still using their memory
+//! lets go first.
 
 pub mod buffers;
+pub mod cast;
 pub mod constraints;
 pub mod frame;
 pub mod pacing;

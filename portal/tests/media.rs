@@ -18,8 +18,8 @@ use tokio::sync::oneshot;
 use wayland_client::Connection;
 use wayland_server::Resource;
 use xdg_desktop_portal_skarn::media::api::{
-    self, Capabilities, CastError, CursorModes, MediaCommand, MediaEvent, MediaEvents, MediaHandle, PickOutcome,
-    PickRequest, Registration, RejectReason, ShortcutKey, SourceTypes,
+    self, Capabilities, CursorModes, MediaCommand, MediaEvent, MediaEvents, MediaHandle, PickOutcome, PickRequest,
+    Registration, RejectReason, ShortcutKey, SourceTypes,
 };
 use xdg_desktop_portal_skarn::media::skarn_portal::MAX_STRING;
 use xdg_desktop_portal_skarn::media::{self, Ended, Media, MediaThread};
@@ -232,17 +232,7 @@ fn later_features_are_answered_unavailable() {
         Registration::Rejected(RejectReason::Unavailable)
     );
 
-    let (reply, answer) = oneshot::channel();
-    media
-        .send(MediaCommand::StartCasts {
-            session: "/org/freedesktop/portal/desktop/session/1_1/s".into(),
-            casts: Vec::new(),
-            cursor: api::CursorMode::Hidden,
-            reply,
-        })
-        .unwrap();
-    assert_eq!(answer.blocking_recv().unwrap(), Err(CastError::Unsupported));
-
+    // StartCasts works now (tests/stream.rs, against a private PipeWire).
     let (reply, answer) = oneshot::channel();
     media
         .send(MediaCommand::ResolveRestore {

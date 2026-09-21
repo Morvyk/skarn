@@ -8,6 +8,7 @@
 
 #![allow(dead_code)]
 
+pub mod pipewire;
 pub mod skarn;
 
 use std::io::{BufRead, BufReader, Read};

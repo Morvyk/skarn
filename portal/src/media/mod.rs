@@ -5,8 +5,9 @@
 //! commands and receives its events, both defined in [`api`]. The thread owns the connection
 //! Skarn handed down (taken from the environment before any thread existed), binds Skarn's
 //! globals, keeps the [`Model`] of its outputs and windows, speaks `skarn_portal_v1`
-//! (`skarn_portal.rs`), runs the captures ([`CaptureEngine`]) and runs the PipeWire loop inside
-//! its own, so that Wayland, PipeWire and their buffers meet on one thread without locks.
+//! (`skarn_portal.rs`), runs the captures ([`CaptureEngine`]) and publishes them as PipeWire
+//! streams ([`Casts`], for `StartCasts`), with the PipeWire loop inside its own, so that
+//! Wayland, PipeWire and their buffers meet on one thread without locks.
 //!
 //! [`spawn`] returns once Skarn has answered the startup roundtrips: the capabilities are then
 //! known, which the D-Bus side must fix before it claims its name, and the first environment
@@ -41,6 +42,7 @@ use wayland_client::{Connection, DispatchError, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1;
 
 use crate::capture::CaptureEngine;
+use crate::capture::cast::{CastCx, Casts};
 use crate::pipewire::PipeWire;
 use api::{
     Capabilities, CastError, CursorModes, DialogParent, EventSender, MediaCommand, MediaEnd, MediaEvent, PickOutcome,
@@ -98,16 +100,23 @@ fn dispatch_ended(err: DispatchError) -> Ended {
 
 /// Everything the media thread owns, as the data of its loop: every Wayland handler and every
 /// command gets it.
+///
+/// The casts come before the captures and PipeWire, so that they go first: their streams let go
+/// of the captures' memfds before those close, and before the connection they run on.
 #[derive(Debug)]
 pub struct MediaState {
     wayland: Wayland,
     model: Model,
     portal: SkarnPortal,
+    casts: Casts,
     capture: CaptureEngine,
     /// Where events for the D-Bus side go.
     events: EventSender,
     /// The PipeWire loop, once the thread's loop runs (debug tools that do not stream have none).
     pipewire: Option<PipeWire>,
+    /// The PipeWire daemon to stream to instead of the environment's
+    /// ([`Media::set_pipewire_remote`]).
+    pipewire_remote: Option<String>,
     /// Cleared by `Shutdown`, or when the D-Bus side is gone.
     running: bool,
 }
@@ -119,9 +128,11 @@ impl MediaState {
             wayland: Wayland::default(),
             model: Model::default(),
             portal: SkarnPortal::default(),
+            casts: Casts::default(),
             capture: CaptureEngine::new(qh),
             events,
             pipewire: None,
+            pipewire_remote: None,
             running: true,
         }
     }
@@ -149,6 +160,24 @@ impl MediaState {
     /// The captures, for their owners to act on.
     pub fn capture_mut(&mut self) -> &mut CaptureEngine {
         &mut self.capture
+    }
+
+    /// The casts: captures published as PipeWire streams.
+    pub fn casts(&self) -> &Casts {
+        &self.casts
+    }
+
+    /// The casts and, borrowed apart, what they act on at `now`.
+    pub(crate) fn cast_parts(&mut self, now: Instant) -> (&mut Casts, CastCx<'_>) {
+        let cx = CastCx {
+            capture: &mut self.capture,
+            pipewire: self.pipewire.as_mut(),
+            shm: self.wayland.shm.as_ref(),
+            model: &self.model,
+            events: &self.events,
+            now,
+        };
+        (&mut self.casts, cx)
     }
 
     /// The `wl_output` of the output named `name`.
@@ -194,6 +223,13 @@ impl MediaState {
     fn handle(&mut self, command: MediaCommand) {
         match command {
             MediaCommand::Ready => self.portal.ready(),
+            MediaCommand::StartCasts {
+                session,
+                casts,
+                cursor,
+                reply,
+            } => self.start_casts(session, casts, cursor, reply),
+            MediaCommand::StopCasts { session } => self.stop_casts(&session),
             MediaCommand::Shutdown => {
                 tracing::debug!("the media thread shuts down");
                 self.running = false;
@@ -211,9 +247,11 @@ impl MediaState {
     }
 
     /// Runs after every PipeWire iteration. A PipeWire callback only reaches its own stream's
-    /// data, so what needs the whole state (ending a cast, telling the D-Bus side) waits here;
-    /// no stream exists yet that would leave any.
-    fn after_pw_dispatch(&mut self) {}
+    /// data, so what needs the whole state (the buffers it added, a cast that ends, telling the
+    /// D-Bus side) waits here.
+    fn after_pw_dispatch(&mut self) {
+        self.service_casts(Instant::now());
+    }
 }
 
 /// The capabilities and the objects as `debug model` prints them, then the model.
@@ -431,17 +469,20 @@ impl Media {
             .map_err(|err| failed("receive commands", err.error))?;
         // Without PipeWire the portal still serves what needs no stream.
         match PipeWire::new() {
-            Ok(pipewire) => match pipewire.insert(&handle, MediaState::dispatch_pipewire) {
-                Ok(_) => state.pipewire = Some(pipewire),
-                Err(err) => tracing::error!("cannot watch the PipeWire loop: {err}"),
-            },
+            Ok(mut pipewire) => {
+                pipewire.set_remote(state.pipewire_remote.clone());
+                match pipewire.insert(&handle, MediaState::dispatch_pipewire) {
+                    Ok(_) => state.pipewire = Some(pipewire),
+                    Err(err) => tracing::error!("cannot watch the PipeWire loop: {err}"),
+                }
+            }
             Err(err) => tracing::error!("cannot create a PipeWire loop: {err}"),
         }
 
         while state.running {
-            // The captures' deadlines and paced frames wake the loop too.
+            // The captures' deadlines, paced frames and the casts' renegotiations wake the loop
+            // too.
             let timeout = state
-                .capture
                 .next_wakeup()
                 .map(|at| at.saturating_duration_since(Instant::now()));
             let dispatched = event_loop.dispatch(timeout, &mut state);
@@ -453,12 +494,22 @@ impl Media {
             if let Err(err) = dispatched {
                 return Err(Ended::Failed(format!("the media thread's loop failed: {err}")));
             }
-            // Passed deadlines and paced frames. The requests this makes go out when the loop
-            // next polls: the Wayland source flushes before it sleeps. (The streams that start
-            // captures on this thread take their events; there are none yet.)
-            state.capture.tick(Instant::now());
+            // Passed deadlines and paced frames, and what the captures reported to their casts.
+            // The requests this makes go out when the loop next polls: the Wayland source
+            // flushes before it sleeps.
+            state.service_casts(Instant::now());
         }
+        // The streams go before the loop does, and Skarn hears that their captures ended.
+        state.stop_all_casts();
+        let _ = connection.flush();
         Ok(())
+    }
+
+    /// Makes the streams go to the PipeWire daemon `remote` (a socket name in the runtime
+    /// directory, or an absolute path) instead of the environment's: the tests' private daemon.
+    /// Takes effect when the loop [runs](Media::run).
+    pub fn set_pipewire_remote(&mut self, remote: Option<String>) {
+        self.state.pipewire_remote = remote;
     }
 }
 
