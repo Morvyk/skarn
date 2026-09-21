@@ -2,7 +2,10 @@
 //!
 //! A copy records a one-shot command buffer (`vkCmdCopyImageToBuffer` into a host-visible
 //! buffer) and submits it on the timeline; [`VulkanTextureMapping`] remembers the timeline
-//! value and maps the memory lazily on first access.
+//! value and maps the memory lazily on first access, waiting for the copy if it has not
+//! completed yet. [`VulkanRenderer::copy_texture_async`] is the same copy for callers that
+//! must never wait (captures into shm buffers): it also hands back an exported `sync_file`,
+//! and once that is readable mapping the copy no longer waits.
 //!
 //! Anything the renderer holds can be read back: dma-bufs (client textures and bound targets,
 //! acquired from the foreign queue family for the copy) and optimal-tiling textures of our own
@@ -11,6 +14,7 @@
 
 use std::cell::OnceCell;
 use std::fmt;
+use std::os::fd::OwnedFd;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -105,7 +109,22 @@ enum CopySource {
     Optimal,
 }
 
+/// An asynchronous readback ([`VulkanRenderer::copy_texture_async`]) in flight.
+#[derive(Debug)]
+pub struct PendingReadback {
+    /// The copy. [`ExportMem::map_texture`] returns its bytes without waiting once `fence` is
+    /// readable (or at once when there is no fence).
+    pub mapping: VulkanTextureMapping,
+    /// A `sync_file` that becomes readable when the copy has completed; `None` when it had
+    /// completed by the time the call returned.
+    pub fence: Option<OwnedFd>,
+}
+
 impl VulkanRenderer {
+    /// Records and submits the copy of `region` of an image into a new host-visible buffer.
+    /// `fence` (may be null) is signalled by the same submit as the returned mapping's
+    /// timeline value.
+    #[allow(clippy::too_many_arguments)]
     fn copy_image_region(
         &mut self,
         image: vk::Image,
@@ -114,6 +133,7 @@ impl VulkanRenderer {
         source: CopySource,
         region: Rectangle<i32, BufferCoord>,
         format: Fourcc,
+        fence: vk::Fence,
     ) -> Result<VulkanTextureMapping, VulkanError> {
         let entry = format_entry(format).ok_or(VulkanError::UnsupportedFormat(format))?;
         if entry.vk != image_format {
@@ -233,7 +253,7 @@ impl VulkanRenderer {
         };
 
         let submitted = match recorded {
-            Ok(()) => self.submit(&[cb], vk::Fence::null()),
+            Ok(()) => self.submit(&[cb], fence),
             Err(err) => Err(err.into()),
         };
         match submitted {
@@ -258,6 +278,84 @@ impl VulkanRenderer {
                 Err(err)
             }
         }
+    }
+
+    /// [`ExportMem::copy_texture`] with the copy submitted with `fence` (may be null).
+    fn copy_texture_region(
+        &mut self,
+        texture: &VulkanTexture,
+        region: Rectangle<i32, BufferCoord>,
+        format: Fourcc,
+        fence: vk::Fence,
+    ) -> Result<VulkanTextureMapping, VulkanError> {
+        let source = match texture.0.kind {
+            TextureKind::Dmabuf => CopySource::Foreign {
+                first_use: texture.0.first_use.load(Ordering::Acquire),
+            },
+            TextureKind::Uploaded | TextureKind::Offscreen => {
+                // Neither uploaded nor rendered into yet: still in `UNDEFINED`.
+                if !texture.is_initialized() {
+                    return Err(VulkanError::Other("texture has no content yet".into()));
+                }
+                CopySource::Optimal
+            }
+        };
+        let result = self.copy_image_region(
+            texture.0.image,
+            texture.0.size,
+            texture.0.vk_format,
+            source,
+            region,
+            format,
+            fence,
+        );
+        if result.is_ok() && texture.0.kind == TextureKind::Dmabuf {
+            texture.0.first_use.store(false, Ordering::Release);
+        }
+        result
+    }
+
+    /// Reads `region` of `texture` back like [`ExportMem::copy_texture`], without ever waiting
+    /// on the CPU: the copy is submitted with a fence of its own, exported as a `sync_file`
+    /// that becomes readable once the copy has completed. The caller watches that fd (in the
+    /// event loop) and maps the copy when it is readable; [`ExportMem::map_texture`] then
+    /// returns at once, because the fence signals from the same submit as the timeline value
+    /// it waits for. Mapping earlier works too, but blocks until the copy is done.
+    ///
+    /// The copy is ordered after every frame submitted into the texture before it by the
+    /// texture's layout barriers alone, so a render into a staging texture can be read back
+    /// right after it was submitted.
+    ///
+    /// `format` must have the texture's byte layout: nothing is converted. An `X` fourcc
+    /// reads its `A` sibling (`Xrgb8888` from `Argb8888`, `Xbgr8888` from `Abgr8888`): the
+    /// bytes are copied as they are, the texture's alpha ending up in the padding byte, which
+    /// is what an shm buffer of either fourcc wants from a staging texture of the `A` one.
+    pub fn copy_texture_async(
+        &mut self,
+        texture: &VulkanTexture,
+        region: Rectangle<i32, BufferCoord>,
+        format: Fourcc,
+    ) -> Result<PendingReadback, VulkanError> {
+        let fence = self.create_fence()?;
+        let mapping = match self.copy_texture_region(texture, region, format, fence) {
+            Ok(mapping) => mapping,
+            Err(err) => {
+                // Never submitted, or the submit failed: nothing will signal the fence.
+                self.retire_queue.push((self.last_submitted, Retire::Fence(fence)));
+                return Err(err);
+            }
+        };
+        // Retired with the copy: a fence must not be destroyed while its submit is pending.
+        self.retire_queue.push((mapping.value, Retire::Fence(fence)));
+        let fence = self.export_fence(fence, mapping.value)?;
+        Ok(PendingReadback { mapping, fence })
+    }
+}
+
+impl VulkanTextureMapping {
+    /// The timeline value of the copy's submit, which [`ExportMem::map_texture`] waits for.
+    pub(super) fn timeline_value(&self) -> u64 {
+        self.value
     }
 }
 
@@ -285,6 +383,7 @@ impl ExportMem for VulkanRenderer {
             CopySource::Foreign { first_use },
             region,
             format,
+            vk::Fence::null(),
         );
         if result.is_ok() {
             image.first_use.store(false, Ordering::Release);
@@ -298,30 +397,7 @@ impl ExportMem for VulkanRenderer {
         region: Rectangle<i32, BufferCoord>,
         format: Fourcc,
     ) -> Result<VulkanTextureMapping, VulkanError> {
-        let source = match texture.0.kind {
-            TextureKind::Dmabuf => CopySource::Foreign {
-                first_use: texture.0.first_use.load(Ordering::Acquire),
-            },
-            TextureKind::Uploaded | TextureKind::Offscreen => {
-                // Neither uploaded nor rendered into yet: still in `UNDEFINED`.
-                if !texture.is_initialized() {
-                    return Err(VulkanError::Other("texture has no content yet".into()));
-                }
-                CopySource::Optimal
-            }
-        };
-        let result = self.copy_image_region(
-            texture.0.image,
-            texture.0.size,
-            texture.0.vk_format,
-            source,
-            region,
-            format,
-        );
-        if result.is_ok() && texture.0.kind == TextureKind::Dmabuf {
-            texture.0.first_use.store(false, Ordering::Release);
-        }
-        result
+        self.copy_texture_region(texture, region, format, vk::Fence::null())
     }
 
     fn can_read_texture(&mut self, _texture: &VulkanTexture) -> Result<bool, VulkanError> {

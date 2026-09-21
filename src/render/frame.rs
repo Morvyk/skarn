@@ -633,34 +633,11 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         drop(used);
         drop(foreign);
 
-        if device.fence_export_supported {
-            let info = vk::FenceGetFdInfoKHR::default()
-                .fence(fence)
-                .handle_type(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
-            // SAFETY: the fence has a pending signal operation from the submit above.
-            match unsafe { device.ext_fence_fd.get_fence_fd(&info) } {
-                Ok(raw) if raw >= 0 => {
-                    // SAFETY: `vkGetFenceFdKHR` returns a new fd owned by us.
-                    let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
-                    return Ok(SyncPoint::from(super::sync::VulkanFence::new(fd)));
-                }
-                Ok(-1) => {
-                    // The spec allows -1 for a SYNC_FD export of an already signaled fence:
-                    // the GPU work is complete, nothing to wait for.
-                    tracing::trace!("fence already signaled at export time");
-                    return Ok(SyncPoint::signaled());
-                }
-                Ok(raw) => {
-                    tracing::warn!(raw, "vkGetFenceFdKHR returned an invalid fd; waiting on the CPU instead");
-                }
-                Err(err) => {
-                    tracing::warn!(?err, "vkGetFenceFdKHR failed; waiting on the CPU instead");
-                }
-            }
-        }
-        // Never hand out a fence that is neither exportable nor waited: block instead.
-        self.renderer.wait_timeline(value)?;
-        Ok(SyncPoint::signaled())
+        // Without an exported fence the frame has been waited for: nothing left to wait on.
+        Ok(match self.renderer.export_fence(fence, value)? {
+            Some(fd) => SyncPoint::from(super::sync::VulkanFence::new(fd)),
+            None => SyncPoint::signaled(),
+        })
     }
 }
 

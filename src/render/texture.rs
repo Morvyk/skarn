@@ -39,6 +39,9 @@ pub enum Retire {
     Semaphore(vk::Semaphore),
     /// A one-shot command buffer from the renderer's pool.
     CommandBuffer(vk::CommandBuffer),
+    /// The fence of a one-shot submit (an asynchronous readback). Exporting it as a
+    /// `sync_file` resets it, but it may only be destroyed once that submit has completed.
+    Fence(vk::Fence),
 }
 
 impl Retire {
@@ -56,6 +59,7 @@ impl Retire {
             }
             Retire::Semaphore(semaphore) => device.destroy_semaphore(semaphore, None),
             Retire::CommandBuffer(cb) => device.free_command_buffers(pool, &[cb]),
+            Retire::Fence(fence) => device.destroy_fence(fence, None),
         }
     }
 }

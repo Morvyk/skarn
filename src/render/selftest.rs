@@ -9,16 +9,20 @@
 //! [`crate::color::math`], the bit-exact passthrough of PQ sources and PQ content on an SDR
 //! target. The offscreen section renders into textures (`Offscreen`/`Bind<VulkanTexture>`),
 //! samples them into a dma-buf without waiting in between, redraws part of one and reads
-//! texture targets back. The last section renders 32 frames back to back behind a slow one,
-//! so the frame slot ring has to grow instead of stalling the CPU, and checks every frame's
+//! texture targets back. The asynchronous readback section reads a texture back right behind
+//! a slow frame into it and watches the returned `sync_file`, and checks the byte order of
+//! every shm fourcc. The last section renders 32 frames back to back behind a slow one, so
+//! the frame slot ring has to grow instead of stalling the CPU, and checks every frame's
 //! pixels. Exits non-zero on any mismatch.
 
 use std::error::Error;
 use std::fmt::Display;
-use std::os::fd::OwnedFd;
+use std::io;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use rustix::event::Timespec;
 use smithay::backend::allocator::{
     dmabuf::{AsDmabuf, Dmabuf, DmabufMappingMode, DmabufSyncFlags},
     gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
@@ -32,7 +36,7 @@ use smithay::backend::renderer::{
 };
 use smithay::utils::{Buffer as BufferCoord, DeviceFd, Physical, Rectangle, Size, Transform};
 
-use super::{CornerClip, VulkanError, VulkanRenderer, VulkanTarget, VulkanTexture, MAX_FRAME_SLOTS};
+use super::{CornerClip, PendingReadback, VulkanError, VulkanRenderer, VulkanTarget, VulkanTexture, MAX_FRAME_SLOTS};
 use crate::color::{math, ImageDescription, Luminance, OutputColorState, SdrTransfer, TransferFunction};
 
 const WIDTH: i32 = 256;
@@ -662,7 +666,10 @@ pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
     // ---- (11) offscreen textures: render, sample into a dma-buf, redraw part, read back ---
     offscreen_checks(&mut renderer, &mut report, &checker_tex, &mut scanout, size)?;
 
-    // ---- (12) growable frame-slot ring: 32 frames back to back behind a slow one ---------
+    // ---- (12) asynchronous readback: sync_file behind a slow frame, shm byte orders -------
+    async_readback_checks(&mut renderer, &mut report)?;
+
+    // ---- (13) growable frame-slot ring: 32 frames back to back behind a slow one ---------
     slot_ring_checks(&mut renderer, &mut report, &gbm, &checker_tex, size)?;
 
     // Clean up so the renderer's cache pruning runs at least once with dead entries.
@@ -1377,6 +1384,155 @@ fn offscreen_checks(
     Ok(())
 }
 
+/// How long the asynchronous readback checks wait for a `sync_file` at most.
+const FENCE_TIMEOUT: Timespec = Timespec { tv_sec: 5, tv_nsec: 0 };
+
+/// Polls an asynchronous readback's `sync_file` for up to `timeout`: whether it is readable,
+/// i.e. the copy has completed. A readback without one had completed when it was handed out.
+fn readback_done(pending: &PendingReadback, timeout: Timespec) -> io::Result<bool> {
+    match &pending.fence {
+        Some(fd) => super::sync::poll_sync_fd(fd.as_fd(), Some(timeout)),
+        None => Ok(true),
+    }
+}
+
+/// Asynchronous readback (`copy_texture_async`), as captures into shm buffers use it. A copy
+/// of an offscreen texture submitted right behind a slow frame into it, with no wait in
+/// between, hands back a `sync_file` that is not readable while the frame runs and becomes
+/// readable once the copy is done; by then the timeline has passed the copy, so `map_texture`
+/// does not wait, and the bytes are the frame's. Staging textures of both byte orders read
+/// back with the `A` fourcc and its `X` sibling, and what `copy_texture` refuses is refused.
+fn async_readback_checks(renderer: &mut VulkanRenderer, report: &mut Report) -> Result<(), Box<dyn Error>> {
+    let slow_size: Size<i32, Physical> = Size::from((SLOW_SIZE, SLOW_SIZE));
+    let mut slow = renderer.create_buffer(Fourcc::Argb8888, Size::from((SLOW_SIZE, SLOW_SIZE)))?;
+    let layers = {
+        let mut target = renderer.bind(&mut slow)?;
+        slow_frame_layers(renderer, &mut target, slow_size)?.0
+    };
+    let frame_sync = {
+        let mut target = renderer.bind(&mut slow)?;
+        slow_frame(renderer, &mut target, slow_size, layers)?
+    };
+    // From inside the slow frame's grey layers across its red square (16..48).
+    let region = Rectangle::new((8, 8).into(), (48, 48).into());
+    let started = Instant::now();
+    let pending = renderer.copy_texture_async(&slow, region, Fourcc::Argb8888)?;
+    let busy = readback_done(&pending, Timespec { tv_sec: 0, tv_nsec: 0 });
+    report.check(
+        "async readback behind a slow frame hands back a sync_file that is not readable yet",
+        pending.fence.is_some() && matches!(busy, Ok(false)),
+        format!("fence {:?}, readable {busy:?}", pending.fence),
+    );
+    let done = readback_done(&pending, FENCE_TIMEOUT);
+    let latency = started.elapsed();
+    report.check(
+        "async readback: the sync_file becomes readable",
+        matches!(done, Ok(true)),
+        format!("{done:?} after {latency:.2?} ({layers} layers in front of the copy)"),
+    );
+    // `map_texture` waits for the copy's timeline value: already reached, it returns at once.
+    let completed = renderer.completed_value()?;
+    let copy_value = pending.mapping.timeline_value();
+    let started = Instant::now();
+    let data = renderer.map_texture(&pending.mapping)?.to_vec();
+    let mapped = started.elapsed();
+    report.check(
+        "async readback: the timeline has passed the copy once its sync_file is readable (map_texture does not wait)",
+        completed >= copy_value,
+        format!("timeline at {completed}, copy at {copy_value}; mapped in {mapped:.2?}"),
+    );
+    report.check(
+        "async readback: the mapping has the region's size and the requested fourcc",
+        pending.mapping.size() == region.size && pending.mapping.format() == Some(Fourcc::Argb8888),
+        format!("{:?}", pending.mapping),
+    );
+    report.check("async readback: slow frame sync point wait", frame_sync.wait().is_ok(), "");
+    let in_region = |x: i32, y: i32| pixel_in(&data, region.size.w, x - region.loc.x, y - region.loc.y);
+    let grey = bgra(0.5, 0.5, 0.5, 1.0);
+    let red = bgra(1.0, 0.0, 0.0, 1.0);
+    report.pixel("async readback: grey layers at the region's origin (8,8)", in_region(8, 8), grey, 2);
+    report.pixel("async readback: grey layers at (15,15)", in_region(15, 15), grey, 2);
+    report.pixel("async readback: red square at (16,16)", in_region(16, 16), red, 0);
+    report.pixel("async readback: red square at (47,47)", in_region(47, 47), red, 0);
+    report.pixel("async readback: grey layers at (48,48)", in_region(48, 48), grey, 2);
+    report.pixel("async readback: grey layers at the region's top right (55,8)", in_region(55, 8), grey, 2);
+    report.pixel("async readback: grey layers at the region's last texel (55,55)", in_region(55, 55), grey, 2);
+
+    // The shm fourccs: captures render into an Argb8888 staging texture for Argb/Xrgb8888
+    // buffers and into an Abgr8888 one for Abgr/Xbgr8888. Each frame is left unwaited: the
+    // copy behind it is ordered by the barriers. The colour is premultiplied, every channel
+    // different, so a swapped channel or a lost alpha shows.
+    let colour = Color32F::new(0.6, 0.4, 0.2, 0.8);
+    let small = Rectangle::new((2, 3).into(), (4, 4).into());
+    // (staging fourcc, its X sibling, the other byte order's fourccs, byte order, bytes)
+    let orders = [
+        (
+            ("Argb8888", Fourcc::Argb8888),
+            ("Xrgb8888", Fourcc::Xrgb8888),
+            [Fourcc::Abgr8888, Fourcc::Xbgr8888],
+            "B, G, R",
+            [51, 102, 153, 204],
+        ),
+        (
+            ("Abgr8888", Fourcc::Abgr8888),
+            ("Xbgr8888", Fourcc::Xbgr8888),
+            [Fourcc::Argb8888, Fourcc::Xrgb8888],
+            "R, G, B",
+            [153, 102, 51, 204],
+        ),
+    ];
+    for ((name, fourcc), x_sibling, others, order, expected) in orders {
+        let mut texture = renderer.create_buffer(fourcc, Size::from((8, 8)))?;
+        let staging_sync = {
+            let mut target = renderer.bind(&mut texture)?;
+            let mut frame = renderer.render(&mut target, Size::from((8, 8)), Transform::Normal)?;
+            frame.clear(colour, &[rect(0, 0, 8, 8)])?;
+            frame.finish()?
+        };
+        for ((read_name, read_as), last) in [((name, fourcc), "A"), (x_sibling, "X (the texture's alpha)")] {
+            let pending = renderer.copy_texture_async(&texture, small, read_as)?;
+            let done = readback_done(&pending, FENCE_TIMEOUT);
+            let format = pending.mapping.format();
+            report.check(
+                &format!("{read_name} async readback of an {name} texture completes, in {read_name}"),
+                matches!(done, Ok(true)) && format == Some(read_as),
+                format!("readable {done:?}, format {format:?}"),
+            );
+            let texel = pixel_in(renderer.map_texture(&pending.mapping)?, small.size.w, 1, 1);
+            report.pixel(
+                &format!("{read_name} async readback of an {name} texture is {order}, {last}"),
+                texel,
+                expected,
+                1,
+            );
+        }
+        let converted: Vec<_> = others
+            .iter()
+            .map(|other| renderer.copy_texture_async(&texture, small, *other).map(|_| ()))
+            .collect();
+        report.check(
+            &format!("async readback of an {name} texture in the other byte order is refused"),
+            converted.iter().all(Result::is_err),
+            format!("{converted:?}"),
+        );
+        report.check(&format!("{name} staging frame sync point wait"), staging_sync.wait().is_ok(), "");
+    }
+
+    let outside = renderer
+        .copy_texture_async(&slow, Rectangle::new((SLOW_SIZE - 8, 0).into(), (16, 16).into()), Fourcc::Argb8888)
+        .map(|_| ());
+    let unrendered = renderer.create_buffer(Fourcc::Argb8888, Size::from((8, 8)))?;
+    let no_content = renderer
+        .copy_texture_async(&unrendered, Rectangle::from_size((8, 8).into()), Fourcc::Argb8888)
+        .map(|_| ());
+    report.check(
+        "async readback of a region outside the texture, or of a texture without content, is refused",
+        outside.is_err() && no_content.is_err(),
+        format!("{outside:?}; {no_content:?}"),
+    );
+    Ok(())
+}
+
 /// Frames the slot ring check renders back to back, the slow one at their head included.
 const BURST_FRAMES: usize = 32;
 /// Side of the slow frame's target: every Vulkan device supports 4096-pixel framebuffers.
@@ -1413,6 +1569,23 @@ fn slow_frame(
     frame.finish()
 }
 
+/// How many layers make a [`slow_frame`] into `target` keep the GPU busy for about
+/// [`SLOW_FRAME`], from what a frame of [`CALIBRATION_LAYERS`] takes after a first frame that
+/// initialises the target. Returns the layers and the calibration frame's time.
+fn slow_frame_layers(
+    renderer: &mut VulkanRenderer,
+    target: &mut VulkanTarget<'_>,
+    size: Size<i32, Physical>,
+) -> Result<(u32, Duration), Box<dyn Error>> {
+    slow_frame(renderer, target, size, 0)?.wait()?;
+    let started = Instant::now();
+    slow_frame(renderer, target, size, CALIBRATION_LAYERS)?.wait()?;
+    let calibration = started.elapsed();
+    let per_layer = calibration.as_secs_f64() / f64::from(CALIBRATION_LAYERS);
+    let layers = ((SLOW_FRAME.as_secs_f64() / per_layer).ceil() as u32).clamp(CALIBRATION_LAYERS, MAX_SLOW_LAYERS);
+    Ok((layers, calibration))
+}
+
 /// The growable frame-slot ring. `BURST_FRAMES` frames are rendered without waiting in
 /// between, the first slow enough that every slot is still in flight when the next frames
 /// begin: the ring must grow rather than stall the CPU, stop at `MAX_FRAME_SLOTS` (the frame
@@ -1443,16 +1616,11 @@ fn slot_ring_checks(
         burst_bos.push(bo);
     }
 
-    // What a layer costs on this GPU, timed after a first frame that initialises the target:
-    // the slow frame then takes about `SLOW_FRAME` however fast the GPU is.
+    // What a layer costs on this GPU: the slow frame then takes about `SLOW_FRAME` however
+    // fast the GPU is.
     let slow_size: Size<i32, Physical> = Size::from((SLOW_SIZE, SLOW_SIZE));
     let mut slow_target = renderer.bind(&mut slow_buf)?;
-    slow_frame(renderer, &mut slow_target, slow_size, 0)?.wait()?;
-    let started = Instant::now();
-    slow_frame(renderer, &mut slow_target, slow_size, CALIBRATION_LAYERS)?.wait()?;
-    let calibration = started.elapsed();
-    let per_layer = calibration.as_secs_f64() / f64::from(CALIBRATION_LAYERS);
-    let layers = ((SLOW_FRAME.as_secs_f64() / per_layer).ceil() as u32).clamp(CALIBRATION_LAYERS, MAX_SLOW_LAYERS);
+    let (layers, calibration) = slow_frame_layers(renderer, &mut slow_target, slow_size)?;
     println!(
         "slow frame: {layers} layers of {SLOW_SIZE}x{SLOW_SIZE} ({CALIBRATION_LAYERS} layers took {calibration:.2?})"
     );
