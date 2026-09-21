@@ -26,9 +26,9 @@ impl Skarn {
     /// A new output is up: called at the end of a successful `connector_connected` (after
     /// `initialize_output`), never for an output whose initialisation failed and whose global
     /// was removed again. Also reached when `enabled = true` re-enables an output.
-    // Called from `connector_connected` once the portal announces output identities.
-    #[allow(dead_code)]
-    pub fn on_output_added(&mut self, _output: &Output) {}
+    pub fn on_output_added(&mut self, output: &Output) {
+        self.portal.output_added(output);
+    }
 
     /// An output is about to be removed (start of `remove_output`; also for `enabled = false`).
     pub fn on_output_removed(&mut self, output: &Output) {

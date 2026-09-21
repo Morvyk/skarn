@@ -31,12 +31,14 @@
 //! the display if somebody exports it there. Skarn decides what ([`ExportedEnv`]):
 //! `WAYLAND_DISPLAY`, the desktop variables and the configured cursor every child gets
 //! ([`Skarn::child_env`]) and `DISPLAY`. The portal applies it, since it has a bus connection
-//! anyway: the whole map on every bind of its manager, then each change, the first batch before
-//! it claims its bus name. While the portal is `Disabled` or `Failed` Skarn runs
-//! `dbus-update-activation-environment --systemd` itself ([`EnvFallback`]), for the whole map
-//! and then for every change (a new `DISPLAY` after XWayland restarted must not be lost), except
-//! after exit code 3: the name then belongs to the portal of another Skarn session of the same
-//! user, whose services the export would point at this session.
+//! anyway: the whole map on every bind of its manager, then each change as a batch to every
+//! bound manager ([`Supervisor::manager_bound`]), the first batch before it claims its bus name.
+//! While the portal is `Disabled` or `Failed` Skarn runs `dbus-update-activation-environment
+//! --systemd` itself ([`EnvFallback`]), for the whole map and then for every change (a new
+//! `DISPLAY` after XWayland restarted must not be lost), except after exit code 3: the name then
+//! belongs to the portal of another Skarn session of the same user, whose services the export
+//! would point at this session. That holds until a portal of this session is ready (and so owns
+//! the name), even once the portal is switched off.
 //!
 //! # The startup gate
 //!
@@ -64,6 +66,7 @@ use std::{
 };
 
 use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
+use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::SkarnPortalManagerV1;
 use smithay::reexports::{
     calloop::{
         generic::Generic,
@@ -71,10 +74,14 @@ use smithay::reexports::{
         timer::{TimeoutAction, Timer},
         Interest, LoopHandle, Mode, PostAction, RegistrationToken,
     },
-    wayland_server::backend::{ClientId, DisconnectReason},
+    wayland_server::{
+        backend::{ClientId, DisconnectReason, ObjectId},
+        Resource,
+    },
 };
 use tracing::{debug, error, info, warn};
 
+use super::protocol;
 use crate::{
     client::{ClientRole, ClientState},
     config::{self, GeneralConfig},
@@ -561,6 +568,13 @@ pub struct Supervisor {
     stopping: Vec<PortalProcess>,
     /// The serial of the last process started.
     serial: u64,
+    /// The bound `skarn_portal_manager_v1`s: the portal's, and with the development switch
+    /// those of other clients. The environment goes to each of them.
+    managers: Vec<SkarnPortalManagerV1>,
+    /// Exit code 3 left the session environment to another session's portal: Skarn exports
+    /// nothing itself until a portal of this session is ready, not even once the portal is
+    /// switched off.
+    env_elsewhere: bool,
 }
 
 impl Supervisor {
@@ -574,27 +588,64 @@ impl Supervisor {
             fallback: EnvFallback::default(),
             stopping: Vec::new(),
             serial: 0,
+            managers: Vec::new(),
+            env_elsewhere: false,
         }
     }
 
     /// Sets one variable of the exported environment (`""` unsets it): `DISPLAY` when XWayland
     /// comes up or is gone for good, the cursor variables when the config changes them. The
-    /// whole map is built afresh whenever the portal starts ([`Skarn::refresh_portal_env`]), so
-    /// this only carries later changes.
+    /// whole map is built afresh whenever the portal starts or binds its manager
+    /// ([`Skarn::refresh_portal_env`]), so this only carries later changes.
     ///
-    /// While the portal is disabled or failed the change is exported through the fallback at
-    /// once. While it runs, the change is left for its manager to send on in a batch
-    /// ([`Supervisor::take_env_changes`]; the portal protocol does not exist yet), and a portal
-    /// that has not bound the manager yet gets it with the whole map when it does. While it
-    /// waits for a restart the change waits for the restarted portal's bind.
+    /// The change goes to every bound manager as a batch at once, and while the portal is
+    /// disabled or failed it is exported through the fallback too. Otherwise (the portal is
+    /// starting, or waits for a restart) it waits for the next bind, which sends the whole map.
     pub fn set_env(&mut self, name: &str, value: &str) {
         if !self.env.set(name, value) {
             return;
         }
-        if self.exports_env() {
-            let changes = self.take_env_changes();
+        let fallback = self.exports_env();
+        if !fallback && self.managers.is_empty() {
+            return;
+        }
+        let changes = self.take_env_changes();
+        for manager in &self.managers {
+            protocol::send_env(manager, &changes);
+        }
+        if fallback {
             self.fallback.run(&changes);
         }
+    }
+
+    /// `manager` was bound: it gets the whole environment as its first batch. Changes that the
+    /// managers bound before it have not had yet (the map was rebuilt for this bind) go to them
+    /// first.
+    pub fn manager_bound(&mut self, manager: SkarnPortalManagerV1) {
+        let changes = self.take_env_changes();
+        if !changes.is_empty() {
+            for bound in &self.managers {
+                protocol::send_env(bound, &changes);
+            }
+        }
+        protocol::send_env(&manager, &self.take_env());
+        self.managers.push(manager);
+    }
+
+    /// The manager `id` was destroyed (by its client, or with its client).
+    pub fn manager_gone(&mut self, id: &ObjectId) {
+        self.managers.retain(|manager| manager.id() != *id);
+    }
+
+    /// The bound managers.
+    pub fn managers(&self) -> &[SkarnPortalManagerV1] {
+        &self.managers
+    }
+
+    /// A portal said it is ready: it owns the bus name, so the session environment is this
+    /// session's to export again, by the fallback too, whatever an earlier exit code 3 said.
+    pub fn portal_ready(&mut self) {
+        self.env_elsewhere = false;
     }
 
     /// The whole exported environment, which counts as exported from now on: the portal's first
@@ -609,32 +660,40 @@ impl Supervisor {
         self.env.take_changes()
     }
 
-    /// Merges the environment as built from scratch.
-    fn update_env<'a>(&mut self, vars: impl IntoIterator<Item = (&'a str, &'a str)>) {
+    /// Merges the environment as built from scratch ([`Skarn::refresh_portal_env`]). Nothing is
+    /// sent: whoever rebuilds it hands it on.
+    pub fn update_env<'a>(&mut self, vars: impl IntoIterator<Item = (&'a str, &'a str)>) {
         self.env.update(vars);
     }
 
     /// Whether Skarn exports the environment itself: while the portal is disabled or failed, but
-    /// not when another session's portal owns the bus name.
+    /// not while another session's portal owns the bus name.
     fn exports_env(&self) -> bool {
-        match self.state {
+        let exports = match self.state {
             ProcState::Disabled => true,
             ProcState::Failed(reason) => reason.exports_env(),
             ProcState::Idle | ProcState::Running(_) | ProcState::Backoff { .. } => false,
+        };
+        exports && !self.env_elsewhere
+    }
+
+    /// Enters `Disabled` and exports the whole environment through the fallback, unless it is
+    /// another session's.
+    fn disable(&mut self) {
+        self.state = ProcState::Disabled;
+        if self.exports_env() {
+            self.export_all();
         }
     }
 
-    /// Enters `Disabled` and exports the whole environment through the fallback.
-    fn disable(&mut self) {
-        self.state = ProcState::Disabled;
-        self.export_all();
-    }
-
     /// Enters `Failed`, exporting the whole environment through the fallback unless `reason`
-    /// forbids it.
+    /// (or an earlier one) says that it is another session's.
     fn fail(&mut self, reason: FailReason) {
         self.state = ProcState::Failed(reason);
-        if reason.exports_env() {
+        if !reason.exports_env() {
+            self.env_elsewhere = true;
+        }
+        if self.exports_env() {
             self.export_all();
         }
     }
@@ -1522,12 +1581,24 @@ mod tests {
         supervisor.fail(FailReason::NameTaken);
         supervisor.set_env("DISPLAY", ":1");
         assert!(exports(&mut supervisor).is_empty());
-        // Switching the portal off hands the environment back to Skarn.
+        // Switching the portal off does not change whose name it is.
+        supervisor.disable();
+        supervisor.set_env("XCURSOR_SIZE", "32");
+        assert!(exports(&mut supervisor).is_empty());
+        // Nor does a portal that fails in another way afterwards.
+        supervisor.fail(FailReason::TooManyRestarts);
+        assert!(exports(&mut supervisor).is_empty());
+
+        // Once a portal of this session was ready it owned the name: switching the portal off
+        // then hands the environment back to Skarn.
+        supervisor.portal_ready();
         supervisor.disable();
         assert_eq!(
             exports(&mut supervisor),
-            [vec!["DISPLAY=:1", "WAYLAND_DISPLAY=wayland-1"]]
+            [vec!["DISPLAY=:1", "WAYLAND_DISPLAY=wayland-1", "XCURSOR_SIZE=32"]]
         );
+        supervisor.set_env("XCURSOR_SIZE", "24");
+        assert_eq!(exports(&mut supervisor), [vec!["XCURSOR_SIZE=24"]]);
     }
 
     #[test]

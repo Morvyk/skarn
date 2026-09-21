@@ -85,9 +85,7 @@ use session::{
 };
 use toplevels::{ToplevelId, ToplevelInfo, ToplevelTracker, ToplevelWindow};
 
-// What `skarn_portal_manager_v1.create_workspace_source` calls; the portal protocol does not
-// exist yet.
-#[cfg_attr(not(test), allow(unused_imports))]
+// What `skarn_portal_manager_v1.create_workspace_source` calls.
 pub use source::{init_source, CaptureSource};
 
 /// All screen capture state.

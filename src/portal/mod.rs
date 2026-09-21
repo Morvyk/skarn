@@ -8,33 +8,91 @@
 //!
 //! [`PortalState`] owns everything portal-related. The [`supervisor`] starts the portal,
 //! restarts it when it dies, decides the session environment it exports to D-Bus-activated
-//! services and holds `[general] startup` back until it is ready.
+//! services and holds `[general] startup` back until it is ready. The portal talks to Skarn
+//! through `skarn_portal_v1` ([`protocol`]): Skarn tells it what it implements, the identities
+//! of the outputs and the environment, and answers what it asks for.
 
+pub mod protocol;
 pub mod supervisor;
 
-use smithay::reexports::wayland_server::DisplayHandle;
+#[cfg(test)]
+mod tests;
 
-use crate::config::GeneralConfig;
+use std::{collections::HashMap, sync::OnceLock};
+
+use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::Capability;
+use smithay::{
+    output::Output,
+    reexports::wayland_server::{backend::ObjectId, DisplayHandle},
+};
+use tracing::warn;
+
+use crate::{client::DialogId, config::GeneralConfig, state::Skarn};
+use protocol::{PickerRequest, ShortcutsDialogRequest};
 use supervisor::{StartupGate, Supervisor};
+
+/// The development switch that shows the portal protocol to regular clients too.
+pub const ALLOW_UNPRIVILEGED_ENV: &str = "SKARN_ALLOW_UNPRIVILEGED_PORTAL";
 
 /// Everything Skarn keeps for the portal.
 #[derive(Debug)]
 pub struct PortalState {
-    /// The portal process and the session environment.
+    /// The portal process, the session environment and the managers it goes to.
     pub supervisor: Supervisor,
     /// `[general] startup`, waiting for the portal.
     pub gate: StartupGate,
+    /// The screencast pickers the portal created, by object.
+    pickers: HashMap<ObjectId, PickerRequest>,
+    /// The shortcuts dialogs the portal created, by object.
+    shortcuts_dialogs: HashMap<ObjectId, ShortcutsDialogRequest>,
+    /// The last id given to a dialog client.
+    last_dialog: DialogId,
 }
 
 impl PortalState {
-    /// The portal's state before anything runs: the process is started by
-    /// [`Skarn::start_portal`](crate::state::Skarn::start_portal), once the outputs and XWayland
-    /// are up.
-    // `_dh` is where the portal protocol's manager global goes, once it exists.
-    pub fn new(_dh: &DisplayHandle, config: &GeneralConfig) -> Self {
+    /// The portal's state before anything runs, and the `skarn_portal_manager_v1` global. The
+    /// process is started by [`Skarn::start_portal`](crate::state::Skarn::start_portal), once
+    /// the outputs and XWayland are up.
+    pub fn new(dh: &DisplayHandle, config: &GeneralConfig) -> Self {
+        let allow_unprivileged = allow_unprivileged_portal();
+        if allow_unprivileged {
+            warn!(
+                "{ALLOW_UNPRIVILEGED_ENV}=1: every regular client may bind the portal protocol \
+                 (a development switch, never for a real session)"
+            );
+        }
+        protocol::create_global::<Skarn>(dh, allow_unprivileged);
         PortalState {
             supervisor: Supervisor::new(config),
             gate: StartupGate::default(),
+            pickers: HashMap::new(),
+            shortcuts_dialogs: HashMap::new(),
+            last_dialog: 0,
         }
     }
+
+    /// What this Skarn implements of the portal protocol, the `capabilities` every manager gets
+    /// first. It is the same for every bind while Skarn runs. A missing bit is never an error
+    /// for the portal: pickers and shortcuts dialogs are cancelled and grabs rejected as
+    /// `unavailable`, workspace sources capture nothing and dialog clients are accepted without
+    /// a parent. Each feature sets its bit here once it exists.
+    pub fn capabilities(&self) -> Capability {
+        Capability::empty()
+    }
+
+    /// A new output is up: every bound manager gets its identity.
+    pub fn output_added(&mut self, output: &Output) {
+        for manager in self.supervisor.managers() {
+            protocol::send_identity(manager, output);
+        }
+    }
+}
+
+/// Whether `SKARN_ALLOW_UNPRIVILEGED_PORTAL=1` was set when Skarn started: regular clients may
+/// then bind `skarn_portal_manager_v1` too, so that `xdg-desktop-portal-skarn --dev` or
+/// `portal-probe` can run from a terminal. Sandboxed clients, dialog clients and XWayland never
+/// can. Read once; every such bind is logged as an error.
+pub fn allow_unprivileged_portal() -> bool {
+    static ALLOW: OnceLock<bool> = OnceLock::new();
+    *ALLOW.get_or_init(|| std::env::var_os(ALLOW_UNPRIVILEGED_ENV).is_some_and(|value| value == "1"))
 }
