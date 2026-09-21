@@ -21,9 +21,10 @@
 //! once per main-loop turn: a window is often not on screen at all (covered, moved off every
 //! output, minimized), and then no repaint shows it. What a window shows changes when its client
 //! commits, so the compositor's commit handler reports every committing client
-//! ([`CaptureState::client_committed`]), and the pass draws the pending frames of the windows
-//! of those clients (and of the windows a pointer drawn into their captures moved over) when the
-//! probe finds something new. A commit while a session has no frame waiting makes its next frame
+//! ([`CaptureState::client_committed`]), as do the few events that change it without a commit
+//! (a popup or a surface destroyed, an X11 menu mapped, moved or unmapped), and the pass draws
+//! the pending frames of the windows of those clients (and of the windows a pointer drawn into
+//! their captures moved over) when the probe finds something new. A commit while a session has no frame waiting makes its next frame
 //! urgent, as a repaint does for an output. A session is drawn at most every
 //! [`MIN_WINDOW_FRAME_INTERVAL`]; the pass runs again when one it held back is due.
 //!

@@ -249,8 +249,11 @@ impl CaptureState {
         });
     }
 
-    /// A surface of `client` committed (called for every commit). While sessions capture
-    /// windows, the next capture pass looks at the pending frames of that client's windows.
+    /// A surface of `client` committed (called for every commit), or something else changed
+    /// what its windows show without a commit: a popup or a surface was destroyed, an X11 menu
+    /// was mapped, moved or unmapped (XWayland is the client of every X11 window). While sessions
+    /// capture windows, the next capture pass looks at the pending frames of that client's
+    /// windows, and the probe decides whether they show anything new.
     pub fn client_committed(&mut self, client: &ClientId) {
         self.schedule.client_committed(client);
     }

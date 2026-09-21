@@ -345,11 +345,24 @@ impl Skarn {
         }
     }
 
+    /// An override-redirect window (a menu, a tooltip) was mapped, moved or unmapped. Captures
+    /// of X11 windows draw such windows of their process over them (`capture::scene::companions`),
+    /// and nothing needs to commit for that to change: they are looked at again, as after a
+    /// commit of XWayland, whose surfaces all X11 windows are.
+    fn x11_companions_changed(&mut self) {
+        if let Some(state) = &self.xwayland {
+            self.capture.client_committed(&state.client.id());
+        }
+    }
+
     /// Removes an X11 window from the compositor (unmapped or destroyed).
     fn remove_x11_window(&mut self, surface: &X11Surface) {
         let Some(window) = self.window_for_x11(surface) else {
             return;
         };
+        if surface.is_override_redirect() {
+            self.x11_companions_changed();
+        }
         let had_focus = self
             .seat
             .get_keyboard()
@@ -441,6 +454,8 @@ impl XwmHandler for Skarn {
         let location = surface.geometry().loc;
         let window = Window::new_x11_window(surface);
         self.space.map_element(window, location, false);
+        // Its surface may have committed before it was in the space, where no capture saw it.
+        self.x11_companions_changed();
         self.schedule_repaint_all();
     }
 
@@ -520,6 +535,9 @@ impl XwmHandler for Skarn {
             return;
         }
         if self.space.element_location(&window) != Some(geometry.loc) {
+            if surface.is_override_redirect() {
+                self.x11_companions_changed();
+            }
             self.space.map_element(window, geometry.loc, false);
         }
         self.schedule_repaint_all();
