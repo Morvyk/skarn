@@ -662,7 +662,7 @@
   </interface>
 
   <interface name="skarn_screenshot_manager_v1" version="1">
-    <description summary="screenshot and color picker UI (optional, M6.3)">
+    <description summary="screenshot and color picker UI">
       A second global of this protocol. It is advertised to exactly the same
       client as skarn_portal_manager_v1, and only by a Skarn that implements
       screenshots and color picking: its presence is the capability.
