@@ -1,0 +1,28 @@
+[package]
+name = "xdg-desktop-portal-skarn"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT"
+publish = false
+description = "xdg-desktop-portal backend for the Skarn compositor"
+
+[[bin]]
+name = "xdg-desktop-portal-skarn"
+path = "src/main.rs"
+
+[dependencies]
+# The Wayland side: skarn_portal_v1's client bindings and the standard protocols the capture
+# client speaks. The same minors as Skarn's and skarn-protocols', so the workspace resolves one
+# crate instance of each.
+skarn-protocols = { path = "../protocols", features = ["client"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+# Logging, as Skarn does it: journald, a daily file next to Skarn's, and stderr when watched.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-journald = "0.3"
+tracing-appender = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

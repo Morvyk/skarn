@@ -1,0 +1,483 @@
+//! The command line, parsed by hand like Skarn's.
+//!
+//! Skarn starts the portal without arguments. Everything else is for development: `--dev` runs
+//! it as an ordinary Wayland client, `--allow-any-sender` lets tests on a private bus call it,
+//! and the `debug` tools drive the capture engine and PipeWire without D-Bus in between.
+
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+
+/// The text of `--help`.
+pub const USAGE: &str = "\
+usage: xdg-desktop-portal-skarn [--dev] [--allow-any-sender]
+       xdg-desktop-portal-skarn debug model
+       xdg-desktop-portal-skarn debug capture SOURCE [--frames N] [--out FILE.ppm] [--cursor]
+       xdg-desktop-portal-skarn debug stream SOURCE [--cursor hidden|embedded|metadata]
+       xdg-desktop-portal-skarn --help | --version
+
+The xdg-desktop-portal backend of the Skarn compositor (ScreenCast, GlobalShortcuts and
+FileChooser). Skarn starts it itself and hands it a privileged Wayland connection in
+WAYLAND_SOCKET; started without one, it exits with status 1.
+
+  --dev               without WAYLAND_SOCKET, connect through WAYLAND_DISPLAY as an ordinary,
+                      unprivileged client (Skarn only shows it the portal protocol with
+                      SKARN_ALLOW_UNPRIVILEGED_PORTAL=1)
+  --allow-any-sender  accept calls from any D-Bus peer, not only from xdg-desktop-portal
+                      (tests on a private bus)
+
+Debug tools, without D-Bus (they connect through WAYLAND_SOCKET or WAYLAND_DISPLAY):
+  model               print the outputs and windows the portal sees
+  capture             capture N frames (default 1) into shm buffers and write the last one
+                      to FILE.ppm; --cursor paints the pointer into them
+  stream              publish a PipeWire stream, print its node id and run until Ctrl-C
+  SOURCE is one of --output NAME, --workspace and --window APP_ID.
+
+Environment:
+  SKARN_PORTAL_LOG         log filter in RUST_LOG syntax (default
+                           info,xdg_desktop_portal_skarn=debug); RUST_LOG is not read
+  SKARN_PORTAL_LOG_STDERR  1: log to stderr even when it is not a terminal
+
+Exit status: 0 Skarn closed the connection, a signal, or the bus name was lost; 1 a fatal
+error; 2 no session bus; 3 the bus name belongs to another running instance.
+";
+
+/// What the command line asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Print [`USAGE`].
+    Help,
+    /// Print the version.
+    Version,
+    /// Serve the portal interfaces: the normal run, as Skarn starts it.
+    Serve(ServeOptions),
+    /// Run a debug tool and exit.
+    Debug(DebugTool),
+}
+
+impl Command {
+    /// Whether the connection must be the one Skarn hands down in `WAYLAND_SOCKET`. `--dev` and
+    /// the debug tools fall back to `WAYLAND_DISPLAY` without it.
+    pub fn needs_skarn(&self) -> bool {
+        matches!(self, Command::Serve(ServeOptions { dev: false, .. }))
+    }
+}
+
+/// Options of the normal run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServeOptions {
+    /// `--dev`: without `WAYLAND_SOCKET`, connect through `WAYLAND_DISPLAY` (unprivileged).
+    pub dev: bool,
+    /// `--allow-any-sender`: skip the check that calls come from the owner of
+    /// `org.freedesktop.portal.Desktop`, for tests on a private bus where there is none.
+    pub allow_any_sender: bool,
+}
+
+/// A debug tool. From a terminal or a bind these are ordinary clients like `--dev`: outputs and
+/// windows need `[capture] clients = "unsandboxed"`, output identities and `--workspace` need
+/// `SKARN_ALLOW_UNPRIVILEGED_PORTAL=1`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DebugTool {
+    /// `debug model`: print the outputs (identity, logical geometry, refresh) and the windows.
+    Model,
+    /// `debug capture`: capture `frames` frames of `source` into shm buffers and write the last
+    /// one to `out`, with the pointer painted in if `cursor`.
+    Capture {
+        source: Source,
+        frames: u32,
+        out: Option<PathBuf>,
+        cursor: bool,
+    },
+    /// `debug stream`: publish `source` as a PipeWire stream until interrupted.
+    Stream { source: Source, cursor: CursorMode },
+}
+
+impl DebugTool {
+    /// The tool's name on the command line.
+    pub fn name(&self) -> &'static str {
+        match self {
+            DebugTool::Model => "model",
+            DebugTool::Capture { .. } => "capture",
+            DebugTool::Stream { .. } => "stream",
+        }
+    }
+}
+
+/// What a debug tool captures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// `--output NAME`: an output by its `wl_output` name (the connector, `DP-1`).
+    Output(String),
+    /// `--workspace`: all outputs together, as the "All monitors" stream.
+    Workspace,
+    /// `--window APP_ID`: a window by its app id.
+    Window(String),
+}
+
+/// How a debug stream shows the pointer: the ScreenCast cursor modes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorMode {
+    /// Not at all (ScreenCast's default).
+    #[default]
+    Hidden,
+    /// Painted into the frames.
+    Embedded,
+    /// Sent as stream metadata beside the frames.
+    Metadata,
+}
+
+/// The error for a debug tool without exactly one source.
+const ONE_SOURCE: &str = "give exactly one of --output NAME, --workspace and --window APP_ID";
+
+/// Parses the arguments after the program name.
+pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
+    let mut args = args.into_iter();
+    let mut options = ServeOptions::default();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(Command::Help),
+            Some("--version" | "-V") => return Ok(Command::Version),
+            Some("--dev") => options.dev = true,
+            Some("--allow-any-sender") => options.allow_any_sender = true,
+            // `--dev` may come first; the debug tools connect that way anyway.
+            Some("debug") if options.allow_any_sender => {
+                return Err("--allow-any-sender does not apply to the debug tools".into());
+            }
+            Some("debug") => return parse_debug(args),
+            _ => return Err(unknown(&arg)),
+        }
+    }
+    Ok(Command::Serve(options))
+}
+
+/// Parses `debug TOOL [OPTION…]`, after `debug`.
+fn parse_debug(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let Some(tool) = args.next() else {
+        return Err("debug needs a tool: model, capture or stream".into());
+    };
+    let tool = match tool.to_str() {
+        Some("--help" | "-h") => return Ok(Command::Help),
+        Some("model") => {
+            if let Some(arg) = args.next() {
+                return match arg.to_str() {
+                    Some("--help" | "-h") => Ok(Command::Help),
+                    _ => Err(unknown(&arg)),
+                };
+            }
+            DebugTool::Model
+        }
+        Some("capture") => {
+            let mut source = None;
+            let mut frames = 1;
+            let mut out = None;
+            let mut cursor = false;
+            while let Some(arg) = args.next() {
+                if let Some(new) = source_option(&arg, &mut args)? {
+                    if source.replace(new).is_some() {
+                        return Err(ONE_SOURCE.into());
+                    }
+                    continue;
+                }
+                match arg.to_str() {
+                    Some("--help" | "-h") => return Ok(Command::Help),
+                    Some("--frames") => {
+                        let value = string_value(&mut args, "--frames")?;
+                        frames = value
+                            .parse()
+                            .ok()
+                            .filter(|&frames: &u32| frames > 0)
+                            .ok_or_else(|| format!("--frames {value}: not a positive number"))?;
+                    }
+                    Some("--out") => out = Some(PathBuf::from(value(&mut args, "--out")?)),
+                    Some("--cursor") => cursor = true,
+                    _ => return Err(unknown(&arg)),
+                }
+            }
+            DebugTool::Capture {
+                source: source.ok_or(ONE_SOURCE)?,
+                frames,
+                out,
+                cursor,
+            }
+        }
+        Some("stream") => {
+            let mut source = None;
+            let mut cursor = CursorMode::default();
+            while let Some(arg) = args.next() {
+                if let Some(new) = source_option(&arg, &mut args)? {
+                    if source.replace(new).is_some() {
+                        return Err(ONE_SOURCE.into());
+                    }
+                    continue;
+                }
+                match arg.to_str() {
+                    Some("--help" | "-h") => return Ok(Command::Help),
+                    Some("--cursor") => {
+                        cursor = match string_value(&mut args, "--cursor")?.as_str() {
+                            "hidden" => CursorMode::Hidden,
+                            "embedded" => CursorMode::Embedded,
+                            "metadata" => CursorMode::Metadata,
+                            other => {
+                                return Err(format!("--cursor {other}: expected hidden, embedded or metadata"));
+                            }
+                        };
+                    }
+                    _ => return Err(unknown(&arg)),
+                }
+            }
+            DebugTool::Stream {
+                source: source.ok_or(ONE_SOURCE)?,
+                cursor,
+            }
+        }
+        _ => {
+            return Err(format!(
+                "unknown debug tool {} (model, capture or stream)",
+                tool.to_string_lossy()
+            ));
+        }
+    };
+    Ok(Command::Debug(tool))
+}
+
+/// The source `arg` names, reading its value from `args`; `None` if `arg` is no source option.
+fn source_option(arg: &OsStr, args: &mut impl Iterator<Item = OsString>) -> Result<Option<Source>, String> {
+    Ok(Some(match arg.to_str() {
+        Some("--output") => Source::Output(string_value(args, "--output")?),
+        Some("--workspace") => Source::Workspace,
+        Some("--window") => Source::Window(string_value(args, "--window")?),
+        _ => return Ok(None),
+    }))
+}
+
+/// The value following `flag`.
+fn value(args: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<OsString, String> {
+    args.next().ok_or_else(|| format!("{flag} needs a value"))
+}
+
+/// The value following `flag`, which must be UTF-8 (output names and app ids are strings on
+/// the wire).
+fn string_value(args: &mut impl Iterator<Item = OsString>, flag: &str) -> Result<String, String> {
+    value(args, flag)?
+        .into_string()
+        .map_err(|value| format!("{flag} {}: not UTF-8", value.to_string_lossy()))
+}
+
+fn unknown(arg: &OsStr) -> String {
+    format!("unknown argument {}", arg.to_string_lossy())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_str(args: &[&str]) -> Result<Command, String> {
+        parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn no_arguments_serve_as_skarn_starts_the_portal() {
+        let command = parse_str(&[]).unwrap();
+        assert_eq!(command, Command::Serve(ServeOptions::default()));
+        assert!(command.needs_skarn());
+    }
+
+    #[test]
+    fn serve_flags() {
+        let command = parse_str(&["--dev"]).unwrap();
+        assert_eq!(
+            command,
+            Command::Serve(ServeOptions {
+                dev: true,
+                allow_any_sender: false
+            })
+        );
+        assert!(!command.needs_skarn(), "--dev may fall back to WAYLAND_DISPLAY");
+        let command = parse_str(&["--allow-any-sender"]).unwrap();
+        assert_eq!(
+            command,
+            Command::Serve(ServeOptions {
+                dev: false,
+                allow_any_sender: true
+            })
+        );
+        assert!(command.needs_skarn());
+        assert_eq!(
+            parse_str(&["--allow-any-sender", "--dev"]).unwrap(),
+            Command::Serve(ServeOptions {
+                dev: true,
+                allow_any_sender: true
+            })
+        );
+    }
+
+    #[test]
+    fn help_and_version_win_wherever_they_stand() {
+        for args in [
+            &["--help"][..],
+            &["-h"],
+            &["--dev", "--help"],
+            &["debug", "--help"],
+            &["debug", "model", "--help"],
+            &["debug", "capture", "--output", "DP-1", "-h"],
+            &["debug", "stream", "--help"],
+        ] {
+            assert_eq!(parse_str(args), Ok(Command::Help), "{args:?}");
+        }
+        assert_eq!(parse_str(&["--version"]), Ok(Command::Version));
+        assert_eq!(parse_str(&["-V"]), Ok(Command::Version));
+    }
+
+    #[test]
+    fn unknown_arguments_are_errors() {
+        for args in [
+            &["--frobnicate"][..],
+            &["serve"],
+            &["--dev", "x"],
+            &["debug"],
+            &["debug", "screenshot"],
+            &["debug", "model", "--output", "DP-1"],
+            &["debug", "capture", "--workspace", "--bogus"],
+            &["debug", "stream", "--workspace", "--frames", "3"],
+        ] {
+            assert!(parse_str(args).is_err(), "{args:?}");
+        }
+        let err = parse_str(&["--frobnicate"]).unwrap_err();
+        assert!(err.contains("--frobnicate"), "{err}");
+    }
+
+    #[test]
+    fn debug_tools() {
+        let command = parse_str(&["debug", "model"]).unwrap();
+        assert_eq!(command, Command::Debug(DebugTool::Model));
+        assert!(
+            !command.needs_skarn(),
+            "the debug tools may connect through WAYLAND_DISPLAY"
+        );
+        assert_eq!(
+            parse_str(&["--dev", "debug", "model"]),
+            Ok(Command::Debug(DebugTool::Model))
+        );
+
+        assert_eq!(
+            parse_str(&[
+                "debug", "capture", "--output", "DP-1", "--frames", "5", "--out", "f.ppm"
+            ]),
+            Ok(Command::Debug(DebugTool::Capture {
+                source: Source::Output("DP-1".into()),
+                frames: 5,
+                out: Some(PathBuf::from("f.ppm")),
+                cursor: false,
+            }))
+        );
+        assert_eq!(
+            parse_str(&["debug", "capture", "--cursor", "--window", "org.gnome.Nautilus"]),
+            Ok(Command::Debug(DebugTool::Capture {
+                source: Source::Window("org.gnome.Nautilus".into()),
+                frames: 1,
+                out: None,
+                cursor: true,
+            }))
+        );
+
+        assert_eq!(
+            parse_str(&["debug", "stream", "--workspace"]),
+            Ok(Command::Debug(DebugTool::Stream {
+                source: Source::Workspace,
+                cursor: CursorMode::Hidden,
+            }))
+        );
+        for (name, mode) in [
+            ("hidden", CursorMode::Hidden),
+            ("embedded", CursorMode::Embedded),
+            ("metadata", CursorMode::Metadata),
+        ] {
+            assert_eq!(
+                parse_str(&["debug", "stream", "--cursor", name, "--output", "HDMI-A-1"]),
+                Ok(Command::Debug(DebugTool::Stream {
+                    source: Source::Output("HDMI-A-1".into()),
+                    cursor: mode,
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn debug_tools_need_exactly_one_source() {
+        for args in [
+            &["debug", "capture"][..],
+            &["debug", "capture", "--frames", "2"],
+            &["debug", "capture", "--workspace", "--output", "DP-1"],
+            &["debug", "stream"],
+            &["debug", "stream", "--window", "a", "--window", "b"],
+        ] {
+            assert_eq!(parse_str(args), Err(ONE_SOURCE.to_string()), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn bad_values() {
+        for args in [
+            &["debug", "capture", "--output"][..],
+            &["debug", "capture", "--workspace", "--frames"],
+            &["debug", "capture", "--workspace", "--frames", "0"],
+            &["debug", "capture", "--workspace", "--frames", "-1"],
+            &["debug", "capture", "--workspace", "--frames", "many"],
+            &["debug", "capture", "--workspace", "--out"],
+            &["debug", "stream", "--workspace", "--cursor"],
+            &["debug", "stream", "--workspace", "--cursor", "visible"],
+            &["debug", "stream", "--window"],
+        ] {
+            assert!(parse_str(args).is_err(), "{args:?}");
+        }
+        let err = parse_str(&["debug", "capture", "--workspace", "--frames", "0"]).unwrap_err();
+        assert!(err.contains("--frames 0"), "{err}");
+    }
+
+    #[test]
+    fn allow_any_sender_does_not_apply_to_debug_tools() {
+        let err = parse_str(&["--allow-any-sender", "debug", "model"]).unwrap_err();
+        assert!(err.contains("--allow-any-sender"), "{err}");
+    }
+
+    #[test]
+    fn paths_may_be_any_bytes_but_names_must_be_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = OsString::from_vec(b"/tmp/\xff.ppm".to_vec());
+        let args = ["debug", "capture", "--workspace", "--out"]
+            .map(OsString::from)
+            .into_iter();
+        let command = parse(args.chain([path.clone()])).unwrap();
+        assert_eq!(
+            command,
+            Command::Debug(DebugTool::Capture {
+                source: Source::Workspace,
+                frames: 1,
+                out: Some(PathBuf::from(path.clone())),
+                cursor: false,
+            })
+        );
+
+        let args = ["debug", "capture", "--output"].map(OsString::from).into_iter();
+        let err = parse(args.chain([OsString::from_vec(b"DP-\xff".to_vec())])).unwrap_err();
+        assert!(err.contains("not UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn debug_tool_names() {
+        assert_eq!(DebugTool::Model.name(), "model");
+        let source = Source::Workspace;
+        let capture = DebugTool::Capture {
+            source: source.clone(),
+            frames: 1,
+            out: None,
+            cursor: false,
+        };
+        assert_eq!(capture.name(), "capture");
+        let stream = DebugTool::Stream {
+            source,
+            cursor: CursorMode::default(),
+        };
+        assert_eq!(stream.name(), "stream");
+    }
+}
