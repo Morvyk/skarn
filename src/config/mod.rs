@@ -854,6 +854,8 @@ vrr = "auto"
 
 [decorations]
 titlebar_height = 28
+border_width = 0
+resize_handle_width = 10
 active_background = "#123456"
 button_hover = "#ffffff40"
 "##,
@@ -864,7 +866,9 @@ button_hover = "#ffffff40"
         assert_eq!(config.decorations.titlebar_height, 28);
         assert_eq!(config.decorations.active_background, crate::decor::Rgba::rgb(0x12, 0x34, 0x56));
         assert_eq!(config.decorations.button_hover, crate::decor::Rgba::rgba(255, 255, 255, 0x40));
-        assert_eq!(config.decorations.border_width, 4);
+        assert_eq!(config.decorations.border_width, 0);
+        assert_eq!(config.decorations.resize_handle_width, 10);
+        assert_eq!(parse("").unwrap().decorations.resize_handle_width, 8);
         assert_eq!(config.general.cursor_theme.as_deref(), Some("Adwaita"));
         assert_eq!(config.general.cursor_size, Some(32));
         assert_eq!(config.general.repeat_delay, 300);

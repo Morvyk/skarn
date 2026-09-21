@@ -269,9 +269,10 @@ fn main() -> ExitCode {
                     );
                     let deco = &cfg.decorations;
                     eprintln!(
-                        "  decorations: titlebar_height={} border_width={} corner_radius={} font={:?} font_size={} bold={} icon_theme={:?}",
+                        "  decorations: titlebar_height={} border_width={} resize_handle_width={} corner_radius={} font={:?} font_size={} bold={} icon_theme={:?}",
                         deco.titlebar_height,
                         deco.border_width,
+                        deco.resize_handle_width,
                         deco.corner_radius,
                         deco.font,
                         deco.font_size,

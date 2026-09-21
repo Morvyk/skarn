@@ -428,8 +428,10 @@ impl PointerGrab<Skarn> for ResizeSurfaceGrab {
         let (min_size, max_size) = win::size_limits(&self.window);
         let min_width = min_size.w.max(1);
         let min_height = min_size.h.max(1);
-        let max_width = if max_size.w == 0 { i32::MAX } else { max_size.w };
-        let max_height = if max_size.h == 0 { i32::MAX } else { max_size.h };
+        // A client can claim a minimum above its maximum (X11 size hints are not checked);
+        // the minimum wins rather than `clamp` panicking.
+        let max_width = if max_size.w == 0 { i32::MAX } else { max_size.w.max(min_width) };
+        let max_height = if max_size.h == 0 { i32::MAX } else { max_size.h.max(min_height) };
 
         self.last_window_size = Size::from((
             new_width.clamp(min_width, max_width),

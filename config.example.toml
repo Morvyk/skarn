@@ -192,20 +192,29 @@ vrr = "auto"
 # titlebar if it asks for server-side decorations (or is an X11 window that does not
 # say otherwise). GTK and Electron windows therefore keep their header bars instead
 # of getting a second titlebar on top. They still get the border below (rounded with
-# the same corner_radius, so it follows the window's own outline), so they can be
-# resized by dragging an edge; set border_width = 0 to leave them bare.
-# The titlebar is dragged to move the window (double click maximizes), the border
-# to resize it. Maximized windows keep the titlebar and lose the border; fullscreen
+# the same corner_radius, so it follows the window's own outline); set border_width = 0
+# to leave them bare. Either way they can be resized by dragging an edge.
+# The titlebar is dragged to move the window (double click maximizes), the edges to
+# resize it. Maximized windows keep the titlebar and lose the border; fullscreen
 # windows have neither. Applied live like everything else.
 # ---------------------------------------------------------------------------
 [decorations]
 
 # Titlebar height and border width in logical pixels. The border surrounds the whole
-# frame (above the titlebar too) and is the resize handle: dragging it resizes the
-# window, and a 12 px zone at each end of a side resizes diagonally. 0 removes the
-# border and with it resizing from the frame.
+# frame (above the titlebar too). 0 removes the border; the window stays resizable
+# (see resize_handle_width).
 titlebar_height = 30
 border_width = 4
+
+# Width of the resize handle around every window in logical pixels: dragging anywhere
+# within this distance of the window's edge resizes it, and a 12 px zone at each end of
+# a side resizes diagonally. The border counts towards it; whatever the border does not
+# cover is an invisible band outside it, so a thin border, or none at all, still leaves
+# something to grab. A border wider than this is all handle. 0 = only the border resizes
+# (nothing at all without one). Maximized and fullscreen windows have no handle, and
+# windows that cannot change size (fixed-size dialogs) no invisible band. The band stops
+# at the edge of the monitors the window is on.
+resize_handle_width = 8
 
 # Radius of the window's outer corners in logical pixels; 0 for square windows. The
 # titlebar's top corners and the client area's bottom corners are rounded with the

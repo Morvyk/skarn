@@ -214,6 +214,13 @@ pub fn size_limits(window: &Window) -> (Size<i32, Logical>, Size<i32, Logical>) 
     }
 }
 
+/// Whether the client pinned its size: the same non-zero minimum and maximum on both axes (a
+/// dialog that is not resizable, a splash screen).
+pub fn is_fixed_size(window: &Window) -> bool {
+    let (min, max) = size_limits(window);
+    max.w > 0 && max.h > 0 && min == max
+}
+
 /// Tells the client its new state and size. For Wayland this is a pending configure that the
 /// caller flushes with [`send_configure`]; for X11 the window is configured right away, which
 /// is why the caller passes the rectangle the window occupies in the space.

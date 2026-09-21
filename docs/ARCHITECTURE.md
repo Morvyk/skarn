@@ -291,7 +291,10 @@ surfaces, front to back (`output_elements` in `backend/render_elements.rs` itera
 `Space` itself instead of `space_render_elements` so a window and its frame stay adjacent in
 z-order). The frame is `titlebar_height` above the client geometry and `border_width` on the
 other three sides; `FrameLayout` computes every rectangle in frame-local logical coordinates
-and `hit_test` maps a point to titlebar / button / resize edge. Maximized windows are sized to
+and `hit_test` maps a point to titlebar / button / resize edge. The resize handle is
+`resize_handle_width` wide, border included: `FrameLayout::handle_margin` is the part the border
+does not cover, an invisible band outside the frame that `hit_test` answers for but that is
+neither drawn nor counted in the frame's size (placement and the client offset ignore it). Maximized windows are sized to
 the output minus the titlebar; fullscreen windows have no frame (they keep the direct scanout
 path).
 
@@ -368,9 +371,11 @@ are re-applied when the configuration changes the scale.
 Decorations follow what the client negotiated: `window::Decorations` is stored in the toplevel's
 surface data by the `xdg-decoration` handler (a client that never creates a decoration object
 self-decorates, as the protocol says), and X11 windows follow `_MOTIF_WM_HINTS`. A window that
-decorates itself gets no titlebar, only the border (and the rounding that goes with it) so that
-it stays resizable with the pointer; `FrameLayout::new` takes `titlebar: bool` for that case and
-`decor::frame_layout_for` is the one predicate both the renderer and the input path use.
+decorates itself gets no titlebar, only the border (and the rounding that goes with it) and the
+resize handle, so that it stays resizable with the pointer; `FrameLayout::new` takes
+`titlebar: bool` for that case and `decor::frame_layout_for` is the one predicate both the
+renderer and the input path use. With `border_width = 0` such a window gets an empty frame (the
+client at the origin, no radius, nothing drawn) whose only part is the invisible handle.
 
 A move or resize grab started by the client itself (`xdg_toplevel.move`, `_NET_WM_MOVERESIZE`)
 ends by restoring the pointer focus before the button release is forwarded, so the client that

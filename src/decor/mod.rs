@@ -26,9 +26,12 @@
 //!
 //! A window's *client geometry* (what xdg-shell calls the window geometry) sits inside a
 //! *frame*: the titlebar of [`DecorationsConfig::titlebar_height`] logical pixels above it and
-//! a border of [`DecorationsConfig::border_width`] all round. Maximized windows keep the
-//! titlebar but lose the border and the rounded corners, so their buffers can still be
-//! scanned out; fullscreen windows have no decoration at all. Every function in
+//! a border of [`DecorationsConfig::border_width`] all round. The resize handle is
+//! [`DecorationsConfig::resize_handle_width`] wide, the border included; the part the border
+//! does not cover is an invisible band outside the frame, so a thin border (or none at all)
+//! still leaves something to grab. Maximized windows keep the titlebar but lose the border,
+//! the resize handle and the rounded corners, so their buffers can still be scanned out;
+//! fullscreen windows have no decoration at all. Every function in
 //! [`FrameLayout`] works in logical coordinates relative to the frame's top-left corner so
 //! the hit tests are unit-testable without a compositor.
 //!
@@ -95,8 +98,11 @@ use text::{FontSpec, TextRenderer};
 pub struct DecorationsConfig {
     /// Height of the titlebar in logical pixels.
     pub titlebar_height: i32,
-    /// Width of the border around the frame in logical pixels (also the resize handle).
+    /// Width of the border around the frame in logical pixels.
     pub border_width: i32,
+    /// Width of the resize handle around the frame in logical pixels, the border included:
+    /// whatever the border does not cover is an invisible band outside it.
+    pub resize_handle_width: i32,
     /// Radius of the frame's outer corners in logical pixels (0 = square).
     pub corner_radius: i32,
     /// Font family of the title (`""`: the fontconfig `sans-serif` default).
@@ -130,6 +136,7 @@ impl Default for DecorationsConfig {
         DecorationsConfig {
             titlebar_height: 30,
             border_width: 4,
+            resize_handle_width: 8,
             corner_radius: 10,
             font: String::new(),
             font_size: 13.0,
@@ -154,6 +161,7 @@ impl DecorationsConfig {
         DecorationsConfig {
             titlebar_height: self.titlebar_height.clamp(12, 200),
             border_width: self.border_width.clamp(0, 64),
+            resize_handle_width: self.resize_handle_width.clamp(0, 64),
             corner_radius: self.corner_radius.clamp(0, 64),
             font_size: if self.font_size.is_finite() { self.font_size.clamp(4.0, 96.0) } else { 13.0 },
             ..self.clone()
@@ -194,12 +202,19 @@ pub enum DecorationHit {
 /// colour. The two bottom patches are the exception: they fill the gap between the outer and
 /// the inner arc, and reach under the client's rounded corner by the inner radius, so the
 /// border wraps that corner instead of leaving a notch of desktop in it.
+///
+/// The resize handle is the border plus [`FrameLayout::handle_margin`] outside it: an
+/// invisible band that is not part of the frame's size (nothing is drawn there and nothing is
+/// placed around it) but that [`FrameLayout::hit_test`] answers for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameLayout {
     /// Titlebar height.
     pub titlebar_height: i32,
     /// Border width (0 when maximized).
     pub border: i32,
+    /// How far the resize handle reaches past the frame's outer edge: the part of
+    /// [`DecorationsConfig::resize_handle_width`] the border does not cover (0 when maximized).
+    pub handle_margin: i32,
     /// Radius of the frame's outer corners.
     pub radius: i32,
     /// Radius of the titlebar's top corners and the client's bottom corners.
@@ -226,10 +241,11 @@ pub struct FrameLayout {
 impl FrameLayout {
     /// Lays out a frame around a client area of `client_size`.
     ///
-    /// `titlebar` is false for a window that draws its own decorations: it keeps the border,
-    /// which is what makes it resizable with the pointer, but gets no titlebar and no
-    /// buttons. Its frame is still rounded, so the border follows the same outline as every
-    /// other window instead of squaring off around a rounded client.
+    /// `titlebar` is false for a window that draws its own decorations: it keeps the border
+    /// and the resize handle, which is what makes it resizable with the pointer, but gets no
+    /// titlebar and no buttons. Its frame is still rounded, so the border follows the same
+    /// outline as every other window instead of squaring off around a rounded client; without
+    /// a border there is nothing of ours to round, and the client keeps its own corners.
     pub fn new(
         config: &DecorationsConfig,
         client_size: Size<i32, Logical>,
@@ -239,13 +255,16 @@ impl FrameLayout {
         let config = config.sanitised();
         let h = if titlebar { config.titlebar_height } else { 0 };
         let b = if maximized { 0 } else { config.border_width };
+        // A maximized window cannot be resized, so it has no handle; otherwise whatever part of
+        // the handle the border does not cover lies outside it.
+        let handle_margin = if maximized { 0 } else { (config.resize_handle_width - b).max(0) };
         let client_size = Size::from((client_size.w.max(1), client_size.h.max(1)));
         let width = client_size.w + 2 * b;
         let height = client_size.h + h + 2 * b;
         // A maximized window is square, like a fullscreen one: its edges are the screen's,
         // so there is nothing to round, and a square client area keeps its buffer eligible
         // for direct scanout.
-        let radius = if maximized {
+        let radius = if maximized || (!titlebar && b == 0) {
             0
         } else {
             config.corner_radius.clamp(0, width.min(height) / 2)
@@ -289,6 +308,7 @@ impl FrameLayout {
         FrameLayout {
             titlebar_height: h,
             border: b,
+            handle_margin,
             radius,
             inner_radius,
             size: (width, height).into(),
@@ -334,19 +354,21 @@ impl FrameLayout {
             .map(|(button, _)| *button)
     }
 
-    /// What `point` (relative to the frame origin) is on: `None` outside the frame and inside
-    /// the client area.
+    /// What `point` (relative to the frame origin) is on: `None` inside the client area and
+    /// outside the frame and its resize handle.
     pub fn hit_test(&self, point: Point<f64, Logical>) -> Option<DecorationHit> {
-        let frame = Rectangle::from_size(self.size).to_f64();
-        if !frame.contains(point) || self.client.to_f64().contains(point) {
-            return None;
-        }
         let (x, y) = (point.x, point.y);
         let (w, h) = (self.size.w as f64, self.size.h as f64);
+        let m = self.handle_margin as f64;
+        let reach = Rectangle::<f64, Logical>::new((-m, -m).into(), (w + 2.0 * m, h + 2.0 * m).into());
+        if !reach.contains(point) || self.client.to_f64().contains(point) {
+            return None;
+        }
         let b = self.border as f64;
-        // The border ring resizes; the corner zones only extend along the ring, so they never
-        // eat into the titlebar where the buttons are.
-        if b > 0.0 && (x < b || x >= w - b || y < b || y >= h - b) {
+        // The resize handle is the border ring and the invisible band outside it. The corner
+        // zones only extend along the handle, so they never eat into the titlebar where the
+        // buttons are.
+        if x < b || x >= w - b || y < b || y >= h - b {
             let corner = (b.max(12.0)).min(w / 2.0).min(h / 2.0);
             let left = x < corner;
             let right = x >= w - corner;
@@ -376,10 +398,15 @@ impl FrameLayout {
 
 /// The frame of `window` for its current state, or `None` when it has none: a fullscreen
 /// window, an override-redirect window (an X11 menu or tooltip), one that has not mapped a
-/// buffer yet, or a self-decorated window when the border is switched off.
+/// buffer yet, a maximized self-decorated window, or a self-decorated window without a border
+/// and without an invisible resize handle.
 ///
-/// A window that draws its own decorations still gets the border, so it can be resized with
-/// the pointer like any other; only the titlebar is left to the client.
+/// A window that draws its own decorations still gets the border and the resize handle, so
+/// it can be resized with the pointer like any other; only the titlebar is left to the
+/// client. Without a border its frame is empty (nothing drawn, nothing rounded, the client
+/// at the origin) and only the invisible handle around it remains. A window that cannot
+/// change size gets no invisible handle: it would only swallow the clicks meant for what lies
+/// around it.
 pub fn frame_layout_for(config: &DecorationsConfig, window: &Window) -> Option<FrameLayout> {
     if crate::window::is_fullscreen(window)
         || crate::window::is_override_redirect(window)
@@ -389,10 +416,17 @@ pub fn frame_layout_for(config: &DecorationsConfig, window: &Window) -> Option<F
     }
     let titlebar = crate::window::wants_decorations(window);
     let maximized = crate::window::is_maximized(window);
-    if !titlebar && (maximized || config.sanitised().border_width == 0) {
+    let fixed_size = crate::window::is_fixed_size(window);
+    let sanitised = config.sanitised();
+    let handle = sanitised.resize_handle_width > 0 && !fixed_size;
+    if !titlebar && (maximized || (sanitised.border_width == 0 && !handle)) {
         return None;
     }
-    Some(FrameLayout::new(config, window.geometry().size, maximized, titlebar))
+    let mut layout = FrameLayout::new(config, window.geometry().size, maximized, titlebar);
+    if fixed_size {
+        layout.handle_margin = 0;
+    }
+    Some(layout)
 }
 
 /// The frame rectangle (global logical coordinates) around a client geometry.
@@ -988,6 +1022,11 @@ impl Skarn {
         if let Some(target) = self.layer_target(&crate::layer::ABOVE[1..], pos) {
             return Some(target);
         }
+        let pointer_output = self
+            .space
+            .output_under(pos)
+            .next()
+            .and_then(|output| self.space.output_geometry(output));
         for window in self.space.elements().rev() {
             let (Some(bbox), Some(location)) = (self.space.element_bbox(window), self.space.element_location(window)) else {
                 continue;
@@ -1000,7 +1039,14 @@ impl Skarn {
             }
             if let Some((frame, layout)) = self.window_frame(window) {
                 if let Some(hit) = layout.hit_test(pos - frame.loc.to_f64()) {
-                    return Some(PointerTarget::Decoration(window.clone(), hit));
+                    // The invisible band outside the frame stops at the outputs the window is
+                    // drawn on, as it does at the edge of the screen: on a neighbouring output
+                    // it would be a handle of a window that is not there, or that a fullscreen
+                    // window hides.
+                    let in_band = !frame.to_f64().contains(pos);
+                    if !in_band || pointer_output.is_some_and(|output| output.overlaps(frame)) {
+                        return Some(PointerTarget::Decoration(window.clone(), hit));
+                    }
                 }
             }
         }
@@ -1047,6 +1093,7 @@ impl Skarn {
         info!(
             titlebar = self.decorations.config().titlebar_height,
             border = self.decorations.config().border_width,
+            resize_handle = self.decorations.config().resize_handle_width,
             radius = self.decorations.config().corner_radius,
             "decorations config applied"
         );
@@ -1093,6 +1140,8 @@ mod tests {
         // The border keeps its width around the curve: patch = border + inner radius.
         assert_eq!(layout.radius, 10);
         assert_eq!(layout.inner_radius, 6);
+        // The 8 px resize handle is the 4 px border plus 4 px outside it.
+        assert_eq!(layout.handle_margin, 4);
         let [tl, tr, br, bl] = layout.corner_patches.unwrap();
         assert_eq!(tl, Rectangle::new((0, 0).into(), (10, 10).into()));
         assert_eq!(tr, Rectangle::new((398, 0).into(), (10, 10).into()));
@@ -1110,6 +1159,7 @@ mod tests {
 
         let maximized = FrameLayout::new(&cfg(), (1920, 1050).into(), true, true);
         assert_eq!(maximized.border, 0);
+        assert_eq!(maximized.handle_margin, 0, "a maximized window cannot be resized");
         assert!(maximized.borders.is_none());
         assert!(maximized.corner_patches.is_none(), "no border, no gap to fill");
         // Square, so the client buffer can still go straight onto a plane.
@@ -1163,10 +1213,19 @@ mod tests {
 
     #[test]
     fn hit_testing() {
-        // Frame 408x338: border band of 4 px, titlebar at y 4..34, client at (4,34)-(404,334).
+        // Frame 408x338: border band of 4 px, titlebar at y 4..34, client at (4,34)-(404,334),
+        // and the resize handle 4 px further out, invisible.
         let layout = FrameLayout::new(&cfg(), (400, 300).into(), false, true);
         let hit = |x: f64, y: f64| layout.hit_test((x, y).into());
-        assert_eq!(hit(-1.0, 10.0), None);
+        assert_eq!(hit(-4.5, 100.0), None, "beyond the resize handle");
+        assert_eq!(hit(200.0, 342.0), None, "beyond the resize handle");
+        assert_eq!(hit(-4.0, 100.0), Some(DecorationHit::Resize(ResizeEdge::LEFT)));
+        assert_eq!(hit(-1.0, 10.0), Some(DecorationHit::Resize(ResizeEdge::TOP_LEFT)));
+        assert_eq!(hit(200.0, -3.0), Some(DecorationHit::Resize(ResizeEdge::TOP)));
+        assert_eq!(hit(411.0, 200.0), Some(DecorationHit::Resize(ResizeEdge::RIGHT)));
+        assert_eq!(hit(200.0, 341.0), Some(DecorationHit::Resize(ResizeEdge::BOTTOM)));
+        assert_eq!(hit(-3.0, 341.0), Some(DecorationHit::Resize(ResizeEdge::BOTTOM_LEFT)));
+        assert_eq!(hit(390.0, -2.0), Some(DecorationHit::Resize(ResizeEdge::TOP)), "above the close button");
         assert_eq!(hit(200.0, 100.0), None, "inside the client area");
         assert_eq!(hit(200.0, 15.0), Some(DecorationHit::Titlebar));
         assert_eq!(hit(200.0, 1.0), Some(DecorationHit::Resize(ResizeEdge::TOP)));
@@ -1190,6 +1249,89 @@ mod tests {
         assert_eq!(maximized.hit_test((0.5, 0.5).into()), Some(DecorationHit::Titlebar));
         assert_eq!(maximized.hit_test((1919.0, 10.0).into()), Some(DecorationHit::Button(Button::Close)));
         assert_eq!(maximized.hit_test((10.0, 1079.0).into()), None);
+        // Nothing outside a maximized frame: that is the next output, or nothing at all.
+        assert_eq!(maximized.hit_test((-1.0, 500.0).into()), None);
+        assert_eq!(maximized.hit_test((1920.0, 500.0).into()), None);
+
+        // Without an invisible band only the border resizes, as it did before there was one.
+        let border_only = FrameLayout::new(
+            &DecorationsConfig {
+                resize_handle_width: 0,
+                ..cfg()
+            },
+            (400, 300).into(),
+            false,
+            true,
+        );
+        assert_eq!(border_only.handle_margin, 0);
+        assert_eq!(border_only.hit_test((-1.0, 10.0).into()), None);
+        assert_eq!(border_only.hit_test((1.0, 100.0).into()), Some(DecorationHit::Resize(ResizeEdge::LEFT)));
+        // A border wider than the handle is all handle, and nothing lies outside it.
+        let wide_border = FrameLayout::new(
+            &DecorationsConfig {
+                border_width: 12,
+                ..cfg()
+            },
+            (400, 300).into(),
+            false,
+            true,
+        );
+        assert_eq!(wide_border.handle_margin, 0);
+        assert_eq!(wide_border.hit_test((-1.0, 100.0).into()), None);
+        assert_eq!(wide_border.hit_test((11.0, 100.0).into()), Some(DecorationHit::Resize(ResizeEdge::LEFT)));
+    }
+
+    #[test]
+    fn without_a_border_the_resize_handle_is_invisible() {
+        let config = DecorationsConfig {
+            border_width: 0,
+            ..cfg()
+        };
+        // A titlebar and nothing else visible: the whole 8 px handle lies outside the frame.
+        let layout = FrameLayout::new(&config, (400, 300).into(), false, true);
+        assert_eq!(layout.border, 0);
+        assert_eq!(layout.handle_margin, 8);
+        assert_eq!(layout.size, Size::from((400, 330)));
+        assert_eq!(layout.client, Rectangle::new((0, 30).into(), (400, 300).into()));
+        assert!(layout.borders.is_none() && layout.corner_patches.is_none(), "nothing is drawn for it");
+        let hit = |x: f64, y: f64| layout.hit_test((x, y).into());
+        assert_eq!(hit(-8.0, 100.0), Some(DecorationHit::Resize(ResizeEdge::LEFT)));
+        assert_eq!(hit(-8.5, 100.0), None);
+        assert_eq!(hit(400.0, 100.0), Some(DecorationHit::Resize(ResizeEdge::RIGHT)));
+        assert_eq!(hit(407.9, 100.0), Some(DecorationHit::Resize(ResizeEdge::RIGHT)));
+        assert_eq!(hit(408.0, 100.0), None);
+        assert_eq!(hit(200.0, 330.0), Some(DecorationHit::Resize(ResizeEdge::BOTTOM)));
+        assert_eq!(hit(200.0, -1.0), Some(DecorationHit::Resize(ResizeEdge::TOP)));
+        assert_eq!(hit(-2.0, -2.0), Some(DecorationHit::Resize(ResizeEdge::TOP_LEFT)));
+        assert_eq!(hit(405.0, 335.0), Some(DecorationHit::Resize(ResizeEdge::BOTTOM_RIGHT)));
+        // The titlebar still moves the window and its buttons reach its edge.
+        assert_eq!(hit(0.0, 15.0), Some(DecorationHit::Titlebar));
+        assert_eq!(hit(200.0, 0.0), Some(DecorationHit::Titlebar));
+        assert_eq!(hit(399.5, 0.0), Some(DecorationHit::Button(Button::Close)));
+        assert_eq!(hit(200.0, 100.0), None, "inside the client area");
+
+        // A self-decorated window gets an empty frame: the client at the origin, nothing
+        // drawn, nothing rounded (its own corners stay as the client drew them), and only the
+        // invisible handle around it.
+        let bare = FrameLayout::new(&config, (400, 300).into(), false, false);
+        assert_eq!(bare.size, Size::from((400, 300)));
+        assert_eq!(bare.client, Rectangle::from_size((400, 300).into()));
+        assert!(bare.borders.is_none() && bare.corner_patches.is_none());
+        assert_eq!(bare.radius, 0);
+        assert_eq!(bare.client_radii(), [0.0; 4]);
+        assert_eq!(bare.handle_margin, 8);
+        let hit = |x: f64, y: f64| bare.hit_test((x, y).into());
+        assert_eq!(hit(-1.0, 150.0), Some(DecorationHit::Resize(ResizeEdge::LEFT)));
+        assert_eq!(hit(200.0, -1.0), Some(DecorationHit::Resize(ResizeEdge::TOP)));
+        assert_eq!(hit(405.0, 305.0), Some(DecorationHit::Resize(ResizeEdge::BOTTOM_RIGHT)));
+        assert_eq!(hit(0.0, 0.0), None, "the client's own pixels stay the client's");
+        assert_eq!(hit(399.5, 299.5), None);
+        assert_eq!(bare.button_at((399.0, 1.0).into()), None);
+
+        // Maximized, there is nothing at all around it.
+        let maximized = FrameLayout::new(&config, (1920, 1080).into(), true, false);
+        assert_eq!(maximized.handle_margin, 0);
+        assert_eq!(maximized.hit_test((-1.0, 500.0).into()), None);
     }
 
     #[test]
@@ -1199,9 +1341,14 @@ mod tests {
         config.border_width = 1000;
         config.font_size = f32::NAN;
         config.corner_radius = 500;
+        config.resize_handle_width = -3;
         let layout = FrameLayout::new(&config, (10, 10).into(), false, true);
         assert_eq!(layout.titlebar_height, 12);
         assert_eq!(layout.border, 64);
+        assert_eq!(layout.handle_margin, 0);
+        assert_eq!(config.sanitised().resize_handle_width, 0);
+        config.resize_handle_width = 1000;
+        assert_eq!(config.sanitised().resize_handle_width, 64);
         assert_eq!(config.sanitised().font_size, 13.0);
         // The radius never exceeds half the frame.
         assert_eq!(layout.size, Size::from((138, 150)));

@@ -75,8 +75,8 @@ cursor plane.
 The cursor has one source of truth: over a client surface it is exactly what that client asked
 for, through `wl_pointer.set_cursor` (a custom surface, as Krita or a game's hidden cursor) or
 `wp_cursor_shape_v1` (a named shape drawn from the Xcursor theme), and nothing else changes it.
-The compositor only substitutes its own shape while the pointer is over a titlebar or border
-(resize arrows) and shows the arrow over the background. `zwp_pointer_constraints_v1` is
+The compositor only substitutes its own shape while the pointer is over a titlebar or resize
+handle (resize arrows) and shows the arrow over the background. `zwp_pointer_constraints_v1` is
 supported: a client can lock the pointer in place (it then only receives relative motion, which
 is what games want) or confine it to a region; the constraint activates when the pointer is on
 the surface and ends when it leaves, and a locked client's cursor position hint is honoured on
@@ -101,10 +101,12 @@ that surrounds the whole window. The outer corners are rounded (`corner_radius`)
 the titlebar's top corners and the client area's bottom ones, cut by the shader with an
 antialiased edge; the border keeps its thickness around the curve.
 
-* Drag the titlebar to move the window; double-click it to maximize or restore. Drag a border or
-  corner to resize (the cursor shows the direction).
-* Maximized windows fill their output minus the titlebar and lose the border and the rounded
-  corners; fullscreen windows (`toggle-fullscreen` or the client's request) have no frame at
+* Drag the titlebar to move the window; double-click it to maximize or restore. Drag an edge or
+  corner to resize (the cursor shows the direction). The resize handle is `resize_handle_width`
+  wide, the border included: what the border does not cover is an invisible band outside it, so
+  a thin border, or none at all (`border_width = 0`), still leaves an edge to grab.
+* Maximized windows fill their output minus the titlebar and lose the border, the resize
+  handle and the rounded corners; fullscreen windows (`toggle-fullscreen` or the client's request) have no frame at
   all. Both keep square edges so their buffers can still go straight onto a display plane.
   Rounding a window means compositing it instead, so set `corner_radius = 0` if you want
   direct scanout for every window.
@@ -127,7 +129,9 @@ compositor and client do not negotiate, clients continue to self-decorate": GTK 
 windows keep their header bars instead of getting a second titlebar, and their own buttons and
 title drag work through the compositor's move, resize, maximize and close paths. X11 windows
 follow their Motif hints the same way. They still get the border, rounded like every other
-window's, so they can be resized by dragging an edge; only the titlebar is left to the client.
+window's, and the resize handle, so they can be resized by dragging an edge; only the titlebar
+is left to the client. With `border_width = 0` nothing is drawn around them and their corners
+stay as they drew them, but the invisible handle remains.
 
 ## Panels, launchers and wallpapers (layer shell)
 
@@ -181,7 +185,7 @@ The tables, briefly (see the example file for details):
 | `[outputs."DP-1"]` (or `"*"` for defaults) | `enabled`, `mode` (`"3840x2160@144"`, `"max"`), `position`, `scale` (`1.5`), `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` (`"off"`/`"on"`/`"auto"`) |
 | `[input]` | `accel_profile` (`"adaptive"`/`"flat"`), `accel_speed` (-1 to 1, 0) |
 | `[binds]` | `"Chord" = action` entries, see below |
-| `[decorations]` | `titlebar_height` (30), `border_width` (4), `corner_radius` (10), `font`, `font_size` (13), `bold`, `icon_theme`, `active_background`, `active_text`, `inactive_background`, `inactive_text`, `active_border`, `inactive_border`, `button_hover`, `close_hover` (`"#rrggbb[aa]"`) |
+| `[decorations]` | `titlebar_height` (30), `border_width` (4), `resize_handle_width` (8), `corner_radius` (10), `font`, `font_size` (13), `bold`, `icon_theme`, `active_background`, `active_text`, `inactive_background`, `inactive_text`, `active_border`, `inactive_border`, `button_hover`, `close_hover` (`"#rrggbb[aa]"`) |
 
 ### Key bindings
 
