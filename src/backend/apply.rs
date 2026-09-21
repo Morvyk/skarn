@@ -1,5 +1,6 @@
 //! Applying a (re)loaded configuration to the running compositor: outputs (mode, position,
-//! scale, transform, enabled, HDR mode and metadata) and the `toggle-hdr` key binding.
+//! scale, transform, enabled, HDR mode and metadata), the screen capture policy and the
+//! `toggle-hdr` key binding.
 //!
 //! [`Skarn::apply_config`] walks every connected connector of every GPU (in connector order)
 //! and looks its output configuration up by name, then `"*"`, then the defaults:
@@ -239,6 +240,7 @@ impl Skarn {
             self.config = config.clone();
         }
         self.apply_decorations_config(&config.decorations);
+        self.capture.set_policy(config.capture.clients);
         let mut nodes: Vec<DrmNode> = self.backend.devices.keys().copied().collect();
         nodes.sort_by_key(|node| node.dev_id());
         for node in nodes {

@@ -2,13 +2,16 @@
 //!
 //! [`Skarn`] owns the Wayland display, the desktop [`Space`], the seat and every protocol
 //! state object. All Wayland protocol handlers that are not part of the xdg-shell live here
-//! (the shell handlers are in [`crate::shell`], input dispatch in [`crate::input`] and the KMS
-//! backend under [`crate::backend`]). The per-frame bookkeeping helpers (`pre_repaint`,
+//! (the shell handlers are in [`crate::shell`], client roles and `wp_security_context_v1` in
+//! [`crate::client`], input dispatch in [`crate::input`] and the KMS backend under
+//! [`crate::backend`]). The per-frame bookkeeping helpers (`pre_repaint`,
 //! `post_repaint`, presentation feedback) that the backend calls around every render are also
 //! implemented here because they only touch Wayland state.
 
-use std::{borrow::Cow, collections::HashMap, error::Error, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::HashMap, error::Error, time::Duration};
 
+use crate::capture::CaptureState;
+use crate::client::{client_role, may_create_security_contexts, ClientRole, ClientState};
 use crate::color::{
     protocol::{ColorManagementHandler, ColorManagementState},
     OutputColorState,
@@ -46,7 +49,7 @@ use smithay::{
         calloop::{generic::Generic, EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction},
         wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1,
         wayland_server::{
-            backend::{ClientData, ClientId, DisconnectReason},
+            backend::ClientId,
             protocol::{wl_buffer::WlBuffer, wl_data_source::WlDataSource, wl_surface::WlSurface},
             Client, Display, DisplayHandle, Resource,
         },
@@ -69,6 +72,7 @@ use smithay::{
         presentation::PresentationState,
         relative_pointer::RelativePointerManagerState,
         seat::WaylandFocus,
+        security_context::SecurityContextState,
         selection::{
             data_device::{
                 set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
@@ -92,49 +96,6 @@ use crate::backend::Backend;
 pub const KEY_REPEAT_DELAY_MS: i32 = 600;
 /// Default keyboard repeat rate in characters per second (`[general] repeat_rate`).
 pub const KEY_REPEAT_RATE: i32 = 25;
-
-/// Per-client data attached to every Wayland client.
-#[derive(Debug, Default)]
-pub struct ClientState {
-    /// Compositor (transaction/blocker) state of this client.
-    pub compositor_state: CompositorClientState,
-}
-
-/// The process id at the other end of a client socket (`SO_PEERCRED`).
-fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<i32> {
-    use std::os::fd::AsFd;
-    rustix::net::sockopt::socket_peercred(stream.as_fd())
-        .ok()
-        .map(|cred| rustix::process::Pid::as_raw(Some(cred.pid)))
-}
-
-/// The command name of `pid` (`/proc/<pid>/comm`), for the client log lines.
-fn process_name(pid: i32) -> Option<String> {
-    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-    Some(comm.trim().to_owned())
-}
-
-impl ClientData for ClientState {
-    fn initialized(&self, client_id: ClientId) {
-        debug!(?client_id, "wayland client initialised");
-    }
-
-    /// A protocol error is logged loudly: it kills the client, and the interface and message
-    /// say which request the compositor rejected.
-    fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
-        match reason {
-            DisconnectReason::ProtocolError(err) => error!(
-                ?client_id,
-                interface = err.object_interface,
-                code = err.code,
-                object = err.object_id,
-                "wayland client killed by a protocol error: {}",
-                err.message
-            ),
-            reason => debug!(?client_id, ?reason, "wayland client disconnected"),
-        }
-    }
-}
 
 /// A surface being dragged as a drag-and-drop icon.
 #[derive(Debug)]
@@ -329,6 +290,8 @@ pub struct Skarn {
     pub fifo_manager_state: FifoManagerState,
     /// `wp_commit_timing_manager_v1` state.
     pub commit_timing_manager_state: CommitTimingManagerState,
+    /// `wp_security_context_manager_v1` state (sandboxed clients, see [`crate::client`]).
+    pub security_context_state: SecurityContextState,
 
     /// The one seat.
     pub seat: Seat<Skarn>,
@@ -374,6 +337,8 @@ pub struct Skarn {
     pub color_management: ColorManagementState,
     /// Window decoration resources (fonts, icons, config).
     pub decorations: Decorations,
+    /// Screen capture (see [`crate::capture`]).
+    pub capture: CaptureState,
     /// Minimized windows: unmapped from the space with the location they return to.
     pub minimized: Vec<MinimizedWindow>,
     /// The last left click on a titlebar, for double-click detection.
@@ -432,19 +397,7 @@ impl Skarn {
         let socket = ListeningSocketSource::new_auto()?;
         let socket_name = socket.socket_name().to_string_lossy().into_owned();
         handle
-            .insert_source(socket, |stream, _, state| {
-                // The program behind the socket, so a client that misbehaves can be named.
-                let peer = peer_pid(&stream);
-                let program = peer.and_then(process_name);
-                if let Err(err) = state
-                    .display_handle
-                    .insert_client(stream, Arc::new(ClientState::default()))
-                {
-                    warn!("failed to add wayland client: {err}");
-                    return;
-                }
-                info!(pid = peer, program = program.as_deref(), "wayland client connected");
-            })
+            .insert_source(socket, |stream, _, state| state.accept_client(stream, ClientRole::Regular))
             .map_err(|err| err.error)?;
         handle
             .insert_source(Generic::new(display, Interest::READ, Mode::Level), |_, display, state| {
@@ -482,6 +435,8 @@ impl Skarn {
         let viewporter_state = ViewporterState::new::<Self>(&dh);
         let fifo_manager_state = FifoManagerState::new::<Self>(&dh);
         let commit_timing_manager_state = CommitTimingManagerState::new::<Self>(&dh);
+        let security_context_state =
+            SecurityContextState::new::<Self, _>(&dh, |client| may_create_security_contexts(client_role(client)));
         RelativePointerManagerState::new::<Self>(&dh);
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&dh);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
@@ -515,6 +470,7 @@ impl Skarn {
         // client that frees an icon buffer early is not disconnected for it.
         dh.create_global::<Skarn, XdgToplevelIconManagerV1, _>(1, ());
         let decorations = Decorations::new(&config.decorations);
+        let capture = CaptureState::new(&dh, config.capture.clients);
 
         Ok(Skarn {
             display_handle: dh,
@@ -543,6 +499,7 @@ impl Skarn {
             viewporter_state,
             fifo_manager_state,
             commit_timing_manager_state,
+            security_context_state,
             seat,
             pointer,
             cursor_status: CursorImageStatus::default_named(),
@@ -560,6 +517,7 @@ impl Skarn {
             children: Vec::new(),
             color_management,
             decorations,
+            capture,
             minimized: Vec::new(),
             last_titlebar_click: None,
             decoration_hover: None,
