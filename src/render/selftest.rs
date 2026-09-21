@@ -7,12 +7,15 @@
 //! preservation across frames (buffer age). The HDR section renders into an FP16 PQ/BT.2020
 //! target and checks the shader conversion against the CPU reference in
 //! [`crate::color::math`], the bit-exact passthrough of PQ sources and PQ content on an SDR
-//! target. Exits non-zero on any mismatch.
+//! target. The last section renders 32 frames back to back behind a slow one, so the frame
+//! slot ring has to grow instead of stalling the CPU, and checks every frame's pixels. Exits
+//! non-zero on any mismatch.
 
 use std::error::Error;
 use std::fmt::Display;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use smithay::backend::allocator::{
     dmabuf::{AsDmabuf, Dmabuf, DmabufMappingMode, DmabufSyncFlags},
@@ -20,10 +23,11 @@ use smithay::backend::allocator::{
     Allocator, Buffer as _, Fourcc, Modifier,
 };
 use smithay::backend::drm::{DrmDeviceFd, DrmNode};
+use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::{Bind, Color32F, ExportMem, Frame, ImportDma, ImportMem, ImportMemWl, Renderer, TextureFilter};
 use smithay::utils::{Buffer as BufferCoord, DeviceFd, Physical, Rectangle, Size, Transform};
 
-use super::{CornerClip, VulkanError, VulkanRenderer, VulkanTarget, VulkanTexture};
+use super::{CornerClip, VulkanError, VulkanRenderer, VulkanTarget, VulkanTexture, MAX_FRAME_SLOTS};
 use crate::color::{math, ImageDescription, Luminance, OutputColorState, SdrTransfer, TransferFunction};
 
 const WIDTH: i32 = 256;
@@ -49,10 +53,7 @@ impl Report {
 
     /// Compares a BGRA/RGBA pixel against an expectation with a per-channel tolerance.
     fn pixel(&mut self, name: &str, actual: [u8; 4], expected: [u8; 4], tolerance: u8) {
-        let ok = actual
-            .iter()
-            .zip(expected.iter())
-            .all(|(a, e)| a.abs_diff(*e) <= tolerance);
+        let ok = pixel_matches(actual, expected, tolerance);
         self.check(name, ok, format!("got {actual:?}, expected {expected:?} (tolerance {tolerance})"));
     }
 
@@ -68,6 +69,14 @@ impl Report {
             format!("got {actual:.4?}, expected {expected:.4?} (tolerance {tolerance})"),
         );
     }
+}
+
+/// Whether every channel of `actual` is within `tolerance` of `expected`.
+fn pixel_matches(actual: [u8; 4], expected: [u8; 4], tolerance: u8) -> bool {
+    actual
+        .iter()
+        .zip(expected.iter())
+        .all(|(a, e)| a.abs_diff(*e) <= tolerance)
 }
 
 /// Converts an `f32` to IEEE 754 binary16 bits (round to nearest, ties to even).
@@ -640,6 +649,9 @@ pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
         )?;
     }
 
+    // ---- (11) growable frame-slot ring: 32 frames back to back behind a slow one ---------
+    slot_ring_checks(&mut renderer, &mut report, &gbm, &checker_tex, size)?;
+
     // Clean up so the renderer's cache pruning runs at least once with dead entries.
     drop(scanout_tex);
     renderer.cleanup_texture_cache()?;
@@ -1075,6 +1087,201 @@ fn hdr_checks(
         pixel(&frame_e, 0, 0),
         bgra(0.1, 0.2, 0.3, 1.0),
         2,
+    );
+    Ok(())
+}
+
+/// Frames the slot ring check renders back to back, the slow one at their head included.
+const BURST_FRAMES: usize = 32;
+/// Side of the slow frame's target: every Vulkan device supports 4096-pixel framebuffers.
+const SLOW_SIZE: i32 = 4096;
+/// Translucent layers the GPU time of a slow frame is measured with.
+const CALIBRATION_LAYERS: u32 = 64;
+/// However fast the calibration frame was, the slow frame draws no more layers than this.
+const MAX_SLOW_LAYERS: u32 = 4096;
+/// How long the slow frame keeps the GPU busy: far longer than the CPU takes to record the
+/// frames that fill the ring behind it (about a millisecond), on any GPU, because the number
+/// of layers comes from a calibration frame.
+const SLOW_FRAME: Duration = Duration::from_millis(40);
+
+/// A colour of its own for frame `index` behind the slow one, exact in 8 bits.
+fn burst_color(index: usize) -> Color32F {
+    let level = |value: usize| value as f32 / 255.0;
+    Color32F::new(level(8 * index), level(248 - 8 * index), level(128), 1.0)
+}
+
+/// The slow frame: the whole target cleared, covered by `layers` translucent grey layers, then
+/// an opaque red square near its top-left corner.
+fn slow_frame(
+    renderer: &mut VulkanRenderer,
+    target: &mut VulkanTarget<'_>,
+    size: Size<i32, Physical>,
+    layers: u32,
+) -> Result<SyncPoint, VulkanError> {
+    let mut frame = renderer.render(target, size, Transform::Normal)?;
+    frame.clear(CLEAR, &[full_rect(size)])?;
+    for _ in 0..layers {
+        frame.draw_solid(full_rect(size), &[full_rect(size)], HALF_GREY)?;
+    }
+    frame.draw_solid(rect(16, 16, 32, 32), &[rect(0, 0, 32, 32)], RED)?;
+    frame.finish()
+}
+
+/// The growable frame-slot ring. `BURST_FRAMES` frames are rendered without waiting in
+/// between, the first slow enough that every slot is still in flight when the next frames
+/// begin: the ring must grow rather than stall the CPU, stop at `MAX_FRAME_SLOTS` (the frame
+/// after that waits for the slow one), and every frame must still produce its own pixels.
+fn slot_ring_checks(
+    renderer: &mut VulkanRenderer,
+    report: &mut Report,
+    gbm: &GbmDevice<DrmDeviceFd>,
+    checker_tex: &VulkanTexture,
+    size: Size<i32, Physical>,
+) -> Result<(), Box<dyn Error>> {
+    let modifiers: Vec<Modifier> = renderer
+        .render_formats()
+        .iter()
+        .filter(|f| f.code == Fourcc::Argb8888)
+        .map(|f| f.modifier)
+        .collect();
+    let mut alloc = GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING);
+    let slow_bo = alloc.create_buffer(SLOW_SIZE as u32, SLOW_SIZE as u32, Fourcc::Argb8888, &modifiers)?;
+    let mut slow_buf: Dmabuf = slow_bo.export()?;
+    // Every frame behind the slow one has a target of its own, so frames in flight together
+    // never draw into the same image.
+    let mut burst_bos = Vec::with_capacity(BURST_FRAMES - 1);
+    let mut burst_bufs: Vec<Dmabuf> = Vec::with_capacity(BURST_FRAMES - 1);
+    for _ in 1..BURST_FRAMES {
+        let bo = alloc.create_buffer(WIDTH as u32, HEIGHT as u32, Fourcc::Argb8888, &modifiers)?;
+        burst_bufs.push(bo.export()?);
+        burst_bos.push(bo);
+    }
+
+    // What a layer costs on this GPU, timed after a first frame that initialises the target:
+    // the slow frame then takes about `SLOW_FRAME` however fast the GPU is.
+    let slow_size: Size<i32, Physical> = Size::from((SLOW_SIZE, SLOW_SIZE));
+    let mut slow_target = renderer.bind(&mut slow_buf)?;
+    slow_frame(renderer, &mut slow_target, slow_size, 0)?.wait()?;
+    let started = Instant::now();
+    slow_frame(renderer, &mut slow_target, slow_size, CALIBRATION_LAYERS)?.wait()?;
+    let calibration = started.elapsed();
+    let per_layer = calibration.as_secs_f64() / f64::from(CALIBRATION_LAYERS);
+    let layers = ((SLOW_FRAME.as_secs_f64() / per_layer).ceil() as u32).clamp(CALIBRATION_LAYERS, MAX_SLOW_LAYERS);
+    println!(
+        "slow frame: {layers} layers of {SLOW_SIZE}x{SLOW_SIZE} ({CALIBRATION_LAYERS} layers took {calibration:.2?})"
+    );
+
+    // Import every target up front, so the burst only records and submits.
+    let mut targets = burst_bufs
+        .iter_mut()
+        .map(|buf| renderer.bind(buf))
+        .collect::<Result<Vec<_>, _>>()?;
+    let initial = renderer.frame_slots();
+    let mut ring = Vec::with_capacity(BURST_FRAMES);
+    let mut syncs = Vec::with_capacity(BURST_FRAMES);
+    let started = Instant::now();
+    syncs.push(slow_frame(renderer, &mut slow_target, slow_size, layers)?);
+    ring.push(renderer.frame_slots());
+    for (index, target) in targets.iter_mut().enumerate() {
+        let mut frame = renderer.render(target, size, Transform::Normal)?;
+        frame.clear(burst_color(index), &[full_rect(size)])?;
+        frame.render_texture_from_to(
+            checker_tex,
+            buffer_rect(4.0, 4.0),
+            rect(40, 40, 32, 32),
+            &[rect(0, 0, 32, 32)],
+            &[],
+            Transform::Normal,
+            1.0,
+        )?;
+        frame.draw_solid(rect(4 * index as i32, 100, 4, 4), &[rect(0, 0, 4, 4)], WHITE)?;
+        syncs.push(frame.finish()?);
+        ring.push(renderer.frame_slots());
+    }
+    let recorded = started.elapsed();
+    let grown = renderer.frame_slots();
+    report.check(
+        "slot ring: frames behind a slow one grow the ring instead of waiting",
+        grown > initial,
+        format!(
+            "{initial} -> {grown} slots, after each frame {ring:?}; {BURST_FRAMES} frames recorded in {recorded:.2?}"
+        ),
+    );
+    report.check(
+        "slot ring: the ring stops growing at its maximum",
+        grown <= MAX_FRAME_SLOTS,
+        format!("{grown} slots, at most {MAX_FRAME_SLOTS}"),
+    );
+    let waited = syncs.iter().filter(|sync| sync.wait().is_ok()).count();
+    report.check(
+        "slot ring: every frame's sync point wait",
+        waited == BURST_FRAMES,
+        format!("{waited} of {BURST_FRAMES}"),
+    );
+
+    // The slow frame: its layers blend to 50% grey, its last draw is red.
+    let corner = {
+        let mapping = renderer.copy_framebuffer(&slow_target, Rectangle::from_size((64, 64).into()), Fourcc::Argb8888)?;
+        renderer.map_texture(&mapping)?.to_vec()
+    };
+    let corner_pixel = |x: usize, y: usize| {
+        let offset = (y * 64 + x) * 4;
+        [corner[offset], corner[offset + 1], corner[offset + 2], corner[offset + 3]]
+    };
+    report.pixel("slot ring: slow frame's grey layers at (4,4)", corner_pixel(4, 4), bgra(0.5, 0.5, 0.5, 1.0), 2);
+    report.pixel("slot ring: slow frame's red square at (20,20)", corner_pixel(20, 20), bgra(1.0, 0.0, 0.0, 1.0), 0);
+
+    // Every other frame: its own clear colour, the checkerboard (descriptors from whichever
+    // slot it got) and a white square at its own position.
+    let mut matching = 0;
+    let mut first_mismatch = String::new();
+    for (index, target) in targets.iter().enumerate() {
+        let data = readback(renderer, target)?;
+        let [r, g, b, a] = burst_color(index).components();
+        let background = bgra(r, g, b, a);
+        let x = 4 * index as i32 + 1;
+        let expected = [
+            ((0, 0), background),
+            ((WIDTH - 1, HEIGHT - 1), background),
+            ((41, 41), bgra(1.0, 0.0, 0.0, 1.0)),
+            ((49, 41), bgra(0.0, 1.0, 0.0, 1.0)),
+            ((x, 101), bgra(1.0, 1.0, 1.0, 1.0)),
+            ((x, 97), background),
+        ];
+        match expected
+            .iter()
+            .find(|((x, y), want)| !pixel_matches(pixel(&data, *x, *y), *want, 1))
+        {
+            None => matching += 1,
+            Some(((x, y), want)) if first_mismatch.is_empty() => {
+                first_mismatch = format!(
+                    "; frame {} at ({x},{y}): got {:?}, expected {want:?}",
+                    index + 1,
+                    pixel(&data, *x, *y)
+                );
+            }
+            Some(_) => {}
+        }
+    }
+    report.check(
+        "slot ring: every frame behind the slow one has its colour, texture and square",
+        matching == targets.len(),
+        format!("{matching} of {} frames{first_mismatch}", targets.len()),
+    );
+
+    // With the GPU idle again, frames go round the grown ring without adding to it.
+    for target in targets.iter_mut().take(MAX_FRAME_SLOTS + 1) {
+        let sync = {
+            let mut frame = renderer.render(target, size, Transform::Normal)?;
+            frame.clear(CLEAR, &[full_rect(size)])?;
+            frame.finish()?
+        };
+        sync.wait()?;
+    }
+    report.check(
+        "slot ring: an idle GPU reuses the ring instead of growing it",
+        renderer.frame_slots() == grown,
+        format!("{} slots after {} more frames", renderer.frame_slots(), MAX_FRAME_SLOTS + 1),
     );
     Ok(())
 }
