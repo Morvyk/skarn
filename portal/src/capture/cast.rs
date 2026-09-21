@@ -1,0 +1,866 @@
+//! Casts: captures published as PipeWire streams, which is what ScreenCast's Start starts.
+//!
+//! A cast is one capture of one source ([`CaptureEngine`], with the buffers coming from the
+//! stream) and the PipeWire stream that publishes it:
+//!
+//! ```text
+//! StartCasts ─▶ capture ──first constraints──▶ stream offering their size ──Paused──▶ node id
+//!   (Start answered) ─▶ a consumer chooses a format ─▶ buffers (memfds) ─▶ Streaming ─▶ frames
+//! ```
+//!
+//! Every PipeWire buffer is one `wl_buffer` of the capture: the stream allocates the memfd when
+//! PipeWire adds the buffer, and the capture gets it as a buffer of its own the first time the
+//! stream dequeues it. The capture only ever writes into buffers the stream holds; a frame goes
+//! to the consumer with its metadata (the presentation time, the damage, the transform), and when
+//! the consumer gives the buffer back, the capture may write into it again. While no consumer
+//! runs the stream, what comes back is kept, so the capture soon has nothing to write into and
+//! stops; the damage of frames the consumer never got goes with the next one it gets.
+//!
+//! New constraints (a mode or scale change, a resized window) make the stream offer the new
+//! size, at most every [`Throttle::RENEGOTIATION`]: a window being resized updates four times a
+//! second instead of flooding PipeWire. The capture meanwhile writes only into buffers of the
+//! new size, which come with the new format. The stream's rate is its source's refresh (the
+//! fastest output's for a window), capped by `SKARN_PORTAL_MAX_FPS`; the capture is paced to
+//! what the consumer chose.
+//!
+//! Start is answered once every cast of the request has its node, or with an error when one
+//! fails or does not get a node within [`NODE_TIMEOUT`] of its stream; the casts of a failed
+//! request all go. A started cast ends when its source goes away, its capture keeps failing,
+//! its stream fails or the PipeWire daemon goes away: the D-Bus side hears of it
+//! ([`MediaEvent::CastEnded`]), and closes the session when it was the last. A cast goes stream
+//! first, then capture (03 §5.4 rule 4): PipeWire lets go of the memfds before they close.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use tokio::sync::oneshot;
+use wayland_client::protocol::wl_shm::{Format, WlShm};
+
+use super::buffers::{BufferSlot, Damage, SlotKey};
+use super::constraints::Constraints;
+use super::frame::Frame;
+use super::pacing::{self, MAX_FPS, Throttle};
+use super::shm::{self, ShmBuffer};
+use super::{Allocation, CaptureEnd, CaptureEngine, CaptureEvent, CaptureId, CaptureOptions};
+use crate::media::MediaState;
+use crate::media::api::{
+    CastError, CastId, CastRequest, CursorMode, EndReason, EventSender, MediaEvent, PersistedSource, SessionKey,
+    SourceRef, SourceTypes, StreamInfo,
+};
+use crate::media::model::Model;
+use crate::pipewire::PipeWire;
+use crate::pipewire::formats;
+use crate::pipewire::meta::FrameMeta;
+use crate::pipewire::params::Offer;
+use crate::pipewire::stream::{BufferId, Change, Node, State, Stream};
+
+/// How long a new stream has to get its node in PipeWire's graph before Start gives up.
+pub const NODE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The variable that caps the frame rate streams offer (`SKARN_PORTAL_MAX_FPS=30`).
+pub const MAX_FPS_ENV: &str = "SKARN_PORTAL_MAX_FPS";
+
+/// How many times one service goes round (streams, capture, events) before it leaves the rest
+/// for the next dispatch.
+const ROUNDS: usize = 8;
+
+/// Where Start's answer goes.
+pub type StartReply = oneshot::Sender<Result<Vec<StreamInfo>, CastError>>;
+
+/// The cap `value` (of [`MAX_FPS_ENV`]) puts on the rate streams offer: a positive number of
+/// frames a second, or none (with a warning for anything else but unset or empty).
+pub fn parse_max_fps(value: Option<&str>) -> Option<u32> {
+    let value = value.map(str::trim).filter(|value| !value.is_empty())?;
+    match value.parse() {
+        Ok(fps) if fps > 0 => Some(fps),
+        _ => {
+            tracing::warn!("{MAX_FPS_ENV}={value:?} is not a positive number of frames a second; ignoring it");
+            None
+        }
+    }
+}
+
+/// The cap of [`MAX_FPS_ENV`], read once.
+fn max_fps_cap() -> Option<u32> {
+    static CAP: OnceLock<Option<u32>> = OnceLock::new();
+    *CAP.get_or_init(|| parse_max_fps(std::env::var(MAX_FPS_ENV).ok().as_deref()))
+}
+
+/// The rate a stream of a source refreshing at `refresh_fps` offers, under `cap`.
+pub fn offered_fps(refresh_fps: u32, cap: Option<u32>) -> u32 {
+    cap.map_or(refresh_fps, |cap| refresh_fps.min(cap)).clamp(1, MAX_FPS)
+}
+
+/// Where a PipeWire buffer is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// PipeWire's: new, or queued for the consumer.
+    Stream,
+    /// Taken back while no consumer runs the stream: kept until one does.
+    Parked,
+    /// The capture's: free, written into, or holding a frame not routed yet.
+    Capture,
+}
+
+/// One PipeWire buffer of a cast.
+#[derive(Debug)]
+struct PwBuffer {
+    /// The memory, until the capture has it as a buffer of its own.
+    memory: Option<ShmBuffer>,
+    /// The capture's buffer, once it has it.
+    slot: Option<SlotKey>,
+    place: Place,
+}
+
+/// Why a cast ends: what the D-Bus side hears once it started, the error Start answers with
+/// before, and what the log says.
+#[derive(Clone, Debug)]
+struct Ending {
+    reason: EndReason,
+    error: CastError,
+    message: String,
+}
+
+impl Ending {
+    fn capture(end: CaptureEnd) -> Self {
+        let message = end.to_string();
+        let (reason, error) = match end {
+            CaptureEnd::Stopped => (EndReason::SourceGone, CastError::SourceGone),
+            CaptureEnd::Timeout => (EndReason::CaptureFailed, CastError::Timeout("constraints")),
+            CaptureEnd::Failed(reason) => (EndReason::CaptureFailed, CastError::Wayland(reason)),
+        };
+        Ending { reason, error, message }
+    }
+
+    fn stream(message: String) -> Self {
+        Ending {
+            reason: EndReason::StreamFailed,
+            error: CastError::NoPipeWire(message.clone()),
+            message,
+        }
+    }
+
+    fn pipewire_gone() -> Self {
+        let message = "the PipeWire daemon went away".to_owned();
+        Ending {
+            reason: EndReason::PipeWireGone,
+            error: CastError::NoPipeWire(message.clone()),
+            message,
+        }
+    }
+}
+
+/// One cast.
+#[derive(Debug)]
+struct Cast {
+    id: CastId,
+    session: SessionKey,
+    request: CastRequest,
+    capture: CaptureId,
+    /// The shm layouts to offer, the preferred first.
+    preference: &'static [Format],
+    /// The highest rate to offer.
+    max_fps: u32,
+    /// The node's description.
+    description: String,
+    stream: Option<Stream>,
+    /// When the stream was made: its node is due within [`NODE_TIMEOUT`].
+    created_at: Option<Instant>,
+    /// The offer the newest constraints ask for, waiting for the throttle.
+    next_offer: Option<Offer>,
+    throttle: Throttle,
+    buffers: HashMap<BufferId, PwBuffer>,
+    /// A consumer runs the stream.
+    streaming: bool,
+    /// What changed in frames the consumer did not get.
+    missed: Damage,
+    /// Start was answered with this cast: its end is news for the D-Bus side.
+    started: bool,
+}
+
+/// What the casts act on besides themselves.
+pub struct CastCx<'a> {
+    pub capture: &'a mut CaptureEngine,
+    /// `None` without a PipeWire loop.
+    pub pipewire: Option<&'a mut PipeWire>,
+    pub shm: Option<&'a WlShm>,
+    pub model: &'a Model,
+    pub events: &'a EventSender,
+    pub now: Instant,
+}
+
+impl Cast {
+    /// The stream's size, once it offers one.
+    fn size(&self) -> Option<(u32, u32)> {
+        self.stream.as_ref().map(|stream| stream.offer().size)
+    }
+
+    /// Whether the stream exists without a node yet.
+    fn node_missing(&self) -> bool {
+        self.stream.as_ref().is_some_and(|stream| stream.node().is_none())
+    }
+
+    /// Takes what happened to the stream and the buffers the consumer gave back. Returns
+    /// whether anything did.
+    fn drain_stream(&mut self, cx: &mut CastCx) -> Result<bool, Ending> {
+        let Some(stream) = &self.stream else {
+            return Ok(false);
+        };
+        let changes = stream.take_changes();
+        let mut busy = !changes.is_empty();
+        for change in changes {
+            self.change(change, cx)?;
+        }
+        let Some(stream) = &self.stream else {
+            return Ok(busy);
+        };
+        // A buffer the consumer still reads is not handed out but put last in line, so a miss
+        // does not mean that none is left: one try per buffer finds them all.
+        let dequeued: Vec<BufferId> = (0..self.buffers.len()).filter_map(|_| stream.dequeue()).collect();
+        busy |= !dequeued.is_empty();
+        for buffer in dequeued {
+            let Some(entry) = self.buffers.get_mut(&buffer) else {
+                tracing::warn!(cast = self.id, "PipeWire handed back a buffer it never added");
+                continue;
+            };
+            entry.place = Place::Parked;
+            if self.streaming {
+                self.hand_to_capture(buffer, cx)?;
+            }
+        }
+        Ok(busy)
+    }
+
+    /// Acts on one change of the stream.
+    fn change(&mut self, change: Change, cx: &mut CastCx) -> Result<(), Ending> {
+        match change {
+            Change::State(State::Streaming) => {
+                self.streaming = true;
+                let parked: Vec<BufferId> = self
+                    .buffers
+                    .iter()
+                    .filter(|(_, buffer)| buffer.place == Place::Parked)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for buffer in parked {
+                    self.hand_to_capture(buffer, cx)?;
+                }
+            }
+            Change::State(State::Paused) => self.streaming = false,
+            Change::State(State::Connecting) => {}
+            Change::State(State::Unconnected) => {
+                return Err(Ending::stream("PipeWire disconnected the stream".into()));
+            }
+            Change::State(State::Error(message)) => {
+                return Err(Ending::stream(format!("the PipeWire stream failed: {message}")));
+            }
+            Change::Format(negotiated) => {
+                // Whatever the consumer had is of the old format.
+                self.missed = Damage::Full;
+                if let Some(negotiated) = negotiated {
+                    let max_fps = negotiated.max_fps.unwrap_or(self.max_fps).min(self.max_fps);
+                    cx.capture.set_max_fps(self.capture, max_fps);
+                }
+            }
+            Change::BufferAdded(buffer, memory) => {
+                self.buffers.insert(
+                    buffer,
+                    PwBuffer {
+                        memory: Some(memory),
+                        slot: None,
+                        place: Place::Stream,
+                    },
+                );
+            }
+            Change::BufferRemoved(buffer) => {
+                if let Some(slot) = self.buffers.remove(&buffer).and_then(|buffer| buffer.slot) {
+                    cx.capture.remove_buffer(self.capture, slot, cx.now);
+                }
+            }
+            Change::Failed(reason) => return Err(Ending::stream(reason)),
+        }
+        Ok(())
+    }
+
+    /// Lets the capture write into `buffer`, which the stream holds: named to Skarn the first
+    /// time, released after that.
+    fn hand_to_capture(&mut self, buffer: BufferId, cx: &mut CastCx) -> Result<(), Ending> {
+        let Some(entry) = self.buffers.get_mut(&buffer) else {
+            return Ok(());
+        };
+        match (entry.slot, entry.memory.take()) {
+            (Some(slot), _) => cx.capture.release(self.capture, slot, cx.now),
+            (None, Some(memory)) => {
+                let shm = cx
+                    .shm
+                    .ok_or_else(|| Ending::capture(CaptureEnd::Failed("Skarn offers no wl_shm".into())))?;
+                let wl_buffer = memory.create_wl_buffer(shm, cx.capture.queue_handle());
+                entry.slot = cx
+                    .capture
+                    .add_buffer(self.capture, BufferSlot::shm(memory, wl_buffer), cx.now);
+            }
+            (None, None) => return Ok(()),
+        }
+        entry.place = Place::Capture;
+        Ok(())
+    }
+
+    /// The capture's constraints (the first or new ones): the stream is made with them, or
+    /// offers them once the throttle lets it.
+    fn constraints(&mut self, constraints: &Constraints, cx: &mut CastCx) -> Result<(), Ending> {
+        let formats = formats::shm_formats(constraints, self.preference);
+        if formats.is_empty() {
+            let offered: Vec<String> = constraints
+                .shm_formats
+                .iter()
+                .map(|code| shm::shm_name(*code))
+                .collect();
+            return Err(Ending::capture(CaptureEnd::Failed(format!(
+                "Skarn offers no shm format the portal streams (offered: {})",
+                offered.join(" ")
+            ))));
+        }
+        let offer = Offer {
+            formats,
+            size: constraints.size,
+            max_fps: self.max_fps,
+        };
+        match &self.stream {
+            None => {
+                let pipewire = cx
+                    .pipewire
+                    .as_deref_mut()
+                    .ok_or_else(|| Ending::stream("the media thread has no PipeWire loop".into()))?;
+                let core = pipewire
+                    .core()
+                    .map_err(|err| Ending::stream(format!("cannot connect to PipeWire: {err}")))?;
+                let stream = Stream::new(core, &self.description, offer)
+                    .map_err(|err| Ending::stream(format!("cannot create the PipeWire stream: {err}")))?;
+                self.stream = Some(stream);
+                self.created_at = Some(cx.now);
+                // Counts as a negotiation for the throttle.
+                self.throttle.request(cx.now);
+                self.throttle.fire(cx.now);
+            }
+            Some(stream) if *stream.offer() != offer => {
+                tracing::debug!(
+                    cast = self.id,
+                    "new constraints ({}x{}): renegotiating",
+                    offer.size.0,
+                    offer.size.1
+                );
+                self.next_offer = Some(offer);
+                self.throttle.request(cx.now);
+            }
+            // Back to what the stream offers before the throttle let it change.
+            Some(_) => self.next_offer = None,
+        }
+        Ok(())
+    }
+
+    /// A frame is ready: to the consumer when one runs the stream, else kept.
+    fn frame(&mut self, frame: Frame, cx: &mut CastCx) {
+        let Some((&buffer, entry)) = self
+            .buffers
+            .iter_mut()
+            .find(|(_, buffer)| buffer.slot == Some(frame.slot))
+        else {
+            // PipeWire removed the buffer before the frame came round.
+            return;
+        };
+        let stream = self.stream.as_ref().filter(|_| self.streaming);
+        let Some(stream) = stream else {
+            entry.place = Place::Parked;
+            for rect in &frame.damage {
+                self.missed.add(*rect, frame.size);
+            }
+            return;
+        };
+        let mut damage = std::mem::replace(&mut self.missed, Damage::none());
+        for rect in &frame.damage {
+            damage.add(*rect, frame.size);
+        }
+        let meta = FrameMeta {
+            pts: frame.timestamp,
+            seq: frame.seq,
+            damage: damage.rects(frame.size),
+            transform: frame.transform,
+        };
+        if stream.queue(buffer, &meta) {
+            entry.place = Place::Stream;
+            tracing::trace!(cast = self.id, seq = frame.seq, pts = ?frame.timestamp, "frame queued");
+        } else {
+            // Not the stream's to take: give it back.
+            self.missed = damage;
+            cx.capture.release(self.capture, frame.slot, cx.now);
+        }
+    }
+
+    /// Offers what new constraints asked for, once the throttle lets it.
+    fn renegotiate(&mut self, now: Instant) -> Result<(), Ending> {
+        if !self.throttle.fire(now) {
+            return Ok(());
+        }
+        let (Some(offer), Some(stream)) = (self.next_offer.take(), self.stream.as_mut()) else {
+            return Ok(());
+        };
+        stream
+            .set_offer(offer)
+            .map_err(|err| Ending::stream(format!("PipeWire refused the new formats: {err}")))
+    }
+
+    /// When the cast next has something to do on its own: an offer to make, a node overdue.
+    fn next_wakeup(&self) -> Option<Instant> {
+        let offer = self.next_offer.as_ref().and(self.throttle.due());
+        let node = self
+            .created_at
+            .filter(|_| !self.started && self.node_missing())
+            .map(|created| created + NODE_TIMEOUT);
+        offer.into_iter().chain(node).min()
+    }
+
+    /// The stream as Start reports it, once its node exists.
+    fn info(&self, node: Node, model: &Model) -> StreamInfo {
+        let (width, height) = self.size().unwrap_or((0, 0));
+        let buffer_size = (width as i32, height as i32);
+        let (source_type, position, size, mapping_id, persisted) = match &self.request.source {
+            SourceRef::Output { name } => {
+                let output = model.output(name);
+                let identity = output.and_then(|output| output.identity).cloned().unwrap_or_default();
+                (
+                    SourceTypes::MONITOR,
+                    output.map(|output| output.info.position),
+                    output.map_or(buffer_size, |output| output.info.logical_size),
+                    name.clone(),
+                    PersistedSource::Output {
+                        connector: name.clone(),
+                        make: identity.make,
+                        model: identity.model,
+                        serial: identity.serial,
+                    },
+                )
+            }
+            SourceRef::Toplevel { identifier } => {
+                let window = model.toplevel(identifier);
+                (
+                    SourceTypes::WINDOW,
+                    None,
+                    self.request.logical_size.unwrap_or(buffer_size),
+                    format!("window:{identifier}"),
+                    PersistedSource::Window {
+                        app_id: window.map(|window| window.app_id.clone()).unwrap_or_default(),
+                        title: window.map(|window| window.title.clone()).unwrap_or_default(),
+                        identifier: identifier.clone(),
+                    },
+                )
+            }
+            SourceRef::Workspace => (
+                SourceTypes::MONITOR,
+                None,
+                buffer_size,
+                "skarn-workspace".into(),
+                PersistedSource::Workspace,
+            ),
+        };
+        StreamInfo {
+            cast: self.id,
+            node_id: node.id,
+            serial: node.serial,
+            source_type,
+            position,
+            size,
+            mapping_id,
+            stream_id: self.request.stream_id.clone(),
+            persisted,
+        }
+    }
+
+    /// Takes the cast down: the stream first, so that PipeWire lets go of the memfds, then the
+    /// capture with its buffers.
+    fn teardown(mut self, capture: &mut CaptureEngine) {
+        drop(self.stream.take());
+        capture.stop(self.capture);
+    }
+}
+
+/// A Start waiting for its casts' nodes.
+#[derive(Debug)]
+struct PendingStart {
+    session: SessionKey,
+    casts: Vec<CastId>,
+    reply: StartReply,
+    /// Why one of its casts ended, which fails it.
+    failure: Option<CastError>,
+}
+
+/// Every cast of the media thread, and the Starts waiting for theirs.
+#[derive(Debug, Default)]
+pub struct Casts {
+    casts: BTreeMap<CastId, Cast>,
+    last_id: CastId,
+    starts: Vec<PendingStart>,
+}
+
+impl Casts {
+    /// When the casts next have something to do on their own.
+    pub fn next_wakeup(&self) -> Option<Instant> {
+        self.casts.values().filter_map(Cast::next_wakeup).min()
+    }
+
+    /// Does what the streams, the captures and the clock ask for: the streams' changes and
+    /// returned buffers, the captures' deadlines and events (constraints, frames, ends),
+    /// renegotiations the throttle lets through, then the Starts that can be answered.
+    pub fn service(&mut self, cx: &mut CastCx) {
+        if cx.pipewire.as_ref().is_some_and(|pipewire| pipewire.is_gone()) {
+            for id in self.casts.keys().copied().collect::<Vec<_>>() {
+                self.end(id, Ending::pipewire_gone(), cx);
+            }
+            if let Some(pipewire) = cx.pipewire.as_deref_mut() {
+                pipewire.disconnect();
+            }
+        }
+        for _ in 0..ROUNDS {
+            let mut busy = false;
+            let mut ended = Vec::new();
+            for (id, cast) in &mut self.casts {
+                match cast.drain_stream(cx) {
+                    Ok(drained) => busy |= drained,
+                    Err(ending) => ended.push((*id, ending)),
+                }
+            }
+            // Before their captures report more.
+            for (id, ending) in ended.drain(..) {
+                self.end(id, ending, cx);
+            }
+            cx.capture.tick(cx.now);
+            let events = cx.capture.take_events();
+            busy |= !events.is_empty();
+            for (capture, event) in events {
+                let Some((id, cast)) = self.casts.iter_mut().find(|(_, cast)| cast.capture == capture) else {
+                    tracing::debug!(capture, "an event of a capture no cast owns: {event:?}");
+                    continue;
+                };
+                let outcome = match event {
+                    CaptureEvent::Constraints(constraints) => cast.constraints(&constraints, cx),
+                    CaptureEvent::Frame(frame) => {
+                        cast.frame(frame, cx);
+                        Ok(())
+                    }
+                    CaptureEvent::Ended(end) => Err(Ending::capture(end)),
+                };
+                if let Err(ending) = outcome {
+                    ended.push((*id, ending));
+                }
+            }
+            for (id, ending) in ended {
+                self.end(id, ending, cx);
+            }
+            if !busy {
+                break;
+            }
+        }
+        let mut ended = Vec::new();
+        for (id, cast) in &mut self.casts {
+            if let Err(ending) = cast.renegotiate(cx.now) {
+                ended.push((*id, ending));
+            }
+        }
+        for (id, ending) in ended {
+            self.end(id, ending, cx);
+        }
+        self.answer_starts(cx);
+    }
+
+    /// Ends cast `id` for `ending`: a started one tells the D-Bus side, one still starting fails
+    /// its Start.
+    fn end(&mut self, id: CastId, ending: Ending, cx: &mut CastCx) {
+        let Some(cast) = self.casts.remove(&id) else {
+            return;
+        };
+        match ending.reason {
+            EndReason::SourceGone => tracing::info!(cast = id, "the cast ended: {}", ending.message),
+            _ => tracing::warn!(cast = id, "the cast ended: {}", ending.message),
+        }
+        if cast.started {
+            // The D-Bus side may have ended first.
+            let _ = cx.events.send(MediaEvent::CastEnded {
+                session: cast.session.clone(),
+                cast: id,
+                reason: ending.reason,
+            });
+        } else if let Some(start) = self.starts.iter_mut().find(|start| start.casts.contains(&id)) {
+            start.failure.get_or_insert(ending.error);
+        }
+        cast.teardown(cx.capture);
+    }
+
+    /// Answers the Starts whose casts all have their nodes, or one of which failed or is late.
+    fn answer_starts(&mut self, cx: &mut CastCx) {
+        let now = cx.now;
+        let mut index = 0;
+        while index < self.starts.len() {
+            let start = &mut self.starts[index];
+            let late = start.casts.iter().any(|id| {
+                self.casts.get(id).is_some_and(|cast| {
+                    cast.node_missing() && cast.created_at.is_some_and(|created| now >= created + NODE_TIMEOUT)
+                })
+            });
+            if late {
+                start.failure.get_or_insert(CastError::Timeout("node"));
+            }
+            let outcome = if let Some(error) = start.failure.clone() {
+                Err(error)
+            } else {
+                let infos: Option<Vec<StreamInfo>> = start
+                    .casts
+                    .iter()
+                    .map(|id| {
+                        let cast = self.casts.get(id)?;
+                        let node = cast.stream.as_ref()?.node()?;
+                        Some(cast.info(node, cx.model))
+                    })
+                    .collect();
+                match infos {
+                    Some(infos) => Ok(infos),
+                    None => {
+                        index += 1;
+                        continue;
+                    }
+                }
+            };
+            let start = self.starts.remove(index);
+            match &outcome {
+                Ok(infos) => {
+                    for info in infos {
+                        tracing::info!(
+                            cast = info.cast,
+                            node = info.node_id,
+                            serial = info.serial,
+                            "streaming {} as PipeWire node {}",
+                            info.mapping_id,
+                            info.node_id
+                        );
+                    }
+                    for id in &start.casts {
+                        if let Some(cast) = self.casts.get_mut(id) {
+                            cast.started = true;
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!("cannot start the casts of {}: {error}", start.session);
+                    for id in &start.casts {
+                        if let Some(cast) = self.casts.remove(id) {
+                            cast.teardown(cx.capture);
+                        }
+                    }
+                }
+            }
+            // The D-Bus side may have given up waiting.
+            let _ = start.reply.send(outcome);
+        }
+    }
+
+    /// Stops every cast of `session`, started or not, without telling anyone.
+    fn stop_session(&mut self, session: &str, capture: &mut CaptureEngine) {
+        // A Start still waiting is not answered: its session closed.
+        self.starts.retain(|start| &*start.session != session);
+        let ids: Vec<CastId> = self
+            .casts
+            .iter()
+            .filter(|(_, cast)| &*cast.session == session)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(cast) = self.casts.remove(&id) {
+                tracing::debug!(cast = id, "cast stopped");
+                cast.teardown(capture);
+            }
+        }
+    }
+}
+
+impl MediaState {
+    /// Starts the casts of `requests` for `session` (`MediaCommand::StartCasts`) and answers
+    /// `reply` once every one has its node (see the module documentation), or at once when one
+    /// cannot start.
+    pub fn start_casts(
+        &mut self,
+        session: SessionKey,
+        requests: Vec<CastRequest>,
+        cursor: CursorMode,
+        reply: StartReply,
+    ) {
+        let now = Instant::now();
+        // Without PipeWire nothing streams: said at once rather than after the captures.
+        let connected = match self.cast_parts(now).1.pipewire {
+            Some(pipewire) => pipewire.core().map(drop).map_err(|err| err.to_string()),
+            None => Err("the media thread has no PipeWire loop".into()),
+        };
+        if let Err(err) = connected {
+            tracing::warn!("cannot start casts: no PipeWire: {err}");
+            let _ = reply.send(Err(CastError::NoPipeWire(err)));
+            return;
+        }
+        let paint_cursors = match cursor {
+            CursorMode::Hidden => false,
+            CursorMode::Embedded => true,
+            CursorMode::Metadata => {
+                tracing::warn!("the Metadata cursor mode is not supported yet; embedding the cursor");
+                true
+            }
+        };
+        let mut started = Vec::new();
+        for request in requests {
+            match self.start_cast(session.clone(), request, paint_cursors, now) {
+                Ok(id) => started.push(id),
+                Err(err) => {
+                    tracing::warn!("cannot start the casts of {session}: {err}");
+                    let (casts, cx) = self.cast_parts(now);
+                    for id in started {
+                        if let Some(cast) = casts.casts.remove(&id) {
+                            cast.teardown(cx.capture);
+                        }
+                    }
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            }
+        }
+        self.cast_parts(now).0.starts.push(PendingStart {
+            session,
+            casts: started,
+            reply,
+            failure: None,
+        });
+    }
+
+    /// Starts capturing `request`'s source for a cast; its stream follows the constraints.
+    fn start_cast(
+        &mut self,
+        session: SessionKey,
+        request: CastRequest,
+        paint_cursors: bool,
+        now: Instant,
+    ) -> Result<CastId, CastError> {
+        let model = self.model();
+        let fastest = || {
+            model
+                .outputs()
+                .map(|output| pacing::refresh_fps(output.info.refresh_mhz))
+                .max()
+                .unwrap_or(MAX_FPS)
+        };
+        let (preference, refresh, description) = match &request.source {
+            SourceRef::Output { name } => {
+                let output = model.output(name).ok_or(CastError::SourceGone)?;
+                let description = if output.info.description.is_empty() {
+                    name.clone()
+                } else {
+                    output.info.description.clone()
+                };
+                (
+                    shm::OPAQUE_FIRST,
+                    pacing::refresh_fps(output.info.refresh_mhz),
+                    description,
+                )
+            }
+            SourceRef::Toplevel { identifier } => {
+                let window = model.toplevel(identifier).ok_or(CastError::SourceGone)?;
+                let name = [&window.title, &window.app_id]
+                    .into_iter()
+                    .find(|name| !name.is_empty())
+                    .unwrap_or(identifier);
+                (shm::ALPHA_FIRST, fastest(), format!("Window — {name}"))
+            }
+            // Workspace sources come from skarn_portal_manager_v1.create_workspace_source.
+            SourceRef::Workspace => return Err(CastError::Unsupported),
+        };
+        let max_fps = offered_fps(refresh, max_fps_cap());
+        let options = CaptureOptions {
+            paint_cursors,
+            max_fps,
+            buffers: Allocation::External,
+        };
+        let capture = self.start_capture(&request.source, options)?;
+        let (casts, _) = self.cast_parts(now);
+        casts.last_id += 1;
+        let id = casts.last_id;
+        tracing::info!(cast = id, capture, "cast of {:?} for {session}", request.source);
+        casts.casts.insert(
+            id,
+            Cast {
+                id,
+                session,
+                request,
+                capture,
+                preference,
+                max_fps,
+                description,
+                stream: None,
+                created_at: None,
+                next_offer: None,
+                throttle: Throttle::new(Throttle::RENEGOTIATION),
+                buffers: HashMap::new(),
+                streaming: false,
+                missed: Damage::Full,
+                started: false,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Stops every cast of `session` (`MediaCommand::StopCasts`).
+    pub fn stop_casts(&mut self, session: &str) {
+        let (casts, cx) = self.cast_parts(Instant::now());
+        casts.stop_session(session, cx.capture);
+    }
+
+    /// Stops every cast, without telling anyone: the media thread is ending.
+    pub fn stop_all_casts(&mut self) {
+        let (casts, cx) = self.cast_parts(Instant::now());
+        casts.starts.clear();
+        for cast in std::mem::take(&mut casts.casts).into_values() {
+            cast.teardown(cx.capture);
+        }
+    }
+
+    /// Everything the casts and captures have to do now (see [`Casts::service`]).
+    pub fn service_casts(&mut self, now: Instant) {
+        let (casts, mut cx) = self.cast_parts(now);
+        casts.service(&mut cx);
+    }
+
+    /// When the captures or casts next have something to do on their own.
+    pub fn next_wakeup(&self) -> Option<Instant> {
+        [self.capture().next_wakeup(), self.casts().next_wakeup()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rate_cap_is_a_positive_number() {
+        assert_eq!(parse_max_fps(None), None);
+        assert_eq!(parse_max_fps(Some("")), None);
+        assert_eq!(parse_max_fps(Some(" 30 ")), Some(30));
+        assert_eq!(parse_max_fps(Some("0")), None);
+        assert_eq!(parse_max_fps(Some("-5")), None);
+        assert_eq!(parse_max_fps(Some("thirty")), None);
+    }
+
+    #[test]
+    fn streams_offer_the_refresh_under_the_cap() {
+        assert_eq!(offered_fps(144, None), 144);
+        assert_eq!(offered_fps(144, Some(60)), 60);
+        assert_eq!(offered_fps(60, Some(144)), 60, "the cap never raises the rate");
+        assert_eq!(offered_fps(240, Some(1000)), MAX_FPS);
+        assert_eq!(offered_fps(0, None), 1);
+    }
+}

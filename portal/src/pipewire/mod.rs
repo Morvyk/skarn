@@ -9,19 +9,46 @@
 //! calls from the loop's own thread, as in xdg-desktop-portal-wlr.
 //!
 //! The context and the connection to the PipeWire daemon are made when the first stream needs
-//! them, so that a portal that never streams never talks to PipeWire.
+//! them, so that a portal that never streams never talks to PipeWire. When the daemon goes away
+//! (the core's `error` with `EPIPE`: PipeWire restarted or stopped), the connection is marked
+//! gone; its owner ends every stream and drops it, and the next stream connects afresh.
+//!
+//! [`stream`] is the video source node of one cast, [`params`] and [`meta`] what it negotiates
+//! and writes, [`formats`] the pixel formats it speaks of.
 
+pub mod formats;
+pub mod meta;
+pub mod params;
+pub mod stream;
+
+use std::cell::Cell;
 use std::io;
 use std::os::fd::OwnedFd;
+use std::rc::Rc;
 
 use ::pipewire as pw;
 use calloop::generic::Generic;
 use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
+use pw::properties::properties;
 
-/// The PipeWire loop, entered by the thread that created it for as long as it lives. It is not
-/// `Send`: it lives and dies on that thread.
+/// The PipeWire loop, entered by the thread that created it for as long as it lives, and the
+/// connection to the daemon once a stream needed it. It is not `Send`: it lives and dies on
+/// that thread.
 pub struct PipeWire {
     loop_: pw::loop_::LoopRc,
+    /// The daemon to connect to (`remote.name`: a socket name in the runtime directory or an
+    /// absolute path); `None` for the environment's (`PIPEWIRE_REMOTE`, else `pipewire-0`).
+    remote: Option<String>,
+    connection: Option<Connection>,
+}
+
+/// The context and the core of one connection to the daemon, and whether the daemon went away.
+struct Connection {
+    /// Dropped first: it refers to the core.
+    _listener: pw::core::Listener,
+    core: pw::core::CoreRc,
+    _context: pw::context::ContextRc,
+    gone: Rc<Cell<bool>>,
 }
 
 impl std::fmt::Debug for PipeWire {
@@ -38,7 +65,79 @@ impl PipeWire {
         // SAFETY: left in `drop`, on this same thread since `LoopRc` is neither `Send` nor
         // `Sync`.
         unsafe { loop_.enter() };
-        Ok(PipeWire { loop_ })
+        Ok(PipeWire {
+            loop_,
+            remote: None,
+            connection: None,
+        })
+    }
+
+    /// Makes the connections from now on go to the daemon `remote` (a socket name in the
+    /// runtime directory, or an absolute path) instead of the environment's: the tests' private
+    /// daemon.
+    pub fn set_remote(&mut self, remote: Option<String>) {
+        self.remote = remote;
+    }
+
+    /// The core of the connection to the daemon, connecting first if there is none or the
+    /// daemon went away. Fails when the daemon cannot be reached.
+    pub fn core(&mut self) -> Result<&pw::core::CoreRc, pw::Error> {
+        if self.is_gone() {
+            self.disconnect();
+        }
+        if self.connection.is_none() {
+            self.connection = Some(self.connect()?);
+        }
+        Ok(&self.connection.as_ref().expect("connected above").core)
+    }
+
+    fn connect(&self) -> Result<Connection, pw::Error> {
+        let context = pw::context::ContextRc::new(
+            &self.loop_,
+            Some(properties! {
+                *pw::keys::APP_NAME => "xdg-desktop-portal-skarn",
+            }),
+        )?;
+        let remote = self.remote.as_deref().map(|remote| {
+            properties! {
+                *pw::keys::REMOTE_NAME => remote,
+            }
+        });
+        let core = context.connect_rc(remote)?;
+        let gone = Rc::new(Cell::new(false));
+        let listener = core
+            .add_listener_local()
+            .error({
+                let gone = gone.clone();
+                move |id, _seq, res, message| {
+                    if id == pw::core::PW_ID_CORE && res == -rustix::io::Errno::PIPE.raw_os_error() {
+                        tracing::warn!("the PipeWire daemon went away");
+                        gone.set(true);
+                    } else {
+                        tracing::warn!("PipeWire reports an error on object {id}: {message} ({res})");
+                    }
+                }
+            })
+            .register();
+        tracing::debug!("connected to PipeWire");
+        Ok(Connection {
+            _listener: listener,
+            core,
+            _context: context,
+            gone,
+        })
+    }
+
+    /// Whether the daemon of the connection went away: its streams are dead.
+    pub fn is_gone(&self) -> bool {
+        self.connection.as_ref().is_some_and(|connection| connection.gone.get())
+    }
+
+    /// Drops the connection. Its streams must be gone first.
+    pub fn disconnect(&mut self) {
+        if self.connection.take().is_some() {
+            tracing::debug!("disconnected from PipeWire");
+        }
     }
 
     /// The loop, for the context the first stream creates.
@@ -74,6 +173,8 @@ impl PipeWire {
 
 impl Drop for PipeWire {
     fn drop(&mut self) {
+        // The connection goes before the loop it runs on is left.
+        self.disconnect();
         // SAFETY: paired with the `enter` in `new`, on the same thread (`LoopRc` is not `Send`).
         unsafe { self.loop_.leave() };
     }

@@ -4,15 +4,22 @@
 //! capture` runs the capture engine on one source as a ScreenCast stream would, into shm
 //! buffers of its own, prints a line per frame and writes the last one as a PPM image: with an
 //! idle source only the first frame comes, and further ones only while something changes.
+//! `debug stream` publishes one source as a PipeWire stream exactly as Start does, prints the
+//! node to play and streams until SIGINT (Ctrl-C) or SIGTERM.
 //!
-//! The tools run on the main thread without the media thread's loop: [`Media::connect`] for
-//! the startup, then [`Media::dispatch`] between the capture engine's ticks. From a terminal
-//! they are ordinary clients (see [`cli::DebugTool`] for what Skarn shows them).
+//! `debug model` and `debug capture` run on the main thread without the media thread's loop:
+//! [`Media::connect`] for the startup, then [`Media::dispatch`] between the capture engine's
+//! ticks. `debug stream` runs that loop on the main thread, with PipeWire inside it, and sends
+//! it the D-Bus side's commands from a second thread, which waits for the signals. From a
+//! terminal the tools are ordinary clients (see [`cli::DebugTool`] for what Skarn shows them).
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::pin::pin;
 use std::time::{Duration, Instant};
 
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::oneshot;
 use wayland_client::Connection;
 use wayland_client::protocol::wl_shm::Format;
 
@@ -21,7 +28,10 @@ use crate::capture::frame::Frame;
 use crate::capture::pacing::{self, MAX_FPS};
 use crate::capture::shm::{self, ShmBuffer};
 use crate::capture::{Allocation, CaptureEnd, CaptureEvent, CaptureId, CaptureOptions};
-use crate::media::api::{self, SourceRef, SourceTypes};
+use crate::media::api::{
+    self, CastError, CastRequest, CursorMode, EndReason, MediaCommand, MediaEnd, MediaEvent, MediaEvents, MediaHandle,
+    SourceRef, SourceTypes, StreamInfo,
+};
 use crate::media::model::{Model, ToplevelInfo};
 use crate::media::{Media, MediaState};
 use crate::{Exit, cli};
@@ -48,11 +58,13 @@ pub fn run(connection: Connection, tool: cli::DebugTool) -> Exit {
                 Exit::Fatal
             }
         },
-        tool @ cli::DebugTool::Stream { .. } => {
-            // The PipeWire streams this tool publishes do not exist yet.
-            tracing::error!("debug {} is not available in this version", tool.name());
-            Exit::Fatal
-        }
+        cli::DebugTool::Stream { source, cursor } => match stream(connection, &source, cursor) {
+            Ok(()) => Exit::Normal,
+            Err(err) => {
+                eprintln!("xdg-desktop-portal-skarn: debug stream: {err}");
+                Exit::Fatal
+            }
+        },
     }
 }
 
@@ -131,6 +143,152 @@ fn capture(
         println!("wrote frame {} to {}", run.delivered, path.display());
     }
     Ok(())
+}
+
+/// The session `debug stream`'s cast belongs to.
+const STREAM_SESSION: &str = "debug stream";
+
+/// `debug stream`: publishes `source` as a PipeWire stream with the pointer as `cursor` says,
+/// until SIGINT or SIGTERM (then `Ok`), or until the stream or the connection ends.
+fn stream(connection: Connection, source: &cli::Source, cursor: cli::CursorMode) -> Result<(), String> {
+    let cursor = match cursor {
+        cli::CursorMode::Hidden => CursorMode::Hidden,
+        cli::CursorMode::Embedded => CursorMode::Embedded,
+        cli::CursorMode::Metadata => {
+            return Err(
+                "--cursor metadata needs Skarn's cursor sessions, which this version of the portal does not use yet"
+                    .into(),
+            );
+        }
+    };
+    let (
+        media,
+        events,
+        MediaEnd {
+            commands,
+            events: sender,
+        },
+    ) = api::channels();
+    let loop_side = Media::connect(connection, sender).map_err(|err| err.to_string())?;
+    let (source, label, _) = resolve(loop_side.state(), source)?;
+
+    // The signals are caught from here on: Ctrl-C stops the stream, not the process.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("cannot start a runtime for the signals: {err}"))?;
+    let stop = {
+        let _entered = runtime.enter();
+        terminated().map_err(|err| format!("cannot handle SIGINT and SIGTERM: {err}"))?
+    };
+    let (reply, started) = oneshot::channel();
+    let request = CastRequest {
+        source,
+        stream_id: "0".into(),
+        logical_size: None,
+    };
+    media
+        .send(MediaCommand::StartCasts {
+            session: STREAM_SESSION.into(),
+            casts: vec![request],
+            cursor,
+            reply,
+        })
+        .map_err(|err| err.to_string())?;
+    let watcher = std::thread::Builder::new()
+        .name("debug-stream".into())
+        .spawn(move || runtime.block_on(watch(media, events, started, stop, label)))
+        .map_err(|err| format!("cannot start a thread: {err}"))?;
+
+    let ran = loop_side.run(commands);
+    // The loop ends on the watcher's Shutdown, or with the connection, which ends the watcher.
+    let watched = watcher
+        .join()
+        .unwrap_or_else(|_| Err("the signal thread panicked".into()));
+    ran.map_err(|ended| ended.to_string())?;
+    watched
+}
+
+/// Resolves on SIGINT or SIGTERM, whose handlers are installed when this is called. Must run
+/// inside a runtime.
+fn terminated() -> std::io::Result<impl Future<Output = ()> + Send> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut term = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = term.recv() => {}
+        }
+    })
+}
+
+/// Waits for `debug stream`'s cast to start and prints how to play it, then until `stop` or the
+/// cast's end; then stops the cast and the media side's loop.
+async fn watch(
+    media: MediaHandle,
+    mut events: MediaEvents,
+    started: oneshot::Receiver<Result<Vec<StreamInfo>, CastError>>,
+    stop: impl Future<Output = ()>,
+    label: String,
+) -> Result<(), String> {
+    let mut stop = pin!(stop);
+    let outcome = async {
+        let infos = tokio::select! {
+            answer = started => match answer {
+                Ok(Ok(infos)) => infos,
+                Ok(Err(err)) => return Err(format!("cannot stream {label}: {err}")),
+                Err(_) => return Err("the media side ended before the stream started".into()),
+            },
+            () = &mut stop => return Ok(()),
+        };
+        for info in &infos {
+            let serial = info.serial.map_or("unknown".into(), |serial| serial.to_string());
+            let (width, height) = info.size;
+            println!(
+                "streaming {label} ({width}x{height} logical) as PipeWire node {} (object.serial {serial})",
+                info.node_id
+            );
+            println!(
+                "play it with: gst-launch-1.0 pipewiresrc path={} ! videoconvert ! autovideosink",
+                info.node_id
+            );
+        }
+        println!("Ctrl-C stops the stream");
+        loop {
+            tokio::select! {
+                () = &mut stop => return Ok(()),
+                event = events.recv() => match event {
+                    Some(MediaEvent::CastEnded { reason, .. }) => {
+                        return Err(format!("the stream ended: {}", end_reason(reason)));
+                    }
+                    Some(MediaEvent::Fatal(reason)) => return Err(reason),
+                    Some(MediaEvent::Disconnected) | None => return Err("Skarn closed the connection".into()),
+                    // Environment batches and the like are for the D-Bus side.
+                    Some(_) => {}
+                },
+            }
+        }
+    }
+    .await;
+    if outcome.is_ok() {
+        println!("stopped");
+    }
+    // Gone already if the loop ended first.
+    let _ = media.send(MediaCommand::StopCasts {
+        session: STREAM_SESSION.into(),
+    });
+    let _ = media.send(MediaCommand::Shutdown);
+    outcome
+}
+
+/// Why a stream ended, for people.
+fn end_reason(reason: EndReason) -> &'static str {
+    match reason {
+        EndReason::SourceGone => "its source went away (an output unplugged, a window closed)",
+        EndReason::CaptureFailed => "capturing it kept failing (the log says why)",
+        EndReason::StreamFailed => "the PipeWire stream failed (the log says why)",
+        EndReason::PipeWireGone => "the PipeWire daemon went away",
+    }
 }
 
 /// The source `source` names, how to call it, and the most frames a second to ask for: the

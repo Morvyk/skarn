@@ -55,3 +55,6 @@ tempfile = "3"
 skarn-protocols = { path = "../protocols", features = ["client", "server"] }
 wayland-server = "0.31.14"
 wayland-protocols = { version = "0.32.13", features = ["client", "server", "staging", "unstable"] }
+# The stream tests' private PipeWire daemon dies with the test that started it, even when the
+# test process crashes, and `debug stream` gets its Ctrl-C.
+rustix = { version = "1", features = ["process"] }
