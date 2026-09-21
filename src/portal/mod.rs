@@ -78,6 +78,8 @@ impl PortalState {
     /// a parent. Each feature sets its bit here once it exists.
     pub fn capabilities(&self) -> Capability {
         Capability::empty()
+            // Workspace sources capture every output (crate::capture::views).
+            | Capability::WorkspaceSource
     }
 
     /// A new output is up: every bound manager gets its identity.

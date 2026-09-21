@@ -12,8 +12,9 @@
 //! sessions that stop (at once, when their source goes away, when their client loses access,
 //! on request), buffers that do not match, who sees the manager, frames that complete (and the
 //! damage of one destroyed while it was rendered), the cursor session stub, when the handler
-//! hears that the set of sessions changed, and that the toplevel list keeps its clients however
-//! long a window's title is.
+//! hears that the set of sessions changed, that the toplevel list keeps its clients however
+//! long a window's title is, and workspace sessions (their source made through the portal
+//! protocol, as the portal makes it) whose constraints follow the outputs.
 
 use std::{
     cell::RefCell,
@@ -29,6 +30,10 @@ use std::{
 
 use rustix::event::{poll, PollFd, PollFlags};
 
+use skarn_protocols::portal::v1::{
+    client::skarn_portal_manager_v1::SkarnPortalManagerV1,
+    server::skarn_portal_manager_v1::{self as server_portal_manager, SkarnPortalManagerV1 as ServerPortalManager},
+};
 use smithay::{
     backend::{
         allocator::{dmabuf::Dmabuf, Format, Fourcc, Modifier},
@@ -40,7 +45,7 @@ use smithay::{
     },
     delegate_dmabuf, delegate_output, delegate_seat, delegate_shm,
     input::{Seat, SeatHandler, SeatState},
-    output::{Mode, Output, PhysicalProperties, Subpixel},
+    output::{Mode, Output, PhysicalProperties, Scale as OutputScale, Subpixel},
     reexports::{
         wayland_protocols::ext::image_copy_capture::v1::server::{
             ext_image_copy_capture_frame_v1::FailureReason as ServerFailure,
@@ -49,10 +54,10 @@ use smithay::{
         wayland_server::{
             backend::ClientData,
             protocol::{wl_buffer, wl_shm as server_shm, wl_surface::WlSurface},
-            Client, Display, Resource,
+            Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
         },
     },
-    utils::{Physical, Rectangle, Scale, Size, Transform},
+    utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform},
     wayland::{
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
@@ -160,7 +165,16 @@ impl CaptureHandler for TestState {
                 SourceGeometry::output((0, 0).into(), mode.size, output.current_transform(), scale).buffer_size()
             }
             CaptureSource::Toplevel(identifier) => *self.windows.get(&**identifier)?,
-            CaptureSource::Workspace | CaptureSource::Invalid => return None,
+            // As Skarn places its outputs: each at its location, as large as its mode at its
+            // scale, upright (as `Space::output_geometry` computes it).
+            CaptureSource::Workspace => SourceGeometry::workspace(self.shown.iter().filter_map(|output| {
+                let scale = output.current_scale().fractional_scale();
+                let mode = output.current_transform().transform_size(output.current_mode()?.size);
+                let area = Rectangle::new(output.current_location(), mode.to_f64().to_logical(scale).to_i32_ceil());
+                Some((area, scale))
+            }))?
+            .buffer_size(),
+            CaptureSource::Invalid => return None,
         };
         match kind {
             SessionKind::Image { .. } => Some(Constraints::image(size, self.render_device.clone())),
@@ -235,6 +249,40 @@ impl ForeignToplevelListHandler for TestState {
     }
 }
 smithay::delegate_foreign_toplevel_list!(TestState);
+
+/// The portal manager, for the one request that makes a capture source: the workspace's.
+impl GlobalDispatch<ServerPortalManager, ()> for TestState {
+    fn bind(
+        _state: &mut Self,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<ServerPortalManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<ServerPortalManager, ()> for TestState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _manager: &ServerPortalManager,
+        request: server_portal_manager::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            // Exactly what the portal protocol does with the request.
+            server_portal_manager::Request::CreateWorkspaceSource { source } => {
+                capture_source::init_source(data_init, source, CaptureSource::Workspace);
+            }
+            request => panic!("not used by these tests: {request:?}"),
+        }
+    }
+}
 
 /// A managed X11 window of the toplevel list: its title and app id can change while the list
 /// holds a clone.
@@ -388,6 +436,28 @@ impl Harness {
     /// The session the last `capture_frame_pending` was for, and whether it was urgent.
     fn last_pending(&self) -> (SessionId, bool) {
         *self.state.pending.last().expect("a frame became pending")
+    }
+
+    /// Plugs in the output `name`, whose mode is `mode` pixels, at `location` in the global
+    /// layout and at `scale`; the compositor shows it from now on.
+    fn plug(&mut self, name: &str, mode: (i32, i32), location: (i32, i32), scale: f64) -> Output {
+        let output = Output::new(
+            name.into(),
+            PhysicalProperties {
+                size: (600, 340).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Skarn".into(),
+                model: "Test".into(),
+            },
+        );
+        let mode = Mode {
+            size: mode.into(),
+            refresh: 60_000,
+        };
+        let location: Point<i32, Logical> = location.into();
+        output.change_current_state(Some(mode), None, Some(OutputScale::Fractional(scale)), Some(location));
+        self.state.shown.push(output.clone());
+        output
     }
 }
 
@@ -570,6 +640,7 @@ wayland_client::delegate_noop!(Seen: ExtOutputImageCaptureSourceManagerV1);
 wayland_client::delegate_noop!(Seen: ExtForeignToplevelImageCaptureSourceManagerV1);
 wayland_client::delegate_noop!(Seen: ExtImageCaptureSourceV1);
 wayland_client::delegate_noop!(Seen: ExtImageCopyCaptureManagerV1);
+wayland_client::delegate_noop!(Seen: ignore SkarnPortalManagerV1);
 
 /// One client connection.
 struct Peer {
@@ -902,6 +973,63 @@ fn constraints_follow_the_source() {
     harness.display.flush_clients().unwrap();
     peer.receive();
     assert_eq!(peer.take(&frame).last(), Some(&Event::Ready));
+}
+
+/// A workspace source made through the portal protocol, as the portal makes it, is captured like
+/// any other; its buffer size follows the outputs: plugged in, rotated, unplugged. Without any
+/// output there is nothing to capture, and its sessions stop.
+#[test]
+fn workspace_constraints_follow_the_outputs() {
+    let mut harness = Harness::new();
+    harness
+        .display
+        .handle()
+        .create_global::<TestState, ServerPortalManager, _>(1, ());
+    let mut portal = harness.connect(ClientState::with_role(ClientRole::Portal));
+    let manager: ExtImageCopyCaptureManagerV1 = portal.bind(&mut harness, 1);
+    let portal_manager: SkarnPortalManagerV1 = portal.bind(&mut harness, 1);
+    let source = portal_manager.create_workspace_source(&portal.qh, ());
+    let session = portal.session(&manager, &source, Options::PaintCursors);
+    portal.sync(&mut harness);
+    // DP-1 alone (1920 × 1080 at scale 1): the workspace is that output.
+    assert_eq!(portal.take(&session), full_batch(1920, 1080));
+    let id = session_id(&harness, &portal, &session);
+    assert!(harness.state.capture.is_capturing(&CaptureSource::Workspace));
+
+    // A frame is pending when a 2560 × 1440 output at scale 2 (logical 1280 × 720) is plugged
+    // in right of DP-1: the bounding box 3200 × 1080 at the largest scale.
+    let pending = captured_frame(&mut harness, &mut portal, &session);
+    assert_eq!(harness.last_pending(), (id, true), "the first frame is urgent");
+    let dp2 = harness.plug("DP-2", (2560, 1440), (1920, 0), 2.0);
+    harness.capture_pass();
+    portal.receive();
+    assert_eq!(portal.take(&session), full_batch(6400, 2160));
+    assert_eq!(portal.take(&pending), [Event::Failed(FailureReason::BufferConstraints)]);
+    pending.destroy();
+
+    // Rotated: logical 720 × 1280, upright in the workspace.
+    dp2.change_current_state(None, Some(Transform::_90), None, None);
+    harness.capture_pass();
+    portal.receive();
+    assert_eq!(portal.take(&session)[0], Event::BufferSize(5280, 2560));
+
+    // Unplugged: DP-1 alone again.
+    harness.state.shown.retain(|output| *output != dp2);
+    harness.capture_pass();
+    portal.receive();
+    assert_eq!(portal.take(&session)[0], Event::BufferSize(1920, 1080));
+    let frame = captured_frame(&mut harness, &mut portal, &session);
+    assert_eq!(harness.last_pending(), (id, true), "still the session's first frame");
+    harness.render(id, &[rect(0, 0, 10, 10)], Duration::from_millis(16));
+    portal.receive();
+    assert_eq!(portal.take(&frame).last(), Some(&Event::Ready));
+
+    // No output at all: stopped.
+    harness.state.shown.clear();
+    harness.capture_pass();
+    portal.receive();
+    assert_eq!(portal.take(&session), [Event::Stopped]);
+    assert!(!harness.state.capture.is_capturing(&CaptureSource::Workspace));
 }
 
 /*

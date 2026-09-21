@@ -41,7 +41,6 @@ pub const RESIZE_MAX_WAIT: Duration = Duration::from_secs(1);
 
 /// The longest side of a workspace capture (all outputs at the largest output scale): larger
 /// streams cost more than the sharpness is worth to anyone watching them.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const WORKSPACE_MAX_SIDE: i32 = 8192;
 
 /// A frame reports at most this many damage rectangles; more are reported as their bounding
@@ -118,8 +117,6 @@ impl SourceGeometry {
     ///
     /// Sides are rounded to the nearest pixel, so a bounding box that the lowered scale does not
     /// map to whole pixels loses or gains at most half a pixel at its right and bottom edges.
-    // Used by workspace captures, which do not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn workspace(outputs: impl IntoIterator<Item = (Rectangle<i32, Logical>, f64)>) -> Option<Self> {
         let mut outputs = outputs.into_iter();
         let (first, first_scale) = outputs.next()?;
@@ -531,6 +528,11 @@ mod tests {
         let workspace = SourceGeometry::workspace(outputs).unwrap();
         assert_eq!(workspace.buffer_size(), (8192, 2633).into());
         assert_eq!(workspace.scale, Scale::from(8192.0 / 4480.0));
+        // Where the outputs' mirrors go, their edges rounded as a texture element rounds them:
+        // the first ends where the second begins, which ends at the buffer's right edge.
+        let edge = |x: i32| (f64::from(x) * workspace.scale.x).round() as i32;
+        assert_eq!([edge(0), edge(2560), edge(2560 + 1920)], [0, 4681, 8192]);
+        assert_eq!(edge(1440), 2633, "the taller output fills the height");
     }
 
     #[test]
@@ -542,6 +544,28 @@ mod tests {
         assert_eq!(workspace.origin, Point::from((-1280.0, -200.0)));
         assert_eq!(workspace.buffer_size(), (3200, 1280).into());
         assert!(SourceGeometry::workspace([]).is_none());
+    }
+
+    #[test]
+    fn a_rotated_output_stands_upright_in_the_workspace() {
+        // A 2560 × 1440 output at scale 1, and right of it a 3840 × 2160 one at scale 2 turned by
+        // 90°: logical 1080 × 1920, as the layout places it.
+        let rotated = SourceGeometry::output((2560, 0).into(), (3840, 2160).into(), Transform::_90, 2.0);
+        assert_eq!(rotated.buffer_size(), (2160, 3840).into(), "its mirror is upright");
+        let outputs = [(rect(0, 0, 2560, 1440), 1.0), (rect(2560, 0, 1080, 1920), 2.0)];
+        let workspace = SourceGeometry::workspace(outputs).unwrap();
+        // 3640 × 1920 at scale 2: no side reaches 8192.
+        assert_eq!(workspace.buffer_size(), (7280, 3840).into());
+        assert_eq!(workspace.scale, Scale::from(2.0));
+        // The rotated output's upright mirror fills its place exactly, at its own resolution.
+        let place = rect::<Logical>(2560, 0, 1080, 1920).to_f64().to_physical(workspace.scale);
+        assert_eq!(place.loc, Point::from((5120.0, 0.0)));
+        assert_eq!(place.size.to_i32_round(), rotated.size);
+        assert_eq!(place.loc.x + place.size.w, f64::from(workspace.size.w), "it ends at the right edge");
+
+        // Both turned (a portrait pair at scale 1): 1440 + 1080 wide, as tall as the taller one.
+        let portrait = [(rect(0, 0, 1440, 2560), 1.0), (rect(1440, 0, 1080, 1920), 1.0)];
+        assert_eq!(SourceGeometry::workspace(portrait).unwrap().buffer_size(), (2520, 2560).into());
     }
 
     #[test]

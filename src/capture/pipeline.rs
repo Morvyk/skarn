@@ -33,7 +33,7 @@ use std::{
 use smithay::{
     backend::renderer::{
         damage::{Error as DamageError, OutputDamageTracker},
-        element::{Element, Id, Kind, RenderElement, UnderlyingStorage},
+        element::{texture::TextureRenderElement, Element, Id, Kind, RenderElement, UnderlyingStorage},
         sync::SyncPoint,
         utils::{CommitCounter, DamageSet, OpaqueRegions},
         Color32F,
@@ -44,7 +44,7 @@ use smithay::{
 
 use crate::{
     backend::render_elements::SkarnRenderElement,
-    render::{VulkanError, VulkanFrame, VulkanRenderer, VulkanTarget},
+    render::{VulkanError, VulkanFrame, VulkanRenderer, VulkanTarget, VulkanTexture},
 };
 
 /// How many delivered frames [`DamageHistory`] remembers. A buffer that missed more than that
@@ -192,12 +192,14 @@ impl RenderElement<VulkanRenderer> for DamageInjector {
     }
 }
 
-/// What the painter draws: the injector, then the scene's elements (borrowed, so one scene
-/// serves every session of a source).
-#[derive(Debug)]
+/// What the trackers see: the painter's injector, then the elements of a scene, borrowed so that
+/// one scene serves every session of a source (and an output's mirror).
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum PaintElement<'a> {
     Injector(&'a DamageInjector),
     Scene(&'a SkarnRenderElement),
+    /// A view drawn as a texture: an output's mirror in the workspace.
+    Texture(&'a TextureRenderElement<VulkanTexture>),
 }
 
 impl Element for PaintElement<'_> {
@@ -205,6 +207,7 @@ impl Element for PaintElement<'_> {
         match self {
             PaintElement::Injector(e) => e.id(),
             PaintElement::Scene(e) => e.id(),
+            PaintElement::Texture(e) => e.id(),
         }
     }
 
@@ -212,6 +215,7 @@ impl Element for PaintElement<'_> {
         match self {
             PaintElement::Injector(e) => e.current_commit(),
             PaintElement::Scene(e) => e.current_commit(),
+            PaintElement::Texture(e) => e.current_commit(),
         }
     }
 
@@ -219,6 +223,7 @@ impl Element for PaintElement<'_> {
         match self {
             PaintElement::Injector(e) => e.location(scale),
             PaintElement::Scene(e) => e.location(scale),
+            PaintElement::Texture(e) => e.location(scale),
         }
     }
 
@@ -226,6 +231,8 @@ impl Element for PaintElement<'_> {
         match self {
             PaintElement::Injector(e) => e.src(),
             PaintElement::Scene(e) => e.src(),
+            // The texture element has an inherent `src` (in its own logical space) as well.
+            PaintElement::Texture(e) => Element::src(*e),
         }
     }
 
@@ -233,6 +240,7 @@ impl Element for PaintElement<'_> {
         match self {
             PaintElement::Injector(e) => e.transform(),
             PaintElement::Scene(e) => e.transform(),
+            PaintElement::Texture(e) => e.transform(),
         }
     }
 
@@ -240,6 +248,7 @@ impl Element for PaintElement<'_> {
         match self {
             PaintElement::Injector(e) => e.geometry(scale),
             PaintElement::Scene(e) => e.geometry(scale),
+            PaintElement::Texture(e) => e.geometry(scale),
         }
     }
 
@@ -247,6 +256,7 @@ impl Element for PaintElement<'_> {
         match self {
             PaintElement::Injector(e) => e.damage_since(scale, commit),
             PaintElement::Scene(e) => e.damage_since(scale, commit),
+            PaintElement::Texture(e) => Element::damage_since(*e, scale, commit),
         }
     }
 
@@ -254,6 +264,7 @@ impl Element for PaintElement<'_> {
         match self {
             PaintElement::Injector(e) => e.opaque_regions(scale),
             PaintElement::Scene(e) => e.opaque_regions(scale),
+            PaintElement::Texture(e) => e.opaque_regions(scale),
         }
     }
 
@@ -261,6 +272,7 @@ impl Element for PaintElement<'_> {
         match self {
             PaintElement::Injector(e) => e.alpha(),
             PaintElement::Scene(e) => e.alpha(),
+            PaintElement::Texture(e) => e.alpha(),
         }
     }
 
@@ -268,6 +280,7 @@ impl Element for PaintElement<'_> {
         match self {
             PaintElement::Injector(e) => e.kind(),
             PaintElement::Scene(e) => e.kind(),
+            PaintElement::Texture(e) => e.kind(),
         }
     }
 }
@@ -284,6 +297,10 @@ impl RenderElement<VulkanRenderer> for PaintElement<'_> {
         match self {
             PaintElement::Injector(e) => e.draw(frame, src, dst, damage, opaque_regions),
             PaintElement::Scene(e) => e.draw(frame, src, dst, damage, opaque_regions),
+            // Untagged: the frame's source is sRGB SDR, which a view drawn in SDR holds.
+            PaintElement::Texture(e) => {
+                RenderElement::<VulkanRenderer>::draw(*e, frame, src, dst, damage, opaque_regions)
+            }
         }
     }
 
@@ -354,13 +371,13 @@ impl ScenePipeline {
         &mut self,
         renderer: &mut VulkanRenderer,
         target: &mut VulkanTarget<'_>,
-        elements: &[SkarnRenderElement],
+        elements: &[PaintElement<'_>],
         clear: Color32F,
         stale: Vec<Rectangle<i32, Physical>>,
     ) -> Result<SyncPoint, VulkanError> {
         self.injector.inject(stale);
         let paint: Vec<PaintElement<'_>> = std::iter::once(PaintElement::Injector(&self.injector))
-            .chain(elements.iter().map(PaintElement::Scene))
+            .chain(elements.iter().copied())
             .collect();
         match self.painter.render_output(renderer, target, 1, &paint, clear) {
             Ok(result) => Ok(result.sync),
