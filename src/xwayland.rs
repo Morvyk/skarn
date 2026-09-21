@@ -337,6 +337,7 @@ impl Skarn {
         self.minimized.retain(|minimized| minimized.window != window);
         self.clear_window_state(&window);
         self.space.unmap_elem(&window);
+        self.on_window_closed(&window);
         if had_focus {
             self.refocus_topmost(SERIAL_COUNTER.next_serial());
         }
@@ -394,6 +395,8 @@ impl XwmHandler for Skarn {
         self.configure_x11_from_space(&window);
         self.refresh_window_icon(&window);
         self.focus_window(&window, SERIAL_COUNTER.next_serial());
+        // Managed and mapped: the toplevel list shows it from now on.
+        self.capture.toplevels_changed();
         debug!(
             title = window::title(&window),
             class = window::app_id(&window),
@@ -509,6 +512,7 @@ impl XwmHandler for Skarn {
             WmWindowProperty::Class => {
                 crate::decor::with_decoration(&window, |deco| deco.icon_dirty = true);
                 self.refresh_window_icon(&window);
+                self.capture.toplevels_changed();
             }
             _ => return,
         }
@@ -631,14 +635,18 @@ impl XwmHandler for Skarn {
         let windows: Vec<Window> = self
             .space
             .elements()
+            .chain(self.minimized.iter().map(|minimized| &minimized.window))
             .filter(|window| window.x11_surface().is_some())
             .cloned()
             .collect();
-        for window in windows {
-            self.clear_window_state(&window);
-            self.space.unmap_elem(&window);
+        for window in &windows {
+            self.clear_window_state(window);
+            self.space.unmap_elem(window);
         }
         self.minimized.retain(|minimized| minimized.window.x11_surface().is_none());
+        for window in &windows {
+            self.on_window_closed(window);
+        }
         if let Some(mut state) = self.xwayland.take() {
             // The window manager is kept alive rather than dropped: a queued event would
             // otherwise find it gone and `xwm_state` has to return one.

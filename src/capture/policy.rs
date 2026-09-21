@@ -102,8 +102,6 @@ pub fn may_capture(class: ClientClass, policy: CapturePolicy) -> bool {
 }
 
 /// Whether a client of `class` may see ext-foreign-toplevel-list-v1.
-// Read by the toplevel list's global filter, which does not exist yet.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn may_list_toplevels(class: ClientClass) -> bool {
     matches!(class, ClientClass::Portal | ClientClass::Regular | ClientClass::Dialog)
 }

@@ -273,6 +273,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         state.popups.cleanup();
         state.refresh_focus();
+        // After the space dropped dead windows: brings the toplevel list up to date (and runs
+        // whatever capture work is due); nothing when nothing changed.
+        state.capture_refresh();
         // Events that destroy the object they are sent on cannot be sent from the request
         // that created it (see `ColorManagementState::pending_information`).
         state.color_management.flush_information();
