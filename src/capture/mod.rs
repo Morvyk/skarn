@@ -17,26 +17,35 @@
 //! # The capture pass
 //!
 //! Work that does not belong to one output's repaint runs in [`Skarn::capture_refresh`], once
-//! per main-loop turn after the space and the focus were refreshed. Today that is syncing the
-//! toplevel list, keeping the constraints of every capturing session in step with its source
-//! (which stops the sessions of a source that went away), dropping what the renderer kept for
-//! sessions that ended, and telling [`Skarn::on_capture_sessions_changed`] when the set of
-//! sessions changed; window and workspace captures, cursor sessions and thumbnails join it
-//! later. Event sites only mark what changed, so a burst of events costs one pass, and a pass
-//! with nothing to do (a clean list, no session capturing) returns at once.
+//! per main-loop turn after the space and the focus were refreshed: syncing the toplevel list,
+//! keeping the constraints of every capturing session in step with its source (which stops the
+//! sessions of a source that went away, a closed window's for instance), dropping what the
+//! renderer kept for sessions that ended, drawing the frames of window captures, and telling
+//! [`Skarn::on_capture_sessions_changed`] when the set of sessions changed; workspace captures,
+//! cursor sessions and thumbnails join it later. Event sites only mark what changed, so a burst
+//! of events costs one pass, and a pass with nothing to do (a clean list, no session capturing)
+//! returns at once.
+//!
+//! # Windows
+//!
+//! A window is captured at the scale of the output the display shows it on
+//! ([`geometry::toplevel_scale`]), within the longest image the renderer draws. Its sessions do
+//! not follow every step of a resize: their buffer size changes once the window's has settled
+//! ([`geometry::ResizeDebounce`]), and until then the window is letterboxed into the buffers
+//! they have. Every window with a session keeps that state here, keyed by its identifier.
 //!
 //! # Rendering
 //!
 //! Captures are drawn, never copied from what the display scanned out, and are always 8-bit
 //! sRGB, upright, at the source's native resolution ([`scene`]). An output is captured in its
-//! own repaint, right after its frame was queued ([`Skarn::capture_after_output_render`]): a
-//! pending frame of a session on that output is drawn when the output shows something the
-//! session has not delivered yet ([`pipeline`]), straight into the client's dma-buf or through
-//! a staging texture read back into its shm buffer, and is `ready` once the GPU is done with it
-//! ([`render`]). The renderer answers frames through the API of [`session`]
-//! ([`CaptureState::pending_frame`], [`CaptureState::frame_ready`],
-//! [`CaptureState::frame_failed`]). Windows and the workspace are not captured yet: their frames
-//! fail as a runtime error (`failed(unknown)`), which the client may retry.
+//! own repaint, right after its frame was queued ([`Skarn::capture_after_output_render`]), a
+//! window in the capture pass when its client committed ([`Skarn::capture_windows`]): a pending
+//! frame is drawn when the source shows something the session has not delivered yet
+//! ([`pipeline`]), straight into the client's dma-buf or through a staging texture read back
+//! into its shm buffer, and is `ready` once the GPU is done with it ([`render`]). The renderer
+//! answers frames through the API of [`session`] ([`CaptureState::pending_frame`],
+//! [`CaptureState::frame_ready`], [`CaptureState::frame_failed`]). The workspace is not captured
+//! yet: its frames fail as a runtime error (`failed(unknown)`), which the client may retry.
 
 pub mod geometry;
 pub mod pipeline;
@@ -51,29 +60,30 @@ pub mod toplevels;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use smithay::{
     backend::{allocator::format::FormatSet, drm::DrmNode},
-    desktop::Window,
+    desktop::{utils::surface_primary_scanout_output, Window},
     output::Output,
     reexports::{
         wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason,
-        wayland_server::{Client, DisplayHandle, Resource},
+        wayland_server::{backend::ClientId, Client, DisplayHandle, Resource},
     },
-    utils::{Logical, Rectangle},
+    utils::{Buffer, Logical, Rectangle, Size},
+    wayland::{compositor::with_states, seat::WaylandFocus},
 };
 use tracing::info;
 
 use crate::state::Skarn;
-use geometry::SourceGeometry;
+use geometry::{ResizeDebounce, SourceGeometry};
 use policy::{client_class, may_capture, CapturePolicy, PolicyCell};
 use protocol::CaptureHandler;
 use session::{
     Constraints, CursorSession, CursorSessionId, DmabufConstraints, FrameId, FrameRecord, Session, SessionId,
     SessionKind,
 };
-use toplevels::{ToplevelInfo, ToplevelTracker, ToplevelWindow};
+use toplevels::{ToplevelId, ToplevelInfo, ToplevelTracker, ToplevelWindow};
 
 // What `skarn_portal_manager_v1.create_workspace_source` calls; the portal protocol does not
 // exist yet.
@@ -108,6 +118,30 @@ pub struct CaptureState {
     renders: HashMap<SessionId, render::SessionRender>,
     /// Captures the GPU is still drawing.
     in_flight: HashMap<render::InFlightId, render::InFlight>,
+    /// The windows sessions capture, by identifier.
+    windows: HashMap<ToplevelId, CapturedWindow>,
+    /// When the frames of window captures are drawn.
+    schedule: render::WindowSchedule,
+}
+
+/// What is kept for a window that sessions capture.
+#[derive(Debug)]
+struct CapturedWindow {
+    /// The buffer size its sessions have, held back while the window is resized.
+    resize: ResizeDebounce,
+    /// The scale it was last captured at, which it keeps while it is on no output.
+    scale: f64,
+}
+
+/// Where a captured window is.
+#[derive(Debug)]
+pub(crate) struct WindowPlace {
+    pub window: Window,
+    /// Its geometry in the global layout: its client area, without Skarn's decorations or
+    /// client-side shadows; for a minimized window, where it returns to.
+    pub area: Rectangle<i32, Logical>,
+    /// Minimized: on no output, suspended, and never under the pointer.
+    pub minimized: bool,
 }
 
 impl CaptureState {
@@ -128,6 +162,8 @@ impl CaptureState {
             render_device: None,
             renders: HashMap::new(),
             in_flight: HashMap::new(),
+            windows: HashMap::new(),
+            schedule: render::WindowSchedule::default(),
         }
     }
 
@@ -202,6 +238,23 @@ impl CaptureState {
             .retain(|session, _| sessions.get(session).is_some_and(Session::is_live));
     }
 
+    /// Forgets the windows no session captures any more: one captured again starts over at its
+    /// size then.
+    fn prune_windows(&mut self) {
+        let sessions = &self.sessions;
+        self.windows.retain(|identifier, _| {
+            sessions.values().any(|session| {
+                session.is_live() && matches!(&session.source, CaptureSource::Toplevel(source) if source == identifier)
+            })
+        });
+    }
+
+    /// A surface of `client` committed (called for every commit). While sessions capture
+    /// windows, the next capture pass looks at the pending frames of that client's windows.
+    pub fn client_committed(&mut self, client: &ClientId) {
+        self.schedule.client_committed(client);
+    }
+
     /// Every listed toplevel, in the order they were listed (the picker sorts for itself).
     // Read by the picker, which does not exist yet.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -248,11 +301,17 @@ impl Skarn {
         if !self.capture.renders.is_empty() {
             self.capture.prune_renders();
         }
+        if !self.capture.windows.is_empty() {
+            self.capture.prune_windows();
+        }
+        // After the constraints: a frame is drawn at the size its session has now.
+        self.capture_windows();
         protocol::report_session_changes(self);
     }
 
     /// How `source` is captured right now; `None` when it is gone, or for the workspace, which
-    /// cannot be captured yet.
+    /// cannot be captured yet. A window's geometry is the one it has now, which its sessions'
+    /// buffers may not have yet ([`Skarn::window_buffer_size`]).
     fn capture_geometry(&self, source: &CaptureSource) -> Option<SourceGeometry> {
         match source {
             CaptureSource::Output(output) => {
@@ -265,28 +324,78 @@ impl Skarn {
                 Some(SourceGeometry::output(location, mode.size, output.current_transform(), scale))
             }
             CaptureSource::Toplevel(identifier) => {
-                let window = self.capture.toplevel(identifier)?.window;
-                let geometry = self.space.element_geometry(window).or_else(|| {
-                    let minimized = self.minimized.iter().find(|minimized| minimized.window == *window)?;
-                    Some(Rectangle::new(minimized.location, window.geometry().size))
-                })?;
-                Some(SourceGeometry::toplevel(geometry, self.capture_scale(geometry)))
+                let place = self.window_place(identifier)?;
+                let last = self.capture.windows.get(identifier).map(|captured| captured.scale);
+                let scale = self.window_scale(&place, last);
+                Some(SourceGeometry::toplevel(place.area, scale, self.capture_max_side()))
             }
             CaptureSource::Workspace | CaptureSource::Invalid => None,
         }
     }
 
-    /// The scale a window with `geometry` (global, logical) is captured at: that of the output
-    /// showing most of it, else the first output's (a minimized window is on none).
-    fn capture_scale(&self, geometry: Rectangle<i32, Logical>) -> f64 {
-        let shown = |output: &Output| {
-            let area = self.space.output_geometry(output).and_then(|area| area.intersection(geometry));
-            area.map_or(0, |area| i64::from(area.size.w) * i64::from(area.size.h))
-        };
-        let largest = self.space.outputs().filter(|output| shown(output) > 0).max_by_key(|output| shown(output));
-        largest
-            .or_else(|| self.space.outputs().next())
-            .map_or(1.0, |output| output.current_scale().fractional_scale())
+    /// Where the listed window `identifier` is; `None` when the list has no such window.
+    fn window_place(&self, identifier: &str) -> Option<WindowPlace> {
+        let window = self.capture.toplevel(identifier)?.window;
+        if let Some(area) = self.space.element_geometry(window) {
+            return Some(WindowPlace {
+                window: window.clone(),
+                area,
+                minimized: false,
+            });
+        }
+        let minimized = self.minimized.iter().find(|minimized| minimized.window == *window)?;
+        Some(WindowPlace {
+            window: window.clone(),
+            area: Rectangle::new(minimized.location, window.geometry().size),
+            minimized: true,
+        })
+    }
+
+    /// The scale the window at `place` is captured at ([`geometry::toplevel_scale`]); `last` is
+    /// the scale it was captured at so far.
+    fn window_scale(&self, place: &WindowPlace, last: Option<f64>) -> f64 {
+        // The output the display last showed most of the window on, as long as it is still one.
+        let primary = place.window.wl_surface().and_then(|surface| {
+            with_states(&surface, |states| surface_primary_scanout_output(&surface, states))
+        });
+        let primary = primary
+            .filter(|output| self.space.outputs().any(|shown| shown == output))
+            .map(|output| output.current_scale().fractional_scale());
+        let outputs: Vec<(Rectangle<i32, Logical>, f64)> = self
+            .space
+            .outputs()
+            .filter_map(|output| Some((self.space.output_geometry(output)?, output.current_scale().fractional_scale())))
+            .collect();
+        geometry::toplevel_scale(place.area, primary, &outputs, last)
+    }
+
+    /// The longest side of a window capture: the longest image the renderer draws, or
+    /// [`geometry::MAX_SIDE`] before there is one.
+    fn capture_max_side(&self) -> i32 {
+        self.backend
+            .primary_device()
+            .map_or(geometry::MAX_SIDE, |device| device.renderer.max_target_side())
+    }
+
+    /// The buffer size of the sessions on the window `identifier`: its own, once a change of it
+    /// has settled ([`ResizeDebounce`]); until then the one they have. Arms the capture pass for
+    /// when the size may settle, so the sessions get it even if nothing else happens then.
+    fn window_buffer_size(&mut self, identifier: &ToplevelId) -> Option<Size<i32, Buffer>> {
+        let geometry = self.capture_geometry(&CaptureSource::Toplevel(identifier.clone()))?;
+        let captured = self
+            .capture
+            .windows
+            .entry(identifier.clone())
+            .or_insert_with(|| CapturedWindow {
+                resize: ResizeDebounce::new(geometry.size),
+                scale: geometry.scale.x,
+            });
+        captured.scale = geometry.scale.x;
+        let (size, settles) = captured.resize.update(geometry.size, Instant::now());
+        if let Some(settles) = settles {
+            self.capture_wake_at(settles);
+        }
+        Some((size.w, size.h).into())
     }
 }
 
@@ -300,9 +409,13 @@ impl CaptureHandler for Skarn {
         let SessionKind::Image { .. } = kind else {
             return None;
         };
-        let geometry = self.capture_geometry(source)?;
+        let size = match source {
+            // Held back while the window is resized.
+            CaptureSource::Toplevel(identifier) => self.window_buffer_size(identifier)?,
+            source => self.capture_geometry(source)?.buffer_size(),
+        };
         // The primary renderer's device and formats, registered when the GPU was added.
-        Some(Constraints::image(geometry.buffer_size(), self.capture.render_device.clone()))
+        Some(Constraints::image(size, self.capture.render_device.clone()))
     }
 
     fn capture_frame_pending(&mut self, session: SessionId, urgent: bool) {
@@ -315,8 +428,10 @@ impl CaptureHandler for Skarn {
                     self.schedule_repaint_output(&output);
                 }
             }
-            // Windows and the workspace are not captured yet: a runtime error the client may
-            // retry.
+            // Drawn by the capture pass that ends this loop turn when urgent, else once the
+            // window's client commits.
+            Some(CaptureSource::Toplevel(_)) => self.capture.schedule.frame_pending(session, urgent),
+            // The workspace is not captured yet: a runtime error the client may retry.
             _ => {
                 if let Some(pending) = self.capture.pending_frame(session) {
                     self.capture.frame_failed(pending.frame, FailureReason::Unknown);

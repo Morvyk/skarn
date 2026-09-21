@@ -11,19 +11,38 @@
 //! and in its upright orientation, so the buffer holds the output's native resolution as the
 //! screen shows it. The pointer (and a drag icon) come first when the pointer is on the output;
 //! sessions that do not paint cursors draw the list without the pointer.
+//!
+//! A window's scene is its client area as the client drew it ([`window_scene`]): the window's
+//! geometry, which leaves out client-side shadows, with its popups, but without Skarn's titlebar
+//! and border and without the rounded corners the display cuts. It is drawn at the scale of the
+//! output the window is shown on, or scaled to fit into buffers of another size while the window
+//! is resized ([`SourceGeometry::letterboxed`]); what lies outside the geometry (a popup reaching
+//! out of the window) is cut off at the buffer's edges, and the rest of the buffer is
+//! transparent. An X11 application draws its menus and tooltips as separate override-redirect
+//! windows, which the window list never shows; those of the captured window's process that
+//! overlap it are drawn over it where they are on screen ([`companions`]), or its menus would
+//! never show in a capture. The pointer comes first when it is over the window, except for a
+//! minimized window, which is on no output.
 
 use std::time::Duration;
 
 use smithay::{
-    backend::renderer::{element::Kind, Color32F},
+    backend::renderer::{
+        element::{surface::WaylandSurfaceRenderElement, AsRenderElements, Element, Kind},
+        Color32F,
+    },
     desktop::{Space, Window},
     input::pointer::CursorImageStatus,
     output::Output,
-    utils::{IsAlive, Logical, Point, Rectangle, Scale},
+    utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale},
 };
 
+use super::geometry::SourceGeometry;
 use crate::{
-    backend::render_elements::{capture_pointer_elements, output_elements_at, surface_tree_elements, SkarnRenderElement},
+    backend::render_elements::{
+        capture_pointer_elements, output_elements_at, surface_tree_elements, ColorManaged, SkarnRenderElement,
+        SurfaceDescriptions,
+    },
     color::OutputColorState,
     cursor::Cursor,
     decor::Decorations,
@@ -111,5 +130,169 @@ pub(crate) fn output_scene(
         elements,
         pointer_len,
         clear,
+    }
+}
+
+/// The scene of `window`, whose geometry is `area` in the global layout (for a minimized window,
+/// where it returns to), drawn as `geometry` says: at its content scale, letterboxed while the
+/// window is resized. The X11 `companions` (windows and where they are in the global layout,
+/// front to back, see [`companions`]) go over it, and the pointer in front of everything when it
+/// is over the window; `pointer` is `None` for a minimized window.
+pub(crate) fn window_scene(
+    renderer: &mut VulkanRenderer,
+    window: &Window,
+    area: Rectangle<i32, Logical>,
+    companions: &[(Window, Point<i32, Logical>)],
+    geometry: &SourceGeometry,
+    pointer: Option<&CapturePointer<'_>>,
+) -> CaptureScene {
+    let scale = geometry.content_scale();
+    // Where the window's top-left corner lands in the buffer.
+    let offset = geometry.content_offset();
+    let mut elements = Vec::new();
+    let mut pointer_len = 0;
+    if let Some(pointer) = pointer.filter(|pointer| area.to_f64().contains(pointer.location)) {
+        // The global point at the buffer's top-left corner, at the content's scale: the pointer
+        // lands where it is over the (fitted) window.
+        let origin = area.loc.to_f64() - offset.to_f64().to_logical(scale);
+        elements = capture_pointer_elements(
+            renderer,
+            pointer.cursor,
+            pointer.status,
+            pointer.location,
+            origin,
+            scale,
+            pointer.now,
+        );
+        pointer_len = elements.len();
+    }
+    for (companion, location) in companions {
+        let relative = (*location - companion.geometry().loc - area.loc).to_physical_precise_round(scale);
+        elements.extend(window_elements(renderer, companion, offset + relative, scale));
+    }
+    let location = offset - window.geometry().loc.to_physical_precise_round(scale);
+    elements.extend(window_elements(renderer, window, location, scale));
+    CaptureScene {
+        elements,
+        pointer_len,
+        clear: Color32F::TRANSPARENT,
+    }
+}
+
+/// The elements of `window` (its surfaces and popups) with the top-left corner of its surface at
+/// `location`, drawn at `scale`, tagged for an SDR capture. Not clipped to rounded corners: a
+/// capture shows the client area as the client drew it.
+fn window_elements(
+    renderer: &mut VulkanRenderer,
+    window: &Window,
+    location: Point<i32, Physical>,
+    scale: Scale<f64>,
+) -> Vec<SkarnRenderElement> {
+    let mut descriptions = SurfaceDescriptions::default();
+    descriptions.add_window(window);
+    let elements: Vec<WaylandSurfaceRenderElement<VulkanRenderer>> =
+        AsRenderElements::<VulkanRenderer>::render_elements(window, renderer, location, scale, 1.0);
+    elements
+        .into_iter()
+        .map(|element| {
+            let source = descriptions.get(element.id());
+            SkarnRenderElement::Surface(ColorManaged::new(element, source, &OutputColorState::SDR))
+        })
+        .collect()
+}
+
+/// What decides whether an X11 window is drawn into the capture of another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct X11Placement {
+    /// The process behind it (`_NET_WM_PID`), when its client says.
+    pub pid: Option<u32>,
+    /// An override-redirect window: a menu, a tooltip, a drag icon.
+    pub override_redirect: bool,
+    /// Where it is in the global layout.
+    pub bbox: Rectangle<i32, Logical>,
+}
+
+/// Whether `candidate` belongs in the capture of an X11 window of process `pid` whose geometry
+/// is `area`: an override-redirect window of the same process that overlaps it. Another managed
+/// window of the application (a dialog) is a toplevel of its own, captured on its own.
+pub(crate) fn is_companion(candidate: &X11Placement, pid: u32, area: Rectangle<i32, Logical>) -> bool {
+    candidate.override_redirect && candidate.pid == Some(pid) && candidate.bbox.overlaps(area)
+}
+
+/// The override-redirect windows in `space` drawn over the X11 `window`, whose geometry is `area`
+/// in the global layout ([`is_companion`]), front to back, each with its location. Matching by
+/// process can take in the menu of another window of the same application where it overlaps
+/// this one, and misses the menus of an application that draws them from another process; the
+/// X11 protocol has nothing better. None for a Wayland window, whose popups are its own.
+pub(crate) fn companions(
+    space: &Space<Window>,
+    window: &Window,
+    area: Rectangle<i32, Logical>,
+) -> Vec<(Window, Point<i32, Logical>)> {
+    let Some(pid) = window.x11_surface().and_then(|surface| surface.pid()) else {
+        return Vec::new();
+    };
+    space
+        .elements()
+        .rev()
+        .filter(|other| *other != window)
+        .filter_map(|other| {
+            let surface = other.x11_surface()?;
+            let placement = X11Placement {
+                pid: surface.pid(),
+                override_redirect: surface.is_override_redirect(),
+                bbox: space.element_bbox(other)?,
+            };
+            let location = space.element_location(other)?;
+            is_companion(&placement, pid, area).then(|| (other.clone(), location))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    /// A Firefox window of process 4242 at (100, 100), 800 × 600.
+    const PID: u32 = 4242;
+    fn area() -> Rectangle<i32, Logical> {
+        rect(100, 100, 800, 600)
+    }
+
+    fn menu(pid: Option<u32>, bbox: Rectangle<i32, Logical>) -> X11Placement {
+        X11Placement {
+            pid,
+            override_redirect: true,
+            bbox,
+        }
+    }
+
+    #[test]
+    fn menus_of_the_process_over_the_window_are_companions() {
+        // A menu inside the window, and one hanging out of its bottom edge.
+        assert!(is_companion(&menu(Some(PID), rect(150, 130, 200, 300)), PID, area()));
+        assert!(is_companion(&menu(Some(PID), rect(700, 650, 200, 300)), PID, area()));
+    }
+
+    #[test]
+    fn other_windows_are_not_companions() {
+        // Another process's tooltip over the window.
+        assert!(!is_companion(&menu(Some(1), rect(150, 130, 200, 30)), PID, area()));
+        // A menu whose client never said which process it is.
+        assert!(!is_companion(&menu(None, rect(150, 130, 200, 30)), PID, area()));
+        // A dialog of the same application: managed, a toplevel of its own.
+        let dialog = X11Placement {
+            override_redirect: false,
+            ..menu(Some(PID), rect(200, 200, 300, 200))
+        };
+        assert!(!is_companion(&dialog, PID, area()));
+        // A menu of the same process elsewhere (over another of its windows), or only touching
+        // the window's edge: nothing of it would show.
+        assert!(!is_companion(&menu(Some(PID), rect(2000, 100, 200, 300)), PID, area()));
+        assert!(!is_companion(&menu(Some(PID), rect(900, 100, 200, 300)), PID, area()));
     }
 }

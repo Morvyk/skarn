@@ -1000,6 +1000,11 @@ impl CompositorHandler for Skarn {
         if ColorManagementState::commit_surface(surface) {
             ColorManagementHandler::surface_color_changed(self, surface);
         }
+        // Captures of the client's windows may have something new to show (a window, its popups
+        // or its subsurfaces; for XWayland, any X11 window).
+        if let Some(client) = surface.client() {
+            self.capture.client_committed(&client.id());
+        }
 
         if !is_sync_subsurface(surface) {
             let root = root_surface(surface);

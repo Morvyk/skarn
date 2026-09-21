@@ -9,18 +9,35 @@
 //! | Source    | Buffer size                                    | Scale                                  |
 //! |-----------|------------------------------------------------|----------------------------------------|
 //! | Output    | its mode, upright (a rotated output's sides swap) | the output's                        |
-//! | Toplevel  | its window geometry (the client area)          | that of the output it is shown on      |
+//! | Toplevel  | its window geometry (the client area)          | that of its output ([`toplevel_scale`]) |
 //! | Workspace | the bounding box of every output               | the largest output scale, lowered to fit [`WORKSPACE_MAX_SIDE`] |
+//!
+//! A window changes size far more often than an output: every step of an interactive resize is
+//! one. A new buffer size makes the consumer reallocate (and a PipeWire stream renegotiate), so a
+//! window's sessions are not told about each step. [`ResizeDebounce`] holds their size back until
+//! the window's has settled, and in the meantime the window is drawn scaled to fit into the
+//! buffers they have ([`SourceGeometry::letterboxed`]).
 //!
 //! Everything here is plain arithmetic on Smithay's geometry types, so the compositor-facing code
 //! only gathers the inputs and the maths is unit-tested on its own.
 
+use std::time::{Duration, Instant};
+
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
-/// The longest side a toplevel capture asks for. Every desktop GPU renders images of this size
-/// (their `maxImageDimension2D` is 16384 or more); a window that would be larger is captured at
-/// a lower scale instead.
+/// The longest side a toplevel capture asks for when the renderer does not say how large an
+/// image it draws. Every desktop GPU renders images of this size (their `maxImageDimension2D` is
+/// 16384 or more); a window that would be larger is captured at a lower scale instead.
 pub const MAX_SIDE: i32 = 16384;
+
+/// How long a window's size has to stay the same before its sessions get constraints of that
+/// size: long enough to span the steps of an interactive resize, short enough to go unnoticed at
+/// its end.
+pub const RESIZE_SETTLE: Duration = Duration::from_millis(200);
+
+/// How long after a window began to change size its sessions get the size it has then, however
+/// much it still changes: a resize that goes on for seconds is not letterboxed all along.
+pub const RESIZE_MAX_WAIT: Duration = Duration::from_secs(1);
 
 /// The longest side of a workspace capture (all outputs at the largest output scale): larger
 /// streams cost more than the sharpness is worth to anyone watching them.
@@ -84,9 +101,9 @@ impl SourceGeometry {
 
     /// A window whose geometry (its client area, without Skarn's decorations or client-side
     /// shadows) is `geometry` in the global layout, shown at `scale`. The scale is lowered so
-    /// that neither side exceeds [`MAX_SIDE`].
-    pub fn toplevel(geometry: Rectangle<i32, Logical>, scale: f64) -> Self {
-        let scale = clamped_scale(geometry.size, scale, MAX_SIDE);
+    /// that neither side exceeds `max_side`, the longest image the renderer draws.
+    pub fn toplevel(geometry: Rectangle<i32, Logical>, scale: f64, max_side: i32) -> Self {
+        let scale = clamped_scale(geometry.size, scale, max_side);
         SourceGeometry {
             size: at_least_one(geometry.size.to_physical_precise_round(scale)),
             scale: Scale::from(scale),
@@ -120,8 +137,6 @@ impl SourceGeometry {
 
     /// This geometry drawn into buffers of `buffer` size instead of its own: the content is
     /// letterboxed (scaled to fit, centred) until the session's constraints catch up.
-    // Used by window captures while the window is resized, which do not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn letterboxed(self, buffer: Size<i32, Physical>) -> Self {
         if buffer == self.size {
             return self;
@@ -138,6 +153,21 @@ impl SourceGeometry {
         (self.size.w, self.size.h).into()
     }
 
+    /// The scale the content is drawn at: the source's, times the [`Fit`] of letterboxed content.
+    /// Elements are built at this scale, and the damage trackers that draw them work at it.
+    pub fn content_scale(&self) -> Scale<f64> {
+        match self.fit {
+            Some(fit) => Scale::from(self.scale.x * fit.factor),
+            None => self.scale,
+        }
+    }
+
+    /// Where the content's top-left corner lands in the buffer: at the origin, unless the
+    /// content is letterboxed.
+    pub fn content_offset(&self) -> Point<i32, Physical> {
+        self.fit.map(|fit| fit.offset).unwrap_or_default()
+    }
+
     /// Where the global logical `point` lands in the buffer. The result may lie outside the
     /// buffer (a pointer on another output, for a cursor session).
     // Used by cursor sessions, which do not exist yet.
@@ -149,6 +179,106 @@ impl SourceGeometry {
         }
         let mapped = mapped.to_i32_round::<i32>();
         (mapped.x, mapped.y).into()
+    }
+}
+
+/// The scale a window with `geometry` (global, logical) is captured at, from what is known of
+/// where it is shown, in this order:
+///
+/// 1. `primary`, the scale of its primary scan-out output: the output the display last showed
+///    most of it on, which its frame callbacks and preferred fractional scale follow as well;
+/// 2. that of the output in `outputs` (each its area in the global layout and its scale) its
+///    geometry overlaps most, the first of several that overlap it as much. A covered window has
+///    no primary scan-out output, and neither has one the display has not drawn yet;
+/// 3. `last`, the scale it was captured at so far: a minimized window, or one moved off every
+///    output, keeps its size;
+/// 4. the first output's, and 1 without outputs.
+pub fn toplevel_scale(
+    geometry: Rectangle<i32, Logical>,
+    primary: Option<f64>,
+    outputs: &[(Rectangle<i32, Logical>, f64)],
+    last: Option<f64>,
+) -> f64 {
+    let overlap = |area: &Rectangle<i32, Logical>| {
+        let shown = area.intersection(geometry).unwrap_or_default();
+        i64::from(shown.size.w) * i64::from(shown.size.h)
+    };
+    let largest = outputs
+        .iter()
+        .map(|(area, scale)| (overlap(area), *scale))
+        .filter(|(shown, _)| *shown > 0)
+        .fold(None, |best: Option<(i64, f64)>, (shown, scale)| match best {
+            Some((most, _)) if most >= shown => best,
+            _ => Some((shown, scale)),
+        });
+    primary
+        .or(largest.map(|(_, scale)| scale))
+        .or(last)
+        .or(outputs.first().map(|(_, scale)| *scale))
+        .unwrap_or(1.0)
+}
+
+/// Holds back the buffer size a window's sessions are given while the window changes size.
+///
+/// The size published to the sessions changes once the window's has stayed the same for
+/// [`RESIZE_SETTLE`], or [`RESIZE_MAX_WAIT`] after it first differed, whichever comes first; a
+/// window that returns to the published size before then changes nothing at all. A change of
+/// scale (the window moved to an output of another scale) is a change of size like any other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResizeDebounce {
+    /// The size the sessions have.
+    published: Size<i32, Physical>,
+    /// The size the window has instead, since when it differs and since when it is this one.
+    pending: Option<PendingResize>,
+}
+
+/// A size the window has that its sessions do not have yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingResize {
+    size: Size<i32, Physical>,
+    /// When the window's size first differed from the published one.
+    first: Instant,
+    /// When it became `size`.
+    last: Instant,
+}
+
+impl ResizeDebounce {
+    /// The sessions of a window that is `size` large: they get that size at once.
+    pub fn new(size: Size<i32, Physical>) -> Self {
+        ResizeDebounce {
+            published: size,
+            pending: None,
+        }
+    }
+
+    /// The window is `size` large at `now`: the size its sessions are to have, and, while that
+    /// is not `size` yet, when this has to be asked again at the latest for them to get it.
+    pub fn update(&mut self, size: Size<i32, Physical>, now: Instant) -> (Size<i32, Physical>, Option<Instant>) {
+        if size == self.published {
+            self.pending = None;
+            return (size, None);
+        }
+        let pending = match self.pending {
+            Some(pending) if pending.size == size => pending,
+            Some(pending) => PendingResize {
+                size,
+                last: now,
+                ..pending
+            },
+            None => PendingResize {
+                size,
+                first: now,
+                last: now,
+            },
+        };
+        let due = (pending.last + RESIZE_SETTLE).min(pending.first + RESIZE_MAX_WAIT);
+        if now >= due {
+            self.published = size;
+            self.pending = None;
+            return (size, None);
+        }
+        self.pending = Some(pending);
+        (self.published, Some(due))
     }
 }
 
@@ -223,31 +353,164 @@ mod tests {
         assert_eq!(fractional.scale, Scale::from(1.5));
     }
 
+    /// A window at `scale`, under the fallback device limit.
+    fn window(geometry: Rectangle<i32, Logical>, scale: f64) -> SourceGeometry {
+        SourceGeometry::toplevel(geometry, scale, MAX_SIDE)
+    }
+
     #[test]
     fn a_toplevel_buffer_is_its_client_area_at_the_output_scale() {
-        let window = SourceGeometry::toplevel(rect(100, 50, 1280, 800), 1.0);
-        assert_eq!(window.buffer_size(), (1280, 800).into());
-        assert_eq!(window.origin, Point::from((100.0, 50.0)));
+        let plain = window(rect(100, 50, 1280, 800), 1.0);
+        assert_eq!(plain.buffer_size(), (1280, 800).into());
+        assert_eq!(plain.origin, Point::from((100.0, 50.0)));
 
-        let hidpi = SourceGeometry::toplevel(rect(0, 0, 1280, 800), 1.5);
+        let hidpi = window(rect(0, 0, 1280, 800), 1.5);
         assert_eq!(hidpi.buffer_size(), (1920, 1200).into());
 
         // An odd size rounds to the nearest pixel.
-        let odd = SourceGeometry::toplevel(rect(0, 0, 333, 201), 1.25);
+        let odd = window(rect(0, 0, 333, 201), 1.25);
         assert_eq!(odd.buffer_size(), (416, 251).into());
     }
 
     #[test]
     fn a_huge_toplevel_is_captured_at_a_lower_scale() {
-        let wide = SourceGeometry::toplevel(rect(0, 0, 10_000, 2_000), 2.0);
+        let wide = window(rect(0, 0, 10_000, 2_000), 2.0);
         assert_eq!(wide.buffer_size(), (MAX_SIDE, 3277).into());
         assert!(wide.scale.x < 2.0);
+
+        // A device that draws smaller images lowers it further.
+        let small_device = SourceGeometry::toplevel(rect(0, 0, 10_000, 2_000), 2.0, 8192);
+        assert_eq!(small_device.buffer_size(), (8192, 1638).into());
+        assert_eq!(small_device.scale, Scale::from(8192.0 / 10_000.0));
+        // One that draws larger ones than the window needs changes nothing.
+        let large_device = SourceGeometry::toplevel(rect(0, 0, 3000, 2000), 2.0, 32768);
+        assert_eq!(large_device.buffer_size(), (6000, 4000).into());
     }
 
     #[test]
     fn an_empty_source_still_has_a_buffer() {
-        let empty = SourceGeometry::toplevel(rect(0, 0, 0, 0), 1.0);
+        let empty = window(rect(0, 0, 0, 0), 1.0);
         assert_eq!(empty.buffer_size(), (1, 1).into());
+    }
+
+    #[test]
+    fn a_window_is_captured_at_the_scale_of_its_primary_output() {
+        // A 1920 × 1080 output at scale 1 left of one of logical 1280 × 720 at scale 2.
+        let outputs = [(rect(0, 0, 1920, 1080), 1.0), (rect(1920, 0, 1280, 720), 2.0)];
+        // Mostly on the left output, but the display shows most of it on the right one (the
+        // left part is covered): the primary scan-out output wins.
+        let spanning = rect(1000, 100, 1200, 600);
+        assert_eq!(toplevel_scale(spanning, Some(2.0), &outputs, Some(1.0)), 2.0);
+        // Without one (covered everywhere, or not drawn yet): the largest overlap.
+        assert_eq!(toplevel_scale(spanning, None, &outputs, Some(2.0)), 1.0);
+        assert_eq!(toplevel_scale(rect(1800, 0, 400, 400), None, &outputs, None), 2.0);
+        // As much on either: the first.
+        assert_eq!(toplevel_scale(rect(1820, 0, 200, 100), None, &outputs, None), 1.0);
+    }
+
+    #[test]
+    fn a_window_on_no_output_keeps_its_scale() {
+        let outputs = [(rect(0, 0, 1920, 1080), 1.0), (rect(1920, 0, 1280, 720), 2.0)];
+        // Moved off every output (or minimized away from them): the scale it was captured at.
+        let off_screen = rect(-5000, -5000, 800, 600);
+        assert_eq!(toplevel_scale(off_screen, None, &outputs, Some(2.0)), 2.0);
+        // Never captured yet: the first output's.
+        assert_eq!(toplevel_scale(off_screen, None, &outputs, None), 1.0);
+        // Touching an output's edge is no overlap.
+        assert_eq!(toplevel_scale(rect(3200, 0, 100, 100), None, &outputs, Some(1.5)), 1.5);
+        // No outputs at all.
+        assert_eq!(toplevel_scale(off_screen, None, &[], None), 1.0);
+    }
+
+    #[test]
+    fn letterboxed_content_is_drawn_at_the_fitted_scale() {
+        let plain = window(rect(0, 0, 1000, 500), 1.5);
+        assert_eq!(plain.content_scale(), Scale::from(1.5));
+        assert_eq!(plain.content_offset(), Point::from((0, 0)));
+
+        // The window grew from 1000 × 500 to 1250 × 500 at scale 1.5 while its sessions still
+        // have 1500 × 750 buffers: drawn at 1.5 × 0.8, centred vertically.
+        let boxed = window(rect(0, 0, 1250, 500), 1.5).letterboxed((1500, 750).into());
+        assert_eq!(boxed.size, Size::from((1500, 750)));
+        assert!((boxed.content_scale().x - 1.2).abs() < 1e-9, "{:?}", boxed.content_scale());
+        assert_eq!(boxed.content_offset(), Point::from((0, 75)));
+        // The content at that scale fills the buffer's width and is centred in its height.
+        let content = Size::<i32, Logical>::from((1250, 500)).to_physical_precise_round(boxed.content_scale());
+        assert_eq!(content, Size::from((1500, 600)));
+        assert_eq!(boxed.content_offset().y * 2 + content.h, 750);
+
+        // Moved to an output of scale 1 (the new size is half the buffer): drawn at scale 1 × 2.
+        let halved = window(rect(0, 0, 1000, 500), 1.0).letterboxed((2000, 1000).into());
+        assert_eq!(halved.content_scale(), Scale::from(2.0));
+        assert_eq!(halved.content_offset(), Point::from((0, 0)));
+    }
+
+    fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn a_resize_is_published_once_it_settles() {
+        let start = Instant::now();
+        let old = Size::from((800, 600));
+        let mut debounce = ResizeDebounce::new(old);
+        assert_eq!(debounce.update(old, start), (old, None), "nothing changed");
+
+        // An interactive resize: a new size every 16 ms for 100 ms, then nothing.
+        let mut size = old;
+        for step in 1..=6 {
+            size = Size::from((800 + step * 10, 600));
+            let now = start + ms(16 * step as u64);
+            let (published, due) = debounce.update(size, now);
+            assert_eq!(published, old, "step {step}: still letterboxed into the old size");
+            assert_eq!(due, Some(now + RESIZE_SETTLE), "step {step}: 200 ms after the last change");
+        }
+        let last = start + ms(96);
+        // Asked again with the same size before it settled: still held back, same deadline.
+        assert_eq!(debounce.update(size, last + ms(150)), (old, Some(last + RESIZE_SETTLE)));
+        // Settled: one change, to the final size.
+        assert_eq!(debounce.update(size, last + RESIZE_SETTLE), (size, None));
+        assert_eq!(debounce.update(size, last + ms(500)), (size, None), "and it stays");
+    }
+
+    #[test]
+    fn a_long_resize_is_published_after_at_most_a_second() {
+        let start = Instant::now();
+        let old = Size::from((800, 600));
+        let mut debounce = ResizeDebounce::new(old);
+        // A new size every 50 ms, for more than two seconds.
+        let mut published = Vec::new();
+        for step in 1..=45u64 {
+            let size = Size::from((800 + step as i32, 600));
+            let now = start + ms(50 * step);
+            let (size_now, due) = debounce.update(size, now);
+            if size_now != published.last().copied().unwrap_or(old) {
+                published.push(size_now);
+            }
+            if let Some(due) = due {
+                assert!(due > now && due <= now + RESIZE_SETTLE, "step {step}");
+            }
+        }
+        // The first change came at 50 ms: the size of the step a second later is published,
+        // and the size a second after the next change (at 1.1 s) once more.
+        assert_eq!(published, [Size::from((821, 600)), Size::from((842, 600))]);
+    }
+
+    #[test]
+    fn a_window_back_at_its_size_changes_nothing() {
+        let start = Instant::now();
+        let old = Size::from((800, 600));
+        let mut debounce = ResizeDebounce::new(old);
+        assert_eq!(debounce.update(Size::from((900, 600)), start).0, old);
+        // Back before it settled: nothing pending any more.
+        assert_eq!(debounce.update(old, start + ms(100)), (old, None));
+        // A later change waits the full settle time again, from its own start.
+        let later = start + ms(900);
+        assert_eq!(debounce.update(Size::from((700, 600)), later), (old, Some(later + RESIZE_SETTLE)));
+        // A scale change (the same window moved to a scale 2 output) is one like any other.
+        let moved = Size::from((1600, 1200));
+        assert_eq!(debounce.update(moved, later + ms(10)), (old, Some(later + ms(10) + RESIZE_SETTLE)));
+        assert_eq!(debounce.update(moved, later + ms(210)), (moved, None));
     }
 
     #[test]
@@ -293,14 +556,14 @@ mod tests {
 
         // A window that grew is scaled down into the buffer it had; one that shrank is scaled
         // up (the buffer is never cropped).
-        let window = SourceGeometry::toplevel(rect(0, 0, 1600, 900), 1.0);
-        let boxed = window.letterboxed((1280, 720).into());
+        let grew = window(rect(0, 0, 1600, 900), 1.0);
+        let boxed = grew.letterboxed((1280, 720).into());
         assert_eq!(boxed.buffer_size(), (1280, 720).into());
         assert_eq!(boxed.fit, Some(Fit { factor: 0.8, offset: (0, 0).into() }));
-        let grown = SourceGeometry::toplevel(rect(0, 0, 640, 480), 1.0).letterboxed((1280, 720).into());
-        assert_eq!(grown.fit.unwrap().factor, 1.5);
-        assert_eq!(grown.fit.unwrap().offset, Point::from((160, 0)));
-        assert_eq!(window.letterboxed((1600, 900).into()), window, "same size: no fit");
+        let shrank = window(rect(0, 0, 640, 480), 1.0).letterboxed((1280, 720).into());
+        assert_eq!(shrank.fit.unwrap().factor, 1.5);
+        assert_eq!(shrank.fit.unwrap().offset, Point::from((160, 0)));
+        assert_eq!(grew.letterboxed((1600, 900).into()), grew, "same size: no fit");
     }
 
     #[test]
@@ -312,9 +575,9 @@ mod tests {
         assert_eq!(output.map_point((1900.0, 0.0).into()), (-30, 0).into());
 
         // A letterboxed window: scaled by the fit, then offset.
-        let window = SourceGeometry::toplevel(rect(100, 100, 1000, 500), 1.0).letterboxed((800, 800).into());
-        assert_eq!(window.map_point((100.0, 100.0).into()), (0, 200).into());
-        assert_eq!(window.map_point((600.0, 350.0).into()), (400, 400).into());
+        let boxed = window(rect(100, 100, 1000, 500), 1.0).letterboxed((800, 800).into());
+        assert_eq!(boxed.map_point((100.0, 100.0).into()), (0, 200).into());
+        assert_eq!(boxed.map_point((600.0, 350.0).into()), (400, 400).into());
 
         let outputs = [(rect(0, 0, 2560, 1440), 1.0), (rect(2560, 0, 1920, 1080), 2.0)];
         let workspace = SourceGeometry::workspace(outputs).unwrap();
