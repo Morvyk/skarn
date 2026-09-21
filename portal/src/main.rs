@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use tokio::signal::unix::{SignalKind, signal};
 use wayland_client::{ConnectError, Connection};
+use xdg_desktop_portal_skarn::media::api::MediaEvent;
 use xdg_desktop_portal_skarn::media::{self, Ended, Media, api};
-use xdg_desktop_portal_skarn::{Exit, cli, dbus, logging, paths};
+use xdg_desktop_portal_skarn::{Exit, cli, dbus, env_flag, logging, paths, session_env};
 
 /// How long the exit waits for the media thread to let go of its streams and objects.
 const MEDIA_PATIENCE: Duration = Duration::from_secs(1);
@@ -113,6 +114,21 @@ fn serve(connection: Connection, via: &str, options: cli::ServeOptions) -> Exit 
         Err(err) => return exit_after(err),
     };
     tracing::debug!("Skarn answered: {:?}", media_thread.capabilities);
+    // The first environment batch arrived during the startup, so it heads the queue; it is
+    // exported before the name is claimed, the later ones as they come.
+    let mut events = events;
+    let environment = if media_thread.first_environment_queued {
+        match events.try_recv() {
+            Ok(MediaEvent::Environment(batch)) => batch,
+            // Only the startup's batch can be queued this early.
+            _ => {
+                tracing::warn!("the first environment batch was not at the head of the queue");
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
 
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(runtime) => runtime,
@@ -125,6 +141,8 @@ fn serve(connection: Connection, via: &str, options: cli::ServeOptions) -> Exit 
         allow_any_sender: options.allow_any_sender,
         capabilities: media_thread.capabilities,
         runtime_dir: paths::runtime_dir(),
+        environment,
+        restart_stale_frontend: !env_flag(session_env::NO_RESTART_ENV),
     };
     let exit = runtime.block_on(async move {
         let stop = match terminated() {

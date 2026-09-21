@@ -18,6 +18,7 @@ pub mod media;
 pub mod paths;
 pub mod pipewire;
 pub mod runtime_state;
+pub mod session_env;
 
 use std::process::ExitCode;
 
@@ -30,9 +31,10 @@ pub enum Exit {
     /// the bus name was lost.
     Normal = 0,
     /// 1: a fatal error: no `WAYLAND_SOCKET` (without `--dev`), a failed Wayland connection, a
-    /// panic on the media thread, or a bad command line.
+    /// panic on the media thread, a bad command line, or the loss of the session bus while the
+    /// portal runs (a restarted bus comes back).
     Fatal = 1,
-    /// 2: there is no session bus, or it refused the portal its name.
+    /// 2: there is no session bus at startup, or it refused the portal its name.
     NoSessionBus = 2,
     /// 3: the bus name still belongs to another live instance after the retries (another Skarn
     /// session of the same user).

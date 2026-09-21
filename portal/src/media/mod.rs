@@ -408,6 +408,8 @@ impl Media {
 pub struct MediaThread {
     /// What the compositor offers, as the startup found it.
     pub capabilities: Capabilities,
+    /// Skarn sent an environment batch during the startup: it is the first event in the queue.
+    pub first_environment_queued: bool,
     thread: JoinHandle<()>,
 }
 
@@ -441,7 +443,7 @@ pub fn spawn(connection: Connection, end: MediaEnd) -> Result<MediaThread, Ended
             let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
                 let media = Media::connect(connection, events.clone())?;
                 if let Some(started) = started.take() {
-                    let _ = started.send(Ok(media.capabilities()));
+                    let _ = started.send(Ok((media.capabilities(), media.state().portal.batches() > 0)));
                 }
                 media.run(commands)
             }));
@@ -462,7 +464,11 @@ pub fn spawn(connection: Connection, end: MediaEnd) -> Result<MediaThread, Ended
         })
         .map_err(|err| Ended::Failed(format!("cannot start the media thread: {err}")))?;
     match startup.recv() {
-        Ok(Ok(capabilities)) => Ok(MediaThread { capabilities, thread }),
+        Ok(Ok((capabilities, first_environment_queued))) => Ok(MediaThread {
+            capabilities,
+            first_environment_queued,
+            thread,
+        }),
         Ok(Err(ended)) => {
             let _ = thread.join();
             Err(ended)
