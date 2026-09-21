@@ -10,7 +10,7 @@
 
 
 # ---------------------------------------------------------------------------
-# [general]: cursor, keyboard repeat, startup commands.
+# [general]: cursor, keyboard, XWayland, the portal, startup commands.
 # ---------------------------------------------------------------------------
 [general]
 
@@ -42,10 +42,21 @@ repeat_rate = 25
 # DPI (a scale of 1.5 becomes 144 dpi) so they render sharp rather than upscaled.
 xwayland = true
 
+# Start xdg-desktop-portal-skarn, through which applications (browsers, OBS, Flatpak
+# apps) share the screen, open file dialogs and bind global shortcuts. Skarn starts
+# it itself and restarts it when it crashes; false stops it. The portal also exports
+# WAYLAND_DISPLAY, DISPLAY and the desktop variables to D-Bus-activated services; while
+# it is off (or cannot run) Skarn does that with dbus-update-activation-environment.
+# SKARN_PORTAL=/path/to/binary in Skarn's environment overrides the binary.
+portal = true
+
 # Commands run once when Skarn starts, each through `sh -c`, detached (own process
-# group, no stdin/stdout/stderr, reaped when they exit). They inherit WAYLAND_DISPLAY,
-# DISPLAY (once XWayland is up), XDG_SESSION_TYPE=wayland and XCURSOR_THEME /
-# XCURSOR_SIZE when set above. Default: nothing.
+# group, no stdin/stdout/stderr, reaped when they exit). They start once the portal is
+# ready (at most 2 s after startup), so they can use it straight away. They inherit
+# WAYLAND_DISPLAY, DISPLAY (once XWayland is up), XDG_SESSION_TYPE=wayland,
+# XDG_SESSION_DESKTOP=skarn, XDG_CURRENT_DESKTOP=skarn (a value Skarn inherited that
+# lists skarn, like "skarn:wlroots", is kept) and XCURSOR_THEME / XCURSOR_SIZE when set
+# above. Default: nothing.
 startup = []
 # startup = ["waybar", "kitty"]
 

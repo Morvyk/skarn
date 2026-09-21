@@ -3,11 +3,12 @@
 //! [`Skarn`] owns the Wayland display, the desktop [`Space`], the seat and every protocol
 //! state object. All Wayland protocol handlers that are not part of the xdg-shell live here
 //! (the shell handlers are in [`crate::shell`], client roles and `wp_security_context_v1` in
-//! [`crate::client`], the capture protocols under [`crate::capture`], input dispatch in
-//! [`crate::input`] and the KMS backend under [`crate::backend`]; notifications that cross
-//! subsystems go through [`crate::hooks`]). The per-frame bookkeeping helpers (`pre_repaint`,
-//! `post_repaint`, presentation feedback) that the backend calls around every render are also
-//! implemented here because they only touch Wayland state.
+//! [`crate::client`], the capture protocols under [`crate::capture`], the portal's supervisor
+//! under [`crate::portal`], input dispatch in [`crate::input`] and the KMS backend under
+//! [`crate::backend`]; notifications that cross subsystems go through [`crate::hooks`]). The
+//! per-frame bookkeeping helpers (`pre_repaint`, `post_repaint`, presentation feedback) that the
+//! backend calls around every render are also implemented here because they only touch Wayland
+//! state.
 
 use std::{borrow::Cow, collections::HashMap, error::Error, time::Duration};
 
@@ -19,6 +20,7 @@ use crate::color::{
 };
 use crate::config::{Config, Keybind};
 use crate::decor::Decorations;
+use crate::portal::PortalState;
 
 use smithay::{
     backend::{
@@ -340,6 +342,9 @@ pub struct Skarn {
     pub decorations: Decorations,
     /// Screen capture (see [`crate::capture`]).
     pub capture: CaptureState,
+    /// xdg-desktop-portal-skarn: its process, the session environment, the startup gate (see
+    /// [`crate::portal`]).
+    pub portal: PortalState,
     /// Minimized windows: unmapped from the space with the location they return to.
     pub minimized: Vec<MinimizedWindow>,
     /// The last left click on a titlebar, for double-click detection.
@@ -475,6 +480,7 @@ impl Skarn {
         dh.create_global::<Skarn, XdgToplevelIconManagerV1, _>(1, ());
         let decorations = Decorations::new(&config.decorations);
         let capture = CaptureState::new(&dh, config.capture.clients);
+        let portal = PortalState::new(&dh, &config.general);
 
         Ok(Skarn {
             display_handle: dh,
@@ -522,6 +528,7 @@ impl Skarn {
             color_management,
             decorations,
             capture,
+            portal,
             minimized: Vec::new(),
             last_titlebar_click: None,
             decoration_hover: None,

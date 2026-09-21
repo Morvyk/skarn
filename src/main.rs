@@ -16,6 +16,7 @@ mod decor;
 mod hooks;
 mod input;
 mod layer;
+mod portal;
 mod render;
 mod shell;
 mod state;
@@ -263,7 +264,7 @@ fn main() -> ExitCode {
                 Ok(cfg) => {
                     let binds = config::compile_binds(&cfg);
                     eprintln!("{}: OK ({} output entries, {} bindings)", path.display(), cfg.outputs.len(), binds.len());
-                    eprintln!("  general: xwayland={}", cfg.general.xwayland);
+                    eprintln!("  general: xwayland={} portal={}", cfg.general.xwayland, cfg.general.portal);
                     eprintln!("  keyboard: {}", config::keyboard::settings(&cfg.general).describe());
                     eprintln!(
                         "  input: accel_profile={} accel_speed={}",

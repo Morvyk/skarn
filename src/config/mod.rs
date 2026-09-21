@@ -11,7 +11,8 @@
 //! group, no stdio) but their [`Child`] handles are kept in [`Skarn::children`] and reaped with
 //! `try_wait` ([`Skarn::reap_children`]) once per main-loop turn and before every spawn, so
 //! exited clients never linger as zombies and a missing program is a logged error rather than
-//! a crash (ignoring `SIGCHLD` would make `std`'s exec-failure path panic).
+//! a crash (ignoring `SIGCHLD` would make `std`'s exec-failure path panic). Every child gets
+//! the same desktop variables ([`desktop_env`]) as the portal and the services D-Bus starts.
 //!
 //! See `config.example.toml` and `docs/HDR.md`.
 
@@ -179,10 +180,12 @@ pub struct GeneralConfig {
     pub keyboard_options: Option<String>,
     /// xkb rules file (`"evdev"`); almost never set.
     pub keyboard_rules: Option<String>,
-    /// Command run once at startup (e.g. a terminal or a bar).
+    /// Commands run once at startup (e.g. a terminal or a bar), once the portal is ready.
     pub startup: Vec<String>,
     /// Run XWayland so X11 applications work (`DISPLAY` is exported to clients).
     pub xwayland: bool,
+    /// Run xdg-desktop-portal-skarn (see [`crate::portal`]).
+    pub portal: bool,
 }
 
 impl Default for GeneralConfig {
@@ -199,6 +202,7 @@ impl Default for GeneralConfig {
             keyboard_rules: None,
             startup: Vec::new(),
             xwayland: true,
+            portal: true,
         }
     }
 }
@@ -532,10 +536,11 @@ pub fn compile_binds(config: &Config) -> Vec<Keybind> {
 /// Builds the [`std::process::Command`] for `command` and starts it detached from the
 /// compositor: its own process group, no stdio, the Wayland environment (`WAYLAND_DISPLAY` is
 /// exported by [`Skarn::new`], `XDG_SESSION_TYPE=wayland` is added) and the extra `env` pairs:
-/// the configured cursor theme and size ([`cursor_env`]) and `DISPLAY` when XWayland is
-/// running ([`Skarn::child_env`]). `DISPLAY` is removed first, so a client only ever sees the
-/// X server this compositor started: the process environment is never modified at runtime,
-/// which would race with the threads the renderer and the font loader run.
+/// the desktop variables ([`desktop_env`]), the configured cursor theme and size
+/// ([`cursor_env`]) and `DISPLAY` when XWayland is running ([`Skarn::child_env`]). `DISPLAY`
+/// is removed first, so a client only ever sees the X server this compositor started: the
+/// process environment is never modified at runtime, which would race with the threads the
+/// renderer and the font loader run.
 ///
 /// A missing program is an `Err` (never a panic): with `process_group` and no `pre_exec`
 /// hook `std` uses `posix_spawn` and reports exec failures as an error. The returned
@@ -570,6 +575,34 @@ pub fn spawn_command<'a>(
         .envs(env)
         .process_group(0);
     process.spawn()
+}
+
+/// The desktop name in `XDG_CURRENT_DESKTOP`, which toolkits and xdg-desktop-portal match their
+/// per-desktop settings against (`skarn-portals.conf` routes the portal interfaces to Skarn's
+/// backend by it).
+pub const DESKTOP_NAME: &str = "skarn";
+
+/// `XDG_CURRENT_DESKTOP` for Skarn's children, given the value Skarn inherited: kept when one of
+/// its `:`-separated entries is Skarn's (case-insensitively), so that a user's `skarn:wlroots`
+/// still reaches the portals and settings of the desktops listed after it; else just `skarn`,
+/// replacing the desktop Skarn happened to be started from.
+pub fn current_desktop(inherited: Option<&str>) -> String {
+    match inherited {
+        Some(list) if list.split(':').any(|entry| entry.eq_ignore_ascii_case(DESKTOP_NAME)) => list.to_owned(),
+        _ => DESKTOP_NAME.to_owned(),
+    }
+}
+
+/// The desktop variables every child gets (spawned programs, the portal, and through the
+/// portal the session environment): `XDG_CURRENT_DESKTOP` ([`current_desktop`] of the inherited
+/// value), `XDG_SESSION_DESKTOP=skarn` and `XDG_SESSION_TYPE=wayland`. Programs started by a
+/// key binding and programs D-Bus starts on demand thus see the same desktop.
+pub fn desktop_env(inherited_desktop: Option<&str>) -> [(&'static str, String); 3] {
+    [
+        ("XDG_CURRENT_DESKTOP", current_desktop(inherited_desktop)),
+        ("XDG_SESSION_DESKTOP", DESKTOP_NAME.to_owned()),
+        ("XDG_SESSION_TYPE", "wayland".to_owned()),
+    ]
 }
 
 /// The `XCURSOR_THEME` / `XCURSOR_SIZE` pairs handed to spawned clients for `general`: only
@@ -635,19 +668,23 @@ impl Skarn {
         }
     }
 
-    /// The environment given to spawned clients: the cursor theme and size, plus `DISPLAY`
-    /// when XWayland is running.
+    /// The environment given to spawned clients and the portal: the desktop variables, the
+    /// cursor theme and size, plus `DISPLAY` when XWayland is running.
     pub fn child_env(&self) -> Vec<(&'static str, String)> {
-        let mut env = cursor_env(&self.config.general);
+        let inherited_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        let mut env = desktop_env(inherited_desktop.as_deref()).to_vec();
+        env.extend(cursor_env(&self.config.general));
         if let Some(display) = self.xwayland.as_ref().and_then(|state| state.display) {
             env.push(("DISPLAY", format!(":{display}")));
         }
         env
     }
 
-    /// Reaps exited children (called once per main-loop turn and before every spawn).
+    /// Reaps exited children (called once per main-loop turn and before every spawn), the
+    /// portal supervisor's environment exports included.
     pub fn reap_children(&mut self) {
         reap_children(&mut self.children);
+        self.portal.supervisor.reap();
     }
 
     /// Applies the input-related parts of `config`: key bindings, keyboard repeat, cursor
@@ -708,8 +745,8 @@ impl Skarn {
 
     /// Reloads the cursor when the configured theme or size differs from the loaded one
     /// ([`Skarn::cursor_selection`]). The process environment is never touched: the theme is
-    /// passed to [`crate::cursor::Cursor::load_theme`] directly and to clients through
-    /// [`cursor_env`].
+    /// passed to [`crate::cursor::Cursor::load_theme`] directly, to clients through
+    /// [`cursor_env`] and to the session environment through the portal supervisor.
     fn apply_cursor_config(&mut self, general: &GeneralConfig) {
         let wanted = cursor_selection(general);
         if self.cursor_selection == wanted {
@@ -719,6 +756,18 @@ impl Skarn {
         self.cursor_selection = wanted;
         self.update_xwayland_cursor();
         self.schedule_repaint_all();
+        // A variable that is no longer configured goes back to what a child started now
+        // inherits, and is unset ("") when Skarn inherited none.
+        let configured = cursor_env(general);
+        for name in ["XCURSOR_THEME", "XCURSOR_SIZE"] {
+            let value = configured
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.clone())
+                .or_else(|| std::env::var(name).ok())
+                .unwrap_or_default();
+            self.portal.supervisor.set_env(name, &value);
+        }
     }
 
     /// Reloads the config file and applies it (used by the file watcher and the
@@ -799,6 +848,41 @@ mod tests {
         assert!(parse("[capture]\nclients = \"Portal\"\n").is_err(), "spellings are lower-case");
         assert!(parse("[capture]\nindicator = \"yes\"\n").is_err());
         assert!(parse("[capture]\npolicy = \"portal\"\n").is_err(), "unknown keys are rejected");
+    }
+
+    #[test]
+    fn the_portal_runs_unless_switched_off() {
+        assert!(Config::default().general.portal);
+        assert!(parse("[general]\n").unwrap().general.portal);
+        assert!(!parse("[general]\nportal = false\n").unwrap().general.portal);
+        assert!(parse("[general]\nportal = \"no\"\n").is_err());
+    }
+
+    #[test]
+    fn children_are_told_the_desktop_is_skarn() {
+        assert_eq!(current_desktop(None), "skarn");
+        assert_eq!(current_desktop(Some("")), "skarn");
+        assert_eq!(current_desktop(Some("skarn")), "skarn");
+        // The desktop Skarn happened to be started from is replaced.
+        assert_eq!(current_desktop(Some("GNOME")), "skarn");
+        assert_eq!(current_desktop(Some("KDE:GNOME")), "skarn");
+        // A list naming Skarn in any position and case is the user's choice and stays.
+        assert_eq!(current_desktop(Some("skarn:wlroots")), "skarn:wlroots");
+        assert_eq!(current_desktop(Some("wlroots:Skarn")), "wlroots:Skarn");
+        assert_eq!(current_desktop(Some("SKARN")), "SKARN");
+        // Whole entries only.
+        assert_eq!(current_desktop(Some("skarnish:wlroots")), "skarn");
+        assert_eq!(current_desktop(Some("wlroots:skarn-dev")), "skarn");
+
+        assert_eq!(
+            desktop_env(Some("GNOME")),
+            [
+                ("XDG_CURRENT_DESKTOP", "skarn".to_string()),
+                ("XDG_SESSION_DESKTOP", "skarn".to_string()),
+                ("XDG_SESSION_TYPE", "wayland".to_string()),
+            ]
+        );
+        assert_eq!(desktop_env(Some("skarn:wlroots"))[0].1, "skarn:wlroots");
     }
 
     #[test]

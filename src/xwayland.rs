@@ -164,6 +164,7 @@ impl Skarn {
             Ok(pair) => pair,
             Err(err) => {
                 warn!("xwayland not started ({err}); X11 applications will not run");
+                self.xwayland_gone();
                 return;
             }
         };
@@ -176,10 +177,12 @@ impl Skarn {
             XWaylandEvent::Error => {
                 error!("xwayland failed to start; X11 applications will not run");
                 state.xwayland = None;
+                state.xwayland_gone();
             }
         });
         if let Err(err) = inserted {
             warn!("cannot watch xwayland: {err}");
+            self.xwayland_gone();
             return;
         }
         self.xwayland = Some(XWaylandState {
@@ -213,6 +216,7 @@ impl Skarn {
             Err(err) => {
                 error!("cannot start the X11 window manager: {err}");
                 self.xwayland = None;
+                self.xwayland_gone();
                 return;
             }
         };
@@ -220,8 +224,11 @@ impl Skarn {
         state.display = Some(display_number);
         // Clients spawned from now on are given DISPLAY (see `Skarn::child_env`); the
         // compositor's own environment is never changed, which would race with the renderer's
-        // and the font loader's threads.
-        info!(display = format!(":{display_number}"), "xwayland ready");
+        // and the font loader's threads. The session environment gets it too, so D-Bus-started
+        // X11 programs find the server (again, after a restart).
+        let display_name = format!(":{display_number}");
+        info!(display = display_name, "xwayland ready");
+        self.portal.supervisor.set_env("DISPLAY", &display_name);
 
         let scale = self.xwayland_scale();
         let cursor = self.xwayland_cursor();
@@ -229,6 +236,13 @@ impl Skarn {
             state.apply_scale(scale, cursor);
         }
         self.update_xwayland_cursor();
+    }
+
+    /// XWayland is gone for good (it could not start, or exited and is not restarted): the
+    /// session environment's `DISPLAY` is unset (an empty value), so services D-Bus starts later
+    /// do not try an X server that no longer exists, or one of another session.
+    fn xwayland_gone(&mut self) {
+        self.portal.supervisor.set_env("DISPLAY", "");
     }
 
     /// Re-applies the scale (and DPI) after the output configuration changed, reconfiguring
@@ -658,8 +672,11 @@ impl XwmHandler for Skarn {
         if self.config.general.xwayland && self.xwayland_restarts < MAX_XWAYLAND_RESTARTS {
             self.xwayland_restarts += 1;
             self.start_xwayland();
-        } else if self.config.general.xwayland {
-            warn!("xwayland restarted too often; X11 applications will not run any more");
+        } else {
+            if self.config.general.xwayland {
+                warn!("xwayland restarted too often; X11 applications will not run any more");
+            }
+            self.xwayland_gone();
         }
     }
 }
