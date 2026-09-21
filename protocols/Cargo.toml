@@ -28,7 +28,17 @@ wayland-protocols = { version = "0.32.13", features = ["staging"] }
 wayland-server = "0.31.14"
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["staging", "server", "client"] }
+# portal-probe waits on its connection and its command sources at once, and hands dialog
+# processes their socket.
+rustix = { version = "1", features = ["event"] }
 
 [[test]]
 name = "roundtrip"
 required-features = ["server", "client"]
+
+# A stand-in for the portal, for trying the protocol against a running Skarn by hand. Its pure
+# helpers have unit tests, which `cargo test` runs like any other.
+[[example]]
+name = "portal-probe"
+required-features = ["client"]
+test = true
