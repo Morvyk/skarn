@@ -575,6 +575,9 @@ pub struct Supervisor {
     /// nothing itself until a portal of this session is ready, not even once the portal is
     /// switched off.
     env_elsewhere: bool,
+    /// `[general] export_environment`: when off, nothing is exported, neither by the fallback
+    /// nor by the portal, whose batches are empty (so it restarts no frontend either).
+    export: bool,
 }
 
 impl Supervisor {
@@ -590,6 +593,7 @@ impl Supervisor {
             serial: 0,
             managers: Vec::new(),
             env_elsewhere: false,
+            export: config.export_environment,
         }
     }
 
@@ -602,7 +606,7 @@ impl Supervisor {
     /// disabled or failed it is exported through the fallback too. Otherwise (the portal is
     /// starting, or waits for a restart) it waits for the next bind, which sends the whole map.
     pub fn set_env(&mut self, name: &str, value: &str) {
-        if !self.env.set(name, value) {
+        if !self.env.set(name, value) || !self.export {
             return;
         }
         let fallback = self.exports_env();
@@ -622,6 +626,12 @@ impl Supervisor {
     /// managers bound before it have not had yet (the map was rebuilt for this bind) go to them
     /// first.
     pub fn manager_bound(&mut self, manager: SkarnPortalManagerV1) {
+        if !self.export {
+            // The portal still waits for a first batch before it says it is ready.
+            protocol::send_env(&manager, &[]);
+            self.managers.push(manager);
+            return;
+        }
         let changes = self.take_env_changes();
         if !changes.is_empty() {
             for bound in &self.managers {
@@ -630,6 +640,26 @@ impl Supervisor {
         }
         protocol::send_env(&manager, &self.take_env());
         self.managers.push(manager);
+    }
+
+    /// `[general] export_environment` changed. Switching it on exports the whole environment,
+    /// to the bound managers and through the fallback when Skarn exports it itself; switching
+    /// it off only stops later exports (nothing can be taken back).
+    pub fn set_export(&mut self, export: bool) {
+        if self.export == export {
+            return;
+        }
+        self.export = export;
+        if !export {
+            return;
+        }
+        let vars = self.take_env();
+        for manager in &self.managers {
+            protocol::send_env(manager, &vars);
+        }
+        if self.exports_env() {
+            self.fallback.run(&vars);
+        }
     }
 
     /// The manager `id` was destroyed (by its client, or with its client).
@@ -674,7 +704,7 @@ impl Supervisor {
             ProcState::Failed(reason) => reason.exports_env(),
             ProcState::Idle | ProcState::Running(_) | ProcState::Backoff { .. } => false,
         };
-        exports && !self.env_elsewhere
+        exports && !self.env_elsewhere && self.export
     }
 
     /// Enters `Disabled` and exports the whole environment through the fallback, unless it is
@@ -764,6 +794,15 @@ impl Skarn {
         } else {
             self.portal_disabled();
         }
+    }
+
+    /// Applies `[general] export_environment` (see [`Supervisor::set_export`]).
+    pub fn set_environment_export(&mut self, export: bool) {
+        if export {
+            // Exported at once, so it has to be current.
+            self.refresh_portal_env();
+        }
+        self.portal.supervisor.set_export(export);
     }
 
     /// Applies `[general] portal`. Before [`Skarn::start_portal`] it is only recorded; after
@@ -1602,6 +1641,35 @@ mod tests {
         );
         supervisor.set_env("XCURSOR_SIZE", "24");
         assert_eq!(exports(&mut supervisor), [vec!["XCURSOR_SIZE=24"]]);
+    }
+
+    #[test]
+    fn nothing_is_exported_while_export_environment_is_off() {
+        let config = GeneralConfig {
+            export_environment: false,
+            ..GeneralConfig::default()
+        };
+        let mut supervisor = Supervisor::new(&config);
+        supervisor.update_env([("WAYLAND_DISPLAY", "wayland-1"), ("XDG_CURRENT_DESKTOP", "skarn")]);
+        supervisor.disable();
+        supervisor.set_env("DISPLAY", ":0");
+        supervisor.fail(FailReason::NotInstalled);
+        assert!(exports(&mut supervisor).is_empty(), "another session's environment is left alone");
+
+        // Switched on: the whole map at once, then each change.
+        supervisor.set_export(true);
+        supervisor.set_env("XCURSOR_SIZE", "32");
+        assert_eq!(
+            exports(&mut supervisor),
+            [
+                vec!["DISPLAY=:0", "WAYLAND_DISPLAY=wayland-1", "XDG_CURRENT_DESKTOP=skarn"],
+                vec!["XCURSOR_SIZE=32"],
+            ]
+        );
+        // Switched off again: later changes stay here.
+        supervisor.set_export(false);
+        supervisor.set_env("XCURSOR_SIZE", "24");
+        assert!(exports(&mut supervisor).is_empty());
     }
 
     #[test]

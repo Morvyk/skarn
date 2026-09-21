@@ -50,6 +50,15 @@ xwayland = true
 # SKARN_PORTAL=/path/to/binary in Skarn's environment overrides the binary.
 portal = true
 
+# Export WAYLAND_DISPLAY, DISPLAY and the desktop variables (XDG_CURRENT_DESKTOP=skarn) to
+# D-Bus-activated services and the systemd user manager, and let the portal restart an
+# xdg-desktop-portal that was started for another desktop. Both are shared by every
+# graphical session of your user, so while another desktop of yours runs on a different
+# VT (testing Skarn from a TTY next to a running Plasma session, say), set this to false:
+# otherwise services that session starts afterwards end up talking to Skarn. Without it,
+# screen sharing and portal dialogs only work in the session whose portal frontend runs.
+export_environment = true
+
 # Commands run once when Skarn starts, each through `sh -c`, detached (own process
 # group, no stdin/stdout/stderr, reaped when they exit). They start once the portal is
 # ready (at most 2 s after startup), so they can use it straight away. They inherit

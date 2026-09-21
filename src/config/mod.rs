@@ -186,6 +186,9 @@ pub struct GeneralConfig {
     pub xwayland: bool,
     /// Run xdg-desktop-portal-skarn (see [`crate::portal`]).
     pub portal: bool,
+    /// Export the session environment to D-Bus activation and the systemd user manager, which
+    /// every graphical session of the user shares (see [`crate::portal`]).
+    pub export_environment: bool,
 }
 
 impl Default for GeneralConfig {
@@ -203,6 +206,7 @@ impl Default for GeneralConfig {
             startup: Vec::new(),
             xwayland: true,
             portal: true,
+            export_environment: true,
         }
     }
 }
@@ -855,6 +859,8 @@ mod tests {
         assert!(Config::default().general.portal);
         assert!(parse("[general]\n").unwrap().general.portal);
         assert!(!parse("[general]\nportal = false\n").unwrap().general.portal);
+        assert!(Config::default().general.export_environment);
+        assert!(!parse("[general]\nexport_environment = false\n").unwrap().general.export_environment);
         assert!(parse("[general]\nportal = \"no\"\n").is_err());
     }
 

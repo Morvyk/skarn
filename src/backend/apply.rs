@@ -241,6 +241,7 @@ impl Skarn {
         }
         self.apply_decorations_config(&config.decorations);
         self.capture.set_policy(config.capture.clients);
+        self.set_environment_export(config.general.export_environment);
         self.set_portal_enabled(config.general.portal);
         let mut nodes: Vec<DrmNode> = self.backend.devices.keys().copied().collect();
         nodes.sort_by_key(|node| node.dev_id());

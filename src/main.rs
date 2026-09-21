@@ -264,7 +264,10 @@ fn main() -> ExitCode {
                 Ok(cfg) => {
                     let binds = config::compile_binds(&cfg);
                     eprintln!("{}: OK ({} output entries, {} bindings)", path.display(), cfg.outputs.len(), binds.len());
-                    eprintln!("  general: xwayland={} portal={}", cfg.general.xwayland, cfg.general.portal);
+                    eprintln!(
+                        "  general: xwayland={} portal={} export_environment={}",
+                        cfg.general.xwayland, cfg.general.portal, cfg.general.export_environment
+                    );
                     eprintln!("  keyboard: {}", config::keyboard::settings(&cfg.general).describe());
                     eprintln!(
                         "  input: accel_profile={} accel_speed={}",
