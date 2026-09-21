@@ -1,0 +1,715 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="skarn_portal_v1">
+  <copyright>
+    Copyright © 2026 the Skarn authors
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice (including the next
+    paragraph) shall be included in all copies or substantial portions of the
+    Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  </copyright>
+
+  <description summary="private link between Skarn and xdg-desktop-portal-skarn">
+    This protocol is private to Skarn. Its globals, skarn_portal_manager_v1 and
+    (only when Skarn implements screenshots) skarn_screenshot_manager_v1, are
+    advertised to and bindable by exactly one kind of client: the process
+    Skarn spawned itself as its portal backend (xdg-desktop-portal-skarn), which
+    reaches the compositor over a socket Skarn created and handed down in
+    WAYLAND_SOCKET. Every other client, XWayland, sandboxed clients and the
+    portal's own dialog clients included, never sees the global; binding it
+    anyway is the usual wl_registry error.
+
+    The protocol carries what the standard protocols cannot express:
+
+    - the consent UI that Skarn draws itself: the screencast source picker and
+      the global shortcuts dialog;
+    - the "whole workspace" (all outputs) image capture source, handed out as an
+      ordinary ext_image_capture_source_v1;
+    - global shortcut grabs, with activation and deactivation events;
+    - dialog clients: portal dialog processes (the file chooser) connected
+      through a socket the portal hands in, parented to the window of the
+      application that asked for them;
+    - output identities (EDID manufacturer, model and serial) for restoring
+      screencast selections across sessions;
+    - the session environment Skarn wants exported to D-Bus activation and to
+      the systemd user manager, and the portal's readiness.
+
+    Outputs are named by their wl_output name (the connector name, "DP-1").
+    Windows are named by their ext_foreign_toplevel_handle_v1 identifier.
+    Neither is an object reference, so no request or event of this protocol
+    races with the portal's own wl_output and ext_foreign_toplevel_list_v1
+    objects.
+
+    Window identifiers ("parent_window" arguments) use the xdg-desktop-portal
+    syntax: "wayland:HANDLE" where HANDLE was produced by zxdg_exporter_v2 or
+    zxdg_exporter_v1, "x11:XID" with XID in hexadecimal (an optional "0x"
+    prefix is accepted), or the empty string. An identifier Skarn cannot
+    resolve is not an error: the request behaves as if no parent was given.
+
+    Shortcut triggers use Skarn's key binding chord syntax, which also accepts
+    the XDG shortcuts specification spelling: modifiers joined with "+" to one
+    xkb keysym name. Modifier names are case-insensitive: Super, Logo, Mod4 or
+    Win; Ctrl or Control; Alt, Mod1 or Meta; Shift. "LOGO+SHIFT+p" and
+    "Super+Shift+P" are the same trigger. Triggers naming NUM (Num Lock), with
+    no key, or with an unknown keysym are invalid. Skarn always reports
+    triggers in its canonical form: the modifiers in the order Super, Ctrl,
+    Alt, Shift, then the xkb name of the lower-case keysym ("Super+Shift+p",
+    "Ctrl+Alt+Return"), and describes them for people with single letters in
+    upper case ("Super+Shift+P").
+
+    Every string argument must be valid UTF-8 of at most 4096 bytes. A longer
+    string is the invalid_string protocol error of the interface the request
+    belongs to. Errors are only posted for malformed requests; anything that
+    depends on the compositor's state (an unknown output name, a dead parent,
+    a missing feature, a full queue) is answered with an event.
+  </description>
+
+  <interface name="skarn_portal_manager_v1" version="1">
+    <description summary="entry point of the Skarn portal">
+      Right after the bind Skarn sends, in this order: capabilities, one
+      output_identity per existing output, and one batch of
+      export_environment events terminated by export_environment_done. The
+      portal applies the batch, takes its D-Bus name and then sends ready.
+
+      Later, Skarn sends output_identity for every output that appears and a
+      new export batch whenever an exported variable changes.
+    </description>
+
+    <enum name="error">
+      <entry name="already_ready" value="0" summary="ready was sent twice"/>
+      <entry name="invalid_socket" value="1"
+             summary="the fd given to create_dialog_client is not a connected unix stream socket"/>
+      <entry name="invalid_string" value="2" summary="a string argument is too long or not UTF-8"/>
+    </enum>
+
+    <enum name="capability" bitfield="true">
+      <entry name="picker" value="1" summary="create_screencast_picker shows a picker"/>
+      <entry name="workspace_source" value="2" summary="create_workspace_source gives a working source"/>
+      <entry name="shortcuts" value="4" summary="register_shortcut and create_shortcuts_dialog work"/>
+      <entry name="dialog_clients" value="8" summary="create_dialog_client parents dialogs"/>
+      <entry name="cursor_sessions" value="16"
+             summary="ext_image_copy_capture_manager_v1.create_pointer_cursor_session is implemented"/>
+    </enum>
+
+    <enum name="dialog_flags" bitfield="true">
+      <entry name="modal" value="1"
+             summary="the parent cannot take the keyboard focus while a toplevel of the dialog client is mapped"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the manager">
+        Objects created through the manager are not affected.
+      </description>
+    </request>
+
+    <event name="capabilities">
+      <description summary="what this Skarn implements">
+        Sent once, first. The value does not change while the manager is
+        bound. A request whose capability bit is missing is not a protocol
+        error: pickers and shortcut dialogs are cancelled with reason
+        unavailable, shortcuts are rejected with reason unavailable, workspace
+        sources are inert (their capture sessions stop at once) and dialog
+        clients are accepted without a parent.
+      </description>
+      <arg name="flags" type="uint" enum="capability"/>
+    </event>
+
+    <event name="output_identity">
+      <description summary="the physical identity of an output">
+        Sent for every output after capabilities, then for each output that
+        appears later, before or after its wl_output global (the portal pairs
+        them by name; a later identity for the same name replaces the earlier
+        one). name is the wl_output name ("DP-1").
+
+        make is the three-letter EDID PNP manufacturer id ("DEL"). model is
+        the EDID monitor name (display descriptor 0xFC) or, without one, the
+        EDID product code as four upper-case hexadecimal digits. serial is the
+        EDID serial string (display descriptor 0xFF), else the 32-bit EDID
+        serial number in decimal when it is not zero, else empty. An output
+        without a usable EDID has empty make, model and serial. The three
+        strings are meant for matching the same monitor across sessions and
+        reboots, not for display.
+      </description>
+      <arg name="name" type="string"/>
+      <arg name="make" type="string"/>
+      <arg name="model" type="string"/>
+      <arg name="serial" type="string"/>
+    </event>
+
+    <event name="export_environment">
+      <description summary="a variable to export to the session">
+        One variable the portal must publish to the D-Bus activation
+        environment (org.freedesktop.DBus.UpdateActivationEnvironment) and, when
+        a systemd user manager is running, to its environment
+        (org.freedesktop.systemd1.Manager.SetEnvironment), so that services
+        started later (the xdg-desktop-portal frontend first of all) find the
+        compositor. Variables arrive in batches terminated by
+        export_environment_done; the portal applies a batch as a whole.
+
+        The first batch carries at least WAYLAND_DISPLAY, XDG_CURRENT_DESKTOP
+        (skarn, or an inherited colon-separated list that contains skarn),
+        XDG_SESSION_DESKTOP=skarn and XDG_SESSION_TYPE=wayland. Later batches
+        carry changes: DISPLAY once XWayland is ready (again after it
+        restarted), XCURSOR_THEME and XCURSOR_SIZE when the configuration
+        changes them.
+      </description>
+      <arg name="name" type="string"/>
+      <arg name="value" type="string"/>
+    </event>
+
+    <event name="export_environment_done">
+      <description summary="end of an export batch"/>
+    </event>
+
+    <request name="ready">
+      <description summary="the portal is serving">
+        The first export batch was applied and the portal owns
+        org.freedesktop.impl.portal.desktop.skarn on the session bus (and has
+        asked systemd to restart a stale xdg-desktop-portal frontend, if there
+        was one). Skarn runs its startup commands after this request, or after
+        a timeout when it never comes. Sending ready twice is the
+        already_ready error.
+      </description>
+    </request>
+
+    <request name="create_screencast_picker">
+      <description summary="prepare a screencast source picker">
+        Creates a picker description. Nothing is shown until
+        skarn_screencast_picker_v1.show.
+      </description>
+      <arg name="id" type="new_id" interface="skarn_screencast_picker_v1"/>
+    </request>
+
+    <request name="create_workspace_source">
+      <description summary="a capture source covering every output">
+        Creates an ext_image_capture_source_v1 whose images show all outputs
+        composed in the compositor's global layout: the bounding box of the
+        output rectangles, gaps black, at the largest output scale, at most
+        8192 pixels per side. It is used with ext_image_copy_capture_manager_v1
+        like any other source. Its buffer constraints change when outputs are
+        added, removed, moved, rescaled or change mode. Without the
+        workspace_source capability the source is inert.
+      </description>
+      <arg name="source" type="new_id" interface="ext_image_capture_source_v1"/>
+    </request>
+
+    <request name="register_shortcut">
+      <description summary="grab a global shortcut for an application">
+        Asks Skarn to deliver trigger to the application app_id as the
+        shortcut shortcut_id. Skarn answers with registered or rejected. The
+        grab lasts until the object is destroyed or rejected. The portal only
+        registers triggers the user assigned in a shortcuts dialog (now or in
+        an earlier session of the same application). A client holds at most
+        1024 live grabs; further ones are rejected with reason unavailable.
+      </description>
+      <arg name="id" type="new_id" interface="skarn_shortcut_v1"/>
+      <arg name="app_id" type="string"/>
+      <arg name="shortcut_id" type="string"/>
+      <arg name="trigger" type="string"/>
+    </request>
+
+    <request name="create_shortcuts_dialog">
+      <description summary="prepare the global shortcuts dialog">
+        Creates the description of one consent/assignment dialog for the
+        application app_id (app_name is the human readable name the portal
+        resolved, or empty: Skarn then looks it up from app_id). Nothing is
+        shown until skarn_shortcuts_dialog_v1.show. parent_window chooses the
+        output the dialog appears on.
+      </description>
+      <arg name="id" type="new_id" interface="skarn_shortcuts_dialog_v1"/>
+      <arg name="app_id" type="string"/>
+      <arg name="app_name" type="string"/>
+      <arg name="parent_window" type="string"/>
+      <arg name="mode" type="uint" enum="skarn_shortcuts_dialog_v1.mode"/>
+    </request>
+
+    <request name="create_dialog_client">
+      <description summary="connect a portal dialog process">
+        The portal creates a connected unix stream socket pair, passes one end
+        here and the other to a dialog process it spawns (the file chooser) as
+        WAYLAND_SOCKET. Skarn accepts the socket as a new, unprivileged client,
+        exactly as if it had connected to the display socket, and treats every
+        toplevel of that client as a transient child of parent_window: placed
+        centred over it, kept above it (also above it when it is fullscreen)
+        and, with the modal flag, taking the keyboard focus whenever the parent
+        would get it. Pointer input to the parent is not blocked. The client
+        cannot bind skarn_portal_manager_v1.
+
+        Skarn answers with exactly one skarn_portal_dialog_v1.parent event. An
+        fd that is not a connected unix stream socket is the invalid_socket
+        error.
+      </description>
+      <arg name="id" type="new_id" interface="skarn_portal_dialog_v1"/>
+      <arg name="socket" type="fd"/>
+      <arg name="parent_window" type="string"/>
+      <arg name="flags" type="uint" enum="dialog_flags"/>
+    </request>
+  </interface>
+
+  <interface name="skarn_screencast_picker_v1" version="1">
+    <description summary="a screencast source picker drawn by Skarn">
+      Describes one choice of screencast sources the user has to make. The
+      portal configures it with the set_* and preselect_* requests and sends
+      show. Skarn then shows its picker as a modal overlay (queued behind any
+      other Skarn dialog that is already up) and answers exactly once: with
+      one or more selected_* events followed by done, or with cancelled.
+
+      After done or cancelled the object is inert and the portal destroys it.
+      Destroying it earlier closes the picker, or drops it from the queue,
+      without an answer (the application closed the request, or the portal is
+      shutting down).
+
+      Defaults when a request is not sent: no application, no parent, source
+      types monitor, a single selection, cursor hidden, persist mode none,
+      nothing preselected.
+    </description>
+
+    <enum name="error">
+      <entry name="already_shown" value="0"
+             summary="a set_*, preselect_* or show request after show"/>
+      <entry name="invalid_source_types" value="1"
+             summary="set_source_types without any known type"/>
+      <entry name="invalid_string" value="2" summary="a string argument is too long or not UTF-8"/>
+    </enum>
+
+    <enum name="source_type" bitfield="true">
+      <entry name="monitor" value="1" summary="one output"/>
+      <entry name="window" value="2" summary="one toplevel window"/>
+      <entry name="workspace" value="4" summary="all outputs as laid out"/>
+    </enum>
+
+    <enum name="persist_mode">
+      <entry name="none" value="0" summary="the application did not ask to remember the choice"/>
+      <entry name="transient" value="1" summary="remembered while the application runs"/>
+      <entry name="persistent" value="2" summary="remembered until the user revokes it"/>
+    </enum>
+
+    <enum name="cancel_reason">
+      <entry name="dismissed" value="0" summary="the user cancelled the picker"/>
+      <entry name="parent_closed" value="1" summary="the parent window went away while the picker was up"/>
+      <entry name="unavailable" value="2"
+             summary="Skarn cannot show a picker (no output, no picker support, or too many dialogs queued)"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="close the picker without an answer"/>
+    </request>
+
+    <request name="set_app">
+      <description summary="who is asking">
+        Named in the picker's heading ("APP wants to share your screen") with
+        the application's icon, both looked up from app_id when app_name is
+        empty. When app_id is empty too, the parent window's application is
+        used, else the heading names no application.
+      </description>
+      <arg name="app_id" type="string"/>
+      <arg name="app_name" type="string"/>
+    </request>
+
+    <request name="set_parent_window">
+      <description summary="the requesting window">
+        The picker appears on the output showing most of this window. When the
+        window is closed while the picker is up or queued, the picker is
+        cancelled with parent_closed.
+      </description>
+      <arg name="parent_window" type="string"/>
+    </request>
+
+    <request name="set_source_types">
+      <description summary="what may be shared">
+        Unknown bits are ignored; a value without any known bit is the
+        invalid_source_types error. The workspace entry is only offered when
+        at least two outputs exist. The workspace and individual outputs are
+        mutually exclusive in one selection; windows combine with either when
+        several sources may be selected.
+      </description>
+      <arg name="types" type="uint" enum="source_type"/>
+    </request>
+
+    <request name="set_multiple">
+      <description summary="allow several sources">
+        Nonzero lets the user select more than one source.
+      </description>
+      <arg name="multiple" type="uint"/>
+    </request>
+
+    <request name="set_cursor_visible">
+      <description summary="initial state of the Show cursor switch">
+        Nonzero turns the switch on initially (the application asked for a
+        cursor mode that shows the cursor). The user can change it; done
+        reports the final state.
+      </description>
+      <arg name="visible" type="uint"/>
+    </request>
+
+    <request name="set_persist">
+      <description summary="remembering the choice">
+        With a mode other than none the picker shows a remember switch,
+        initially in the state remember (nonzero: on), labelled "Remember while
+        the app runs" for transient and "Remember this selection" for
+        persistent; done reports its final state. With mode none no switch is
+        shown and done reports remember 0.
+      </description>
+      <arg name="mode" type="uint" enum="persist_mode"/>
+      <arg name="remember" type="uint"/>
+    </request>
+
+    <request name="preselect_output">
+      <description summary="preselect an output">
+        Selects the output with this wl_output name when the picker opens (a
+        restore that failed only in part). Unknown names are ignored. At most
+        16 preselect requests are honoured; later ones are ignored.
+      </description>
+      <arg name="name" type="string"/>
+    </request>
+
+    <request name="preselect_toplevel">
+      <description summary="preselect a window">
+        Selects the toplevel with this ext_foreign_toplevel_handle_v1
+        identifier when the picker opens. Unknown identifiers are ignored.
+      </description>
+      <arg name="identifier" type="string"/>
+    </request>
+
+    <request name="preselect_workspace">
+      <description summary="preselect all outputs"/>
+    </request>
+
+    <request name="show">
+      <description summary="show the picker">
+        Ends the configuration. The picker is shown now or, if another Skarn
+        dialog is up, when that one closes.
+      </description>
+    </request>
+
+    <event name="selected_output">
+      <description summary="the user chose an output">
+        name is the output's wl_output name (the connector name, "DP-1"). The
+        portal turns it into a source with
+        ext_output_image_capture_source_manager_v1.create_source.
+      </description>
+      <arg name="name" type="string"/>
+    </event>
+
+    <event name="selected_toplevel">
+      <description summary="the user chose a window">
+        identifier is the ext_foreign_toplevel_handle_v1 identifier of the
+        window; the portal turns it into a source with
+        ext_foreign_toplevel_image_capture_source_manager_v1.create_source.
+        width and height are the size of the window's client area (without
+        Skarn's decorations) in logical pixels when it was chosen.
+      </description>
+      <arg name="identifier" type="string"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </event>
+
+    <event name="selected_workspace">
+      <description summary="the user chose all outputs">
+        The portal creates the source with
+        skarn_portal_manager_v1.create_workspace_source.
+      </description>
+    </event>
+
+    <event name="done">
+      <description summary="the user confirmed">
+        Ends the answer. The selected_* events before it come in the order the
+        user selected the sources; there is at least one. cursor_visible and
+        remember are the final states of the two switches (0 or 1); remember
+        is 0 when the persist mode is none.
+      </description>
+      <arg name="cursor_visible" type="uint"/>
+      <arg name="remember" type="uint"/>
+    </event>
+
+    <event name="cancelled">
+      <description summary="no sources were chosen"/>
+      <arg name="reason" type="uint" enum="cancel_reason"/>
+    </event>
+  </interface>
+
+  <interface name="skarn_shortcut_v1" version="1">
+    <description summary="one global shortcut grab">
+      Created by skarn_portal_manager_v1.register_shortcut. Skarn first sends
+      registered or rejected. After registered, pressing the trigger anywhere
+      sends activated and releasing its key sends deactivated; the key events
+      never reach the focused client. Skarn's own key bindings and virtual
+      terminal switching always take precedence.
+
+      A registered grab can later be rejected (for example when a
+      configuration reload gives its trigger to one of Skarn's own bindings).
+      A rejected grab is inert; the portal destroys it.
+    </description>
+
+    <enum name="reject_reason">
+      <entry name="invalid" value="0" summary="the trigger cannot be parsed, names NUM or has no key"/>
+      <entry name="unsafe" value="1"
+             summary="the trigger has no Super, Ctrl or Alt modifier and its key is not F1-F24 or an XF86 key"/>
+      <entry name="reserved" value="2"
+             summary="one of Skarn's key bindings or a virtual terminal switch uses the trigger"/>
+      <entry name="taken" value="3" summary="another shortcut uses the trigger"/>
+      <entry name="unavailable" value="4" summary="Skarn does not implement shortcut grabs, or the grab limit is reached"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="release the grab">
+        A trigger held down at this moment gets no deactivated event; its key
+        release is still swallowed.
+      </description>
+    </request>
+
+    <event name="registered">
+      <description summary="the grab is active">
+        trigger is the canonical form of the requested trigger;
+        trigger_description is how to press it, for people.
+      </description>
+      <arg name="trigger" type="string"/>
+      <arg name="trigger_description" type="string"/>
+    </event>
+
+    <event name="rejected">
+      <description summary="the grab is not, or no longer, active"/>
+      <arg name="reason" type="uint" enum="reject_reason"/>
+    </event>
+
+    <event name="activated">
+      <description summary="the trigger was pressed">
+        The time is CLOCK_MONOTONIC, as in wp_presentation.
+        activation_token is an xdg_activation_v1 token the application may use
+        to raise its window, or null when Skarn has none to give.
+      </description>
+      <arg name="tv_sec_hi" type="uint"/>
+      <arg name="tv_sec_lo" type="uint"/>
+      <arg name="tv_nsec" type="uint"/>
+      <arg name="activation_token" type="string" allow-null="true"/>
+    </event>
+
+    <event name="deactivated">
+      <description summary="the trigger was released">
+        Sent when the trigger's key is released, and also when Skarn stops
+        delivering keys while it is held (the session switched away from the
+        virtual terminal, or a Skarn dialog took the keyboard). The time is
+        CLOCK_MONOTONIC.
+      </description>
+      <arg name="tv_sec_hi" type="uint"/>
+      <arg name="tv_sec_lo" type="uint"/>
+      <arg name="tv_nsec" type="uint"/>
+    </event>
+  </interface>
+
+  <interface name="skarn_shortcuts_dialog_v1" version="1">
+    <description summary="the global shortcuts dialog drawn by Skarn">
+      Describes one consent/assignment dialog. The portal adds the rows with
+      add_shortcut and sends show. Skarn shows the dialog as a modal overlay
+      (queued behind any other Skarn dialog) and answers exactly once: with an
+      assigned event for every row followed by done when the user confirmed,
+      or with cancelled.
+
+      The dialog does not register anything: after done the portal stores the
+      assignment and registers the grabs. While the dialog is up, a trigger
+      used by one of Skarn's bindings, by a virtual terminal switch or by a
+      registered grab of another application is shown as a conflict and
+      cannot be confirmed; grabs of the application the dialog is for are
+      not conflicts, because the result replaces them.
+
+      After done or cancelled the object is inert and the portal destroys it.
+      Destroying it earlier closes the dialog without an answer.
+    </description>
+
+    <enum name="error">
+      <entry name="already_shown" value="0" summary="add_shortcut or show after show"/>
+      <entry name="duplicate_id" value="1" summary="two rows with the same shortcut id"/>
+      <entry name="too_many" value="2" summary="more than 128 rows"/>
+      <entry name="invalid_string" value="3" summary="a string argument is too long or not UTF-8"/>
+    </enum>
+
+    <enum name="mode">
+      <entry name="bind" value="0"
+             summary="an application asks for shortcuts: consent (Allow) and assignment"/>
+      <entry name="configure" value="1" summary="the user edits the shortcuts of an application (Save)"/>
+    </enum>
+
+    <enum name="row_flags" bitfield="true">
+      <entry name="new" value="1" summary="the application asks for this shortcut for the first time"/>
+    </enum>
+
+    <enum name="cancel_reason">
+      <entry name="dismissed" value="0" summary="the user cancelled the dialog"/>
+      <entry name="unavailable" value="1"
+             summary="Skarn cannot show the dialog (no output, no dialog support, or too many dialogs queued)"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="close the dialog without an answer"/>
+    </request>
+
+    <request name="add_shortcut">
+      <description summary="add one row">
+        description says what the shortcut does. preferred_trigger is what the
+        application suggests and current_trigger what the user assigned before
+        (null or empty: none). The row starts with current_trigger when there
+        is one, else with preferred_trigger when it is valid and free, else
+        unassigned. Rows appear in the order they are added.
+      </description>
+      <arg name="shortcut_id" type="string"/>
+      <arg name="description" type="string"/>
+      <arg name="preferred_trigger" type="string" allow-null="true"/>
+      <arg name="current_trigger" type="string" allow-null="true"/>
+      <arg name="flags" type="uint" enum="row_flags"/>
+    </request>
+
+    <request name="show">
+      <description summary="show the dialog"/>
+    </request>
+
+    <event name="assigned">
+      <description summary="the confirmed trigger of one row">
+        trigger is canonical, or empty when the user left the row unassigned;
+        trigger_description is empty when trigger is.
+      </description>
+      <arg name="shortcut_id" type="string"/>
+      <arg name="trigger" type="string"/>
+      <arg name="trigger_description" type="string"/>
+    </event>
+
+    <event name="done">
+      <description summary="the user confirmed; ends the assigned events"/>
+    </event>
+
+    <event name="cancelled">
+      <description summary="the user closed the dialog without confirming"/>
+      <arg name="reason" type="uint" enum="cancel_reason"/>
+    </event>
+  </interface>
+
+  <interface name="skarn_portal_dialog_v1" version="1">
+    <description summary="a portal dialog client">
+      Created by skarn_portal_manager_v1.create_dialog_client. Every toplevel
+      the client maps is a transient child of the resolved parent window. The
+      client is otherwise an ordinary unprivileged client.
+
+      Destroying this object ends the parent relationship (the client's
+      windows become ordinary windows) but does not disconnect the client,
+      which goes away when its process exits.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="forget the parent relationship"/>
+    </request>
+
+    <event name="parent">
+      <description summary="the parent Skarn resolved">
+        Sent exactly once, right after creation. found is 1 when
+        parent_window named a live window, else 0. app_id is that window's
+        application id (for an X11 window its WM_CLASS class, else its
+        instance), empty when unknown.
+      </description>
+      <arg name="found" type="uint"/>
+      <arg name="app_id" type="string"/>
+    </event>
+
+    <event name="parent_closed">
+      <description summary="the parent window went away">
+        The parent window was closed or unmapped for good. The dialog client's
+        windows are now ordinary windows; the portal ends the request (response
+        2) and terminates the dialog process.
+      </description>
+    </event>
+  </interface>
+
+  <interface name="skarn_screenshot_manager_v1" version="1">
+    <description summary="screenshot and color picker UI (optional, M6.3)">
+      A second global of this protocol. It is advertised to exactly the same
+      client as skarn_portal_manager_v1, and only by a Skarn that implements
+      screenshots and color picking: its presence is the capability.
+
+      It is a separate global so that no interface of this protocol ever has
+      to change version: skarn_portal_manager_v1.create_workspace_source
+      creates ext_image_capture_source_v1 objects, a new_id inherits the
+      version of the object whose request creates it, and
+      ext_image_capture_source_v1 only exists in version 1.
+    </description>
+
+    <enum name="error">
+      <entry name="invalid_string" value="0" summary="a string argument is too long or not UTF-8"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the screenshot manager">
+        Objects created through it are not affected.
+      </description>
+    </request>
+
+    <request name="create_screenshot_picker">
+      <description summary="prepare a picker for one screenshot">
+        Creates a skarn_screencast_picker_v1 that is configured and answered
+        like one from skarn_portal_manager_v1.create_screencast_picker, except
+        that its heading reads "Take a screenshot" and its confirm button
+        "Take Screenshot", only one source can be selected (set_multiple is
+        ignored) and the remember switch is never shown (set_persist is
+        ignored, done reports remember 0).
+      </description>
+      <arg name="id" type="new_id" interface="skarn_screencast_picker_v1"/>
+    </request>
+
+    <request name="create_color_picker">
+      <description summary="let the user point at a pixel">
+        Skarn shows a crosshair over every output (no scrim) and answers once
+        with skarn_color_picker_v1.picked or cancelled. The portal reads the
+        pixel itself by capturing that output, so Skarn never sends colors.
+        parent_window chooses where the hint appears.
+      </description>
+      <arg name="id" type="new_id" interface="skarn_color_picker_v1"/>
+      <arg name="parent_window" type="string"/>
+    </request>
+  </interface>
+
+  <interface name="skarn_color_picker_v1" version="1">
+    <description summary="a pixel chosen by the user">
+      Created by skarn_screenshot_manager_v1.create_color_picker. Skarn
+      answers exactly once. Esc cancels; a click picks. After the answer the
+      object is inert and the portal destroys it; destroying it earlier closes
+      the picker without an answer.
+    </description>
+
+    <enum name="cancel_reason">
+      <entry name="dismissed" value="0" summary="the user cancelled"/>
+      <entry name="unavailable" value="1" summary="no output, or too many Skarn dialogs queued"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="close the color picker without an answer"/>
+    </request>
+
+    <event name="picked">
+      <description summary="the user clicked a pixel">
+        output is the wl_output name; x and y are the pixel in the buffer that
+        a capture of that output produces (a source from
+        ext_output_image_capture_source_manager_v1.create_source: upright,
+        native resolution).
+      </description>
+      <arg name="output" type="string"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+    </event>
+
+    <event name="cancelled">
+      <description summary="no pixel was chosen"/>
+      <arg name="reason" type="uint" enum="cancel_reason"/>
+    </event>
+  </interface>
+</protocol>
