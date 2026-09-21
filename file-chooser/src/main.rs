@@ -39,6 +39,8 @@ mod mime;
 #[cfg_attr(not(test), allow(dead_code))]
 mod model;
 #[cfg_attr(not(test), allow(dead_code))]
+mod places;
+#[cfg_attr(not(test), allow(dead_code))]
 mod scan;
 
 /// The log filter used when `SKARN_FILE_CHOOSER_LOG` is unset.

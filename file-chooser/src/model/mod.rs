@@ -5,3 +5,4 @@ pub mod entry;
 pub mod filter;
 pub mod format;
 pub mod sort;
+pub mod path;
