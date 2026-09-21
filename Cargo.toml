@@ -57,7 +57,7 @@ test = true
 # The root package is a member implicitly. There are no default members: a plain `cargo build`
 # builds Skarn alone, `cargo build --workspace` everything side by side in target/<profile>/.
 [workspace]
-members = ["protocols", "portal"]
+members = ["protocols", "portal", "file-chooser"]
 resolver = "2"
 
 # Release: full optimisation. `debug = 1` keeps line tables for readable backtraces (no
@@ -80,6 +80,12 @@ opt-level = 3
 [profile.dev.package.tiny-skia]
 opt-level = 3
 [profile.dev.package.png]
+opt-level = 3
+# skarn-file-chooser draws with iced's CPU renderer (tiny-skia and cosmic-text are covered
+# above, for every version).
+[profile.dev.package.iced_tiny_skia]
+opt-level = 3
+[profile.dev.package.iced_graphics]
 opt-level = 3
 
 [profile.dev]

@@ -1,0 +1,43 @@
+[package]
+name = "skarn-file-chooser"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "File chooser dialog for xdg-desktop-portal-skarn (iced)."
+
+# The library is what the portal shares with the dialog: the JSON IPC schema
+# (`skarn_file_chooser::ipc`) and file:// URIs, on serde alone. xdg-desktop-portal-skarn depends
+# on it with `default-features = false`. It never names a `ui` item, so a workspace build, which
+# unifies the features of both dependants, cannot change what the portal links.
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "skarn-file-chooser"
+path = "src/main.rs"
+required-features = ["ui"]
+
+[features]
+default = ["ui"]
+# The dialog: everything only the binary uses.
+ui = ["dep:iced", "dep:tracing", "dep:tracing-subscriber"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The CPU renderer only (tiny-skia; no wgpu, no x11): it starts about five times faster and
+# is 4 MB smaller than with wgpu, and a file dialog has no GPU workload worth a Vulkan driver
+# in its failure modes (04 §3).
+iced = { version = "0.14", optional = true, default-features = false, features = [
+    "tiny-skia",
+    "wayland",
+    "svg",
+    "image-without-codecs",
+    "advanced",
+    "thread-pool",
+    "crisp",
+] }
+tracing = { version = "0.1", optional = true }
+tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter"] }
