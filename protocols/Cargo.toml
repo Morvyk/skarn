@@ -1,0 +1,34 @@
+[package]
+name = "skarn-protocols"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Skarn's private Wayland protocols (skarn_portal_v1)"
+
+# `server` is what Skarn uses, `client` what xdg-desktop-portal-skarn uses; each side builds
+# only its own half of the bindings.
+[features]
+server = ["dep:wayland-server", "wayland-protocols/server"]
+client = ["dep:wayland-client", "wayland-protocols/client"]
+
+# The requirements are semver-compatible with Smithay 0.7's (wayland-server 0.31.9+,
+# wayland-protocols 0.32.8+), so Cargo resolves one crate instance of each and the generated
+# server code names the very types `smithay::reexports` does: the `ext_image_capture_source_v1`
+# that `create_workspace_source` creates must be Smithay's. Never pin a different minor.
+[dependencies]
+bitflags = "2"
+wayland-backend = "0.3.17"
+wayland-scanner = "0.31.11"
+wayland-server = { version = "0.31.14", optional = true }
+wayland-client = { version = "0.31.15", optional = true }
+wayland-protocols = { version = "0.32.13", features = ["staging"] }
+
+[dev-dependencies]
+wayland-server = "0.31.14"
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["staging", "server", "client"] }
+
+[[test]]
+name = "roundtrip"
+required-features = ["server", "client"]
