@@ -213,7 +213,8 @@ impl std::fmt::Debug for VulkanFrame<'_, '_> {
 }
 
 impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
-    /// Starts a frame: prepares the slot, acquires the target and begins rendering.
+    /// Starts a frame: takes a free slot (growing the ring if needed), acquires the target
+    /// and begins rendering.
     pub(super) fn begin(
         renderer: &'frame mut VulkanRenderer,
         target: &'frame mut VulkanTarget<'buffer>,
@@ -223,7 +224,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         renderer.housekeeping()?;
         renderer.flush_uploads()?;
 
-        let slot = renderer.next_slot;
+        let slot = renderer.acquire_slot()?;
         renderer.prepare_slot(slot)?;
         let pipelines = renderer
             .pipelines
@@ -570,6 +571,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         let fence = self.renderer.slots[self.slot].fence;
         let value = self.renderer.submit(&[cb_acquire, cb_render], fence)?;
         self.renderer.slots[self.slot].value = value;
+        // The next frame looks for a free slot from here on, round the whole (maybe grown) ring.
         self.renderer.next_slot = (self.slot + 1) % self.renderer.slots.len();
 
         // The textures may be released now; their GPU objects are retired after `value`.
