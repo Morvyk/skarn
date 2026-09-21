@@ -1085,6 +1085,34 @@ fn a_frame_outlives_its_session_and_fails_when_captured() {
 }
 
 #[test]
+fn a_pending_frame_fails_when_its_session_is_destroyed() {
+    let mut harness = Harness::new();
+    let (mut peer, manager, session) = live_session(&mut harness, Options::empty());
+    let frame = captured_frame(&mut harness, &mut peer, &session);
+    let (id, _) = harness.last_pending();
+    // The client destroys the session and waits for the frame before it frees the buffer.
+    session.destroy();
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&frame), [Event::Failed(FailureReason::Stopped)]);
+    assert!(harness.state.capture.pending_frame(id).is_none());
+
+    // One being rendered is delivered.
+    let source = peer.output_source(&mut harness);
+    let session = peer.session(&manager, &source, Options::empty());
+    let frame = captured_frame(&mut harness, &mut peer, &session);
+    let (id, _) = harness.last_pending();
+    let in_flight = harness.state.capture.pending_frame(id).unwrap().frame;
+    harness.state.capture.frame_in_flight(in_flight);
+    session.destroy();
+    peer.sync(&mut harness);
+    assert!(peer.take(&frame).is_empty());
+    harness.state.capture.frame_ready(in_flight, &[], Duration::ZERO);
+    harness.display.flush_clients().unwrap();
+    peer.receive();
+    assert_eq!(peer.take(&frame).last(), Some(&Event::Ready));
+}
+
+#[test]
 fn stop_all_stops_every_image_session() {
     let mut harness = Harness::new();
     let (mut peer, manager, first) = live_session(&mut harness, Options::empty());

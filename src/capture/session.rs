@@ -12,7 +12,8 @@
 //!    │                    │                              │
 //!    └── stopped session, └── source gone, constraints   └── session stopped: failed(stopped)
 //!        buffer mismatch:     changed and the buffer no
-//!        failed at once       longer matches: failed
+//!        failed at once       longer matches, session
+//!                             stopped or destroyed: failed
 //! ```
 //!
 //! The renderer finds frames to draw with [`CaptureState::pending_frame`], marks one it submitted
@@ -23,6 +24,11 @@
 //! session goes and its next frame is urgent, drawn and reported whole even if the source never
 //! changes again. The damage the frame would have reported is carried to the session's next
 //! `ready` as well.
+//!
+//! A frame outlives its session: destroying a session does not affect its frames. One still being
+//! built fails with `stopped` when it is captured, one waiting for the renderer fails with
+//! `stopped` at once (the renderer finds pending frames only through their session), and one
+//! being rendered is delivered.
 //!
 //! A stopped session never captures again: it sent `stopped`, its unfinished frames failed with
 //! `stopped`, and every later capture on it fails the same way. Sessions stop when their source
@@ -482,12 +488,18 @@ impl CaptureState {
         self.sessions.insert(session.id, session);
     }
 
-    /// The client destroyed `session` (or disconnected). Its frames stay: they fail with
-    /// `stopped` when captured.
+    /// The client destroyed `session` (or disconnected). Its frames stay: one still being built
+    /// fails with `stopped` when it is captured, one waiting for the renderer fails with `stopped`
+    /// now (nothing would ever find it again), and one being rendered is delivered.
     pub(super) fn remove_session(&mut self, session: SessionId) {
-        if let Some(session) = self.sessions.remove(&session) {
-            if session.is_image() {
+        if let Some(removed) = self.sessions.remove(&session) {
+            if removed.is_image() {
                 self.sessions_changed = true;
+            }
+        }
+        for record in self.frames.values_mut() {
+            if record.session == session && record.state == FrameState::Pending {
+                record.fail(FailureReason::Stopped);
             }
         }
     }
