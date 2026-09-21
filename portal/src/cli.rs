@@ -42,6 +42,8 @@ Environment:
   SKARN_PORTAL_FORCE_SHM   1: never offer dma-bufs; streams go through shm memfds
   SKARN_PORTAL_TEST_FAIL_IMPORT
                            1: fail every dma-buf import (tests of the fallback to shm)
+  SKARN_PORTAL_AUTOPICK    CONNECTOR or first: ScreenCast shares that output without showing
+                           the picker (development builds only; release builds ignore it)
 
 Exit status: 0 Skarn closed the connection, a signal, or the bus name was lost; 1 a fatal
 error; 2 no session bus; 3 the bus name belongs to another running instance.

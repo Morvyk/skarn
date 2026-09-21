@@ -5,9 +5,10 @@
 //! commands and receives its events, both defined in [`api`]. The thread owns the connection
 //! Skarn handed down (taken from the environment before any thread existed), binds Skarn's
 //! globals, keeps the [`Model`] of its outputs and windows, speaks `skarn_portal_v1`
-//! (`skarn_portal.rs`), runs the captures ([`CaptureEngine`]) and publishes them as PipeWire
-//! streams ([`Casts`], for `StartCasts`), with the PipeWire loop inside its own, so that
-//! Wayland, PipeWire and their buffers meet on one thread without locks.
+//! (`skarn_portal.rs`, which also shows the pickers of `Pick`), runs the captures
+//! ([`CaptureEngine`]) and publishes them as PipeWire streams ([`Casts`], for `StartCasts`),
+//! with the PipeWire loop inside its own, so that Wayland, PipeWire and their buffers meet on
+//! one thread without locks.
 //!
 //! [`spawn`] returns once Skarn has answered the startup roundtrips: the capabilities are then
 //! known, which the D-Bus side must fix before it claims its name, and the first environment
@@ -50,7 +51,7 @@ use api::{
     Registration, RejectReason, ShortcutsDialogOutcome, SourceTypes,
 };
 use model::Model;
-use skarn_portal::SkarnPortal;
+use skarn_portal::{AutoPick, SkarnPortal};
 use wayland::Wayland;
 
 /// How the connection to Skarn ended, or why the media thread could not start.
@@ -236,6 +237,8 @@ impl MediaState {
     fn handle(&mut self, command: MediaCommand) {
         match command {
             MediaCommand::Ready => self.portal.ready(),
+            MediaCommand::Pick { id, req, reply } => self.pick(id, req, reply),
+            MediaCommand::CancelPick { id } => self.cancel_pick(id),
             MediaCommand::StartCasts {
                 session,
                 casts,
@@ -564,7 +567,9 @@ pub fn spawn(connection: Connection, end: MediaEnd) -> Result<MediaThread, Ended
             // Until the startup is reported, how it ended goes to `spawn`, then to the events.
             let mut started = Some(started);
             let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
-                let media = Media::connect(connection, events.clone())?;
+                let mut media = Media::connect(connection, events.clone())?;
+                // Only a development build honours it; a release build warns once.
+                media.state_mut().set_autopick(AutoPick::from_env());
                 if let Some(started) = started.take() {
                     let _ = started.send(Ok((media.capabilities(), media.state().portal.batches() > 0)));
                 }

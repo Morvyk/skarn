@@ -14,6 +14,10 @@
 //! client that keeps its damage wrong ends up with wrong pixels. The test can also answer frames
 //! itself, fail them, stop sessions and resize sources.
 //!
+//! Screencast pickers are answered as [`Skarn::picker_answer`] says: by default as Skarn
+//! without a picker answers them, `cancelled(unavailable)`; the requests that described them are
+//! logged.
+//!
 //! Buffers are shm buffers or dma-bufs imported through `zwp_linux_buffer_params_v1.create`,
 //! which the fake answers with `created`, or with `failed` while [`Skarn::fail_imports`] is set.
 //! The tests' dma-bufs are memfds from a stand-in GPU (`gpu.rs`), which the fake writes like shm
@@ -32,6 +36,7 @@ use calloop::channel::{self, Sender};
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, Mode, PostAction};
 use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::{self, Capability, SkarnPortalManagerV1};
+use skarn_protocols::portal::v1::server::skarn_screencast_picker_v1::{self, CancelReason, SkarnScreencastPickerV1};
 use wayland_protocols::ext::foreign_toplevel_list::v1::server::{
     ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
     ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1},
@@ -178,6 +183,10 @@ pub struct Skarn {
     pub withhold_constraints: bool,
     /// Answer dma-buf imports with `failed`.
     pub fail_imports: bool,
+    /// How screencast pickers are answered when shown.
+    pub picker_answer: PickerAnswer,
+    /// The pickers shown and not answered ([`PickerAnswer::Wait`]).
+    pickers: Vec<SkarnScreencastPickerV1>,
     log: Log,
 }
 
@@ -461,6 +470,8 @@ fn serve(setup: Setup, socket: UnixStream, log: Log, actions: channel::Channel<R
             answer_captures: true,
             withhold_constraints: false,
             fail_imports: false,
+            picker_answer: PickerAnswer::default(),
+            pickers: Vec::new(),
             log,
         },
         running: true,
@@ -1459,7 +1470,7 @@ impl Dispatch<SkarnPortalManagerV1, ()> for Skarn {
         request: skarn_portal_manager_v1::Request,
         _data: &(),
         _dh: &DisplayHandle,
-        _data_init: &mut DataInit<'_, Skarn>,
+        data_init: &mut DataInit<'_, Skarn>,
     ) {
         use skarn_portal_manager_v1::Request;
         match request {
@@ -1469,6 +1480,10 @@ impl Dispatch<SkarnPortalManagerV1, ()> for Skarn {
                     manager.post_error(skarn_portal_manager_v1::Error::AlreadyReady, "ready was sent twice");
                 }
                 state.log("ready".into());
+            }
+            Request::CreateScreencastPicker { id } => {
+                data_init.init(id, ());
+                state.log("create_screencast_picker".into());
             }
             Request::QueryToplevel { identifier } => {
                 let size = state
@@ -1483,6 +1498,143 @@ impl Dispatch<SkarnPortalManagerV1, ()> for Skarn {
             Request::Destroy => state.log("skarn_portal_manager_v1.destroy".into()),
             request => panic!("the fake Skarn does not implement {request:?}"),
         }
+    }
+}
+
+/*
+ * Screencast pickers
+ */
+
+/// One source the user of a fake picker shares.
+#[derive(Clone, Debug)]
+pub enum Picked {
+    /// An output, by name.
+    Output(String),
+    /// A window, by identifier, with its logical size.
+    Toplevel(String, (i32, i32)),
+    Workspace,
+}
+
+/// How the fake answers a screencast picker once it is shown.
+#[derive(Clone, Debug, Default)]
+pub enum PickerAnswer {
+    /// `cancelled(unavailable)`, as Skarn does before it has a picker.
+    #[default]
+    Unavailable,
+    /// Not at all: the picker stays up until the test answers it ([`Skarn::answer_pickers`])
+    /// or the portal destroys it.
+    Wait,
+    /// The user shares `sources` (the `selected_*` events in this order), then `done`.
+    Share {
+        sources: Vec<Picked>,
+        cursor_visible: bool,
+        remember: bool,
+    },
+    /// The picker is cancelled for `reason`.
+    Cancel(CancelReason),
+}
+
+impl PickerAnswer {
+    /// The user shares output `name` with the switches as they started.
+    pub fn output(name: &str) -> Self {
+        PickerAnswer::Share {
+            sources: vec![Picked::Output(name.into())],
+            cursor_visible: false,
+            remember: false,
+        }
+    }
+
+    /// Answers `picker` this way; returns false for [`PickerAnswer::Wait`], which does not.
+    fn send(&self, picker: &SkarnScreencastPickerV1) -> bool {
+        match self {
+            PickerAnswer::Unavailable => picker.cancelled(CancelReason::Unavailable),
+            PickerAnswer::Wait => return false,
+            PickerAnswer::Share {
+                sources,
+                cursor_visible,
+                remember,
+            } => {
+                for source in sources {
+                    match source {
+                        Picked::Output(name) => picker.selected_output(name.clone()),
+                        Picked::Toplevel(identifier, (width, height)) => {
+                            picker.selected_toplevel(identifier.clone(), *width, *height)
+                        }
+                        Picked::Workspace => picker.selected_workspace(),
+                    }
+                }
+                picker.done((*cursor_visible).into(), (*remember).into());
+            }
+            PickerAnswer::Cancel(reason) => picker.cancelled(*reason),
+        }
+        true
+    }
+}
+
+impl Skarn {
+    /// Answers the pickers that wait with `answer`.
+    pub fn answer_pickers(&mut self, answer: PickerAnswer) {
+        for picker in std::mem::take(&mut self.pickers) {
+            answer.send(&picker);
+        }
+    }
+
+    /// How many pickers wait for an answer.
+    pub fn waiting_pickers(&self) -> usize {
+        self.pickers.len()
+    }
+}
+
+/// An enum argument as the log names it.
+fn enum_name<T: std::fmt::Debug>(value: WEnum<T>) -> String {
+    match value {
+        WEnum::Value(value) => format!("{value:?}"),
+        WEnum::Unknown(raw) => format!("{raw:#x}"),
+    }
+}
+
+/// A picker logs its configuration and is answered when shown.
+impl Dispatch<SkarnScreencastPickerV1, ()> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        picker: &SkarnScreencastPickerV1,
+        request: skarn_screencast_picker_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        use skarn_screencast_picker_v1::Request;
+        let line = match request {
+            Request::SetApp { app_id, app_name } => format!("set_app {app_id:?} {app_name:?}"),
+            Request::SetParentWindow { parent_window } => format!("set_parent_window {parent_window:?}"),
+            Request::SetSourceTypes { types } => {
+                let bits = match types {
+                    WEnum::Value(types) => types.bits(),
+                    WEnum::Unknown(raw) => raw,
+                };
+                format!("set_source_types {bits}")
+            }
+            Request::SetMultiple { multiple } => format!("set_multiple {multiple}"),
+            Request::SetCursorVisible { visible } => format!("set_cursor_visible {visible}"),
+            Request::SetPersist { mode, remember } => format!("set_persist {} {remember}", enum_name(mode)),
+            Request::PreselectOutput { name } => format!("preselect_output {name}"),
+            Request::PreselectToplevel { identifier } => format!("preselect_toplevel {identifier}"),
+            Request::PreselectWorkspace => "preselect_workspace".into(),
+            Request::Show => {
+                if !state.picker_answer.send(picker) {
+                    state.pickers.push(picker.clone());
+                }
+                "show".into()
+            }
+            Request::Destroy => {
+                state.pickers.retain(|known| known != picker);
+                state.log("skarn_screencast_picker_v1.destroy".into());
+                return;
+            }
+            _ => return,
+        };
+        state.log(format!("picker {line}"));
     }
 }
 

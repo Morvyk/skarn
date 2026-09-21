@@ -61,3 +61,5 @@ wayland-protocols = { version = "0.32.13", features = ["client", "server", "stag
 # The stream tests' private PipeWire daemon dies with the test that started it, even when the
 # test process crashes, and `debug stream` gets its Ctrl-C.
 rustix = { version = "1", features = ["process"] }
+# examples/screencast.rs: an application's side of ScreenCast, through xdg-desktop-portal.
+ashpd = { version = "0.13", features = ["screencast"] }

@@ -14,18 +14,33 @@
 //! protocol error on a second one, so it goes out once at most, and never before a batch
 //! arrived.
 //!
-//! Pickers, dialogs, shortcut grabs, dialog clients and workspace sources, the rest of the
-//! manager, come with the features that need them.
+//! A ScreenCast Start asks the user through a screencast picker
+//! (`skarn_screencast_picker_v1`): the portal describes the choice (`set_*`, `preselect_*`),
+//! sends `show`, and Skarn answers once, with the sources the user chose (`selected_*`, then
+//! `done`) or with `cancelled`. A Skarn without the `picker` capability answers
+//! `cancelled(unavailable)`, which is no error. Without the manager there is nobody to ask, and
+//! the answer is unavailable at once. `SKARN_PORTAL_AUTOPICK`, a switch for development builds,
+//! skips the picker and shares an output as if the user had chosen it ([`AutoPick`]).
+//!
+//! Dialogs, shortcut grabs, dialog clients and workspace sources, the rest of the manager, come
+//! with the features that need them.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
 
 use skarn_protocols::portal::v1::client::skarn_portal_manager_v1::{self, Capability, SkarnPortalManagerV1};
+use skarn_protocols::portal::v1::client::skarn_screencast_picker_v1::{
+    self, CancelReason, SkarnScreencastPickerV1, SourceType,
+};
+use tokio::sync::oneshot;
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 
 use super::MediaState;
-use super::api::{Capabilities, MediaEvent};
-use super::model::OutputIdentity;
+use super::api::{
+    Capabilities, MediaEvent, OpId, PersistMode, PickOutcome, PickRequest, PickerCancel, PickerTypes, SourceRef,
+};
+use super::model::{Model, OutputIdentity};
 
 /// The manager's version: every interface of the protocol is version 1 and stays so.
 const VERSION: u32 = 1;
@@ -34,9 +49,75 @@ const VERSION: u32 = 1;
 /// connection).
 pub const MAX_STRING: usize = 4096;
 
+/// Skarn honours this many preselects of a picker and ignores the rest.
+const MAX_PRESELECTS: usize = 16;
+
+/// The development switch that shares an output without asking.
+pub const AUTOPICK_ENV: &str = "SKARN_PORTAL_AUTOPICK";
+
 /// What answers a [`query_toplevel`](MediaState::query_toplevel): the window's logical size, or
 /// `None` when Skarn knows no window of that identifier or cannot be asked.
 pub type ToplevelSizeReply = Box<dyn FnOnce(&mut MediaState, Option<(i32, i32)>)>;
+
+/// What `SKARN_PORTAL_AUTOPICK` shares instead of showing the picker: an output by its
+/// connector name (`DP-1`), or `first`, the output Skarn listed first.
+///
+/// Only builds with debug assertions (the dev profile) honour it. A variable forgotten in the
+/// session environment would otherwise let every application, Flatpak ones included, capture a
+/// monitor without the user's consent; a release build ignores it with a warning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoPick {
+    First,
+    Output(String),
+}
+
+impl AutoPick {
+    /// The switch as `value` sets it in a build with (`honoured`) or without debug assertions.
+    pub fn parse(value: Option<&str>, honoured: bool) -> Option<AutoPick> {
+        let value = value.map(str::trim).filter(|value| !value.is_empty())?;
+        if !honoured {
+            tracing::warn!("{AUTOPICK_ENV} is ignored: only development builds share an output without asking");
+            return None;
+        }
+        let autopick = match value {
+            "first" => AutoPick::First,
+            name => AutoPick::Output(name.to_owned()),
+        };
+        tracing::warn!("{AUTOPICK_ENV}: every Start shares {autopick} without asking (a development switch)");
+        Some(autopick)
+    }
+
+    /// The switch as the environment sets it, in this build.
+    pub fn from_env() -> Option<AutoPick> {
+        AutoPick::parse(std::env::var(AUTOPICK_ENV).ok().as_deref(), cfg!(debug_assertions))
+    }
+
+    /// The name of the output it shares among `model`'s, if there is one.
+    fn output(&self, model: &Model) -> Option<String> {
+        let output = match self {
+            AutoPick::First => model.outputs().next(),
+            AutoPick::Output(name) => model.output(name),
+        };
+        output.map(|output| output.info.name.clone())
+    }
+}
+
+impl fmt::Display for AutoPick {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AutoPick::First => f.write_str("the first output"),
+            AutoPick::Output(name) => write!(f, "output {name}"),
+        }
+    }
+}
+
+/// A picker Skarn shows, and where its answer goes.
+struct Picker {
+    picker: SkarnScreencastPickerV1,
+    /// What the user chose so far: `selected_*` come before `done`.
+    sources: Vec<(SourceRef, Option<(i32, i32)>)>,
+    reply: oneshot::Sender<PickOutcome>,
+}
 
 /// Where `ready` stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,10 +144,16 @@ pub struct SkarnPortal {
     /// The `query_toplevel` requests Skarn has not answered, in order: it answers each with one
     /// `toplevel_info`, in the order asked.
     queries: VecDeque<(String, ToplevelSizeReply)>,
+    /// The pickers Skarn has not answered, by the D-Bus side's number.
+    pickers: HashMap<OpId, Picker>,
+    /// `SKARN_PORTAL_AUTOPICK`.
+    autopick: Option<AutoPick>,
 }
 
-impl std::fmt::Debug for SkarnPortal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for SkarnPortal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut pickers: Vec<&OpId> = self.pickers.keys().collect();
+        pickers.sort_unstable();
         f.debug_struct("SkarnPortal")
             .field("manager", &self.manager)
             .field("capabilities", &self.capabilities)
@@ -74,6 +161,8 @@ impl std::fmt::Debug for SkarnPortal {
             .field("batches", &self.batches)
             .field("ready", &self.ready)
             .field("queries", &self.queries.len())
+            .field("pickers", &pickers)
+            .field("autopick", &self.autopick)
             .finish()
     }
 }
@@ -161,9 +250,132 @@ impl SkarnPortal {
         self.queries.push_back((identifier.to_owned(), reply));
         Ok(())
     }
+
+    /// Shows picker `id` as `req` describes it and keeps `reply` for its answer, or hands
+    /// `reply` back when no picker can be shown: without the manager, or when nothing may be
+    /// chosen. Strings Skarn would refuse, which would end the connection, are left out.
+    fn show_picker(
+        &mut self,
+        id: OpId,
+        req: &PickRequest,
+        qh: &QueueHandle<MediaState>,
+        reply: oneshot::Sender<PickOutcome>,
+    ) -> Result<(), oneshot::Sender<PickOutcome>> {
+        let Some(manager) = &self.manager else {
+            tracing::debug!("no skarn_portal_manager_v1: no picker to show");
+            return Err(reply);
+        };
+        // Skarn raises invalid_source_types for a picker without any.
+        let types = SourceType::from_bits_truncate(req.types.bits());
+        if types.is_empty() {
+            tracing::warn!("a picker without anything to choose from");
+            return Err(reply);
+        }
+        let fits = |what: &str, value: &str| {
+            let fits = value.len() <= MAX_STRING;
+            if !fits {
+                tracing::warn!("leaving the {what} of {} bytes out of the picker", value.len());
+            }
+            fits
+        };
+        let picker = manager.create_screencast_picker(qh, id);
+        if fits("app id", &req.app_id) && fits("app name", &req.app_name) {
+            picker.set_app(req.app_id.clone(), req.app_name.clone());
+        }
+        if !req.parent_window.is_empty() && fits("parent window", &req.parent_window) {
+            picker.set_parent_window(req.parent_window.clone());
+        }
+        picker.set_source_types(types);
+        picker.set_multiple(req.multiple.into());
+        picker.set_cursor_visible(req.cursor_default_visible.into());
+        let persist = match req.persist_mode {
+            PersistMode::None => skarn_screencast_picker_v1::PersistMode::None,
+            PersistMode::Transient => skarn_screencast_picker_v1::PersistMode::Transient,
+            PersistMode::Persistent => skarn_screencast_picker_v1::PersistMode::Persistent,
+        };
+        picker.set_persist(persist, req.remember_default.into());
+        for source in req.preselect.iter().take(MAX_PRESELECTS) {
+            match source {
+                SourceRef::Output { name } if fits("output name", name) => picker.preselect_output(name.clone()),
+                SourceRef::Toplevel { identifier } if fits("window identifier", identifier) => {
+                    picker.preselect_toplevel(identifier.clone())
+                }
+                SourceRef::Workspace => picker.preselect_workspace(),
+                _ => {}
+            }
+        }
+        picker.show();
+        tracing::debug!(picker = id, app_id = req.app_id, "asking Skarn for a screencast picker");
+        self.pickers.insert(
+            id,
+            Picker {
+                picker,
+                sources: Vec::new(),
+                reply,
+            },
+        );
+        Ok(())
+    }
+
+    /// Closes picker `id` without an answer: its request was closed.
+    fn close_picker(&mut self, id: OpId) {
+        if let Some(picker) = self.pickers.remove(&id) {
+            tracing::debug!(picker = id, "closing the screencast picker: its request was closed");
+            picker.picker.destroy();
+        }
+    }
 }
 
 impl MediaState {
+    /// Sets what `SKARN_PORTAL_AUTOPICK` shares instead of asking ([`AutoPick`]); `None` asks.
+    pub fn set_autopick(&mut self, autopick: Option<AutoPick>) {
+        self.portal.autopick = autopick;
+    }
+
+    /// Asks the user what to share as `req` describes it (`MediaCommand::Pick`), and answers
+    /// `reply` with how the picker ended: unavailable at once when there is no picker to show.
+    /// With `SKARN_PORTAL_AUTOPICK` set, the output it names is shared without asking, when
+    /// monitors may be shared and the output exists.
+    pub fn pick(&mut self, id: OpId, req: PickRequest, reply: oneshot::Sender<PickOutcome>) {
+        if let Some(outcome) = self.autopicked(&req) {
+            let _ = reply.send(outcome);
+            return;
+        }
+        let qh = self.capture().queue_handle().clone();
+        if let Err(reply) = self.portal.show_picker(id, &req, &qh, reply) {
+            // The D-Bus side may have given up waiting.
+            let _ = reply.send(PickOutcome::Unavailable);
+        }
+    }
+
+    /// Closes picker `id` without an answer (`MediaCommand::CancelPick`).
+    pub fn cancel_pick(&mut self, id: OpId) {
+        self.portal.close_picker(id);
+    }
+
+    /// What `SKARN_PORTAL_AUTOPICK` chooses for `req`, as the user would with the picker's
+    /// switches left as they start.
+    fn autopicked(&self, req: &PickRequest) -> Option<PickOutcome> {
+        let autopick = self.portal.autopick.as_ref()?;
+        if !req.types.contains(PickerTypes::MONITOR) {
+            tracing::warn!("{AUTOPICK_ENV}: the application does not share monitors; asking with the picker");
+            return None;
+        }
+        let Some(name) = autopick.output(&self.model) else {
+            tracing::warn!("{AUTOPICK_ENV}: there is no {autopick}; asking with the picker");
+            return None;
+        };
+        tracing::warn!(
+            app_id = req.app_id,
+            "{AUTOPICK_ENV}: sharing output {name} without asking (a development switch)"
+        );
+        Some(PickOutcome::Selected {
+            sources: vec![(SourceRef::Output { name }, None)],
+            cursor_visible: req.cursor_default_visible,
+            remember: req.remember_default && req.persist_mode != PersistMode::None,
+        })
+    }
+
     /// Asks Skarn for the current logical size of the window `identifier` (`query_toplevel`),
     /// which the size property of a window stream restored without the picker needs. `reply`
     /// runs when Skarn answers, or at once with `None` without the manager or for an identifier
@@ -236,5 +448,122 @@ impl Dispatch<SkarnPortalManagerV1, ()> for MediaState {
             }
             _ => {}
         }
+    }
+}
+
+/// The user data is the D-Bus side's number of the picker.
+impl Dispatch<SkarnScreencastPickerV1, OpId> for MediaState {
+    fn event(
+        state: &mut MediaState,
+        picker: &SkarnScreencastPickerV1,
+        event: skarn_screencast_picker_v1::Event,
+        id: &OpId,
+        _conn: &Connection,
+        _qh: &QueueHandle<MediaState>,
+    ) {
+        use skarn_screencast_picker_v1::Event;
+        let pickers = &mut state.portal.pickers;
+        // A picker closed meanwhile has nobody to answer.
+        let Some(pending) = pickers.get_mut(id) else {
+            return;
+        };
+        let outcome = match event {
+            Event::SelectedOutput { name } => {
+                pending.sources.push((SourceRef::Output { name }, None));
+                return;
+            }
+            Event::SelectedToplevel {
+                identifier,
+                width,
+                height,
+            } => {
+                let size = (width > 0 && height > 0).then_some((width, height));
+                pending.sources.push((SourceRef::Toplevel { identifier }, size));
+                return;
+            }
+            Event::SelectedWorkspace => {
+                pending.sources.push((SourceRef::Workspace, None));
+                return;
+            }
+            Event::Done {
+                cursor_visible,
+                remember,
+            } => {
+                let sources = std::mem::take(&mut pending.sources);
+                if sources.is_empty() {
+                    tracing::warn!(picker = id, "Skarn's picker was done without a source");
+                    PickOutcome::Unavailable
+                } else {
+                    tracing::info!(picker = id, "the user chose {sources:?}");
+                    PickOutcome::Selected {
+                        sources,
+                        cursor_visible: cursor_visible != 0,
+                        remember: remember != 0,
+                    }
+                }
+            }
+            Event::Cancelled { reason } => {
+                let outcome = match reason {
+                    WEnum::Value(CancelReason::Dismissed) => PickOutcome::Cancelled {
+                        reason: PickerCancel::Dismissed,
+                    },
+                    WEnum::Value(CancelReason::ParentClosed) => PickOutcome::Cancelled {
+                        reason: PickerCancel::ParentClosed,
+                    },
+                    WEnum::Value(CancelReason::Unavailable) => PickOutcome::Unavailable,
+                    // An unknown value counts as the enum's first, as the protocol has it.
+                    reason => {
+                        tracing::warn!(
+                            picker = id,
+                            "Skarn cancelled the picker for an unknown reason: {reason:?}"
+                        );
+                        PickOutcome::Cancelled {
+                            reason: PickerCancel::Dismissed,
+                        }
+                    }
+                };
+                tracing::debug!(picker = id, "the picker ended without a choice: {outcome:?}");
+                outcome
+            }
+            _ => return,
+        };
+        let Some(Picker { reply, .. }) = pickers.remove(id) else {
+            return;
+        };
+        // The object is inert after its answer.
+        picker.destroy();
+        // The D-Bus side may have given up waiting.
+        let _ = reply.send(outcome);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autopick_is_honoured_by_development_builds_only() {
+        let dp1 = Some(AutoPick::Output("DP-1".into()));
+        assert_eq!(AutoPick::parse(Some("DP-1"), true), dp1);
+        assert_eq!(AutoPick::parse(Some(" first "), true), Some(AutoPick::First));
+        assert_eq!(AutoPick::parse(Some(" "), true), None);
+        assert_eq!(AutoPick::parse(None, true), None);
+        // A release build ignores it.
+        assert_eq!(AutoPick::parse(Some("DP-1"), false), None);
+        assert_eq!(AutoPick::parse(Some("first"), false), None);
+    }
+
+    #[test]
+    fn autopick_finds_its_output() {
+        let mut model = Model::default();
+        for (global, name) in [(4, "HDMI-A-1"), (2, "DP-1")] {
+            model.add_output(global);
+            model.output_pending(global).unwrap().name = name.into();
+            model.output_done(global);
+        }
+        assert_eq!(AutoPick::First.output(&model).as_deref(), Some("HDMI-A-1"));
+        assert_eq!(AutoPick::Output("DP-1".into()).output(&model).as_deref(), Some("DP-1"));
+        assert_eq!(AutoPick::Output("DP-9".into()).output(&model), None);
+        assert_eq!(AutoPick::First.output(&Model::default()), None);
     }
 }
