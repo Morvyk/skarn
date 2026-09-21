@@ -21,10 +21,10 @@
 //! keeping the constraints of every capturing session in step with its source (which stops the
 //! sessions of a source that went away, a closed window's for instance), dropping what the
 //! renderer kept for sessions that ended, drawing the frames of window and workspace captures,
-//! and telling [`Skarn::on_capture_sessions_changed`] when the set of sessions changed; cursor
-//! sessions and thumbnails join it later. Event sites only mark what changed, so a burst of
-//! events costs one pass, and a pass with nothing to do (a clean list, no session capturing)
-//! returns at once.
+//! drawing the thumbnails whose source changed, and telling
+//! [`Skarn::on_capture_sessions_changed`] when the set of sessions changed; cursor sessions join
+//! it later. Event sites only mark what changed, so a burst of events costs one pass, and a pass
+//! with nothing to do (a clean list, no session capturing, no thumbnail due) returns at once.
 //!
 //! # Windows
 //!
@@ -42,6 +42,14 @@
 //! mirror of each output ([`views`]), so that every part of it shows exactly what one screen
 //! shows. Its sessions get new constraints whenever an output is added, removed, moved,
 //! rescaled or changes mode, and stop once there is no output at all.
+//!
+//! # Thumbnails
+//!
+//! The compositor's own dialogs show sources as live thumbnails: small, aspect-fitted images of
+//! an output, a window or the workspace, drawn at most [`views::MAX_THUMBNAIL_FPS`] times a
+//! second and only when their source changed, never showing Skarn's overlays
+//! ([`CaptureState::thumbnail_create`], [`views`]). They are no sessions: nothing about them is
+//! visible to clients, and the sharing indicator does not count them.
 //!
 //! # Rendering
 //!
@@ -97,6 +105,8 @@ use toplevels::{ToplevelId, ToplevelInfo, ToplevelTracker, ToplevelWindow};
 
 // What `skarn_portal_manager_v1.create_workspace_source` calls.
 pub use source::{init_source, CaptureSource};
+// What the compositor's dialogs show sources with.
+pub use views::{ThumbnailId, ThumbnailSpec, ThumbnailView};
 
 /// All screen capture state.
 #[derive(Debug)]
@@ -130,10 +140,13 @@ pub struct CaptureState {
     windows: HashMap<ToplevelId, CapturedWindow>,
     /// When the frames of window captures are drawn.
     schedule: render::WindowSchedule,
-    /// The mirrors of the outputs, while a session captures the workspace.
+    /// The mirrors of the outputs, while a session captures the workspace or a thumbnail of an
+    /// output or of the workspace is drawn from them.
     mirrors: views::Mirrors,
     /// When the frames of workspace captures are drawn.
     workspace: render::WorkspaceSchedule,
+    /// Live thumbnails of sources, for the compositor's dialogs.
+    thumbnails: views::Thumbnails,
 }
 
 /// What is kept for a window that sessions capture.
@@ -180,6 +193,7 @@ impl CaptureState {
             schedule: render::WindowSchedule::default(),
             mirrors: views::Mirrors::default(),
             workspace: render::WorkspaceSchedule::default(),
+            thumbnails: views::Thumbnails::default(),
         }
     }
 
@@ -230,13 +244,15 @@ impl CaptureState {
     /// with `stopped`) and what the renderer kept for them goes. A frame the GPU is still
     /// drawing for one of them finishes without being delivered. Its mirror goes too; the
     /// workspace's sessions get the constraints of the outputs that remain in the next capture
-    /// pass.
+    /// pass. Its thumbnails keep their last image, and say from the next pass on that their
+    /// source is gone.
     pub fn output_removed(&mut self, output: &Output) {
         for session in self.output_sessions(output) {
             self.stop_session(session);
             self.renders.remove(&session);
         }
         self.mirrors.remove(output);
+        self.thumbnails.output_removed(output);
     }
 
     /// The image sessions that capture `output`.
@@ -272,14 +288,14 @@ impl CaptureState {
     /// what its windows show without a commit: a popup or a surface was destroyed, an X11 menu
     /// was mapped, moved or unmapped (XWayland is the client of every X11 window). While sessions
     /// capture windows, the next capture pass looks at the pending frames of that client's
-    /// windows, and the probe decides whether they show anything new.
+    /// windows, and the probe decides whether they show anything new; the same goes for the
+    /// thumbnails of its windows.
     pub fn client_committed(&mut self, client: &ClientId) {
         self.schedule.client_committed(client);
+        self.thumbnails.client_committed(client);
     }
 
     /// Every listed toplevel, in the order they were listed (the picker sorts for itself).
-    // Read by the picker, which does not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn toplevels(&self) -> impl Iterator<Item = ToplevelInfo<'_>> + '_ {
         self.toplevels.iter()
     }
@@ -293,6 +309,28 @@ impl CaptureState {
     /// changed): the toplevel list is synced in the next capture pass.
     pub fn toplevels_changed(&mut self) {
         self.toplevels.mark_dirty();
+    }
+
+    /// Makes a live thumbnail of `spec.source` ([`views`]). Its first image is drawn by the
+    /// next capture pass, or, for an output or the workspace, by the first pass after the
+    /// outputs repainted; [`Skarn::on_capture_thumbnails_updated`] says when.
+    pub fn thumbnail_create(&mut self, spec: ThumbnailSpec) -> ThumbnailId {
+        self.thumbnails.create(spec)
+    }
+
+    /// Drops the thumbnail `id`: it is no longer drawn, and its images go.
+    pub fn thumbnail_destroy(&mut self, id: ThumbnailId) {
+        self.thumbnails.destroy(id);
+    }
+
+    /// The image of thumbnail `id`; `None` until it was first drawn.
+    pub fn thumbnail_view(&self, id: ThumbnailId) -> Option<ThumbnailView<'_>> {
+        self.thumbnails.view(id)
+    }
+
+    /// Every thumbnail, in the order they were made.
+    pub fn thumbnails(&self) -> impl Iterator<Item = ThumbnailId> + '_ {
+        self.thumbnails.ids()
     }
 
     /// The root surface of `window` committed. Marks the list dirty only when the commit may
@@ -329,6 +367,7 @@ impl Skarn {
         // After the constraints: a frame is drawn at the size its session has now.
         self.capture_windows();
         self.capture_workspace();
+        self.capture_thumbnails();
         protocol::report_session_changes(self);
     }
 
