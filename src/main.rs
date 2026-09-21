@@ -13,6 +13,7 @@ mod color;
 mod config;
 mod cursor;
 mod decor;
+mod hooks;
 mod input;
 mod layer;
 mod render;

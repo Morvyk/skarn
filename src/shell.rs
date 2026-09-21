@@ -912,10 +912,11 @@ impl Skarn {
         }
     }
 
-    /// Copies the window's title into its decoration state.
+    /// Copies the window's title into its decoration state, and has the toplevel list follow.
     pub fn refresh_window_title(&mut self, window: &Window) {
         let title = win::title(window);
         with_decoration(window, |deco| deco.title = title);
+        self.capture.toplevels_changed();
     }
 
     /// Re-places every window that is no longer on any output (after outputs changed).
@@ -1203,11 +1204,14 @@ impl XdgShellHandler for Skarn {
         if let Some(window) = self.window_for_surface(surface.wl_surface()) {
             with_decoration(&window, |deco| deco.icon_dirty = true);
             self.refresh_window_icon(&window);
+            self.capture.toplevels_changed();
             self.schedule_repaint_for_surface(surface.wl_surface());
         }
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        // Looked up before the window leaves `minimized`, so a minimized one is found too.
+        let window = self.window_for_surface(surface.wl_surface());
         self.minimized
             .retain(|minimized| minimized.window.wl_surface().as_deref() != Some(surface.wl_surface()));
         if self
@@ -1218,7 +1222,7 @@ impl XdgShellHandler for Skarn {
         {
             self.last_titlebar_click = None;
         }
-        if let Some(window) = self.window_for_surface(surface.wl_surface()) {
+        if let Some(window) = window {
             let had_focus = self
                 .seat
                 .get_keyboard()
@@ -1233,6 +1237,7 @@ impl XdgShellHandler for Skarn {
                 }
             }
             self.space.unmap_elem(&window);
+            self.on_window_closed(&window);
             if had_focus {
                 self.refocus_topmost(SERIAL_COUNTER.next_serial());
             }

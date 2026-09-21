@@ -3,8 +3,9 @@
 //! [`Skarn`] owns the Wayland display, the desktop [`Space`], the seat and every protocol
 //! state object. All Wayland protocol handlers that are not part of the xdg-shell live here
 //! (the shell handlers are in [`crate::shell`], client roles and `wp_security_context_v1` in
-//! [`crate::client`], input dispatch in [`crate::input`] and the KMS backend under
-//! [`crate::backend`]). The per-frame bookkeeping helpers (`pre_repaint`,
+//! [`crate::client`], the capture protocols under [`crate::capture`], input dispatch in
+//! [`crate::input`] and the KMS backend under [`crate::backend`]; notifications that cross
+//! subsystems go through [`crate::hooks`]). The per-frame bookkeeping helpers (`pre_repaint`,
 //! `post_repaint`, presentation feedback) that the backend calls around every render are also
 //! implemented here because they only touch Wayland state.
 
@@ -1002,6 +1003,8 @@ impl CompositorHandler for Skarn {
             if let Some(window) = self.window_for_surface(&root) {
                 window.on_commit();
                 if &root == surface {
+                    // A first buffer lists the window, a null buffer takes it off the list.
+                    self.capture.toplevel_committed(&window);
                     let buffer_offset = with_states(surface, |states| {
                         states
                             .cached_state

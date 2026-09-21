@@ -28,10 +28,14 @@
 //! [`ClientRole::Sandboxed`]. The manager global is only shown to regular clients and the
 //! portal: a sandboxed client must not be able to hand itself (or anyone) a fresh context, and
 //! dialog clients and XWayland have no use for one.
+//!
+//! The listening socket is whatever file descriptor the engine sent, and nothing checks what
+//! it is. A listener that fails is therefore closed on its own ([`GuardedListener`]) rather
+//! than allowed to take the compositor's event loop down with it.
 
-use std::{fmt, os::unix::net::UnixStream, sync::Arc};
+use std::{fmt, io, os::unix::net::UnixStream, sync::Arc};
 
-use smithay::reexports::calloop::ping::Ping;
+use smithay::reexports::calloop::{self, ping::Ping, EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
 use smithay::reexports::wayland_server::{
     backend::{ClientData, ClientId, DisconnectReason},
     Client,
@@ -211,7 +215,8 @@ impl SecurityContextHandler for Skarn {
             creator = ?context.creator_client_id,
             "security context created"
         );
-        let inserted = self.handle.insert_source(source, move |stream, _, state| {
+        let listener = GuardedListener::new(source, context.sandbox_engine.clone(), context.app_id.clone());
+        let inserted = self.handle.insert_source(listener, move |stream, _, state| {
             state.accept_client(stream, ClientRole::Sandboxed(context.clone()));
         });
         if let Err(err) = inserted {
@@ -220,6 +225,69 @@ impl SecurityContextHandler for Skarn {
     }
 }
 smithay::delegate_security_context!(Skarn);
+
+/// A security-context listener whose failures stay its own.
+///
+/// Smithay's [`SecurityContextListenerSource`] returns every `accept` error but `EWOULDBLOCK`
+/// from `process_events`, and calloop hands such an error out of `EventLoop::dispatch`, which
+/// ends Skarn's main loop. The listening socket comes from a client, though: a pipe or a
+/// connected socket passed as `listen_fd` fails its first `accept` (`ENOTSOCK`, `EINVAL`), and a
+/// real listener fails while Skarn is out of file descriptors. The error is logged instead and
+/// this one listener is removed, as a level-triggered socket that keeps failing would otherwise
+/// wake the loop forever. The sandbox loses that context and everything else carries on.
+pub(crate) struct GuardedListener<S> {
+    inner: S,
+    /// The context's names, for the warning.
+    sandbox_engine: Option<String>,
+    app_id: Option<String>,
+}
+
+impl<S> GuardedListener<S> {
+    /// Guards `inner`, the listener of the context `sandbox_engine` created for `app_id`.
+    pub(crate) fn new(inner: S, sandbox_engine: Option<String>, app_id: Option<String>) -> Self {
+        GuardedListener {
+            inner,
+            sandbox_engine,
+            app_id,
+        }
+    }
+}
+
+impl<S: EventSource<Error = io::Error>> EventSource for GuardedListener<S> {
+    type Event = S::Event;
+    type Metadata = S::Metadata;
+    type Ret = S::Ret;
+    type Error = io::Error;
+
+    fn process_events<F>(&mut self, readiness: Readiness, token: Token, callback: F) -> io::Result<PostAction>
+    where
+        F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+    {
+        match self.inner.process_events(readiness, token, callback) {
+            Ok(action) => Ok(action),
+            Err(err) => {
+                warn!(
+                    sandbox_engine = self.sandbox_engine.as_deref(),
+                    app_id = self.app_id.as_deref(),
+                    "security context socket failed, no longer listening on it: {err}"
+                );
+                Ok(PostAction::Remove)
+            }
+        }
+    }
+
+    fn register(&mut self, poll: &mut Poll, token_factory: &mut TokenFactory) -> calloop::Result<()> {
+        self.inner.register(poll, token_factory)
+    }
+
+    fn reregister(&mut self, poll: &mut Poll, token_factory: &mut TokenFactory) -> calloop::Result<()> {
+        self.inner.reregister(poll, token_factory)
+    }
+
+    fn unregister(&mut self, poll: &mut Poll) -> calloop::Result<()> {
+        self.inner.unregister(poll)
+    }
+}
 
 /// Client data that is not a [`ClientState`], standing in for XWayland's in tests.
 #[cfg(test)]
@@ -245,6 +313,9 @@ pub(crate) fn test_client<D: 'static>(
 
 #[cfg(test)]
 mod tests {
+    use std::{io::Write, os::fd::OwnedFd, os::unix::net::UnixListener, time::Duration};
+
+    use calloop::{generic::Generic, EventLoop, Interest, Mode};
     use smithay::reexports::wayland_server::Display;
 
     use super::*;
@@ -311,6 +382,60 @@ mod tests {
         assert!(matches!(state.role, ClientRole::Regular));
         assert!(state.disconnect.is_none());
         assert!(state.program.is_none());
+    }
+
+    /// Puts `listener` into `event_loop` the way a security context's listener goes into
+    /// Skarn's: guarded, accepting inside `process_events` and returning its error. The loop's
+    /// state counts the `accept` attempts.
+    fn listen(event_loop: &EventLoop<'static, u32>, listener: UnixListener) {
+        listener.set_nonblocking(true).unwrap();
+        let source = Generic::new(listener, Interest::READ, Mode::Level);
+        let guarded = GuardedListener::new(source, Some("org.flatpak".into()), Some("org.example.App".into()));
+        event_loop
+            .handle()
+            .insert_source(guarded, |_, listener, attempts| {
+                *attempts += 1;
+                listener.accept()?;
+                Ok(PostAction::Continue)
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_failing_security_context_listener_is_removed_without_stopping_the_loop() {
+        // What a client can pass as `listen_fd`: a connected socket with data waiting. It
+        // polls readable, and `accept` on it fails with EINVAL.
+        let (not_a_listener, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(b"x").unwrap();
+        let mut event_loop = EventLoop::<u32>::try_new().unwrap();
+        listen(&event_loop, UnixListener::from(OwnedFd::from(not_a_listener)));
+
+        let mut attempts = 0;
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut attempts)
+            .expect("the accept error stays inside the listener");
+        assert_eq!(attempts, 1);
+        // Level-triggered and still readable: had the listener stayed, it would fail again.
+        event_loop.dispatch(Some(Duration::ZERO), &mut attempts).unwrap();
+        assert_eq!(attempts, 1, "the failed listener was removed");
+    }
+
+    #[test]
+    fn a_working_security_context_listener_keeps_accepting() {
+        let dir = std::env::temp_dir().join(format!("skarn-test-listener-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("socket");
+        let _ = std::fs::remove_file(&path);
+        let mut event_loop = EventLoop::<u32>::try_new().unwrap();
+        listen(&event_loop, UnixListener::bind(&path).unwrap());
+
+        let mut attempts = 0;
+        for connection in 1..=2 {
+            let _client = UnixStream::connect(&path).unwrap();
+            event_loop.dispatch(Some(Duration::ZERO), &mut attempts).unwrap();
+            assert_eq!(attempts, connection);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
