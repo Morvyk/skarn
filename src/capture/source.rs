@@ -63,7 +63,7 @@ use super::{
     toplevels::ToplevelId,
     CaptureState,
 };
-use crate::{client::ClientState, state::Skarn};
+use crate::client::ClientState;
 
 /// Version of both source managers (the only one there is).
 const VERSION: u32 = 1;
@@ -87,8 +87,6 @@ pub enum CaptureSource {
 
 impl CaptureSource {
     /// What `source` shows; `None` for an object that is not one of Skarn's sources.
-    // Read by the capture sessions, which do not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_resource(source: &ExtImageCaptureSourceV1) -> Option<CaptureSource> {
         source.data::<CaptureSourceData>().map(|data| data.source.clone())
     }
@@ -315,6 +313,8 @@ impl<D: CaptureSourceDispatch> Dispatch<ExtImageCaptureSourceV1, CaptureSourceDa
 }
 
 /// Delegates the dispatch of the capture source managers and the sources to [`CaptureState`].
+/// Part of [`crate::delegate_capture!`], which a compositor state uses to delegate every capture
+/// global.
 #[macro_export]
 macro_rules! delegate_capture_sources {
     ($ty: ty) => {
@@ -335,8 +335,6 @@ macro_rules! delegate_capture_sources {
         ] => $crate::capture::CaptureState);
     };
 }
-
-crate::delegate_capture_sources!(Skarn);
 
 #[cfg(test)]
 mod tests {
