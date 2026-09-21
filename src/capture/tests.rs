@@ -11,12 +11,15 @@
 //! What is covered: the constraints batch and its order, every protocol error of the protocol,
 //! sessions that stop (at once, when their source goes away, when their client loses access,
 //! on request), buffers that do not match, who sees the manager, frames that complete (and the
-//! damage of one destroyed while it was rendered), the cursor session stub, and when the
-//! handler hears that the set of sessions changed.
+//! damage of one destroyed while it was rendered), the cursor session stub, when the handler
+//! hears that the set of sessions changed, and that the toplevel list keeps its clients however
+//! long a window's title is.
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     os::{fd::AsFd, unix::net::UnixStream},
+    rc::Rc,
     sync::Arc,
     time::Duration,
 };
@@ -59,7 +62,7 @@ use wayland_client::{
 use wayland_protocols::{
     ext::{
         foreign_toplevel_list::v1::client::{
-            ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+            ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
             ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1},
         },
         image_capture_source::v1::client::{
@@ -86,6 +89,7 @@ use super::{
     protocol::{self, CaptureHandler},
     session::{Constraints, DmabufConstraints, SessionId, SessionKind},
     source::{self as capture_source, CaptureSource},
+    toplevels::{Listing, ToplevelTracker, ToplevelWindow, MAX_TEXT},
     CaptureState,
 };
 use crate::{
@@ -110,7 +114,9 @@ struct TestState {
     dmabuf: DmabufState,
     seat_state: SeatState<TestState>,
     _seat: Seat<TestState>,
-    toplevels: ForeignToplevelListState,
+    /// The toplevel list, which the tests fill through [`ToplevelTracker::sync`] or directly
+    /// through its protocol state.
+    toplevels: ToplevelTracker<TestWindow, TestState>,
     /// The outputs the compositor shows; an output source of any other output is gone.
     shown: Vec<Output>,
     /// The listed windows by identifier, with the size they are captured at.
@@ -208,10 +214,45 @@ impl CompositorHandler for TestState {
 
 impl ForeignToplevelListHandler for TestState {
     fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
-        &mut self.toplevels
+        self.toplevels.list_state()
     }
 }
 smithay::delegate_foreign_toplevel_list!(TestState);
+
+/// A managed X11 window of the toplevel list: its title and app id can change while the list
+/// holds a clone.
+#[derive(Clone, Debug)]
+struct TestWindow(Rc<RefCell<(String, String)>>);
+
+impl TestWindow {
+    fn new(title: &str, app_id: &str) -> Self {
+        TestWindow(Rc::new(RefCell::new((title.into(), app_id.into()))))
+    }
+
+    fn set_title(&self, title: &str) {
+        self.0.borrow_mut().0 = title.into();
+    }
+}
+
+impl PartialEq for TestWindow {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl ToplevelWindow for TestWindow {
+    fn listing(&self) -> Listing {
+        Listing::X11 { override_redirect: false }
+    }
+
+    fn title(&self) -> String {
+        self.0.borrow().0.clone()
+    }
+
+    fn app_id(&self) -> String {
+        self.0.borrow().1.clone()
+    }
+}
 
 /// The display serving [`TestState`].
 struct Harness {
@@ -281,7 +322,7 @@ impl Harness {
             dmabuf,
             seat_state,
             _seat: seat,
-            toplevels: ForeignToplevelListState::new::<TestState>(&dh),
+            toplevels: ToplevelTracker::new(&dh),
             shown: vec![output.clone()],
             windows: HashMap::new(),
             render_device: DmabufConstraints::new(DEVICE, &render_formats).map(Arc::new),
@@ -362,6 +403,8 @@ struct Seen {
     globals: Vec<(u32, String, u32)>,
     syncs: usize,
     toplevels: Vec<ExtForeignToplevelHandleV1>,
+    /// Every title and app id the toplevel handles received.
+    toplevel_texts: Vec<(ObjectId, String, String)>,
     events: Vec<(ObjectId, Event)>,
 }
 
@@ -410,6 +453,24 @@ impl wayland_client::Dispatch<ExtForeignToplevelListV1, ()> for Seen {
     wayland_client::event_created_child!(Seen, ExtForeignToplevelListV1, [
         ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, ()),
     ]);
+}
+
+impl wayland_client::Dispatch<ExtForeignToplevelHandleV1, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        handle: &ExtForeignToplevelHandleV1,
+        event: ext_foreign_toplevel_handle_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        use ext_foreign_toplevel_handle_v1::Event as E;
+        match event {
+            E::Title { title } => seen.toplevel_texts.push((handle.id(), "title".into(), title)),
+            E::AppId { app_id } => seen.toplevel_texts.push((handle.id(), "app_id".into(), app_id)),
+            _ => {}
+        }
+    }
 }
 
 impl wayland_client::Dispatch<ExtImageCopyCaptureSessionV1, ()> for Seen {
@@ -488,7 +549,6 @@ wayland_client::delegate_noop!(Seen: ignore WlSeat);
 wayland_client::delegate_noop!(Seen: ignore WlPointer);
 wayland_client::delegate_noop!(Seen: ignore ZwpLinuxDmabufV1);
 wayland_client::delegate_noop!(Seen: ignore ZwpLinuxBufferParamsV1);
-wayland_client::delegate_noop!(Seen: ignore ExtForeignToplevelHandleV1);
 wayland_client::delegate_noop!(Seen: ExtOutputImageCaptureSourceManagerV1);
 wayland_client::delegate_noop!(Seen: ExtForeignToplevelImageCaptureSourceManagerV1);
 wayland_client::delegate_noop!(Seen: ExtImageCaptureSourceV1);
@@ -558,6 +618,24 @@ impl Peer {
             let _ = guard.read();
         }
         self.queue.dispatch_pending(&mut self.seen).unwrap();
+    }
+
+    /// Whether the compositor still serves this client: a client it disconnected is gone once
+    /// the display dispatched.
+    fn connected(&self, harness: &mut Harness) -> bool {
+        harness.dispatch();
+        let handle = harness.display.handle().backend_handle();
+        handle.get_client_data(self.client.id()).is_ok()
+    }
+
+    /// The texts (`title` or `app_id`) the toplevel handles received, in order.
+    fn toplevel_texts(&self, what: &str) -> Vec<&str> {
+        self.seen
+            .toplevel_texts
+            .iter()
+            .filter(|(_, kind, _)| kind == what)
+            .map(|(_, _, text)| text.as_str())
+            .collect()
     }
 
     /// Whether the registry announced the manager.
@@ -919,12 +997,12 @@ fn a_session_on_an_invalid_source_is_stopped_at_once() {
     let manager: ExtImageCopyCaptureManagerV1 = peer.bind(&mut harness, 1);
     let toplevel_manager: ExtForeignToplevelImageCaptureSourceManagerV1 = peer.bind(&mut harness, 1);
     let _list: ExtForeignToplevelListV1 = peer.bind(&mut harness, 1);
-    let handle = harness.state.toplevels.new_toplevel::<TestState>("Editor", "org.example.Editor");
+    let handle = harness.state.toplevels.list_state().new_toplevel::<TestState>("Editor", "org.example.Editor");
     peer.sync(&mut harness);
     let listed = peer.seen.toplevels.pop().expect("the list announced the window");
 
     // The window closed before the source was made: the source is invalid.
-    harness.state.toplevels.remove_toplevel(&handle);
+    harness.state.toplevels.list_state().remove_toplevel(&handle);
     peer.sync(&mut harness);
     let source = toplevel_manager.create_source(&listed, &peer.qh, ());
     let session = peer.session(&manager, &source, Options::empty());
@@ -941,7 +1019,7 @@ fn sessions_stop_when_their_source_goes_away() {
     // A window session, too.
     let toplevel_manager: ExtForeignToplevelImageCaptureSourceManagerV1 = peer.bind(&mut harness, 1);
     let _list: ExtForeignToplevelListV1 = peer.bind(&mut harness, 1);
-    let handle = harness.state.toplevels.new_toplevel::<TestState>("Editor", "org.example.Editor");
+    let handle = harness.state.toplevels.list_state().new_toplevel::<TestState>("Editor", "org.example.Editor");
     harness.state.windows.insert(handle.identifier(), (1280, 800).into());
     peer.sync(&mut harness);
     let listed = peer.seen.toplevels.pop().unwrap();
@@ -962,7 +1040,7 @@ fn sessions_stop_when_their_source_goes_away() {
 
     // The window closes.
     harness.state.windows.clear();
-    harness.state.toplevels.remove_toplevel(&handle);
+    harness.state.toplevels.list_state().remove_toplevel(&handle);
     harness.capture_pass();
     peer.receive();
     assert_eq!(peer.take(&window_session), [Event::Stopped]);
@@ -1351,4 +1429,54 @@ fn the_handler_hears_of_created_stopped_and_destroyed_sessions() {
     assert_eq!(harness.state.capture.active_sessions(), 0);
     assert_eq!(harness.state.capture.sessions().count(), 0);
     assert_eq!(harness.state.changes, 7, "one for each of its two sessions");
+}
+
+/*
+ * The toplevel list
+ */
+
+/// An event carries at most 4096 bytes; a title of 4084 is the first one past that. A list
+/// client the compositor sent a longer one to would be disconnected, and so would every client
+/// binding the list later, which gets every title again.
+#[test]
+fn long_titles_and_app_ids_disconnect_no_list_client() {
+    let mut harness = Harness::new();
+    let mut bound = harness.connect(ClientState::default());
+    let _list: ExtForeignToplevelListV1 = bound.bind(&mut harness, 1);
+    bound.sync(&mut harness);
+
+    // X11 windows, whose title and class have no such limit: one just past it, one far past it
+    // in three-byte characters (clipped where the last whole one ends).
+    let near = TestWindow::new(&"t".repeat(4084), &"c".repeat(4084));
+    let euros = format!("xy{}", "€".repeat(1666));
+    assert_eq!(euros.len(), 5000);
+    let far = TestWindow::new(&euros, &"c".repeat(5000));
+    harness.state.toplevels.sync([&near, &far]);
+    bound.sync(&mut harness);
+    assert!(bound.connected(&mut harness), "the bound client stays connected");
+    assert_eq!(bound.seen.toplevels.len(), 2);
+    let lengths = |peer: &Peer, what| peer.toplevel_texts(what).iter().map(|text| text.len()).collect::<Vec<_>>();
+    assert_eq!(lengths(&bound, "title"), [MAX_TEXT, 1022]);
+    assert_eq!(lengths(&bound, "app_id"), [MAX_TEXT, MAX_TEXT]);
+    assert!(euros.starts_with(bound.toplevel_texts("title")[1]));
+
+    // A window retitled past the limit.
+    bound.seen.toplevel_texts.clear();
+    let retitled = "r".repeat(4084);
+    near.set_title(&retitled);
+    harness.state.toplevels.sync([&near, &far]);
+    bound.sync(&mut harness);
+    assert!(bound.connected(&mut harness));
+    assert_eq!(bound.toplevel_texts("title"), [&retitled[..MAX_TEXT]]);
+
+    // A client that binds later gets every title and app id again.
+    let mut later = harness.connect(ClientState::default());
+    let _list: ExtForeignToplevelListV1 = later.bind(&mut harness, 1);
+    later.sync(&mut harness);
+    assert!(later.connected(&mut harness), "the later client stays connected");
+    assert_eq!(later.seen.toplevels.len(), 2);
+    assert_eq!(lengths(&later, "title"), [MAX_TEXT, 1022]);
+    assert_eq!(lengths(&later, "app_id"), [MAX_TEXT, MAX_TEXT]);
+    bound.sync(&mut harness);
+    assert!(bound.connected(&mut harness));
 }

@@ -57,6 +57,14 @@ use crate::{config::cursor_env, state::Skarn, window};
 /// How often XWayland is restarted after it exits before Skarn gives up on X11.
 const MAX_XWAYLAND_RESTARTS: u32 = 8;
 
+/// The longest mime type of an X11 selection offered to Wayland clients, in bytes. Smithay takes
+/// every target atom whose name has a `/` in it as a mime type, and an X11 atom name can be
+/// 65535 bytes long. A `wl_data_offer.offer` event longer than wayland-backend's 4096-byte
+/// message buffer is not refused: it disconnects the client it was for, which would be every
+/// Wayland client that takes the keyboard focus while that selection stands. Real mime types are
+/// far shorter.
+const MAX_MIME_TYPE: usize = 1024;
+
 /// The reference DPI of an unscaled X11 screen.
 pub const BASE_DPI: f64 = 96.0;
 
@@ -632,6 +640,7 @@ impl XwmHandler for Skarn {
     fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
         // An X client took the selection: offer it to the Wayland clients.
         if selection == SelectionTarget::Clipboard {
+            let mime_types = offerable_mime_types(mime_types);
             set_data_device_selection(&self.display_handle, &self.seat, mime_types, ());
         }
     }
@@ -697,6 +706,20 @@ impl XWaylandShellHandler for Skarn {
 }
 smithay::delegate_xwayland_shell!(Skarn);
 
+/// The mime types of an X11 selection that can be offered to Wayland clients: those no longer
+/// than [`MAX_MIME_TYPE`]. A longer one is dropped rather than cut, which would offer a type
+/// the X client does not have.
+fn offerable_mime_types(mut mime_types: Vec<String>) -> Vec<String> {
+    mime_types.retain(|mime_type| {
+        let fits = mime_type.len() <= MAX_MIME_TYPE;
+        if !fits {
+            debug!(bytes = mime_type.len(), "an X11 selection target too long for a mime type is not offered");
+        }
+        fits
+    });
+    mime_types
+}
+
 /// Bridges a Wayland client's selection to the X clients.
 pub fn wayland_selection_changed(state: &mut Skarn, ty: SelectionTarget, source: Option<SelectionSource>) {
     let Some(wm) = state.xwayland.as_mut().and_then(|x| x.wm.as_mut()) else {
@@ -728,6 +751,19 @@ pub fn wayland_selection_requested(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlong_x11_mime_types_are_not_offered() {
+        let long = format!("text/{}", "x".repeat(5000));
+        let offered = offerable_mime_types(vec![
+            "text/plain;charset=utf-8".into(),
+            long,
+            format!("image/{}", "y".repeat(MAX_MIME_TYPE - 6)),
+        ]);
+        assert_eq!(offered.len(), 2);
+        assert_eq!(offered[0], "text/plain;charset=utf-8");
+        assert_eq!(offered[1].len(), MAX_MIME_TYPE, "one that fits exactly is kept");
+    }
 
     #[test]
     fn dpi_follows_the_scale() {

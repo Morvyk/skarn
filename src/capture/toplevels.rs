@@ -26,6 +26,16 @@
 //! sent followed by one `done`, and windows that are no longer listed, for whatever reason, are
 //! closed (`closed`, after which their handles are inert). A burst of changes costs one sync.
 //!
+//! # Titles and app ids
+//!
+//! The list sends titles and app ids clipped to [`MAX_TEXT`] bytes ([`clip`]). An event that does
+//! not fit wayland-backend's 4096-byte message buffer is not refused: the client it was for is
+//! disconnected, and Smithay sends a handle's title and app id again to every client that binds
+//! the list later, so one long title would cut off every list client (taskbars, the portal) for
+//! as long as the window exists. A Wayland client cannot set a title that long (its request has
+//! the same limit), but an X11 window's title and class come from properties Smithay reads up
+//! to 8 KiB, which can decode to three times as many bytes of UTF-8.
+//!
 //! # Identifiers
 //!
 //! Smithay picks 32 random alphanumerics for every new handle, so identifiers differ on every run
@@ -33,7 +43,7 @@
 //! `skarn_portal_v1`, capture sources) and nothing else; restoring a window source after a
 //! restart is the portal's job, matching the app id and title it reads from this list.
 
-use std::sync::Arc;
+use std::{fmt, marker::PhantomData, sync::Arc};
 
 use smithay::{
     backend::renderer::utils::with_renderer_surface_state,
@@ -49,6 +59,23 @@ use crate::{state::Skarn, window as win};
 
 /// The identifier of a listed toplevel (`ext_foreign_toplevel_handle_v1.identifier`).
 pub type ToplevelId = Arc<str>;
+
+/// The longest title or app id the list sends, in bytes: far more than any window list shows,
+/// and far below the 4083 bytes that still fit an event.
+pub const MAX_TEXT: usize = 1024;
+
+/// `text` cut to at most [`MAX_TEXT`] bytes, at the end of a character. The same text is always
+/// cut the same way, so a clipped title that does not change is not sent again.
+pub fn clip(mut text: String) -> String {
+    if text.len() > MAX_TEXT {
+        let mut end = MAX_TEXT;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
 
 /// A listed toplevel, as the picker and the portal see it.
 // Read by the portal protocol's `query_toplevel` and the picker, which do not exist yet.
@@ -171,27 +198,44 @@ impl<W> Tracked<W> {
     }
 }
 
-/// The ext-foreign-toplevel-list-v1 global and a handle for every listed window.
-#[derive(Debug)]
-pub struct ToplevelTracker<W = Window> {
+/// The ext-foreign-toplevel-list-v1 global and a handle for every listed window. `D` is the
+/// compositor state its objects are dispatched to: Skarn, or a test's.
+pub struct ToplevelTracker<W = Window, D = Skarn> {
     list: ForeignToplevelListState,
     /// The listed windows, in the order they were listed.
     toplevels: Vec<Tracked<W>>,
     /// Something may have changed since the last [`ToplevelTracker::sync`].
     dirty: bool,
+    _state: PhantomData<fn() -> D>,
 }
 
-impl<W: ToplevelWindow> ToplevelTracker<W> {
+impl<W: fmt::Debug, D> fmt::Debug for ToplevelTracker<W, D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToplevelTracker")
+            .field("list", &self.list)
+            .field("toplevels", &self.toplevels)
+            .field("dirty", &self.dirty)
+            .finish()
+    }
+}
+
+impl<W: ToplevelWindow, D: ForeignToplevelListHandler> ToplevelTracker<W, D> {
     /// Creates the global, visible to the clients [`may_list_toplevels`] allows: regular
     /// clients, the portal and its dialogs, but neither sandboxed clients nor XWayland.
     pub fn new(dh: &DisplayHandle) -> Self {
         ToplevelTracker {
-            list: ForeignToplevelListState::new_with_filter::<Skarn>(dh, |client| {
+            list: ForeignToplevelListState::new_with_filter::<D>(dh, |client| {
                 may_list_toplevels(client_class(client))
             }),
             toplevels: Vec::new(),
             dirty: false,
+            _state: PhantomData,
         }
+    }
+
+    /// The protocol state, for [`ForeignToplevelListHandler`].
+    pub fn list_state(&mut self) -> &mut ForeignToplevelListState {
+        &mut self.list
     }
 
     /// Asks for a [`ToplevelTracker::sync`] in the next capture pass.
@@ -235,11 +279,11 @@ impl<W: ToplevelWindow> ToplevelTracker<W> {
         });
 
         for window in listed {
-            let (title, app_id) = (window.title(), window.app_id());
+            let (title, app_id) = (clip(window.title()), clip(window.app_id()));
             match self.toplevels.iter_mut().find(|tracked| tracked.window == *window) {
                 Some(tracked) => tracked.update(title, app_id),
                 None => {
-                    let handle = self.list.new_toplevel::<Skarn>(title.as_str(), app_id.as_str());
+                    let handle = self.list.new_toplevel::<D>(title.as_str(), app_id.as_str());
                     let identifier: ToplevelId = handle.identifier().into();
                     debug!(identifier = &*identifier, title, app_id, "toplevel listed");
                     self.toplevels.push(Tracked {
@@ -270,7 +314,7 @@ impl<W: ToplevelWindow> ToplevelTracker<W> {
 
 impl ForeignToplevelListHandler for Skarn {
     fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
-        &mut self.capture.toplevels.list
+        self.capture.toplevels.list_state()
     }
 }
 smithay::delegate_foreign_toplevel_list!(Skarn);
@@ -497,6 +541,41 @@ mod tests {
         unique.sort();
         unique.dedup();
         assert_eq!(unique.len(), identifiers.len());
+    }
+
+    #[test]
+    fn long_texts_are_clipped_at_the_end_of_a_character() {
+        assert_eq!(clip("xterm".into()), "xterm");
+        assert_eq!(clip("a".repeat(MAX_TEXT)).len(), MAX_TEXT, "a text that fits is kept whole");
+        assert_eq!(clip("a".repeat(5000)), "a".repeat(MAX_TEXT));
+        // Three-byte characters from the third byte on: 1024 is inside one, 1022 ends one.
+        let euros = format!("xy{}", "€".repeat(1666));
+        assert_eq!(euros.len(), 5000);
+        let clipped = clip(euros.clone());
+        assert_eq!(clipped.len(), 1022);
+        assert!(euros.starts_with(&clipped));
+        assert_eq!(clip(clipped.clone()), clipped, "clipping is idempotent");
+    }
+
+    #[test]
+    fn the_list_sends_clipped_titles_and_app_ids() {
+        let display = Display::<Skarn>::new().unwrap();
+        let mut tracker = tracker(&display);
+        let window = Model::new(Listing::X11 { override_redirect: false }, &"t".repeat(5000), &"c".repeat(4084));
+        tracker.sync([&window]);
+        let listed = handle(&tracker, &window);
+        assert_eq!((listed.title().len(), listed.app_id().len()), (MAX_TEXT, MAX_TEXT));
+        let info = tracker.iter().next().unwrap();
+        assert_eq!((info.title.len(), info.app_id.len()), (MAX_TEXT, MAX_TEXT), "what the picker sees");
+
+        // A change past the limit is no change.
+        window.set(|state| state.title.push_str("more"));
+        tracker.sync([&window]);
+        assert_eq!(listed.title(), "t".repeat(MAX_TEXT));
+        // A change within it is.
+        window.set(|state| state.title = "short".into());
+        tracker.sync([&window]);
+        assert_eq!(listed.title(), "short");
     }
 
     #[test]
