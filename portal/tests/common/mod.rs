@@ -1,5 +1,5 @@
 //! The test harness: a private D-Bus daemon, a fake media thread, the D-Bus side run in the
-//! test's runtime, and the portal binary started as Skarn starts it.
+//! test's runtime, a fake Skarn (`skarn.rs`), and the portal binary started as Skarn starts it.
 //!
 //! No test touches the user's session bus or compositor: every bus is a `dbus-daemon` of the
 //! test's own, configured without service directories so that nothing can be activated on it,
@@ -7,9 +7,9 @@
 
 #![allow(dead_code)]
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::OwnedFd;
-use std::os::unix::net::UnixStream;
+pub mod skarn;
+
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -357,60 +357,9 @@ pub fn portal(dirs: &Dirs) -> Command {
     command
 }
 
-/// Skarn's end of the portal's Wayland connection. The portal's end goes in as its stdin, named
-/// by `WAYLAND_SOCKET=0`, so that the test need not clear close-on-exec on a descriptor of its
-/// own.
-pub struct FakeSkarn {
-    pub socket: UnixStream,
-}
-
-impl FakeSkarn {
-    /// The pair: Skarn's end, and the portal's end to pass as its stdin.
-    pub fn new() -> (FakeSkarn, OwnedFd) {
-        let (skarn, portal_end) = UnixStream::pair().unwrap();
-        skarn.set_read_timeout(Some(PATIENCE)).unwrap();
-        (FakeSkarn { socket: skarn }, OwnedFd::from(portal_end))
-    }
-
-    /// Answers the `wl_display.sync` the portal sends once it runs, as Skarn would. Fails when
-    /// the portal sends nothing (it exited).
-    pub fn answer_sync(&mut self) -> std::io::Result<()> {
-        let (object, opcode, args) = read_request(&mut self.socket)?;
-        assert_eq!((object, opcode, args.len()), (1, 0, 1), "expected wl_display.sync");
-        // wl_callback.done, then wl_display.delete_id.
-        let callback = args[0];
-        write_event(&mut self.socket, callback, 0, &[1]);
-        write_event(&mut self.socket, 1, 1, &[callback]);
-        Ok(())
-    }
-}
-
-/// Reads one request from the compositor's end of a Wayland socket: (object, opcode,
-/// arguments as words).
-pub fn read_request(socket: &mut UnixStream) -> std::io::Result<(u32, u16, Vec<u32>)> {
-    let mut header = [0u8; 8];
-    socket.read_exact(&mut header)?;
-    let object = u32::from_ne_bytes(header[..4].try_into().unwrap());
-    let word = u32::from_ne_bytes(header[4..].try_into().unwrap());
-    let (size, opcode) = ((word >> 16) as usize, (word & 0xffff) as u16);
-    let mut args = vec![0u8; size.saturating_sub(8)];
-    socket.read_exact(&mut args)?;
-    let args = args
-        .chunks(4)
-        .map(|word| u32::from_ne_bytes(word.try_into().unwrap()))
-        .collect();
-    Ok((object, opcode, args))
-}
-
-/// Writes one event: `object`'s event `opcode` with `args`.
-pub fn write_event(socket: &mut UnixStream, object: u32, opcode: u16, args: &[u32]) {
-    let size = 8 + 4 * args.len() as u32;
-    let mut message = Vec::new();
-    for word in [object, (size << 16) | u32::from(opcode)].iter().chain(args) {
-        message.extend_from_slice(&word.to_ne_bytes());
-    }
-    socket.write_all(&message).unwrap();
-}
+/// Skarn for the portal binary: its end of the socket goes in as the portal's stdin, named by
+/// `WAYLAND_SOCKET=0`, so that the test need not clear close-on-exec on a descriptor of its own.
+pub use skarn::FakeSkarn;
 
 /// Waits up to [`PATIENCE`] for `child` to exit, killing it otherwise.
 pub async fn wait_exit(child: &mut Child) -> ExitStatus {

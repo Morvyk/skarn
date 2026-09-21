@@ -7,17 +7,20 @@
 //!
 //! Startup runs in a fixed order: the command line, then the Wayland connection (taken from the
 //! environment before any thread exists, see [`connect`]), then logging, then the work: the
-//! D-Bus side on this thread's runtime, the Wayland connection on a thread of its own.
+//! media thread with the Wayland connection, and once Skarn has answered it, the D-Bus side on
+//! this thread's runtime.
 
 use std::env::VarError;
-use std::io::ErrorKind;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use tokio::signal::unix::{SignalKind, signal};
-use wayland_client::backend::WaylandError;
-use wayland_client::{ConnectError, Connection, DispatchError};
-use xdg_desktop_portal_skarn::media::api::{self, EventSender, MediaEnd, MediaEvent};
+use wayland_client::{ConnectError, Connection};
+use xdg_desktop_portal_skarn::media::{self, Ended, Media, api};
 use xdg_desktop_portal_skarn::{Exit, cli, dbus, logging, paths};
+
+/// How long the exit waits for the media thread to let go of its streams and objects.
+const MEDIA_PATIENCE: Duration = Duration::from_secs(1);
 
 /// The number of threads of this process (`Threads:` in `/proc/self/status`).
 fn thread_count() -> Option<usize> {
@@ -69,50 +72,6 @@ fn connect(needs_skarn: bool) -> Result<(Connection, &'static str), String> {
     }
 }
 
-/// What the end of the Wayland connection with `err` means: Skarn closed it (it exited, or
-/// dropped the portal), or it failed (a protocol error Skarn raised, a broken socket).
-fn wayland_ended(err: WaylandError) -> MediaEvent {
-    match err {
-        WaylandError::Io(err) if matches!(err.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {
-            MediaEvent::Disconnected
-        }
-        err => MediaEvent::Fatal(format!("the Wayland connection failed: {err}")),
-    }
-}
-
-/// Stands in for the media thread, which does not exist yet: holds the Wayland connection on a
-/// thread of its own and reports its end to the D-Bus side.
-///
-/// It does not read the commands. The D-Bus side sends none yet that waits for an answer, only
-/// `Ready`, which needs the portal protocol bound first, and `Shutdown`, after which the process
-/// exits anyway.
-fn hold_connection(connection: Connection, media: MediaEnd) -> std::io::Result<()> {
-    let MediaEnd { commands, events } = media;
-    std::thread::Builder::new()
-        .name("wayland".into())
-        .spawn(move || {
-            let _commands = commands;
-            report_end(&connection, &events);
-        })
-        .map(drop)
-}
-
-/// Waits until the Wayland connection ends and sends what that means to `events`. Nothing is
-/// bound, so nothing arrives: the read returns when the socket closes, or with the error Skarn
-/// raised.
-fn report_end(connection: &Connection, events: &EventSender) {
-    let mut queue = connection.new_event_queue::<()>();
-    let event = loop {
-        match queue.blocking_dispatch(&mut ()) {
-            Ok(_) => {}
-            Err(DispatchError::Backend(err)) => break wayland_ended(err),
-            Err(err) => break MediaEvent::Fatal(format!("the Wayland connection failed: {err}")),
-        }
-    };
-    // The D-Bus side may have ended first.
-    let _ = events.send(event);
-}
-
 /// Resolves on SIGTERM or SIGINT. The handlers are installed when this is called, so that a
 /// signal that arrives while the portal starts is not lost. Must run on the runtime.
 fn terminated() -> std::io::Result<impl Future<Output = ()>> {
@@ -126,31 +85,35 @@ fn terminated() -> std::io::Result<impl Future<Output = ()>> {
     })
 }
 
-/// The normal run: once Skarn has answered, the D-Bus side serves on this thread's runtime until
-/// Skarn closes the connection, a signal arrives or the bus name is lost.
+/// Ends the portal the way the end of the connection during the startup means: 0 when Skarn
+/// closed it, 1 when it failed.
+fn exit_after(ended: Ended) -> Exit {
+    match ended {
+        Ended::Disconnected => {
+            tracing::info!("{ended}");
+            Exit::Normal
+        }
+        Ended::Failed(reason) => {
+            tracing::error!("{reason}");
+            Exit::Fatal
+        }
+    }
+}
+
+/// The normal run: the media thread binds Skarn's globals, and once Skarn has answered, the
+/// D-Bus side serves on this thread's runtime until Skarn closes the connection, a signal
+/// arrives or the bus name is lost.
 fn serve(connection: Connection, via: &str, options: cli::ServeOptions) -> Exit {
     if via != "WAYLAND_SOCKET" {
         tracing::warn!("--dev: connected through {via} as an ordinary client, without the portal's privileges");
     }
-    if let Err(err) = connection.roundtrip() {
-        return match wayland_ended(err) {
-            MediaEvent::Fatal(err) => {
-                tracing::error!("{err}");
-                Exit::Fatal
-            }
-            _ => {
-                tracing::info!("Skarn closed the Wayland connection");
-                Exit::Normal
-            }
-        };
-    }
-    tracing::debug!("Skarn answered");
-
     let (media, events, media_end) = api::channels();
-    if let Err(err) = hold_connection(connection, media_end) {
-        tracing::error!("cannot start the Wayland thread: {err}");
-        return Exit::Fatal;
-    }
+    let media_thread = match media::spawn(connection, media_end) {
+        Ok(thread) => thread,
+        Err(err) => return exit_after(err),
+    };
+    tracing::debug!("Skarn answered: {:?}", media_thread.capabilities);
+
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(err) => {
@@ -160,11 +123,10 @@ fn serve(connection: Connection, via: &str, options: cli::ServeOptions) -> Exit 
     };
     let config = dbus::Config {
         allow_any_sender: options.allow_any_sender,
-        // Without the portal protocol bound, the compositor offers nothing yet.
-        capabilities: Default::default(),
+        capabilities: media_thread.capabilities,
         runtime_dir: paths::runtime_dir(),
     };
-    runtime.block_on(async move {
+    let exit = runtime.block_on(async move {
         let stop = match terminated() {
             Ok(stop) => stop,
             Err(err) => {
@@ -180,7 +142,31 @@ fn serve(connection: Connection, via: &str, options: cli::ServeOptions) -> Exit 
             }
         };
         dbus::dbus_main(bus, media, events, config, stop).await
-    })
+    });
+    // The D-Bus side told the media thread to shut down on its way out, or the thread ended
+    // first; dropping the runtime drops the last command senders in any case.
+    drop(runtime);
+    if !media_thread.join(MEDIA_PATIENCE) {
+        tracing::warn!("the media thread did not stop within {MEDIA_PATIENCE:?}");
+    }
+    exit
+}
+
+/// `debug model`: what the media thread sees of Skarn, printed after the startup roundtrips.
+/// It runs on this thread; no media thread, loop or D-Bus is involved.
+fn debug_model(connection: Connection) -> Exit {
+    // The environment batch goes nowhere: nobody applies it here.
+    let (_media, _unread, media_end) = api::channels();
+    match Media::connect(connection, media_end.events) {
+        Ok(media) => {
+            print!("{}", media.state());
+            Exit::Normal
+        }
+        Err(err) => {
+            tracing::error!("debug model: {err}");
+            Exit::Fatal
+        }
+    }
 }
 
 /// Everything after the command line: connect, start logging, work.
@@ -217,8 +203,9 @@ fn run(command: cli::Command) -> Exit {
     // flushed after the last record.
     match command {
         cli::Command::Serve(options) => serve(connection, via, options),
+        cli::Command::Debug(cli::DebugTool::Model) => debug_model(connection),
         cli::Command::Debug(tool) => {
-            // The debug tools drive the media thread, which does not exist yet.
+            // The capture engine and the streams these tools drive do not exist yet.
             tracing::error!("debug {} is not available in this version", tool.name());
             Exit::Fatal
         }
@@ -252,20 +239,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wayland_eof_is_a_normal_exit() {
-        let eof = |kind: ErrorKind| WaylandError::Io(std::io::Error::from(kind));
-        assert!(matches!(
-            wayland_ended(eof(ErrorKind::BrokenPipe)),
-            MediaEvent::Disconnected
-        ));
-        assert!(matches!(
-            wayland_ended(eof(ErrorKind::ConnectionReset)),
-            MediaEvent::Disconnected
-        ));
-        assert!(matches!(
-            wayland_ended(eof(ErrorKind::PermissionDenied)),
-            MediaEvent::Fatal(_)
-        ));
+    fn a_closed_connection_is_a_normal_exit() {
+        assert_eq!(exit_after(Ended::Disconnected), Exit::Normal);
+        assert_eq!(exit_after(Ended::Failed("protocol error".into())), Exit::Fatal);
     }
 
     #[test]
