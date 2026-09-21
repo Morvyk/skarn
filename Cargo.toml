@@ -44,6 +44,15 @@ skarn-protocols = { path = "protocols", features = ["server"] }
 [dev-dependencies]
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+# examples/capture-probe.rs allocates its dma-bufs with GBM, as the portal does. The version
+# Smithay uses, so one crate instance.
+gbm = { version = "0.18", default-features = false }
+
+# A capture client for trying the capture protocols against a running Skarn. Its pure helpers
+# have unit tests, which `cargo test` runs like any other.
+[[example]]
+name = "capture-probe"
+test = true
 
 # The root package is a member implicitly. There are no default members: a plain `cargo build`
 # builds Skarn alone, `cargo build --workspace` everything side by side in target/<profile>/.
