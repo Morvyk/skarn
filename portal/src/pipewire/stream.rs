@@ -44,7 +44,8 @@
 //! browser importing a large frame, any consumer slower than the frame interval) stays with the
 //! stream, and so would every later frame, since the capture gets no buffer to write them into:
 //! the cast [runs another cycle](Stream::retrigger) every frame interval until a buffer comes
-//! back, which shows that the consumer took what was queued.
+//! back, which shows that the consumer took what was queued, and less often after the first few,
+//! since a consumer may keep the last frame until the next one comes.
 //!
 //! PipeWire's callbacks run inside its loop iteration and get only this stream's [`Shared`]
 //! state (03 §5.4): they record what happened as [`Change`]s, which the cast takes and acts on

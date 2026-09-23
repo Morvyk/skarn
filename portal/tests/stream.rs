@@ -21,6 +21,8 @@ mod common;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -34,6 +36,9 @@ use common::skarn::{
 use common::{Dirs, PATIENCE, portal};
 use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::Capability;
 use tokio::sync::oneshot;
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt;
 use wayland_client::Connection;
 use xdg_desktop_portal_skarn::capture::dmabuf::{Devices, MOD_LINEAR, open_gbm};
 use xdg_desktop_portal_skarn::media::api::{
@@ -72,6 +77,20 @@ struct Run {
     events: MediaEvents,
     thread: Option<JoinHandle<Result<(), Ended>>>,
     pipewire: PrivatePipeWire,
+    /// The cycles the casts ran again for a frame their consumer was not seen to take.
+    retries: Arc<AtomicU32>,
+}
+
+/// Counts the cycles the casts of the media thread run again for a frame their consumer was not
+/// seen to take, which they trace with a `retry` field.
+struct Retries(Arc<AtomicU32>);
+
+impl<S: tracing::Subscriber> Layer<S> for Retries {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().fields().field("retry").is_some() {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The stand-in GPU: Skarn's render node, allocating what Skarn renders into.
@@ -102,10 +121,17 @@ impl Run {
         let (media, events, end) = api::channels();
         let gpu = fake_gpu();
         let opener = gpu.clone();
+        let retries = Arc::new(AtomicU32::new(0));
+        let counter = Retries(retries.clone());
         // The media side is not Send: it is made on its thread, as media::spawn makes it.
         let thread = std::thread::Builder::new()
             .name("media".into())
             .spawn(move || {
+                // The casts' trace, heard on this thread alone.
+                let casts =
+                    Targets::new().with_target("xdg_desktop_portal_skarn::capture::cast", tracing::Level::TRACE);
+                let _counting =
+                    tracing::subscriber::set_default(tracing_subscriber::registry().with(counter.with_filter(casts)));
                 let mut loop_side = Media::connect(Connection::from_socket(portal_end).unwrap(), end.events)?;
                 loop_side.set_pipewire_remote(Some(remote));
                 let devices = loop_side.state_mut().dmabuf_mut();
@@ -121,7 +147,14 @@ impl Run {
             events,
             thread: Some(thread),
             pipewire,
+            retries,
         }
+    }
+
+    /// How many cycles the casts ran again so far for a frame their consumer was not seen to
+    /// take.
+    fn retries(&self) -> u32 {
+        self.retries.load(Ordering::Relaxed)
     }
 
     /// StartCasts for `session` and its answer.
@@ -969,6 +1002,36 @@ fn a_slow_consumer_gets_the_last_image_of_a_burst() {
             }
         }
     }
+}
+
+/// A consumer that keeps each frame until the next one comes, as a GStreamer sink showing the
+/// last frame does, gives nothing back while the source is idle, so the cast cannot tell whether
+/// it took the last frame. It runs another cycle for it a few frame intervals after it, then
+/// ever more rarely, rather than every frame interval for as long as the source stays idle; and
+/// a change of the source still reaches the consumer at once.
+#[test]
+fn an_idle_source_runs_few_cycles_for_a_consumer_that_keeps_its_frame() {
+    let Some(run) = Run::start(setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Hidden)
+        .unwrap();
+    // DP-1 refreshes at 60 Hz: 17 ms a frame, 120 in the two seconds.
+    let consumer = Consumer::start_holding(&run.pipewire, infos[0].node_id, 1000);
+    assert_eq!(consumer.frame().pixels, pattern((64, 32)));
+    let before = run.retries();
+    std::thread::sleep(Duration::from_secs(2));
+    let retries = run.retries() - before;
+    assert!(
+        (1..=12).contains(&retries),
+        "{retries} cycles in two seconds of an idle source"
+    );
+
+    run.skarn.with(|skarn, _| skarn.paint("DP-1", [8, 4, 4, 4], 0x00ff00));
+    let frame = consumer.frame();
+    assert_eq!(frame.damage, [(8, 4, 4, 4)]);
+    assert_eq!(frame.pixels, image(&run.skarn, "DP-1"));
 }
 
 /*
