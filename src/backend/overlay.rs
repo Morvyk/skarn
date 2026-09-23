@@ -1,5 +1,5 @@
 //! Overlays: what Skarn draws over everything else on an output — its own dialogs and the scrim
-//! behind them ([`crate::ui`]), the sharing indicator, debugging aids.
+//! behind them ([`crate::ui`]), the sharing indicator ([`crate::ui::indicator`]), debugging aids.
 //!
 //! [`overlay_elements`] is the only place they are assembled. `render_frame`
 //! ([`crate::backend::surface`]) puts them in front of the whole scene, behind only the pointer
@@ -63,8 +63,9 @@ pub(crate) struct OverlayContext<'a> {
 /// `output_color`; locations are physical pixels relative to the output's top-left corner.
 ///
 /// The order stays the same from frame to frame (the damage tracker redraws every element whose
-/// place in the list changes): the debug strip, then the dialog's card on its host output, then
-/// the scrim that dims every output while a dialog is up.
+/// place in the list changes): the debug strip, then the sharing indicator in the top-right
+/// corner (in front of the scrim: sharing goes on while a dialog is up), then the dialog's card
+/// on its host output, then the scrim that dims every output while a dialog is up.
 pub(crate) fn overlay_elements(
     ctx: &mut OverlayContext<'_>,
     output: &Output,
@@ -76,6 +77,11 @@ pub(crate) fn overlay_elements(
     if debug_thumbnails() {
         elements.extend(thumbnail_strip(ctx.capture, output, scale, output_color));
     }
+    elements.extend(
+        ctx.ui
+            .indicator
+            .output_elements(output, renderer, ctx.decorations, scale, output_color),
+    );
     elements.extend(ctx.ui.output_elements(
         output,
         renderer,

@@ -64,7 +64,8 @@ pub struct CaptureConfig {
     /// Which clients may use the capture protocols without the portal and its picker
     /// (see [`crate::capture::policy`]).
     pub clients: CapturePolicy,
-    /// Show an indicator on every output while an application captures the screen.
+    /// Show an indicator on every output while an application captures the screen
+    /// ([`crate::ui::indicator`]).
     pub indicator: bool,
 }
 
@@ -344,6 +345,9 @@ pub enum NamedAction {
     CycleWindow,
     /// Restore the most recently minimized window.
     RestoreWindow,
+    /// End every screen capture: screencasts, recordings, a screenshot being taken, and the
+    /// portal's cursor sessions with them (see [`crate::ui::indicator`]).
+    StopSharing,
 }
 
 /// A command line: a single string is run through `sh -c`, a list is exec'd directly.
@@ -924,6 +928,8 @@ impl Skarn {
                 self.config = config.clone();
                 self.apply_config(&config);
                 self.apply_input_config(&config);
+                // `[capture] indicator` shows or hides it at once.
+                self.ui_sharing_changed();
                 info!(path = %path.display(), "config reloaded");
             }
             Err(err) => error!("config not reloaded, keeping the previous one: {err}"),
@@ -1391,6 +1397,22 @@ button_hover = "#ffffff40"
         // The well-formed shapes still parse.
         let config = parse("[binds]\n\"Super+Return\" = { spawn = \"kitty\" }\n\"Super+F2\" = { vt = 2 }\n").unwrap();
         assert_eq!(config.binds["Super+F2"], Action::vt(2));
+    }
+
+    #[test]
+    fn stop_sharing_is_a_bindable_action() {
+        let stop = Action::Named(NamedAction::StopSharing);
+        let config = parse("[binds]\n\"Super+Shift+Escape\" = \"stop-sharing\"\n").unwrap();
+        assert_eq!(config.binds["Super+Shift+Escape"], stop);
+        let binds = compile_binds(&config);
+        assert_eq!(binds[0].action, stop);
+        assert_eq!(binds[0].keysym, Keysym::Escape);
+        assert!(binds[0].logo && binds[0].shift && !binds[0].ctrl && !binds[0].alt);
+        let underscore = parse("[binds]\n\"Super+X\" = \"stop_sharing\"\n");
+        assert!(underscore.is_err(), "spelt with a hyphen");
+        // The example config binds it.
+        let example = parse(include_str!("../../config.example.toml")).unwrap();
+        assert!(example.binds.values().any(|action| *action == stop));
     }
 
     #[test]

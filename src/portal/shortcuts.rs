@@ -356,6 +356,7 @@ fn describe_action(action: &Action) -> String {
             NamedAction::MinimizeWindow => "minimize-window",
             NamedAction::CycleWindow => "cycle-window",
             NamedAction::RestoreWindow => "restore-window",
+            NamedAction::StopSharing => "stop-sharing",
         }
         .to_string(),
         Action::Spawn(spawn) => format!("spawn {}", spawn.spawn),
@@ -800,6 +801,10 @@ mod tests {
         assert_eq!(
             describe_action(&Action::Named(NamedAction::RestoreWindow)),
             "restore-window"
+        );
+        assert_eq!(
+            describe_action(&Action::Named(NamedAction::StopSharing)),
+            "stop-sharing"
         );
         assert_eq!(
             describe_action(&Action::spawn(Command::Shell("kitty -1".into()))),

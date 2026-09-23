@@ -1,6 +1,7 @@
 //! The compositor's own UI: dialogs Skarn draws itself instead of leaving them to a client, so
 //! that no client can cover, imitate or answer them — the screencast picker and the global
-//! shortcuts dialog xdg-desktop-portal-skarn asks for (see [`crate::portal`]).
+//! shortcuts dialog xdg-desktop-portal-skarn asks for (see [`crate::portal`]) — and the
+//! indicator that shows while the screen is shared ([`indicator`]).
 //!
 //! What the UI shows is drawn by
 //! [`overlay_elements`](crate::backend::overlay::overlay_elements), in front of every client on
@@ -60,6 +61,7 @@
 //! made-up clock.
 
 pub mod grab;
+pub mod indicator;
 pub mod kit;
 pub mod picker;
 pub mod preview;
@@ -639,6 +641,8 @@ pub struct Ui {
     wake: Option<Ping>,
     /// A grab callback is running: [`Skarn::ui_apply`] must not be (a debug check).
     in_grab: bool,
+    /// The sharing indicator, which shows whether dialogs are up or not.
+    pub(crate) indicator: indicator::Indicator,
 }
 
 impl fmt::Debug for Ui {

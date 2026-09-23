@@ -53,5 +53,7 @@ impl Skarn {
     /// sessions or thumbnails). Called from Skarn's `CaptureHandler::capture_sessions_changed`,
     /// in a request that created or destroyed a session or in the capture pass. The sharing
     /// indicator needs it: on an idle screen nothing else repaints to show or hide it.
-    pub fn on_capture_sessions_changed(&mut self) {}
+    pub fn on_capture_sessions_changed(&mut self) {
+        self.ui_sharing_changed();
+    }
 }

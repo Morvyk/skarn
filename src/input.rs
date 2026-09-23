@@ -312,6 +312,15 @@ impl Skarn {
             }
             Action::Named(NamedAction::CycleWindow) => self.cycle_window(),
             Action::Named(NamedAction::RestoreWindow) => self.restore_last_minimized(),
+            Action::Named(NamedAction::StopSharing) => {
+                info!(
+                    sessions = self.capture.active_sessions(),
+                    "stop sharing requested by key binding"
+                );
+                // The applications are told their sessions stopped; the capture pass then tells
+                // the sharing indicator, which goes.
+                self.capture.stop_all();
+            }
             Action::Spawn(action) => self.spawn(&action.spawn),
             Action::Vt(action) => self.switch_vt(action.vt),
             Action::ToggleHdr(action) => {
@@ -1013,6 +1022,31 @@ mod tests {
         assert!(!passes(mods(true, false), Keysym::Return, Keysym::Return), "spawn");
         assert!(!passes(mods(true, false), Keysym::q, Keysym::q), "close-window");
         assert!(!passes(mods(false, false), Keysym::Escape, Keysym::Escape), "not bound");
+    }
+
+    #[test]
+    fn the_stop_sharing_binding_goes_to_skarn() {
+        const KEY_ESCAPE: u32 = 9;
+        let stop = Action::Named(NamedAction::StopSharing);
+        let binds = vec![
+            parse_keybind("Super+Shift+Escape", stop.clone()).unwrap(),
+            parse_keybind("Super+Shift+E", Action::EXIT).unwrap(),
+        ];
+        // An application's grab on the same chord does not get it: Skarn's binds win.
+        let grabs = grabs(&["Super+Shift+Escape"]);
+        let press = key(KEY_ESCAPE, mods(true, true), Keysym::Escape, Keysym::Escape);
+        let mut suppressed = Vec::new();
+        let action = filter(&binds, &grabs, false).press(press, &mut suppressed);
+        assert_eq!(action, Some(KeyAction::Bind(stop)));
+        assert_eq!(suppressed, [Keycode::new(KEY_ESCAPE)], "its release is swallowed too");
+        let release = filter(&binds, &grabs, false).release(Keycode::new(KEY_ESCAPE), &mut suppressed);
+        assert_eq!(release, Some(KeyAction::Release(Keycode::new(KEY_ESCAPE))));
+        // Without Super it is the client's Escape.
+        let plain = key(KEY_ESCAPE, ModifiersState::default(), Keysym::Escape, Keysym::Escape);
+        assert_eq!(filter(&binds, &grabs, false).press(plain, &mut suppressed), None);
+        // A dialog has every key but VT switches and exit, this one too.
+        let modal = filter(&binds, &grabs, true).press(press, &mut suppressed);
+        assert_eq!(modal, Some(KeyAction::Ui(press)));
     }
 
     #[test]

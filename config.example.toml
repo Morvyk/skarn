@@ -183,6 +183,8 @@ vrr = "auto"
 #   "restore-window"            bring back the most recently minimized window
 #   "cycle-window"              focus the least recently used window (minimized ones
 #                               first), raising it; press repeatedly to walk through all
+#   "stop-sharing"              end every screen capture: screencasts, recordings (the
+#                               applications see their capture stop); see [capture]
 #   { spawn = "cmd" }           run through `sh -c`
 #   { spawn = ["cmd", "arg"] }  exec directly
 #   { vt = 2 }                  switch to virtual terminal 2
@@ -200,6 +202,7 @@ vrr = "auto"
 "Super+N" = "minimize-window"
 "Super+Shift+N" = "restore-window"
 "Super+Tab" = "cycle-window"
+"Super+Shift+Escape" = "stop-sharing"
 # "Super+D" = { spawn = ["fuzzel"] }
 # "Super+F2" = { vt = 2 }
 
@@ -284,6 +287,10 @@ inactive_border = "#26262c"
 # the portal always does.
 clients = "unsandboxed"
 
-# Show a small "screen is being shared" indicator on every output while an
-# application captures the screen. It never appears in the capture itself.
+# Show a small "Sharing your screen" pill in the top-right corner of every output
+# while an application captures the screen (a screencast, a recording). It appears
+# once capturing has gone on for half a second, so a screenshot does not flash it,
+# and goes when the last capture ends. It never appears in the capture itself and
+# takes no clicks; the "stop-sharing" binding ([binds]) ends every capture. A change
+# applies at once, also while it shows.
 indicator = true
