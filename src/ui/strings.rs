@@ -67,6 +67,35 @@ pub fn selection_summary(names: &[&str]) -> String {
     }
 }
 
+// ---- screenshot picker --------------------------------------------------------------------
+
+/// The picker's heading when an application asks for a screenshot.
+pub const SCREENSHOT_HEADING: &str = "Take a screenshot";
+
+/// The line under the screenshot picker's heading; `app` is the application's name, when known.
+pub fn screenshot_body(app: Option<&str>) -> String {
+    match app.map(str::trim).filter(|app| !app.is_empty()) {
+        Some(app) => format!("{app} wants a screenshot. Choose what to capture."),
+        None => "An application wants a screenshot. Choose what to capture.".to_owned(),
+    }
+}
+
+/// The button that takes the screenshot of what is selected.
+pub const TAKE_SCREENSHOT: &str = "Take Screenshot";
+
+// ---- colour picker ------------------------------------------------------------------------
+
+/// The colour picker's heading.
+pub const COLOR_PICKER_HEADING: &str = "Pick a colour";
+
+/// The line under the colour picker's heading; `app` is the application's name, when known.
+pub fn color_picker_body(app: Option<&str>) -> String {
+    match app.map(str::trim).filter(|app| !app.is_empty()) {
+        Some(app) => format!("Click anywhere to give {app} the colour under the pointer. Esc cancels."),
+        None => "Click anywhere to pick the colour under the pointer. Esc cancels.".to_owned(),
+    }
+}
+
 // ---- global shortcuts dialog --------------------------------------------------------------
 
 /// The shortcuts dialog's heading: asked to bind, or to change an application's shortcuts;
@@ -169,6 +198,19 @@ mod tests {
         assert_eq!(
             selection_summary(&["LG ULTRAGEAR", "Inbox — Thunderbird"]),
             "2 selected: LG ULTRAGEAR, Inbox — Thunderbird"
+        );
+        assert_eq!(
+            screenshot_body(Some("GIMP")),
+            "GIMP wants a screenshot. Choose what to capture."
+        );
+        assert!(screenshot_body(None).starts_with("An application wants a screenshot"));
+        assert_eq!(
+            color_picker_body(Some("Inkscape")),
+            "Click anywhere to give Inkscape the colour under the pointer. Esc cancels."
+        );
+        assert_eq!(
+            color_picker_body(Some(" ")),
+            "Click anywhere to pick the colour under the pointer. Esc cancels."
         );
         assert_eq!(
             shortcuts_heading(Some("OBS Studio"), false),

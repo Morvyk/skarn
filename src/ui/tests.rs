@@ -278,6 +278,8 @@ impl Harness {
                     UiCommand::Closed(_) => self.asked.closed += 1,
                     UiCommand::Next => self.show_next(now),
                     UiCommand::RepaintHost => self.asked.repaint_host += 1,
+                    // The test dialogs draw nothing besides their cards.
+                    UiCommand::RepaintOutput(name) => panic!("{name} drawn again for a card"),
                     UiCommand::RepaintAll => self.asked.repaint_all += 1,
                     UiCommand::Cursor(icon) => self.asked.cursors.push(icon),
                     UiCommand::Repeat { serial, after } => self.asked.repeats.push((serial, after)),

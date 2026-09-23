@@ -1,13 +1,14 @@
-//! `skarn_portal_manager_v1` and the objects it creates: what the portal asks of Skarn, and what
-//! Skarn tells it.
+//! `skarn_portal_manager_v1`, `skarn_screenshot_manager_v1` and the objects they create: what
+//! the portal asks of Skarn, and what Skarn tells it.
 //!
-//! # Who sees the manager
+//! # Who sees the managers
 //!
 //! Only the portal Skarn spawned ([`ClientRole::Portal`]). `SKARN_ALLOW_UNPRIVILEGED_PORTAL=1`
 //! ([`super::allow_unprivileged_portal`]) shows it to regular clients as well, so the portal or
 //! `portal-probe` can run from a terminal, and every such bind is logged as an error. Sandboxed
 //! clients, dialog clients and XWayland never see it; binding it anyway (the name of a global is
-//! the same for every client) is the usual `wl_registry` error.
+//! the same for every client) is the usual `wl_registry` error. The screenshot manager, the
+//! protocol's second global, is shown to exactly the same clients.
 //!
 //! # A bind
 //!
@@ -61,6 +62,23 @@
 //! would get it. When the parent closes for good, `parent_closed` goes out once. Destroying the
 //! object ends the relationship ([`PortalHandler::portal_dialog_gone`]) but not the client.
 //!
+//! # Screenshots and colours
+//!
+//! `skarn_screenshot_manager_v1` exists because Skarn implements both (its presence is the
+//! capability; it announces nothing). `create_screenshot_picker` makes a
+//! `skarn_screencast_picker_v1` like `create_screencast_picker`, whose picker is for a screenshot
+//! ([`PickerPurpose::Screenshot`]): it chooses one source and remembers nothing, so
+//! `set_multiple` and `set_persist` are ignored and `done` says remember 0. The portal captures
+//! the chosen source itself.
+//!
+//! `create_color_picker` shows Skarn's colour picker ([`crate::ui::color_picker`]) through
+//! [`PortalHandler::portal_show_color_picker`], now or after the dialogs before it, its card over
+//! the window `parent_window` names. The answer comes back through [`answer_color_picker`],
+//! exactly once: `picked` with the output and the pixel of that output's captures under the
+//! pointer, which the portal captures to read the colour, or `cancelled`. Destroying the object
+//! earlier closes the picker, or drops it from the queue, without an answer
+//! ([`PortalHandler::portal_color_picker_gone`]).
+//!
 //! # Other requests
 //!
 //! `create_workspace_source` makes a capture source of the workspace, which the capture
@@ -71,9 +89,10 @@
 //!
 //! Only malformed requests are protocol errors, which end the portal's connection (the
 //! supervisor restarts it): a string argument longer than [`MAX_STRING`] bytes (`invalid_string`
-//! of the request's interface), a second `ready`, a `create_dialog_client` fd that is not a
-//! connected unix stream socket, a request after a picker's or shortcuts dialog's `show`, source
-//! types without a known bit, a shortcuts row id used twice and more than [`MAX_ROWS`] rows.
+//! of the request's interface, the screenshot manager's for `create_color_picker`), a second
+//! `ready`, a `create_dialog_client` fd that is not a connected unix stream socket, a request
+//! after a picker's or shortcuts dialog's `show`, source types without a known bit, a shortcuts
+//! row id used twice and more than [`MAX_ROWS`] rows.
 //! Unknown bits of a bitfield argument are ignored, and an unknown `mode` or `persist_mode` counts
 //! as the enum's value 0 (logged); neither is an error. Anything that depends on the
 //! compositor's state is answered with an event.
@@ -99,9 +118,11 @@ use std::{
 
 use rustix::net::{sockopt, AddressFamily, SocketType};
 use skarn_protocols::portal::v1::server::{
+    skarn_color_picker_v1::{self, SkarnColorPickerV1},
     skarn_portal_dialog_v1::{self, SkarnPortalDialogV1},
     skarn_portal_manager_v1::{self, DialogFlags, SkarnPortalManagerV1},
     skarn_screencast_picker_v1::{self, PersistMode, SkarnScreencastPickerV1},
+    skarn_screenshot_manager_v1::{self, SkarnScreenshotManagerV1},
     skarn_shortcut_v1::{self, RejectReason, SkarnShortcutV1},
     skarn_shortcuts_dialog_v1::{self, Mode, RowFlags, SkarnShortcutsDialogV1},
 };
@@ -127,15 +148,18 @@ use crate::{
     config::Keybind,
     state::Skarn,
     ui::{
-        picker::{PickerSpec, MAX_PRESELECTS},
+        picker::{PickerPurpose, PickerSpec, MAX_PRESELECTS},
         shortcuts::{RowSpec, ShortcutsSpec},
-        ModalOwner, PickerOutcome, ShortcutsOutcome, SourceKey,
+        ColorOutcome, ModalOwner, PickerOutcome, ShortcutsOutcome, SourceKey,
     },
 };
 
 /// Version of `skarn_portal_manager_v1`. Every interface of the protocol is version 1 and stays
 /// so (see the `skarn-protocols` crate).
 const VERSION: u32 = 1;
+
+/// Version of `skarn_screenshot_manager_v1`, which stays 1 as well.
+const SCREENSHOT_VERSION: u32 = 1;
 
 /// The longest string argument, in bytes. wayland-server reads a request into 4096 bytes and
 /// the portal reads an event into as many, so the limit leaves room for a message's header, the
@@ -162,6 +186,9 @@ pub trait PortalHandler:
     + Dispatch<SkarnShortcutV1, ()>
     + Dispatch<SkarnShortcutsDialogV1, ()>
     + Dispatch<SkarnPortalDialogV1, DialogId>
+    + GlobalDispatch<SkarnScreenshotManagerV1, ManagerGlobalData>
+    + Dispatch<SkarnScreenshotManagerV1, ()>
+    + Dispatch<SkarnColorPickerV1, ()>
     + Dispatch<ExtImageCaptureSourceV1, CaptureSourceData>
     + 'static
 {
@@ -210,9 +237,19 @@ pub trait PortalHandler:
     /// The link of dialog client `dialog` ended (its `skarn_portal_dialog_v1` was destroyed): the
     /// client's toplevels are ordinary windows from now on.
     fn portal_dialog_gone(&mut self, dialog: DialogId);
+
+    /// The colour picker `picker` was asked for from the window `parent_window` names: the user
+    /// is asked, and the answer goes to [`answer_color_picker`] exactly once, unless the picker
+    /// goes first ([`PortalHandler::portal_color_picker_gone`]).
+    fn portal_show_color_picker(&mut self, picker: ObjectId, parent_window: &str);
+
+    /// The colour picker `picker` was destroyed before it was answered: it closes, or leaves the
+    /// queue, and is never answered.
+    fn portal_color_picker_gone(&mut self, picker: ObjectId);
 }
 
-/// Global data of `skarn_portal_manager_v1`.
+/// Global data of `skarn_portal_manager_v1` and of `skarn_screenshot_manager_v1`, which the
+/// same clients see.
 #[derive(Debug)]
 pub struct ManagerGlobalData {
     /// The development switch: regular clients see the manager too.
@@ -251,10 +288,14 @@ pub struct PickerRequest {
 }
 
 impl PickerRequest {
-    fn new(resource: SkarnScreencastPickerV1) -> PickerRequest {
+    /// A picker for `purpose`, which the manager request that created it says.
+    fn new(resource: SkarnScreencastPickerV1, purpose: PickerPurpose) -> PickerRequest {
         PickerRequest {
             resource,
-            spec: PickerSpec::default(),
+            spec: PickerSpec {
+                purpose,
+                ..PickerSpec::default()
+            },
             preselects: 0,
             shown: false,
             answered: false,
@@ -401,10 +442,45 @@ pub fn answer_shortcuts(portal: &mut PortalState, dialog: &ObjectId, outcome: Sh
     }
 }
 
+/// What Skarn keeps of a colour picker the portal created.
+#[derive(Debug)]
+pub struct ColorPickerRequest {
+    /// The object, which gets the answer.
+    resource: SkarnColorPickerV1,
+    /// The answer was sent: the object is inert.
+    answered: bool,
+}
+
+/// Sends the colour picker `picker` the answer `outcome` (see the [module docs](self)), unless
+/// it is gone or was answered already.
+pub fn answer_color_picker(portal: &mut PortalState, picker: &ObjectId, outcome: ColorOutcome) {
+    let Some(request) = portal.color_pickers.get_mut(picker).filter(|request| !request.answered) else {
+        debug!(?picker, "no colour picker to answer: it is gone");
+        return;
+    };
+    request.answered = true;
+    match outcome {
+        ColorOutcome::Picked { output, x, y } => {
+            debug!(?picker, output, x, y, "colour picker answered");
+            request.resource.picked(output, x, y);
+        }
+        ColorOutcome::Cancel(reason) => {
+            debug!(?picker, ?reason, "colour picker cancelled");
+            request.resource.cancelled(reason);
+        }
+    }
+}
+
 /// Creates the `skarn_portal_manager_v1` global. `allow_unprivileged` is the development switch
 /// ([`super::allow_unprivileged_portal`]).
 pub fn create_global<D: PortalHandler>(dh: &DisplayHandle, allow_unprivileged: bool) -> GlobalId {
     dh.create_global::<D, SkarnPortalManagerV1, _>(VERSION, ManagerGlobalData { allow_unprivileged })
+}
+
+/// Creates the `skarn_screenshot_manager_v1` global, for the clients that see the manager.
+/// `allow_unprivileged` is the development switch ([`super::allow_unprivileged_portal`]).
+pub fn create_screenshot_global<D: PortalHandler>(dh: &DisplayHandle, allow_unprivileged: bool) -> GlobalId {
+    dh.create_global::<D, SkarnScreenshotManagerV1, _>(SCREENSHOT_VERSION, ManagerGlobalData { allow_unprivileged })
 }
 
 /// Sends `output`'s identity to `manager`: empty strings for an output without a usable EDID.
@@ -547,7 +623,7 @@ impl<D: PortalHandler> Dispatch<SkarnPortalManagerV1, ManagerData, D> for Portal
                 state
                     .portal_state()
                     .pickers
-                    .insert(picker.id(), PickerRequest::new(picker));
+                    .insert(picker.id(), PickerRequest::new(picker, PickerPurpose::Screencast));
             }
             Request::CreateWorkspaceSource { source } => {
                 // The capture subsystem does the rest.
@@ -752,6 +828,10 @@ impl<D: PortalHandler> Dispatch<SkarnScreencastPickerV1, (), D> for PortalState 
                 }
                 spec.types = known;
             }
+            // A screenshot shows one source and is never remembered.
+            Request::SetMultiple { .. } | Request::SetPersist { .. } if spec.purpose == PickerPurpose::Screenshot => {
+                debug!(picker = ?picker.id(), "{request:?} ignored: the picker is for a screenshot");
+            }
             Request::SetMultiple { multiple } => spec.multiple = multiple != 0,
             Request::SetCursorVisible { visible } => spec.cursor_visible = visible != 0,
             Request::SetPersist { mode, remember } => {
@@ -925,6 +1005,105 @@ impl<D: PortalHandler> Dispatch<SkarnPortalDialogV1, DialogId, D> for PortalStat
     }
 }
 
+/*
+ * skarn_screenshot_manager_v1
+ */
+
+impl<D: PortalHandler> GlobalDispatch<SkarnScreenshotManagerV1, ManagerGlobalData, D> for PortalState {
+    fn bind(
+        _state: &mut D,
+        _dh: &DisplayHandle,
+        client: &Client,
+        resource: New<SkarnScreenshotManagerV1>,
+        _global_data: &ManagerGlobalData,
+        data_init: &mut DataInit<'_, D>,
+    ) {
+        // Its presence is the capability: a bind gets no events.
+        let manager = data_init.init(resource, ());
+        if is_portal_client(client) {
+            debug!(client = ?client.id(), manager = ?manager.id(), "screenshot manager bound");
+        } else {
+            let program = client
+                .get_data::<ClientState>()
+                .and_then(|data| data.program.as_deref());
+            error!(
+                client = ?client.id(),
+                program,
+                "{ALLOW_UNPRIVILEGED_ENV}=1: a client other than the portal bound the screenshot manager"
+            );
+        }
+    }
+
+    fn can_view(client: Client, global_data: &ManagerGlobalData) -> bool {
+        global_data.can_view(&client)
+    }
+}
+
+impl<D: PortalHandler> Dispatch<SkarnScreenshotManagerV1, (), D> for PortalState {
+    fn request(
+        state: &mut D,
+        _client: &Client,
+        manager: &SkarnScreenshotManagerV1,
+        request: skarn_screenshot_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, D>,
+    ) {
+        use skarn_screenshot_manager_v1::{Error, Request};
+        match request {
+            Request::CreateScreenshotPicker { id } => {
+                let picker = data_init.init(id, ());
+                state
+                    .portal_state()
+                    .pickers
+                    .insert(picker.id(), PickerRequest::new(picker, PickerPurpose::Screenshot));
+            }
+            Request::CreateColorPicker { id, parent_window } => {
+                let picker = data_init.init(id, ());
+                if !strings_fit(manager, Error::InvalidString, &[("parent_window", &parent_window)]) {
+                    return;
+                }
+                let request = ColorPickerRequest {
+                    resource: picker.clone(),
+                    answered: false,
+                };
+                state.portal_state().color_pickers.insert(picker.id(), request);
+                state.portal_show_color_picker(picker.id(), &parent_window);
+            }
+            // The objects it created stay.
+            Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+/*
+ * skarn_color_picker_v1
+ */
+
+impl<D: PortalHandler> Dispatch<SkarnColorPickerV1, (), D> for PortalState {
+    fn request(
+        _state: &mut D,
+        _client: &Client,
+        _picker: &SkarnColorPickerV1,
+        _request: skarn_color_picker_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, D>,
+    ) {
+        // `destroy` is the only request; the picker goes in `destroyed`, which a disconnect
+        // reaches as well.
+    }
+
+    fn destroyed(state: &mut D, _client: ClientId, picker: &SkarnColorPickerV1, _data: &()) {
+        let request = state.portal_state().color_pickers.remove(&picker.id());
+        if request.is_some_and(|request| !request.answered) {
+            debug!(picker = ?picker.id(), "colour picker destroyed before it was answered");
+            state.portal_color_picker_gone(picker.id());
+        }
+    }
+}
+
 impl PortalHandler for Skarn {
     fn portal_state(&mut self) -> &mut PortalState {
         &mut self.portal
@@ -976,11 +1155,19 @@ impl PortalHandler for Skarn {
     fn portal_dialog_gone(&mut self, dialog: DialogId) {
         self.dialog_link_ended(dialog);
     }
+
+    fn portal_show_color_picker(&mut self, picker: ObjectId, parent_window: &str) {
+        self.show_color_picker(picker, parent_window);
+    }
+
+    fn portal_color_picker_gone(&mut self, picker: ObjectId) {
+        self.ui.remove_owner(ModalOwner::ColorPicker(picker));
+    }
 }
 
-/// Delegates the dispatch of `skarn_portal_manager_v1` and the objects it creates to
-/// [`PortalState`]. The state implements [`PortalHandler`]; the workspace source is the capture
-/// subsystem's (`crate::delegate_capture!`).
+/// Delegates the dispatch of `skarn_portal_manager_v1`, `skarn_screenshot_manager_v1` and the
+/// objects they create to [`PortalState`]. The state implements [`PortalHandler`]; the workspace
+/// source is the capture subsystem's (`crate::delegate_capture!`).
 #[macro_export]
 macro_rules! delegate_portal {
     ($ty: ty) => {
@@ -1001,6 +1188,15 @@ macro_rules! delegate_portal {
         ] => $crate::portal::PortalState);
         ::smithay::reexports::wayland_server::delegate_dispatch!($ty: [
             ::skarn_protocols::portal::v1::server::skarn_portal_dialog_v1::SkarnPortalDialogV1: $crate::client::DialogId
+        ] => $crate::portal::PortalState);
+        ::smithay::reexports::wayland_server::delegate_global_dispatch!($ty: [
+            ::skarn_protocols::portal::v1::server::skarn_screenshot_manager_v1::SkarnScreenshotManagerV1: $crate::portal::protocol::ManagerGlobalData
+        ] => $crate::portal::PortalState);
+        ::smithay::reexports::wayland_server::delegate_dispatch!($ty: [
+            ::skarn_protocols::portal::v1::server::skarn_screenshot_manager_v1::SkarnScreenshotManagerV1: ()
+        ] => $crate::portal::PortalState);
+        ::smithay::reexports::wayland_server::delegate_dispatch!($ty: [
+            ::skarn_protocols::portal::v1::server::skarn_color_picker_v1::SkarnColorPickerV1: ()
         ] => $crate::portal::PortalState);
     };
 }

@@ -211,6 +211,8 @@ impl PointerGrab<Skarn> for UiPointerGrab {
         in_grab(data, |data| {
             let area = data.ui.host().and_then(|host| data.space.output_geometry(&host));
             data.ui.pointer_motion(event.location, area);
+            let spot = data.ui_pointer_spot(event.location);
+            data.ui.pointer_spot(spot);
         });
     }
 

@@ -1,6 +1,11 @@
 //! The screencast picker: what the user shares when an application asks the portal to share
 //! the screen (`skarn_screencast_picker_v1`).
 //!
+//! The same picker chooses what a screenshot shows, when the portal asks for one through
+//! `skarn_screenshot_manager_v1` ([`PickerPurpose::Screenshot`]): its heading reads "Take a
+//! screenshot" and its confirm button "Take Screenshot", one source is chosen, and there is no
+//! "Remember" switch. Everything else is as described below.
+//!
 //! # What it offers
 //!
 //! The portal says what may be shared ([`PickerSpec`]): monitors, "All monitors" (the
@@ -92,11 +97,25 @@ pub const MAX_PRESELECTS: usize = 16;
 
 // ---- what the portal asks for ---------------------------------------------------------------
 
+/// What a picker is for: which manager request created it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PickerPurpose {
+    /// Sharing the screen (`skarn_portal_manager_v1.create_screencast_picker`).
+    #[default]
+    Screencast,
+    /// Taking a screenshot (`skarn_screenshot_manager_v1.create_screenshot_picker`): one source,
+    /// never remembered.
+    Screenshot,
+}
+
 /// What the portal asked the picker for (its `set_*` and `preselect_*` requests), with the
 /// protocol's defaults for what it did not send: no application, no parent, monitors, a single
 /// selection, the cursor hidden, nothing remembered, nothing preselected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PickerSpec {
+    /// What the picker is for; a screenshot picker's requests never ask for several sources or
+    /// to remember the choice.
+    pub purpose: PickerPurpose,
     /// The application asking (`set_app`).
     pub app_id: String,
     /// Its name, when the portal knows it.
@@ -121,6 +140,7 @@ pub struct PickerSpec {
 impl Default for PickerSpec {
     fn default() -> Self {
         PickerSpec {
+            purpose: PickerPurpose::Screencast,
             app_id: String::new(),
             app_name: String::new(),
             parent_window: String::new(),
@@ -281,8 +301,13 @@ pub struct ScreencastPicker {
 
 impl ScreencastPicker {
     /// A picker for `spec`, asked for by `app`. It offers nothing until
-    /// [`ScreencastPicker::update`] (or [`Dialog::refresh`]) gives it outputs and windows.
-    pub fn new(spec: PickerSpec, app: AppInfo) -> ScreencastPicker {
+    /// [`ScreencastPicker::update`] (or [`Dialog::refresh`]) gives it outputs and windows. A
+    /// screenshot picker chooses one source and remembers nothing, whatever `spec` says.
+    pub fn new(mut spec: PickerSpec, app: AppInfo) -> ScreencastPicker {
+        if spec.purpose == PickerPurpose::Screenshot {
+            spec.multiple = false;
+            (spec.persist, spec.remember) = (PersistMode::None, false);
+        }
         ScreencastPicker {
             cursor_visible: spec.cursor_visible,
             remember: spec.remember,
@@ -593,6 +618,10 @@ const MIN_LIST: i32 = 120;
 /// The footer's buttons.
 const BUTTON_WIDTH: i32 = 96;
 const BUTTON_GAP: i32 = 8;
+/// Room for the screenshot picker's longer confirm label, "Take Screenshot", in font sizes, and
+/// the button's padding on either side of it (the kit's).
+const TAKE_SCREENSHOT_LABEL: f32 = 9.0;
+const BUTTON_PADDING: i32 = 8;
 /// Space between the switches and the buttons when the footer takes two rows.
 const FOOTER_ROW_GAP: i32 = 12;
 /// Space between the line that says what is selected and the buttons under it.
@@ -725,14 +754,19 @@ impl Footer {
     /// The footer of `picker`, `width` wide: the switches left of the buttons, or above them
     /// when one row is too narrow for both (the second switch then gets what is left of its
     /// row, its label ellipsised), and right above the buttons a line as wide as the footer
-    /// that says what is selected, ending where Share does.
+    /// that says what is selected, ending where Share does. Take Screenshot is wider than
+    /// Share, for its longer label.
     fn new(picker: &ScreencastPicker, theme: &Theme, width: i32) -> Footer {
         let label = |em: f32| (theme.font_size * em).ceil() as i32;
         let switch_h = switch_height(theme, false);
         let cursor_w = switch_width(label(CURSOR_LABEL)).min(width);
         let remember_w = picker.remember_label().map(|_| switch_width(label(REMEMBER_LABEL)));
         let switches_w = cursor_w + remember_w.map_or(0, |w| GAP + w);
-        let buttons_w = 2 * BUTTON_WIDTH + BUTTON_GAP;
+        let confirm_w = match picker.spec.purpose {
+            PickerPurpose::Screencast => BUTTON_WIDTH,
+            PickerPurpose::Screenshot => BUTTON_WIDTH.max(label(TAKE_SCREENSHOT_LABEL) + 2 * BUTTON_PADDING),
+        };
+        let buttons_w = BUTTON_WIDTH + BUTTON_GAP + confirm_w;
         let summary_h = theme.line(TextStyle::Caption);
         let (switch_y, summary_y, buttons_y) = if switches_w + 2 * GAP + buttons_w <= width {
             let buttons_y = summary_h + SUMMARY_GAP;
@@ -748,7 +782,7 @@ impl Footer {
         });
         let buttons = row_end(
             rect(0, buttons_y, width, BUTTON_HEIGHT),
-            &[BUTTON_WIDTH, BUTTON_WIDTH],
+            &[BUTTON_WIDTH, confirm_w],
             BUTTON_GAP,
         );
         Footer {
@@ -890,20 +924,16 @@ fn layout(picker: &ScreencastPicker, theme: &Theme, state: &WidgetState, host: S
     );
     let share = moved(footer.share, x, y);
     let enabled = picker.share_enabled();
-    button(
-        &mut frame,
-        &ctx,
-        SHARE,
-        share,
-        strings::SHARE,
-        ButtonKind::Primary,
-        enabled,
-    );
+    let confirm = match picker.spec.purpose {
+        PickerPurpose::Screencast => strings::SHARE,
+        PickerPurpose::Screenshot => strings::TAKE_SCREENSHOT,
+    };
+    button(&mut frame, &ctx, SHARE, share, confirm, ButtonKind::Primary, enabled);
     frame
 }
 
 /// The header: the application's icon (a monitor without one), the heading by what may be
-/// shared, and who asks.
+/// shared (or that a screenshot is taken), and who asks.
 fn header(frame: &mut Frame, ctx: &Ctx<'_>, picker: &ScreencastPicker, content_w: i32) {
     let theme = ctx.theme;
     let icon = rect(PAD, PAD + 4, HEADER_ICON, HEADER_ICON);
@@ -913,11 +943,17 @@ fn header(frame: &mut Frame, ctx: &Ctx<'_>, picker: &ScreencastPicker, content_w
         frame.glyph((HEADER_ICON_ID, 1), inset(icon, 4), Glyph::Monitor, theme.text_dim);
     }
     let types = picker.spec.types;
-    let heading = strings::picker_heading(
-        types.intersects(SourceType::Monitor | SourceType::Workspace),
-        types.contains(SourceType::Window),
-    );
-    let body = strings::picker_body(picker.app.name.as_deref());
+    let app = picker.app.name.as_deref();
+    let (heading, body) = match picker.spec.purpose {
+        PickerPurpose::Screencast => {
+            let heading = strings::picker_heading(
+                types.intersects(SourceType::Monitor | SourceType::Workspace),
+                types.contains(SourceType::Window),
+            );
+            (heading, strings::picker_body(app))
+        }
+        PickerPurpose::Screenshot => (strings::SCREENSHOT_HEADING, strings::screenshot_body(app)),
+    };
     let x = PAD + HEADER_ICON + GAP;
     let w = content_w - HEADER_ICON - GAP;
     let title_h = theme.line(TextStyle::Title);
@@ -1642,6 +1678,61 @@ mod tests {
             picker.activate(CANCEL, Activation::Enter, ZERO),
             Reaction::Answer(Outcome::Picker(PickerOutcome::Cancel(CancelReason::Dismissed)))
         ));
+    }
+
+    #[test]
+    fn a_screenshot_picker_takes_one_source_and_remembers_nothing() {
+        let theme = theme();
+        // Asked for several sources and to remember them, which a screenshot picker ignores.
+        let spec = PickerSpec {
+            purpose: PickerPurpose::Screenshot,
+            types: ALL,
+            multiple: true,
+            persist: PersistMode::Persistent,
+            remember: true,
+            preselect: vec![output("DP-1"), toplevel("a")],
+            ..PickerSpec::default()
+        };
+        let (mut picker, _) = shown(spec, monitors(2), vec![window("a")]);
+        assert_eq!(picker.selected, [output("DP-1")], "the first preselect only");
+        click(&mut picker, &toplevel("a"), ms(10));
+        assert_eq!(picker.selected, [toplevel("a")], "a click replaces the selection");
+        let frame = picker.layout(&theme, &WidgetState::default(), (1920, 1080).into());
+        assert!(shows(&frame, strings::SCREENSHOT_HEADING));
+        assert!(shows(&frame, &strings::screenshot_body(None)));
+        assert_eq!(texts(&frame, SHARE), [strings::TAKE_SCREENSHOT]);
+        assert!(texts(&frame, REMEMBER).is_empty(), "no Remember switch");
+        assert_eq!(texts(&frame, CURSOR), [strings::SHOW_CURSOR]);
+        // Its confirm button is wider than Share, for its label, and ends the footer as Share does
+        // (enabled or not: its body, inside its rings).
+        let body = |frame: &Frame, id: WidgetId| {
+            let fills = frame.prims.iter().filter_map(|prim| match prim {
+                Prim::Fill { key, rect, .. } if key.0 == id => Some(*rect),
+                _ => None,
+            });
+            fills.min_by_key(|rect| rect.size.w).expect("a button")
+        };
+        let screencast = self::picker(ALL, false, monitors(2), vec![window("a")]);
+        let share = screencast.layout(&theme, &WidgetState::default(), (1920, 1080).into());
+        let (take, share) = (body(&frame, SHARE), body(&share, SHARE));
+        assert!(take.size.w > share.size.w, "{take:?} {share:?}");
+        assert_eq!(take.loc.x + take.size.w, share.loc.x + share.size.w);
+        // Enter on a tile takes the screenshot of it once the guard is over; never remembered.
+        match picker.activate(tile_id(&output("DP-1")), Activation::Enter, GUARD) {
+            Reaction::Answer(Outcome::Picker(PickerOutcome::Share { sources, remember, .. })) => {
+                assert_eq!(sources, [(output("DP-1"), None)]);
+                assert!(!remember);
+            }
+            other => panic!("{other:?}"),
+        }
+        for host in HOSTS {
+            check_layout(
+                &picker,
+                &WidgetState::default(),
+                host.into(),
+                &format!("screenshot on {host:?}"),
+            );
+        }
     }
 
     /// Asserts what every layout of the picker must hold, for `what`, and returns it.

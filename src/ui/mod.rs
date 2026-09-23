@@ -1,7 +1,7 @@
 //! The compositor's own UI: dialogs Skarn draws itself instead of leaving them to a client, so
-//! that no client can cover, imitate or answer them — the screencast picker and the global
-//! shortcuts dialog xdg-desktop-portal-skarn asks for (see [`crate::portal`]) — and the
-//! indicator that shows while the screen is shared ([`indicator`]).
+//! that no client can cover, imitate or answer them — the screencast (and screenshot) picker,
+//! the global shortcuts dialog and the colour picker xdg-desktop-portal-skarn asks for (see
+//! [`crate::portal`]) — and the indicator that shows while the screen is shared ([`indicator`]).
 //!
 //! What the UI shows is drawn by
 //! [`overlay_elements`](crate::backend::overlay::overlay_elements), in front of every client on
@@ -39,6 +39,12 @@
 //! when the session ends, so the user is back where they were, or where a window that appeared
 //! meanwhile asked to be.
 //!
+//! A dialog may be about the screen rather than a card: the colour picker ([`color_picker`])
+//! dims nothing, places its card (a hint) where it covers little, shows its own pointer shape
+//! everywhere, follows the pointer over every output ([`PointerSpot`]), draws there besides its
+//! card, and takes clicks off its card. These are hooks of [`Dialog`], which the other dialogs
+//! leave as they are.
+//!
 //! # Deferred work
 //!
 //! Smithay calls grab callbacks with the seat's internal lock held, and a call on the keyboard
@@ -60,6 +66,7 @@
 //! time takes it as an argument (the monotonic clock, as a [`Duration`]), so the tests run on a
 //! made-up clock.
 
+pub mod color_picker;
 pub mod grab;
 pub mod indicator;
 pub mod kit;
@@ -76,7 +83,8 @@ use std::{
 };
 
 use skarn_protocols::portal::v1::server::{
-    skarn_screencast_picker_v1::CancelReason, skarn_shortcuts_dialog_v1::CancelReason as ShortcutsCancelReason,
+    skarn_color_picker_v1::CancelReason as ColorCancelReason, skarn_screencast_picker_v1::CancelReason,
+    skarn_shortcuts_dialog_v1::CancelReason as ShortcutsCancelReason,
 };
 use smithay::{
     backend::{
@@ -100,7 +108,7 @@ use smithay::{
         },
         wayland_server::backend::ObjectId,
     },
-    utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, SERIAL_COUNTER},
+    utils::{Buffer, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, SERIAL_COUNTER},
 };
 use tracing::{debug, warn};
 
@@ -115,7 +123,7 @@ use self::{
 };
 use crate::{
     backend::render_elements::{ColorManaged, SkarnRenderElement},
-    capture::CaptureState,
+    capture::{geometry::SourceGeometry, CaptureState},
     color::{ImageDescription, OutputColorState},
     config::Chord,
     decor::Decorations,
@@ -141,10 +149,12 @@ const BTN_LEFT: u32 = 0x110;
 /// Who asked for a dialog: the protocol object that gets its answer.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ModalOwner {
-    /// A `skarn_screencast_picker_v1`.
+    /// A `skarn_screencast_picker_v1` (a screencast or a screenshot picker).
     Picker(ObjectId),
     /// A `skarn_shortcuts_dialog_v1`.
     Shortcuts(ObjectId),
+    /// A `skarn_color_picker_v1`.
+    ColorPicker(ObjectId),
 }
 
 impl ModalOwner {
@@ -162,6 +172,12 @@ impl ModalOwner {
                 // Were it, nobody allowed anything, as when the user cancels.
                 Cancel::Dismissed | Cancel::ParentClosed => ShortcutsCancelReason::Dismissed,
                 Cancel::Unavailable => ShortcutsCancelReason::Unavailable,
+            })),
+            // The colour picker's window, like a shortcuts dialog's, only chose where its hint
+            // goes.
+            ModalOwner::ColorPicker(_) => Outcome::ColorPicker(ColorOutcome::Cancel(match reason {
+                Cancel::Dismissed | Cancel::ParentClosed => ColorCancelReason::Dismissed,
+                Cancel::Unavailable => ColorCancelReason::Unavailable,
             })),
         }
     }
@@ -202,11 +218,59 @@ pub enum ShortcutsOutcome {
     Cancel(ShortcutsCancelReason),
 }
 
+/// The colour picker's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColorOutcome {
+    /// The user clicked pixel (`x`, `y`) of the captures of output `output`: upright, at its
+    /// native resolution ([`PointerSpot::pixel`]).
+    Picked { output: String, x: i32, y: i32 },
+    /// No pixel was chosen.
+    Cancel(ColorCancelReason),
+}
+
 /// A dialog's answer to its owner.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
     Picker(PickerOutcome),
     Shortcuts(ShortcutsOutcome),
+    ColorPicker(ColorOutcome),
+}
+
+/// Where the pointer is, for a dialog that follows it over every output (the colour picker).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PointerSpot {
+    /// The output under the pointer, by name.
+    pub output: String,
+    /// Where on that output, output-local.
+    pub location: Point<f64, Logical>,
+    /// The pixel under the pointer in the buffer a capture of that output produces: upright
+    /// (a rotated output's sides swap), at the output's native resolution, as the capture
+    /// subsystem draws it ([`SourceGeometry::output`]).
+    pub pixel: Point<i32, Buffer>,
+}
+
+impl PointerSpot {
+    /// Where the pointer at `location` (global) is on `output`, which the space shows at
+    /// `area`; `None` when it is not on it, or the output has no mode. The pixel is the one
+    /// whose square holds the pointer's hotspot, kept inside the buffer where the logical size
+    /// rounded up.
+    pub fn on(output: &Output, area: Rectangle<i32, Logical>, location: Point<f64, Logical>) -> Option<PointerSpot> {
+        if !area.to_f64().contains(location) {
+            return None;
+        }
+        let mode = output.current_mode()?;
+        let scale = output.current_scale().fractional_scale();
+        let geometry = SourceGeometry::output(area.loc, mode.size, output.current_transform(), scale);
+        let pixel = (location - geometry.origin).to_physical(geometry.scale);
+        let (width, height) = (geometry.size.w.max(1), geometry.size.h.max(1));
+        let x = (pixel.x.floor() as i32).clamp(0, width - 1);
+        let y = (pixel.y.floor() as i32).clamp(0, height - 1);
+        Some(PointerSpot {
+            output: output.name(),
+            location: location - area.loc.to_f64(),
+            pixel: (x, y).into(),
+        })
+    }
 }
 
 /// Why a dialog ends without an answer of its own.
@@ -267,7 +331,8 @@ impl UiKey {
     }
 }
 
-/// A dialog the modal manager shows: the screencast picker, the global shortcuts dialog.
+/// A dialog the modal manager shows: the screencast picker, the global shortcuts dialog, the
+/// colour picker.
 ///
 /// The manager keeps the dialog's [`WidgetState`] and its laid-out [`Frame`], which it lays out
 /// again only when the dialog, the state, the host output or the theme changed; it handles
@@ -343,6 +408,52 @@ pub trait Dialog {
     /// holds in the compositor, such as its thumbnails and their video memory, before the next
     /// dialog shows.
     fn closed(&mut self, _skarn: &mut Skarn) {}
+
+    /// Where its card of size `card` goes on a host output of logical size `host`,
+    /// output-local: centred ([`card_origin`]) unless the dialog says otherwise.
+    fn card_origin(&self, host: Size<i32, Logical>, card: Size<i32, Logical>) -> Point<i32, Logical> {
+        card_origin(host, card)
+    }
+
+    /// Whether every output is dimmed while the dialog is up (the default): a dialog about what
+    /// the screen shows leaves it as it is.
+    fn scrim(&self) -> bool {
+        true
+    }
+
+    /// The pointer's shape everywhere while the dialog is up; `None` (the default) lets its
+    /// widgets choose it.
+    fn cursor(&self) -> Option<CursorIcon> {
+        None
+    }
+
+    /// The pointer is at `spot` now (`None`: over no output), anywhere, not only over the card;
+    /// also when the dialog is shown. Returns whether what the dialog draws besides its card
+    /// ([`Dialog::output_elements`]) follows the pointer: the outputs it left and reached are
+    /// drawn again.
+    fn pointer_moved(&mut self, _spot: Option<&PointerSpot>) -> bool {
+        false
+    }
+
+    /// The left button was pressed and released off the card, the pointer at `spot`, at `now`.
+    /// The dialogs ignore it (the default); one about the screen takes it.
+    fn clicked(&mut self, _spot: &PointerSpot, _now: Duration) -> Reaction {
+        Reaction::Ignored
+    }
+
+    /// What the dialog draws on `output` besides its card, front to back, behind the card and in
+    /// front of the scrim; drawn at `scale` for the colour state `output_color`. Nothing, for
+    /// the dialogs that are a card.
+    fn output_elements(
+        &mut self,
+        _output: &Output,
+        _renderer: &mut VulkanRenderer,
+        _deco: &mut Decorations,
+        _scale: Scale<f64>,
+        _output_color: &OutputColorState,
+    ) -> Vec<SkarnRenderElement> {
+        Vec::new()
+    }
 }
 
 /// A dialog to show (see [`Skarn::ui_open`]).
@@ -440,6 +551,9 @@ enum UiCommand {
     Next,
     /// The visible dialog changed: draw its output again.
     RepaintHost,
+    /// What the visible dialog draws besides its card changed on the output of this name: draw
+    /// it again.
+    RepaintOutput(String),
     /// The scrim came, went or moved: draw every output again.
     RepaintAll,
     /// The pointer's shape over the dialogs.
@@ -489,6 +603,8 @@ struct ActiveModal {
     pointer: Option<(Point<f64, Logical>, Rectangle<i32, Logical>)>,
     /// The last click: on which widget and when.
     last_click: Option<(WidgetId, Duration)>,
+    /// The left button went down off the card, and is still down.
+    press_outside: bool,
 }
 
 impl ActiveModal {
@@ -520,7 +636,7 @@ impl ActiveModal {
         if !area.to_f64().contains(location) {
             return None;
         }
-        let origin = card_origin(layout.key.host, layout.frame.size);
+        let origin = self.entry.dialog.card_origin(layout.key.host, layout.frame.size);
         Some(location - area.loc.to_f64() - origin.to_f64())
     }
 
@@ -540,7 +656,7 @@ impl ActiveModal {
         let Some(layout) = &self.layout else {
             return Vec::new();
         };
-        let origin = card_origin(layout.key.host, layout.frame.size);
+        let origin = self.entry.dialog.card_origin(layout.key.host, layout.frame.size);
         let pictures = DialogPictures {
             dialog: &*self.entry.dialog,
             capture,
@@ -631,6 +747,8 @@ pub struct Ui {
     scrims: HashMap<String, Scrim>,
     /// The pointer's shape last asked for.
     cursor: Option<CursorIcon>,
+    /// Where the pointer is, anywhere, while dialogs are up ([`Ui::pointer_spot`]).
+    spot: Option<PointerSpot>,
     /// The navigation key being repeated.
     repeat: Option<Repeat>,
     /// The last repeat's serial.
@@ -774,6 +892,8 @@ impl Ui {
     pub(crate) fn show(&mut self, mut entry: Entry, host: &Output, theme: Theme, now: Duration) {
         let mut state = WidgetState::default();
         entry.dialog.shown(&mut state, now);
+        // Every output is drawn again anyway.
+        entry.dialog.pointer_moved(self.spot.as_ref());
         debug!(owner = ?entry.owner, output = host.name(), "dialog shown");
         let mut active = ActiveModal {
             entry,
@@ -784,6 +904,7 @@ impl Ui {
             painter: Painter::new(),
             pointer: None,
             last_click: None,
+            press_outside: false,
         };
         if active.ensure_layout(&theme) {
             if let (Some(layout), Some(id)) = (&active.layout, active.state.focused) {
@@ -802,6 +923,7 @@ impl Ui {
         self.active = None;
         self.repeat = None;
         self.cursor = None;
+        self.spot = None;
         self.scrims.clear();
         self.commands.push(UiCommand::RepaintAll);
         std::mem::take(&mut self.restore)
@@ -1016,6 +1138,33 @@ impl Ui {
         self.hover();
     }
 
+    /// The pointer is at `spot` now (`None`: over no output), as the compositor works it out
+    /// after each motion, wherever the pointer is. A dialog that follows it anywhere (the colour
+    /// picker) is told; when what it draws follows, the outputs the pointer left and reached are
+    /// drawn again.
+    pub(crate) fn pointer_spot(&mut self, spot: Option<PointerSpot>) {
+        if self.spot == spot {
+            return;
+        }
+        let left = std::mem::replace(&mut self.spot, spot).map(|spot| spot.output);
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if !active.entry.dialog.pointer_moved(self.spot.as_ref()) {
+            return;
+        }
+        let reached = self.spot.as_ref().map(|spot| spot.output.clone());
+        for output in left.into_iter().chain(reached) {
+            let queued = self
+                .commands
+                .iter()
+                .any(|command| matches!(command, UiCommand::RepaintOutput(name) if *name == output));
+            if !queued {
+                self.commands.push(UiCommand::RepaintOutput(output));
+            }
+        }
+    }
+
     /// Updates what the pointer hovers, after it or the dialog under it moved.
     fn hover(&mut self) {
         let (Some(active), Some(theme)) = (&mut self.active, &self.theme) else {
@@ -1030,6 +1179,7 @@ impl Ui {
         };
         let before = active.state.hover;
         let cursor = nav::pointer_motion(&layout.frame, &mut active.state, point);
+        let cursor = active.entry.dialog.cursor().unwrap_or(cursor);
         if active.state.hover != before {
             self.commands.push(UiCommand::RepaintHost);
         }
@@ -1040,7 +1190,8 @@ impl Ui {
     }
 
     /// A pointer button went down or up at `now`. The left one operates the dialog; a click
-    /// anywhere but on its widgets does nothing.
+    /// anywhere but on its widgets does nothing, unless the dialog takes clicks off its card
+    /// ([`Dialog::clicked`]): a press and a release both off the card.
     pub(crate) fn pointer_button(&mut self, button: u32, state: ButtonState, now: Duration) {
         if button != BTN_LEFT {
             return;
@@ -1055,6 +1206,21 @@ impl Ui {
         let Some(layout) = &active.layout else {
             return;
         };
+        let on_card = point.is_some_and(|point| layout.frame.bounds().to_f64().contains(point));
+        let outside = match state {
+            ButtonState::Pressed => {
+                active.press_outside = !on_card;
+                false
+            }
+            ButtonState::Released => std::mem::take(&mut active.press_outside) && !on_card,
+        };
+        if outside {
+            if let Some(spot) = &self.spot {
+                let reaction = active.entry.dialog.clicked(spot, now);
+                self.react(reaction);
+            }
+            return;
+        }
         let before = active.state.clone();
         let clicked = match (state, point) {
             (ButtonState::Pressed, Some(point)) => {
@@ -1138,8 +1304,10 @@ impl Ui {
     // ---- drawing ----------------------------------------------------------------------------
 
     /// The dialogs' render elements on `output`, front to back: the visible dialog's card on its
-    /// host, and the scrim on every output while dialogs are up. Drawn at `scale` for the colour
-    /// state `output_color`; the pictures come from `capture` (none in the offscreen preview).
+    /// host, what it draws besides ([`Dialog::output_elements`]), and the scrim on every output
+    /// while dialogs are up, unless the visible dialog leaves the screen undimmed. Drawn at
+    /// `scale` for the colour state `output_color`; the pictures come from `capture` (none in
+    /// the offscreen preview).
     pub(crate) fn output_elements(
         &mut self,
         output: &Output,
@@ -1159,10 +1327,15 @@ impl Ui {
             _ => Theme::new(deco.config(), generation),
         };
         let mut elements = Vec::new();
-        if let Some(active) = self.active.as_mut().filter(|active| active.host == *output) {
-            elements = active.paint(&theme, renderer, deco, capture, scale, output_color);
+        if let Some(active) = self.active.as_mut() {
+            if active.host == *output {
+                elements = active.paint(&theme, renderer, deco, capture, scale, output_color);
+            }
+            let dialog = &mut active.entry.dialog;
+            elements.extend(dialog.output_elements(output, renderer, deco, scale, output_color));
         }
-        if let Some(mode) = output.current_mode() {
+        let scrim = self.active.as_ref().map_or(true, |active| active.entry.dialog.scrim());
+        if let Some(mode) = output.current_mode().filter(|_| scrim) {
             let size = output.current_transform().transform_size(mode.size);
             let scrim = self.scrims.entry(output.name()).or_insert_with(Scrim::new);
             let element = scrim.element(size, theme.scrim.to_color32f());
@@ -1336,6 +1509,7 @@ impl Skarn {
     pub fn ui_apply(&mut self) {
         debug_assert!(!self.ui.in_grab, "ui_apply runs inside a grab callback");
         let (mut repaint_host, mut repaint_all) = (false, false);
+        let mut repaint = Vec::new();
         loop {
             let commands = self.ui.take_commands();
             if commands.is_empty() {
@@ -1347,6 +1521,7 @@ impl Skarn {
                     UiCommand::Closed(Modal(mut dialog)) => dialog.closed(self),
                     UiCommand::Next => self.ui_show_next(),
                     UiCommand::RepaintHost => repaint_host = true,
+                    UiCommand::RepaintOutput(name) => repaint.push(name),
                     UiCommand::RepaintAll => repaint_all = true,
                     UiCommand::Cursor(icon) => self.ui_set_cursor(icon),
                     UiCommand::Repeat { serial, after } => self.ui_arm_repeat(serial, after),
@@ -1360,8 +1535,19 @@ impl Skarn {
         }
         if repaint_all {
             self.schedule_repaint_all();
-        } else if let Some(host) = self.ui.host().filter(|_| repaint_host) {
-            self.schedule_repaint_output(&host);
+            return;
+        }
+        if let Some(host) = self.ui.host().filter(|_| repaint_host) {
+            repaint.push(host.name());
+        }
+        let outputs: Vec<Output> = self
+            .space
+            .outputs()
+            .filter(|output| repaint.contains(&output.name()))
+            .cloned()
+            .collect();
+        for output in outputs {
+            self.schedule_repaint_output(&output);
         }
     }
 
@@ -1374,6 +1560,9 @@ impl Skarn {
             }
             (ModalOwner::Shortcuts(dialog), Outcome::Shortcuts(outcome)) => {
                 crate::portal::protocol::answer_shortcuts(&mut self.portal, &dialog, outcome);
+            }
+            (ModalOwner::ColorPicker(picker), Outcome::ColorPicker(outcome)) => {
+                crate::portal::protocol::answer_color_picker(&mut self.portal, &picker, outcome);
             }
             // A dialog answers in its own kind, and a cancelled one as its owner says
             // (`ModalOwner::cancelled`): anything else is a bug, and the owner gets nothing.
@@ -1428,13 +1617,24 @@ impl Skarn {
             let theme = Theme::new(self.decorations.config(), self.decorations.generation());
             self.ui.show(entry, &host, theme, self.clock.now().into());
             // What the pointer is over, and its shape, from the start.
+            let location = self.pointer.current_location();
             let area = self.space.output_geometry(&host);
-            self.ui.pointer_motion(self.pointer.current_location(), area);
+            self.ui.pointer_motion(location, area);
+            let spot = self.ui_pointer_spot(location);
+            self.ui.pointer_spot(spot);
             return;
         }
         if self.ui.is_modal() {
             self.ui_end_session();
         }
+    }
+
+    /// Where the pointer at `location` (global) is, for the dialogs: the output under it and the
+    /// pixel of that output's captures ([`PointerSpot::on`]); `None` off every output.
+    pub(crate) fn ui_pointer_spot(&self, location: Point<f64, Logical>) -> Option<PointerSpot> {
+        let output = self.space.output_under(location).next()?;
+        let area = self.space.output_geometry(output)?;
+        PointerSpot::on(output, area, location)
     }
 
     /// The output a dialog asked from `parent` goes on (see [`choose_host`]).
