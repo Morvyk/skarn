@@ -927,7 +927,8 @@ impl Skarn {
         let Some(binary) = portal_binary() else {
             warn!(
                 "{PORTAL_BINARY} was found neither through {PORTAL_ENV}, next to skarn nor in {LIBEXECDIR}: \
-                 no screen sharing, global shortcuts or file dialogs through the portal"
+                 no screen sharing, global shortcuts or file dialogs through the portal (from a source tree, \
+                 start Skarn with `cargo run`, or build it with `cargo build --workspace`)"
             );
             self.portal_failed(FailReason::NotInstalled);
             return;

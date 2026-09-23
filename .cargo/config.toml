@@ -2,3 +2,9 @@
 # paths). The binary is not portable to older CPUs; remove this line to build a generic one.
 [build]
 rustflags = ["-C", "target-cpu=native"]
+
+# `cargo run` starts Skarn through a script that first builds the programs Skarn starts itself
+# (xdg-desktop-portal-skarn and skarn-file-chooser), so `cargo run --release` leaves them next to
+# target/release/skarn, where Skarn finds them. Tests and examples run as usual.
+[target.'cfg(target_os = "linux")']
+runner = "tools/cargo-runner.sh"

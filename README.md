@@ -40,8 +40,13 @@ for the design, `docs/HDR.md` for the colour pipeline and `docs/apimaps/` for th
 ## Building
 
 ```sh
-cargo build --release
+cargo build --release --workspace
 ```
+
+`--workspace` builds the programs Skarn starts next to it as well: `xdg-desktop-portal-skarn`
+(screen sharing, global shortcuts, file dialogs) and `skarn-file-chooser`. A plain
+`cargo build --release` builds Skarn alone, and Skarn then runs without its portal. `cargo run`
+needs no flag: it starts Skarn through `tools/cargo-runner.sh`, which builds both first.
 
 The release profile is tuned for this machine: `opt-level = 3`, fat LTO, one codegen unit and
 `-C target-cpu=native` (from `.cargo/config.toml`, so the binary is not portable to older CPUs;
