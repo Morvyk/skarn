@@ -86,7 +86,7 @@ use smithay::{
     desktop::{find_popup_root_surface, PopupManager, Window},
     input::{
         keyboard::{Keycode, Keysym, KeysymHandle, ModifiersState},
-        pointer::{CursorIcon, Focus, MotionEvent},
+        pointer::{CursorIcon, MotionEvent},
     },
     output::{Output, WeakOutput},
     reexports::{
@@ -1430,22 +1430,15 @@ impl Skarn {
 
     /// Takes the seat for the dialogs: clears the keyboard focus (clients get `leave`, so no
     /// key or modifier stays pressed in them) and grabs the keyboard and the pointer, which
-    /// ends an interactive move or resize, a drag and a menu's grab.
+    /// ends an interactive move or resize, a menu's grab and a drag (cancelled). The clients
+    /// are sent the leaves under one serial, and the grabs hold another, which no client is
+    /// sent ([`grab::take_pointer`]).
     fn ui_start_session(&mut self) {
         let keyboard = self.seat.get_keyboard();
         let previous = keyboard.as_ref().and_then(|keyboard| keyboard.current_focus());
         let previous = self.ui_focus_before(previous);
         let session = self.ui.begin(previous);
-        let serial = SERIAL_COUNTER.next_serial();
-        if let Some(keyboard) = keyboard {
-            // A menu's grab first, which would keep the focus where it is.
-            keyboard.unset_grab(self);
-            keyboard.set_focus(self, None, serial);
-            keyboard.set_grab(self, UiKeyboardGrab::default(), serial);
-        }
-        let pointer = self.pointer.clone();
-        let grab = UiPointerGrab::new(pointer.current_location());
-        pointer.set_grab(self, grab, serial, Focus::Clear);
+        self.ui_take_seat(true, true);
         self.ui_arm_tick(session);
         // The dialogs have every key now: global shortcuts held down come up, and their keys'
         // releases stay away from the dialogs and from clients.
@@ -1491,23 +1484,39 @@ impl Skarn {
         if !self.ui.is_modal() {
             return;
         }
-        let serial = SERIAL_COUNTER.next_serial();
-        if let Some(keyboard) = self.seat.get_keyboard() {
-            if !keyboard
+        let keyboard = self.seat.get_keyboard().is_some_and(|keyboard| {
+            !keyboard
                 .with_grab(|_, grab| grab.is::<UiKeyboardGrab>())
                 .unwrap_or(false)
-            {
-                warn!("another grab took the keyboard from the dialogs; taking it back");
-                keyboard.unset_grab(self);
-                keyboard.set_focus(self, None, serial);
-                keyboard.set_grab(self, UiKeyboardGrab::default(), serial);
-            }
+        });
+        if keyboard {
+            warn!("another grab took the keyboard from the dialogs; taking it back");
         }
-        let pointer = self.pointer.clone();
-        if !pointer.with_grab(|_, grab| grab.is::<UiPointerGrab>()).unwrap_or(false) {
+        let pointer = !self
+            .pointer
+            .with_grab(|_, grab| grab.is::<UiPointerGrab>())
+            .unwrap_or(false);
+        if pointer {
             warn!("another grab took the pointer from the dialogs; taking it back");
-            let grab = UiPointerGrab::new(pointer.current_location());
-            pointer.set_grab(self, grab, serial, Focus::Clear);
+        }
+        self.ui_take_seat(keyboard, pointer);
+    }
+
+    /// Grabs the keyboard and the pointer, as asked, for the dialogs: the clients are sent the
+    /// leaves under one serial, and the grabs hold another, which no client is sent, so that no
+    /// client can start a drag with it ([`grab::take_pointer`]). A drag in progress is
+    /// cancelled.
+    fn ui_take_seat(&mut self, keyboard: bool, pointer: bool) {
+        let leave = SERIAL_COUNTER.next_serial();
+        let serial = SERIAL_COUNTER.next_serial();
+        if let Some(keyboard) = self.seat.get_keyboard().filter(|_| keyboard) {
+            grab::take_keyboard(self, &keyboard, UiKeyboardGrab::default(), leave, serial);
+        }
+        if pointer {
+            let handle = self.pointer.clone();
+            let location = handle.current_location();
+            let time = self.clock.now().as_millis();
+            grab::take_pointer(self, &handle, || UiPointerGrab::new(location), leave, serial, time);
         }
     }
 
@@ -1630,5 +1639,7 @@ impl Skarn {
     }
 }
 
+#[cfg(test)]
+mod seat_tests;
 #[cfg(test)]
 mod tests;

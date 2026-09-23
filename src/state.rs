@@ -1218,6 +1218,11 @@ impl DataDeviceHandler for Skarn {
 
 impl ClientDndGrabHandler for Skarn {
     fn started(&mut self, _source: Option<WlDataSource>, icon: Option<WlSurface>, _seat: Seat<Self>) {
+        // No client surface is drawn over Skarn's dialogs, and the dialogs cancel the drag as
+        // soon as they take the pointer back (`Skarn::ui_apply`).
+        if self.ui.is_modal() {
+            return;
+        }
         let offset = if let CursorImageStatus::Surface(ref surface) = self.client_cursor {
             with_states(surface, |states| {
                 states

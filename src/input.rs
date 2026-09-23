@@ -7,7 +7,8 @@
 //! 1. virtual terminal switching: the keysyms `XF86Switch_VT_1..12`, which xkb produces for
 //!    `Ctrl+Alt+F1..F12`, always switch;
 //! 2. Skarn's dialogs ([`crate::ui`]), while one is up: every key but the `exit` and `vt`
-//!    bindings goes to the dialog and never to a client, so a dialog can never trap the user;
+//!    bindings goes to the dialog and never to a client, so a dialog can never trap the user
+//!    (modifiers reach it through its keyboard grab, see [`KeyFilter::press`]);
 //! 3. the compiled bindings ([`Skarn::binds`], from the config or the built-in `Super+Shift+E`
 //!    = exit), in the order `[binds]` keys sort; the first match wins;
 //! 4. applications' global shortcuts ([`crate::portal::shortcuts`]): the grab whose chord the
@@ -146,6 +147,12 @@ fn passes_modal(action: &KeyAction) -> bool {
     )
 }
 
+/// Whether `key` is a modifier: Shift, Control, Caps Lock, Meta, Alt, Super, Hyper, the ISO
+/// level and group keys, Mode_switch or Num Lock, as the layout reads it.
+fn is_modifier(key: &UiKey) -> bool {
+    key.modified.is_modifier_key() || key.raw_latin.is_some_and(|sym| sym.is_modifier_key())
+}
+
 /// The keyboard filter: whether a key event goes to the focused client or what Skarn does with
 /// it instead (see the [module docs](self)).
 ///
@@ -166,9 +173,19 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
     /// it to the focused client. The key code of a press that goes to Skarn itself (a binding,
     /// a VT switch, a dialog) is added to `suppressed`, so its release is swallowed too; a
     /// global shortcut's grab keeps its own keys.
+    ///
+    /// While a dialog is up a modifier (Shift, Ctrl, Alt, Super, the locks) is forwarded
+    /// all the same: no client has the focus, so the dialogs' keyboard grab gets it
+    /// ([`crate::ui::grab`]), but the keyboard counts it as a key a client may see. Its release,
+    /// when it comes after the dialogs closed (the Ctrl of Ctrl+Enter), then reaches the client
+    /// that got the focus back, with the modifiers that go with it; swallowed, it would leave
+    /// that client thinking the modifier is still held.
     pub fn press(&self, key: UiKey, suppressed: &mut Vec<Keycode>) -> Option<KeyAction> {
         let action = key_action(self.binds, &key.mods, key.raw_latin, key.modified);
         if self.modal && !action.as_ref().is_some_and(passes_modal) {
+            if is_modifier(&key) {
+                return None;
+            }
             suppressed.push(key.keycode);
             return Some(KeyAction::Ui(key));
         }
@@ -855,6 +872,53 @@ mod tests {
         }
         let codes = [KEY_F2, KEY_E, KEY_RETURN, KEY_R, KEY_A].map(Keycode::new);
         assert_eq!(suppressed, codes);
+    }
+
+    #[test]
+    fn modifiers_pressed_while_a_dialog_is_up_are_left_to_the_keyboard() {
+        let binds = default_binds();
+        let grabs = grabs(&[]);
+        let modal = filter(&binds, &grabs, true);
+        let mut suppressed = Vec::new();
+        // Ctrl, then Ctrl+Enter: the dialogs' grab gets Ctrl, the filter hands them Enter.
+        let ctrl = ModifiersState {
+            ctrl: true,
+            ..ModifiersState::default()
+        };
+        let control = key(37, ctrl, Keysym::Control_L, Keysym::Control_L);
+        assert_eq!(modal.press(control, &mut suppressed), None);
+        let enter = key(KEY_RETURN, ctrl, Keysym::Return, Keysym::Return);
+        assert_eq!(modal.press(enter, &mut suppressed), Some(KeyAction::Ui(enter)));
+        assert_eq!(
+            suppressed,
+            [Keycode::new(KEY_RETURN)],
+            "only Enter's release is swallowed"
+        );
+        // Every other modifier as well, whatever is held with it; AltGr and the locks too.
+        let modifiers = [
+            (50, Keysym::Shift_L, Keysym::Shift_L),
+            (62, Keysym::Shift_R, Keysym::Shift_R),
+            (105, Keysym::Control_R, Keysym::Control_R),
+            (64, Keysym::Alt_L, Keysym::Alt_L),
+            (64, Keysym::Alt_L, Keysym::Meta_L),
+            (133, Keysym::Super_L, Keysym::Super_L),
+            (108, Keysym::ISO_Level3_Shift, Keysym::ISO_Level3_Shift),
+            (66, Keysym::Caps_Lock, Keysym::Caps_Lock),
+            (77, Keysym::Num_Lock, Keysym::Num_Lock),
+        ];
+        for (code, raw, modified) in modifiers {
+            let press = key(code, mods(true, true), raw, modified);
+            assert_eq!(modal.press(press, &mut suppressed), None, "{modified:?}");
+        }
+        assert_eq!(suppressed, [Keycode::new(KEY_RETURN)]);
+        // A modifier's release goes on too, and Enter's is the dialogs'.
+        assert_eq!(modal.release(Keycode::new(37), &mut suppressed), None);
+        let release = modal.release(Keycode::new(KEY_RETURN), &mut suppressed);
+        assert_eq!(release, Some(KeyAction::Release(Keycode::new(KEY_RETURN))));
+        // Without a dialog nothing changes: a modifier is the client's.
+        let normal = filter(&binds, &grabs, false);
+        assert_eq!(normal.press(control, &mut suppressed), None);
+        assert!(suppressed.is_empty());
     }
 
     #[test]

@@ -369,7 +369,8 @@ impl Harness {
     /// Presses the key `keycode`, which xkb reads as `keysym` with `mods` held, at `at`
     /// milliseconds, as Skarn's keyboard handling does (`Skarn::on_keyboard_key`): through the
     /// keyboard filter, then to what the filter gave it. What the filter intercepted, or `None`
-    /// when the focused client gets the key.
+    /// when the key went on: to the focused client, or while a dialog is up (a modifier) to the
+    /// dialogs' keyboard grab, which hands it to them (`UiKeyboardGrab`).
     fn press(&mut self, keycode: u32, mods: ModifiersState, keysym: Keysym, at: u64) -> Option<KeyAction> {
         let keycode = Keycode::new(keycode);
         self.state.now = Duration::from_millis(at);
@@ -387,7 +388,10 @@ impl Harness {
             grabs: &self.state.portal.grabs,
         };
         let action = filter.press(key, &mut self.state.suppressed);
-        self.state.apply_key(action.clone());
+        match &action {
+            None if self.state.ui.is_modal() => self.state.apply_key(Some(KeyAction::Ui(key))),
+            _ => self.state.apply_key(action.clone()),
+        }
         self.display.flush_clients().unwrap();
         action
     }
@@ -400,8 +404,12 @@ impl Harness {
             modal: self.state.ui.is_modal(),
             grabs: &self.state.portal.grabs,
         };
-        let action = filter.release(Keycode::new(keycode), &mut self.state.suppressed);
-        self.state.apply_key(action.clone());
+        let keycode = Keycode::new(keycode);
+        let action = filter.release(keycode, &mut self.state.suppressed);
+        match &action {
+            None if self.state.ui.is_modal() => self.state.apply_key(Some(KeyAction::Release(keycode))),
+            _ => self.state.apply_key(action.clone()),
+        }
         self.display.flush_clients().unwrap();
         action
     }
