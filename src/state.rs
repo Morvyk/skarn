@@ -695,15 +695,23 @@ impl Skarn {
     /// Gives the keyboard back to the topmost window when whatever held it is gone (a client
     /// that crashed with the focus, a layer surface whose output was unplugged). Called once
     /// per loop turn, next to the space and layer-map cleanups.
+    ///
+    /// When a window under a modal dialog has the keyboard, the dialog gets it, as focusing the
+    /// window would give it ([`Skarn::focus_window`]): a menu's grab that ends hands the focus
+    /// straight back to the menu's window, and so does one that was up when the dialog mapped.
     pub fn refresh_focus(&mut self) {
-        let dead = self
-            .seat
-            .get_keyboard()
-            .and_then(|keyboard| keyboard.current_focus())
-            .map(|focus| !focus.alive())
-            .unwrap_or(false);
-        if dead {
-            self.refocus_topmost(smithay::utils::SERIAL_COUNTER.next_serial());
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let serial = || smithay::utils::SERIAL_COUNTER.next_serial();
+        match keyboard.current_focus() {
+            Some(focus) if !focus.alive() => self.refocus_topmost(serial()),
+            Some(KeyboardFocusTarget::Window(window))
+                if !keyboard.is_grabbed() && self.modal_dialog(&window).is_some() =>
+            {
+                self.focus_window(&window, serial())
+            }
+            _ => {}
         }
     }
 

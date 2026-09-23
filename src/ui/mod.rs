@@ -1526,8 +1526,8 @@ impl Skarn {
     }
 
     /// Gives the seat back: the keyboard focus goes where the session says, if that is still
-    /// shown (else to the topmost window), the pointer enters whatever is under it now, the
-    /// scrim goes.
+    /// shown (else to the topmost window), to a window's modal dialog if it has one on screen,
+    /// the pointer enters whatever is under it now, the scrim goes.
     fn ui_end_session(&mut self) {
         let target = self.ui.end().target(|focus| self.ui_focus_shown(focus));
         let serial = SERIAL_COUNTER.next_serial();
@@ -1535,6 +1535,11 @@ impl Skarn {
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.unset_grab(self);
             match target {
+                // A window under a modal dialog (a menu of it had the focus when the session
+                // began) gives the keys to the dialog, as focusing it does.
+                Some(KeyboardFocusTarget::Window(window)) if self.modal_dialog(&window).is_some() => {
+                    self.focus_window(&window, serial)
+                }
                 Some(target) => keyboard.set_focus(self, Some(target), serial),
                 None => self.refocus_topmost(serial),
             }
