@@ -75,6 +75,7 @@ use crate::media::api::{
     SourceRef, SourceTypes, StreamInfo,
 };
 use crate::media::model::Model;
+use crate::media::restore_match;
 use crate::pipewire::PipeWire;
 use crate::pipewire::formats;
 use crate::pipewire::meta::FrameMeta;
@@ -651,18 +652,12 @@ impl Cast {
         let (source_type, position, size, mapping_id, persisted) = match &self.request.source {
             SourceRef::Output { name } => {
                 let output = model.output(name);
-                let identity = output.and_then(|output| output.identity).cloned().unwrap_or_default();
                 (
                     SourceTypes::MONITOR,
                     output.map(|output| output.info.position),
                     output.map_or(buffer_size, |output| output.info.logical_size),
                     name.clone(),
-                    PersistedSource::Output {
-                        connector: name.clone(),
-                        make: identity.make,
-                        model: identity.model,
-                        serial: identity.serial,
-                    },
+                    restore_match::persisted_output(model, name),
                 )
             }
             SourceRef::Toplevel { identifier } => {

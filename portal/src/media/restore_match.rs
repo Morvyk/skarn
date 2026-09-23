@@ -12,6 +12,13 @@
 //! 3. else, when it had no serial, as the one output of that make and model without a serial:
 //!    a monitor without a serial moved to another port.
 //!
+//! Rules 1 and 3 are for a monitor that was the only one of its identity when the data was
+//! issued, as the data records (`unique`, [`persisted_output`]). Twins, which carry one serial
+//! or none, are found on their connectors only: once one of them is gone, and DisplayPort
+//! monitors often go when switched off, the other is the one output of that identity, and rules
+//! 1 and 3 would share the monitor the user did not choose. A twin not on its connector is found
+//! nowhere, and the picker asks. Data that does not say is taken for a twin's.
+//!
 //! A serial that differs is another unit of the model, never the monitor the user chose; and an
 //! output without any identity (no EDID, or no portal manager to report one) is found on its
 //! connector only. Identities are read from the model as it is when the data is matched: Skarn
@@ -64,13 +71,14 @@ fn find(model: &Model, source: &PersistedSource, types: PickerTypes) -> Option<S
             make,
             model: product,
             serial,
+            unique,
         } if types.contains(PickerTypes::MONITOR) => {
             let identity = OutputIdentity {
                 make: make.clone(),
                 model: product.clone(),
                 serial: serial.clone(),
             };
-            find_output(model, connector, &identity).map(|name| SourceRef::Output { name })
+            find_output(model, connector, &identity, *unique).map(|name| SourceRef::Output { name })
         }
         PersistedSource::Window {
             app_id,
@@ -86,14 +94,16 @@ fn find(model: &Model, source: &PersistedSource, types: PickerTypes) -> Option<S
     }
 }
 
-/// The name of the output that is the monitor `identity` names, last seen on `connector`.
-fn find_output(model: &Model, connector: &str, identity: &OutputIdentity) -> Option<String> {
+/// The name of the output that is the monitor `identity` names, last seen on `connector`; found
+/// away from it only when it was `unique`, the one output of its identity when the data was
+/// issued.
+fn find_output(model: &Model, connector: &str, identity: &OutputIdentity, unique: bool) -> Option<String> {
     let no_identity = OutputIdentity::default();
     let outputs: Vec<(&str, &OutputIdentity)> = model
         .outputs()
         .map(|output| (output.info.name.as_str(), output.identity.unwrap_or(&no_identity)))
         .collect();
-    let unique = |matches: &dyn Fn(&OutputIdentity) -> bool| {
+    let only = |matches: &dyn Fn(&OutputIdentity) -> bool| {
         let mut found = outputs.iter().filter(|(_, live)| matches(live));
         match (found.next(), found.next()) {
             (Some((name, _)), None) => Some((*name).to_owned()),
@@ -104,7 +114,7 @@ fn find_output(model: &Model, connector: &str, identity: &OutputIdentity) -> Opt
         if identity.serial.is_empty() {
             return None;
         }
-        unique(&|live| live == identity)
+        only(&|live| live == identity)
     };
     let on_connector = || {
         outputs
@@ -118,9 +128,38 @@ fn find_output(model: &Model, connector: &str, identity: &OutputIdentity) -> Opt
         if !identity.serial.is_empty() || !identified {
             return None;
         }
-        unique(&|live| live.make == identity.make && live.model == identity.model && live.serial.is_empty())
+        only(&|live| live.make == identity.make && live.model == identity.model && live.serial.is_empty())
     };
+    if !unique {
+        return on_connector();
+    }
     by_serial().or_else(on_connector).or_else(by_model)
+}
+
+/// Output `name` as restore data remembers it: its connector, the identity Skarn reported for
+/// it, and whether it is the one output of that identity now, which decides whether the identity
+/// may find it away from its connector later ([`find_output`]).
+pub fn persisted_output(model: &Model, name: &str) -> PersistedSource {
+    let no_identity = OutputIdentity::default();
+    let outputs: Vec<(&str, &OutputIdentity)> = model
+        .outputs()
+        .map(|output| (output.info.name.as_str(), output.identity.unwrap_or(&no_identity)))
+        .collect();
+    let (identity, unique) = match outputs.iter().find(|(output, _)| *output == name) {
+        Some((_, identity)) => (
+            *identity,
+            outputs.iter().filter(|(_, other)| other == identity).count() == 1,
+        ),
+        // Gone already: nothing tells what it was.
+        None => (&no_identity, false),
+    };
+    PersistedSource::Output {
+        connector: name.to_owned(),
+        make: identity.make.clone(),
+        model: identity.model.clone(),
+        serial: identity.serial.clone(),
+        unique,
+    }
 }
 
 /// The identifier of the window that is the one with `identifier`, of application `app_id`
@@ -191,13 +230,27 @@ mod tests {
         model
     }
 
-    /// A remembered monitor: `[connector, make, model, serial]`.
+    /// A remembered monitor, the only one of its identity then: `[connector, make, model,
+    /// serial]`.
     fn monitor([connector, make, product, serial]: [&str; 4]) -> PersistedSource {
         PersistedSource::Output {
             connector: connector.into(),
             make: make.into(),
             model: product.into(),
             serial: serial.into(),
+            unique: true,
+        }
+    }
+
+    /// A remembered monitor that had a twin of its identity then: `[connector, make, model,
+    /// serial]`.
+    fn twin([connector, make, product, serial]: [&str; 4]) -> PersistedSource {
+        PersistedSource::Output {
+            connector: connector.into(),
+            make: make.into(),
+            model: product.into(),
+            serial: serial.into(),
+            unique: false,
         }
     }
 
@@ -254,8 +307,8 @@ mod tests {
     fn monitors_without_a_serial_are_told_apart_by_their_connectors() {
         let twins = [Some(["AOC", "2460G5", ""]), Some(["AOC", "2460G5", ""])];
         let now = model(&[("DP-1", twins[0]), ("DP-2", twins[1])], &[]);
-        let left = monitor(["DP-1", "AOC", "2460G5", ""]);
-        let right = monitor(["DP-2", "AOC", "2460G5", ""]);
+        let left = twin(["DP-1", "AOC", "2460G5", ""]);
+        let right = twin(["DP-2", "AOC", "2460G5", ""]);
         assert_eq!(
             resolve(&now, &[right.clone(), left.clone()], EVERYTHING),
             [output("DP-2"), output("DP-1")]
@@ -283,10 +336,69 @@ mod tests {
         // Cheap panels carry one serial for every unit.
         let clones = Some(["XYZ", "PANEL", "0000000000001"]);
         let now = model(&[("DP-1", clones), ("DP-2", clones)], &[]);
-        let second = monitor(["DP-2", "XYZ", "PANEL", "0000000000001"]);
+        let second = twin(["DP-2", "XYZ", "PANEL", "0000000000001"]);
         assert_eq!(found(&now, &second), output("DP-2"));
         let moved = model(&[("DP-1", clones), ("DP-3", clones)], &[]);
         assert_eq!(found(&moved, &second), None);
+    }
+
+    /// Of twins, the one the user did not choose is not shared while the chosen one is gone
+    /// (switched off: DisplayPort monitors often leave then), whether they carry one serial or
+    /// none; alone on another port, the chosen one is not told from the other either, and the
+    /// picker asks.
+    #[test]
+    fn an_absent_twin_is_not_taken_for_the_chosen_monitor() {
+        let clones = Some(["XYZ", "PANEL", "0000000000001"]);
+        let aoc = Some(["AOC", "2460G5", ""]);
+        for identity in [clones, aoc] {
+            // Issued with both there, for the right one.
+            let issued = model(&[("DP-1", identity), ("DP-2", identity)], &[]);
+            let right = persisted_output(&issued, "DP-2");
+            let left = persisted_output(&issued, "DP-1");
+            let only_left = model(&[("DP-1", identity)], &[]);
+            assert_eq!(found(&only_left, &right), None, "{identity:?}");
+            assert_eq!(
+                resolve(&only_left, &[left, right.clone()], EVERYTHING),
+                [output("DP-1"), None],
+                "{identity:?}"
+            );
+            // Back on its connector, alone or beside its twin.
+            assert_eq!(found(&model(&[("DP-2", identity)], &[]), &right), output("DP-2"));
+            assert_eq!(found(&issued, &right), output("DP-2"));
+            // On another port.
+            assert_eq!(found(&model(&[("DP-3", identity)], &[]), &right), None, "{identity:?}");
+        }
+    }
+
+    /// Restore data calls a monitor unique when no other output carries its identity then:
+    /// units of one model with serials of their own are, twins of one serial or of none are not,
+    /// nor outputs without an identity beside each other, nor an output that is gone.
+    #[test]
+    fn a_monitor_is_remembered_unique_when_no_other_output_has_its_identity() {
+        let unique =
+            |outputs: &[(&str, Option<[&str; 3]>)], name: &str| match persisted_output(&model(outputs, &[]), name) {
+                PersistedSource::Output { unique, .. } => unique,
+                source => panic!("an output expected: {source:?}"),
+            };
+        let lg = |serial| Some(["GSM", "LG ULTRAGEAR", serial]);
+        let clones = Some(["XYZ", "PANEL", "0000000000001"]);
+        let aoc = Some(["AOC", "2460G5", ""]);
+        assert!(unique(&[("DP-1", Some(DELL)), ("HDMI-A-1", None)], "DP-1"));
+        assert!(unique(&[("DP-1", Some(DELL)), ("HDMI-A-1", None)], "HDMI-A-1"));
+        assert!(unique(&[("DP-1", lg("A")), ("DP-2", lg("B"))], "DP-2"));
+        assert!(unique(
+            &[("DP-1", aoc), ("DP-2", Some(["AOC", "2460G5", "123"]))],
+            "DP-1"
+        ));
+        assert!(!unique(&[("DP-1", clones), ("DP-2", clones)], "DP-2"));
+        assert!(!unique(&[("DP-1", aoc), ("DP-2", aoc), ("DP-3", Some(DELL))], "DP-1"));
+        assert!(!unique(&[("HDMI-A-1", None), ("HDMI-A-2", None)], "HDMI-A-1"));
+        assert!(!unique(&[("DP-1", Some(DELL))], "DP-2"));
+        // With the connector and the identity.
+        assert_eq!(
+            persisted_output(&model(&[("DP-1", Some(DELL))], &[]), "DP-1"),
+            monitor(["DP-1", "DEL", "DELL U2723QE", "7XK2F83"])
+        );
     }
 
     #[test]

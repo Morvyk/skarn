@@ -2,8 +2,9 @@
 //!
 //! First the D-Bus side against the fake media thread (`common/mod.rs`): the properties, the
 //! order of the methods, what Start asks the picker for (D21: the workspace only with Skarn's
-//! workspace sources), how the answers become responses (D32) and results, several sources as
-//! several streams, closing the request or the session while Start waits, and the end of the
+//! workspace sources), how the answers become responses (D32) and results, an application that
+//! asks again right after a dismissal (not asked for a while), several sources as several
+//! streams, closing the request or the session while Start waits, and the end of the
 //! streams; restore data that finds everything again (no picker), that does not (the picker with
 //! what it found selected) or is not the application's, and the Remember switch (D27). Then the
 //! media thread's pickers and `SKARN_PORTAL_AUTOPICK` against the fake Skarn
@@ -108,7 +109,12 @@ fn options(entries: Vec<(&'static str, Value<'static>)>) -> HashMap<&'static str
 }
 
 async fn create_session(client: &Connection, session: &str) -> zbus::Result<Reply> {
-    let body = (handle(), path(session), APP, options(Vec::new()));
+    create_session_of(client, session, APP).await
+}
+
+/// CreateSession for application `app_id` ("" for a host application).
+async fn create_session_of(client: &Connection, session: &str, app_id: &str) -> zbus::Result<Reply> {
+    let body = (handle(), path(session), app_id, options(Vec::new()));
     call(client, PORTAL_PATH, INTERFACE, "CreateSession", &body).await
 }
 
@@ -132,20 +138,31 @@ fn start_above(
     session: &str,
     parent_window: &str,
 ) -> (OwnedObjectPath, tokio::task::JoinHandle<zbus::Result<Reply>>) {
-    start_at(client, handle(), session, parent_window)
+    start_at(client, handle(), session, APP, parent_window)
 }
 
-/// [`start`] with the request handle `handle` and `parent_window` as the application's window.
+/// [`start`] of application `app_id`.
+fn start_of(
+    client: &Connection,
+    session: &str,
+    app_id: &str,
+) -> (OwnedObjectPath, tokio::task::JoinHandle<zbus::Result<Reply>>) {
+    start_at(client, handle(), session, app_id, "x11:2a")
+}
+
+/// [`start`] with the request handle `handle`, of application `app_id`, with `parent_window` as
+/// its window.
 fn start_at(
     client: &Connection,
     handle: OwnedObjectPath,
     session: &str,
+    app_id: &str,
     parent_window: &str,
 ) -> (OwnedObjectPath, tokio::task::JoinHandle<zbus::Result<Reply>>) {
     let body = (
         handle.clone(),
         path(session),
-        APP,
+        app_id.to_owned(),
         parent_window.to_owned(),
         options(Vec::new()),
     );
@@ -161,7 +178,12 @@ async fn answered(task: tokio::task::JoinHandle<zbus::Result<Reply>>) -> Reply {
 
 /// CreateSession and SelectSources with `options` on `session`, both answered 0.
 async fn selected(client: &Connection, session: &str, entries: Vec<(&'static str, Value<'static>)>) {
-    let (response, results) = create_session(client, session).await.unwrap();
+    selected_of(client, session, APP, entries).await;
+}
+
+/// [`selected`] for application `app_id`.
+async fn selected_of(client: &Connection, session: &str, app_id: &str, entries: Vec<(&'static str, Value<'static>)>) {
+    let (response, results) = create_session_of(client, session, app_id).await.unwrap();
     assert_eq!(response, 0);
     let id = session.rsplit('/').next().unwrap();
     assert_eq!(<&str>::try_from(&results["session_id"]), Ok(id));
@@ -222,6 +244,7 @@ fn stream(cast: u64, node: u32, name: &str, x: i32, stream_id: &str) -> StreamIn
             make: String::new(),
             model: String::new(),
             serial: String::new(),
+            unique: true,
         },
     }
 }
@@ -655,6 +678,115 @@ async fn the_pickers_answer_decides_the_response() {
     assert!(portal.media.try_command().is_none(), "no stream was started");
 }
 
+/// An application that asks again right after the user dismissed its picker is not asked for a
+/// while: its Starts are cancelled (1) without a picker, so that one that asks after every
+/// dismissal cannot keep the system-modal picker up. Other applications are asked, host
+/// applications told apart by their connections. After the cooldown the picker comes back, and a
+/// dismissal that follows soon holds back twice as long; sharing something forgets them.
+#[tokio::test]
+async fn an_application_is_not_asked_again_right_after_a_dismissal() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let cooldown = Duration::from_secs(1);
+    let margin = Duration::from_millis(100);
+    let config = dbus::Config {
+        capabilities: skarn_capabilities(),
+        dismissal_cooldown: cooldown,
+        ..config(None)
+    };
+    let mut portal = TestPortal::new(&bus, config).await;
+    portal.start().await;
+    let session_of = |sender: &str, name: &str| format!("/org/freedesktop/portal/desktop/session/{sender}/{name}");
+    let session = |name: &str| session_of("1_42", name);
+    let dismissed = || PickOutcome::Cancelled {
+        reason: PickerCancel::Dismissed,
+    };
+    let after = |instant: Instant| tokio::time::sleep_until(tokio::time::Instant::from_std(instant));
+
+    // Dismissed, then asked for again at once: nobody is asked.
+    selected(&client, &session("d1"), Vec::new()).await;
+    let (_handle, task) = start(&client, &session("d1"));
+    let (_id, _req, reply) = picked(&mut portal.media).await;
+    reply.send(dismissed()).unwrap();
+    assert_eq!(answered(task).await, (1, Results::new()));
+    let first = Instant::now();
+    selected(&client, &session("d2"), Vec::new()).await;
+    let (_handle, task) = start(&client, &session("d2"));
+    assert_eq!(answered(task).await, (1, Results::new()));
+    assert!(portal.media.try_command().is_none(), "no picker");
+    // A restore that needs no picker is not held back.
+    selected(&client, &session("r1"), restoring(&remembered(APP), true)).await;
+    let (_handle, task) = start(&client, &session("r1"));
+    let (_sources, _types, reply) = resolving(&mut portal.media).await;
+    let window = SourceRef::Toplevel {
+        identifier: "f3a9".into(),
+    };
+    reply
+        .send(vec![Some(SourceRef::Output { name: "DP-1".into() }), Some(window)])
+        .unwrap();
+    let (_session, _casts, _cursor, reply) = casts_started(&mut portal.media).await;
+    reply.send(Ok(vec![stream(1, 42, "DP-1", 0, "3")])).unwrap();
+    assert_eq!(answered(task).await.0, 0);
+
+    // Another application is asked, and host applications count by their connections.
+    for (session, app_id) in [
+        (session("o1"), "org.example.Other"),
+        (session_of("1_43", "h1"), ""),
+        (session_of("1_44", "h2"), ""),
+    ] {
+        selected_of(&client, &session, app_id, Vec::new()).await;
+        let (_handle, task) = start_of(&client, &session, app_id);
+        let (_id, req, reply) = picked(&mut portal.media).await;
+        assert_eq!(req.app_id, app_id);
+        reply.send(dismissed()).unwrap();
+        assert_eq!(answered(task).await, (1, Results::new()), "{session}");
+    }
+    let host = session_of("1_43", "h3");
+    selected_of(&client, &host, "", Vec::new()).await;
+    let (_handle, task) = start_of(&client, &host, "");
+    assert_eq!(answered(task).await, (1, Results::new()));
+    assert!(
+        portal.media.try_command().is_none(),
+        "no picker for the host application"
+    );
+
+    // The cooldown over, the picker comes back; dismissed again, it holds back twice as long.
+    after(first + cooldown).await;
+    selected(&client, &session("d3"), Vec::new()).await;
+    let (_handle, task) = start(&client, &session("d3"));
+    let (_id, _req, reply) = picked(&mut portal.media).await;
+    reply.send(dismissed()).unwrap();
+    assert_eq!(answered(task).await, (1, Results::new()));
+    let second = Instant::now();
+    after(second + cooldown + margin).await;
+    selected(&client, &session("d4"), Vec::new()).await;
+    let (_handle, task) = start(&client, &session("d4"));
+    assert_eq!(answered(task).await, (1, Results::new()), "twice the cooldown");
+    assert!(portal.media.try_command().is_none(), "no picker");
+
+    // Over too: the user shares, which forgets the dismissals.
+    after(second + 2 * cooldown).await;
+    selected(&client, &session("s1"), Vec::new()).await;
+    let (_handle, task) = start(&client, &session("s1"));
+    let (_id, _req, reply) = picked(&mut portal.media).await;
+    reply.send(shared(&["DP-1"], false)).unwrap();
+    let (_session, _casts, _cursor, reply) = casts_started(&mut portal.media).await;
+    reply.send(Ok(vec![stream(1, 42, "DP-1", 0, "0")])).unwrap();
+    assert_eq!(answered(task).await.0, 0);
+    // The next dismissal holds back for the first cooldown only.
+    selected(&client, &session("d5"), Vec::new()).await;
+    let (_handle, task) = start(&client, &session("d5"));
+    let (_id, _req, reply) = picked(&mut portal.media).await;
+    reply.send(dismissed()).unwrap();
+    assert_eq!(answered(task).await, (1, Results::new()));
+    after(Instant::now() + cooldown + margin).await;
+    selected(&client, &session("d6"), Vec::new()).await;
+    let (_handle, task) = start(&client, &session("d6"));
+    let (_id, _req, reply) = picked(&mut portal.media).await;
+    reply.send(dismissed()).unwrap();
+    assert_eq!(answered(task).await, (1, Results::new()));
+}
+
 /// Streams that cannot start fail the Start with 2.
 #[tokio::test]
 async fn streams_that_cannot_start_are_response_2() {
@@ -899,7 +1031,8 @@ async fn a_stream_that_ends_before_start_answered() {
 /// The EDID identity of the Dell monitor of the tests: make, model, serial.
 const DELL: [&str; 3] = ["DEL", "DELL U2723QE", "7XK2F83"];
 
-/// The Dell monitor on `connector`, as restore data and started streams describe it.
+/// The Dell monitor on `connector`, the only one, as restore data and started streams describe
+/// it.
 fn dell_on(connector: &str) -> PersistedSource {
     let [make, model, serial] = DELL.map(String::from);
     PersistedSource::Output {
@@ -907,6 +1040,7 @@ fn dell_on(connector: &str) -> PersistedSource {
         make,
         model,
         serial,
+        unique: true,
     }
 }
 
@@ -1263,9 +1397,9 @@ async fn a_finished_request_leaves_a_nested_pending_one_alone() {
     selected(&client, OTHER_SESSION, Vec::new()).await;
     let outer = path("/org/freedesktop/portal/desktop/request/1_42/t");
     let inner = path("/org/freedesktop/portal/desktop/request/1_42/t/xyz");
-    let (_handle, first) = start_at(&client, outer.clone(), SESSION, "");
+    let (_handle, first) = start_at(&client, outer.clone(), SESSION, APP, "");
     let (_id, _req, first_reply) = picked(&mut portal.media).await;
-    let (_handle, second) = start_at(&client, inner.clone(), OTHER_SESSION, "");
+    let (_handle, second) = start_at(&client, inner.clone(), OTHER_SESSION, APP, "");
     let (id, _req, _second_reply) = picked(&mut portal.media).await;
 
     first_reply
@@ -1826,6 +1960,8 @@ async fn without_the_switch_skarns_picker_is_asked() {
     selected(&client, SESSION, vec![("types", Value::from(3u32))]).await;
     let (_handle, task) = start(&client, SESSION);
     assert_eq!(answered(task).await, (2, Results::new()));
+    // The portal destroys the picker as it answers, but Skarn may not have read that yet.
+    wait_count(&skarn, "skarn_screencast_picker_v1.destroy", 1);
     let requests: Vec<String> = skarn
         .requests()
         .into_iter()
@@ -2098,9 +2234,10 @@ async fn all_monitors_are_shared_as_one_monitor() {
     terminate(&mut child).await;
 }
 
-/// Each way Skarn's picker ends without a choice is the response D32 names: the user dismissed
-/// it, 1; the requesting window went away, 2; no picker to show, 2. A choice the picker was not
-/// offered (the workspace where only windows may be shared) starts nothing: 2.
+/// Each way Skarn's picker ends without a choice is the response D32 names: the requesting
+/// window went away, 2; no picker to show, 2; the user dismissed it, 1. A choice the picker was
+/// not offered (the workspace where only windows may be shared) starts nothing: 2. Asked again
+/// right after the dismissal, the portal answers 1 without a picker.
 #[tokio::test]
 async fn each_way_the_picker_ends_is_a_response() {
     let bus = PrivateBus::start();
@@ -2109,17 +2246,6 @@ async fn each_way_the_picker_ends_is_a_response() {
     let (skarn, mut child) = spawn_portal_with(picker_setup(), &dirs, &bus, None, &[]);
     serving(&client).await;
 
-    let cancel = PickerAnswer::Cancel;
-    let answers = [
-        (cancel(CancelReason::Dismissed), 1),
-        (cancel(CancelReason::ParentClosed), 2),
-        (cancel(CancelReason::Unavailable), 2),
-    ];
-    for (index, (answer, response)) in answers.into_iter().enumerate() {
-        let session = format!("/org/freedesktop/portal/desktop/session/1_42/cancel{index}");
-        let reply = share(&client, &skarn, &session, Vec::new(), answer).await;
-        assert_eq!(reply, (response, Results::new()), "answer {index}");
-    }
     let workspace = PickerAnswer::Share {
         sources: vec![Picked::Workspace],
         cursor_visible: false,
@@ -2130,7 +2256,26 @@ async fn each_way_the_picker_ends_is_a_response() {
         share(&client, &skarn, SESSION, options, workspace).await,
         (2, Results::new())
     );
+    let cancel = PickerAnswer::Cancel;
+    // The dismissal last: the application is not asked again for a while after it.
+    let answers = [
+        (cancel(CancelReason::ParentClosed), 2),
+        (cancel(CancelReason::Unavailable), 2),
+        (cancel(CancelReason::Dismissed), 1),
+    ];
+    for (index, (answer, response)) in answers.into_iter().enumerate() {
+        let session = format!("/org/freedesktop/portal/desktop/session/1_42/cancel{index}");
+        let reply = share(&client, &skarn, &session, Vec::new(), answer).await;
+        assert_eq!(reply, (response, Results::new()), "answer {index}");
+    }
     wait_count(&skarn, "skarn_screencast_picker_v1.destroy", 4);
+    let again = share_with(&client, OTHER_SESSION, Vec::new()).await;
+    assert_eq!(again, (1, Results::new()));
+    assert_eq!(
+        skarn.count("create_screencast_picker"),
+        4,
+        "no picker after the dismissal"
+    );
     assert_eq!(skarn.count("create_workspace_source"), 0);
     assert!(
         !skarn
@@ -2193,6 +2338,8 @@ async fn a_remembered_choice_is_restored_without_the_picker() {
     let picker = last_picker(&skarn);
     assert!(picker.contains(&"set_persist Persistent 1".to_owned()), "{picker:?}");
     assert_eq!(u32::try_from(&chosen["persist_mode"]), Ok(2));
+    // The only Dell: found by its serial wherever it is plugged in.
+    assert_eq!(restore_of(&chosen).sources[0].source, dell_on("DP-1"));
     call_on(&client, SESSION, session::INTERFACE, "Close").await.unwrap();
 
     // The application comes back with its token. A picker would be dismissed.

@@ -134,12 +134,15 @@ pub enum SourceRef {
 /// restore data: enough to find the same monitor or window again after a restart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PersistedSource {
-    /// An output: its connector and its EDID identity as Skarn reports it.
+    /// An output: its connector and its EDID identity as Skarn reports it, and whether no other
+    /// output carried that identity when the stream started. Only then does the identity find
+    /// the monitor away from its connector: of twins, the one found elsewhere may be the other.
     Output {
         connector: String,
         make: String,
         model: String,
         serial: String,
+        unique: bool,
     },
     /// A window: its application, its title and its identifier, which lasts while Skarn runs.
     Window {
