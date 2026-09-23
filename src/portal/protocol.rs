@@ -29,6 +29,19 @@
 //! `cancelled` with its reason. After that the object is inert. Destroying it earlier closes the
 //! picker, or drops it from the queue, without an answer ([`PortalHandler::portal_picker_gone`]).
 //!
+//! # Global shortcuts
+//!
+//! `register_shortcut` creates a grab ([`super::shortcuts`]): Skarn answers `registered` with the
+//! trigger in its own spelling and for people, and from then on the grab's chord is the
+//! application's (the keyboard filter, [`crate::input`], sends `activated` and `deactivated`),
+//! or `rejected` with why not ([`ShortcutGrabs::validate`]). A client holds at most
+//! [`MAX_GRABS`] grabs; the ones after are `rejected(unavailable)`. A config reload can reject
+//! a registered grab later. Destroying a grab lets go of its chord at once; a key holding it
+//! down gets no `deactivated`, and its release still goes to no client.
+//!
+//! Grabs work before the `shortcuts` capability says so: the capability waits for the shortcuts
+//! dialog, without which the portal cannot ask the user for triggers.
+//!
 //! # Requests of features Skarn does not have yet
 //!
 //! Every request is answered whether its feature exists or not, so the portal never waits for
@@ -36,7 +49,6 @@
 //!
 //! | Request                   | Until its feature exists                                          |
 //! |---------------------------|-------------------------------------------------------------------|
-//! | `register_shortcut`       | `rejected(unavailable)`                                           |
 //! | `create_shortcuts_dialog` | checked like a dialog; `show` answers `cancelled(unavailable)`    |
 //! | `create_dialog_client`    | an unprivileged client without a parent, `parent(0, "")`         |
 //!
@@ -99,11 +111,12 @@ use smithay::{
 };
 use tracing::{debug, error, info, warn};
 
-use super::{PortalState, ALLOW_UNPRIVILEGED_ENV};
+use super::{shortcuts::ShortcutGrabs, PortalState, ALLOW_UNPRIVILEGED_ENV};
 use crate::{
     backend::scanner::OutputIdentity,
     capture::{init_source, source::CaptureSourceData, CaptureSource},
     client::{client_role, is_portal_client, ClientRole, ClientState, DialogId},
+    config::Keybind,
     state::Skarn,
     ui::{
         picker::{PickerSpec, MAX_PRESELECTS},
@@ -125,6 +138,9 @@ pub const MAX_STRING: usize = 4000;
 /// The most rows a shortcuts dialog may have.
 pub const MAX_ROWS: usize = 128;
 
+/// The most global shortcut grabs a client may hold.
+pub const MAX_GRABS: usize = 1024;
+
 /// What the portal protocol needs from the compositor state.
 pub trait PortalHandler:
     GlobalDispatch<SkarnPortalManagerV1, ManagerGlobalData>
@@ -138,6 +154,9 @@ pub trait PortalHandler:
 {
     /// The portal state.
     fn portal_state(&mut self) -> &mut PortalState;
+
+    /// The portal state, and Skarn's own key bindings, whose chords no global shortcut gets.
+    fn portal_state_and_binds(&mut self) -> (&mut PortalState, &[Keybind]);
 
     /// The outputs there are, whose identities a new manager gets.
     fn portal_outputs(&self) -> Vec<Output>;
@@ -451,9 +470,8 @@ impl<D: PortalHandler> Dispatch<SkarnPortalManagerV1, ManagerData, D> for Portal
                 if !strings_fit(manager, Error::InvalidString, &strings) {
                     return;
                 }
-                // No global shortcuts yet.
-                debug!(app_id, shortcut_id, trigger, "shortcut grab rejected");
-                grab.rejected(RejectReason::Unavailable);
+                let (portal, binds) = state.portal_state_and_binds();
+                register_shortcut(&mut portal.grabs, binds, grab, app_id, shortcut_id, &trigger);
             }
             Request::CreateShortcutsDialog {
                 id,
@@ -522,6 +540,50 @@ impl<D: PortalHandler> Dispatch<SkarnPortalManagerV1, ManagerData, D> for Portal
 
     fn destroyed(state: &mut D, _client: ClientId, manager: &SkarnPortalManagerV1, _data: &ManagerData) {
         state.portal_state().supervisor.manager_gone(&manager.id());
+    }
+}
+
+/// Answers `register_shortcut` for `grab` (see the [module docs](self)): `registered`, and the
+/// grab is kept, or `rejected`. `binds` are Skarn's own key bindings.
+fn register_shortcut(
+    grabs: &mut ShortcutGrabs,
+    binds: &[Keybind],
+    grab: SkarnShortcutV1,
+    app_id: String,
+    shortcut_id: String,
+    trigger: &str,
+) {
+    // A grab rejected at once was never kept; one rejected later counts until it is destroyed.
+    let kept = grabs
+        .iter()
+        .filter(|other| other.resource.id().same_client_as(&grab.id()))
+        .count();
+    let validated = if kept >= MAX_GRABS {
+        warn!(
+            app_id,
+            shortcut_id,
+            limit = MAX_GRABS,
+            "a client holds as many global shortcut grabs as it may"
+        );
+        Err(RejectReason::Unavailable)
+    } else {
+        grabs.validate(trigger, binds)
+    };
+    match validated {
+        Ok(chord) => {
+            grab.registered(chord.canonical(), chord.describe());
+            debug!(
+                app_id,
+                shortcut_id,
+                trigger = chord.canonical(),
+                "global shortcut grabbed"
+            );
+            grabs.add(grab, app_id, shortcut_id, chord);
+        }
+        Err(reason) => {
+            debug!(app_id, shortcut_id, trigger, ?reason, "global shortcut grab rejected");
+            grab.rejected(reason);
+        }
     }
 }
 
@@ -664,7 +726,14 @@ impl<D: PortalHandler> Dispatch<SkarnShortcutV1, (), D> for PortalState {
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, D>,
     ) {
-        // `destroy` is the only request, and a rejected grab holds nothing.
+        // `destroy` is the only request; the grab goes in `destroyed`, which a disconnect
+        // reaches as well.
+    }
+
+    fn destroyed(state: &mut D, _client: ClientId, grab: &SkarnShortcutV1, _data: &()) {
+        // A key holding it down gets no `deactivated`, and its release stays swallowed. A grab
+        // rejected when it was registered was never kept.
+        state.portal_state().grabs.remove(&grab.id());
     }
 }
 
@@ -758,6 +827,10 @@ impl<D: PortalHandler> Dispatch<SkarnPortalDialogV1, DialogId, D> for PortalStat
 impl PortalHandler for Skarn {
     fn portal_state(&mut self) -> &mut PortalState {
         &mut self.portal
+    }
+
+    fn portal_state_and_binds(&mut self) -> (&mut PortalState, &[Keybind]) {
+        (&mut self.portal, &self.binds)
     }
 
     fn portal_outputs(&self) -> Vec<Output> {

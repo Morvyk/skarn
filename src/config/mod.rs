@@ -834,6 +834,9 @@ impl Skarn {
     pub fn apply_input_config(&mut self, config: &Config) {
         self.binds = compile_binds(config);
         info!(binds = self.binds.len(), "key bindings applied");
+        // Skarn's own bindings win: an application's global shortcut on a chord they use now is
+        // rejected.
+        self.portal.grabs.revalidate(&self.binds, self.clock.now().into());
 
         let general = &config.general;
         if general.repeat_delay < 0 || general.repeat_rate < 0 {

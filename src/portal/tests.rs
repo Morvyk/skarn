@@ -10,13 +10,15 @@
 //! What is covered: who sees the manager (per role, with and without the development switch),
 //! what a bind gets and in which order, the identities of outputs that appear later, export
 //! batches, `ready` and the startup gate, screencast pickers from their configuration to every
-//! answer and every reason to cancel, every request of a feature Skarn does not have yet with
+//! answer and every reason to cancel, global shortcut grabs from their registration to every
+//! key and every way to let go of them, every request of a feature Skarn does not have yet with
 //! its checks and errors, the workspace source, dialog clients and the sockets they come from,
 //! window sizes, and what becomes of a string that is too long.
 //!
 //! The pickers are real ([`ScreencastPicker`]), shown by a real modal manager ([`Ui`]) without a
 //! seat, and operated with keys on a made-up clock, as the portal's `portal-probe` operates them
-//! on a running Skarn with a keyboard.
+//! on a running Skarn with a keyboard. Keys for global shortcuts go through the real keyboard
+//! filter ([`KeyFilter`]) first, as Skarn's keyboard handling sends them.
 
 use std::{
     collections::HashMap,
@@ -59,14 +61,15 @@ use wayland_client::{
 use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
 
 use super::{
-    protocol::{self, PortalHandler, MAX_ROWS, MAX_STRING},
+    protocol::{self, PortalHandler, MAX_GRABS, MAX_ROWS, MAX_STRING},
     PortalState,
 };
 use crate::{
     backend::scanner::OutputIdentity,
     capture::CaptureSource,
     client::{test_client, ClientRole, ClientState, DialogId, ForeignClientData},
-    config::GeneralConfig,
+    config::{default_binds, parse_keybind, Action, Command, GeneralConfig, Keybind, NamedAction},
+    input::{KeyAction, KeyFilter},
     state::Skarn,
     ui::{
         picker::{AppInfo, OutputEntry, PickerSpec, ScreencastPicker, WindowEntry, MAX_PRESELECTS},
@@ -102,13 +105,19 @@ struct TestState {
     pickers: Vec<(ObjectId, PickerSpec)>,
     /// The shown pickers destroyed before they were answered.
     gone: Vec<ObjectId>,
+    /// Skarn's key bindings, which global shortcuts never take.
+    binds: Vec<Keybind>,
+    /// The keys whose releases the keyboard filter swallows for Skarn.
+    suppressed: Vec<Keycode>,
 }
 
 impl TestState {
     /// What `Skarn::ui_apply` does with the dialogs: the next one shown on the first output,
-    /// the answers sent.
+    /// the answers sent. A session that starts lets go of the global shortcuts held down, as
+    /// `Skarn::ui_start_session` does.
     fn apply_ui(&mut self) {
         let host = self.outputs.first().cloned();
+        let modal = self.ui.is_modal();
         for (owner, outcome) in self.ui.apply_detached(host.as_ref(), self.now) {
             match (owner, outcome) {
                 (ModalOwner::Picker(picker), Outcome::Picker(outcome)) => {
@@ -116,12 +125,36 @@ impl TestState {
                 }
             }
         }
+        if !modal && self.ui.is_modal() {
+            self.portal.grabs.release_all(self.now);
+        }
+    }
+
+    /// What `Skarn::on_keyboard_key` does with a key event the keyboard filter intercepted: the
+    /// dialogs and the global shortcuts get theirs. Bindings and VT switches are Skarn's alone.
+    fn apply_key(&mut self, action: Option<KeyAction>) {
+        match action {
+            Some(KeyAction::Ui(key)) => {
+                self.ui.key(&key, self.now, RepeatInfo::new(600, 0));
+                self.apply_ui();
+            }
+            Some(KeyAction::Release(keycode)) => self.ui.key_released(keycode),
+            Some(KeyAction::ShortcutDown(keycode, grab)) => self.portal.grabs.press(keycode, grab, self.now),
+            Some(KeyAction::ShortcutUp(keycode)) => {
+                self.portal.grabs.release(keycode, self.now);
+            }
+            Some(KeyAction::Bind(_) | KeyAction::VtSwitch(_)) | None => {}
+        }
     }
 }
 
 impl PortalHandler for TestState {
     fn portal_state(&mut self) -> &mut PortalState {
         &mut self.portal
+    }
+
+    fn portal_state_and_binds(&mut self) -> (&mut PortalState, &[Keybind]) {
+        (&mut self.portal, &self.binds)
     }
 
     fn portal_outputs(&self) -> Vec<Output> {
@@ -211,6 +244,8 @@ impl Harness {
             now: Duration::ZERO,
             pickers: Vec::new(),
             gone: Vec::new(),
+            binds: default_binds(),
+            suppressed: Vec::new(),
         };
         Harness {
             display,
@@ -293,6 +328,63 @@ impl Harness {
         self.state.now = Duration::from_millis(at);
         self.state.ui.tick(self.state.now);
         self.state.apply_ui();
+        self.display.flush_clients().unwrap();
+    }
+
+    /// Presses the key `keycode`, which xkb reads as `keysym` with `mods` held, at `at`
+    /// milliseconds, as Skarn's keyboard handling does (`Skarn::on_keyboard_key`): through the
+    /// keyboard filter, then to what the filter gave it. What the filter intercepted, or `None`
+    /// when the focused client gets the key.
+    fn press(&mut self, keycode: u32, mods: ModifiersState, keysym: Keysym, at: u64) -> Option<KeyAction> {
+        let keycode = Keycode::new(keycode);
+        self.state.now = Duration::from_millis(at);
+        // A key that goes down again lost its release.
+        self.state.portal.grabs.release(keycode, self.state.now);
+        let key = UiKey {
+            keycode,
+            modified: keysym,
+            raw_latin: Some(keysym),
+            mods,
+        };
+        let filter = KeyFilter {
+            binds: &self.state.binds,
+            modal: self.state.ui.is_modal(),
+            grabs: &self.state.portal.grabs,
+        };
+        let action = filter.press(key, &mut self.state.suppressed);
+        self.state.apply_key(action.clone());
+        self.display.flush_clients().unwrap();
+        action
+    }
+
+    /// Releases the key `keycode` at `at` milliseconds, as [`Harness::press`] presses it.
+    fn release(&mut self, keycode: u32, at: u64) -> Option<KeyAction> {
+        self.state.now = Duration::from_millis(at);
+        let filter = KeyFilter {
+            binds: &self.state.binds,
+            modal: self.state.ui.is_modal(),
+            grabs: &self.state.portal.grabs,
+        };
+        let action = filter.release(Keycode::new(keycode), &mut self.state.suppressed);
+        self.state.apply_key(action.clone());
+        self.display.flush_clients().unwrap();
+        action
+    }
+
+    /// Lets the time pass to `at` milliseconds and does what the session notifier does when
+    /// another virtual terminal takes the keyboard.
+    fn pause_session(&mut self, at: u64) {
+        self.state.now = Duration::from_millis(at);
+        self.state.portal.grabs.release_all(self.state.now);
+        self.display.flush_clients().unwrap();
+    }
+
+    /// Reloads a config whose `[binds]` are `binds`, at `at` milliseconds, as
+    /// `Skarn::apply_input_config` does.
+    fn reload(&mut self, binds: Vec<Keybind>, at: u64) {
+        self.state.now = Duration::from_millis(at);
+        self.state.binds = binds;
+        self.state.portal.grabs.revalidate(&self.state.binds, self.state.now);
         self.display.flush_clients().unwrap();
     }
 
@@ -457,7 +549,22 @@ impl wayland_client::Dispatch<SkarnShortcutV1, String> for Seen {
     ) {
         use skarn_shortcut_v1::Event;
         let event = match event {
+            Event::Registered {
+                trigger,
+                trigger_description,
+            } => format!("registered({trigger:?}, {trigger_description:?})"),
             Event::Rejected { reason } => format!("rejected({})", value(reason)),
+            Event::Activated {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                activation_token,
+            } => format!("activated({tv_sec_hi}, {tv_sec_lo}, {tv_nsec}, {activation_token:?})"),
+            Event::Deactivated {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+            } => format!("deactivated({tv_sec_hi}, {tv_sec_lo}, {tv_nsec})"),
             event => format!("{event:?}"),
         };
         seen.log(label, event);
@@ -703,7 +810,7 @@ fn a_bind_gets_capabilities_then_identities_then_the_environment() {
     assert_eq!(
         harness.state.portal.capabilities(),
         Capability::WorkspaceSource | Capability::Picker,
-        "workspace sources capture and Skarn draws the picker; nothing else is implemented yet"
+        "workspace sources capture and Skarn draws the picker; global shortcuts wait for their dialog"
     );
 }
 
@@ -1115,26 +1222,334 @@ fn a_destroyed_picker_closes_or_leaves_the_queue_unanswered() {
 }
 
 /*
- * Requests of features Skarn does not have yet
+ * Global shortcuts
  */
 
+/// Key codes (evdev codes + 8, as xkb has them) of the keys the tests press.
+const KEY_ESC: u32 = 9;
+const KEY_R: u32 = 27;
+const KEY_T: u32 = 28;
+const KEY_RETURN: u32 = 36;
+const KEY_A: u32 = 38;
+const KEY_F2: u32 = 68;
+
+/// 2³² seconds after boot, in milliseconds: times from then on need `tv_sec_hi`.
+const LATE: u64 = (1 << 32) * 1000;
+
+fn held(logo: bool, ctrl: bool, alt: bool) -> ModifiersState {
+    ModifiersState {
+        logo,
+        ctrl,
+        alt,
+        ..ModifiersState::default()
+    }
+}
+
+fn ctrl_alt() -> ModifiersState {
+    held(false, true, true)
+}
+
+/// Registers `trigger` for the application `app_id` as its shortcut `shortcut_id`, a grab
+/// labelled `label`.
+fn register(
+    manager: &SkarnPortalManagerV1,
+    peer: &Peer,
+    app_id: &str,
+    shortcut_id: &str,
+    trigger: &str,
+    label: &str,
+) -> SkarnShortcutV1 {
+    manager.register_shortcut(
+        app_id.into(),
+        shortcut_id.into(),
+        trigger.into(),
+        &peer.qh,
+        label.into(),
+    )
+}
+
 #[test]
-fn shortcut_grabs_are_rejected_as_unavailable() {
+fn a_registered_grab_takes_its_chord_from_clients() {
     let mut harness = Harness::new(false);
     let mut portal = harness.portal();
     let (manager, _) = portal.bind_manager(&mut harness, "m");
-    let grab = manager.register_shortcut(
-        "com.obsproject.Studio".into(),
-        "toggle-recording".into(),
-        "Ctrl+Alt+r".into(),
-        &portal.qh,
-        "g".into(),
+    // The XDG spelling comes back in Skarn's, and for people.
+    let _record = register(&manager, &portal, "com.obsproject.Studio", "record", "CTRL+ALT+r", "r");
+    let _mute = register(&manager, &portal, "", "mute", "XF86AudioMute", "u");
+    portal.sync(&mut harness);
+    assert_eq!(
+        portal.take(),
+        [
+            r#"r.registered("Ctrl+Alt+r", "Ctrl+Alt+R")"#,
+            r#"u.registered("XF86AudioMute", "XF86AudioMute")"#,
+        ]
     );
+
+    // The chord goes down and comes up at the monotonic time of its key, and no client sees
+    // either. Another key pressed meanwhile is the client's, and so is another chord of the key.
+    let down = harness.press(KEY_R, ctrl_alt(), Keysym::r, LATE + 3_500);
+    assert!(matches!(down, Some(KeyAction::ShortcutDown(..))), "{down:?}");
+    assert_eq!(harness.press(KEY_A, ctrl_alt(), Keysym::a, LATE + 3_600), None);
+    assert_eq!(harness.release(KEY_A, LATE + 3_650), None);
+    assert_eq!(
+        harness.release(KEY_R, LATE + 3_750),
+        Some(KeyAction::ShortcutUp(Keycode::new(KEY_R)))
+    );
+    let ctrl = held(false, true, false);
+    assert_eq!(harness.press(KEY_R, ctrl, Keysym::r, LATE + 4_000), None);
+    assert_eq!(harness.release(KEY_R, LATE + 4_100), None);
     portal.sync(&mut harness);
-    assert_eq!(portal.take(), ["g.rejected(Unavailable)"]);
-    grab.destroy();
+    assert_eq!(
+        portal.take(),
+        ["r.activated(1, 3, 500000000, None)", "r.deactivated(1, 3, 750000000)"]
+    );
+
+    // Pressed again later: the clock went on.
+    harness.press(KEY_R, ctrl_alt(), Keysym::r, LATE + 10_000);
+    harness.release(KEY_R, LATE + 10_020);
     portal.sync(&mut harness);
+    assert_eq!(
+        portal.take(),
+        ["r.activated(1, 10, 0, None)", "r.deactivated(1, 10, 20000000)"]
+    );
 }
+
+#[test]
+fn triggers_skarn_or_another_grab_has_are_refused() {
+    let mut harness = Harness::new(false);
+    let spawn = Action::spawn(Command::Shell("kitty".into()));
+    harness.state.binds = vec![
+        parse_keybind("Super+Return", spawn.clone()).unwrap(),
+        parse_keybind("Super+Shift+E", Action::EXIT).unwrap(),
+    ];
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let refused = [
+        ("Super+Return", "Reserved"),
+        // Skarn's own, in the XDG spelling.
+        ("LOGO+SHIFT+e", "Reserved"),
+        ("Ctrl+Alt+F3", "Reserved"),
+        ("Shift+a", "Unsafe"),
+        ("CTRL+NUM+KP_1", "Invalid"),
+        ("Ctrl+Alt+NoSuchKey", "Invalid"),
+    ];
+    let grabs: Vec<_> = refused
+        .iter()
+        .enumerate()
+        .map(|(index, (trigger, _))| register(&manager, &portal, "org.example.App", "s", trigger, &format!("g{index}")))
+        .collect();
+    portal.sync(&mut harness);
+    let expected: Vec<String> = refused
+        .iter()
+        .enumerate()
+        .map(|(index, (_, reason))| format!("g{index}.rejected({reason})"))
+        .collect();
+    assert_eq!(portal.take(), expected);
+    // Skarn's keys stay Skarn's.
+    let terminal = harness.press(KEY_RETURN, held(true, false, false), Keysym::Return, 100);
+    assert_eq!(terminal, Some(KeyAction::Bind(spawn)));
+
+    // A chord is one grab's, of any application, whichever client registered it.
+    let record = register(&manager, &portal, "com.obsproject.Studio", "record", "Ctrl+Alt+r", "r");
+    portal.sync(&mut harness);
+    let mut other = harness.portal();
+    let (other_manager, _) = other.bind_manager(&mut harness, "o");
+    let _taken = register(&other_manager, &other, "org.example.Other", "mute", "ALT+CTRL+R", "t");
+    other.sync(&mut harness);
+    assert_eq!(other.take(), ["t.rejected(Taken)"]);
+
+    // Until its grab is destroyed; a rejected grab never had its chord.
+    record.destroy();
+    for grab in grabs {
+        grab.destroy();
+    }
+    portal.sync(&mut harness);
+    let _free = register(&other_manager, &other, "org.example.Other", "mute", "Ctrl+Alt+r", "f");
+    other.sync(&mut harness);
+    assert_eq!(other.take(), [r#"f.registered("Ctrl+Alt+r", "Ctrl+Alt+R")"#]);
+    assert_eq!(portal.take(), [r#"r.registered("Ctrl+Alt+r", "Ctrl+Alt+R")"#]);
+    assert_eq!(harness.state.portal.grabs.iter().count(), 1);
+}
+
+#[test]
+fn a_reload_that_binds_a_grabs_chord_rejects_the_grab() {
+    let mut harness = Harness::new(false);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let talk = register(&manager, &portal, "org.mumble.Mumble", "talk", "Ctrl+Alt+t", "t");
+    let _record = register(&manager, &portal, "com.obsproject.Studio", "record", "Ctrl+Alt+r", "r");
+    portal.sync(&mut harness);
+    portal.take();
+    harness.press(KEY_T, ctrl_alt(), Keysym::t, 100);
+
+    // The reloaded config binds the push-to-talk chord: the grab is let go of, so that the
+    // application does not go on talking, then rejected. The other grab stays.
+    let cycle = Action::Named(NamedAction::CycleWindow);
+    let binds = vec![
+        parse_keybind("Ctrl+Alt+T", cycle.clone()).unwrap(),
+        parse_keybind("Super+Shift+E", Action::EXIT).unwrap(),
+    ];
+    harness.reload(binds, 200);
+    portal.sync(&mut harness);
+    assert_eq!(
+        portal.take(),
+        [
+            "t.activated(0, 0, 100000000, None)",
+            "t.deactivated(0, 0, 200000000)",
+            "t.rejected(Reserved)",
+        ]
+    );
+
+    // Its key's release still goes to no client, and the chord is Skarn's now.
+    let up = harness.release(KEY_T, 300);
+    assert_eq!(up, Some(KeyAction::ShortcutUp(Keycode::new(KEY_T))));
+    assert_eq!(
+        harness.press(KEY_T, ctrl_alt(), Keysym::t, 400),
+        Some(KeyAction::Bind(cycle))
+    );
+    harness.release(KEY_T, 450);
+    harness.press(KEY_R, ctrl_alt(), Keysym::r, 500);
+    harness.release(KEY_R, 600);
+    portal.sync(&mut harness);
+    assert_eq!(
+        portal.take(),
+        ["r.activated(0, 0, 500000000, None)", "r.deactivated(0, 0, 600000000)"]
+    );
+
+    // The portal destroys the rejected grab; the chord cannot be registered again.
+    talk.destroy();
+    let _again = register(&manager, &portal, "org.mumble.Mumble", "talk", "Ctrl+Alt+t", "a");
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["a.rejected(Reserved)"]);
+}
+
+#[test]
+fn a_vt_switch_or_a_dialog_lets_go_of_a_grab_held_down() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let _talk = register(&manager, &portal, "org.mumble.Mumble", "talk", "Ctrl+Alt+t", "t");
+    portal.sync(&mut harness);
+    portal.take();
+
+    // Ctrl+Alt+F2 while the chord is down: Skarn switches, and its session is paused.
+    harness.press(KEY_T, ctrl_alt(), Keysym::t, 100);
+    let switch = harness.press(KEY_F2, ctrl_alt(), Keysym::XF86_Switch_VT_2, 200);
+    assert_eq!(switch, Some(KeyAction::VtSwitch(2)));
+    harness.pause_session(250);
+    portal.sync(&mut harness);
+    assert_eq!(
+        portal.take(),
+        ["t.activated(0, 0, 100000000, None)", "t.deactivated(0, 0, 250000000)"]
+    );
+    // Back on Skarn's terminal the keys come up: no client sees them, and the grab is not
+    // deactivated twice.
+    let (f2, t) = (Keycode::new(KEY_F2), Keycode::new(KEY_T));
+    assert_eq!(harness.release(KEY_F2, 5_000), Some(KeyAction::Release(f2)));
+    assert_eq!(harness.release(KEY_T, 5_000), Some(KeyAction::ShortcutUp(t)));
+    portal.sync(&mut harness);
+    assert!(portal.take().is_empty());
+
+    // A dialog appears while the chord is down.
+    harness.press(KEY_T, ctrl_alt(), Keysym::t, 6_000);
+    let picker = manager.create_screencast_picker(&portal.qh, "p".into());
+    picker.show();
+    harness.state.now = Duration::from_millis(6_100);
+    portal.sync(&mut harness);
+    assert!(harness.state.ui.is_modal());
+    assert_eq!(
+        portal.take(),
+        ["t.activated(0, 6, 0, None)", "t.deactivated(0, 6, 100000000)"]
+    );
+    // Its key comes up, and pressed again the chord is the dialog's, as every key is.
+    assert_eq!(harness.release(KEY_T, 6_200), Some(KeyAction::ShortcutUp(t)));
+    let key = harness.press(KEY_T, ctrl_alt(), Keysym::t, 6_300);
+    assert!(matches!(key, Some(KeyAction::Ui(_))), "{key:?}");
+    assert_eq!(harness.release(KEY_T, 6_400), Some(KeyAction::Release(t)));
+
+    // Esc closes the dialog, and the chord is the application's again.
+    harness.press(KEY_ESC, ModifiersState::default(), Keysym::Escape, 6_500);
+    harness.release(KEY_ESC, 6_550);
+    assert!(!harness.state.ui.is_modal());
+    harness.press(KEY_T, ctrl_alt(), Keysym::t, 7_000);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["p.cancelled(Dismissed)", "t.activated(0, 7, 0, None)"]);
+}
+
+#[test]
+fn a_destroyed_grab_lets_go_at_once_but_its_release_goes_to_no_client() {
+    let mut harness = Harness::new(false);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let record = register(&manager, &portal, "com.obsproject.Studio", "record", "Ctrl+Alt+r", "r");
+    portal.sync(&mut harness);
+    portal.take();
+
+    harness.press(KEY_R, ctrl_alt(), Keysym::r, 100);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["r.activated(0, 0, 100000000, None)"]);
+
+    // Destroyed while its chord is down: it is gone at once, and gets no deactivated (the portal
+    // knows), but its key's release still goes to no client.
+    record.destroy();
+    portal.sync(&mut harness);
+    assert_eq!(harness.state.portal.grabs.iter().count(), 0);
+    let up = harness.release(KEY_R, 200);
+    assert_eq!(up, Some(KeyAction::ShortcutUp(Keycode::new(KEY_R))));
+    // The chord is nobody's now.
+    assert_eq!(harness.press(KEY_R, ctrl_alt(), Keysym::r, 300), None);
+    assert_eq!(harness.release(KEY_R, 400), None);
+    portal.sync(&mut harness);
+    assert!(portal.take().is_empty());
+}
+
+#[test]
+fn a_client_holds_at_most_1024_grabs() {
+    let mut harness = Harness::new(false);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    // As many chords as a client may grab, and more: Ctrl+Alt and a CJK character each.
+    let trigger = |index: usize| format!("Ctrl+Alt+U{:X}", 0x4E00 + index);
+    let registered = |label: &str, index: usize| {
+        let trigger = trigger(index);
+        format!("{label}.registered({trigger:?}, {trigger:?})")
+    };
+    let mut grabs = Vec::new();
+    for index in 0..MAX_GRABS {
+        let trigger = trigger(index);
+        grabs.push(register(&manager, &portal, "org.example.App", "s", &trigger, "g"));
+        // Not too much in the socket at once.
+        if index % 64 == 63 {
+            portal.sync(&mut harness);
+        }
+    }
+    portal.sync(&mut harness);
+    let expected: Vec<String> = (0..MAX_GRABS).map(|index| registered("g", index)).collect();
+    assert_eq!(portal.take(), expected);
+
+    // The next one is one too many, however free its chord.
+    let _over = register(&manager, &portal, "org.example.App", "s", &trigger(MAX_GRABS), "over");
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["over.rejected(Unavailable)"]);
+    // Another client's are counted apart.
+    let mut other = harness.portal();
+    let (other_manager, _) = other.bind_manager(&mut harness, "o");
+    let _other = register(&other_manager, &other, "org.example.App", "s", &trigger(MAX_GRABS), "o");
+    other.sync(&mut harness);
+    assert_eq!(other.take(), [registered("o", MAX_GRABS)]);
+
+    // A destroyed grab makes room.
+    grabs.pop().unwrap().destroy();
+    let free = trigger(MAX_GRABS + 1);
+    let _room = register(&manager, &portal, "org.example.App", "s", &free, "room");
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), [registered("room", MAX_GRABS + 1)]);
+}
+
+/*
+ * Requests of features Skarn does not have yet
+ */
 
 #[test]
 fn a_shortcuts_dialog_is_checked_and_cancelled_as_unavailable() {

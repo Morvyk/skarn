@@ -15,8 +15,6 @@
 
 pub mod parent;
 pub mod protocol;
-// Filled by register_shortcut and matched by the keyboard filter, which do not use it yet.
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod shortcuts;
 pub mod supervisor;
 
@@ -48,8 +46,6 @@ pub struct PortalState {
     /// `[general] startup`, waiting for the portal.
     pub gate: StartupGate,
     /// Applications' global shortcuts.
-    // Filled by register_shortcut and read by the keyboard filter, which do not use it yet.
-    #[allow(dead_code)]
     pub grabs: ShortcutGrabs,
     /// The screencast pickers the portal created, by object.
     pickers: HashMap<ObjectId, PickerRequest>,
