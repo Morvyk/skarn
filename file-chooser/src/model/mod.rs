@@ -765,9 +765,10 @@ impl Model {
         // `KeyPress::focus`); the others are the list's unless an input took them.
         let list = focus == TextFocus::None;
         match code {
+            KeyCode::Enter if !captured && self.mode == Mode::Save => self.enter_to_save(),
             KeyCode::Enter if !captured => self.activate_cursor(),
             KeyCode::Char('l') if mods.ctrl => self.focus_location(),
-            KeyCode::Char('h') if mods.ctrl => self.set_hidden(!self.show_hidden),
+            KeyCode::Char('h') if mods.ctrl => self.show_hidden_files(!self.show_hidden),
             KeyCode::Char('r') if mods.ctrl => self.reload(),
             KeyCode::F5 => self.reload(),
             KeyCode::Char('n') if mods.ctrl && mods.shift => self.new_folder(),
@@ -779,15 +780,15 @@ impl Model {
             }
             KeyCode::Up if mods.alt => {
                 if list {
-                    self.go_up()
+                    self.go_to_parent()
                 } else {
                     Vec::new()
                 }
             }
-            KeyCode::Backspace if !captured => self.go_up(),
-            KeyCode::Left if mods.alt => self.go_back(),
-            KeyCode::Right if mods.alt => self.go_forward(),
-            KeyCode::Home if mods.alt => self.go_home(),
+            KeyCode::Backspace if !captured => self.go_to_parent(),
+            KeyCode::Left if mods.alt => self.go_to_previous(),
+            KeyCode::Right if mods.alt => self.go_to_next(),
+            KeyCode::Home if mods.alt => self.go_to_home(),
             KeyCode::Up | KeyCode::Down if self.completes_arrows(focus) => {
                 self.move_highlight(code == KeyCode::Down)
             }
@@ -835,7 +836,8 @@ impl Model {
         });
         if double {
             self.last_press = None;
-            return self.activate(id);
+            let effects = self.activate(id);
+            return self.refocus_name(effects);
         }
         self.last_press = Some((id, now));
         self.type_ahead.clear();
@@ -979,60 +981,28 @@ impl Model {
         Vec::new()
     }
 
-    /// Opens `dir`: a place, a breadcrumb, a folder of the list.
+    /// A place of the sidebar or a breadcrumb was clicked: opens `dir`.
     pub fn navigate(&mut self, dir: PathBuf) -> Vec<Effect> {
-        if self.finished {
-            return Vec::new();
-        }
-        let dir = path::normalize(&self.cwd.join(dir));
-        if dir == self.cwd {
-            self.close_location();
-            return Vec::new();
-        }
-        self.record(Leave::Navigate);
-        self.open_folder(dir, Pending::default())
+        let effects = self.go_to(dir);
+        self.refocus_name(effects)
     }
 
-    /// Opens the folder holding the one on show, with the one it came from selected (04 §9.8).
+    /// The toolbar's button to the parent folder (see [`go_to_parent`](Self::go_to_parent)).
     pub fn go_up(&mut self) -> Vec<Effect> {
-        if self.finished {
-            return Vec::new();
-        }
-        let Some(parent) = self.cwd.parent().map(Path::to_owned) else {
-            return Vec::new();
-        };
-        let child = self.cwd.file_name().unwrap_or_default().to_owned();
-        self.record(Leave::Navigate);
-        self.open_folder(parent, Pending::select(child))
+        let effects = self.go_to_parent();
+        self.refocus_name(effects)
     }
 
-    /// Goes back to the folder before, where its list was scrolled to and its cursor was.
+    /// The toolbar's back button (see [`go_to_previous`](Self::go_to_previous)).
     pub fn go_back(&mut self) -> Vec<Effect> {
-        if self.finished {
-            return Vec::new();
-        }
-        let Some(visit) = self.back.pop() else {
-            return Vec::new();
-        };
-        self.record(Leave::GoBack);
-        self.revisit(visit)
+        let effects = self.go_to_previous();
+        self.refocus_name(effects)
     }
 
-    /// Undoes a [`go_back`](Self::go_back).
+    /// The toolbar's forward button: undoes a [`go_back`](Self::go_back).
     pub fn go_forward(&mut self) -> Vec<Effect> {
-        if self.finished {
-            return Vec::new();
-        }
-        let Some(visit) = self.forward.pop() else {
-            return Vec::new();
-        };
-        self.record(Leave::GoForward);
-        self.revisit(visit)
-    }
-
-    pub fn go_home(&mut self) -> Vec<Effect> {
-        let home = self.home.clone();
-        self.navigate(home)
+        let effects = self.go_to_next();
+        self.refocus_name(effects)
     }
 
     /// The name entry's text changed. A name with a `/`, or starting with `~`, is a path, which
@@ -1112,7 +1082,7 @@ impl Model {
             }
         };
         match self.fs.probe(&path) {
-            Probe::Dir => self.navigate(path),
+            Probe::Dir => self.go_to(path),
             Probe::File
                 if matches!(
                     self.mode,
@@ -1130,7 +1100,7 @@ impl Model {
             }
             Probe::File => {
                 let parent = path.parent().unwrap_or(Path::new("/")).to_owned();
-                self.navigate(parent)
+                self.go_to(parent)
             }
             Probe::Missing => {
                 self.banner = Some("No such file or folder".into());
@@ -1156,8 +1126,11 @@ impl Model {
     /// Another filter was picked from the list of filters. A Save dialog's name gets the new
     /// filter's extension when the old filter gave it its extension (04 §9.2).
     pub fn filter_picked(&mut self, index: usize) -> Vec<Effect> {
-        if self.finished || self.filters.current_index() == Some(index) {
+        if self.finished {
             return Vec::new();
+        }
+        if self.filters.current_index() == Some(index) {
+            return self.refocus_name(Vec::new());
         }
         let swapped = match (self.filters.current(), self.filters.offered().get(index)) {
             (Some(previous), Some(next)) if self.mode == Mode::Save => {
@@ -1172,27 +1145,32 @@ impl Model {
             self.name = name;
             self.name_bytes = None;
         }
-        self.refilter()
+        let effects = self.refilter();
+        self.refocus_name(effects)
     }
 
     /// Option `option` of the list choice `choice` was picked.
-    pub fn choice_picked(&mut self, choice: usize, option: usize) {
+    pub fn choice_picked(&mut self, choice: usize, option: usize) -> Vec<Effect> {
+        if self.finished {
+            return Vec::new();
+        }
         self.choices.pick(choice, option);
+        self.refocus_name(Vec::new())
     }
 
     /// The checkbox choice `choice` was ticked or cleared.
-    pub fn choice_toggled(&mut self, choice: usize, on: bool) {
-        self.choices.toggle(choice, on);
-    }
-
-    /// Shows or hides hidden files: the list is filtered again, not scanned again, since the
-    /// scan lists hidden files too (04 §11.1).
-    pub fn set_hidden(&mut self, on: bool) -> Vec<Effect> {
-        if self.finished || on == self.show_hidden {
+    pub fn choice_toggled(&mut self, choice: usize, on: bool) -> Vec<Effect> {
+        if self.finished {
             return Vec::new();
         }
-        self.show_hidden = on;
-        self.refilter()
+        self.choices.toggle(choice, on);
+        self.refocus_name(Vec::new())
+    }
+
+    /// "Show hidden" was ticked or cleared (see [`show_hidden_files`](Self::show_hidden_files)).
+    pub fn set_hidden(&mut self, on: bool) -> Vec<Effect> {
+        let effects = self.show_hidden_files(on);
+        self.refocus_name(effects)
     }
 
     /// "New folder": shows the row to name it in (04 §9.6).
@@ -1354,6 +1332,22 @@ impl Model {
         }
     }
 
+    /// Enter in a Save dialog's list: saves the name the entry shows, unless the user moved
+    /// the cursor onto a folder, which it goes into. The cursor may sit on the first row for
+    /// want of another place, and a file the user moved to lent the entry its name, which the
+    /// user may have changed since: neither is the file to save over. The Enter can come
+    /// after a click anywhere, which takes the keyboard from the entry.
+    fn enter_to_save(&mut self) -> Vec<Effect> {
+        let folder = self
+            .selection
+            .cursor()
+            .filter(|&id| self.selection.moved() && self.entry(id).is_dir());
+        match folder {
+            Some(id) => self.activate(id),
+            None => self.accept(),
+        }
+    }
+
     /// Enter or a double-click on a row (04 §9.4): a folder is gone into, whatever the mode. A
     /// file is opened, or saved over after the overwrite prompt; files shown only for context
     /// do nothing.
@@ -1361,7 +1355,7 @@ impl Model {
         let entry = &self.entries[id.index()];
         if entry.is_dir() {
             let dir = self.cwd.join(&*entry.name);
-            return self.navigate(dir);
+            return self.go_to(dir);
         }
         match self.mode {
             Mode::Open {
@@ -1727,7 +1721,7 @@ impl Model {
             return match cursor.or_else(|| dirs.first().copied()) {
                 Some(id) => {
                     let dir = self.cwd.join(&*self.entry(id).name);
-                    self.navigate(dir)
+                    self.go_to(dir)
                 }
                 None => Vec::new(),
             };
@@ -1770,11 +1764,15 @@ impl Model {
         };
         let target = save::resolve_target(&self.cwd, &name, &self.home);
         match save::check(&*self.fs, &target) {
+            // The name named a folder: the name to save as there goes into the entry, which
+            // gets the keyboard, whatever had it (the default button, the list).
             Verdict::Open(dir) => {
                 self.name.clear();
                 self.name_bytes = None;
                 self.completion = None;
-                self.navigate(dir)
+                let mut effects = self.go_to(dir);
+                effects.push(Effect::Focus(Field::Name));
+                effects
             }
             Verdict::NoFolder(dir) => {
                 self.banner = Some(format!("The folder “{}” does not exist", dir.display()));
@@ -1859,6 +1857,16 @@ impl Model {
     }
 
     // The list.
+
+    /// Shows or hides hidden files: the list is filtered again, not scanned again, since the
+    /// scan lists hidden files too (04 §11.1).
+    fn show_hidden_files(&mut self, on: bool) -> Vec<Effect> {
+        if self.finished || on == self.show_hidden {
+            return Vec::new();
+        }
+        self.show_hidden = on;
+        self.refilter()
+    }
 
     /// Whether the list shows `entry`: hidden files with "Show hidden" only, and files the
     /// filter refuses only where the mode shows them for context.
@@ -1965,6 +1973,77 @@ impl Model {
     }
 
     // Folders.
+
+    /// Opens `dir`: a place, a breadcrumb, a folder of the list, a typed location.
+    fn go_to(&mut self, dir: PathBuf) -> Vec<Effect> {
+        if self.finished {
+            return Vec::new();
+        }
+        let dir = path::normalize(&self.cwd.join(dir));
+        if dir == self.cwd {
+            self.close_location();
+            return Vec::new();
+        }
+        self.record(Leave::Navigate);
+        self.open_folder(dir, Pending::default())
+    }
+
+    /// Opens the folder holding the one on show, with the one it came from selected (04 §9.8).
+    fn go_to_parent(&mut self) -> Vec<Effect> {
+        if self.finished {
+            return Vec::new();
+        }
+        let Some(parent) = self.cwd.parent().map(Path::to_owned) else {
+            return Vec::new();
+        };
+        let child = self.cwd.file_name().unwrap_or_default().to_owned();
+        self.record(Leave::Navigate);
+        self.open_folder(parent, Pending::select(child))
+    }
+
+    /// Goes back to the folder before, where its list was scrolled to and its cursor was.
+    fn go_to_previous(&mut self) -> Vec<Effect> {
+        if self.finished {
+            return Vec::new();
+        }
+        let Some(visit) = self.back.pop() else {
+            return Vec::new();
+        };
+        self.record(Leave::GoBack);
+        self.revisit(visit)
+    }
+
+    /// Undoes a [`go_to_previous`](Self::go_to_previous).
+    fn go_to_next(&mut self) -> Vec<Effect> {
+        if self.finished {
+            return Vec::new();
+        }
+        let Some(visit) = self.forward.pop() else {
+            return Vec::new();
+        };
+        self.record(Leave::GoForward);
+        self.revisit(visit)
+    }
+
+    fn go_to_home(&mut self) -> Vec<Effect> {
+        let home = self.home.clone();
+        self.go_to(home)
+    }
+
+    /// `effects`, then in a Save dialog the name entry's focus (04 §9.1), after a click on the
+    /// sidebar, the toolbar, the filter, a choice or "Show hidden", or a double-click in the
+    /// list. The click took the keyboard from the entry, as a text input lets go of it on any
+    /// click outside it, and the keys that follow belong to the name: without it, typing would
+    /// go to the list's type-ahead, whose row lends the entry its name, and Enter to the list.
+    ///
+    /// The keys that do the same leave the keyboard where it is: in the list, a second
+    /// Backspace goes up again rather than into the name.
+    fn refocus_name(&self, mut effects: Vec<Effect>) -> Vec<Effect> {
+        if self.mode == Mode::Save && !self.finished && self.prompt().is_none() {
+            effects.push(Effect::Focus(Field::Name));
+        }
+        effects
+    }
 
     /// Remembers the folder on show, which the dialog is leaving, for going back or forward to
     /// it.

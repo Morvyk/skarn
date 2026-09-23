@@ -477,14 +477,8 @@ impl App {
             Message::NameEdited(name) => self.model.name_edited(name),
             Message::NameSubmitted => self.model.name_submitted(),
             Message::FilterPicked(index) => self.model.filter_picked(index),
-            Message::ChoicePicked(choice, option) => {
-                self.model.choice_picked(choice, option);
-                Vec::new()
-            }
-            Message::ChoiceToggled(choice, on) => {
-                self.model.choice_toggled(choice, on);
-                Vec::new()
-            }
+            Message::ChoicePicked(choice, option) => self.model.choice_picked(choice, option),
+            Message::ChoiceToggled(choice, on) => self.model.choice_toggled(choice, on),
             Message::HiddenToggled(on) => self.model.set_hidden(on),
             Message::Accept => self.model.accept(),
 

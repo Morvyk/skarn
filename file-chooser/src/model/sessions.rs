@@ -965,6 +965,127 @@ fn save_takes_names_from_the_list() {
     assert_eq!(s.uris(), [uri("/home/u/docs/c.txt")]);
 }
 
+/// Save: an Enter the name entry did not take saves the name it shows. A click on the filter,
+/// a place or a row takes the keyboard from the entry, and the Enter after it reaches the
+/// list, whose cursor waits on the first row: that row is not the file to save over.
+#[test]
+fn enter_after_a_click_saves_the_name_as_typed() {
+    // Another filter, whose extension the name takes.
+    let fs = FakeFs::new();
+    fs.file("/home/u/docs/aaa.md");
+    let options = Options {
+        current_name: Some("report.txt".into()),
+        current_folder: folder(DOCS),
+        filters: Some(vec![
+            filter("Text", &[(0, "*.txt")]),
+            filter("Markdown", &[(0, "*.md")]),
+        ]),
+        ..Options::default()
+    };
+    let mut s = Session::start(request(RequestKind::SaveFile, options), &fs);
+    s.scan();
+    let effects = s.model.filter_picked(1);
+    s.took(effects);
+    assert_eq!(s.model.name(), "report.md");
+    assert_eq!(s.cursor().as_deref(), Some("aaa.md"));
+    // The pick list took the keyboard from the name, which gets it back.
+    assert_eq!(s.effects.last(), Some(&Effect::Focus(Field::Name)));
+    s.press(KeyCode::Enter);
+    assert_eq!(s.model.prompt(), None);
+    assert_eq!(s.uris(), [uri("/home/u/docs/report.md")]);
+
+    // A place of the sidebar.
+    let fs = docs();
+    fs.file("/home/u/music/aaa.txt");
+    let mut s = Session::start(save_docs("report.txt"), &fs);
+    s.scan();
+    let effects = s.model.navigate("/home/u/music".into());
+    s.took(effects);
+    assert_eq!(s.effects.last(), Some(&Effect::Focus(Field::Name)));
+    s.scan();
+    assert_eq!(s.cursor().as_deref(), Some("aaa.txt"));
+    s.press(KeyCode::Enter);
+    assert_eq!(s.uris(), [uri("/home/u/music/report.txt")]);
+
+    // A row clicked, which lent its name, and a name typed after it.
+    let mut s = Session::start(save_docs("new.txt"), &docs());
+    s.scan();
+    s.click("b.txt");
+    assert_eq!(s.model.name(), "b.txt");
+    s.model.name_edited("report.txt".into());
+    s.press(KeyCode::Enter);
+    assert_eq!(s.model.prompt(), None);
+    assert_eq!(s.uris(), [uri("/home/u/docs/report.txt")]);
+
+    // The first row is a folder: not gone into, unless the user moved onto it.
+    let mut s = Session::start(save_docs("report.txt"), &docs());
+    s.scan();
+    assert_eq!(s.cursor().as_deref(), Some("sub"));
+    s.press(KeyCode::Enter);
+    assert_eq!(s.uris(), [uri("/home/u/docs/report.txt")]);
+    let mut s = Session::start(save_docs("report.txt"), &docs());
+    s.scan();
+    s.press(KeyCode::Down);
+    s.press(KeyCode::Up);
+    assert_eq!(s.cursor().as_deref(), Some("sub"));
+    s.press(KeyCode::Enter);
+    assert_eq!(s.model.cwd(), Path::new("/home/u/docs/sub"));
+    assert_eq!(s.model.name(), "a.txt");
+    // Keys that go somewhere leave the keyboard where it is: in the list here, whose next
+    // Backspace goes up again rather than into the name.
+    assert!(!s.effects.contains(&Effect::Focus(Field::Name)));
+    assert!(!s.finished());
+}
+
+/// Save: a click on a choice, "Show hidden" or the toolbar gives the name entry the keyboard
+/// back, which the click took; their keys leave it where it is.
+#[test]
+fn clicks_give_the_name_its_keyboard_back() {
+    let fs = docs();
+    fs.dir("/home/u/music");
+    let options = Options {
+        current_name: Some("report.txt".into()),
+        current_folder: folder(DOCS),
+        choices: Some(vec![
+            (
+                "encoding".into(),
+                "Encoding".into(),
+                vec![("utf8".into(), "Unicode".into())],
+                "utf8".into(),
+            ),
+            ("backup".into(), "Backup".into(), Vec::new(), "".into()),
+        ]),
+        ..Options::default()
+    };
+    let mut s = Session::start(request(RequestKind::SaveFile, options), &fs);
+    s.scan();
+    let focus = [Effect::Focus(Field::Name)];
+    assert_eq!(s.model.choice_picked(0, 0), focus);
+    assert_eq!(s.model.choice_toggled(1, true), focus);
+    assert_eq!(s.model.set_hidden(true).last(), Some(&focus[0]));
+    assert!(!s.key(ctrl('h')).contains(&focus[0]));
+    let effects = s.model.navigate("/home/u/music".into());
+    assert_eq!(s.took(effects).last(), Some(&focus[0]));
+    s.scan();
+    let effects = s.model.go_back();
+    assert_eq!(s.took(effects).last(), Some(&focus[0]));
+    s.scan();
+    let effects = s.model.go_forward();
+    assert_eq!(s.took(effects).last(), Some(&focus[0]));
+    s.scan();
+    let effects = s.model.go_up();
+    assert_eq!(s.took(effects).last(), Some(&focus[0]));
+    s.scan();
+    assert!(!s.key(alt(KeyCode::Left)).contains(&focus[0]));
+    // Opening files has no name to give it to.
+    let mut s = Session::start(open_docs(false, false), &docs());
+    s.scan();
+    let effects = s.model.navigate("/home/u".into());
+    assert!(!effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Focus(_))));
+}
+
 /// Save: a name that names a folder goes there; a missing or read-only folder is refused.
 #[test]
 fn save_refuses_what_cannot_be_saved() {
@@ -1018,7 +1139,8 @@ fn save_swaps_the_extension_with_the_filter() {
     s.model.name_edited("report.gif".into());
     s.model.filter_picked(0);
     assert_eq!(s.model.name(), "report.gif");
-    assert!(s.model.filter_picked(0).is_empty());
+    // The filter picked again changes nothing, but the click took the keyboard all the same.
+    assert_eq!(s.model.filter_picked(0), [Effect::Focus(Field::Name)]);
     s.accept();
     assert_eq!(
         s.response().results.current_filter,
@@ -1180,8 +1302,8 @@ fn history() {
     s.scan();
     s.model.scrolled(56.0, 400.0);
     s.click("b.txt");
-    s.model.go_home();
-    let effects = s.model.go_home();
+    s.model.go_to_home();
+    let effects = s.model.go_to_home();
     assert!(effects.is_empty());
     s.scan.take();
     let effects = s.model.go_up();
