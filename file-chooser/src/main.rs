@@ -34,14 +34,9 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 mod app;
-// The header's and the sidebar's parts of these (breadcrumbs, places, their icons) are used
-// once the dialog draws the header and the sidebar.
-#[cfg_attr(not(test), allow(dead_code))]
 mod icons;
 mod mime;
-#[cfg_attr(not(test), allow(dead_code))]
 mod model;
-#[cfg_attr(not(test), allow(dead_code))]
 mod places;
 mod scan;
 mod state_store;

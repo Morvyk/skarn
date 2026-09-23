@@ -1323,9 +1323,11 @@ fn location_completion() {
     assert_eq!(s.model.location(), Some("~/Documents/"));
     s.model
         .completions(generation + 2, s.fs.list(Path::new("/home/u/Documents")));
-    // A click on a file takes it, and opens it.
+    // A click on a file takes it, and opens it. The click took the focus from the entry,
+    // which gets it back first.
     assert!(s.model.completion_picked(1).is_empty());
     let effects = s.model.completion_picked(0);
+    assert_eq!(effects[0], Effect::Focus(Field::Location));
     s.took(effects);
     assert_eq!(s.uris(), [uri("/home/u/Documents/letter.txt")]);
 }
