@@ -477,7 +477,8 @@ fn session_4_saving_over_a_file_asks_first() {
     assert_eq!(s.response().results.writable, None);
 }
 
-/// The Enter that raised the prompt in the name entry does not answer it too; the next does.
+/// The Enter that raised the prompt in the name entry does not answer it too, nor does that
+/// key held down: the next press does.
 #[test]
 fn the_enter_that_raises_the_prompt_does_not_answer_it() {
     let fs = FakeFs::new();
@@ -489,11 +490,16 @@ fn the_enter_that_raises_the_prompt_does_not_answer_it() {
     assert!(s.model.prompt().is_some());
     // The same key, which the name entry captured and submitted.
     let enter = KeyPress::new(KeyCode::Enter).in_field(TextFocus::Name);
-    assert!(s.key(enter).is_empty());
+    assert!(s.key(enter.clone()).is_empty());
     assert!(s.model.prompt().is_some());
-    // The entry kept the focus after all: its Enter is the prompt's.
-    let effects = s.model.name_submitted();
-    s.took(effects);
+    // The key held down: its repeats reach the list, the entry having let go of the keyboard.
+    assert!(s.key(KeyPress::new(KeyCode::Enter).repeated()).is_empty());
+    // An Enter the entry still took came with the one that raised the prompt, before the
+    // prompt was on screen, or is its repeat: no answer either.
+    assert!(s.model.name_submitted().is_empty());
+    assert!(s.key(enter.repeated()).is_empty());
+    assert!(s.model.prompt().is_some());
+    s.press(KeyCode::Enter);
     assert_eq!(s.uris(), [uri("/home/u/docs/report.pdf")]);
 }
 

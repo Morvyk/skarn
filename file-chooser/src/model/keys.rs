@@ -71,6 +71,8 @@ pub struct KeyPress {
     /// Where the keyboard focus is; only reliable for the keys the glue asks about (Up, Down,
     /// PageUp, PageDown, Space and Tab), else [`TextFocus::None`].
     pub focus: TextFocus,
+    /// Whether the key is held down and this is a repeat of it, which answers no question.
+    pub repeat: bool,
 }
 
 impl KeyPress {
@@ -123,6 +125,7 @@ impl KeyPress {
             text,
             captured: false,
             focus: TextFocus::None,
+            repeat: false,
         }
     }
 
@@ -133,6 +136,12 @@ impl KeyPress {
             text: Some(text.to_owned()),
             ..KeyPress::new(KeyCode::Char(c.to_ascii_lowercase()))
         }
+    }
+
+    /// The key held down: a repeat of it.
+    pub fn repeated(mut self) -> KeyPress {
+        self.repeat = true;
+        self
     }
 
     pub fn with(mut self, mods: Mods) -> KeyPress {

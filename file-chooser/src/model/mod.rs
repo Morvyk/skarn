@@ -745,6 +745,7 @@ impl Model {
             mods,
             captured,
             focus,
+            repeat,
             ..
         } = key;
         if code == KeyCode::Escape {
@@ -752,9 +753,11 @@ impl Model {
         }
         if let Overlay::Prompt(prompt) = &self.overlay {
             // The prompt holds the keyboard. Enter takes its default button (see
-            // `Prompt::default_answer`). An input still holding the focus submits instead
-            // (`name_submitted`), so the Enter that raised the prompt does not answer it too.
-            return if code == KeyCode::Enter && !captured {
+            // `Prompt::default_answer`), pressed afresh: the Enter that raised the prompt,
+            // held down, repeats, and its repeats reach the list, as the name entry let go of
+            // the keyboard. An input that still took an Enter answers nothing either (see
+            // `name_submitted`).
+            return if code == KeyCode::Enter && !captured && !repeat {
                 let answer = prompt.default_answer();
                 self.prompt_answer(answer)
             } else {
@@ -1021,15 +1024,17 @@ impl Model {
         }
     }
 
-    /// Enter in the name entry: takes the highlighted completion, else saves. Under the
-    /// overwrite prompt (the entry may still have the focus) it is the prompt's Enter: Replace.
+    /// Enter in the name entry: takes the highlighted completion, else saves.
+    ///
+    /// Under the overwrite prompt it answers nothing. The prompt takes the keyboard from the
+    /// entry (`Effect::Unfocus`) in the same turn of the event loop as the Enter that raised
+    /// it, so an Enter the entry still took was pressed with that one, before the prompt was on
+    /// screen: a second press, or the first held down past the keyboard's repeat delay while
+    /// the dialog was busy. Neither is the user's answer; the next Enter, which reaches the
+    /// prompt, is.
     pub fn name_submitted(&mut self) -> Vec<Effect> {
-        if self.finished || self.mode != Mode::Save {
+        if self.finished || self.mode != Mode::Save || self.prompt().is_some() {
             return Vec::new();
-        }
-        if let Some(prompt) = self.prompt() {
-            let answer = prompt.default_answer();
-            return self.prompt_answer(answer);
         }
         match self.highlighted(Field::Name) {
             Some(index) => self.pick(index),

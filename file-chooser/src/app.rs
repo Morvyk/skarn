@@ -833,6 +833,7 @@ pub fn on_event(event: Event, status: event::Status, _window: window::Id) -> Opt
             physical_key,
             modifiers,
             text,
+            repeat,
             ..
         }) => Some(Message::Key(KeyPress {
             key: key_code(&key, physical_key),
@@ -840,6 +841,7 @@ pub fn on_event(event: Event, status: event::Status, _window: window::Id) -> Opt
             text: text.map(|text| text.to_string()),
             captured: status == event::Status::Captured,
             focus: TextFocus::None,
+            repeat,
         })),
         Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
             Some(Message::Modifiers(modifiers))
@@ -1066,6 +1068,21 @@ mod tests {
             event::Status::Captured,
         );
         assert!(enter.captured);
+        assert!(!enter.repeat);
+        // A key held down repeats, which answers no prompt.
+        let held = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Enter),
+            modified_key: Key::Named(Named::Enter),
+            physical_key: unidentified,
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::default(),
+            text: None,
+            repeat: true,
+        });
+        match on_event(held, IGNORED, window::Id::unique()) {
+            Some(Message::Key(held)) => assert!(held.repeat && held.key == KeyCode::Enter),
+            other => panic!("not a key: {other:?}"),
+        }
     }
 
     #[test]
