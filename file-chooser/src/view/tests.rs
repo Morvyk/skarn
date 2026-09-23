@@ -1,10 +1,16 @@
 //! View tests (04 §16): the dialog's window in iced's headless simulator, on the tiny-skia
 //! renderer the dialog draws with.
 //!
-//! A test builds the dialog for a request against a [`FakeFs`], answers its folder scans with
-//! what the fake disk holds, and then clicks and types in the simulated window. The messages
-//! the widgets send go through the dialog's own `update`, and the tests check both: that a
-//! widget sends what it should, and what the model makes of it, down to the answer.
+//! A test builds the dialog for a request against a [`FakeFs`], answers its folder scans and
+//! completion listings with what the fake disk holds, and then clicks and types in the
+//! simulated window. The messages the widgets send go through the dialog's own `update`, and
+//! the tests check both: that a widget sends what it should, and what the model makes of it,
+//! down to the answer.
+//!
+//! Each look at the window builds it anew, as the running dialog does after every message, but
+//! with fresh widget state: the keyboard focus the model gave an input is gone, so a test
+//! clicks into an input before it types, and sends the keys that depend on the focus
+//! ([`Message::FocusedKey`]) itself.
 //!
 //! `SKARN_FC_PREVIEW=<dir> cargo test -p skarn-file-chooser preview -- --ignored` draws the
 //! dialog's main states into PNG files in `<dir>`, for looking at.
@@ -15,7 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use iced::keyboard::key::{Named, Physical};
+use iced::advanced::input_method;
+use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{self, Key};
 use iced::{mouse, window, Event, Point, Settings, Size};
 use iced_test::selector::{self, Candidate, Target};
@@ -24,15 +31,17 @@ use skarn_file_chooser::ipc::{Choice, Filter, FsPath, Options, Request, RequestK
 use skarn_file_chooser::uri;
 
 use super::footer::FILTER;
+use super::header::{BACK, CREATE_FOLDER, FORWARD, TOGGLE_LOCATION, UP};
 use super::*;
 use crate::app::{App, Message};
+use crate::icons::IconEvent;
 use crate::mime::{MimeDb, MimeId};
 use crate::model::entry::{Entry, EntryFlags, EntryId, Kind};
 use crate::model::fsprobe::FakeFs;
 use crate::model::keys::{KeyCode, KeyPress, Mods};
 use crate::model::sort::SortColumn;
-use crate::model::{Env, Model, ScanState};
-use crate::places::Places;
+use crate::model::{Env, Model, PromptAnswer, ScanState, MAX_CANDIDATES};
+use crate::places::{Place, Places};
 use crate::scan::ScanError;
 use crate::state_store::AppMemory;
 
@@ -77,7 +86,7 @@ impl Dialog {
         let db = Arc::new(MimeDb::fixture());
         let env = Env {
             home: HOME.into(),
-            places: Places::default(),
+            places: places(),
             mime: Arc::clone(&db),
             fs: Box::new(fs.clone()),
         };
@@ -109,6 +118,13 @@ impl Dialog {
         self.app.send(Message::ScanDone(generation, Ok(())));
     }
 
+    /// Answers the completion's listing under way with the fake disk's names in `dir`.
+    fn list(&mut self, dir: &str) {
+        let generation = self.app.listing().expect("a listing under way");
+        let names = self.fs.list(Path::new(dir));
+        self.app.send(Message::Completions(generation, names));
+    }
+
     fn send(&mut self, message: Message) {
         self.app.send(message);
     }
@@ -122,12 +138,34 @@ impl Dialog {
 
     /// The window, in the simulator.
     fn ui(&self) -> Simulator<'_, Message> {
+        self.ui_at(WINDOW)
+    }
+
+    /// The window at `size`, in the simulator.
+    fn ui_at(&self, size: Size) -> Simulator<'_, Message> {
         let settings = Settings {
             default_font: self.app.theme().font,
             default_text_size: self.app.theme().text_size.into(),
             ..Settings::default()
         };
-        Simulator::with_size(settings, WINDOW, view(&self.app))
+        Simulator::with_size(settings, size, view(&self.app))
+    }
+
+    /// Clicks into the text input `input`, then does `edit` to it, and returns what the input
+    /// sent.
+    fn edit(&self, input: Id, edit: impl FnOnce(&mut Simulator<'_, Message>)) -> Vec<Message> {
+        let mut ui = self.ui();
+        ui.click(input).expect("the input");
+        edit(&mut ui);
+        ui.into_messages().collect()
+    }
+
+    /// The text in the text input `input`, if the window shows it.
+    fn input_text(&self, input: Id) -> Option<String> {
+        match self.ui().find(input) {
+            Ok(Target::TextInput { content, .. }) => Some(content),
+            _ => None,
+        }
     }
 
     /// Clicks what `selector` finds, and returns what the widgets sent.
@@ -161,8 +199,68 @@ impl Dialog {
     }
 }
 
+/// The sidebar of the user of the tests: Home and two user directories, a bookmark and one of
+/// a folder the icon worker will find missing, a disk and Computer.
+fn places() -> Places {
+    let place = |label: &str, path: &str, icon| Place {
+        label: label.into(),
+        path: path.into(),
+        icon,
+    };
+    Places {
+        places: vec![
+            place("Home", HOME, "user-home"),
+            place("Documents", DOCS, "folder-documents"),
+            place("Music", "/home/u/music", "folder-music"),
+        ],
+        bookmarks: vec![
+            place("Projects", "/srv/projects", "user-bookmarks"),
+            place("Old disk", "/mnt/old", "user-bookmarks"),
+        ],
+        devices: vec![
+            place("HDD", "/mnt/HDD", "drive-harddisk"),
+            place("Computer", "/", "computer"),
+        ],
+    }
+}
+
+/// Selects the whole text of the input that has the keyboard, as Ctrl+A does.
+fn select_all(ui: &mut Simulator<'_, Message>) {
+    let a = Key::Character("a".into());
+    ui.simulate([
+        Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::CTRL)),
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: a.clone(),
+            modified_key: a,
+            physical_key: Physical::Code(Code::KeyA),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        }),
+        Event::Keyboard(keyboard::Event::ModifiersChanged(
+            keyboard::Modifiers::default(),
+        )),
+    ]);
+}
+
+/// Pastes `text` into the input that has the keyboard. The simulator's clipboard is always
+/// empty, so this is an input method's commit, which the input pastes as it pastes Ctrl+V's.
+fn paste(ui: &mut Simulator<'_, Message>, text: &str) {
+    ui.simulate([Event::InputMethod(input_method::Event::Commit(
+        text.to_owned(),
+    ))]);
+}
+
+/// The key `code`, pressed in the location entry: what the glue makes of a key that depends
+/// on the focus once it looked the focus up.
+fn in_location(code: KeyCode) -> Message {
+    Message::FocusedKey(KeyPress::new(code).in_field(TextFocus::Location))
+}
+
 /// A selector of the `n`th text that reads `text` (0 is the first), in the order the window
-/// lays them out: a prompt's buttons come after the footer's of the same name.
+/// lays them out: the header's come first, then the sidebar's, the list's and the footer's,
+/// and a prompt's buttons after the footer's of the same name.
 fn nth(text: &'static str, n: usize) -> impl FnMut(Candidate<'_>) -> Option<Target> {
     let mut seen = 0;
     move |candidate| {
@@ -643,33 +741,295 @@ fn a_new_folder_is_named_in_its_row() {
     assert!(dialog.app.model().is_selected(letters));
 }
 
-/// The header's and the sidebar's messages reach the model (their views are M5.11's).
+/// The toolbar's buttons, the breadcrumbs and the sidebar navigate: the crumbs start at Home,
+/// and keep the folder the user came up from, to go back down.
 #[test]
-fn navigation_messages_reach_the_model() {
+fn the_header_and_the_sidebar_navigate() {
     let fs = docs();
-    fs.dir("/home/u/music");
+    fs.dir("/home/u/music").dir("/mnt/HDD/Pictures");
     let mut dialog = Dialog::new(
         request(RequestKind::OpenFile, in_docs(Options::default())),
         &fs,
     );
-    dialog.send(Message::Navigate(PathBuf::from("/home/u/music")));
-    assert_eq!(dialog.app.model().cwd(), Path::new("/home/u/music"));
-    dialog.send(Message::Back);
-    assert_eq!(dialog.app.model().cwd(), Path::new(DOCS));
-    dialog.send(Message::Forward);
-    assert_eq!(dialog.app.model().cwd(), Path::new("/home/u/music"));
-    dialog.send(Message::Up);
-    assert_eq!(dialog.app.model().cwd(), Path::new(HOME));
+    let crumbs = |dialog: &Dialog| -> Vec<(String, bool)> {
+        let crumbs = dialog.app.model().crumbs().into_iter();
+        crumbs.map(|crumb| (crumb.label, crumb.current)).collect()
+    };
+    assert_eq!(
+        crumbs(&dialog),
+        [("Home".to_owned(), false), ("docs".to_owned(), true)]
+    );
+    // Nowhere to go back or forward to yet.
+    assert!(dialog.click(BACK).is_empty());
+    assert!(dialog.click(FORWARD).is_empty());
 
-    dialog.send(Message::ToggleLocation);
-    assert_eq!(dialog.app.model().location(), Some("/home/u/"));
-    dialog.send(Message::LocationEdited("/home/u/docs".into()));
-    dialog.send(Message::CompletionPicked(0));
-    dialog.send(Message::LocationSubmitted);
+    let messages = dialog.click(UP);
+    assert_sent(&messages, &[Message::Up]);
+    dialog.send_all(messages);
+    dialog.scan();
+    assert_eq!(dialog.app.model().cwd(), Path::new(HOME));
+    assert_eq!(
+        crumbs(&dialog),
+        [("Home".to_owned(), true), ("docs".to_owned(), false)]
+    );
+    // The crumb comes before the list's row of the same name.
+    let messages = dialog.click(nth("docs", 0));
+    assert_sent(&messages, &[Message::Navigate(DOCS.into())]);
+    dialog.send_all(messages);
+    dialog.scan();
+
+    let messages = dialog.click(BACK);
+    assert_sent(&messages, &[Message::Back]);
+    dialog.send_all(messages);
+    dialog.scan();
+    assert_eq!(dialog.app.model().cwd(), Path::new(HOME));
+    let messages = dialog.click(FORWARD);
+    assert_sent(&messages, &[Message::Forward]);
+    dialog.send_all(messages);
+    dialog.scan();
     assert_eq!(dialog.app.model().cwd(), Path::new(DOCS));
-    // Only where a new folder helps: not when opening files.
-    dialog.send(Message::NewFolder);
-    assert_eq!(dialog.app.model().new_folder_name(), None);
+
+    // The sidebar: its Home comes after the first crumb's.
+    let messages = dialog.click("Music");
+    assert_sent(&messages, &[Message::Navigate("/home/u/music".into())]);
+    dialog.send_all(messages);
+    dialog.scan();
+    let messages = dialog.click(nth("Home", 1));
+    assert_sent(&messages, &[Message::Navigate(HOME.into())]);
+    // A folder on a disk: the crumbs start at the disk.
+    dialog.send(Message::Navigate("/mnt/HDD/Pictures".into()));
+    assert_eq!(
+        crumbs(&dialog),
+        [("HDD".to_owned(), false), ("Pictures".to_owned(), true)]
+    );
+    let messages = dialog.click(nth("HDD", 0));
+    assert_sent(&messages, &[Message::Navigate("/mnt/HDD".into())]);
+    // Up from the root: nowhere.
+    dialog.send(Message::Navigate("/".into()));
+    assert!(dialog.click(UP).is_empty());
+}
+
+/// A bookmark whose folder the icon worker found missing is dimmed and takes no clicks.
+#[test]
+fn a_missing_bookmark_cannot_be_opened() {
+    let mut dialog = Dialog::new(
+        request(RequestKind::OpenFile, in_docs(Options::default())),
+        &docs(),
+    );
+    assert!(dialog.shows("BOOKMARKS"));
+    dialog.send(Message::Icon(IconEvent::FolderChecked(
+        "/srv/projects".into(),
+        true,
+    )));
+    dialog.send(Message::Icon(IconEvent::FolderChecked(
+        "/mnt/old".into(),
+        false,
+    )));
+    assert!(dialog.shows("Old disk"));
+    assert!(dialog.click("Old disk").is_empty());
+    assert_sent(
+        &dialog.click("Projects"),
+        &[Message::Navigate("/srv/projects".into())],
+    );
+    // Found again (the disk was mounted meanwhile): it opens.
+    dialog.send(Message::Icon(IconEvent::FolderChecked(
+        "/mnt/old".into(),
+        true,
+    )));
+    assert_sent(
+        &dialog.click("Old disk"),
+        &[Message::Navigate("/mnt/old".into())],
+    );
+}
+
+/// The location entry: its toggle, what typing sends, the popup of completions, Tab, and
+/// Enter on a folder, which keeps completing inside it.
+#[test]
+fn the_location_entry_completes() {
+    let fs = docs();
+    fs.dir("/home/u/Documentaries")
+        .dir("/home/u/Documents/lists")
+        .file("/home/u/Documents/letter.txt")
+        .dir("/home/u/Downloads");
+    let mut dialog = Dialog::new(
+        request(RequestKind::OpenFile, in_docs(Options::default())),
+        &fs,
+    );
+    assert_eq!(dialog.input_text(LOCATION), None);
+    let messages = dialog.click(TOGGLE_LOCATION);
+    assert_sent(&messages, &[Message::ToggleLocation]);
+    dialog.send_all(messages);
+    assert_eq!(
+        dialog.input_text(LOCATION).as_deref(),
+        Some("/home/u/docs/")
+    );
+    // The toggle hides it again, and brings it back.
+    dialog.send(Message::ToggleLocation);
+    assert_eq!(dialog.input_text(LOCATION), None);
+    dialog.send(Message::ToggleLocation);
+
+    let messages = dialog.edit(LOCATION, |ui| {
+        select_all(ui);
+        ui.typewrite("~/Docu");
+    });
+    assert_sent(
+        &messages[messages.len() - 1..],
+        &[Message::LocationEdited("~/Docu".into())],
+    );
+    dialog.send_all(messages);
+    dialog.list(HOME);
+    assert!(dialog.shows("Documentaries/"));
+    assert!(dialog.shows("Documents/"));
+    assert!(!dialog.shows("Downloads/"));
+
+    // Tab: what both names start with.
+    dialog.send(in_location(KeyCode::Tab));
+    assert_eq!(dialog.input_text(LOCATION).as_deref(), Some("~/Document"));
+    // Down twice, and Enter in the entry: the second name, a folder, whose names follow.
+    dialog.send(in_location(KeyCode::Down));
+    dialog.send(in_location(KeyCode::Down));
+    assert_eq!(dialog.app.model().completion().unwrap().highlight, Some(1));
+    let messages = dialog.edit(LOCATION, |ui| {
+        ui.tap_key(Named::Enter);
+    });
+    assert_sent(&messages, &[Message::LocationSubmitted]);
+    dialog.send_all(messages);
+    assert_eq!(dialog.input_text(LOCATION).as_deref(), Some("~/Documents/"));
+    assert_eq!(dialog.app.model().cwd(), Path::new(DOCS));
+    dialog.list("/home/u/Documents");
+    assert!(dialog.shows("letter.txt"));
+    assert!(dialog.shows("lists/"));
+
+    // A click on a file opens it.
+    let messages = dialog.click("letter.txt");
+    assert_sent(&messages, &[Message::CompletionPicked(0)]);
+    dialog.send_all(messages);
+    assert_eq!(
+        uris(&dialog.answer()),
+        [uri("/home/u/Documents/letter.txt")]
+    );
+}
+
+/// The popup shows the first few names only; Enter with none highlighted goes to the folder
+/// typed.
+#[test]
+fn the_popup_shows_eight_names_at_most() {
+    let fs = docs();
+    for i in 1..=12 {
+        fs.file(format!("/srv/notes/note-{i:02}.txt"));
+    }
+    let mut dialog = Dialog::new(
+        request(RequestKind::OpenFile, in_docs(Options::default())),
+        &fs,
+    );
+    dialog.send(Message::Key(KeyPress::typing("/")));
+    let messages = dialog.edit(LOCATION, |ui| {
+        ui.typewrite("srv/notes/n");
+    });
+    dialog.send_all(messages);
+    dialog.list("/srv/notes");
+    assert_eq!(MAX_CANDIDATES, 8);
+    assert!(dialog.shows("note-01.txt"));
+    assert!(dialog.shows("note-08.txt"));
+    assert!(!dialog.shows("note-09.txt"));
+
+    dialog.send(Message::LocationEdited("/srv/notes".into()));
+    dialog.send(Message::LocationSubmitted);
+    assert_eq!(dialog.app.model().cwd(), Path::new("/srv/notes"));
+    assert_eq!(dialog.input_text(LOCATION), None);
+}
+
+/// A `file://` address pasted into the location entry opens the file it names.
+#[test]
+fn a_pasted_file_uri_opens_its_file() {
+    let fs = docs();
+    fs.file("/home/u/My Files/été 1.txt");
+    let mut dialog = Dialog::new(
+        request(RequestKind::OpenFile, in_docs(Options::default())),
+        &fs,
+    );
+    let ctrl_l = KeyPress::new(KeyCode::Char('l')).with(Mods::CTRL);
+    dialog.send(Message::Key(ctrl_l));
+    let address = "file:///home/u/My%20Files/%C3%A9t%C3%A9%201.txt";
+    let messages = dialog.edit(LOCATION, |ui| {
+        select_all(ui);
+        paste(ui, address);
+    });
+    assert_sent(&messages, &[Message::LocationEdited(address.into())]);
+    dialog.send_all(messages);
+    // An address is not completed.
+    assert!(dialog.app.model().completion().is_none());
+    dialog.send(Message::LocationSubmitted);
+    assert_eq!(uris(&dialog.answer()), [uri("/home/u/My Files/été 1.txt")]);
+}
+
+/// "New folder" in the header names a new folder in a row of its own; Enter makes it. Not
+/// when opening files, and there is no location toggle when saving.
+#[test]
+fn the_header_makes_a_new_folder() {
+    let fs = docs();
+    let options = in_docs(Options::default());
+    let dialog = Dialog::new(request(RequestKind::OpenFile, options.clone()), &fs);
+    assert!(dialog.ui().find(CREATE_FOLDER).is_err());
+    assert!(dialog.ui().find(TOGGLE_LOCATION).is_ok());
+
+    let mut dialog = Dialog::new(request(RequestKind::SaveFile, options), &fs);
+    assert!(dialog.ui().find(TOGGLE_LOCATION).is_err());
+    let messages = dialog.click(CREATE_FOLDER);
+    assert_sent(&messages, &[Message::NewFolder]);
+    dialog.send_all(messages);
+    assert_eq!(dialog.input_text(NEW_FOLDER).as_deref(), Some("New Folder"));
+    let messages = dialog.edit(NEW_FOLDER, |ui| {
+        select_all(ui);
+        ui.typewrite("Letters");
+        ui.tap_key(Named::Enter);
+    });
+    assert_sent(
+        &messages[messages.len() - 2..],
+        &[
+            Message::NewFolderEdited("Letters".into()),
+            Message::NewFolderSubmitted,
+        ],
+    );
+    dialog.send_all(messages);
+    assert!(fs
+        .list(Path::new(DOCS))
+        .iter()
+        .any(|(name, _)| name == "Letters"));
+    assert_eq!(dialog.input_text(NEW_FOLDER), None);
+    dialog.scan();
+    assert!(dialog.app.model().is_selected(dialog.id("Letters")));
+}
+
+/// A Save dialog's name completes as the location entry does, its popup over the footer; a
+/// file picked there raises the overwrite prompt, and Enter replaces the file.
+#[test]
+fn enter_replaces_on_the_overwrite_prompt() {
+    let fs = docs();
+    fs.file("/home/u/docs/sub/old.txt");
+    let options = in_docs(Options {
+        current_name: Some("x.txt".into()),
+        ..Options::default()
+    });
+    let mut dialog = Dialog::new(request(RequestKind::SaveFile, options), &fs);
+    let messages = dialog.edit(NAME, |ui| {
+        select_all(ui);
+        ui.typewrite("sub/");
+    });
+    dialog.send_all(messages);
+    dialog.list("/home/u/docs/sub");
+    let messages = dialog.click("old.txt");
+    assert_sent(&messages, &[Message::CompletionPicked(0)]);
+    dialog.send_all(messages);
+    assert!(dialog.shows("A file named “old.txt” already exists."));
+    assert!(answers().is_empty());
+
+    // Enter, as the window reports it: a key no input took.
+    let status = iced::event::Status::Ignored;
+    let message = crate::app::on_event(key_event(Named::Enter), status, window::Id::unique())
+        .expect("a message for Enter");
+    dialog.send(message);
+    assert_eq!(uris(&dialog.answer()), [uri("/home/u/docs/sub/old.txt")]);
 }
 
 /// A resize remembers the size; the size sent again at a new scale does not.
@@ -715,7 +1075,7 @@ fn preview() {
         return;
     };
     std::fs::create_dir_all(&dir).unwrap();
-    let draw = |dialog: &Dialog, name: &str| {
+    let draw_at = |dialog: &Dialog, name: &str, size: Size| {
         let path = dir.join(format!("{name}.png"));
         for entry in std::fs::read_dir(&dir).unwrap().flatten() {
             let file = entry.file_name().to_string_lossy().into_owned();
@@ -723,9 +1083,10 @@ fn preview() {
                 std::fs::remove_file(entry.path()).unwrap();
             }
         }
-        let snapshot = dialog.ui().snapshot(&dialog.app.iced_theme()).unwrap();
-        assert!(snapshot.matches_image(&path).unwrap());
+        let snapshot = dialog.ui_at(size).snapshot(&dialog.app.iced_theme());
+        assert!(snapshot.unwrap().matches_image(&path).unwrap());
     };
+    let draw = |dialog: &Dialog, name: &str| draw_at(dialog, name, WINDOW);
 
     let fs = docs();
     for (name, dir) in [
@@ -759,7 +1120,43 @@ fn preview() {
     let mut dialog = Dialog::new(request(RequestKind::OpenFile, open), &fs);
     dialog.send(Message::RowPressed(dialog.id("b.txt")));
     dialog.send(Message::RowEntered(dialog.id("notes.md")));
+    dialog.send(Message::Icon(IconEvent::FolderChecked(
+        "/mnt/old".into(),
+        false,
+    )));
     draw(&dialog, "open");
+
+    // The location entry, completing in home, the second name highlighted.
+    fs.dir("/home/u/Documents").dir("/home/u/Downloads");
+    dialog.send(Message::ToggleLocation);
+    dialog.send(Message::LocationEdited("~/Do".into()));
+    dialog.list(HOME);
+    dialog.send(in_location(KeyCode::Down));
+    dialog.send(in_location(KeyCode::Down));
+    draw(&dialog, "location");
+
+    // Up from docs: the crumbs keep docs, to go back down.
+    dialog.send(Message::ToggleLocation);
+    dialog.send(Message::Up);
+    dialog.scan();
+    draw(&dialog, "up");
+
+    // A toolbar button's tooltip, once the pointer has rested on it.
+    let mut ui = dialog.ui();
+    let back = ui.find(BACK).unwrap().visible_bounds().unwrap().center();
+    ui.point_at(back);
+    ui.simulate([Event::Mouse(mouse::Event::CursorMoved { position: back })]);
+    std::thread::sleep(Duration::from_millis(700));
+    let snapshot = ui.snapshot(&dialog.app.iced_theme()).unwrap();
+    assert!(snapshot.matches_image(dir.join("tooltip.png")).unwrap());
+    drop(ui);
+
+    // Deep on a disk, in the smallest window: the crumbs start at the disk and show their end.
+    let deep = "/mnt/HDD/Pictures/Holidays 2026/Summer in the mountains/Day 3";
+    fs.file(format!("{deep}/IMG_0001.jpg"));
+    dialog.send(Message::Navigate(deep.into()));
+    dialog.scan();
+    draw_at(&dialog, "narrow", Size::new(620.0, 420.0));
 
     let save = in_docs(Options {
         current_name: Some("a.txt".into()),
@@ -769,6 +1166,18 @@ fn preview() {
     draw(&dialog, "save");
     dialog.send(Message::Accept);
     draw(&dialog, "save-overwrite");
+    dialog.send(Message::Prompt(PromptAnswer::Cancel));
+    dialog.send(Message::NewFolder);
+    draw(&dialog, "save-new-folder");
+    dialog.send(Message::NewFolderEdited("Letters".into()));
+    dialog.send(Message::NewFolderSubmitted);
+    dialog.scan();
+    // The name completes a folder's names, in a popup over the footer.
+    fs.file("/home/u/docs/sub/report.txt")
+        .file("/home/u/docs/sub/results.csv");
+    dialog.send(Message::NameEdited("sub/re".into()));
+    dialog.list("/home/u/docs/sub");
+    draw(&dialog, "save-completion");
 
     let files = in_docs(Options {
         files: Some(

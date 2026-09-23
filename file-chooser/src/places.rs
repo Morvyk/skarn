@@ -5,8 +5,9 @@
 //! `gtk-3.0/bookmarks`, a Plasma user in Dolphin's `user-places.xbel`, and the dialog should
 //! show each of them the folders they use every day. Only local folders count, since the
 //! dialog opens nothing else, and a bookmark of a folder the sidebar already shows is left out:
-//! `xdg-user-dirs-gtk-update` writes every user directory into GTK's file, and KDE's starts
-//! with Home and the user directories.
+//! `xdg-user-dirs-gtk-update` writes every user directory into GTK's file, KDE's starts with
+//! Home and the user directories, and users bookmark their disks' mount points, which the
+//! Devices section lists as the volumes they are.
 //!
 //! Everything is read once, when the dialog starts, in well under a millisecond, and not
 //! watched: the dialog lives for one request. Whether a bookmark's folder still exists is not
@@ -51,7 +52,8 @@ impl Place {
 pub struct Places {
     /// Home, then the user directories that are folders of their own.
     pub places: Vec<Place>,
-    /// The GTK bookmarks, then KDE's places, without the folders the sidebar shows elsewhere.
+    /// The GTK bookmarks, then KDE's places, without the folders the sidebar shows elsewhere
+    /// (a place, an earlier bookmark, a volume or Computer).
     pub bookmarks: Vec<Place>,
     /// The mounted volumes worth opening files on, then Computer (`/`), always last.
     pub devices: Vec<Place>,
@@ -169,25 +171,27 @@ impl Places {
             }
         }
 
-        let computer = Place::new("Computer", "/", "computer");
+        let mut devices = sources
+            .mountinfo
+            .as_deref()
+            .map(devices)
+            .unwrap_or_default();
+        devices.push(Place::new("Computer", "/", "computer"));
+
+        // A bookmark of a volume's own folder gives way to the volume, whose entry says what
+        // it is (a disk, a stick, a network share) and which the breadcrumbs start at.
         let gtk = sources.gtk_bookmarks.as_deref().map(gtk_bookmarks);
         let kde = sources.kde_places.as_deref().map(kde_places);
         let mut bookmarks: Vec<Place> = Vec::new();
         for bookmark in gtk.into_iter().chain(kde).flatten() {
             let same = |place: &Place| place.path == bookmark.path;
-            if places.iter().any(same) || bookmarks.iter().any(same) || same(&computer) {
+            if places.iter().chain(&bookmarks).chain(&devices).any(same) {
                 debug!(path = %bookmark.path.display(), "bookmark skipped: shown already");
                 continue;
             }
             bookmarks.push(bookmark);
         }
 
-        let mut devices = sources
-            .mountinfo
-            .as_deref()
-            .map(devices)
-            .unwrap_or_default();
-        devices.push(computer);
         Places {
             places,
             bookmarks,
@@ -665,6 +669,28 @@ mod tests {
         assert_eq!(labels(&places.places), ["Home", "Desktop", "Documents"]);
     }
 
+    /// A bookmark of a volume's mount point, or of the root, gives way to the device entry.
+    #[test]
+    fn devices_win_over_their_bookmarks() {
+        let mut sources = sources();
+        sources.mountinfo = Some(MOUNTINFO.to_vec());
+        sources.gtk_bookmarks = Some(
+            b"file:///mnt/HDD HDD bookmark\n\
+              file:///mnt/HDD/Pictures\n\
+              file:///run/media/u/USB%20STICK Stick\n\
+              file:/// Everything\n"
+                .to_vec(),
+        );
+        let places = places(&sources);
+        assert_eq!(
+            places.bookmarks,
+            [Place::new("Pictures", "/mnt/HDD/Pictures", BOOKMARK_ICON)]
+        );
+        let devices = labels(&places.devices);
+        assert!(devices.contains(&"HDD") && devices.contains(&"USB STICK"));
+        assert_eq!(devices.last(), Some(&"Computer"));
+    }
+
     #[test]
     fn a_broken_xbel_file_gives_no_kde_places() {
         assert!(kde_places(b"<xbel><bookmark href=\"file:///srv/a\">").is_empty());
@@ -781,7 +807,7 @@ mod tests {
     }
 
     /// The real places of whoever runs the tests: whatever they are, Computer comes last and no
-    /// bookmark repeats a place.
+    /// bookmark repeats a place or a device.
     #[test]
     fn this_machine_s_places_load() {
         let places = Places::load();
@@ -790,7 +816,11 @@ mod tests {
             Some(&Place::new("Computer", "/", "computer"))
         );
         for (i, bookmark) in places.bookmarks.iter().enumerate() {
-            let others = places.places.iter().chain(&places.bookmarks[..i]);
+            let others = places
+                .places
+                .iter()
+                .chain(&places.bookmarks[..i])
+                .chain(&places.devices);
             assert!(
                 others.clone().all(|place| place.path != bookmark.path),
                 "{} twice",

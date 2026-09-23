@@ -17,17 +17,17 @@ use std::time::SystemTime;
 
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{
-    button, center, column, container, image, keyed_column, mouse_area, row, scrollable, stack,
-    svg, text, text_input, Space,
+    button, center, column, container, keyed_column, mouse_area, row, scrollable, stack, text,
+    Space,
 };
-use iced::{Center, Color, Element, Fill, Length, Right};
+use iced::{Center, Element, Fill, Length, Right};
 
-use super::{input_id, separator, style, PADDING, SPACING};
+use super::{icon, overlays, separator, style, PADDING, SPACING};
 use crate::app::{App, Message};
-use crate::icons::{IconHandle, LIST_SIZE};
+use crate::icons::LIST_SIZE;
 use crate::model::entry::EntryId;
 use crate::model::sort::{SortColumn, SortOrder};
-use crate::model::{format, Field, Model, ScanState, ROW_HEIGHT};
+use crate::model::{format, Model, ScanState, ROW_HEIGHT};
 use crate::theme::Theme;
 use style::RowLook;
 
@@ -44,17 +44,10 @@ const OVERSCAN: usize = 4;
 /// The list: its column header, the new folder's row while one is being named, and the rows.
 pub fn view(app: &App) -> Element<'_, Message> {
     let theme = app.theme();
-    let model = app.model();
-    // The new folder's row has its place, empty, while there is none, so the rows below keep
-    // their widgets (and the list its scroll position) when it comes and goes.
-    let new_folder: Element<'_, Message> = match model.new_folder_name() {
-        Some(name) => new_folder_row(app, name),
-        None => Space::new().into(),
-    };
     column![
-        header(theme, model.sort()),
+        header(theme, app.model().sort()),
         separator(theme),
-        new_folder,
+        overlays::new_folder(app),
         body(app)
     ]
     .height(Fill)
@@ -231,42 +224,7 @@ fn row_view(app: &App, id: EntryId) -> Element<'_, Message> {
         .into()
 }
 
-/// The row of a folder being made: its name in an input, which Enter makes it by (04 §9.6).
-fn new_folder_row<'a>(app: &'a App, name: &'a str) -> Element<'a, Message> {
-    let theme = app.theme();
-    let input = text_input("Folder name", name)
-        .id(input_id(Field::NewFolder))
-        .on_input(Message::NewFolderEdited)
-        .on_submit(Message::NewFolderSubmitted)
-        .padding([2.0, 6.0])
-        .style(move |_, status| style::text_input(theme, status));
-    let icon = icon(app.new_folder_icon(), LIST_SIZE, theme.text);
-    container(row![icon, input].spacing(SPACING).align_y(Center))
-        .padding([2.0, PADDING])
-        .width(Fill)
-        .into()
-}
-
 /// When a file was modified, as the list shows it, in the local time zone.
 fn modified_text(time: SystemTime, now: SystemTime) -> String {
     format::date(time, now, &chrono::Local)
-}
-
-/// An icon, `size` pixels square. A symbolic one is painted in `colour`.
-pub fn icon<'a>(handle: IconHandle, size: u16, colour: Color) -> Element<'a, Message> {
-    let size = f32::from(size);
-    match handle {
-        IconHandle::Svg { handle, symbolic } => {
-            let icon = svg(handle).width(size).height(size);
-            if symbolic {
-                icon.style(move |_, _| svg::Style {
-                    color: Some(colour),
-                })
-                .into()
-            } else {
-                icon.into()
-            }
-        }
-        IconHandle::Raster(handle) => image(handle).width(size).height(size).into(),
-    }
 }

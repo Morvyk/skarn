@@ -74,11 +74,12 @@ pub enum Builtin {
     Forward,
     Up,
     NewFolder,
+    Edit,
 }
 
 impl Builtin {
     /// Every built-in icon, in declaration order.
-    const ALL: [Builtin; 7] = [
+    const ALL: [Builtin; 8] = [
         Builtin::File,
         Builtin::Folder,
         Builtin::BrokenLink,
@@ -86,6 +87,7 @@ impl Builtin {
         Builtin::Forward,
         Builtin::Up,
         Builtin::NewFolder,
+        Builtin::Edit,
     ];
 
     fn svg(self) -> &'static [u8] {
@@ -97,13 +99,14 @@ impl Builtin {
             Builtin::Forward => include_bytes!("../assets/go-next.svg"),
             Builtin::Up => include_bytes!("../assets/go-up.svg"),
             Builtin::NewFolder => include_bytes!("../assets/folder-new.svg"),
+            Builtin::Edit => include_bytes!("../assets/document-edit.svg"),
         }
     }
 
     /// The icon, ready to draw. The handles are made once: a handle of an SVG in memory hashes
     /// the whole file for its id, and the view asks for them on every frame.
     pub fn handle(self) -> IconHandle {
-        static HANDLES: LazyLock<[svg::Handle; 7]> =
+        static HANDLES: LazyLock<[svg::Handle; 8]> =
             LazyLock::new(|| Builtin::ALL.map(|builtin| svg::Handle::from_memory(builtin.svg())));
         IconHandle::Svg {
             handle: HANDLES[self as usize].clone(),
@@ -118,7 +121,20 @@ pub enum Tool {
     Back,
     Forward,
     Up,
+    /// The location entry's toggle.
+    Location,
     NewFolder,
+}
+
+impl Tool {
+    /// Every toolbar button with an icon, in declaration order.
+    pub const ALL: [Tool; 5] = [
+        Tool::Back,
+        Tool::Forward,
+        Tool::Up,
+        Tool::Location,
+        Tool::NewFolder,
+    ];
 }
 
 /// The names an icon is looked up by, best first, and the built-in icon that stands in for it.
@@ -190,7 +206,13 @@ impl Chain {
     /// The sidebar's icon for `place`: its symbolic variant, which the view paints in the text
     /// colour as GTK's sidebar does, then its full-colour icon, then the built-in folder.
     pub fn place(place: &Place) -> Chain {
-        Chain::symbolic_first(place.icon, Builtin::Folder)
+        Chain::place_named(place.icon)
+    }
+
+    /// The icon of a place by its freedesktop name, as [`Chain::place`] makes it: the first
+    /// breadcrumb shows the icon of the place it starts at.
+    pub fn place_named(icon: &str) -> Chain {
+        Chain::symbolic_first(icon, Builtin::Folder)
     }
 
     /// The icon of a toolbar button: symbolic first, as a place's.
@@ -199,6 +221,7 @@ impl Chain {
             Tool::Back => ("go-previous", Builtin::Back),
             Tool::Forward => ("go-next", Builtin::Forward),
             Tool::Up => ("go-up", Builtin::Up),
+            Tool::Location => ("document-edit", Builtin::Edit),
             Tool::NewFolder => ("folder-new", Builtin::NewFolder),
         };
         Chain::symbolic_first(name, builtin)
@@ -246,7 +269,7 @@ impl IconKey {
 
     /// What the view draws until the worker answers: the chain's built-in icon.
     pub fn placeholder(&self) -> IconHandle {
-        self.chain.builtin.handle()
+        self.chain.builtin().handle()
     }
 }
 
@@ -692,6 +715,7 @@ mod tests {
         let home = Chain::place(&place("Home", "/home/u", "user-home"));
         assert_eq!(names(&home), ["user-home-symbolic", "user-home"]);
         assert_eq!(home.builtin(), Builtin::Folder);
+        assert_eq!(Chain::place_named("user-home"), home);
         let disk = Chain::place(&place("HDD", "/mnt/HDD", "drive-harddisk"));
         assert_eq!(names(&disk), ["drive-harddisk-symbolic", "drive-harddisk"]);
 
@@ -699,6 +723,7 @@ mod tests {
             (Tool::Back, "go-previous", Builtin::Back),
             (Tool::Forward, "go-next", Builtin::Forward),
             (Tool::Up, "go-up", Builtin::Up),
+            (Tool::Location, "document-edit", Builtin::Edit),
             (Tool::NewFolder, "folder-new", Builtin::NewFolder),
         ];
         for (tool, name, builtin) in tools {

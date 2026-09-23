@@ -40,14 +40,14 @@ use iced::{event, window, Event, Rectangle, Size, Subscription, Task};
 use skarn_file_chooser::ipc::{Request, Response};
 use tracing::{debug, warn};
 
-use crate::icons::{self, Chain, IconEvent, IconHandle, IconKey, IconWorker};
+use crate::icons::{self, Chain, IconEvent, IconHandle, IconKey, IconWorker, Tool};
 use crate::mime::{MimeDb, MimeId};
 use crate::model::entry::{Entry, EntryFlags, EntryId};
 use crate::model::fsprobe::RealFs;
 use crate::model::keys::{KeyCode, KeyPress, Mods, TextFocus};
 use crate::model::sort::SortColumn;
 use crate::model::{Effect, Env, Model, PromptAnswer};
-use crate::places::Places;
+use crate::places::{Place, Places};
 use crate::scan::{self, ScanError, ScanEvent};
 use crate::state_store::{self, StateStore, MIN_SIZE};
 use crate::theme::Theme;
@@ -93,26 +93,17 @@ pub enum Message {
     NewFolderEdited(String),
     NewFolderSubmitted,
 
-    // The header, the location entry and the sidebar, whose views (M5.11) send them; until
-    // those exist, only the tests do.
+    // The header, the location entry and the sidebar.
     /// A place of the sidebar or a breadcrumb.
-    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
     Navigate(PathBuf),
-    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
     Back,
-    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
     Forward,
-    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
     Up,
-    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
     NewFolder,
-    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
     ToggleLocation,
-    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
     LocationEdited(String),
-    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
     LocationSubmitted,
-    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
+    /// The completion shown at that index was clicked.
     CompletionPicked(usize),
 
     // The footer.
@@ -176,6 +167,9 @@ pub struct App {
     scan: Option<RunningScan>,
     /// Whether the scan under way has run long enough to say so.
     slow_scan: bool,
+    /// The completion's listing under way: its generation, and its task, stopped when the
+    /// names of another folder are wanted instead.
+    listing: Option<(u64, task::Handle)>,
     /// When the dialog started: the list's dates are "today" or "yesterday" from then.
     now: SystemTime,
     /// Writes the answer: [`crate::respond`], or a recorder in the tests.
@@ -226,6 +220,7 @@ impl App {
             app_key: String::new(),
             scan: None,
             slow_scan: false,
+            listing: None,
             now: SystemTime::now(),
             respond: crate::respond,
         }
@@ -248,11 +243,15 @@ impl App {
         }
     }
 
-    /// Starts the icon worker, whose answers come back as [`Message::Icon`].
+    /// Starts the icon worker, whose answers come back as [`Message::Icon`], and asks it
+    /// whether the bookmarks' folders exist, after the first icons.
     fn start_icon_worker(&mut self) -> Task<Message> {
         let (worker, events) = IconWorker::spawn(self.theme.icon_theme.clone());
         self.icons.worker = Some(worker);
         self.request_icons();
+        let bookmarks = &self.model.places().bookmarks;
+        let folders = bookmarks.iter().map(|place| place.path.clone()).collect();
+        self.icons.check_folders(folders);
         Task::run(events, Message::Icon)
     }
 
@@ -293,6 +292,34 @@ impl App {
     fn new_folder_key(&self) -> IconKey {
         self.icons
             .key(Chain::folder(Path::new(""), &[]), icons::LIST_SIZE)
+    }
+
+    /// The icon of `place` in the sidebar.
+    pub fn place_icon(&self, place: &Place) -> IconHandle {
+        let key = self.icons.key(Chain::place(place), icons::SIDEBAR_SIZE);
+        self.icons.handle(&key)
+    }
+
+    /// The icon of the first breadcrumb, `icon`: that of the place the crumbs start at (Home,
+    /// a volume, Computer), which the sidebar shows too. It is the sidebar's icon, asked for
+    /// with the places', drawn smaller.
+    pub fn crumb_icon(&self, icon: &str) -> IconHandle {
+        let key = self
+            .icons
+            .key(Chain::place_named(icon), icons::SIDEBAR_SIZE);
+        self.icons.handle(&key)
+    }
+
+    /// The icon of a toolbar button.
+    pub fn tool_icon(&self, tool: Tool) -> IconHandle {
+        let key = self.icons.key(Chain::tool(tool), icons::TOOLBAR_SIZE);
+        self.icons.handle(&key)
+    }
+
+    /// Whether the folder `place` opens was found missing: a bookmark of a folder removed
+    /// since, or on a disk that is not mounted.
+    pub fn is_missing(&self, place: &Place) -> bool {
+        self.icons.missing.contains(&place.path)
     }
 
     fn title(&self) -> String {
@@ -355,7 +382,16 @@ impl App {
                 }
                 Vec::new()
             }
-            Message::Completions(generation, names) => self.model.completions(generation, names),
+            Message::Completions(generation, names) => {
+                if self
+                    .listing
+                    .as_ref()
+                    .is_some_and(|&(listing, _)| listing == generation)
+                {
+                    self.listing = None;
+                }
+                self.model.completions(generation, names)
+            }
             Message::Icon(event) => {
                 self.icons.answered(event);
                 Vec::new()
@@ -446,7 +482,7 @@ impl App {
                     continue;
                 }
                 Effect::ListCompletions { dir, generation } => {
-                    tasks.push(list_completions(dir, generation));
+                    tasks.push(self.list_completions(dir, generation));
                     continue;
                 }
                 Effect::Finish(response) => {
@@ -501,6 +537,20 @@ impl App {
         }
     }
 
+    /// Lists the names of `dir` for the completion, as [`Message::Completions`], in place of
+    /// the listing under way, whose names are of no use any more. A lister that could not
+    /// start lists nothing.
+    fn list_completions(&mut self, dir: PathBuf, generation: u64) -> Task<Message> {
+        if let Some((_, task)) = self.listing.take() {
+            task.abort();
+        }
+        let (names, task) = Task::future(scan::spawn_names(dir))
+            .map(move |names| Message::Completions(generation, names.unwrap_or_default()))
+            .abortable();
+        self.listing = Some((generation, task));
+        names
+    }
+
     /// Answers the request (04 §4.5, step 9): writes the response line, remembers the
     /// dialog's state for the application's next dialog, and ends. The model takes no input
     /// after this.
@@ -533,8 +583,9 @@ impl App {
         chain.clone()
     }
 
-    /// Asks the icon worker for the icons of the rows the list builds that it was not asked
-    /// for yet.
+    /// Asks the icon worker for the icons the window draws that it was not asked for yet: the
+    /// rows the list builds, the new folder's, and those of the places and the toolbar, which
+    /// are asked for once per scale.
     fn request_icons(&mut self) {
         if self.icons.worker.is_none() {
             return;
@@ -549,6 +600,15 @@ impl App {
             .collect();
         if self.model.new_folder_name().is_some() {
             keys.push(self.new_folder_key());
+        }
+        if self.icons.fixed_scale != Some(self.icons.scale) {
+            self.icons.fixed_scale = Some(self.icons.scale);
+            for place in self.model.places().iter() {
+                keys.push(self.icons.key(Chain::place(place), icons::SIDEBAR_SIZE));
+            }
+            for tool in Tool::ALL {
+                keys.push(self.icons.key(Chain::tool(tool), icons::TOOLBAR_SIZE));
+            }
         }
         self.icons.ask(keys);
     }
@@ -584,18 +644,28 @@ impl App {
         self.scan.as_ref().map(|scan| scan.generation)
     }
 
+    /// The generation of the completion's listing under way.
+    pub fn listing(&self) -> Option<u64> {
+        self.listing.as_ref().map(|&(generation, _)| generation)
+    }
+
     pub fn model_mut(&mut self) -> &mut Model {
         &mut self.model
     }
 }
 
-/// The icons the list draws: what the icon worker found, and what it was asked for.
+/// The icons the window draws: what the icon worker found, and what it was asked for; and the
+/// folders it found missing.
 struct Icons {
     worker: Option<IconWorker>,
     /// The scale icons are looked up at (see [`icons::lookup_scale`]).
     scale: u16,
+    /// The scale the places' and the toolbar's icons were asked for at.
+    fixed_scale: Option<u16>,
     found: HashMap<IconKey, IconHandle>,
     asked: HashSet<IconKey>,
+    /// The bookmarked folders the worker found missing.
+    missing: HashSet<PathBuf>,
     /// The icon chain of each file type met: the MIME database lists a type's icon names
     /// anew on each call, and the view asks for every row on every frame.
     file_chains: RefCell<HashMap<MimeId, Chain>>,
@@ -607,8 +677,10 @@ impl Icons {
         Icons {
             worker: None,
             scale: 1,
+            fixed_scale: None,
             found: HashMap::new(),
             asked: HashSet::new(),
+            missing: HashSet::new(),
             file_chains: RefCell::new(HashMap::new()),
         }
     }
@@ -642,13 +714,25 @@ impl Icons {
         }
     }
 
+    /// Asks the worker whether the folders at `paths` exist.
+    fn check_folders(&self, paths: Vec<PathBuf>) {
+        if let Some(worker) = &self.worker {
+            worker.check_folders(paths);
+        }
+    }
+
     fn answered(&mut self, event: IconEvent) {
         match event {
             IconEvent::Resolved(key, handle) => {
                 self.found.insert(key, handle);
             }
-            // The sidebar asks whether its bookmarks' folders exist (M5.11).
-            IconEvent::FolderChecked(..) => {}
+            IconEvent::FolderChecked(path, true) => {
+                self.missing.remove(&path);
+            }
+            IconEvent::FolderChecked(path, false) => {
+                debug!(path = %path.display(), "bookmarked folder missing");
+                self.missing.insert(path);
+            }
         }
     }
 }
@@ -758,13 +842,6 @@ impl Operation<TextFocus> for FocusedInput {
     fn finish(&self) -> Outcome<TextFocus> {
         Outcome::Some(self.0)
     }
-}
-
-/// The names of `dir` for the completion, as [`Message::Completions`]. A lister that could not
-/// start lists nothing.
-fn list_completions(dir: PathBuf, generation: u64) -> Task<Message> {
-    Task::future(scan::spawn_names(dir))
-        .map(move |names| Message::Completions(generation, names.unwrap_or_default()))
 }
 
 /// A task that ends after `delay`, timed on a thread of its own: the executor has no timers.

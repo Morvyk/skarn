@@ -25,7 +25,8 @@ pub fn window(theme: &Theme) -> container::Style {
     }
 }
 
-/// The column header and what else sits on Skarn's active titlebar colour.
+/// The header, the sidebar, the list's column header: what sits on Skarn's active titlebar
+/// colour.
 pub fn surface(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(theme.surface.into()),
@@ -100,10 +101,32 @@ pub fn secondary_button(theme: &Theme, status: button::Status) -> button::Style 
 
 /// A button that is only its text until the pointer is on it: the column headers, the
 /// banner's close button.
+///
+/// The header's buttons and the sidebar's places are [`item_button`]s, which look the same
+/// until one is marked.
 pub fn text_button(theme: &Theme, status: button::Status) -> button::Style {
     let background = match status {
         button::Status::Hovered | button::Status::Pressed => Some(theme.hover.into()),
         button::Status::Active | button::Status::Disabled => None,
+    };
+    button::Style {
+        background,
+        text_color: theme.text,
+        border: border::rounded(RADIUS),
+        ..button::Style::default()
+    }
+}
+
+/// A flat button that can be marked: a toolbar button, a breadcrumb, a place of the sidebar, a
+/// completion. The one `selected` (the folder on show, the completion Enter takes, the button
+/// whose entry or row is open) has the accent, as a selected row of the list.
+pub fn item_button(theme: &Theme, status: button::Status, selected: bool) -> button::Style {
+    let lit = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let background = match (selected, lit) {
+        (true, false) => Some(theme.accent.into()),
+        (true, true) => Some(over(theme.hover, theme.accent).into()),
+        (false, true) => Some(theme.hover.into()),
+        (false, false) => None,
     };
     button::Style {
         background,
@@ -153,6 +176,18 @@ pub fn text_input(theme: &Theme, status: widget::text_input::Status) -> widget::
         placeholder: theme.dim_text,
         value: theme.text,
         selection: theme.accent,
+    }
+}
+
+/// A text input that lies on the surface colour, as the location entry in the header does: on
+/// the window's background instead, so it stands out from what it lies on.
+pub fn text_input_on_surface(
+    theme: &Theme,
+    status: widget::text_input::Status,
+) -> widget::text_input::Style {
+    widget::text_input::Style {
+        background: theme.background.into(),
+        ..text_input(theme, status)
     }
 }
 
@@ -284,7 +319,7 @@ pub fn scrim(_theme: &Theme) -> container::Style {
     }
 }
 
-/// A prompt's card.
+/// A prompt's card, and what else floats over the dialog: the completion popup, tooltips.
 pub fn card(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(theme.surface.into()),

@@ -24,6 +24,9 @@ use crate::theme::Theme;
 /// The width of the file name's label, which the name entry starts after.
 const NAME_LABEL_WIDTH: f32 = 48.0;
 
+/// Where the name entry starts, from the window's left edge: its completions line up with it.
+pub const NAME_X: f32 = PADDING + NAME_LABEL_WIDTH + SPACING;
+
 /// The filter's pick list (its container: a pick list has no id of its own).
 pub const FILTER: Id = Id::new("filter");
 

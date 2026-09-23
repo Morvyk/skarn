@@ -1058,13 +1058,18 @@ impl Model {
         }
     }
 
-    /// A completion was clicked: as Enter on it.
+    /// A completion was clicked: as Enter on it. The click took the keyboard from the input,
+    /// which gets it back to go on typing.
     pub fn completion_picked(&mut self, index: usize) -> Vec<Effect> {
-        let shown = self.completion().map_or(0, |view| view.candidates.len());
-        if self.finished || index >= shown {
+        let Some(view) = self.completion() else {
+            return Vec::new();
+        };
+        if self.finished || index >= view.candidates.len() {
             return Vec::new();
         }
-        self.pick(index)
+        let mut effects = vec![Effect::Focus(view.field)];
+        effects.extend(self.pick(index));
+        effects
     }
 
     /// Another filter was picked from the list of filters. A Save dialog's name gets the new
