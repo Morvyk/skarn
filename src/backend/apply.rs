@@ -241,6 +241,8 @@ impl Skarn {
         }
         self.apply_decorations_config(&config.decorations);
         self.capture.set_policy(config.capture.clients);
+        // Before the export is switched on, which hands on the whole environment at once.
+        self.apply_chromium_config(&config.general);
         self.set_environment_export(config.general.export_environment);
         self.set_portal_enabled(config.general.portal);
         let mut nodes: Vec<DrmNode> = self.backend.devices.keys().copied().collect();

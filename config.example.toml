@@ -61,15 +61,39 @@ portal = true
 # another desktop of yours starts end up talking to Skarn, so to test Skarn from a TTY
 # next to a running Plasma session without touching it, set this to false. Without it,
 # screen sharing and portal dialogs only work in the session whose portal frontend runs.
+# CHROME_EXTRA_FLAGS (see chromium_prefer_qt6) is exported and put back the same way.
 export_environment = true
+
+# Make Chromium-based browsers try Qt 6 before Qt 5, by adding --qt-version=6 to
+# CHROME_EXTRA_FLAGS, the variable they read extra command-line switches from. Everything
+# Skarn starts gets it, and with export_environment so do the programs D-Bus and systemd
+# start (a browser opening a link from another application). A browser that uses Qt (the
+# Qt appearance in its settings, or --ui-toolkit=qt) loads Qt 5 first everywhere but on
+# KDE Plasma 6, and on Wayland tells it to use Wayland, so without qt5-wayland installed
+# it aborts at startup. Qt 5 remains the fallback when Qt 6 cannot be loaded. Under
+# Plasma 6 this changes nothing: Chromium prefers Qt 6 there anyway.
+#
+# Only browsers that read CHROME_EXTRA_FLAGS are affected: Chrome, Chromium and Helium
+# do, Electron applications do not, and other Qt applications never are. A --qt-version
+# already in the CHROME_EXTRA_FLAGS Skarn inherited is kept; one given on a browser's
+# command line is overridden, since Chromium reads the variable after the command line.
+# false (also on reload) gives CHROME_EXTRA_FLAGS back what Skarn inherited, or unsets it;
+# install qt5-wayland then, or put --qt-version=6 in a browser's flags file (Helium's
+# launcher reads ~/.config/helium-browser-flags.conf).
+#
+# After a crash Skarn's value stays in the systemd user environment, and later runs of
+# Skarn leave it as they found it, until the user manager stops (once you have logged out
+# of every session); `systemctl --user unset-environment CHROME_EXTRA_FLAGS` removes it.
+chromium_prefer_qt6 = true
 
 # Commands run once when Skarn starts, each through `sh -c`, detached (own process
 # group, no stdin/stdout/stderr, reaped when they exit). They start once the portal is
 # ready (at most 2 s after startup), so they can use it straight away. They inherit
 # WAYLAND_DISPLAY, DISPLAY (once XWayland is up), XDG_SESSION_TYPE=wayland,
 # XDG_SESSION_DESKTOP=skarn, XDG_CURRENT_DESKTOP=skarn (a value Skarn inherited that
-# lists skarn, like "skarn:wlroots", is kept) and XCURSOR_THEME / XCURSOR_SIZE when set
-# above. Default: nothing.
+# lists skarn, like "skarn:wlroots", is kept), XCURSOR_THEME / XCURSOR_SIZE when set
+# above and CHROME_EXTRA_FLAGS with --qt-version=6 (see chromium_prefer_qt6). Default:
+# nothing.
 startup = []
 # startup = ["waybar", "kitty"]
 

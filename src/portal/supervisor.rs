@@ -29,16 +29,16 @@
 //! D-Bus-activated services (xdg-desktop-portal and its backends, notification daemons, ...) are
 //! started by the bus or by systemd with their activation environment, not Skarn's, and only find
 //! the display if somebody exports it there. Skarn decides what ([`ExportedEnv`]):
-//! `WAYLAND_DISPLAY`, the desktop variables and the configured cursor every child gets
-//! ([`Skarn::child_env`]) and `DISPLAY`. The portal applies it, since it has a bus connection
-//! anyway: the whole map on every bind of its manager, then each change as a batch to every
-//! bound manager ([`Supervisor::manager_bound`]), the first batch before it claims its bus name.
-//! While the portal is `Disabled` or `Failed` Skarn runs `dbus-update-activation-environment
-//! --systemd` itself ([`EnvFallback`]), for the whole map and then for every change (a new
-//! `DISPLAY` after XWayland restarted must not be lost), except after exit code 3: the name then
-//! belongs to the portal of another Skarn session of the same user, whose services the export
-//! would point at this session. That holds until a portal of this session is ready (and so owns
-//! the name), even once the portal is switched off.
+//! `WAYLAND_DISPLAY`, the desktop variables, the configured cursor and Chromium's extra flags
+//! every child gets ([`Skarn::child_env`]) and `DISPLAY`. The portal applies it, since it has a
+//! bus connection anyway: the whole map on every bind of its manager, then each change as a
+//! batch to every bound manager ([`Supervisor::manager_bound`]), the first batch before it
+//! claims its bus name. While the portal is `Disabled` or `Failed` Skarn runs
+//! `dbus-update-activation-environment --systemd` itself ([`EnvFallback`]), for the whole map
+//! and then for every change (a new `DISPLAY` after XWayland restarted must not be lost), except
+//! after exit code 3: the name then belongs to the portal of another Skarn session of the same
+//! user, whose services the export would point at this session. That holds until a portal of
+//! this session is ready (and so owns the name), even once the portal is switched off.
 //!
 //! Both environments are shared by every graphical session of the user and outlive Skarn, so
 //! Skarn leaves them as it found them ([`shared_env`]): before it first exports a variable,
@@ -369,6 +369,11 @@ impl ExportedEnv {
         true
     }
 
+    /// The value of `name` (`""`: unset), `None` when the map has never had it.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.vars.get(name).map(String::as_str)
+    }
+
     /// Merges `vars`, the environment as built from scratch.
     pub fn update<'a>(&mut self, vars: impl IntoIterator<Item = (&'a str, &'a str)>) {
         for (name, value) in vars {
@@ -640,10 +645,16 @@ impl Supervisor {
         &self.session
     }
 
+    /// The value of `name` in the exported environment (`""`: unset), `None` when Skarn has not
+    /// made it part of the environment in this run.
+    pub fn env_value(&self, name: &str) -> Option<&str> {
+        self.env.get(name)
+    }
+
     /// Sets one variable of the exported environment (`""` unsets it): `DISPLAY` when XWayland
-    /// comes up or is gone for good, the cursor variables when the config changes them. The
-    /// whole map is built afresh whenever the portal starts or binds its manager
-    /// ([`Skarn::refresh_portal_env`]), so this only carries later changes.
+    /// comes up or is gone for good, the cursor variables and `CHROME_EXTRA_FLAGS` when the
+    /// config changes them. The whole map is built afresh whenever the portal starts or binds
+    /// its manager ([`Skarn::refresh_portal_env`]), so this only carries later changes.
     ///
     /// The change goes to every bound manager as a batch at once, and while the portal is
     /// disabled or failed it is exported through the fallback too. Otherwise (the portal is
@@ -919,10 +930,11 @@ impl Skarn {
     }
 
     /// The session environment as it is now: `WAYLAND_DISPLAY`, what every child gets
-    /// ([`Skarn::child_env`]: the desktop variables, the configured cursor, `DISPLAY` once
-    /// XWayland is ready), and an empty `DISPLAY` once XWayland is disabled or gone for good,
-    /// which unsets whatever an earlier session left there. While XWayland is starting or
-    /// restarting `DISPLAY` is left out, keeping the exported value until the new one is known.
+    /// ([`Skarn::child_env`]: the desktop variables, the configured cursor, Chromium's extra
+    /// flags, `DISPLAY` once XWayland is ready), and an empty `DISPLAY` once XWayland is disabled
+    /// or gone for good, which unsets whatever an earlier session left there. While XWayland is
+    /// starting or restarting `DISPLAY` is left out, keeping the exported value until the new one
+    /// is known.
     pub fn session_env(&self) -> Vec<(&'static str, String)> {
         let mut env = vec![("WAYLAND_DISPLAY", self.socket_name.clone())];
         env.extend(self.child_env());
@@ -935,7 +947,8 @@ impl Skarn {
     /// Builds the exported environment afresh from [`Skarn::session_env`]: whenever the portal
     /// starts or binds its manager, and before Skarn exports the environment itself. Changes
     /// that come in between reach it through [`Supervisor::set_env`], but the configured cursor
-    /// is only known from the config: it is loaded at startup before anything could report it.
+    /// and Chromium's extra flags are only known from the config: it is loaded at startup before
+    /// anything could report them.
     pub fn refresh_portal_env(&mut self) {
         let env = self.session_env();
         self.portal
@@ -1920,6 +1933,67 @@ mod tests {
             ]
         );
         assert!(supervisor.session.get().systemd.is_empty());
+    }
+
+    #[test]
+    fn chromium_flags_skarn_exported_are_unset_again_when_it_exits() {
+        let startup = |supervisor: &mut Supervisor, general: &GeneralConfig| {
+            // What `Skarn::refresh_portal_env` builds, Skarn having inherited no flags.
+            let env = config::base_child_env(general, None, None);
+            supervisor.update_env(env.iter().map(|(name, value)| (*name, value.as_str())));
+            config::export_chromium_flags(supervisor, None, general.chromium_prefer_qt6);
+        };
+        let flags = |exports: Vec<Vec<String>>| -> Vec<String> {
+            exports
+                .into_iter()
+                .flatten()
+                .filter(|assignment| assignment.starts_with("CHROME_EXTRA_FLAGS="))
+                .collect()
+        };
+
+        // The service manager has no CHROME_EXTRA_FLAGS: Skarn exports its own, here through the
+        // fallback, which can only set a variable empty to unset it.
+        let mut supervisor = Supervisor::new(&GeneralConfig::default());
+        let session = supervisor.session.clone();
+        session.get().systemd = map(&PLASMA);
+        startup(&mut supervisor, &GeneralConfig::default());
+        supervisor.disable();
+        assert_eq!(flags(exports(&mut supervisor)), ["CHROME_EXTRA_FLAGS=--qt-version=6"]);
+        // Switched off and on again by reloads.
+        config::export_chromium_flags(&mut supervisor, None, false);
+        config::export_chromium_flags(&mut supervisor, None, false);
+        config::export_chromium_flags(&mut supervisor, None, true);
+        assert_eq!(
+            exports(&mut supervisor),
+            [vec!["CHROME_EXTRA_FLAGS="], vec!["CHROME_EXTRA_FLAGS=--qt-version=6"]]
+        );
+        // The exit unsets it, as it was before Skarn.
+        supervisor.restore_environment(false);
+        assert_eq!(session.get().systemd, map(&PLASMA));
+
+        // A crashed run left its flags behind. The next run exports the same value, which is
+        // then the one it found, so its exit leaves the flags there too.
+        let mut crashed = map(&PLASMA);
+        crashed.insert("CHROME_EXTRA_FLAGS".into(), "--qt-version=6".into());
+        let mut supervisor = Supervisor::new(&GeneralConfig::default());
+        supervisor.session.get().systemd = crashed.clone();
+        startup(&mut supervisor, &GeneralConfig::default());
+        supervisor.disable();
+        supervisor.restore_environment(false);
+        assert_eq!(supervisor.session.get().systemd, crashed);
+
+        // Switched off from the start, Skarn exports nothing for it and touches nobody's value.
+        let off = GeneralConfig {
+            chromium_prefer_qt6: false,
+            ..GeneralConfig::default()
+        };
+        let mut supervisor = Supervisor::new(&off);
+        supervisor.session.get().systemd = crashed.clone();
+        startup(&mut supervisor, &off);
+        supervisor.disable();
+        assert!(flags(exports(&mut supervisor)).is_empty());
+        supervisor.restore_environment(false);
+        assert_eq!(supervisor.session.get().systemd, crashed);
     }
 
     // --- The startup gate ---------------------------------------------------------------------
