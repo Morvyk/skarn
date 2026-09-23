@@ -189,7 +189,8 @@ pub struct GeneralConfig {
     /// Run xdg-desktop-portal-skarn (see [`crate::portal`]).
     pub portal: bool,
     /// Export the session environment to D-Bus activation and the systemd user manager, which
-    /// every graphical session of the user shares (see [`crate::portal`]).
+    /// every graphical session of the user shares (see [`crate::portal`]). Skarn puts back what
+    /// it found there when it exits ([`crate::portal::shared_env`]).
     pub export_environment: bool,
 }
 

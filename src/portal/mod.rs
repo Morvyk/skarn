@@ -8,7 +8,8 @@
 //!
 //! [`PortalState`] owns everything portal-related. The [`supervisor`] starts the portal,
 //! restarts it when it dies, decides the session environment it exports to D-Bus-activated
-//! services and holds `[general] startup` back until it is ready. The portal talks to Skarn
+//! services (and puts back what it found there when Skarn exits, [`shared_env`]) and holds
+//! `[general] startup` back until it is ready. The portal talks to Skarn
 //! through `skarn_portal_v1` ([`protocol`]): Skarn tells it what it implements, the identities
 //! of the outputs and the environment, and answers what it asks for. Applications' global
 //! shortcuts are grabs Skarn keeps in [`shortcuts`]. The portal's file dialogs connect through
@@ -17,6 +18,7 @@
 pub mod dialog;
 pub mod parent;
 pub mod protocol;
+pub mod shared_env;
 pub mod shortcuts;
 pub mod supervisor;
 
