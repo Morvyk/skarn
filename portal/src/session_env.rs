@@ -769,6 +769,7 @@ async fn unit_of(conn: &Connection, systemd: &SystemdProxy<'_>, pid: u32) -> Res
 #[cfg(test)]
 mod tests {
     use std::process::{Command, Stdio};
+    use std::time::Instant;
 
     use super::*;
 
@@ -824,7 +825,17 @@ mod tests {
             .stdin(Stdio::null())
             .spawn()
             .expect("sleep");
-        let read = Environ::of(child.id());
+        // spawn returns once the child's execve released the parent, which it does before it
+        // sets the new program's environment up: /proc may show none for a moment then.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let read = loop {
+            let read = Environ::of(child.id());
+            if read.as_ref().is_ok_and(|read| read.0.is_empty()) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            break read;
+        };
         child.kill().unwrap();
         child.wait().unwrap();
         let read = read.unwrap();
