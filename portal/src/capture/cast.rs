@@ -597,19 +597,18 @@ impl Cast {
     /// damage grown by everything the consumer missed. Returns false, and counts the damage as
     /// missed, when the stream does not take it.
     fn queue(&mut self, buffer: BufferId, size: (u32, u32), mut meta: FrameMeta, now: Instant) -> bool {
-        let (Some(stream), Some(entry)) = (&self.stream, self.buffers.get_mut(&buffer)) else {
-            return false;
-        };
         let mut damage = std::mem::replace(&mut self.missed, Damage::none());
         for rect in &meta.damage {
             damage.add(*rect, size);
         }
         meta.damage = damage.rects(size);
-        if !stream.queue(buffer, &meta) {
-            self.missed = damage;
-            return false;
+        match (&self.stream, self.buffers.get_mut(&buffer)) {
+            (Some(stream), Some(entry)) if stream.queue(buffer, &meta) => entry.place = Place::Stream,
+            _ => {
+                self.missed = damage;
+                return false;
+            }
         }
-        entry.place = Place::Stream;
         self.undelivered = true;
         self.cycled_at = Some(now);
         tracing::trace!(cast = self.id, seq = meta.seq, pts = ?meta.pts, "frame queued");
