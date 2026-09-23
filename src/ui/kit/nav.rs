@@ -6,7 +6,11 @@
 //! The arrows pick the stop whose centre lies in the pressed direction, minimising the distance
 //! along that direction plus twice the distance across it (the way browsers navigate
 //! spatially), so a grid of tiles, the switches under it and the buttons at the bottom are one
-//! space to move around in. Home and End go to the first and the last stop; Page Up and Page
+//! space to move around in. Within a group of widgets laid out in rows (the tiles of a picker,
+//! [`Frame::grouped`]) Left and Right instead go to the previous and the next widget of the
+//! group, from the end of one row to the start of the next, and stop at the group's ends: at
+//! the end of a row of tiles the user wants the next tile, not the button that happens to lie
+//! furthest that way. Home and End go to the first and the last stop; Page Up and Page
 //! Down scroll the focused widget's scroll view by 80 % of its height and move the focus to the
 //! widget that ends up where the focused one was. The focused widget is scrolled into view, and
 //! any keyboard navigation shows the focus ring.
@@ -84,7 +88,8 @@ pub fn tab(stops: &[FocusStop], current: Option<WidgetId>, backwards: bool) -> O
 /// The stop an arrow in `direction` moves to from `current`: of the stops whose centre lies
 /// beyond the current one's edge on that side, the one nearest along the direction plus twice
 /// across it (centre to centre). `None` when nothing lies that way; the first stop without a
-/// current one.
+/// current one. Left and Right from a stop in a group go to the previous and the next stop of
+/// the group in tab order instead, `None` past its ends.
 ///
 /// Measuring the side from the edge rather than the centre keeps a wider widget in the next
 /// row from counting as "left" of the first tile of a row above it.
@@ -92,6 +97,15 @@ pub fn spatial(stops: &[FocusStop], current: Option<WidgetId>, direction: Direct
     let Some(from) = current.and_then(|id| stops.iter().find(|stop| stop.id == id)) else {
         return stops.first().map(|stop| stop.id);
     };
+    if let (Some(group), Direction::Left | Direction::Right) = (from.group, direction) {
+        let members = stops.iter().filter(|stop| stop.group == Some(group));
+        return if direction == Direction::Right {
+            members.skip_while(|stop| stop.id != from.id).nth(1)
+        } else {
+            members.take_while(|stop| stop.id != from.id).last()
+        }
+        .map(|stop| stop.id);
+    }
     let (cx, cy) = centre(from.rect);
     let r = from.rect.to_f64();
     let (left, top, right, bottom) = (r.loc.x, r.loc.y, r.loc.x + r.size.w, r.loc.y + r.size.h);
@@ -308,6 +322,54 @@ mod tests {
         // From nothing, an arrow starts at the first stop.
         assert_eq!(index(spatial(&frame.stops, None, Direction::Down)), Some(0));
         assert_eq!(spatial(&[], None, Direction::Down), None);
+    }
+
+    #[test]
+    fn left_and_right_walk_a_group_of_tiles_in_reading_order() {
+        // The dialog above with its tiles in one group, as the screencast picker lays them out.
+        let mut frame = Frame::new((1000, 700).into());
+        let mut ids = Vec::new();
+        frame.grouped(widget_id("tiles"), |frame| {
+            let monitors = grid((24, 24).into(), (232, 180).into(), 16, 3, 3);
+            let windows = grid((24, 230).into(), (196, 160).into(), 16, 4, 5);
+            for (i, r) in monitors.into_iter().chain(windows).enumerate() {
+                let id = widget_id(&format!("tile/{i}"));
+                frame.stop(id, r);
+                ids.push(id);
+            }
+        });
+        for (i, r) in [rect(780, 640, 96, 36), rect(884, 640, 96, 36)].into_iter().enumerate() {
+            let id = widget_id(&format!("button/{i}"));
+            frame.stop(id, r);
+            ids.push(id);
+        }
+        let tiles = Some(widget_id("tiles"));
+        assert!(frame.stops[..8].iter().all(|stop| stop.group == tiles));
+        assert_eq!(frame.stops[8].group, None, "the group ends with its content");
+        let go = |from: usize, direction| spatial(&frame.stops, Some(ids[from]), direction);
+        let index = |id: Option<WidgetId>| id.map(|id| ids.iter().position(|i| *i == id).unwrap());
+
+        // Along a row, from the end of a row to the start of the next (also into the next
+        // grid), and back.
+        assert_eq!(index(go(0, Direction::Right)), Some(1));
+        assert_eq!(index(go(2, Direction::Right)), Some(3), "not the button right of it");
+        assert_eq!(index(go(6, Direction::Right)), Some(7));
+        assert_eq!(index(go(7, Direction::Left)), Some(6));
+        assert_eq!(index(go(3, Direction::Left)), Some(2));
+        // The group's ends stop the focus.
+        assert_eq!(go(0, Direction::Left), None);
+        assert_eq!(go(7, Direction::Right), None);
+        let mut state = WidgetState {
+            focused: Some(ids[7]),
+            ..Default::default()
+        };
+        navigate(&frame, &mut state, NavKey::Arrow(Direction::Right));
+        assert_eq!(state.focused, Some(ids[7]), "the focus stays");
+        // Up and Down stay spatial, out of the group too; the buttons are not in it.
+        assert_eq!(index(go(1, Direction::Down)), Some(4));
+        assert_eq!(index(go(7, Direction::Down)), Some(8));
+        assert_eq!(index(go(8, Direction::Right)), Some(9));
+        assert_eq!(index(go(8, Direction::Up)), Some(6));
     }
 
     #[test]

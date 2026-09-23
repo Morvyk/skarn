@@ -58,6 +58,7 @@
 
 pub mod grab;
 pub mod kit;
+pub mod picker;
 pub mod preview;
 pub mod strings;
 
@@ -148,8 +149,6 @@ impl ModalOwner {
 }
 
 /// A source the screencast picker offers, by the name the portal knows it by.
-// Made by the screencast picker, which does not exist yet.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SourceKey {
     /// An output, by connector name.
@@ -165,8 +164,6 @@ pub enum SourceKey {
 pub enum PickerOutcome {
     /// Share `sources`, in the order they were chosen; a window with its logical size at the
     /// time. The switches as the user left them.
-    // Made by the screencast picker, which does not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     Share {
         sources: Vec<(SourceKey, Option<Size<i32, Logical>>)>,
         cursor_visible: bool,
@@ -188,8 +185,6 @@ pub enum Cancel {
     /// The user cancelled it (Esc, the Cancel button).
     Dismissed,
     /// The window it was asked from closed.
-    // Sent by the screencast picker, which does not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     ParentClosed,
     /// Skarn cannot show it: no output, or too many dialogs.
     Unavailable,
@@ -214,11 +209,8 @@ pub enum Reaction {
     /// Nothing: a key the manager handles itself, or input without an effect.
     Ignored,
     /// The dialog's model changed: it is laid out and drawn again.
-    // The dialogs that change and answer do not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     Changed,
     /// The dialog is done: `outcome` goes to its owner, and it closes.
-    #[cfg_attr(not(test), allow(dead_code))]
     Answer(Outcome),
 }
 
@@ -270,9 +262,9 @@ pub trait Dialog {
     /// Widget `id` was activated, `how`, at `now`.
     fn activate(&mut self, id: WidgetId, how: Activation, now: Duration) -> Reaction;
 
-    /// Brings the model up to date with the compositor (outputs, windows, titles); called by
-    /// the tick. Returns whether it changed.
-    fn refresh(&mut self, _skarn: &Skarn) -> bool {
+    /// Brings the model up to date with the compositor (outputs, windows, titles); called
+    /// right before the dialog is shown and by the tick. Returns whether it changed.
+    fn refresh(&mut self, _skarn: &mut Skarn) -> bool {
         false
     }
 
@@ -608,8 +600,6 @@ impl Ui {
 
     /// The dialogs there are, the visible one first, then those waiting in order: who asked for
     /// each and the window it was asked from.
-    // Read by the screencast picker's owner, which does not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn modals(&self) -> impl Iterator<Item = (&ModalOwner, Option<&Window>)> {
         self.active
             .iter()
@@ -620,8 +610,6 @@ impl Ui {
 
     /// The owner's protocol object is gone (the application closed its request, or the portal
     /// went away): its dialog closes, or leaves the queue, without an answer.
-    // Called by the portal protocol, whose dialogs do not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn remove_owner(&mut self, owner: ModalOwner) {
         if self.active.as_ref().is_some_and(|active| active.entry.owner == owner) {
             self.finish(None);
@@ -632,7 +620,6 @@ impl Ui {
 
     /// Cancels the owner's dialog, visible or waiting, for `reason`: the owner is answered and
     /// the dialog closes.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cancel(&mut self, owner: ModalOwner, reason: Cancel) {
         if self.active.as_ref().is_some_and(|active| active.entry.owner == owner) {
             self.finish(Some(owner.cancelled(reason)));
@@ -1072,6 +1059,52 @@ impl Ui {
     }
 }
 
+#[cfg(test)]
+impl Ui {
+    /// What [`Skarn::ui_apply`] does with dialogs, for the tests of their owners (the portal
+    /// protocol's): shows the next waiting dialog on `host` at `now` (refused as `unavailable`
+    /// without one), ends the session when none is left, and returns the answers, which the
+    /// tests send themselves. There is no seat to take, nothing to repaint and no pointer.
+    pub(crate) fn apply_detached(&mut self, host: Option<&Output>, now: Duration) -> Vec<(ModalOwner, Outcome)> {
+        if !self.is_modal() && !self.queue.is_empty() {
+            self.commands.push(UiCommand::Next);
+        }
+        let mut answers = Vec::new();
+        loop {
+            let commands = self.take_commands();
+            if commands.is_empty() {
+                return answers;
+            }
+            for command in commands {
+                match command {
+                    UiCommand::Answer(owner, outcome) => answers.push((owner, outcome)),
+                    UiCommand::Next => self.show_next_detached(host, now),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// What [`Skarn::ui_show_next`] does, for [`Ui::apply_detached`].
+    fn show_next_detached(&mut self, host: Option<&Output>, now: Duration) {
+        while let Some(entry) = self.next_entry() {
+            let Some(host) = host else {
+                self.refuse(entry.owner, Cancel::Unavailable);
+                continue;
+            };
+            if !self.is_modal() {
+                self.begin(None);
+            }
+            let theme = Theme::new(&crate::decor::DecorationsConfig::default(), 1);
+            self.show(entry, host, theme, now);
+            return;
+        }
+        if self.is_modal() {
+            self.end();
+        }
+    }
+}
+
 /// The navigation a key asks for: Tab and Shift+Tab, the arrows, Home and End, Page Up and
 /// Page Down, the keypad's too.
 fn nav_key(key: &UiKey) -> Option<NavKey> {
@@ -1089,6 +1122,18 @@ fn nav_key(key: &UiKey) -> Option<NavKey> {
         Keysym::Page_Down | Keysym::KP_Page_Down => NavKey::PageDown,
         _ => return None,
     })
+}
+
+/// The screencast pickers among `modals` (owners and the windows they were asked from) whose
+/// window is `gone`.
+fn orphaned_pickers<'a, W: 'a>(
+    modals: impl Iterator<Item = (&'a ModalOwner, Option<&'a W>)>,
+    gone: impl Fn(&W) -> bool,
+) -> Vec<ModalOwner> {
+    modals
+        .filter(|(owner, parent)| matches!(owner, ModalOwner::Picker(_)) && parent.is_some_and(&gone))
+        .map(|(owner, _)| owner.clone())
+        .collect()
 }
 
 /// Where a card of size `card` goes on a host output of logical size `host`: centred on the
@@ -1151,8 +1196,6 @@ impl Skarn {
     /// before it. The owner is answered through [`Skarn::ui_answer`] exactly once, unless it
     /// goes away first ([`Ui::remove_owner`]); at once with `unavailable` when there is no
     /// output or there are [`MAX_MODALS`] dialogs already.
-    // Called by the portal protocol for the screencast picker, which does not exist yet.
-    #[allow(dead_code)]
     pub fn ui_open(&mut self, modal: Modal, owner: ModalOwner, parent: Option<Window>) {
         self.ui_ensure_wake();
         if self.space.outputs().next().is_none() {
@@ -1194,11 +1237,24 @@ impl Skarn {
         }
     }
 
-    /// Sends `outcome` to `owner`, whose dialog closed. Nothing asks for dialogs yet, so
-    /// nothing is sent; the screencast picker's answer will go through
-    /// [`crate::portal::protocol`] from here.
+    /// Sends `outcome` to `owner`, whose dialog closed, through [`crate::portal::protocol`].
     fn ui_answer(&mut self, owner: ModalOwner, outcome: Outcome) {
         debug!(?owner, ?outcome, "dialog answer");
+        match (owner, outcome) {
+            (ModalOwner::Picker(picker), Outcome::Picker(outcome)) => {
+                crate::portal::protocol::answer_picker(&mut self.portal, &picker, outcome);
+            }
+        }
+    }
+
+    /// `window` closed for good ([`Skarn::on_window_closed`]): the screencast pickers asked from
+    /// it, shown or waiting, are cancelled (`parent_closed`). Other dialogs stay: a shortcuts
+    /// dialog's window only chose its output.
+    pub(crate) fn ui_window_closed(&mut self, window: &Window) {
+        for owner in orphaned_pickers(self.ui.modals(), |parent| parent == window) {
+            debug!(?owner, "the window a picker was asked from closed");
+            self.ui.cancel(owner, Cancel::ParentClosed);
+        }
     }
 
     /// A key went down while dialogs are up (the keyboard filter hands it over, see
@@ -1219,7 +1275,7 @@ impl Skarn {
     /// Shows the next waiting dialog, starting a session if none runs; ends the session when
     /// none is left. A dialog that has no output to go on is answered `unavailable`.
     fn ui_show_next(&mut self) {
-        while let Some(entry) = self.ui.next_entry() {
+        while let Some(mut entry) = self.ui.next_entry() {
             let Some(host) = self.ui_host(entry.parent.as_ref()) else {
                 debug!(owner = ?entry.owner, "no output to show a dialog on; refused");
                 self.ui.refuse(entry.owner, Cancel::Unavailable);
@@ -1228,6 +1284,9 @@ impl Skarn {
             if !self.ui.is_modal() {
                 self.ui_start_session();
             }
+            // What the dialog shows is as things are now, not as they were when it was asked
+            // for (a picker waiting in the queue saw no windows come and go).
+            entry.dialog.refresh(self);
             let theme = Theme::new(self.decorations.config(), self.decorations.generation());
             self.ui.show(entry, &host, theme, self.clock.now().into());
             // What the pointer is over, and its shape, from the start.
@@ -1440,6 +1499,11 @@ impl Skarn {
         }
         let outputs: Vec<String> = self.space.outputs().map(|output| output.name()).collect();
         self.ui.prune_scrims(&outputs);
+        // Pickers whose window is gone. `Skarn::on_window_closed` cancels them the moment it
+        // closes; this is the fallback for a window that went some way it does not see.
+        for owner in orphaned_pickers(self.ui.modals(), |parent| !parent.alive()) {
+            self.ui.cancel(owner, Cancel::ParentClosed);
+        }
         // The dialog reads the compositor while it is out of the `Ui`.
         if let Some(mut active) = self.ui.active.take() {
             let changed = active.entry.dialog.refresh(self);

@@ -19,6 +19,16 @@
 //! The first `ready` of a manager releases the startup commands; a second one is the
 //! `already_ready` error.
 //!
+//! # Screencast pickers
+//!
+//! A `skarn_screencast_picker_v1` collects its configuration ([`PickerSpec`]) until `show`, which
+//! hands it to the compositor ([`PortalHandler::portal_show_picker`]): Skarn shows its picker
+//! ([`crate::ui::picker`]) as a modal dialog, now or after the dialogs before it. The dialog's
+//! answer comes back through [`answer_picker`], exactly once: the sources in the order the user
+//! chose them (`selected_output`, `selected_toplevel`, `selected_workspace`) and `done`, or
+//! `cancelled` with its reason. After that the object is inert. Destroying it earlier closes the
+//! picker, or drops it from the queue, without an answer ([`PortalHandler::portal_picker_gone`]).
+//!
 //! # Requests of features Skarn does not have yet
 //!
 //! Every request is answered whether its feature exists or not, so the portal never waits for
@@ -26,7 +36,6 @@
 //!
 //! | Request                   | Until its feature exists                                          |
 //! |---------------------------|-------------------------------------------------------------------|
-//! | `create_screencast_picker`| checked like a picker; `show` answers `cancelled(unavailable)`    |
 //! | `register_shortcut`       | `rejected(unavailable)`                                           |
 //! | `create_shortcuts_dialog` | checked like a dialog; `show` answers `cancelled(unavailable)`    |
 //! | `create_dialog_client`    | an unprivileged client without a parent, `parent(0, "")`         |
@@ -82,7 +91,7 @@ use smithay::{
     reexports::{
         wayland_protocols::ext::image_capture_source::v1::server::ext_image_capture_source_v1::ExtImageCaptureSourceV1,
         wayland_server::{
-            backend::{ClientId, GlobalId},
+            backend::{ClientId, GlobalId, ObjectId},
             Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
         },
     },
@@ -96,6 +105,10 @@ use crate::{
     capture::{init_source, source::CaptureSourceData, CaptureSource},
     client::{client_role, is_portal_client, ClientRole, ClientState, DialogId},
     state::Skarn,
+    ui::{
+        picker::{PickerSpec, MAX_PRESELECTS},
+        ModalOwner, PickerOutcome, SourceKey,
+    },
 };
 
 /// Version of `skarn_portal_manager_v1`. Every interface of the protocol is version 1 and stays
@@ -134,6 +147,15 @@ pub trait PortalHandler:
     /// The size of the listed toplevel `identifier`: its client area (window geometry, without
     /// Skarn's decorations) in logical pixels. `None` when the list has no such toplevel.
     fn portal_toplevel_size(&self, identifier: &str) -> Option<Size<i32, Logical>>;
+
+    /// The screencast picker `picker` was shown, configured as `spec`: the user is asked, and the
+    /// answer goes to [`answer_picker`] exactly once, unless the picker goes first
+    /// ([`PortalHandler::portal_picker_gone`]).
+    fn portal_show_picker(&mut self, picker: ObjectId, spec: PickerSpec);
+
+    /// The shown screencast picker `picker` was destroyed before it was answered: it closes, or
+    /// leaves the queue, and is never answered.
+    fn portal_picker_gone(&mut self, picker: ObjectId);
 }
 
 /// Global data of `skarn_portal_manager_v1`.
@@ -160,13 +182,89 @@ pub struct ManagerData {
 }
 
 /// What Skarn keeps of a screencast picker the portal created.
-///
-/// Until Skarn has a picker the configuration is only checked, and `show` answers
-/// `cancelled(unavailable)`; the picker will keep what it needs here.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PickerRequest {
+    /// The object, which gets the answer.
+    resource: SkarnScreencastPickerV1,
+    /// The configuration so far.
+    spec: PickerSpec,
+    /// How many preselects were asked for.
+    preselects: usize,
     /// `show` was sent: the configuration is over.
     shown: bool,
+    /// The answer was sent: the object is inert.
+    answered: bool,
+}
+
+impl PickerRequest {
+    fn new(resource: SkarnScreencastPickerV1) -> PickerRequest {
+        PickerRequest {
+            resource,
+            spec: PickerSpec::default(),
+            preselects: 0,
+            shown: false,
+            answered: false,
+        }
+    }
+
+    /// Adds a preselect, unless [`MAX_PRESELECTS`] were asked for already.
+    fn preselect(&mut self, key: SourceKey) {
+        self.preselects += 1;
+        if self.preselects <= MAX_PRESELECTS {
+            self.spec.preselect.push(key);
+        } else if self.preselects == MAX_PRESELECTS + 1 {
+            debug!(picker = ?self.resource.id(), "more than {MAX_PRESELECTS} preselects; the rest are ignored");
+        }
+    }
+}
+
+/// Sends the screencast picker `picker` the answer `outcome` (see the [module docs](self)),
+/// unless it is gone or was answered already. A choice of nothing is answered `unavailable`:
+/// `done` must follow at least one source.
+pub fn answer_picker(portal: &mut PortalState, picker: &ObjectId, outcome: PickerOutcome) {
+    use skarn_screencast_picker_v1::CancelReason;
+    let Some(request) = portal.pickers.get_mut(picker).filter(|request| !request.answered) else {
+        debug!(?picker, "no screencast picker to answer: it is gone");
+        return;
+    };
+    request.answered = true;
+    let resource = &request.resource;
+    match outcome {
+        PickerOutcome::Share { sources, .. } if sources.is_empty() => {
+            warn!(?picker, "a screencast picker chose nothing; answered unavailable");
+            resource.cancelled(CancelReason::Unavailable);
+        }
+        PickerOutcome::Share {
+            sources,
+            cursor_visible,
+            remember,
+        } => {
+            for (source, size) in &sources {
+                match source {
+                    SourceKey::Output(name) => resource.selected_output(name.clone()),
+                    SourceKey::Toplevel(identifier) => {
+                        let size = size.unwrap_or_default();
+                        resource.selected_toplevel(identifier.clone(), size.w, size.h);
+                    }
+                    SourceKey::Workspace => resource.selected_workspace(),
+                }
+            }
+            // Nothing is remembered for an application that did not ask.
+            let remember = remember && request.spec.persist != PersistMode::None;
+            resource.done(cursor_visible.into(), remember.into());
+            debug!(
+                ?picker,
+                ?sources,
+                cursor_visible,
+                remember,
+                "screencast picker answered"
+            );
+        }
+        PickerOutcome::Cancel(reason) => {
+            resource.cancelled(reason);
+            debug!(?picker, ?reason, "screencast picker cancelled");
+        }
+    }
 }
 
 /// What Skarn keeps of a shortcuts dialog the portal created.
@@ -327,7 +425,7 @@ impl<D: PortalHandler> Dispatch<SkarnPortalManagerV1, ManagerData, D> for Portal
                 state
                     .portal_state()
                     .pickers
-                    .insert(picker.id(), PickerRequest::default());
+                    .insert(picker.id(), PickerRequest::new(picker));
             }
             Request::CreateWorkspaceSource { source } => {
                 // The capture subsystem does the rest.
@@ -464,7 +562,7 @@ impl<D: PortalHandler> Dispatch<SkarnScreencastPickerV1, (), D> for PortalState 
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, D>,
     ) {
-        use skarn_screencast_picker_v1::{CancelReason, Error, Request};
+        use skarn_screencast_picker_v1::{Error, Request};
         let Some(configured) = state.portal_state().pickers.get_mut(&picker.id()) else {
             return;
         };
@@ -476,19 +574,25 @@ impl<D: PortalHandler> Dispatch<SkarnScreencastPickerV1, (), D> for PortalState 
             picker.post_error(Error::AlreadyShown, "the picker was shown already");
             return;
         }
+        let spec = &mut configured.spec;
         match request {
             Request::SetApp { app_id, app_name } => {
-                strings_fit(
+                if strings_fit(
                     picker,
                     Error::InvalidString,
                     &[("app_id", &app_id), ("app_name", &app_name)],
-                );
+                ) {
+                    (spec.app_id, spec.app_name) = (app_id, app_name);
+                }
             }
             Request::SetParentWindow { parent_window } => {
-                strings_fit(picker, Error::InvalidString, &[("parent_window", &parent_window)]);
+                if strings_fit(picker, Error::InvalidString, &[("parent_window", &parent_window)]) {
+                    spec.parent_window = parent_window;
+                }
             }
             Request::SetSourceTypes { types } => {
-                if known_bits(types).is_empty() {
+                let known = known_bits(types);
+                if known.is_empty() {
                     let bits = match types {
                         WEnum::Value(types) => types.bits(),
                         WEnum::Unknown(bits) => bits,
@@ -497,36 +601,48 @@ impl<D: PortalHandler> Dispatch<SkarnScreencastPickerV1, (), D> for PortalState 
                         Error::InvalidSourceTypes,
                         format!("source types {bits:#x} without a known type"),
                     );
+                    return;
                 }
+                spec.types = known;
             }
-            Request::SetPersist {
-                mode: WEnum::Unknown(mode),
-                ..
-            } => {
-                warn!(mode, "unknown persist mode, handled as {:?}", PersistMode::None);
+            Request::SetMultiple { multiple } => spec.multiple = multiple != 0,
+            Request::SetCursorVisible { visible } => spec.cursor_visible = visible != 0,
+            Request::SetPersist { mode, remember } => {
+                spec.persist = match mode {
+                    WEnum::Value(mode) => mode,
+                    WEnum::Unknown(mode) => {
+                        warn!(mode, "unknown persist mode, handled as {:?}", PersistMode::None);
+                        PersistMode::None
+                    }
+                };
+                spec.remember = remember != 0;
             }
             Request::PreselectOutput { name } => {
-                strings_fit(picker, Error::InvalidString, &[("name", &name)]);
+                if strings_fit(picker, Error::InvalidString, &[("name", &name)]) {
+                    configured.preselect(SourceKey::Output(name));
+                }
             }
             Request::PreselectToplevel { identifier } => {
-                strings_fit(picker, Error::InvalidString, &[("identifier", &identifier)]);
+                if strings_fit(picker, Error::InvalidString, &[("identifier", &identifier)]) {
+                    configured.preselect(SourceKey::Toplevel(identifier));
+                }
             }
+            Request::PreselectWorkspace => configured.preselect(SourceKey::Workspace),
             Request::Show => {
                 configured.shown = true;
-                debug!(picker = ?picker.id(), "screencast picker cancelled: no picker yet");
-                picker.cancelled(CancelReason::Unavailable);
+                let spec = configured.spec.clone();
+                state.portal_show_picker(picker.id(), spec);
             }
-            // Nothing to check.
-            Request::SetMultiple { .. }
-            | Request::SetCursorVisible { .. }
-            | Request::SetPersist { .. }
-            | Request::PreselectWorkspace => {}
             _ => {}
         }
     }
 
     fn destroyed(state: &mut D, _client: ClientId, picker: &SkarnScreencastPickerV1, _data: &()) {
-        state.portal_state().pickers.remove(&picker.id());
+        let request = state.portal_state().pickers.remove(&picker.id());
+        if request.is_some_and(|request| request.shown && !request.answered) {
+            debug!(picker = ?picker.id(), "screencast picker destroyed before it was answered");
+            state.portal_picker_gone(picker.id());
+        }
     }
 }
 
@@ -657,6 +773,14 @@ impl PortalHandler for Skarn {
         self.capture
             .toplevel(identifier)
             .map(|toplevel| toplevel.window.geometry().size)
+    }
+
+    fn portal_show_picker(&mut self, picker: ObjectId, spec: PickerSpec) {
+        self.show_screencast_picker(picker, spec);
+    }
+
+    fn portal_picker_gone(&mut self, picker: ObjectId) {
+        self.ui.remove_owner(ModalOwner::Picker(picker));
     }
 }
 

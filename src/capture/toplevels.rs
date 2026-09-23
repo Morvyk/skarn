@@ -78,8 +78,6 @@ pub fn clip(mut text: String) -> String {
 }
 
 /// A listed toplevel, as the picker and the portal see it.
-// Read by the portal protocol's `query_toplevel` and the picker, which do not exist yet.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 pub struct ToplevelInfo<'a, W = Window> {
     /// Its identifier in the list.

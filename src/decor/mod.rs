@@ -719,8 +719,6 @@ impl Decorations {
 
     /// The name of the application with the given xdg `app_id` from its `.desktop` file, for
     /// labels (see [`icons::DesktopIndex::name_for`]).
-    // Read by the compositor's dialogs, which do not exist yet.
-    #[allow(dead_code)]
     pub(crate) fn app_name(&mut self, app_id: &str) -> Option<String> {
         self.icons.app_name(app_id)
     }
