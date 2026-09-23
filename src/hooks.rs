@@ -42,6 +42,10 @@ impl Skarn {
         if crate::capture::views::debug_thumbnails() {
             self.schedule_repaint_all();
         }
+        // The visible dialog's live pictures are on its output.
+        if let Some(host) = self.ui.host() {
+            self.schedule_repaint_output(&host);
+        }
     }
 
     /// The set of image capture sessions changed (created, stopped or destroyed; not cursor

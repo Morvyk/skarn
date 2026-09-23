@@ -50,8 +50,9 @@
 //! # Time
 //!
 //! While dialogs are up, a tick every [`TICK`] brings the visible one up to date with the
-//! compositor (outputs, windows, titles), moves it off an output that went away and lets it act
-//! on time (such as ignoring clicks in the first moments after it appeared). Navigation keys
+//! compositor (outputs, windows, titles, the live pictures of the tiles in view, see [`thumbs`]),
+//! moves it off an output that went away and lets it act on time (such as ignoring clicks in the
+//! first moments after it appeared). Navigation keys
 //! repeat at the keyboard's rate, as they would in a client. Everything that depends on the
 //! time takes it as an argument (the monotonic clock, as a [`Duration`]), so the tests run on a
 //! made-up clock.
@@ -61,6 +62,7 @@ pub mod kit;
 pub mod picker;
 pub mod preview;
 pub mod strings;
+pub mod thumbs;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -278,6 +280,17 @@ pub trait Dialog {
     fn thumbnail<'a>(&'a self, _key: ThumbKey, _capture: Option<&'a CaptureState>) -> Option<ThumbImage<'a>> {
         None
     }
+
+    /// Makes and drops the thumbnails of the live pictures in `frame`, the dialog's layout for a
+    /// host output at `scale`, at `now` ([`thumbs`]): the pictures in view get one, those out of
+    /// view for a while lose theirs. Called whenever the visible dialog is to be drawn again
+    /// (it was shown, changed, scrolled or moved) and by the tick.
+    fn update_thumbnails(&mut self, _skarn: &mut Skarn, _frame: &Frame, _scale: f64, _now: Duration) {}
+
+    /// The dialog closed (answered, cancelled, or its owner went away): it gives back what it
+    /// holds in the compositor, such as its thumbnails and their video memory, before the next
+    /// dialog shows.
+    fn closed(&mut self, _skarn: &mut Skarn) {}
 }
 
 /// A dialog to show (see [`Skarn::ui_open`]).
@@ -367,6 +380,8 @@ impl<T: IsAlive + Clone> FocusRestore<T> {
 enum UiCommand {
     /// Send `outcome` to the owner of a dialog that closed.
     Answer(ModalOwner, Outcome),
+    /// A dialog closed: it gives back what it holds ([`Dialog::closed`]).
+    Closed(Modal),
     /// The visible dialog closed: show the next one, or end the session.
     Next,
     /// The visible dialog changed: draw its output again.
@@ -751,6 +766,7 @@ impl Ui {
             }
             None => debug!(owner = ?active.entry.owner, "dialog closed without an answer"),
         }
+        self.commands.push(UiCommand::Closed(Modal(active.entry.dialog)));
         self.repeat = None;
         self.commands.push(UiCommand::Next);
     }
@@ -1221,6 +1237,7 @@ impl Skarn {
             for command in commands {
                 match command {
                     UiCommand::Answer(owner, outcome) => self.ui_answer(owner, outcome),
+                    UiCommand::Closed(Modal(mut dialog)) => dialog.closed(self),
                     UiCommand::Next => self.ui_show_next(),
                     UiCommand::RepaintHost => repaint_host = true,
                     UiCommand::RepaintAll => repaint_all = true,
@@ -1229,6 +1246,10 @@ impl Skarn {
                     UiCommand::Regrab => self.ui_regrab(),
                 }
             }
+        }
+        // What the visible dialog shows changed: its live pictures follow.
+        if repaint_all || repaint_host {
+            self.ui_update_thumbnails();
         }
         if repaint_all {
             self.schedule_repaint_all();
@@ -1513,8 +1534,28 @@ impl Skarn {
             }
         }
         self.ui.tick(self.clock.now().into());
+        // Pictures out of view for a while go, whether anything else changed or not.
+        self.ui_update_thumbnails();
         self.ui_apply();
         TimeoutAction::ToDuration(TICK)
+    }
+
+    /// Lets the visible dialog make and drop the thumbnails of its live pictures for its layout
+    /// as it is now ([`Dialog::update_thumbnails`]).
+    fn ui_update_thumbnails(&mut self) {
+        // The dialog reads the compositor while it is out of the `Ui`.
+        let Some(mut active) = self.ui.active.take() else {
+            return;
+        };
+        let laid_out = self.ui.theme.as_ref().is_some_and(|theme| active.ensure_layout(theme));
+        if let (true, Some(layout)) = (laid_out, &active.layout) {
+            let now = self.clock.now().into();
+            active
+                .entry
+                .dialog
+                .update_thumbnails(self, &layout.frame, layout.key.scale, now);
+        }
+        self.ui.active = Some(active);
     }
 
     /// Repeats the navigation key of repeat `serial` after `after`, and on at the keyboard's
