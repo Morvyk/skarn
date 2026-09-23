@@ -369,7 +369,8 @@ impl Harness {
     /// Presses the key `keycode`, which xkb reads as `keysym` with `mods` held, at `at`
     /// milliseconds, as Skarn's keyboard handling does (`Skarn::on_keyboard_key`): through the
     /// keyboard filter, then to what the filter gave it. What the filter intercepted, or `None`
-    /// when the focused client gets the key.
+    /// when the key went on: to the focused client, or while a dialog is up (a modifier) to the
+    /// dialogs' keyboard grab, which hands it to them (`UiKeyboardGrab`).
     fn press(&mut self, keycode: u32, mods: ModifiersState, keysym: Keysym, at: u64) -> Option<KeyAction> {
         let keycode = Keycode::new(keycode);
         self.state.now = Duration::from_millis(at);
@@ -387,7 +388,10 @@ impl Harness {
             grabs: &self.state.portal.grabs,
         };
         let action = filter.press(key, &mut self.state.suppressed);
-        self.state.apply_key(action.clone());
+        match &action {
+            None if self.state.ui.is_modal() => self.state.apply_key(Some(KeyAction::Ui(key))),
+            _ => self.state.apply_key(action.clone()),
+        }
         self.display.flush_clients().unwrap();
         action
     }
@@ -400,8 +404,12 @@ impl Harness {
             modal: self.state.ui.is_modal(),
             grabs: &self.state.portal.grabs,
         };
-        let action = filter.release(Keycode::new(keycode), &mut self.state.suppressed);
-        self.state.apply_key(action.clone());
+        let keycode = Keycode::new(keycode);
+        let action = filter.release(keycode, &mut self.state.suppressed);
+        match &action {
+            None if self.state.ui.is_modal() => self.state.apply_key(Some(KeyAction::Release(keycode))),
+            _ => self.state.apply_key(action.clone()),
+        }
         self.display.flush_clients().unwrap();
         action
     }
@@ -427,6 +435,15 @@ impl Harness {
     fn pause_session(&mut self, at: u64) {
         self.state.now = Duration::from_millis(at);
         self.state.portal.grabs.release_all(self.state.now);
+        self.display.flush_clients().unwrap();
+    }
+
+    /// Lets the time pass to `at` milliseconds and does what the session notifier does when the
+    /// session is back from another virtual terminal: the visible dialog is seen again.
+    fn resume_session(&mut self, at: u64) {
+        self.state.now = Duration::from_millis(at);
+        self.state.ui.reshown(self.state.now);
+        self.state.apply_ui();
         self.display.flush_clients().unwrap();
     }
 
@@ -1293,6 +1310,100 @@ fn a_destroyed_picker_closes_or_leaves_the_queue_unanswered() {
     assert_eq!(harness.state.gone.len(), 2);
     assert!(harness.state.portal.pickers.is_empty());
     assert!(!harness.state.ui.is_modal());
+}
+
+#[test]
+fn a_picker_waits_from_when_it_is_seen() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    let second = harness.output("HDMI-A-1", None);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let qh = portal.qh.clone();
+    let show = |label: &str| {
+        let picker = manager.create_screencast_picker(&qh, label.into());
+        picker.preselect_output("DP-1".into());
+        picker.show();
+        picker
+    };
+
+    // The user is on a text console when the picker comes up, and the tick goes on.
+    harness.pause_session(0);
+    let _p = show("p");
+    portal.sync(&mut harness);
+    harness.tick(250);
+    harness.tick(60_000);
+    // Back at the desktop, the Enter meant for the terminal selects DP-1 again but shares
+    // nothing, and neither does Ctrl+Enter, until the picker has been seen for 500 ms.
+    harness.resume_session(60_000);
+    harness.key(Keysym::Return, false, 60_100);
+    harness.key(Keysym::Return, true, 60_200);
+    portal.sync(&mut harness);
+    assert!(portal.take().is_empty(), "Share waits 500 ms after the picker was seen");
+    harness.tick(60_500);
+    harness.key(Keysym::Return, true, 60_500);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), [r#"p.selected_output("DP-1")"#, "p.done(0, 0)"]);
+
+    // The output of a picker went away: seen anew on another one, it waits again.
+    let _q = show("q");
+    portal.sync(&mut harness);
+    harness.tick(70_000);
+    harness.state.ui.move_to(&second, Duration::from_millis(70_000));
+    harness.state.apply_ui();
+    harness.key(Keysym::Return, true, 70_100);
+    portal.sync(&mut harness);
+    assert!(portal.take().is_empty());
+    harness.tick(70_500);
+    harness.key(Keysym::Return, true, 70_500);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), [r#"q.selected_output("DP-1")"#, "q.done(0, 0)"]);
+}
+
+#[test]
+fn an_application_has_one_picker_up_or_waiting_at_a_time() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let qh = portal.qh.clone();
+    let show = |label: &str, app_id: &str| {
+        let picker = manager.create_screencast_picker(&qh, label.into());
+        picker.set_app(app_id.into(), String::new());
+        picker.show();
+        picker
+    };
+
+    // Firefox's picker is up and OBS's waits: another one of either is refused at once.
+    let _p0 = show("p0", "org.mozilla.firefox");
+    let _p1 = show("p1", "com.obsproject.Studio");
+    let _p2 = show("p2", "org.mozilla.firefox");
+    let _p3 = show("p3", "com.obsproject.Studio");
+    portal.sync(&mut harness);
+    assert_eq!(
+        portal.take(),
+        ["p2.cancelled(Unavailable)", "p3.cancelled(Unavailable)"]
+    );
+    assert_eq!(harness.modals(), [0, 1]);
+    // Applications that do not say who they are are not told apart: their pickers wait.
+    let _p4 = show("p4", "");
+    let _p5 = show("p5", "");
+    portal.sync(&mut harness);
+    assert!(portal.take().is_empty());
+    assert_eq!(harness.modals(), [0, 1, 4, 5]);
+    // Dismissed, Firefox asks again: its new picker waits behind the others, and the user
+    // answers OBS's first.
+    harness.key(Keysym::Escape, false, 100);
+    let _p6 = show("p6", "org.mozilla.firefox");
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["p0.cancelled(Dismissed)"]);
+    assert_eq!(harness.modals(), [1, 4, 5, 6]);
+    // Asked for a picker with none of its own up or waiting, OBS gets one again.
+    harness.key(Keysym::Escape, false, 200);
+    let _p7 = show("p7", "com.obsproject.Studio");
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["p1.cancelled(Dismissed)"]);
+    assert_eq!(harness.modals(), [4, 5, 6, 7]);
 }
 
 /*

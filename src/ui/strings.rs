@@ -57,6 +57,16 @@ pub const REMEMBER_WHILE_RUNNING: &str = "Remember while the app runs";
 /// The button that shares what is selected.
 pub const SHARE: &str = "Share";
 
+/// What the picker's footer says is selected: the names of the selected tiles in the order
+/// they were selected, after how many there are when there are several.
+pub fn selection_summary(names: &[&str]) -> String {
+    match names {
+        [] => "Nothing selected".to_owned(),
+        [name] => format!("Selected: {name}"),
+        names => format!("{} selected: {}", names.len(), names.join(", ")),
+    }
+}
+
 // ---- global shortcuts dialog --------------------------------------------------------------
 
 /// The shortcuts dialog's heading: asked to bind, or to change an application's shortcuts;
@@ -149,6 +159,12 @@ mod tests {
         assert_eq!(output_detail("DP-1", 3840, 2160, 1.5), "DP-1 · 3840×2160 · 150%");
         assert_eq!(output_detail("eDP-1", 2880, 1800, 1.75), "eDP-1 · 2880×1800 · 175%");
         assert_eq!(all_monitors_detail(["DP-1", "HDMI-A-1"]), "DP-1 + HDMI-A-1");
+        assert_eq!(selection_summary(&[]), "Nothing selected");
+        assert_eq!(selection_summary(&["DELL U2723QE"]), "Selected: DELL U2723QE");
+        assert_eq!(
+            selection_summary(&["LG ULTRAGEAR", "Inbox — Thunderbird"]),
+            "2 selected: LG ULTRAGEAR, Inbox — Thunderbird"
+        );
         assert_eq!(
             shortcuts_heading(Some("OBS Studio"), false),
             "OBS Studio wants to use global shortcuts"

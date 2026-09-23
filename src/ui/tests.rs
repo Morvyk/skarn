@@ -367,7 +367,7 @@ fn dialogs_wait_their_turn_and_the_ninth_is_refused() {
     }
     assert_eq!(h.visible(), None);
     assert!(!h.ui.is_modal(), "the session ends with the last dialog");
-    assert!(h.ui.end().is_none() && h.ui.modals().next().is_none());
+    assert!(h.ui.end().target(|_| true).is_none() && h.ui.modals().next().is_none());
 
     // A new session starts with the next dialog.
     h.take_log();
@@ -671,7 +671,7 @@ fn a_dialog_is_laid_out_again_only_when_something_changed() {
     assert_eq!(h.layouts.get(), layouts + 2);
     // So does another output.
     let other = output("TEST-2", (1280, 720), 2.0, Transform::Normal);
-    h.ui.move_to(&other);
+    h.ui.move_to(&other, ZERO);
     h.apply(ZERO);
     assert_eq!(h.ui.host().as_ref(), Some(&other));
     assert!(h.ui.active.as_mut().unwrap().ensure_layout(&reloaded));
@@ -694,6 +694,56 @@ fn the_seat_is_taken_back_only_while_dialogs_are_up() {
     h.ui.grab_ended();
     h.apply(ZERO);
     assert_eq!(h.asked.regrabs, 1);
+}
+
+#[test]
+fn a_dialog_shows_the_widget_it_gives_the_focus_first() {
+    use picker::{tile_id, AppInfo, OutputEntry, PickerSpec, ScreencastPicker, WindowEntry};
+    use skarn_protocols::portal::v1::server::skarn_screencast_picker_v1::SourceType;
+
+    // A picker whose portal preselected the last of more windows than the output shows: its
+    // tile has the focus, and the list is scrolled to it.
+    let objects = Objects::new();
+    let windows = (0..30)
+        .map(|index| WindowEntry {
+            identifier: format!("w{index}"),
+            title: format!("Window {index}"),
+            app: "Foot".into(),
+            icon: Default::default(),
+            size: (1280, 800).into(),
+        })
+        .collect();
+    let monitor = OutputEntry {
+        name: "DP-1".into(),
+        label: "Monitor".into(),
+        detail: String::new(),
+        size: (1920, 1080).into(),
+    };
+    let last = SourceKey::Toplevel("w29".into());
+    let spec = PickerSpec {
+        types: SourceType::all(),
+        multiple: true,
+        preselect: vec![last.clone()],
+        ..PickerSpec::default()
+    };
+    let mut picker = ScreencastPicker::new(spec, AppInfo::default());
+    picker.update(vec![monitor], windows);
+    let mut ui = Ui::default();
+    assert!(ui.enqueue(Modal::new(picker), objects.owner(), None));
+    let entry = ui.next_entry().unwrap();
+    ui.begin(None);
+    let host = output("TEST-1", (1920, 1080), 1.0, Transform::Normal);
+    ui.show(entry, &host, theme(), ZERO);
+
+    let state = ui.widget_state().unwrap().clone();
+    assert_eq!(state.focused, Some(tile_id(&last)));
+    let active = ui.active.as_mut().unwrap();
+    assert!(active.ensure_layout(&theme()));
+    let frame = &active.layout.as_ref().unwrap().frame;
+    let list = &frame.scrolls[0];
+    assert!(list.offset > 0 && list.offset == list.max_offset(), "{list:?}");
+    let tile = frame.stop_of(tile_id(&last)).unwrap().rect;
+    assert!(list.viewport.contains_rect(tile), "{tile:?} out of {list:?}");
 }
 
 /// A focus target that can die.
@@ -721,26 +771,50 @@ fn focus_goes_back_where_it_was_or_was_asked_to_go() {
     let (a, b, c) = (Target::new("a"), Target::new("b"), Target::new("c"));
     // Nothing asked for: back where it was.
     let restore = FocusRestore::new(Some(a.clone()));
-    assert_eq!(restore.target(), Some(a.clone()));
+    assert_eq!(restore.target(everywhere), Some(a.clone()));
     // The last request wins.
     let mut restore = FocusRestore::new(Some(a.clone()));
     restore.request(Some(b.clone()));
     restore.request(Some(c.clone()));
-    assert_eq!(restore.target(), Some(c.clone()));
+    assert_eq!(restore.target(everywhere), Some(c.clone()));
     // A request that died falls back to where it was; asking for nothing too.
     c.kill();
-    assert_eq!(restore.target(), Some(a.clone()));
+    assert_eq!(restore.target(everywhere), Some(a.clone()));
     restore.request(Some(b.clone()));
     restore.request(None);
-    assert_eq!(restore.target(), Some(a.clone()));
+    assert_eq!(restore.target(everywhere), Some(a.clone()));
     // Nothing alive: the topmost window gets it (None).
     a.kill();
-    assert_eq!(restore.target(), None);
+    assert_eq!(restore.target(everywhere), None);
     let mut restore = FocusRestore::new(None);
-    assert_eq!(restore.target(), None);
+    assert_eq!(restore.target(everywhere), None);
     restore.request(Some(b.clone()));
-    assert_eq!(restore.target(), Some(b));
-    assert_eq!(FocusRestore::<Target>::default().target(), None);
+    assert_eq!(restore.target(everywhere), Some(b));
+    assert_eq!(FocusRestore::<Target>::default().target(everywhere), None);
+}
+
+/// Every target is shown.
+fn everywhere(_: &Target) -> bool {
+    true
+}
+
+#[test]
+fn focus_does_not_go_back_to_a_window_hidden_meanwhile() {
+    let (a, b) = (Target::new("a"), Target::new("b"));
+    let minimized = RefCell::new(Vec::<&str>::new());
+    let shown = |target: &Target| !minimized.borrow().contains(&target.0);
+    // The window the focus was taken from was minimized while the dialogs were up (a game
+    // that hides itself when it loses the keyboard): alive, but not where the focus goes.
+    let mut restore = FocusRestore::new(Some(a.clone()));
+    minimized.borrow_mut().push("a");
+    assert_eq!(restore.target(shown), None, "the topmost window gets it");
+    // A window asked for that is hidden in turn falls back to the one before, if shown.
+    restore.request(Some(b.clone()));
+    assert_eq!(restore.target(shown), Some(b.clone()));
+    minimized.borrow_mut().push("b");
+    assert_eq!(restore.target(shown), None);
+    minimized.borrow_mut().retain(|name| *name != "a");
+    assert_eq!(restore.target(shown), Some(a));
 }
 
 #[test]

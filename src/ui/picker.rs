@@ -25,8 +25,11 @@
 //!
 //! Share works once something is selected, and never in the first half second after the
 //! picker appeared ([`GUARD`]): a click or a key meant for the window underneath, landing on a
-//! picker that appeared in its way, must not share the screen. Ctrl+Enter shares from
-//! anywhere; Esc and Cancel cancel.
+//! picker that appeared in its way, must not share the screen. A picker that came up while the
+//! session was on another virtual terminal, or that moved to another output, waits as long
+//! again from when the user can see it. Ctrl+Enter shares from anywhere; Esc and Cancel
+//! cancel. An application has one picker up or waiting at a time: another one it asks for
+//! meanwhile is answered `unavailable`.
 //!
 //! "Show cursor" starts on unless the application asked for the cursor to be hidden. A
 //! "Remember" switch appears only when the application asked to keep the choice, in the state
@@ -34,7 +37,9 @@
 //!
 //! What the portal preselects (a remembered choice that could only partly be restored) is
 //! selected when the picker opens, as far as it is offered; a single selection takes the first
-//! of it. The first selected tile, else the first tile, has the keyboard focus.
+//! of it. The first selected tile, else the first tile, has the keyboard focus, and the list
+//! scrolls to show it. Right above Share the footer says what is selected, by the names of the
+//! tiles, so that a selected tile out of view is never shared unseen.
 //!
 //! # Pictures
 //!
@@ -390,6 +395,29 @@ impl ScreencastPicker {
         }
     }
 
+    /// The name of the tile of `key`, as the tile shows it; `None` when it has none.
+    fn title(&self, key: &SourceKey) -> Option<&str> {
+        match key {
+            SourceKey::Output(name) => self
+                .outputs
+                .iter()
+                .find(|output| output.name == *name)
+                .map(|output| output.label.as_str()),
+            SourceKey::Workspace => Some(strings::ALL_MONITORS),
+            SourceKey::Toplevel(identifier) => self
+                .windows
+                .iter()
+                .find(|window| window.identifier == *identifier)
+                .map(window_title),
+        }
+    }
+
+    /// What the footer says is selected: the tiles' names, in the order they were selected.
+    fn summary(&self) -> String {
+        let names: Vec<&str> = self.selected.iter().filter_map(|key| self.title(key)).collect();
+        strings::selection_summary(&names)
+    }
+
     /// Whether Share works at `now`: something is selected and the picker has been up for
     /// [`GUARD`].
     fn can_share(&self, now: Duration) -> bool {
@@ -451,6 +479,17 @@ impl Dialog for ScreencastPicker {
             .cloned()
             .or_else(|| self.offered().into_iter().next());
         state.focused = first.as_ref().map(tile_id);
+    }
+
+    /// Starts the guard again: Share waits as long as when the picker appeared.
+    fn reshown(&mut self, now: Duration) -> bool {
+        self.shown_at = Some(now);
+        std::mem::replace(&mut self.armed, false)
+    }
+
+    /// An application has one picker up or waiting at a time (see [`super::Ui::enqueue`]).
+    fn one_per_app(&self) -> Option<&str> {
+        Some(self.spec.app_id.trim()).filter(|app_id| !app_id.is_empty())
     }
 
     /// Ctrl+Enter shares, wherever the focus is.
@@ -556,6 +595,8 @@ const BUTTON_WIDTH: i32 = 96;
 const BUTTON_GAP: i32 = 8;
 /// Space between the switches and the buttons when the footer takes two rows.
 const FOOTER_ROW_GAP: i32 = 12;
+/// Space between the line that says what is selected and the buttons under it.
+const SUMMARY_GAP: i32 = 6;
 /// Room for the switches' labels, in font sizes: "Show cursor", and the longer of the
 /// "Remember" labels, with some to spare.
 const CURSOR_LABEL: f32 = 7.5;
@@ -673,6 +714,8 @@ impl Grid {
 struct Footer {
     cursor: Rect,
     remember: Option<Rect>,
+    /// The line that says what is selected.
+    summary: Rect,
     cancel: Rect,
     share: Rect,
     height: i32,
@@ -681,7 +724,8 @@ struct Footer {
 impl Footer {
     /// The footer of `picker`, `width` wide: the switches left of the buttons, or above them
     /// when one row is too narrow for both (the second switch then gets what is left of its
-    /// row, its label ellipsised).
+    /// row, its label ellipsised), and right above the buttons a line as wide as the footer
+    /// that says what is selected, ending where Share does.
     fn new(picker: &ScreencastPicker, theme: &Theme, width: i32) -> Footer {
         let label = |em: f32| (theme.font_size * em).ceil() as i32;
         let switch_h = switch_height(theme, false);
@@ -689,12 +733,15 @@ impl Footer {
         let remember_w = picker.remember_label().map(|_| switch_width(label(REMEMBER_LABEL)));
         let switches_w = cursor_w + remember_w.map_or(0, |w| GAP + w);
         let buttons_w = 2 * BUTTON_WIDTH + BUTTON_GAP;
-        let (switch_y, buttons_y, height) = if switches_w + 2 * GAP + buttons_w <= width {
-            ((BUTTON_HEIGHT - switch_h) / 2, 0, BUTTON_HEIGHT)
+        let summary_h = theme.line(TextStyle::Caption);
+        let (switch_y, summary_y, buttons_y) = if switches_w + 2 * GAP + buttons_w <= width {
+            let buttons_y = summary_h + SUMMARY_GAP;
+            (buttons_y + (BUTTON_HEIGHT - switch_h) / 2, 0, buttons_y)
         } else {
-            let buttons_y = switch_h + FOOTER_ROW_GAP;
-            (0, buttons_y, buttons_y + BUTTON_HEIGHT)
+            let summary_y = switch_h + FOOTER_ROW_GAP;
+            (0, summary_y, summary_y + summary_h + SUMMARY_GAP)
         };
+        let height = buttons_y + BUTTON_HEIGHT;
         let remember = remember_w.map(|w| {
             let x = cursor_w + GAP;
             rect(x, switch_y, w.min(width - x), switch_h)
@@ -707,6 +754,7 @@ impl Footer {
         Footer {
             cursor: rect(0, switch_y, cursor_w, switch_h),
             remember,
+            summary: rect(0, summary_y, width, summary_h),
             cancel: buttons[0],
             share: buttons[1],
             height,
@@ -819,6 +867,17 @@ fn layout(picker: &ScreencastPicker, theme: &Theme, state: &WidgetState, host: S
         let r = moved(r, x, y);
         switch(&mut frame, &ctx, REMEMBER, r, text, None, picker.remember);
     }
+    let summary = moved(footer.summary, x, y);
+    let dim = Some(theme.text_dim);
+    label(
+        &mut frame,
+        &ctx,
+        summary,
+        &picker.summary(),
+        TextStyle::Caption,
+        dim,
+        Align::End,
+    );
     let cancel = moved(footer.cancel, x, y);
     button(
         &mut frame,
@@ -898,14 +957,19 @@ fn screen_tile(frame: &mut Frame, ctx: &Ctx<'_>, picker: &ScreencastPicker, key:
     tile(frame, ctx, tile_id(key), r, &content, picker.selected.contains(key));
 }
 
+/// The name of `window`'s tile: its title, else its application's name.
+fn window_title(window: &WindowEntry) -> &str {
+    [window.title.trim(), window.app.trim()]
+        .into_iter()
+        .find(|text| !text.is_empty())
+        .unwrap_or(strings::UNTITLED)
+}
+
 /// The tile of `window` at `r`, its picture slot `slot` high: its title (else its
 /// application's name) beside its icon, and its application's name.
 fn window_tile(frame: &mut Frame, ctx: &Ctx<'_>, picker: &ScreencastPicker, window: &WindowEntry, r: Rect, slot: i32) {
     let key = SourceKey::Toplevel(window.identifier.clone());
-    let title = [window.title.trim(), window.app.trim()]
-        .into_iter()
-        .find(|text| !text.is_empty())
-        .unwrap_or(strings::UNTITLED);
+    let title = window_title(window);
     let content = TileContent {
         thumb: thumb_key(&key),
         thumb_height: slot,
@@ -1415,6 +1479,70 @@ mod tests {
         assert!(matches!(picker.share(ms(10_400)), Reaction::Ignored));
         assert!(picker.tick(ms(10_500)));
         assert!(shared(&picker.share(ms(10_500))).is_some());
+        // Seen again (back from another virtual terminal, on another output): it waits again,
+        // for Enter on a tile too.
+        assert!(picker.reshown(ms(20_000)), "Share is drawn disabled again");
+        assert!(!enabled(&picker));
+        assert!(matches!(picker.share(ms(20_400)), Reaction::Ignored));
+        let enter = picker.activate(tile_id(&output("DP-1")), Activation::Enter, ms(20_400));
+        assert!(matches!(enter, Reaction::Changed), "selected, not shared");
+        assert!(picker.tick(ms(20_500)));
+        assert!(shared(&picker.share(ms(20_500))).is_some());
+    }
+
+    #[test]
+    fn the_footer_says_what_is_selected_right_above_share() {
+        let theme = theme();
+        // What the footer says, and where, laid out for `host`.
+        let summary = |picker: &ScreencastPicker, host: (i32, i32)| {
+            let frame = picker.layout(&theme, &WidgetState::default(), host.into());
+            // Share, enabled or not: its body, inside its rings.
+            let share = frame
+                .prims
+                .iter()
+                .filter_map(|prim| match prim {
+                    Prim::Fill { key, rect, .. } if key.0 == SHARE => Some(*rect),
+                    _ => None,
+                })
+                .min_by_key(|rect| rect.size.w)
+                .expect("a Share button");
+            let text = frame.prims.iter().find_map(|prim| match prim {
+                Prim::Text { text, rect, align, .. } if text.contains("selected") || text.starts_with("Selected") => {
+                    Some((text.clone(), *rect, *align))
+                }
+                _ => None,
+            });
+            let (text, rect, align) = text.expect("the footer says what is selected");
+            // Right above Share, and ending where it does.
+            assert_eq!(align, Align::End);
+            assert_eq!(rect.loc.x + rect.size.w, share.loc.x + share.size.w, "{text}");
+            assert!(rect.loc.y + rect.size.h <= share.loc.y, "{text}");
+            assert!(share.loc.y - (rect.loc.y + rect.size.h) <= GAP, "{text}");
+            text
+        };
+        let mut picker = picker(ALL, true, monitors(2), vec![window("a"), window("b")]);
+        assert_eq!(summary(&picker, (1920, 1080)), "Nothing selected");
+        // By the names of the tiles, in the order they were selected.
+        click(&mut picker, &toplevel("b"), ms(10));
+        assert_eq!(summary(&picker, (1920, 1080)), "Selected: Window b");
+        click(&mut picker, &output("HDMI-A-1"), ms(20));
+        assert_eq!(summary(&picker, (1920, 1080)), "2 selected: Window b, Monitor HDMI-A-1");
+        click(&mut picker, &SourceKey::Workspace, ms(30));
+        assert_eq!(summary(&picker, (640, 360)), "2 selected: Window b, All monitors");
+        // A window without a title goes by its application's name, as on its tile.
+        let mut untitled = window("c");
+        untitled.title = String::new();
+        let (picker, _) = shown(
+            PickerSpec {
+                types: ALL,
+                preselect: vec![toplevel("c")],
+                persist: PersistMode::Persistent,
+                ..PickerSpec::default()
+            },
+            monitors(1),
+            vec![untitled],
+        );
+        assert_eq!(summary(&picker, (1920, 1080)), "Selected: Foot");
     }
 
     #[test]

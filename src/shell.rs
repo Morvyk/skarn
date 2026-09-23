@@ -10,7 +10,8 @@
 //! buffer out directly.
 //!
 //! While one of Skarn's dialogs is up ([`crate::ui`]) the seat is the dialog's: interactive
-//! moves and resizes do not start (one under way ends where it is) and menus cannot grab.
+//! moves and resizes do not start (one under way ends where it is), menus cannot grab, and a
+//! window minimized meanwhile leaves the dialogs' grab alone.
 
 use std::cell::RefCell;
 
@@ -23,10 +24,10 @@ use smithay::{
         pointer::{
             AxisFrame, ButtonEvent, Focus, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
             GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent, GestureSwipeEndEvent,
-            GestureSwipeUpdateEvent, GrabStartData as PointerGrabStartData, MotionEvent, PointerGrab,
+            GestureSwipeUpdateEvent, GrabStartData as PointerGrabStartData, MotionEvent, PointerGrab, PointerHandle,
             PointerInnerHandle, RelativeMotionEvent,
         },
-        Seat,
+        Seat, SeatHandler,
     },
     output::Output,
     reexports::{
@@ -185,6 +186,22 @@ fn check_grab(seat: &Seat<Skarn>, surface: &WlSurface, serial: Serial) -> Option
         return None;
     }
     Some(start_data)
+}
+
+/// Ends the grab of `pointer` at `time` when a window is hidden: an interactive move or resize
+/// of that window (or of any other) cannot go on, nor a click or a menu. Not while Skarn's
+/// dialogs are up (`modal`): their grab holds the pointer then, and nothing a client asks for
+/// (`xdg_toplevel.set_minimized`, an X11 iconify) may hand it back to the clients.
+pub(crate) fn end_grab_for_hidden_window<D: SeatHandler + 'static>(
+    data: &mut D,
+    pointer: &PointerHandle<D>,
+    modal: bool,
+    serial: Serial,
+    time: u32,
+) {
+    if pointer.is_grabbed() && !modal {
+        pointer.unset_grab(data, serial, time);
+    }
 }
 
 /// Pointer travel (logical pixels) before a titlebar press counts as a drag.
@@ -770,11 +787,9 @@ impl Skarn {
         if self.minimized.iter().any(|minimized| minimized.window == *window) {
             return;
         }
-        if self.pointer.is_grabbed() {
-            // A move/resize of this (or any) window cannot continue on a hidden window.
-            let pointer = self.pointer.clone();
-            pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), self.clock.now().as_millis());
-        }
+        let pointer = self.pointer.clone();
+        let (modal, time) = (self.ui.is_modal(), self.clock.now().as_millis());
+        end_grab_for_hidden_window(self, &pointer, modal, SERIAL_COUNTER.next_serial(), time);
         let had_focus = self
             .seat
             .get_keyboard()

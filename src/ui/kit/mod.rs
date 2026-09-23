@@ -266,8 +266,6 @@ impl WidgetState {
 pub enum Align {
     Start,
     Centre,
-    // For the dialogs' right-aligned text, which do not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     End,
 }
 

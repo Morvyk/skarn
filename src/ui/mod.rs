@@ -29,7 +29,9 @@
 //! asked from, else of the window the user was working in, else under the pointer, and moves
 //! when that output goes away. What a dialog shows and what it does with input is the
 //! [`Dialog`]'s business: the manager lays it out, paints it, and turns keys and clicks into
-//! navigation between its widgets and activations of them.
+//! navigation between its widgets and activations of them. An application has one screencast
+//! picker up or waiting at a time; another one it asks for meanwhile is refused too, so that it
+//! cannot line pickers up for the user to dismiss one after another.
 //!
 //! From the first dialog shown to the last closed, the seat is held (a session): the keyboard
 //! focus of that moment, and any focus change asked for while the dialogs are up, is applied
@@ -86,7 +88,7 @@ use smithay::{
     desktop::{find_popup_root_surface, PopupManager, Window},
     input::{
         keyboard::{Keycode, Keysym, KeysymHandle, ModifiersState},
-        pointer::{CursorIcon, Focus, MotionEvent},
+        pointer::{CursorIcon, MotionEvent},
     },
     output::{Output, WeakOutput},
     reexports::{
@@ -279,6 +281,15 @@ pub trait Dialog {
     /// keyboard focus first.
     fn shown(&mut self, _state: &mut WidgetState, _now: Duration) {}
 
+    /// The visible dialog could not be seen, and is seen again from `now`: it came up while
+    /// the session was on another virtual terminal, or it moved to another output. A dialog
+    /// that takes no answer in the first moments after it appears (the picker's
+    /// [`GUARD`](picker::GUARD)) waits as long again, since that is when the user sees it
+    /// appear. Returns whether the model changed.
+    fn reshown(&mut self, _now: Duration) -> bool {
+        false
+    }
+
     /// A key press, before the manager's own keys: a dialog that takes keys as they are (a
     /// shortcut being assigned) answers anything but [`Reaction::Ignored`] to keep one.
     fn key(&mut self, _key: &UiKey, _state: &mut WidgetState, _now: Duration) -> Reaction {
@@ -294,6 +305,14 @@ pub trait Dialog {
 
     /// Widget `id` was activated, `how`, at `now`.
     fn activate(&mut self, id: WidgetId, how: Activation, now: Duration) -> Reaction;
+
+    /// The application the dialog was asked for, when that application may have only one
+    /// dialog of this kind up or waiting at a time: another one it asks for meanwhile is
+    /// refused ([`Ui::enqueue`]). `None` (the default) when there is no such limit, or the
+    /// application is not known.
+    fn one_per_app(&self) -> Option<&str> {
+        None
+    }
 
     /// Brings the model up to date with the compositor (outputs, windows, titles); called
     /// right before the dialog is shown and by the tick. Returns whether it changed.
@@ -392,13 +411,15 @@ impl<T: IsAlive + Clone> FocusRestore<T> {
     }
 
     /// Where the focus goes when the dialogs close: the last target asked for, if it still
-    /// exists, else the one it was taken from, if that still exists. `None` when neither does
-    /// (the topmost window gets it then).
-    pub fn target(&self) -> Option<T> {
+    /// exists and is `shown`, else the one it was taken from, if that still exists and is
+    /// shown. `None` when neither is (the topmost window gets it then). A window minimized
+    /// while the dialogs were up still exists, but typing into it would go nowhere the user
+    /// can see.
+    pub fn target(&self, shown: impl Fn(&T) -> bool) -> Option<T> {
         self.requested
             .iter()
             .chain(&self.previous)
-            .find(|target| target.alive())
+            .find(|target| target.alive() && shown(target))
             .cloned()
     }
 }
@@ -689,13 +710,30 @@ impl Ui {
     }
 
     /// Queues `modal` for `owner`, asked from `parent`. False when it is refused because there
-    /// are [`MAX_MODALS`] dialogs already: the owner is answered `unavailable`.
+    /// are [`MAX_MODALS`] dialogs already, or because its application has one of its kind up or
+    /// waiting and may have only one ([`Dialog::one_per_app`]): the owner is answered
+    /// `unavailable`. An application that asks again and again thus has one picker at a time,
+    /// not a queue of them that shows the next the moment the user dismisses one.
     pub(crate) fn enqueue(&mut self, modal: Modal, owner: ModalOwner, parent: Option<Window>) -> bool {
         let count = self.queue.len() + usize::from(self.active.is_some());
         if count >= MAX_MODALS {
             warn!(?owner, "{MAX_MODALS} dialogs are up or waiting already; refused");
             self.refuse(owner, Cancel::Unavailable);
             return false;
+        }
+        if let Some(app) = modal.0.one_per_app() {
+            let kind = std::mem::discriminant(&owner);
+            let pending = self
+                .active
+                .iter()
+                .map(|active| &active.entry)
+                .chain(&self.queue)
+                .any(|entry| std::mem::discriminant(&entry.owner) == kind && entry.dialog.one_per_app() == Some(app));
+            if pending {
+                warn!(?owner, app, "its application has one up or waiting; refused");
+                self.refuse(owner, Cancel::Unavailable);
+                return false;
+            }
         }
         debug!(?owner, waiting = self.queue.len(), "dialog asked for");
         self.queue.push_back(Entry {
@@ -726,12 +764,14 @@ impl Ui {
         self.sessions
     }
 
-    /// Shows `entry` on `host`, laid out with `theme`, at `now`.
+    /// Shows `entry` on `host`, laid out with `theme`, at `now`. The widget the dialog gives the
+    /// keyboard focus first is scrolled into view: a selected tile further down the picker's
+    /// list must not be shared unseen.
     pub(crate) fn show(&mut self, mut entry: Entry, host: &Output, theme: Theme, now: Duration) {
         let mut state = WidgetState::default();
         entry.dialog.shown(&mut state, now);
         debug!(owner = ?entry.owner, output = host.name(), "dialog shown");
-        self.active = Some(ActiveModal {
+        let mut active = ActiveModal {
             entry,
             host: host.downgrade(),
             state,
@@ -740,30 +780,51 @@ impl Ui {
             painter: Painter::new(),
             pointer: None,
             last_click: None,
-        });
+        };
+        if active.ensure_layout(&theme) {
+            if let (Some(layout), Some(id)) = (&active.layout, active.state.focused) {
+                nav::scroll_into_view(&layout.frame, &mut active.state, id);
+            }
+        }
+        self.active = Some(active);
         self.theme = Some(theme);
         self.commands.push(UiCommand::RepaintAll);
     }
 
-    /// Ends the session: the scrims go. Returns where the keyboard focus goes.
-    pub(crate) fn end(&mut self) -> Option<KeyboardFocusTarget> {
+    /// Ends the session: the scrims go. Returns where the keyboard focus may go
+    /// ([`FocusRestore::target`]).
+    pub(crate) fn end(&mut self) -> FocusRestore<KeyboardFocusTarget> {
         self.session = None;
         self.active = None;
         self.repeat = None;
         self.cursor = None;
         self.scrims.clear();
         self.commands.push(UiCommand::RepaintAll);
-        std::mem::take(&mut self.restore).target()
+        std::mem::take(&mut self.restore)
     }
 
-    /// Moves the visible dialog to `host` (its output went away).
-    pub(crate) fn move_to(&mut self, host: &Output) {
+    /// Moves the visible dialog to `host` (its output went away) at `now`: it appears there
+    /// anew ([`Dialog::reshown`]).
+    pub(crate) fn move_to(&mut self, host: &Output, now: Duration) {
         if let Some(active) = &mut self.active {
             debug!(owner = ?active.entry.owner, output = host.name(), "dialog moved to another output");
             active.host = host.downgrade();
             active.layout = None;
             active.pointer = None;
+            active.entry.dialog.reshown(now);
             self.commands.push(UiCommand::RepaintAll);
+        }
+    }
+
+    /// The visible dialog is seen again from `now`, after it could not be ([`Dialog::reshown`]):
+    /// the session is back from another virtual terminal.
+    pub(crate) fn reshown(&mut self, now: Duration) {
+        if self
+            .active
+            .as_mut()
+            .is_some_and(|active| active.entry.dialog.reshown(now))
+        {
+            self.react(Reaction::Changed);
         }
     }
 
@@ -1382,7 +1443,7 @@ impl Skarn {
         let parent = parent.and_then(|window| self.space.element_bbox(window));
         // During a session nothing has the focus: where the user was is where it goes back to.
         let focus = if self.ui.is_modal() {
-            self.ui.restore.target()
+            self.ui.restore.target(|focus| self.ui_focus_shown(focus))
         } else {
             self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus())
         };
@@ -1390,6 +1451,20 @@ impl Skarn {
         let areas: Vec<_> = outputs.iter().map(|(_, area)| *area).collect();
         let host = choose_host(&areas, parent, focused, self.pointer.current_location())?;
         Some(outputs[host].0.clone())
+    }
+
+    /// Whether `focus` is shown, so that the keyboard focus can go back to it: a window in the
+    /// space (not minimized), a layer surface of an output, a menu of either.
+    fn ui_focus_shown(&self, focus: &KeyboardFocusTarget) -> bool {
+        let mapped = |window: &Window| self.space.elements().any(|mapped| mapped == window);
+        match focus {
+            KeyboardFocusTarget::Window(window) => mapped(window),
+            KeyboardFocusTarget::Popup(popup) => match self.window_for_surface_tree(popup.wl_surface()) {
+                Some(window) => mapped(&window),
+                None => self.layer_for_surface(popup.wl_surface()).is_some(),
+            },
+            KeyboardFocusTarget::Layer(layer) => self.layer_for_surface(layer.wl_surface()).is_some(),
+        }
     }
 
     /// Where `focus` is in the global space: its window, or a layer surface's output.
@@ -1430,22 +1505,15 @@ impl Skarn {
 
     /// Takes the seat for the dialogs: clears the keyboard focus (clients get `leave`, so no
     /// key or modifier stays pressed in them) and grabs the keyboard and the pointer, which
-    /// ends an interactive move or resize, a drag and a menu's grab.
+    /// ends an interactive move or resize, a menu's grab and a drag (cancelled). The clients
+    /// are sent the leaves under one serial, and the grabs hold another, which no client is
+    /// sent ([`grab::take_pointer`]).
     fn ui_start_session(&mut self) {
         let keyboard = self.seat.get_keyboard();
         let previous = keyboard.as_ref().and_then(|keyboard| keyboard.current_focus());
         let previous = self.ui_focus_before(previous);
         let session = self.ui.begin(previous);
-        let serial = SERIAL_COUNTER.next_serial();
-        if let Some(keyboard) = keyboard {
-            // A menu's grab first, which would keep the focus where it is.
-            keyboard.unset_grab(self);
-            keyboard.set_focus(self, None, serial);
-            keyboard.set_grab(self, UiKeyboardGrab::default(), serial);
-        }
-        let pointer = self.pointer.clone();
-        let grab = UiPointerGrab::new(pointer.current_location());
-        pointer.set_grab(self, grab, serial, Focus::Clear);
+        self.ui_take_seat(true, true);
         self.ui_arm_tick(session);
         // The dialogs have every key now: global shortcuts held down come up, and their keys'
         // releases stay away from the dialogs and from clients.
@@ -1453,10 +1521,11 @@ impl Skarn {
         debug!("dialogs hold the keyboard and the pointer");
     }
 
-    /// Gives the seat back: the keyboard focus goes where the session says, the pointer enters
-    /// whatever is under it now, the scrim goes.
+    /// Gives the seat back: the keyboard focus goes where the session says, if that is still
+    /// shown (else to the topmost window), the pointer enters whatever is under it now, the
+    /// scrim goes.
     fn ui_end_session(&mut self) {
-        let target = self.ui.end();
+        let target = self.ui.end().target(|focus| self.ui_focus_shown(focus));
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.clock.now().as_millis();
         if let Some(keyboard) = self.seat.get_keyboard() {
@@ -1491,23 +1560,39 @@ impl Skarn {
         if !self.ui.is_modal() {
             return;
         }
-        let serial = SERIAL_COUNTER.next_serial();
-        if let Some(keyboard) = self.seat.get_keyboard() {
-            if !keyboard
+        let keyboard = self.seat.get_keyboard().is_some_and(|keyboard| {
+            !keyboard
                 .with_grab(|_, grab| grab.is::<UiKeyboardGrab>())
                 .unwrap_or(false)
-            {
-                warn!("another grab took the keyboard from the dialogs; taking it back");
-                keyboard.unset_grab(self);
-                keyboard.set_focus(self, None, serial);
-                keyboard.set_grab(self, UiKeyboardGrab::default(), serial);
-            }
+        });
+        if keyboard {
+            warn!("another grab took the keyboard from the dialogs; taking it back");
         }
-        let pointer = self.pointer.clone();
-        if !pointer.with_grab(|_, grab| grab.is::<UiPointerGrab>()).unwrap_or(false) {
+        let pointer = !self
+            .pointer
+            .with_grab(|_, grab| grab.is::<UiPointerGrab>())
+            .unwrap_or(false);
+        if pointer {
             warn!("another grab took the pointer from the dialogs; taking it back");
-            let grab = UiPointerGrab::new(pointer.current_location());
-            pointer.set_grab(self, grab, serial, Focus::Clear);
+        }
+        self.ui_take_seat(keyboard, pointer);
+    }
+
+    /// Grabs the keyboard and the pointer, as asked, for the dialogs: the clients are sent the
+    /// leaves under one serial, and the grabs hold another, which no client is sent, so that no
+    /// client can start a drag with it ([`grab::take_pointer`]). A drag in progress is
+    /// cancelled.
+    fn ui_take_seat(&mut self, keyboard: bool, pointer: bool) {
+        let leave = SERIAL_COUNTER.next_serial();
+        let serial = SERIAL_COUNTER.next_serial();
+        if let Some(keyboard) = self.seat.get_keyboard().filter(|_| keyboard) {
+            grab::take_keyboard(self, &keyboard, UiKeyboardGrab::default(), leave, serial);
+        }
+        if pointer {
+            let handle = self.pointer.clone();
+            let location = handle.current_location();
+            let time = self.clock.now().as_millis();
+            grab::take_pointer(self, &handle, || UiPointerGrab::new(location), leave, serial, time);
         }
     }
 
@@ -1568,7 +1653,7 @@ impl Skarn {
             .map(|active| active.entry.parent.clone());
         if let Some(parent) = lost {
             match self.ui_host(parent.as_ref()) {
-                Some(host) => self.ui.move_to(&host),
+                Some(host) => self.ui.move_to(&host, self.clock.now().into()),
                 None => self.ui.cancel_all(Cancel::Unavailable),
             }
         }
@@ -1630,5 +1715,7 @@ impl Skarn {
     }
 }
 
+#[cfg(test)]
+mod seat_tests;
 #[cfg(test)]
 mod tests;
