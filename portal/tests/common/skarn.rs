@@ -8,8 +8,9 @@
 //! the socket.
 //!
 //! Captures behave as Skarn's do. Every source has an image of its own (a gradient, see
-//! [`pattern`]) that the test paints on ([`Skarn::paint`]). A session's first frame is answered
-//! at once, later ones only once the source changed; a frame writes into the client's buffer
+//! [`pattern`]) that the test paints on ([`Skarn::paint`]), which a new session of it starts
+//! from. A session's first frame is answered at once and whole, later ones only once the source
+//! changed, whatever the client says its buffer lacks; a frame writes into the client's buffer
 //! only what the client said the buffer lacks and what changed since the previous frame, so a
 //! client that keeps its damage wrong ends up with wrong pixels. The test can also answer frames
 //! itself, fail them, stop sessions and resize sources.
@@ -27,6 +28,7 @@
 //! buffers, at their planes' offsets and strides; a real one cannot be written, and is left as
 //! it is.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
@@ -182,6 +184,8 @@ pub struct Skarn {
     /// Every capture session the portal created and has not destroyed.
     sessions: Vec<CaptureSession>,
     last_session: u64,
+    /// What the sources painted on show, by name: a new session of one starts from there.
+    images: HashMap<String, Vec<u32>>,
     /// Answer captures by themselves, as Skarn does: the first at once, later ones when the
     /// source changed. Off, only [`Skarn::deliver`] answers them.
     pub answer_captures: bool,
@@ -473,6 +477,7 @@ fn serve(setup: Setup, socket: UnixStream, log: Log, actions: channel::Channel<R
             managers: Vec::new(),
             sessions: Vec::new(),
             last_session: 0,
+            images: HashMap::new(),
             answer_captures: true,
             withhold_constraints: false,
             fail_imports: false,
@@ -602,6 +607,15 @@ pub fn pattern((width, height): (i32, i32)) -> Vec<u32> {
         }
     }
     image
+}
+
+/// Paints `rect` of `image`, a picture of `size`, in `color`.
+fn fill(image: &mut [u32], (width, height): (i32, i32), [x, y, rect_width, rect_height]: [i32; 4], color: u32) {
+    for row in y.max(0)..(y + rect_height).min(height) {
+        for column in x.max(0)..(x + rect_width).min(width) {
+            image[(row * width + column) as usize] = color;
+        }
+    }
 }
 
 /// What a `wl_buffer` is.
@@ -839,17 +853,15 @@ impl Skarn {
     }
 
     /// Paints `rect` of source `name` in `color` (`0xRRGGBB`). Its sessions' next frames report
-    /// the change, and a frame that waited for one is answered.
+    /// the change, and a frame that waited for one is answered; later sessions start with it.
     pub fn paint(&mut self, name: &str, rect: [i32; 4], color: u32) {
+        if let Some(size) = self.source_size(name) {
+            let image = self.images.entry(name.to_owned()).or_insert_with(|| pattern(size));
+            fill(image, size, rect, color);
+        }
         let answer = self.answer_captures;
         for session in self.sessions_of(name) {
-            let (width, height) = session.size;
-            let [x, y, rect_width, rect_height] = rect;
-            for row in y.max(0)..(y + rect_height).min(height) {
-                for column in x.max(0)..(x + rect_width).min(width) {
-                    session.image[(row * width + column) as usize] = color;
-                }
-            }
+            fill(&mut session.image, session.size, rect, color);
             session.damage.push(rect);
             if answer {
                 session.ready();
@@ -896,6 +908,7 @@ impl Skarn {
         for window in self.setup.windows.iter_mut().filter(|window| window.identifier == name) {
             window.size = (size.0 / window.scale, size.1 / window.scale);
         }
+        self.images.remove(name);
         for session in self.sessions_of(name) {
             session.size = size;
             session.image = pattern(size);
@@ -1054,15 +1067,22 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for Skarn {
                 let flag = if paint_cursors { " paint_cursors" } else { "" };
                 state.log(format!("create_session {name}{flag}"));
                 let size = state.source_size(&name);
+                let (width, height) = size.unwrap_or((1, 1));
+                let image = state
+                    .images
+                    .get(&name)
+                    .filter(|image| image.len() == (width * height) as usize)
+                    .cloned()
+                    .unwrap_or_else(|| pattern((width, height)));
                 let mut session = CaptureSession {
                     id,
                     resource,
                     source: name,
-                    size: size.unwrap_or((1, 1)),
+                    size: (width, height),
                     dmabuf: (state.setup.dmabuf_device, state.setup.dmabuf_formats.clone()),
                     stopped: false,
                     delivered: 0,
-                    image: pattern(size.unwrap_or((1, 1))),
+                    image,
                     damage: Vec::new(),
                     frame: None,
                 };

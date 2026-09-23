@@ -1,7 +1,7 @@
 //! The capture engine against a fake Skarn in the test process (`common/skarn.rs`): sessions on
 //! outputs and windows, constraints, the engine's own shm buffers and buffers its owner brings,
-//! per-buffer damage checked against the pixels the fake wrote, pacing, and every way a capture
-//! fails or ends. Then `debug capture` as a user runs it, on an output, a window and the
+//! per-buffer damage checked against the pixels the fake wrote, pacing, restarts, and every way
+//! a capture fails or ends. Then `debug capture` as a user runs it, on an output, a window and the
 //! workspace.
 //!
 //! The media side runs on the test's thread without a loop: each roundtrip sends what the
@@ -265,6 +265,44 @@ fn an_idle_source_sends_nothing_after_the_first_frame() {
     // One frame is waiting in Skarn, no more.
     assert_eq!(captures(&skarn).len(), 2);
     assert_eq!(engine(&mut media).next_wakeup(), None, "nothing to wake up for");
+}
+
+/// A restarted capture gets a frame of an idle source at once: the session goes, with the frame
+/// Skarn held, and a new one on the same source with the same options starts. Its constraints
+/// are the same, which is no news, and it captures at once into the buffer given up on, whose
+/// frame comes whole; the frames go on counting.
+#[test]
+fn a_restarted_capture_gets_a_frame_of_an_idle_source_at_once() {
+    let (skarn, mut media) = connect(setup());
+    let id = start_dp1(&mut media, UNPACED);
+    let first = next_frame(&mut media, id);
+    skarn.with(|skarn, _| skarn.paint("DP-1", [0, 0, 8, 8], 0xff0000));
+    let second = next_frame(&mut media, id);
+    engine(&mut media).release(id, first.slot, Instant::now());
+    media.roundtrip().unwrap();
+    assert_eq!(captures(&skarn)[2], "capture DP-1 into 64x32 Xrgb8888, damage 0,0 8x8");
+    assert!(events(&mut media, id).is_empty(), "idle: Skarn holds the frame");
+
+    engine(&mut media).restart(id, Instant::now());
+    media.roundtrip().unwrap();
+    assert!(events(&mut media, id).is_empty(), "the same constraints");
+    assert_eq!(skarn.count("ext_image_copy_capture_frame_v1.destroy"), 3);
+    assert_eq!(skarn.count("ext_image_copy_capture_session_v1.destroy DP-1"), 1);
+    assert_eq!(skarn.count("create_session DP-1"), 2);
+    let third = next_frame(&mut media, id);
+    assert_eq!(third.slot, first.slot);
+    assert_eq!(third.seq, 2);
+    assert_eq!(third.damage, [Rect::new(0, 0, 64, 32)]);
+    assert_eq!(pixels(&media, id, third.slot), image(&skarn, "DP-1"));
+    assert_eq!(captures(&skarn)[3], "capture DP-1 into 64x32 Xrgb8888, damage 0,0 8x8");
+
+    // It goes on as before: the other buffer, given back, lacks what that whole frame showed.
+    engine(&mut media).release(id, second.slot, Instant::now());
+    media.roundtrip().unwrap();
+    assert_eq!(
+        captures(&skarn)[4],
+        "capture DP-1 into 64x32 Xrgb8888, damage 0,0 64x32"
+    );
 }
 
 /// Frames are asked for no faster than `max_fps`: the next request waits for the interval,

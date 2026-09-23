@@ -17,6 +17,8 @@
 //! frame whenever it has a buffer that fits them, none is in flight and the [`Pacer`] allows it.
 //! Skarn holds a capture until its source changes (except the session's first), so an idle
 //! source produces no frames and costs nothing, and a changing one produces them at the pace.
+//! An owner that needs a frame of an idle source again [restarts](CaptureEngine::restart) the
+//! capture: a new session, whose first frame comes at once.
 //! Every buffer carries its own damage ([`buffers`]): all of it on its first use, then what
 //! changed since it was last written, which is what the frame request names.
 //!
@@ -177,6 +179,10 @@ pub struct Capture {
     id: CaptureId,
     /// The source and its session; `None` once the capture ended.
     objects: Option<(ExtImageCaptureSourceV1, ExtImageCopyCaptureSessionV1)>,
+    /// What made the session, to make another when it restarts.
+    manager: ExtImageCopyCaptureManagerV1,
+    /// The session's options: whether it paints the pointer.
+    options: Options,
     /// For the engine's own buffers.
     shm: Option<WlShm>,
     allocation: Allocation,
@@ -506,6 +512,28 @@ impl Capture {
         }
     }
 
+    /// Replaces the session with a new one on the same source with the same options, keeping
+    /// the buffers, and waits for its constraints. A frame in flight is given up on: its buffer
+    /// is free again, first in line, lacking what it lacked.
+    fn restart(&mut self, cx: &mut Cx) {
+        let Some((source, session)) = self.objects.take() else {
+            return;
+        };
+        if let Some(in_flight) = self.in_flight.take() {
+            in_flight.frame.destroy();
+            self.give_back(in_flight.slot, true);
+        }
+        session.destroy();
+        let session = self.manager.create_session(&source, self.options, cx.qh, self.id);
+        self.objects = Some((source, session));
+        // Equal constraints are no news to the owner: the buffers it brought still fit.
+        self.pending = ConstraintsBuilder::default();
+        self.wait = Some(Wait::Constraints(cx.now + CONSTRAINTS_TIMEOUT));
+        self.failures = 0;
+        self.retried = false;
+        tracing::debug!(capture = self.id, "capture session restarted");
+    }
+
     /// Ends the capture for `reason`: its objects go, its buffers stay until it is stopped.
     fn end(&mut self, reason: CaptureEnd, cx: &mut Cx) {
         match &reason {
@@ -588,6 +616,7 @@ impl CaptureEngine {
             Options::empty()
         };
         let session = manager.create_session(&source, flags, &self.qh, id);
+        let manager = manager.clone();
         tracing::debug!(
             capture = id,
             paint_cursors = options.paint_cursors,
@@ -599,6 +628,8 @@ impl CaptureEngine {
             Capture {
                 id,
                 objects: Some((source, session)),
+                manager,
+                options: flags,
                 shm,
                 allocation: options.buffers,
                 formats,
@@ -616,6 +647,18 @@ impl CaptureEngine {
             },
         );
         id
+    }
+
+    /// Starts capture `id` afresh, with a new session on the same source and the same options,
+    /// keeping its buffers; it goes on once the new session sent its constraints. Skarn draws a
+    /// session's first frame at once and whole, and later ones only once the source changed:
+    /// this gets a frame of an idle source into buffers that replaced those it had, whose
+    /// frame waiting for a change went with them.
+    pub fn restart(&mut self, id: CaptureId, now: Instant) {
+        self.act(id, now, |capture, cx| {
+            capture.restart(cx);
+            Ok(())
+        });
     }
 
     /// Stops capture `id` for good and drops it with its buffers, without an event; what it

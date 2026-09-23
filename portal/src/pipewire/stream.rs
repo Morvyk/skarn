@@ -29,6 +29,14 @@
 //! hands its buffers over in the cycle that produced them, and gets them back only once they
 //! were read. Older daemons ignore the property and have the lag.
 //!
+//! A reliable stream hands a queued buffer over only in a cycle that finds the consumer done
+//! with the one before, though, and gives nothing back while a buffer waits. A frame queued
+//! while a slow consumer still reads the previous one (OBS waiting for its graphics lock, a
+//! browser importing a large frame, any consumer slower than the frame interval) stays with the
+//! stream, and so would every later frame, since the capture gets no buffer to write them into:
+//! the cast [runs another cycle](Stream::retrigger) every frame interval until a buffer comes
+//! back, which shows that the consumer took what was queued.
+//!
 //! PipeWire's callbacks run inside its loop iteration and get only this stream's [`Shared`]
 //! state (03 §5.4): they record what happened as [`Change`]s, which the cast takes and acts on
 //! once the iteration returned, with the whole media state at hand. Inside a callback the
@@ -309,12 +317,19 @@ impl Stream {
             meta::write(spa_buffer, meta);
             self.stream.queue_raw_buffer(raw);
         }
+        self.retrigger();
+        true
+    }
+
+    /// Runs a graph cycle, which hands the consumer the frame queued first if it is done with
+    /// the one before. [`Stream::queue`] runs one; the cast runs another while a queued frame
+    /// was not taken (see the module documentation).
+    pub fn retrigger(&self) {
         // The cycle runs before this returns, and PipeWire's callbacks with it: the state is
         // not borrowed here.
         if let Err(err) = self.stream.trigger_process() {
             tracing::warn!("PipeWire refused to run the stream's cycle: {err}");
         }
-        true
     }
 }
 

@@ -4,8 +4,10 @@
 //! links to it and gets the capture's frames in memfd buffers, or in dma-bufs when it takes
 //! modifiers, with the header, damage and transform metadata; a resized source renegotiates;
 //! failed dma-bufs fall back to memfds; the source's end, StopCasts and the daemon's end take
-//! the cast down. Then `debug stream` as a user runs it, on an output, a window and the
-//! workspace.
+//! the cast down. A consumer that comes after another gets a frame of an idle source at once,
+//! one that pauses gets what changed meanwhile when it resumes, and one slower than the frame
+//! interval still gets the last image of a burst of changes. Then `debug stream` as a user runs
+//! it, on an output, a window and the workspace.
 //!
 //! Nothing reaches the desktop's compositor, PipeWire or GPU: the fake serves one end of a
 //! socket pair, the daemon's socket lives in a temporary directory, and dma-bufs are the
@@ -835,6 +837,134 @@ fn consumers_negotiate_modifiers_on_this_gpu() {
     assert_eq!(frame.data_type, sys::SPA_DATA_DmaBuf);
     assert!(frame.stride >= 48 * 4);
     assert!(count_prefixed(&run.skarn, "import 48x24 XR24 0x0 ") >= 2);
+}
+
+/*
+ * Consumers that come and go, pause, and fall behind
+ */
+
+/// The frames `consumer` sees within `wait`.
+fn frames_within(consumer: &Consumer, wait: Duration) -> Vec<common::pipewire::Received> {
+    let seen = consumer.seen_within(wait);
+    seen.into_iter()
+        .filter_map(|seen| match seen {
+            Seen::Frame(frame) => Some(frame),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A consumer that comes after another one left gets a frame at once, although the source is
+/// idle: Skarn draws a session's first frame at once but later ones only once its source
+/// changed, and the frame it held went with the old buffers, so the capture starts a new
+/// session. The frame is whole, shows what the source shows, and its sequence number goes on.
+/// The same for a consumer of dma-bufs after one of memfds and the other way round.
+#[test]
+fn a_new_consumer_of_an_idle_source_gets_a_frame_at_once() {
+    let Some(run) = Run::start(setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Hidden)
+        .unwrap();
+    let node = infos[0].node_id;
+    let consumer = Consumer::start(&run.pipewire, node, 1000);
+    assert_eq!(consumer.frame().pixels, pattern((64, 32)));
+    run.skarn.with(|skarn, _| skarn.paint("DP-1", [0, 0, 8, 8], 0xff0000));
+    assert_eq!(consumer.frame().seq, 1);
+    drop(consumer);
+
+    let dmabufs = Wants::dmabuf(1000, &[BLOCK_LINEAR, MOD_LINEAR], true);
+    for (round, wants) in [dmabufs, Wants::shm(1000)].into_iter().enumerate() {
+        let consumer = Consumer::start_with(&run.pipewire, node, wants);
+        let frame = consumer.frame();
+        assert_eq!(frame.seq, 2 + round as u64);
+        assert_eq!(frame.damage, [(0, 0, 64, 32)]);
+        assert_eq!(frame.pixels, image(&run.skarn, "DP-1"));
+        assert_ne!(frame.pixels, pattern((64, 32)), "the new session sees the change");
+        assert_eq!(run.skarn.count("create_session DP-1"), 2 + round);
+        assert_eq!(
+            run.skarn.count("ext_image_copy_capture_session_v1.destroy DP-1"),
+            1 + round
+        );
+        drop(consumer);
+    }
+}
+
+/// A consumer that pauses its stream, as OBS does with the sources of a scene it switches away
+/// from, pauses the portal's. What changes meanwhile is still captured and reaches the
+/// consumer as soon as it runs the stream again, with the damage of everything it missed.
+#[test]
+fn what_changed_while_paused_arrives_on_resume() {
+    let Some(run) = Run::start(setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Hidden)
+        .unwrap();
+    let consumer = Consumer::start(&run.pipewire, infos[0].node_id, 1000);
+    assert_eq!(consumer.frame().pixels, pattern((64, 32)));
+    // The first frame went, and the next one waits in Skarn for a change.
+    wait_count(&run.skarn, "capture DP-1 into 64x32 Xrgb8888, damage 0,0 64x32", 2);
+    consumer.set_active(false);
+    consumer.state("Paused");
+    // Time for the portal's stream to pause too.
+    std::thread::sleep(Duration::from_millis(300));
+
+    run.skarn.with(|skarn, _| skarn.paint("DP-1", [0, 0, 8, 8], 0xff0000));
+    run.skarn.with(|skarn, _| skarn.paint("DP-1", [60, 30, 4, 2], 0x00ff00));
+    // Both were captured, into the two buffers the capture held.
+    wait_count(&run.skarn, "capture DP-1 into 64x32 Xrgb8888, damage 0,0 64x32", 3);
+    assert!(frames_within(&consumer, Duration::from_millis(200)).is_empty());
+
+    consumer.set_active(true);
+    let frame = consumer.frame();
+    assert_eq!(frame.seq, 2, "the newest frame");
+    assert_eq!(frame.damage, [(0, 0, 8, 8), (60, 30, 4, 2)]);
+    assert_eq!(frame.pixels, image(&run.skarn, "DP-1"));
+    // And the stream goes on.
+    run.skarn.with(|skarn, _| skarn.paint("DP-1", [20, 10, 4, 4], 0x0000ff));
+    let frame = consumer.frame();
+    assert_eq!((frame.seq, &frame.damage[..]), (3, &[(20, 10, 4, 4)][..]));
+    assert_eq!(frame.pixels, image(&run.skarn, "DP-1"));
+}
+
+/// A consumer that takes longer over a frame than the stream's frame interval (OBS waiting for
+/// its graphics lock, a browser importing a large frame) gets the last image of a burst of
+/// changes, however many frames it skipped, and the frames of later changes too. A frame
+/// queued while the consumer still reads the one before waits in PipeWire for another cycle,
+/// which nothing but the portal starts.
+#[test]
+fn a_slow_consumer_gets_the_last_image_of_a_burst() {
+    let Some(run) = Run::start(setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Hidden)
+        .unwrap();
+    // DP-1 refreshes at 60 Hz: 17 ms a frame.
+    let consumer = Consumer::start_slow(&run.pipewire, infos[0].node_id, 1000, Duration::from_millis(30));
+    assert_eq!(consumer.frame().pixels, pattern((64, 32)));
+    for burst in 0..3 {
+        for step in 0..8 {
+            let rect = [burst * 16 + step, burst * 8, 4, 4];
+            run.skarn
+                .with(move |skarn, _| skarn.paint("DP-1", rect, 0x020202 * (step as u32 + 1)));
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let last = image(&run.skarn, "DP-1");
+        let deadline = Instant::now() + PATIENCE;
+        let mut newest = None;
+        while newest.as_ref() != Some(&last) {
+            assert!(
+                Instant::now() < deadline,
+                "burst {burst}: the consumer never got the last image"
+            );
+            if let Some(frame) = frames_within(&consumer, Duration::from_millis(100)).pop() {
+                newest = Some(frame.pixels);
+            }
+        }
+    }
 }
 
 /*
