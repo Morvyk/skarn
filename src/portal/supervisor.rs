@@ -494,6 +494,25 @@ impl Default for EnvFallback {
     }
 }
 
+/// The session environment ([`Skarn::session_env`]) of the Wayland socket `socket_name`:
+/// `WAYLAND_DISPLAY`, what every child gets (`child_env`, [`config::child_env`]: the desktop
+/// variables, the configured cursor, Chromium's extra flags, `DISPLAY` once XWayland is ready),
+/// and, when XWayland is disabled or gone for good (not `xwayland`), an empty `DISPLAY`, which
+/// unsets whatever an earlier session left there. While XWayland is starting or restarting
+/// `DISPLAY` is left out, keeping the exported value until the new one is known.
+pub fn session_env(
+    socket_name: &str,
+    child_env: Vec<(&'static str, String)>,
+    xwayland: bool,
+) -> Vec<(&'static str, String)> {
+    let mut env = vec![("WAYLAND_DISPLAY", socket_name.to_owned())];
+    env.extend(child_env);
+    if !xwayland {
+        env.push(("DISPLAY", String::new()));
+    }
+    env
+}
+
 // ---------------------------------------------------------------------------------------------
 // The startup gate
 // ---------------------------------------------------------------------------------------------
@@ -857,6 +876,26 @@ impl Supervisor {
     }
 }
 
+/// Applies the session-environment part of `general` to `supervisor`, with every config
+/// ([`Skarn::apply_config`]): Chromium's extra flags ([`config::export_chromium_flags`], made of
+/// `inherited_chromium_flags`), then `export_environment` ([`Supervisor::set_export`]). In that
+/// order, since switching the export on hands on the whole environment at once: the flags in it
+/// must already be those of `general`, not the `--qt-version=6` of the config before, taken back
+/// only afterwards. `session_env` is the environment as it is now, for `general`
+/// ([`Skarn::session_env`]); switched on, the export takes it in first, so that it is current.
+pub fn apply_env_config(
+    supervisor: &mut Supervisor,
+    general: &GeneralConfig,
+    session_env: &[(&'static str, String)],
+    inherited_chromium_flags: Option<&str>,
+) {
+    config::export_chromium_flags(supervisor, inherited_chromium_flags, general.chromium_prefer_qt6);
+    if general.export_environment {
+        supervisor.update_env(session_env.iter().map(|(name, value)| (*name, value.as_str())));
+    }
+    supervisor.set_export(general.export_environment);
+}
+
 /// Asks `process` to stop: SIGTERM now, SIGKILL after [`KILL_TIMEOUT`] if it is still there.
 fn terminate_portal(handle: &LoopHandle<'static, Skarn>, process: &mut PortalProcess) {
     if process.kill_timer.is_some() {
@@ -890,13 +929,16 @@ impl Skarn {
         }
     }
 
-    /// Applies `[general] export_environment` (see [`Supervisor::set_export`]).
-    pub fn set_environment_export(&mut self, export: bool) {
-        if export {
-            // Exported at once, so it has to be current.
-            self.refresh_portal_env();
-        }
-        self.portal.supervisor.set_export(export);
+    /// Applies `[general] chromium_prefer_qt6` and `export_environment` to the session
+    /// environment ([`apply_env_config`]).
+    pub fn apply_env_config(&mut self, general: &GeneralConfig) {
+        let env = self.session_env();
+        apply_env_config(
+            &mut self.portal.supervisor,
+            general,
+            &env,
+            config::inherited_chromium_flags(),
+        );
     }
 
     /// Applies `[general] portal`. Before [`Skarn::start_portal`] it is only recorded; after
@@ -929,19 +971,9 @@ impl Skarn {
         self.portal_disabled();
     }
 
-    /// The session environment as it is now: `WAYLAND_DISPLAY`, what every child gets
-    /// ([`Skarn::child_env`]: the desktop variables, the configured cursor, Chromium's extra
-    /// flags, `DISPLAY` once XWayland is ready), and an empty `DISPLAY` once XWayland is disabled
-    /// or gone for good, which unsets whatever an earlier session left there. While XWayland is
-    /// starting or restarting `DISPLAY` is left out, keeping the exported value until the new one
-    /// is known.
+    /// The session environment as it is now ([`session_env`]).
     pub fn session_env(&self) -> Vec<(&'static str, String)> {
-        let mut env = vec![("WAYLAND_DISPLAY", self.socket_name.clone())];
-        env.extend(self.child_env());
-        if self.xwayland.is_none() {
-            env.push(("DISPLAY", String::new()));
-        }
-        env
+        session_env(&self.socket_name, self.child_env(), self.xwayland.is_some())
     }
 
     /// Builds the exported environment afresh from [`Skarn::session_env`]: whenever the portal
@@ -1935,13 +1967,119 @@ mod tests {
         assert!(supervisor.session.get().systemd.is_empty());
     }
 
+    // --- Chromium's extra flags ---------------------------------------------------------------
+
+    /// The session environment of a Skarn on `wayland-1` with XWayland on `:1`, for `general`
+    /// and `inherited` as the `CHROME_EXTRA_FLAGS` it inherited ([`Skarn::session_env`]).
+    fn session_env_for(general: &GeneralConfig, inherited: Option<&str>) -> Vec<(&'static str, String)> {
+        session_env("wayland-1", config::child_env(general, None, inherited, Some(1)), true)
+    }
+
+    /// What Skarn's startup does to the session environment with `general` when the portal is
+    /// switched off: it applies the config ([`Skarn::apply_config`]), then finds the portal
+    /// disabled, builds the map afresh ([`Skarn::refresh_portal_env`]) and exports it itself.
+    fn start_without_portal(supervisor: &mut Supervisor, general: &GeneralConfig, inherited: Option<&str>) {
+        let env = session_env_for(general, inherited);
+        apply_env_config(supervisor, general, &env, inherited);
+        supervisor.update_env(env.iter().map(|(name, value)| (*name, value.as_str())));
+        supervisor.disable();
+    }
+
+    /// The `CHROME_EXTRA_FLAGS` of `env`.
+    fn chromium_flags_in(env: &[(&str, String)]) -> Vec<String> {
+        env.iter()
+            .filter(|(name, _)| *name == "CHROME_EXTRA_FLAGS")
+            .map(|(_, value)| value.clone())
+            .collect()
+    }
+
+    #[test]
+    fn the_session_environment_has_chromiums_flags_unless_switched_off() {
+        let on = GeneralConfig::default();
+        let off = GeneralConfig {
+            chromium_prefer_qt6: false,
+            ..GeneralConfig::default()
+        };
+        assert_eq!(chromium_flags_in(&session_env_for(&on, None)), ["--qt-version=6"]);
+        assert_eq!(
+            chromium_flags_in(&session_env_for(&on, Some("--foo"))),
+            ["--foo --qt-version=6"]
+        );
+        assert!(chromium_flags_in(&session_env_for(&off, None)).is_empty());
+        assert!(chromium_flags_in(&session_env_for(&off, Some("--foo"))).is_empty());
+        // Around what every child gets: WAYLAND_DISPLAY, and DISPLAY emptied once XWayland is
+        // gone, or left out while it starts.
+        let env = session_env("wayland-1", config::child_env(&on, None, None, None), false);
+        assert_eq!(env[0], ("WAYLAND_DISPLAY", "wayland-1".to_string()));
+        assert_eq!(env[1..env.len() - 1], config::child_env(&on, None, None, None));
+        assert_eq!(env.last(), Some(&("DISPLAY", String::new())));
+        let env = session_env("wayland-1", config::child_env(&on, None, None, None), true);
+        assert!(env.iter().all(|(name, _)| *name != "DISPLAY"));
+
+        // Exported with the rest.
+        let mut supervisor = Supervisor::new(&on);
+        start_without_portal(&mut supervisor, &on, None);
+        let exported = exports(&mut supervisor);
+        assert_eq!(exported.len(), 1);
+        assert!(exported[0].contains(&"CHROME_EXTRA_FLAGS=--qt-version=6".to_string()));
+        assert_eq!(supervisor.session.get().systemd["CHROME_EXTRA_FLAGS"], "--qt-version=6");
+        // Not at all when switched off.
+        let mut supervisor = Supervisor::new(&off);
+        start_without_portal(&mut supervisor, &off, None);
+        let exported = exports(&mut supervisor);
+        assert_eq!(exported.len(), 1);
+        assert!(exported[0]
+            .iter()
+            .all(|assignment| !assignment.starts_with("CHROME_EXTRA_FLAGS=")));
+    }
+
+    #[test]
+    fn a_reload_switching_chromiums_flags_off_and_the_export_on_hands_on_no_qt_version() {
+        let unexported = GeneralConfig {
+            export_environment: false,
+            ..GeneralConfig::default()
+        };
+        let reloaded = GeneralConfig {
+            chromium_prefer_qt6: false,
+            ..GeneralConfig::default()
+        };
+        for inherited in [None, Some("--foo")] {
+            let mut supervisor = Supervisor::new(&unexported);
+            let session = supervisor.session.clone();
+            session.get().systemd = map(&PLASMA);
+            start_without_portal(&mut supervisor, &unexported, inherited);
+            assert!(session.take_log().is_empty(), "nothing exported yet");
+            assert_eq!(
+                supervisor.env_value("CHROME_EXTRA_FLAGS"),
+                config::chromium_flags(inherited, true).as_deref()
+            );
+
+            // The whole environment goes out at once, with what Skarn inherited in place of its
+            // flags (none: the fallback can only set the variable empty), never with them.
+            apply_env_config(
+                &mut supervisor,
+                &reloaded,
+                &session_env_for(&reloaded, inherited),
+                inherited,
+            );
+            let log = session.take_log();
+            assert!(log.iter().all(|line| !line.contains("--qt-version")), "{log:?}");
+            let systemd = session.get().systemd.clone();
+            assert_eq!(systemd["CHROME_EXTRA_FLAGS"], inherited.unwrap_or_default(), "{log:?}");
+            assert_eq!(systemd["WAYLAND_DISPLAY"], "wayland-1");
+            assert_eq!(systemd["DISPLAY"], ":1");
+        }
+    }
+
     #[test]
     fn chromium_flags_skarn_exported_are_unset_again_when_it_exits() {
-        let startup = |supervisor: &mut Supervisor, general: &GeneralConfig| {
-            // What `Skarn::refresh_portal_env` builds, Skarn having inherited no flags.
-            let env = config::base_child_env(general, None, None);
-            supervisor.update_env(env.iter().map(|(name, value)| (*name, value.as_str())));
-            config::export_chromium_flags(supervisor, None, general.chromium_prefer_qt6);
+        let on = GeneralConfig::default();
+        let off = GeneralConfig {
+            chromium_prefer_qt6: false,
+            ..GeneralConfig::default()
+        };
+        let reload = |supervisor: &mut Supervisor, general: &GeneralConfig| {
+            apply_env_config(supervisor, general, &session_env_for(general, None), None);
         };
         let flags = |exports: Vec<Vec<String>>| -> Vec<String> {
             exports
@@ -1953,16 +2091,15 @@ mod tests {
 
         // The service manager has no CHROME_EXTRA_FLAGS: Skarn exports its own, here through the
         // fallback, which can only set a variable empty to unset it.
-        let mut supervisor = Supervisor::new(&GeneralConfig::default());
+        let mut supervisor = Supervisor::new(&on);
         let session = supervisor.session.clone();
         session.get().systemd = map(&PLASMA);
-        startup(&mut supervisor, &GeneralConfig::default());
-        supervisor.disable();
+        start_without_portal(&mut supervisor, &on, None);
         assert_eq!(flags(exports(&mut supervisor)), ["CHROME_EXTRA_FLAGS=--qt-version=6"]);
         // Switched off and on again by reloads.
-        config::export_chromium_flags(&mut supervisor, None, false);
-        config::export_chromium_flags(&mut supervisor, None, false);
-        config::export_chromium_flags(&mut supervisor, None, true);
+        reload(&mut supervisor, &off);
+        reload(&mut supervisor, &off);
+        reload(&mut supervisor, &on);
         assert_eq!(
             exports(&mut supervisor),
             [vec!["CHROME_EXTRA_FLAGS="], vec!["CHROME_EXTRA_FLAGS=--qt-version=6"]]
@@ -1975,22 +2112,16 @@ mod tests {
         // then the one it found, so its exit leaves the flags there too.
         let mut crashed = map(&PLASMA);
         crashed.insert("CHROME_EXTRA_FLAGS".into(), "--qt-version=6".into());
-        let mut supervisor = Supervisor::new(&GeneralConfig::default());
+        let mut supervisor = Supervisor::new(&on);
         supervisor.session.get().systemd = crashed.clone();
-        startup(&mut supervisor, &GeneralConfig::default());
-        supervisor.disable();
+        start_without_portal(&mut supervisor, &on, None);
         supervisor.restore_environment(false);
         assert_eq!(supervisor.session.get().systemd, crashed);
 
         // Switched off from the start, Skarn exports nothing for it and touches nobody's value.
-        let off = GeneralConfig {
-            chromium_prefer_qt6: false,
-            ..GeneralConfig::default()
-        };
         let mut supervisor = Supervisor::new(&off);
         supervisor.session.get().systemd = crashed.clone();
-        startup(&mut supervisor, &off);
-        supervisor.disable();
+        start_without_portal(&mut supervisor, &off, None);
         assert!(flags(exports(&mut supervisor)).is_empty());
         supervisor.restore_environment(false);
         assert_eq!(supervisor.session.get().systemd, crashed);

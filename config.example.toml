@@ -70,16 +70,25 @@ export_environment = true
 # start (a browser opening a link from another application). A browser that uses Qt (the
 # Qt appearance in its settings, or --ui-toolkit=qt) loads Qt 5 first everywhere but on
 # KDE Plasma 6, and on Wayland tells it to use Wayland, so without qt5-wayland installed
-# it aborts at startup. Qt 5 remains the fallback when Qt 6 cannot be loaded. Under
-# Plasma 6 this changes nothing: Chromium prefers Qt 6 there anyway.
+# it aborts at startup. Qt 5 is the fallback only when the Qt 6 shim or libraries cannot
+# be loaded: a Qt 6 without its Wayland plugin (Qt older than 6.10 without qt6-wayland)
+# aborts the browser the same way, so install qt6-wayland then or set this to false.
+# Under Plasma 6 this changes nothing: Chromium prefers Qt 6 there anyway.
 #
 # Only browsers that read CHROME_EXTRA_FLAGS are affected: Chrome, Chromium and Helium
 # do, Electron applications do not, and other Qt applications never are. A --qt-version
-# already in the CHROME_EXTRA_FLAGS Skarn inherited is kept; one given on a browser's
-# command line is overridden, since Chromium reads the variable after the command line.
-# false (also on reload) gives CHROME_EXTRA_FLAGS back what Skarn inherited, or unsets it;
-# install qt5-wayland then, or put --qt-version=6 in a browser's flags file (Helium's
-# launcher reads ~/.config/helium-browser-flags.conf).
+# of 5 or 6 already in the CHROME_EXTRA_FLAGS Skarn inherited is kept; Chromium ignores
+# any other value (none, "--qt-version 6" with a blank, 7), so Skarn's switch goes after
+# it and wins. One given on a browser's command line is overridden, since Chromium reads
+# the variable after the command line. false (also on reload) gives CHROME_EXTRA_FLAGS
+# back what Skarn inherited, or unsets it; install qt5-wayland then, or put
+# --qt-version=6 in a browser's flags file (Helium's launcher reads
+# ~/.config/helium-browser-flags.conf).
+#
+# Switching this by reload only reaches what starts afterwards: services already running
+# keep the value they started with until they restart, xdg-desktop-portal in particular,
+# which starts the browser for links opened from other applications. Run
+# `systemctl --user restart xdg-desktop-portal` after the reload.
 #
 # After a crash Skarn's value stays in the systemd user environment, and later runs of
 # Skarn leave it as they found it, until the user manager stops (once you have logged out

@@ -807,7 +807,9 @@ pub fn cursor_env(general: &GeneralConfig) -> Vec<(&'static str, String)> {
 pub const CHROMIUM_FLAGS_ENV: &str = "CHROME_EXTRA_FLAGS";
 
 /// The switch [`chromium_flags`] adds: Chromium tries its Qt 6 shim first, and Qt 5 only when
-/// `libqt6_shim.so` or Qt 6 itself cannot be loaded.
+/// `libqt6_shim.so` or the Qt 6 libraries cannot be loaded. There is no falling back once Qt 6
+/// has started: without its Wayland platform plugin (Qt before 6.10 without qt6-wayland) it
+/// aborts the browser just as Qt 5 does without qt5-wayland.
 pub const PREFER_QT6: &str = "--qt-version=6";
 
 /// `CHROME_EXTRA_FLAGS` for Skarn's children under `[general] chromium_prefer_qt6` (`enabled`),
@@ -817,37 +819,43 @@ pub const PREFER_QT6: &str = "--qt-version=6";
 /// A Chromium that uses Qt (a profile with the Qt appearance, `--ui-toolkit=qt`) picks its Qt 6
 /// shim first only when told so by `--qt-version=6` or when it finds itself on KDE Plasma 6.
 /// Everywhere else it loads Qt 5 and passes it `-platform wayland`, which overrides
-/// `QT_QPA_PLATFORM`, so without qt5-wayland Qt aborts the browser. The switch is appended to
-/// what Skarn inherited, one blank apart and without blanks around the whole. A `--qt-version`
-/// switch already there (whatever its value) is the user's choice and the value stays as it
-/// is. Where an appended switch would not be one to Chromium, after a `--` that ends the
-/// switches or inside a quote left open, it goes in front instead.
+/// `QT_QPA_PLATFORM`, so without qt5-wayland Qt aborts the browser.
+///
+/// A `--qt-version` already there that Chromium acts on, 5 or 6 ([`chromium_takes_qt_version`]),
+/// is the user's choice, and the value stays as it is. Chromium ignores any other, logging an
+/// error, and chooses as if there were none (`--qt-version` without a value, `--qt-version 6`
+/// with a blank instead of `=`, `--qt-version=7`), so the switch is added as usual: of switches
+/// with the same name the last one wins, which is also why only the last `--qt-version` counts.
+///
+/// The switch is appended to what Skarn inherited, one blank apart and without blanks around
+/// the whole. Where an appended switch would not be one to Chromium it goes elsewhere: in front
+/// of a `--`, after which Chromium reads no switch (the rest are URLs to open), and after a quote
+/// left open, which would take it in, once that quote is closed. Chromium trims the quotes off
+/// either end of an argument, so the closing quote changes nothing else.
 pub fn chromium_flags(inherited: Option<&str>, enabled: bool) -> Option<String> {
     if !enabled {
         return None;
     }
     let inherited = inherited.unwrap_or_default();
-    let (args, open_quote) = chromium_args(inherited);
-    let end = args.iter().position(|arg| *arg == "--");
-    if args[..end.unwrap_or(args.len())]
+    let (args, closing) = chromium_args(inherited);
+    let end = args.iter().position(|(_, arg)| *arg == "--");
+    let chosen = args[..end.unwrap_or(args.len())]
         .iter()
-        .any(|arg| chromium_switch(arg) == Some("qt-version"))
-    {
+        .rev()
+        .find_map(|(_, arg)| chromium_switch(arg).filter(|(name, _)| *name == "qt-version"));
+    if chosen.is_some_and(|(_, value)| chromium_takes_qt_version(value)) {
         return Some(inherited.to_owned());
     }
-    // The blanks at the end of a quote left open are part of its argument.
-    let flags = if open_quote {
-        inherited.trim_start_matches(is_chromium_blank)
-    } else {
-        inherited.trim_matches(is_chromium_blank)
-    };
-    Some(if flags.is_empty() {
-        PREFER_QT6.to_owned()
-    } else if open_quote || end.is_some() {
-        format!("{PREFER_QT6} {flags}")
-    } else {
-        format!("{flags} {PREFER_QT6}")
-    })
+    let flags = format!("{inherited}{closing}");
+    let (switches, rest) = flags.split_at(end.map_or(flags.len(), |end| args[end].0));
+    // With every quote closed, the blanks at either end belong to no argument.
+    let parts = [
+        switches.trim_matches(is_chromium_blank),
+        PREFER_QT6,
+        rest.trim_end_matches(is_chromium_blank),
+    ];
+    let parts: Vec<&str> = parts.into_iter().filter(|part| !part.is_empty()).collect();
+    Some(parts.join(" "))
 }
 
 /// Chromium's ASCII blanks (`kWhitespaceASCII`), which separate the arguments of
@@ -857,11 +865,12 @@ fn is_chromium_blank(c: char) -> bool {
 }
 
 /// The arguments Chromium makes of `CHROME_EXTRA_FLAGS` (`AppendExtraArgsFromEnvVar`, with
-/// `base::StringTokenizer`), and whether the value ends inside a quote left open. Arguments are
-/// split at blanks, except inside `"` or `'` quotes, where a backslash keeps the next character
-/// from closing the quote. The quotes stay in the argument: only those at either end of it are
-/// trimmed, and then its blanks.
-fn chromium_args(flags: &str) -> (Vec<&str>, bool) {
+/// `base::StringTokenizer`), each with where its token starts in `flags`, and what closes a
+/// quote left open at the end (`""` when none is): its quote character, after one more when a
+/// backslash has just escaped the next character. Arguments are split at blanks, except inside
+/// `"` or `'` quotes, where a backslash keeps the next character from closing the quote. The
+/// quotes stay in the argument: only those at either end of it are trimmed, and then its blanks.
+fn chromium_args(flags: &str) -> (Vec<(usize, &str)>, &'static str) {
     let mut args = Vec::new();
     let mut start = None;
     let mut quote = None;
@@ -876,7 +885,7 @@ fn chromium_args(flags: &str) -> (Vec<&str>, bool) {
                 quote = None;
             }
         } else if is_chromium_blank(c) {
-            args.extend(start.take().map(|start| &flags[start..index]));
+            args.extend(start.take().map(|start| (start, &flags[start..index])));
         } else {
             start.get_or_insert(index);
             if c == '"' || c == '\'' {
@@ -884,23 +893,38 @@ fn chromium_args(flags: &str) -> (Vec<&str>, bool) {
             }
         }
     }
-    args.extend(start.map(|start| &flags[start..]));
+    args.extend(start.map(|start| (start, &flags[start..])));
     let args = args
         .into_iter()
-        .map(|arg| arg.trim_matches(['"', '\'']).trim_matches(is_chromium_blank))
+        .map(|(start, arg)| (start, arg.trim_matches(['"', '\'']).trim_matches(is_chromium_blank)))
         .collect();
-    (args, quote.is_some())
+    let closing = match (quote, escaped) {
+        (None, _) => "",
+        (Some('"'), false) => "\"",
+        (Some('"'), true) => "\"\"",
+        (Some(_), false) => "'",
+        (Some(_), true) => "''",
+    };
+    (args, closing)
 }
 
-/// The name of the switch `arg` is to Chromium's command line (`base/command_line.cc`), which
-/// is case-sensitive on Linux: what follows `--` or `-`, up to an `=`. `None` when `arg` is no
-/// switch.
-fn chromium_switch(arg: &str) -> Option<&str> {
+/// The name and the value (`""` when it has none) of the switch `arg` is to Chromium's command
+/// line (`base/command_line.cc`), which is case-sensitive on Linux: what follows `--` or `-` up
+/// to an `=`, and what follows that. `None` when `arg` is no switch.
+fn chromium_switch(arg: &str) -> Option<(&str, &str)> {
     let switch = arg
         .strip_prefix("--")
         .or_else(|| arg.strip_prefix('-'))
         .filter(|switch| !switch.is_empty())?;
-    Some(switch.split_once('=').map_or(switch, |(name, _)| name))
+    Some(switch.split_once('=').unwrap_or((switch, "")))
+}
+
+/// Whether Chromium acts on `value` as the value of `--qt-version` (`PreferQt6` in
+/// `ui/qt/qt_ui.cc`): it reads it with `base::StringToUint` and takes 5 and 6. That reads
+/// decimal digits after an optional `+`, leading zeros too (`06` is 6), and nothing else: no
+/// blank, no `-`, nothing past `u32::MAX`. Rust's parser for `u32` takes exactly the same.
+fn chromium_takes_qt_version(value: &str) -> bool {
+    matches!(value.parse::<u32>(), Ok(5 | 6))
 }
 
 /// `CHROME_EXTRA_FLAGS` as Skarn inherited it, read once. [`chromium_flags`] adds to it, and
@@ -914,18 +938,24 @@ pub fn inherited_chromium_flags() -> Option<&'static str> {
         .as_deref()
 }
 
-/// What every child gets apart from `DISPLAY` ([`Skarn::child_env`]), for `general` and the
-/// values Skarn inherited: the desktop variables ([`desktop_env`]), the configured cursor
-/// ([`cursor_env`]) and `CHROME_EXTRA_FLAGS` when [`chromium_flags`] makes one.
-pub fn base_child_env(
+/// The environment every child gets ([`Skarn::child_env`]: spawned programs, the portal, and
+/// through the portal the session environment), for `general`, the values Skarn inherited and
+/// the display XWayland serves once it is up: the desktop variables ([`desktop_env`]), the
+/// configured cursor ([`cursor_env`]), `CHROME_EXTRA_FLAGS` when [`chromium_flags`] makes one,
+/// and `DISPLAY`.
+pub fn child_env(
     general: &GeneralConfig,
     inherited_desktop: Option<&str>,
     inherited_chromium_flags: Option<&str>,
+    xwayland_display: Option<u32>,
 ) -> Vec<(&'static str, String)> {
     let mut env = desktop_env(inherited_desktop).to_vec();
     env.extend(cursor_env(general));
     if let Some(flags) = chromium_flags(inherited_chromium_flags, general.chromium_prefer_qt6) {
         env.push((CHROMIUM_FLAGS_ENV, flags));
+    }
+    if let Some(display) = xwayland_display {
+        env.push(("DISPLAY", format!(":{display}")));
     }
     env
 }
@@ -935,7 +965,8 @@ pub fn base_child_env(
 /// `inherited` again (`""`, which unsets the variable, when Skarn inherited none), so that no
 /// `--qt-version=6` of Skarn's stays behind. Switched off, a variable not in the exported
 /// environment of this run is left alone: whatever the shared environment holds for it is not
-/// Skarn's. Called with every config applied; an unchanged value is no change.
+/// Skarn's. Called with every config applied, before the export is switched on
+/// ([`crate::portal::supervisor::apply_env_config`]); an unchanged value is no change.
 ///
 /// Programs Skarn spawns need nothing of this: each gets [`Skarn::child_env`] as it is when it
 /// starts.
@@ -998,20 +1029,18 @@ impl Skarn {
         }
     }
 
-    /// The environment given to spawned clients and the portal: the desktop variables, the
-    /// cursor theme and size, `CHROME_EXTRA_FLAGS` ([`base_child_env`]), plus `DISPLAY` when
-    /// XWayland is running.
+    /// The environment given to spawned clients and the portal ([`child_env`]): the desktop
+    /// variables, the cursor theme and size, `CHROME_EXTRA_FLAGS`, plus `DISPLAY` when XWayland
+    /// is running.
     pub fn child_env(&self) -> Vec<(&'static str, String)> {
         let inherited_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
-        let mut env = base_child_env(
+        let display = self.xwayland.as_ref().and_then(|state| state.display);
+        child_env(
             &self.config.general,
             inherited_desktop.as_deref(),
             inherited_chromium_flags(),
-        );
-        if let Some(display) = self.xwayland.as_ref().and_then(|state| state.display) {
-            env.push(("DISPLAY", format!(":{display}")));
-        }
-        env
+            display,
+        )
     }
 
     /// Reaps exited children (called once per main-loop turn and before every spawn), the
@@ -1105,17 +1134,6 @@ impl Skarn {
                 .unwrap_or_default();
             self.portal.supervisor.set_env(name, &value);
         }
-    }
-
-    /// Applies `[general] chromium_prefer_qt6` to the session environment through the portal
-    /// supervisor ([`export_chromium_flags`]); spawned programs read it from
-    /// [`Skarn::child_env`].
-    pub fn apply_chromium_config(&mut self, general: &GeneralConfig) {
-        export_chromium_flags(
-            &mut self.portal.supervisor,
-            inherited_chromium_flags(),
-            general.chromium_prefer_qt6,
-        );
     }
 
     /// Reloads the config file and applies it (used by the file watcher and the
@@ -1254,20 +1272,49 @@ mod tests {
             Some("--a \t --b --qt-version=6")
         );
 
-        // A version the user chose, whatever it is, and however Chromium reads it.
+        // A version the user chose and Chromium acts on, however it reads it: the last one of
+        // them wins, and one after a `--` is no switch.
         for inherited in [
             "--qt-version=5",
             "--qt-version=6",
-            "--qt-version",
-            "--qt-version=",
+            "--qt-version=06",
+            "--qt-version=+5",
+            "--qt-version=0000006",
             "--foo --qt-version=5 --bar",
             "-qt-version=5",
             "'--qt-version=5'",
             "\"--qt-version=5\"",
             " \" --qt-version=5\" ",
             "--foo\t--qt-version=5\n",
+            "--qt-version=7 --qt-version=5",
+            "--qt-version=6 -- --qt-version=7",
+            "--qt-version=6'",
         ] {
             assert_eq!(flags(Some(inherited)).as_deref(), Some(inherited), "{inherited:?}");
+        }
+
+        // A version Chromium ignores, logging an error, is no choice: the switch is added after
+        // it and wins. A blank instead of `=` leaves the switch without a value.
+        for inherited in [
+            "--qt-version",
+            "--qt-version=",
+            "--qt-version 6",
+            "--qt-version=7",
+            "--qt-version=4",
+            "--qt-version=0",
+            "--qt-version=abc",
+            "--qt-version=6.0",
+            "--qt-version=-6",
+            "--qt-version=0x6",
+            "\"--qt-version= 6\"",
+            "--qt-version=4294967302",
+            "--qt-version=5 --qt-version=7",
+        ] {
+            assert_eq!(
+                flags(Some(inherited)),
+                Some(format!("{inherited} --qt-version=6")),
+                "{inherited:?}"
+            );
         }
 
         // Only an argument that is that switch counts: not a longer name, another case (the
@@ -1289,16 +1336,45 @@ mod tests {
                 "{inherited:?}"
             );
         }
-        // After `--` Chromium reads no switch (the rest are URLs to open), and inside a quote
-        // left open the switch would be part of the quoted argument: it goes in front there.
+
+        // After `--` Chromium reads no switch (the rest are URLs to open): the switch goes in
+        // front of it, and so after any other before it.
         assert_eq!(
             flags(Some("-- --qt-version=5")).as_deref(),
             Some("--qt-version=6 -- --qt-version=5")
         );
+        assert_eq!(flags(Some("  --a\t-- b  ")).as_deref(), Some("--a --qt-version=6 -- b"));
         assert_eq!(
-            flags(Some(" --user-agent=\"a b ")).as_deref(),
-            Some("--qt-version=6 --user-agent=\"a b ")
+            flags(Some("--qt-version=7 -- --qt-version=5")).as_deref(),
+            Some("--qt-version=7 --qt-version=6 -- --qt-version=5")
         );
+        // A quote left open would take the switch in: it is closed first, with one more quote
+        // after a backslash, which escapes the next character. To Chromium the arguments are
+        // the same but for the switch.
+        let args = |flags: &str| {
+            let (args, closing) = chromium_args(flags);
+            let args: Vec<String> = args.into_iter().map(|(_, arg)| arg.to_owned()).collect();
+            (args, closing)
+        };
+        for (inherited, expected) in [
+            (" --user-agent=\"a b ", "--user-agent=\"a b \" --qt-version=6"),
+            ("--a 'b c", "--a 'b c' --qt-version=6"),
+            ("--user-agent='a\\", "--user-agent='a\\'' --qt-version=6"),
+            ("--user-agent=\"a ' ", "--user-agent=\"a ' \" --qt-version=6"),
+            ("--qt-version=\"7", "--qt-version=\"7\" --qt-version=6"),
+            ("-- \"a", "--qt-version=6 -- \"a\""),
+        ] {
+            let flags = flags(Some(inherited)).unwrap();
+            assert_eq!(flags, expected, "{inherited:?}");
+            let (before, _) = args(inherited);
+            let (after, closing) = args(&flags);
+            assert_eq!(closing, "", "{flags:?} leaves no quote open");
+            let before_end = before.iter().position(|arg| arg == "--").unwrap_or(before.len());
+            let after_end = after.iter().position(|arg| arg == "--").unwrap_or(after.len());
+            assert_eq!(after[..after_end].last().map(String::as_str), Some("--qt-version=6"));
+            assert_eq!(after[..after_end - 1], before[..before_end], "{inherited:?}");
+            assert_eq!(after[after_end..], before[before_end..], "{inherited:?}");
+        }
 
         // Switched off, children inherit Skarn's value untouched.
         assert_eq!(chromium_flags(None, false), None);
@@ -1308,21 +1384,45 @@ mod tests {
 
     #[test]
     fn chromium_arguments_are_split_as_chromium_splits_them() {
-        assert_eq!(chromium_args(""), (vec![], false));
-        assert_eq!(chromium_args(" --a  --b=c\t"), (vec!["--a", "--b=c"], false));
-        assert_eq!(chromium_args("--a=\"b c\" 'd e'"), (vec!["--a=\"b c", "d e"], false));
+        assert_eq!(chromium_args(""), (vec![], ""));
+        assert_eq!(chromium_args(" --a  --b=c\t"), (vec![(1, "--a"), (6, "--b=c")], ""));
+        assert_eq!(
+            chromium_args("--a=\"b c\" 'd e'"),
+            (vec![(0, "--a=\"b c"), (10, "d e")], "")
+        );
         assert_eq!(
             chromium_args("--a=\"b \\\" c\" d"),
-            (vec!["--a=\"b \\\" c", "d"], false)
+            (vec![(0, "--a=\"b \\\" c"), (13, "d")], "")
         );
-        assert_eq!(chromium_args("--a='b\"c' d"), (vec!["--a='b\"c", "d"], false));
-        assert_eq!(chromium_args("--a=\"b c"), (vec!["--a=\"b c"], true));
-        assert_eq!(chromium_switch("--qt-version=6"), Some("qt-version"));
-        assert_eq!(chromium_switch("-qt-version"), Some("qt-version"));
-        assert_eq!(chromium_switch("--a=b=c"), Some("a"));
+        assert_eq!(chromium_args("--a='b\"c' d"), (vec![(0, "--a='b\"c"), (10, "d")], ""));
+        // A quote left open, and what closes it.
+        assert_eq!(chromium_args("--a=\"b c"), (vec![(0, "--a=\"b c")], "\""));
+        assert_eq!(chromium_args("x 'a"), (vec![(0, "x"), (2, "a")], "'"));
+        assert_eq!(chromium_args("--a='b \\"), (vec![(0, "--a='b \\")], "''"));
+        assert_eq!(chromium_args("\"a\\"), (vec![(0, "a\\")], "\"\""));
+        assert_eq!(chromium_args("\"a\\\\"), (vec![(0, "a\\\\")], "\""));
+
+        assert_eq!(chromium_switch("--qt-version=6"), Some(("qt-version", "6")));
+        assert_eq!(chromium_switch("-qt-version"), Some(("qt-version", "")));
+        assert_eq!(chromium_switch("--qt-version="), Some(("qt-version", "")));
+        assert_eq!(chromium_switch("--a=b=c"), Some(("a", "b=c")));
         assert_eq!(chromium_switch("--"), None);
         assert_eq!(chromium_switch("-"), None);
         assert_eq!(chromium_switch("https://example.org"), None);
+
+        // `base::StringToUint`, then 5 or 6.
+        for value in ["5", "6", "06", "+6", "0000000005"] {
+            assert!(chromium_takes_qt_version(value), "{value:?}");
+        }
+        for value in [
+            "", "0", "4", "7", "56", "-6", "-0", "+", "++6", "+-6", " 6", "6 ", "6.0", "0x6", "6a", "\u{666}",
+        ] {
+            assert!(!chromium_takes_qt_version(value), "{value:?}");
+        }
+        // Past `u32::MAX`, rather than wrapped round to 5 or 6.
+        for value in [(1u64 << 32) + 5, (1u64 << 32) + 6] {
+            assert!(!chromium_takes_qt_version(&value.to_string()), "{value}");
+        }
     }
 
     #[test]
@@ -1348,7 +1448,7 @@ mod tests {
                 .map(|(_, value)| value.clone())
                 .collect::<Vec<_>>()
         };
-        let env = base_child_env(&on, Some("GNOME"), None);
+        let env = child_env(&on, Some("GNOME"), None, None);
         assert_eq!(flags(&env), ["--qt-version=6"]);
         assert_eq!(
             &env[..3],
@@ -1356,23 +1456,28 @@ mod tests {
             "the desktop variables come first"
         );
         assert_eq!(
-            flags(&base_child_env(&on, None, Some("--foo"))),
+            flags(&child_env(&on, None, Some("--foo"), Some(1))),
             ["--foo --qt-version=6"]
         );
         // Switched off, the variable is not set at all: children inherit Skarn's.
-        assert!(flags(&base_child_env(&off, None, None)).is_empty());
-        assert!(flags(&base_child_env(&off, None, Some("--foo"))).is_empty());
-        // Next to the cursor, which it leaves alone.
+        assert!(flags(&child_env(&off, None, None, None)).is_empty());
+        assert!(flags(&child_env(&off, None, Some("--foo"), Some(1))).is_empty());
+        // Next to the cursor, which it leaves alone, and before `DISPLAY` once XWayland is up.
         let cursor = GeneralConfig {
             cursor_size: Some(32),
             ..GeneralConfig::default()
         };
         assert_eq!(
-            base_child_env(&cursor, None, None)[3..],
+            child_env(&cursor, None, None, Some(1))[3..],
             [
                 ("XCURSOR_SIZE", "32".to_string()),
-                ("CHROME_EXTRA_FLAGS", "--qt-version=6".to_string())
+                ("CHROME_EXTRA_FLAGS", "--qt-version=6".to_string()),
+                ("DISPLAY", ":1".to_string())
             ]
+        );
+        assert_eq!(
+            child_env(&off, None, None, Some(0))[3..],
+            [("DISPLAY", ":0".to_string())]
         );
     }
 
@@ -1388,7 +1493,7 @@ mod tests {
         let session = |general: &GeneralConfig, inherited: Option<&str>| {
             let mut supervisor = Supervisor::new(general);
             // What `Skarn::refresh_portal_env` builds at startup.
-            let env = base_child_env(general, None, inherited);
+            let env = child_env(general, None, inherited, None);
             supervisor.update_env(env.iter().map(|(name, value)| (*name, value.as_str())));
             supervisor.take_env();
             supervisor
