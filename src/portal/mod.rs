@@ -81,6 +81,8 @@ impl PortalState {
         Capability::empty()
             // Workspace sources capture every output (crate::capture::views).
             | Capability::WorkspaceSource
+            // Skarn draws the screencast picker (crate::ui::picker).
+            | Capability::Picker
     }
 
     /// A new output is up: every bound manager gets its identity.

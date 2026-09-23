@@ -224,6 +224,11 @@ pub fn switch_height(theme: &Theme, caption: bool) -> i32 {
     switch_line(theme) + if caption { theme.line(TextStyle::Caption) } else { 0 }
 }
 
+/// The width of a switch row whose label gets `label` pixels.
+pub fn switch_width(label: i32) -> i32 {
+    TRACK.0 + SWITCH_GAP + label.max(0)
+}
+
 /// A switch with `text` beside it (and `caption` under that): the whole row toggles it.
 pub fn switch(frame: &mut Frame, ctx: &Ctx<'_>, id: WidgetId, r: Rect, text: &str, caption: Option<&str>, on: bool) {
     let theme = ctx.theme;

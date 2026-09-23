@@ -377,6 +377,9 @@ pub struct FocusStop {
     pub rect: Rect,
     /// The scroll view the widget is in.
     pub scroll: Option<WidgetId>,
+    /// The group of widgets laid out in rows (a grid of tiles) the widget is in: Left and Right
+    /// walk the group in reading order ([`nav`]).
+    pub group: Option<WidgetId>,
 }
 
 /// A scroll view of a frame.
@@ -415,6 +418,8 @@ pub struct Frame {
     clip: Option<Rect>,
     /// The scroll view being laid out.
     scroll: Option<WidgetId>,
+    /// The group of widgets being laid out.
+    group: Option<WidgetId>,
 }
 
 impl Frame {
@@ -535,8 +540,21 @@ impl Frame {
 
     /// Makes widget `id` at `rect` focusable (the next stop in tab order).
     pub fn stop(&mut self, id: WidgetId, rect: Rect) {
-        let scroll = self.scroll;
-        self.stops.push(FocusStop { id, rect, scroll });
+        let (scroll, group) = (self.scroll, self.group);
+        self.stops.push(FocusStop {
+            id,
+            rect,
+            scroll,
+            group,
+        });
+    }
+
+    /// Runs `content` with every focus stop it adds in group `id`: widgets laid out in rows,
+    /// such as the tiles of one or more grids, which Left and Right walk in reading order.
+    pub(crate) fn grouped(&mut self, id: WidgetId, content: impl FnOnce(&mut Frame)) {
+        let saved = self.group.replace(id);
+        content(self);
+        self.group = saved;
     }
 
     /// Runs `content` with everything it adds cut to `viewport`, as scroll view `id`.

@@ -41,10 +41,19 @@ pub fn output_detail(name: &str, width: i32, height: i32, scale: f64) -> String 
     format!("{name} · {width}×{height} · {}%", (scale * 100.0).round() as i64)
 }
 
+/// A laptop's own screen, when its panel does not say what it is called.
+pub const BUILT_IN_DISPLAY: &str = "Built-in display";
+/// What the window section shows when windows may be shared but none is open.
+pub const NO_WINDOWS: &str = "No windows are open.";
+/// A window tile's title when neither the window nor its application has a name.
+pub const UNTITLED: &str = "Untitled window";
+
 /// The switch that puts the pointer into the shared picture.
 pub const SHOW_CURSOR: &str = "Show cursor";
 /// The switch that lets the application share the same thing again without asking.
 pub const REMEMBER: &str = "Remember this selection";
+/// The same switch when the application asks to remember only while it runs.
+pub const REMEMBER_WHILE_RUNNING: &str = "Remember while the app runs";
 /// The button that shares what is selected.
 pub const SHARE: &str = "Share";
 

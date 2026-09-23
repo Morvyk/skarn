@@ -9,9 +9,14 @@
 //!
 //! What is covered: who sees the manager (per role, with and without the development switch),
 //! what a bind gets and in which order, the identities of outputs that appear later, export
-//! batches, `ready` and the startup gate, every request of a feature Skarn does not have yet
-//! with its checks and errors, the workspace source, dialog clients and the sockets they come
-//! from, window sizes, and what becomes of a string that is too long.
+//! batches, `ready` and the startup gate, screencast pickers from their configuration to every
+//! answer and every reason to cancel, every request of a feature Skarn does not have yet with
+//! its checks and errors, the workspace source, dialog clients and the sockets they come from,
+//! window sizes, and what becomes of a string that is too long.
+//!
+//! The pickers are real ([`ScreencastPicker`]), shown by a real modal manager ([`Ui`]) without a
+//! seat, and operated with keys on a made-up clock, as the portal's `portal-probe` operates them
+//! on a running Skarn with a keyboard.
 
 use std::{
     collections::HashMap,
@@ -20,6 +25,7 @@ use std::{
         fd::{AsFd, OwnedFd},
         unix::net::{UnixDatagram, UnixStream},
     },
+    time::Duration,
 };
 
 use skarn_protocols::portal::v1::client::{
@@ -29,11 +35,18 @@ use skarn_protocols::portal::v1::client::{
     skarn_shortcut_v1::{self, SkarnShortcutV1},
     skarn_shortcuts_dialog_v1::{self, Mode, RowFlags, SkarnShortcutsDialogV1},
 };
+use skarn_protocols::portal::v1::server::skarn_screencast_picker_v1::{
+    PersistMode as ServerPersistMode, SourceType as ServerSourceType,
+};
 use smithay::{
-    output::{Output, PhysicalProperties, Subpixel},
+    input::keyboard::{Keycode, Keysym, ModifiersState},
+    output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
     reexports::{
         wayland_protocols::ext::image_capture_source::v1::server::ext_image_capture_source_v1::ExtImageCaptureSourceV1 as ServerSource,
-        wayland_server::{backend::ClientData, Client, Display},
+        wayland_server::{
+            backend::{ClientData, ObjectId},
+            Client, Display,
+        },
     },
     utils::{Logical, Size},
     wayland::security_context::SecurityContext,
@@ -55,6 +68,10 @@ use crate::{
     client::{test_client, ClientRole, ClientState, DialogId, ForeignClientData},
     config::GeneralConfig,
     state::Skarn,
+    ui::{
+        picker::{AppInfo, OutputEntry, PickerSpec, ScreencastPicker, WindowEntry, MAX_PRESELECTS},
+        Cancel, Modal, ModalOwner, Outcome, PickerOutcome, RepeatInfo, SourceKey, Ui, UiKey, MAX_MODALS,
+    },
 };
 
 const MANAGER: &str = "skarn_portal_manager_v1";
@@ -77,6 +94,29 @@ struct TestState {
     refreshes: usize,
     /// The startup commands the gate let through.
     started: Vec<String>,
+    /// The modal manager showing the pickers, on the first output.
+    ui: Ui,
+    /// The made-up time.
+    now: Duration,
+    /// The pickers shown, and how they were configured.
+    pickers: Vec<(ObjectId, PickerSpec)>,
+    /// The shown pickers destroyed before they were answered.
+    gone: Vec<ObjectId>,
+}
+
+impl TestState {
+    /// What `Skarn::ui_apply` does with the dialogs: the next one shown on the first output,
+    /// the answers sent.
+    fn apply_ui(&mut self) {
+        let host = self.outputs.first().cloned();
+        for (owner, outcome) in self.ui.apply_detached(host.as_ref(), self.now) {
+            match (owner, outcome) {
+                (ModalOwner::Picker(picker), Outcome::Picker(outcome)) => {
+                    protocol::answer_picker(&mut self.portal, &picker, outcome);
+                }
+            }
+        }
+    }
 }
 
 impl PortalHandler for TestState {
@@ -102,6 +142,40 @@ impl PortalHandler for TestState {
 
     fn portal_toplevel_size(&self, identifier: &str) -> Option<Size<i32, Logical>> {
         self.windows.get(identifier).copied()
+    }
+
+    /// What `Skarn::show_screencast_picker` and `Skarn::ui_open` do, with the model built from
+    /// the outputs and windows here (no parent: nothing resolves one).
+    fn portal_show_picker(&mut self, picker: ObjectId, spec: PickerSpec) {
+        self.pickers.push((picker.clone(), spec.clone()));
+        let outputs = self.outputs.iter().map(OutputEntry::of).collect();
+        let mut windows: Vec<WindowEntry> = self
+            .windows
+            .iter()
+            .map(|(identifier, size)| WindowEntry {
+                identifier: identifier.clone(),
+                title: format!("Window {identifier}"),
+                app: "Test".into(),
+                icon: Default::default(),
+                size: *size,
+            })
+            .collect();
+        windows.sort_by(|a, b| a.identifier.cmp(&b.identifier));
+        let mut dialog = ScreencastPicker::new(spec, AppInfo::default());
+        dialog.update(outputs, windows);
+        let owner = ModalOwner::Picker(picker);
+        if self.outputs.is_empty() {
+            self.ui.refuse(owner, Cancel::Unavailable);
+        } else {
+            self.ui.enqueue(Modal::new(dialog), owner, None);
+        }
+        self.apply_ui();
+    }
+
+    fn portal_picker_gone(&mut self, picker: ObjectId) {
+        self.gone.push(picker.clone());
+        self.ui.remove_owner(ModalOwner::Picker(picker));
+        self.apply_ui();
     }
 }
 crate::delegate_portal!(TestState);
@@ -133,6 +207,10 @@ impl Harness {
             ],
             refreshes: 0,
             started: Vec::new(),
+            ui: Ui::default(),
+            now: Duration::ZERO,
+            pickers: Vec::new(),
+            gone: Vec::new(),
         };
         Harness {
             display,
@@ -142,7 +220,7 @@ impl Harness {
     }
 
     /// An output named `name` with `identity` in its user data, as `connector_connected` stores
-    /// it; `None` stores none.
+    /// it; `None` stores none. It shows 1920 x 1080 pixels, right of the others.
     fn output(&mut self, name: &str, identity: Option<[&str; 3]>) -> Output {
         let physical = PhysicalProperties {
             size: (600, 340).into(),
@@ -151,6 +229,12 @@ impl Harness {
             model: "Test".into(),
         };
         let output = Output::new(name.into(), physical);
+        let mode = OutputMode {
+            size: (1920, 1080).into(),
+            refresh: 60_000,
+        };
+        let x = 1920 * self.state.outputs.len() as i32;
+        output.change_current_state(Some(mode), None, None, Some((x, 0).into()));
         if let Some([make, model, serial]) = identity {
             output.user_data().insert_if_missing(|| OutputIdentity {
                 make: make.into(),
@@ -177,6 +261,53 @@ impl Harness {
     fn dispatch(&mut self) {
         self.display.dispatch_clients(&mut self.state).unwrap();
         self.display.flush_clients().unwrap();
+    }
+
+    /// Presses `keysym` (with Ctrl when `ctrl`) in the visible picker at `at` milliseconds and
+    /// sends its answer, if that answered it.
+    fn key(&mut self, keysym: Keysym, ctrl: bool, at: u64) {
+        self.state.now = Duration::from_millis(at);
+        let key = UiKey {
+            keycode: Keycode::new(9),
+            modified: keysym,
+            raw_latin: Some(keysym),
+            mods: ModifiersState {
+                ctrl,
+                ..ModifiersState::default()
+            },
+        };
+        self.state.ui.key(&key, self.state.now, RepeatInfo::new(600, 0));
+        self.state.apply_ui();
+        self.display.flush_clients().unwrap();
+    }
+
+    /// Presses the keys `keysyms` one after the other at `at` milliseconds.
+    fn keys(&mut self, keysyms: &[Keysym], at: u64) {
+        for keysym in keysyms {
+            self.key(*keysym, false, at);
+        }
+    }
+
+    /// Lets the time pass to `at` milliseconds: the tick of the visible picker.
+    fn tick(&mut self, at: u64) {
+        self.state.now = Duration::from_millis(at);
+        self.state.ui.tick(self.state.now);
+        self.state.apply_ui();
+        self.display.flush_clients().unwrap();
+    }
+
+    /// The pickers the modal manager has, the visible one first, by the order they were shown.
+    fn modals(&self) -> Vec<usize> {
+        let index = |owner: &ModalOwner| {
+            let ModalOwner::Picker(id) = owner;
+            self.state.pickers.iter().position(|(picker, _)| picker == id)
+        };
+        self.state.ui.modals().filter_map(|(owner, _)| index(owner)).collect()
+    }
+
+    /// The compositor's object of the picker shown `index`th.
+    fn picker_id(&self, index: usize) -> ObjectId {
+        self.state.pickers[index].0.clone()
     }
 }
 
@@ -297,6 +428,17 @@ impl wayland_client::Dispatch<SkarnScreencastPickerV1, String> for Seen {
     ) {
         use skarn_screencast_picker_v1::Event;
         let event = match event {
+            Event::SelectedOutput { name } => format!("selected_output({name:?})"),
+            Event::SelectedToplevel {
+                identifier,
+                width,
+                height,
+            } => format!("selected_toplevel({identifier:?}, {width}, {height})"),
+            Event::SelectedWorkspace => "selected_workspace".into(),
+            Event::Done {
+                cursor_visible,
+                remember,
+            } => format!("done({cursor_visible}, {remember})"),
             Event::Cancelled { reason } => format!("cancelled({})", value(reason)),
             event => format!("{event:?}"),
         };
@@ -504,7 +646,7 @@ fn only_the_portal_sees_the_manager_and_regular_clients_with_the_switch() {
         // error).
         if allow_unprivileged {
             let (_manager, bind) = regular_peer.bind_manager(&mut harness, "m");
-            assert_eq!(bind.first().map(String::as_str), Some("m.capabilities(0x2)"));
+            assert_eq!(bind.first().map(String::as_str), Some("m.capabilities(0x3)"));
         }
 
         // A client that does not see the manager cannot bind it by its name either (global
@@ -543,7 +685,7 @@ fn a_bind_gets_capabilities_then_identities_then_the_environment() {
     let mut portal = harness.portal();
     let (_manager, bind) = portal.bind_manager(&mut harness, "m");
     let mut expected = vec![
-        "m.capabilities(0x2)".to_string(),
+        "m.capabilities(0x3)".to_string(),
         r#"m.output_identity("DP-1", "DEL", "DELL U2723QE", "7XK2F83")"#.into(),
         r#"m.output_identity("HDMI-A-1", "", "", "")"#.into(),
     ];
@@ -557,10 +699,11 @@ fn a_bind_gets_capabilities_then_identities_then_the_environment() {
     ));
     assert_eq!(bind, expected);
     assert_eq!(harness.state.refreshes, 1, "the environment was rebuilt for the bind");
+    use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::Capability;
     assert_eq!(
         harness.state.portal.capabilities(),
-        skarn_protocols::portal::v1::server::skarn_portal_manager_v1::Capability::WorkspaceSource,
-        "workspace sources capture; nothing else is implemented yet"
+        Capability::WorkspaceSource | Capability::Picker,
+        "workspace sources capture and Skarn draws the picker; nothing else is implemented yet"
     );
 }
 
@@ -613,7 +756,7 @@ fn environment_changes_reach_every_manager_as_batches() {
     // whole map.
     harness.state.env.push(("XCURSOR_SIZE", "32".into()));
     let (second, bind) = portal.bind_manager(&mut harness, "m2");
-    let mut expected = vec!["m2.capabilities(0x2)".to_string()];
+    let mut expected = vec!["m2.capabilities(0x3)".to_string()];
     expected.extend(batch("m1", &[("XCURSOR_SIZE", "32")]));
     expected.extend(batch(
         "m2",
@@ -664,42 +807,67 @@ fn ready_opens_the_startup_gate_and_a_second_one_is_an_error() {
 }
 
 /*
- * Requests of features Skarn does not have yet
+ * Screencast pickers
  */
 
 #[test]
-fn a_picker_is_checked_and_cancelled_as_unavailable() {
+fn a_picker_is_configured_until_it_is_shown() {
     let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
     let mut portal = harness.portal();
     let (manager, _) = portal.bind_manager(&mut harness, "m");
     let picker = manager.create_screencast_picker(&portal.qh, "p".into());
-    picker.set_app("org.mozilla.firefox".into(), String::new());
+    picker.set_app("org.mozilla.firefox".into(), "Firefox".into());
     picker.set_parent_window("x11:4600003".into());
     // An unknown bit next to known ones is ignored.
     picker.set_source_types(SourceType::Monitor | SourceType::Window | SourceType::from_bits_retain(0x10));
     picker.set_multiple(1);
     picker.set_cursor_visible(1);
     picker.set_persist(PersistMode::Persistent, 1);
-    picker.preselect_output("DP-1".into());
+    // Preselects beyond the sixteenth are ignored.
+    for index in 0..=MAX_PRESELECTS {
+        picker.preselect_output(format!("DP-{index}"));
+    }
     picker.preselect_toplevel(WINDOW.0.into());
-    picker.preselect_workspace();
+    portal.sync(&mut harness);
+    assert!(harness.state.pickers.is_empty(), "nothing is shown before show");
+
     picker.show();
     portal.sync(&mut harness);
-    assert_eq!(portal.take(), ["p.cancelled(Unavailable)"]);
+    assert!(portal.take().is_empty(), "the user has not chosen yet");
+    let expected = PickerSpec {
+        app_id: "org.mozilla.firefox".into(),
+        app_name: "Firefox".into(),
+        parent_window: "x11:4600003".into(),
+        types: ServerSourceType::Monitor | ServerSourceType::Window,
+        multiple: true,
+        cursor_visible: true,
+        persist: ServerPersistMode::Persistent,
+        remember: true,
+        preselect: (0..MAX_PRESELECTS)
+            .map(|index| SourceKey::Output(format!("DP-{index}")))
+            .collect(),
+    };
+    assert_eq!(harness.state.pickers[0].1, expected);
+    assert_eq!(harness.modals(), [0], "shown");
 
-    picker.destroy();
+    // Without setters: the protocol's defaults, waiting behind the first picker.
+    let second = manager.create_screencast_picker(&portal.qh, "q".into());
+    second.show();
     portal.sync(&mut harness);
-    assert!(harness.state.portal.pickers.is_empty(), "forgotten with the object");
+    assert_eq!(harness.state.pickers[1].1, PickerSpec::default());
+    assert_eq!(harness.modals(), [0, 1]);
 
-    // A picker's setters end with `show`.
-    let picker = manager.create_screencast_picker(&portal.qh, "p".into());
-    picker.show();
+    // A picker's setters end with `show`. The error ends the portal's connection, and its
+    // pickers go with their objects.
     picker.set_multiple(1);
     assert_error(portal.roundtrip(&mut harness), "skarn_screencast_picker_v1", 0);
     assert!(
         harness.state.portal.pickers.is_empty(),
         "the client's objects went with it"
     );
+    assert_eq!(harness.state.gone.len(), 2, "both pickers closed");
+    assert!(!harness.state.ui.is_modal());
 
     // Source types without a known one.
     for types in [SourceType::empty(), SourceType::from_bits_retain(0x18)] {
@@ -710,6 +878,245 @@ fn a_picker_is_checked_and_cancelled_as_unavailable() {
         assert_error(portal.roundtrip(&mut harness), "skarn_screencast_picker_v1", 1);
     }
 }
+
+#[test]
+fn a_picker_answers_the_sources_chosen_in_the_order_chosen() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    harness.output("HDMI-A-1", None);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let picker = manager.create_screencast_picker(&portal.qh, "p".into());
+    picker.set_source_types(SourceType::all());
+    picker.set_multiple(1);
+    picker.set_cursor_visible(1);
+    picker.set_persist(PersistMode::Transient, 1);
+    picker.show();
+    portal.sync(&mut harness);
+
+    // The tiles: DP-1 (with the focus), HDMI-A-1, All monitors, the window. The window first,
+    // then DP-1.
+    let keys = [
+        Keysym::Tab,
+        Keysym::Tab,
+        Keysym::Tab,
+        Keysym::space,
+        Keysym::Home,
+        Keysym::space,
+    ];
+    harness.keys(&keys, 100);
+    harness.key(Keysym::Return, true, 200);
+    portal.sync(&mut harness);
+    assert!(portal.take().is_empty(), "Share waits 500 ms after the picker appeared");
+
+    harness.tick(500);
+    harness.key(Keysym::Return, true, 500);
+    portal.sync(&mut harness);
+    assert_eq!(
+        portal.take(),
+        [
+            format!("p.selected_toplevel({:?}, {}, {})", WINDOW.0, WINDOW.1, WINDOW.2),
+            r#"p.selected_output("DP-1")"#.into(),
+            "p.done(1, 1)".into(),
+        ]
+    );
+    assert!(!harness.state.ui.is_modal(), "the picker closed");
+
+    // Answered, the object is inert: destroying it closes nothing.
+    picker.destroy();
+    portal.sync(&mut harness);
+    assert!(harness.state.gone.is_empty());
+    assert!(harness.state.portal.pickers.is_empty());
+}
+
+#[test]
+fn a_single_selection_takes_the_first_preselect_and_enter_shares_it() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    harness.output("HDMI-A-1", None);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let picker = manager.create_screencast_picker(&portal.qh, "p".into());
+    picker.set_source_types(SourceType::Monitor | SourceType::Window);
+    // Remember asked for, but nothing to remember.
+    picker.set_persist(PersistMode::None, 1);
+    // All monitors is not allowed; of the rest a single selection keeps the first.
+    picker.preselect_workspace();
+    picker.preselect_toplevel(WINDOW.0.into());
+    picker.preselect_output("HDMI-A-1".into());
+    picker.show();
+    portal.sync(&mut harness);
+
+    // The window's tile is selected and has the focus. Enter selects it again, and shares it
+    // once the guard is over.
+    harness.key(Keysym::Return, false, 100);
+    portal.sync(&mut harness);
+    assert!(portal.take().is_empty());
+    harness.tick(750);
+    harness.key(Keysym::Return, false, 750);
+    portal.sync(&mut harness);
+    assert_eq!(
+        portal.take(),
+        [
+            format!("p.selected_toplevel({:?}, {}, {})", WINDOW.0, WINDOW.1, WINDOW.2),
+            "p.done(0, 0)".into(),
+        ]
+    );
+}
+
+#[test]
+fn all_monitors_is_answered_as_the_workspace() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    harness.output("HDMI-A-1", None);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let picker = manager.create_screencast_picker(&portal.qh, "p".into());
+    picker.set_source_types(SourceType::Monitor | SourceType::Workspace);
+    picker.set_multiple(1);
+    // All monitors and a single monitor exclude each other: the first preselect wins.
+    picker.preselect_output("DP-1".into());
+    picker.preselect_workspace();
+    picker.show();
+    portal.sync(&mut harness);
+
+    // All monitors (the third tile) instead of DP-1, then Share, the last widget.
+    harness.keys(&[Keysym::Tab, Keysym::Tab, Keysym::space], 100);
+    harness.tick(500);
+    harness.keys(&[Keysym::End, Keysym::Return], 600);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["p.selected_workspace", "p.done(0, 0)"]);
+}
+
+#[test]
+fn a_picker_is_cancelled_for_every_reason() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let qh = portal.qh.clone();
+    let show = |label: &str| {
+        let picker = manager.create_screencast_picker(&qh, label.into());
+        picker.show();
+        picker
+    };
+
+    // Esc, and the Cancel button (the last widget while nothing is selected): dismissed.
+    let _p1 = show("p1");
+    portal.sync(&mut harness);
+    harness.key(Keysym::Escape, false, 100);
+    let _p2 = show("p2");
+    portal.sync(&mut harness);
+    harness.keys(&[Keysym::End, Keysym::Return], 200);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["p1.cancelled(Dismissed)", "p2.cancelled(Dismissed)"]);
+
+    // The window a picker was asked from closed, while it waited and while it was up (what
+    // `Skarn::ui_window_closed` does).
+    let _p3 = show("p3");
+    let _p4 = show("p4");
+    portal.sync(&mut harness);
+    assert_eq!(harness.modals(), [2, 3]);
+    let owner = ModalOwner::Picker(harness.picker_id(3));
+    harness.state.ui.cancel(owner, Cancel::ParentClosed);
+    harness.state.apply_ui();
+    let owner = ModalOwner::Picker(harness.picker_id(2));
+    harness.state.ui.cancel(owner, Cancel::ParentClosed);
+    harness.state.apply_ui();
+    portal.sync(&mut harness);
+    assert_eq!(
+        portal.take(),
+        ["p4.cancelled(ParentClosed)", "p3.cancelled(ParentClosed)"]
+    );
+    assert!(!harness.state.ui.is_modal());
+
+    // With eight pickers up or waiting, the ninth is unavailable at once.
+    let pickers: Vec<_> = (0..MAX_MODALS).map(|index| show(&format!("q{index}"))).collect();
+    let _ninth = show("q8");
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["q8.cancelled(Unavailable)"]);
+    for _ in 0..MAX_MODALS {
+        harness.key(Keysym::Escape, false, 300);
+    }
+    portal.sync(&mut harness);
+    let dismissed: Vec<String> = (0..MAX_MODALS)
+        .map(|index| format!("q{index}.cancelled(Dismissed)"))
+        .collect();
+    assert_eq!(portal.take(), dismissed);
+    drop(pickers);
+
+    // Nothing chosen is nothing to share (the picker never answers so, but the answer is not
+    // sent without a source), and a picker is answered once: its dialog closing later sends
+    // nothing more.
+    let _p5 = show("p5");
+    portal.sync(&mut harness);
+    let last = harness.picker_id(harness.state.pickers.len() - 1);
+    let nothing = PickerOutcome::Share {
+        sources: Vec::new(),
+        cursor_visible: true,
+        remember: false,
+    };
+    protocol::answer_picker(&mut harness.state.portal, &last, nothing);
+    harness.key(Keysym::Escape, false, 400);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["p5.cancelled(Unavailable)"]);
+
+    // Without an output there is nowhere to show a picker.
+    let mut harness = Harness::new(false);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let picker = manager.create_screencast_picker(&portal.qh, "p".into());
+    picker.show();
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["p.cancelled(Unavailable)"]);
+}
+
+#[test]
+fn a_destroyed_picker_closes_or_leaves_the_queue_unanswered() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let qh = portal.qh.clone();
+    let show = |label: &str| {
+        let picker = manager.create_screencast_picker(&qh, label.into());
+        picker.show();
+        picker
+    };
+    let p1 = show("p1");
+    let p2 = show("p2");
+    let p3 = show("p3");
+    portal.sync(&mut harness);
+    assert_eq!(harness.modals(), [0, 1, 2]);
+
+    // Waiting: it leaves the queue. Visible: the next one shows. Neither is answered.
+    p2.destroy();
+    portal.sync(&mut harness);
+    assert_eq!(harness.state.gone, [harness.picker_id(1)]);
+    assert_eq!(harness.modals(), [0, 2]);
+    p1.destroy();
+    portal.sync(&mut harness);
+    assert_eq!(harness.state.gone, [harness.picker_id(1), harness.picker_id(0)]);
+    assert_eq!(harness.modals(), [2]);
+    assert!(portal.take().is_empty());
+    harness.key(Keysym::Escape, false, 100);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["p3.cancelled(Dismissed)"]);
+
+    // Destroyed before it was shown, or after it was answered: nothing to close.
+    let p4 = manager.create_screencast_picker(&portal.qh, "p4".into());
+    p4.set_multiple(1);
+    p4.destroy();
+    p3.destroy();
+    portal.sync(&mut harness);
+    assert_eq!(harness.state.gone.len(), 2);
+    assert!(harness.state.portal.pickers.is_empty());
+    assert!(!harness.state.ui.is_modal());
+}
+
+/*
+ * Requests of features Skarn does not have yet
+ */
 
 #[test]
 fn shortcut_grabs_are_rejected_as_unavailable() {

@@ -19,8 +19,9 @@ impl Skarn {
     /// `remove_x11_window` and the XWayland exit loop once the window has left the space and
     /// [`Skarn::minimized`], for windows in either. X11 menus and tooltips (override-redirect
     /// windows) come through here as well when they go.
-    pub fn on_window_closed(&mut self, _window: &Window) {
+    pub fn on_window_closed(&mut self, window: &Window) {
         self.capture.toplevels_changed();
+        self.ui_window_closed(window);
     }
 
     /// A new output is up: called at the end of a successful `connector_connected` (after

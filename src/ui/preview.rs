@@ -1,17 +1,19 @@
 //! `skarn --ui-preview [out-dir]`: the widget kit rendered offscreen, without KMS.
 //!
-//! Two sample dialogs built with the kit — a screencast picker and a global shortcuts dialog,
-//! with made-up monitors, windows and shortcuts — are shown by the modal manager ([`Ui`]) over
-//! a stand-in desktop, as they would be on a real output: the manager puts the card on its
-//! host output and the scrim over it, and draws them with the real [`Painter`]. They are
-//! rendered through an [`OutputDamageTracker`] into offscreen textures, at scales 1, 1.5 and
-//! 2, once into an sRGB target and once into an FP16 PQ/BT.2020 one as on an HDR output. The
-//! picker's live thumbnails are stand-ins: textures of one colour each, drawn through the same
-//! thumbnail path as the real ones; one window has none and shows its placeholder. The dialogs
-//! are brought into the state they are shown in with the manager's input handling, which must
-//! reach the state the kit's own input handling does: the keyboard focused the first tile, the
-//! wheel scrolled the picker's list so that the viewport cuts through pictures, the pointer
-//! hovers a tile.
+//! The screencast picker ([`ScreencastPicker`]) in three configurations — one, two and three
+//! made-up monitors; with fourteen windows and with none open; one source and several; with and
+//! without the Remember switch — and a sample global shortcuts dialog built with the kit are
+//! shown by the modal manager ([`Ui`]) over a stand-in desktop, as they would be on a real
+//! output: the manager puts the card on its host output and the scrim over it, and draws them
+//! with the real [`Painter`]. They are rendered through an [`OutputDamageTracker`] into
+//! offscreen textures, at scales 1, 1.5 and 2, once into an sRGB target and once into an FP16
+//! PQ/BT.2020 one as on an HDR output. The picker's live thumbnails are stand-ins: textures of
+//! one colour each, drawn through the same thumbnail path as the real ones and keyed as the
+//! picker keys them; the one-monitor picker and one window have none and show placeholders. The
+//! dialogs are brought into the state they are shown in with the manager's input handling,
+//! which must reach the state the kit's own input handling does: the keyboard focused the first
+//! tile, the wheel scrolled the picker's list so that the viewport cuts through pictures, the
+//! pointer hovers a tile.
 //!
 //! Each render is checked, and written to `<out-dir>/<dialog>-<scale>x-<sdr|hdr>.png`:
 //!
@@ -41,6 +43,7 @@ use std::{
     time::Duration,
 };
 
+use skarn_protocols::portal::v1::server::skarn_screencast_picker_v1::{PersistMode, SourceType};
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -58,16 +61,17 @@ use smithay::{
 use super::{
     card_origin,
     kit::{
-        columns, grid, grid_height, grow, nav,
+        grow, nav,
         paint::{Painter, ThumbImage, ThumbSource},
         rect, row_end, widget_id,
         widgets::{
-            badge, button, card, chip, label, scroll_view, section, separator, switch, switch_height, tile,
-            tile_height, ButtonKind, ChipState, Ctx, TileContent, BUTTON_HEIGHT, TILE_PADDING,
+            badge, button, card, chip, label, scroll_view, separator, ButtonKind, ChipState, Ctx, BUTTON_HEIGHT,
         },
         Align, Column, Frame, Prim, Rect, TextStyle, Theme, ThumbKey, WidgetId, WidgetState,
     },
-    output_logical, strings, Activation, Dialog, Modal, ModalOwner, Reaction, RepeatInfo, Ui, UiKey,
+    output_logical,
+    picker::{self, thumb_key, tile_id, AppInfo, OutputEntry, PickerSpec, ScreencastPicker, WindowEntry},
+    strings, Activation, Dialog, Modal, ModalOwner, Reaction, RepeatInfo, SourceKey, Ui, UiKey,
 };
 use crate::{
     backend::render_elements::SkarnRenderElement,
@@ -255,38 +259,71 @@ const MARGIN: i32 = 8;
 const HEADER: i32 = 48;
 /// The size of the application icon in the header.
 const HEADER_ICON: i32 = 40;
-/// Monitor tiles and their 16:9 pictures.
-const MONITOR_TILE: i32 = 232;
-const MONITOR_THUMB: i32 = ((MONITOR_TILE - 2 * TILE_PADDING) * 9 + 8) / 16;
-/// Window tiles and their pictures.
-const WINDOW_TILE: i32 = 196;
-const WINDOW_THUMB: i32 = 116;
 /// How far the picker's list is scrolled.
 const PICKER_SCROLL: f64 = 90.0;
 
-/// A made-up monitor: connector, EDID name, mode, scale and the colour of its picture.
+/// A made-up monitor: connector, what its EDID says (vendor, and monitor name or product
+/// code), mode, scale and the colour of its picture.
 struct Monitor {
     name: &'static str,
-    label: &'static str,
+    make: &'static str,
+    model: &'static str,
     mode: (i32, i32),
     scale: f64,
     colour: Rgba,
 }
 
-const MONITORS: [Monitor; 2] = [
+impl Monitor {
+    /// The picker's entry of the monitor, as it would make it of the output.
+    fn entry(&self) -> OutputEntry {
+        OutputEntry {
+            name: self.name.into(),
+            label: picker::monitor_label(self.make, self.model, self.name),
+            detail: strings::output_detail(self.name, self.mode.0, self.mode.1, self.scale),
+            size: self.mode.into(),
+        }
+    }
+
+    /// The size of its stand-in picture: 448 pixels wide, in its shape.
+    fn picture(&self) -> Size<i32, Physical> {
+        (448, 448 * self.mode.1 / self.mode.0).into()
+    }
+}
+
+/// A laptop's panel without a monitor name.
+const LAPTOP: Monitor = Monitor {
+    name: "eDP-1",
+    make: "BOE",
+    model: "0BCA",
+    mode: (2880, 1800),
+    scale: 1.75,
+    colour: Rgba::rgb(0x3a, 0x6e, 0xa5),
+};
+
+const MONITORS: [Monitor; 3] = [
     Monitor {
         name: "DP-1",
-        label: "DELL U2723QE",
+        make: "Dell",
+        model: "DELL U2723QE",
         mode: (3840, 2160),
         scale: 1.5,
         colour: Rgba::rgb(0x3a, 0x6e, 0xa5),
     },
     Monitor {
         name: "HDMI-A-1",
-        label: "LG ULTRAGEAR",
+        make: "LG",
+        model: "LG ULTRAGEAR",
         mode: (2560, 1440),
         scale: 1.0,
         colour: Rgba::rgb(0x5c, 0x8a, 0x4a),
+    },
+    Monitor {
+        name: "DP-2",
+        make: "Samsung",
+        model: "0F2A",
+        mode: (1920, 1080),
+        scale: 1.0,
+        colour: Rgba::rgb(0x9e, 0x7c, 0x3a),
     },
 ];
 
@@ -408,6 +445,22 @@ const WINDOWS: [Window; 14] = [
     ),
 ];
 
+impl Window {
+    /// The picker's entry of the window, the `index`th of [`WINDOWS`].
+    fn entry(&self, index: usize) -> WindowEntry {
+        WindowEntry {
+            identifier: window_key(index),
+            title: self.title.into(),
+            app: self.app.into(),
+            icon: IconSource {
+                app_id: self.app_id.into(),
+                ..IconSource::default()
+            },
+            size: self.picture.unwrap_or((800, 600)).into(),
+        }
+    }
+}
+
 /// A made-up global shortcut: description, whether it is new, trigger, state and the conflict
 /// or hint shown under it.
 struct Shortcut {
@@ -461,49 +514,133 @@ const CHIP: (i32, i32) = (180, 32);
 /// The sample dialogs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sample {
-    Picker,
+    /// The screencast picker as OBS Studio asks for it on a laptop: monitors only, one of them,
+    /// selected (the portal preselected it); nothing to remember; OBS's icon not found. No live
+    /// pictures yet, so the tile shows its placeholder.
+    PickerOneMonitor,
+    /// The picker as Firefox asks for it with two monitors: monitors, "All monitors" and
+    /// fourteen windows (the list scrolls), several at once, remembered; HDMI-A-1 and a window
+    /// selected. Stand-in pictures, one window without one.
+    PickerTwoMonitors,
+    /// The picker for an application that did not say who it is, with three monitors: "All
+    /// monitors" selected, windows allowed but none open, the cursor hidden, remembered only
+    /// while the application runs (off).
+    PickerThreeMonitors,
+    /// A global shortcuts dialog for OBS Studio (the kit's sample until the dialog exists).
     Shortcuts,
 }
 
 impl Sample {
-    const ALL: [Sample; 2] = [Sample::Picker, Sample::Shortcuts];
+    const ALL: [Sample; 4] = [
+        Sample::PickerOneMonitor,
+        Sample::PickerTwoMonitors,
+        Sample::PickerThreeMonitors,
+        Sample::Shortcuts,
+    ];
 
     fn name(self) -> &'static str {
         match self {
-            Sample::Picker => "picker",
+            Sample::PickerOneMonitor => "picker-1-monitor",
+            Sample::PickerTwoMonitors => "picker-2-monitors",
+            Sample::PickerThreeMonitors => "picker-3-monitors",
             Sample::Shortcuts => "shortcuts",
         }
     }
 
+    /// The real screencast picker of the sample, shown at 0 and up for longer than its guard,
+    /// so Share works; `None` for the other dialogs.
+    fn picker(self) -> Option<ScreencastPicker> {
+        let (spec, app, outputs, windows) = match self {
+            Sample::PickerOneMonitor => {
+                let spec = PickerSpec {
+                    app_id: "com.obsproject.Studio".into(),
+                    types: SourceType::Monitor,
+                    cursor_visible: true,
+                    preselect: vec![SourceKey::Output(LAPTOP.name.into())],
+                    ..PickerSpec::default()
+                };
+                // Without its icon, as when it is not installed: a generic picture.
+                let obs = AppInfo {
+                    name: Some("OBS Studio".into()),
+                    icon: IconSource::default(),
+                };
+                (spec, obs, vec![LAPTOP.entry()], Vec::new())
+            }
+            Sample::PickerTwoMonitors => {
+                let spec = PickerSpec {
+                    app_id: "firefox".into(),
+                    types: SourceType::all(),
+                    multiple: true,
+                    cursor_visible: true,
+                    persist: PersistMode::Persistent,
+                    remember: true,
+                    preselect: vec![
+                        SourceKey::Output(MONITORS[1].name.into()),
+                        SourceKey::Toplevel(window_key(2)),
+                    ],
+                    ..PickerSpec::default()
+                };
+                let outputs = MONITORS[..2].iter().map(Monitor::entry).collect();
+                let windows = WINDOWS
+                    .iter()
+                    .enumerate()
+                    .map(|(index, window)| window.entry(index))
+                    .collect();
+                (spec, app("Firefox", "firefox"), outputs, windows)
+            }
+            Sample::PickerThreeMonitors => {
+                let spec = PickerSpec {
+                    types: SourceType::all(),
+                    multiple: true,
+                    persist: PersistMode::Transient,
+                    preselect: vec![SourceKey::Workspace],
+                    ..PickerSpec::default()
+                };
+                let outputs = MONITORS.iter().map(Monitor::entry).collect();
+                (spec, AppInfo::default(), outputs, Vec::new())
+            }
+            Sample::Shortcuts => return None,
+        };
+        let mut picker = ScreencastPicker::new(spec, app);
+        picker.update(outputs, windows);
+        picker.shown(&mut WidgetState::default(), Duration::ZERO);
+        picker.tick(picker::GUARD);
+        Some(picker)
+    }
+
     /// The dialog laid out for an output of logical size `host`.
     fn layout(self, theme: &Theme, state: &WidgetState, host: Size<i32, Logical>) -> Frame {
-        match self {
-            Sample::Picker => picker(theme, state, host),
-            Sample::Shortcuts => shortcuts(theme, state, host),
+        match self.picker() {
+            Some(picker) => picker.layout(theme, state, host),
+            None => shortcuts(theme, state, host),
         }
     }
 
     /// The stand-in pictures the dialog shows.
     fn pictures(self) -> Vec<(ThumbKey, Size<i32, Physical>, Rgba)> {
+        let monitors = |monitors: &[Monitor], workspace: Size<i32, Physical>| {
+            monitors
+                .iter()
+                .map(|monitor| {
+                    let key = thumb_key(&SourceKey::Output(monitor.name.into()));
+                    (key, monitor.picture(), monitor.colour)
+                })
+                .chain([(thumb_key(&SourceKey::Workspace), workspace, WORKSPACE_COLOUR)])
+                .collect::<Vec<_>>()
+        };
         match self {
-            Sample::Picker => {
-                let mut pictures: Vec<_> = MONITORS
-                    .iter()
-                    .map(|monitor| (ThumbKey(monitor_id(monitor)), Size::from((448, 252)), monitor.colour))
-                    .collect();
-                pictures.push((
-                    ThumbKey(widget_id("tile/workspace")),
-                    Size::from((448, 126)),
-                    WORKSPACE_COLOUR,
-                ));
+            Sample::PickerOneMonitor | Sample::Shortcuts => Vec::new(),
+            Sample::PickerTwoMonitors => {
+                let mut pictures = monitors(&MONITORS[..2], (448, 126).into());
                 for (index, window) in WINDOWS.iter().enumerate() {
                     if let Some(size) = window.picture {
-                        pictures.push((ThumbKey(window_id(index)), size.into(), window.colour));
+                        let key = thumb_key(&SourceKey::Toplevel(window_key(index)));
+                        pictures.push((key, size.into(), window.colour));
                     }
                 }
                 pictures
             }
-            Sample::Shortcuts => Vec::new(),
+            Sample::PickerThreeMonitors => monitors(&MONITORS, (448, 92).into()),
         }
     }
 
@@ -513,35 +650,51 @@ impl Sample {
         let frame = self.layout(theme, &state, host);
         // The keyboard was used: the first widget has the focus ring.
         nav::navigate(&frame, &mut state, nav::NavKey::First);
-        match self {
-            Sample::Picker => {
-                // The wheel over the list: the viewport now cuts through pictures.
-                if let Some(area) = frame.scrolls.first() {
-                    nav::scroll(&frame, &mut state, middle(area.viewport), PICKER_SCROLL);
-                }
-                let frame = self.layout(theme, &state, host);
-                point_at(&frame, &mut state, widget_id("tile/workspace"));
+        if self.picker().is_some() {
+            // The wheel over the list: the viewport now cuts through pictures.
+            if let Some(area) = frame.scrolls.first() {
+                nav::scroll(&frame, &mut state, middle(area.viewport), PICKER_SCROLL);
             }
-            Sample::Shortcuts => point_at(&frame, &mut state, widget_id("button/cancel")),
         }
+        let frame = self.layout(theme, &state, host);
+        point_at(&frame, &mut state, self.hover());
         state
+    }
+
+    /// The widget the pointer is over when the dialog is rendered.
+    fn hover(self) -> WidgetId {
+        match self {
+            Sample::PickerOneMonitor => tile_id(&SourceKey::Output(LAPTOP.name.into())),
+            Sample::PickerTwoMonitors | Sample::PickerThreeMonitors => tile_id(&SourceKey::Workspace),
+            Sample::Shortcuts => widget_id("button/cancel"),
+        }
     }
 
     /// The widget the pointer moves to for the damage check.
     fn next_hover(self) -> WidgetId {
         match self {
-            Sample::Picker => window_id(0),
+            Sample::PickerOneMonitor => widget_id("button/share"),
+            Sample::PickerTwoMonitors => tile_id(&SourceKey::Toplevel(window_key(0))),
+            Sample::PickerThreeMonitors => tile_id(&SourceKey::Output(MONITORS[0].name.into())),
             Sample::Shortcuts => chip_id(0),
         }
     }
 }
 
-fn monitor_id(monitor: &Monitor) -> WidgetId {
-    widget_id(&format!("tile/output/{}", monitor.name))
+/// Who asks for a sample picker: `name`, with the icon of `app_id`.
+fn app(name: &str, app_id: &str) -> AppInfo {
+    AppInfo {
+        name: Some(name.into()),
+        icon: IconSource {
+            app_id: app_id.into(),
+            ..IconSource::default()
+        },
+    }
 }
 
-fn window_id(index: usize) -> WidgetId {
-    widget_id(&format!("tile/window/{index}"))
+/// The toplevel identifier of the made-up window `index`: 32 alphanumerics, like the list's.
+fn window_key(index: usize) -> String {
+    format!("uipreview{index:023}")
 }
 
 fn chip_id(index: usize) -> WidgetId {
@@ -593,175 +746,6 @@ fn header(frame: &mut Frame, ctx: &Ctx<'_>, content_w: i32, app_id: &str, title:
         Some(ctx.theme.text_dim),
         Align::Start,
     );
-}
-
-/// The rows `count` cells take with `columns` to a row.
-fn rows(count: usize, columns: i32) -> i32 {
-    (count as i32 + columns - 1) / columns.max(1)
-}
-
-/// The height of the picker's list for a content column `content_w` wide.
-fn picker_content_height(theme: &Theme, content_w: i32) -> i32 {
-    let heading = theme.line(TextStyle::Heading) + 8;
-    let monitors = rows(MONITORS.len() + 1, columns(content_w, MONITOR_TILE, GAP));
-    let windows = rows(WINDOWS.len(), columns(content_w, WINDOW_TILE, GAP));
-    MARGIN
-        + heading
-        + grid_height(monitors, tile_height(theme, MONITOR_THUMB), GAP)
-        + GAP
-        + heading
-        + grid_height(windows, tile_height(theme, WINDOW_THUMB), GAP)
-        + MARGIN
-}
-
-/// A screencast picker for Firefox: two monitors and "All monitors", fourteen windows, the
-/// cursor and remember switches and the buttons; HDMI-A-1 is selected.
-fn picker(theme: &Theme, state: &WidgetState, host: Size<i32, Logical>) -> Frame {
-    let ctx = Ctx { theme, state };
-    let card_w = (host.w - 64).clamp(360, 1000);
-    let content_w = card_w - 2 * PAD;
-    let content_h = picker_content_height(theme, content_w);
-    // Header, gap, list, gap, rule, gap, footer.
-    let chrome = PAD + HEADER + GAP + GAP + 1 + GAP + BUTTON_HEIGHT + PAD;
-    let card_h = (chrome + content_h).min(host.h - 64).max(chrome + 120);
-    let mut frame = Frame::new((card_w, card_h).into());
-    let bounds = frame.bounds();
-    card(&mut frame, &ctx, bounds);
-    header(
-        &mut frame,
-        &ctx,
-        content_w,
-        "firefox",
-        strings::picker_heading(true, true),
-        &strings::picker_body(Some("Firefox")),
-    );
-
-    let list_top = PAD + HEADER + GAP;
-    let list_h = card_h - chrome;
-    let viewport = rect(PAD - MARGIN, list_top, content_w + 2 * MARGIN, list_h);
-    scroll_view(
-        &mut frame,
-        &ctx,
-        widget_id("list"),
-        viewport,
-        content_h,
-        |frame, top| {
-            let heading = theme.line(TextStyle::Heading);
-            let mut column = Column::new(PAD, top + MARGIN, content_w);
-            section(frame, &ctx, column.take(heading), strings::SCREENS);
-            column.skip(8);
-            let tile_h = tile_height(theme, MONITOR_THUMB);
-            let per_row = columns(content_w, MONITOR_TILE, GAP);
-            let cells = grid(
-                (PAD, column.y()).into(),
-                (MONITOR_TILE, tile_h).into(),
-                GAP,
-                per_row,
-                MONITORS.len() + 1,
-            );
-            column.skip(grid_height(rows(MONITORS.len() + 1, per_row), tile_h, GAP));
-            let details: Vec<String> = MONITORS
-                .iter()
-                .map(|m| strings::output_detail(m.name, m.mode.0, m.mode.1, m.scale))
-                .collect();
-            let workspace = strings::all_monitors_detail(MONITORS.iter().map(|m| m.name));
-            for (index, r) in cells.into_iter().enumerate() {
-                let (id, title, subtitle) = match MONITORS.get(index) {
-                    Some(monitor) => (monitor_id(monitor), monitor.label, details[index].as_str()),
-                    None => (widget_id("tile/workspace"), strings::ALL_MONITORS, workspace.as_str()),
-                };
-                let content = TileContent {
-                    thumb: ThumbKey(id),
-                    thumb_height: MONITOR_THUMB,
-                    placeholder: Glyph::Monitor,
-                    title,
-                    subtitle,
-                    icon: None,
-                };
-                tile(frame, &ctx, id, r, &content, index == 1);
-            }
-
-            column.skip(GAP);
-            section(frame, &ctx, column.take(heading), strings::WINDOWS);
-            column.skip(8);
-            let tile_h = tile_height(theme, WINDOW_THUMB);
-            let per_row = columns(content_w, WINDOW_TILE, GAP);
-            let cells = grid(
-                (PAD, column.y()).into(),
-                (WINDOW_TILE, tile_h).into(),
-                GAP,
-                per_row,
-                WINDOWS.len(),
-            );
-            for (index, (window, r)) in WINDOWS.iter().zip(cells).enumerate() {
-                let icon = IconSource {
-                    app_id: window.app_id.to_owned(),
-                    ..Default::default()
-                };
-                let content = TileContent {
-                    thumb: ThumbKey(window_id(index)),
-                    thumb_height: WINDOW_THUMB,
-                    placeholder: Glyph::Window,
-                    title: window.title,
-                    subtitle: window.app,
-                    icon: Some(&icon),
-                };
-                tile(frame, &ctx, window_id(index), r, &content, false);
-            }
-        },
-    );
-
-    let rule = list_top + list_h + GAP;
-    separator(
-        &mut frame,
-        &ctx,
-        widget_id("footer/rule"),
-        rect(PAD, rule, content_w, 1),
-    );
-    let footer = rect(PAD, rule + 1 + GAP, content_w, BUTTON_HEIGHT);
-    // The switches on the left, the buttons on the right; on a narrow card the second switch
-    // gets what is left (its label is ellipsised).
-    let buttons = row_end(footer, &[96, 96], 8);
-    let switch_h = switch_height(theme, false);
-    let switch_y = footer.loc.y + (BUTTON_HEIGHT - switch_h) / 2;
-    let remember_w = (buttons[0].loc.x - GAP - (PAD + 170 + GAP)).min(240);
-    switch(
-        &mut frame,
-        &ctx,
-        widget_id("switch/cursor"),
-        rect(PAD, switch_y, 170, switch_h),
-        strings::SHOW_CURSOR,
-        None,
-        true,
-    );
-    switch(
-        &mut frame,
-        &ctx,
-        widget_id("switch/remember"),
-        rect(PAD + 170 + GAP, switch_y, remember_w, switch_h),
-        strings::REMEMBER,
-        None,
-        false,
-    );
-    button(
-        &mut frame,
-        &ctx,
-        widget_id("button/cancel"),
-        buttons[0],
-        strings::CANCEL,
-        ButtonKind::Secondary,
-        true,
-    );
-    button(
-        &mut frame,
-        &ctx,
-        widget_id("button/share"),
-        buttons[1],
-        strings::SHARE,
-        ButtonKind::Primary,
-        true,
-    );
-    frame
 }
 
 /// The height of a shortcut row with its note.
@@ -911,19 +895,34 @@ fn scrim(theme: &Theme, host: Size<i32, Logical>) -> Frame {
 
 // ---- through the modal manager ------------------------------------------------------------
 
-/// A sample dialog as the modal manager shows it. It answers nothing.
+/// A sample dialog as the modal manager shows it: the real picker, or the sample shortcuts
+/// dialog, with stand-in pictures. It answers nothing.
 struct PreviewDialog {
     sample: Sample,
+    picker: Option<ScreencastPicker>,
     pictures: Rc<Pictures>,
 }
 
 impl Dialog for PreviewDialog {
     fn layout(&self, theme: &Theme, state: &WidgetState, host: Size<i32, Logical>) -> Frame {
-        self.sample.layout(theme, state, host)
+        match &self.picker {
+            Some(picker) => picker.layout(theme, state, host),
+            None => self.sample.layout(theme, state, host),
+        }
+    }
+
+    fn shown(&mut self, state: &mut WidgetState, now: Duration) {
+        if let Some(picker) = &mut self.picker {
+            picker.shown(state, now);
+        }
     }
 
     fn activate(&mut self, _id: WidgetId, _how: Activation, _now: Duration) -> Reaction {
         Reaction::Ignored
+    }
+
+    fn tick(&mut self, now: Duration) -> bool {
+        self.picker.as_mut().is_some_and(|picker| picker.tick(now))
     }
 
     fn thumbnail<'a>(&'a self, key: ThumbKey, _capture: Option<&'a CaptureState>) -> Option<ThumbImage<'a>> {
@@ -932,17 +931,20 @@ impl Dialog for PreviewDialog {
 }
 
 /// A modal manager showing `sample` on `host` (at the origin of the global space), without a
-/// seat: nobody gets its answer, nothing is grabbed.
+/// seat: nobody gets its answer, nothing is grabbed. It has been up for longer than the
+/// picker's guard.
 fn manager(sample: Sample, pictures: &Rc<Pictures>, theme: &Theme, host: &Output) -> Ui {
     let mut ui = Ui::default();
     let dialog = PreviewDialog {
         sample,
+        picker: sample.picker(),
         pictures: pictures.clone(),
     };
     ui.enqueue(Modal::new(dialog), ModalOwner::Picker(ObjectId::null()), None);
     let entry = ui.next_entry().expect("the dialog was queued");
     ui.begin(None);
     ui.show(entry, host, theme.clone(), Duration::ZERO);
+    ui.tick(picker::GUARD);
     ui
 }
 
@@ -970,21 +972,18 @@ fn point_ui_at(ui: &mut Ui, frame: &Frame, host: Size<i32, Logical>, id: WidgetI
 fn interact_with(ui: &mut Ui, sample: Sample, theme: &Theme, host: Size<i32, Logical>) {
     let no_repeat = RepeatInfo::new(0, 0);
     ui.key(&press(Keysym::Home), Duration::ZERO, no_repeat);
+    if sample.picker().is_some() {
+        let state = ui.widget_state().cloned().unwrap_or_default();
+        let frame = sample.layout(theme, &state, host);
+        if let Some(area) = frame.scrolls.first() {
+            let origin = card_origin(host, frame.size).to_f64();
+            ui.pointer_motion(origin + middle(area.viewport), Some(Rectangle::from_size(host)));
+            ui.pointer_axis(PICKER_SCROLL);
+        }
+    }
     let state = ui.widget_state().cloned().unwrap_or_default();
     let frame = sample.layout(theme, &state, host);
-    match sample {
-        Sample::Picker => {
-            if let Some(area) = frame.scrolls.first() {
-                let origin = card_origin(host, frame.size).to_f64();
-                ui.pointer_motion(origin + middle(area.viewport), Some(Rectangle::from_size(host)));
-                ui.pointer_axis(PICKER_SCROLL);
-            }
-            let state = ui.widget_state().cloned().unwrap_or_default();
-            let frame = sample.layout(theme, &state, host);
-            point_ui_at(ui, &frame, host, widget_id("tile/workspace"));
-        }
-        Sample::Shortcuts => point_ui_at(ui, &frame, host, widget_id("button/cancel")),
-    }
+    point_ui_at(ui, &frame, host, sample.hover());
 }
 
 // ---- stand-in pictures --------------------------------------------------------------------
@@ -1411,10 +1410,14 @@ fn check_cuts(
             continue;
         };
         let x = f64::from(r.loc.x) + f64::from(r.size.w) / 2.0;
-        // The edges of the viewport that cut the picture by at least 12 px either way.
+        // The edges of the viewport that cut the picture (fitted into its slot, as the model
+        // fits it) by at least 12 px either way.
         let top = f64::from(clip.loc.y);
         let bottom = top + f64::from(clip.size.h);
-        let (y0, y1) = (f64::from(r.loc.y), f64::from(r.loc.y + r.size.h));
+        let (w, h) = (f64::from(picture.size.w), f64::from(picture.size.h));
+        let height = h * (f64::from(r.size.w) / w).min(f64::from(r.size.h) / h);
+        let y0 = f64::from(r.loc.y) + (f64::from(r.size.h) - height) / 2.0;
+        let y1 = y0 + height;
         let mut edges = Vec::new();
         if y0 + 12.0 <= top && top + 12.0 <= y1 {
             edges.push((top + 4.5, top - 4.5));
@@ -1574,27 +1577,44 @@ mod tests {
     }
 
     #[test]
-    fn the_picker_sample_scrolls_and_is_interacted_with() {
+    fn the_picker_samples_are_interacted_with() {
         let theme = theme();
         let host = Size::from((1707, 960));
-        let state = Sample::Picker.interact(&theme, host);
-        let frame = Sample::Picker.layout(&theme, &state, host);
+        let sample = Sample::PickerTwoMonitors;
+        let state = sample.interact(&theme, host);
+        let frame = sample.layout(&theme, &state, host);
         let area = &frame.scrolls[0];
         assert!(area.max_offset() > 0, "the list does not fit");
         assert_eq!(area.offset, PICKER_SCROLL as i32);
-        assert_eq!(state.focused, Some(monitor_id(&MONITORS[0])));
+        assert_eq!(state.focused, Some(tile_id(&SourceKey::Output("DP-1".into()))));
         assert!(state.focus_visible);
-        assert_eq!(state.hover, Some(widget_id("tile/workspace")));
+        assert_eq!(state.hover, Some(tile_id(&SourceKey::Workspace)));
         // The viewport cuts through pictures.
         let cut = frame.prims.iter().filter(|prim| {
             matches!(prim, Prim::Thumb { rect, clip: Some(clip), .. }
                 if rect.intersection(*clip).is_some_and(|visible| visible != *rect))
         });
         assert!(cut.count() > 0);
-        // Every window has a tile, one of them without a picture.
-        let pictures = Sample::Picker.pictures();
-        assert_eq!(pictures.len(), MONITORS.len() + 1 + WINDOWS.len() - 1);
-        assert!(frame.hits.iter().any(|hit| hit.id == window_id(WINDOWS.len() - 1)));
+        // Every window has a tile, one of them without a picture; every picture has a tile.
+        let pictures = sample.pictures();
+        assert_eq!(pictures.len(), 2 + 1 + WINDOWS.len() - 1);
+        let last = tile_id(&SourceKey::Toplevel(window_key(WINDOWS.len() - 1)));
+        assert!(frame.stops.iter().any(|stop| stop.id == last));
+        for (key, _, _) in &pictures {
+            let slot = |prim: &Prim| matches!(prim, Prim::Thumb { source, .. } if source == key);
+            assert!(frame.prims.iter().any(slot), "{key:?} has no slot");
+        }
+
+        // One monitor, preselected: Share works, and the pointer goes there next.
+        let sample = Sample::PickerOneMonitor;
+        let frame = sample.layout(&theme, &sample.interact(&theme, host), host);
+        assert!(frame.stop_of(sample.next_hover()).is_some());
+        assert!(sample.pictures().is_empty(), "the placeholder only");
+        // Three monitors and All monitors, and no windows.
+        let sample = Sample::PickerThreeMonitors;
+        let frame = sample.layout(&theme, &sample.interact(&theme, host), host);
+        assert_eq!(frame.stops.iter().filter(|stop| stop.scroll.is_some()).count(), 4);
+        assert_eq!(frame.scrolls[0].max_offset(), 0);
     }
 
     #[test]

@@ -117,8 +117,6 @@ impl Skarn {
     /// The window a portal request names as its parent (see the [module docs](self)): a live
     /// window, mapped or minimized. `None` for `""`, a malformed identifier and one that names
     /// no window Skarn has, which callers treat alike, as a request without a parent.
-    // Called by the screencast picker and the dialog clients, which do not exist yet.
-    #[allow(dead_code)]
     pub fn resolve_parent_window(&self, id: &str) -> Option<Window> {
         let Some(parsed) = ParentWindow::parse(id) else {
             if !id.is_empty() {

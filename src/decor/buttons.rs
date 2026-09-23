@@ -35,16 +35,13 @@ pub enum Glyph {
     /// A diagonal cross (the close button).
     Close,
     /// A check mark (a selected item).
-    // This and the glyphs below are for the compositor's dialogs, which do not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     Check,
     /// A monitor on its stand (a screen without a picture yet).
-    #[cfg_attr(not(test), allow(dead_code))]
     Monitor,
     /// A window with its titlebar (a window without a picture yet).
-    #[cfg_attr(not(test), allow(dead_code))]
     Window,
     /// A triangle with an exclamation mark (a conflict).
+    // For the shortcuts dialog, which does not exist yet.
     #[cfg_attr(not(test), allow(dead_code))]
     Warning,
 }

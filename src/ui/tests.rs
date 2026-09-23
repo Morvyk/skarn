@@ -418,6 +418,23 @@ fn a_dialog_goes_when_its_owner_does() {
 }
 
 #[test]
+fn pickers_go_with_the_window_they_were_asked_from() {
+    let objects = Objects::new();
+    let (a, b, c) = (objects.owner(), objects.owner(), objects.owner());
+    // Windows stand in as names.
+    let (one, two) = ("one", "two");
+    let modals = [(&a, Some(&one)), (&b, None), (&c, Some(&two))];
+    let orphaned = |gone: &dyn Fn(&&str) -> bool| orphaned_pickers(modals.into_iter(), gone);
+    assert_eq!(orphaned(&|window| *window == "two"), std::slice::from_ref(&c));
+    assert!(orphaned(&|_| false).is_empty());
+    assert_eq!(
+        orphaned(&|_| true),
+        [a, c],
+        "a picker asked from no window stays whatever closes"
+    );
+}
+
+#[test]
 fn keys_navigate_activate_and_dismiss() {
     let mut h = Harness::new();
     let a = h.open("a", ZERO);
