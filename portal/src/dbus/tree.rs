@@ -72,14 +72,17 @@ impl ObjectTree {
             }
         }
         let removed = server.remove::<I, _>(path).await;
-        if let Some(count) = live.get_mut(path.as_str()) {
+        if removed.is_ok()
+            && let Some(count) = live.get_mut(path.as_str())
+        {
             *count -= 1;
             if *count == 0 {
                 live.remove(path.as_str());
             }
         }
         if let Some(node) = prunable(&live, path) {
-            // The placeholder is the node's last interface once more, whose removal drops it.
+            // Once the placeholder goes again, the node has only zbus's standard interfaces left,
+            // which is when zbus drops it, with everything below it.
             let pruned = match server.at(node, Placeholder).await {
                 Ok(_) => server.remove::<Placeholder, _>(node).await.map(|_| ()),
                 Err(err) => Err(err),
@@ -101,8 +104,8 @@ fn live_below(live: &BTreeMap<String, usize>, node: &str) -> bool {
         .is_some_and(|(path, _)| path.starts_with(&prefix))
 }
 
-/// The highest node on the way to `path`, `path` included, with no live object at or below it;
-/// none when there is always one, and never [`PORTAL_PATH`] or a node above it.
+/// The highest node on the way to `path`, `path` included, with no live object at or below it:
+/// none when every one leads to a live object, and never [`PORTAL_PATH`] or a node above it.
 fn prunable<'p>(live: &BTreeMap<String, usize>, path: &'p str) -> Option<&'p str> {
     let above = path.match_indices('/').skip(1).map(|(end, _)| &path[..end]);
     above
