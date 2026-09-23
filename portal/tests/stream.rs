@@ -4,7 +4,8 @@
 //! links to it and gets the capture's frames in memfd buffers, or in dma-bufs when it takes
 //! modifiers, with the header, damage and transform metadata; a resized source renegotiates;
 //! failed dma-bufs fall back to memfds; the source's end, StopCasts and the daemon's end take
-//! the cast down. Then `debug stream` as a user runs it, on an output, a window and the
+//! the cast down. A consumer slower than the frame interval still gets the last image of a
+//! burst of changes. Then `debug stream` as a user runs it, on an output, a window and the
 //! workspace.
 //!
 //! Nothing reaches the desktop's compositor, PipeWire or GPU: the fake serves one end of a
@@ -798,6 +799,59 @@ fn consumers_negotiate_modifiers_on_this_gpu() {
     assert_eq!(frame.data_type, sys::SPA_DATA_DmaBuf);
     assert!(frame.stride >= 48 * 4);
     assert!(count_prefixed(&run.skarn, "import 48x24 XR24 0x0 ") >= 2);
+}
+
+/*
+ * Consumers that come and go, pause, and fall behind
+ */
+
+/// The frames `consumer` sees within `wait`.
+fn frames_within(consumer: &Consumer, wait: Duration) -> Vec<common::pipewire::Received> {
+    let seen = consumer.seen_within(wait);
+    seen.into_iter()
+        .filter_map(|seen| match seen {
+            Seen::Frame(frame) => Some(frame),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A consumer that takes longer over a frame than the stream's frame interval (OBS waiting for
+/// its graphics lock, a browser importing a large frame) gets the last image of a burst of
+/// changes, however many frames it skipped, and the frames of later changes too. A frame
+/// queued while the consumer still reads the one before waits in PipeWire for another cycle,
+/// which nothing but the portal starts.
+#[test]
+fn a_slow_consumer_gets_the_last_image_of_a_burst() {
+    let Some(run) = Run::start(setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Hidden)
+        .unwrap();
+    // DP-1 refreshes at 60 Hz: 17 ms a frame.
+    let consumer = Consumer::start_slow(&run.pipewire, infos[0].node_id, 1000, Duration::from_millis(30));
+    assert_eq!(consumer.frame().pixels, pattern((64, 32)));
+    for burst in 0..3 {
+        for step in 0..8 {
+            let rect = [burst * 16 + step, burst * 8, 4, 4];
+            run.skarn
+                .with(move |skarn, _| skarn.paint("DP-1", rect, 0x020202 * (step as u32 + 1)));
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let last = image(&run.skarn, "DP-1");
+        let deadline = Instant::now() + PATIENCE;
+        let mut newest = None;
+        while newest.as_ref() != Some(&last) {
+            assert!(
+                Instant::now() < deadline,
+                "burst {burst}: the consumer never got the last image"
+            );
+            if let Some(frame) = frames_within(&consumer, Duration::from_millis(100)).pop() {
+                newest = Some(frame.pixels);
+            }
+        }
+    }
 }
 
 /*

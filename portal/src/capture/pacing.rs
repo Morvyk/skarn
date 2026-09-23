@@ -71,7 +71,8 @@ impl Pacer {
     }
 }
 
-fn interval(max_fps: u32) -> Duration {
+/// The time between two frames at `max_fps` frames a second (at least 1).
+pub fn interval(max_fps: u32) -> Duration {
     Duration::from_secs(1) / max_fps.max(1)
 }
 

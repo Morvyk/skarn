@@ -11,7 +11,9 @@
 //! way OBS offers them, and as memfds), takes buffers with the header, damage and transform
 //! metadata, and reports what it sees ([`Seen`]): the formats it negotiated, and every frame
 //! with its metadata and a copy of its pixels. It reads a dma-buf through its fd, which works
-//! for the stand-in GPU's memfds (`gpu.rs`) and leaves a real GPU's frames without pixels.
+//! for the stand-in GPU's memfds (`gpu.rs`) and leaves a real GPU's frames without pixels. The
+//! test can pause and resume it ([`Consumer::set_active`]) and make it slow
+//! ([`Consumer::start_slow`]).
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -238,8 +240,15 @@ pub struct Received {
 /// disconnects.
 pub struct Consumer {
     seen: mpsc::Receiver<Seen>,
-    quit: pw::channel::Sender<()>,
+    commands: pw::channel::Sender<Order>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// What the test tells the consumer's thread.
+enum Order {
+    /// Sets its stream active or inactive.
+    Activate(bool),
+    Quit,
 }
 
 impl Consumer {
@@ -250,18 +259,37 @@ impl Consumer {
 
     /// Plays node `node` of `pipewire` as `wants` says.
     pub fn start_with(pipewire: &PrivatePipeWire, node: u32, wants: Wants) -> Consumer {
+        Consumer::spawn(pipewire, node, wants, Duration::ZERO)
+    }
+
+    /// Plays node `node` of `pipewire` in memfds, asking for at most `max_fps` frames a second,
+    /// as an application whose every `process` takes `delay` (OBS waiting for its graphics lock,
+    /// a browser importing a large frame). It then takes every buffer that came meanwhile and
+    /// keeps the newest, as those do.
+    pub fn start_slow(pipewire: &PrivatePipeWire, node: u32, max_fps: u32, delay: Duration) -> Consumer {
+        Consumer::spawn(pipewire, node, Wants::shm(max_fps), delay)
+    }
+
+    fn spawn(pipewire: &PrivatePipeWire, node: u32, wants: Wants, delay: Duration) -> Consumer {
         let socket = pipewire.socket().to_str().unwrap().to_owned();
         let (seen_tx, seen) = mpsc::channel();
-        let (quit, quit_rx) = pw::channel::channel::<()>();
+        let (commands, commands_rx) = pw::channel::channel();
         let thread = std::thread::Builder::new()
             .name("pw-consumer".into())
-            .spawn(move || consume(&socket, node, &wants, seen_tx, quit_rx))
+            .spawn(move || consume(&socket, node, &wants, delay, seen_tx, commands_rx))
             .unwrap();
         Consumer {
             seen,
-            quit,
+            commands,
             thread: Some(thread),
         }
+    }
+
+    /// Makes the consumer's stream inactive, or active again, as OBS does with the sources of a
+    /// scene it switches away from and back to. PipeWire pauses the node it plays while no
+    /// consumer runs it.
+    pub fn set_active(&self, active: bool) {
+        let _ = self.commands.send(Order::Activate(active));
     }
 
     /// The next thing the consumer saw, failing the test after [`PATIENCE`].
@@ -324,7 +352,7 @@ impl Consumer {
 
 impl Drop for Consumer {
     fn drop(&mut self) {
-        let _ = self.quit.send(());
+        let _ = self.commands.send(Order::Quit);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -654,8 +682,15 @@ unsafe fn read(buffer: *mut pw::sys::pw_buffer, format: Format) -> Received {
     }
 }
 
-/// The consumer's thread: plays `target` until told to quit.
-fn consume(socket: &str, target: u32, wants: &Wants, seen: mpsc::Sender<Seen>, quit: pw::channel::Receiver<()>) {
+/// The consumer's thread: plays `target` until told to quit, taking `delay` over every frame.
+fn consume(
+    socket: &str,
+    target: u32,
+    wants: &Wants,
+    delay: Duration,
+    seen: mpsc::Sender<Seen>,
+    commands: pw::channel::Receiver<Order>,
+) {
     let mainloop = pw::main_loop::MainLoopRc::new(None).unwrap();
     let context = pw::context::ContextRc::new(&mainloop, None).unwrap();
     let core = context
@@ -746,12 +781,24 @@ fn consume(socket: &str, target: u32, wants: &Wants, seen: mpsc::Sender<Seen>, q
             }
             stream.update_params(&mut pods(&params)).unwrap();
         })
-        .process(|stream, data| {
-            // SAFETY: the consumer's own stream; the buffer goes back right after.
+        .process(move |stream, data| {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            // SAFETY: the consumer's own stream; the buffers go back right after.
             unsafe {
-                let buffer = stream.dequeue_raw_buffer();
+                let mut buffer = stream.dequeue_raw_buffer();
                 if buffer.is_null() {
                     return;
+                }
+                // A slow consumer takes whatever came meanwhile and keeps the newest.
+                while !delay.is_zero() {
+                    let newer = stream.dequeue_raw_buffer();
+                    if newer.is_null() {
+                        break;
+                    }
+                    stream.queue_raw_buffer(buffer);
+                    buffer = newer;
                 }
                 let received = data.format.map(|format| read(buffer, format));
                 stream.queue_raw_buffer(buffer);
@@ -767,9 +814,13 @@ fn consume(socket: &str, target: u32, wants: &Wants, seen: mpsc::Sender<Seen>, q
         .connect(Direction::Input, None, StreamFlags::MAP_BUFFERS, &mut pods(&formats))
         .unwrap();
     let quit_loop = Rc::new(RefCell::new(Some(mainloop.clone())));
-    let _quit = quit.attach(mainloop.loop_(), move |()| {
-        if let Some(mainloop) = quit_loop.borrow_mut().take() {
-            mainloop.quit();
+    let activated = stream.clone();
+    let _commands = commands.attach(mainloop.loop_(), move |command| match command {
+        Order::Activate(active) => activated.set_active(active).unwrap(),
+        Order::Quit => {
+            if let Some(mainloop) = quit_loop.borrow_mut().take() {
+                mainloop.quit();
+            }
         }
     });
     mainloop.run();

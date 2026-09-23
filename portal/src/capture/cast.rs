@@ -17,6 +17,8 @@
 //! (a dma-buf once Skarn imported it). The capture only ever writes into buffers the stream
 //! holds; a frame goes to the consumer with its metadata (the presentation time, the damage, the
 //! transform), and when the consumer gives the buffer back, the capture may write into it again.
+//! A frame queued while the consumer was still reading the one before waits in the stream for
+//! another graph cycle, which the cast runs every frame interval until a buffer comes back.
 //! While no consumer runs the stream, what comes back is kept, so the capture soon has nothing
 //! to write into and stops; the damage of frames the consumer never got goes with the next one
 //! it gets.
@@ -214,6 +216,14 @@ struct Cast {
     buffers: HashMap<BufferId, PwBuffer>,
     /// A consumer runs the stream.
     streaming: bool,
+    /// A frame went to the stream, and no buffer came back since: the consumer may not have
+    /// taken it yet, and the stream may be waiting for another cycle to hand it over (see
+    /// [`Cast::drain_stream`]).
+    undelivered: bool,
+    /// When the stream last ran a cycle.
+    cycled_at: Option<Instant>,
+    /// The time between two frames at the rate the consumer chose.
+    frame_interval: Duration,
     /// What changed in frames the consumer did not get.
     missed: Damage,
     /// Start was answered with this cast: its end is news for the D-Bus side.
@@ -276,8 +286,25 @@ impl Cast {
         self.stream.as_ref().is_some_and(|stream| stream.node().is_none())
     }
 
+    /// When the stream is to run another cycle for a frame the consumer has not been seen to
+    /// take: a frame interval after the last one, while a consumer runs the stream.
+    fn retry_at(&self) -> Option<Instant> {
+        let cycled_at = self.cycled_at.filter(|_| self.streaming && self.undelivered)?;
+        Some(cycled_at + self.frame_interval)
+    }
+
+    /// Whether that is due at `now`.
+    fn retry_due(&self, now: Instant) -> bool {
+        self.retry_at().is_some_and(|at| at <= now)
+    }
+
     /// Takes what happened to the stream and the buffers the consumer gave back. Returns
     /// whether anything did.
+    ///
+    /// A reliable stream gives a buffer back only once the consumer took everything queued
+    /// before. Until one comes back after a frame was queued, the stream runs another cycle
+    /// every frame interval: a frame queued while the consumer was still reading the one
+    /// before waits for one, and nothing else would run it (see `stream.rs`).
     fn drain_stream(&mut self, cx: &mut CastCx) -> Result<bool, Ending> {
         let Some(stream) = &self.stream else {
             return Ok(false);
@@ -294,6 +321,16 @@ impl Cast {
         // does not mean that none is left: one try per buffer finds them all.
         let dequeued: Vec<BufferId> = (0..self.buffers.len()).filter_map(|_| stream.dequeue()).collect();
         busy |= !dequeued.is_empty();
+        if !dequeued.is_empty() {
+            self.undelivered = false;
+        } else if self.retry_due(cx.now) {
+            tracing::trace!(
+                cast = self.id,
+                "the queued frame was not taken yet: running another cycle"
+            );
+            self.cycled_at = Some(cx.now);
+            stream.retrigger();
+        }
         for buffer in dequeued {
             let Some(entry) = self.buffers.get_mut(&buffer) else {
                 tracing::warn!(cast = self.id, "PipeWire handed back a buffer it never added");
@@ -331,11 +368,14 @@ impl Cast {
                 return Err(Ending::stream(format!("the PipeWire stream failed: {message}")));
             }
             Change::Format(negotiated) => {
-                // Whatever the consumer had is of the old format.
+                // Whatever the consumer had is of the old format, and what was queued goes
+                // with the old buffers.
                 self.missed = Damage::Full;
+                self.undelivered = false;
                 if let Some(negotiated) = negotiated {
                     let max_fps = negotiated.max_fps.unwrap_or(self.max_fps).min(self.max_fps);
                     cx.capture.set_max_fps(self.capture, max_fps);
+                    self.frame_interval = pacing::interval(max_fps);
                 }
             }
             Change::BufferAdded(buffer, memory) => {
@@ -502,6 +542,8 @@ impl Cast {
         };
         if stream.queue(buffer, &meta) {
             entry.place = Place::Stream;
+            self.undelivered = true;
+            self.cycled_at = Some(cx.now);
             tracing::trace!(cast = self.id, seq = frame.seq, pts = ?frame.timestamp, "frame queued");
         } else {
             // Not the stream's to take: give it back.
@@ -523,14 +565,15 @@ impl Cast {
             .map_err(|err| Ending::stream(format!("PipeWire refused the new formats: {err}")))
     }
 
-    /// When the cast next has something to do on its own: an offer to make, a node overdue.
+    /// When the cast next has something to do on its own: an offer to make, a node overdue, a
+    /// cycle to run again.
     fn next_wakeup(&self) -> Option<Instant> {
         let offer = self.next_offer.as_ref().and(self.throttle.due());
         let node = self
             .created_at
             .filter(|_| !self.started && self.node_missing())
             .map(|created| created + NODE_TIMEOUT);
-        offer.into_iter().chain(node).min()
+        offer.into_iter().chain(node).chain(self.retry_at()).min()
     }
 
     /// The stream as Start reports it, once its node exists.
@@ -921,6 +964,9 @@ impl MediaState {
                 throttle: Throttle::new(Throttle::RENEGOTIATION),
                 buffers: HashMap::new(),
                 streaming: false,
+                undelivered: false,
+                cycled_at: None,
+                frame_interval: pacing::interval(max_fps),
                 missed: Damage::Full,
                 started: false,
                 dmabuf_broken: false,
