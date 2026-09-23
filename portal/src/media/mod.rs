@@ -6,9 +6,10 @@
 //! Skarn handed down (taken from the environment before any thread existed), binds Skarn's
 //! globals, keeps the [`Model`] of its outputs and windows (among which restore data finds its
 //! sources again, `restore_match.rs`), speaks `skarn_portal_v1` (`skarn_portal.rs`, which also
-//! shows the pickers of `Pick`), runs the captures ([`CaptureEngine`]) and publishes them as
-//! PipeWire streams ([`Casts`], for `StartCasts`), with the PipeWire loop inside its own, so
-//! that Wayland, PipeWire and their buffers meet on one thread without locks.
+//! shows the pickers of `Pick` and the shortcuts dialogs, and holds the shortcut grabs), runs
+//! the captures ([`CaptureEngine`]) and publishes them as PipeWire streams ([`Casts`], for
+//! `StartCasts`), with the PipeWire loop inside its own, so that Wayland, PipeWire and their
+//! buffers meet on one thread without locks.
 //!
 //! [`spawn`] returns once Skarn has answered the startup roundtrips: the capabilities are then
 //! known, which the D-Bus side must fix before it claims its name, and the first environment
@@ -251,6 +252,10 @@ impl MediaState {
                 reply,
             } => self.start_casts(session, casts, cursor, reply),
             MediaCommand::StopCasts { session } => self.stop_casts(&session),
+            MediaCommand::ShortcutsDialog { id, req, reply } => self.shortcuts_dialog(id, req, reply),
+            MediaCommand::CancelShortcutsDialog { id } => self.cancel_shortcuts_dialog(id),
+            MediaCommand::RegisterShortcut { key, trigger, reply } => self.register_shortcut(key, trigger, reply),
+            MediaCommand::UnregisterShortcut { key } => self.unregister_shortcut(&key),
             MediaCommand::Shutdown => {
                 tracing::debug!("the media thread shuts down");
                 self.running = false;

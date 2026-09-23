@@ -327,11 +327,13 @@ pub async fn no_closed(signals: &mut MessageStream) {
     }
 }
 
-/// Private directories for one portal run: `state` for the logs, `run` as `XDG_RUNTIME_DIR`.
+/// Private directories for one portal run: `state` for the logs, `run` as `XDG_RUNTIME_DIR`,
+/// `config` as `XDG_CONFIG_HOME` (the global shortcuts).
 pub struct Dirs {
     _root: tempfile::TempDir,
     pub state: PathBuf,
     pub run: PathBuf,
+    pub config: PathBuf,
 }
 
 impl Dirs {
@@ -339,12 +341,19 @@ impl Dirs {
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join("state");
         let run = root.path().join("run");
+        let config = root.path().join("config");
         std::fs::create_dir(&run).unwrap();
         Dirs {
             _root: root,
             state,
             run,
+            config,
         }
+    }
+
+    /// The portal's global shortcut assignments.
+    pub fn shortcuts_file(&self) -> PathBuf {
+        self.config.join("skarn/global-shortcuts.toml")
     }
 
     /// Skarn's log directory, where the portal's log files go.
@@ -370,6 +379,7 @@ pub fn portal(dirs: &Dirs) -> Command {
         .env_remove("SKARN_PORTAL_LOG_STDERR")
         .env("XDG_STATE_HOME", &dirs.state)
         .env("XDG_RUNTIME_DIR", &dirs.run)
+        .env("XDG_CONFIG_HOME", &dirs.config)
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
             format!("unix:path={}", dirs.run.join("no-bus").display()),

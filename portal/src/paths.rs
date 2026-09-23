@@ -50,8 +50,6 @@ pub fn state_dir() -> Option<PathBuf> {
 /// Skarn's config directory, `$XDG_CONFIG_HOME/skarn` or `~/.config/skarn`. The portal keeps the
 /// global shortcut assignments there (`global-shortcuts.toml`); Skarn's config watcher only
 /// reacts to its own `config.toml`.
-// Used by the GlobalShortcuts store, which does not exist yet.
-#[allow(dead_code)]
 pub fn config_dir() -> Option<PathBuf> {
     xdg_home(std::env::var_os("XDG_CONFIG_HOME"), std::env::var_os("HOME"), ".config").map(|base| base.join("skarn"))
 }

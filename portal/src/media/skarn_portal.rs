@@ -27,8 +27,23 @@
 //! (`create_workspace_source`). Skarn without the `workspace_source` capability hands out inert
 //! ones, whose capture stops at once, so the portal asks for one only with the capability.
 //!
-//! Dialogs, shortcut grabs and dialog clients, the rest of the manager, come with the features
-//! that need them.
+//! Global shortcuts go through the manager too. A grab (`register_shortcut`, a
+//! `skarn_shortcut_v1` per shortcut of an application) is answered once, `registered` with
+//! Skarn's canonical trigger and its description, or `rejected`; that first answer goes back to
+//! the command that asked for it. Afterwards the grab reports every press and release of its
+//! trigger with the key's CLOCK_MONOTONIC time, which the D-Bus side gets in milliseconds, and
+//! Skarn may take it back (`rejected`, after a configuration reload), which the D-Bus side hears
+//! of as an event. Releasing a grab destroys it. The shortcuts dialog
+//! (`skarn_shortcuts_dialog_v1`) is described row by row and shown like a picker, and answers
+//! once: an assignment per row, then `done`, or `cancelled`. Without the manager, grabs are
+//! refused and dialogs unavailable at once; a Skarn without the `shortcuts` capability answers
+//! them so itself.
+//!
+//! Every request stays well inside a Wayland message: a request with several strings could
+//! exceed the 4096 bytes libwayland accepts although each string alone is short enough, and the
+//! connection would end. What would not fit is left out or cut ([`request_size`]).
+//!
+//! Dialog clients, the rest of the manager, come with the file chooser.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -37,6 +52,8 @@ use skarn_protocols::portal::v1::client::skarn_portal_manager_v1::{self, Capabil
 use skarn_protocols::portal::v1::client::skarn_screencast_picker_v1::{
     self, CancelReason, SkarnScreencastPickerV1, SourceType,
 };
+use skarn_protocols::portal::v1::client::skarn_shortcut_v1::{self, SkarnShortcutV1};
+use skarn_protocols::portal::v1::client::skarn_shortcuts_dialog_v1::{self, Mode, RowFlags, SkarnShortcutsDialogV1};
 use tokio::sync::oneshot;
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
@@ -44,7 +61,8 @@ use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_
 
 use super::MediaState;
 use super::api::{
-    Capabilities, MediaEvent, OpId, PersistMode, PickOutcome, PickRequest, PickerCancel, PickerTypes, SourceRef,
+    Assignment, Capabilities, DialogMode, MediaEvent, OpId, PersistMode, PickOutcome, PickRequest, PickerCancel,
+    PickerTypes, Registration, RejectReason, ShortcutKey, ShortcutsDialogOutcome, ShortcutsDialogRequest, SourceRef,
 };
 use super::model::{Model, OutputIdentity};
 
@@ -54,6 +72,32 @@ const VERSION: u32 = 1;
 /// The longest string Skarn accepts in a request (`invalid_string` beyond it, which ends the
 /// connection).
 pub const MAX_STRING: usize = 4096;
+
+/// The most bytes a request of the shortcut grabs and dialogs takes on the wire, its header
+/// included: libwayland refuses messages over 4096 bytes, which ends the connection.
+pub const MAX_REQUEST: usize = 4000;
+
+/// Skarn refuses a shortcuts dialog with more rows.
+const MAX_DIALOG_ROWS: usize = 128;
+
+/// How many bytes a request takes on the wire: the 8-byte header, `words` arguments of 32 bits
+/// (integers, enums, objects, new ids) and `strings`, each its length, its bytes and a NUL,
+/// padded to 32 bits; a null string is its length alone.
+pub fn request_size(words: usize, strings: &[Option<&str>]) -> usize {
+    let strings: usize = strings
+        .iter()
+        .map(|string| 4 + string.map_or(0, |string| (string.len() + 1).next_multiple_of(4)))
+        .sum();
+    8 + 4 * words + strings
+}
+
+/// The time of a shortcut event, CLOCK_MONOTONIC as the protocol splits it, in milliseconds.
+pub fn millis(tv_sec_hi: u32, tv_sec_lo: u32, tv_nsec: u32) -> u64 {
+    let seconds = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+    seconds
+        .saturating_mul(1000)
+        .saturating_add(u64::from(tv_nsec) / 1_000_000)
+}
 
 /// Skarn honours this many preselects of a picker and ignores the rest.
 const MAX_PRESELECTS: usize = 16;
@@ -125,6 +169,23 @@ struct Picker {
     reply: oneshot::Sender<PickOutcome>,
 }
 
+/// A shortcuts dialog Skarn shows, and where its answer goes.
+struct ShortcutsDialog {
+    dialog: SkarnShortcutsDialogV1,
+    /// The ids of the rows it shows: `assigned` names one of them.
+    rows: Vec<String>,
+    /// What the user confirmed so far: `assigned` comes before `done`.
+    assignments: Vec<Assignment>,
+    reply: oneshot::Sender<ShortcutsDialogOutcome>,
+}
+
+/// A shortcut grab, and where Skarn's first answer goes.
+struct Grab {
+    grab: SkarnShortcutV1,
+    /// `None` once Skarn answered.
+    reply: Option<oneshot::Sender<Registration>>,
+}
+
 /// Where `ready` stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Ready {
@@ -152,6 +213,10 @@ pub struct SkarnPortal {
     queries: VecDeque<(String, ToplevelSizeReply)>,
     /// The pickers Skarn has not answered, by the D-Bus side's number.
     pickers: HashMap<OpId, Picker>,
+    /// The shortcuts dialogs Skarn has not answered, by the D-Bus side's number.
+    dialogs: HashMap<OpId, ShortcutsDialog>,
+    /// The shortcut grabs, one per shortcut of an application.
+    grabs: HashMap<ShortcutKey, Grab>,
     /// `SKARN_PORTAL_AUTOPICK`.
     autopick: Option<AutoPick>,
 }
@@ -160,6 +225,8 @@ impl fmt::Debug for SkarnPortal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut pickers: Vec<&OpId> = self.pickers.keys().collect();
         pickers.sort_unstable();
+        let mut dialogs: Vec<&OpId> = self.dialogs.keys().collect();
+        dialogs.sort_unstable();
         f.debug_struct("SkarnPortal")
             .field("manager", &self.manager)
             .field("capabilities", &self.capabilities)
@@ -168,6 +235,8 @@ impl fmt::Debug for SkarnPortal {
             .field("ready", &self.ready)
             .field("queries", &self.queries.len())
             .field("pickers", &pickers)
+            .field("dialogs", &dialogs)
+            .field("grabs", &self.grabs.len())
             .field("autopick", &self.autopick)
             .finish()
     }
@@ -342,6 +411,189 @@ impl SkarnPortal {
             picker.picker.destroy();
         }
     }
+
+    /// Shows shortcuts dialog `id` as `req` describes it and keeps `reply` for its answer, or
+    /// hands `reply` back when no dialog can be shown: without the manager, or for an
+    /// application id too long to send. What does not fit in a request is left out (the parent
+    /// window, the application's name, a row's triggers) or cut (a row's description); a row
+    /// that cannot be sent at all, or beyond the 128 Skarn takes, is not shown and gets no
+    /// assignment.
+    fn show_shortcuts_dialog(
+        &mut self,
+        id: OpId,
+        req: &ShortcutsDialogRequest,
+        qh: &QueueHandle<MediaState>,
+        reply: oneshot::Sender<ShortcutsDialogOutcome>,
+    ) -> Result<(), oneshot::Sender<ShortcutsDialogOutcome>> {
+        let Some(manager) = &self.manager else {
+            tracing::debug!("no skarn_portal_manager_v1: no shortcuts dialog to show");
+            return Err(reply);
+        };
+        let create_size = |app_name: &str, parent_window: &str| {
+            request_size(2, &[Some(&req.app_id), Some(app_name), Some(parent_window)])
+        };
+        let mut app_name = req.app_name.as_str();
+        let mut parent_window = req.parent_window.as_str();
+        if create_size(app_name, parent_window) > MAX_REQUEST {
+            tracing::warn!(
+                "leaving the parent window of {} bytes out of the shortcuts dialog",
+                parent_window.len()
+            );
+            parent_window = "";
+        }
+        if create_size(app_name, parent_window) > MAX_REQUEST {
+            tracing::warn!(
+                "leaving the application name of {} bytes out of the shortcuts dialog",
+                app_name.len()
+            );
+            app_name = "";
+        }
+        if create_size(app_name, parent_window) > MAX_REQUEST {
+            tracing::warn!("an application id of {} bytes: no shortcuts dialog", req.app_id.len());
+            return Err(reply);
+        }
+        let mode = match req.mode {
+            DialogMode::Bind => Mode::Bind,
+            DialogMode::Configure => Mode::Configure,
+        };
+        let dialog = manager.create_shortcuts_dialog(
+            req.app_id.clone(),
+            app_name.to_owned(),
+            parent_window.to_owned(),
+            mode,
+            qh,
+            id,
+        );
+        let mut rows = Vec::new();
+        for row in &req.rows {
+            if rows.len() == MAX_DIALOG_ROWS {
+                tracing::warn!(
+                    "{} shortcuts are more than a dialog shows; leaving the rest out",
+                    req.rows.len()
+                );
+                break;
+            }
+            if rows.contains(&row.id) {
+                continue;
+            }
+            let (mut preferred, mut current) = (row.preferred_trigger.as_deref(), row.current_trigger.as_deref());
+            let size = |preferred, current| request_size(1, &[Some(&row.id), Some(""), preferred, current]);
+            if size(preferred, current) > MAX_REQUEST {
+                (preferred, current) = (None, None);
+            }
+            let fixed = size(preferred, current);
+            if fixed > MAX_REQUEST {
+                tracing::warn!(
+                    "leaving a shortcut with an id of {} bytes out of the dialog",
+                    row.id.len()
+                );
+                continue;
+            }
+            // Every byte of the description takes at most a byte on the wire, its NUL and
+            // padding included in what the empty one took.
+            let mut description = row.description.clone();
+            let mut end = description.len().min(MAX_REQUEST - fixed);
+            while !description.is_char_boundary(end) {
+                end -= 1;
+            }
+            description.truncate(end);
+            let flags = if row.new { RowFlags::New } else { RowFlags::empty() };
+            dialog.add_shortcut(
+                row.id.clone(),
+                description,
+                preferred.map(str::to_owned),
+                current.map(str::to_owned),
+                flags,
+            );
+            rows.push(row.id.clone());
+        }
+        dialog.show();
+        tracing::debug!(
+            dialog = id,
+            app_id = req.app_id,
+            "asking Skarn for a shortcuts dialog of {} rows",
+            rows.len()
+        );
+        self.dialogs.insert(
+            id,
+            ShortcutsDialog {
+                dialog,
+                rows,
+                assignments: Vec::new(),
+                reply,
+            },
+        );
+        Ok(())
+    }
+
+    /// Closes shortcuts dialog `id` without an answer: its request or session was closed.
+    fn close_shortcuts_dialog(&mut self, id: OpId) {
+        if let Some(dialog) = self.dialogs.remove(&id) {
+            tracing::debug!(dialog = id, "closing the shortcuts dialog: nobody waits for it");
+            dialog.dialog.destroy();
+        }
+    }
+
+    /// Asks Skarn to grab `trigger` for `key` and keeps `reply` for Skarn's first answer, or
+    /// hands `reply` back with the reason there is no grab: without the manager, or when the
+    /// request would not fit in a message. A grab `key` still had is released first.
+    fn register_shortcut(
+        &mut self,
+        key: ShortcutKey,
+        trigger: &str,
+        qh: &QueueHandle<MediaState>,
+        reply: oneshot::Sender<Registration>,
+    ) -> Result<(), (oneshot::Sender<Registration>, RejectReason)> {
+        let Some(manager) = &self.manager else {
+            tracing::debug!("no skarn_portal_manager_v1: no shortcut grabs");
+            return Err((reply, RejectReason::Unavailable));
+        };
+        let size = request_size(1, &[Some(&key.app_id), Some(&key.shortcut_id), Some(trigger)]);
+        if size > MAX_REQUEST {
+            tracing::warn!(
+                app_id = &*key.app_id,
+                "a shortcut grab of {size} bytes is more than a request holds"
+            );
+            return Err((reply, RejectReason::Invalid));
+        }
+        if let Some(old) = self.grabs.remove(&key) {
+            tracing::warn!(
+                app_id = &*key.app_id,
+                id = &*key.shortcut_id,
+                "grabbing a shortcut still grabbed"
+            );
+            old.grab.destroy();
+        }
+        let grab = manager.register_shortcut(
+            key.app_id.to_string(),
+            key.shortcut_id.to_string(),
+            trigger.to_owned(),
+            qh,
+            key.clone(),
+        );
+        tracing::debug!(
+            app_id = &*key.app_id,
+            id = &*key.shortcut_id,
+            trigger,
+            "asking Skarn for a grab"
+        );
+        self.grabs.insert(
+            key,
+            Grab {
+                grab,
+                reply: Some(reply),
+            },
+        );
+        Ok(())
+    }
+
+    /// Releases the grab of `key`, which then gets no answer.
+    fn unregister_shortcut(&mut self, key: &ShortcutKey) {
+        if let Some(grab) = self.grabs.remove(key) {
+            tracing::debug!(app_id = &*key.app_id, id = &*key.shortcut_id, "releasing the grab");
+            grab.grab.destroy();
+        }
+    }
 }
 
 impl MediaState {
@@ -402,6 +654,41 @@ impl MediaState {
         if let Err(reply) = self.portal.query_toplevel(identifier, reply) {
             reply(self, None);
         }
+    }
+
+    /// Shows the shortcuts dialog `req` describes (`MediaCommand::ShortcutsDialog`) and answers
+    /// `reply` with how it ended: unavailable at once when there is no dialog to show.
+    pub fn shortcuts_dialog(
+        &mut self,
+        id: OpId,
+        req: ShortcutsDialogRequest,
+        reply: oneshot::Sender<ShortcutsDialogOutcome>,
+    ) {
+        let qh = self.capture().queue_handle().clone();
+        if let Err(reply) = self.portal.show_shortcuts_dialog(id, &req, &qh, reply) {
+            // The D-Bus side may have given up waiting.
+            let _ = reply.send(ShortcutsDialogOutcome::Unavailable);
+        }
+    }
+
+    /// Closes shortcuts dialog `id` without an answer (`MediaCommand::CancelShortcutsDialog`).
+    pub fn cancel_shortcuts_dialog(&mut self, id: OpId) {
+        self.portal.close_shortcuts_dialog(id);
+    }
+
+    /// Asks Skarn to grab `trigger` for `key` (`MediaCommand::RegisterShortcut`) and answers
+    /// `reply` with Skarn's first answer: rejected at once when there can be no grab.
+    pub fn register_shortcut(&mut self, key: ShortcutKey, trigger: String, reply: oneshot::Sender<Registration>) {
+        let qh = self.capture().queue_handle().clone();
+        if let Err((reply, reason)) = self.portal.register_shortcut(key, &trigger, &qh, reply) {
+            // The D-Bus side may have given up waiting.
+            let _ = reply.send(Registration::Rejected(reason));
+        }
+    }
+
+    /// Releases the grab of `key` (`MediaCommand::UnregisterShortcut`).
+    pub fn unregister_shortcut(&mut self, key: &ShortcutKey) {
+        self.portal.unregister_shortcut(key);
     }
 }
 
@@ -555,6 +842,173 @@ impl Dispatch<SkarnScreencastPickerV1, OpId> for MediaState {
     }
 }
 
+/// Why Skarn refused a grab. An unknown reason counts as the enum's first, as the protocol has
+/// it.
+fn reject_reason(reason: WEnum<skarn_shortcut_v1::RejectReason>) -> RejectReason {
+    use skarn_shortcut_v1::RejectReason as Reason;
+    match reason {
+        WEnum::Value(Reason::Invalid) => RejectReason::Invalid,
+        WEnum::Value(Reason::Unsafe) => RejectReason::Unsafe,
+        WEnum::Value(Reason::Reserved) => RejectReason::Reserved,
+        WEnum::Value(Reason::Taken) => RejectReason::Taken,
+        WEnum::Value(Reason::Unavailable) => RejectReason::Unavailable,
+        reason => {
+            tracing::warn!("Skarn refused a grab for an unknown reason: {reason:?}");
+            RejectReason::Invalid
+        }
+    }
+}
+
+/// The user data is the shortcut the grab is for.
+impl Dispatch<SkarnShortcutV1, ShortcutKey> for MediaState {
+    fn event(
+        state: &mut MediaState,
+        grab: &SkarnShortcutV1,
+        event: skarn_shortcut_v1::Event,
+        key: &ShortcutKey,
+        _conn: &Connection,
+        _qh: &QueueHandle<MediaState>,
+    ) {
+        use skarn_shortcut_v1::Event;
+        let grabs = &mut state.portal.grabs;
+        // A grab released meanwhile, or replaced by a newer one of the same shortcut, has
+        // nobody to tell.
+        let Some(current) = grabs.get_mut(key).filter(|current| current.grab == *grab) else {
+            return;
+        };
+        let (app_id, id) = (&*key.app_id, &*key.shortcut_id);
+        let event = match event {
+            Event::Registered {
+                trigger,
+                trigger_description,
+            } => {
+                let Some(reply) = current.reply.take() else {
+                    tracing::warn!(app_id, id, "Skarn registered a grab twice");
+                    return;
+                };
+                tracing::debug!(app_id, id, trigger, "Skarn grabbed the shortcut");
+                // The D-Bus side may have given up waiting.
+                let _ = reply.send(Registration::Registered {
+                    trigger,
+                    trigger_description,
+                });
+                return;
+            }
+            Event::Rejected { reason } => {
+                let reason = reject_reason(reason);
+                let Some(Grab { grab, reply }) = grabs.remove(key) else {
+                    return;
+                };
+                // The object is inert once rejected.
+                grab.destroy();
+                match reply {
+                    Some(reply) => {
+                        tracing::debug!(app_id, id, "Skarn refused the grab: {reason:?}");
+                        let _ = reply.send(Registration::Rejected(reason));
+                        return;
+                    }
+                    None => {
+                        tracing::debug!(app_id, id, "Skarn took the grab back: {reason:?}");
+                        MediaEvent::ShortcutRejected {
+                            key: key.clone(),
+                            reason,
+                        }
+                    }
+                }
+            }
+            Event::Activated {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                activation_token,
+            } => MediaEvent::ShortcutActivated {
+                key: key.clone(),
+                time_ms: millis(tv_sec_hi, tv_sec_lo, tv_nsec),
+                activation_token,
+            },
+            Event::Deactivated {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+            } => MediaEvent::ShortcutDeactivated {
+                key: key.clone(),
+                time_ms: millis(tv_sec_hi, tv_sec_lo, tv_nsec),
+            },
+            _ => return,
+        };
+        // The D-Bus side may have ended first.
+        let _ = state.events.send(event);
+    }
+}
+
+/// The user data is the D-Bus side's number of the dialog.
+impl Dispatch<SkarnShortcutsDialogV1, OpId> for MediaState {
+    fn event(
+        state: &mut MediaState,
+        dialog: &SkarnShortcutsDialogV1,
+        event: skarn_shortcuts_dialog_v1::Event,
+        id: &OpId,
+        _conn: &Connection,
+        _qh: &QueueHandle<MediaState>,
+    ) {
+        use skarn_shortcuts_dialog_v1::{CancelReason, Event};
+        let dialogs = &mut state.portal.dialogs;
+        // A dialog closed meanwhile has nobody to answer.
+        let Some(pending) = dialogs.get_mut(id) else {
+            return;
+        };
+        let outcome = match event {
+            Event::Assigned {
+                shortcut_id,
+                trigger,
+                trigger_description,
+            } => {
+                if !pending.rows.contains(&shortcut_id) {
+                    tracing::warn!(dialog = id, "Skarn assigned a shortcut the dialog did not show");
+                } else if pending.assignments.iter().any(|known| known.id == shortcut_id) {
+                    tracing::warn!(dialog = id, "Skarn assigned a shortcut twice");
+                } else {
+                    pending.assignments.push(Assignment {
+                        id: shortcut_id,
+                        trigger,
+                        trigger_description,
+                    });
+                }
+                return;
+            }
+            Event::Done => {
+                let assignments = std::mem::take(&mut pending.assignments);
+                tracing::info!(dialog = id, "the user confirmed {} shortcuts", assignments.len());
+                ShortcutsDialogOutcome::Done(assignments)
+            }
+            Event::Cancelled { reason } => {
+                let outcome = match reason {
+                    WEnum::Value(CancelReason::Dismissed) => ShortcutsDialogOutcome::Cancelled,
+                    WEnum::Value(CancelReason::Unavailable) => ShortcutsDialogOutcome::Unavailable,
+                    // An unknown value counts as the enum's first, as the protocol has it.
+                    reason => {
+                        tracing::warn!(
+                            dialog = id,
+                            "Skarn cancelled the dialog for an unknown reason: {reason:?}"
+                        );
+                        ShortcutsDialogOutcome::Cancelled
+                    }
+                };
+                tracing::debug!(dialog = id, "the shortcuts dialog ended without a choice: {outcome:?}");
+                outcome
+            }
+            _ => return,
+        };
+        let Some(ShortcutsDialog { reply, .. }) = dialogs.remove(id) else {
+            return;
+        };
+        // The object is inert after its answer.
+        dialog.destroy();
+        // The D-Bus side may have given up waiting.
+        let _ = reply.send(outcome);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,5 +1037,25 @@ mod tests {
         assert_eq!(AutoPick::Output("DP-1".into()).output(&model).as_deref(), Some("DP-1"));
         assert_eq!(AutoPick::Output("DP-9".into()).output(&model), None);
         assert_eq!(AutoPick::First.output(&Model::default()), None);
+    }
+
+    #[test]
+    fn shortcut_times_are_milliseconds() {
+        assert_eq!(millis(0, 12, 345_678_901), 12_345);
+        // The seconds do not fit in 32 bits.
+        assert_eq!(millis(1, 2, 999_999_999), ((1u64 << 32) + 2) * 1000 + 999);
+        assert_eq!(millis(u32::MAX, u32::MAX, 0), u64::MAX, "saturates");
+    }
+
+    #[test]
+    fn request_sizes_are_counted_as_the_wire_has_them() {
+        // The header alone, then an object: 8 + 4.
+        assert_eq!(request_size(0, &[]), 8);
+        assert_eq!(request_size(1, &[]), 12);
+        // "abc" and its NUL fill a word; "abcd" needs a second one; null is the length alone.
+        assert_eq!(request_size(0, &[Some("abc")]), 8 + 4 + 4);
+        assert_eq!(request_size(0, &[Some("abcd")]), 8 + 4 + 8);
+        assert_eq!(request_size(0, &[Some("")]), 8 + 4 + 4);
+        assert_eq!(request_size(0, &[None]), 8 + 4);
     }
 }

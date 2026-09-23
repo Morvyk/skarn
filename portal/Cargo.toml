@@ -50,6 +50,9 @@ rustix = { version = "1", features = ["event", "fs", "time"] }
 # The dma-bufs of PipeWire buffers, allocated on the capture's render node. Without the default
 # features, which would pull in wayland-server for buffer imports the portal never makes.
 gbm = { version = "0.18", default-features = false }
+# The global shortcut assignments, global-shortcuts.toml in Skarn's config directory. The
+# version Skarn uses.
+toml = "1"
 
 [dev-dependencies]
 tempfile = "3"
@@ -61,5 +64,6 @@ wayland-protocols = { version = "0.32.13", features = ["client", "server", "stag
 # The stream tests' private PipeWire daemon dies with the test that started it, even when the
 # test process crashes, and `debug stream` gets its Ctrl-C.
 rustix = { version = "1", features = ["process"] }
-# examples/screencast.rs: an application's side of ScreenCast, through xdg-desktop-portal.
-ashpd = { version = "0.13", features = ["screencast"] }
+# examples/screencast.rs and examples/shortcuts.rs: an application's side of ScreenCast and
+# GlobalShortcuts, through xdg-desktop-portal.
+ashpd = { version = "0.13", features = ["screencast", "global_shortcuts"] }
