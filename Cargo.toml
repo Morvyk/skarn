@@ -21,7 +21,7 @@ smithay = { version = "0.7.0", default-features = false, features = [
 ash = "0.38"
 bitflags = "2"
 libc = "0.2"
-rustix = { version = "1", features = ["fs", "event", "pipe", "stdio", "net", "process"] }
+rustix = { version = "1", features = ["fs", "event", "pipe", "stdio", "net", "process", "rand"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
@@ -39,11 +39,12 @@ resvg = { version = "0.47", default-features = false }
 # skarn_portal_v1, the private protocol spoken with xdg-desktop-portal-skarn.
 skarn-protocols = { path = "protocols", features = ["server"] }
 
-# The in-process capture protocol harness (src/capture/tests.rs) talks to the compositor as a
-# wayland-client client. Same minor versions as Smithay's, so one crate instance each.
+# The in-process capture and xdg-foreign harnesses (src/capture/tests.rs, src/foreign/tests.rs)
+# talk to the compositor as wayland-client clients. Same minor versions as Smithay's, so one crate
+# instance each.
 [dev-dependencies]
 wayland-client = "0.31.15"
-wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 # The portal protocol's tests (src/portal/tests.rs) speak it as the portal does.
 skarn-protocols = { path = "protocols", features = ["server", "client"] }
 # examples/capture-probe.rs allocates its dma-bufs with GBM, as the portal does. The version

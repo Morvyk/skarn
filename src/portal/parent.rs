@@ -18,10 +18,11 @@
 //! # Wayland
 //!
 //! A Wayland client cannot name its own surface to another process. xdg-foreign lets it export
-//! a toplevel under a handle the compositor makes up, which the client then gives the portal.
-//! Skarn does not implement xdg-foreign yet, so no client holds a handle Skarn made and every
-//! `wayland:` identifier resolves to nothing; the handle is looked up in one place,
-//! [`Skarn::wayland_parent`], once it does.
+//! a toplevel under a handle the compositor makes up ([`crate::foreign`]), which the client then
+//! gives the portal. The handle names the window of the exported surface, mapped or minimized,
+//! for as long as the export lives: until the client destroys it or the surface, or goes away.
+//! An export through `zxdg_exporter_v1` may be any surface with a role, such as a popup or a
+//! subsurface, which names the window it belongs to.
 //!
 //! # X11
 //!
@@ -140,15 +141,12 @@ impl Skarn {
         parent
     }
 
-    /// The window of the toplevel its client exported as `handle` through xdg-foreign.
-    ///
-    /// Always `None` for now: Skarn has no xdg-foreign exporter, so `handle` cannot be one it
-    /// made. With the exporter, this looks the handle up in its table and returns the window of
-    /// the exported surface through [`Skarn::window_for_surface_tree`] rather than
-    /// [`Skarn::window_for_surface`], since `zxdg_exporter_v1` (GTK 3's) exports any surface
-    /// with a role, not only a toplevel's.
-    fn wayland_parent(&self, _handle: &str) -> Option<Window> {
-        None
+    /// The window of the surface its client exported as `handle` through xdg-foreign. Found
+    /// through [`Skarn::window_for_surface_tree`] rather than [`Skarn::window_for_surface`], since
+    /// `zxdg_exporter_v1` (GTK 3's) exports any surface with a role, not only a toplevel's.
+    fn wayland_parent(&self, handle: &str) -> Option<Window> {
+        let surface = self.foreign.surface_for_handle(handle)?;
+        self.window_for_surface_tree(&surface)
     }
 
     /// The managed X11 window `xid` names, mapped or minimized, or the one a menu or tooltip

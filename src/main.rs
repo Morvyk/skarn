@@ -15,6 +15,7 @@ mod color;
 mod config;
 mod cursor;
 mod decor;
+mod foreign;
 mod hooks;
 mod input;
 mod layer;
