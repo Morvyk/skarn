@@ -757,9 +757,7 @@ async fn a_frontend_older_than_the_routing_files_is_restarted_once() {
 
     // The portal restarts: the files are current and stay untouched, and so does the frontend.
     let written = std::fs::read(&routing_file).unwrap();
-    portal.stop();
-    assert_eq!(portal.exit().await, Exit::Normal);
-    drop(portal);
+    stop_and_let_go(portal, &systemd).await;
     let mut portal = TestPortal::new(&bus, config()).await;
     portal.start().await;
     assert_eq!(systemd.received(), [first_batch_set()]);
