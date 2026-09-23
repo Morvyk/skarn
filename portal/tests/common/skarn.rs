@@ -22,6 +22,17 @@
 //! the outputs' bounding box at their largest scale; without, it is inert, as Skarn's is, and
 //! its sessions stop at once.
 //!
+//! Global shortcuts are grabbed and the shortcuts dialog answered as Skarn at M4.3 does, by a
+//! stand-in for its rules: without the `shortcuts` capability every grab is
+//! `rejected(unavailable)` and every dialog `cancelled(unavailable)`; with it, a grab is
+//! registered with the trigger's canonical form, or rejected when the trigger does not parse,
+//! lacks Super, Ctrl or Alt (on a key that types), is [`Skarn::reserved`] for Skarn's bindings
+//! or taken by another grab. The test presses and releases triggers ([`Skarn::press`],
+//! [`Skarn::release`]), reserves a trigger as a configuration reload does ([`Skarn::reserve`]),
+//! and can hold the answers back ([`Skarn::answer_grabs`], then
+//! [`Skarn::answer_waiting_grabs`]). Dialogs are answered as [`Skarn::dialog_answer`] says; the
+//! requests that described them are logged.
+//!
 //! Buffers are shm buffers or dma-bufs imported through `zwp_linux_buffer_params_v1.create`,
 //! which the fake answers with `created`, or with `failed` while [`Skarn::fail_imports`] is set.
 //! The tests' dma-bufs are memfds from a stand-in GPU (`gpu.rs`), which the fake writes like shm
@@ -42,6 +53,8 @@ use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, Mode, PostAction};
 use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::{self, Capability, SkarnPortalManagerV1};
 use skarn_protocols::portal::v1::server::skarn_screencast_picker_v1::{self, CancelReason, SkarnScreencastPickerV1};
+use skarn_protocols::portal::v1::server::skarn_shortcut_v1::{self, RejectReason, SkarnShortcutV1};
+use skarn_protocols::portal::v1::server::skarn_shortcuts_dialog_v1::{self, RowFlags, SkarnShortcutsDialogV1};
 use wayland_protocols::ext::foreign_toplevel_list::v1::server::{
     ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
     ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1},
@@ -197,6 +210,16 @@ pub struct Skarn {
     pub picker_answer: PickerAnswer,
     /// The pickers shown and not answered ([`PickerAnswer::Wait`]).
     pickers: Vec<SkarnScreencastPickerV1>,
+    /// Every shortcut grab the portal holds, answered or not.
+    grabs: Vec<Grab>,
+    /// Answer grabs at once, as Skarn does. Off, they wait for [`Skarn::answer_waiting_grabs`].
+    pub answer_grabs: bool,
+    /// The canonical triggers of Skarn's own bindings: grabbing one is `rejected(reserved)`.
+    pub reserved: Vec<String>,
+    /// How shortcuts dialogs are answered when shown.
+    pub dialog_answer: DialogAnswer,
+    /// The shortcuts dialogs shown and not answered ([`DialogAnswer::Wait`]).
+    dialogs: Vec<SkarnShortcutsDialogV1>,
     log: Log,
 }
 
@@ -483,6 +506,11 @@ fn serve(setup: Setup, socket: UnixStream, log: Log, actions: channel::Channel<R
             fail_imports: false,
             picker_answer: PickerAnswer::default(),
             pickers: Vec::new(),
+            grabs: Vec::new(),
+            answer_grabs: true,
+            reserved: Vec::new(),
+            dialog_answer: DialogAnswer::default(),
+            dialogs: Vec::new(),
             log,
         },
         running: true,
@@ -1558,6 +1586,38 @@ impl Dispatch<SkarnPortalManagerV1, ()> for Skarn {
                 state.log(format!("query_toplevel {identifier}"));
                 manager.toplevel_info(identifier, size.0, size.1);
             }
+            Request::RegisterShortcut {
+                id,
+                app_id,
+                shortcut_id,
+                trigger,
+            } => {
+                let resource = data_init.init(id, ());
+                state.log(format!("register_shortcut {app_id} {shortcut_id} {trigger}"));
+                state.grabs.push(Grab {
+                    resource,
+                    app_id,
+                    shortcut_id,
+                    trigger,
+                    state: GrabState::Waiting,
+                });
+                if state.answer_grabs {
+                    state.answer_waiting_grabs();
+                }
+            }
+            Request::CreateShortcutsDialog {
+                id,
+                app_id,
+                app_name,
+                parent_window,
+                mode,
+            } => {
+                data_init.init(id, Mutex::new(Vec::<DialogRow>::new()));
+                state.log(format!(
+                    "create_shortcuts_dialog {app_id} {app_name:?} {parent_window:?} {}",
+                    enum_name(mode)
+                ));
+            }
             Request::Destroy => state.log("skarn_portal_manager_v1.destroy".into()),
             request => panic!("the fake Skarn does not implement {request:?}"),
         }
@@ -1704,5 +1764,338 @@ impl Dispatch<SkarnScreencastPickerV1, ()> for Skarn {
 impl Skarn {
     fn requests_contain(&self, line: &str) -> bool {
         self.log.lock().unwrap().iter().any(|request| request == line)
+    }
+}
+
+/*
+ * Global shortcuts
+ */
+
+/// Where a fake grab stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GrabState {
+    /// Not answered yet.
+    Waiting,
+    Registered,
+    Rejected,
+}
+
+/// A shortcut grab of the portal.
+pub struct Grab {
+    resource: SkarnShortcutV1,
+    pub app_id: String,
+    pub shortcut_id: String,
+    /// As asked for; the canonical form once registered.
+    pub trigger: String,
+    pub state: GrabState,
+}
+
+/// A trigger in Skarn's canonical form, and described for people; `None` when it does not
+/// parse. A stand-in for Skarn's `parse_chord`: the modifiers in Skarn's order, a single-letter
+/// key in lower case (upper case for people).
+pub fn canonical(trigger: &str) -> Option<(String, String)> {
+    let (modifiers, key) = trigger.rsplit_once('+').unwrap_or(("", trigger));
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let mut held = [false; 4];
+    for modifier in modifiers.split('+').filter(|_| !modifiers.is_empty()) {
+        let index = match modifier.to_ascii_lowercase().as_str() {
+            "super" | "logo" => 0,
+            "ctrl" | "control" => 1,
+            "alt" => 2,
+            "shift" => 3,
+            _ => return None,
+        };
+        held[index] = true;
+    }
+    let names = ["Super", "Ctrl", "Alt", "Shift"];
+    let spell = |key: String| {
+        let mut parts: Vec<String> = names
+            .iter()
+            .zip(held)
+            .filter(|(_, on)| *on)
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        parts.push(key);
+        parts.join("+")
+    };
+    let single = key.len() == 1;
+    let lower = if single {
+        key.to_ascii_lowercase()
+    } else {
+        key.to_owned()
+    };
+    let upper = if single {
+        key.to_ascii_uppercase()
+    } else {
+        key.to_owned()
+    };
+    Some((spell(lower), spell(upper)))
+}
+
+/// Whether an application may hold the canonical `trigger`: Super, Ctrl or Alt, or a key that
+/// types nothing.
+fn safe(trigger: &str) -> bool {
+    let key = trigger.rsplit('+').next().unwrap_or_default();
+    ["Super+", "Ctrl+", "Alt+"]
+        .iter()
+        .any(|modifier| trigger.contains(modifier))
+        || (key.len() > 1 && key.starts_with('F') && key[1..].parse::<u32>().is_ok_and(|n| (1..=24).contains(&n)))
+        || key.starts_with("XF86")
+        || ["Print", "Pause", "Scroll_Lock"].contains(&key)
+}
+
+impl Skarn {
+    /// Answers every grab that waits, as Skarn answers `register_shortcut`.
+    pub fn answer_waiting_grabs(&mut self) {
+        let shortcuts = self.setup.capabilities.contains(Capability::Shortcuts);
+        for index in 0..self.grabs.len() {
+            if self.grabs[index].state != GrabState::Waiting {
+                continue;
+            }
+            let answer = if !shortcuts {
+                Err(RejectReason::Unavailable)
+            } else {
+                match canonical(&self.grabs[index].trigger) {
+                    None => Err(RejectReason::Invalid),
+                    Some((trigger, _)) if !safe(&trigger) => Err(RejectReason::Unsafe),
+                    Some((trigger, _)) if self.reserved.contains(&trigger) => Err(RejectReason::Reserved),
+                    Some((trigger, _))
+                        if self
+                            .grabs
+                            .iter()
+                            .any(|grab| grab.state == GrabState::Registered && grab.trigger == trigger) =>
+                    {
+                        Err(RejectReason::Taken)
+                    }
+                    Some(described) => Ok(described),
+                }
+            };
+            let grab = &mut self.grabs[index];
+            match answer {
+                Ok((trigger, description)) => {
+                    grab.resource.registered(trigger.clone(), description);
+                    grab.trigger = trigger;
+                    grab.state = GrabState::Registered;
+                }
+                Err(reason) => {
+                    grab.resource.rejected(reason);
+                    grab.state = GrabState::Rejected;
+                }
+            }
+        }
+    }
+
+    /// The grab of shortcut `shortcut_id` of `app_id`, registered.
+    fn registered_grab(&self, app_id: &str, shortcut_id: &str) -> &Grab {
+        self.grabs
+            .iter()
+            .find(|grab| {
+                grab.app_id == app_id && grab.shortcut_id == shortcut_id && grab.state == GrabState::Registered
+            })
+            .unwrap_or_else(|| panic!("no registered grab of {app_id} {shortcut_id}"))
+    }
+
+    /// Presses the trigger of shortcut `shortcut_id` of `app_id` at `time` (CLOCK_MONOTONIC).
+    pub fn press(&mut self, app_id: &str, shortcut_id: &str, time: Duration, token: Option<&str>) {
+        let secs = time.as_secs();
+        self.registered_grab(app_id, shortcut_id).resource.activated(
+            (secs >> 32) as u32,
+            secs as u32,
+            time.subsec_nanos(),
+            token.map(str::to_owned),
+        );
+    }
+
+    /// Releases the trigger of shortcut `shortcut_id` of `app_id` at `time`.
+    pub fn release(&mut self, app_id: &str, shortcut_id: &str, time: Duration) {
+        let secs = time.as_secs();
+        self.registered_grab(app_id, shortcut_id).resource.deactivated(
+            (secs >> 32) as u32,
+            secs as u32,
+            time.subsec_nanos(),
+        );
+    }
+
+    /// Gives `trigger` to one of Skarn's bindings, as a configuration reload does: the grabs
+    /// that have it are rejected as reserved.
+    pub fn reserve(&mut self, trigger: &str) {
+        self.reserved.push(trigger.to_owned());
+        for grab in &mut self.grabs {
+            if grab.state == GrabState::Registered && grab.trigger == trigger {
+                grab.resource.rejected(RejectReason::Reserved);
+                grab.state = GrabState::Rejected;
+            }
+        }
+    }
+
+    /// The live grabs as `(app_id, shortcut_id, trigger, state)`, in the order they came.
+    pub fn grabs(&self) -> Vec<(String, String, String, GrabState)> {
+        self.grabs
+            .iter()
+            .map(|grab| {
+                (
+                    grab.app_id.clone(),
+                    grab.shortcut_id.clone(),
+                    grab.trigger.clone(),
+                    grab.state.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Answers the shortcuts dialogs that wait with `answer`.
+    pub fn answer_dialogs(&mut self, answer: DialogAnswer) {
+        let shortcuts = self.setup.capabilities.contains(Capability::Shortcuts);
+        for dialog in std::mem::take(&mut self.dialogs) {
+            answer.send(&dialog, shortcuts);
+        }
+    }
+
+    /// How many shortcuts dialogs wait for an answer.
+    pub fn waiting_dialogs(&self) -> usize {
+        self.dialogs.len()
+    }
+}
+
+/// A grab logs its release.
+impl Dispatch<SkarnShortcutV1, ()> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        resource: &SkarnShortcutV1,
+        request: skarn_shortcut_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        if let skarn_shortcut_v1::Request::Destroy = request {
+            let Some(index) = state.grabs.iter().position(|grab| grab.resource == *resource) else {
+                return;
+            };
+            let grab = state.grabs.remove(index);
+            state.log(format!(
+                "skarn_shortcut_v1.destroy {} {}",
+                grab.app_id, grab.shortcut_id
+            ));
+        }
+    }
+}
+
+/// One row of a fake shortcuts dialog.
+#[derive(Clone, Debug)]
+pub struct DialogRow {
+    id: String,
+    preferred: Option<String>,
+    current: Option<String>,
+}
+
+/// How the fake answers a shortcuts dialog once it is shown.
+#[derive(Clone, Debug, Default)]
+pub enum DialogAnswer {
+    /// `cancelled(unavailable)`, as Skarn does before it has the dialog.
+    #[default]
+    Unavailable,
+    /// Not at all: the dialog stays up until the test answers it ([`Skarn::answer_dialogs`])
+    /// or the portal destroys it.
+    Wait,
+    /// The user confirms the rows as they start (the current trigger, else the suggested one,
+    /// else unassigned), with the triggers of these `(id, trigger)` changed ("" unassigns).
+    Confirm(Vec<(String, String)>),
+    /// The dialog is cancelled for `reason`.
+    Cancel(skarn_shortcuts_dialog_v1::CancelReason),
+}
+
+impl DialogAnswer {
+    /// The user confirms every row as it starts.
+    pub fn confirm() -> Self {
+        DialogAnswer::Confirm(Vec::new())
+    }
+
+    /// Answers `dialog` this way, or unavailable without the `shortcuts` capability; returns
+    /// false for [`DialogAnswer::Wait`], which does not.
+    fn send(&self, dialog: &SkarnShortcutsDialogV1, shortcuts: bool) -> bool {
+        use skarn_shortcuts_dialog_v1::CancelReason;
+        if !shortcuts {
+            dialog.cancelled(CancelReason::Unavailable);
+            return true;
+        }
+        match self {
+            DialogAnswer::Unavailable => dialog.cancelled(CancelReason::Unavailable),
+            DialogAnswer::Wait => return false,
+            DialogAnswer::Confirm(changed) => {
+                let rows = dialog.data::<Mutex<Vec<DialogRow>>>().unwrap().lock().unwrap().clone();
+                for row in rows {
+                    let starts = row
+                        .current
+                        .filter(|current| !current.is_empty())
+                        .or(row.preferred)
+                        .unwrap_or_default();
+                    let trigger = changed
+                        .iter()
+                        .find(|(id, _)| *id == row.id)
+                        .map_or(starts, |(_, trigger)| trigger.clone());
+                    let (trigger, description) = canonical(&trigger).unwrap_or_default();
+                    dialog.assigned(row.id, trigger, description);
+                }
+                dialog.done();
+            }
+            DialogAnswer::Cancel(reason) => dialog.cancelled(*reason),
+        }
+        true
+    }
+}
+
+/// A shortcuts dialog logs its rows and is answered when shown.
+impl Dispatch<SkarnShortcutsDialogV1, Mutex<Vec<DialogRow>>> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        dialog: &SkarnShortcutsDialogV1,
+        request: skarn_shortcuts_dialog_v1::Request,
+        rows: &Mutex<Vec<DialogRow>>,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        use skarn_shortcuts_dialog_v1::Request;
+        let line = match request {
+            Request::AddShortcut {
+                shortcut_id,
+                description,
+                preferred_trigger,
+                current_trigger,
+                flags,
+            } => {
+                let new = match flags {
+                    WEnum::Value(flags) => flags.contains(RowFlags::New),
+                    WEnum::Unknown(raw) => raw & 1 != 0,
+                };
+                let line = format!(
+                    "add_shortcut {shortcut_id} {description:?} {preferred_trigger:?} {current_trigger:?}{}",
+                    if new { " new" } else { "" }
+                );
+                rows.lock().unwrap().push(DialogRow {
+                    id: shortcut_id,
+                    preferred: preferred_trigger,
+                    current: current_trigger,
+                });
+                line
+            }
+            Request::Show => {
+                let shortcuts = state.setup.capabilities.contains(Capability::Shortcuts);
+                if !state.dialog_answer.send(dialog, shortcuts) {
+                    state.dialogs.push(dialog.clone());
+                }
+                "show".into()
+            }
+            Request::Destroy => {
+                state.dialogs.retain(|known| known != dialog);
+                state.log("skarn_shortcuts_dialog_v1.destroy".into());
+                return;
+            }
+            _ => return,
+        };
+        state.log(format!("dialog {line}"));
     }
 }

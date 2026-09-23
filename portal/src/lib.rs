@@ -22,6 +22,7 @@ pub mod pipewire;
 pub mod runtime_state;
 pub mod screencast;
 pub mod session_env;
+pub mod shortcuts;
 
 use std::process::ExitCode;
 

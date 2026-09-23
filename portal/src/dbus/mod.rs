@@ -36,6 +36,7 @@ use crate::media::api::{Capabilities, MediaCommand, MediaEvent, MediaEvents, Med
 use crate::runtime_state::SessionRecords;
 use crate::screencast::{self, ScreenCast};
 use crate::session_env;
+use crate::shortcuts::{self, GlobalShortcuts};
 use sender::SenderCheck;
 use session::SessionTable;
 use tree::ObjectTree;
@@ -271,10 +272,11 @@ fn bus_failed(err: zbus::Error) -> Exit {
 /// Serves the portal interfaces at [`PORTAL_PATH`]. This runs before the name is claimed: the
 /// frontend copies the interfaces' properties once, when it first sees the name.
 async fn serve_interfaces(core: &Arc<PortalCore>) -> zbus::Result<()> {
-    // The object server also serves the Request and Session objects. GlobalShortcuts and
-    // FileChooser are served here once they exist.
+    // The object server also serves the Request and Session objects. FileChooser is served here
+    // once it exists.
     let server = core.connection().object_server();
     server.at(PORTAL_PATH, ScreenCast::new(core)).await?;
+    server.at(PORTAL_PATH, GlobalShortcuts::new(core)).await?;
     Ok(())
 }
 
@@ -363,8 +365,13 @@ async fn handle_event(core: &PortalCore, event: MediaEvent) -> Option<Exit> {
             screencast::cast_ended(core, &session, cast, reason).await;
             None
         }
-        // Shortcut events go to GlobalShortcuts and dialog parents to FileChooser, once they
-        // exist.
+        event @ (MediaEvent::ShortcutActivated { .. }
+        | MediaEvent::ShortcutDeactivated { .. }
+        | MediaEvent::ShortcutRejected { .. }) => {
+            shortcuts::shortcut_event(core, event).await;
+            None
+        }
+        // Dialog parents go to FileChooser, once it exists.
         event => {
             tracing::debug!("no handler for {event:?}");
             None
