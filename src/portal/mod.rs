@@ -89,6 +89,8 @@ impl PortalState {
             | Capability::WorkspaceSource
             // Skarn draws the screencast picker (crate::ui::picker).
             | Capability::Picker
+            // Cursor sessions report the pointer over a source (crate::capture::cursor).
+            | Capability::CursorSessions
     }
 
     /// A new output is up: every bound manager gets its identity.

@@ -167,8 +167,6 @@ impl SourceGeometry {
 
     /// Where the global logical `point` lands in the buffer. The result may lie outside the
     /// buffer (a pointer on another output, for a cursor session).
-    // Used by cursor sessions, which do not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn map_point(&self, point: Point<f64, Logical>) -> Point<i32, Buffer> {
         let mut mapped = (point - self.origin).to_physical(self.scale);
         if let Some(fit) = self.fit {

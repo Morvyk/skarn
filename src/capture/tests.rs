@@ -11,10 +11,14 @@
 //! What is covered: the constraints batch and its order, every protocol error of the protocol,
 //! sessions that stop (at once, when their source goes away, when their client loses access,
 //! on request), buffers that do not match, who sees the manager, frames that complete (and the
-//! damage of one destroyed while it was rendered), the cursor session stub, when the handler
-//! hears that the set of sessions changed, that the toplevel list keeps its clients however
-//! long a window's title is, and workspace sessions (their source made through the portal
-//! protocol, as the portal makes it) whose constraints follow the outputs.
+//! damage of one destroyed while it was rendered), when the handler hears that the set of
+//! sessions changed, that the toplevel list keeps its clients however long a window's title is,
+//! workspace sessions (their source made through the portal protocol, as the portal makes it)
+//! whose constraints follow the outputs, and cursor sessions: when they report the pointer
+//! entering and leaving, where they place it in the buffers of an output, a window and the
+//! workspace, the hotspot that comes with their frames, and how they end. The fake places the
+//! pointer and picks its image; the mapping into the source is Skarn's own
+//! ([`CursorView::new`]).
 
 use std::{
     cell::RefCell,
@@ -57,7 +61,7 @@ use smithay::{
             Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
         },
     },
-    utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform},
+    utils::{Logical, Physical, Point, Rectangle, Scale, Transform},
     wayland::{
         buffer::BufferHandler,
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
@@ -101,6 +105,7 @@ use wayland_protocols::{
 };
 
 use super::{
+    cursor::{refresh_cursors, CursorImage, CursorKey, CursorView},
     geometry::SourceGeometry,
     policy::CapturePolicy,
     protocol::{self, CaptureHandler},
@@ -141,8 +146,13 @@ struct TestState {
     toplevels: ToplevelTracker<TestWindow, TestState>,
     /// The outputs the compositor shows; an output source of any other output is gone.
     shown: Vec<Output>,
-    /// The listed windows by identifier, with the size they are captured at.
-    windows: HashMap<String, Size<i32, smithay::utils::Buffer>>,
+    /// The listed windows by identifier, as they are captured: their buffer size, and where
+    /// they are for cursor sessions.
+    windows: HashMap<String, SourceGeometry>,
+    /// Where the pointer is in the global layout.
+    pointer: Point<f64, Logical>,
+    /// What it shows at every source's scale; `None` when it is hidden.
+    cursor: Option<CursorImage>,
     /// What the fake renderer offers for dma-bufs (`None`: shm only).
     render_device: Option<Arc<DmabufConstraints>>,
     /// Every `capture_frame_pending` call: the session and whether it was urgent.
@@ -157,29 +167,22 @@ impl CaptureHandler for TestState {
     }
 
     fn capture_constraints(&mut self, source: &CaptureSource, kind: &SessionKind) -> Option<Constraints> {
-        let size = match source {
-            CaptureSource::Output(output) => {
-                let output = output.upgrade().filter(|output| self.shown.contains(output))?;
-                let mode = output.current_mode()?;
-                let scale = output.current_scale().fractional_scale();
-                SourceGeometry::output((0, 0).into(), mode.size, output.current_transform(), scale).buffer_size()
-            }
-            CaptureSource::Toplevel(identifier) => *self.windows.get(&**identifier)?,
-            // As Skarn places its outputs: each at its location, as large as its mode at its
-            // scale, upright (as `Space::output_geometry` computes it).
-            CaptureSource::Workspace => SourceGeometry::workspace(self.shown.iter().filter_map(|output| {
-                let scale = output.current_scale().fractional_scale();
-                let mode = output.current_transform().transform_size(output.current_mode()?.size);
-                let area = Rectangle::new(output.current_location(), mode.to_f64().to_logical(scale).to_i32_ceil());
-                Some((area, scale))
-            }))?
-            .buffer_size(),
-            CaptureSource::Invalid => return None,
-        };
+        let size = self.geometry(source)?.buffer_size();
         match kind {
             SessionKind::Image { .. } => Some(Constraints::image(size, self.render_device.clone())),
-            SessionKind::Cursor(_) => None,
+            // As Skarn sizes them: the pointer's image; a hidden pointer keeps the size.
+            SessionKind::Cursor(cursor) => {
+                let size = self.cursor.as_ref().map(|image| image.size);
+                let size = size.or_else(|| self.capture.cursor_buffer_size(*cursor)).unwrap_or(ARROW_SIZE.into());
+                let dmabuf = self.render_device.as_deref().and_then(DmabufConstraints::with_alpha);
+                Some(Constraints::cursor(size, dmabuf.map(Arc::new)))
+            }
         }
+    }
+
+    fn capture_cursor(&mut self, source: &CaptureSource) -> Option<CursorView> {
+        let geometry = self.geometry(source)?;
+        Some(CursorView::new(&geometry, self.pointer, self.cursor.clone()))
     }
 
     fn capture_frame_pending(&mut self, session: SessionId, urgent: bool) {
@@ -191,6 +194,31 @@ impl CaptureHandler for TestState {
     }
 }
 crate::delegate_capture!(TestState);
+
+impl TestState {
+    /// How `source` is captured; `None` when it is gone.
+    fn geometry(&self, source: &CaptureSource) -> Option<SourceGeometry> {
+        match source {
+            CaptureSource::Output(output) => {
+                let output = output.upgrade().filter(|output| self.shown.contains(output))?;
+                let mode = output.current_mode()?;
+                let scale = output.current_scale().fractional_scale();
+                let location = output.current_location();
+                Some(SourceGeometry::output(location, mode.size, output.current_transform(), scale))
+            }
+            CaptureSource::Toplevel(identifier) => self.windows.get(&**identifier).copied(),
+            // As Skarn places its outputs: each at its location, as large as its mode at its
+            // scale, upright (as `Space::output_geometry` computes it).
+            CaptureSource::Workspace => SourceGeometry::workspace(self.shown.iter().filter_map(|output| {
+                let scale = output.current_scale().fractional_scale();
+                let mode = output.current_transform().transform_size(output.current_mode()?.size);
+                let area = Rectangle::new(output.current_location(), mode.to_f64().to_logical(scale).to_i32_ceil());
+                Some((area, scale))
+            })),
+            CaptureSource::Invalid => None,
+        }
+    }
+}
 
 impl ShmHandler for TestState {
     fn shm_state(&self) -> &ShmState {
@@ -390,6 +418,8 @@ impl Harness {
             toplevels: ToplevelTracker::new(&dh),
             shown: vec![output.clone()],
             windows: HashMap::new(),
+            pointer: (100.0, 100.0).into(),
+            cursor: Some(arrow()),
             render_device: DmabufConstraints::new(DEVICE, &render_formats).map(Arc::new),
             pending: Vec::new(),
             changes: 0,
@@ -417,8 +447,11 @@ impl Harness {
     /// What Skarn's capture pass does for sessions: constraints follow the sources, and the
     /// handler hears of the sessions that stopped.
     fn capture_pass(&mut self) {
-        if self.state.capture.has_live_sessions() {
+        if self.state.capture.has_live_sessions() || self.state.capture.has_cursor_sessions() {
             protocol::refresh_constraints(&mut self.state);
+        }
+        if self.state.capture.has_cursor_sessions() {
+            refresh_cursors(&mut self.state);
         }
         protocol::report_session_changes(&mut self.state);
         self.display.flush_clients().unwrap();
@@ -479,8 +512,10 @@ enum Event {
     PresentationTime(u32, u32, u32),
     Ready,
     Failed(FailureReason),
-    /// Any event of a cursor session.
-    Cursor,
+    Enter,
+    Leave,
+    Position(i32, i32),
+    Hotspot(i32, i32),
 }
 
 /// The client's state: the globals it was told about and every capture event, with the object
@@ -619,12 +654,20 @@ impl wayland_client::Dispatch<ExtImageCopyCaptureCursorSessionV1, ()> for Seen {
     fn event(
         seen: &mut Self,
         cursor: &ExtImageCopyCaptureCursorSessionV1,
-        _event: ext_image_copy_capture_cursor_session_v1::Event,
+        event: ext_image_copy_capture_cursor_session_v1::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        seen.events.push((cursor.id(), Event::Cursor));
+        use ext_image_copy_capture_cursor_session_v1::Event as E;
+        let event = match event {
+            E::Enter => Event::Enter,
+            E::Leave => Event::Leave,
+            E::Position { x, y } => Event::Position(x, y),
+            E::Hotspot { x, y } => Event::Hotspot(x, y),
+            event => panic!("unexpected cursor session event {event:?}"),
+        };
+        seen.events.push((cursor.id(), event));
     }
 }
 
@@ -1174,7 +1217,7 @@ fn sessions_stop_when_their_source_goes_away() {
     let toplevel_manager: ExtForeignToplevelImageCaptureSourceManagerV1 = peer.bind(&mut harness, 1);
     let _list: ExtForeignToplevelListV1 = peer.bind(&mut harness, 1);
     let handle = harness.state.toplevels.list_state().new_toplevel::<TestState>("Editor", "org.example.Editor");
-    harness.state.windows.insert(handle.identifier(), (1280, 800).into());
+    harness.state.windows.insert(handle.identifier(), window((0, 0, 1280, 800), 1.0));
     peer.sync(&mut harness);
     let listed = peer.seen.toplevels.pop().unwrap();
     let source = toplevel_manager.create_source(&listed, &peer.qh, ());
@@ -1650,26 +1693,418 @@ fn frames_in_flight_end_with_their_session() {
  * Cursor sessions
  */
 
+/// The size of the fake pointer's arrow.
+const ARROW_SIZE: (i32, i32) = (24, 24);
+
+/// The fake pointer's arrow: 24 × 24 with its hotspot at (4, 6).
+fn arrow() -> CursorImage {
+    cursor_image(ARROW_SIZE, (4, 6), 0)
+}
+
+/// Image `index` of the compositor's cursor: `size` with its hotspot at `hotspot`.
+fn cursor_image(size: (i32, i32), hotspot: (i32, i32), index: usize) -> CursorImage {
+    CursorImage {
+        size: size.into(),
+        hotspot: hotspot.into(),
+        key: CursorKey::Named { generation: 1, index },
+    }
+}
+
+/// A window whose client area is `area` (x, y, width, height) in the global layout, captured
+/// at `scale`.
+fn window(area: (i32, i32, i32, i32), scale: f64) -> SourceGeometry {
+    let (x, y, width, height) = area;
+    let area = Rectangle::new((x, y).into(), (width, height).into());
+    SourceGeometry::toplevel(area, scale, super::geometry::MAX_SIDE)
+}
+
+/// The constraints batch of a cursor session's capture session whose image is `width` ×
+/// `height`: ARGB8888 alone, in shm and in the fake renderer's dma-bufs.
+fn cursor_batch(width: u32, height: u32) -> Vec<Event> {
+    vec![
+        Event::BufferSize(width, height),
+        Event::ShmFormat(wl_shm::Format::Argb8888),
+        Event::DmabufDevice(DEVICE),
+        Event::DmabufFormat(Fourcc::Argb8888, vec![Modifier::Linear]),
+        Event::Done,
+    ]
+}
+
+impl Peer {
+    /// A cursor session of the seat's pointer on `source`.
+    fn cursor_session(
+        &mut self,
+        harness: &mut Harness,
+        manager: &ExtImageCopyCaptureManagerV1,
+        source: &ExtImageCaptureSourceV1,
+    ) -> ExtImageCopyCaptureCursorSessionV1 {
+        let seat: WlSeat = self.bind(harness, 5);
+        let pointer = seat.get_pointer(&self.qh, ());
+        manager.create_pointer_cursor_session(source, &pointer, &self.qh, ())
+    }
+
+    /// A source for the window `title`, which the fake captures as `geometry`.
+    fn window_source(
+        &mut self,
+        harness: &mut Harness,
+        title: &str,
+        geometry: SourceGeometry,
+    ) -> ExtImageCaptureSourceV1 {
+        let toplevel_manager: ExtForeignToplevelImageCaptureSourceManagerV1 = self.bind(harness, 1);
+        let _list: ExtForeignToplevelListV1 = self.bind(harness, 1);
+        let handle = harness.state.toplevels.list_state().new_toplevel::<TestState>(title, "org.example.App");
+        harness.state.windows.insert(handle.identifier(), geometry);
+        self.sync(harness);
+        let listed = self.seen.toplevels.pop().expect("the list announced the window");
+        toplevel_manager.create_source(&listed, &self.qh, ())
+    }
+}
+
+/// Moves the pointer to `location`, runs the capture pass and returns what `cursor` got.
+fn pointer_at(
+    harness: &mut Harness,
+    peer: &mut Peer,
+    cursor: &ExtImageCopyCaptureCursorSessionV1,
+    location: (f64, f64),
+) -> Vec<Event> {
+    harness.state.pointer = location.into();
+    harness.capture_pass();
+    peer.receive();
+    peer.take(cursor)
+}
+
+/// A frame of the cursor capture session `session` captured into an ARGB8888 shm buffer of
+/// `size`.
+fn cursor_frame(
+    harness: &mut Harness,
+    peer: &mut Peer,
+    session: &ExtImageCopyCaptureSessionV1,
+    size: (i32, i32),
+) -> ExtImageCopyCaptureFrameV1 {
+    let buffer = peer.shm_buffer(harness, size.0, size.1, wl_shm::Format::Argb8888);
+    let frame = session.create_frame(&peer.qh, ());
+    frame.attach_buffer(&buffer);
+    frame.damage_buffer(0, 0, size.0, size.1);
+    frame.capture();
+    peer.sync(harness);
+    frame
+}
+
+/// The pointer over an output: `enter` then `position` when its image comes over the output
+/// (from beside it too), a `position` whenever it lands on another pixel while inside, `leave`
+/// once no part of the image is over the output, and nothing at all while it is outside.
 #[test]
-fn a_cursor_capture_session_is_stopped_at_once() {
+fn a_cursor_session_reports_the_pointer_entering_and_leaving() {
+    let mut harness = Harness::new();
+    harness.state.pointer = (2500.0, 500.0).into();
+    let mut peer = harness.connect(ClientState::default());
+    let manager: ExtImageCopyCaptureManagerV1 = peer.bind(&mut harness, 1);
+    let source = peer.output_source(&mut harness);
+    let cursor = peer.cursor_session(&mut harness, &manager, &source);
+    peer.sync(&mut harness);
+    assert!(peer.take(&cursor).is_empty(), "nothing before the capture pass");
+    assert_eq!(pointer_at(&mut harness, &mut peer, &cursor, (2500.0, 500.0)), [], "outside");
+
+    let at = |harness: &mut Harness, peer: &mut Peer, x, y| pointer_at(harness, peer, &cursor, (x, y));
+    assert_eq!(at(&mut harness, &mut peer, 100.0, 200.0), [Event::Enter, Event::Position(100, 200)]);
+    assert_eq!(at(&mut harness, &mut peer, 100.0, 200.0), [], "it did not move");
+    assert_eq!(at(&mut harness, &mut peer, 100.4, 199.8), [], "the same pixel");
+    assert_eq!(at(&mut harness, &mut peer, 101.0, 200.0), [Event::Position(101, 200)]);
+    // The arrow starts 4 pixels left of its hotspot: right of the output it is inside up to
+    // x = 1923, where it still covers the output's last column.
+    assert_eq!(at(&mut harness, &mut peer, 1923.0, 500.0), [Event::Position(1923, 500)]);
+    assert_eq!(at(&mut harness, &mut peer, 1924.0, 500.0), [Event::Leave]);
+    assert_eq!(at(&mut harness, &mut peer, 1950.0, 700.0), [], "no position while outside");
+    // Back from beside it, with the image reaching in: the position is outside the buffer.
+    assert_eq!(at(&mut harness, &mut peer, 1921.0, 500.0), [Event::Enter, Event::Position(1921, 500)]);
+    // Above it, 6 pixels of the image hang down into it.
+    assert_eq!(at(&mut harness, &mut peer, 500.0, -17.0), [Event::Position(500, -17)]);
+    assert_eq!(at(&mut harness, &mut peer, 500.0, -18.0), [Event::Leave]);
+
+    // Cursor sessions are not screen sharing.
+    assert_eq!(harness.state.changes, 0);
+    assert_eq!(harness.state.capture.active_sessions(), 0);
+}
+
+/// A hidden pointer is outside every source: `leave`, and nothing while it stays hidden,
+/// wherever it moves. Shown again, it enters where it is then.
+#[test]
+fn a_hidden_pointer_leaves() {
     let mut harness = Harness::new();
     let mut peer = harness.connect(ClientState::default());
     let manager: ExtImageCopyCaptureManagerV1 = peer.bind(&mut harness, 1);
-    let seat: WlSeat = peer.bind(&mut harness, 5);
-    let pointer = seat.get_pointer(&peer.qh, ());
     let source = peer.output_source(&mut harness);
-    let cursor = manager.create_pointer_cursor_session(&source, &pointer, &peer.qh, ());
+    let cursor = peer.cursor_session(&mut harness, &manager, &source);
+    peer.sync(&mut harness);
+    let entered = pointer_at(&mut harness, &mut peer, &cursor, (300.0, 400.0));
+    assert_eq!(entered, [Event::Enter, Event::Position(300, 400)]);
+
+    harness.state.cursor = None;
+    assert_eq!(pointer_at(&mut harness, &mut peer, &cursor, (300.0, 400.0)), [Event::Leave]);
+    assert_eq!(pointer_at(&mut harness, &mut peer, &cursor, (500.0, 500.0)), []);
+
+    harness.state.cursor = Some(arrow());
+    let shown = pointer_at(&mut harness, &mut peer, &cursor, (500.0, 500.0));
+    assert_eq!(shown, [Event::Enter, Event::Position(500, 500)]);
+}
+
+/// Positions are the buffer coordinates of the source, as its image sessions' buffers show it:
+/// an output's native pixels at its fractional scale, a window letterboxed into the buffers its
+/// sessions have, the workspace at the largest output scale. Each session enters and leaves on
+/// its own.
+#[test]
+fn cursor_positions_are_in_the_buffer_coordinates_of_the_source() {
+    let mut harness = Harness::new();
+    harness
+        .display
+        .handle()
+        .create_global::<TestState, ServerPortalManager, _>(1, ());
+    // DP-1 right of a 1920 × 1080 output at scale 1: 2880 × 1620 pixels at scale 1.5, so also
+    // logical 1920 × 1080. The workspace is 3840 × 1080 at scale 1.5.
+    let mode = Mode {
+        size: (2880, 1620).into(),
+        refresh: 60_000,
+    };
+    let location = Some((1920, 0).into());
+    harness
+        .output
+        .change_current_state(Some(mode), None, Some(OutputScale::Fractional(1.5)), location);
+    harness.plug("DP-2", (1920, 1080), (0, 0), 1.0);
+    harness.state.pointer = (5000.0, 5000.0).into();
+
+    let mut portal = harness.connect(ClientState::with_role(ClientRole::Portal));
+    let manager: ExtImageCopyCaptureManagerV1 = portal.bind(&mut harness, 1);
+    let portal_manager: SkarnPortalManagerV1 = portal.bind(&mut harness, 1);
+    let output_source = portal.output_source(&mut harness);
+    // A window at (100, 100), 1000 × 500 at scale 1, still in the 800 × 800 buffers its
+    // sessions had before it was resized.
+    let boxed = window((100, 100, 1000, 500), 1.0).letterboxed((800, 800).into());
+    let window_source = portal.window_source(&mut harness, "Editor", boxed);
+    let workspace_source = portal_manager.create_workspace_source(&portal.qh, ());
+    let on_output = portal.cursor_session(&mut harness, &manager, &output_source);
+    let on_window = portal.cursor_session(&mut harness, &manager, &window_source);
+    let on_workspace = portal.cursor_session(&mut harness, &manager, &workspace_source);
+    portal.sync(&mut harness);
+    harness.capture_pass();
+    portal.receive();
+    assert!(portal.seen.events.is_empty(), "the pointer is over none of them");
+
+    // On DP-1, 100 × 100 logical pixels in: 150 × 150 buffer pixels. Not over the window.
+    harness.state.pointer = (2020.0, 100.0).into();
+    harness.capture_pass();
+    portal.receive();
+    assert_eq!(portal.take(&on_output), [Event::Enter, Event::Position(150, 150)]);
+    assert_eq!(portal.take(&on_workspace), [Event::Enter, Event::Position(3030, 150)]);
+    assert!(portal.take(&on_window).is_empty());
+
+    // Over the window, halfway across and down: the middle of its fitted content, which is
+    // scaled by 0.8 and centred with 200 pixels above and below.
+    harness.state.pointer = (600.0, 350.0).into();
+    harness.capture_pass();
+    portal.receive();
+    assert_eq!(portal.take(&on_output), [Event::Leave]);
+    assert_eq!(portal.take(&on_window), [Event::Enter, Event::Position(400, 400)]);
+    assert_eq!(portal.take(&on_workspace), [Event::Position(900, 525)]);
+    // Its top-left corner is at the top of the fitted content.
+    harness.state.pointer = (100.0, 100.0).into();
+    harness.capture_pass();
+    portal.receive();
+    assert_eq!(portal.take(&on_window), [Event::Position(0, 200)]);
+}
+
+/// A capture session hands out the pointer's image at its size, in ARGB8888 only. Its frames
+/// come with the hotspot, sent right before `ready` whenever the client does not know it yet;
+/// one that became ready while the pointer was outside has it sent with the next `enter`. A new
+/// image size is a new constraints batch; a hidden pointer keeps the size.
+#[test]
+fn cursor_frames_come_with_their_hotspot() {
+    let mut harness = Harness::new();
+    let mut peer = harness.connect(ClientState::default());
+    let manager: ExtImageCopyCaptureManagerV1 = peer.bind(&mut harness, 1);
+    let source = peer.output_source(&mut harness);
+    let cursor = peer.cursor_session(&mut harness, &manager, &source);
     let session = cursor.get_capture_session(&peer.qh, ());
     peer.sync(&mut harness);
-    assert_eq!(peer.take(&session), [Event::Stopped], "no constraints, stopped");
-    assert!(peer.take(&cursor).is_empty(), "the cursor never enters");
-    assert_eq!(harness.state.changes, 0, "not an image session");
-    assert_eq!(harness.state.capture.active_sessions(), 0);
+    assert_eq!(peer.take(&session), cursor_batch(24, 24));
+    let id = session_id(&harness, &peer, &session);
+    assert_eq!(
+        pointer_at(&mut harness, &mut peer, &cursor, (100.0, 100.0)),
+        [Event::Enter, Event::Position(100, 100)]
+    );
+    let events = |peer: &mut Peer| -> Vec<Event> { peer.seen.events.drain(..).map(|(_, event)| event).collect() };
 
-    let frame = captured_frame(&mut harness, &mut peer, &session);
-    assert_eq!(peer.take(&frame), [Event::Failed(FailureReason::Stopped)]);
+    // The first frame is urgent; its hotspot comes right before `ready`.
+    let frame = cursor_frame(&mut harness, &mut peer, &session, ARROW_SIZE);
+    assert_eq!(harness.last_pending(), (id, true));
+    harness.render(id, &[], Duration::from_millis(16));
+    peer.receive();
+    assert_eq!(
+        events(&mut peer),
+        [
+            Event::Hotspot(4, 6),
+            Event::Transform(wl_output::Transform::Normal),
+            Event::Damage(0, 0, 24, 24),
+            Event::PresentationTime(0, 0, 16_000_000),
+            Event::Ready,
+        ]
+    );
+    frame.destroy();
 
-    cursor.get_capture_session(&peer.qh, ());
+    // The same image again (it moved back after a change): no hotspot.
+    let frame = cursor_frame(&mut harness, &mut peer, &session, ARROW_SIZE);
+    assert_eq!(harness.last_pending(), (id, false), "the next one waits for a new image");
+    harness.render(id, &[rect(0, 0, 24, 24)], Duration::from_millis(32));
+    peer.receive();
+    assert_eq!(events(&mut peer).last(), Some(&Event::Ready));
+    frame.destroy();
+
+    // An animation step with the hotspot elsewhere.
+    harness.state.cursor = Some(cursor_image(ARROW_SIZE, (12, 12), 1));
+    harness.capture_pass();
+    let frame = cursor_frame(&mut harness, &mut peer, &session, ARROW_SIZE);
+    harness.render(id, &[rect(0, 0, 24, 24)], Duration::from_millis(48));
+    peer.receive();
+    let got = events(&mut peer);
+    assert_eq!((got.first(), got.last()), (Some(&Event::Hotspot(12, 12)), Some(&Event::Ready)));
+    frame.destroy();
+
+    // The arrow again, drawn while the pointer is inside, ready once it left: the hotspot
+    // waits for the next `enter`.
+    harness.state.cursor = Some(arrow());
+    harness.capture_pass();
+    let frame = cursor_frame(&mut harness, &mut peer, &session, ARROW_SIZE);
+    let in_flight = harness.state.capture.pending_frame(id).unwrap().frame;
+    harness.state.capture.frame_in_flight(in_flight);
+    assert_eq!(pointer_at(&mut harness, &mut peer, &cursor, (3000.0, 100.0)), [Event::Leave]);
+    harness.state.capture.frame_ready(in_flight, &[rect(0, 0, 24, 24)], Duration::from_millis(64));
+    harness.display.flush_clients().unwrap();
+    peer.receive();
+    assert!(peer.take(&cursor).is_empty(), "no hotspot while outside");
+    assert_eq!(peer.take(&frame).last(), Some(&Event::Ready));
+    frame.destroy();
+    assert_eq!(
+        pointer_at(&mut harness, &mut peer, &cursor, (100.0, 100.0)),
+        [Event::Enter, Event::Position(100, 100), Event::Hotspot(4, 6)]
+    );
+
+    // A larger image: new constraints, and the frame waiting in a buffer of the old size fails.
+    let frame = cursor_frame(&mut harness, &mut peer, &session, ARROW_SIZE);
+    harness.state.cursor = Some(cursor_image((32, 32), (0, 0), 2));
+    harness.capture_pass();
+    peer.receive();
+    assert_eq!(peer.take(&session), cursor_batch(32, 32));
+    assert_eq!(peer.take(&frame), [Event::Failed(FailureReason::BufferConstraints)]);
+    frame.destroy();
+
+    // Hidden: the size stays. A buffer without alpha never fits.
+    harness.state.cursor = None;
+    harness.capture_pass();
+    peer.receive();
+    assert!(peer.take(&session).is_empty());
+    assert_eq!(peer.take(&cursor), [Event::Leave]);
+    let opaque = peer.shm_buffer(&mut harness, 32, 32, wl_shm::Format::Xrgb8888);
+    let frame = session.create_frame(&peer.qh, ());
+    frame.attach_buffer(&opaque);
+    frame.capture();
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&frame), [Event::Failed(FailureReason::BufferConstraints)]);
+}
+
+/// A cursor session ends for good, with `leave`, when its source goes away and when its client
+/// may no longer capture, and its capture session stops with it; so does every one when all
+/// sharing stops. One on an invalid source never reports, and its capture session stops at
+/// once. Destroying a cursor session stops its capture session. A second capture session is a
+/// protocol error.
+#[test]
+fn cursor_sessions_end_for_good() {
+    let mut harness = Harness::new();
+    let mut peer = harness.connect(ClientState::default());
+    let manager: ExtImageCopyCaptureManagerV1 = peer.bind(&mut harness, 1);
+    let source = peer.output_source(&mut harness);
+
+    // The output goes away, and comes back.
+    let unplugged = peer.cursor_session(&mut harness, &manager, &source);
+    let unplugged_session = unplugged.get_capture_session(&peer.qh, ());
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&unplugged_session), cursor_batch(24, 24));
+    assert_eq!(
+        pointer_at(&mut harness, &mut peer, &unplugged, (100.0, 100.0)),
+        [Event::Enter, Event::Position(100, 100)]
+    );
+    harness.state.shown.clear();
+    assert_eq!(pointer_at(&mut harness, &mut peer, &unplugged, (100.0, 100.0)), [Event::Leave]);
+    assert_eq!(peer.take(&unplugged_session), [Event::Stopped]);
+    harness.state.shown.push(harness.output.clone());
+    assert_eq!(pointer_at(&mut harness, &mut peer, &unplugged, (200.0, 100.0)), []);
+    assert!(peer.take(&unplugged_session).is_empty());
+
+    // An invalid source: a window that closed before its source was made.
+    let toplevel_manager: ExtForeignToplevelImageCaptureSourceManagerV1 = peer.bind(&mut harness, 1);
+    let _list: ExtForeignToplevelListV1 = peer.bind(&mut harness, 1);
+    let handle = harness.state.toplevels.list_state().new_toplevel::<TestState>("Editor", "org.example.Editor");
+    peer.sync(&mut harness);
+    let listed = peer.seen.toplevels.pop().unwrap();
+    harness.state.toplevels.list_state().remove_toplevel(&handle);
+    peer.sync(&mut harness);
+    let invalid_source = toplevel_manager.create_source(&listed, &peer.qh, ());
+    let invalid = peer.cursor_session(&mut harness, &manager, &invalid_source);
+    let invalid_session = invalid.get_capture_session(&peer.qh, ());
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&invalid_session), [Event::Stopped]);
+    assert_eq!(pointer_at(&mut harness, &mut peer, &invalid, (100.0, 100.0)), []);
+
+    // Destroying a cursor session stops its capture session.
+    let destroyed = peer.cursor_session(&mut harness, &manager, &source);
+    let orphan = destroyed.get_capture_session(&peer.qh, ());
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&orphan), cursor_batch(24, 24));
+    destroyed.destroy();
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&orphan), [Event::Stopped]);
+
+    // A reload to `clients = "portal"`: the regular client's cursor sessions end, the portal's
+    // report on.
+    let revoked = peer.cursor_session(&mut harness, &manager, &source);
+    let revoked_session = revoked.get_capture_session(&peer.qh, ());
+    peer.sync(&mut harness);
+    peer.take(&revoked_session);
+    let mut portal = harness.connect(ClientState::with_role(ClientRole::Portal));
+    let portal_manager: ExtImageCopyCaptureManagerV1 = portal.bind(&mut harness, 1);
+    let portal_source = portal.output_source(&mut harness);
+    let kept = portal.cursor_session(&mut harness, &portal_manager, &portal_source);
+    let kept_session = kept.get_capture_session(&portal.qh, ());
+    portal.sync(&mut harness);
+    portal.take(&kept_session);
+    assert_eq!(
+        pointer_at(&mut harness, &mut peer, &revoked, (300.0, 300.0)),
+        [Event::Enter, Event::Position(300, 300)]
+    );
+    portal.receive();
+    assert_eq!(portal.take(&kept), [Event::Enter, Event::Position(300, 300)]);
+    harness.state.capture.set_policy(CapturePolicy::Portal);
+    assert_eq!(pointer_at(&mut harness, &mut peer, &revoked, (310.0, 300.0)), [Event::Leave]);
+    assert_eq!(peer.take(&revoked_session), [Event::Stopped]);
+    portal.receive();
+    assert_eq!(portal.take(&kept), [Event::Position(310, 300)]);
+    // A cursor session made now never reports.
+    let late = peer.cursor_session(&mut harness, &manager, &source);
+    assert_eq!(pointer_at(&mut harness, &mut peer, &late, (320.0, 300.0)), []);
+    portal.receive();
+    assert_eq!(portal.take(&kept), [Event::Position(320, 300)]);
+
+    // All sharing stops: the portal's ends too.
+    harness.state.capture.stop_all();
+    harness.display.flush_clients().unwrap();
+    portal.receive();
+    assert_eq!(portal.take(&kept_session), [Event::Stopped]);
+    assert_eq!(portal.take(&kept), [Event::Leave]);
+    harness.state.pointer = (330.0, 300.0).into();
+    harness.capture_pass();
+    portal.receive();
+    assert!(portal.take(&kept).is_empty(), "for good");
+
+    // A second capture session.
+    unplugged.get_capture_session(&peer.qh, ());
     let duplicate = ext_image_copy_capture_cursor_session_v1::Error::DuplicateSession as u32;
     assert_error(peer.roundtrip(&mut harness), "ext_image_copy_capture_cursor_session_v1", duplicate);
 }

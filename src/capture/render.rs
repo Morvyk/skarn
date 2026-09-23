@@ -41,6 +41,14 @@
 //! exists the outputs it shows keep their mirrors up to date in every repaint as well; the
 //! thumbnails themselves are drawn in the capture pass ([`super::views`]).
 //!
+//! The pointer's images, the frames of cursor sessions' capture sessions, are drawn in the
+//! capture pass too ([`Skarn::capture_cursors`]), right after the cursor sessions were told
+//! where the pointer is: a pending frame is drawn once the pointer is over its source and shows
+//! an image the session has not got yet, which the pass tells from a key of the image rather
+//! than by building it ([`super::cursor::CursorKey`]). A client cursor surface changes with its
+//! commits, which wake the loop; an animated cursor with its steps, for which the pass wakes the
+//! loop itself.
+//!
 //! The display sends a covered or off-screen window its frame callbacks once a second at most,
 //! or never, and most clients only draw when they have one: its stream would stall. Once a frame
 //! of such a window is ready, the window gets its callbacks from the capture
@@ -122,10 +130,11 @@ use rustix::event::{poll, PollFd, PollFlags};
 use tracing::{debug, trace, warn};
 
 use super::{
+    cursor::{CursorKey, PointerImage},
     geometry::SourceGeometry,
     pipeline::{PaintElement, ScenePipeline},
     scene::{self, CapturePointer, CaptureScene},
-    session::{CaptureBuffer, FrameId, PendingFrame, SessionId, SessionKind},
+    session::{CaptureBuffer, CursorSessionId, FrameId, PendingFrame, SessionId, SessionKind},
     source::CaptureSource,
     toplevels::ToplevelId,
     views::{SceneView, MIRROR_WAIT},
@@ -160,6 +169,9 @@ pub struct SessionRender {
     /// When a frame was last submitted (window and workspace sessions, for
     /// [`MIN_WINDOW_FRAME_INTERVAL`] and [`MIN_WORKSPACE_FRAME_INTERVAL`]).
     drawn: Option<Instant>,
+    /// The pointer image the session's last drawn frame showed, or that its probe found the
+    /// session had already (the capture sessions of cursor sessions).
+    shown: Option<CursorKey>,
 }
 
 impl SessionRender {
@@ -168,6 +180,7 @@ impl SessionRender {
             pipeline: ScenePipeline::new(size, scale),
             staging: None,
             drawn: None,
+            shown: None,
         }
     }
 }
@@ -876,6 +889,128 @@ impl Skarn {
         }
     }
 
+    /// The cursor half of the capture pass (see the module documentation): draws the pending
+    /// frames of cursor sessions' capture sessions whose pointer is over their source and shows
+    /// an image the session has not got yet, and has the pass run again for the next step of an
+    /// animated cursor. Runs after the cursor sessions were told about the pointer
+    /// ([`super::cursor::refresh_cursors`]): it draws the image they saw.
+    pub(super) fn capture_cursors(&mut self) {
+        if !self.capture.has_cursor_sessions() {
+            return;
+        }
+        let sessions: Vec<(SessionId, CursorSessionId, CaptureSource)> = self
+            .capture
+            .sessions()
+            .filter(|session| !session.stopped)
+            .filter_map(|session| match session.kind {
+                SessionKind::Cursor(cursor) => Some((session.id, cursor, session.source.clone())),
+                SessionKind::Image { .. } => None,
+            })
+            .collect();
+        if sessions.is_empty() {
+            return;
+        }
+        // Nothing is drawn while the session is paused (another VT has the GPU); the frames wait,
+        // and the next pass after it becomes active draws them.
+        if !self.backend.session.is_active() {
+            return;
+        }
+        let mut frames: Vec<(PendingFrame, PointerImage)> = Vec::new();
+        let mut wake: Option<Duration> = None;
+        for (session, cursor, source) in sessions {
+            // While the pointer is outside the source (or hidden) the session is paused.
+            let seen = self.capture.cursor_sessions.get(&cursor).and_then(|cursor| cursor.image());
+            let Some(seen) = seen.cloned() else {
+                continue;
+            };
+            let Some(frame) = self.capture.pending_frame(session) else {
+                continue;
+            };
+            let Some(scale) = self.capture_geometry(&source).map(|geometry| geometry.scale) else {
+                continue;
+            };
+            // The frame waits for an animated cursor's next step at the latest.
+            if let Some(step) = self.pointer_animation(scale) {
+                wake = Some(wake.map_or(step, |wake| wake.min(step)));
+            }
+            let Some(pointer) = self.pointer_image(scale).filter(|pointer| pointer.image == seen) else {
+                // The image changed since the cursor sessions were told (an animation step in
+                // between): the next pass tells them and draws it.
+                wake = Some(Duration::ZERO);
+                continue;
+            };
+            // A frame captured under constraints of another size failed when they changed.
+            let constraints = self.capture.session(session).and_then(|session| session.constraints.as_ref());
+            if !constraints.is_some_and(|constraints| constraints.size == seen.size) {
+                continue;
+            }
+            let size: Size<i32, Physical> = (seen.size.w, seen.size.h).into();
+            let render = self.capture.renders.get(&session);
+            let has_it = render.is_some_and(|render| {
+                render.shown.as_ref() == Some(&seen.key) && render.pipeline.fits(size, pointer.scale())
+            });
+            if !has_it {
+                frames.push((frame, pointer));
+            }
+        }
+        if let Some(wake) = wake {
+            self.capture_wake_at(Instant::now() + wake);
+        }
+        if !frames.is_empty() {
+            self.draw_cursor_frames(frames);
+        }
+    }
+
+    /// Draws `frames` (pending frames of cursor sessions' capture sessions, each with the image it
+    /// is to show) on the primary GPU, each image's scene built once for its sessions.
+    fn draw_cursor_frames(&mut self, frames: Vec<(PendingFrame, PointerImage)>) {
+        let node = self.backend.primary_node;
+        let presented: Duration = self.clock.now().into();
+        let Some(device) = self.backend.devices.get_mut(&node) else {
+            return;
+        };
+        let renderer = &mut device.renderer;
+        // Captures are sRGB SDR whatever an output shows; the next output render sets its own
+        // state again, but nothing else should find the renderer changed behind its back.
+        let display_color = renderer.output_color();
+        renderer.set_output_color(OutputColorState::SDR);
+        let mut scenes: Vec<(CursorKey, Rc<CaptureScene>)> = Vec::new();
+        let mut submitted: Vec<(InFlightId, Option<OwnedFd>)> = Vec::new();
+        for (frame, pointer) in frames {
+            let built = scenes
+                .iter()
+                .find(|(key, _)| *key == pointer.image.key)
+                .map(|(_, scene)| scene.clone());
+            let scene = built.unwrap_or_else(|| {
+                let scene = Rc::new(scene::cursor_scene(renderer, &pointer));
+                scenes.push((pointer.image.key.clone(), scene.clone()));
+                scene
+            });
+            let pass = CapturePass {
+                node,
+                scene,
+                size: (pointer.image.size.w, pointer.image.size.h).into(),
+                scale: pointer.scale(),
+                presented,
+                window: None,
+            };
+            let (session, pending) = (frame.session, frame.frame);
+            let drawn = draw_frame(&mut self.capture, renderer, &pass, frame);
+            // Drawn, or the probe found nothing new: the session has this image now. A frame that
+            // failed leaves it to the next one, which is drawn whole.
+            let has_it =
+                drawn.is_some() || self.capture.pending_frame(session).is_some_and(|frame| frame.frame == pending);
+            if let Some(render) = self.capture.renders.get_mut(&session).filter(|_| has_it) {
+                render.shown = Some(pointer.image.key.clone());
+            }
+            submitted.extend(drawn);
+        }
+        renderer.set_output_color(display_color);
+        for (id, fence) in submitted {
+            self.capture_watch(id, fence);
+        }
+    }
+
     /// Runs the capture pass again at `deadline` at the latest, even if no event comes by then: a
     /// resize settling and a frame the rate limit held back must not wait for the next input
     /// event or commit. One timer serves every such deadline; an earlier one replaces it.
@@ -1472,6 +1607,72 @@ mod tests {
         assert_eq!(at(5, 5), [0, 0, 0, 255], "the old square and background are cleared");
         assert_eq!(at(60, 5), [0, 0, 0, 255], "the old background is cleared");
         assert_eq!(at(45, 35), [0, 0, 255, 255], "the square is where it is now");
+    }
+
+    /// A frame of a cursor session's capture session holds the compositor's cursor image exactly,
+    /// translucent pixels included: drawn pixel for pixel over transparent, as premultiplied
+    /// ARGB8888 like the image itself. The same image again is nothing new.
+    #[test]
+    #[ignore = "needs a Vulkan device: cargo test -- --ignored"]
+    fn cursor_images_are_drawn_pixel_for_pixel_on_the_gpu() {
+        use smithay::{backend::renderer::element::memory::MemoryRenderBuffer, utils::Transform};
+
+        use crate::{capture::cursor::PointerImage, cursor::CursorFrame};
+
+        // With `SKARN_VK_VALIDATION=1` the validation layer's messages are printed (`--nocapture`).
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        let mut renderer = VulkanRenderer::new_for_any_device().expect("a Vulkan device");
+        renderer.set_output_color(OutputColorState::SDR);
+        // 5 × 3 premultiplied pixels (B, G, R, A): opaque, translucent and clear columns, each
+        // row with other colours.
+        let (width, height) = (5, 3);
+        let mut pixels: Vec<u8> = Vec::new();
+        for y in 0..height {
+            for alpha in [255u8, 200, 128, 1, 0] {
+                let channel = |share: u32| (u32::from(alpha) * share / 4) as u8;
+                pixels.extend([channel(y + 1), channel(3 - y), channel(2), alpha]);
+            }
+        }
+        let frame = CursorFrame {
+            nominal_size: 3,
+            width,
+            height,
+            hotspot: (2, 1).into(),
+            delay: Duration::ZERO,
+            buffer: MemoryRenderBuffer::from_slice(
+                &pixels,
+                Fourcc::Argb8888,
+                (width as i32, height as i32),
+                1,
+                Transform::Normal,
+                None,
+            ),
+            pixels: pixels.clone().into(),
+            index: 0,
+            generation: 0,
+        };
+        let pointer = PointerImage::named(frame);
+        assert_eq!(pointer.image.size, Size::from((5, 3)));
+
+        let scene = scene::cursor_scene(&mut renderer, &pointer);
+        let size: Size<i32, Physical> = (5, 3).into();
+        let mut pipeline = ScenePipeline::new(size, pointer.scale());
+        let elements = scene.elements(false);
+        let whole = Rectangle::from_size(size);
+        assert_eq!(pipeline.probe(&elements, scene.clear()), Some(vec![whole]), "a new image, whole");
+        let texture_size: Size<i32, Buffer> = (5, 3).into();
+        let mut texture = renderer.create_buffer(Fourcc::Argb8888, texture_size).unwrap();
+        {
+            let mut target = renderer.bind(&mut texture).unwrap();
+            let _ = pipeline
+                .paint(&mut renderer, &mut target, &elements, scene.clear(), vec![whole])
+                .unwrap();
+        }
+        let mapping = renderer
+            .copy_texture(&texture, Rectangle::from_size(texture_size), Fourcc::Argb8888)
+            .unwrap();
+        assert_eq!(renderer.map_texture(&mapping).unwrap(), &pixels[..]);
+        assert_eq!(pipeline.probe(&elements, scene.clear()), None, "the same image is nothing new");
     }
 
     #[test]

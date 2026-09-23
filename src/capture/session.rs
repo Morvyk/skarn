@@ -72,6 +72,10 @@ pub const IMAGE_SHM_FORMATS: [wl_shm::Format; 4] = [
 /// layouts as [`IMAGE_SHM_FORMATS`].
 pub const IMAGE_FOURCCS: [Fourcc; 4] = [Fourcc::Xrgb8888, Fourcc::Argb8888, Fourcc::Xbgr8888, Fourcc::Abgr8888];
 
+/// The shm format the capture sessions of cursor sessions accept: the pointer's image needs its
+/// alpha, and ARGB8888 is the layout of the compositor's cursor images and of client cursors.
+pub const CURSOR_SHM_FORMATS: [wl_shm::Format; 1] = [wl_shm::Format::Argb8888];
+
 /// Identifies a capture session (image or cursor capture session) in [`CaptureState`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionId(pub(super) u64);
@@ -91,8 +95,6 @@ pub enum SessionKind {
     /// source (the `paint_cursors` option of `create_session`).
     Image { paint_cursors: bool },
     /// The pointer's image, for the cursor session (`get_capture_session`).
-    // Read by cursor capture, which does not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
     Cursor(CursorSessionId),
 }
 
@@ -114,6 +116,17 @@ impl Constraints {
         Constraints {
             size,
             shm: IMAGE_SHM_FORMATS.to_vec(),
+            dmabuf,
+        }
+    }
+
+    /// The constraints of a cursor session's capture session whose image is `size` pixels
+    /// large: ARGB8888 only, in shm or, when the renderer has any, in `dmabuf` (the renderer's
+    /// constraints for that fourcc, [`DmabufConstraints::with_alpha`]).
+    pub fn cursor(size: Size<i32, Buffer>, dmabuf: Option<Arc<DmabufConstraints>>) -> Self {
+        Constraints {
+            size,
+            shm: CURSOR_SHM_FORMATS.to_vec(),
             dmabuf,
         }
     }
@@ -168,6 +181,21 @@ impl DmabufConstraints {
             .filter(|(_, modifiers): &(Fourcc, Vec<Modifier>)| !modifiers.is_empty())
             .collect();
         (!formats.is_empty()).then_some(DmabufConstraints { device, formats })
+    }
+
+    /// These constraints for images with alpha (the pointer's): ARGB8888 alone; `None` when the
+    /// renderer does not render into it.
+    pub fn with_alpha(&self) -> Option<Self> {
+        let formats: Vec<(Fourcc, Vec<Modifier>)> = self
+            .formats
+            .iter()
+            .filter(|(fourcc, _)| *fourcc == Fourcc::Argb8888)
+            .cloned()
+            .collect();
+        (!formats.is_empty()).then_some(DmabufConstraints {
+            device: self.device,
+            formats,
+        })
     }
 
     /// Whether a buffer of `format` may be captured into.
@@ -407,20 +435,6 @@ impl FrameRecord {
     }
 }
 
-/// An `ext_image_copy_capture_cursor_session_v1`. Cursor capture does not exist yet: the session
-/// never reports the pointer, and its capture session is stopped at once. A client that asks for
-/// one simply never gets a cursor, which the protocol allows ("the compositor may pause the
-/// session").
-#[derive(Debug)]
-pub struct CursorSession {
-    /// The source whose pointer it reports.
-    // Read by cursor capture, which does not exist yet.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub source: CaptureSource,
-    /// Its capture session, once the client asked for it (only once).
-    pub capture_session: Option<SessionId>,
-}
-
 /// A captured frame the renderer has to draw.
 #[derive(Clone, Debug)]
 pub struct PendingFrame {
@@ -655,18 +669,25 @@ impl CaptureState {
     }
 
     /// The renderer submitted `frame`: it is no longer pending, and is delivered even if the
-    /// constraints change before the GPU is done.
+    /// constraints change before the GPU is done. A frame of a cursor session's capture session
+    /// shows the pointer's image as the cursor session last saw it.
     pub fn frame_in_flight(&mut self, frame: FrameId) {
         if let Some(record) = self.frames.get_mut(&frame).filter(|record| record.state == FrameState::Pending) {
             record.state = FrameState::InFlight;
+            if let Some(SessionKind::Cursor(cursor)) = self.sessions.get(&record.session).map(|session| session.kind) {
+                if let Some(cursor) = self.cursor_sessions.get_mut(&cursor) {
+                    cursor.frame_in_flight(frame);
+                }
+            }
         }
     }
 
     /// The renderer finished `frame`: `damage` changed since the session's last delivered frame
     /// (full damage for its first frame), and the content is what is shown at `presented`
     /// (`CLOCK_MONOTONIC`). Sends `transform`, the damage (with what cancelled frames left
-    /// over), `presentation_time` and `ready`. A frame the client destroyed meanwhile leaves its
-    /// damage to the session's next frame.
+    /// over), `presentation_time` and `ready`; for a cursor session's capture session, the
+    /// cursor session's `hotspot` comes first when its client does not know the image's. A frame
+    /// the client destroyed meanwhile leaves its damage to the session's next frame.
     pub fn frame_ready(&mut self, frame: FrameId, damage: &[Rectangle<i32, Buffer>], presented: Duration) {
         let Some(record) = self.frames.get_mut(&frame) else {
             return;
@@ -697,6 +718,11 @@ impl CaptureState {
         if let Some(session) = self.sessions.get_mut(&record.session) {
             session.delivered += 1;
             session.carry_damage.clear();
+            if let SessionKind::Cursor(cursor) = session.kind {
+                if let Some(cursor) = self.cursor_sessions.get_mut(&cursor) {
+                    cursor.frame_ready(frame);
+                }
+            }
         }
 
         let resource = &record.resource;
@@ -787,12 +813,14 @@ impl CaptureState {
         }
     }
 
-    /// Stops every image session (the user ends all screen sharing).
+    /// Stops every image session and ends every cursor session (the user ends all screen
+    /// sharing).
     pub fn stop_all(&mut self) {
         let live: Vec<SessionId> = self.sessions.values().filter(|s| s.is_live()).map(|s| s.id).collect();
         for session in live {
             self.stop_session(session);
         }
+        self.end_cursor_sessions();
     }
 
     /// How many image sessions capture right now (not the capture sessions of cursor sessions,
