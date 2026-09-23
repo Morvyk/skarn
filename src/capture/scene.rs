@@ -28,13 +28,18 @@
 //! [`super::views`]) where the output is in the global layout, at the workspace's scale, with
 //! opaque black between them ([`workspace_scene`]). The pointer comes first; a dragged icon is
 //! in the mirrors already.
+//!
+//! A cursor session's scene is the pointer's image alone, filling the buffer, on transparent
+//! ([`cursor_scene`]): the compositor's image pixel for pixel, a client's cursor surface tree at
+//! the source's scale.
 
 use std::time::Duration;
 
 use smithay::{
     backend::renderer::{
         element::{
-            surface::WaylandSurfaceRenderElement, texture::TextureRenderElement, AsRenderElements, Element, Kind,
+            memory::MemoryRenderBufferRenderElement, surface::WaylandSurfaceRenderElement,
+            texture::TextureRenderElement, AsRenderElements, Element, Kind,
         },
         Color32F,
     },
@@ -43,8 +48,14 @@ use smithay::{
     output::Output,
     utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale},
 };
+use tracing::warn;
 
-use super::{geometry::SourceGeometry, pipeline::PaintElement, views::SceneView};
+use super::{
+    cursor::{PointerImage, PointerSource},
+    geometry::SourceGeometry,
+    pipeline::PaintElement,
+    views::SceneView,
+};
 use crate::{
     backend::render_elements::{
         capture_pointer_elements, output_elements_at, surface_tree_elements, ColorManaged, SkarnRenderElement,
@@ -240,6 +251,45 @@ pub(crate) fn workspace_scene(
         elements,
         textures,
         clear: Color32F::BLACK,
+    }
+}
+
+/// The scene of a cursor session's capture session showing `pointer`: its image with its
+/// top-left corner at the buffer's, as large as the buffer, over transparent. The compositor's
+/// image is drawn at its own size (the scene is drawn at scale 1), a client surface tree at the
+/// source's scale ([`PointerImage::scale`]). Both are unconverted sRGB, as a capture wants them.
+pub(crate) fn cursor_scene(renderer: &mut VulkanRenderer, pointer: &PointerImage) -> CaptureScene {
+    let sdr = OutputColorState::SDR;
+    let elements = match &pointer.source {
+        PointerSource::Named(frame) => {
+            let element = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (0.0, 0.0),
+                &frame.buffer,
+                None,
+                None,
+                None,
+                Kind::Cursor,
+            );
+            match element {
+                Ok(element) => vec![SkarnRenderElement::Texture(ColorManaged::passthrough(element, &sdr))],
+                Err(err) => {
+                    warn!("failed to import the pointer image for a cursor capture: {err}");
+                    Vec::new()
+                }
+            }
+        }
+        PointerSource::Surface {
+            surface,
+            location,
+            scale,
+        } => surface_tree_elements(renderer, surface, *location, *scale, Kind::Cursor, &sdr),
+    };
+    CaptureScene {
+        elements,
+        pointer_len: 0,
+        textures: Vec::new(),
+        clear: Color32F::TRANSPARENT,
     }
 }
 

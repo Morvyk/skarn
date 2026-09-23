@@ -37,10 +37,13 @@
 //!
 //! # Cursor sessions
 //!
-//! `create_pointer_cursor_session` is part of the protocol's first version, so it is answered,
-//! but cursor capture does not exist yet: the cursor session never reports the pointer, and the
-//! capture session it hands out is stopped at once. `get_capture_session` still raises
-//! `duplicate_session` when sent twice.
+//! `create_pointer_cursor_session` opens a cursor session on a source ([`super::cursor`]): one
+//! seat, so any `wl_pointer` names the pointer. It reports the pointer from the next capture pass
+//! on ([`super::cursor::refresh_cursors`]), unless its source is invalid or its client may not
+//! capture: then it never reports anything. `get_capture_session` hands out its capture session,
+//! opened like an image session, with the constraints the compositor gives the pointer's image
+//! ([`SessionKind::Cursor`]); sent twice it raises `duplicate_session`. Destroying the cursor
+//! session stops its capture session, which has no pointer to show any more.
 //!
 //! # The compositor's side
 //!
@@ -49,11 +52,12 @@
 //! compositor. [`crate::delegate_capture!`] delegates the capture globals (this protocol and the
 //! source managers) of a state to [`CaptureState`].
 //!
-//! The handler hears about three things: the constraints of a source, a frame that became
-//! pending (for the renderer to draw), and a change in the set of image sessions (the sharing
-//! indicator shows it). Sessions change inside requests (created, destroyed) and outside them
-//! (stopped by a policy change, [`CaptureState::stop_all`] or a source going away); the latter
-//! are reported by [`report_session_changes`], which Skarn calls in every capture pass.
+//! The handler hears about four things: the constraints of a source, the pointer over a source
+//! (for cursor sessions), a frame that became pending (for the renderer to draw), and a change
+//! in the set of image sessions (the sharing indicator shows it). Sessions change inside requests
+//! (created, destroyed) and outside them (stopped by a policy change, [`CaptureState::stop_all`]
+//! or a source going away); the latter are reported by [`report_session_changes`], which Skarn
+//! calls in every capture pass.
 
 use std::sync::Arc;
 
@@ -74,10 +78,10 @@ use smithay::{
 use tracing::{debug, info};
 
 use super::{
+    cursor::{CursorSession, CursorView},
     policy::{client_class, CaptureGlobalData, ClientClass, PolicyCell},
     session::{
-        Captured, Constraints, CursorSession, CursorSessionId, FrameId, FrameMisuse, FrameRecord, Session, SessionId,
-        SessionKind,
+        Captured, Constraints, CursorSessionId, FrameId, FrameMisuse, FrameRecord, Session, SessionId, SessionKind,
     },
     source::{CaptureSource, CaptureSourceDispatch},
     CaptureState,
@@ -101,8 +105,13 @@ pub trait CaptureHandler:
     fn capture_state(&mut self) -> &mut CaptureState;
 
     /// The constraints of `source` for a session of `kind` right now; `None` when the source is
-    /// gone (its sessions stop). Never asked for [`CaptureSource::Invalid`].
+    /// gone (its sessions stop). Never asked for [`CaptureSource::Invalid`]. For the capture
+    /// session of a cursor session they describe the pointer's image at the source's scale.
     fn capture_constraints(&mut self, source: &CaptureSource, kind: &SessionKind) -> Option<Constraints>;
+
+    /// The pointer over `source` right now, as its cursor sessions report it; `None` when the
+    /// source is gone (its cursor sessions end). Never asked for [`CaptureSource::Invalid`].
+    fn capture_cursor(&mut self, source: &CaptureSource) -> Option<CursorView>;
 
     /// A frame of `session` was captured and waits for the renderer
     /// ([`CaptureState::pending_frame`]). `urgent`: produce it even if the source does not change
@@ -142,15 +151,15 @@ pub fn create_global<D: CaptureHandler>(dh: &DisplayHandle, policy: &Arc<PolicyC
     dh.create_global::<D, ExtImageCopyCaptureManagerV1, _>(VERSION, CaptureGlobalData { policy: policy.clone() });
 }
 
-/// Asks the compositor for the constraints of every session that still captures: new ones are
-/// sent, and a session whose source is gone stops. Skarn runs it in every capture pass while
-/// sessions capture.
+/// Asks the compositor for the constraints of every session that still captures, image sessions
+/// and the capture sessions of cursor sessions: new ones are sent, and a session whose source is
+/// gone stops. Skarn runs it in every capture pass while sessions capture.
 pub fn refresh_constraints<D: CaptureHandler>(state: &mut D) {
     let live: Vec<(SessionId, CaptureSource, SessionKind)> = state
         .capture_state()
         .sessions
         .values()
-        .filter(|session| session.is_live())
+        .filter(|session| !session.stopped)
         .map(|session| (session.id, session.source.clone(), session.kind))
         .collect();
     for (session, source, kind) in live {
@@ -254,15 +263,18 @@ impl<D: CaptureHandler> Dispatch<ExtImageCopyCaptureManagerV1, (), D> for Captur
             }
             ext_image_copy_capture_manager_v1::Request::CreatePointerCursorSession { session, source, pointer: _ } => {
                 // One seat, so any wl_pointer names the pointer.
-                let id = CursorSessionId(state.capture_state().next_id());
-                data_init.init(session, CursorSessionData { id });
+                let capture = state.capture_state();
+                let id = CursorSessionId(capture.next_id());
+                let resource = data_init.init(session, CursorSessionData { id });
                 let source = CaptureSource::from_resource(&source).unwrap_or(CaptureSource::Invalid);
-                debug!(client = ?client.id(), cursor_session = id.0, %source, "cursor session created (never reports)");
-                let cursor = CursorSession {
-                    source,
-                    capture_session: None,
-                };
-                state.capture_state().cursor_sessions.insert(id, cursor);
+                // Like a session on a gone source, or of a client that may not capture: it never
+                // reports the pointer.
+                let allowed = capture.may_capture(client);
+                let ended = matches!(source, CaptureSource::Invalid) || !allowed;
+                debug!(client = ?client.id(), cursor_session = id.0, %source, allowed, ended, "cursor session created");
+                capture
+                    .cursor_sessions
+                    .insert(id, CursorSession::new(resource, source, ended));
             }
             // The sessions it made stay.
             ext_image_copy_capture_manager_v1::Request::Destroy => {}
@@ -398,12 +410,18 @@ impl<D: CaptureHandler> Dispatch<ExtImageCopyCaptureCursorSessionV1, CursorSessi
                     return;
                 }
                 cursor.capture_session = Some(id);
+                let ended = cursor.ended;
                 let session = Session::new(id, resource, cursor.source.clone(), SessionKind::Cursor(data.id));
-                debug!(client = ?client.id(), session = id.0, "cursor capture session created (stopped)");
-                // Without cursor capture there are no constraints to offer: stopped at once.
-                capture.add_session(session, None);
+                if ended {
+                    // The cursor session reports nothing any more: neither does its capture
+                    // session.
+                    debug!(client = ?client.id(), session = id.0, "capture session of an ended cursor session");
+                    capture.add_session(session, None);
+                } else {
+                    open_session(state, client, session);
+                }
             }
-            // Its capture session stays (stopped).
+            // Cleaned up in `destroyed`, which a disconnect reaches as well.
             ext_image_copy_capture_cursor_session_v1::Request::Destroy => {}
             _ => {}
         }
@@ -415,7 +433,13 @@ impl<D: CaptureHandler> Dispatch<ExtImageCopyCaptureCursorSessionV1, CursorSessi
         _cursor_session: &ExtImageCopyCaptureCursorSessionV1,
         data: &CursorSessionData,
     ) {
-        state.capture_state().cursor_sessions.remove(&data.id);
+        // Its capture session has no pointer to show any more: stopped (a client that
+        // disconnected destroys that too).
+        let capture = state.capture_state();
+        let removed = capture.cursor_sessions.remove(&data.id);
+        if let Some(session) = removed.and_then(|cursor| cursor.capture_session) {
+            capture.stop_session(session);
+        }
     }
 }
 

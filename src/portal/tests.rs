@@ -826,7 +826,7 @@ fn only_the_portal_sees_the_manager_and_regular_clients_with_the_switch() {
         // error).
         if allow_unprivileged {
             let (_manager, bind) = regular_peer.bind_manager(&mut harness, "m");
-            assert_eq!(bind.first().map(String::as_str), Some("m.capabilities(0x7)"));
+            assert_eq!(bind.first().map(String::as_str), Some("m.capabilities(0x17)"));
         }
 
         // A client that does not see the manager cannot bind it by its name either (global
@@ -865,7 +865,7 @@ fn a_bind_gets_capabilities_then_identities_then_the_environment() {
     let mut portal = harness.portal();
     let (_manager, bind) = portal.bind_manager(&mut harness, "m");
     let mut expected = vec![
-        "m.capabilities(0x7)".to_string(),
+        "m.capabilities(0x17)".to_string(),
         r#"m.output_identity("DP-1", "DEL", "DELL U2723QE", "7XK2F83")"#.into(),
         r#"m.output_identity("HDMI-A-1", "", "", "")"#.into(),
     ];
@@ -882,8 +882,9 @@ fn a_bind_gets_capabilities_then_identities_then_the_environment() {
     use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::Capability;
     assert_eq!(
         harness.state.portal.capabilities(),
-        Capability::WorkspaceSource | Capability::Picker | Capability::Shortcuts,
-        "workspace sources capture, Skarn draws the picker, grabs global shortcuts and draws their dialog"
+        Capability::WorkspaceSource | Capability::Picker | Capability::Shortcuts | Capability::CursorSessions,
+        "workspace sources capture, Skarn draws the picker, grabs global shortcuts and draws their dialog, \
+         and cursor sessions report the pointer"
     );
 }
 
@@ -936,7 +937,7 @@ fn environment_changes_reach_every_manager_as_batches() {
     // whole map.
     harness.state.env.push(("XCURSOR_SIZE", "32".into()));
     let (second, bind) = portal.bind_manager(&mut harness, "m2");
-    let mut expected = vec!["m2.capabilities(0x7)".to_string()];
+    let mut expected = vec!["m2.capabilities(0x17)".to_string()];
     expected.extend(batch("m1", &[("XCURSOR_SIZE", "32")]));
     expected.extend(batch(
         "m2",

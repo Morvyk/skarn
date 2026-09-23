@@ -92,6 +92,8 @@ impl PortalState {
             // Skarn grabs global shortcuts (shortcuts) and asks for their triggers in its own
             // dialog (crate::ui::shortcuts).
             | Capability::Shortcuts
+            // Cursor sessions report the pointer over a source (crate::capture::cursor).
+            | Capability::CursorSessions
     }
 
     /// A new output is up: every bound manager gets its identity.

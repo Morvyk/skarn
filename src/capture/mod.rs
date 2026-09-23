@@ -19,12 +19,12 @@
 //! Work that does not belong to one output's repaint runs in [`Skarn::capture_refresh`], once
 //! per main-loop turn after the space and the focus were refreshed: syncing the toplevel list,
 //! keeping the constraints of every capturing session in step with its source (which stops the
-//! sessions of a source that went away, a closed window's for instance), dropping what the
-//! renderer kept for sessions that ended, drawing the frames of window and workspace captures,
-//! drawing the thumbnails whose source changed, and telling
-//! [`Skarn::on_capture_sessions_changed`] when the set of sessions changed; cursor sessions join
-//! it later. Event sites only mark what changed, so a burst of events costs one pass, and a pass
-//! with nothing to do (a clean list, no session capturing, no thumbnail due) returns at once.
+//! sessions of a source that went away, a closed window's for instance), telling cursor sessions
+//! where the pointer is, dropping what the renderer kept for sessions that ended, drawing the
+//! frames of window, workspace and cursor captures, drawing the thumbnails whose source changed,
+//! and telling [`Skarn::on_capture_sessions_changed`] when the set of sessions changed. Event
+//! sites only mark what changed, so a burst of events costs one pass, and a pass with nothing to
+//! do (a clean list, no session capturing, no thumbnail due) returns at once.
 //!
 //! # Windows
 //!
@@ -51,6 +51,14 @@
 //! ([`CaptureState::thumbnail_create`], [`views`]). They are no sessions: nothing about them is
 //! visible to clients, and the sharing indicator does not count them.
 //!
+//! # Cursor sessions
+//!
+//! A client that draws the pointer itself (the portal's `Metadata` cursor mode) captures a source
+//! without it and opens a cursor session on the source ([`cursor`]): it is told when the pointer
+//! comes over the source and leaves it and where it is in the source's buffer coordinates, and it
+//! gets the pointer's image as the frames of a capture session of its own, a new one whenever the
+//! image changes. Cursor sessions do not count as sharing the screen.
+//!
 //! # Rendering
 //!
 //! Captures are drawn, never copied from what the display scanned out, and are always 8-bit
@@ -64,6 +72,7 @@
 //! answers frames through the API of [`session`] ([`CaptureState::pending_frame`],
 //! [`CaptureState::frame_ready`], [`CaptureState::frame_failed`]).
 
+pub mod cursor;
 pub mod geometry;
 pub mod pipeline;
 pub mod policy;
@@ -94,13 +103,11 @@ use smithay::{
 use tracing::info;
 
 use crate::state::Skarn;
+use cursor::{CursorSession, CursorView};
 use geometry::{ResizeDebounce, SourceGeometry};
 use policy::{client_class, may_capture, CapturePolicy, PolicyCell};
 use protocol::CaptureHandler;
-use session::{
-    Constraints, CursorSession, CursorSessionId, DmabufConstraints, FrameId, FrameRecord, Session, SessionId,
-    SessionKind,
-};
+use session::{Constraints, CursorSessionId, DmabufConstraints, FrameId, FrameRecord, Session, SessionId, SessionKind};
 use toplevels::{ToplevelId, ToplevelInfo, ToplevelTracker, ToplevelWindow};
 
 // What `skarn_portal_manager_v1.create_workspace_source` calls.
@@ -131,6 +138,8 @@ pub struct CaptureState {
     /// Where captures may be dma-bufs and in which layouts: the renderer's device and render
     /// formats. `None` offers shm only.
     render_device: Option<Arc<DmabufConstraints>>,
+    /// The same for the pointer's images, which need alpha ([`DmabufConstraints::with_alpha`]).
+    cursor_device: Option<Arc<DmabufConstraints>>,
     /// What the capture renderer keeps per session between frames: its damage tracking and,
     /// for shm buffers, a staging texture.
     renders: HashMap<SessionId, render::SessionRender>,
@@ -187,6 +196,7 @@ impl CaptureState {
             last_id: 0,
             sessions_changed: false,
             render_device: None,
+            cursor_device: None,
             renders: HashMap::new(),
             in_flight: HashMap::new(),
             windows: HashMap::new(),
@@ -235,9 +245,12 @@ impl CaptureState {
     }
 
     /// The renderer on `node` renders into `formats`: image sessions offer dma-bufs on that node
-    /// in those formats (the capturing ones from the next capture pass on).
+    /// in those formats, and the capture sessions of cursor sessions in ARGB8888 among them (the
+    /// capturing ones from the next capture pass on).
     pub fn set_render_device(&mut self, node: DrmNode, formats: &FormatSet) {
-        self.render_device = DmabufConstraints::new(node.dev_id(), formats).map(Arc::new);
+        let device = DmabufConstraints::new(node.dev_id(), formats);
+        self.cursor_device = device.as_ref().and_then(DmabufConstraints::with_alpha).map(Arc::new);
+        self.render_device = device.map(Arc::new);
     }
 
     /// `output` is about to go away: the sessions capturing it stop (their pending frames fail
@@ -266,11 +279,12 @@ impl CaptureState {
     }
 
     /// Drops what the renderer kept for sessions that stopped or were destroyed (a staging
-    /// texture of an shm session is a whole frame of video memory).
+    /// texture of an shm session is a whole frame of video memory), image sessions and the
+    /// capture sessions of cursor sessions alike.
     fn prune_renders(&mut self) {
         let sessions = &self.sessions;
         self.renders
-            .retain(|session, _| sessions.get(session).is_some_and(Session::is_live));
+            .retain(|session, _| sessions.get(session).is_some_and(|session| !session.stopped));
     }
 
     /// Forgets the windows no session captures any more: one captured again starts over at its
@@ -354,9 +368,12 @@ impl Skarn {
                 .chain(self.minimized.iter().map(|minimized| &minimized.window));
             self.capture.toplevels.sync(windows);
         }
-        if self.capture.has_live_sessions() {
+        if self.capture.has_live_sessions() || self.capture.has_cursor_sessions() {
             // After the list was synced, so a window that closed stops its sessions in this pass.
             protocol::refresh_constraints(self);
+        }
+        if self.capture.has_cursor_sessions() {
+            cursor::refresh_cursors(self);
         }
         if !self.capture.renders.is_empty() {
             self.capture.prune_renders();
@@ -367,6 +384,7 @@ impl Skarn {
         // After the constraints: a frame is drawn at the size its session has now.
         self.capture_windows();
         self.capture_workspace();
+        self.capture_cursors();
         self.capture_thumbnails();
         protocol::report_session_changes(self);
     }
@@ -472,10 +490,12 @@ impl CaptureHandler for Skarn {
     }
 
     fn capture_constraints(&mut self, source: &CaptureSource, kind: &SessionKind) -> Option<Constraints> {
-        // Cursor capture does not exist yet; image sessions only.
-        let SessionKind::Image { .. } = kind else {
-            return None;
-        };
+        if let SessionKind::Cursor(cursor) = kind {
+            // The pointer's image at the source's scale, with the renderer's ARGB8888 layouts.
+            let scale = self.capture_geometry(source)?.scale;
+            let size = self.cursor_size(*cursor, scale);
+            return Some(Constraints::cursor(size, self.capture.cursor_device.clone()));
+        }
         let size = match source {
             // Held back while the window is resized.
             CaptureSource::Toplevel(identifier) => self.window_buffer_size(identifier)?,
@@ -485,25 +505,41 @@ impl CaptureHandler for Skarn {
         Some(Constraints::image(size, self.capture.render_device.clone()))
     }
 
+    fn capture_cursor(&mut self, source: &CaptureSource) -> Option<CursorView> {
+        self.cursor_view(source)
+    }
+
     fn capture_frame_pending(&mut self, session: SessionId, urgent: bool) {
-        let source = self.capture.session(session).map(|session| session.source.clone());
+        let Some((source, kind)) = self
+            .capture
+            .session(session)
+            .map(|session| (session.source.clone(), session.kind))
+        else {
+            return;
+        };
+        // A cursor image is drawn by the capture pass that ends this loop turn, once the pointer
+        // is over the source and shows an image the session has not got yet
+        // (`Skarn::capture_cursors`).
+        if let SessionKind::Cursor(_) = kind {
+            return;
+        }
         match source {
             // Drawn in the output's next repaint; an urgent frame asks for that repaint now,
             // the others wait until something on the output changes.
-            Some(CaptureSource::Output(output)) => {
+            CaptureSource::Output(output) => {
                 if let Some(output) = output.upgrade().filter(|_| urgent) {
                     self.schedule_repaint_output(&output);
                 }
             }
             // Drawn by the capture pass that ends this loop turn when urgent, else once the
             // window's client commits.
-            Some(CaptureSource::Toplevel(_)) => self.capture.schedule.frame_pending(session, urgent),
+            CaptureSource::Toplevel(_) => self.capture.schedule.frame_pending(session, urgent),
             // Drawn by the capture pass that ends this loop turn when urgent (once every output
             // has a mirror, or the wait for them is over), else once a mirror changes.
-            Some(CaptureSource::Workspace) => self.capture.workspace.frame_pending(session, urgent),
+            CaptureSource::Workspace => self.capture.workspace.frame_pending(session, urgent),
             // A session on an invalid source stopped at once and never captures; nothing should
             // arrive here, but a frame that did would never end: a runtime error.
-            Some(CaptureSource::Invalid) | None => {
+            CaptureSource::Invalid => {
                 if let Some(pending) = self.capture.pending_frame(session) {
                     self.capture.frame_failed(pending.frame, FailureReason::Unknown);
                 }
