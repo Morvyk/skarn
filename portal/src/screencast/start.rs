@@ -48,7 +48,6 @@
 //! [`RequestGuard::run`]: crate::dbus::request::RequestGuard::run
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -59,8 +58,8 @@ use super::session::SelectOpts;
 use crate::dbus::options::{self, Response, Results};
 use crate::dbus::session::application_of;
 use crate::media::api::{
-    Capabilities, CastError, CastRequest, CursorMode, MediaCommand, MediaGone, MediaHandle, OpId, PersistMode,
-    PickOutcome, PickRequest, PickerCancel, PickerTypes, SessionKey, SourceRef, SourceTypes, StreamInfo,
+    self, Capabilities, CastError, CastRequest, CursorMode, MediaCommand, MediaGone, MediaHandle, OpId, PersistMode,
+    PickOutcome, PickRequest, PickerCancel, PickerTypes, SessionKey, SourceRef, SourceTypes, StreamInfo, Undo,
 };
 
 /// Where the picker's Remember switch starts (D27, as the user answered Q2): on, since the
@@ -78,9 +77,6 @@ pub const MAX_DISMISSAL_COOLDOWN: Duration = Duration::from_secs(60);
 /// A dismissal this soon after the previous cooldown ended is a repeat, and doubles the
 /// cooldown; a later one starts again from the first.
 const REPEAT_WINDOW: Duration = Duration::from_secs(60);
-
-/// The numbers of the pickers, which close them again.
-static NEXT_PICKER: AtomicU64 = AtomicU64::new(1);
 
 /// The applications whose user dismissed their picker lately, by [`requester`]; their Starts
 /// that would ask are cancelled until their cooldown ends (see the module documentation).
@@ -172,37 +168,6 @@ fn requester(app_id: &str, session: &str) -> String {
         return app_id.to_owned();
     }
     application_of(session).map_or_else(String::new, |name| name.to_string())
-}
-
-/// Sends `undo` to the media thread if dropped before it is disarmed: what a Start asked for
-/// goes when the Start is dropped before the answer came.
-struct Undo<'a> {
-    media: &'a MediaHandle,
-    undo: Option<MediaCommand>,
-}
-
-impl<'a> Undo<'a> {
-    fn new(media: &'a MediaHandle, undo: MediaCommand) -> Self {
-        Undo {
-            media,
-            undo: Some(undo),
-        }
-    }
-
-    /// The answer came: nothing to undo.
-    fn disarm(mut self) {
-        self.undo = None;
-    }
-}
-
-impl Drop for Undo<'_> {
-    fn drop(&mut self) {
-        if let Some(undo) = self.undo.take() {
-            tracing::debug!("the Start was dropped: {undo:?}");
-            // The media thread is gone when it cannot be told; it took everything with it.
-            let _ = self.media.send(undo);
-        }
-    }
 }
 
 /// What is shared, as the picker or restore data has it.
@@ -471,7 +436,7 @@ async fn ask(
 
 /// Shows a picker for `request` and waits for its answer. Dropped before, it closes the picker.
 async fn pick(media: &MediaHandle, request: PickRequest) -> Result<PickOutcome, MediaGone> {
-    let id: OpId = NEXT_PICKER.fetch_add(1, Ordering::Relaxed);
+    let id: OpId = api::next_picker();
     let (reply, answer) = oneshot::channel();
     media.send(MediaCommand::Pick {
         id,

@@ -6,9 +6,10 @@
 //! Skarn handed down (taken from the environment before any thread existed), binds Skarn's
 //! globals, keeps the [`Model`] of its outputs and windows (among which restore data finds its
 //! sources again, `restore_match.rs`), speaks `skarn_portal_v1` (`skarn_portal.rs`, which also
-//! shows the pickers of `Pick` and the shortcuts dialogs, and holds the shortcut grabs), runs
-//! the captures ([`CaptureEngine`]) and publishes them as PipeWire streams ([`Casts`], for
-//! `StartCasts`), with the PipeWire loop inside its own, so that Wayland, PipeWire and their
+//! shows the pickers of `Pick` and `PickScreenshot`, the colour picker and the shortcuts
+//! dialogs, and holds the shortcut grabs), runs the captures ([`CaptureEngine`]), publishes them
+//! as PipeWire streams ([`Casts`], for `StartCasts`) or copies one frame out (stills, for
+//! `Screenshot`), with the PipeWire loop inside its own, so that Wayland, PipeWire and their
 //! buffers meet on one thread without locks.
 //!
 //! [`spawn`] returns once Skarn has answered the startup roundtrips: the capabilities are then
@@ -48,6 +49,7 @@ use crate::capture::CaptureEngine;
 use crate::capture::cast::{CastCx, Casts};
 use crate::capture::cursor;
 use crate::capture::dmabuf::Devices;
+use crate::capture::still::Stills;
 use crate::pipewire::PipeWire;
 use api::{Capabilities, CursorModes, EventSender, MediaCommand, MediaEnd, MediaEvent, SourceTypes};
 use model::Model;
@@ -112,6 +114,8 @@ pub struct MediaState {
     model: Model,
     portal: SkarnPortal,
     casts: Casts,
+    /// The stills being taken, for screenshots and colours.
+    stills: Stills,
     capture: CaptureEngine,
     /// Where the streams' dma-bufs are allocated.
     dmabuf: Devices,
@@ -134,6 +138,7 @@ impl MediaState {
             model: Model::default(),
             portal: SkarnPortal::default(),
             casts: Casts::default(),
+            stills: Stills::default(),
             capture: CaptureEngine::new(qh),
             dmabuf: Devices::from_env(),
             events,
@@ -171,6 +176,16 @@ impl MediaState {
     /// The casts: captures published as PipeWire streams.
     pub fn casts(&self) -> &Casts {
         &self.casts
+    }
+
+    /// The stills being taken: single frames for screenshots and colours.
+    pub fn stills(&self) -> &Stills {
+        &self.stills
+    }
+
+    /// The stills being taken, for their owners to act on.
+    pub(crate) fn stills_mut(&mut self) -> &mut Stills {
+        &mut self.stills
     }
 
     /// Where the streams' dma-bufs are allocated, for the tests to put a stand-in GPU there or
@@ -247,6 +262,20 @@ impl MediaState {
             MediaCommand::Ready => self.portal.ready(),
             MediaCommand::Pick { id, req, reply } => self.pick(id, req, reply),
             MediaCommand::CancelPick { id } => self.cancel_pick(id),
+            MediaCommand::PickScreenshot { id, req, reply } => self.pick_screenshot(id, req, reply),
+            MediaCommand::PickColor {
+                id,
+                parent_window,
+                reply,
+            } => self.pick_color(id, &parent_window, reply),
+            MediaCommand::CancelPickColor { id } => self.cancel_pick_color(id),
+            MediaCommand::Screenshot {
+                id,
+                source,
+                paint_cursors,
+                reply,
+            } => self.screenshot(id, source, paint_cursors, reply),
+            MediaCommand::CancelScreenshot { id } => self.cancel_screenshot(id),
             MediaCommand::ResolveRestore { sources, types, reply } => {
                 // The D-Bus side may have given up waiting.
                 let _ = reply.send(self.resolve_restore(&sources, types));
@@ -289,7 +318,14 @@ impl MediaState {
     /// data, so what needs the whole state (the buffers it added, a cast that ends, telling the
     /// D-Bus side) waits here.
     fn after_pw_dispatch(&mut self) {
-        self.service_casts(Instant::now());
+        self.service(Instant::now());
+    }
+
+    /// Everything the casts, the stills and their captures have to do now: the casts first,
+    /// which tick the captures and leave the stills' events to them.
+    fn service(&mut self, now: Instant) {
+        self.service_casts(now);
+        self.service_stills();
     }
 }
 
@@ -338,6 +374,12 @@ impl fmt::Display for MediaState {
                 names.join(", ")
             };
             writeln!(f, "skarn_portal_manager_v1: capabilities {names}")?;
+            if capabilities.screenshots {
+                writeln!(
+                    f,
+                    "skarn_screenshot_manager_v1: screenshot pickers and the colour picker"
+                )?;
+            }
         } else {
             writeln!(
                 f,
@@ -512,10 +554,10 @@ impl Media {
             if let Err(err) = dispatched {
                 return Err(Ended::Failed(format!("the media thread's loop failed: {err}")));
             }
-            // Passed deadlines and paced frames, and what the captures reported to their casts.
-            // The requests this makes go out when the loop next polls: the Wayland source
-            // flushes before it sleeps.
-            state.service_casts(Instant::now());
+            // Passed deadlines and paced frames, and what the captures reported to their casts
+            // and stills. The requests this makes go out when the loop next polls: the Wayland
+            // source flushes before it sleeps.
+            state.service(Instant::now());
         }
         // The streams go before the loop does, and Skarn hears that their captures ended.
         state.stop_all_casts();

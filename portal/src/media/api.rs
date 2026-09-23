@@ -13,6 +13,7 @@
 
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bitflags::bitflags;
 use tokio::sync::{mpsc, oneshot};
@@ -26,6 +27,13 @@ pub type CastId = u64;
 /// A picker, shortcuts dialog or dialog client, numbered by the D-Bus side so that it can
 /// cancel or release it later.
 pub type OpId = u64;
+
+/// The number of a new picker. Screencast and screenshot pickers are one kind of object in
+/// Skarn's protocol and share one table on the media thread, so they share the numbers too.
+pub fn next_picker() -> OpId {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// One global shortcut of one application. Skarn holds one grab per key, however many sessions
 /// of the application bound it.
@@ -117,6 +125,8 @@ pub struct Capabilities {
     pub dialog_clients: bool,
     /// Skarn implements pointer cursor sessions (the Metadata cursor mode).
     pub cursor_sessions: bool,
+    /// Skarn shows screenshot pickers and its colour picker (`skarn_screenshot_manager_v1`).
+    pub screenshots: bool,
 }
 
 /// A live source the user chose or a restore resolved.
@@ -178,7 +188,7 @@ impl PersistMode {
     }
 }
 
-/// A screencast picker to show.
+/// A picker to show, for a screencast or a screenshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PickRequest {
     /// The requesting application ("" for host applications without an id).
@@ -392,6 +402,81 @@ pub struct DialogParent {
     pub app_id: String,
 }
 
+/// What a screenshot shows.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ScreenshotSource {
+    /// The whole screen: the only output when there is one, else every output as laid out
+    /// (the workspace).
+    Screen,
+    /// A source the user chose.
+    Source(SourceRef),
+}
+
+/// How the four bytes of a captured pixel are ordered in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PixelOrder {
+    /// Blue, green, red, then alpha or padding (`XRGB8888`, `ARGB8888`).
+    Bgra,
+    /// Red, green, blue, then alpha or padding (`XBGR8888`, `ABGR8888`).
+    Rgba,
+}
+
+/// One captured frame, as Skarn wrote it: upright, sRGB, rows of four-byte pixels.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes from one row to the next.
+    pub stride: usize,
+    pub order: PixelOrder,
+    /// Whether the fourth byte is alpha (premultiplied, as `wl_shm` has it) rather than
+    /// padding: a window's frames may be translucent, an output's never are.
+    pub alpha: bool,
+    pub data: Vec<u8>,
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Image")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("stride", &self.stride)
+            .field("order", &self.order)
+            .field("alpha", &self.alpha)
+            .field("data", &format_args!("{} bytes", self.data.len()))
+            .finish()
+    }
+}
+
+impl Image {
+    /// Red, green, blue and alpha of pixel (`x`, `y`), alpha 255 for an image without;
+    /// `None` outside the image.
+    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let at = y as usize * self.stride + x as usize * 4;
+        let [first, green, third, fourth] = *self.data.get(at..at + 4)?.first_chunk::<4>()?;
+        let (red, blue) = match self.order {
+            PixelOrder::Bgra => (third, first),
+            PixelOrder::Rgba => (first, third),
+        };
+        Some([red, green, blue, if self.alpha { fourth } else { 255 }])
+    }
+}
+
+/// How a colour picker ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColorPick {
+    /// The user clicked pixel (`x`, `y`) of the captures of output `output`.
+    Picked { output: String, x: i32, y: i32 },
+    /// The user cancelled it (response 1).
+    Cancelled,
+    /// Skarn cannot show a colour picker: no screenshot manager, no output, or too many dialogs
+    /// queued (response 2).
+    Unavailable,
+}
+
 /// What the D-Bus side asks of the media thread.
 #[derive(Debug)]
 pub enum MediaCommand {
@@ -404,8 +489,34 @@ pub enum MediaCommand {
         req: PickRequest,
         reply: oneshot::Sender<PickOutcome>,
     },
-    /// Close picker `id` without an answer (the request was closed).
+    /// Close picker `id` without an answer (the request was closed): a screencast or a
+    /// screenshot picker.
     CancelPick { id: OpId },
+    /// Show a picker for a screenshot and answer how it ended, as [`MediaCommand::Pick`]
+    /// answers: one source, never remembered.
+    PickScreenshot {
+        id: OpId,
+        req: PickRequest,
+        reply: oneshot::Sender<PickOutcome>,
+    },
+    /// Show Skarn's colour picker, its card over `parent_window`, and answer how it ended.
+    PickColor {
+        id: OpId,
+        parent_window: String,
+        reply: oneshot::Sender<ColorPick>,
+    },
+    /// Close colour picker `id` without an answer.
+    CancelPickColor { id: OpId },
+    /// Capture one frame of `source` into shared memory, with the pointer when
+    /// `paint_cursors`, and answer with it.
+    Screenshot {
+        id: OpId,
+        source: ScreenshotSource,
+        paint_cursors: bool,
+        reply: oneshot::Sender<Result<Image, CastError>>,
+    },
+    /// Stop screenshot `id`'s capture without an answer.
+    CancelScreenshot { id: OpId },
     /// Find the live sources restore data describes, `None` for each that is gone or not
     /// allowed by `types`. No two entries resolve to the same source.
     ResolveRestore {
@@ -514,6 +625,38 @@ impl MediaHandle {
         let (reply, answer) = oneshot::channel();
         self.send(command(reply))?;
         answer.await.map_err(|_| MediaGone)
+    }
+}
+
+/// Sends `undo` to the media thread if dropped before it is disarmed: what a D-Bus method asked
+/// for (a picker, casts, a still) goes when the method is dropped before the answer came, its
+/// request having been closed.
+pub struct Undo<'a> {
+    media: &'a MediaHandle,
+    undo: Option<MediaCommand>,
+}
+
+impl<'a> Undo<'a> {
+    pub fn new(media: &'a MediaHandle, undo: MediaCommand) -> Self {
+        Undo {
+            media,
+            undo: Some(undo),
+        }
+    }
+
+    /// The answer came: nothing to undo.
+    pub fn disarm(mut self) {
+        self.undo = None;
+    }
+}
+
+impl Drop for Undo<'_> {
+    fn drop(&mut self) {
+        if let Some(undo) = self.undo.take() {
+            tracing::debug!("dropped before the answer came: {undo:?}");
+            // The media thread is gone when it cannot be told; it took everything with it.
+            let _ = self.media.send(undo);
+        }
     }
 }
 

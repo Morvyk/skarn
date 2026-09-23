@@ -53,11 +53,20 @@
 //! of as an event. Releasing a dialog client destroys its object; the client itself stays until
 //! the chooser's process exits. A Skarn without the `dialog_clients` capability takes dialog
 //! clients too, without a parent; without the manager there is nobody to hand the socket to.
+//!
+//! Screenshots and colours go through the protocol's second global, `skarn_screenshot_manager_v1`,
+//! which a Skarn that implements them offers (its presence is the capability). A picker for a
+//! screenshot is a `skarn_screencast_picker_v1` it creates, described and answered like the
+//! screencast picker, but for one source and never remembered, so the portal sends neither
+//! `set_multiple` nor `set_persist`. The colour picker (`skarn_color_picker_v1`) answers once:
+//! the output and the pixel of its captures the user clicked, which the portal then captures
+//! itself, or `cancelled`. Without the screenshot manager both are unavailable at once.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::os::fd::{AsFd, OwnedFd};
 
+use skarn_protocols::portal::v1::client::skarn_color_picker_v1::{self, SkarnColorPickerV1};
 use skarn_protocols::portal::v1::client::skarn_portal_dialog_v1::{self, SkarnPortalDialogV1};
 use skarn_protocols::portal::v1::client::skarn_portal_manager_v1::{
     self, Capability, DialogFlags, SkarnPortalManagerV1,
@@ -65,6 +74,7 @@ use skarn_protocols::portal::v1::client::skarn_portal_manager_v1::{
 use skarn_protocols::portal::v1::client::skarn_screencast_picker_v1::{
     self, CancelReason, SkarnScreencastPickerV1, SourceType,
 };
+use skarn_protocols::portal::v1::client::skarn_screenshot_manager_v1::SkarnScreenshotManagerV1;
 use skarn_protocols::portal::v1::client::skarn_shortcut_v1::{self, SkarnShortcutV1};
 use skarn_protocols::portal::v1::client::skarn_shortcuts_dialog_v1::{self, Mode, RowFlags, SkarnShortcutsDialogV1};
 use tokio::sync::oneshot;
@@ -74,13 +84,13 @@ use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_
 
 use super::MediaState;
 use super::api::{
-    Assignment, Capabilities, DialogMode, DialogParent, MediaEvent, OpId, PersistMode, PickOutcome, PickRequest,
-    PickerCancel, PickerTypes, Registration, RejectReason, ShortcutKey, ShortcutsDialogOutcome, ShortcutsDialogRequest,
-    SourceRef,
+    Assignment, Capabilities, ColorPick, DialogMode, DialogParent, MediaEvent, OpId, PersistMode, PickOutcome,
+    PickRequest, PickerCancel, PickerTypes, Registration, RejectReason, ShortcutKey, ShortcutsDialogOutcome,
+    ShortcutsDialogRequest, SourceRef,
 };
 use super::model::{Model, OutputIdentity};
 
-/// The manager's version: every interface of the protocol is version 1 and stays so.
+/// The managers' version: every interface of the protocol is version 1 and stays so.
 const VERSION: u32 = 1;
 
 /// The longest string Skarn accepts in a request (`invalid_string` beyond it, which ends the
@@ -220,6 +230,12 @@ struct Grab {
     reply: Option<oneshot::Sender<Registration>>,
 }
 
+/// A colour picker Skarn shows, and where its answer goes.
+struct ColorPicker {
+    picker: SkarnColorPickerV1,
+    reply: oneshot::Sender<ColorPick>,
+}
+
 /// A dialog client handed to Skarn, and where the parent it found goes.
 struct DialogClient {
     dialog: SkarnPortalDialogV1,
@@ -260,6 +276,10 @@ pub struct SkarnPortal {
     grabs: HashMap<ShortcutKey, Grab>,
     /// The dialog clients not released, by the D-Bus side's number.
     dialog_clients: HashMap<OpId, DialogClient>,
+    /// The screenshot manager, when Skarn implements screenshots.
+    screenshots: Option<SkarnScreenshotManagerV1>,
+    /// The colour pickers Skarn has not answered, by the D-Bus side's number.
+    color_pickers: HashMap<OpId, ColorPicker>,
     /// `SKARN_PORTAL_AUTOPICK`.
     autopick: Option<AutoPick>,
 }
@@ -272,6 +292,8 @@ impl fmt::Debug for SkarnPortal {
         dialogs.sort_unstable();
         let mut dialog_clients: Vec<&OpId> = self.dialog_clients.keys().collect();
         dialog_clients.sort_unstable();
+        let mut color_pickers: Vec<&OpId> = self.color_pickers.keys().collect();
+        color_pickers.sort_unstable();
         f.debug_struct("SkarnPortal")
             .field("manager", &self.manager)
             .field("capabilities", &self.capabilities)
@@ -283,6 +305,8 @@ impl fmt::Debug for SkarnPortal {
             .field("dialogs", &dialogs)
             .field("grabs", &self.grabs.len())
             .field("dialog_clients", &dialog_clients)
+            .field("screenshots", &self.screenshots)
+            .field("color_pickers", &color_pickers)
             .field("autopick", &self.autopick)
             .finish()
     }
@@ -303,6 +327,24 @@ impl SkarnPortal {
         }
         self.manager =
             Some(registry.bind::<SkarnPortalManagerV1, (), MediaState>(global, version.min(VERSION), qh, ()));
+        true
+    }
+
+    /// Binds the screenshot manager global `global`. Returns whether it did: there is only ever
+    /// one.
+    pub(super) fn bind_screenshots(
+        &mut self,
+        registry: &WlRegistry,
+        qh: &QueueHandle<MediaState>,
+        global: u32,
+        version: u32,
+    ) -> bool {
+        if self.screenshots.is_some() {
+            tracing::warn!("ignoring a second skarn_screenshot_manager_v1 global ({global})");
+            return false;
+        }
+        let manager = registry.bind::<SkarnScreenshotManagerV1, (), MediaState>(global, version.min(VERSION), qh, ());
+        self.screenshots = Some(manager);
         true
     }
 
@@ -335,6 +377,7 @@ impl SkarnPortal {
         capabilities.shortcuts = flags.contains(Capability::Shortcuts);
         capabilities.dialog_clients = flags.contains(Capability::DialogClients);
         capabilities.cursor_sessions = flags.contains(Capability::CursorSessions);
+        capabilities.screenshots = self.screenshots.is_some();
     }
 
     /// Tells Skarn that the portal serves (`ready`), once: at once when Skarn has sent its first
@@ -384,27 +427,36 @@ impl SkarnPortal {
         Some(manager.create_workspace_source(qh, ()))
     }
 
-    /// Shows picker `id` as `req` describes it and keeps `reply` for its answer, or hands
-    /// `reply` back when no picker can be shown: without the manager, or when nothing may be
-    /// chosen. Requests Skarn could not take ([`request_fits`]), which would end the connection,
-    /// are left out.
+    /// Shows picker `id` as `req` describes it, for a screenshot when `screenshot`, and keeps
+    /// `reply` for its answer, or hands `reply` back when no picker can be shown: without the
+    /// manager that makes it, or when nothing may be chosen. Requests Skarn could not take
+    /// ([`request_fits`]), which would end the connection, are left out; a screenshot picker gets
+    /// none of those it ignores.
     fn show_picker(
         &mut self,
         id: OpId,
         req: &PickRequest,
+        screenshot: bool,
         qh: &QueueHandle<MediaState>,
         reply: oneshot::Sender<PickOutcome>,
     ) -> Result<(), oneshot::Sender<PickOutcome>> {
-        let Some(manager) = &self.manager else {
-            tracing::debug!("no skarn_portal_manager_v1: no picker to show");
-            return Err(reply);
-        };
         // Skarn raises invalid_source_types for a picker without any.
         let types = SourceType::from_bits_truncate(req.types.bits());
         if types.is_empty() {
             tracing::warn!("a picker without anything to choose from");
             return Err(reply);
         }
+        let (made, missing) = if screenshot {
+            let make = |screenshots: &SkarnScreenshotManagerV1| screenshots.create_screenshot_picker(qh, id);
+            (self.screenshots.as_ref().map(make), "skarn_screenshot_manager_v1")
+        } else {
+            let make = |manager: &SkarnPortalManagerV1| manager.create_screencast_picker(qh, id);
+            (self.manager.as_ref().map(make), "skarn_portal_manager_v1")
+        };
+        let Some(picker) = made else {
+            tracing::debug!("no {missing}: no picker to show");
+            return Err(reply);
+        };
         let fits = |what: &str, strings: &[&str]| {
             let fits = request_fits(strings);
             if !fits {
@@ -413,7 +465,6 @@ impl SkarnPortal {
             }
             fits
         };
-        let picker = manager.create_screencast_picker(qh, id);
         if fits("app id and name", &[&req.app_id, &req.app_name]) {
             picker.set_app(req.app_id.clone(), req.app_name.clone());
         }
@@ -421,14 +472,19 @@ impl SkarnPortal {
             picker.set_parent_window(req.parent_window.clone());
         }
         picker.set_source_types(types);
-        picker.set_multiple(req.multiple.into());
+        // A screenshot picker ignores these two: one source, never remembered.
+        if !screenshot {
+            picker.set_multiple(req.multiple.into());
+        }
         picker.set_cursor_visible(req.cursor_default_visible.into());
-        let persist = match req.persist_mode {
-            PersistMode::None => skarn_screencast_picker_v1::PersistMode::None,
-            PersistMode::Transient => skarn_screencast_picker_v1::PersistMode::Transient,
-            PersistMode::Persistent => skarn_screencast_picker_v1::PersistMode::Persistent,
-        };
-        picker.set_persist(persist, req.remember_default.into());
+        if !screenshot {
+            let persist = match req.persist_mode {
+                PersistMode::None => skarn_screencast_picker_v1::PersistMode::None,
+                PersistMode::Transient => skarn_screencast_picker_v1::PersistMode::Transient,
+                PersistMode::Persistent => skarn_screencast_picker_v1::PersistMode::Persistent,
+            };
+            picker.set_persist(persist, req.remember_default.into());
+        }
         for source in req.preselect.iter().take(MAX_PRESELECTS) {
             match source {
                 SourceRef::Output { name } if fits("output name", &[name]) => picker.preselect_output(name.clone()),
@@ -440,7 +496,8 @@ impl SkarnPortal {
             }
         }
         picker.show();
-        tracing::debug!(picker = id, app_id = req.app_id, "asking Skarn for a screencast picker");
+        let purpose = if screenshot { "screenshot" } else { "screencast" };
+        tracing::debug!(picker = id, app_id = req.app_id, "asking Skarn for a {purpose} picker");
         self.pickers.insert(
             id,
             Picker {
@@ -455,7 +512,48 @@ impl SkarnPortal {
     /// Closes picker `id` without an answer: its request was closed.
     fn close_picker(&mut self, id: OpId) {
         if let Some(picker) = self.pickers.remove(&id) {
-            tracing::debug!(picker = id, "closing the screencast picker: its request was closed");
+            tracing::debug!(picker = id, "closing the picker: its request was closed");
+            picker.picker.destroy();
+        }
+    }
+
+    /// Shows colour picker `id`, its card over `parent_window`, and keeps `reply` for its answer,
+    /// or hands `reply` back without the screenshot manager. A parent window too long for the
+    /// request is left out.
+    fn show_color_picker(
+        &mut self,
+        id: OpId,
+        parent_window: &str,
+        qh: &QueueHandle<MediaState>,
+        reply: oneshot::Sender<ColorPick>,
+    ) -> Result<(), oneshot::Sender<ColorPick>> {
+        let Some(screenshots) = &self.screenshots else {
+            tracing::debug!("no skarn_screenshot_manager_v1: no colour picker to show");
+            return Err(reply);
+        };
+        // The new id beside the string.
+        let mut parent_window = parent_window;
+        if request_size(1, &[Some(parent_window)]) > MAX_REQUEST {
+            tracing::warn!(
+                "leaving the parent window of {} bytes out of the colour picker",
+                parent_window.len()
+            );
+            parent_window = "";
+        }
+        if let Some(old) = self.color_pickers.remove(&id) {
+            tracing::warn!(picker = id, "asking for a colour picker under a number still in use");
+            old.picker.destroy();
+        }
+        let picker = screenshots.create_color_picker(parent_window.to_owned(), qh, id);
+        tracing::debug!(picker = id, parent_window, "asking Skarn for a colour picker");
+        self.color_pickers.insert(id, ColorPicker { picker, reply });
+        Ok(())
+    }
+
+    /// Closes colour picker `id` without an answer: its request was closed.
+    fn close_color_picker(&mut self, id: OpId) {
+        if let Some(picker) = self.color_pickers.remove(&id) {
+            tracing::debug!(picker = id, "closing the colour picker: its request was closed");
             picker.picker.destroy();
         }
     }
@@ -719,15 +817,43 @@ impl MediaState {
             return;
         }
         let qh = self.capture().queue_handle().clone();
-        if let Err(reply) = self.portal.show_picker(id, &req, &qh, reply) {
+        if let Err(reply) = self.portal.show_picker(id, &req, false, &qh, reply) {
             // The D-Bus side may have given up waiting.
             let _ = reply.send(PickOutcome::Unavailable);
         }
     }
 
-    /// Closes picker `id` without an answer (`MediaCommand::CancelPick`).
+    /// Closes picker `id` without an answer (`MediaCommand::CancelPick`), for a screencast or a
+    /// screenshot.
     pub fn cancel_pick(&mut self, id: OpId) {
         self.portal.close_picker(id);
+    }
+
+    /// Asks the user what a screenshot shows as `req` describes it
+    /// (`MediaCommand::PickScreenshot`), and answers `reply` with how the picker ended:
+    /// unavailable at once when there is no picker to show. `SKARN_PORTAL_AUTOPICK` never
+    /// answers for a screenshot.
+    pub fn pick_screenshot(&mut self, id: OpId, req: PickRequest, reply: oneshot::Sender<PickOutcome>) {
+        let qh = self.capture().queue_handle().clone();
+        if let Err(reply) = self.portal.show_picker(id, &req, true, &qh, reply) {
+            // The D-Bus side may have given up waiting.
+            let _ = reply.send(PickOutcome::Unavailable);
+        }
+    }
+
+    /// Asks the user for a pixel with Skarn's colour picker (`MediaCommand::PickColor`), and
+    /// answers `reply` with how it ended: unavailable at once when there is none to show.
+    pub fn pick_color(&mut self, id: OpId, parent_window: &str, reply: oneshot::Sender<ColorPick>) {
+        let qh = self.capture().queue_handle().clone();
+        if let Err(reply) = self.portal.show_color_picker(id, parent_window, &qh, reply) {
+            // The D-Bus side may have given up waiting.
+            let _ = reply.send(ColorPick::Unavailable);
+        }
+    }
+
+    /// Closes colour picker `id` without an answer (`MediaCommand::CancelPickColor`).
+    pub fn cancel_pick_color(&mut self, id: OpId) {
+        self.portal.close_color_picker(id);
     }
 
     /// What `SKARN_PORTAL_AUTOPICK` chooses for `req`, as the user would with the picker's
@@ -965,6 +1091,59 @@ impl Dispatch<SkarnScreencastPickerV1, OpId> for MediaState {
             _ => return,
         };
         let Some(Picker { reply, .. }) = pickers.remove(id) else {
+            return;
+        };
+        // The object is inert after its answer.
+        picker.destroy();
+        // The D-Bus side may have given up waiting.
+        let _ = reply.send(outcome);
+    }
+}
+
+// Its presence is the capability: it has no events.
+wayland_client::delegate_noop!(MediaState: SkarnScreenshotManagerV1);
+
+/// The user data is the D-Bus side's number of the colour picker.
+impl Dispatch<SkarnColorPickerV1, OpId> for MediaState {
+    fn event(
+        state: &mut MediaState,
+        picker: &SkarnColorPickerV1,
+        event: skarn_color_picker_v1::Event,
+        id: &OpId,
+        _conn: &Connection,
+        _qh: &QueueHandle<MediaState>,
+    ) {
+        use skarn_color_picker_v1::{CancelReason, Event};
+        let pickers = &mut state.portal.color_pickers;
+        // A picker closed meanwhile, or replaced by a newer one of the same number, has nobody
+        // to answer.
+        if !pickers.get(id).is_some_and(|pending| pending.picker == *picker) {
+            return;
+        }
+        let outcome = match event {
+            Event::Picked { output, x, y } => {
+                tracing::info!(picker = id, output, x, y, "the user picked a pixel");
+                ColorPick::Picked { output, x, y }
+            }
+            Event::Cancelled { reason } => {
+                let outcome = match reason {
+                    WEnum::Value(CancelReason::Dismissed) => ColorPick::Cancelled,
+                    WEnum::Value(CancelReason::Unavailable) => ColorPick::Unavailable,
+                    // An unknown value counts as the enum's first, as the protocol has it.
+                    reason => {
+                        tracing::warn!(
+                            picker = id,
+                            "Skarn cancelled the colour picker for an unknown reason: {reason:?}"
+                        );
+                        ColorPick::Cancelled
+                    }
+                };
+                tracing::debug!(picker = id, "the colour picker ended without a pixel: {outcome:?}");
+                outcome
+            }
+            _ => return,
+        };
+        let Some(ColorPicker { reply, .. }) = pickers.remove(id) else {
             return;
         };
         // The object is inert after its answer.

@@ -1,8 +1,8 @@
 //! xdg-desktop-portal-skarn, from the compositor's side.
 //!
 //! The portal (the `portal/` crate) implements the xdg-desktop-portal backends for screen
-//! sharing, global shortcuts and file dialogs; Skarn gives it what they need. It is the one
-//! privileged client: Skarn starts it itself and hands it one end of a socket pair as its
+//! sharing, screenshots, global shortcuts and file dialogs; Skarn gives it what they need. It is
+//! the one privileged client: Skarn starts it itself and hands it one end of a socket pair as its
 //! Wayland connection, and the role that connection was inserted with is the whole privilege
 //! (see [`crate::client`]).
 //!
@@ -13,7 +13,9 @@
 //! through `skarn_portal_v1` ([`protocol`]): Skarn tells it what it implements, the identities
 //! of the outputs and the environment, and answers what it asks for. Applications' global
 //! shortcuts are grabs Skarn keeps in [`shortcuts`]. The portal's file dialogs connect through
-//! Skarn as dialog clients, whose windows go over the application's window ([`dialog`]).
+//! Skarn as dialog clients, whose windows go over the application's window ([`dialog`]). For
+//! screenshots and colours the portal has a second global, `skarn_screenshot_manager_v1`, which
+//! shows the picker for a screenshot and Skarn's colour picker ([`protocol`]).
 
 pub mod dialog;
 pub mod parent;
@@ -36,7 +38,7 @@ use tracing::warn;
 
 use crate::{client::DialogId, config::GeneralConfig, state::Skarn};
 use dialog::DialogLink;
-use protocol::{PickerRequest, ShortcutsDialogRequest};
+use protocol::{ColorPickerRequest, PickerRequest, ShortcutsDialogRequest};
 use shortcuts::ShortcutGrabs;
 use supervisor::{StartupGate, Supervisor};
 
@@ -52,10 +54,12 @@ pub struct PortalState {
     pub gate: StartupGate,
     /// Applications' global shortcuts.
     pub grabs: ShortcutGrabs,
-    /// The screencast pickers the portal created, by object.
+    /// The screencast and screenshot pickers the portal created, by object.
     pickers: HashMap<ObjectId, PickerRequest>,
     /// The shortcuts dialogs the portal created, by object.
     shortcuts_dialogs: HashMap<ObjectId, ShortcutsDialogRequest>,
+    /// The colour pickers the portal created, by object.
+    color_pickers: HashMap<ObjectId, ColorPickerRequest>,
     /// The dialog clients the portal connected and has not let go of, by id.
     dialogs: HashMap<DialogId, DialogLink>,
     /// The last id given to a dialog client.
@@ -63,9 +67,10 @@ pub struct PortalState {
 }
 
 impl PortalState {
-    /// The portal's state before anything runs, and the `skarn_portal_manager_v1` global. The
-    /// process is started by [`Skarn::start_portal`](crate::state::Skarn::start_portal), once
-    /// the outputs and XWayland are up.
+    /// The portal's state before anything runs, and the `skarn_portal_manager_v1` and
+    /// `skarn_screenshot_manager_v1` globals. The process is started by
+    /// [`Skarn::start_portal`](crate::state::Skarn::start_portal), once the outputs and XWayland
+    /// are up.
     pub fn new(dh: &DisplayHandle, config: &GeneralConfig) -> Self {
         let allow_unprivileged = allow_unprivileged_portal();
         if allow_unprivileged {
@@ -75,12 +80,15 @@ impl PortalState {
             );
         }
         protocol::create_global::<Skarn>(dh, allow_unprivileged);
+        // Skarn draws the screenshot picker and the colour picker (crate::ui::color_picker).
+        protocol::create_screenshot_global::<Skarn>(dh, allow_unprivileged);
         PortalState {
             supervisor: Supervisor::new(config),
             gate: StartupGate::default(),
             grabs: ShortcutGrabs::default(),
             pickers: HashMap::new(),
             shortcuts_dialogs: HashMap::new(),
+            color_pickers: HashMap::new(),
             dialogs: HashMap::new(),
             last_dialog: 0,
         }

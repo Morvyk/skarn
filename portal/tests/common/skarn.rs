@@ -17,10 +17,12 @@
 //!
 //! Screencast pickers are answered as [`Skarn::picker_answer`] says: by default as Skarn
 //! without a picker answers them, `cancelled(unavailable)`; the requests that described them are
-//! logged. The workspace source of `skarn_portal_manager_v1.create_workspace_source` is the
-//! source [`WORKSPACE`]: with the `workspace_source` capability it is as big as Skarn makes it,
-//! the outputs' bounding box at their largest scale; without, it is inert, as Skarn's is, and
-//! its sessions stop at once.
+//! logged. With [`Setup::screenshots`] the fake offers `skarn_screenshot_manager_v1` as well: its
+//! screenshot pickers are answered like screencast pickers, and its colour pickers as
+//! [`Skarn::color_answer`] says, by default `cancelled(unavailable)`. The workspace source of
+//! `skarn_portal_manager_v1.create_workspace_source` is the source [`WORKSPACE`]: with the
+//! `workspace_source` capability it is as big as Skarn makes it, the outputs' bounding box at
+//! their largest scale; without, it is inert, as Skarn's is, and its sessions stop at once.
 //!
 //! Global shortcuts are grabbed and the shortcuts dialog answered as Skarn at M4.3 does, by a
 //! stand-in for its rules: without the `shortcuts` capability every grab is
@@ -65,11 +67,13 @@ use std::time::{Duration, Instant};
 use calloop::channel::{self, Sender};
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, Mode, PostAction};
+use skarn_protocols::portal::v1::server::skarn_color_picker_v1::{self, SkarnColorPickerV1};
 use skarn_protocols::portal::v1::server::skarn_portal_dialog_v1::{self, SkarnPortalDialogV1};
 use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::{
     self, Capability, DialogFlags, SkarnPortalManagerV1,
 };
 use skarn_protocols::portal::v1::server::skarn_screencast_picker_v1::{self, CancelReason, SkarnScreencastPickerV1};
+use skarn_protocols::portal::v1::server::skarn_screenshot_manager_v1::{self, SkarnScreenshotManagerV1};
 use skarn_protocols::portal::v1::server::skarn_shortcut_v1::{self, RejectReason, SkarnShortcutV1};
 use skarn_protocols::portal::v1::server::skarn_shortcuts_dialog_v1::{self, RowFlags, SkarnShortcutsDialogV1};
 use wayland_protocols::ext::foreign_toplevel_list::v1::server::{
@@ -174,6 +178,8 @@ pub struct Setup {
     pub dmabuf_formats: Vec<(u32, Vec<u64>)>,
     /// Whether it offers a seat, which has a pointer.
     pub seat: bool,
+    /// Whether it offers `skarn_screenshot_manager_v1`, as Skarn with screenshots does.
+    pub screenshots: bool,
 }
 
 /// What the pointer looks like: its image, `0xAARRGGBB` premultiplied for every pixel, row
@@ -227,6 +233,7 @@ impl Default for Setup {
                 .map(|(fourcc, modifiers)| (*fourcc, modifiers.to_vec()))
                 .collect(),
             seat: true,
+            screenshots: false,
         }
     }
 }
@@ -256,6 +263,10 @@ pub struct Skarn {
     pub picker_answer: PickerAnswer,
     /// The pickers shown and not answered ([`PickerAnswer::Wait`]).
     pickers: Vec<SkarnScreencastPickerV1>,
+    /// How colour pickers are answered when asked for.
+    pub color_answer: ColorAnswer,
+    /// The colour pickers asked for and not answered ([`ColorAnswer::Wait`]).
+    color_pickers: Vec<SkarnColorPickerV1>,
     /// Every shortcut grab the portal holds, answered or not.
     grabs: Vec<Grab>,
     /// Answer grabs at once, as Skarn does. Off, they wait for [`Skarn::answer_waiting_grabs`].
@@ -537,6 +548,9 @@ fn serve(setup: Setup, socket: UnixStream, log: Log, actions: channel::Channel<R
     if setup.seat {
         dh.create_global::<Skarn, WlSeat, ()>(9, ());
     }
+    if setup.screenshots {
+        dh.create_global::<Skarn, SkarnScreenshotManagerV1, ()>(1, ());
+    }
     let output_globals = setup
         .outputs
         .iter()
@@ -585,6 +599,8 @@ fn serve(setup: Setup, socket: UnixStream, log: Log, actions: channel::Channel<R
             fail_imports: false,
             picker_answer: PickerAnswer::default(),
             pickers: Vec::new(),
+            color_answer: ColorAnswer::default(),
+            color_pickers: Vec::new(),
             grabs: Vec::new(),
             answer_grabs: true,
             reserved: Vec::new(),
@@ -633,6 +649,7 @@ plain_global!(ZwpLinuxDmabufV1);
 plain_global!(ExtOutputImageCaptureSourceManagerV1);
 plain_global!(ExtForeignToplevelImageCaptureSourceManagerV1);
 plain_global!(ExtImageCopyCaptureManagerV1);
+plain_global!(SkarnScreenshotManagerV1);
 
 impl GlobalDispatch<WlShm, ()> for Skarn {
     fn bind(
@@ -2169,6 +2186,96 @@ impl Dispatch<SkarnScreencastPickerV1, ()> for Skarn {
             _ => return,
         };
         state.log(format!("picker {line}"));
+    }
+}
+
+/// The screenshot manager makes screenshot pickers, which are screencast pickers, and colour
+/// pickers.
+impl Dispatch<SkarnScreenshotManagerV1, ()> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        _manager: &SkarnScreenshotManagerV1,
+        request: skarn_screenshot_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        use skarn_screenshot_manager_v1::Request;
+        match request {
+            Request::CreateScreenshotPicker { id } => {
+                data_init.init(id, ());
+                state.log("create_screenshot_picker".into());
+            }
+            Request::CreateColorPicker { id, parent_window } => {
+                let picker = data_init.init(id, ());
+                state.log(format!("create_color_picker {parent_window:?}"));
+                if !state.color_answer.send(&picker) {
+                    state.color_pickers.push(picker);
+                }
+            }
+            Request::Destroy => state.log("skarn_screenshot_manager_v1.destroy".into()),
+            request => panic!("the fake Skarn does not implement {request:?}"),
+        }
+    }
+}
+
+/// How the fake answers a colour picker once it is asked for.
+#[derive(Clone, Debug, Default)]
+pub enum ColorAnswer {
+    /// `cancelled(unavailable)`, as Skarn does without an output.
+    #[default]
+    Unavailable,
+    /// Not at all: the picker stays up until the test answers it
+    /// ([`Skarn::answer_color_pickers`]) or the portal destroys it.
+    Wait,
+    /// The user clicked pixel (`x`, `y`) of output `output`.
+    Pick { output: String, x: i32, y: i32 },
+    /// The picker is cancelled for `reason`.
+    Cancel(skarn_color_picker_v1::CancelReason),
+}
+
+impl ColorAnswer {
+    /// Answers `picker` this way; returns false for [`ColorAnswer::Wait`], which does not.
+    fn send(&self, picker: &SkarnColorPickerV1) -> bool {
+        match self {
+            ColorAnswer::Unavailable => picker.cancelled(skarn_color_picker_v1::CancelReason::Unavailable),
+            ColorAnswer::Wait => return false,
+            ColorAnswer::Pick { output, x, y } => picker.picked(output.clone(), *x, *y),
+            ColorAnswer::Cancel(reason) => picker.cancelled(*reason),
+        }
+        true
+    }
+}
+
+impl Skarn {
+    /// Answers the colour pickers that wait with `answer`.
+    pub fn answer_color_pickers(&mut self, answer: ColorAnswer) {
+        for picker in std::mem::take(&mut self.color_pickers) {
+            answer.send(&picker);
+        }
+    }
+
+    /// How many colour pickers wait for an answer.
+    pub fn waiting_color_pickers(&self) -> usize {
+        self.color_pickers.len()
+    }
+}
+
+impl Dispatch<SkarnColorPickerV1, ()> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        picker: &SkarnColorPickerV1,
+        request: skarn_color_picker_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        if let skarn_color_picker_v1::Request::Destroy = request {
+            state.color_pickers.retain(|known| known != picker);
+            state.log("skarn_color_picker_v1.destroy".into());
+        }
     }
 }
 

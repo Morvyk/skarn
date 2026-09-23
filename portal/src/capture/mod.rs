@@ -37,7 +37,8 @@
 //!
 //! The pointer's image in the Metadata cursor mode is a capture too ([`cursor`]): the one
 //! capture session a cursor session hands out, captured into own shm buffers like the debug
-//! tools' but never restarted (a cursor session hands out no second session).
+//! tools' but never restarted (a cursor session hands out no second session). So is a
+//! screenshot ([`still`]): one frame into an own shm buffer, then the capture goes.
 //!
 //! The engine runs on the media thread's time: its owner calls [`CaptureEngine::tick`] after
 //! every dispatch, sleeps no longer than [`CaptureEngine::next_wakeup`], and takes what happened
@@ -54,6 +55,7 @@ pub mod dmabuf;
 pub mod frame;
 pub mod pacing;
 pub mod shm;
+pub mod still;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -853,6 +855,15 @@ impl CaptureEngine {
     /// What happened since the last call, in order.
     pub fn take_events(&mut self) -> Vec<(CaptureId, CaptureEvent)> {
         self.events.drain(..).collect()
+    }
+
+    /// What happened to the captures `mine` says are the caller's since the last call, in order;
+    /// the events of the others stay for their owners (the casts' and the screenshots' captures
+    /// share the engine).
+    pub fn take_events_of(&mut self, mine: impl Fn(CaptureId) -> bool) -> Vec<(CaptureId, CaptureEvent)> {
+        let (taken, kept): (Vec<_>, Vec<_>) = self.events.drain(..).partition(|(id, _)| mine(*id));
+        self.events = kept.into();
+        taken
     }
 
     /// An event of the session of capture `id`.

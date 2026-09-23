@@ -7,23 +7,27 @@
 //! have; both ends run on the test thread and take turns until the answer to a
 //! `wl_display.sync` arrives, as in the capture harness (`src/capture/tests.rs`).
 //!
-//! What is covered: who sees the manager (per role, with and without the development switch),
+//! What is covered: who sees the manager and the screenshot manager (per role, with and without
+//! the development switch),
 //! what a bind gets and in which order, the identities of outputs that appear later, export
 //! batches, `ready` and the startup gate, screencast pickers from their configuration to every
 //! answer and every reason to cancel, global shortcut grabs from their registration to every
 //! key and every way to let go of them, shortcuts dialogs in both modes from their rows to every
 //! answer and every reason to cancel, with their checks and errors, the workspace source, dialog
 //! clients (the sockets they come from, what they see, the parent they get, `parent_closed` and
-//! the end of the link), window sizes, and what becomes of a string that is too long.
+//! the end of the link), window sizes, screenshot pickers (one source, nothing remembered),
+//! colour pickers from a click to its answer and every reason to cancel, and what becomes of a
+//! string that is too long.
 //!
 //! The parents of dialog clients are real windows: toplevels of an application's connection
 //! (xdg-shell), which a test names with a `parent_window` of its choosing, as
 //! `Skarn::resolve_parent_window` would resolve it. Closing one tells the portal state what
 //! `Skarn::on_window_closed` tells it.
 //!
-//! The pickers and shortcuts dialogs are real ([`ScreencastPicker`], [`ShortcutsDialog`]), shown
-//! by a real modal manager ([`Ui`]) without a seat, and operated with keys on a made-up clock,
-//! as the portal's `portal-probe` operates them on a running Skarn with a keyboard. Keys for
+//! The pickers, shortcuts dialogs and colour pickers are real ([`ScreencastPicker`],
+//! [`ShortcutsDialog`], [`ColorPicker`]), shown by a real modal manager ([`Ui`]) without a seat,
+//! and operated with keys and clicks on a made-up clock, as the portal's `portal-probe` operates
+//! them on a running Skarn with a keyboard and a mouse. Keys for
 //! global shortcuts, and the chords assigned in shortcuts dialogs, go through the real keyboard
 //! filter ([`KeyFilter`]) first, as Skarn's keyboard handling sends them.
 
@@ -39,9 +43,11 @@ use std::{
 };
 
 use skarn_protocols::portal::v1::client::{
+    skarn_color_picker_v1::{self, SkarnColorPickerV1},
     skarn_portal_dialog_v1::{self, SkarnPortalDialogV1},
     skarn_portal_manager_v1::{self, DialogFlags, SkarnPortalManagerV1},
     skarn_screencast_picker_v1::{self, PersistMode, SkarnScreencastPickerV1, SourceType},
+    skarn_screenshot_manager_v1::SkarnScreenshotManagerV1,
     skarn_shortcut_v1::{self, SkarnShortcutV1},
     skarn_shortcuts_dialog_v1::{self, Mode, RowFlags, SkarnShortcutsDialogV1},
 };
@@ -50,6 +56,7 @@ use skarn_protocols::portal::v1::server::{
     skarn_shortcuts_dialog_v1::{CancelReason as ServerCancelReason, Mode as ServerMode},
 };
 use smithay::{
+    backend::input::ButtonState,
     delegate_compositor, delegate_xdg_shell,
     desktop::Window,
     input::{
@@ -65,7 +72,7 @@ use smithay::{
             Client, Display,
         },
     },
-    utils::{IsAlive, Logical, Serial, Size},
+    utils::{IsAlive, Logical, Point, Rectangle, Serial, Size},
     wayland::{
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
         security_context::SecurityContext,
@@ -99,15 +106,18 @@ use crate::{
     input::{KeyAction, KeyFilter},
     state::Skarn,
     ui::{
+        color_picker::{self, ColorPicker},
         kit::widget_id,
-        picker::{AppInfo, OutputEntry, PickerSpec, ScreencastPicker, WindowEntry, MAX_PRESELECTS},
+        output_logical,
+        picker::{AppInfo, OutputEntry, PickerPurpose, PickerSpec, ScreencastPicker, WindowEntry, MAX_PRESELECTS},
         shortcuts::{taken, RowSpec, ShortcutsDialog, ShortcutsSpec},
-        Cancel, Modal, ModalOwner, Outcome, PickerOutcome, RepeatInfo, ShortcutsOutcome, SourceKey, Ui, UiKey,
-        MAX_MODALS,
+        Cancel, Modal, ModalOwner, Outcome, PickerOutcome, PointerSpot, RepeatInfo, ShortcutsOutcome, SourceKey, Ui,
+        UiKey, MAX_MODALS,
     },
 };
 
 const MANAGER: &str = "skarn_portal_manager_v1";
+const SCREENSHOTS: &str = "skarn_screenshot_manager_v1";
 /// A window the compositor lists: identifier, client area width and height.
 const WINDOW: (&str, i32, i32) = ("f3a9c0de5b7a4e1f8d2c6b9a0e4f7d13", 1280, 800);
 
@@ -135,7 +145,10 @@ struct TestState {
     pickers: Vec<(ObjectId, PickerSpec)>,
     /// The shortcuts dialogs shown, and how they were described.
     shortcuts: Vec<(ObjectId, ShortcutsSpec)>,
-    /// The shown pickers and shortcuts dialogs destroyed before they were answered.
+    /// The colour pickers shown, and the window each was asked from.
+    color_pickers: Vec<(ObjectId, String)>,
+    /// The shown pickers, shortcuts dialogs and colour pickers destroyed before they were
+    /// answered.
     gone: Vec<ObjectId>,
     /// Skarn's key bindings, which global shortcuts never take.
     binds: Vec<Keybind>,
@@ -169,6 +182,9 @@ impl TestState {
                 }
                 (ModalOwner::Shortcuts(dialog), Outcome::Shortcuts(outcome)) => {
                     protocol::answer_shortcuts(&mut self.portal, &dialog, outcome);
+                }
+                (ModalOwner::ColorPicker(picker), Outcome::ColorPicker(outcome)) => {
+                    protocol::answer_color_picker(&mut self.portal, &picker, outcome);
                 }
                 (owner, outcome) => panic!("{owner:?} was answered {outcome:?}"),
             }
@@ -288,6 +304,25 @@ impl PortalHandler for TestState {
     fn portal_dialog_gone(&mut self, dialog: DialogId) {
         self.dialogs_gone.push(dialog);
     }
+
+    /// What `Skarn::show_color_picker` and `Skarn::ui_open` do (no parent and no application
+    /// name: nothing resolves them).
+    fn portal_show_color_picker(&mut self, picker: ObjectId, parent_window: &str) {
+        self.color_pickers.push((picker.clone(), parent_window.to_owned()));
+        let owner = ModalOwner::ColorPicker(picker);
+        if self.outputs.is_empty() {
+            self.ui.refuse(owner, Cancel::Unavailable);
+        } else {
+            self.ui.enqueue(Modal::new(ColorPicker::new(None)), owner, None);
+        }
+        self.apply_ui();
+    }
+
+    fn portal_color_picker_gone(&mut self, picker: ObjectId) {
+        self.gone.push(picker.clone());
+        self.ui.remove_owner(ModalOwner::ColorPicker(picker));
+        self.apply_ui();
+    }
 }
 crate::delegate_portal!(TestState);
 crate::delegate_capture_sources!(TestState);
@@ -366,6 +401,7 @@ impl Harness {
         let skarn = Display::<Skarn>::new().unwrap();
         let portal = PortalState::new(&skarn.handle(), &GeneralConfig::default());
         protocol::create_global::<TestState>(&display.handle(), allow_unprivileged);
+        protocol::create_screenshot_global::<TestState>(&display.handle(), allow_unprivileged);
         let compositor = CompositorState::new::<TestState>(&display.handle());
         let xdg_shell = XdgShellState::new::<TestState>(&display.handle());
         let state = TestState {
@@ -382,6 +418,7 @@ impl Harness {
             now: Duration::ZERO,
             pickers: Vec::new(),
             shortcuts: Vec::new(),
+            color_pickers: Vec::new(),
             gone: Vec::new(),
             binds: default_binds(),
             suppressed: Vec::new(),
@@ -586,13 +623,13 @@ impl Harness {
     fn modals(&self) -> Vec<usize> {
         let index = |owner: &ModalOwner| match owner {
             ModalOwner::Picker(id) => self.state.pickers.iter().position(|(picker, _)| picker == id),
-            ModalOwner::Shortcuts(_) => None,
+            ModalOwner::Shortcuts(_) | ModalOwner::ColorPicker(_) => None,
         };
         self.state.ui.modals().filter_map(|(owner, _)| index(owner)).collect()
     }
 
     /// The dialogs the modal manager has, the visible one first: `p` and the order they were shown
-    /// in for pickers, `d` and that for shortcuts dialogs.
+    /// in for pickers, `d` and that for shortcuts dialogs, `c` and that for colour pickers.
     fn dialogs(&self) -> Vec<String> {
         let label = |owner: &ModalOwner| match owner {
             ModalOwner::Picker(id) => {
@@ -603,6 +640,10 @@ impl Harness {
                 let index = self.state.shortcuts.iter().position(|(dialog, _)| dialog == id);
                 format!("d{}", index.unwrap())
             }
+            ModalOwner::ColorPicker(id) => {
+                let index = self.state.color_pickers.iter().position(|(picker, _)| picker == id);
+                format!("c{}", index.unwrap())
+            }
         };
         self.state.ui.modals().map(|(owner, _)| label(owner)).collect()
     }
@@ -611,7 +652,45 @@ impl Harness {
     fn picker_id(&self, index: usize) -> ObjectId {
         self.state.pickers[index].0.clone()
     }
+
+    /// Moves the pointer to `location` (global) at `at` milliseconds, and clicks there with the
+    /// left button when `click`, as the dialogs' pointer grab hands them both (`UiPointerGrab`)
+    /// and `Skarn::ui_pointer_spot` works out where it is; then sends the answer, if that
+    /// answered the visible dialog.
+    fn pointer(&mut self, location: (f64, f64), click: bool, at: u64) {
+        self.state.now = Duration::from_millis(at);
+        let location = Point::from(location);
+        let areas: Vec<(Output, Rectangle<i32, Logical>)> = self
+            .state
+            .outputs
+            .iter()
+            .map(|output| {
+                let area = Rectangle::new(output.current_location(), output_logical(output).unwrap().0);
+                (output.clone(), area)
+            })
+            .collect();
+        let host = self.state.ui.host();
+        let host_area = areas
+            .iter()
+            .find(|(output, _)| Some(output) == host.as_ref())
+            .map(|(_, area)| *area);
+        self.state.ui.pointer_motion(location, host_area);
+        let spot = areas
+            .iter()
+            .find_map(|(output, area)| PointerSpot::on(output, *area, location));
+        self.state.ui.pointer_spot(spot);
+        if click {
+            for state in [ButtonState::Pressed, ButtonState::Released] {
+                self.state.ui.pointer_button(BTN_LEFT, state, self.state.now);
+            }
+        }
+        self.state.apply_ui();
+        self.display.flush_clients().unwrap();
+    }
 }
+
+/// The Linux input code of the left mouse button.
+const BTN_LEFT: u32 = 0x110;
 
 fn sandboxed(creator: &Client) -> ClientState {
     ClientState::with_role(ClientRole::Sandboxed(SecurityContext {
@@ -805,6 +884,25 @@ impl wayland_client::Dispatch<SkarnShortcutsDialogV1, String> for Seen {
     }
 }
 
+impl wayland_client::Dispatch<SkarnColorPickerV1, String> for Seen {
+    fn event(
+        seen: &mut Self,
+        _picker: &SkarnColorPickerV1,
+        event: skarn_color_picker_v1::Event,
+        label: &String,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        use skarn_color_picker_v1::Event;
+        let event = match event {
+            Event::Picked { output, x, y } => format!("picked({output:?}, {x}, {y})"),
+            Event::Cancelled { reason } => format!("cancelled({})", value(reason)),
+            event => format!("{event:?}"),
+        };
+        seen.log(label, event);
+    }
+}
+
 impl wayland_client::Dispatch<SkarnPortalDialogV1, String> for Seen {
     fn event(
         seen: &mut Self,
@@ -825,6 +923,8 @@ impl wayland_client::Dispatch<SkarnPortalDialogV1, String> for Seen {
 }
 
 wayland_client::delegate_noop!(Seen: ExtImageCaptureSourceV1);
+// Its presence is the capability: it has no events.
+wayland_client::delegate_noop!(Seen: SkarnScreenshotManagerV1);
 delegate_noop!(Seen: WlCompositor);
 // Nothing is committed that would be configured, and the compositor never pings.
 delegate_noop!(Seen: ignore WlSurface);
@@ -904,6 +1004,15 @@ impl Peer {
     fn bind_as(&mut self, name: u32, label: &str) -> SkarnPortalManagerV1 {
         self.registry
             .bind::<SkarnPortalManagerV1, String, Seen>(name, 1, &self.qh, label.into())
+    }
+
+    /// Binds the screenshot manager.
+    fn bind_screenshots(&mut self, harness: &mut Harness) -> SkarnScreenshotManagerV1 {
+        if self.seen.globals.is_empty() {
+            self.sync(harness);
+        }
+        let name = self.global(SCREENSHOTS);
+        self.registry.bind(name, 1, &self.qh, ())
     }
 
     /// Binds the manager as `label` and takes what the bind sent.
@@ -1235,6 +1344,7 @@ fn a_picker_is_configured_until_it_is_shown() {
     portal.sync(&mut harness);
     assert!(portal.take().is_empty(), "the user has not chosen yet");
     let expected = PickerSpec {
+        purpose: PickerPurpose::Screencast,
         app_id: "org.mozilla.firefox".into(),
         app_name: "Firefox".into(),
         parent_window: "x11:4600003".into(),
@@ -2572,6 +2682,198 @@ fn a_dialog_client_needs_a_connected_unix_stream_socket() {
             manager.create_dialog_client(fd.as_fd(), String::new(), DialogFlags::empty(), &portal.qh, "c".into());
         assert_error(portal.roundtrip(&mut harness), MANAGER, 1);
     }
+}
+
+/*
+ * Screenshots and colours
+ */
+
+#[test]
+fn only_the_portal_sees_the_screenshot_manager_and_regular_clients_with_the_switch() {
+    for allow_unprivileged in [false, true] {
+        let mut harness = Harness::new(allow_unprivileged);
+        let (regular, mut regular_peer) = harness.connect(ClientState::default());
+        let mut portal = harness.portal();
+        let mut sandboxed_peer = harness.connect(sandboxed(&regular)).1;
+        let mut dialog = harness
+            .connect(ClientState::with_role(ClientRole::PortalDialog { dialog: 1 }))
+            .1;
+        let mut xwayland = harness.connect(ForeignClientData).1;
+
+        // The clients that see the manager, and no others.
+        assert!(portal.sees(&mut harness, SCREENSHOTS));
+        assert_eq!(regular_peer.sees(&mut harness, SCREENSHOTS), allow_unprivileged);
+        assert!(
+            !sandboxed_peer.sees(&mut harness, SCREENSHOTS),
+            "never sandboxed clients"
+        );
+        assert!(!dialog.sees(&mut harness, SCREENSHOTS), "never dialog clients");
+        assert!(!xwayland.sees(&mut harness, SCREENSHOTS), "never XWayland");
+
+        // Version 1, like everything of the protocol: its objects are version 1 as well. A bind
+        // sends nothing, its presence being the capability; without an output there is nowhere
+        // to show a colour picker.
+        let listed = portal
+            .seen
+            .globals
+            .iter()
+            .find(|(_, interface, _)| interface == SCREENSHOTS);
+        assert_eq!(listed.map(|(_, _, version)| *version), Some(1));
+        let screenshots = portal.bind_screenshots(&mut harness);
+        let picker = screenshots.create_screenshot_picker(&portal.qh, "s".into());
+        let colour = screenshots.create_color_picker(String::new(), &portal.qh, "c".into());
+        portal.sync(&mut harness);
+        assert_eq!((screenshots.version(), picker.version(), colour.version()), (1, 1, 1));
+        assert_eq!(portal.take(), ["c.cancelled(Unavailable)"]);
+
+        // Nor can a client that does not see it bind it by its name.
+        let name = portal.global(SCREENSHOTS);
+        let _bound: SkarnScreenshotManagerV1 = dialog.registry.bind(name, 1, &dialog.qh, ());
+        assert!(dialog.roundtrip(&mut harness).is_err(), "the bind is refused");
+    }
+}
+
+#[test]
+fn a_screenshot_picker_chooses_one_source_and_remembers_nothing() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    harness.output("HDMI-A-1", None);
+    let mut portal = harness.portal();
+    let screenshots = portal.bind_screenshots(&mut harness);
+    let picker = screenshots.create_screenshot_picker(&portal.qh, "s".into());
+    picker.set_app("org.gimp.GIMP".into(), "GIMP".into());
+    picker.set_parent_window("x11:4600003".into());
+    picker.set_source_types(SourceType::all());
+    // Several sources, remembered: a screenshot shows one and is never remembered.
+    picker.set_multiple(1);
+    picker.set_persist(PersistMode::Persistent, 1);
+    picker.set_cursor_visible(1);
+    picker.preselect_output("HDMI-A-1".into());
+    picker.preselect_workspace();
+    picker.show();
+    portal.sync(&mut harness);
+    let expected = PickerSpec {
+        purpose: PickerPurpose::Screenshot,
+        app_id: "org.gimp.GIMP".into(),
+        app_name: "GIMP".into(),
+        parent_window: "x11:4600003".into(),
+        types: ServerSourceType::all(),
+        cursor_visible: true,
+        preselect: vec![SourceKey::Output("HDMI-A-1".into()), SourceKey::Workspace],
+        ..PickerSpec::default()
+    };
+    assert_eq!(harness.state.pickers[0].1, expected);
+    assert_eq!(harness.modals(), [0], "shown");
+
+    // HDMI-A-1, the first preselect, is selected and has the focus: Enter takes the screenshot
+    // of it once the guard is over, with the cursor as the switch says, remembered never.
+    harness.key(Keysym::Return, false, 100);
+    portal.sync(&mut harness);
+    assert!(portal.take().is_empty(), "within the guard");
+    harness.tick(500);
+    harness.key(Keysym::Return, false, 500);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), [r#"s.selected_output("HDMI-A-1")"#, "s.done(1, 0)"]);
+
+    // Configured until shown, like a screencast picker: its error ends the connection.
+    let late = screenshots.create_screenshot_picker(&portal.qh, "t".into());
+    late.show();
+    late.set_cursor_visible(1);
+    assert_error(portal.roundtrip(&mut harness), "skarn_screencast_picker_v1", 0);
+}
+
+#[test]
+fn a_colour_picker_answers_the_pixel_clicked() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    harness.output("HDMI-A-1", None);
+    let mut portal = harness.portal();
+    let screenshots = portal.bind_screenshots(&mut harness);
+    let _c = screenshots.create_color_picker("x11:2a".into(), &portal.qh, "c".into());
+    portal.sync(&mut harness);
+    assert_eq!(harness.state.color_pickers[0].1, "x11:2a");
+    assert_eq!(harness.dialogs(), ["c0"]);
+
+    // A click right after it appeared picks nothing; one on the other output later picks the
+    // pixel there, in that output's own pixels.
+    harness.pointer((100.5, 700.25), true, 100);
+    portal.sync(&mut harness);
+    assert!(portal.take().is_empty(), "within the guard");
+    harness.pointer((1920.0 + 33.9, 44.0), true, color_picker::GUARD.as_millis() as u64);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), [r#"c.picked("HDMI-A-1", 33, 44)"#]);
+    assert!(!harness.state.ui.is_modal(), "the picker closed");
+
+    // Enter picks where the pointer is.
+    let _d = screenshots.create_color_picker(String::new(), &portal.qh, "d".into());
+    portal.sync(&mut harness);
+    harness.pointer((5.0, 6.0), false, 1000);
+    harness.key(Keysym::Return, false, 1600);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), [r#"d.picked("DP-1", 5, 6)"#]);
+}
+
+#[test]
+fn a_colour_picker_is_cancelled_or_closed_for_every_reason() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    let mut portal = harness.portal();
+    let screenshots = portal.bind_screenshots(&mut harness);
+    let qh = portal.qh.clone();
+    let pick = |label: &str| screenshots.create_color_picker(String::new(), &qh, label.into());
+
+    // Esc: dismissed. Answered, the object is inert: destroying it closes nothing.
+    let c0 = pick("c0");
+    portal.sync(&mut harness);
+    harness.key(Keysym::Escape, false, 100);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["c0.cancelled(Dismissed)"]);
+    c0.destroy();
+    portal.sync(&mut harness);
+    assert!(harness.state.gone.is_empty());
+
+    // Destroyed while it waits behind another, and while it is up: it leaves the queue, or
+    // closes, and is never answered.
+    let c1 = pick("c1");
+    let c2 = pick("c2");
+    portal.sync(&mut harness);
+    assert_eq!(harness.dialogs(), ["c1", "c2"]);
+    c2.destroy();
+    portal.sync(&mut harness);
+    assert_eq!(harness.dialogs(), ["c1"]);
+    c1.destroy();
+    portal.sync(&mut harness);
+    assert!(harness.dialogs().is_empty());
+    assert!(!harness.state.ui.is_modal());
+    assert_eq!(harness.state.gone.len(), 2);
+    assert!(portal.take().is_empty(), "never answered");
+
+    // With eight dialogs up or waiting, the ninth is unavailable at once.
+    let pickers: Vec<_> = (0..MAX_MODALS).map(|index| pick(&format!("q{index}"))).collect();
+    let _ninth = pick("q8");
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["q8.cancelled(Unavailable)"]);
+    for _ in 0..MAX_MODALS {
+        harness.key(Keysym::Escape, false, 300);
+    }
+    portal.sync(&mut harness);
+    let dismissed: Vec<String> = (0..MAX_MODALS)
+        .map(|index| format!("q{index}.cancelled(Dismissed)"))
+        .collect();
+    assert_eq!(portal.take(), dismissed);
+    drop(pickers);
+
+    // A parent window of more than MAX_STRING bytes is the screenshot manager's invalid_string.
+    let _long = screenshots.create_color_picker("x".repeat(MAX_STRING + 1), &portal.qh, "long".into());
+    assert_error(portal.roundtrip(&mut harness), SCREENSHOTS, 0);
+
+    // Without an output there is nowhere to show it.
+    let mut harness = Harness::new(false);
+    let mut portal = harness.portal();
+    let screenshots = portal.bind_screenshots(&mut harness);
+    let _c = screenshots.create_color_picker(String::new(), &portal.qh, "c".into());
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["c.cancelled(Unavailable)"]);
 }
 
 /*

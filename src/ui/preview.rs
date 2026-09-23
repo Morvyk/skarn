@@ -2,8 +2,9 @@
 //!
 //! The screencast picker ([`ScreencastPicker`]) in three configurations — one, two and three
 //! made-up monitors; with fourteen windows and with none open; one source and several; with and
-//! without the Remember switch — and the global shortcuts dialog ([`ShortcutsDialog`]) with a
-//! row of every kind are shown by the modal manager ([`Ui`]) over a stand-in desktop, as they
+//! without the Remember switch — and once for a screenshot, and the global shortcuts dialog
+//! ([`ShortcutsDialog`]) with a row of every kind are shown by the modal manager ([`Ui`]) over a
+//! stand-in desktop, as they
 //! would be on a real output: the manager puts the card on its host output and the scrim over
 //! it, and draws them with the real [`Painter`]. They are rendered through an
 //! [`OutputDamageTracker`] into offscreen textures, at scales 1, 1.5 and 2, once into an sRGB
@@ -38,6 +39,15 @@
 //! lands there); it sits in the top-right corner, an idle second render damages nothing, the
 //! output next to it shows it too, and when sharing ends it goes and leaves the desktop alone.
 //!
+//! The colour picker ([`ColorPicker`]) is shown by the modal manager too, with the pointer over
+//! the stand-in desktop, and written to `<out-dir>/color-picker-<scale>x-<sdr|hdr>.png`. Its
+//! pixels are checked against the model like a dialog's, without a scrim (the desktop stays as
+//! it is), and the crosshair's lines, too thin for the grid, on their own: the line in its halo,
+//! and the pixel under the pointer, which the crosshair leaves free. The pointer is a crosshair;
+//! an idle second render damages nothing; moving the pointer damages only where the crosshair
+//! was and is; and on the output next to it the manager draws nothing until the pointer goes
+//! there, when the crosshair follows it and the card stays.
+//!
 //! The PNGs are 8-bit sRGB, and for HDR 16-bit PQ/BT.2020 with a `cICP` chunk, which
 //! HDR-capable viewers show as an HDR output would.
 
@@ -64,7 +74,10 @@ use smithay::{
             damage::OutputDamageTracker, Bind, Color32F, ExportMem, Frame as _, Offscreen, Renderer, Texture as _,
         },
     },
-    input::keyboard::{Keycode, Keysym, ModifiersState},
+    input::{
+        keyboard::{Keycode, Keysym, ModifiersState},
+        pointer::CursorIcon,
+    },
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::wayland_server::backend::ObjectId,
     utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform},
@@ -72,6 +85,7 @@ use smithay::{
 
 use super::{
     card_origin,
+    color_picker::{self, ColorPicker},
     indicator::{self, Indicator},
     kit::{
         grow, nav,
@@ -79,9 +93,11 @@ use super::{
         rect, widget_id, Frame, Prim, Rect, Theme, ThumbKey, WidgetId, WidgetState,
     },
     output_logical,
-    picker::{self, thumb_key, tile_id, AppInfo, OutputEntry, PickerSpec, ScreencastPicker, WindowEntry},
+    picker::{
+        self, thumb_key, tile_id, AppInfo, OutputEntry, PickerPurpose, PickerSpec, ScreencastPicker, WindowEntry,
+    },
     shortcuts::{self, chip_id, RowSpec, ShortcutsDialog, ShortcutsSpec},
-    strings, Activation, Dialog, Modal, ModalOwner, Reaction, RepeatInfo, SourceKey, Ui, UiKey,
+    strings, Activation, Dialog, Modal, ModalOwner, PointerSpot, Reaction, RepeatInfo, SourceKey, Ui, UiCommand, UiKey,
 };
 use crate::{
     backend::render_elements::SkarnRenderElement,
@@ -146,6 +162,12 @@ pub fn run(out_dir: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
         for hdr in [false, true] {
             let output = PreviewOutput::new(size.into(), scale, hdr);
             preview_indicator(&mut renderer, &mut deco, &output, &dir, &mut report)?;
+        }
+    }
+    for (size, scale) in OUTPUTS {
+        for hdr in [false, true] {
+            let output = PreviewOutput::new(size.into(), scale, hdr);
+            preview_color_picker(&mut renderer, &mut deco, &theme, &output, &dir, &mut report)?;
         }
     }
     renderer.set_output_color(OutputColorState::SDR);
@@ -535,6 +557,9 @@ const BINDS: [(&str, NamedAction); 2] = [
 /// The row of the shortcuts dialog that waits for a shortcut, after a key that could type.
 const WAITING: usize = 3;
 
+/// How many of [`WINDOWS`] the screenshot picker offers.
+const SCREENSHOT_WINDOWS: usize = 6;
+
 /// The sample dialogs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sample {
@@ -550,6 +575,9 @@ enum Sample {
     /// monitors" selected, windows allowed but none open, the cursor hidden, remembered only
     /// while the application runs (off).
     PickerThreeMonitors,
+    /// The picker for a screenshot as GIMP asks for it with two monitors and six windows: one
+    /// source, the window GIMP preselected; no Remember switch, whatever GIMP asked.
+    Screenshot,
     /// The global shortcuts dialog as OBS Studio asks for its shortcuts ([`SHORTCUTS`]): one
     /// row's trigger is Skarn's now, so Allow is disabled, and the last row waits for a shortcut
     /// after a key that could type.
@@ -557,10 +585,11 @@ enum Sample {
 }
 
 impl Sample {
-    const ALL: [Sample; 4] = [
+    const ALL: [Sample; 5] = [
         Sample::PickerOneMonitor,
         Sample::PickerTwoMonitors,
         Sample::PickerThreeMonitors,
+        Sample::Screenshot,
         Sample::Shortcuts,
     ];
 
@@ -569,6 +598,7 @@ impl Sample {
             Sample::PickerOneMonitor => "picker-1-monitor",
             Sample::PickerTwoMonitors => "picker-2-monitors",
             Sample::PickerThreeMonitors => "picker-3-monitors",
+            Sample::Screenshot => "screenshot-picker",
             Sample::Shortcuts => "shortcuts",
         }
     }
@@ -624,6 +654,32 @@ impl Sample {
                 };
                 let outputs = MONITORS.iter().map(Monitor::entry).collect();
                 (spec, AppInfo::default(), outputs, Vec::new())
+            }
+            Sample::Screenshot => {
+                let spec = PickerSpec {
+                    purpose: PickerPurpose::Screenshot,
+                    app_id: "gimp".into(),
+                    types: SourceType::all(),
+                    // Asked for, and ignored: a screenshot is one source, never remembered.
+                    multiple: true,
+                    persist: PersistMode::Persistent,
+                    remember: true,
+                    preselect: vec![SourceKey::Toplevel(window_key(1))],
+                    ..PickerSpec::default()
+                };
+                let outputs = MONITORS[..2].iter().map(Monitor::entry).collect();
+                let windows = WINDOWS[..SCREENSHOT_WINDOWS]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, window)| window.entry(index))
+                    .collect();
+                // Without its icon, as Skarn shows it when GIMP's is not installed: a generic
+                // picture.
+                let gimp = AppInfo {
+                    name: Some("GIMP".into()),
+                    icon: IconSource::default(),
+                };
+                (spec, gimp, outputs, windows)
             }
             Sample::Shortcuts => return None,
         };
@@ -721,6 +777,16 @@ impl Sample {
                 pictures
             }
             Sample::PickerThreeMonitors => monitors(&MONITORS, (448, 92).into()),
+            Sample::Screenshot => {
+                let mut pictures = monitors(&MONITORS[..2], (448, 126).into());
+                for (index, window) in WINDOWS[..SCREENSHOT_WINDOWS].iter().enumerate() {
+                    if let Some(size) = window.picture {
+                        let key = thumb_key(&SourceKey::Toplevel(window_key(index)));
+                        pictures.push((key, size.into(), window.colour));
+                    }
+                }
+                pictures
+            }
         }
     }
 
@@ -752,6 +818,7 @@ impl Sample {
         match self {
             Sample::PickerOneMonitor => tile_id(&SourceKey::Output(LAPTOP.name.into())),
             Sample::PickerTwoMonitors | Sample::PickerThreeMonitors => tile_id(&SourceKey::Workspace),
+            Sample::Screenshot => tile_id(&SourceKey::Output(MONITORS[1].name.into())),
             Sample::Shortcuts => widget_id("button/cancel"),
         }
     }
@@ -762,6 +829,7 @@ impl Sample {
             Sample::PickerOneMonitor => widget_id("button/share"),
             Sample::PickerTwoMonitors => tile_id(&SourceKey::Toplevel(window_key(0))),
             Sample::PickerThreeMonitors => tile_id(&SourceKey::Output(MONITORS[0].name.into())),
+            Sample::Screenshot => widget_id("button/share"),
             Sample::Shortcuts => chip_id(0),
         }
     }
@@ -1268,6 +1336,252 @@ fn check_pill(
     );
 }
 
+// ---- the colour picker --------------------------------------------------------------------
+
+/// Where the colour picker's pointer is, first and next, on the host output, as fractions of its
+/// logical size: over the first window of the stand-in desktop, then a little further down and
+/// right. On the other output it goes over the second window.
+const PICK_AT: [(f64, f64); 2] = [(0.3, 0.45), (0.34, 0.5)];
+const PICK_ELSEWHERE: (f64, f64) = (0.6, 0.7);
+
+/// Renders the colour picker for `output` through the modal manager, over the stand-in desktop
+/// with the pointer over it, checks it and writes its PNG.
+fn preview_color_picker(
+    renderer: &mut VulkanRenderer,
+    deco: &mut Decorations,
+    theme: &Theme,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    let name = output.name("color-picker");
+    let host = output.logical();
+    let scale = Scale::from(output.scale);
+    // The picker's output, and another one right of it.
+    let host_output = output.output("PREVIEW-1", (0, 0).into());
+    let other_output = output.output("PREVIEW-2", (host.w, 0).into());
+    let host_area = Rectangle::from_size(host);
+    let other_area = Rectangle::new((host.w, 0).into(), host);
+    // A point of the output at `area` at `fraction` of its size, in the middle of a pixel.
+    let at = |area: Rectangle<i32, Logical>, (x, y): (f64, f64)| {
+        let size = area.size.to_f64();
+        area.loc.to_f64() + Point::from(((size.w * x).floor() + 0.5, (size.h * y).floor() + 0.5))
+    };
+    // The pointer moves to `location` (global), as the dialogs' grab tells the manager.
+    let point = |ui: &mut Ui, location: Point<f64, Logical>| {
+        ui.pointer_motion(location, Some(host_area));
+        let spot = [(&host_output, host_area), (&other_output, other_area)]
+            .into_iter()
+            .find_map(|(output, area)| PointerSpot::on(output, area, location));
+        ui.pointer_spot(spot);
+    };
+
+    // Inkscape asks, and the picker has been up for longer than its guard.
+    let app = || Some("Inkscape".to_owned());
+    let mut ui = Ui::default();
+    let owner = ModalOwner::ColorPicker(ObjectId::null());
+    ui.enqueue(Modal::new(ColorPicker::new(app())), owner, None);
+    let entry = ui.next_entry().expect("the colour picker was queued");
+    ui.begin(None);
+    ui.show(entry, &host_output, theme.clone(), Duration::ZERO);
+    ui.tick(color_picker::GUARD);
+    ui.take_commands();
+    let first = at(host_area, PICK_AT[0]);
+    point(&mut ui, first);
+    let commands = ui.take_commands();
+    let cursor = commands.iter().rev().find_map(|command| match command {
+        UiCommand::Cursor(icon) => Some(*icon),
+        _ => None,
+    });
+    let repaint: Vec<&str> = commands
+        .iter()
+        .filter_map(|command| match command {
+            UiCommand::RepaintOutput(output) => Some(output.as_str()),
+            _ => None,
+        })
+        .collect();
+    report.check(
+        &format!("{name}: the pointer"),
+        cursor == Some(CursorIcon::Crosshair) && repaint == ["PREVIEW-1"],
+        format!("{cursor:?}, drawn again: {repaint:?}"),
+    );
+
+    let model_picker = ColorPicker::new(app());
+    let card = model_picker.layout(theme, &WidgetState::default(), host);
+    let origin = model_picker.card_origin(host, card.size);
+    let behind = backdrop(host);
+    let cross = color_picker::crosshair(host, first);
+    let no_pictures = Pictures(HashMap::new());
+
+    // What the manager draws on an output, over the desktop; and how many elements are its.
+    let mut backdrop_painter = Painter::new();
+    let mut paint = |ui: &mut Ui, renderer: &mut VulkanRenderer, deco: &mut Decorations, on: &Output| {
+        let mut elements = ui.output_elements(on, renderer, deco, None, scale, &output.color);
+        let picker = elements.len();
+        elements.extend(backdrop_painter.elements(
+            &behind,
+            (0, 0).into(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        (elements, picker)
+    };
+
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let (elements, picker) = paint(&mut ui, renderer, deco, &host_output);
+    let damage = render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    report.check(
+        &format!("{name}: first render"),
+        damage.is_some() && picker == cross.prims.len() + card_elements(&card),
+        format!("{} elements, {picker} of them the picker's", elements.len()),
+    );
+    let pixels = read(renderer, &target, output.fourcc())?;
+    // Nothing dims the desktop: the crosshair and the card are over it as they are.
+    let drawn = [(&behind, (0, 0).into()), (&cross, (0, 0).into()), (&card, origin)];
+    check_pixels(&name, output, &pixels, &drawn, &no_pictures, report);
+    check_crosshair(&name, output, &pixels, &behind, &cross, first, report);
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+
+    // Drawn again, nothing changed: nothing is damaged.
+    let (elements, _) = paint(&mut ui, renderer, deco, &host_output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // The pointer moves: where the crosshair was and is now is damaged, and not much more (the
+    // damage tracker damages in tiles, so a little more).
+    let next = at(host_area, PICK_AT[1]);
+    point(&mut ui, next);
+    let moved = color_picker::crosshair(host, next);
+    let (elements, _) = paint(&mut ui, renderer, deco, &host_output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    let area = |r: Option<Rectangle<i32, Physical>>| r.map_or(0, |r| i64::from(r.size.w) * i64::from(r.size.h));
+    let covered = |rect: Rectangle<i32, Physical>| {
+        damage.iter().map(|d| area(rect.intersection(*d))).sum::<i64>() >= area(Some(rect))
+    };
+    // On the output: the logical size rounded up may reach a pixel past it.
+    let lines: Vec<Rectangle<i32, Physical>> = cross
+        .prims
+        .iter()
+        .chain(&moved.prims)
+        .filter_map(|prim| {
+            physical_rect((0, 0).into(), prim.rect(), scale).intersection(Rectangle::from_size(output.size))
+        })
+        .collect();
+    let damaged: i64 = damage.iter().map(|d| area(Some(*d))).sum();
+    let whole = i64::from(output.size.w) * i64::from(output.size.h);
+    let uncovered: Vec<_> = lines.iter().filter(|line| !covered(**line)).collect();
+    report.check(
+        &format!("{name}: pointer moved"),
+        uncovered.is_empty() && damaged * 5 < whole,
+        format!(
+            "{} damage rectangles, {damaged} of {whole} pixels; not damaged: {uncovered:?} ({damage:?})",
+            damage.len()
+        ),
+    );
+
+    // The other output: nothing of the manager's while the pointer is elsewhere, and no scrim.
+    let mut other = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut other_tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let (elements, on_other) = paint(&mut ui, renderer, deco, &other_output);
+    render(renderer, &mut other_tracker, &mut other, 0, &elements)?;
+    report.check(
+        &format!("{name}: other output"),
+        on_other == 0,
+        format!("{on_other} elements of the manager's"),
+    );
+    // The pointer goes there: the crosshair follows it, the card stays where it is.
+    let elsewhere = at(other_area, PICK_ELSEWHERE);
+    point(&mut ui, elsewhere);
+    let local = elsewhere - other_area.loc.to_f64();
+    let followed = color_picker::crosshair(host, local);
+    let (elements, on_other) = paint(&mut ui, renderer, deco, &other_output);
+    render(renderer, &mut other_tracker, &mut other, 1, &elements)?;
+    let (_, on_host) = paint(&mut ui, renderer, deco, &host_output);
+    report.check(
+        &format!("{name}: the crosshair follows the pointer"),
+        on_other == followed.prims.len() && on_host == card_elements(&card),
+        format!("{on_other} elements on the other output, {on_host} on the picker's"),
+    );
+    let pixels = read(renderer, &other, output.fourcc())?;
+    let other_name = format!("{name} other output");
+    let drawn = [(&behind, (0, 0).into()), (&followed, (0, 0).into())];
+    check_pixels(&other_name, output, &pixels, &drawn, &no_pictures, report);
+    check_crosshair(&other_name, output, &pixels, &behind, &followed, local, report);
+    Ok(())
+}
+
+/// How many elements the painter makes of `card`: one for each fill and each line of text.
+fn card_elements(card: &Frame) -> usize {
+    card.prims
+        .iter()
+        .filter(|prim| matches!(prim, Prim::Fill { .. } | Prim::Text { .. }))
+        .count()
+}
+
+/// Checks the crosshair's line above the pointer at `at`, which the grid, keeping away from
+/// edges, never lands on: the line in its halo, the halo beside it, and the pixel under the
+/// pointer, which the crosshair leaves to the desktop `behind`.
+fn check_crosshair(
+    name: &str,
+    output: &PreviewOutput,
+    pixels: &[u8],
+    behind: &Frame,
+    cross: &Frame,
+    at: Point<f64, Logical>,
+    report: &mut Report,
+) {
+    // The halo above the pointer comes first, its line fifth.
+    let fill = |part: u8| {
+        cross.prims.iter().find_map(|prim| match prim {
+            Prim::Fill { key, rect, color, .. } if key.1 == part => Some((*rect, *color)),
+            _ => None,
+        })
+    };
+    let (Some((_, halo)), Some((line, colour))) = (fill(0), fill(4)) else {
+        report.check(&format!("{name}: the crosshair"), false, "no line above the pointer");
+        return;
+    };
+    let x = f64::from(line.loc.x);
+    let y = f64::from(line.loc.y + line.size.h) - 6.5;
+    let points = [
+        (Point::from((x + 0.5, y)), vec![halo, colour]),
+        (Point::from((x - 0.5, y)), vec![halo]),
+        (at, Vec::new()),
+    ];
+    let no_pictures = Pictures(HashMap::new());
+    let mut failures = Vec::new();
+    for (point, over) in points {
+        let mut layers = Vec::new();
+        if model(behind, (0, 0).into(), point, &no_pictures, &mut layers).is_none() {
+            failures.push(format!("the model does not know {point:?}"));
+            continue;
+        }
+        layers.extend(over);
+        if let Err(err) = matches(output, pixels, point, &layers) {
+            failures.push(err);
+        }
+    }
+    for failure in &failures {
+        println!("      {failure}");
+    }
+    report.check(
+        &format!("{name}: the crosshair"),
+        failures.is_empty(),
+        format!("{} of 3 points wrong", failures.len()),
+    );
+}
+
 /// What a render damaged.
 type Damage = Vec<Rectangle<i32, Physical>>;
 
@@ -1761,7 +2075,7 @@ mod tests {
         let written = fs::read_dir(&dir).map(|entries| entries.count()).unwrap_or(0);
         let _ = fs::remove_dir_all(&dir);
         result.expect("the preview passes");
-        // Every dialog and the indicator, at every scale, SDR and HDR.
-        assert_eq!(written, (Sample::ALL.len() + 1) * OUTPUTS.len() * 2);
+        // Every dialog, the indicator and the colour picker, at every scale, SDR and HDR.
+        assert_eq!(written, (Sample::ALL.len() + 2) * OUTPUTS.len() * 2);
     }
 }
