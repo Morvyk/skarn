@@ -9,7 +9,10 @@
 //! that later sessions bind the same shortcuts without asking: when every shortcut an
 //! application binds is known, no dialog opens. Unassigned shortcuts are stored too, as
 //! declined, and are not asked for again; ConfigureShortcuts opens the dialog to change any of
-//! them.
+//! them. The dialog is system-modal, like the screencast picker, so an application whose user
+//! dismissed its dialog is not shown another for a while ([`crate::dismissals`]): its
+//! BindShortcuts that would ask are cancelled (response 1) without asking, and its
+//! ConfigureShortcuts show nothing.
 //!
 //! Skarn delivers a trigger to the application through a grab, one per shortcut of an
 //! application however many of its sessions bound it ([`registry`]); pressing the trigger
@@ -38,6 +41,7 @@ pub mod store;
 pub mod trigger;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -52,11 +56,11 @@ use zbus::{fdo, interface};
 use crate::dbus::options::{self, Options, Reply, Response, Results};
 use crate::dbus::session::SessionState;
 use crate::dbus::{PORTAL_PATH, PortalCore};
+use crate::dismissals::{self, Dismissals, Refusal};
 use crate::media::api::{
     Assignment, DialogMode, MediaCommand, MediaEvent, MediaGone, MediaHandle, OpId, Registration, RejectReason,
     SessionKey, ShortcutKey, ShortcutRow, ShortcutsDialogOutcome, ShortcutsDialogRequest,
 };
-use crate::paths;
 use registry::{Bound, Listed, Registry};
 use store::Store;
 
@@ -208,6 +212,9 @@ pub struct Shortcuts {
     registry: Mutex<Registry>,
     /// Told whenever Skarn answered a grab, for the methods that wait for answers.
     answers: watch::Sender<()>,
+    /// The applications whose user dismissed their shortcuts dialog lately, which are not asked
+    /// again for a while.
+    dismissals: Dismissals,
 }
 
 impl Shortcuts {
@@ -426,6 +433,35 @@ impl Shortcuts {
         outcome
     }
 
+    /// Whether a dialog for `requester` ([`dismissals::requester`]) of `session` is held back:
+    /// its user dismissed one a moment ago ([`Dismissals`]). Says so once per dismissal at info
+    /// level, then at debug level.
+    fn held_back(&self, requester: &str, session: &SessionKey, method: &str) -> bool {
+        let Some(Refusal { left, first }) = self.dismissals.refused(requester, std::time::Instant::now()) else {
+            return false;
+        };
+        if first {
+            tracing::info!(
+                %session,
+                "{method}: the user dismissed this application's shortcuts dialog a moment ago: not asking for \
+                 {left:.1?}"
+            );
+        } else {
+            tracing::debug!(%session, "{method}: not asking for {left:.1?}");
+        }
+        true
+    }
+
+    /// Remembers how a dialog of `requester` ended: dismissed, it holds the next ones back for a
+    /// while; answered, the earlier dismissals are forgotten.
+    fn dialog_ended(&self, requester: &str, outcome: &Result<ShortcutsDialogOutcome, MediaGone>) {
+        match outcome {
+            Ok(ShortcutsDialogOutcome::Done(_)) => self.dismissals.accepted(requester),
+            Ok(ShortcutsDialogOutcome::Cancelled) => self.dismissals.dismissed(requester, std::time::Instant::now()),
+            Ok(ShortcutsDialogOutcome::Unavailable) | Err(MediaGone) => {}
+        }
+    }
+
     /// BindShortcuts of `session` (of `app_id`) for `requested`, the dialog above
     /// `parent_window` when the application asks for a shortcut for the first time.
     async fn bind(
@@ -469,6 +505,10 @@ impl Shortcuts {
         let assignments = match rows {
             None => Vec::new(),
             Some(rows) => {
+                let requester = dismissals::requester(app_id, session);
+                if self.held_back(&requester, session, "BindShortcuts") {
+                    return Response::Cancelled.reply();
+                }
                 tracing::info!(%session, app_id, "BindShortcuts: asking the user");
                 let req = ShortcutsDialogRequest {
                     app_id: app_id.to_owned(),
@@ -477,7 +517,9 @@ impl Shortcuts {
                     mode: DialogMode::Bind,
                     rows,
                 };
-                match self.ask(req).await {
+                let outcome = self.ask(req).await;
+                self.dialog_ended(&requester, &outcome);
+                match outcome {
                     Ok(ShortcutsDialogOutcome::Done(assignments)) => assignments,
                     Ok(ShortcutsDialogOutcome::Cancelled) => {
                         tracing::info!(%session, "BindShortcuts: the user cancelled");
@@ -785,10 +827,11 @@ pub struct GlobalShortcuts {
 }
 
 impl GlobalShortcuts {
-    /// The interface of `core`, keeping the assignments in `global-shortcuts.toml` in Skarn's
-    /// config directory (read when first needed).
+    /// The interface of `core`, keeping the assignments in the file its configuration names
+    /// (read when first needed; `global-shortcuts.toml` in Skarn's config directory for the
+    /// portal).
     pub fn new(core: &Arc<PortalCore>) -> Self {
-        let file = paths::config_dir().map(|dir| dir.join(store::FILE_NAME));
+        let file = core.shortcuts_store().map(Path::to_path_buf);
         let (answers, _) = watch::channel(());
         let shortcuts = Shortcuts {
             core: Arc::downgrade(core),
@@ -797,6 +840,7 @@ impl GlobalShortcuts {
             store: Mutex::new(Store::new(file)),
             registry: Mutex::new(Registry::default()),
             answers,
+            dismissals: Dismissals::new(core.dismissal_cooldown()),
         };
         GlobalShortcuts {
             core: Arc::downgrade(core),
@@ -929,6 +973,10 @@ impl GlobalShortcuts {
             tracing::info!(session = %key, app_id = &*app_id, "ConfigureShortcuts: no shortcuts to configure");
             return Ok(());
         }
+        let requester = dismissals::requester(&app_id, &key);
+        if self.shortcuts.held_back(&requester, &key, "ConfigureShortcuts") {
+            return Ok(());
+        }
         tracing::info!(session = %key, app_id = &*app_id, "ConfigureShortcuts: asking the user");
         let req = ShortcutsDialogRequest {
             app_id: app_id.to_string(),
@@ -946,6 +994,7 @@ impl GlobalShortcuts {
                 outcome = answer => outcome.map_err(|_| MediaGone),
             };
             dialog.answered();
+            shortcuts.dialog_ended(&requester, &outcome);
             match outcome {
                 Ok(ShortcutsDialogOutcome::Done(assignments)) => {
                     tracing::info!(session = %key, "ConfigureShortcuts: the user saved");

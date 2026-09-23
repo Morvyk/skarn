@@ -13,8 +13,9 @@
 //! it sees ([`Seen`]): the formats it negotiated, and every buffer with its metadata and a copy
 //! of its pixels (none for a buffer of the pointer alone). It reads a dma-buf through its fd,
 //! which works for the stand-in GPU's memfds (`gpu.rs`) and leaves a real GPU's frames without
-//! pixels. The test can pause and resume it ([`Consumer::set_active`]) and make it slow
-//! ([`Consumer::start_slow`]).
+//! pixels. The test can pause and resume it ([`Consumer::set_active`]), make it slow
+//! ([`Consumer::start_slow`]), or have it keep each frame until the next one comes
+//! ([`Consumer::start_holding`]).
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -278,6 +279,16 @@ pub struct Consumer {
     thread: Option<JoinHandle<()>>,
 }
 
+/// How a consumer treats its buffers.
+#[derive(Clone, Copy, Debug, Default)]
+struct Habits {
+    /// How long every `process` takes.
+    delay: Duration,
+    /// It keeps each frame's buffer until the next frame comes, as a GStreamer sink that shows
+    /// the last frame does.
+    hold: bool,
+}
+
 /// What the test tells the consumer's thread.
 enum Order {
     /// Sets its stream active or inactive.
@@ -293,7 +304,7 @@ impl Consumer {
 
     /// Plays node `node` of `pipewire` as `wants` says.
     pub fn start_with(pipewire: &PrivatePipeWire, node: u32, wants: Wants) -> Consumer {
-        Consumer::spawn(pipewire, node, wants, Duration::ZERO)
+        Consumer::spawn(pipewire, node, wants, Habits::default())
     }
 
     /// Plays node `node` of `pipewire` in memfds, asking for at most `max_fps` frames a second,
@@ -301,16 +312,31 @@ impl Consumer {
     /// a browser importing a large frame). It then takes every buffer that came meanwhile and
     /// keeps the newest, as those do.
     pub fn start_slow(pipewire: &PrivatePipeWire, node: u32, max_fps: u32, delay: Duration) -> Consumer {
-        Consumer::spawn(pipewire, node, Wants::shm(max_fps), delay)
+        let habits = Habits {
+            delay,
+            ..Habits::default()
+        };
+        Consumer::spawn(pipewire, node, Wants::shm(max_fps), habits)
     }
 
-    fn spawn(pipewire: &PrivatePipeWire, node: u32, wants: Wants, delay: Duration) -> Consumer {
+    /// Plays node `node` of `pipewire` in memfds, asking for at most `max_fps` frames a second,
+    /// and keeps each frame's buffer until the next frame comes, as a GStreamer pipeline whose
+    /// sink shows the last frame does: while the source is idle, nothing goes back.
+    pub fn start_holding(pipewire: &PrivatePipeWire, node: u32, max_fps: u32) -> Consumer {
+        let habits = Habits {
+            hold: true,
+            ..Habits::default()
+        };
+        Consumer::spawn(pipewire, node, Wants::shm(max_fps), habits)
+    }
+
+    fn spawn(pipewire: &PrivatePipeWire, node: u32, wants: Wants, habits: Habits) -> Consumer {
         let socket = pipewire.socket().to_str().unwrap().to_owned();
         let (seen_tx, seen) = mpsc::channel();
         let (commands, commands_rx) = pw::channel::channel();
         let thread = std::thread::Builder::new()
             .name("pw-consumer".into())
-            .spawn(move || consume(&socket, node, &wants, delay, seen_tx, commands_rx))
+            .spawn(move || consume(&socket, node, &wants, habits, seen_tx, commands_rx))
             .unwrap();
         Consumer {
             seen,
@@ -400,6 +426,9 @@ struct ConsumerData {
     format: Option<Format>,
     /// It asks for the pointer.
     cursor: bool,
+    habits: Habits,
+    /// The buffer of the last frame, kept while `habits.hold`.
+    held: Option<*mut pw::sys::pw_buffer>,
 }
 
 /// Links the target's output port to the consumer's input port once both exist, as a session
@@ -777,15 +806,17 @@ unsafe fn read(buffer: *mut pw::sys::pw_buffer, format: Format) -> Received {
     }
 }
 
-/// The consumer's thread: plays `target` until told to quit, taking `delay` over every frame.
+/// The consumer's thread: plays `target` until told to quit, treating the buffers as `habits`
+/// says.
 fn consume(
     socket: &str,
     target: u32,
     wants: &Wants,
-    delay: Duration,
+    habits: Habits,
     seen: mpsc::Sender<Seen>,
     commands: pw::channel::Receiver<Order>,
 ) {
+    let delay = habits.delay;
     let mainloop = pw::main_loop::MainLoopRc::new(None).unwrap();
     let context = pw::context::ContextRc::new(&mainloop, None).unwrap();
     let core = context
@@ -840,6 +871,8 @@ fn consume(
         linker,
         format: None,
         cursor: wants.cursor,
+        habits,
+        held: None,
     };
     let _listener = stream
         .add_local_listener_with_user_data(data)
@@ -855,6 +888,8 @@ fn consume(
             let Some(pod) = pod.filter(|_| id == sys::SPA_PARAM_Format) else {
                 return;
             };
+            // The buffers go with the format.
+            data.held = None;
             let mut info = VideoInfoRaw::new();
             info.parse(pod).unwrap();
             let (size, rate, max) = (info.size(), info.framerate(), info.max_framerate());
@@ -881,7 +916,9 @@ fn consume(
             if !delay.is_zero() {
                 std::thread::sleep(delay);
             }
-            // SAFETY: the consumer's own stream; the buffers go back right after.
+            // SAFETY: the consumer's own stream; the buffers go back right after, or, one held,
+            // with the next frame (PipeWire takes them all back when the format changes, which
+            // forgets the held one).
             unsafe {
                 let mut buffer = stream.dequeue_raw_buffer();
                 if buffer.is_null() {
@@ -897,7 +934,15 @@ fn consume(
                     buffer = newer;
                 }
                 let received = data.format.map(|format| read(buffer, format));
-                stream.queue_raw_buffer(buffer);
+                // A buffer of the pointer alone is no frame to keep.
+                let frame = received.as_ref().is_some_and(|received| received.chunk_size > 0);
+                if data.habits.hold && frame {
+                    if let Some(previous) = data.held.replace(buffer) {
+                        stream.queue_raw_buffer(previous);
+                    }
+                } else {
+                    stream.queue_raw_buffer(buffer);
+                }
                 if let Some(received) = received {
                     let _ = data.seen.send(Seen::Frame(received));
                 }

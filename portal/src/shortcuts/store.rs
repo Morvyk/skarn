@@ -28,8 +28,16 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::paths;
+
 /// The file's name in Skarn's config directory.
 pub const FILE_NAME: &str = "global-shortcuts.toml";
+
+/// Where the portal keeps the assignments: [`FILE_NAME`] in Skarn's config directory; none
+/// without one.
+pub fn default_file() -> Option<PathBuf> {
+    paths::config_dir().map(|dir| dir.join(FILE_NAME))
+}
 
 /// Bytes read at most: a file this big was not written by the portal.
 const MAX_FILE_SIZE: u64 = 1 << 20;
@@ -77,6 +85,8 @@ pub struct Store {
     broken: bool,
     /// A reading of the file changed the assignments since [`Store::take_reloaded`].
     reloaded: bool,
+    /// The last look at the file, or the last write, failed ([`Store::failed`]).
+    failed: bool,
 }
 
 impl Store {
@@ -94,6 +104,7 @@ impl Store {
             loaded: false,
             broken: false,
             reloaded: false,
+            failed: false,
         }
     }
 
@@ -105,6 +116,12 @@ impl Store {
     /// Every assignment, as last read or written.
     pub fn assignments(&self) -> &Assignments {
         &self.assignments
+    }
+
+    /// Whether the file could not be read (it does not parse, or cannot be looked at) or written
+    /// the last time: the assignments may not be what it holds. The reason was logged.
+    pub fn failed(&self) -> bool {
+        self.failed
     }
 
     /// The shortcuts of `app_id`.
@@ -127,6 +144,7 @@ impl Store {
             Ok(stamp) => stamp,
             Err(err) => {
                 tracing::warn!("cannot look at {}: {err}", file.display());
+                self.failed = true;
                 return false;
             }
         };
@@ -152,14 +170,17 @@ impl Store {
                         file.display()
                     );
                     self.broken = true;
+                    self.failed = true;
                     return false;
                 }
             },
             Err(err) => {
                 tracing::warn!("cannot read {}: {err}", file.display());
+                self.failed = true;
                 return false;
             }
         };
+        self.failed = false;
         if assignments == self.assignments {
             return false;
         }
@@ -210,8 +231,12 @@ impl Store {
                 // What was just written is not an edit to read back.
                 self.stamp = stamp(file).ok().flatten();
                 self.loaded = true;
+                self.failed = false;
             }
-            Err(err) => tracing::warn!("cannot write {}: {err}", file.display()),
+            Err(err) => {
+                tracing::warn!("cannot write {}: {err}", file.display());
+                self.failed = true;
+            }
         }
     }
 }
@@ -526,13 +551,16 @@ mod tests {
         std::fs::write(&file, render(&obs())).unwrap();
         let mut store = Store::new(Some(file.clone()));
         store.reload_if_changed();
+        assert!(!store.failed());
         std::fs::write(&file, "[apps\nbroken").unwrap();
         assert!(!store.reload_if_changed(), "what was known stays");
         assert_eq!(store.assignments(), &obs());
+        assert!(store.failed(), "the file was not read");
         store.update(|assignments| {
             assignments.clear();
             true
         });
+        assert!(!store.failed(), "written again");
         let aside = dir.path().join(format!("{FILE_NAME}.bad"));
         assert_eq!(std::fs::read_to_string(aside).unwrap(), "[apps\nbroken");
         assert_eq!(

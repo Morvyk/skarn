@@ -71,14 +71,18 @@ pub struct Config {
     /// Whether a frontend or xdg-desktop-portal-gtk started for another session is restarted
     /// once the name is claimed; off with `SKARN_PORTAL_NO_XDP_RESTART=1`.
     pub restart_stale_frontend: bool,
-    /// How long ScreenCast Starts of an application are cancelled without asking after its
-    /// user dismissed its picker, the first time; it grows when that happens again soon
-    /// ([`screencast::start::Dismissals`]). The portal uses
-    /// [`screencast::start::DISMISSAL_COOLDOWN`]; zero asks every time.
+    /// How long the calls of an application that would show its picker or shortcuts dialog are
+    /// cancelled without asking after its user dismissed that dialog, the first time; it grows
+    /// when that happens again soon ([`crate::dismissals`]). The portal uses
+    /// [`crate::dismissals::DISMISSAL_COOLDOWN`]; zero asks every time.
     pub dismissal_cooldown: Duration,
     /// Where screenshots go instead of `Screenshots` in the user's pictures directory, which is
     /// looked up for each (`None`, the portal's).
     pub screenshot_dir: Option<PathBuf>,
+    /// The global shortcut assignments ([`shortcuts::store`]); none keeps them in memory for
+    /// this run only. The portal uses `global-shortcuts.toml` in Skarn's config directory
+    /// ([`shortcuts::store::default_file`]).
+    pub shortcuts_store: Option<PathBuf>,
 }
 
 /// What every interface of the D-Bus side shares.
@@ -98,6 +102,8 @@ pub struct PortalCore {
     dismissal_cooldown: Duration,
     /// [`Config::screenshot_dir`].
     screenshot_dir: Option<PathBuf>,
+    /// [`Config::shortcuts_store`].
+    shortcuts_store: Option<PathBuf>,
 }
 
 impl PortalCore {
@@ -124,6 +130,7 @@ impl PortalCore {
             restart_stale_frontend: config.restart_stale_frontend,
             dismissal_cooldown: config.dismissal_cooldown,
             screenshot_dir: config.screenshot_dir,
+            shortcuts_store: config.shortcuts_store,
         }))
     }
 
@@ -155,6 +162,11 @@ impl PortalCore {
     /// [`Config::screenshot_dir`].
     pub fn screenshot_dir(&self) -> Option<&Path> {
         self.screenshot_dir.as_deref()
+    }
+
+    /// [`Config::shortcuts_store`].
+    pub fn shortcuts_store(&self) -> Option<&Path> {
+        self.shortcuts_store.as_deref()
     }
 
     /// The check every method runs on its caller.
@@ -422,8 +434,9 @@ async fn frontend_gone(core: &PortalCore, gone: &OwnedUniqueName) {
     }
 }
 
-/// Ends the D-Bus side: closes every session (the applications learn it from `Closed`), stops
-/// the media thread and removes the session record, which then lists nothing.
+/// Ends the D-Bus side: closes every session (the applications learn it from `Closed`) and opens
+/// none after that, stops the media thread, which takes the streams down, and removes the session
+/// record, which then lists nothing.
 async fn shutdown(core: &PortalCore) {
     core.close_all_sessions().await;
     // The media thread is gone already when it ended the portal.

@@ -1,8 +1,10 @@
 //! The command line, parsed by hand like Skarn's.
 //!
-//! Skarn starts the portal without arguments. Everything else is for development: `--dev` runs
-//! it as an ordinary Wayland client, `--allow-any-sender` lets tests on a private bus call it,
-//! and the `debug` tools drive the capture engine and PipeWire without D-Bus in between.
+//! Skarn starts the portal without arguments. `permissions` is for the user: it lists what
+//! applications were allowed to keep (remembered screencasts, global shortcuts) and takes it
+//! back. Everything else is for development: `--dev` runs it as an ordinary Wayland client,
+//! `--allow-any-sender` lets tests on a private bus call it, and the `debug` tools drive the
+//! capture engine and PipeWire without D-Bus in between.
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -13,6 +15,8 @@ usage: xdg-desktop-portal-skarn [--dev] [--allow-any-sender]
        xdg-desktop-portal-skarn debug model
        xdg-desktop-portal-skarn debug capture SOURCE [--frames N] [--out FILE.ppm] [--cursor]
        xdg-desktop-portal-skarn debug stream SOURCE [--cursor hidden|embedded|metadata]
+       xdg-desktop-portal-skarn permissions list [APP_ID]
+       xdg-desktop-portal-skarn permissions revoke APP_ID
        xdg-desktop-portal-skarn --help | --version
 
 The xdg-desktop-portal backend of the Skarn compositor (ScreenCast, GlobalShortcuts and
@@ -34,6 +38,15 @@ Debug tools, without D-Bus (they connect through WAYLAND_SOCKET or WAYLAND_DISPL
   SOURCE is one of --output NAME, --workspace and --window ID, where ID is a window's
   identifier (see debug model) or an app id only one window has.
 
+What applications may do without asking again (on the session bus; Skarn is not needed):
+  permissions list    the screencasts xdg-desktop-portal remembers for this portal (the
+                      permission store's screencast table; not those remembered only while an
+                      application runs) and the global shortcuts, of every application or of
+                      APP_ID; what a screencast shares is named without window titles or
+                      monitor serials
+  permissions revoke  forget both for APP_ID (\"\" for applications without one): its next
+                      screencast asks with the picker, its next shortcuts with the dialog
+
 Environment:
   SKARN_PORTAL_LOG         log filter in RUST_LOG syntax (default
                            info,xdg_desktop_portal_skarn=debug); RUST_LOG is not read
@@ -51,7 +64,8 @@ Environment:
                            next to the portal, else in the helper directory; never from PATH)
 
 Exit status: 0 Skarn closed the connection, a signal, or the bus name was lost; 1 a fatal
-error; 2 no session bus; 3 the bus name belongs to another running instance.
+error; 2 no session bus; 3 the bus name belongs to another running instance. The permissions
+tools exit 1 when they could not read or change everything.
 ";
 
 /// What the command line asks for.
@@ -65,6 +79,8 @@ pub enum Command {
     Serve(ServeOptions),
     /// Run a debug tool and exit.
     Debug(DebugTool),
+    /// List or revoke what applications were allowed, and exit; no Wayland connection.
+    Permissions(PermissionsTool),
 }
 
 impl Command {
@@ -73,6 +89,15 @@ impl Command {
     pub fn needs_skarn(&self) -> bool {
         matches!(self, Command::Serve(ServeOptions { dev: false, .. }))
     }
+}
+
+/// A permissions tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PermissionsTool {
+    /// `permissions list [APP_ID]`: what every application, or `app_id`, may do without asking.
+    List { app_id: Option<String> },
+    /// `permissions revoke APP_ID`: forget it all for `app_id` ("" for host applications).
+    Revoke { app_id: String },
 }
 
 /// Options of the normal run.
@@ -156,6 +181,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String
                 return Err("--allow-any-sender does not apply to the debug tools".into());
             }
             Some("debug") => return parse_debug(args),
+            // They connect to nothing but the session bus.
+            Some("permissions") if options != ServeOptions::default() => {
+                return Err("--dev and --allow-any-sender do not apply to the permissions tools".into());
+            }
+            Some("permissions") => return parse_permissions(args),
             _ => return Err(unknown(&arg)),
         }
     }
@@ -250,6 +280,39 @@ fn parse_debug(mut args: impl Iterator<Item = OsString>) -> Result<Command, Stri
         }
     };
     Ok(Command::Debug(tool))
+}
+
+/// Parses `permissions TOOL [APP_ID]`, after `permissions`. An app id is any UTF-8 string, the
+/// empty one included (host applications have none); one that starts with `-` would be taken
+/// for an option, and no application id does.
+fn parse_permissions(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let Some(tool) = args.next() else {
+        return Err("permissions needs a tool: list or revoke".into());
+    };
+    let mut app_id = None;
+    for arg in args {
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(Command::Help),
+            Some(option) if option.starts_with('-') => return Err(unknown(&arg)),
+            Some(_) if app_id.is_some() => return Err(unknown(&arg)),
+            Some(id) => app_id = Some(id.to_owned()),
+            None => return Err(format!("{}: not UTF-8", arg.to_string_lossy())),
+        }
+    }
+    let tool = match tool.to_str() {
+        Some("--help" | "-h") => return Ok(Command::Help),
+        Some("list") => PermissionsTool::List { app_id },
+        Some("revoke") => PermissionsTool::Revoke {
+            app_id: app_id.ok_or("permissions revoke needs the APP_ID of the application")?,
+        },
+        _ => {
+            return Err(format!(
+                "unknown permissions tool {} (list or revoke)",
+                tool.to_string_lossy()
+            ));
+        }
+    };
+    Ok(Command::Permissions(tool))
 }
 
 /// The source `arg` names, reading its value from `args`; `None` if `arg` is no source option.
@@ -474,6 +537,44 @@ mod tests {
         let args = ["debug", "capture", "--output"].map(OsString::from).into_iter();
         let err = parse(args.chain([OsString::from_vec(b"DP-\xff".to_vec())])).unwrap_err();
         assert!(err.contains("not UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn permissions_tools() {
+        let command = parse_str(&["permissions", "list"]).unwrap();
+        assert_eq!(command, Command::Permissions(PermissionsTool::List { app_id: None }));
+        assert!(!command.needs_skarn());
+        assert_eq!(
+            parse_str(&["permissions", "list", "org.mozilla.firefox"]),
+            Ok(Command::Permissions(PermissionsTool::List {
+                app_id: Some("org.mozilla.firefox".into())
+            }))
+        );
+        assert_eq!(
+            parse_str(&["permissions", "revoke", "com.obsproject.Studio"]),
+            Ok(Command::Permissions(PermissionsTool::Revoke {
+                app_id: "com.obsproject.Studio".into()
+            }))
+        );
+        // Host applications have no app id.
+        assert_eq!(
+            parse_str(&["permissions", "revoke", ""]),
+            Ok(Command::Permissions(PermissionsTool::Revoke { app_id: String::new() }))
+        );
+        assert_eq!(parse_str(&["permissions", "revoke", "--help"]), Ok(Command::Help));
+        assert_eq!(parse_str(&["permissions", "-h"]), Ok(Command::Help));
+
+        for args in [
+            &["permissions"][..],
+            &["permissions", "grant", "org.example.App"],
+            &["permissions", "revoke"],
+            &["permissions", "revoke", "a", "b"],
+            &["permissions", "list", "--all"],
+            &["--dev", "permissions", "list"],
+            &["--allow-any-sender", "permissions", "list"],
+        ] {
+            assert!(parse_str(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

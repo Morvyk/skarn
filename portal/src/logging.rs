@@ -29,19 +29,27 @@ pub const STDERR_ENV: &str = "SKARN_PORTAL_LOG_STDERR";
 /// The syslog identifier of the journald records.
 const SYSLOG_IDENTIFIER: &str = "xdg-desktop-portal-skarn";
 
+/// The filter of the command-line tools that need no Skarn (`permissions`): what goes wrong.
+const TOOL_FILTER: &str = "warn";
+
 /// The filter for `SKARN_PORTAL_LOG = value` (`None` when unset or not UTF-8): the parsed
 /// directives, or the default plus a warning to log once the subscriber exists when they do not
 /// parse.
 fn filter(value: Option<&str>) -> (EnvFilter, Option<String>) {
+    filter_or(value, DEFAULT_FILTER)
+}
+
+/// [`filter`] with `default` in place of [`DEFAULT_FILTER`].
+fn filter_or(value: Option<&str>, default: &str) -> (EnvFilter, Option<String>) {
     let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
-        return (EnvFilter::new(DEFAULT_FILTER), None);
+        return (EnvFilter::new(default), None);
     };
     match EnvFilter::try_new(value) {
         Ok(filter) => (filter, None),
         Err(err) => (
-            EnvFilter::new(DEFAULT_FILTER),
+            EnvFilter::new(default),
             Some(format!(
-                "{FILTER_ENV}={value:?} is not a valid filter ({err}); using {DEFAULT_FILTER:?}"
+                "{FILTER_ENV}={value:?} is not a valid filter ({err}); using {default:?}"
             )),
         ),
     }
@@ -128,6 +136,24 @@ pub fn init() -> Logging {
     logging
 }
 
+/// Installs the `tracing` subscriber of the command-line tools that need no Skarn
+/// (`permissions`): stderr alone, warnings and errors unless [`FILTER_ENV`] says otherwise.
+/// They run from a terminal, at the user's word; their records belong neither in journald nor
+/// in the portal's log file, where they would read as the running portal's.
+pub fn init_tool() {
+    let (filter, warning) = filter_or(std::env::var(FILTER_ENV).ok().as_deref(), TOOL_FILTER);
+    let stderr = tracing_subscriber::fmt::layer()
+        .compact()
+        .without_time()
+        .with_target(false)
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_writer(std::io::stderr);
+    tracing_subscriber::registry().with(filter).with(stderr).init();
+    if let Some(warning) = warning {
+        tracing::warn!("{warning}");
+    }
+}
+
 /// Creates the log directory and a non-blocking, daily-rotated `portal.<date>.log` writer with
 /// a `portal.log` symlink to the current file.
 fn open_log_file(dir: &Path) -> Result<(tracing_appender::non_blocking::NonBlocking, WorkerGuard), String> {
@@ -161,8 +187,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_filter_parses() {
+    fn default_filters_parse() {
         assert!(EnvFilter::try_new(DEFAULT_FILTER).is_ok());
+        assert!(EnvFilter::try_new(TOOL_FILTER).is_ok());
+        let (filter_, warning) = filter_or(None, TOOL_FILTER);
+        assert!(warning.is_none());
+        assert_eq!(filter_.to_string(), EnvFilter::new(TOOL_FILTER).to_string());
     }
 
     #[test]

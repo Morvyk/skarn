@@ -345,14 +345,22 @@ fn new_constraints_bring_new_buffers() {
     media.roundtrip().unwrap();
     assert_eq!(captures(&skarn).len(), 2, "one frame held by Skarn");
 
+    // Skarn sent the constraints and the failure before the roundtrip's sync: the capture asks
+    // for the next frame while the roundtrip waits, and Skarn's answer may come with the sync's
+    // or after it.
     skarn.with(|skarn, _| skarn.resize_source("DP-1", (32, 16)));
-    media.roundtrip().unwrap();
-    let events = events(&mut media, id);
-    let [CaptureEvent::Constraints(constraints)] = &events[..] else {
-        panic!("expected the new constraints, got {events:?}");
+    let mut reported = Vec::new();
+    for _ in 0..2 {
+        media.roundtrip().unwrap();
+        reported.extend(events(&mut media, id));
+        if reported.iter().any(|event| matches!(event, CaptureEvent::Frame(_))) {
+            break;
+        }
+    }
+    let [CaptureEvent::Constraints(constraints), CaptureEvent::Frame(frame)] = &reported[..] else {
+        panic!("expected the new constraints, then a frame, got {reported:?}");
     };
     assert_eq!(constraints.size, (32, 16));
-    let frame = next_frame(&mut media, id);
     assert_eq!(frame.size, (32, 16));
     assert_eq!(frame.damage, [Rect::new(0, 0, 32, 16)]);
     assert_eq!(pixels(&media, id, frame.slot), pattern((32, 16)));

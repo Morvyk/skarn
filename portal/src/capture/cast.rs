@@ -18,7 +18,9 @@
 //! holds; a frame goes to the consumer with its metadata (the presentation time, the damage, the
 //! transform), and when the consumer gives the buffer back, the capture may write into it again.
 //! A frame queued while the consumer was still reading the one before waits in the stream for
-//! another graph cycle, which the cast runs every frame interval until a buffer comes back.
+//! another graph cycle, which the cast runs every frame interval until a buffer comes back, and
+//! ever more rarely after the first few: a consumer may keep the last frame until the next one
+//! comes, and an idle source would otherwise cost a cycle every frame interval for nothing.
 //! While no consumer runs the stream (none linked yet, or it paused), what comes back and the
 //! frames the capture finishes are kept, so the capture soon has nothing to write into and
 //! stops. Once a consumer runs the stream again, the newest frame kept goes to it at once: Skarn
@@ -110,6 +112,13 @@ pub const WORKSPACE_MAPPING_ID: &str = "skarn-workspace";
 /// for the next dispatch.
 const ROUNDS: usize = 8;
 
+/// How many cycles the stream runs a frame interval apart for a frame the consumer has not been
+/// seen to take, before it waits twice as long before each next one ([`retry_wait`]).
+const RETRIES_AT_RATE: u32 = 4;
+
+/// The longest wait between two of those cycles.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(1);
+
 /// Where Start's answer goes.
 pub type StartReply = oneshot::Sender<Result<Vec<StreamInfo>, CastError>>;
 
@@ -135,6 +144,23 @@ fn max_fps_cap() -> Option<u32> {
 /// The rate a stream of a source refreshing at `refresh_fps` offers, under `cap`.
 pub fn offered_fps(refresh_fps: u32, cap: Option<u32>) -> u32 {
     cap.map_or(refresh_fps, |cap| refresh_fps.min(cap)).clamp(1, MAX_FPS)
+}
+
+/// How long after the last cycle the stream runs another for a frame the consumer has not been
+/// seen to take, `retries` cycles after the frame: the frame `interval` for the first
+/// [`RETRIES_AT_RATE`], then twice as long each time, up to [`MAX_RETRY_WAIT`] (or the interval,
+/// should that be longer).
+///
+/// A consumer that is slow for a moment gets the frame a frame interval after it is done, or,
+/// once it took longer than a few, as long after as it took; one that keeps the last frame until
+/// the next one comes (a GStreamer sink showing it) gives nothing back while the source is idle,
+/// and costs a cycle a second rather than one every frame interval. A frame of a change to the
+/// source runs its own cycle, whatever the wait.
+fn retry_wait(interval: Duration, retries: u32) -> Duration {
+    let doublings = retries.saturating_add(1).saturating_sub(RETRIES_AT_RATE).min(16);
+    interval
+        .saturating_mul(1 << doublings)
+        .min(MAX_RETRY_WAIT.max(interval))
 }
 
 /// Where the workspace lies in the global layout, as its stream reports it: the logical
@@ -252,6 +278,8 @@ struct Cast {
     undelivered: bool,
     /// When the stream last ran a cycle.
     cycled_at: Option<Instant>,
+    /// The cycles it ran again since the last frame went, for that one ([`retry_wait`]).
+    retries: u32,
     /// The time between two frames at the rate the consumer chose.
     frame_interval: Duration,
     /// What changed in frames the consumer did not get.
@@ -336,10 +364,11 @@ impl Cast {
     }
 
     /// When the stream is to run another cycle for a frame the consumer has not been seen to
-    /// take: a frame interval after the last one, while a consumer runs the stream.
+    /// take, while a consumer runs the stream: a frame interval after the last one at first,
+    /// then later and later ([`retry_wait`]).
     fn retry_at(&self) -> Option<Instant> {
         let cycled_at = self.cycled_at.filter(|_| self.streaming && self.undelivered)?;
-        Some(cycled_at + self.frame_interval)
+        Some(cycled_at + retry_wait(self.frame_interval, self.retries))
     }
 
     /// Whether that is due at `now`.
@@ -352,8 +381,8 @@ impl Cast {
     ///
     /// A reliable stream gives a buffer back only once the consumer took everything queued
     /// before. Until one comes back after a frame was queued, the stream runs another cycle
-    /// every frame interval: a frame queued while the consumer was still reading the one
-    /// before waits for one, and nothing else would run it (see `stream.rs`).
+    /// now and then ([`Cast::retry_at`]): a frame queued while the consumer was still reading
+    /// the one before waits for one, and nothing else would run it (see `stream.rs`).
     fn drain_stream(&mut self, cx: &mut CastCx) -> Result<bool, Ending> {
         let Some(stream) = &self.stream else {
             return Ok(false);
@@ -376,9 +405,11 @@ impl Cast {
         } else if self.retry_due(cx.now) {
             tracing::trace!(
                 cast = self.id,
+                retry = self.retries,
                 "the queued frame was not taken yet: running another cycle"
             );
             self.cycled_at = Some(cx.now);
+            self.retries = self.retries.saturating_add(1);
             stream.retrigger();
         }
         for buffer in dequeued {
@@ -661,6 +692,7 @@ impl Cast {
         self.framed_at = Some(now);
         self.undelivered = true;
         self.cycled_at = Some(now);
+        self.retries = 0;
         tracing::trace!(cast = self.id, seq = meta.seq, pts = ?meta.pts, "frame queued");
         true
     }
@@ -719,6 +751,7 @@ impl Cast {
         self.queued_at = Some(cx.now);
         self.undelivered = true;
         self.cycled_at = Some(cx.now);
+        self.retries = 0;
         tracing::trace!(cast = self.id, "the pointer went alone");
         true
     }
@@ -1228,6 +1261,7 @@ impl MediaState {
                 streaming: false,
                 undelivered: false,
                 cycled_at: None,
+                retries: 0,
                 frame_interval: pacing::interval(max_fps),
                 missed: Damage::Full,
                 parked: None,
@@ -1328,6 +1362,30 @@ mod tests {
         assert_eq!(parse_max_fps(Some("0")), None);
         assert_eq!(parse_max_fps(Some("-5")), None);
         assert_eq!(parse_max_fps(Some("thirty")), None);
+    }
+
+    /// A frame the consumer was not seen to take gets a few more cycles a frame interval apart,
+    /// then ever fewer, a second apart at the most.
+    #[test]
+    fn cycles_for_an_untaken_frame_thin_out() {
+        let interval = pacing::interval(60);
+        let waits: Vec<Duration> = (0..12).map(|retries| retry_wait(interval, retries)).collect();
+        assert_eq!(waits[..RETRIES_AT_RATE as usize], [interval; RETRIES_AT_RATE as usize]);
+        assert_eq!(waits[4..9], [2, 4, 8, 16, 32].map(|factor| interval * factor));
+        assert_eq!(waits[9..], [MAX_RETRY_WAIT; 3]);
+        assert_eq!(retry_wait(interval, u32::MAX), MAX_RETRY_WAIT);
+        // Over the two seconds after an idle source's frame: 9 cycles rather than 120.
+        let mut at = Duration::ZERO;
+        let cycles = (0..)
+            .take_while(|&retries| {
+                at += retry_wait(interval, retries);
+                at <= Duration::from_secs(2)
+            })
+            .count();
+        assert_eq!(cycles, 9);
+        // A stream slower than a frame a second waits its own interval.
+        let slow = pacing::interval(1) * 2;
+        assert_eq!(retry_wait(slow, 20), slow);
     }
 
     #[test]
