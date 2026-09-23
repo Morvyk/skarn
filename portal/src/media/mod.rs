@@ -4,11 +4,11 @@
 //! The D-Bus side never touches Wayland or PipeWire objects; it sends the media thread
 //! commands and receives its events, both defined in [`api`]. The thread owns the connection
 //! Skarn handed down (taken from the environment before any thread existed), binds Skarn's
-//! globals, keeps the [`Model`] of its outputs and windows, speaks `skarn_portal_v1`
-//! (`skarn_portal.rs`, which also shows the pickers of `Pick`), runs the captures
-//! ([`CaptureEngine`]) and publishes them as PipeWire streams ([`Casts`], for `StartCasts`),
-//! with the PipeWire loop inside its own, so that Wayland, PipeWire and their buffers meet on
-//! one thread without locks.
+//! globals, keeps the [`Model`] of its outputs and windows (among which restore data finds its
+//! sources again, `restore_match.rs`), speaks `skarn_portal_v1` (`skarn_portal.rs`, which also
+//! shows the pickers of `Pick`), runs the captures ([`CaptureEngine`]) and publishes them as
+//! PipeWire streams ([`Casts`], for `StartCasts`), with the PipeWire loop inside its own, so
+//! that Wayland, PipeWire and their buffers meet on one thread without locks.
 //!
 //! [`spawn`] returns once Skarn has answered the startup roundtrips: the capabilities are then
 //! known, which the D-Bus side must fix before it claims its name, and the first environment
@@ -20,6 +20,7 @@
 
 pub mod api;
 pub mod model;
+pub mod restore_match;
 pub mod skarn_portal;
 pub mod wayland;
 
@@ -239,6 +240,10 @@ impl MediaState {
             MediaCommand::Ready => self.portal.ready(),
             MediaCommand::Pick { id, req, reply } => self.pick(id, req, reply),
             MediaCommand::CancelPick { id } => self.cancel_pick(id),
+            MediaCommand::ResolveRestore { sources, types, reply } => {
+                // The D-Bus side may have given up waiting.
+                let _ = reply.send(self.resolve_restore(&sources, types));
+            }
             MediaCommand::StartCasts {
                 session,
                 casts,

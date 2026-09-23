@@ -107,6 +107,8 @@ pub struct Window {
     pub title: String,
     /// The client area's logical size, what `query_toplevel` answers.
     pub size: (i32, i32),
+    /// The scale of the output it is on: its captures are `size` times this.
+    pub scale: i32,
 }
 
 impl Window {
@@ -116,6 +118,7 @@ impl Window {
             app_id: app_id.into(),
             title: title.into(),
             size: (1280, 800),
+            scale: 1,
         }
     }
 }
@@ -788,8 +791,8 @@ impl CaptureSession {
 }
 
 impl Skarn {
-    /// The size of source `name`: an output's mode, a window's size, the workspace's. `None`
-    /// for a source that is gone or inert.
+    /// The size of source `name`: an output's mode, a window's size at its scale, the
+    /// workspace's. `None` for a source that is gone or inert.
     fn source_size(&self, name: &str) -> Option<(i32, i32)> {
         if name == WORKSPACE {
             return self.workspace_size();
@@ -800,7 +803,7 @@ impl Skarn {
                 .windows
                 .iter()
                 .find(|window| window.identifier == name)
-                .map(|window| window.size)
+                .map(|window| (window.size.0 * window.scale, window.size.1 * window.scale))
         })
     }
 
@@ -882,15 +885,16 @@ impl Skarn {
         }
     }
 
-    /// Resizes source `name`: its sessions get new constraints, a new image and full damage,
-    /// and a pending frame whose buffer no longer fits fails with `buffer_constraints`, after
-    /// the constraints, as Skarn does it.
+    /// Resizes source `name` to captures of `size` (a window's logical size follows at its
+    /// scale): its sessions get new constraints, a new image and full damage, and a pending
+    /// frame whose buffer no longer fits fails with `buffer_constraints`, after the constraints,
+    /// as Skarn does it.
     pub fn resize_source(&mut self, name: &str, size: (i32, i32)) {
         for output in self.setup.outputs.iter_mut().filter(|output| output.name == name) {
             output.mode = size;
         }
         for window in self.setup.windows.iter_mut().filter(|window| window.identifier == name) {
-            window.size = size;
+            window.size = (size.0 / window.scale, size.1 / window.scale);
         }
         for session in self.sessions_of(name) {
             session.size = size;

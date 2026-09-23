@@ -3,11 +3,12 @@
 //!
 //! An application shares its screen in three calls on one session: CreateSession opens it,
 //! SelectSources says what may be shared and how (source types, several or one, the cursor,
-//! whether to remember the choice, restore data from an earlier one), and Start asks the user
-//! and starts the streams ([`start`]), whose PipeWire nodes it answers with. The session
-//! ([`session`]) lasts until the frontend closes it, because the application closed it or went
-//! away, which stops its streams; or until its last stream ends (the monitor was unplugged,
-//! PipeWire went away), which closes it with `Closed`.
+//! whether to remember the choice, restore data from an earlier one), and Start asks the user,
+//! or restores the earlier choice ([`restore`]), and starts the streams ([`start`]), whose
+//! PipeWire nodes it answers with, and restore data when the choice is to be remembered. The
+//! session ([`session`]) lasts until the frontend closes it, because the application closed it
+//! or went away, which stops its streams; or until its last stream ends (the monitor was
+//! unplugged, PipeWire went away), which closes it with `Closed`.
 //!
 //! The frontend copies `version` once, when it first sees the portal's name, so the interface
 //! is served before the name is claimed; a frontend that reports version 0 started before, and
@@ -15,6 +16,7 @@
 //! monitors (all of them at once, too, as "All monitors") and windows, with the cursor hidden
 //! or embedded.
 
+pub mod restore;
 pub mod session;
 pub mod start;
 
@@ -157,16 +159,18 @@ impl ScreenCast {
             ))
             .await;
         let reply = match started {
-            Some(Ok(streams)) => {
-                let casts: Vec<CastId> = streams.iter().map(|stream| stream.cast).collect();
+            Some(Ok(started)) => {
+                let casts: Vec<CastId> = started.streams.iter().map(|stream| stream.cast).collect();
                 match sessions.with::<ScreenCastSession, _>(&key, |session| session.started(&casts)) {
                     Some(live) if !live.is_empty() => {
-                        let streams: Vec<_> = streams
+                        // The restore data describes the streams that live.
+                        let streams: Vec<_> = started
+                            .streams
                             .into_iter()
                             .filter(|stream| live.contains(&stream.cast))
                             .collect();
                         tracing::info!(session = %key, app_id, "the screencast started with {} streams", streams.len());
-                        options::success(start::results(&streams, select.persist_mode))
+                        options::success(start::results(&streams, &started.persist))
                     }
                     Some(_) => {
                         tracing::warn!(session = %key, "every stream ended before the screencast could start");
