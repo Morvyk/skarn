@@ -53,9 +53,13 @@ portal = true
 # Export WAYLAND_DISPLAY, DISPLAY and the desktop variables (XDG_CURRENT_DESKTOP=skarn) to
 # D-Bus-activated services and the systemd user manager, and let the portal restart an
 # xdg-desktop-portal that was started for another desktop. Both are shared by every
-# graphical session of your user, so while another desktop of yours runs on a different
-# VT (testing Skarn from a TTY next to a running Plasma session, say), set this to false:
-# otherwise services that session starts afterwards end up talking to Skarn. Without it,
+# graphical session of your user. When Skarn exits (the exit binding, SIGTERM) it puts
+# back the values it found there, leaving alone any that another session has changed
+# since, and has systemd restart an xdg-desktop-portal still running for Skarn, so that
+# a Plasma session on another VT gets its own portal back (SKARN_PORTAL_NO_XDP_RESTART=1
+# turns the restart off). A crash cannot put anything back. While Skarn runs, services
+# another desktop of yours starts end up talking to Skarn, so to test Skarn from a TTY
+# next to a running Plasma session without touching it, set this to false. Without it,
 # screen sharing and portal dialogs only work in the session whose portal frontend runs.
 export_environment = true
 

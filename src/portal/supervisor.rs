@@ -40,6 +40,13 @@
 //! would point at this session. That holds until a portal of this session is ready (and so owns
 //! the name), even once the portal is switched off.
 //!
+//! Both environments are shared by every graphical session of the user and outlive Skarn, so
+//! Skarn leaves them as it found them ([`shared_env`]): before it first exports a variable,
+//! through the portal or the fallback, it records what the systemd user manager holds for it
+//! ([`SharedEnv`]), and when it exits it puts back what still holds its own values and has
+//! systemd restart an xdg-desktop-portal still running for it
+//! ([`Supervisor::restore_environment`]). A crash cannot.
+//!
 //! # The startup gate
 //!
 //! Programs started at login often use the portal straight away (a browser restoring its
@@ -81,7 +88,12 @@ use smithay::reexports::{
 };
 use tracing::{debug, error, info, warn};
 
-use super::protocol;
+#[cfg(test)]
+use super::shared_env::FakeSession;
+use super::{
+    protocol,
+    shared_env::{self, SessionTools, SharedEnv},
+};
 use crate::{
     client::{ClientRole, ClientState},
     config::{self, GeneralConfig},
@@ -109,8 +121,13 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long `[general] startup` waits for the portal at most.
 const STARTUP_GATE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// What exports the session environment while the portal cannot; the `NAME=value` pairs follow.
-const FALLBACK_COMMAND: [&str; 2] = ["dbus-update-activation-environment", "--systemd"];
+/// What exports the session environment while the portal cannot, and puts it back at exit; the
+/// `NAME=value` pairs follow.
+pub(super) const FALLBACK_COMMAND: [&str; 2] = ["dbus-update-activation-environment", "--systemd"];
+
+/// How long the exit waits for the fallback's exports still running: one finishing after the
+/// restore would undo it.
+const FALLBACK_WAIT: Duration = Duration::from_millis(150);
 
 // ---------------------------------------------------------------------------------------------
 // Restart policy
@@ -406,16 +423,14 @@ pub struct EnvFallback {
     command: Vec<String>,
     /// Runs that have not been reaped yet.
     running: Vec<Child>,
-    /// The variables of every export, which unit tests record instead of running the command.
-    #[cfg(test)]
-    exports: Vec<Vec<(String, String)>>,
 }
 
 impl EnvFallback {
-    /// Exports `vars`. The command runs detached like every child and is reaped later; a
-    /// missing tool is logged, nothing more.
-    fn run(&mut self, vars: &[(String, String)]) {
-        if vars.is_empty() || self.record(vars) {
+    /// Exports `vars` through `tools` (in unit tests a stand-in that touches no real session).
+    /// The command runs detached like every child and is reaped later; a missing tool is
+    /// logged, nothing more.
+    fn run(&mut self, tools: &mut dyn SessionTools, vars: &[(String, String)]) {
+        if vars.is_empty() {
             return;
         }
         self.reap();
@@ -424,8 +439,8 @@ impl EnvFallback {
         };
         let names: Vec<&str> = vars.iter().map(|(name, _)| name.as_str()).collect();
         let argv = fallback_command_line(&self.command, vars);
-        match config::spawn_command(&config::Command::Argv(argv), []) {
-            Ok(child) => {
+        match tools.spawn(&argv) {
+            Ok(Some(child)) => {
                 info!(
                     pid = child.id(),
                     variables = names.join(" "),
@@ -433,6 +448,7 @@ impl EnvFallback {
                 );
                 self.running.push(child);
             }
+            Ok(None) => {}
             Err(err) => error!(
                 variables = names.join(" "),
                 "cannot export the session environment with {program}: {err}"
@@ -445,18 +461,22 @@ impl EnvFallback {
         config::reap_children(&mut self.running);
     }
 
-    /// Unit tests record the exports instead of running them: a test must never touch the
-    /// activation environment of the session it runs in.
-    #[cfg(test)]
-    fn record(&mut self, vars: &[(String, String)]) -> bool {
-        self.exports.push(vars.to_vec());
-        true
-    }
-
-    /// Unit tests record the exports instead of running them; everything else runs them.
-    #[cfg(not(test))]
-    fn record(&mut self, _vars: &[(String, String)]) -> bool {
-        false
+    /// Compositor exit: waits for the runs still going until `deadline` and kills those that
+    /// are still there then, so that none lands after the environment was put back.
+    fn finish(&mut self, deadline: Instant) {
+        self.reap();
+        while !self.running.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+            self.reap();
+        }
+        for mut child in self.running.drain(..) {
+            warn!(
+                pid = child.id(),
+                "an export of the session environment did not finish; killing it"
+            );
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -465,8 +485,6 @@ impl Default for EnvFallback {
         EnvFallback {
             command: FALLBACK_COMMAND.map(String::from).to_vec(),
             running: Vec::new(),
-            #[cfg(test)]
-            exports: Vec::new(),
         }
     }
 }
@@ -578,11 +596,23 @@ pub struct Supervisor {
     /// `[general] export_environment`: when off, nothing is exported, neither by the fallback
     /// nor by the portal, whose batches are empty (so it restarts no frontend either).
     export: bool,
+    /// What the shared environment held before Skarn exported each variable, and what it
+    /// exported, for the exit to put back.
+    shared: SharedEnv,
+    /// What reads and restores the shared environment and runs the fallback: the system's
+    /// tools, a stand-in in unit tests.
+    tools: Box<dyn SessionTools>,
+    /// Unit tests' handle on the stand-in in `tools`.
+    #[cfg(test)]
+    session: FakeSession,
 }
 
 impl Supervisor {
     /// An `Idle` supervisor for `config`.
     pub fn new(config: &GeneralConfig) -> Self {
+        // A test must never touch the environment or the services of the session it runs in.
+        #[cfg(test)]
+        let session = FakeSession::default();
         Supervisor {
             state: ProcState::Idle,
             enabled: config.portal,
@@ -594,7 +624,20 @@ impl Supervisor {
             managers: Vec::new(),
             env_elsewhere: false,
             export: config.export_environment,
+            shared: SharedEnv::default(),
+            #[cfg(not(test))]
+            tools: Box::new(shared_env::SystemTools),
+            #[cfg(test)]
+            tools: Box::new(session.clone()),
+            #[cfg(test)]
+            session,
         }
+    }
+
+    /// The stand-in session the supervisor's tools act on in unit tests.
+    #[cfg(test)]
+    pub fn session(&self) -> &FakeSession {
+        &self.session
     }
 
     /// Sets one variable of the exported environment (`""` unsets it): `DISPLAY` when XWayland
@@ -614,11 +657,12 @@ impl Supervisor {
             return;
         }
         let changes = self.take_env_changes();
+        self.before_export(&changes);
         for manager in &self.managers {
             protocol::send_env(manager, &changes);
         }
         if fallback {
-            self.fallback.run(&changes);
+            self.fallback.run(&mut *self.tools, &changes);
         }
     }
 
@@ -633,18 +677,22 @@ impl Supervisor {
             return;
         }
         let changes = self.take_env_changes();
+        let vars = self.take_env();
+        // The whole map holds every change.
+        self.before_export(&vars);
         if !changes.is_empty() {
             for bound in &self.managers {
                 protocol::send_env(bound, &changes);
             }
         }
-        protocol::send_env(&manager, &self.take_env());
+        protocol::send_env(&manager, &vars);
         self.managers.push(manager);
     }
 
     /// `[general] export_environment` changed. Switching it on exports the whole environment,
     /// to the bound managers and through the fallback when Skarn exports it itself; switching
-    /// it off only stops later exports (nothing can be taken back).
+    /// it off only stops later exports. What was exported stays until Skarn exits and puts back
+    /// what it found ([`Supervisor::restore_environment`]).
     pub fn set_export(&mut self, export: bool) {
         if self.export == export {
             return;
@@ -654,12 +702,46 @@ impl Supervisor {
             return;
         }
         let vars = self.take_env();
+        let fallback = self.exports_env();
+        if fallback || !self.managers.is_empty() {
+            self.before_export(&vars);
+        }
         for manager in &self.managers {
             protocol::send_env(manager, &vars);
         }
-        if self.exports_env() {
-            self.fallback.run(&vars);
+        if fallback {
+            self.fallback.run(&mut *self.tools, &vars);
         }
+    }
+
+    /// Records what the shared environment holds for the variables of `vars` Skarn has not
+    /// exported before, and `vars` as Skarn's values ([`SharedEnv::before_export`]): called
+    /// right before a batch goes to the portal or the fallback.
+    fn before_export(&mut self, vars: &[(String, String)]) {
+        if !vars.is_empty() {
+            self.shared.before_export(&mut *self.tools, vars);
+        }
+    }
+
+    /// Compositor exit, once the portal was told to stop: leaves the environment every session
+    /// of the user shares as Skarn found it ([`shared_env::restore`]), waiting for the
+    /// fallback's exports still running first. With `restart_frontend`, an xdg-desktop-portal
+    /// or xdg-desktop-portal-gtk still running with Skarn's environment is restarted.
+    ///
+    /// Nothing happens when Skarn exported nothing, or when the environment belongs to another
+    /// Skarn session's portal (exit code 3, and no portal of this session ready since): its
+    /// values are that session's. Takes [`shared_env::EXIT_BUDGET`] at most.
+    pub fn restore_environment(&mut self, restart_frontend: bool) {
+        if self.shared.is_empty() {
+            return;
+        }
+        if self.env_elsewhere {
+            info!("leaving the session environment to the skarn session whose portal owns the bus name");
+            return;
+        }
+        let deadline = Instant::now() + shared_env::EXIT_BUDGET;
+        self.fallback.finish(Instant::now() + FALLBACK_WAIT);
+        shared_env::restore(&self.shared, &mut *self.tools, deadline, restart_frontend);
     }
 
     /// The manager `id` was destroyed (by its client, or with its client).
@@ -731,7 +813,8 @@ impl Supervisor {
     /// Runs the fallback for the whole map.
     fn export_all(&mut self) {
         let vars = self.take_env();
-        self.fallback.run(&vars);
+        self.before_export(&vars);
+        self.fallback.run(&mut *self.tools, &vars);
     }
 
     /// Reaps the fallback's finished runs (once per main-loop turn, with the other children).
@@ -919,6 +1002,18 @@ impl Skarn {
                 debug!(pid = process.child.id(), "cannot send SIGTERM to the portal: {err}");
             }
         }
+    }
+
+    /// Compositor exit, after [`Skarn::stop_portal`]: puts back the session environment Skarn
+    /// found, and has systemd restart an xdg-desktop-portal still running for Skarn unless
+    /// `SKARN_PORTAL_NO_XDP_RESTART` turns that off, as it does for the portal
+    /// ([`Supervisor::restore_environment`]). Half a second at most.
+    ///
+    /// Only a graceful exit comes here: after a crash the environment stays Skarn's.
+    pub fn restore_session_env(&mut self) {
+        let value = std::env::var(shared_env::NO_RESTART_ENV).ok();
+        let restart_frontend = !shared_env::no_restart(value.as_deref());
+        self.portal.supervisor.restore_environment(restart_frontend);
     }
 
     /// Looks the binary up and starts the portal; a failure goes through the restart policy
@@ -1560,11 +1655,23 @@ mod tests {
     }
 
     /// What the fallback would have exported, one list of `NAME=value` per run, since the last
-    /// call (unit tests record the exports instead of running the command).
+    /// call (unit tests run it on a stand-in session). Forgets the other commands run.
     fn exports(supervisor: &mut Supervisor) -> Vec<Vec<String>> {
-        std::mem::take(&mut supervisor.fallback.exports)
+        supervisor
+            .session
+            .take_log()
             .into_iter()
-            .map(|vars| fallback_command_line(&[], &vars))
+            .filter_map(|line| {
+                let vars = line.strip_prefix(&FALLBACK_COMMAND.join(" "))?;
+                Some(vars.split_whitespace().map(String::from).collect())
+            })
+            .collect()
+    }
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect()
     }
 
@@ -1705,12 +1812,114 @@ mod tests {
                 "WAYLAND_DISPLAY=wayland-1"
             ]
         );
-        // Unit tests only record it: nothing ran.
+        // Unit tests only run it on a stand-in: nothing ran.
         let mut supervisor = Supervisor::new(&GeneralConfig::default());
         supervisor.update_env([("WAYLAND_DISPLAY", "wayland-1")]);
         supervisor.disable();
         assert!(supervisor.fallback.running.is_empty());
         assert_eq!(exports(&mut supervisor), [vec!["WAYLAND_DISPLAY=wayland-1"]]);
+    }
+
+    // --- Leaving the shared environment as Skarn found it -------------------------------------
+
+    /// What a Plasma session on another VT left in the service manager.
+    const PLASMA: [(&str, &str); 5] = [
+        ("DISPLAY", ":0"),
+        ("WAYLAND_DISPLAY", "wayland-0"),
+        ("XDG_CURRENT_DESKTOP", "KDE"),
+        ("XDG_SESSION_DESKTOP", "KDE"),
+        ("XDG_SESSION_TYPE", "wayland"),
+    ];
+
+    #[test]
+    fn skarn_puts_back_the_environment_it_found_when_it_exits() {
+        let mut supervisor = Supervisor::new(&GeneralConfig::default());
+        let session = supervisor.session.clone();
+        session.get().systemd = map(&PLASMA);
+        supervisor.update_env([
+            ("WAYLAND_DISPLAY", "wayland-1"),
+            ("XDG_CURRENT_DESKTOP", "skarn"),
+            ("XDG_SESSION_DESKTOP", "skarn"),
+            ("XDG_SESSION_TYPE", "wayland"),
+        ]);
+        // Skarn exports the environment itself, having looked at it first; DISPLAY, known once
+        // XWayland is up, is looked at before its own first export.
+        supervisor.disable();
+        supervisor.set_env("DISPLAY", ":1");
+        assert_eq!(
+            session.take_log(),
+            [
+                "systemctl --user show-environment",
+                "dbus-update-activation-environment --systemd WAYLAND_DISPLAY=wayland-1 XDG_CURRENT_DESKTOP=skarn \
+                 XDG_SESSION_DESKTOP=skarn XDG_SESSION_TYPE=wayland",
+                "systemctl --user show-environment",
+                "dbus-update-activation-environment --systemd DISPLAY=:1",
+            ]
+        );
+        assert_eq!(session.get().systemd["XDG_CURRENT_DESKTOP"], "skarn");
+        // Meanwhile xdg-desktop-portal was started with Skarn's environment. Switching the
+        // export off keeps what was exported until the exit.
+        session.get().units = BTreeMap::from([("xdg-desktop-portal.service".to_string(), 42)]);
+        session.get().environs =
+            BTreeMap::from([(42, b"XDG_CURRENT_DESKTOP=skarn\0WAYLAND_DISPLAY=wayland-1\0".to_vec())]);
+        supervisor.set_export(false);
+
+        supervisor.restore_environment(true);
+        assert_eq!(session.get().systemd, map(&PLASMA));
+        assert_eq!(
+            session.take_log(),
+            [
+                "systemctl --user show-environment",
+                "dbus-update-activation-environment --systemd DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 \
+                 XDG_CURRENT_DESKTOP=KDE XDG_SESSION_DESKTOP=KDE",
+                "systemctl --user show --property=Id --property=MainPID xdg-desktop-portal.service \
+                 xdg-desktop-portal-gtk.service",
+                "systemctl --user --no-block try-restart xdg-desktop-portal.service",
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_is_put_back_when_skarn_exported_nothing_or_the_environment_is_another_sessions() {
+        // export_environment = false: never looked at, never touched.
+        let mut supervisor = Supervisor::new(&GeneralConfig {
+            export_environment: false,
+            ..GeneralConfig::default()
+        });
+        supervisor.update_env([("WAYLAND_DISPLAY", "wayland-1")]);
+        supervisor.disable();
+        supervisor.set_env("DISPLAY", ":0");
+        supervisor.restore_environment(true);
+        assert!(supervisor.session.take_log().is_empty());
+
+        // The portal found its name held by another Skarn session's before anything was
+        // exported (exit code 3).
+        let mut supervisor = Supervisor::new(&GeneralConfig::default());
+        supervisor.update_env([("WAYLAND_DISPLAY", "wayland-1")]);
+        supervisor.fail(FailReason::NameTaken);
+        supervisor.restore_environment(true);
+        assert!(supervisor.session.take_log().is_empty());
+
+        // Skarn exported while the portal was off, then the portal was switched on and found the
+        // name held by another Skarn session's: the environment is that session's now.
+        let mut supervisor = Supervisor::new(&GeneralConfig::default());
+        supervisor.update_env([("WAYLAND_DISPLAY", "wayland-1")]);
+        supervisor.disable();
+        assert_eq!(exports(&mut supervisor).len(), 1);
+        supervisor.fail(FailReason::NameTaken);
+        supervisor.restore_environment(true);
+        assert!(supervisor.session.take_log().is_empty());
+        // Once a portal of this session was ready, it is Skarn's again to put back.
+        supervisor.portal_ready();
+        supervisor.restore_environment(true);
+        assert_eq!(
+            supervisor.session.take_log()[..2],
+            [
+                "systemctl --user show-environment",
+                "dbus-update-activation-environment --systemd WAYLAND_DISPLAY="
+            ]
+        );
+        assert!(supervisor.session.get().systemd.is_empty());
     }
 
     // --- The startup gate ---------------------------------------------------------------------

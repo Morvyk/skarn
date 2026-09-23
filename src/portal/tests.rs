@@ -981,6 +981,37 @@ fn environment_changes_reach_every_manager_as_batches() {
 }
 
 #[test]
+fn the_shared_environment_is_read_before_the_first_batch_and_put_back_at_exit() {
+    let mut harness = Harness::new(false);
+    // Unit tests' supervisor runs its tools on a stand-in session: a Plasma session's
+    // environment in the service manager.
+    let session = harness.state.portal.supervisor.session().clone();
+    let plasma = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    };
+    session.get().systemd = plasma(&[("WAYLAND_DISPLAY", "wayland-0"), ("XDG_CURRENT_DESKTOP", "KDE")]);
+
+    let mut portal = harness.portal();
+    let (_manager, bind) = portal.bind_manager(&mut harness, "m1");
+    assert!(bind.contains(&r#"m1.export_environment("XDG_CURRENT_DESKTOP", "skarn")"#.to_string()));
+    // Read before the batch went out, once.
+    assert_eq!(session.take_log(), ["systemctl --user show-environment"]);
+    let (_again, _) = portal.bind_manager(&mut harness, "m2");
+    assert!(session.take_log().is_empty(), "nothing new to read");
+
+    // The portal applied the batch; at exit it goes back to what Skarn found.
+    session.get().systemd = plasma(&[("WAYLAND_DISPLAY", "wayland-1"), ("XDG_CURRENT_DESKTOP", "skarn")]);
+    harness.state.portal.supervisor.restore_environment(false);
+    assert_eq!(
+        session.get().systemd,
+        plasma(&[("WAYLAND_DISPLAY", "wayland-0"), ("XDG_CURRENT_DESKTOP", "KDE")])
+    );
+}
+
+#[test]
 fn ready_opens_the_startup_gate_and_a_second_one_is_an_error() {
     let mut harness = Harness::new(false);
     assert_eq!(harness.state.portal.gate.arm(vec!["waybar".into()]), None, "held back");

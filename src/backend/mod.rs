@@ -293,6 +293,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     info!("shutting down");
     state.stop_portal();
+    // Once the portal was told to stop, so that it exports nothing more: the environment every
+    // session of the user shares goes back to what Skarn found (bounded, half a second at most).
+    state.restore_session_env();
     let handle = event_loop.handle();
     state.backend.shutdown(&handle);
     Ok(())
