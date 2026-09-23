@@ -247,7 +247,7 @@ pub fn completion(app: &App) -> Element<'_, Message> {
         .enumerate()
         .map(|(index, candidate)| {
             let highlighted = completion.highlight == Some(index);
-            let name = text(&candidate.text)
+            let name = text(&candidate.display)
                 .wrapping(text::Wrapping::None)
                 .height(Fill)
                 .align_y(Vertical::Center);

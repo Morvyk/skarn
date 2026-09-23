@@ -14,7 +14,7 @@
 //! checked here, as the check can block on a sleeping disk or a dead network mount; the
 //! sidebar dims those it finds missing later.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -24,12 +24,12 @@ use std::time::Instant;
 use skarn_file_chooser::uri;
 use tracing::{debug, warn};
 
-use crate::model::path;
+use crate::model::{entry, path};
 
 /// One entry of the sidebar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
-    /// What the sidebar shows.
+    /// What the sidebar shows, as the list shows names ([`entry::display_name`]).
     pub label: String,
     /// The folder it opens.
     pub path: PathBuf,
@@ -38,9 +38,14 @@ pub struct Place {
 }
 
 impl Place {
+    /// The place of `path`, shown as `label`. A label comes from a bookmark file or from a
+    /// folder's name, the mount point's of a volume that may be labelled anyhow: its controls
+    /// and bidi formatting characters are replaced, as in the list, so that no place reads
+    /// otherwise in the sidebar or the breadcrumbs than where it leads.
     fn new(label: impl Into<String>, path: impl Into<PathBuf>, icon: &'static str) -> Place {
+        let label = label.into();
         Place {
-            label: label.into(),
+            label: entry::display_name(OsStr::new(&label)).into(),
             path: path.into(),
             icon,
         }
@@ -827,6 +832,25 @@ mod tests {
                 bookmark.path.display()
             );
         }
+    }
+
+    /// A place shows its label as the list shows names: a bookmark's label, a folder's name or
+    /// a volume's could otherwise hold a U+202E that makes it read backwards, or a newline.
+    #[test]
+    fn labels_are_shown_safely() {
+        let file = "file:///srv/a Invoices\u{202E}fdp.exe\nfile:///srv/b%E2%80%AEc\n";
+        assert_eq!(
+            labels(&gtk_bookmarks(file.as_bytes())),
+            ["Invoices\u{FFFD}fdp.exe", "b\u{FFFD}c"]
+        );
+        let xbel =
+            "<xbel><bookmark href=\"file:///srv/d\"><title>two&#10;lines</title></bookmark></xbel>";
+        assert_eq!(labels(&kde_places(xbel.as_bytes())), ["two\u{FFFD}lines"]);
+        let mountinfo =
+            b"600 50 8:17 / /run/media/u/USB\\012stick rw shared:800 - vfat /dev/sdb1 rw";
+        let devices = devices(mountinfo);
+        assert_eq!(labels(&devices), ["USB\u{FFFD}stick"]);
+        assert_eq!(devices[0].path, Path::new("/run/media/u/USB\nstick"));
     }
 
     #[test]

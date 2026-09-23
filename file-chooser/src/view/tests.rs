@@ -1001,6 +1001,33 @@ fn a_pasted_file_uri_opens_its_file() {
     assert_eq!(uris(&dialog.answer()), [uri("/home/u/My Files/été 1.txt")]);
 }
 
+/// The breadcrumbs and the popup show names as the list does, their bidi formatting and
+/// controls replaced, and a name picked from the popup is the file's own.
+#[test]
+fn names_in_the_header_are_shown_safely() {
+    let fs = docs();
+    fs.dir("/srv/Invoices\u{202E}fdp.exe")
+        .file("/srv/notes\u{202E}fdp.exe");
+    let mut dialog = Dialog::new(
+        request(RequestKind::OpenFile, in_docs(Options::default())),
+        &fs,
+    );
+    dialog.send(Message::Navigate("/srv/Invoices\u{202E}fdp.exe".into()));
+    dialog.scan();
+    assert!(dialog.shows("Invoices\u{FFFD}fdp.exe"));
+    assert!(!dialog.shows("Invoices\u{202E}fdp.exe"));
+
+    dialog.send(Message::Key(KeyPress::typing("/")));
+    dialog.send(Message::LocationEdited("/srv/no".into()));
+    dialog.list("/srv");
+    assert!(dialog.shows("notes\u{FFFD}fdp.exe"));
+    assert!(!dialog.shows("notes\u{202E}fdp.exe"));
+    let messages = dialog.click("notes\u{FFFD}fdp.exe");
+    assert_sent(&messages, &[Message::CompletionPicked(0)]);
+    dialog.send_all(messages);
+    assert_eq!(uris(&dialog.answer()), [uri("/srv/notes\u{202E}fdp.exe")]);
+}
+
 /// "New folder" in the header names a new folder in a row of its own; Enter makes it. Not
 /// when opening files, and there is no location toggle when saving.
 #[test]

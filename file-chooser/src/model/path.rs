@@ -12,6 +12,7 @@ use std::path::{Component, Path, PathBuf};
 
 use skarn_file_chooser::uri;
 
+use super::entry;
 use crate::places::Place;
 
 /// `path` with `.` components and repeated separators dropped and every `..` taking back the
@@ -53,6 +54,8 @@ pub fn deepest(previous: &Path, cwd: &Path) -> PathBuf {
 /// One button of the breadcrumbs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Crumb {
+    /// The folder's name as the list shows names ([`entry::display_name`]), or the place's
+    /// label.
     pub label: String,
     /// The folder it opens.
     pub path: PathBuf,
@@ -92,7 +95,7 @@ pub fn crumbs(cwd: &Path, deepest: &Path, home: &Path, mounts: &[Place]) -> Vec<
     for component in end.strip_prefix(root).unwrap_or(Path::new("")) {
         path.push(component);
         crumbs.push(Crumb {
-            label: component.to_string_lossy().into_owned(),
+            label: entry::display_name(component).into(),
             path: path.clone(),
             icon: None,
             current: path == cwd,
@@ -168,7 +171,21 @@ pub struct CompletionQuery {
 pub struct Candidate {
     /// The name, with a `/` after a folder's: what picking it puts after the head.
     pub text: String,
+    /// What the popup shows: `text` as the list shows names ([`entry::display_name`]), so that
+    /// a name cannot read otherwise there than in the list.
+    pub display: String,
     pub is_dir: bool,
+}
+
+impl Candidate {
+    /// The candidate that puts `text` in the entry, shown safely.
+    pub fn new(text: String, is_dir: bool) -> Candidate {
+        Candidate {
+            display: entry::display_name(OsStr::new(&text)).into(),
+            text,
+            is_dir,
+        }
+    }
 }
 
 impl CompletionQuery {
@@ -227,13 +244,13 @@ impl CompletionQuery {
         found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| order(a.1, b.1)));
         found
             .into_iter()
-            .map(|(_, name, is_dir)| Candidate {
-                text: if is_dir {
+            .map(|(_, name, is_dir)| {
+                let text = if is_dir {
                     format!("{name}/")
                 } else {
                     name.to_owned()
-                },
-                is_dir,
+                };
+                Candidate::new(text, is_dir)
             })
             .collect()
     }
@@ -447,6 +464,20 @@ mod tests {
         assert_eq!(crumbs[2].path, cwd);
     }
 
+    /// A crumb shows its folder's name as the list shows it: a U+202E before `fdp.exe` would
+    /// make it read `exe.pdf`, and a newline would break it in two.
+    #[test]
+    fn crumbs_are_shown_safely() {
+        let cwd = Path::new("/home/u/Invoices\u{202E}fdp.exe/two\nlines");
+        let crumbs = crumbs(cwd, cwd, Path::new(HOME), &[]);
+        let labels: Vec<&str> = crumbs.iter().map(|crumb| crumb.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["Home", "Invoices\u{FFFD}fdp.exe", "two\u{FFFD}lines"]
+        );
+        assert_eq!(crumbs[2].path, cwd);
+    }
+
     fn parse(input: &str) -> Result<PathBuf, LocationError> {
         parse_location(input, Path::new("/srv/cwd"), Path::new(HOME))
     }
@@ -600,14 +631,27 @@ mod tests {
         assert_eq!(texts(&query.candidates(names, false, str::cmp)), ["café"]);
     }
 
+    /// The popup shows a name as the list shows it, and picking it inserts the name itself,
+    /// which is the file's.
+    #[test]
+    fn candidates_are_shown_safely_and_picked_as_they_are() {
+        let query = CompletionQuery::new("inv", Path::new("/"), Path::new(HOME)).unwrap();
+        let names = [
+            (OsStr::new("invoice\u{202E}fdp.exe"), false),
+            (OsStr::new("invoices\n"), true),
+        ];
+        let found = query.candidates(names, false, str::cmp);
+        assert_eq!(texts(&found), ["invoices\n/", "invoice\u{202E}fdp.exe"]);
+        let shown: Vec<&str> = found.iter().map(|found| &*found.display).collect();
+        assert_eq!(shown, ["invoices\u{FFFD}/", "invoice\u{FFFD}fdp.exe"]);
+        assert_eq!(query.pick(&found[1]), "invoice\u{202E}fdp.exe");
+    }
+
     fn complete(input: &str, texts: &[&str]) -> Option<String> {
         let query = CompletionQuery::new(input, Path::new("/srv/cwd"), Path::new(HOME)).unwrap();
         let candidates: Vec<Candidate> = texts
             .iter()
-            .map(|text| Candidate {
-                text: (*text).to_owned(),
-                is_dir: text.ends_with('/'),
-            })
+            .map(|text| Candidate::new((*text).to_owned(), text.ends_with('/')))
             .collect();
         query.complete(&candidates)
     }
@@ -647,10 +691,7 @@ mod tests {
     #[test]
     fn picking_keeps_the_head() {
         let query = CompletionQuery::new("~/Doc", Path::new("/"), Path::new(HOME)).unwrap();
-        let candidate = Candidate {
-            text: "Documents/".into(),
-            is_dir: true,
-        };
+        let candidate = Candidate::new("Documents/".into(), true);
         assert_eq!(query.pick(&candidate), "~/Documents/");
     }
 }
