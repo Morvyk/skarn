@@ -138,12 +138,15 @@ pub fn key_action(
 }
 
 /// Whether `action` still runs while one of Skarn's dialogs is up: switching virtual terminals
-/// (the keys or a `vt` binding) and `exit`, so that a dialog can never trap the user. Every
-/// other key goes to the dialog.
+/// (the keys or a `vt` binding) and `exit`, so that a dialog can never trap the user, and
+/// `stop-sharing`, which must work whatever is on screen. Every other key goes to the dialog.
 fn passes_modal(action: &KeyAction) -> bool {
     matches!(
         action,
-        KeyAction::VtSwitch(_) | KeyAction::Bind(Action::Named(NamedAction::Exit) | Action::Vt(_))
+        KeyAction::VtSwitch(_)
+            | KeyAction::Bind(
+                Action::Named(NamedAction::Exit | NamedAction::StopSharing) | Action::Vt(_)
+            )
     )
 }
 
@@ -1006,10 +1009,11 @@ mod tests {
     }
 
     #[test]
-    fn only_vt_switches_and_exit_pass_a_dialog() {
+    fn only_vt_switches_exit_and_stop_sharing_pass_a_dialog() {
         let binds = vec![
             parse_keybind("Super+Return", Action::spawn(Command::Shell("kitty".into()))).unwrap(),
             parse_keybind("Super+Shift+E", Action::EXIT).unwrap(),
+            parse_keybind("Super+Shift+Escape", Action::Named(NamedAction::StopSharing)).unwrap(),
             parse_keybind("Super+F2", Action::vt(2)).unwrap(),
             parse_keybind("Super+Q", Action::Named(NamedAction::CloseWindow)).unwrap(),
         ];
@@ -1019,6 +1023,7 @@ mod tests {
         assert!(passes(mods(false, false), Keysym::XF86_Switch_VT_3, Keysym::XF86_Switch_VT_3));
         assert!(passes(mods(true, true), Keysym::e, Keysym::E), "exit");
         assert!(passes(mods(true, false), Keysym::F2, Keysym::F2), "a vt binding");
+        assert!(passes(mods(true, true), Keysym::Escape, Keysym::Escape), "stop-sharing");
         assert!(!passes(mods(true, false), Keysym::Return, Keysym::Return), "spawn");
         assert!(!passes(mods(true, false), Keysym::q, Keysym::q), "close-window");
         assert!(!passes(mods(false, false), Keysym::Escape, Keysym::Escape), "not bound");
@@ -1044,9 +1049,9 @@ mod tests {
         // Without Super it is the client's Escape.
         let plain = key(KEY_ESCAPE, ModifiersState::default(), Keysym::Escape, Keysym::Escape);
         assert_eq!(filter(&binds, &grabs, false).press(plain, &mut suppressed), None);
-        // A dialog has every key but VT switches and exit, this one too.
+        // It works with a dialog up too, like VT switches and exit.
         let modal = filter(&binds, &grabs, true).press(press, &mut suppressed);
-        assert_eq!(modal, Some(KeyAction::Ui(press)));
+        assert_eq!(modal, Some(KeyAction::Bind(Action::Named(NamedAction::StopSharing))));
     }
 
     #[test]
