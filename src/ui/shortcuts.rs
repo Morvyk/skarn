@@ -1085,6 +1085,25 @@ mod tests {
     }
 
     #[test]
+    fn a_modifier_key_is_no_trigger_to_start_with() {
+        // Suggested or given before: a grab on a modifier key would swallow every press of it.
+        let rows = vec![
+            spec_row("ctrl", Some("CTRL+Control_L"), None, true),
+            spec_row("alt", Some("ALT+Alt_L"), None, true),
+            spec_row("super", Some("LOGO+Super_L"), None, true),
+            spec_row("group", Some("ALT+SHIFT+Shift_L"), None, true),
+            spec_row("level3", None, Some("Ctrl+ISO_Level3_Shift"), false),
+            // One given before that cannot be leaves the suggestion.
+            spec_row("caps", Some("Ctrl+Alt+r"), Some("Ctrl+Caps_Lock"), false),
+        ];
+        let (dialog, _) = dialog(Mode::Bind, rows);
+        assert_eq!(
+            triggers(&dialog),
+            [None, None, None, None, None, Some("Ctrl+Alt+R".into())]
+        );
+    }
+
+    #[test]
     fn a_waiting_row_shows_the_modifiers_held_and_takes_the_next_key() {
         let (mut dialog, mut state) = dialog(Mode::Bind, vec![spec_row("record", Some("Ctrl+Alt+r"), None, true)]);
         assert_eq!(dialog.chip(0), ("Ctrl+Alt+R".into(), ChipState::Normal));

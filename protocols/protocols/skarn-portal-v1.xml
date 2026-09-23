@@ -490,7 +490,7 @@
     <enum name="reject_reason">
       <entry name="invalid" value="0" summary="the trigger cannot be parsed, names NUM or has no key"/>
       <entry name="unsafe" value="1"
-             summary="the trigger has no Super, Ctrl or Alt modifier and its key is not F1-F24 or an XF86 key"/>
+             summary="the trigger has no Super, Ctrl or Alt modifier and its key is not F1-F24 or an XF86 key, or its key is a modifier or lock key"/>
       <entry name="reserved" value="2"
              summary="one of Skarn's key bindings or a virtual terminal switch uses the trigger"/>
       <entry name="taken" value="3" summary="another shortcut uses the trigger"/>

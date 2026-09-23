@@ -15,6 +15,7 @@
 //! |------------------------------------------------------------------|-----------------------------------------|
 //! | not a chord ([`parse_chord`] fails, e.g. it names `NUM`)         | `rejected(invalid)`                     |
 //! | no Super, Ctrl or Alt, and a key that types ([`Chord::is_safe`]) | `rejected(unsafe)`                      |
+//! | a modifier or lock key as the key, whatever the modifiers        | `rejected(unsafe)`                      |
 //! | a virtual terminal switch or the chord of a `[binds]` entry      | `rejected(reserved)`                    |
 //! | the chord of another active grab, of any application            | `rejected(taken)`                       |
 //! | anything else                                                    | `registered(canonical, description)`    |
@@ -490,6 +491,25 @@ mod tests {
         }
         // Keys that type, bare or with Shift only.
         for trigger in ["r", "Shift+r", "SHIFT+a", "space", "Shift+Return", "KP_1", "Escape"] {
+            assert_eq!(
+                h.grabs.validate(trigger, &h.binds),
+                Err(RejectReason::Unsafe),
+                "{trigger:?}"
+            );
+        }
+        // Modifier and lock keys, whatever the modifiers: the grab would swallow every press of
+        // the modifier, and clients would lose it or keep it stuck.
+        for trigger in [
+            "CTRL+Control_L",
+            "ALT+Alt_L",
+            "LOGO+Super_L",
+            "ALT+SHIFT+Shift_L",
+            "CTRL+Caps_Lock",
+            "CTRL+ISO_Level3_Shift",
+            "ALT+ISO_Next_Group",
+            "CTRL+Num_Lock",
+            "Super+Ctrl+Alt+Shift+Hyper_R",
+        ] {
             assert_eq!(
                 h.grabs.validate(trigger, &h.binds),
                 Err(RejectReason::Unsafe),
