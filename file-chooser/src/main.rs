@@ -35,6 +35,8 @@ use tracing_subscriber::EnvFilter;
 
 // The dialog's parts. Until the dialog itself is written, only their unit tests use them.
 #[cfg_attr(not(test), allow(dead_code))]
+mod icons;
+#[cfg_attr(not(test), allow(dead_code))]
 mod mime;
 #[cfg_attr(not(test), allow(dead_code))]
 mod model;
