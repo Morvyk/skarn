@@ -49,6 +49,7 @@ mod scan;
 mod state_store;
 mod theme;
 mod view;
+mod watch;
 
 /// The log filter used when `SKARN_FILE_CHOOSER_LOG` is unset.
 const DEFAULT_LOG_FILTER: &str = "warn,skarn_file_chooser=info";

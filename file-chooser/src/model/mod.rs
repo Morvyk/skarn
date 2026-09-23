@@ -13,6 +13,12 @@
 //! (04 §9.2): choosing files hides those the filter refuses, as GTK does, while choosing a
 //! folder, or one to save several files into, shows every file dimmed, for context, and lets
 //! the user choose folders only.
+//!
+//! The folder on show is watched while it is open (04 FC-11, [`crate::watch`]), and the list
+//! follows what the watch reports without starting over ([`Model::entries_changed`]): an entry
+//! that changed keeps its id, so the cursor, the selection and the rows in view stay with their
+//! files. When the watch cannot say what changed, the folder is listed again quietly, the list
+//! showing what it has until the new listing is complete ([`Model::folder_changed`]).
 
 pub mod entry;
 pub mod filter;
@@ -27,7 +33,8 @@ pub mod sort;
 #[cfg(test)]
 mod sessions;
 
-use std::collections::HashSet;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,6 +56,7 @@ use crate::mime::MimeDb;
 use crate::places::Places;
 use crate::scan::ScanError;
 use crate::state_store::{AppMemory, WindowSize};
+use crate::watch::{self, Change};
 
 /// The height of a row of the list, in logical pixels: what the model scrolls by to keep the
 /// cursor in view, and what the view draws (04 §8.1).
@@ -175,6 +183,10 @@ pub struct Env {
 /// What the dialog's glue does for the model.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    /// Watch `dir` (`watch::spawn`) in place of the folder watched before, and hand what the
+    /// watch reports to [`Model::entries_changed`] and [`Model::folder_changed`]. It comes before
+    /// the folder's scan, so that no change is missed once the scan has started.
+    Watch { dir: PathBuf, generation: u64 },
     /// List `dir` (`scan::spawn`) and hand what the scan sends to [`Model::scan_batch`] and
     /// [`Model::scan_done`]. The scan before it is of no use any more and can be cancelled.
     StartScan { dir: PathBuf, generation: u64 },
@@ -349,6 +361,18 @@ pub struct Model {
     /// The generation of the scan of `cwd`: whatever another sends is stale.
     scan_generation: u64,
     scan: ScanState,
+    /// The generation of the watch on `cwd`: whatever another reports is stale.
+    watch_generation: u64,
+    /// The entries of the scan under way when it lists the folder again quietly (see
+    /// [`relist`](Self::relist)): the list goes on showing the entries it has meanwhile.
+    relisted: Option<Vec<Entry>>,
+    /// What the watch reported while the folder was being listed, by name: an entry as it is
+    /// now, or `None` for one gone. Applied once the listing is complete, since the listing may
+    /// have read those entries before the change or after it.
+    held: HashMap<Box<OsStr>, Option<Entry>>,
+    /// Whether the folder is to be listed again once the scan under way is done: the watch
+    /// asked for it meanwhile.
+    stale: bool,
     /// Whether a failure of the scan under way sends the dialog home: the first folder's only.
     fall_back_home: bool,
     /// Everything the scan of `cwd` found, at the index of its id.
@@ -393,9 +417,9 @@ pub struct Model {
 }
 
 impl Model {
-    /// The dialog for `request`, and the effects that start it: the scan of the first folder
-    /// and, to save, the name entry's focus with the name's stem selected, as GTK does
-    /// (04 §9.1).
+    /// The dialog for `request`, and the effects that start it: the watch on the first folder
+    /// and its scan and, to save, the name entry's focus with the name's stem selected, as GTK
+    /// does (04 §9.1).
     pub fn new(request: &Request, env: Env, persisted: &AppMemory) -> (Model, Vec<Effect>) {
         let options = &request.options;
         let mode = Mode::of(request);
@@ -451,6 +475,10 @@ impl Model {
             generation: 0,
             scan_generation: 0,
             scan: ScanState::Loading,
+            watch_generation: 0,
+            relisted: None,
+            held: HashMap::new(),
+            stale: false,
             fall_back_home: true,
             entries: Vec::new(),
             view: Vec::new(),
@@ -491,7 +519,7 @@ impl Model {
                 pending = Pending::select(file.file_name().unwrap_or_default().to_owned());
             }
         }
-        let mut effects = model.rescan(pending);
+        let mut effects = model.watch_and_rescan(pending);
         if model.mode == Mode::Save {
             let stem = &model.name[..save::stem_len(model.name.as_bytes())];
             effects.push(Effect::Focus(Field::Name));
@@ -828,9 +856,14 @@ impl Model {
         self.refilter()
     }
 
-    /// Entries the scan of `generation` found. A stale scan's are dropped.
+    /// Entries the scan of `generation` found. A stale scan's are dropped. Those of a quiet
+    /// listing wait for the listing to be complete.
     pub fn scan_batch(&mut self, generation: u64, batch: Vec<Entry>) -> Vec<Effect> {
         if self.finished || generation != self.scan_generation {
+            return Vec::new();
+        }
+        if let Some(relisted) = &mut self.relisted {
+            relisted.extend(batch);
             return Vec::new();
         }
         let first = self.entries.len();
@@ -853,10 +886,14 @@ impl Model {
     }
 
     /// The scan of `generation` ended. When the first folder cannot be listed, the dialog shows
-    /// home instead, once, with a banner saying why (04 §11.2).
+    /// home instead, once, with a banner saying why (04 §11.2). What the watch reported while
+    /// the folder was being listed is caught up with now.
     pub fn scan_done(&mut self, generation: u64, result: Result<(), ScanError>) -> Vec<Effect> {
         if self.finished || generation != self.scan_generation {
             return Vec::new();
+        }
+        if let Some(relisted) = self.relisted.take() {
+            return self.relist_done(relisted, result);
         }
         let pending = std::mem::take(&mut self.pending);
         let fall_back_home = std::mem::take(&mut self.fall_back_home);
@@ -866,11 +903,13 @@ impl Model {
                 // Rows merged in above the entry the cursor was put back on may have pushed it
                 // out of view; unless the user has taken the cursor elsewhere since, it comes
                 // back into view now that the rows stay where they are.
-                if pending.found && !self.selection.moved() {
+                let mut effects = if pending.found && !self.selection.moved() {
                     self.reveal_cursor()
                 } else {
                     Vec::new()
-                }
+                };
+                effects.extend(self.catch_up());
+                effects
             }
             Err(err) if fall_back_home && self.cwd != self.home => {
                 let banner = format!("{err}: {}. Showing Home instead.", self.cwd.display());
@@ -880,10 +919,52 @@ impl Model {
                 effects
             }
             Err(err) => {
-                self.scan = ScanState::Failed(err);
+                self.failed(err);
                 Vec::new()
             }
         }
+    }
+
+    /// The watch of `generation` found entries of the folder on show new, changed or gone
+    /// (04 FC-11). The list follows, keeping the cursor, the selection and the rows in view
+    /// with their entries (see [`update_entries`](Self::update_entries)). While the folder is
+    /// being listed, the changes wait for the listing to be complete.
+    pub fn entries_changed(&mut self, generation: u64, changes: Vec<Change>) -> Vec<Effect> {
+        if self.finished || generation != self.watch_generation {
+            return Vec::new();
+        }
+        let changes = changes.into_iter().map(Change::into_parts);
+        if self.listing_folder() {
+            if !self.stale {
+                self.held.extend(changes);
+                // As many as the watch reports at once at most; more are a listing's work.
+                if self.held.len() > watch::MAX_CHANGES {
+                    self.held.clear();
+                    self.stale = true;
+                }
+            }
+            return Vec::new();
+        }
+        match self.scan {
+            // The folder could not be listed, and something changed in it.
+            ScanState::Failed(_) => self.relist(),
+            _ => self.update_entries(changes.collect(), false),
+        }
+    }
+
+    /// The watch of `generation` saw the folder on show change more than it could tell: it is
+    /// listed again quietly (see [`relist`](Self::relist)), once the listing under way, if
+    /// any, is done.
+    pub fn folder_changed(&mut self, generation: u64) -> Vec<Effect> {
+        if self.finished || generation != self.watch_generation {
+            return Vec::new();
+        }
+        if self.listing_folder() {
+            self.held.clear();
+            self.stale = true;
+            return Vec::new();
+        }
+        self.relist()
     }
 
     /// The names of the folder the completion listing `generation` was for.
@@ -1439,7 +1520,8 @@ impl Model {
         }
     }
 
-    /// F5, Ctrl+R: lists the folder again, keeping the cursor and the selection by name.
+    /// F5, Ctrl+R: lists the folder again from scratch, keeping the cursor and the selection by
+    /// name.
     fn reload(&mut self) -> Vec<Effect> {
         let name = |id: EntryId| self.entries[id.index()].name.to_os_string();
         let pending = Pending {
@@ -1453,7 +1535,9 @@ impl Model {
             scroll_y: Some(self.scroll_y),
             found: false,
         };
-        self.rescan(pending)
+        // A new watch too: the last one may have ended with a folder that went away, and
+        // another of the same name be there now.
+        self.watch_and_rescan(pending)
     }
 
     // Completion.
@@ -1918,8 +2002,8 @@ impl Model {
         self.open_folder(visit.dir, pending)
     }
 
-    /// Shows `dir`, scrolled to the top, and lists it. Whatever was open over the list
-    /// belonged to the folder left and closes.
+    /// Shows `dir`, scrolled to the top, and watches and lists it. Whatever was open over the
+    /// list belonged to the folder left and closes.
     fn open_folder(&mut self, dir: PathBuf, pending: Pending) -> Vec<Effect> {
         self.deepest = path::deepest(&self.deepest, &dir);
         self.cwd = dir;
@@ -1928,12 +2012,13 @@ impl Model {
         self.banner = None;
         self.fall_back_home = false;
         self.scroll_y = 0.0;
-        let mut effects = self.rescan(pending);
+        let mut effects = self.watch_and_rescan(pending);
         effects.push(Effect::ScrollTo { y: 0.0 });
         effects
     }
 
-    /// Lists the folder on show from scratch.
+    /// Lists the folder on show from scratch. What the watch reported before is in the new
+    /// listing.
     fn rescan(&mut self, pending: Pending) -> Vec<Effect> {
         self.entries.clear();
         self.view.clear();
@@ -1944,12 +2029,258 @@ impl Model {
         self.auto_cursor = true;
         self.pending = pending;
         self.scan = ScanState::Loading;
+        self.relisted = None;
+        self.forget_changes();
         self.generation += 1;
         self.scan_generation = self.generation;
         vec![Effect::StartScan {
             dir: self.cwd.clone(),
             generation: self.generation,
         }]
+    }
+
+    /// Lists the folder on show from scratch, as [`rescan`](Self::rescan) does, under a new
+    /// watch, which starts first: no change after the listing started goes unheard.
+    fn watch_and_rescan(&mut self, pending: Pending) -> Vec<Effect> {
+        let scan = self.rescan(pending);
+        self.watch_generation = self.scan_generation;
+        let mut effects = vec![Effect::Watch {
+            dir: self.cwd.clone(),
+            generation: self.watch_generation,
+        }];
+        effects.extend(scan);
+        effects
+    }
+
+    // Changes to the folder on show (04 FC-11).
+
+    /// Whether the folder on show is being listed: from scratch, or quietly.
+    fn listing_folder(&self) -> bool {
+        self.scan == ScanState::Loading || self.relisted.is_some()
+    }
+
+    /// Lists the folder on show again quietly: the list goes on showing what it has, and takes
+    /// the new listing entry by entry once it is complete (see
+    /// [`update_entries`](Self::update_entries)), so the cursor, the selection and the rows in
+    /// view stay where they are, and the list neither empties nor flickers.
+    fn relist(&mut self) -> Vec<Effect> {
+        self.relisted = Some(Vec::new());
+        self.generation += 1;
+        self.scan_generation = self.generation;
+        vec![Effect::StartScan {
+            dir: self.cwd.clone(),
+            generation: self.generation,
+        }]
+    }
+
+    /// The quiet listing ended with `listed`, which replaces the list: the whole folder, or
+    /// what was listed of it before the listing failed, the list then saying why.
+    fn relist_done(&mut self, listed: Vec<Entry>, result: Result<(), ScanError>) -> Vec<Effect> {
+        let listing = listed
+            .into_iter()
+            .map(|entry| (entry.name.clone(), Some(entry)))
+            .collect();
+        let mut effects = self.update_entries(listing, true);
+        match result {
+            Ok(()) => {
+                self.scan = ScanState::Ready;
+                effects.extend(self.catch_up());
+            }
+            Err(err) => self.failed(err),
+        }
+        effects
+    }
+
+    /// The folder on show cannot be listed (any more): the list says why. What the watch
+    /// reported meanwhile is of no use; the next change it reports lists the folder again.
+    fn failed(&mut self, err: ScanError) {
+        self.scan = ScanState::Failed(err);
+        self.forget_changes();
+    }
+
+    /// After the folder on show was listed: what the watch reported meanwhile. A listing it
+    /// asked for starts now; the changes it found go into the complete list.
+    fn catch_up(&mut self) -> Vec<Effect> {
+        if std::mem::take(&mut self.stale) {
+            self.held.clear();
+            return self.relist();
+        }
+        let held = std::mem::take(&mut self.held);
+        if held.is_empty() {
+            return Vec::new();
+        }
+        self.update_entries(held, false)
+    }
+
+    /// Drops what the watch reported during a listing: a listing from scratch has it all, and
+    /// a folder that cannot be listed has nothing to apply it to.
+    fn forget_changes(&mut self) {
+        self.held.clear();
+        self.stale = false;
+    }
+
+    /// Brings the list up to date with `changes`: by name, each entry as it is now, or `None`
+    /// for one gone. With `whole`, `changes` is the folder's complete listing, and every entry
+    /// it does not name is gone.
+    ///
+    /// An entry that changed keeps its id, and with it its place in the cursor and the
+    /// selection. One that goes takes its selection along, and the cursor moves on to the
+    /// entry after it (see [`Selection::replace_cursor`]). The row at the top of the list stays
+    /// there, whatever comes and goes above it, unless the list is scrolled to its very top,
+    /// where it stays: what appears first in the list is seen.
+    fn update_entries(
+        &mut self,
+        mut changes: HashMap<Box<OsStr>, Option<Entry>>,
+        whole: bool,
+    ) -> Vec<Effect> {
+        let top = self.top_row();
+
+        // The entries that changed, by their ids now, those gone, and those new.
+        let mut gone = vec![false; self.entries.len()];
+        let mut changed = HashSet::new();
+        for entry in &mut self.entries {
+            let change = match changes.remove(&*entry.name) {
+                Some(change) => change,
+                None if whole => None,
+                None => continue,
+            };
+            match change {
+                Some(mut now) => {
+                    now.id = entry.id;
+                    if now != *entry {
+                        *entry = now;
+                        changed.insert(entry.id);
+                    }
+                }
+                None => gone[entry.id.index()] = true,
+            }
+        }
+        let mut added = Vec::new();
+        for mut entry in changes.into_values().flatten() {
+            entry.id = EntryId(self.entries.len() as u32);
+            added.push(entry.id);
+            self.entries.push(entry);
+        }
+        let removed = gone.contains(&true);
+        if changed.is_empty() && added.is_empty() && !removed {
+            return Vec::new();
+        }
+
+        // Entries that changed so that the list no longer shows them (a folder replaced by a
+        // file the filter refuses) leave it as those gone do.
+        let unshown: HashSet<EntryId> = changed
+            .iter()
+            .copied()
+            .filter(|id| !self.is_shown(&self.entries[id.index()]))
+            .collect();
+        let leaves = |id: EntryId| gone[id.index()] || unshown.contains(&id);
+        // Where the cursor goes if its entry leaves the list: to the next row that stays, else
+        // the one before.
+        let successor = self
+            .selection
+            .cursor_row(&self.view)
+            .filter(|&row| leaves(self.view[row]))
+            .and_then(|row| {
+                let after = self.view[row + 1..].iter();
+                let before = self.view[..row].iter().rev();
+                after.chain(before).copied().find(|&id| !leaves(id))
+            });
+
+        // The entries gone leave, and the others are numbered anew, in order.
+        let renumbered: Option<Vec<Option<EntryId>>> = removed.then(|| {
+            let mut next = 0;
+            (0..self.entries.len())
+                .map(|index| {
+                    if gone.get(index) == Some(&true) {
+                        return None;
+                    }
+                    let id = EntryId(next);
+                    next += 1;
+                    Some(id)
+                })
+                .collect()
+        });
+        if let Some(renumbered) = &renumbered {
+            self.entries
+                .retain(|entry| renumbered[entry.id.index()].is_some());
+            for (index, entry) in self.entries.iter_mut().enumerate() {
+                entry.id = EntryId(index as u32);
+            }
+        }
+        let renumber = |id: EntryId| match &renumbered {
+            Some(renumbered) => renumbered[id.index()],
+            None => Some(id),
+        };
+        // The new id of an entry the list goes on showing.
+        let kept = |id: EntryId| renumber(id).filter(|_| !unshown.contains(&id));
+
+        // The rows that stay stay in order, and those that changed or are new merge in where
+        // they go now.
+        let incoming: Vec<EntryId> = changed
+            .iter()
+            .chain(&added)
+            .filter_map(|&id| kept(id))
+            .filter(|id| self.is_shown(&self.entries[id.index()]))
+            .collect();
+        self.view.retain_mut(|id| match renumber(*id) {
+            Some(new) if !changed.contains(id) => {
+                *id = new;
+                true
+            }
+            _ => false,
+        });
+        let (entries, order) = (&self.entries, self.sort);
+        sort::merge_batch(&mut self.view, incoming, |a, b| {
+            order.compare(&entries[a.index()], &entries[b.index()])
+        });
+
+        let mode = &self.mode;
+        self.selection
+            .remap(kept, |id| mode.selectable(&entries[id.index()]));
+        if let Some(next) = successor.and_then(kept) {
+            self.selection.replace_cursor(next);
+        }
+        self.hovered = self.hovered.and_then(kept);
+        self.last_press = self
+            .last_press
+            .and_then(|(id, at)| kept(id).map(|id| (id, at)));
+        self.settle_cursor();
+        self.keep_top_row(top)
+    }
+
+    /// The entry the list shows at its top, as it is, and how far into its row the list is
+    /// scrolled; `None` when the list is at its very top.
+    fn top_row(&self) -> Option<(Entry, f32)> {
+        if self.scroll_y <= 0.0 {
+            return None;
+        }
+        let row = (self.scroll_y / ROW_HEIGHT).floor() as usize;
+        let id = *self.view.get(row)?;
+        let offset = self.scroll_y - row as f32 * ROW_HEIGHT;
+        Some((self.entries[id.index()].clone(), offset))
+    }
+
+    /// Scrolls the list so that `top`, a [`top_row`](Self::top_row) from before the list
+    /// changed, is at its top again: where the entry is now, or where it would be if it is gone
+    /// or sorts elsewhere since. The list goes no further than its end.
+    fn keep_top_row(&mut self, top: Option<(Entry, f32)>) -> Vec<Effect> {
+        let y = match top {
+            Some((top, offset)) => {
+                let (entries, order) = (&self.entries, self.sort);
+                let row = self.view.partition_point(|id| {
+                    order.compare(&entries[id.index()], &top) == Ordering::Less
+                });
+                row as f32 * ROW_HEIGHT + offset
+            }
+            None => self.scroll_y,
+        };
+        let bottom = (self.view.len() as f32 * ROW_HEIGHT - self.viewport_height()).max(0.0);
+        let y = y.min(bottom);
+        if y == self.scroll_y {
+            return Vec::new();
+        }
+        self.scroll_y = y;
+        vec![Effect::ScrollTo { y }]
     }
 
     /// Makes the name entry show `name`, keeping its bytes when the text cannot hold them.

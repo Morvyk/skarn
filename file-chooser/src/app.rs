@@ -16,8 +16,9 @@
 //! The first folder's scan starts before the window, whose Wayland connection and first frame
 //! take a few dozen milliseconds: a folder of a fast disk is listed by then. Nothing started
 //! before the window touches Wayland or the environment behind std's back (contract §4.1): the
-//! scan is plain file I/O. The icon worker, which may run `gsettings`, starts once the window's
-//! connection has taken the dialog's socket out of the environment.
+//! scan, and the watch on the folder that starts with it, are plain file I/O. The icon worker,
+//! which may run `gsettings`, starts once the window's connection has taken the dialog's socket
+//! out of the environment.
 //!
 //! The startup trace ([`Startup`]) hears from here when the dialog is prepared, connected and
 //! listed, and watches the window's frames until the first.
@@ -25,6 +26,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -41,7 +43,7 @@ use iced::widget::{operation, scrollable};
 use iced::window::settings::PlatformSpecific;
 use iced::{event, window, Event, Rectangle, Size, Subscription, Task};
 use skarn_file_chooser::ipc::{Request, Response};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::icons::{self, Chain, IconEvent, IconHandle, IconKey, IconWorker, Tool};
 use crate::mime::{MimeDb, MimeId};
@@ -54,6 +56,7 @@ use crate::places::{Place, Places};
 use crate::scan::{self, ScanError, ScanEvent};
 use crate::state_store::{self, StateStore, MIN_SIZE};
 use crate::theme::Theme;
+use crate::watch::{self, Change, Watch, WatchEvent};
 use crate::{trace_awaits_first_frame, trace_startup, view, Startup};
 
 /// The application id of the dialog's window: what Skarn, and the `.desktop` file that gives
@@ -86,6 +89,10 @@ pub enum Message {
     ScanDone(u64, Result<(), ScanError>),
     /// The scan of that generation has run for [`LOADING_DELAY`].
     ScanSlow(u64),
+    /// The watch of that generation found entries of the folder on show new, changed or gone.
+    EntriesChanged(u64, Vec<Change>),
+    /// The watch of that generation saw the folder on show change more than it could tell.
+    FolderChanged(u64),
     Completions(u64, Vec<(OsString, bool)>),
     Icon(IconEvent),
 
@@ -174,6 +181,8 @@ pub struct App {
     scan: Option<RunningScan>,
     /// Whether the scan under way has run long enough to say so.
     slow_scan: bool,
+    /// The watch on the folder on show; `None` when the folder cannot be watched.
+    watch: Option<RunningWatch>,
     /// The completion's listing under way: its generation, and its task, stopped when the
     /// names of another folder are wanted instead.
     listing: Option<(u64, task::Handle)>,
@@ -190,9 +199,17 @@ struct RunningScan {
     task: task::Handle,
 }
 
+/// The watch on the folder on show, and the task that hands on what it reports. The model tells
+/// its reports from those of the watches before by their generation.
+struct RunningWatch {
+    /// Stops the watch's thread when dropped.
+    _watch: Watch,
+    task: task::Handle,
+}
+
 impl App {
     /// The dialog for `request`, and the effects its model starts with: the first folder's
-    /// scan, and a Save dialog's focus on the name.
+    /// watch and scan, and a Save dialog's focus on the name.
     fn new(request: &Request) -> (App, Vec<Effect>) {
         let theme = Theme::load();
         let store = StateStore::open();
@@ -227,6 +244,7 @@ impl App {
             app_key: String::new(),
             scan: None,
             slow_scan: false,
+            watch: None,
             listing: None,
             now: SystemTime::now(),
             respond: crate::respond,
@@ -402,6 +420,10 @@ impl App {
                 }
                 Vec::new()
             }
+            Message::EntriesChanged(generation, changes) => {
+                self.model.entries_changed(generation, changes)
+            }
+            Message::FolderChanged(generation) => self.model.folder_changed(generation),
             Message::Completions(generation, names) => {
                 if self
                     .listing
@@ -497,6 +519,10 @@ impl App {
         let mut operations = Task::none();
         for effect in effects {
             let operation = match effect {
+                Effect::Watch { dir, generation } => {
+                    tasks.push(self.watch(dir, generation));
+                    continue;
+                }
                 Effect::StartScan { dir, generation } => {
                     tasks.push(self.start_scan(dir, generation));
                     continue;
@@ -557,6 +583,48 @@ impl App {
         }
     }
 
+    /// Watches `dir` for the model, in place of the folder watched before, whose watch stops.
+    /// A folder that cannot be watched is shown as it was listed, until the user lists it
+    /// again.
+    fn watch(&mut self, dir: PathBuf, generation: u64) -> Task<Message> {
+        self.stop_watch();
+        let (watch, events) = match watch::spawn(dir.clone(), Arc::clone(&self.mime), generation) {
+            Ok(watch) => watch,
+            Err(err) => {
+                let dir = dir.display();
+                // A folder that is missing or unreadable says so in the list. Any other folder
+                // is shown without following its changes: the user's inotify limits are hit.
+                match err.kind() {
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+                        debug!(%dir, "cannot watch the folder: {err}");
+                    }
+                    _ => info!(%dir, "cannot watch the folder for changes: {err}"),
+                }
+                return Task::none();
+            }
+        };
+        let (reports, task) = Task::run(events, |event| match event {
+            WatchEvent::Changed(generation, changes) => {
+                Message::EntriesChanged(generation, changes)
+            }
+            WatchEvent::Rescan(generation) => Message::FolderChanged(generation),
+        })
+        .abortable();
+        self.watch = Some(RunningWatch {
+            _watch: watch,
+            task,
+        });
+        reports
+    }
+
+    /// Stops the watch on the folder: its thread, and its task at once, so nothing it has
+    /// reported is handed on.
+    fn stop_watch(&mut self) {
+        if let Some(watch) = self.watch.take() {
+            watch.task.abort();
+        }
+    }
+
     /// Lists the names of `dir` for the completion, as [`Message::Completions`], in place of
     /// the listing under way, whose names are of no use any more. A lister that could not
     /// start lists nothing.
@@ -577,6 +645,7 @@ impl App {
     fn finish(&mut self, response: &Response) -> Task<Message> {
         (self.respond)(response);
         self.stop_scan();
+        self.stop_watch();
         if let Some(store) = &self.store {
             // Nothing precious: the answer is out, and the next dialog starts from the
             // defaults.
@@ -662,6 +731,11 @@ impl App {
     /// The generation of the folder scan under way.
     pub fn scanning(&self) -> Option<u64> {
         self.scan.as_ref().map(|scan| scan.generation)
+    }
+
+    /// Whether the folder on show is watched.
+    pub fn watching(&self) -> bool {
+        self.watch.is_some()
     }
 
     /// The generation of the completion's listing under way.
@@ -888,6 +962,7 @@ mod tests {
     use iced::keyboard::Modifiers;
     use iced_test::runtime::task::into_stream;
     use iced_test::runtime::Action;
+    use skarn_file_chooser::ipc::{FsPath, RequestKind};
 
     const IGNORED: event::Status = event::Status::Ignored;
 
@@ -1085,6 +1160,34 @@ mod tests {
             operation.finish(),
             Outcome::Some(TextFocus::NewFolder)
         ));
+    }
+
+    /// The folder on show is watched from the start, each folder the dialog goes to in place of
+    /// the one before, until the dialog answers.
+    #[test]
+    fn the_folder_on_show_is_watched_until_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        std::fs::create_dir(path.join("sub")).unwrap();
+        let mime = Arc::new(MimeDb::fixture());
+        let mut request = Request::new(RequestKind::OpenFile);
+        request.options.current_folder = Some(FsPath::Utf8(path.to_str().unwrap().into()));
+        let env = Env {
+            home: path.to_owned(),
+            places: Places::default(),
+            mime: Arc::clone(&mime),
+            fs: Box::new(RealFs),
+        };
+        let (model, effects) = Model::new(&request, env, &state_store::AppMemory::default());
+        let mut app = App::for_tests(model, effects, mime, |_| {});
+        assert!(app.watching());
+        // A folder that cannot be watched is shown without.
+        app.send(Message::Navigate(path.join("missing")));
+        assert!(!app.watching());
+        app.send(Message::Navigate(path.join("sub")));
+        assert!(app.watching());
+        app.send(Message::Cancel);
+        assert!(!app.watching());
     }
 
     #[test]

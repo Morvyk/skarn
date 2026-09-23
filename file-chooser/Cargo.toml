@@ -51,8 +51,9 @@ tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter
 chrono = { version = "0.4", optional = true, default-features = false, features = ["clock", "std"] }
 # The theme: Skarn's config.toml, of which the dialog reads [decorations].
 toml = { version = "1", optional = true }
-# flock, for the remembered state that dialogs ending at the same time write in turn.
-rustix = { version = "1", optional = true, features = ["fs"] }
+# flock, for the remembered state that dialogs ending at the same time write in turn; inotify and
+# poll, for following the folder on show (iced's Wayland stack links both already).
+rustix = { version = "1", optional = true, features = ["fs", "event"] }
 # Positions in text inputs, which iced counts in graphemes: the model selects a name's stem.
 unicode-segmentation = { version = "1", optional = true }
 # Icons: the lookup in the icon themes, and the PNG decoder for icons a theme has only as PNGs

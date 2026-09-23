@@ -245,6 +245,34 @@ impl Selection {
             self.anchor = None;
         }
     }
+
+    /// Carries the cursor and the selection over to the list after entries of the folder came,
+    /// changed or went: `map` gives each entry's new id, `None` for one no longer in the list.
+    /// An entry stays selected only if `selectable` (by its new id) still lets the user choose
+    /// it: a folder of a folder dialog may have been replaced by a file of the same name.
+    pub fn remap(
+        &mut self,
+        map: impl Fn(EntryId) -> Option<EntryId>,
+        selectable: impl Fn(EntryId) -> bool,
+    ) {
+        self.cursor = self.cursor.and_then(&map);
+        self.anchor = self.anchor.and_then(&map);
+        self.selected = self
+            .selected
+            .iter()
+            .filter_map(|&id| map(id))
+            .filter(|&id| selectable(id))
+            .collect();
+    }
+
+    /// Puts the cursor on `id`, which takes the place of the entry the cursor was on, gone
+    /// from the list. The user did not choose `id`: until they move the cursor again, a folder
+    /// dialog takes the folder on show rather than the neighbour of the one they moved to.
+    pub fn replace_cursor(&mut self, id: EntryId) {
+        self.cursor = Some(id);
+        self.anchor = self.anchor.or(Some(id));
+        self.moved = false;
+    }
 }
 
 /// The row nearest `target` that can be chosen, looking `forward` or back from it first, then
@@ -528,6 +556,36 @@ mod tests {
         assert!(selection.is_empty());
         assert!(!selection.moved());
         assert!(selection.multiple);
+    }
+
+    #[test]
+    fn entries_that_come_and_go_are_carried_over() {
+        let rows = rows(6);
+        let mut selection = Selection::new(true);
+        selection.place(&rows, 1, Extend::Replace, any);
+        selection.place(&rows, 3, Extend::Range, any);
+        selection.place(&rows, 4, Extend::Keep, any);
+        assert_eq!(selected(&selection, &rows), [1, 2, 3]);
+        // Entry 2 goes, the others after it move up a place, and 1 can no longer be chosen.
+        let map = |id: EntryId| match id.0 {
+            2 => None,
+            n if n > 2 => Some(EntryId(n - 1)),
+            n => Some(EntryId(n)),
+        };
+        selection.remap(map, |id| id.0 != 1);
+        let rows = &rows[..5];
+        assert_eq!(selected(&selection, rows), [2]);
+        assert_eq!(selection.cursor(), Some(EntryId(3)));
+        assert!(selection.moved());
+        // The cursor's entry went: its successor takes its place, not as the user's choice.
+        selection.remap(|id| (id.0 != 3).then_some(id), any);
+        assert_eq!(selection.cursor(), None);
+        selection.replace_cursor(EntryId(4));
+        assert_eq!(selection.cursor(), Some(EntryId(4)));
+        assert!(!selection.moved());
+        // A Shift move ranges from the anchor, which was kept.
+        selection.step(rows, Step::Up, 3, Extend::Range, any);
+        assert_eq!(selected(&selection, rows), [1, 2, 3]);
     }
 
     #[test]
