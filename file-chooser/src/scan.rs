@@ -14,10 +14,10 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, DirEntry, File, FileType, Metadata};
+use std::fs::{self, DirEntry, File, FileType, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -25,6 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use iced::futures::channel::{mpsc, oneshot};
+use rustix::fs::OFlags;
 use tracing::{debug, warn};
 
 use crate::mime::{MimeDb, MimeId};
@@ -361,13 +362,13 @@ fn hidden_flag(name: &OsStr, hidden: &HashSet<Vec<u8>>) -> EntryFlags {
 /// read it: whole lines, no comments, no patterns. A missing or unreadable file lists none.
 pub fn read_hidden_file(dir: &Path) -> HashSet<Vec<u8>> {
     let mut text = Vec::new();
-    match File::open(dir.join(HIDDEN_FILE)) {
-        Ok(file) => {
+    match open_hidden_file(&dir.join(HIDDEN_FILE)) {
+        Ok(Some(file)) => {
             if let Err(err) = file.take(HIDDEN_FILE_LIMIT).read_to_end(&mut text) {
                 debug!(dir = %dir.display(), "cannot read .hidden: {err}");
             }
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Ok(None) => {}
         Err(err) => debug!(dir = %dir.display(), "cannot read .hidden: {err}"),
     }
     let mut lines: Vec<&[u8]> = text.split(|&byte| byte == b'\n').collect();
@@ -380,6 +381,38 @@ pub fn read_hidden_file(dir: &Path) -> HashSet<Vec<u8>> {
         .filter(|line| !line.is_empty())
         .map(<[u8]>::to_vec)
         .collect()
+}
+
+/// Opens the `.hidden` file at `path` for reading if it is a file, or a link to one, as GLib
+/// follows it; `None` when there is none, or when it is anything else.
+///
+/// A folder can hold what anybody put there, from an archive or a checkout: a `.hidden` that is
+/// a FIFO would keep the read, and the folder's listing with it, waiting for a writer for ever,
+/// and a link to `/proc/self/fd/1` would read the dialog's own answer to the portal. So the
+/// file's type is looked at before it is opened, which spares a device the side effects of an
+/// open, and again once it is open, in case another file took its place meanwhile. The open
+/// does not block, so a FIFO swapped in waits for no writer; that changes nothing for the reads
+/// of a regular file.
+fn open_hidden_file(path: &Path) -> io::Result<Option<File>> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            debug!(path = %path.display(), "not a file: ignored");
+            return Ok(None);
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let flags = OFlags::NONBLOCK | OFlags::NOCTTY;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        debug!(path = %path.display(), "not a file: ignored");
+        return Ok(None);
+    }
+    Ok(Some(file))
 }
 
 /// Lists the names in `dir` on a new thread, for completing a typed location (04 §9.7): at
@@ -648,6 +681,39 @@ mod tests {
         assert!(!hidden.contains(&b"cut-off"[..]) && !hidden.contains(&b"cut"[..]));
         assert!(!hidden.contains(&b"beyond"[..]));
         assert!(read_hidden_file(&dir.path().join("missing")).is_empty());
+    }
+
+    /// A `.hidden` that is no file lists nothing, at once: a FIFO, read, would wait for a writer
+    /// for ever, and the folder with it. A link to a file is read as the file.
+    #[test]
+    fn a_hidden_file_that_is_no_file_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let fifo = path.join("fifo");
+        rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::RUSR).unwrap();
+        fs::create_dir(path.join("sub")).unwrap();
+        fs::write(path.join("list"), "secret.txt\n").unwrap();
+        let cases = [
+            ("fifo", HashSet::new()),
+            ("sub", HashSet::new()),
+            ("list", HashSet::from([b"secret.txt".to_vec()])),
+        ];
+        for (target, listed) in cases {
+            let _ = fs::remove_file(path.join(HIDDEN_FILE));
+            symlink(target, path.join(HIDDEN_FILE)).unwrap();
+            // On a thread of its own, so that a read that blocks fails the test rather than
+            // hanging it.
+            let (done, read) = std::sync::mpsc::channel();
+            let dir = path.to_owned();
+            thread::spawn(move || done.send(read_hidden_file(&dir)));
+            let hidden = read.recv_timeout(Duration::from_secs(5));
+            assert_eq!(hidden, Ok(listed), "{target}");
+        }
+        fs::remove_file(path.join(HIDDEN_FILE)).unwrap();
+        fs::rename(&fifo, path.join(HIDDEN_FILE)).unwrap();
+        let (entries, result) = listing(scan(path, &fixture_db()));
+        assert_eq!(result, Ok(()));
+        assert_eq!(entries.len(), 3);
     }
 
     #[test]
