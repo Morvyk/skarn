@@ -20,7 +20,7 @@ pub mod sender;
 pub mod session;
 mod tree;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,6 +36,7 @@ use crate::file_chooser::{self, FileChooser};
 use crate::media::api::{Capabilities, MediaCommand, MediaEvent, MediaEvents, MediaHandle};
 use crate::runtime_state::SessionRecords;
 use crate::screencast::{self, ScreenCast};
+use crate::screenshot::Screenshot;
 use crate::session_env;
 use crate::shortcuts::{self, GlobalShortcuts};
 use sender::SenderCheck;
@@ -75,6 +76,9 @@ pub struct Config {
     /// ([`screencast::start::Dismissals`]). The portal uses
     /// [`screencast::start::DISMISSAL_COOLDOWN`]; zero asks every time.
     pub dismissal_cooldown: Duration,
+    /// Where screenshots go instead of `Screenshots` in the user's pictures directory, which is
+    /// looked up for each (`None`, the portal's).
+    pub screenshot_dir: Option<PathBuf>,
 }
 
 /// What every interface of the D-Bus side shares.
@@ -92,6 +96,8 @@ pub struct PortalCore {
     restart_stale_frontend: bool,
     /// [`Config::dismissal_cooldown`].
     dismissal_cooldown: Duration,
+    /// [`Config::screenshot_dir`].
+    screenshot_dir: Option<PathBuf>,
 }
 
 impl PortalCore {
@@ -117,6 +123,7 @@ impl PortalCore {
             environment: config.environment,
             restart_stale_frontend: config.restart_stale_frontend,
             dismissal_cooldown: config.dismissal_cooldown,
+            screenshot_dir: config.screenshot_dir,
         }))
     }
 
@@ -143,6 +150,11 @@ impl PortalCore {
     /// [`Config::dismissal_cooldown`].
     pub fn dismissal_cooldown(&self) -> Duration {
         self.dismissal_cooldown
+    }
+
+    /// [`Config::screenshot_dir`].
+    pub fn screenshot_dir(&self) -> Option<&Path> {
+        self.screenshot_dir.as_deref()
     }
 
     /// The check every method runs on its caller.
@@ -291,6 +303,7 @@ async fn serve_interfaces(core: &Arc<PortalCore>) -> zbus::Result<()> {
     server.at(PORTAL_PATH, ScreenCast::new(core)).await?;
     server.at(PORTAL_PATH, GlobalShortcuts::new(core)).await?;
     server.at(PORTAL_PATH, FileChooser::new(core)).await?;
+    server.at(PORTAL_PATH, Screenshot::new(core)).await?;
     Ok(())
 }
 

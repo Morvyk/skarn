@@ -2,10 +2,10 @@
 //! whose events feed the [`Model`].
 //!
 //! Everything is bound once at startup (03 §8.1): each output with its xdg-output, the toplevel
-//! list, the capture managers, wl_shm, linux-dmabuf, the seat and Skarn's portal manager
-//! (`skarn_portal.rs`). Outputs come and go with the registry while the portal runs. The seat's
-//! pointer is what cursor sessions follow (the Metadata cursor mode): the portal takes it when
-//! the first one needs it, and never gets its events, having no surfaces. The other
+//! list, the capture managers, wl_shm, linux-dmabuf, the seat and Skarn's portal and screenshot
+//! managers (`skarn_portal.rs`). Outputs come and go with the registry while the portal runs.
+//! The seat's pointer is what cursor sessions follow (the Metadata cursor mode): the portal takes
+//! it when the first one needs it, and never gets its events, having no surfaces. The other
 //! globals belong to Skarn for its whole lifetime: one that is missing at startup shows in the
 //! capabilities, which the D-Bus side fixes before it claims its name, so a late one is bound
 //! but changes nothing that was announced.
@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
 use skarn_protocols::portal::v1::client::skarn_portal_manager_v1::SkarnPortalManagerV1;
+use skarn_protocols::portal::v1::client::skarn_screenshot_manager_v1::SkarnScreenshotManagerV1;
 use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_pointer::WlPointer;
@@ -240,6 +241,12 @@ pub(super) fn bind_global(
         wayland
             .singletons
             .insert(global, SkarnPortalManagerV1::interface().name);
+    } else if interface == SkarnScreenshotManagerV1::interface().name
+        && state.portal.bind_screenshots(registry, qh, global, version)
+    {
+        wayland
+            .singletons
+            .insert(global, SkarnScreenshotManagerV1::interface().name);
     }
 }
 

@@ -83,6 +83,7 @@ fn startup_binds_the_globals_and_reports_the_capabilities() {
             shortcuts: false,
             dialog_clients: true,
             cursor_sessions: false,
+            screenshots: false,
         }
     );
 

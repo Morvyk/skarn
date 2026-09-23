@@ -910,7 +910,11 @@ impl Casts {
                 self.end(id, ending, cx);
             }
             cx.capture.tick(cx.now);
-            let mut events = cx.capture.take_events();
+            // A screenshot's capture is not a cast's: its events stay for it.
+            let casts = &self.casts;
+            let mut events = cx
+                .capture
+                .take_events_of(|capture| casts.values().any(|cast| cast.owns(capture)));
             busy |= !events.is_empty();
             // New images of the pointer first: Skarn sends an image's hotspot right before its
             // frame, and a frame of the source handled in between would carry the old image

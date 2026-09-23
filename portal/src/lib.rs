@@ -1,8 +1,8 @@
 //! xdg-desktop-portal-skarn: the xdg-desktop-portal backend of the Skarn compositor.
 //!
 //! Skarn spawns the portal with a privileged Wayland connection in `WAYLAND_SOCKET` and restarts
-//! it when it dies. The portal serves ScreenCast, GlobalShortcuts and FileChooser on the session
-//! bus as `org.freedesktop.impl.portal.desktop.skarn`.
+//! it when it dies. The portal serves ScreenCast, Screenshot, GlobalShortcuts and FileChooser on
+//! the session bus as `org.freedesktop.impl.portal.desktop.skarn`.
 //!
 //! Two threads share the work. The D-Bus side ([`dbus`]) owns every D-Bus object on a tokio
 //! current-thread runtime; the media thread owns the Wayland connection and PipeWire. They talk
@@ -22,6 +22,7 @@ pub mod paths;
 pub mod pipewire;
 pub mod runtime_state;
 pub mod screencast;
+pub mod screenshot;
 pub mod session_env;
 pub mod shortcuts;
 

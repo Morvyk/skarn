@@ -144,6 +144,7 @@ fn serve(connection: Connection, via: &str, options: cli::ServeOptions) -> Exit 
         environment,
         restart_stale_frontend: !env_flag(session_env::NO_RESTART_ENV),
         dismissal_cooldown: screencast::start::DISMISSAL_COOLDOWN,
+        screenshot_dir: None,
     };
     let exit = runtime.block_on(async move {
         let stop = match terminated() {
