@@ -19,7 +19,9 @@ use wayland_client::{ConnectError, Connection};
 use xdg_desktop_portal_skarn::media::api::MediaEvent;
 use xdg_desktop_portal_skarn::media::{self, Ended, api};
 use xdg_desktop_portal_skarn::shortcuts::store;
-use xdg_desktop_portal_skarn::{Exit, cli, dbus, debug, dismissals, env_flag, logging, paths, session_env};
+use xdg_desktop_portal_skarn::{
+    Exit, cli, dbus, debug, dismissals, env_flag, logging, paths, permissions, session_env,
+};
 
 /// How long the exit waits for the media thread to let go of its streams and objects.
 const MEDIA_PATIENCE: Duration = Duration::from_secs(1);
@@ -210,7 +212,7 @@ fn run(command: cli::Command) -> Exit {
         // On this thread; no media thread, loop or D-Bus is involved.
         cli::Command::Debug(tool) => debug::run(connection, tool),
         // Answered in `main` without connecting.
-        cli::Command::Help | cli::Command::Version => Exit::Normal,
+        cli::Command::Help | cli::Command::Version | cli::Command::Permissions(_) => Exit::Normal,
     }
 }
 
@@ -224,6 +226,11 @@ fn main() -> ExitCode {
         Ok(cli::Command::Version) => {
             println!("xdg-desktop-portal-skarn {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
+        }
+        // The permissions tools need the session bus alone: they make no Wayland connection.
+        Ok(cli::Command::Permissions(tool)) => {
+            logging::init_tool();
+            return permissions::run(tool).into();
         }
         Ok(command) => command,
         Err(err) => {

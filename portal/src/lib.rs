@@ -20,6 +20,7 @@ pub mod file_chooser;
 pub mod logging;
 pub mod media;
 pub mod paths;
+pub mod permissions;
 pub mod pipewire;
 pub mod runtime_state;
 pub mod screencast;
