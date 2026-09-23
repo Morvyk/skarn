@@ -180,6 +180,43 @@ ones and the same size as a Wayland window asking for the same logical size. Cha
 save: the DPI follows and the X windows are reconfigured. With several outputs at different
 scales, X clients still see the first one's DPI.
 
+## Chromium-based browsers and Qt
+
+A Chromium-based browser that uses Qt (the Qt appearance in its settings, or `--ui-toolkit=qt`)
+chooses between its Qt 5 and Qt 6 shims at startup, and prefers Qt 6 only on KDE Plasma 6 or when
+started with `--qt-version=6`. Everywhere else it loads Qt 5 and, on Wayland, passes it
+`-platform wayland`, which wins over `QT_QPA_PLATFORM`, so without qt5-wayland installed Qt aborts
+the browser before its first window. `[general] chromium_prefer_qt6` (on by default) therefore adds
+`--qt-version=6` to `CHROME_EXTRA_FLAGS`, the variable Chromium reads extra switches from, for every
+program Skarn starts and, with `export_environment`, for the programs D-Bus and systemd start while
+Skarn runs. Chromium then tries Qt 6 first, and falls back to Qt 5 only when its Qt 6 shim or the Qt 6
+libraries cannot be loaded. Once Qt 6 is loaded there is no going back: without its Wayland platform
+plugin, which is the case with Qt older than 6.10 when qt6-wayland is not installed, Qt 6 aborts the
+browser the same way. Install qt6-wayland then, or set `chromium_prefer_qt6 = false`.
+
+* Only browsers that read `CHROME_EXTRA_FLAGS` are affected: Chrome, Chromium and Helium do (as
+  their source shows, and for Helium 0.17 a run); Electron applications do not. Other Qt
+  applications are built against one Qt version and are never affected.
+* Under KDE Plasma 6 the switch changes nothing, since Chromium prefers Qt 6 there anyway. That
+  matters because the exported value also reaches a Plasma session of the same user while Skarn
+  runs.
+* A `--qt-version` that Chromium acts on, 5 or 6 (`06` counts, as Chromium reads it), already in
+  the `CHROME_EXTRA_FLAGS` Skarn inherited is kept. Chromium ignores any other value, logging an
+  error (none, a blank instead of `=` as in `--qt-version 6`, `7`), so Skarn's switch goes after
+  it, and the last one wins. One on a browser's command line is overridden: Chromium reads the
+  variable after its command line.
+* Switched off (a reload is enough), children get the `CHROME_EXTRA_FLAGS` Skarn inherited again,
+  and so does the exported environment, where the variable is unset when Skarn inherited none. The
+  alternatives are installing qt5-wayland, or putting `--qt-version=6` in a browser's flags file
+  (`~/.config/helium-browser-flags.conf` for Helium's launcher).
+* Switching it by a reload only reaches what starts afterwards: services already running keep the
+  value they started with until they restart. That matters for xdg-desktop-portal in particular,
+  which starts the browser for a link opened from another application: run
+  `systemctl --user restart xdg-desktop-portal` after the reload.
+* Skarn puts back what the shared environment held when it exits. After a crash its value stays in
+  the systemd user environment until the user manager stops;
+  `systemctl --user unset-environment CHROME_EXTRA_FLAGS` removes it.
+
 ## Configuration
 
 Skarn reads `$XDG_CONFIG_HOME/skarn/config.toml` (usually `~/.config/skarn/config.toml`). The file is
@@ -197,7 +234,7 @@ The tables, briefly (see the example file for details):
 
 | Table | Keys |
 |-------|------|
-| `[general]` | `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `keyboard_layout`/`keyboard_variant`/`keyboard_model`/`keyboard_options`/`keyboard_rules` (the system's layout when unset), `xwayland` (true), `startup` (commands run once through `sh -c`) |
+| `[general]` | `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `keyboard_layout`/`keyboard_variant`/`keyboard_model`/`keyboard_options`/`keyboard_rules` (the system's layout when unset), `xwayland` (true), `chromium_prefer_qt6` (true, see [Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)), `startup` (commands run once through `sh -c`) |
 | `[outputs."DP-1"]` (or `"*"` for defaults) | `enabled`, `mode` (`"3840x2160@144"`, `"max"`), `position`, `scale` (`1.5`), `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` (`"off"`/`"on"`/`"auto"`) |
 | `[input]` | `accel_profile` (`"adaptive"`/`"flat"`), `accel_speed` (-1 to 1, 0) |
 | `[binds]` | `"Chord" = action` entries, see below |
@@ -239,7 +276,9 @@ Spawned processes are detached (own process group, stdio to `/dev/null`) and rea
 compositor once they exit, so they never become zombies; a program that cannot be started (a typo
 in a bind) is logged and nothing else happens. They inherit `WAYLAND_DISPLAY` and get
 `XDG_SESSION_TYPE=wayland` plus `XCURSOR_THEME`/`XCURSOR_SIZE` when the config sets a cursor theme or
-size; `DISPLAY` is removed because there is no X server.
+size and `CHROME_EXTRA_FLAGS` with `--qt-version=6` (see
+[Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)); `DISPLAY` is removed because there
+is no X server.
 
 ## Logging
 
@@ -291,6 +330,7 @@ buffer to prove the GPU wrote straight into the dma-buf.
 | `SKARN_DISABLE_HDR=1` | Report every output as HDR-incapable and stay in SDR regardless of the config |
 | `SKARN_VK_VALIDATION=1` | Enable the Khronos validation layer (if installed) and log its messages |
 | `XKB_DEFAULT_LAYOUT` etc. | Keyboard layout (standard xkbcommon variables) |
+| `CHROME_EXTRA_FLAGS` | Handed on to children; `[general] chromium_prefer_qt6` adds `--qt-version=6` unless it already holds a `--qt-version` of 5 or 6 |
 
 ## Layout
 

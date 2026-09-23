@@ -166,8 +166,10 @@
         (skarn, or an inherited colon-separated list that contains skarn),
         XDG_SESSION_DESKTOP=skarn and XDG_SESSION_TYPE=wayland. Later batches
         carry changes: DISPLAY once XWayland is ready (again after it
-        restarted), XCURSOR_THEME and XCURSOR_SIZE when the configuration
-        changes them.
+        restarted), XCURSOR_THEME, XCURSOR_SIZE and CHROME_EXTRA_FLAGS when
+        the configuration changes them. CHROME_EXTRA_FLAGS, which carries
+        --qt-version=6 for Chromium-based browsers, is in the first batch
+        too while [general] chromium_prefer_qt6 is on.
 
         An empty value means the variable is unset: the portal removes it
         from the systemd user manager's environment

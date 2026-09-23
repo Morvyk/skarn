@@ -279,8 +279,11 @@ fn main() -> ExitCode {
                     let binds = config::compile_binds(&cfg);
                     eprintln!("{}: OK ({} output entries, {} bindings)", path.display(), cfg.outputs.len(), binds.len());
                     eprintln!(
-                        "  general: xwayland={} portal={} export_environment={}",
-                        cfg.general.xwayland, cfg.general.portal, cfg.general.export_environment
+                        "  general: xwayland={} portal={} export_environment={} chromium_prefer_qt6={}",
+                        cfg.general.xwayland,
+                        cfg.general.portal,
+                        cfg.general.export_environment,
+                        cfg.general.chromium_prefer_qt6
                     );
                     eprintln!("  keyboard: {}", config::keyboard::settings(&cfg.general).describe());
                     eprintln!(
