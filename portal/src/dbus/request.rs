@@ -21,12 +21,13 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 use zbus::message::Header;
+use zbus::names::OwnedUniqueName;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath};
 use zbus::{fdo, interface};
 
-use super::PortalCore;
 use super::sender::SenderCheck;
 use super::tree::ObjectTree;
+use super::{PORTAL_PATH, PortalCore};
 
 /// The D-Bus name of the Request interface.
 pub const INTERFACE: &str = "org.freedesktop.impl.portal.Request";
@@ -113,6 +114,18 @@ async fn remove(objects: &ObjectTree, path: &ObjectPath<'_>) {
     if let Err(err) = objects.remove::<RequestObject>(path).await {
         tracing::debug!(handle = %path, "the request object was already gone: {err}");
     }
+}
+
+/// The unique name of the application a request `handle` names. The frontend names requests
+/// `…/request/SENDER/TOKEN` as it names sessions ([`super::session::application_of`]): SENDER
+/// is the application's unique name without the colon, with `_` for `.`.
+pub fn application_of(handle: &str) -> Option<OwnedUniqueName> {
+    let sender = handle
+        .strip_prefix(PORTAL_PATH)?
+        .strip_prefix("/request/")?
+        .split('/')
+        .next()?;
+    OwnedUniqueName::try_from(format!(":{}", sender.replace('_', "."))).ok()
 }
 
 impl PortalCore {

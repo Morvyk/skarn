@@ -77,9 +77,10 @@ pub struct Config {
     /// own copies there, first thing at startup ([`routing::ensure`]). None leaves the files
     /// alone and out of the stale-frontend check (the tests of the D-Bus side).
     pub routing: Option<routing::Setup>,
-    /// How long the calls of an application that would show its picker or shortcuts dialog are
-    /// cancelled without asking after its user dismissed that dialog, the first time; it grows
-    /// when that happens again soon ([`crate::dismissals`]). The portal uses
+    /// How long the calls of an application that would show its picker, shortcuts dialog,
+    /// screenshot picker or colour picker are cancelled without asking after its user dismissed
+    /// that dialog, the first time; it grows when that happens again soon
+    /// ([`crate::dismissals`]). The portal uses
     /// [`crate::dismissals::DISMISSAL_COOLDOWN`]; zero asks every time.
     pub dismissal_cooldown: Duration,
     /// Where screenshots go instead of `Screenshots` in the user's pictures directory, which is

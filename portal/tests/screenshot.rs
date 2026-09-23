@@ -4,8 +4,9 @@
 //! Screenshot asks for (Skarn's picker, or nothing: the screen, for a request that is not
 //! interactive and that the frontend checked), how the answers become responses, the PNG file
 //! and the URI of the results; closing the request while it waits; PickColor, from the colour
-//! picker to the colour of the pixel clicked. Then the media thread against the fake Skarn
-//! (`common/skarn.rs`): screenshot pickers and colour pickers through the screenshot manager,
+//! picker to the colour of the pixel clicked; an application that asks again right after its
+//! user dismissed a picker is not asked for a while. Then the media thread against the fake
+//! Skarn (`common/skarn.rs`): screenshot pickers and colour pickers through the screenshot manager,
 //! and stills of the screen, a monitor and a window, each one frame of one capture that goes
 //! afterwards. Last the portal binary as Skarn starts it, with the fake Skarn: a screenshot of
 //! the screen lands in the pictures directory `user-dirs.dirs` names, as a PNG of what the
@@ -74,11 +75,12 @@ fn path(path: &str) -> OwnedObjectPath {
     OwnedObjectPath::try_from(path).unwrap()
 }
 
-/// A request handle no call used before, as the frontend makes one for every call.
-fn handle() -> OwnedObjectPath {
+/// A request handle no call used before, as the frontend makes one for every call of the
+/// application on connection `sender` (`1_42` for `:1.42`).
+fn handle(sender: &str) -> OwnedObjectPath {
     static NEXT: AtomicU32 = AtomicU32::new(1);
     path(&format!(
-        "/org/freedesktop/portal/desktop/request/1_42/t{}",
+        "/org/freedesktop/portal/desktop/request/{sender}/t{}",
         NEXT.fetch_add(1, Ordering::Relaxed)
     ))
 }
@@ -95,8 +97,20 @@ fn call_task(
     method: &'static str,
     options: HashMap<&'static str, Value<'static>>,
 ) -> (OwnedObjectPath, tokio::task::JoinHandle<zbus::Result<Reply>>) {
-    let handle = handle();
-    let body = (handle.clone(), APP, "x11:2a", options);
+    call_as(client, method, APP, "1_42", options)
+}
+
+/// Calls `method` with `options` on a task of its own, as application `app_id` on connection
+/// `sender` from the window `x11:2a`; returns its request handle and the task.
+fn call_as(
+    client: &Connection,
+    method: &'static str,
+    app_id: &'static str,
+    sender: &str,
+    options: HashMap<&'static str, Value<'static>>,
+) -> (OwnedObjectPath, tokio::task::JoinHandle<zbus::Result<Reply>>) {
+    let handle = handle(sender);
+    let body = (handle.clone(), app_id, "x11:2a", options);
     let client = client.clone();
     let task = tokio::spawn(async move { call(&client, PORTAL_PATH, INTERFACE, method, &body).await });
     (handle, task)
@@ -469,6 +483,97 @@ async fn pick_color_answers_the_colour_of_the_pixel_clicked() {
         MediaCommand::CancelPickColor { id: cancelled } => assert_eq!(cancelled, id),
         command => panic!("expected CancelPickColor, got {command:?}"),
     }
+}
+
+/// Skarn's pickers are system-modal, so an application that asks again right after its user
+/// dismissed its screenshot picker is not asked for a while: its Screenshots that would show the
+/// picker answer 1 without one. A screenshot taken without asking is still taken, another
+/// application is asked (host applications told apart by their connections), and the colour
+/// picker, which keeps dismissals of its own, is shown. After the cooldown the picker comes
+/// back, and a choice in it forgets the dismissals: the next one holds back for the first
+/// cooldown, not twice as long.
+#[tokio::test]
+async fn an_application_is_not_asked_again_right_after_a_dismissal() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cooldown = Duration::from_secs(2);
+    let config = dbus::Config {
+        capabilities: skarn_capabilities(),
+        screenshot_dir: Some(dir.path().to_owned()),
+        dismissal_cooldown: cooldown,
+        ..config(None)
+    };
+    let mut portal = TestPortal::new(&bus, config).await;
+    portal.start().await;
+    let interactive = || options(vec![("interactive", Value::from(true))]);
+    let dismissed = || PickOutcome::Cancelled {
+        reason: PickerCancel::Dismissed,
+    };
+    let after = |instant: Instant| tokio::time::sleep_until(tokio::time::Instant::from_std(instant));
+
+    // Dismissed, then asked for again at once: nobody is asked.
+    let (_handle, task) = screenshot(&client, interactive());
+    let (_id, _req, reply) = asked(&mut portal.media).await;
+    reply.send(dismissed()).unwrap();
+    assert_eq!(answered(task).await, (1, Results::new()));
+    let first = Instant::now();
+    let (_handle, task) = screenshot(&client, interactive());
+    assert_eq!(answered(task).await, (1, Results::new()));
+    assert!(portal.media.try_command().is_none(), "no picker");
+    // A screenshot taken without asking is not held back.
+    let (_handle, task) = screenshot(&client, options(vec![("permission_store_checked", Value::from(true))]));
+    let (_id, source, _cursor, reply) = still_asked(&mut portal.media).await;
+    assert_eq!(source, ScreenshotSource::Screen);
+    reply.send(Ok(frame())).unwrap();
+    assert_eq!(answered(task).await.0, 0);
+
+    // Another application is asked, and host applications count by their connections.
+    for (app_id, sender) in [("org.example.Other", "1_42"), ("", "1_43"), ("", "1_44")] {
+        let (_handle, task) = call_as(&client, "Screenshot", app_id, sender, interactive());
+        let (_id, req, reply) = asked(&mut portal.media).await;
+        assert_eq!(req.app_id, app_id);
+        reply.send(dismissed()).unwrap();
+        assert_eq!(answered(task).await, (1, Results::new()), "{app_id:?} on {sender}");
+    }
+    let (_handle, task) = call_as(&client, "Screenshot", "", "1_43", interactive());
+    assert_eq!(answered(task).await, (1, Results::new()));
+    assert!(portal.media.try_command().is_none(), "none for the host application");
+
+    // The colour picker is not held back by the other's dismissals, but by its own.
+    let (_handle, task) = pick_color(&client);
+    let (_id, _parent, reply) = color_asked(&mut portal.media).await;
+    reply.send(ColorPick::Cancelled).unwrap();
+    assert_eq!(answered(task).await, (1, Results::new()));
+    let (_handle, task) = pick_color(&client);
+    assert_eq!(answered(task).await, (1, Results::new()));
+    assert!(portal.media.try_command().is_none(), "no colour picker");
+
+    // The cooldown over, the picker comes back (while the colour picker is still held back);
+    // the user chooses, which forgets the dismissal.
+    after(first + cooldown).await;
+    let (_handle, task) = screenshot(&client, interactive());
+    let (_id, _req, reply) = asked(&mut portal.media).await;
+    let dp1 = SourceRef::Output { name: "DP-1".into() };
+    reply
+        .send(PickOutcome::Selected {
+            sources: vec![(dp1, None)],
+            cursor_visible: false,
+            remember: false,
+        })
+        .unwrap();
+    let (_id, _source, _cursor, reply) = still_asked(&mut portal.media).await;
+    reply.send(Ok(frame())).unwrap();
+    assert_eq!(answered(task).await.0, 0);
+    let (_handle, task) = screenshot(&client, interactive());
+    let (_id, _req, reply) = asked(&mut portal.media).await;
+    reply.send(dismissed()).unwrap();
+    assert_eq!(answered(task).await, (1, Results::new()));
+    after(Instant::now() + cooldown + Duration::from_millis(100)).await;
+    let (_handle, task) = screenshot(&client, interactive());
+    let (_id, _req, reply) = asked(&mut portal.media).await;
+    reply.send(dismissed()).unwrap();
+    assert_eq!(answered(task).await, (1, Results::new()));
 }
 
 /*

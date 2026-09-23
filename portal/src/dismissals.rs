@@ -1,21 +1,23 @@
 //! The applications whose user dismissed one of their consent dialogs lately, which are not
 //! asked again for a while.
 //!
-//! Skarn's screencast picker and shortcuts dialog are system-modal, and Skarn shows the next
-//! dialog as soon as one ends: an application that answers every dismissal by asking again
-//! (another ScreenCast Start, another BindShortcuts or ConfigureShortcuts) would leave the user
-//! nothing but VT switching and the exit binding. So once the user dismissed a dialog of an
-//! application, its calls that would show that kind of dialog again are cancelled (response 1)
-//! without asking for a while: [`DISMISSAL_COOLDOWN`] at first, twice that for each dismissal
-//! that follows soon, up to [`MAX_DISMISSAL_COOLDOWN`], time enough to close the application.
-//! An answer through the dialog (a share, Allow, Save) forgets the application's dismissals.
-//! Each interface keeps its own [`Dismissals`]: dismissing a picker holds back pickers only.
+//! Skarn's screencast picker, shortcuts dialog, screenshot picker and colour picker are
+//! system-modal, and Skarn shows the next dialog as soon as one ends: an application that
+//! answers every dismissal by asking again (another ScreenCast Start, another BindShortcuts or
+//! ConfigureShortcuts, another Screenshot or PickColor) would leave the user nothing but VT
+//! switching and the exit binding. So once the user dismissed a dialog of an application, its
+//! calls that would show that kind of dialog again are cancelled (response 1) without asking for
+//! a while: [`DISMISSAL_COOLDOWN`] at first, twice that for each dismissal that follows soon, up
+//! to [`MAX_DISMISSAL_COOLDOWN`], time enough to close the application. An answer through the
+//! dialog (a share, Allow, Save, a screenshot or a pixel chosen) forgets the application's
+//! dismissals. Each kind of dialog keeps its own [`Dismissals`]: dismissing a screencast picker
+//! holds back screencast pickers only.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::dbus::session::application_of;
+use crate::dbus::{request, session};
 
 /// How long an application's calls that would ask are cancelled without asking after its user
 /// dismissed its dialog, the first time: long enough to close the application, short enough
@@ -113,13 +115,16 @@ impl Dismissals {
 
 /// Whose dismissals count together: an application by its id, which a sandboxed one cannot
 /// change; a host application, which has none, by its connection to the bus, as the path of its
-/// `session` names it, so that dismissing one host application's dialog holds back no other.
-/// A host application could reconnect and be asked at once, but it is not confined anyway.
-pub fn requester(app_id: &str, session: &str) -> String {
+/// session or of its request (`path`) names it, so that dismissing one host application's
+/// dialog holds back no other. A host application could reconnect and be asked at once, but it
+/// is not confined anyway.
+pub fn requester(app_id: &str, path: &str) -> String {
     if !app_id.is_empty() {
         return app_id.to_owned();
     }
-    application_of(session).map_or_else(String::new, |name| name.to_string())
+    session::application_of(path)
+        .or_else(|| request::application_of(path))
+        .map_or_else(String::new, |name| name.to_string())
 }
 
 #[cfg(test)]
@@ -209,15 +214,20 @@ mod tests {
         assert_eq!(dismissals.lock().keys().collect::<Vec<_>>(), ["org.example.Other"]);
     }
 
-    /// Applications are told apart by their ids, host applications by their connections.
+    /// Applications are told apart by their ids, host applications by their connections, which
+    /// the paths of their sessions and requests name.
     #[test]
     fn dismissals_count_per_application() {
         let session = |sender: &str| format!("/org/freedesktop/portal/desktop/session/{sender}/t1");
+        let request = |sender: &str| format!("/org/freedesktop/portal/desktop/request/{sender}/t1");
         assert_eq!(requester(APP, &session("1_42")), APP);
         // Whatever connection a sandboxed one comes back on.
         assert_eq!(requester(APP, &session("1_43")), APP);
+        assert_eq!(requester(APP, &request("1_43")), APP);
         assert_eq!(requester("", &session("1_42")), ":1.42");
         assert_eq!(requester("", &session("1_43")), ":1.43");
+        assert_eq!(requester("", &request("1_42")), ":1.42");
+        assert_eq!(requester("", &request("1_44")), ":1.44");
         assert_eq!(requester("", "/elsewhere"), "");
     }
 }
