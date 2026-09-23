@@ -1,4 +1,5 @@
-# Builds and installs Skarn and its portal backend, xdg-desktop-portal-skarn.
+# Builds and installs Skarn, its portal backend xdg-desktop-portal-skarn, and the portal's file
+# dialog, skarn-file-chooser.
 #
 #   make                  release build of the whole workspace
 #   make install          installs under $(PREFIX), staged under $(DESTDIR) when given
@@ -6,7 +7,8 @@
 #   make uninstall, make uninstall-user, make check
 #
 # Packages use PREFIX=/usr LIBEXECDIR=/usr/lib (Arch) or LIBEXECDIR=/usr/libexec
-# (Fedora, Debian). The portal's directory is baked into both binaries at build time.
+# (Fedora, Debian). The helpers' directory is baked into Skarn and the portal at build time;
+# the portal finds the file chooser next to itself there.
 # There is no D-Bus .service file and no systemd unit: the portal needs the privileged Wayland
 # connection that only Skarn can hand it, so Skarn starts it.
 
@@ -28,9 +30,11 @@ build:
 install: build
 	install -Dm755 $(RELEASE)/skarn                    $(DESTDIR)$(BINDIR)/skarn
 	install -Dm755 $(RELEASE)/xdg-desktop-portal-skarn $(DESTDIR)$(SKARN_LIBEXECDIR)/xdg-desktop-portal-skarn
-	install -Dm644 data/skarn.portal       $(DESTDIR)$(DATADIR)/xdg-desktop-portal/portals/skarn.portal
-	install -Dm644 data/skarn-portals.conf $(DESTDIR)$(DATADIR)/xdg-desktop-portal/skarn-portals.conf
-	install -Dm644 data/skarn.desktop      $(DESTDIR)$(DATADIR)/wayland-sessions/skarn.desktop
+	install -Dm755 $(RELEASE)/skarn-file-chooser       $(DESTDIR)$(SKARN_LIBEXECDIR)/skarn-file-chooser
+	install -Dm644 data/skarn.portal               $(DESTDIR)$(DATADIR)/xdg-desktop-portal/portals/skarn.portal
+	install -Dm644 data/skarn-portals.conf         $(DESTDIR)$(DATADIR)/xdg-desktop-portal/skarn-portals.conf
+	install -Dm644 data/skarn.desktop              $(DESTDIR)$(DATADIR)/wayland-sessions/skarn.desktop
+	install -Dm644 data/skarn-file-chooser.desktop $(DESTDIR)$(DATADIR)/applications/skarn-file-chooser.desktop
 
 install-user:
 	install -Dm644 data/skarn.portal       $(USER_DATADIR)/xdg-desktop-portal/portals/skarn.portal
@@ -38,9 +42,11 @@ install-user:
 
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/skarn $(DESTDIR)$(SKARN_LIBEXECDIR)/xdg-desktop-portal-skarn \
+	      $(DESTDIR)$(SKARN_LIBEXECDIR)/skarn-file-chooser \
 	      $(DESTDIR)$(DATADIR)/xdg-desktop-portal/portals/skarn.portal \
 	      $(DESTDIR)$(DATADIR)/xdg-desktop-portal/skarn-portals.conf \
-	      $(DESTDIR)$(DATADIR)/wayland-sessions/skarn.desktop
+	      $(DESTDIR)$(DATADIR)/wayland-sessions/skarn.desktop \
+	      $(DESTDIR)$(DATADIR)/applications/skarn-file-chooser.desktop
 	-rmdir $(DESTDIR)$(SKARN_LIBEXECDIR)
 
 uninstall-user:
