@@ -25,8 +25,10 @@
 //!
 //! Share works once something is selected, and never in the first half second after the
 //! picker appeared ([`GUARD`]): a click or a key meant for the window underneath, landing on a
-//! picker that appeared in its way, must not share the screen. Ctrl+Enter shares from
-//! anywhere; Esc and Cancel cancel.
+//! picker that appeared in its way, must not share the screen. A picker that came up while the
+//! session was on another virtual terminal, or that moved to another output, waits as long
+//! again from when the user can see it. Ctrl+Enter shares from anywhere; Esc and Cancel
+//! cancel.
 //!
 //! "Show cursor" starts on unless the application asked for the cursor to be hidden. A
 //! "Remember" switch appears only when the application asked to keep the choice, in the state
@@ -451,6 +453,12 @@ impl Dialog for ScreencastPicker {
             .cloned()
             .or_else(|| self.offered().into_iter().next());
         state.focused = first.as_ref().map(tile_id);
+    }
+
+    /// Starts the guard again: Share waits as long as when the picker appeared.
+    fn reshown(&mut self, now: Duration) -> bool {
+        self.shown_at = Some(now);
+        std::mem::replace(&mut self.armed, false)
     }
 
     /// Ctrl+Enter shares, wherever the focus is.
@@ -1415,6 +1423,15 @@ mod tests {
         assert!(matches!(picker.share(ms(10_400)), Reaction::Ignored));
         assert!(picker.tick(ms(10_500)));
         assert!(shared(&picker.share(ms(10_500))).is_some());
+        // Seen again (back from another virtual terminal, on another output): it waits again,
+        // for Enter on a tile too.
+        assert!(picker.reshown(ms(20_000)), "Share is drawn disabled again");
+        assert!(!enabled(&picker));
+        assert!(matches!(picker.share(ms(20_400)), Reaction::Ignored));
+        let enter = picker.activate(tile_id(&output("DP-1")), Activation::Enter, ms(20_400));
+        assert!(matches!(enter, Reaction::Changed), "selected, not shared");
+        assert!(picker.tick(ms(20_500)));
+        assert!(shared(&picker.share(ms(20_500))).is_some());
     }
 
     #[test]

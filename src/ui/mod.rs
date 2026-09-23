@@ -279,6 +279,15 @@ pub trait Dialog {
     /// keyboard focus first.
     fn shown(&mut self, _state: &mut WidgetState, _now: Duration) {}
 
+    /// The visible dialog could not be seen, and is seen again from `now`: it came up while
+    /// the session was on another virtual terminal, or it moved to another output. A dialog
+    /// that takes no answer in the first moments after it appears (the picker's
+    /// [`GUARD`](picker::GUARD)) waits as long again, since that is when the user sees it
+    /// appear. Returns whether the model changed.
+    fn reshown(&mut self, _now: Duration) -> bool {
+        false
+    }
+
     /// A key press, before the manager's own keys: a dialog that takes keys as they are (a
     /// shortcut being assigned) answers anything but [`Reaction::Ignored`] to keep one.
     fn key(&mut self, _key: &UiKey, _state: &mut WidgetState, _now: Duration) -> Reaction {
@@ -756,14 +765,28 @@ impl Ui {
         std::mem::take(&mut self.restore).target()
     }
 
-    /// Moves the visible dialog to `host` (its output went away).
-    pub(crate) fn move_to(&mut self, host: &Output) {
+    /// Moves the visible dialog to `host` (its output went away) at `now`: it appears there
+    /// anew ([`Dialog::reshown`]).
+    pub(crate) fn move_to(&mut self, host: &Output, now: Duration) {
         if let Some(active) = &mut self.active {
             debug!(owner = ?active.entry.owner, output = host.name(), "dialog moved to another output");
             active.host = host.downgrade();
             active.layout = None;
             active.pointer = None;
+            active.entry.dialog.reshown(now);
             self.commands.push(UiCommand::RepaintAll);
+        }
+    }
+
+    /// The visible dialog is seen again from `now`, after it could not be ([`Dialog::reshown`]):
+    /// the session is back from another virtual terminal.
+    pub(crate) fn reshown(&mut self, now: Duration) {
+        if self
+            .active
+            .as_mut()
+            .is_some_and(|active| active.entry.dialog.reshown(now))
+        {
+            self.react(Reaction::Changed);
         }
     }
 
@@ -1577,7 +1600,7 @@ impl Skarn {
             .map(|active| active.entry.parent.clone());
         if let Some(parent) = lost {
             match self.ui_host(parent.as_ref()) {
-                Some(host) => self.ui.move_to(&host),
+                Some(host) => self.ui.move_to(&host, self.clock.now().into()),
                 None => self.ui.cancel_all(Cancel::Unavailable),
             }
         }

@@ -483,6 +483,12 @@ impl Dialog for ShortcutsDialog {
         state.focused = (!self.rows.is_empty()).then(|| chip_id(0));
     }
 
+    /// Starts the guard again: Allow (Save) waits as long as when the dialog appeared.
+    fn reshown(&mut self, now: Duration) -> bool {
+        self.shown_at = Some(now);
+        std::mem::replace(&mut self.armed, false)
+    }
+
     /// While a row waits, every key is its (see the module documentation); otherwise Backspace
     /// and Delete leave the row with the focus unassigned.
     fn key(&mut self, key: &UiKey, state: &mut WidgetState, _now: Duration) -> Reaction {
@@ -1326,6 +1332,16 @@ mod tests {
         assert!(!dialog.confirm_enabled());
         assert!(answered(dialog.activate(CONFIRM, click, ms(10_400))).is_none());
         assert!(answered(dialog.activate(CONFIRM, click, ms(10_500))).is_some());
+        // Seen again (back from another virtual terminal, on another output): it waits again.
+        assert!(dialog.tick(ms(10_500)));
+        assert!(dialog.reshown(ms(20_000)), "Allow is drawn disabled again");
+        assert!(!dialog.confirm_enabled());
+        assert!(answered(dialog.activate(CONFIRM, click, ms(20_400))).is_none());
+        assert!(!dialog.tick(ms(20_400)));
+        assert!(dialog.tick(ms(20_500)));
+        assert!(answered(dialog.activate(CONFIRM, click, ms(20_500))).is_some());
+        assert!(dialog.reshown(ms(30_000)));
+        assert!(!dialog.reshown(ms(30_100)), "not armed yet: nothing changes");
     }
 
     #[test]

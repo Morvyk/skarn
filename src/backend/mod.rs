@@ -382,6 +382,10 @@ fn init_udev(
                 if libinput_context.resume().is_err() {
                     error!("failed to resume libinput");
                 }
+                // A dialog that came up while another virtual terminal had the screen is seen
+                // only now: it waits before it takes an answer as though it had just appeared.
+                state.ui.reshown(state.clock.now().into());
+                state.ui_apply();
                 let nodes: Vec<DrmNode> = state.backend.devices.keys().copied().collect();
                 for node in nodes {
                     if let Some(device) = state.backend.devices.get_mut(&node) {

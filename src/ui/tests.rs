@@ -671,7 +671,7 @@ fn a_dialog_is_laid_out_again_only_when_something_changed() {
     assert_eq!(h.layouts.get(), layouts + 2);
     // So does another output.
     let other = output("TEST-2", (1280, 720), 2.0, Transform::Normal);
-    h.ui.move_to(&other);
+    h.ui.move_to(&other, ZERO);
     h.apply(ZERO);
     assert_eq!(h.ui.host().as_ref(), Some(&other));
     assert!(h.ui.active.as_mut().unwrap().ensure_layout(&reloaded));

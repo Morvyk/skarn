@@ -438,6 +438,15 @@ impl Harness {
         self.display.flush_clients().unwrap();
     }
 
+    /// Lets the time pass to `at` milliseconds and does what the session notifier does when the
+    /// session is back from another virtual terminal: the visible dialog is seen again.
+    fn resume_session(&mut self, at: u64) {
+        self.state.now = Duration::from_millis(at);
+        self.state.ui.reshown(self.state.now);
+        self.state.apply_ui();
+        self.display.flush_clients().unwrap();
+    }
+
     /// Reloads a config whose `[binds]` are `binds`, at `at` milliseconds, as
     /// `Skarn::apply_input_config` does.
     fn reload(&mut self, binds: Vec<Keybind>, at: u64) {
@@ -1301,6 +1310,54 @@ fn a_destroyed_picker_closes_or_leaves_the_queue_unanswered() {
     assert_eq!(harness.state.gone.len(), 2);
     assert!(harness.state.portal.pickers.is_empty());
     assert!(!harness.state.ui.is_modal());
+}
+
+#[test]
+fn a_picker_waits_from_when_it_is_seen() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    let second = harness.output("HDMI-A-1", None);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let qh = portal.qh.clone();
+    let show = |label: &str| {
+        let picker = manager.create_screencast_picker(&qh, label.into());
+        picker.preselect_output("DP-1".into());
+        picker.show();
+        picker
+    };
+
+    // The user is on a text console when the picker comes up, and the tick goes on.
+    harness.pause_session(0);
+    let _p = show("p");
+    portal.sync(&mut harness);
+    harness.tick(250);
+    harness.tick(60_000);
+    // Back at the desktop, the Enter meant for the terminal selects DP-1 again but shares
+    // nothing, and neither does Ctrl+Enter, until the picker has been seen for 500 ms.
+    harness.resume_session(60_000);
+    harness.key(Keysym::Return, false, 60_100);
+    harness.key(Keysym::Return, true, 60_200);
+    portal.sync(&mut harness);
+    assert!(portal.take().is_empty(), "Share waits 500 ms after the picker was seen");
+    harness.tick(60_500);
+    harness.key(Keysym::Return, true, 60_500);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), [r#"p.selected_output("DP-1")"#, "p.done(0, 0)"]);
+
+    // The output of a picker went away: seen anew on another one, it waits again.
+    let _q = show("q");
+    portal.sync(&mut harness);
+    harness.tick(70_000);
+    harness.state.ui.move_to(&second, Duration::from_millis(70_000));
+    harness.state.apply_ui();
+    harness.key(Keysym::Return, true, 70_100);
+    portal.sync(&mut harness);
+    assert!(portal.take().is_empty());
+    harness.tick(70_500);
+    harness.key(Keysym::Return, true, 70_500);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), [r#"q.selected_output("DP-1")"#, "q.done(0, 0)"]);
 }
 
 /*
