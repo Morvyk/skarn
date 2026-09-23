@@ -17,7 +17,10 @@
 //! Skarn delivers a trigger to the application through a grab, one per shortcut of an
 //! application however many of its sessions bound it ([`registry`]); pressing the trigger
 //! activates the shortcut in every session that bound it (`Activated`, then `Deactivated` on
-//! release, with the key's CLOCK_MONOTONIC time in milliseconds). BindShortcuts and
+//! release, with the key's CLOCK_MONOTONIC time in milliseconds). Skarn does not deactivate a
+//! grab the portal releases while its trigger is held down, so the portal does, at the time it
+//! lets go: the sessions of a grab whose trigger changed or was cleared, and a session that binds
+//! another list without the shortcut, hear `Deactivated` then. BindShortcuts and
 //! ConfigureShortcuts bring the grabs in line with the store (C6: changed and cleared grabs are
 //! released before new triggers are registered), wait up to a second for Skarn's answers and
 //! report what Skarn actually grabbed: a shortcut whose trigger Skarn refused (taken by another
@@ -53,6 +56,7 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, Value};
 use zbus::{fdo, interface};
 
+use crate::capture::frame::monotonic_now;
 use crate::dbus::options::{self, Options, Reply, Response, Results};
 use crate::dbus::session::SessionState;
 use crate::dbus::{PORTAL_PATH, PortalCore};
@@ -61,7 +65,7 @@ use crate::media::api::{
     Assignment, DialogMode, MediaCommand, MediaEvent, MediaGone, MediaHandle, OpId, Registration, RejectReason,
     SessionKey, ShortcutKey, ShortcutRow, ShortcutsDialogOutcome, ShortcutsDialogRequest,
 };
-use registry::{Bound, Listed, Registry};
+use registry::{Bound, Deactivation, Listed, Registry};
 use store::Store;
 
 /// The D-Bus name of the interface.
@@ -277,10 +281,11 @@ impl Shortcuts {
     /// Brings Skarn's grabs in line with the store for every bound shortcut (C6: first the
     /// grabs whose trigger changed or was cleared are released, then the new triggers
     /// registered), and waits, [`REGISTER_PATIENCE`] at most, until Skarn has answered them and
-    /// the grabs of `wait_for`.
+    /// the grabs of `wait_for`. The sessions of a grab released while its trigger is held down
+    /// hear `Deactivated`.
     async fn sync(self: &Arc<Self>, mut wait_for: Vec<ShortcutKey>) {
         let deadline = Instant::now() + REGISTER_PATIENCE;
-        let asked = {
+        let (asked, deactivations) = {
             let store = self.store();
             let mut registry = self.registry();
             let plan = registry.plan(|key| wanted(&store, key));
@@ -300,8 +305,9 @@ impl Shortcuts {
                 wait_for.push(key.clone());
                 asked.push((key, serial, answer));
             }
-            asked
+            (asked, registry.take_deactivations())
         };
+        self.deactivate(deactivations).await;
         for (key, serial, answer) in asked {
             let shortcuts = self.clone();
             tokio::spawn(async move {
@@ -565,13 +571,15 @@ impl Shortcuts {
                 description: shortcut.description.clone(),
             })
             .collect();
-        let keys = {
+        let (keys, deactivations) = {
             let mut registry = self.registry();
             for key in registry.bind(session, bound) {
                 self.release(&key);
             }
-            registry.keys(session)
+            (registry.keys(session), registry.take_deactivations())
         };
+        // Shortcuts held down that the session no longer binds: it would not hear their release.
+        self.deactivate(deactivations).await;
         self.sync(keys).await;
         self.notify(before, Some(session)).await;
         let Some(listed) = self.registry().listing(session) else {
@@ -684,9 +692,12 @@ impl Shortcuts {
             MediaEvent::ShortcutDeactivated { key, time_ms } => self.activation(&key, false, time_ms, None).await,
             MediaEvent::ShortcutRejected { key, reason } => {
                 let before = self.registry().listings_of(&key);
-                let taken_back = {
+                let (taken_back, deactivations) = {
                     let mut store = self.store();
-                    let taken_back = self.registry().rejected(&key, reason);
+                    let (taken_back, deactivations) = {
+                        let mut registry = self.registry();
+                        (registry.rejected(&key, reason), registry.take_deactivations())
+                    };
                     if let Some(trigger) = &taken_back {
                         // The trigger stays assigned, inactive.
                         store.update(|stored| {
@@ -702,8 +713,9 @@ impl Shortcuts {
                             }
                         });
                     }
-                    taken_back.is_some()
+                    (taken_back.is_some(), deactivations)
                 };
+                self.deactivate(deactivations).await;
                 if taken_back {
                     tracing::info!(
                         app_id = &*key.app_id,
@@ -720,7 +732,7 @@ impl Shortcuts {
 
     /// Emits `Activated` (or `Deactivated`) of `key` to every session that bound it.
     async fn activation(&self, key: &ShortcutKey, activated: bool, time_ms: u64, activation_token: Option<String>) {
-        let sessions = self.registry().targets(key);
+        let sessions = self.registry().activation(key, activated);
         if sessions.is_empty() {
             tracing::debug!(
                 app_id = &*key.app_id,
@@ -729,6 +741,35 @@ impl Shortcuts {
             );
             return;
         }
+        let token = activation_token.as_deref();
+        self.emit_activation(&sessions, &key.shortcut_id, activated, time_ms, token)
+            .await;
+    }
+
+    /// Emits `Deactivated` of each of `deactivations` as of now: the grab of a shortcut held
+    /// down went, and Skarn tells nothing of it, or the session no longer binds the shortcut
+    /// ([`registry`]). Called without the locks, once the registry changed.
+    async fn deactivate(&self, deactivations: Vec<Deactivation>) {
+        if deactivations.is_empty() {
+            return;
+        }
+        // CLOCK_MONOTONIC in milliseconds, as Skarn gives the time of a key.
+        let time_ms = u64::try_from(monotonic_now().as_millis()).unwrap_or(u64::MAX);
+        for Deactivation { session, id } in deactivations {
+            tracing::debug!(%session, id = &*id, "the shortcut held down no longer reaches the session");
+            self.emit_activation(&[session], &id, false, time_ms, None).await;
+        }
+    }
+
+    /// Emits `Activated` (or `Deactivated`) of shortcut `id` at `time_ms` to `sessions`.
+    async fn emit_activation(
+        &self,
+        sessions: &[SessionKey],
+        id: &str,
+        activated: bool,
+        time_ms: u64,
+        activation_token: Option<&str>,
+    ) {
         let Some(core) = self.core.upgrade() else {
             return;
         };
@@ -740,14 +781,13 @@ impl Shortcuts {
             }
         };
         let mut options: HashMap<&str, Value<'_>> = HashMap::new();
-        if let Some(token) = &activation_token {
-            options.insert("activation_token", Value::from(token.as_str()));
+        if let Some(token) = activation_token {
+            options.insert("activation_token", Value::from(token));
         }
         for session in sessions {
-            let Ok(path) = ObjectPath::try_from(&*session) else {
+            let Ok(path) = ObjectPath::try_from(&**session) else {
                 continue;
             };
-            let id = &*key.shortcut_id;
             let emitted = if activated {
                 GlobalShortcuts::activated(&emitter, path, id, time_ms, &options).await
             } else {

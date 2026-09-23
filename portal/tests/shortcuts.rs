@@ -14,7 +14,8 @@
 //! C6) and telling every session; an answer later than a second; and an edit of the store by
 //! hand. Then the D-Bus side against the fake media thread, with a store of the test's own: an
 //! application that asks again right after its user dismissed the dialog is not asked for a
-//! while. Last, ignored by default since it needs the installed xdg-desktop-portal, the example
+//! while, and a shortcut held down when its grab goes is deactivated by the portal. Last,
+//! ignored by default since it needs the installed xdg-desktop-portal, the example
 //! client through the real frontend, routed by the data files of `data/`.
 //!
 //! Nothing reaches the desktop's session bus, compositor or configuration.
@@ -1236,6 +1237,144 @@ async fn an_application_is_not_asked_again_right_after_a_dismissal() {
     // What is known binds without a dialog, whatever the cooldown.
     let reply = bind(&client, &session("b3"), &ASKED[..1]).await;
     assert_eq!(listed(&reply), [shortcut("record", "Start recording", "Super+Shift+R")]);
+}
+
+/// The next command must release the grab of `id`.
+async fn grab_released(media: &mut FakeMedia, id: &str) {
+    match media.command().await {
+        MediaCommand::UnregisterShortcut { key: released } => assert_eq!(released, key(id)),
+        command => panic!("expected the release of {id}, got {command:?}"),
+    }
+}
+
+/// CLOCK_MONOTONIC in milliseconds, the clock of the activations' times.
+fn monotonic_ms() -> u64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000
+}
+
+/// Skarn reports a press (`down`) or a release of `id`.
+fn press(media: &FakeMedia, id: &str, down: bool) {
+    let key = key(id);
+    media.emit(match down {
+        true => MediaEvent::ShortcutActivated {
+            key,
+            time_ms: 5_000,
+            activation_token: None,
+        },
+        false => MediaEvent::ShortcutDeactivated { key, time_ms: 6_000 },
+    });
+}
+
+/// The sessions (with the times) of the next `count` activations on `stream`, which must be of
+/// `id`, sorted.
+async fn activations(stream: &mut MessageStream, id: &str, count: usize) -> Vec<(String, u64)> {
+    let mut sessions = Vec::new();
+    for _ in 0..count {
+        let (session, activated, time, _) = next_activation(stream).await;
+        assert_eq!(activated, id);
+        sessions.push((session, time));
+    }
+    sessions.sort();
+    sessions
+}
+
+/// Skarn tells nothing of a grab the portal releases while its trigger is held down, so the
+/// portal does: when an edit of the store changes the trigger of a shortcut held down, every
+/// session that bound it hears `Deactivated` as the grab goes, at that moment; a session that
+/// binds another list without a shortcut held down hears it for that shortcut, the others not.
+/// A session that closes hears nothing, and Skarn's own deactivation of a grab that went reaches
+/// nobody a second time.
+#[tokio::test]
+async fn a_shortcut_held_down_is_deactivated_when_its_grab_goes() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let dirs = Dirs::new();
+    // The user assigned both shortcuts before; the store is edited by hand later.
+    let assign = |record: &str| {
+        let entry = |description: &str, trigger: &str| store::Entry {
+            description: description.into(),
+            trigger: trigger.into(),
+            trigger_description: String::new(),
+        };
+        let app = store::AppShortcuts::from([
+            ("record".into(), entry("Start recording", record)),
+            ("talk".into(), entry("Push to talk", "Ctrl+Alt+t")),
+        ]);
+        let file = dirs.shortcuts_file();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let temporary = file.with_extension("edit");
+        std::fs::write(&temporary, store::render(&Assignments::from([(APP.into(), app)]))).unwrap();
+        std::fs::rename(&temporary, &file).unwrap();
+    };
+    assign("Super+Shift+r");
+    let mut portal = shortcuts_portal(&bus, &dirs, Duration::ZERO).await;
+    let mut activated = signals(&client, "Activated").await;
+    let mut deactivated = signals(&client, "Deactivated").await;
+    create_session_of(&client, SESSION, APP).await;
+    create_session_of(&client, OTHER_SESSION, APP).await;
+    let asked = [("record", "Start recording", None), ("talk", "Push to talk", None)];
+    let (_handle, task) = bind_task(&client, SESSION, &asked);
+    grab_registered(&mut portal.media).await;
+    grab_registered(&mut portal.media).await;
+    assert_eq!(within("BindShortcuts", task).await.unwrap().0, 0);
+    assert_eq!(bind(&client, OTHER_SESSION, &asked[..1]).await.0, 0, "one grab");
+
+    // Record is held down when an edit changes its trigger: its grab goes, and both sessions
+    // hear that it is no longer, at the time it went.
+    press(&portal.media, "record", true);
+    activations(&mut activated, "record", 2).await;
+    assign("Ctrl+Alt+x");
+    let before = monotonic_ms();
+    let listing = tokio::spawn({
+        let client = client.clone();
+        async move { list(&client, SESSION).await }
+    });
+    grab_released(&mut portal.media, "record").await;
+    grab_registered(&mut portal.media).await;
+    assert_eq!(within("ListShortcuts", listing).await.unwrap().0, 0);
+    let after = monotonic_ms();
+    let told = activations(&mut deactivated, "record", 2).await;
+    let sessions: Vec<&str> = told.iter().map(|(session, _)| session.as_str()).collect();
+    assert_eq!(sessions, [SESSION, OTHER_SESSION]);
+    for (_, time) in &told {
+        assert!((before..=after).contains(time), "{time} not within {before}..={after}");
+    }
+    // Skarn's release of the old grab, on its way meanwhile: told already.
+    press(&portal.media, "record", false);
+    quiet(&mut deactivated).await;
+
+    // Talk is held down when the only session holding it binds a list without it: that session
+    // hears that it is no longer, and the grab goes.
+    press(&portal.media, "talk", true);
+    assert_eq!(activations(&mut activated, "talk", 1).await[0].0, SESSION);
+    assert_eq!(bind(&client, SESSION, &asked[..1]).await.0, 0);
+    grab_released(&mut portal.media, "talk").await;
+    assert_eq!(activations(&mut deactivated, "talk", 1).await[0].0, SESSION);
+    press(&portal.media, "talk", false);
+    quiet(&mut deactivated).await;
+
+    // A session that closes while record is held down hears nothing; the other hears the
+    // release. Closed while held, the last session takes whether it was down along: a new
+    // session of the shortcut hears no release it did not press.
+    press(&portal.media, "record", true);
+    activations(&mut activated, "record", 2).await;
+    close(&client, OTHER_SESSION, session::INTERFACE).await.unwrap();
+    press(&portal.media, "record", false);
+    assert_eq!(activations(&mut deactivated, "record", 1).await[0].0, SESSION);
+    quiet(&mut deactivated).await;
+    press(&portal.media, "record", true);
+    activations(&mut activated, "record", 1).await;
+    close(&client, SESSION, session::INTERFACE).await.unwrap();
+    grab_released(&mut portal.media, "record").await;
+    quiet(&mut deactivated).await;
+    let third = "/org/freedesktop/portal/desktop/session/1_42/s3";
+    create_session_of(&client, third, APP).await;
+    let (_handle, task) = bind_task(&client, third, &asked[..1]);
+    grab_registered(&mut portal.media).await;
+    assert_eq!(within("BindShortcuts", task).await.unwrap().0, 0);
+    press(&portal.media, "record", false);
+    quiet(&mut deactivated).await;
 }
 
 /*
