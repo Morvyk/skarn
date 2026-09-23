@@ -304,7 +304,7 @@ mod tests {
         assert_eq!(constraints.shm_format(OPAQUE_FIRST), Some(Format::Xrgb8888));
         assert_eq!(constraints.shm_format(ALPHA_FIRST), Some(Format::Argb8888));
         assert_eq!(constraints.dmabuf_modifiers(XR24), [0, BLOCK_LINEAR]);
-        assert_eq!(constraints.dmabuf_modifiers(u32::from_le_bytes(*b"XB24")), []);
+        assert_eq!(constraints.dmabuf_modifiers(u32::from_le_bytes(*b"XB24")), [0_u64; 0]);
         assert!(constraints.offers_dmabuf(RENDER_NODE, XR24, BLOCK_LINEAR));
         assert!(
             !constraints.offers_dmabuf(RENDER_NODE, AR24, BLOCK_LINEAR),

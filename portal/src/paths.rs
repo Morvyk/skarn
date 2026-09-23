@@ -16,13 +16,9 @@ pub const LIBEXECDIR: &str = match option_env!("SKARN_LIBEXECDIR") {
 };
 
 /// The file chooser's executable name, next to the portal and in [`LIBEXECDIR`].
-// Looked up by the FileChooser backend, which does not exist yet.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const FILE_CHOOSER: &str = "skarn-file-chooser";
 
 /// The variable overriding where the file chooser is (an absolute path; for development).
-// Read by the FileChooser backend, which does not exist yet.
-#[allow(dead_code)]
 pub const FILE_CHOOSER_ENV: &str = "SKARN_FILE_CHOOSER";
 
 /// An XDG base directory: `value` (`$XDG_…_HOME`) when it is absolute, else `$HOME/fallback`.
@@ -74,7 +70,6 @@ fn runtime_dir_in(xdg_runtime_dir: Option<OsString>) -> Option<PathBuf> {
 /// portal's own directory) and `libexecdir`. `PATH` is never searched: a program named like the
 /// helper earlier in `PATH` would get the file chooser's powers (the dialog socket, the files
 /// the user picks), and a relative override would be searched there too by `Command`.
-#[cfg_attr(not(test), allow(dead_code))]
 fn helper_candidates(
     name: &str,
     override_path: Option<&OsStr>,
@@ -89,13 +84,11 @@ fn helper_candidates(
 }
 
 /// The first of `candidates` that is an executable file.
-#[cfg_attr(not(test), allow(dead_code))]
 fn first_executable(candidates: Vec<PathBuf>) -> Option<PathBuf> {
     candidates.into_iter().find(|path| is_executable(path))
 }
 
 /// Whether `path` is a regular file (after symlinks) that someone may execute.
-#[cfg_attr(not(test), allow(dead_code))]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
@@ -105,8 +98,6 @@ fn is_executable(path: &Path) -> bool {
 /// The file chooser to spawn: `$SKARN_FILE_CHOOSER`, `skarn-file-chooser` next to this
 /// executable, or the one in [`LIBEXECDIR`], whichever is found first. `None` when there is
 /// none (the FileChooser request then fails).
-// Called by the FileChooser backend, which does not exist yet.
-#[allow(dead_code)]
 pub fn file_chooser() -> Option<PathBuf> {
     let exe_dir = std::env::current_exe()
         .ok()

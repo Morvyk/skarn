@@ -33,6 +33,12 @@
 //! [`Skarn::answer_waiting_grabs`]). Dialogs are answered as [`Skarn::dialog_answer`] says; the
 //! requests that described them are logged.
 //!
+//! Dialog clients are taken as Skarn takes them: the socket must be a connected unix socket
+//! (else `invalid_socket`), and becomes a client of the display. With the `dialog_clients`
+//! capability the parent is the window [`Skarn::dialog_parents`] names, and the test closes it
+//! ([`Skarn::close_dialog_parents`]); without, the answer is `parent(0, "")`, as Skarn's before
+//! it parents dialogs.
+//!
 //! Buffers are shm buffers or dma-bufs imported through `zwp_linux_buffer_params_v1.create`,
 //! which the fake answers with `created`, or with `failed` while [`Skarn::fail_imports`] is set.
 //! The tests' dma-bufs are memfds from a stand-in GPU (`gpu.rs`), which the fake writes like shm
@@ -51,7 +57,10 @@ use std::time::{Duration, Instant};
 use calloop::channel::{self, Sender};
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, Mode, PostAction};
-use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::{self, Capability, SkarnPortalManagerV1};
+use skarn_protocols::portal::v1::server::skarn_portal_dialog_v1::{self, SkarnPortalDialogV1};
+use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::{
+    self, Capability, DialogFlags, SkarnPortalManagerV1,
+};
 use skarn_protocols::portal::v1::server::skarn_screencast_picker_v1::{self, CancelReason, SkarnScreencastPickerV1};
 use skarn_protocols::portal::v1::server::skarn_shortcut_v1::{self, RejectReason, SkarnShortcutV1};
 use skarn_protocols::portal::v1::server::skarn_shortcuts_dialog_v1::{self, RowFlags, SkarnShortcutsDialogV1};
@@ -220,6 +229,12 @@ pub struct Skarn {
     pub dialog_answer: DialogAnswer,
     /// The shortcuts dialogs shown and not answered ([`DialogAnswer::Wait`]).
     dialogs: Vec<SkarnShortcutsDialogV1>,
+    /// With the `dialog_clients` capability: the parent windows there are, each with its
+    /// application id; any other `parent_window` names none.
+    pub dialog_parents: HashMap<String, String>,
+    /// The dialog clients' objects the portal has not destroyed, with the parent each was
+    /// given.
+    dialog_clients: Vec<(SkarnPortalDialogV1, String)>,
     log: Log,
 }
 
@@ -319,6 +334,15 @@ impl Skarn {
         handle.done();
         self.handles.push((window.identifier.clone(), handle));
     }
+
+    /// Closes the parent window `parent_window`: every dialog client given it hears
+    /// `parent_closed`, as Skarn sends it once.
+    pub fn close_dialog_parent(&mut self, parent_window: &str) {
+        self.dialog_parents.remove(parent_window);
+        for (dialog, _) in self.dialog_clients.iter().filter(|(_, parent)| parent == parent_window) {
+            dialog.parent_closed();
+        }
+    }
 }
 
 /// Logs the portal's disconnection.
@@ -327,6 +351,15 @@ struct ClientLog(Log);
 impl ClientData for ClientLog {
     fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {
         self.0.lock().unwrap().push("disconnected".into());
+    }
+}
+
+/// Logs a dialog client's disconnection.
+struct DialogClientLog(Log);
+
+impl ClientData for DialogClientLog {
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {
+        self.0.lock().unwrap().push("dialog client disconnected".into());
     }
 }
 
@@ -511,6 +544,8 @@ fn serve(setup: Setup, socket: UnixStream, log: Log, actions: channel::Channel<R
             reserved: Vec::new(),
             dialog_answer: DialogAnswer::default(),
             dialogs: Vec::new(),
+            dialog_parents: HashMap::new(),
+            dialog_clients: Vec::new(),
             log,
         },
         running: true,
@@ -1556,7 +1591,7 @@ impl Dispatch<SkarnPortalManagerV1, ()> for Skarn {
         manager: &SkarnPortalManagerV1,
         request: skarn_portal_manager_v1::Request,
         _data: &(),
-        _dh: &DisplayHandle,
+        dh: &DisplayHandle,
         data_init: &mut DataInit<'_, Skarn>,
     ) {
         use skarn_portal_manager_v1::Request;
@@ -1617,6 +1652,38 @@ impl Dispatch<SkarnPortalManagerV1, ()> for Skarn {
                     "create_shortcuts_dialog {app_id} {app_name:?} {parent_window:?} {}",
                     enum_name(mode)
                 ));
+            }
+            Request::CreateDialogClient {
+                id,
+                socket,
+                parent_window,
+                flags,
+            } => {
+                let dialog = data_init.init(id, ());
+                // As Skarn: a connected unix socket, which becomes a client of the display.
+                let socket = UnixStream::from(socket);
+                if let Err(err) = socket.peer_addr() {
+                    manager.post_error(skarn_portal_manager_v1::Error::InvalidSocket, err.to_string());
+                    return;
+                }
+                let modal = match flags {
+                    WEnum::Value(flags) if flags.contains(DialogFlags::Modal) => "modal",
+                    _ => "-",
+                };
+                state.log(format!("create_dialog_client {parent_window:?} {modal}"));
+                let log = DialogClientLog(state.log.clone());
+                dh.clone().insert_client(socket, Arc::new(log)).unwrap();
+                let parent = state
+                    .setup
+                    .capabilities
+                    .contains(Capability::DialogClients)
+                    .then(|| state.dialog_parents.get(&parent_window))
+                    .flatten();
+                match parent {
+                    Some(app_id) => dialog.parent(1, app_id.clone()),
+                    None => dialog.parent(0, String::new()),
+                }
+                state.dialog_clients.push((dialog, parent_window));
             }
             Request::Destroy => state.log("skarn_portal_manager_v1.destroy".into()),
             request => panic!("the fake Skarn does not implement {request:?}"),
@@ -2097,5 +2164,27 @@ impl Dispatch<SkarnShortcutsDialogV1, Mutex<Vec<DialogRow>>> for Skarn {
             _ => return,
         };
         state.log(format!("dialog {line}"));
+    }
+}
+
+/*
+ * Dialog clients
+ */
+
+/// Destroying a dialog client's object ends its parent relationship; the client stays.
+impl Dispatch<SkarnPortalDialogV1, ()> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        dialog: &SkarnPortalDialogV1,
+        request: skarn_portal_dialog_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        if let skarn_portal_dialog_v1::Request::Destroy = request {
+            state.dialog_clients.retain(|(known, _)| known != dialog);
+            state.log("skarn_portal_dialog_v1.destroy".into());
+        }
     }
 }

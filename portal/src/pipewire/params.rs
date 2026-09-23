@@ -566,7 +566,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .modifiers(formats::by_video(VideoFormat::RGBx).unwrap()),
-            []
+            [0_u64; 0]
         );
         let pods = offer.enum_formats();
         assert_eq!(pods.len(), 3, "one dma-buf layout and two memfd ones");
