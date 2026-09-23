@@ -421,8 +421,9 @@ async fn frontend_gone(core: &PortalCore, gone: &OwnedUniqueName) {
     }
 }
 
-/// Ends the D-Bus side: closes every session (the applications learn it from `Closed`), stops
-/// the media thread and removes the session record, which then lists nothing.
+/// Ends the D-Bus side: closes every session (the applications learn it from `Closed`) and opens
+/// none after that, stops the media thread, which takes the streams down, and removes the session
+/// record, which then lists nothing.
 async fn shutdown(core: &PortalCore) {
     core.close_all_sessions().await;
     // The media thread is gone already when it ended the portal.

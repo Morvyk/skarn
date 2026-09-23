@@ -13,7 +13,10 @@
 //!
 //! The [`SessionTable`] knows nothing of the interfaces: each keeps its own [`SessionState`] in
 //! it. Every change of the table rewrites the session record ([`crate::runtime_state`]), so that
-//! the next instance can close what a crashed one left open.
+//! the next instance can close what a crashed one left open. A portal that shuts down closes
+//! every session with `Closed` and opens none after that: a CreateSession that came meanwhile
+//! fails, rather than leave a session nobody would ever close, and that the record, removed at
+//! the end, would not name either.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -58,6 +61,17 @@ pub struct SessionTable {
 struct Inner {
     entries: HashMap<SessionKey, SessionEntry>,
     records: SessionRecords,
+    /// The portal is shutting down: no session opens any more.
+    shut: bool,
+}
+
+/// Why a session was not added to the table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refused {
+    /// A session exists at its path.
+    Taken,
+    /// The portal is shutting down.
+    Shut,
 }
 
 impl Inner {
@@ -81,6 +95,7 @@ impl SessionTable {
             inner: Mutex::new(Inner {
                 entries: HashMap::new(),
                 records,
+                shut: false,
             }),
         }
     }
@@ -90,15 +105,25 @@ impl SessionTable {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Adds a session; false when `key` is taken.
-    fn insert(&self, key: SessionKey, entry: SessionEntry) -> bool {
+    /// Adds a session, unless `key` is taken or the table was shut.
+    fn insert(&self, key: SessionKey, entry: SessionEntry) -> Result<(), Refused> {
         let mut inner = self.lock();
+        if inner.shut {
+            return Err(Refused::Shut);
+        }
         if inner.entries.contains_key(&key) {
-            return false;
+            return Err(Refused::Taken);
         }
         inner.entries.insert(key, entry);
         inner.record();
-        true
+        Ok(())
+    }
+
+    /// Opens no session any more, and returns the open ones: the portal is shutting down.
+    fn shut(&self) -> Vec<SessionKey> {
+        let mut inner = self.lock();
+        inner.shut = true;
+        inner.entries.keys().cloned().collect()
     }
 
     /// Takes a session out of the table.
@@ -242,9 +267,16 @@ impl PortalCore {
         };
         // In the table before the object exists, so that the Close of a session whose object is
         // served finds it.
-        if !self.sessions().insert(key.clone(), entry) {
-            tracing::warn!(session = %key, "a session already exists at this handle");
-            return Err(fdo::Error::InvalidArgs(format!("a session already exists at {key}")));
+        match self.sessions().insert(key.clone(), entry) {
+            Ok(()) => {}
+            Err(Refused::Taken) => {
+                tracing::warn!(session = %key, "a session already exists at this handle");
+                return Err(fdo::Error::InvalidArgs(format!("a session already exists at {key}")));
+            }
+            Err(Refused::Shut) => {
+                tracing::info!(session = %key, app_id, "no session opens while the portal shuts down");
+                return Err(fdo::Error::Failed("the portal is shutting down".into()));
+            }
         }
         let object = SessionObject {
             key: key.clone(),
@@ -317,9 +349,10 @@ impl PortalCore {
         tracing::info!(session = %key, app_id = entry.app_id, "session closed by {by}");
     }
 
-    /// Closes every open session, emitting `Closed` for each: the portal is shutting down.
+    /// Closes every open session, emitting `Closed` for each, and opens none after that: the
+    /// portal is shutting down.
     pub async fn close_all_sessions(&self) {
-        for key in self.sessions().keys() {
+        for key in self.sessions().shut() {
             self.close_session(&key, true).await;
         }
     }

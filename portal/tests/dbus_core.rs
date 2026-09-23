@@ -760,6 +760,41 @@ async fn skarn_leaving_closes_every_session() {
     assert!(!dirs.session_record().exists());
 }
 
+/// SIGTERM (the D-Bus side's `stop`) closes every session with `Closed`, stops what they hold,
+/// tells the media thread to shut down and removes the record; the portal exits normally. A
+/// CreateSession that comes while it shuts down, or after, is refused: nothing would close that
+/// session, and the record, gone, would not name it.
+#[tokio::test]
+async fn a_signal_closes_every_session_and_opens_none_after() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let dirs = Dirs::new();
+    let config = config(Some(dirs.session_record().parent().unwrap().into()));
+    let (mut portal, _requests) = portal_with_test_interface(&bus, config).await;
+    portal.start().await;
+    let mut signals = closed_signals(&client).await;
+    create_session(&client, "/r/1", SESSION).await.unwrap();
+    create_session(&client, "/r/2", OTHER_SESSION).await.unwrap();
+
+    portal.stop();
+    assert_eq!(portal.exit().await, Exit::Normal);
+    let mut closed = vec![next_closed(&mut signals).await, next_closed(&mut signals).await];
+    closed.sort();
+    assert_eq!(closed, [SESSION, OTHER_SESSION]);
+    for _ in 0..2 {
+        assert!(matches!(portal.media.command().await, MediaCommand::StopCasts { .. }));
+    }
+    assert!(matches!(portal.media.command().await, MediaCommand::Shutdown));
+    assert!(!dirs.session_record().exists());
+
+    let third = "/org/freedesktop/portal/desktop/session/1_42/s3";
+    let err = create_session(&client, "/r/3", third).await.unwrap_err();
+    assert_eq!(error_name(&err), "org.freedesktop.DBus.Error.Failed");
+    assert!(portal.core.sessions().is_empty());
+    assert!(!dirs.session_record().exists());
+    no_closed(&mut signals).await;
+}
+
 #[tokio::test]
 async fn a_failed_media_thread_is_fatal() {
     let bus = PrivateBus::start();
