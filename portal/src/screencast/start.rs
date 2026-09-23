@@ -516,6 +516,7 @@ mod tests {
                 make: "DEL".into(),
                 model: "DELL U2723QE".into(),
                 serial: "7XK2F83".into(),
+                unique: true,
             },
         }
     }

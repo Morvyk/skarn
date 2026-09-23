@@ -16,6 +16,7 @@
 //!     "kind"        s       "output", "window" or "workspace"
 //!     "id"          s       the stream's id, which the restored stream keeps
 //!     output:  "connector" s, "make" s, "model" s, "serial" s    (Skarn's output identity)
+//!              "unique" b    no other output had that identity then (optional)
 //!     window:  "app_id" s, "title" s, "identifier" s
 //! "issued"          t       when, in seconds since the Unix epoch (for people reading the store)
 //! ```
@@ -26,8 +27,10 @@
 //! damaged: another vendor or version, no sources or more than 16, a string over
 //! [`MAX_STRING`] bytes, an unknown kind, two sources with one id, or a key missing or of the
 //! wrong type make it unusable, and the user is asked as if there were none, as the ScreenCast
-//! documentation wants for data that cannot be restored. Nothing of the data reaches the log: it
-//! names the user's monitors and windows. Window titles longer than that are kept clipped
+//! documentation wants for data that cannot be restored. Only "unique" may be missing: data
+//! issued before it was added lacks it, and is read as not unique, which finds the monitor on
+//! its connector only (`restore_match.rs`) and else asks. Nothing of the data reaches the log:
+//! it names the user's monitors and windows. Window titles longer than that are kept clipped
 //! (`restore_match.rs` compares them clipped).
 
 use std::collections::{HashMap, HashSet};
@@ -115,15 +118,19 @@ pub fn encode(restore: &RestoreV1) -> Option<Value<'static>> {
                     make,
                     model,
                     serial,
-                } => (
-                    "output",
-                    vec![
-                        ("connector", connector),
-                        ("make", make),
-                        ("model", model),
-                        ("serial", serial),
-                    ],
-                ),
+                    unique,
+                } => {
+                    entry.insert("unique", Value::from(*unique));
+                    (
+                        "output",
+                        vec![
+                            ("connector", connector),
+                            ("make", make),
+                            ("model", model),
+                            ("serial", serial),
+                        ],
+                    )
+                }
                 PersistedSource::Window {
                     app_id,
                     title,
@@ -217,6 +224,7 @@ fn source(entry: &Fields) -> Result<RestoredSource, String> {
             make: entry.string("make")?,
             model: entry.string("model")?,
             serial: entry.string("serial")?,
+            unique: entry.optional("unique")?.unwrap_or(false),
         },
         "window" => PersistedSource::Window {
             app_id: entry.string("app_id")?,
@@ -247,8 +255,19 @@ impl Fields {
         T: TryFrom<Value<'static>> + Type,
         T::Error: Into<zvariant::Error>,
     {
-        let value = self.0.get(key).ok_or_else(|| format!("no {key:?}"))?;
-        exactly(value, &format!("{key:?}"))
+        self.optional(key)?.ok_or_else(|| format!("no {key:?}"))
+    }
+
+    /// Key `key`, which must hold a `T` if it is there.
+    fn optional<T>(&self, key: &str) -> Result<Option<T>, String>
+    where
+        T: TryFrom<Value<'static>> + Type,
+        T::Error: Into<zvariant::Error>,
+    {
+        self.0
+            .get(key)
+            .map(|value| exactly(value, &format!("{key:?}")))
+            .transpose()
     }
 
     /// Key `key`, which must hold a string of at most [`MAX_STRING`] bytes.
@@ -302,6 +321,7 @@ mod tests {
                         make: "DEL".into(),
                         model: "DELL U2723QE".into(),
                         serial: "7XK2F83".into(),
+                        unique: true,
                     },
                 },
                 RestoredSource {
@@ -332,31 +352,33 @@ mod tests {
         decode(&handed_back(Value::from((VENDOR, VERSION, Value::from(data))))?)
     }
 
+    /// The first source of [`restore`], the Dell monitor, as [`encode`] writes it but for
+    /// "unique", which data issued before it was added lacks.
+    fn dell_entry() -> HashMap<&'static str, Value<'static>> {
+        [
+            ("kind", "output"),
+            ("id", "0"),
+            ("connector", "DP-1"),
+            ("make", "DEL"),
+            ("model", "DELL U2723QE"),
+            ("serial", "7XK2F83"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key, Value::from(value.to_owned())))
+        .collect()
+    }
+
     /// The dictionary of [`restore`] as [`encode`] writes it, to take apart.
     fn dictionary() -> HashMap<&'static str, Value<'static>> {
         let restore = restore();
-        let entry = |pairs: &[(&'static str, &str)]| -> HashMap<&'static str, Value<'static>> {
-            pairs
-                .iter()
-                .map(|(key, value)| (*key, Value::from((*value).to_owned())))
-                .collect()
-        };
+        let mut dell = dell_entry();
+        dell.insert("unique", Value::from(true));
         HashMap::from([
             ("app_id", Value::from(restore.app_id)),
             ("types", Value::from(3u32)),
             ("cursor_visible", Value::from(false)),
             ("cursor_mode", Value::from(2u32)),
-            (
-                "sources",
-                Value::from(vec![entry(&[
-                    ("kind", "output"),
-                    ("id", "0"),
-                    ("connector", "DP-1"),
-                    ("make", "DEL"),
-                    ("model", "DELL U2723QE"),
-                    ("serial", "7XK2F83"),
-                ])]),
-            ),
+            ("sources", Value::from(vec![dell])),
             ("issued", Value::from(1_790_000_000u64)),
         ])
     }
@@ -381,6 +403,34 @@ mod tests {
         let mut later = dictionary();
         later.insert("frame_rate", Value::from(60u32));
         assert_eq!(version_1(later), Some(decoded));
+    }
+
+    /// Data issued before "unique" was added describes each monitor as a twin, found on its
+    /// connector only; a "unique" of another type is damage, and the data is not read.
+    #[test]
+    fn an_output_that_does_not_say_whether_it_was_unique_is_a_twin() {
+        let unique = |unique: Option<Value<'static>>| -> Option<bool> {
+            let mut dell = dell_entry();
+            dell.extend(unique.map(|unique| ("unique", unique)));
+            let mut data = dictionary();
+            data.insert("sources", Value::from(vec![dell]));
+            match version_1(data)?.sources[0].source {
+                PersistedSource::Output { unique, .. } => Some(unique),
+                ref source => panic!("an output expected: {source:?}"),
+            }
+        };
+        assert_eq!(unique(Some(Value::from(true))), Some(true));
+        assert_eq!(unique(Some(Value::from(false))), Some(false));
+        assert_eq!(unique(None), Some(false), "issued before the key");
+        assert_eq!(unique(Some(Value::from("true"))), None);
+        assert_eq!(unique(Some(Value::from(1u32))), None);
+        // A twin goes round as one.
+        let mut twin = restore();
+        let PersistedSource::Output { unique, .. } = &mut twin.sources[0].source else {
+            panic!("an output expected");
+        };
+        *unique = false;
+        assert_eq!(decode(&handed_back(encode(&twin).unwrap()).unwrap()), Some(twin));
     }
 
     #[test]

@@ -261,6 +261,7 @@ fn a_cast_streams_frames_with_their_metadata() {
             make: "DEL".into(),
             model: "DELL U2723QE".into(),
             serial: "7XK2F83".into(),
+            unique: true,
         }
     );
     assert_eq!(run.skarn.count("create_session DP-1"), 1, "the pointer is hidden");

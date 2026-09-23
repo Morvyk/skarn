@@ -222,6 +222,7 @@ fn stream(cast: u64, node: u32, name: &str, x: i32, stream_id: &str) -> StreamIn
             make: String::new(),
             model: String::new(),
             serial: String::new(),
+            unique: true,
         },
     }
 }
@@ -899,7 +900,8 @@ async fn a_stream_that_ends_before_start_answered() {
 /// The EDID identity of the Dell monitor of the tests: make, model, serial.
 const DELL: [&str; 3] = ["DEL", "DELL U2723QE", "7XK2F83"];
 
-/// The Dell monitor on `connector`, as restore data and started streams describe it.
+/// The Dell monitor on `connector`, the only one, as restore data and started streams describe
+/// it.
 fn dell_on(connector: &str) -> PersistedSource {
     let [make, model, serial] = DELL.map(String::from);
     PersistedSource::Output {
@@ -907,6 +909,7 @@ fn dell_on(connector: &str) -> PersistedSource {
         make,
         model,
         serial,
+        unique: true,
     }
 }
 
@@ -2193,6 +2196,8 @@ async fn a_remembered_choice_is_restored_without_the_picker() {
     let picker = last_picker(&skarn);
     assert!(picker.contains(&"set_persist Persistent 1".to_owned()), "{picker:?}");
     assert_eq!(u32::try_from(&chosen["persist_mode"]), Ok(2));
+    // The only Dell: found by its serial wherever it is plugged in.
+    assert_eq!(restore_of(&chosen).sources[0].source, dell_on("DP-1"));
     call_on(&client, SESSION, session::INTERFACE, "Close").await.unwrap();
 
     // The application comes back with its token. A picker would be dismissed.
