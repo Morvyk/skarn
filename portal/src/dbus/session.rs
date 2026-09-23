@@ -7,7 +7,9 @@
 //! synchronously, so the portal answers at once and tears the session down on a task of its own.
 //! A session the portal ends itself (its last stream ended, the portal shuts down) emits `Closed`
 //! first. Both paths run [`PortalCore::close_session`]: it cancels the session's pending requests
-//! and lets the interface release what the session holds ([`SessionState::close`]).
+//! and lets the interface release what the session holds ([`SessionState::close`]). The object
+//! is served and removed through the portal's object tree (`dbus::tree`), which leaves a session
+//! the frontend nested below this one in place.
 //!
 //! The [`SessionTable`] knows nothing of the interfaces: each keeps its own [`SessionState`] in
 //! it. Every change of the table rewrites the session record ([`crate::runtime_state`]), so that
@@ -233,7 +235,7 @@ impl PortalCore {
             key: key.clone(),
             core: Arc::downgrade(self),
         };
-        let served = match self.connection().object_server().at(handle, object).await {
+        let served = match self.objects.serve(handle, object).await {
             Ok(true) => Ok(()),
             Ok(false) => Err(fdo::Error::InvalidArgs(format!("an object already exists at {key}"))),
             Err(err) => Err(err.into()),
@@ -264,12 +266,8 @@ impl PortalCore {
         if emit_closed {
             send_closed(self, &key).await;
         }
-        if let Err(err) = self
-            .connection()
-            .object_server()
-            .remove::<SessionObject, _>(&*key)
-            .await
-        {
+        let path = ObjectPath::from_str_unchecked(&key);
+        if let Err(err) = self.objects.remove::<SessionObject>(&path).await {
             tracing::debug!(session = %key, "the session object was already gone: {err}");
         }
         let by = if emit_closed { "the portal" } else { "the frontend" };

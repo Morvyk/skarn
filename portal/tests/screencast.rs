@@ -128,7 +128,16 @@ fn start_above(
     session: &str,
     parent_window: &str,
 ) -> (OwnedObjectPath, tokio::task::JoinHandle<zbus::Result<Reply>>) {
-    let handle = handle();
+    start_at(client, handle(), session, parent_window)
+}
+
+/// [`start`] with the request handle `handle` and `parent_window` as the application's window.
+fn start_at(
+    client: &Connection,
+    handle: OwnedObjectPath,
+    session: &str,
+    parent_window: &str,
+) -> (OwnedObjectPath, tokio::task::JoinHandle<zbus::Result<Reply>>) {
     let body = (
         handle.clone(),
         path(session),
@@ -876,6 +885,76 @@ async fn a_stream_that_ends_before_start_answered() {
         }
     }
     no_closed(&mut signals).await;
+}
+
+/// When an application reuses a session token while the first session is open, the frontend
+/// puts the second session's path below the first's (`…/session/SENDER/TOKEN/RANDOM`). Closing
+/// the outer session leaves the inner one served: the application can still close it, which
+/// stops its streams.
+#[tokio::test]
+async fn closing_a_session_leaves_a_nested_one_alone() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let mut portal = screencast_portal(&bus).await;
+    let outer = "/org/freedesktop/portal/desktop/session/1_42/tok";
+    let inner = "/org/freedesktop/portal/desktop/session/1_42/tok/abc";
+    selected(&client, outer, Vec::new()).await;
+    selected(&client, inner, Vec::new()).await;
+    let (_handle, task) = start(&client, inner);
+    let (_id, _req, reply) = picked(&mut portal.media).await;
+    reply.send(shared(&["DP-1"], false)).unwrap();
+    let (_session, _casts, _cursor, reply) = casts_started(&mut portal.media).await;
+    reply.send(Ok(vec![stream(1, 42, "DP-1", 0, "0")])).unwrap();
+    assert_eq!(answered(task).await.0, 0);
+
+    for session in [outer, inner] {
+        call_on(&client, session, session::INTERFACE, "Close").await.unwrap();
+        match portal.media.command().await {
+            MediaCommand::StopCasts { session: stopped } => assert_eq!(&*stopped, session),
+            command => panic!("expected StopCasts, got {command:?}"),
+        }
+        session_gone(&client, session).await;
+    }
+    assert!(portal.core.sessions().is_empty());
+}
+
+/// Without `handle_token` the frontend names an application's request `…/request/SENDER/t`,
+/// and a second one while that is pending `…/t/RANDOM`. The first finishing leaves the second
+/// served: the application can still close it, which closes its picker.
+#[tokio::test]
+async fn a_finished_request_leaves_a_nested_pending_one_alone() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let mut portal = screencast_portal(&bus).await;
+    selected(&client, SESSION, Vec::new()).await;
+    selected(&client, OTHER_SESSION, Vec::new()).await;
+    let outer = path("/org/freedesktop/portal/desktop/request/1_42/t");
+    let inner = path("/org/freedesktop/portal/desktop/request/1_42/t/xyz");
+    let (_handle, first) = start_at(&client, outer.clone(), SESSION, "");
+    let (_id, _req, first_reply) = picked(&mut portal.media).await;
+    let (_handle, second) = start_at(&client, inner.clone(), OTHER_SESSION, "");
+    let (id, _req, _second_reply) = picked(&mut portal.media).await;
+
+    first_reply
+        .send(PickOutcome::Cancelled {
+            reason: PickerCancel::Dismissed,
+        })
+        .unwrap();
+    assert_eq!(answered(first).await, (1, Results::new()));
+    assert!(
+        call_on(&client, outer.as_str(), request::INTERFACE, "Close")
+            .await
+            .is_err(),
+        "the finished request stayed"
+    );
+    call_on(&client, inner.as_str(), request::INTERFACE, "Close")
+        .await
+        .unwrap();
+    assert_eq!(answered(second).await, (1, Results::new()));
+    match portal.media.command().await {
+        MediaCommand::CancelPick { id: cancelled } => assert_eq!(cancelled, id),
+        command => panic!("expected CancelPick, got {command:?}"),
+    }
 }
 
 /// Only the frontend may call ScreenCast.

@@ -5,7 +5,8 @@
 //! away. A backend without an object there answers that Close with `UnknownObject`, which the
 //! frontend hands back to the application while its own request stays exported. So every
 //! method with a `handle` exports a [`RequestObject`] there first, through
-//! [`PortalCore::export_request`], and removes it when it returns.
+//! [`PortalCore::export_request`], and removes it when it returns. Both go through the portal's
+//! object tree (`dbus::tree`), which leaves a request the frontend nested below this one in place.
 //!
 //! `Close` cancels the request: the method notices through its [`RequestGuard`], undoes what it
 //! started (a picker, a chooser process, casts) and answers `(1, {})`, which the frontend
@@ -16,13 +17,16 @@
 //! only sends `Close` later, when the application or the user acts, and the other backends share
 //! the race.
 
+use std::sync::Arc;
+
 use tokio_util::sync::CancellationToken;
 use zbus::message::Header;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath};
-use zbus::{Connection, fdo, interface};
+use zbus::{fdo, interface};
 
 use super::PortalCore;
 use super::sender::SenderCheck;
+use super::tree::ObjectTree;
 
 /// The D-Bus name of the Request interface.
 pub const INTERFACE: &str = "org.freedesktop.impl.portal.Request";
@@ -50,7 +54,7 @@ impl RequestObject {
 /// until the guard is dropped (a method that returned early), and the guard tells the method
 /// when the request was closed.
 pub struct RequestGuard {
-    conn: Connection,
+    objects: Arc<ObjectTree>,
     /// `None` once the object is removed.
     path: Option<OwnedObjectPath>,
     cancel: CancellationToken,
@@ -87,7 +91,7 @@ impl RequestGuard {
     /// Removes the Request object. Methods call this right before they return their answer.
     pub async fn finish(mut self) {
         if let Some(path) = self.path.take() {
-            remove(&self.conn, &path).await;
+            remove(&self.objects, &path).await;
         }
     }
 }
@@ -99,14 +103,14 @@ impl Drop for RequestGuard {
             return;
         };
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let conn = self.conn.clone();
-            runtime.spawn(async move { remove(&conn, &path).await });
+            let objects = self.objects.clone();
+            runtime.spawn(async move { remove(&objects, &path).await });
         }
     }
 }
 
-async fn remove(conn: &Connection, path: &ObjectPath<'_>) {
-    if let Err(err) = conn.object_server().remove::<RequestObject, _>(path).await {
+async fn remove(objects: &ObjectTree, path: &ObjectPath<'_>) {
+    if let Err(err) = objects.remove::<RequestObject>(path).await {
         tracing::debug!(handle = %path, "the request object was already gone: {err}");
     }
 }
@@ -127,13 +131,13 @@ impl PortalCore {
             cancel: cancel.clone(),
             sender: self.sender_check().clone(),
         };
-        let exported = self.connection().object_server().at(handle, object).await?;
+        let exported = self.objects.serve(handle, object).await?;
         if !exported {
             tracing::warn!(%handle, "a request already exists at this handle");
             return Err(fdo::Error::InvalidArgs(format!("a request already exists at {handle}")));
         }
         Ok(RequestGuard {
-            conn: self.connection().clone(),
+            objects: self.objects.clone(),
             path: Some(handle.to_owned().into()),
             cancel,
         })

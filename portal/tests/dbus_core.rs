@@ -201,6 +201,24 @@ fn wait_on(client: &Connection, handle: &str, session: &str) -> tokio::task::Joi
     tokio::spawn(async move { call(&client, PORTAL_PATH, TEST_INTERFACE, "Wait", &body).await })
 }
 
+/// The names of the nodes the portal serves below `path`, at any depth, as zbus introspects them;
+/// none when there is no node at `path` either.
+async fn nodes_below(client: &Connection, path: &str) -> Vec<String> {
+    let introspected: zbus::Result<String> =
+        call(client, path, "org.freedesktop.DBus.Introspectable", "Introspect", &()).await;
+    match introspected {
+        Ok(xml) => xml
+            .split("<node name=\"")
+            .skip(1)
+            .map(|node| node.split('"').next().unwrap().to_owned())
+            .collect(),
+        Err(err) => {
+            assert_eq!(error_name(&err), "org.freedesktop.DBus.Error.UnknownObject");
+            Vec::new()
+        }
+    }
+}
+
 /// The session record's paths.
 fn recorded(dirs: &Dirs) -> Vec<String> {
     std::fs::read_to_string(dirs.session_record())
@@ -570,6 +588,54 @@ async fn the_frontends_sessions_close_when_it_goes_away() {
     }
     assert!(portal.core.sessions().is_empty());
     no_closed(&mut signals).await;
+}
+
+/// Every application that calls the portal gets nodes of its own on the way to its objects
+/// (`…/request/SENDER`, `…/session/SENDER`). They go with its last object, so that the tree does
+/// not grow with every application that ever called; a node with a live object below it stays,
+/// whatever was above that object.
+#[tokio::test]
+async fn nodes_go_with_the_last_object_below_them() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let (mut portal, _requests) = portal_with_test_interface(&bus, config(None)).await;
+    portal.start().await;
+    let requests = format!("{PORTAL_PATH}/request");
+    let sessions = format!("{PORTAL_PATH}/session");
+
+    for sender in 0..20 {
+        let session = format!("{sessions}/1_{sender}/s");
+        let handle = format!("{requests}/1_{sender}/t");
+        assert_eq!(create_session(&client, &handle, &session).await.unwrap().0, 0);
+        call_on(&client, &session, session::INTERFACE, "Close").await.unwrap();
+        assert!(matches!(portal.media.command().await, MediaCommand::StopCasts { .. }));
+    }
+    let deadline = Instant::now() + PATIENCE;
+    while !(nodes_below(&client, &requests).await.is_empty() && nodes_below(&client, &sessions).await.is_empty()) {
+        assert!(
+            Instant::now() < deadline,
+            "nodes stayed: {:?} {:?}",
+            nodes_below(&client, &requests).await,
+            nodes_below(&client, &sessions).await
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Two sessions of one application, one nested below the other: each outlives the other.
+    let outer = format!("{sessions}/1_7/s");
+    let inner = format!("{outer}/nested");
+    create_session(&client, "/r/1", &outer).await.unwrap();
+    create_session(&client, "/r/2", &inner).await.unwrap();
+    portal.core.close_session(&outer, false).await;
+    assert_eq!(session_version(&client, &inner).await.unwrap(), 1);
+    assert_eq!(nodes_below(&client, &sessions).await, ["1_7", "s", "nested"]);
+    create_session(&client, "/r/3", &outer).await.unwrap();
+    portal.core.close_session(&inner, false).await;
+    assert_eq!(session_version(&client, &outer).await.unwrap(), 1);
+    portal.core.close_session(&outer, false).await;
+    assert!(nodes_below(&client, &sessions).await.is_empty());
+    assert!(nodes_below(&client, "/r").await.is_empty());
+    assert!(portal.core.sessions().is_empty());
 }
 
 /// Sessions a crashed instance recorded get `Closed` once the name is claimed, before `ready`;

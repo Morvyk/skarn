@@ -18,6 +18,7 @@ pub mod options;
 pub mod request;
 pub mod sender;
 pub mod session;
+mod tree;
 
 use std::path::PathBuf;
 use std::pin::pin;
@@ -37,6 +38,7 @@ use crate::screencast::{self, ScreenCast};
 use crate::session_env;
 use sender::SenderCheck;
 use session::SessionTable;
+use tree::ObjectTree;
 
 /// The portal's bus name, the `DBusName` of `skarn.portal`.
 pub const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.skarn";
@@ -74,6 +76,8 @@ pub struct PortalCore {
     capabilities: Capabilities,
     sessions: SessionTable,
     sender: SenderCheck,
+    /// The Request and Session objects; shared with the requests, whose guards remove theirs.
+    objects: Arc<ObjectTree>,
     /// [`Config::environment`], exported by the start.
     environment: Vec<(String, String)>,
     /// [`Config::restart_stale_frontend`].
@@ -94,6 +98,7 @@ impl PortalCore {
             tracing::warn!("XDG_RUNTIME_DIR is not set: open sessions are not recorded, and a crash leaves them open");
         }
         Ok(Arc::new(PortalCore {
+            objects: Arc::new(ObjectTree::new(conn.clone())),
             conn,
             media,
             capabilities: config.capabilities,
