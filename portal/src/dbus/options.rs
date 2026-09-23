@@ -25,6 +25,23 @@ pub const MAX_STRING: usize = 4096;
 /// The most entries an array or dictionary inside an option may hold.
 pub const MAX_ENTRIES: usize = 256;
 
+/// The longest `parent_window` argument the portal passes on, in bytes. The identifiers the
+/// frontend forwards are a few dozen bytes long (`wayland:` and an xdg-foreign handle, `x11:` and
+/// a window id in hex); a longer one is made up.
+pub const MAX_PARENT_WINDOW: usize = 1024;
+
+/// The `parent_window` argument of a method as the portal passes it on to Skarn: `value`, or ""
+/// (no parent) with a warning when it is longer than [`MAX_PARENT_WINDOW`]. The frontend forwards
+/// what the application sent unchanged, so an application chooses its length, and one too long
+/// for Skarn's protocol would end the portal's connection.
+pub fn parent_window(value: &str) -> &str {
+    if value.len() > MAX_PARENT_WINDOW {
+        tracing::warn!("ignoring a parent window of {} bytes", value.len());
+        return "";
+    }
+    value
+}
+
 /// Reads option `key` as a `T`: `None` when it is missing, and also, with a warning, when it has
 /// another type or holds a string or array over the limits. A value wrapped in a variant once
 /// more is unwrapped.
@@ -228,6 +245,18 @@ mod tests {
         let entries: HashMap<String, u32> = (0..MAX_ENTRIES as u32 + 1).map(|n| (n.to_string(), n)).collect();
         let options = vardict(vec![("dict", Value::from(entries))]);
         assert_eq!(get::<HashMap<String, u32>>(&options, "dict"), None);
+    }
+
+    #[test]
+    fn a_parent_window_too_long_to_be_one_is_dropped() {
+        assert_eq!(
+            parent_window("wayland:Rj9sWb5cQ2zhH3X1k0aB8dLmNpQrStUv"),
+            "wayland:Rj9sWb5cQ2zhH3X1k0aB8dLmNpQrStUv"
+        );
+        assert_eq!(parent_window(""), "");
+        let longest = "x".repeat(MAX_PARENT_WINDOW);
+        assert_eq!(parent_window(&longest), longest);
+        assert_eq!(parent_window(&format!("wayland:{}", "a".repeat(4072))), "");
     }
 
     #[test]

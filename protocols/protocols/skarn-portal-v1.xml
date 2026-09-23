@@ -71,9 +71,11 @@
     "Ctrl+Alt+Return"), and describes them for people with single letters in
     upper case ("Super+Shift+P").
 
-    Every string argument must be valid UTF-8 of at most 4096 bytes. A longer
+    Every string argument must be valid UTF-8 of at most 4000 bytes. A longer
     string is the invalid_string protocol error of the interface the request
-    belongs to. Errors are only posted for malformed requests; anything that
+    belongs to. A request must also fit in one 4096-byte message with all its
+    arguments; the compositor cannot read one that does not, and ends the
+    connection. Errors are only posted for malformed requests; anything that
     depends on the compositor's state (an unknown output name, a dead parent,
     a missing feature, a full queue) is answered with an event.
   </description>

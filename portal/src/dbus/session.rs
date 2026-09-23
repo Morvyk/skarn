@@ -7,7 +7,9 @@
 //! synchronously, so the portal answers at once and tears the session down on a task of its own.
 //! A session the portal ends itself (its last stream ended, the portal shuts down) emits `Closed`
 //! first. Both paths run [`PortalCore::close_session`]: it cancels the session's pending requests
-//! and lets the interface release what the session holds ([`SessionState::close`]).
+//! and lets the interface release what the session holds ([`SessionState::close`]). The object
+//! is served and removed through the portal's object tree (`dbus::tree`), which leaves a session
+//! the frontend nested below this one in place.
 //!
 //! The [`SessionTable`] knows nothing of the interfaces: each keeps its own [`SessionState`] in
 //! it. Every change of the table rewrites the session record ([`crate::runtime_state`]), so that
@@ -19,11 +21,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use tokio_util::sync::CancellationToken;
 use zbus::message::Header;
+use zbus::names::OwnedUniqueName;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::ObjectPath;
 use zbus::{fdo, interface};
 
-use super::PortalCore;
+use super::{PORTAL_PATH, PortalCore};
 use crate::media::api::SessionKey;
 use crate::runtime_state::SessionRecords;
 
@@ -194,6 +197,18 @@ impl SessionObject {
     }
 }
 
+/// The unique name of the application a session path names. The frontend names sessions
+/// `…/session/SENDER/TOKEN`, and nests `/RANDOM` below a taken one; SENDER is the application's
+/// unique name without the colon, with `_` for `.`.
+fn application_of(path: &str) -> Option<OwnedUniqueName> {
+    let sender = path
+        .strip_prefix(PORTAL_PATH)?
+        .strip_prefix("/session/")?
+        .split('/')
+        .next()?;
+    OwnedUniqueName::try_from(format!(":{}", sender.replace('_', "."))).ok()
+}
+
 /// Emits `Session.Closed` on `path`, whether or not an object is there.
 async fn send_closed(core: &PortalCore, path: &str) {
     let emitted = match SignalEmitter::new(core.connection(), path) {
@@ -210,7 +225,9 @@ impl PortalCore {
     /// the table (and the record), then serves its Session object. Returns the session's key.
     ///
     /// Fails with a D-Bus error when a session or another object already exists at `handle`:
-    /// the frontend makes a fresh handle for every session, so this is a malformed call.
+    /// the frontend makes a fresh handle for every session, so this is a malformed call. Fails
+    /// too, and closes the session again, when the application left the bus meanwhile
+    /// ([`PortalCore::departed`]).
     pub async fn create_session(
         self: &Arc<Self>,
         handle: &ObjectPath<'_>,
@@ -223,8 +240,8 @@ impl PortalCore {
             cancel: CancellationToken::new(),
             state: Box::new(state),
         };
-        // In the table before the object exists: a Close finds the session as soon as it can be
-        // called.
+        // In the table before the object exists, so that the Close of a session whose object is
+        // served finds it.
         if !self.sessions().insert(key.clone(), entry) {
             tracing::warn!(session = %key, "a session already exists at this handle");
             return Err(fdo::Error::InvalidArgs(format!("a session already exists at {key}")));
@@ -233,7 +250,7 @@ impl PortalCore {
             key: key.clone(),
             core: Arc::downgrade(self),
         };
-        let served = match self.connection().object_server().at(handle, object).await {
+        let served = match self.objects.serve(handle, object).await {
             Ok(true) => Ok(()),
             Ok(false) => Err(fdo::Error::InvalidArgs(format!("an object already exists at {key}"))),
             Err(err) => Err(err.into()),
@@ -246,8 +263,36 @@ impl PortalCore {
             }
             return Err(err);
         }
+        if let Some(app) = self.departed(&key).await {
+            tracing::info!(session = %key, app_id, "{app} left the bus while its session was created");
+            self.close_session(&key, false).await;
+            return Err(fdo::Error::Failed(format!("{app} left the bus")));
+        }
         tracing::info!(session = %key, app_id, "session created");
         Ok(key)
+    }
+
+    /// The application whose session `key` is ([`application_of`]), if it has left the bus.
+    ///
+    /// The frontend closes a session when its application leaves the bus, also while
+    /// CreateSession runs: zbus dispatches a call by its object path, so that Close, made before
+    /// the object was served, found nothing, and the frontend forgot the session. Once the object
+    /// is served, a Close finds it, so an application still on the bus now cannot leave the
+    /// session behind. None when the path names no application, or when any sender is allowed
+    /// (tests without a frontend make paths up).
+    async fn departed(&self, key: &str) -> Option<OwnedUniqueName> {
+        if self.sender_check().allows_any() {
+            return None;
+        }
+        let app = application_of(key)?;
+        let bus = fdo::DBusProxy::new(self.connection()).await.ok()?;
+        match bus.name_has_owner(app.as_ref().into()).await {
+            Ok(present) => (!present).then_some(app),
+            Err(err) => {
+                tracing::debug!(session = key, "cannot tell whether {app} is still there: {err}");
+                None
+            }
+        }
     }
 
     /// Closes the session `key`: takes it out of the table (and the record), cancels its pending
@@ -264,12 +309,8 @@ impl PortalCore {
         if emit_closed {
             send_closed(self, &key).await;
         }
-        if let Err(err) = self
-            .connection()
-            .object_server()
-            .remove::<SessionObject, _>(&*key)
-            .await
-        {
+        let path = ObjectPath::from_str_unchecked(&key);
+        if let Err(err) = self.objects.remove::<SessionObject>(&path).await {
             tracing::debug!(session = %key, "the session object was already gone: {err}");
         }
         let by = if emit_closed { "the portal" } else { "the frontend" };
@@ -295,5 +336,21 @@ impl PortalCore {
         if !stale.is_empty() {
             tracing::info!("closed {} sessions a previous instance left open", stale.len());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_path_names_its_application() {
+        let app = |path: &str| application_of(path).map(|name| name.to_string());
+        let session = format!("{PORTAL_PATH}/session");
+        assert_eq!(app(&format!("{session}/1_42/s1")).as_deref(), Some(":1.42"));
+        assert_eq!(app(&format!("{session}/1_42/tok/abc")).as_deref(), Some(":1.42"));
+        assert_eq!(app(&format!("{PORTAL_PATH}/request/1_42/t")), None);
+        assert_eq!(app("/r/1"), None);
+        assert_eq!(app(&format!("{session}/")), None);
     }
 }

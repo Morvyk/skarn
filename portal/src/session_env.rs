@@ -8,7 +8,9 @@
 //! from then on find Skarn: the xdg-desktop-portal frontend first of all, which picks its
 //! backends by `XDG_CURRENT_DESKTOP`, and xdg-desktop-portal-gtk, whose dialogs must open on
 //! Skarn's display. The first batch is applied before the portal claims its name, since a
-//! frontend activated for an application may look for the name at once.
+//! frontend activated for an application may look for the name at once; only while another
+//! process owns the name does it wait for the claim, so that a portal that gives up on the name
+//! (exit 3) leaves the other session's environment alone.
 //!
 //! A frontend that already runs keeps what it started with. It reads its routing
 //! (`skarn-portals.conf`, found through `XDG_CURRENT_DESKTOP`) once, and copies the backend's
@@ -51,6 +53,11 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long the portal waits for systemd to finish the restarts before it tells Skarn it is
 /// ready, so that the applications Skarn then starts find the new services.
 const RESTART_WAIT: Duration = Duration::from_secs(1);
+
+/// How long after unsetting variables in systemd the portal looks whether the bus's forward of
+/// the same batch set them empty again ([`unset_again`]): dbus-broker's launcher forwards within
+/// a few milliseconds.
+const UNSET_RECHECK: Duration = Duration::from_millis(200);
 
 /// The frontend's public ScreenCast interface, and the portal's own.
 const PUBLIC_SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
@@ -153,7 +160,8 @@ fn assignments<'a>(vars: &[(&'a str, &'a str)]) -> (Vec<String>, Vec<&'a str>) {
 /// Applies one `export_environment` batch to the session: to the D-Bus activation environment
 /// (`UpdateActivationEnvironment`) and to the systemd user manager (`SetEnvironment`). An empty
 /// value unsets the variable: `UnsetEnvironment` for systemd, while the D-Bus activation
-/// environment, which cannot unset, gets the empty value.
+/// environment, which cannot unset, gets the empty value. A moment later a task makes sure that
+/// the bus's own forward to systemd did not set the variable empty again ([`unset_again`]).
 ///
 /// Failures are logged and change nothing else. Without a systemd user manager, which a
 /// session need not have, only the D-Bus activation environment is updated.
@@ -175,9 +183,10 @@ pub async fn apply(conn: &Connection, batch: &[(String, String)]) {
         .collect();
     tracing::info!("exporting {}", described.join(" "));
 
-    // D-Bus first. A dbus-daemon with systemd activation forwards the update to systemd itself,
-    // as a SetEnvironment with the empty values set rather than unset, so the portal's own
-    // calls to systemd must follow it.
+    // D-Bus first. A bus with systemd activation forwards the update to systemd itself, as a
+    // SetEnvironment with the empty values set rather than unset, so the portal's own calls to
+    // systemd must follow it. dbus-daemon forwards before it answers; dbus-broker answers first
+    // and forwards afterwards, which `unset_again` makes up for.
     let activation = async {
         DBusProxy::new(conn)
             .await?
@@ -205,9 +214,64 @@ pub async fn apply(conn: &Connection, batch: &[(String, String)]) {
         }
     }
     if !unset.is_empty() {
-        if let Err(err) = timed(systemd.unset_environment(&unset)).await {
-            tracing::warn!("cannot unset variables in the systemd user manager: {err}");
+        match timed(systemd.unset_environment(&unset)).await {
+            Ok(()) => {
+                let names = unset.iter().map(|name| name.to_string()).collect();
+                tokio::spawn(unset_again(conn.clone(), names));
+            }
+            Err(err) => tracing::warn!("cannot unset variables in the systemd user manager: {err}"),
         }
+    }
+}
+
+/// Unsets `names` in systemd once more if they came back empty (`NAME=`) after the portal unset
+/// them. dbus-broker answers UpdateActivationEnvironment at once, and its launcher forwards the
+/// update to systemd afterwards, on a connection of its own: that forward, with the empty values
+/// set, can reach systemd after the portal's UnsetEnvironment, and units started later would get
+/// an empty `DISPLAY` rather than none. So the portal looks again [`UNSET_RECHECK`] later, on a
+/// task of its own, since nothing needs to wait for it. Only exact `NAME=` entries are unset
+/// again: a value set meanwhile stays.
+async fn unset_again(conn: Connection, names: Vec<String>) {
+    tokio::time::sleep(UNSET_RECHECK).await;
+    let environment = async {
+        PropertiesProxy::builder(&conn)
+            .destination("org.freedesktop.systemd1")?
+            .path("/org/freedesktop/systemd1")?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await?
+            .get(
+                InterfaceName::from_static_str_unchecked("org.freedesktop.systemd1.Manager"),
+                "Environment",
+            )
+            .await
+            .map_err(zbus::Error::from)
+    };
+    let environment = timed(environment)
+        .await
+        .and_then(|value| Vec::<String>::try_from(value).map_err(|err| err.to_string()));
+    let environment = match environment {
+        Ok(environment) => environment,
+        Err(err) => {
+            tracing::debug!("cannot read the systemd user manager's environment: {err}");
+            return;
+        }
+    };
+    let empty: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| environment.iter().any(|entry| entry.strip_prefix(name) == Some("=")))
+        .collect();
+    if empty.is_empty() {
+        return;
+    }
+    tracing::info!(
+        "the bus set {} empty in systemd after they were unset; unsetting them again",
+        empty.join(" ")
+    );
+    let unset = async { SystemdProxy::new(&conn).await?.unset_environment(&empty).await };
+    if let Err(err) = timed(unset).await {
+        tracing::warn!("cannot unset variables in the systemd user manager: {err}");
     }
 }
 

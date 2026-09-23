@@ -8,14 +8,17 @@
 //! The startup order matters to the frontend, which keeps the environment it was started with,
 //! and copies the interfaces' properties once, when it first sees the name. So Skarn's
 //! environment is exported first (a frontend activated for the name finds Skarn), and the
-//! interfaces are served before the name is claimed. Then the sessions a crashed instance left
-//! open are closed, a frontend left behind by another session is restarted, and only then does
-//! Skarn hear `ready` and start the applications that might call the portal.
+//! interfaces are served before the name is claimed. A name another process owns holds the
+//! export back until the claim succeeds: a portal that gives up on it (exit 3) leaves the other
+//! session's environment alone. Then the sessions a crashed instance left open are closed, a
+//! frontend left behind by another session is restarted, and only then does Skarn hear `ready`
+//! and start the applications that might call the portal.
 
 pub mod options;
 pub mod request;
 pub mod sender;
 pub mod session;
+mod tree;
 
 use std::path::PathBuf;
 use std::pin::pin;
@@ -26,7 +29,7 @@ use futures_util::StreamExt;
 use zbus::Connection;
 use zbus::fdo::{self, RequestNameFlags, RequestNameReply};
 use zbus::message::Header;
-use zbus::names::BusName;
+use zbus::names::{BusName, OwnedUniqueName};
 
 use crate::Exit;
 use crate::media::api::{Capabilities, MediaCommand, MediaEvent, MediaEvents, MediaHandle};
@@ -35,6 +38,7 @@ use crate::screencast::{self, ScreenCast};
 use crate::session_env;
 use sender::SenderCheck;
 use session::SessionTable;
+use tree::ObjectTree;
 
 /// The portal's bus name, the `DBusName` of `skarn.portal`.
 pub const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.skarn";
@@ -50,14 +54,16 @@ const NAME_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 /// How the D-Bus side is set up.
 #[derive(Clone, Debug, Default)]
 pub struct Config {
-    /// `--allow-any-sender`: skip the check that calls come from the frontend.
+    /// `--allow-any-sender`: skip the check that calls come from the frontend, and what relies
+    /// on a frontend: noticing that it went away, and that a session's application did.
     pub allow_any_sender: bool,
     /// What the compositor offers.
     pub capabilities: Capabilities,
     /// Where the session record lives ([`crate::paths::runtime_dir`]); none records nothing.
     pub runtime_dir: Option<PathBuf>,
     /// The first environment batch Skarn sent (an empty value unsets), exported before the name
-    /// is claimed. Later batches arrive as media events.
+    /// is claimed, or once it is when another process owned it. Later batches arrive as media
+    /// events.
     pub environment: Vec<(String, String)>,
     /// Whether a frontend or xdg-desktop-portal-gtk started for another session is restarted
     /// once the name is claimed; off with `SKARN_PORTAL_NO_XDP_RESTART=1`.
@@ -71,6 +77,8 @@ pub struct PortalCore {
     capabilities: Capabilities,
     sessions: SessionTable,
     sender: SenderCheck,
+    /// The Request and Session objects; shared with the requests, whose guards remove theirs.
+    objects: Arc<ObjectTree>,
     /// [`Config::environment`], exported by the start.
     environment: Vec<(String, String)>,
     /// [`Config::restart_stale_frontend`].
@@ -91,6 +99,7 @@ impl PortalCore {
             tracing::warn!("XDG_RUNTIME_DIR is not set: open sessions are not recorded, and a crash leaves them open");
         }
         Ok(Arc::new(PortalCore {
+            objects: Arc::new(ObjectTree::new(conn.clone())),
             conn,
             media,
             capabilities: config.capabilities,
@@ -163,6 +172,7 @@ pub async fn dbus_main(
 /// Tests call this on a core they added test objects to.
 pub async fn run(core: Arc<PortalCore>, mut events: MediaEvents, stop: impl Future<Output = ()>) -> Exit {
     let mut stop = pin!(stop);
+    let mut frontend = core.sender_check().watch_frontend();
     let started = tokio::select! {
         started = start(&core) => started,
         () = &mut stop => Err(Exit::Normal),
@@ -195,6 +205,7 @@ pub async fn run(core: Arc<PortalCore>, mut events: MediaEvents, stop: impl Futu
                         break Exit::Fatal;
                     }
                 },
+                gone = frontend.gone() => frontend_gone(&core, &gone).await,
             }
         },
     };
@@ -205,19 +216,31 @@ pub async fn run(core: Arc<PortalCore>, mut events: MediaEvents, stop: impl Futu
 /// Exports the first environment batch, serves the interfaces, claims the name, closes stale
 /// sessions, restarts a stale frontend and sends `ready`. Returns the stream that reports the
 /// loss of the name.
+///
+/// While another process owns the name, the batch waits until the claim succeeds. That owner is
+/// most likely the portal of another Skarn session of the same user: should it stay, this portal
+/// gives up (exit 3), and must not have pointed that session's activated services at this
+/// session's display first. A previous instance that is still exiting frees the name within the
+/// retries, and the batch then goes out before anything else is done.
 async fn start(core: &Arc<PortalCore>) -> Result<fdo::NameLostStream, Exit> {
-    session_env::apply(core.connection(), &core.environment).await;
+    let bus = fdo::DBusProxy::new(core.connection()).await.map_err(bus_failed)?;
+    let taken = name_taken(&bus).await;
+    if !taken {
+        session_env::apply(core.connection(), &core.environment).await;
+    }
     if let Err(err) = serve_interfaces(core).await {
         tracing::error!("cannot serve the portal interfaces: {err}");
         return Err(Exit::NoSessionBus);
     }
-    let bus = fdo::DBusProxy::new(core.connection()).await.map_err(bus_failed)?;
     let name_lost = bus
         .receive_name_lost_with_args(&[(0, BUS_NAME)])
         .await
         .map_err(bus_failed)?;
     claim_name(core.connection()).await?;
     tracing::info!("serving as {BUS_NAME}");
+    if taken {
+        session_env::apply(core.connection(), &core.environment).await;
+    }
     core.reap_stale_sessions().await;
     restart_stale_frontend(core).await;
     if core.media().send(MediaCommand::Ready).is_err() {
@@ -290,6 +313,26 @@ pub async fn claim_name(conn: &Connection) -> Result<(), Exit> {
     }
 }
 
+/// Whether another process owns [`BUS_NAME`] before the portal asks for it. A bus that cannot
+/// tell counts as free, which exports the first batch at once as usual.
+async fn name_taken(bus: &fdo::DBusProxy<'_>) -> bool {
+    match bus
+        .name_has_owner(BusName::from_static_str(BUS_NAME).expect("a valid bus name"))
+        .await
+    {
+        Ok(taken) => {
+            if taken {
+                tracing::info!("{BUS_NAME} is taken: exporting the environment only once it is ours");
+            }
+            taken
+        }
+        Err(err) => {
+            tracing::debug!("cannot tell whether {BUS_NAME} is taken: {err}");
+            false
+        }
+    }
+}
+
 /// Who owns [`BUS_NAME`], for the error when it is taken: its unique name and process.
 async fn name_owner(conn: &Connection) -> Option<String> {
     let bus = fdo::DBusProxy::new(conn).await.ok()?;
@@ -326,6 +369,23 @@ async fn handle_event(core: &PortalCore, event: MediaEvent) -> Option<Exit> {
             tracing::debug!("no handler for {event:?}");
             None
         }
+    }
+}
+
+/// Closes every session: the frontend `gone`, which opened them, went away. The applications
+/// keep the PipeWire connections it handed them, and the frontend that comes next knows none of
+/// these sessions, so nothing else would ever close them: they would stream, and their pending
+/// pickers stay up, until the portal exits. No `Closed` is emitted, as there is nobody to
+/// forward it.
+async fn frontend_gone(core: &PortalCore, gone: &OwnedUniqueName) {
+    let sessions = core.sessions().keys();
+    if sessions.is_empty() {
+        tracing::debug!("the frontend {gone} went away");
+        return;
+    }
+    tracing::info!("the frontend {gone} went away: closing its {} sessions", sessions.len());
+    for key in sessions {
+        core.close_session(&key, false).await;
     }
 }
 

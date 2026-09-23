@@ -41,7 +41,7 @@ use xdg_desktop_portal_skarn::media::api::{
     MediaHandle, OpId, PersistMode, PersistedSource, PickOutcome, PickRequest, PickerCancel, PickerTypes, SourceRef,
     SourceTypes, StreamInfo,
 };
-use xdg_desktop_portal_skarn::media::skarn_portal::{AUTOPICK_ENV, AutoPick};
+use xdg_desktop_portal_skarn::media::skarn_portal::{AUTOPICK_ENV, AutoPick, MAX_STRING};
 use xdg_desktop_portal_skarn::media::{Ended, Media};
 use xdg_desktop_portal_skarn::screencast::INTERFACE;
 use xdg_desktop_portal_skarn::screencast::restore::{self, CursorChoice, RestoreV1, RestoredSource};
@@ -123,8 +123,32 @@ async fn select_sources(
 
 /// Calls Start on a task of its own; returns its request handle and the task.
 fn start(client: &Connection, session: &str) -> (OwnedObjectPath, tokio::task::JoinHandle<zbus::Result<Reply>>) {
-    let handle = handle();
-    let body = (handle.clone(), path(session), APP, "x11:2a", options(Vec::new()));
+    start_above(client, session, "x11:2a")
+}
+
+/// [`start`] with `parent_window` as the application's window.
+fn start_above(
+    client: &Connection,
+    session: &str,
+    parent_window: &str,
+) -> (OwnedObjectPath, tokio::task::JoinHandle<zbus::Result<Reply>>) {
+    start_at(client, handle(), session, parent_window)
+}
+
+/// [`start`] with the request handle `handle` and `parent_window` as the application's window.
+fn start_at(
+    client: &Connection,
+    handle: OwnedObjectPath,
+    session: &str,
+    parent_window: &str,
+) -> (OwnedObjectPath, tokio::task::JoinHandle<zbus::Result<Reply>>) {
+    let body = (
+        handle.clone(),
+        path(session),
+        APP,
+        parent_window.to_owned(),
+        options(Vec::new()),
+    );
     let client = client.clone();
     let task = tokio::spawn(async move { call(&client, PORTAL_PATH, INTERFACE, "Start", &body).await });
     (handle, task)
@@ -1196,6 +1220,76 @@ async fn the_remember_switch_decides_on_restore_data() {
     }
 }
 
+/// When an application reuses a session token while the first session is open, the frontend
+/// puts the second session's path below the first's (`…/session/SENDER/TOKEN/RANDOM`). Closing
+/// the outer session leaves the inner one served: the application can still close it, which
+/// stops its streams.
+#[tokio::test]
+async fn closing_a_session_leaves_a_nested_one_alone() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let mut portal = screencast_portal(&bus).await;
+    let outer = "/org/freedesktop/portal/desktop/session/1_42/tok";
+    let inner = "/org/freedesktop/portal/desktop/session/1_42/tok/abc";
+    selected(&client, outer, Vec::new()).await;
+    selected(&client, inner, Vec::new()).await;
+    let (_handle, task) = start(&client, inner);
+    let (_id, _req, reply) = picked(&mut portal.media).await;
+    reply.send(shared(&["DP-1"], false)).unwrap();
+    let (_session, _casts, _cursor, reply) = casts_started(&mut portal.media).await;
+    reply.send(Ok(vec![stream(1, 42, "DP-1", 0, "0")])).unwrap();
+    assert_eq!(answered(task).await.0, 0);
+
+    for session in [outer, inner] {
+        call_on(&client, session, session::INTERFACE, "Close").await.unwrap();
+        match portal.media.command().await {
+            MediaCommand::StopCasts { session: stopped } => assert_eq!(&*stopped, session),
+            command => panic!("expected StopCasts, got {command:?}"),
+        }
+        session_gone(&client, session).await;
+    }
+    assert!(portal.core.sessions().is_empty());
+}
+
+/// Without `handle_token` the frontend names an application's request `…/request/SENDER/t`,
+/// and a second one while that is pending `…/t/RANDOM`. The first finishing leaves the second
+/// served: the application can still close it, which closes its picker.
+#[tokio::test]
+async fn a_finished_request_leaves_a_nested_pending_one_alone() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let mut portal = screencast_portal(&bus).await;
+    selected(&client, SESSION, Vec::new()).await;
+    selected(&client, OTHER_SESSION, Vec::new()).await;
+    let outer = path("/org/freedesktop/portal/desktop/request/1_42/t");
+    let inner = path("/org/freedesktop/portal/desktop/request/1_42/t/xyz");
+    let (_handle, first) = start_at(&client, outer.clone(), SESSION, "");
+    let (_id, _req, first_reply) = picked(&mut portal.media).await;
+    let (_handle, second) = start_at(&client, inner.clone(), OTHER_SESSION, "");
+    let (id, _req, _second_reply) = picked(&mut portal.media).await;
+
+    first_reply
+        .send(PickOutcome::Cancelled {
+            reason: PickerCancel::Dismissed,
+        })
+        .unwrap();
+    assert_eq!(answered(first).await, (1, Results::new()));
+    assert!(
+        call_on(&client, outer.as_str(), request::INTERFACE, "Close")
+            .await
+            .is_err(),
+        "the finished request stayed"
+    );
+    call_on(&client, inner.as_str(), request::INTERFACE, "Close")
+        .await
+        .unwrap();
+    assert_eq!(answered(second).await, (1, Results::new()));
+    match portal.media.command().await {
+        MediaCommand::CancelPick { id: cancelled } => assert_eq!(cancelled, id),
+        command => panic!("expected CancelPick, got {command:?}"),
+    }
+}
+
 /// Only the frontend may call ScreenCast.
 #[tokio::test]
 async fn only_the_frontend_may_call() {
@@ -1403,9 +1497,9 @@ fn pickers_that_end_without_a_choice() {
         .with(|skarn, _| skarn.picker_answer = PickerAnswer::Cancel(CancelReason::Unavailable));
     assert_eq!(run.ask(monitor_request()), PickOutcome::Unavailable);
     wait_count(&run.skarn, "skarn_screencast_picker_v1.destroy", 4);
-    // Unset strings are not sent, and Skarn would refuse strings over 4096 bytes.
+    // Unset strings are not sent, and Skarn would refuse strings over MAX_STRING bytes.
     let long = PickRequest {
-        parent_window: "x".repeat(4097),
+        parent_window: "x".repeat(MAX_STRING + 1),
         ..monitor_request()
     };
     assert_eq!(run.ask(long), PickOutcome::Unavailable);
@@ -1414,6 +1508,45 @@ fn pickers_that_end_without_a_choice() {
             .iter()
             .any(|request| request.starts_with("set_parent_window"))
     );
+    assert_eq!(run.skarn.count("disconnected"), 0);
+}
+
+/// Skarn reads each request into 4096 bytes and refuses strings over MAX_STRING bytes; either
+/// would end the portal's connection, and every screencast with it. So a picker leaves out what
+/// Skarn could not take: a parent window of 4090 bytes, and an app id and name that Skarn would
+/// accept each on its own but not together. The longest string Skarn accepts is sent.
+#[test]
+fn a_picker_leaves_out_what_skarn_could_not_read() {
+    let run = MediaRun::start(Setup::default(), None);
+    let long_parent = PickRequest {
+        parent_window: format!("wayland:{}", "a".repeat(4082)),
+        ..monitor_request()
+    };
+    assert_eq!(run.ask(long_parent), PickOutcome::Unavailable);
+    let long_app = PickRequest {
+        app_id: "a".repeat(2100),
+        app_name: "b".repeat(2100),
+        ..monitor_request()
+    };
+    assert_eq!(run.ask(long_app), PickOutcome::Unavailable);
+    let longest = "x".repeat(MAX_STRING);
+    let fits = PickRequest {
+        parent_window: longest.clone(),
+        ..monitor_request()
+    };
+    assert_eq!(run.ask(fits), PickOutcome::Unavailable);
+
+    let requests = run.picker_requests();
+    let sent = |prefix: &str| {
+        requests
+            .iter()
+            .filter(|request| request.starts_with(prefix))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sent("set_parent_window"), [format!("set_parent_window {longest:?}")]);
+    assert_eq!(sent("set_app").len(), 2, "the long app id and name were left out");
+    assert_eq!(sent("show").len(), 3);
     assert_eq!(run.skarn.count("disconnected"), 0);
 }
 
@@ -1723,6 +1856,42 @@ async fn without_the_switch_skarns_picker_is_asked() {
         .unwrap();
     assert_eq!(answered(task).await, (1, Results::new()));
     wait_count(&skarn, "skarn_screencast_picker_v1.destroy", 2);
+
+    terminate(&mut child).await;
+}
+
+/// Any application chooses the parent window of its Start, and the frontend passes it on as it
+/// is. One of about 4 KiB, too long to be a window identifier, is left out of the picker rather
+/// than sent to Skarn, which could not read the request and would drop the portal's connection:
+/// every screencast would end, and repeated calls would use up the portal's restarts. The
+/// portal keeps serving, and the next Start's picker gets its parent window.
+#[tokio::test]
+async fn a_start_with_an_absurd_parent_window_keeps_skarn_connected() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let dirs = Dirs::new();
+    let (skarn, mut child) = spawn_portal(&dirs, &bus, None, &[]);
+    serving(&client).await;
+
+    for (index, len) in [4080, 4090].into_iter().enumerate() {
+        let session = format!("/org/freedesktop/portal/desktop/session/1_42/long{index}");
+        selected(&client, &session, Vec::new()).await;
+        let parent_window = format!("wayland:{}", "a".repeat(len - "wayland:".len()));
+        let (_handle, task) = start_above(&client, &session, &parent_window);
+        assert_eq!(answered(task).await, (2, Results::new()), "{len} bytes");
+    }
+    selected(&client, SESSION, Vec::new()).await;
+    let (_handle, task) = start(&client, SESSION);
+    assert_eq!(answered(task).await, (2, Results::new()));
+
+    assert_eq!(skarn.count("disconnected"), 0);
+    assert_eq!(skarn.count("picker show"), 3);
+    let parents: Vec<String> = skarn
+        .requests()
+        .into_iter()
+        .filter(|request| request.starts_with("picker set_parent_window"))
+        .collect();
+    assert_eq!(parents, ["picker set_parent_window \"x11:2a\""]);
 
     terminate(&mut child).await;
 }

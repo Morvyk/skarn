@@ -52,14 +52,37 @@ use super::model::{Model, OutputIdentity};
 const VERSION: u32 = 1;
 
 /// The longest string Skarn accepts in a request (`invalid_string` beyond it, which ends the
-/// connection).
-pub const MAX_STRING: usize = 4096;
+/// connection). It leaves room in one message for the request and for the event that echoes the
+/// string back (`toplevel_info`).
+pub const MAX_STRING: usize = 4000;
+
+/// The most bytes one request may take on the wire. wayland-server reads each request into a
+/// buffer of this size, and a request that does not fit ends the connection before Skarn ever
+/// sees it: several strings of [`MAX_STRING`] bytes in one request are too many.
+const MAX_MESSAGE: usize = 4096;
 
 /// Skarn honours this many preselects of a picker and ignores the rest.
 const MAX_PRESELECTS: usize = 16;
 
 /// The development switch that shares an output without asking.
 pub const AUTOPICK_ENV: &str = "SKARN_PORTAL_AUTOPICK";
+
+/// The bytes a request whose arguments are `strings` takes on the wire: an 8-byte header, then
+/// per string its length (4 bytes) and its bytes with a closing NUL, padded to 4 bytes.
+pub fn request_len(strings: &[&str]) -> usize {
+    let strings: usize = strings
+        .iter()
+        .map(|string| 4 + (string.len() + 1).next_multiple_of(4))
+        .sum();
+    8 + strings
+}
+
+/// Whether Skarn can take a request whose arguments are `strings`: none longer than
+/// [`MAX_STRING`], and the whole request within [`MAX_MESSAGE`]. Either failure would end the
+/// connection, and with it every screencast, so such a request is never sent.
+pub fn request_fits(strings: &[&str]) -> bool {
+    strings.iter().all(|string| string.len() <= MAX_STRING) && request_len(strings) <= MAX_MESSAGE
+}
 
 /// What answers a [`query_toplevel`](MediaState::query_toplevel): the window's logical size, or
 /// `None` when Skarn knows no window of that identifier or cannot be asked.
@@ -249,7 +272,7 @@ impl SkarnPortal {
         let Some(manager) = &self.manager else {
             return Err(reply);
         };
-        if identifier.len() > MAX_STRING {
+        if !request_fits(&[identifier]) {
             return Err(reply);
         }
         manager.query_toplevel(identifier.to_owned());
@@ -271,7 +294,8 @@ impl SkarnPortal {
 
     /// Shows picker `id` as `req` describes it and keeps `reply` for its answer, or hands
     /// `reply` back when no picker can be shown: without the manager, or when nothing may be
-    /// chosen. Strings Skarn would refuse, which would end the connection, are left out.
+    /// chosen. Requests Skarn could not take ([`request_fits`]), which would end the connection,
+    /// are left out.
     fn show_picker(
         &mut self,
         id: OpId,
@@ -289,18 +313,19 @@ impl SkarnPortal {
             tracing::warn!("a picker without anything to choose from");
             return Err(reply);
         }
-        let fits = |what: &str, value: &str| {
-            let fits = value.len() <= MAX_STRING;
+        let fits = |what: &str, strings: &[&str]| {
+            let fits = request_fits(strings);
             if !fits {
-                tracing::warn!("leaving the {what} of {} bytes out of the picker", value.len());
+                let bytes: usize = strings.iter().map(|string| string.len()).sum();
+                tracing::warn!("leaving the {what} of {bytes} bytes out of the picker");
             }
             fits
         };
         let picker = manager.create_screencast_picker(qh, id);
-        if fits("app id", &req.app_id) && fits("app name", &req.app_name) {
+        if fits("app id and name", &[&req.app_id, &req.app_name]) {
             picker.set_app(req.app_id.clone(), req.app_name.clone());
         }
-        if !req.parent_window.is_empty() && fits("parent window", &req.parent_window) {
+        if !req.parent_window.is_empty() && fits("parent window", &[&req.parent_window]) {
             picker.set_parent_window(req.parent_window.clone());
         }
         picker.set_source_types(types);
@@ -314,8 +339,8 @@ impl SkarnPortal {
         picker.set_persist(persist, req.remember_default.into());
         for source in req.preselect.iter().take(MAX_PRESELECTS) {
             match source {
-                SourceRef::Output { name } if fits("output name", name) => picker.preselect_output(name.clone()),
-                SourceRef::Toplevel { identifier } if fits("window identifier", identifier) => {
+                SourceRef::Output { name } if fits("output name", &[name]) => picker.preselect_output(name.clone()),
+                SourceRef::Toplevel { identifier } if fits("window identifier", &[identifier]) => {
                     picker.preselect_toplevel(identifier.clone())
                 }
                 SourceRef::Workspace => picker.preselect_workspace(),
@@ -569,6 +594,21 @@ mod tests {
         // A release build ignores it.
         assert_eq!(AutoPick::parse(Some("DP-1"), false), None);
         assert_eq!(AutoPick::parse(Some("first"), false), None);
+    }
+
+    #[test]
+    fn requests_are_measured_as_the_wire_carries_them() {
+        // The NUL and the padding: 12 bytes and a NUL take 16.
+        assert_eq!(request_len(&["wayland:2f1e"]), 8 + 4 + 16);
+        assert_eq!(request_len(&["", "abc"]), 8 + 4 + 4 + 4 + 4);
+        assert_eq!(request_len(&["x".repeat(MAX_STRING).as_str()]), 8 + 4 + MAX_STRING + 4);
+        assert!(request_fits(&["x".repeat(MAX_STRING).as_str()]));
+        assert!(!request_fits(&["x".repeat(MAX_STRING + 1).as_str()]));
+        // Two strings that Skarn would each accept, but not both in one request.
+        let half = "x".repeat(2000);
+        assert!(request_fits(&[&half, &half]));
+        let more = "x".repeat(2100);
+        assert!(!request_fits(&[&more, &more]));
     }
 
     #[test]
