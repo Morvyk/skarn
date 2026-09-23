@@ -33,7 +33,7 @@ use skarn_file_chooser::uri;
 use super::footer::FILTER;
 use super::header::{BACK, CREATE_FOLDER, FORWARD, TOGGLE_LOCATION, UP};
 use super::*;
-use crate::app::{App, Message};
+use crate::app::{App, Menu, Message};
 use crate::icons::IconEvent;
 use crate::mime::{MimeDb, MimeId};
 use crate::model::entry::{Entry, EntryFlags, EntryId, Kind};
@@ -465,10 +465,94 @@ fn a_filter_is_picked_from_its_menu() {
     ui.simulate([Event::Mouse(mouse::Event::CursorMoved { position: images })]);
     ui.simulate(click());
     let messages: Vec<Message> = ui.into_messages().collect();
-    assert_sent(&messages, &[Message::FilterPicked(1)]);
+    assert_sent(
+        &messages,
+        &[Message::MenuOpened(Menu::Filter), Message::FilterPicked(1)],
+    );
     dialog.send_all(messages);
     assert!(!dialog.shows("a.txt"));
     assert!(dialog.shows("c.png"));
+}
+
+/// Esc with the menu of a pick list open cancels nothing: iced's menu takes no keys, and the
+/// dialog would take the Esc for its own. The menu closes at the next click.
+#[test]
+fn escape_with_a_menu_open_does_not_cancel() {
+    let options = in_docs(Options {
+        filters: Some(vec![
+            filter("Text", &[(0, "*.txt")]),
+            filter("Images", &[(1, "image/*")]),
+        ]),
+        choices: Some(vec![choice(
+            "encoding",
+            "Encoding",
+            &[("utf8", "Unicode"), ("latin15", "Western")],
+            "utf8",
+        )]),
+        ..Options::default()
+    });
+    let escape = || {
+        let status = iced::event::Status::Ignored;
+        crate::app::on_event(key_event(Named::Escape), status, window::Id::unique())
+            .expect("a message for Esc")
+    };
+    let mut dialog = Dialog::new(request(RequestKind::OpenFile, options.clone()), &docs());
+    let mut ui = dialog.ui();
+    ui.click(FILTER).unwrap();
+    let messages: Vec<Message> = ui.into_messages().collect();
+    assert_sent(&messages, &[Message::MenuOpened(Menu::Filter)]);
+    dialog.send_all(messages);
+    dialog.send(escape());
+    assert!(answers().is_empty());
+
+    // A click on the choice's pick list, right of its label, opens its menu and closes the
+    // filter's, which says so after.
+    let choice = |ui: &mut Simulator<'_, Message>| {
+        let label = ui.find("Encoding").unwrap().bounds();
+        Point::new(label.x + label.width + SPACING + 20.0, label.center_y())
+    };
+    let mut ui = dialog.ui();
+    ui.click(FILTER).unwrap();
+    let at = choice(&mut ui);
+    ui.point_at(at);
+    ui.simulate(click());
+    let messages: Vec<Message> = ui.into_messages().collect();
+    assert_sent(
+        &messages,
+        &[
+            Message::MenuOpened(Menu::Filter),
+            Message::MenuOpened(Menu::Choice(0)),
+            Message::MenuClosed(Menu::Filter),
+        ],
+    );
+    dialog.send_all(messages);
+    dialog.send(escape());
+    assert!(answers().is_empty());
+
+    // A click beside the menu closes it: Esc is the dialog's again.
+    let mut ui = dialog.ui();
+    let at = choice(&mut ui);
+    ui.point_at(at);
+    ui.simulate(click());
+    ui.click("Encoding").unwrap();
+    let messages: Vec<Message> = ui.into_messages().collect();
+    assert_sent(
+        &messages,
+        &[
+            Message::MenuOpened(Menu::Choice(0)),
+            Message::MenuClosed(Menu::Choice(0)),
+        ],
+    );
+    dialog.send_all(messages);
+    dialog.send(escape());
+    assert_eq!(dialog.answer(), Response::cancelled());
+
+    // So does an option picked, which the pick list does not report as a close.
+    let mut dialog = Dialog::new(request(RequestKind::OpenFile, options), &docs());
+    dialog.send(Message::MenuOpened(Menu::Filter));
+    dialog.send(Message::FilterPicked(1));
+    dialog.send(escape());
+    assert_eq!(dialog.answer(), Response::cancelled());
 }
 
 #[test]

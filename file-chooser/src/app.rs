@@ -126,6 +126,11 @@ pub enum Message {
     /// Option `.1` of the list choice `.0`.
     ChoicePicked(usize, usize),
     ChoiceToggled(usize, bool),
+    /// The menu of a pick list opened.
+    MenuOpened(Menu),
+    /// The menu of a pick list closed at a click outside it. A click on an option closes it too
+    /// but says so only by the option picked.
+    MenuClosed(Menu),
     HiddenToggled(bool),
     Accept,
     Cancel,
@@ -133,6 +138,14 @@ pub enum Message {
     // Over the list.
     Prompt(PromptAnswer),
     DismissBanner,
+}
+
+/// A pick list of the footer, whose menu opens over the dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Menu {
+    Filter,
+    /// The list choice at that index.
+    Choice(usize),
 }
 
 /// Shows the dialog for `request` until it has answered. An error is iced's: the window or its
@@ -189,6 +202,8 @@ pub struct App {
     listing: Option<(u64, task::Handle)>,
     /// The keys waiting for the focus to be looked up, or for a key before them to.
     keys: KeyQueue,
+    /// The pick list whose menu is open, if any.
+    menu: Option<Menu>,
     /// When the dialog started: the list's dates are "today" or "yesterday" from then.
     now: SystemTime,
     /// Writes the answer: [`crate::respond`], or a recorder in the tests.
@@ -250,6 +265,7 @@ impl App {
             watch: None,
             listing: None,
             keys: KeyQueue::default(),
+            menu: None,
             now: SystemTime::now(),
             respond: crate::respond,
         }
@@ -493,10 +509,26 @@ impl App {
 
             Message::NameEdited(name) => self.model.name_edited(name),
             Message::NameSubmitted => self.model.name_submitted(),
-            Message::FilterPicked(index) => self.model.filter_picked(index),
-            Message::ChoicePicked(choice, option) => self.model.choice_picked(choice, option),
+            Message::FilterPicked(index) => {
+                self.menu_closed(Menu::Filter);
+                self.model.filter_picked(index)
+            }
+            Message::ChoicePicked(choice, option) => {
+                self.menu_closed(Menu::Choice(choice));
+                self.model.choice_picked(choice, option)
+            }
             Message::ChoiceToggled(choice, on) => self.model.choice_toggled(choice, on),
             Message::HiddenToggled(on) => self.model.set_hidden(on),
+            // A click on another pick list closes the open one and opens its own, in the
+            // order of the two in the window.
+            Message::MenuOpened(menu) => {
+                self.menu = Some(menu);
+                Vec::new()
+            }
+            Message::MenuClosed(menu) => {
+                self.menu_closed(menu);
+                Vec::new()
+            }
             Message::Accept => self.model.accept(),
 
             Message::Prompt(answer) => self.model.prompt_answer(answer),
@@ -515,8 +547,22 @@ impl App {
     }
 
     /// Hands `key` to the model, the keys pressed before it having been.
+    ///
+    /// Esc with a pick list's menu open is the menu's, to close it, but iced's menu takes no
+    /// keys, and the model would take it for the dialog's own, cancelling the whole request
+    /// with nothing else open. It does nothing; the menu closes at the next click.
     fn key(&mut self, key: KeyPress) -> Vec<Effect> {
+        if key.key == KeyCode::Escape && self.menu.is_some() {
+            return Vec::new();
+        }
         self.model.key(key, Instant::now())
+    }
+
+    /// The menu of `menu` closed, unless another opened since.
+    fn menu_closed(&mut self, menu: Menu) {
+        if self.menu == Some(menu) {
+            self.menu = None;
+        }
     }
 
     /// The window's new size, which the model remembers when it is the user's doing. Wayland

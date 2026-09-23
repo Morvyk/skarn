@@ -16,7 +16,7 @@ use iced::widget::{checkbox, column, container, pick_list, row, text, text_input
 use iced::{Center, Element, Fill};
 
 use super::{button_of, input_id, style, PADDING, SPACING};
-use crate::app::{App, Message};
+use crate::app::{App, Menu, Message};
 use crate::model::filter::{ChoiceState, ChoiceValue};
 use crate::model::{Field, Mode};
 use crate::theme::Theme;
@@ -120,6 +120,8 @@ fn choice_view<'a>(
             let list = pick_list(items, current, move |item: Item| {
                 Message::ChoicePicked(index, item.index)
             })
+            .on_open(Message::MenuOpened(Menu::Choice(index)))
+            .on_close(Message::MenuClosed(Menu::Choice(index)))
             .padding([4.0, SPACING])
             .style(move |_, status| style::pick_list(theme, status))
             .menu_style(move |_| style::menu(theme));
@@ -154,6 +156,8 @@ fn filter_view(app: &App) -> Option<Element<'_, Message>> {
     let list = pick_list(items, current, |item: Item| {
         Message::FilterPicked(item.index)
     })
+    .on_open(Message::MenuOpened(Menu::Filter))
+    .on_close(Message::MenuClosed(Menu::Filter))
     .padding([4.0, SPACING])
     .style(move |_, status| style::pick_list(theme, status))
     .menu_style(move |_| style::menu(theme));
