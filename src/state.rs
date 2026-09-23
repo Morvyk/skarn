@@ -20,6 +20,7 @@ use crate::color::{
 };
 use crate::config::{Config, Keybind};
 use crate::decor::Decorations;
+use crate::foreign::ForeignState;
 use crate::portal::PortalState;
 use crate::ui::Ui;
 
@@ -352,6 +353,8 @@ pub struct Skarn {
     pub portal: PortalState,
     /// The dialogs the compositor draws itself (see [`crate::ui`]).
     pub ui: Ui,
+    /// xdg-foreign: the windows clients exported, by handle (see [`crate::foreign`]).
+    pub foreign: ForeignState,
     /// Minimized windows: unmapped from the space with the location they return to.
     pub minimized: Vec<MinimizedWindow>,
     /// The last left click on a titlebar, for double-click detection.
@@ -488,6 +491,7 @@ impl Skarn {
         let decorations = Decorations::new(&config.decorations);
         let capture = CaptureState::new(&dh, config.capture.clients);
         let portal = PortalState::new(&dh, &config.general);
+        let foreign = ForeignState::new(&dh);
 
         Ok(Skarn {
             display_handle: dh,
@@ -538,6 +542,7 @@ impl Skarn {
             capture,
             portal,
             ui: Ui::default(),
+            foreign,
             minimized: Vec::new(),
             last_titlebar_click: None,
             decoration_hover: None,
