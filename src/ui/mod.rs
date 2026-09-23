@@ -29,7 +29,9 @@
 //! asked from, else of the window the user was working in, else under the pointer, and moves
 //! when that output goes away. What a dialog shows and what it does with input is the
 //! [`Dialog`]'s business: the manager lays it out, paints it, and turns keys and clicks into
-//! navigation between its widgets and activations of them.
+//! navigation between its widgets and activations of them. An application has one screencast
+//! picker up or waiting at a time; another one it asks for meanwhile is refused too, so that it
+//! cannot line pickers up for the user to dismiss one after another.
 //!
 //! From the first dialog shown to the last closed, the seat is held (a session): the keyboard
 //! focus of that moment, and any focus change asked for while the dialogs are up, is applied
@@ -303,6 +305,14 @@ pub trait Dialog {
 
     /// Widget `id` was activated, `how`, at `now`.
     fn activate(&mut self, id: WidgetId, how: Activation, now: Duration) -> Reaction;
+
+    /// The application the dialog was asked for, when that application may have only one
+    /// dialog of this kind up or waiting at a time: another one it asks for meanwhile is
+    /// refused ([`Ui::enqueue`]). `None` (the default) when there is no such limit, or the
+    /// application is not known.
+    fn one_per_app(&self) -> Option<&str> {
+        None
+    }
 
     /// Brings the model up to date with the compositor (outputs, windows, titles); called
     /// right before the dialog is shown and by the tick. Returns whether it changed.
@@ -698,13 +708,30 @@ impl Ui {
     }
 
     /// Queues `modal` for `owner`, asked from `parent`. False when it is refused because there
-    /// are [`MAX_MODALS`] dialogs already: the owner is answered `unavailable`.
+    /// are [`MAX_MODALS`] dialogs already, or because its application has one of its kind up or
+    /// waiting and may have only one ([`Dialog::one_per_app`]): the owner is answered
+    /// `unavailable`. An application that asks again and again thus has one picker at a time,
+    /// not a queue of them that shows the next the moment the user dismisses one.
     pub(crate) fn enqueue(&mut self, modal: Modal, owner: ModalOwner, parent: Option<Window>) -> bool {
         let count = self.queue.len() + usize::from(self.active.is_some());
         if count >= MAX_MODALS {
             warn!(?owner, "{MAX_MODALS} dialogs are up or waiting already; refused");
             self.refuse(owner, Cancel::Unavailable);
             return false;
+        }
+        if let Some(app) = modal.0.one_per_app() {
+            let kind = std::mem::discriminant(&owner);
+            let pending = self
+                .active
+                .iter()
+                .map(|active| &active.entry)
+                .chain(&self.queue)
+                .any(|entry| std::mem::discriminant(&entry.owner) == kind && entry.dialog.one_per_app() == Some(app));
+            if pending {
+                warn!(?owner, app, "its application has one up or waiting; refused");
+                self.refuse(owner, Cancel::Unavailable);
+                return false;
+            }
         }
         debug!(?owner, waiting = self.queue.len(), "dialog asked for");
         self.queue.push_back(Entry {

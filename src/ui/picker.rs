@@ -28,7 +28,8 @@
 //! picker that appeared in its way, must not share the screen. A picker that came up while the
 //! session was on another virtual terminal, or that moved to another output, waits as long
 //! again from when the user can see it. Ctrl+Enter shares from anywhere; Esc and Cancel
-//! cancel.
+//! cancel. An application has one picker up or waiting at a time: another one it asks for
+//! meanwhile is answered `unavailable`.
 //!
 //! "Show cursor" starts on unless the application asked for the cursor to be hidden. A
 //! "Remember" switch appears only when the application asked to keep the choice, in the state
@@ -459,6 +460,11 @@ impl Dialog for ScreencastPicker {
     fn reshown(&mut self, now: Duration) -> bool {
         self.shown_at = Some(now);
         std::mem::replace(&mut self.armed, false)
+    }
+
+    /// An application has one picker up or waiting at a time (see [`super::Ui::enqueue`]).
+    fn one_per_app(&self) -> Option<&str> {
+        Some(self.spec.app_id.trim()).filter(|app_id| !app_id.is_empty())
     }
 
     /// Ctrl+Enter shares, wherever the focus is.

@@ -1360,6 +1360,52 @@ fn a_picker_waits_from_when_it_is_seen() {
     assert_eq!(portal.take(), [r#"q.selected_output("DP-1")"#, "q.done(0, 0)"]);
 }
 
+#[test]
+fn an_application_has_one_picker_up_or_waiting_at_a_time() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let qh = portal.qh.clone();
+    let show = |label: &str, app_id: &str| {
+        let picker = manager.create_screencast_picker(&qh, label.into());
+        picker.set_app(app_id.into(), String::new());
+        picker.show();
+        picker
+    };
+
+    // Firefox's picker is up and OBS's waits: another one of either is refused at once.
+    let _p0 = show("p0", "org.mozilla.firefox");
+    let _p1 = show("p1", "com.obsproject.Studio");
+    let _p2 = show("p2", "org.mozilla.firefox");
+    let _p3 = show("p3", "com.obsproject.Studio");
+    portal.sync(&mut harness);
+    assert_eq!(
+        portal.take(),
+        ["p2.cancelled(Unavailable)", "p3.cancelled(Unavailable)"]
+    );
+    assert_eq!(harness.modals(), [0, 1]);
+    // Applications that do not say who they are are not told apart: their pickers wait.
+    let _p4 = show("p4", "");
+    let _p5 = show("p5", "");
+    portal.sync(&mut harness);
+    assert!(portal.take().is_empty());
+    assert_eq!(harness.modals(), [0, 1, 4, 5]);
+    // Dismissed, Firefox asks again: its new picker waits behind the others, and the user
+    // answers OBS's first.
+    harness.key(Keysym::Escape, false, 100);
+    let _p6 = show("p6", "org.mozilla.firefox");
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["p0.cancelled(Dismissed)"]);
+    assert_eq!(harness.modals(), [1, 4, 5, 6]);
+    // Asked for a picker with none of its own up or waiting, OBS gets one again.
+    harness.key(Keysym::Escape, false, 200);
+    let _p7 = show("p7", "com.obsproject.Studio");
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["p1.cancelled(Dismissed)"]);
+    assert_eq!(harness.modals(), [4, 5, 6, 7]);
+}
+
 /*
  * Global shortcuts
  */
