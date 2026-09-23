@@ -10,8 +10,9 @@
 //!
 //! Two things iced does not tell the model. Which text input has the keyboard: iced sends no
 //! focus events, so the keys whose meaning depends on it wait for one widget operation that
-//! looks it up (04 §10.2). And time: the executor has no timers, so the one delay the dialog
-//! needs, before the list says a folder is still being read, runs on a thread.
+//! looks it up (04 §10.2), and the keys pressed after them wait their turn ([`KeyQueue`]). And
+//! time: the executor has no timers, so the one delay the dialog needs, before the list says a
+//! folder is still being read, runs on a thread.
 //!
 //! The first folder's scan starts before the window, whose Wayland connection and first frame
 //! take a few dozen milliseconds: a folder of a fast disk is listed by then. Nothing started
@@ -24,7 +25,7 @@
 //! listed, and watches the window's frames until the first.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -71,7 +72,7 @@ const LOADING_DELAY: Duration = Duration::from_millis(150);
 #[derive(Clone, Debug)]
 pub enum Message {
     // The window.
-    /// A key pressed; its `focus` is not known yet (see [`needs_focus`]).
+    /// A key pressed; its `focus` is not known yet (see [`needs_focus`] and [`KeyQueue`]).
     Key(KeyPress),
     /// A key whose meaning depends on the focus, with the focus looked up.
     FocusedKey(KeyPress),
@@ -186,6 +187,8 @@ pub struct App {
     /// The completion's listing under way: its generation, and its task, stopped when the
     /// names of another folder are wanted instead.
     listing: Option<(u64, task::Handle)>,
+    /// The keys waiting for the focus to be looked up, or for a key before them to.
+    keys: KeyQueue,
     /// When the dialog started: the list's dates are "today" or "yesterday" from then.
     now: SystemTime,
     /// Writes the answer: [`crate::respond`], or a recorder in the tests.
@@ -246,6 +249,7 @@ impl App {
             slow_scan: false,
             watch: None,
             listing: None,
+            keys: KeyQueue::default(),
             now: SystemTime::now(),
             respond: crate::respond,
         }
@@ -369,16 +373,29 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // A focus to look up after the widget operations of the effects.
+        let mut look_up = None;
         let effects = match message {
-            Message::Key(key) if needs_focus(key.key) => {
-                return operate(FocusedInput::default()).map(move |focus| {
-                    Message::FocusedKey(KeyPress {
-                        focus,
-                        ..key.clone()
-                    })
-                });
+            Message::Key(key) => match self.keys.pressed(key) {
+                Some(Turn::Handle(key)) => self.key(key),
+                Some(Turn::LookUp(key)) => {
+                    look_up = Some(key);
+                    Vec::new()
+                }
+                None => Vec::new(),
+            },
+            // The keys that waited behind this one follow it, up to the next that needs the
+            // focus, which is looked up once theirs have moved it (a Tab's).
+            Message::FocusedKey(key) => {
+                let mut effects = self.key(key);
+                for turn in self.keys.focused() {
+                    match turn {
+                        Turn::Handle(key) => effects.extend(self.key(key)),
+                        Turn::LookUp(key) => look_up = Some(key),
+                    }
+                }
+                effects
             }
-            Message::Key(key) | Message::FocusedKey(key) => self.model.key(key, Instant::now()),
             Message::Modifiers(modifiers) => {
                 self.model.modifiers_changed(mods(modifiers));
                 Vec::new()
@@ -488,9 +505,18 @@ impl App {
                 Vec::new()
             }
         };
-        let task = self.run(effects);
+        let look_up = match look_up {
+            Some(key) => look_up_focus(key),
+            None => Task::none(),
+        };
+        let task = self.run_then(effects, look_up);
         self.request_icons();
         task
+    }
+
+    /// Hands `key` to the model, the keys pressed before it having been.
+    fn key(&mut self, key: KeyPress) -> Vec<Effect> {
+        self.model.key(key, Instant::now())
     }
 
     /// The window's new size, which the model remembers when it is the user's doing. Wayland
@@ -509,6 +535,12 @@ impl App {
     /// run one after the other in the model's order, as a text input's selection must follow
     /// its focus, which puts the text cursor at the end.
     fn run(&mut self, effects: Vec<Effect>) -> Task<Message> {
+        self.run_then(effects, Task::none())
+    }
+
+    /// What the model asked for, as [`run`](Self::run) makes it, and `then` after its widget
+    /// operations.
+    fn run_then(&mut self, effects: Vec<Effect>, then: Task<Message>) -> Task<Message> {
         let mut tasks = Vec::new();
         let mut operations = Task::none();
         for effect in effects {
@@ -544,7 +576,7 @@ impl App {
             };
             operations = operations.chain(operation);
         }
-        tasks.push(operations);
+        tasks.push(operations.chain(then));
         Task::batch(tasks)
     }
 
@@ -716,8 +748,8 @@ impl App {
     }
 
     /// Takes `message` as the running dialog does. The tasks it makes are dropped: a key that
-    /// waits for the focus to be looked up is lost (send [`Message::FocusedKey`]), and scans
-    /// run but send nothing.
+    /// waits for the focus to be looked up waits, and the keys after it with it, until the
+    /// test sends its [`Message::FocusedKey`]; and scans run but send nothing.
     pub fn send(&mut self, message: Message) {
         let _ = self.update(message);
     }
@@ -906,6 +938,72 @@ fn needs_focus(key: KeyCode) -> bool {
             | KeyCode::Space
             | KeyCode::Tab
     )
+}
+
+/// The keys pressed, in the order they reach the model (04 §10.2).
+///
+/// A key whose meaning depends on the focus ([`needs_focus`]) waits for a widget operation to
+/// look the focus up, whose answer comes back as a message of its own
+/// ([`Message::FocusedKey`]), a turn of the event loop or more later. The keys pressed
+/// meanwhile wait behind it. Handled at once, a Down and an Enter pressed within one turn (a
+/// slow frame, a macro) would be Enter, then Down, and open the file the cursor was on before.
+#[derive(Debug, Default)]
+struct KeyQueue {
+    /// Whether a key waits for the focus to be looked up.
+    waiting: bool,
+    /// The keys pressed after it, in order.
+    queued: VecDeque<KeyPress>,
+}
+
+/// What becomes of a key now.
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    /// The model takes it.
+    Handle(KeyPress),
+    /// The focus is looked up for it, and the keys after it wait.
+    LookUp(KeyPress),
+}
+
+impl KeyQueue {
+    /// `key` was pressed: what becomes of it now, or `None` while it waits behind another.
+    fn pressed(&mut self, key: KeyPress) -> Option<Turn> {
+        if self.waiting {
+            self.queued.push_back(key);
+            None
+        } else if needs_focus(key.key) {
+            self.waiting = true;
+            Some(Turn::LookUp(key))
+        } else {
+            Some(Turn::Handle(key))
+        }
+    }
+
+    /// The focus of the key that waited was found: what becomes of the keys behind it, in
+    /// order, up to the next that needs the focus, behind which the others go on waiting.
+    fn focused(&mut self) -> Vec<Turn> {
+        self.waiting = false;
+        let mut turns = Vec::new();
+        while let Some(key) = self.queued.pop_front() {
+            if needs_focus(key.key) {
+                self.waiting = true;
+                turns.push(Turn::LookUp(key));
+                break;
+            }
+            turns.push(Turn::Handle(key));
+        }
+        turns
+    }
+}
+
+/// Looks up the text input that has the keyboard for `key`, which comes back with it as a
+/// [`Message::FocusedKey`].
+fn look_up_focus(key: KeyPress) -> Task<Message> {
+    operate(FocusedInput::default()).map(move |focus| {
+        Message::FocusedKey(KeyPress {
+            focus,
+            ..key.clone()
+        })
+    })
 }
 
 /// Finds the dialog's text input that has the keyboard focus.
@@ -1106,6 +1204,50 @@ mod tests {
         ] {
             assert!(!needs_focus(key), "{key:?}");
         }
+    }
+
+    #[test]
+    fn keys_wait_behind_a_key_whose_focus_is_looked_up() {
+        let key = KeyPress::new;
+        let mut keys = KeyQueue::default();
+        assert_eq!(
+            keys.pressed(key(KeyCode::Enter)),
+            Some(Turn::Handle(key(KeyCode::Enter)))
+        );
+        assert_eq!(
+            keys.pressed(key(KeyCode::Down)),
+            Some(Turn::LookUp(key(KeyCode::Down)))
+        );
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::Char('a'),
+            KeyCode::Up,
+        ] {
+            assert_eq!(keys.pressed(key(code)), None);
+        }
+        // Up to the next key whose focus is looked up, after those before it.
+        assert_eq!(
+            keys.focused(),
+            [
+                Turn::Handle(key(KeyCode::Enter)),
+                Turn::LookUp(key(KeyCode::Tab))
+            ]
+        );
+        assert_eq!(keys.pressed(key(KeyCode::Escape)), None);
+        assert_eq!(
+            keys.focused(),
+            [
+                Turn::Handle(key(KeyCode::Char('a'))),
+                Turn::LookUp(key(KeyCode::Up))
+            ]
+        );
+        assert_eq!(keys.focused(), [Turn::Handle(key(KeyCode::Escape))]);
+        assert!(keys.focused().is_empty());
+        assert_eq!(
+            keys.pressed(key(KeyCode::Home)),
+            Some(Turn::Handle(key(KeyCode::Home)))
+        );
     }
 
     #[test]

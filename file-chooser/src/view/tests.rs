@@ -1097,6 +1097,26 @@ fn enter_replaces_on_the_overwrite_prompt() {
     assert_eq!(uris(&dialog.answer()), [uri("/home/u/docs/sub/old.txt")]);
 }
 
+/// Keys reach the model in the order they were pressed: those pressed while a key waits for
+/// the focus to be looked up wait behind it, so Down then Enter opens the file Down went to.
+#[test]
+fn keys_keep_their_order() {
+    let fs = FakeFs::new();
+    fs.file("/home/u/docs/a.txt").file("/home/u/docs/b.txt");
+    let mut dialog = Dialog::new(
+        request(RequestKind::OpenFile, in_docs(Options::default())),
+        &fs,
+    );
+    assert_eq!(dialog.app.model().cursor(), Some(dialog.id("a.txt")));
+    // Down waits for its focus, and Enter behind it.
+    dialog.send(Message::Key(KeyPress::new(KeyCode::Down)));
+    dialog.send(Message::Key(KeyPress::new(KeyCode::Enter)));
+    assert!(answers().is_empty());
+    assert_eq!(dialog.app.model().cursor(), Some(dialog.id("a.txt")));
+    dialog.send(Message::FocusedKey(KeyPress::new(KeyCode::Down)));
+    assert_eq!(uris(&dialog.answer()), [uri("/home/u/docs/b.txt")]);
+}
+
 /// A resize remembers the size; the size sent again at a new scale does not.
 #[test]
 fn only_a_real_resize_is_remembered() {
