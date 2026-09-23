@@ -4,9 +4,9 @@
 //! links to it and gets the capture's frames in memfd buffers, or in dma-bufs when it takes
 //! modifiers, with the header, damage and transform metadata; a resized source renegotiates;
 //! failed dma-bufs fall back to memfds; the source's end, StopCasts and the daemon's end take
-//! the cast down. A consumer slower than the frame interval still gets the last image of a
-//! burst of changes. Then `debug stream` as a user runs it, on an output, a window and the
-//! workspace.
+//! the cast down. A consumer that pauses gets what changed meanwhile when it resumes, and one
+//! slower than the frame interval still gets the last image of a burst of changes. Then `debug
+//! stream` as a user runs it, on an output, a window and the workspace.
 //!
 //! Nothing reaches the desktop's compositor, PipeWire or GPU: the fake serves one end of a
 //! socket pair, the daemon's socket lives in a temporary directory, and dma-bufs are the
@@ -814,6 +814,44 @@ fn frames_within(consumer: &Consumer, wait: Duration) -> Vec<common::pipewire::R
             _ => None,
         })
         .collect()
+}
+
+/// A consumer that pauses its stream, as OBS does with the sources of a scene it switches away
+/// from, pauses the portal's. What changes meanwhile is still captured and reaches the
+/// consumer as soon as it runs the stream again, with the damage of everything it missed.
+#[test]
+fn what_changed_while_paused_arrives_on_resume() {
+    let Some(run) = Run::start(setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Hidden)
+        .unwrap();
+    let consumer = Consumer::start(&run.pipewire, infos[0].node_id, 1000);
+    assert_eq!(consumer.frame().pixels, pattern((64, 32)));
+    // The first frame went, and the next one waits in Skarn for a change.
+    wait_count(&run.skarn, "capture DP-1 into 64x32 Xrgb8888, damage 0,0 64x32", 2);
+    consumer.set_active(false);
+    consumer.state("Paused");
+    // Time for the portal's stream to pause too.
+    std::thread::sleep(Duration::from_millis(300));
+
+    run.skarn.with(|skarn, _| skarn.paint("DP-1", [0, 0, 8, 8], 0xff0000));
+    run.skarn.with(|skarn, _| skarn.paint("DP-1", [60, 30, 4, 2], 0x00ff00));
+    // Both were captured, into the two buffers the capture held.
+    wait_count(&run.skarn, "capture DP-1 into 64x32 Xrgb8888, damage 0,0 64x32", 3);
+    assert!(frames_within(&consumer, Duration::from_millis(200)).is_empty());
+
+    consumer.set_active(true);
+    let frame = consumer.frame();
+    assert_eq!(frame.seq, 2, "the newest frame");
+    assert_eq!(frame.damage, [(0, 0, 8, 8), (60, 30, 4, 2)]);
+    assert_eq!(frame.pixels, image(&run.skarn, "DP-1"));
+    // And the stream goes on.
+    run.skarn.with(|skarn, _| skarn.paint("DP-1", [20, 10, 4, 4], 0x0000ff));
+    let frame = consumer.frame();
+    assert_eq!((frame.seq, &frame.damage[..]), (3, &[(20, 10, 4, 4)][..]));
+    assert_eq!(frame.pixels, image(&run.skarn, "DP-1"));
 }
 
 /// A consumer that takes longer over a frame than the stream's frame interval (OBS waiting for

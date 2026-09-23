@@ -19,9 +19,11 @@
 //! transform), and when the consumer gives the buffer back, the capture may write into it again.
 //! A frame queued while the consumer was still reading the one before waits in the stream for
 //! another graph cycle, which the cast runs every frame interval until a buffer comes back.
-//! While no consumer runs the stream, what comes back is kept, so the capture soon has nothing
-//! to write into and stops; the damage of frames the consumer never got goes with the next one
-//! it gets.
+//! While no consumer runs the stream (none linked yet, or it paused), what comes back and the
+//! frames the capture finishes are kept, so the capture soon has nothing to write into and
+//! stops. Once a consumer runs the stream again, the newest frame kept goes to it at once: Skarn
+//! would not draw another before the source changes. The damage of frames the consumer never got
+//! goes with the next one it gets.
 //!
 //! When dma-bufs fail, a cast gives up on them for good and offers memfds only, which makes
 //! PipeWire and the consumer replace the buffers: when no buffer can be allocated in the layout
@@ -146,6 +148,17 @@ enum Place {
     Capture,
 }
 
+/// The newest frame that came while no consumer ran the stream, kept in its buffer: what the
+/// consumer gets first once one runs it again.
+#[derive(Debug)]
+struct ParkedFrame {
+    buffer: BufferId,
+    /// The buffer's width and height.
+    size: (u32, u32),
+    /// Its metadata, without damage: the frame's own is in what the consumer missed.
+    meta: FrameMeta,
+}
+
 /// One PipeWire buffer of a cast.
 #[derive(Debug)]
 struct PwBuffer {
@@ -226,6 +239,8 @@ struct Cast {
     frame_interval: Duration,
     /// What changed in frames the consumer did not get.
     missed: Damage,
+    /// The newest frame kept while no consumer ran the stream.
+    parked: Option<ParkedFrame>,
     /// Start was answered with this cast: its end is news for the D-Bus side.
     started: bool,
     /// dma-bufs failed: the stream offers memfds only.
@@ -349,6 +364,19 @@ impl Cast {
         match change {
             Change::State(State::Streaming) => {
                 self.streaming = true;
+                // The newest frame kept meanwhile goes to the consumer at once, with the damage
+                // of everything it missed: Skarn holds the next one until the source changes
+                // again. The capture gets the other buffers back.
+                if let Some(parked) = self.parked.take() {
+                    let kept = self
+                        .buffers
+                        .get(&parked.buffer)
+                        .is_some_and(|buffer| buffer.place == Place::Parked);
+                    // One the stream does not take goes to the capture with the others.
+                    if kept {
+                        self.queue(parked.buffer, parked.size, parked.meta, cx.now);
+                    }
+                }
                 let parked: Vec<BufferId> = self
                     .buffers
                     .iter()
@@ -368,10 +396,11 @@ impl Cast {
                 return Err(Ending::stream(format!("the PipeWire stream failed: {message}")));
             }
             Change::Format(negotiated) => {
-                // Whatever the consumer had is of the old format, and what was queued goes
-                // with the old buffers.
+                // Whatever the consumer had is of the old format, and what was queued or kept
+                // goes with the old buffers.
                 self.missed = Damage::Full;
                 self.undelivered = false;
+                self.parked = None;
                 if let Some(negotiated) = negotiated {
                     let max_fps = negotiated.max_fps.unwrap_or(self.max_fps).min(self.max_fps);
                     cx.capture.set_max_fps(self.capture, max_fps);
@@ -389,6 +418,9 @@ impl Cast {
                 );
             }
             Change::BufferRemoved(buffer) => {
+                if self.parked.as_ref().is_some_and(|parked| parked.buffer == buffer) {
+                    self.parked = None;
+                }
                 if let Some(slot) = self.buffers.remove(&buffer).and_then(|buffer| buffer.slot) {
                     cx.capture.remove_buffer(self.capture, slot, cx.now);
                 }
@@ -512,7 +544,8 @@ impl Cast {
         Ok(())
     }
 
-    /// A frame is ready: to the consumer when one runs the stream, else kept.
+    /// A frame is ready: to the consumer when one runs the stream, else kept, the newest to go
+    /// first once one does.
     fn frame(&mut self, frame: Frame, cx: &mut CastCx) {
         let Some((&buffer, entry)) = self
             .buffers
@@ -522,34 +555,51 @@ impl Cast {
             // PipeWire removed the buffer before the frame came round.
             return;
         };
-        let stream = self.stream.as_ref().filter(|_| self.streaming);
-        let Some(stream) = stream else {
-            entry.place = Place::Parked;
-            for rect in &frame.damage {
-                self.missed.add(*rect, frame.size);
-            }
-            return;
-        };
-        let mut damage = std::mem::replace(&mut self.missed, Damage::none());
-        for rect in &frame.damage {
-            damage.add(*rect, frame.size);
-        }
-        let meta = FrameMeta {
+        let mut meta = FrameMeta {
             pts: frame.timestamp,
             seq: frame.seq,
-            damage: damage.rects(frame.size),
+            damage: frame.damage,
             transform: frame.transform,
         };
-        if stream.queue(buffer, &meta) {
-            entry.place = Place::Stream;
-            self.undelivered = true;
-            self.cycled_at = Some(cx.now);
-            tracing::trace!(cast = self.id, seq = frame.seq, pts = ?frame.timestamp, "frame queued");
-        } else {
+        if !self.streaming || self.stream.is_none() {
+            entry.place = Place::Parked;
+            for rect in std::mem::take(&mut meta.damage) {
+                self.missed.add(rect, frame.size);
+            }
+            self.parked = Some(ParkedFrame {
+                buffer,
+                size: frame.size,
+                meta,
+            });
+            return;
+        }
+        if !self.queue(buffer, frame.size, meta, cx.now) {
             // Not the stream's to take: give it back.
-            self.missed = damage;
             cx.capture.release(self.capture, frame.slot, cx.now);
         }
+    }
+
+    /// Hands `buffer`, which holds a whole frame of `size`, to the consumer with `meta`, its
+    /// damage grown by everything the consumer missed. Returns false, and counts the damage as
+    /// missed, when the stream does not take it.
+    fn queue(&mut self, buffer: BufferId, size: (u32, u32), mut meta: FrameMeta, now: Instant) -> bool {
+        let (Some(stream), Some(entry)) = (&self.stream, self.buffers.get_mut(&buffer)) else {
+            return false;
+        };
+        let mut damage = std::mem::replace(&mut self.missed, Damage::none());
+        for rect in &meta.damage {
+            damage.add(*rect, size);
+        }
+        meta.damage = damage.rects(size);
+        if !stream.queue(buffer, &meta) {
+            self.missed = damage;
+            return false;
+        }
+        entry.place = Place::Stream;
+        self.undelivered = true;
+        self.cycled_at = Some(now);
+        tracing::trace!(cast = self.id, seq = meta.seq, pts = ?meta.pts, "frame queued");
+        true
     }
 
     /// Offers what new constraints asked for, once the throttle lets it.
@@ -968,6 +1018,7 @@ impl MediaState {
                 cycled_at: None,
                 frame_interval: pacing::interval(max_fps),
                 missed: Damage::Full,
+                parked: None,
                 started: false,
                 dmabuf_broken: false,
             },
