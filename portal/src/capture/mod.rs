@@ -1,7 +1,8 @@
 //! The capture engine: ext-image-copy-capture sessions on the media thread.
 //!
-//! A capture is one `ext_image_copy_capture_session_v1` on one source, an output or a window,
-//! and the buffers it captures into. It runs through these states:
+//! A capture is one `ext_image_copy_capture_session_v1` on one source, an output, a window or
+//! the workspace (every output as laid out), and the buffers it captures into. It runs through
+//! these states:
 //!
 //! ```text
 //! awaiting constraints ──done──▶ idle ──capture──▶ in flight ──ready──▶ idle (frame to the owner)
@@ -778,10 +779,11 @@ impl CaptureEngine {
 }
 
 impl MediaState {
-    /// Starts capturing `source` ([`CaptureEngine::start`]): an output by its name or a window
-    /// by its identifier, with own buffers in an opaque layout for an output and one with alpha
-    /// for a window. Fails when the source is gone or the compositor does not offer what it
-    /// takes.
+    /// Starts capturing `source` ([`CaptureEngine::start`]): an output by its name, a window
+    /// by its identifier, or the workspace, all outputs as laid out, through Skarn's portal
+    /// manager. Own buffers are in an opaque layout for an output and the workspace, whose gaps
+    /// Skarn fills black, and in one with alpha for a window. Fails when the source is gone (a
+    /// workspace without outputs is nothing) or the compositor does not offer what it takes.
     pub fn start_capture(&mut self, source: &SourceRef, options: CaptureOptions) -> Result<CaptureId, CastError> {
         let wayland = self.wayland();
         let manager = wayland.copy_capture.clone().ok_or(CastError::Unsupported)?;
@@ -797,9 +799,16 @@ impl MediaState {
                 let handle = self.toplevel_handle(identifier).ok_or(CastError::SourceGone)?;
                 (sources.create_source(handle, qh, ()), shm::ALPHA_FIRST)
             }
-            // Workspace sources come from skarn_portal_manager_v1.create_workspace_source,
-            // which the portal does not ask for yet.
-            SourceRef::Workspace => return Err(CastError::Unsupported),
+            SourceRef::Workspace => {
+                if self.model().outputs().next().is_none() {
+                    return Err(CastError::SourceGone);
+                }
+                let source = self
+                    .portal()
+                    .create_workspace_source(qh)
+                    .ok_or(CastError::Unsupported)?;
+                (source, shm::OPAQUE_FIRST)
+            }
         };
         let shm = wayland.shm.clone();
         let id = self

@@ -27,12 +27,17 @@
 //! (`SKARN_PORTAL_TEST_FAIL_IMPORT=1` makes every import fail). `SKARN_PORTAL_FORCE_SHM=1` keeps
 //! dma-bufs out of every offer.
 //!
-//! New constraints (a mode or scale change, a resized window) make the stream offer the new
-//! size, at most every [`Throttle::RENEGOTIATION`]: a window being resized updates four times a
-//! second instead of flooding PipeWire. The capture meanwhile writes only into buffers of the
-//! new size, which come with the new format. The stream's rate is its source's refresh (the
-//! fastest output's for a window), capped by `SKARN_PORTAL_MAX_FPS`; the capture is paced to
-//! what the consumer chose.
+//! New constraints (a mode or scale change, a resized window, an output plugged in beside the
+//! workspace) make the stream offer the new size, at most every [`Throttle::RENEGOTIATION`]: a
+//! window being resized updates four times a second instead of flooding PipeWire. The capture
+//! meanwhile writes only into buffers of the new size, which come with the new format. The
+//! stream's rate is its source's refresh (the fastest output's for a window or the workspace),
+//! capped by `SKARN_PORTAL_MAX_FPS`; the capture is paced to what the consumer chose.
+//!
+//! Start reports each stream as ScreenCast describes it (D21): a monitor at its logical place
+//! and size; the workspace, whose node is called [`WORKSPACE_DESCRIPTION`], as a monitor at the
+//! logical bounding box of every output, whatever the pixel size of its buffers; a window at the
+//! logical size the picker saw, without a place.
 //!
 //! Start is answered once every cast of the request has its node, or with an error when one
 //! fails or does not get a node within [`NODE_TIMEOUT`] of its stream; the casts of a failed
@@ -74,6 +79,12 @@ pub const NODE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The variable that caps the frame rate streams offer (`SKARN_PORTAL_MAX_FPS=30`).
 pub const MAX_FPS_ENV: &str = "SKARN_PORTAL_MAX_FPS";
 
+/// The node description of the workspace's stream: the name of its tile in the picker (D22).
+pub const WORKSPACE_DESCRIPTION: &str = "All monitors";
+
+/// The `mapping_id` of the workspace's stream (D21).
+pub const WORKSPACE_MAPPING_ID: &str = "skarn-workspace";
+
 /// How many times one service goes round (streams, capture, events) before it leaves the rest
 /// for the next dispatch.
 const ROUNDS: usize = 8;
@@ -103,6 +114,23 @@ fn max_fps_cap() -> Option<u32> {
 /// The rate a stream of a source refreshing at `refresh_fps` offers, under `cap`.
 pub fn offered_fps(refresh_fps: u32, cap: Option<u32>) -> u32 {
     cap.map_or(refresh_fps, |cap| refresh_fps.min(cap)).clamp(1, MAX_FPS)
+}
+
+/// Where the workspace lies in the global layout, as its stream reports it: the logical
+/// bounding box of `model`'s outputs, as its top-left corner (the smallest x and y of them) and
+/// its size. `None` without outputs.
+fn workspace_bounds(model: &Model) -> Option<((i32, i32), (i32, i32))> {
+    let (left, top, right, bottom) = model
+        .outputs()
+        .map(|output| {
+            let (x, y) = output.info.position;
+            let (width, height) = output.info.logical_size;
+            (x, y, x + width, y + height)
+        })
+        .reduce(|(left, top, right, bottom), (x, y, x_end, y_end)| {
+            (left.min(x), top.min(y), right.max(x_end), bottom.max(y_end))
+        })?;
+    Some(((left, top), (right - left, bottom - top)))
 }
 
 /// Where a PipeWire buffer is.
@@ -540,13 +568,17 @@ impl Cast {
                     },
                 )
             }
-            SourceRef::Workspace => (
-                SourceTypes::MONITOR,
-                None,
-                buffer_size,
-                "skarn-workspace".into(),
-                PersistedSource::Workspace,
-            ),
+            // A monitor as big as all of them: its buffers are at the largest output scale.
+            SourceRef::Workspace => {
+                let bounds = workspace_bounds(model);
+                (
+                    SourceTypes::MONITOR,
+                    bounds.map(|(position, _)| position),
+                    bounds.map_or(buffer_size, |(_, size)| size),
+                    WORKSPACE_MAPPING_ID.into(),
+                    PersistedSource::Workspace,
+                )
+            }
         };
         StreamInfo {
             cast: self.id,
@@ -860,8 +892,7 @@ impl MediaState {
                     .unwrap_or(identifier);
                 (shm::ALPHA_FIRST, fastest(), format!("Window — {name}"))
             }
-            // Workspace sources come from skarn_portal_manager_v1.create_workspace_source.
-            SourceRef::Workspace => return Err(CastError::Unsupported),
+            SourceRef::Workspace => (shm::OPAQUE_FIRST, fastest(), WORKSPACE_DESCRIPTION.to_owned()),
         };
         let max_fps = offered_fps(refresh, max_fps_cap());
         let options = CaptureOptions {
@@ -949,5 +980,29 @@ mod tests {
         assert_eq!(offered_fps(60, Some(144)), 60, "the cap never raises the rate");
         assert_eq!(offered_fps(240, Some(1000)), MAX_FPS);
         assert_eq!(offered_fps(0, None), 1);
+    }
+
+    /// Lists output `name` in `model` at `position` with the logical size `size`.
+    fn plug(model: &mut Model, global: u32, name: &str, position: (i32, i32), size: (i32, i32)) {
+        model.add_output(global);
+        let info = model.output_pending(global).unwrap();
+        info.name = name.into();
+        info.position = position;
+        info.logical_size = size;
+        model.output_done(global);
+    }
+
+    #[test]
+    fn the_workspace_is_the_bounding_box_of_the_outputs() {
+        let mut model = Model::default();
+        assert_eq!(workspace_bounds(&model), None);
+        plug(&mut model, 1, "DP-1", (0, 0), (2560, 1440));
+        assert_eq!(workspace_bounds(&model), Some(((0, 0), (2560, 1440))));
+        // 1920x1080 at scale 2, right of it and lower: logical sizes, whatever the modes.
+        plug(&mut model, 2, "HDMI-A-1", (2560, 900), (960, 540));
+        assert_eq!(workspace_bounds(&model), Some(((0, 0), (3520, 1440))));
+        // Left of and above the others: the corner moves with it.
+        plug(&mut model, 3, "eDP-1", (-1280, -200), (1280, 800));
+        assert_eq!(workspace_bounds(&model), Some(((-1280, -200), (4800, 1640))));
     }
 }

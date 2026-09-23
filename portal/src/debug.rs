@@ -292,12 +292,20 @@ fn end_reason(reason: EndReason) -> &'static str {
 }
 
 /// The source `source` names, how to call it, and the most frames a second to ask for: the
-/// output's refresh, or the fastest output's for a window.
+/// output's refresh, or the fastest output's for a window or the workspace.
 fn resolve(state: &MediaState, source: &cli::Source) -> Result<(SourceRef, String, u32), String> {
     let model = state.model();
-    let types = state.capabilities().source_types;
+    let capabilities = state.capabilities();
+    let types = capabilities.source_types;
     let hidden = "Skarn does not offer this client the capture globals (it shows them to ordinary clients only with \
                   [capture] clients = \"unsandboxed\")";
+    let fastest = || {
+        model
+            .outputs()
+            .map(|output| pacing::refresh_fps(output.info.refresh_mhz))
+            .max()
+            .unwrap_or(MAX_FPS)
+    };
     match source {
         cli::Source::Output(name) => {
             if !types.contains(SourceTypes::MONITOR) {
@@ -322,22 +330,29 @@ fn resolve(state: &MediaState, source: &cli::Source) -> Result<(SourceRef, Strin
                 return Err(hidden.into());
             }
             let window = find_window(model, query)?;
-            let max_fps = model
-                .outputs()
-                .map(|output| pacing::refresh_fps(output.info.refresh_mhz))
-                .max()
-                .unwrap_or(MAX_FPS);
             let label = format!("window {} ({:?}, {:?})", window.identifier, window.app_id, window.title);
             let source = SourceRef::Toplevel {
                 identifier: window.identifier.clone(),
             };
-            Ok((source, label, max_fps))
+            Ok((source, label, fastest()))
         }
-        cli::Source::Workspace => Err(
-            "--workspace needs Skarn's workspace sources (skarn_portal_manager_v1.create_workspace_source), which \
-             this version of the portal does not use yet"
-                .into(),
-        ),
+        cli::Source::Workspace => {
+            if !types.contains(SourceTypes::MONITOR) {
+                return Err(hidden.into());
+            }
+            let unbound = "--workspace needs skarn_portal_manager_v1, which Skarn shows a client it did not \
+                           start only with SKARN_ALLOW_UNPRIVILEGED_PORTAL=1";
+            if !state.portal().is_bound() {
+                return Err(unbound.into());
+            }
+            if !capabilities.workspace_source {
+                return Err("this Skarn has no workspace sources (no workspace_source capability)".into());
+            }
+            if model.outputs().next().is_none() {
+                return Err("there is no output".into());
+            }
+            Ok((SourceRef::Workspace, "the workspace (all monitors)".into(), fastest()))
+        }
     }
 }
 
