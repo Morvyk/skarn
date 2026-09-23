@@ -4,14 +4,17 @@
 //! order of the methods, what Start asks the picker for (D21: the workspace only with Skarn's
 //! workspace sources), how the answers become responses (D32) and results, several sources as
 //! several streams, closing the request or the session while Start waits, and the end of the
-//! streams. Then the media thread's pickers and `SKARN_PORTAL_AUTOPICK` against the fake Skarn
+//! streams; restore data that finds everything again (no picker), that does not (the picker with
+//! what it found selected) or is not the application's, and the Remember switch (D27). Then the
+//! media thread's pickers and `SKARN_PORTAL_AUTOPICK` against the fake Skarn
 //! (`common/skarn.rs`). Last the portal binary as Skarn starts it, with the fake Skarn and a
 //! private PipeWire daemon (`common/pipewire.rs`): a monitor shared through the switch reaches a
 //! consumer, and the session ends with the monitor; without the switch Skarn's picker is asked.
 //! A Skarn without a picker answers it unavailable; one with a picker, scripted by the test,
 //! shares monitors, a window and all monitors at once, each stream reaching a consumer with the
-//! properties D21 gives it and the cursor as the picker's switch says; and each way the picker
-//! is cancelled is the response D32 names.
+//! properties D21 gives it and the cursor as the picker's switch says; each way the picker is
+//! cancelled is the response D32 names; a remembered choice comes back without the picker, also
+//! from another port, and in part with the picker; and Remember turned off gives no token.
 //!
 //! Nothing reaches the desktop's session bus, compositor or PipeWire.
 
@@ -41,7 +44,8 @@ use xdg_desktop_portal_skarn::media::api::{
 use xdg_desktop_portal_skarn::media::skarn_portal::{AUTOPICK_ENV, AutoPick};
 use xdg_desktop_portal_skarn::media::{Ended, Media};
 use xdg_desktop_portal_skarn::screencast::INTERFACE;
-use xdg_desktop_portal_skarn::screencast::session::ScreenCastSession;
+use xdg_desktop_portal_skarn::screencast::restore::{self, CursorChoice, RestoreV1, RestoredSource};
+use xdg_desktop_portal_skarn::screencast::session::{RestoreData, ScreenCastSession};
 use zbus::Connection;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
@@ -273,8 +277,9 @@ async fn the_interface_has_its_properties() {
 
 /// A monitor shared: Start asks the user for one monitor, with the cursor switch as the
 /// application asked, starts its stream with the cursor the user chose, and answers with the
-/// stream's node and properties, and persist mode 0 for an application that asked to persist.
-/// Closing the session stops the stream, without Closed.
+/// stream's node and properties. The application asked for the choice to be remembered: the
+/// Remember switch starts on, and the user turned it off, which is persist mode 0 without restore
+/// data. Closing the session stops the stream, without Closed.
 #[tokio::test]
 async fn a_monitor_is_shared() {
     let bus = PrivateBus::start();
@@ -302,12 +307,12 @@ async fn a_monitor_is_shared() {
             app_name: String::new(),
             parent_window: "x11:2a".into(),
             // Monitors and windows, several of them, without the workspace: Skarn's workspace
-            // sources are not known to work. Nothing is remembered, for now.
+            // sources are not known to work. Remember starts on.
             types: PickerTypes::MONITOR | PickerTypes::WINDOW,
             multiple: true,
-            persist_mode: PersistMode::None,
+            persist_mode: PersistMode::Persistent,
             cursor_default_visible: true,
-            remember_default: false,
+            remember_default: true,
             preselect: Vec::new(),
         }
     );
@@ -863,6 +868,334 @@ async fn a_stream_that_ends_before_start_answered() {
     no_closed(&mut signals).await;
 }
 
+/*
+ * Restore data, on the D-Bus side
+ */
+
+/// The EDID identity of the Dell monitor of the tests: make, model, serial.
+const DELL: [&str; 3] = ["DEL", "DELL U2723QE", "7XK2F83"];
+
+/// The Dell monitor on `connector`, as restore data and started streams describe it.
+fn dell_on(connector: &str) -> PersistedSource {
+    let [make, model, serial] = DELL.map(String::from);
+    PersistedSource::Output {
+        connector: connector.into(),
+        make,
+        model,
+        serial,
+    }
+}
+
+/// The Nautilus window `identifier`, as restore data and started streams describe it.
+fn nautilus(identifier: &str) -> PersistedSource {
+    PersistedSource::Window {
+        app_id: "org.gnome.Nautilus".into(),
+        title: "Home".into(),
+        identifier: identifier.into(),
+    }
+}
+
+/// Restore data issued to `app_id` for the Dell monitor on DP-1 (stream "3") and a Nautilus
+/// window (stream "5"), where monitors and windows were asked for with the cursor embedded, and
+/// the user turned the Show cursor switch off.
+fn remembered(app_id: &str) -> RestoreV1 {
+    RestoreV1 {
+        app_id: app_id.into(),
+        types: SourceTypes::MONITOR | SourceTypes::WINDOW,
+        cursor: CursorChoice {
+            visible: false,
+            asked: CursorMode::Embedded,
+        },
+        sources: vec![
+            RestoredSource {
+                id: "3".into(),
+                source: dell_on("DP-1"),
+            },
+            RestoredSource {
+                id: "5".into(),
+                source: nautilus("f3a9"),
+            },
+        ],
+        issued: 1,
+    }
+}
+
+/// SelectSources for monitors and windows, several or one, the cursor embedded, to be
+/// remembered, with `restore` as the restore data.
+fn restoring(restore: &RestoreV1, multiple: bool) -> Vec<(&'static str, Value<'static>)> {
+    vec![
+        ("types", Value::from(3u32)),
+        ("multiple", Value::from(multiple)),
+        ("cursor_mode", Value::from(2u32)),
+        ("persist_mode", Value::from(2u32)),
+        ("restore_data", restore::encode(restore).unwrap()),
+    ]
+}
+
+/// The restore data of Start `results`, as SelectSources gets it back.
+fn restore_of(results: &Results) -> RestoreV1 {
+    let data = results["restore_data"].try_clone().unwrap();
+    assert_eq!(data.value_signature(), "(suv)");
+    let (vendor, version, data) = <(String, u32, OwnedValue)>::try_from(data).unwrap();
+    restore::decode(&RestoreData { vendor, version, data }).expect("restore data this portal reads")
+}
+
+type Found = oneshot::Sender<Vec<Option<SourceRef>>>;
+
+/// The ResolveRestore the D-Bus side sent next.
+async fn resolving(media: &mut FakeMedia) -> (Vec<PersistedSource>, SourceTypes, Found) {
+    match media.command().await {
+        MediaCommand::ResolveRestore { sources, types, reply } => (sources, types, reply),
+        command => panic!("expected ResolveRestore, got {command:?}"),
+    }
+}
+
+/// Restore data whose sources are all found again stands for the user's answer: no picker. Each
+/// stream keeps its id, the cursor stays as the user turned the switch, and the results carry
+/// the mode asked for with new restore data, describing the streams as they are now.
+#[tokio::test]
+async fn a_restore_that_finds_everything_asks_nobody() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let mut portal = screencast_portal_with(&bus, picker_capabilities()).await;
+    let remembered = remembered(APP);
+    selected(&client, SESSION, restoring(&remembered, true)).await;
+    let (_handle, task) = start(&client, SESSION);
+    let (sources, types, reply) = resolving(&mut portal.media).await;
+    assert_eq!(sources, [dell_on("DP-1"), nautilus("f3a9")]);
+    assert_eq!(types, SourceTypes::MONITOR | SourceTypes::WINDOW);
+    // The monitor was moved to DP-2, and Skarn restarted since: the window has another identifier.
+    let monitor = SourceRef::Output { name: "DP-2".into() };
+    let window = SourceRef::Toplevel {
+        identifier: "b7c1".into(),
+    };
+    reply.send(vec![Some(monitor.clone()), Some(window.clone())]).unwrap();
+
+    let (_session, casts, cursor, reply) = casts_started(&mut portal.media).await;
+    assert_eq!(
+        casts,
+        [
+            CastRequest {
+                source: monitor,
+                stream_id: "3".into(),
+                logical_size: None,
+            },
+            CastRequest {
+                source: window,
+                stream_id: "5".into(),
+                logical_size: None,
+            },
+        ]
+    );
+    assert_eq!(cursor, CursorMode::Hidden, "the user had turned the switch off");
+    let monitor_stream = StreamInfo {
+        persisted: dell_on("DP-2"),
+        ..stream(1, 40, "DP-2", 0, "3")
+    };
+    let window_stream = StreamInfo {
+        cast: 2,
+        node_id: 41,
+        serial: Some(1041),
+        source_type: SourceTypes::WINDOW,
+        position: None,
+        size: (800, 600),
+        mapping_id: "window:b7c1".into(),
+        stream_id: "5".into(),
+        persisted: nautilus("b7c1"),
+    };
+    reply.send(Ok(vec![monitor_stream, window_stream])).unwrap();
+
+    let (response, results) = answered(task).await;
+    assert_eq!(response, 0);
+    let ids: Vec<Value> = streams(&results)
+        .iter()
+        .map(|(_, properties)| property(properties, "id"))
+        .collect();
+    assert_eq!(ids, [Value::from("3"), Value::from("5")]);
+    assert_eq!(u32::try_from(&results["persist_mode"]), Ok(2));
+    let again = restore_of(&results);
+    assert_eq!(
+        again.sources,
+        [
+            RestoredSource {
+                id: "3".into(),
+                source: dell_on("DP-2"),
+            },
+            RestoredSource {
+                id: "5".into(),
+                source: nautilus("b7c1"),
+            },
+        ]
+    );
+    assert_eq!(
+        (again.app_id.as_str(), again.types, again.cursor),
+        (APP, remembered.types, remembered.cursor)
+    );
+    assert!(again.issued > remembered.issued, "issued anew");
+    assert!(portal.media.try_command().is_none(), "no picker");
+}
+
+/// Restore data that does not do opens the picker with what was found selected: when a source is
+/// gone, when one source is asked for where two are remembered, or when the application asks for
+/// a source type it did not ask for then.
+#[tokio::test]
+async fn a_restore_that_does_not_do_preselects_what_it_found() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let mut portal = screencast_portal_with(&bus, picker_capabilities()).await;
+    let monitor = SourceRef::Output { name: "DP-2".into() };
+    let window = SourceRef::Toplevel {
+        identifier: "b7c1".into(),
+    };
+    let mut monitors_only = remembered(APP);
+    monitors_only.types = SourceTypes::MONITOR;
+    monitors_only.sources.truncate(1);
+    let cases = [
+        (
+            restoring(&remembered(APP), true),
+            vec![Some(monitor.clone()), None],
+            vec![monitor.clone()],
+        ),
+        (
+            restoring(&remembered(APP), false),
+            vec![Some(monitor.clone()), Some(window.clone())],
+            vec![monitor.clone(), window],
+        ),
+        (
+            restoring(&monitors_only, true),
+            vec![Some(monitor.clone())],
+            vec![monitor],
+        ),
+    ];
+    for (index, (options, found, preselect)) in cases.into_iter().enumerate() {
+        let session = format!("/org/freedesktop/portal/desktop/session/1_42/partly{index}");
+        selected(&client, &session, options).await;
+        let (_handle, task) = start(&client, &session);
+        let (_sources, _types, reply) = resolving(&mut portal.media).await;
+        reply.send(found).unwrap();
+        let (_id, req, reply) = picked(&mut portal.media).await;
+        assert_eq!(req.preselect, preselect, "case {index}");
+        assert_eq!(
+            (req.persist_mode, req.remember_default),
+            (PersistMode::Persistent, true)
+        );
+        reply
+            .send(PickOutcome::Cancelled {
+                reason: PickerCancel::Dismissed,
+            })
+            .unwrap();
+        assert_eq!(answered(task).await, (1, Results::new()), "case {index}");
+    }
+}
+
+/// Restore data issued to another application, another portal's, or data that cannot be read,
+/// is ignored: the picker opens as without it, with nothing selected.
+#[tokio::test]
+async fn restore_data_that_is_not_the_applications_is_ignored() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let mut portal = screencast_portal_with(&bus, picker_capabilities()).await;
+    let gnome = Value::from((
+        "GNOME",
+        1u32,
+        Value::from(HashMap::from([("monitor", Value::from("DP-1"))])),
+    ));
+    let broken = Value::from((
+        restore::VENDOR,
+        restore::VERSION,
+        Value::from(HashMap::from([("app_id", Value::from(APP))])),
+    ));
+    let others = restore::encode(&remembered("org.example.Other")).unwrap();
+    for (index, data) in [others, gnome, broken].into_iter().enumerate() {
+        let session = format!("/org/freedesktop/portal/desktop/session/1_42/ignored{index}");
+        let options = vec![("persist_mode", Value::from(2u32)), ("restore_data", data)];
+        selected(&client, &session, options).await;
+        let (_handle, task) = start(&client, &session);
+        // The picker at once: nothing to look for.
+        let (_id, req, reply) = picked(&mut portal.media).await;
+        assert!(req.preselect.is_empty(), "case {index}");
+        reply
+            .send(PickOutcome::Cancelled {
+                reason: PickerCancel::Dismissed,
+            })
+            .unwrap();
+        assert_eq!(answered(task).await, (1, Results::new()), "case {index}");
+    }
+}
+
+/// The picker's Remember switch decides (D27): left on, the results carry the mode the
+/// application asked for and restore data of the streams, with the Show cursor switch as the
+/// user left it; turned off, persist mode 0, said explicitly, and no restore data. An
+/// application that did not ask hears nothing of it.
+#[tokio::test]
+async fn the_remember_switch_decides_on_restore_data() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let mut portal = screencast_portal_with(&bus, picker_capabilities()).await;
+    for (index, (persist_mode, remember, answered_mode)) in [
+        (1u32, true, Some(1)),
+        (2, true, Some(2)),
+        (2, false, Some(0)),
+        (0, true, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let session = format!("/org/freedesktop/portal/desktop/session/1_42/remember{index}");
+        let options = vec![
+            ("cursor_mode", Value::from(1u32)),
+            ("persist_mode", Value::from(persist_mode)),
+        ];
+        selected(&client, &session, options).await;
+        let (_handle, task) = start(&client, &session);
+        let (_id, req, reply) = picked(&mut portal.media).await;
+        assert_eq!(
+            (req.persist_mode, req.remember_default),
+            (PersistMode::from_dbus(persist_mode), true)
+        );
+        // The application asked for the cursor hidden; the user turned the switch on.
+        reply
+            .send(PickOutcome::Selected {
+                sources: vec![(SourceRef::Output { name: "DP-1".into() }, None)],
+                cursor_visible: true,
+                remember,
+            })
+            .unwrap();
+        let (_session, _casts, cursor, reply) = casts_started(&mut portal.media).await;
+        assert_eq!(cursor, CursorMode::Embedded);
+        let started = StreamInfo {
+            persisted: dell_on("DP-1"),
+            ..stream(1, 40, "DP-1", 0, "0")
+        };
+        reply.send(Ok(vec![started])).unwrap();
+        let (response, results) = answered(task).await;
+        assert_eq!(response, 0);
+        let mode = results.get("persist_mode").map(|mode| u32::try_from(mode).unwrap());
+        assert_eq!(mode, answered_mode, "case {index}");
+        if answered_mode.is_some_and(|mode| mode > 0) {
+            let restore = restore_of(&results);
+            assert_eq!(restore.app_id, APP);
+            assert_eq!(restore.types, SourceTypes::MONITOR);
+            assert_eq!(
+                restore.cursor,
+                CursorChoice {
+                    visible: true,
+                    asked: CursorMode::Hidden
+                }
+            );
+            assert_eq!(
+                restore.sources,
+                [RestoredSource {
+                    id: "0".into(),
+                    source: dell_on("DP-1"),
+                }]
+            );
+        } else {
+            assert!(!results.contains_key("restore_data"), "case {index}");
+        }
+    }
+}
+
 /// Only the frontend may call ScreenCast.
 #[tokio::test]
 async fn only_the_frontend_may_call() {
@@ -1374,7 +1707,7 @@ async fn without_the_switch_skarns_picker_is_asked() {
             "picker set_source_types 3".into(),
             "picker set_multiple 0".into(),
             "picker set_cursor_visible 0".into(),
-            "picker set_persist None 0".into(),
+            "picker set_persist None 1".into(),
             "picker show".into(),
             "skarn_screencast_picker_v1.destroy".into(),
         ]
@@ -1404,6 +1737,11 @@ async fn share(
     answer: PickerAnswer,
 ) -> Reply {
     skarn.with(move |skarn, _| skarn.picker_answer = answer);
+    share_with(client, session, options).await
+}
+
+/// CreateSession and SelectSources with `options` on `session`, then a Start; returns its reply.
+async fn share_with(client: &Connection, session: &str, options: Vec<(&'static str, Value<'static>)>) -> Reply {
     selected(client, session, options).await;
     let (_handle, task) = start(client, session);
     answered(task).await
@@ -1444,7 +1782,7 @@ async fn monitors_are_shared_through_skarns_picker() {
             "set_source_types 7".into(),
             "set_multiple 1".into(),
             "set_cursor_visible 1".into(),
-            "set_persist None 0".into(),
+            "set_persist None 1".into(),
             "show".into(),
         ]
     );
@@ -1632,5 +1970,150 @@ async fn each_way_the_picker_ends_is_a_response() {
             .any(|request| request.starts_with("create_session"))
     );
 
+    terminate(&mut child).await;
+}
+
+/// [`picker_setup`] with the EDID identity of the Dell monitor for DP-1, and the window on an
+/// output of scale 2: 20x15 logical, captured at 40x30.
+fn restore_setup() -> Setup {
+    let mut setup = picker_setup();
+    setup.outputs[0].identity = Some(DELL.map(String::from));
+    setup.windows = vec![Window {
+        size: (20, 15),
+        scale: 2,
+        ..Window::new("f3a9", "org.gnome.Nautilus", "Home")
+    }];
+    setup
+}
+
+/// A choice remembered through Skarn's picker is restored without it. The picker is asked with
+/// the Remember switch on; left on, the results carry the restore data of a token. Handed back,
+/// it starts the same monitor and window under the same ids, without the pointer as the user
+/// had it, the window at the logical size Skarn tells when asked, and gives new restore data.
+/// The monitor plugged into another port is found by its EDID identity; with the window gone,
+/// the picker opens with the monitor selected.
+#[tokio::test]
+async fn a_remembered_choice_is_restored_without_the_picker() {
+    let Some(pipewire) = PrivatePipeWire::start() else {
+        return;
+    };
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let dirs = Dirs::new();
+    let (skarn, mut child) = spawn_portal_with(restore_setup(), &dirs, &bus, Some(&pipewire), &[]);
+    serving(&client).await;
+    let options = |restore_data: Option<Value<'static>>| {
+        let mut options = vec![
+            ("types", Value::from(3u32)),
+            ("multiple", Value::from(true)),
+            ("cursor_mode", Value::from(2u32)),
+            ("persist_mode", Value::from(2u32)),
+        ];
+        options.extend(restore_data.map(|data| ("restore_data", data)));
+        options
+    };
+    let token = |results: &Results| Value::from(results["restore_data"].try_clone().unwrap());
+
+    let answer = PickerAnswer::Share {
+        sources: vec![Picked::Output("DP-1".into()), Picked::Toplevel("f3a9".into(), (20, 15))],
+        cursor_visible: false,
+        remember: true,
+    };
+    let (response, chosen) = share(&client, &skarn, SESSION, options(None), answer).await;
+    assert_eq!(response, 0);
+    let picker = last_picker(&skarn);
+    assert!(picker.contains(&"set_persist Persistent 1".to_owned()), "{picker:?}");
+    assert_eq!(u32::try_from(&chosen["persist_mode"]), Ok(2));
+    call_on(&client, SESSION, session::INTERFACE, "Close").await.unwrap();
+
+    // The application comes back with its token. A picker would be dismissed.
+    skarn.with(|skarn, _| skarn.picker_answer = PickerAnswer::Cancel(CancelReason::Dismissed));
+    let (response, restored) = share_with(&client, OTHER_SESSION, options(Some(token(&chosen)))).await;
+    assert_eq!(response, 0);
+    assert_eq!(skarn.count("create_screencast_picker"), 1, "no picker");
+    assert_eq!(skarn.count("query_toplevel f3a9"), 1);
+    let [(monitor_node, monitor), (_, window)] = &streams(&restored)[..] else {
+        panic!("two streams expected: {restored:?}");
+    };
+    assert_eq!(property(monitor, "id"), Value::from("0"));
+    assert_eq!(property(monitor, "mapping_id"), Value::from("DP-1"));
+    assert_eq!(property(window, "id"), Value::from("1"));
+    assert_eq!(property(window, "mapping_id"), Value::from("window:f3a9"));
+    assert_eq!(
+        property(window, "size"),
+        Value::from((20, 15)),
+        "logical, not the buffer's"
+    );
+    assert_eq!(skarn.count("create_session DP-1"), 2, "without the pointer both times");
+    assert_eq!(u32::try_from(&restored["persist_mode"]), Ok(2));
+    let consumer = Consumer::start(&pipewire, *monitor_node, 1000);
+    assert_eq!(consumer.frame().pixels, pattern((128, 64)));
+    drop(consumer);
+    call_on(&client, OTHER_SESSION, session::INTERFACE, "Close")
+        .await
+        .unwrap();
+    wait_count(&skarn, "ext_image_copy_capture_session_v1.destroy DP-1", 2);
+
+    // The monitor is plugged into another port.
+    skarn.with(|skarn, dh| {
+        skarn.remove_output(dh, "DP-1");
+        let dp3 = Output {
+            position: (16, 8),
+            logical_size: (64, 32),
+            mode: (128, 64),
+            scale: 2,
+            ..Output::new("DP-3", 16, Some(DELL))
+        };
+        skarn.add_output(dh, dp3);
+    });
+    wait_count(&skarn, "bind wl_output 4 DP-3", 1);
+    let moved = "/org/freedesktop/portal/desktop/session/1_42/s3";
+    let (response, found) = share_with(&client, moved, options(Some(token(&restored)))).await;
+    assert_eq!(response, 0);
+    assert_eq!(skarn.count("create_screencast_picker"), 1, "no picker");
+    let [(_, monitor), _] = &streams(&found)[..] else {
+        panic!("two streams expected: {found:?}");
+    };
+    assert_eq!(property(monitor, "mapping_id"), Value::from("DP-3"));
+    call_on(&client, moved, session::INTERFACE, "Close").await.unwrap();
+    wait_count(&skarn, "ext_image_copy_capture_session_v1.destroy f3a9", 3);
+
+    // The window closed: the picker opens with the monitor selected.
+    skarn.with(|skarn, _| skarn.close_window("f3a9"));
+    wait_count(&skarn, "ext_foreign_toplevel_handle_v1.destroy f3a9", 1);
+    let partly = "/org/freedesktop/portal/desktop/session/1_42/s4";
+    let reply = share_with(&client, partly, options(Some(token(&found)))).await;
+    assert_eq!(reply, (1, Results::new()), "the user dismissed the picker");
+    let picker = last_picker(&skarn);
+    assert!(picker.contains(&"preselect_output DP-3".to_owned()), "{picker:?}");
+    assert!(!picker.iter().any(|request| request.starts_with("preselect_toplevel")));
+
+    terminate(&mut child).await;
+}
+
+/// With the Remember switch turned off the application gets persist mode 0, said explicitly, and
+/// no restore data: the frontend makes no token.
+#[tokio::test]
+async fn remember_turned_off_gives_no_token() {
+    let Some(pipewire) = PrivatePipeWire::start() else {
+        return;
+    };
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let dirs = Dirs::new();
+    let (skarn, mut child) = spawn_portal_with(restore_setup(), &dirs, &bus, Some(&pipewire), &[]);
+    serving(&client).await;
+    let answer = PickerAnswer::Share {
+        sources: vec![Picked::Output("DP-1".into())],
+        cursor_visible: false,
+        remember: false,
+    };
+    let options = vec![("persist_mode", Value::from(1u32))];
+    let (response, results) = share(&client, &skarn, SESSION, options, answer).await;
+    assert_eq!(response, 0);
+    let picker = last_picker(&skarn);
+    assert!(picker.contains(&"set_persist Transient 1".to_owned()), "{picker:?}");
+    assert_eq!(u32::try_from(&results["persist_mode"]), Ok(0));
+    assert!(!results.contains_key("restore_data"));
     terminate(&mut child).await;
 }
