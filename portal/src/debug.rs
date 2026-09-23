@@ -24,13 +24,14 @@ use wayland_client::Connection;
 use wayland_client::protocol::wl_shm::Format;
 
 use crate::capture::buffers::{Memory, Rect};
+use crate::capture::cursor;
 use crate::capture::frame::Frame;
 use crate::capture::pacing::{self, MAX_FPS};
 use crate::capture::shm::{self, ShmBuffer};
 use crate::capture::{Allocation, CaptureEnd, CaptureEvent, CaptureId, CaptureOptions};
 use crate::media::api::{
-    self, CastError, CastRequest, CursorMode, EndReason, MediaCommand, MediaEnd, MediaEvent, MediaEvents, MediaHandle,
-    SourceRef, SourceTypes, StreamInfo,
+    self, CastError, CastRequest, CursorMode, CursorModes, EndReason, MediaCommand, MediaEnd, MediaEvent, MediaEvents,
+    MediaHandle, SourceRef, SourceTypes, StreamInfo,
 };
 use crate::media::model::{Model, ToplevelInfo};
 use crate::media::{Media, MediaState};
@@ -154,12 +155,7 @@ fn stream(connection: Connection, source: &cli::Source, cursor: cli::CursorMode)
     let cursor = match cursor {
         cli::CursorMode::Hidden => CursorMode::Hidden,
         cli::CursorMode::Embedded => CursorMode::Embedded,
-        cli::CursorMode::Metadata => {
-            return Err(
-                "--cursor metadata needs Skarn's cursor sessions, which this version of the portal does not use yet"
-                    .into(),
-            );
-        }
+        cli::CursorMode::Metadata => CursorMode::Metadata,
     };
     let (
         media,
@@ -171,6 +167,9 @@ fn stream(connection: Connection, source: &cli::Source, cursor: cli::CursorMode)
     ) = api::channels();
     let loop_side = Media::connect(connection, sender).map_err(|err| err.to_string())?;
     let (source, label, _) = resolve(loop_side.state(), source)?;
+    if cursor == CursorMode::Metadata {
+        metadata_offered(loop_side.state())?;
+    }
 
     // The signals are caught from here on: Ctrl-C stops the stream, not the process.
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -354,6 +353,27 @@ fn resolve(state: &MediaState, source: &cli::Source) -> Result<(SourceRef, Strin
             Ok((SourceRef::Workspace, "the workspace (all monitors)".into(), fastest()))
         }
     }
+}
+
+/// Whether streams may show the pointer beside the frames (`--cursor metadata`), as Start offers
+/// it, and why not.
+fn metadata_offered(state: &MediaState) -> Result<(), String> {
+    if state.capabilities().cursor_modes.contains(CursorModes::METADATA) {
+        return Ok(());
+    }
+    Err(if !cursor::metadata_allowed() {
+        format!("--cursor metadata: {} is set", cursor::NO_METADATA_ENV)
+    } else if !state.portal().is_bound() {
+        "--cursor metadata needs skarn_portal_manager_v1, which Skarn shows a client it did not start only with \
+         SKARN_ALLOW_UNPRIVILEGED_PORTAL=1"
+            .into()
+    } else if !state.capabilities().cursor_sessions {
+        "--cursor metadata needs Skarn's cursor sessions, which this Skarn does not offer (no cursor_sessions \
+         capability)"
+            .into()
+    } else {
+        "--cursor metadata needs a seat with a pointer, which Skarn does not offer".into()
+    })
 }
 
 /// The window `query` names: by its identifier, or by an app id only one window has.

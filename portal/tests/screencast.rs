@@ -385,6 +385,46 @@ async fn a_monitor_is_shared() {
     no_closed(&mut signals).await;
 }
 
+/// With Skarn's cursor sessions the Metadata cursor mode is offered (AvailableCursorModes 7): an
+/// application that asks for it gets it when the user leaves the picker's switch on, and no
+/// pointer when the user turns it off.
+#[tokio::test]
+async fn the_metadata_cursor_mode_follows_the_switch() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let capabilities = Capabilities {
+        cursor_modes: CursorModes::all(),
+        cursor_sessions: true,
+        ..skarn_capabilities()
+    };
+    let mut portal = screencast_portal_with(&bus, capabilities).await;
+    let modes: OwnedValue = call(
+        &client,
+        PORTAL_PATH,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        &(INTERFACE, "AvailableCursorModes"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(u32::try_from(&modes), Ok(7));
+
+    for (session, visible, expected) in [
+        (SESSION, true, CursorMode::Metadata),
+        (OTHER_SESSION, false, CursorMode::Hidden),
+    ] {
+        selected(&client, session, vec![("cursor_mode", Value::from(4u32))]).await;
+        let (_handle, task) = start(&client, session);
+        let (_id, req, reply) = picked(&mut portal.media).await;
+        assert!(req.cursor_default_visible, "the switch starts on");
+        reply.send(shared(&["DP-1"], visible)).unwrap();
+        let (_, _, cursor, reply) = casts_started(&mut portal.media).await;
+        assert_eq!(cursor, expected);
+        reply.send(Ok(vec![stream(1, 42, "DP-1", 0, "0")])).unwrap();
+        assert_eq!(answered(task).await.0, 0);
+    }
+}
+
 /// SelectSources reads its options leniently: types the compositor does not offer are dropped,
 /// a cursor mode it does not advertise hides the cursor, and restore data is kept for Start.
 #[tokio::test]

@@ -16,7 +16,9 @@
 //! * without a modifier, for memfds of `width × 4`-byte rows.
 //!
 //! The portal allocates the buffers itself either way, and asks for the metadata it fills in
-//! every buffer (`Meta`: the header with the timestamp, the damage, the transform).
+//! every buffer (`Meta`: the header with the timestamp, the damage, the transform, and in the
+//! Metadata cursor mode the pointer, with room for an image of [`CURSOR_BITMAP_SIZE`] pixels a
+//! side, as KWin asks for it; OBS and libwebrtc take anything up to 1024).
 //!
 //! Pods are built as [`Object`]s and serialised to bytes, which must outlive the call that
 //! hands them to PipeWire ([`pods`]).
@@ -34,6 +36,7 @@ use spa::sys;
 use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle};
 
 use super::formats::{self, PixelFormat};
+use super::meta::cursor_meta_size;
 use crate::capture::constraints::MOD_INVALID;
 use crate::capture::dmabuf::Device;
 use crate::capture::shm::BYTES_PER_PIXEL;
@@ -42,8 +45,18 @@ use crate::capture::shm::BYTES_PER_PIXEL;
 /// source changes), one with the consumer, and one to spare, at least two and at most eight.
 pub const BUFFERS: (i32, i32, i32) = (3, 2, 8);
 
+/// How many buffers a stream of the Metadata cursor mode asks for: never fewer than three, for
+/// the spare one carries the pointer alone while the source is idle, when Skarn holds one and
+/// the consumer the other (a reliable stream's consumer keeps the last buffer it took until it
+/// takes the next).
+pub const POINTER_BUFFERS: (i32, i32, i32) = (3, 3, 8);
+
 /// The most damage rectangles a buffer carries; more are merged into the last one.
 pub const MAX_DAMAGE_RECTS: usize = 16;
+
+/// The side of the largest pointer image the cursor metadata holds unscaled: a 64-pixel cursor
+/// at scale 4. Larger ones are scaled down to fit.
+pub const CURSOR_BITMAP_SIZE: u32 = 256;
 
 /// The layouts a stream offers as dma-bufs, and the device they are allocated on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,10 +245,10 @@ fn int(value: u32) -> Value {
     Value::Int(i32::try_from(value).unwrap_or(i32::MAX))
 }
 
-/// A `Buffers` param: [`BUFFERS`] buffers of `blocks` datas of `data_type` each, with `sizes`
-/// (size and stride) when the stream decides them.
-fn buffers(blocks: u32, data_type: u32, sizes: Vec<Property>) -> Object {
-    let (default, min, max) = BUFFERS;
+/// A `Buffers` param: `count` buffers (the default, the fewest and the most) of `blocks` datas
+/// of `data_type` each, with `sizes` (size and stride) when the stream decides them.
+fn buffers(count: (i32, i32, i32), blocks: u32, data_type: u32, sizes: Vec<Property>) -> Object {
+    let (default, min, max) = count;
     let mut properties = vec![
         property(
             sys::SPA_PARAM_BUFFERS_buffers,
@@ -265,10 +278,11 @@ fn buffers(blocks: u32, data_type: u32, sizes: Vec<Property>) -> Object {
     }
 }
 
-/// The `Buffers` param for memfds holding `negotiated`'s frames: one block of `width × 4`-byte
-/// rows each.
-pub fn shm_buffers(negotiated: &Negotiated) -> Object {
+/// The `Buffers` param for `count` memfds ([`BUFFERS`] or [`POINTER_BUFFERS`]) holding
+/// `negotiated`'s frames: one block of `width × 4`-byte rows each.
+pub fn shm_buffers(negotiated: &Negotiated, count: (i32, i32, i32)) -> Object {
     buffers(
+        count,
         1,
         sys::SPA_DATA_MemFd,
         vec![
@@ -278,10 +292,10 @@ pub fn shm_buffers(negotiated: &Negotiated) -> Object {
     )
 }
 
-/// The `Buffers` param for dma-bufs of `planes` planes: one block each, whose size and stride
-/// the allocator decides.
-pub fn dmabuf_buffers(planes: u32) -> Object {
-    buffers(planes.max(1), sys::SPA_DATA_DmaBuf, Vec::new())
+/// The `Buffers` param for `count` dma-bufs of `planes` planes: one block each, whose size and
+/// stride the allocator decides.
+pub fn dmabuf_buffers(planes: u32, count: (i32, i32, i32)) -> Object {
+    buffers(count, planes.max(1), sys::SPA_DATA_DmaBuf, Vec::new())
 }
 
 /// A `Meta` param for metadata of `type_`, `size` bytes (or a range of sizes).
@@ -301,10 +315,14 @@ fn int_size<T>(count: usize) -> i32 {
 }
 
 /// The metadata every buffer carries: the header (timestamp and sequence number), up to
-/// [`MAX_DAMAGE_RECTS`] damage rectangles (at least one), and the transform.
-pub fn metas() -> [Object; 3] {
+/// [`MAX_DAMAGE_RECTS`] damage rectangles (at least one), and the transform; with `cursor` (the
+/// Metadata cursor mode) the pointer too, with room for an image of [`CURSOR_BITMAP_SIZE`]
+/// pixels a side. That size is fixed rather than a range: PipeWire would settle a range on the
+/// consumer's default, 64 pixels a side for OBS and libwebrtc, too small for a pointer at a
+/// large scale.
+pub fn metas(cursor: bool) -> Vec<Object> {
     let region = int_size::<sys::spa_meta_region>;
-    [
+    let mut metas = vec![
         meta(sys::SPA_META_Header, Value::Int(int_size::<sys::spa_meta_header>(1))),
         meta(
             sys::SPA_META_VideoDamage,
@@ -321,18 +339,25 @@ pub fn metas() -> [Object; 3] {
             sys::SPA_META_VideoTransform,
             Value::Int(int_size::<sys::spa_meta_videotransform>(1)),
         ),
-    ]
+    ];
+    if cursor {
+        let size = cursor_meta_size(CURSOR_BITMAP_SIZE, CURSOR_BITMAP_SIZE) as i32;
+        metas.push(meta(sys::SPA_META_Cursor, Value::Int(size)));
+    }
+    metas
 }
 
 /// The params a stream sets once `negotiated` is fixed: its buffers (dma-bufs of `planes`
-/// planes when it has a modifier, else memfds), then its metadata.
-pub fn after_format(negotiated: &Negotiated, planes: u32) -> Vec<Vec<u8>> {
+/// planes when it has a modifier, else memfds), then its metadata; with `cursor` (the Metadata
+/// cursor mode) three buffers at least, and the pointer's metadata.
+pub fn after_format(negotiated: &Negotiated, planes: u32, cursor: bool) -> Vec<Vec<u8>> {
+    let count = if cursor { POINTER_BUFFERS } else { BUFFERS };
     let buffers = match negotiated.modifier {
-        Some(_) => dmabuf_buffers(planes),
-        None => shm_buffers(negotiated),
+        Some(_) => dmabuf_buffers(planes, count),
+        None => shm_buffers(negotiated, count),
     };
     let mut params = vec![serialize(&buffers)];
-    params.extend(metas().iter().map(serialize));
+    params.extend(metas(cursor).iter().map(serialize));
     params
 }
 
@@ -617,7 +642,7 @@ mod tests {
             modifier: None,
         };
         assert_eq!((negotiated.stride(), negotiated.data_len()), (7680, 7680 * 1080));
-        let bytes = serialize(&shm_buffers(&negotiated));
+        let bytes = serialize(&shm_buffers(&negotiated, BUFFERS));
         let object = parse(&bytes);
         assert_eq!(
             (object.type_, object.id),
@@ -651,7 +676,7 @@ mod tests {
     /// dma-bufs: a block per plane, and the size and stride left to the allocator.
     #[test]
     fn dmabuf_buffers_have_a_block_per_plane() {
-        let bytes = serialize(&dmabuf_buffers(2));
+        let bytes = serialize(&dmabuf_buffers(2, BUFFERS));
         let value = |key| find(&bytes, key).map(|(_, value)| value);
         assert_eq!(value(sys::SPA_PARAM_BUFFERS_blocks), Some(Value::Int(2)));
         assert_eq!(value(sys::SPA_PARAM_BUFFERS_size), None);
@@ -668,8 +693,8 @@ mod tests {
             "dma-bufs only"
         );
         assert_eq!(
-            serialize(&dmabuf_buffers(0)),
-            serialize(&dmabuf_buffers(1)),
+            serialize(&dmabuf_buffers(0, BUFFERS)),
+            serialize(&dmabuf_buffers(1, BUFFERS)),
             "at least one"
         );
 
@@ -679,19 +704,19 @@ mod tests {
             max_fps: None,
             modifier: Some(BLOCK_LINEAR),
         };
-        let after = after_format(&negotiated, 1);
+        let after = after_format(&negotiated, 1, false);
         assert_eq!(after.len(), 4);
-        assert_eq!(after[0], serialize(&dmabuf_buffers(1)));
+        assert_eq!(after[0], serialize(&dmabuf_buffers(1, BUFFERS)));
         let shm = Negotiated {
             modifier: None,
             ..negotiated
         };
-        assert_eq!(after_format(&shm, 1)[0], serialize(&shm_buffers(&shm)));
+        assert_eq!(after_format(&shm, 1, false)[0], serialize(&shm_buffers(&shm, BUFFERS)));
     }
 
     #[test]
     fn metas_are_the_header_damage_and_transform() {
-        let metas: Vec<Vec<u8>> = metas().iter().map(serialize).collect();
+        let metas: Vec<Vec<u8>> = metas(false).iter().map(serialize).collect();
         let types: Vec<Value> = metas
             .iter()
             .map(|bytes| find(bytes, sys::SPA_PARAM_META_type).unwrap().1)
@@ -733,10 +758,52 @@ mod tests {
             max_fps: None,
             modifier: None,
         };
-        let after = after_format(&negotiated, 1);
+        let after = after_format(&negotiated, 1, false);
         assert_eq!(after.len(), 4);
         assert_eq!(parse(&after[0]).id, sys::SPA_PARAM_Buffers, "the buffers first");
         assert_eq!(pods(&after).len(), 4);
+    }
+
+    /// The Metadata cursor mode asks for the pointer too, with room for a 256 × 256 image after
+    /// the two headers, fixed: a range would settle on the consumer's default.
+    #[test]
+    fn the_metadata_cursor_mode_asks_for_the_pointer() {
+        let with: Vec<Vec<u8>> = metas(true).iter().map(serialize).collect();
+        let without: Vec<Vec<u8>> = metas(false).iter().map(serialize).collect();
+        assert_eq!(with.len(), 4);
+        assert_eq!(with[..3], without[..], "the others unchanged");
+        assert_eq!(
+            find(&with[3], sys::SPA_PARAM_META_type).unwrap().1,
+            id(sys::SPA_META_Cursor)
+        );
+        // spa_meta_cursor is 28 bytes, spa_meta_bitmap 20.
+        assert_eq!(
+            find(&with[3], sys::SPA_PARAM_META_size).unwrap().1,
+            Value::Int(28 + 20 + 256 * 256 * 4)
+        );
+
+        let negotiated = Negotiated {
+            format: bgrx(),
+            size: (4, 4),
+            max_fps: None,
+            modifier: None,
+        };
+        let after = after_format(&negotiated, 1, true);
+        assert_eq!(after.len(), 5);
+        assert_eq!(after[4], with[3]);
+        // A spare buffer for the pointer alone, while Skarn and the consumer hold one each.
+        assert_eq!(after[0], serialize(&shm_buffers(&negotiated, POINTER_BUFFERS)));
+        assert_eq!(
+            find(&after[0], sys::SPA_PARAM_BUFFERS_buffers).unwrap().1,
+            Value::Choice(ChoiceValue::Int(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Range {
+                    default: 3,
+                    min: 3,
+                    max: 8
+                }
+            )))
+        );
     }
 
     /// The format a consumer sends back, as PipeWire's own pod builder would, with `modifier`

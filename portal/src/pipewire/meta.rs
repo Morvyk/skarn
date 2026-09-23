@@ -9,6 +9,14 @@
 //!   the last one, and a shorter list ends with an empty region, as xdg-desktop-portal-wlr does.
 //! * **VideoTransform:** how the content lies in the buffer. `wl_output`'s transforms and SPA's
 //!   share their numbering and their direction (counter-clockwise), so the value carries over.
+//! * **Cursor** (the Metadata cursor mode only): the pointer beside the frame, as OBS and
+//!   libwebrtc read it ([`CursorMeta`]). `id` is 1 while the pointer is over the source, with
+//!   `position`, where its hotspot is in the frame, and `hotspot`, where it is in the image; 0
+//!   while it is not, which both consumers take as "draw no pointer". The image follows in a
+//!   `spa_meta_bitmap` only when the consumer does not have it yet (`bitmap_offset` 0 otherwise,
+//!   and consumers keep the last one): premultiplied `BGRA` in rows of exactly `width × 4`
+//!   bytes, since OBS ignores the stride and libwebrtc copies the bytes as they are. An image
+//!   larger than the metadata holds is scaled down to fit ([`fitted_size`]).
 //!
 //! A consumer that did not negotiate a metadata type gets buffers without it; writing it is then
 //! skipped.
@@ -30,6 +38,38 @@ pub struct FrameMeta {
     /// What changed since the previous buffer the consumer got, inside the buffer.
     pub damage: Vec<Rect>,
     pub transform: Transform,
+}
+
+/// The `id` of the pointer while it is over the source: any but 0, which means "no pointer".
+pub const CURSOR_ID: u32 = 1;
+
+/// A pointer image: premultiplied ARGB8888 (blue, green, red, alpha in memory, which is SPA's
+/// `BGRA`), in rows of `width × 4` bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bitmap {
+    /// Width and height in pixels.
+    pub size: (u32, u32),
+    pub pixels: Vec<u8>,
+}
+
+/// What a buffer's cursor metadata says about the pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorMeta<'a> {
+    /// Where the pointer's hotspot is in the frame (it may lie outside when only part of the
+    /// image reaches in), while the pointer is over the source; `None` while it is not.
+    pub position: Option<(i32, i32)>,
+    /// Where the hotspot is in the image.
+    pub hotspot: (i32, i32),
+    /// The image, once there is one.
+    pub image: Option<&'a Bitmap>,
+    /// The consumer does not have the image yet: it goes with the buffer.
+    pub new_image: bool,
+}
+
+/// The bytes of cursor metadata that hold an image of `width` × `height` pixels: the
+/// `spa_meta_cursor`, the `spa_meta_bitmap` after it, then the pixels.
+pub const fn cursor_meta_size(width: u32, height: u32) -> usize {
+    size_of::<sys::spa_meta_cursor>() + size_of::<sys::spa_meta_bitmap>() + (width * height * 4) as usize
 }
 
 /// The SPA value of `transform`.
@@ -70,6 +110,153 @@ pub fn damage_regions(damage: &[Rect], capacity: usize) -> Vec<sys::spa_region> 
         });
     }
     regions
+}
+
+/// The size an image of `size` is scaled down to so that its pixels fit `room` bytes, keeping
+/// its aspect: `size` itself when they fit, `None` when not even one pixel does.
+pub fn fitted_size((width, height): (u32, u32), room: usize) -> Option<(u32, u32)> {
+    let fits = room / 4;
+    if fits == 0 || width == 0 || height == 0 {
+        return None;
+    }
+    let pixels = width as usize * height as usize;
+    if pixels <= fits {
+        return Some((width, height));
+    }
+    let scale = (fits as f64 / pixels as f64).sqrt();
+    let mut size = (
+        ((f64::from(width) * scale) as u32).max(1),
+        ((f64::from(height) * scale) as u32).max(1),
+    );
+    // Rounding may leave it a row or a column too large.
+    while size.0 as usize * size.1 as usize > fits {
+        if size.0 >= size.1 {
+            size.0 -= 1;
+        } else {
+            size.1 -= 1;
+        }
+    }
+    Some(size)
+}
+
+/// `bitmap` scaled down to `size`, no larger than it: each pixel is the average of the pixels it
+/// covers, which is right for premultiplied alpha.
+pub fn scale_down(bitmap: &Bitmap, size: (u32, u32)) -> Bitmap {
+    let (width, height) = bitmap.size;
+    let (target_width, target_height) = size;
+    let stride = width as usize * 4;
+    let mut pixels = Vec::with_capacity(target_width as usize * target_height as usize * 4);
+    for row in 0..target_height {
+        let (top, bottom) = span(row, target_height, height);
+        for column in 0..target_width {
+            let (left, right) = span(column, target_width, width);
+            let mut sums = [0_u32; 4];
+            for y in top..bottom {
+                let line = &bitmap.pixels[y as usize * stride..];
+                for x in left..right {
+                    let pixel = &line[x as usize * 4..x as usize * 4 + 4];
+                    for (sum, channel) in sums.iter_mut().zip(pixel) {
+                        *sum += u32::from(*channel);
+                    }
+                }
+            }
+            let count = (bottom - top) * (right - left);
+            pixels.extend(sums.map(|sum| ((sum + count / 2) / count) as u8));
+        }
+    }
+    Bitmap { size, pixels }
+}
+
+/// The source pixels that pixel `index` of `target` covers, of `source` pixels: at least one.
+fn span(index: u32, target: u32, source: u32) -> (u32, u32) {
+    let start = (u64::from(index) * u64::from(source) / u64::from(target)) as u32;
+    let end = (u64::from(index + 1) * u64::from(source) / u64::from(target)) as u32;
+    (start, end.max(start + 1))
+}
+
+/// `point` of an image of `size`, in the image scaled to `scaled`.
+fn scale_point((x, y): (i32, i32), size: (u32, u32), scaled: (u32, u32)) -> (i32, i32) {
+    let scale = |value: i32, from: u32, to: u32| (i64::from(value) * i64::from(to) / i64::from(from.max(1))) as i32;
+    (scale(x, size.0, scaled.0), scale(y, size.1, scaled.1))
+}
+
+/// Writes `cursor` into `meta`, the memory of a buffer's cursor metadata: the `spa_meta_cursor`,
+/// and when the image is to be sent and a pixel of it fits after the `spa_meta_bitmap`, those
+/// two. An image larger than the room is scaled down, and its hotspot with it in every buffer.
+/// Returns false, writing nothing, when not even the `spa_meta_cursor` fits.
+pub fn fill_cursor(meta: &mut [u8], cursor: &CursorMeta) -> bool {
+    let cursor_size = size_of::<sys::spa_meta_cursor>();
+    let bitmap_size = size_of::<sys::spa_meta_bitmap>();
+    if meta.len() < cursor_size {
+        return false;
+    }
+    let room = meta.len().saturating_sub(cursor_size + bitmap_size);
+    let fitted = cursor
+        .image
+        .and_then(|image| fitted_size(image.size, room).map(|size| (image, size)));
+    let hotspot = fitted.map_or(cursor.hotspot, |(image, size)| {
+        scale_point(cursor.hotspot, image.size, size)
+    });
+    let sent = fitted.filter(|_| cursor.new_image && cursor.position.is_some());
+    let point = |(x, y): (i32, i32)| sys::spa_point { x, y };
+    let header = match cursor.position {
+        Some(position) => sys::spa_meta_cursor {
+            id: CURSOR_ID,
+            flags: 0,
+            position: point(position),
+            hotspot: point(hotspot),
+            bitmap_offset: if sent.is_some() { cursor_size as u32 } else { 0 },
+        },
+        None => sys::spa_meta_cursor {
+            id: 0,
+            flags: 0,
+            position: point((0, 0)),
+            hotspot: point((0, 0)),
+            bitmap_offset: 0,
+        },
+    };
+    // SAFETY: `meta` holds at least a `spa_meta_cursor`, written unaligned.
+    unsafe { meta.as_mut_ptr().cast::<sys::spa_meta_cursor>().write_unaligned(header) };
+    if let Some((image, size)) = sent {
+        let scaled;
+        let bitmap = if size == image.size {
+            image
+        } else {
+            scaled = scale_down(image, size);
+            &scaled
+        };
+        let (width, height) = bitmap.size;
+        let header = sys::spa_meta_bitmap {
+            format: sys::SPA_VIDEO_FORMAT_BGRA,
+            size: sys::spa_rectangle { width, height },
+            stride: (width * 4) as i32,
+            offset: bitmap_size as u32,
+        };
+        let rest = &mut meta[cursor_size..];
+        // SAFETY: the room was measured after a `spa_meta_bitmap`, written unaligned.
+        unsafe { rest.as_mut_ptr().cast::<sys::spa_meta_bitmap>().write_unaligned(header) };
+        rest[bitmap_size..bitmap_size + bitmap.pixels.len()].copy_from_slice(&bitmap.pixels);
+    }
+    true
+}
+
+/// Writes `cursor` into the cursor metadata of `buffer`, if it has any ([`fill_cursor`]).
+///
+/// # Safety
+///
+/// As [`write`].
+pub unsafe fn write_cursor(buffer: *mut sys::spa_buffer, cursor: &CursorMeta) {
+    // SAFETY: the caller vouches for the buffer; the slice is the meta's own memory.
+    unsafe {
+        let Some(meta) = sys::spa_buffer_find_meta(buffer, sys::SPA_META_Cursor).as_ref() else {
+            return;
+        };
+        if meta.data.is_null() {
+            return;
+        }
+        let memory = std::slice::from_raw_parts_mut(meta.data.cast::<u8>(), meta.size as usize);
+        fill_cursor(memory, cursor);
+    }
 }
 
 /// Writes `meta` into the metadata of `buffer`.
@@ -270,5 +457,212 @@ mod tests {
         // SAFETY: as above.
         unsafe { write(&mut test.buffer, &meta()) };
         assert_eq!(test.memory[0], [u64::MAX]);
+    }
+
+    /// A 3 × 2 image whose every byte tells where it is: pixel `i`, channel `c` is `i * 4 + c`.
+    fn image() -> Bitmap {
+        Bitmap {
+            size: (3, 2),
+            pixels: (0..24).collect(),
+        }
+    }
+
+    /// What cursor metadata `bytes` holds: the `spa_meta_cursor`, and the `spa_meta_bitmap` with
+    /// its pixels when it has one.
+    fn read_cursor(bytes: &[u8]) -> (sys::spa_meta_cursor, Option<(sys::spa_meta_bitmap, Vec<u8>)>) {
+        // SAFETY: the bytes are at least a spa_meta_cursor long, read unaligned.
+        let cursor = unsafe { bytes.as_ptr().cast::<sys::spa_meta_cursor>().read_unaligned() };
+        if cursor.bitmap_offset == 0 {
+            return (cursor, None);
+        }
+        let rest = &bytes[cursor.bitmap_offset as usize..];
+        // SAFETY: as above, for the spa_meta_bitmap the offset names.
+        let bitmap = unsafe { rest.as_ptr().cast::<sys::spa_meta_bitmap>().read_unaligned() };
+        let length = bitmap.stride as usize * bitmap.size.height as usize;
+        let pixels = rest[bitmap.offset as usize..bitmap.offset as usize + length].to_vec();
+        (cursor, Some((bitmap, pixels)))
+    }
+
+    fn point(x: i32, y: i32) -> sys::spa_point {
+        sys::spa_point { x, y }
+    }
+
+    #[test]
+    fn the_cursor_meta_is_laid_out_as_consumers_read_it() {
+        assert_eq!(size_of::<sys::spa_meta_cursor>(), 28);
+        assert_eq!(size_of::<sys::spa_meta_bitmap>(), 20);
+        assert_eq!(cursor_meta_size(256, 256), 48 + 256 * 256 * 4);
+
+        let image = image();
+        let mut memory = vec![0xaa_u8; cursor_meta_size(4, 4)];
+        let mut cursor = CursorMeta {
+            position: Some((10, -3)),
+            hotspot: (1, 1),
+            image: Some(&image),
+            new_image: true,
+        };
+        assert!(fill_cursor(&mut memory, &cursor));
+        let (header, bitmap) = read_cursor(&memory);
+        assert_eq!(
+            (header.id, header.flags, header.position, header.hotspot),
+            (CURSOR_ID, 0, point(10, -3), point(1, 1))
+        );
+        assert_eq!(header.bitmap_offset, 28, "the bitmap right after the cursor");
+        let (bitmap, pixels) = bitmap.expect("the image goes with it");
+        assert_eq!(bitmap.format, sys::SPA_VIDEO_FORMAT_BGRA);
+        assert_eq!((bitmap.size.width, bitmap.size.height), (3, 2));
+        assert_eq!(bitmap.stride, 12, "rows of exactly width × 4 bytes");
+        assert_eq!(bitmap.offset, 20, "the pixels right after the bitmap");
+        assert_eq!(pixels, image.pixels);
+        assert_eq!(memory[48 + 24..], [0xaa; 40], "nothing written past the image");
+
+        // Once the consumer has it: the position and the hotspot alone.
+        cursor.new_image = false;
+        cursor.position = Some((11, 0));
+        assert!(fill_cursor(&mut memory, &cursor));
+        let (header, bitmap) = read_cursor(&memory);
+        assert_eq!(
+            (header.id, header.position, header.hotspot),
+            (CURSOR_ID, point(11, 0), point(1, 1))
+        );
+        assert!(bitmap.is_none());
+
+        // Not over the source: no pointer, and the image waits.
+        cursor.position = None;
+        cursor.new_image = true;
+        assert!(fill_cursor(&mut memory, &cursor));
+        let (header, bitmap) = read_cursor(&memory);
+        assert_eq!((header.id, header.bitmap_offset), (0, 0));
+        assert!(bitmap.is_none());
+
+        // Inside before its first image arrived: the position without one.
+        let cursor = CursorMeta {
+            position: Some((5, 5)),
+            hotspot: (0, 0),
+            image: None,
+            new_image: true,
+        };
+        assert!(fill_cursor(&mut memory, &cursor));
+        let (header, bitmap) = read_cursor(&memory);
+        assert_eq!(
+            (header.id, header.position, header.bitmap_offset),
+            (CURSOR_ID, point(5, 5), 0)
+        );
+        assert!(bitmap.is_none());
+    }
+
+    #[test]
+    fn a_small_cursor_meta_holds_what_fits() {
+        let image = image();
+        let cursor = CursorMeta {
+            position: Some((1, 2)),
+            hotspot: (0, 1),
+            image: Some(&image),
+            new_image: true,
+        };
+        // Not even the spa_meta_cursor: nothing written.
+        let mut memory = vec![0xaa_u8; 27];
+        assert!(!fill_cursor(&mut memory, &cursor));
+        assert_eq!(memory, [0xaa; 27]);
+        // The cursor, but no pixel after the bitmap's header: the position alone.
+        for size in [28, 48, 51] {
+            let mut memory = vec![0xaa_u8; size];
+            assert!(fill_cursor(&mut memory, &cursor));
+            let (header, bitmap) = read_cursor(&memory);
+            assert_eq!(
+                (header.id, header.position, header.bitmap_offset),
+                (CURSOR_ID, point(1, 2), 0)
+            );
+            assert!(bitmap.is_none(), "{size} bytes");
+        }
+    }
+
+    #[test]
+    fn images_that_do_not_fit_are_scaled_down() {
+        assert_eq!(fitted_size((256, 256), 256 * 256 * 4), Some((256, 256)));
+        assert_eq!(
+            fitted_size((300, 150), 256 * 256 * 4),
+            Some((300, 150)),
+            "fits as it is"
+        );
+        // Half the pixels: each side by √2, the aspect kept.
+        assert_eq!(fitted_size((512, 256), 256 * 256 * 4), Some((362, 181)));
+        assert_eq!(fitted_size((4, 4), 16), Some((2, 2)));
+        assert_eq!(fitted_size((1, 100), 40), Some((1, 10)), "never below one pixel a side");
+        assert_eq!(fitted_size((5, 5), 3), None, "not one pixel fits");
+        assert_eq!(fitted_size((0, 5), 400), None);
+
+        // Each pixel the average of the four it covers: opaque white and transparent make half.
+        let white = [255_u8; 4];
+        let clear = [0_u8; 4];
+        let mut pixels = Vec::new();
+        for row in 0..4 {
+            for column in 0..4 {
+                let pixel = match (row < 2, column < 2) {
+                    (true, true) if (row + column) % 2 == 0 => white,
+                    (true, true) => clear,
+                    (true, false) => [10, 20, 30, 40],
+                    (false, _) => white,
+                };
+                pixels.extend(pixel);
+            }
+        }
+        let big = Bitmap { size: (4, 4), pixels };
+        let small = scale_down(&big, (2, 2));
+        assert_eq!(small.size, (2, 2));
+        assert_eq!(
+            small.pixels,
+            [[128; 4], [10, 20, 30, 40], white, white].concat(),
+            "premultiplied channels averaged alike"
+        );
+
+        // Through the metadata: room for 2 × 2 pixels, and the hotspot scaled with the image in
+        // every buffer, with the image or without.
+        let mut memory = vec![0_u8; cursor_meta_size(2, 2)];
+        let mut cursor = CursorMeta {
+            position: Some((40, 30)),
+            hotspot: (3, 2),
+            image: Some(&big),
+            new_image: true,
+        };
+        assert!(fill_cursor(&mut memory, &cursor));
+        let (header, bitmap) = read_cursor(&memory);
+        assert_eq!((header.position, header.hotspot), (point(40, 30), point(1, 1)));
+        let (bitmap, pixels) = bitmap.unwrap();
+        assert_eq!((bitmap.size.width, bitmap.size.height, bitmap.stride), (2, 2, 8));
+        assert_eq!(pixels, small.pixels);
+        cursor.new_image = false;
+        assert!(fill_cursor(&mut memory, &cursor));
+        assert_eq!(read_cursor(&memory).0.hotspot, point(1, 1));
+    }
+
+    #[test]
+    fn the_cursor_goes_into_the_buffers_cursor_meta() {
+        let image = image();
+        let cursor = CursorMeta {
+            position: Some((7, 8)),
+            hotspot: (2, 1),
+            image: Some(&image),
+            new_image: true,
+        };
+        let mut test = TestBuffer::new(&[
+            (sys::SPA_META_Header, size_of::<sys::spa_meta_header>()),
+            (sys::SPA_META_Cursor, cursor_meta_size(8, 8)),
+        ]);
+        // SAFETY: the test buffer's metas point at memory of their sizes.
+        unsafe { write_cursor(&mut test.buffer, &cursor) };
+        let (header, bitmap) = read_cursor(test.bytes(1));
+        assert_eq!(
+            (header.id, header.position, header.hotspot),
+            (CURSOR_ID, point(7, 8), point(2, 1))
+        );
+        assert_eq!(bitmap.unwrap().1, image.pixels);
+        assert_eq!(test.memory[0], [u64::MAX; 4], "the header is not the cursor's");
+
+        // A consumer that did not ask for the pointer.
+        let mut test = TestBuffer::new(&[(sys::SPA_META_Header, size_of::<sys::spa_meta_header>())]);
+        // SAFETY: as above.
+        unsafe { write_cursor(&mut test.buffer, &cursor) };
+        assert_eq!(test.memory[0], [u64::MAX; 4]);
     }
 }

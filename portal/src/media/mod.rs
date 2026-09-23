@@ -46,6 +46,7 @@ use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_tople
 
 use crate::capture::CaptureEngine;
 use crate::capture::cast::{CastCx, Casts};
+use crate::capture::cursor;
 use crate::capture::dmabuf::Devices;
 use crate::pipewire::PipeWire;
 use api::{Capabilities, CursorModes, EventSender, MediaCommand, MediaEnd, MediaEvent, SourceTypes};
@@ -204,7 +205,8 @@ impl MediaState {
     }
 
     /// What the compositor offers: capture from the bound globals, everything else from the
-    /// manager's capabilities (§2.10).
+    /// manager's capabilities (§2.10), and the Metadata cursor mode from both, cursor sessions
+    /// and the seat's pointer, unless `SKARN_PORTAL_NO_METADATA` keeps it (D26).
     pub fn capabilities(&self) -> Capabilities {
         let wayland = &self.wayland;
         let mut source_types = SourceTypes::empty();
@@ -217,7 +219,6 @@ impl MediaState {
                 source_types |= SourceTypes::WINDOW;
             }
         }
-        // Metadata needs cursor sessions and the portal side of them, which come later.
         let cursor_modes = if source_types.is_empty() {
             CursorModes::empty()
         } else {
@@ -229,6 +230,14 @@ impl MediaState {
             ..Capabilities::default()
         };
         self.portal.apply_capabilities(&mut capabilities);
+        // The pointer beside the frames: Skarn's cursor sessions follow the seat's pointer.
+        if !source_types.is_empty()
+            && capabilities.cursor_sessions
+            && wayland.has_pointer()
+            && cursor::metadata_allowed()
+        {
+            capabilities.cursor_modes |= CursorModes::METADATA;
+        }
         capabilities
     }
 
@@ -301,6 +310,19 @@ impl fmt::Display for MediaState {
             );
         }
         writeln!(f, "capture: {}", sources.join(", "))?;
+        if !capabilities.cursor_modes.is_empty() {
+            let modes = [
+                (CursorModes::HIDDEN, "hidden"),
+                (CursorModes::EMBEDDED, "embedded"),
+                (CursorModes::METADATA, "metadata"),
+            ];
+            let names: Vec<&str> = modes
+                .iter()
+                .filter(|(mode, _)| capabilities.cursor_modes.contains(*mode))
+                .map(|(_, name)| *name)
+                .collect();
+            writeln!(f, "cursor modes: {}", names.join(", "))?;
+        }
         if self.portal.is_bound() {
             let flags = [
                 ("picker", capabilities.picker),

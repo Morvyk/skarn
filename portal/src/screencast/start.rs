@@ -14,7 +14,8 @@
 //! application asked for several. Every source the user chose becomes one stream, numbered in
 //! the order they were chosen (the `id` of the results). The streams show the cursor as the
 //! application asked, unless the user turned the picker's switch the other way: off hides it,
-//! on embeds it.
+//! on shows it, beside the frames for an application that asked for metadata and embedded for
+//! any other.
 //!
 //! Restore data (`restore.rs`) that SelectSources was handed stands for the user's answer when
 //! it is this portal's and was issued to the same application. The media thread looks for its

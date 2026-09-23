@@ -184,6 +184,7 @@ fn debug_model_lists_outputs_with_identity_and_toplevels() {
     let model = stdout(&output);
     for line in [
         "capture: monitors, windows",
+        "cursor modes: hidden, embedded",
         "skarn_portal_manager_v1: capabilities none",
         "outputs:",
         "  DP-1: Test Monitor (DP-1)",
