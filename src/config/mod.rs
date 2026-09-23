@@ -4,6 +4,7 @@
 //! The file is parsed into [`Config`] with serde; every table is optional and every key has a
 //! default, so an empty (or missing) file is a valid configuration. `[binds]` chords are parsed
 //! by [`parse_keybind`] into [`Keybind`]s that [`crate::input`] matches against key presses.
+//! Their chords are [`Chord`]s ([`parse_chord`]), as are applications' global shortcuts.
 //! [`watch`] reloads the file when it changes; [`Skarn::reload_config`] is the shared reload
 //! path for the watcher and the `reload-config` action.
 //!
@@ -28,7 +29,7 @@ use std::{
 
 use serde::Deserialize;
 use smithay::{
-    input::keyboard::{xkb, Keysym, ModifiersState},
+    input::keyboard::{keysyms, xkb, Keysym, ModifiersState},
     reexports::input::{AccelProfile, Device as InputDevice},
 };
 use tracing::{debug, error, info, warn};
@@ -375,19 +376,128 @@ pub struct Keybind {
 }
 
 impl Keybind {
-    /// Whether the binding matches the modifier state and keysyms of a key press.
+    /// The chord that runs the binding.
+    pub fn chord(&self) -> Chord {
+        Chord {
+            logo: self.logo,
+            ctrl: self.ctrl,
+            alt: self.alt,
+            shift: self.shift,
+            keysym: self.keysym,
+        }
+    }
+
+    /// Whether the binding matches the modifier state and keysyms of a key press (see
+    /// [`Chord::matches`]).
+    pub fn matches(&self, mods: &ModifiersState, raw_latin_sym: Option<Keysym>, modified_sym: Keysym) -> bool {
+        self.chord().matches(mods, raw_latin_sym, modified_sym)
+    }
+}
+
+/// A key chord: the four modifiers Skarn tells apart and one key. `[binds]` and applications'
+/// global shortcuts ([`crate::portal::shortcuts`]) are both chords, so both match a key press
+/// the same way and a conflict between them is plain equality.
+///
+/// Written `"Super+Shift+E"` ([`parse_chord`]). The canonical form ([`Chord::canonical`]) is
+/// what Skarn reports to the portal and the portal stores; [`Chord::describe`] is for people.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Chord {
+    pub logo: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    /// Lower-case (layout-independent) keysym.
+    pub keysym: Keysym,
+}
+
+impl Chord {
+    /// Whether the chord matches the modifier state and keysyms of a key press.
     ///
-    /// The four bound modifiers (Super, Shift, Ctrl, Alt) must match exactly; Caps Lock and
+    /// The four chord modifiers (Super, Shift, Ctrl, Alt) must match exactly; Caps Lock and
     /// Num Lock are ignored. The key matches when the layout-independent latin keysym
-    /// (`raw_latin_sym`, `e` on any layout that has a latin fallback) is the bound keysym, or
+    /// (`raw_latin_sym`, `e` on any layout that has a latin fallback) is the chord's keysym, or
     /// when the modified keysym lowered (`E` with Shift held, `e` otherwise) is. That is what
-    /// makes `Super+Shift+E` fire for both `e` and `E` and on non-latin layouts.
+    /// makes `Super+Shift+E` fire for both `e` and `E` and on non-latin layouts. A keypad key
+    /// matches both ways too: `KP_End` is its keysym without modifiers, `KP_1` the one Num Lock
+    /// gives it, so `Ctrl+KP_End` fires whatever Num Lock says and `Ctrl+KP_1` only with it on.
     pub fn matches(&self, mods: &ModifiersState, raw_latin_sym: Option<Keysym>, modified_sym: Keysym) -> bool {
         mods.logo == self.logo
             && mods.shift == self.shift
             && mods.ctrl == self.ctrl
             && mods.alt == self.alt
             && (raw_latin_sym == Some(self.keysym) || keysym_to_lower(modified_sym) == self.keysym)
+    }
+
+    /// The canonical spelling: the modifiers in the order Super, Ctrl, Alt, Shift, then the xkb
+    /// name of the (lower-case) keysym, e.g. `Super+Shift+p`, `Ctrl+Alt+Return`. It parses back
+    /// to the same chord, and two spellings of one chord have the same canonical form.
+    pub fn canonical(&self) -> String {
+        self.spell(xkb::keysym_get_name(self.keysym))
+    }
+
+    /// The chord for people: the canonical form with a single-character key in upper case, as
+    /// keyboards label their keys (`Super+Shift+P`, `Ctrl+Alt+Return`).
+    pub fn describe(&self) -> String {
+        let name = xkb::keysym_get_name(self.keysym);
+        let mut chars = name.chars();
+        match (chars.next(), chars.next()) {
+            (Some(single), None) => self.spell(single.to_uppercase().collect()),
+            _ => self.spell(name),
+        }
+    }
+
+    /// The modifiers in canonical order, then `key`.
+    fn spell(&self, key: String) -> String {
+        let modifiers = [
+            (self.logo, "Super"),
+            (self.ctrl, "Ctrl"),
+            (self.alt, "Alt"),
+            (self.shift, "Shift"),
+        ];
+        let mut spelled: Vec<&str> = modifiers
+            .into_iter()
+            .filter_map(|(held, name)| held.then_some(name))
+            .collect();
+        spelled.push(&key);
+        spelled.join("+")
+    }
+
+    /// Whether an application may have the chord as a global shortcut: it holds Super, Ctrl or
+    /// Alt, or its key types nothing (F1–F24, an `XF86` media or hardware key, Print, Pause or
+    /// Scroll Lock). An application holding a chord gets the key and the focused client does
+    /// not, so a chord that types text would make the application a keylogger. Shift alone
+    /// does not count: an application holding `Shift+a` … `Shift+z` would swallow every
+    /// capital letter the user types and learn when it was typed. `[binds]` are not restricted.
+    pub fn is_safe(&self) -> bool {
+        let raw = self.keysym.raw();
+        self.logo
+            || self.ctrl
+            || self.alt
+            || (keysyms::KEY_F1..=keysyms::KEY_F24).contains(&raw)
+            || (0x1008_0000..=0x1008_ffff).contains(&raw)
+            || [keysyms::KEY_Print, keysyms::KEY_Pause, keysyms::KEY_Scroll_Lock].contains(&raw)
+    }
+
+    /// Whether the chord switches virtual terminals: see [`Chord::vt_switch`].
+    pub fn is_vt_switch(&self) -> bool {
+        self.vt_switch().is_some()
+    }
+
+    /// The virtual terminal the chord switches to, if it does. xkb's standard keymaps turn
+    /// `Ctrl+Alt+F1` … `Ctrl+Alt+F12` into the keysyms `XF86Switch_VT_1` … `XF86Switch_VT_12`,
+    /// which Skarn handles before any binding sees the key. Super does not change that (the
+    /// key type ignores it), Shift does (`Ctrl+Alt+Shift+F1` is `F1`). A chord naming the
+    /// switch keysym itself switches too, with any modifiers.
+    pub fn vt_switch(&self) -> Option<i32> {
+        let raw = self.keysym.raw();
+        let vt = if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw) {
+            raw - keysyms::KEY_XF86Switch_VT_1
+        } else if self.ctrl && self.alt && !self.shift && (keysyms::KEY_F1..=keysyms::KEY_F12).contains(&raw) {
+            raw - keysyms::KEY_F1
+        } else {
+            return None;
+        };
+        Some(vt as i32 + 1)
     }
 }
 
@@ -409,9 +519,13 @@ pub fn keysym_to_lower(sym: Keysym) -> Keysym {
 }
 
 /// Parses `"Super+Shift+E"` style chords. Modifier names: `Super`/`Logo`/`Mod4`/`Win`,
-/// `Shift`, `Ctrl`/`Control`, `Alt`/`Mod1`; the key is an xkb keysym name (case-insensitive,
-/// e.g. `Return`, `e`, `F2`, `XF86AudioMute`).
-pub fn parse_keybind(chord: &str, action: Action) -> Result<Keybind, String> {
+/// `Shift`, `Ctrl`/`Control`, `Alt`/`Mod1`/`Meta`, in any case and order; the key is an xkb
+/// keysym name (case-insensitive, e.g. `Return`, `e`, `F2`, `XF86AudioMute`, `KP_Add`).
+///
+/// The XDG shortcuts specification's spelling, which applications use for their global
+/// shortcuts, reads the same: `CTRL+ALT+r`, `LOGO+SHIFT+p`. Its `NUM` (Num Lock) is refused, as
+/// is Caps Lock: chords ignore both locks, so a chord naming one could never mean what it says.
+pub fn parse_chord(chord: &str) -> Result<Chord, String> {
     let trimmed = chord.trim();
     // `Super++` (or a bare `+`) binds the `+` key itself.
     let (modifiers, key_name) = match trimmed.strip_suffix("++") {
@@ -425,30 +539,54 @@ pub fn parse_keybind(chord: &str, action: Action) -> Result<Keybind, String> {
     if key_name.is_empty() {
         return Err(format!("chord {chord:?} has no key"));
     }
-    let mut bind = Keybind {
+    let mut parsed = Chord {
         logo: false,
-        shift: false,
         ctrl: false,
         alt: false,
+        shift: false,
         keysym: Keysym::NoSymbol,
-        action,
     };
     for modifier in modifiers.split('+').map(str::trim).filter(|_| !modifiers.is_empty()) {
         match modifier.to_ascii_lowercase().as_str() {
-            "super" | "logo" | "mod4" | "win" => bind.logo = true,
-            "shift" => bind.shift = true,
-            "ctrl" | "control" => bind.ctrl = true,
-            "alt" | "mod1" | "meta" => bind.alt = true,
+            "super" | "logo" | "mod4" | "win" => parsed.logo = true,
+            "shift" => parsed.shift = true,
+            "ctrl" | "control" => parsed.ctrl = true,
+            "alt" | "mod1" | "meta" => parsed.alt = true,
+            "num" | "caps" => return Err(format!("chord {chord:?}: {modifier:?} is a lock, which chords ignore")),
             "" => return Err(format!("chord {chord:?} has an empty modifier")),
             other => return Err(format!("chord {chord:?}: unknown modifier {other:?}")),
         }
     }
-    let keysym = xkb::keysym_from_name(key_name, xkb::KEYSYM_CASE_INSENSITIVE);
+    // xkbcommon's lookup takes a C string and panics on a NUL inside the name.
+    let keysym = if key_name.contains('\0') {
+        Keysym::NoSymbol
+    } else {
+        xkb::keysym_from_name(key_name, xkb::KEYSYM_CASE_INSENSITIVE)
+    };
     if keysym == Keysym::NoSymbol {
         return Err(format!("chord {chord:?}: unknown key {key_name:?} (not an xkb keysym name)"));
     }
-    bind.keysym = keysym_to_lower(keysym);
-    Ok(bind)
+    parsed.keysym = keysym_to_lower(keysym);
+    Ok(parsed)
+}
+
+/// Parses a `[binds]` entry: its chord ([`parse_chord`]) and what it does.
+pub fn parse_keybind(chord: &str, action: Action) -> Result<Keybind, String> {
+    let Chord {
+        logo,
+        ctrl,
+        alt,
+        shift,
+        keysym,
+    } = parse_chord(chord)?;
+    Ok(Keybind {
+        logo,
+        shift,
+        ctrl,
+        alt,
+        keysym,
+        action,
+    })
 }
 
 /// The name of the config file inside the config directory.
@@ -956,6 +1094,184 @@ mod tests {
         assert!(bind.matches(&mods(true, false, false, false), Some(Keysym::Return), Keysym::Return));
         assert!(!bind.matches(&mods(true, true, false, false), Some(Keysym::Return), Keysym::Return));
         assert!(!bind.matches(&mods(false, false, false, false), Some(Keysym::Return), Keysym::Return));
+    }
+
+    #[test]
+    fn chords_read_skarn_and_xdg_spellings() {
+        let chord = |text: &str| parse_chord(text).unwrap();
+        let super_shift_p = Chord {
+            logo: true,
+            ctrl: false,
+            alt: false,
+            shift: true,
+            keysym: Keysym::p,
+        };
+        // Skarn's spelling, the XDG shortcuts specification's, and anything in between.
+        let spellings = [
+            "Super+Shift+P",
+            "LOGO+SHIFT+p",
+            "shift+logo+P",
+            "Mod4+Shift+p",
+            " Win + shift + p ",
+        ];
+        for text in spellings {
+            assert_eq!(chord(text), super_shift_p, "{text:?}");
+        }
+        let ctrl_alt_r = Chord {
+            logo: false,
+            ctrl: true,
+            alt: true,
+            shift: false,
+            keysym: Keysym::r,
+        };
+        for text in ["CTRL+ALT+r", "Ctrl+Alt+R", "CONTROL+META+r", "Mod1+Control+r"] {
+            assert_eq!(chord(text), ctrl_alt_r, "{text:?}");
+        }
+        // A [binds] entry's chord is the same chord.
+        let bind = parse_keybind("Super+Shift+P", exit()).unwrap();
+        assert_eq!(bind.chord(), super_shift_p);
+        // Keys by xkb name in any case: XF86 keys, the keypad, `+` itself.
+        assert_eq!(chord("xf86audiomute").keysym, Keysym::XF86_AudioMute);
+        assert_eq!(chord("CTRL+kp_add").keysym, Keysym::KP_Add);
+        assert_eq!(chord("Ctrl+KP_1").keysym, Keysym::KP_1);
+        assert_eq!(chord("LOGO+plus"), chord("Super++"));
+    }
+
+    #[test]
+    fn locks_and_nul_bytes_are_not_chords() {
+        for text in ["NUM+KP_1", "CTRL+NUM+KP_1", "Ctrl+Num+Return", "Caps+a", "LOGO+CAPS+e"] {
+            let err = parse_chord(text).unwrap_err();
+            assert!(err.contains("is a lock"), "{text:?}: {err}");
+        }
+        // xkbcommon would panic on the NUL; it is an unknown key instead, in the config too.
+        assert!(parse_chord("Super+\0").is_err());
+        assert!(parse_chord("Super+e\0").is_err());
+        let config = parse("[binds]\n\"Super+\\u0000\" = \"close-window\"\n\"Super+Q\" = \"exit\"\n").unwrap();
+        assert_eq!(compile_binds(&config).len(), 1);
+    }
+
+    #[test]
+    fn chords_are_spelled_canonically_and_described_for_people() {
+        let chord = |text: &str| parse_chord(text).unwrap();
+        let spelled = |text: &str| (chord(text).canonical(), chord(text).describe());
+        let pair = |canonical: &str, described: &str| (canonical.to_string(), described.to_string());
+        assert_eq!(spelled("LOGO+SHIFT+p"), pair("Super+Shift+p", "Super+Shift+P"));
+        assert_eq!(spelled("ctrl+alt+R"), pair("Ctrl+Alt+r", "Ctrl+Alt+R"));
+        // Modifiers in the order Super, Ctrl, Alt, Shift, whatever the order written.
+        assert_eq!(
+            spelled("Shift+Alt+Ctrl+Super+Return"),
+            pair("Super+Ctrl+Alt+Shift+Return", "Super+Ctrl+Alt+Shift+Return")
+        );
+        assert_eq!(spelled("xf86audiomute"), pair("XF86AudioMute", "XF86AudioMute"));
+        assert_eq!(spelled("print"), pair("Print", "Print"));
+        assert_eq!(spelled("Super++"), pair("Super+plus", "Super+plus"));
+        assert_eq!(spelled("Ctrl+kp_add"), pair("Ctrl+KP_Add", "Ctrl+KP_Add"));
+        assert_eq!(spelled("Alt+1"), pair("Alt+1", "Alt+1"));
+        assert_eq!(spelled("Alt+Cyrillic_A"), pair("Alt+Cyrillic_a", "Alt+Cyrillic_a"));
+        // Two names of one keysym are one chord.
+        assert_eq!(spelled("Ctrl+L1"), pair("Ctrl+F11", "Ctrl+F11"));
+
+        // Both forms parse back to the chord they came from.
+        for text in [
+            "LOGO+SHIFT+p",
+            "Shift+Alt+Ctrl+Super+Return",
+            "XF86AudioMute",
+            "Super++",
+            "Alt+1",
+        ] {
+            assert_eq!(chord(&chord(text).canonical()), chord(text), "{text:?}");
+            assert_eq!(chord(&chord(text).describe()), chord(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn keypad_keys_match_by_their_base_keysym_or_with_num_lock() {
+        let ctrl = mods(false, false, true, false);
+        let num_lock = ModifiersState { num_lock: true, ..ctrl };
+        // The keypad's 1 is KP_End without modifiers and KP_1 with Num Lock on.
+        let digit = parse_chord("Ctrl+KP_1").unwrap();
+        assert!(digit.matches(&num_lock, Some(Keysym::KP_End), Keysym::KP_1));
+        assert!(!digit.matches(&ctrl, Some(Keysym::KP_End), Keysym::KP_End));
+        let end = parse_chord("Ctrl+KP_End").unwrap();
+        assert!(end.matches(&num_lock, Some(Keysym::KP_End), Keysym::KP_1));
+        assert!(end.matches(&ctrl, Some(Keysym::KP_End), Keysym::KP_End));
+        // Num Lock is no modifier: without Ctrl, nothing.
+        let bare = ModifiersState {
+            num_lock: true,
+            ..ModifiersState::default()
+        };
+        assert!(!end.matches(&bare, Some(Keysym::KP_End), Keysym::KP_1));
+    }
+
+    #[test]
+    fn safe_chords_hold_super_ctrl_or_alt_or_a_key_that_types_nothing() {
+        let safe = |text: &str| parse_chord(text).unwrap().is_safe();
+        for text in [
+            "Super+a",
+            "Ctrl+a",
+            "Alt+a",
+            "LOGO+SHIFT+p",
+            "Ctrl+Shift+Return",
+            "Alt+space",
+        ] {
+            assert!(safe(text), "{text:?}");
+        }
+        // No modifier needed: F1–F24, XF86 keys, and Print, Pause and Scroll Lock.
+        let bare = [
+            "F1",
+            "F12",
+            "F24",
+            "Shift+F13",
+            "XF86AudioMute",
+            "XF86AudioRaiseVolume",
+            "XF86Calculator",
+            "Print",
+            "Pause",
+            "Scroll_Lock",
+            "Shift+Print",
+        ];
+        for text in bare {
+            assert!(safe(text), "{text:?}");
+        }
+        // Keys that type, bare or with Shift alone: Shift+letter is typing.
+        let typing = [
+            "a",
+            "Shift+a",
+            "SHIFT+z",
+            "1",
+            "Shift+1",
+            "space",
+            "Return",
+            "Escape",
+            "Tab",
+            "BackSpace",
+            "KP_1",
+            "Shift+KP_Enter",
+            "Cyrillic_a",
+            "F25",
+            "Sys_Req",
+        ];
+        for text in typing {
+            assert!(!safe(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn virtual_terminal_switches() {
+        let vt = |text: &str| parse_chord(text).unwrap().vt_switch();
+        assert_eq!(vt("Ctrl+Alt+F1"), Some(1));
+        assert_eq!(vt("CTRL+ALT+F12"), Some(12));
+        // xkb's key type ignores Super, but not Shift: Ctrl+Alt+Shift+F2 is F2.
+        assert_eq!(vt("Super+Ctrl+Alt+F2"), Some(2));
+        assert_eq!(vt("Ctrl+Alt+Shift+F2"), None);
+        for text in ["Ctrl+Alt+F13", "Ctrl+F1", "Alt+F1", "F1", "Super+F3"] {
+            assert_eq!(vt(text), None, "{text:?}");
+        }
+        // The switch keysyms themselves, with any modifiers.
+        assert_eq!(vt("XF86Switch_VT_5"), Some(5));
+        assert_eq!(vt("Alt+XF86Switch_VT_12"), Some(12));
+        assert!(parse_chord("Ctrl+Alt+F3").unwrap().is_vt_switch());
+        assert!(!parse_chord("Super+F3").unwrap().is_vt_switch());
     }
 
     #[test]

@@ -10,10 +10,14 @@
 //! restarts it when it dies, decides the session environment it exports to D-Bus-activated
 //! services and holds `[general] startup` back until it is ready. The portal talks to Skarn
 //! through `skarn_portal_v1` ([`protocol`]): Skarn tells it what it implements, the identities
-//! of the outputs and the environment, and answers what it asks for.
+//! of the outputs and the environment, and answers what it asks for. Applications' global
+//! shortcuts are grabs Skarn keeps in [`shortcuts`].
 
 pub mod parent;
 pub mod protocol;
+// Filled by register_shortcut and matched by the keyboard filter, which do not use it yet.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod shortcuts;
 pub mod supervisor;
 
 #[cfg(test)]
@@ -30,6 +34,7 @@ use tracing::warn;
 
 use crate::{client::DialogId, config::GeneralConfig, state::Skarn};
 use protocol::{PickerRequest, ShortcutsDialogRequest};
+use shortcuts::ShortcutGrabs;
 use supervisor::{StartupGate, Supervisor};
 
 /// The development switch that shows the portal protocol to regular clients too.
@@ -42,6 +47,10 @@ pub struct PortalState {
     pub supervisor: Supervisor,
     /// `[general] startup`, waiting for the portal.
     pub gate: StartupGate,
+    /// Applications' global shortcuts.
+    // Filled by register_shortcut and read by the keyboard filter, which do not use it yet.
+    #[allow(dead_code)]
+    pub grabs: ShortcutGrabs,
     /// The screencast pickers the portal created, by object.
     pickers: HashMap<ObjectId, PickerRequest>,
     /// The shortcuts dialogs the portal created, by object.
@@ -66,6 +75,7 @@ impl PortalState {
         PortalState {
             supervisor: Supervisor::new(config),
             gate: StartupGate::default(),
+            grabs: ShortcutGrabs::default(),
             pickers: HashMap::new(),
             shortcuts_dialogs: HashMap::new(),
             last_dialog: 0,
