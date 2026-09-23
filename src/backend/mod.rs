@@ -369,6 +369,10 @@ fn init_udev(
             SessionEvent::PauseSession => {
                 info!("session paused");
                 libinput_context.suspend();
+                // No key reaches Skarn while another virtual terminal has the keyboard: global
+                // shortcuts held down come up now, and their keys' releases, should they come,
+                // stay away from clients.
+                state.portal.grabs.release_all(state.clock.now().into());
                 for device in state.backend.devices.values_mut() {
                     device.drm_output_manager.pause();
                 }

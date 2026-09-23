@@ -1374,7 +1374,9 @@ impl Skarn {
         let grab = UiPointerGrab::new(pointer.current_location());
         pointer.set_grab(self, grab, serial, Focus::Clear);
         self.ui_arm_tick(session);
-        // Global shortcuts held down are to be released here, once applications can have them.
+        // The dialogs have every key now: global shortcuts held down come up, and their keys'
+        // releases stay away from the dialogs and from clients.
+        self.portal.grabs.release_all(self.clock.now().into());
         debug!("dialogs hold the keyboard and the pointer");
     }
 
