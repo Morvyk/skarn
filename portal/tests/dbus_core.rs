@@ -15,6 +15,7 @@ use common::*;
 use tokio::sync::mpsc;
 use xdg_desktop_portal_skarn::Exit;
 use xdg_desktop_portal_skarn::dbus::options::{self, Options, Response, Results};
+use xdg_desktop_portal_skarn::dbus::sender::FRONTEND;
 use xdg_desktop_portal_skarn::dbus::session::SessionState;
 use xdg_desktop_portal_skarn::dbus::{self, BUS_NAME, PORTAL_PATH, PortalCore, request, session};
 use xdg_desktop_portal_skarn::media::api::{MediaCommand, MediaEvent, MediaHandle, SessionKey};
@@ -172,6 +173,32 @@ async fn session_version(client: &Connection, session: &str) -> zbus::Result<u32
     )
     .await?;
     Ok(u32::try_from(value).unwrap())
+}
+
+/// The path the frontend gives the session `token` of the application `app`: its unique name
+/// without the colon, dots made underscores.
+fn session_of(app: &Connection, token: &str) -> String {
+    let sender = app.unique_name().unwrap().trim_start_matches(':').replace('.', "_");
+    format!("{PORTAL_PATH}/session/{sender}/{token}")
+}
+
+/// Takes the frontend's name for `frontend`, replacing its owner if that allowed it, and lets
+/// another take it over later. The portal hears of the new owner a moment later.
+async fn become_frontend(frontend: &Connection) {
+    frontend
+        .request_name_with_flags(
+            FRONTEND,
+            RequestNameFlags::AllowReplacement | RequestNameFlags::ReplaceExisting | RequestNameFlags::DoNotQueue,
+        )
+        .await
+        .unwrap();
+}
+
+/// Calls the test interface's Wait on a task of its own.
+fn wait_on(client: &Connection, handle: &str, session: &str) -> tokio::task::JoinHandle<zbus::Result<(u32, Results)>> {
+    let client = client.clone();
+    let body = (path(handle), path(session));
+    tokio::spawn(async move { call(&client, PORTAL_PATH, TEST_INTERFACE, "Wait", &body).await })
 }
 
 /// The session record's paths.
@@ -475,6 +502,74 @@ async fn only_the_frontend_may_call() {
         assert!(Instant::now() < deadline, "the old frontend stayed allowed");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// A frontend that goes away (it crashed, or systemd restarted it) leaves sessions nobody can
+/// close: the next frontend knows none of them, and their applications kept the PipeWire
+/// connection the old one handed over. So the portal closes every session when the frontend's
+/// name loses its owner or changes it: pending requests are cancelled (a picker closes, starting
+/// casts stop) and the casts stop. No `Closed`: nobody would forward it.
+#[tokio::test]
+async fn the_frontends_sessions_close_when_it_goes_away() {
+    let bus = PrivateBus::start();
+    let app = bus.connect().await;
+    let watcher = bus.connect().await;
+    let mut signals = closed_signals(&watcher).await;
+    let config = dbus::Config {
+        allow_any_sender: false,
+        ..config(None)
+    };
+    let (mut portal, mut requests) = portal_with_test_interface(&bus, config).await;
+    portal.start().await;
+    let first = session_of(&app, "s1");
+    let second = session_of(&app, "s2");
+
+    // The frontend dies with a session open and a request of it pending.
+    let frontend = bus.connect().await;
+    become_frontend(&frontend).await;
+    let deadline = Instant::now() + PATIENCE;
+    while create_session(&frontend, "/r/1", &first).await.is_err() {
+        assert!(Instant::now() < deadline, "the frontend stayed refused");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let _pending = wait_on(&frontend, HANDLE, &first);
+    within("the request", requests.recv()).await.unwrap();
+    frontend.close().await.unwrap();
+    match portal.media.command().await {
+        MediaCommand::StopCasts { session } => assert_eq!(&*session, first),
+        command => panic!("expected StopCasts, got {command:?}"),
+    }
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let err = call_on(&watcher, HANDLE, request::INTERFACE, "Close")
+            .await
+            .unwrap_err();
+        if error_name(&err) == "org.freedesktop.DBus.Error.UnknownObject" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the pending request stayed: {err}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(portal.core.sessions().is_empty());
+    let err = session_version(&watcher, &first).await.unwrap_err();
+    assert_eq!(error_name(&err), "org.freedesktop.DBus.Error.UnknownObject");
+
+    // A new frontend opens a session, then another replaces it.
+    let restarted = bus.connect().await;
+    become_frontend(&restarted).await;
+    let deadline = Instant::now() + PATIENCE;
+    while create_session(&restarted, "/r/2", &second).await.is_err() {
+        assert!(Instant::now() < deadline, "the new frontend stayed refused");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let replacement = bus.connect().await;
+    become_frontend(&replacement).await;
+    match portal.media.command().await {
+        MediaCommand::StopCasts { session } => assert_eq!(&*session, second),
+        command => panic!("expected StopCasts, got {command:?}"),
+    }
+    assert!(portal.core.sessions().is_empty());
+    no_closed(&mut signals).await;
 }
 
 /// Sessions a crashed instance recorded get `Closed` once the name is claimed, before `ready`;

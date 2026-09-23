@@ -9,6 +9,9 @@
 //!
 //! This is defence in depth, not a sandbox: a process of the same user can still claim the
 //! frontend's name while no frontend runs.
+//!
+//! The owner is also what tells the portal that the frontend went away ([`FrontendWatch`]): its
+//! sessions can never be closed after that, so the portal closes them itself.
 
 use futures_util::StreamExt;
 use tokio::sync::watch;
@@ -69,6 +72,13 @@ impl SenderCheck {
         Ok(SenderCheck { owner: Some(rx) })
     }
 
+    /// Follows the frontend from now on, to hear when it goes away.
+    pub fn watch_frontend(&self) -> FrontendWatch {
+        let mut owner = self.owner.clone();
+        let last = owner.as_mut().and_then(|owner| owner.borrow_and_update().clone());
+        FrontendWatch { owner, last }
+    }
+
     /// Fails with `AccessDenied` unless the call `hdr` comes from the frontend (or any sender is
     /// allowed).
     pub fn check(&self, hdr: &Header<'_>) -> fdo::Result<()> {
@@ -89,5 +99,37 @@ impl SenderCheck {
         Err(fdo::Error::AccessDenied(format!(
             "only {FRONTEND} may call xdg-desktop-portal-skarn"
         )))
+    }
+}
+
+/// Hears when the frontend goes away: its process ended (a crash, or systemd restarting it) or
+/// another process took its name over.
+#[derive(Debug)]
+pub struct FrontendWatch {
+    /// The frontend's owner; none when any sender is allowed, or once the connection ended.
+    owner: Option<watch::Receiver<Option<OwnedUniqueName>>>,
+    /// The frontend last seen.
+    last: Option<OwnedUniqueName>,
+}
+
+impl FrontendWatch {
+    /// Resolves with the unique name of the frontend that went away, once its name has no owner
+    /// or another one. Never resolves when any sender is allowed. Cancel-safe.
+    pub async fn gone(&mut self) -> OwnedUniqueName {
+        loop {
+            let Some(owner) = &mut self.owner else {
+                return std::future::pending().await;
+            };
+            if owner.changed().await.is_err() {
+                // The connection ended, which ends the portal as well.
+                self.owner = None;
+                continue;
+            }
+            let now = owner.borrow_and_update().clone();
+            match std::mem::replace(&mut self.last, now) {
+                Some(gone) if self.last.as_ref() != Some(&gone) => return gone,
+                _ => {}
+            }
+        }
     }
 }

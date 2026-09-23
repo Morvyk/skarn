@@ -28,7 +28,7 @@ use futures_util::StreamExt;
 use zbus::Connection;
 use zbus::fdo::{self, RequestNameFlags, RequestNameReply};
 use zbus::message::Header;
-use zbus::names::BusName;
+use zbus::names::{BusName, OwnedUniqueName};
 
 use crate::Exit;
 use crate::media::api::{Capabilities, MediaCommand, MediaEvent, MediaEvents, MediaHandle};
@@ -166,6 +166,7 @@ pub async fn dbus_main(
 /// Tests call this on a core they added test objects to.
 pub async fn run(core: Arc<PortalCore>, mut events: MediaEvents, stop: impl Future<Output = ()>) -> Exit {
     let mut stop = pin!(stop);
+    let mut frontend = core.sender_check().watch_frontend();
     let started = tokio::select! {
         started = start(&core) => started,
         () = &mut stop => Err(Exit::Normal),
@@ -198,6 +199,7 @@ pub async fn run(core: Arc<PortalCore>, mut events: MediaEvents, stop: impl Futu
                         break Exit::Fatal;
                     }
                 },
+                gone = frontend.gone() => frontend_gone(&core, &gone).await,
             }
         },
     };
@@ -361,6 +363,23 @@ async fn handle_event(core: &PortalCore, event: MediaEvent) -> Option<Exit> {
             tracing::debug!("no handler for {event:?}");
             None
         }
+    }
+}
+
+/// Closes every session: the frontend `gone`, which opened them, went away. The applications
+/// keep the PipeWire connections it handed them, and the frontend that comes next knows none of
+/// these sessions, so nothing else would ever close them: they would stream, and their pending
+/// pickers stay up, until the portal exits. No `Closed` is emitted, as there is nobody to
+/// forward it.
+async fn frontend_gone(core: &PortalCore, gone: &OwnedUniqueName) {
+    let sessions = core.sessions().keys();
+    if sessions.is_empty() {
+        tracing::debug!("the frontend {gone} went away");
+        return;
+    }
+    tracing::info!("the frontend {gone} went away: closing its {} sessions", sessions.len());
+    for key in sessions {
+        core.close_session(&key, false).await;
     }
 }
 
