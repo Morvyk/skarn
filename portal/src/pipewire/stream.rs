@@ -21,6 +21,15 @@
 //! cannot be allocated is not the stream's to fix: it says so ([`Change::DmabufFailed`]), and
 //! the cast offers memfds only from then on.
 //!
+//! A stream of the Metadata cursor mode asks for the pointer's metadata as well, and writes it
+//! into every buffer it queues. When only the pointer moved, the cast queues a buffer with the
+//! pointer alone ([`Stream::queue_pointer`]): its chunks say no frame (`size` 0, flagged
+//! `CORRUPTED`, "do not look at the contents"), as Mutter and KWin send them. OBS reads the
+//! pointer of a buffer whose first chunk is empty and skips its image; libwebrtc reads the
+//! pointer first and drops the image of a corrupted chunk (an empty one only for memfds: a
+//! dma-buf without the flag would be taken for a new frame). The header stays unflagged: both
+//! drop a buffer whose header says `CORRUPTED` before they look at its pointer.
+//!
 //! The node is `node.reliable`. Consumers whose `process` does not run on PipeWire's realtime
 //! thread (most applications) are asynchronous followers since PipeWire 1.2: they read what the
 //! driver produced in the *previous* cycle. A driver that runs a cycle per frame would
@@ -61,7 +70,7 @@ use pw::spa::sys;
 use pw::spa::utils::Direction;
 use pw::stream::{StreamFlags, StreamListener, StreamRc, StreamState};
 
-use super::meta::{self, FrameMeta};
+use super::meta::{self, CursorMeta, FrameMeta};
 use super::params::{self, Chosen, Negotiated, Offer};
 use crate::capture::buffers::Memory;
 use crate::capture::dmabuf::{DmabufBuffer, modifier_name};
@@ -149,6 +158,10 @@ struct Shared {
     changes: Vec<Change>,
     /// What the stream offers, with the device of its dma-bufs.
     offer: Offer,
+    /// The stream asks for the pointer's metadata (the Metadata cursor mode).
+    cursor: bool,
+    /// The consumer took it: the buffers carry the pointer.
+    carries_pointer: bool,
     negotiated: Option<Negotiated>,
     /// Whether the stream is `Streaming`.
     streaming: bool,
@@ -188,8 +201,9 @@ impl fmt::Debug for Stream {
 
 impl Stream {
     /// Creates a stream on `core` described as `description` (the node description consumers
-    /// show) and connects it with `offer`.
-    pub fn new(core: &pw::core::CoreRc, description: &str, offer: Offer) -> Result<Stream, pw::Error> {
+    /// show) and connects it with `offer`; with `cursor` (the Metadata cursor mode) its buffers
+    /// are to carry the pointer.
+    pub fn new(core: &pw::core::CoreRc, description: &str, offer: Offer, cursor: bool) -> Result<Stream, pw::Error> {
         let stream = StreamRc::new(
             core.clone(),
             "xdg-desktop-portal-skarn",
@@ -213,6 +227,8 @@ impl Stream {
         let shared = Rc::new(RefCell::new(Shared {
             changes: Vec::new(),
             offer,
+            cursor,
+            carries_pointer: false,
             negotiated: None,
             streaming: false,
             node: None,
@@ -284,10 +300,29 @@ impl Stream {
         Some(buffer)
     }
 
-    /// Hands `buffer`, which holds a whole frame, to the consumer with `meta`, and runs the
-    /// graph cycle that delivers it. Returns false, doing nothing, for a buffer the stream does
-    /// not hold (removed, or queued already).
-    pub fn queue(&self, buffer: BufferId, meta: &FrameMeta) -> bool {
+    /// Whether the buffers carry the pointer: the stream asked for it, and the consumer took it.
+    pub fn carries_pointer(&self) -> bool {
+        self.shared.borrow().carries_pointer
+    }
+
+    /// Hands `buffer`, which holds a whole frame, to the consumer with `meta` and the pointer as
+    /// `cursor` says (the Metadata cursor mode), and runs the graph cycle that delivers it.
+    /// Returns false, doing nothing, for a buffer the stream does not hold (removed, or queued
+    /// already).
+    pub fn queue(&self, buffer: BufferId, meta: &FrameMeta, cursor: Option<&CursorMeta>) -> bool {
+        self.submit(buffer, meta, cursor, true)
+    }
+
+    /// Hands `buffer` to the consumer with the pointer as `cursor` says and without a frame: its
+    /// chunks are empty and flagged `CORRUPTED` (see the module documentation), `meta` repeats
+    /// the frame the consumer has, without damage. Returns false, doing nothing, for a buffer
+    /// the stream does not hold.
+    pub fn queue_pointer(&self, buffer: BufferId, meta: &FrameMeta, cursor: &CursorMeta) -> bool {
+        self.submit(buffer, meta, Some(cursor), false)
+    }
+
+    /// Queues `buffer` with its metadata, holding a whole frame when `frame`, else nothing.
+    fn submit(&self, buffer: BufferId, meta: &FrameMeta, cursor: Option<&CursorMeta>, frame: bool) -> bool {
         let layouts = {
             let mut shared = self.shared.borrow_mut();
             if !shared.dequeued.remove(&buffer) {
@@ -303,18 +338,26 @@ impl Stream {
             if let Some(spa) = spa_buffer.as_ref() {
                 for (index, layout) in layouts.iter().enumerate().take(spa.n_datas as usize) {
                     // The whole frame, in the layout `add_buffer` gave it (a consumer may have
-                    // written into the chunk meanwhile).
+                    // written into the chunk meanwhile), or nothing to look at.
                     if let Some(chunk) = (*spa.datas.add(index)).chunk.as_mut() {
+                        let (size, flags) = if frame {
+                            (layout.size, sys::SPA_CHUNK_FLAG_NONE)
+                        } else {
+                            (0, sys::SPA_CHUNK_FLAG_CORRUPTED)
+                        };
                         *chunk = sys::spa_chunk {
                             offset: layout.offset,
-                            size: layout.size,
+                            size,
                             stride: layout.stride,
-                            flags: sys::SPA_CHUNK_FLAG_NONE as i32,
+                            flags: flags as i32,
                         };
                     }
                 }
             }
             meta::write(spa_buffer, meta);
+            if let Some(cursor) = cursor {
+                meta::write_cursor(spa_buffer, cursor);
+            }
             self.stream.queue_raw_buffer(raw);
         }
         self.retrigger();
@@ -416,18 +459,19 @@ fn param_changed(
         negotiated.size.1,
         negotiated.max_fps.map_or("any number of".into(), |fps| fps.to_string())
     );
-    let planes = {
+    let (planes, cursor) = {
         let mut shared = shared.borrow_mut();
         shared.negotiated = Some(negotiated);
         shared.changes.push(Change::Format(Some(negotiated)));
         let device = shared.offer.dmabuf.as_ref().map(|dmabuf| dmabuf.device.clone());
-        match (negotiated.modifier, device) {
+        let planes = match (negotiated.modifier, device) {
             (Some(modifier), Some(device)) => device.plane_count(negotiated.format.fourcc, modifier),
             _ => 1,
-        }
+        };
+        (planes, shared.cursor)
     };
     // Not borrowed: PipeWire may call back while it takes these.
-    let after = params::after_format(&negotiated, planes);
+    let after = params::after_format(&negotiated, planes, cursor);
     if let Err(err) = stream.update_params(&mut params::pods(&after)) {
         shared
             .borrow_mut()
@@ -503,6 +547,13 @@ fn add_buffer(_stream: &pw::stream::Stream, shared: &mut Rc<RefCell<Shared>>, bu
         shared.fail("PipeWire added a buffer before a format was chosen".into());
         return;
     };
+    // PipeWire gives every buffer of a format the same metadata: what the consumer took too.
+    // SAFETY: PipeWire hands a valid buffer, whose spa_buffer is checked before it is read.
+    shared.carries_pointer = shared.cursor
+        && unsafe {
+            let spa_buffer = (*buffer).buffer;
+            !spa_buffer.is_null() && !sys::spa_buffer_find_meta(spa_buffer, sys::SPA_META_Cursor).is_null()
+        };
     let Some(modifier) = negotiated.modifier else {
         // SAFETY: PipeWire hands a valid buffer whose datas it allocated, ours to fill in now.
         match unsafe { attach_memfd(buffer, &negotiated) } {

@@ -13,8 +13,9 @@
 //! The frontend copies `version` once, when it first sees the portal's name, so the interface
 //! is served before the name is claimed; a frontend that reports version 0 started before, and
 //! is restarted (`session_env`). The source types and cursor modes are what Skarn offers:
-//! monitors (all of them at once, too, as "All monitors") and windows, with the cursor hidden
-//! or embedded.
+//! monitors (all of them at once, too, as "All monitors") and windows, with the cursor hidden,
+//! embedded, or beside the frames as metadata when Skarn has cursor sessions
+//! (`capture/cursor.rs`; `SKARN_PORTAL_NO_METADATA=1` keeps that mode back).
 
 pub mod restore;
 pub mod session;
@@ -205,7 +206,8 @@ impl ScreenCast {
         self.capabilities.source_types.bits()
     }
 
-    /// The cursor modes Skarn offers: hidden (1) and embedded (2).
+    /// The cursor modes Skarn offers: hidden (1) and embedded (2), and metadata (4) with cursor
+    /// sessions (7 then).
     #[zbus(property(emits_changed_signal = "const"))]
     fn available_cursor_modes(&self) -> u32 {
         self.capabilities.cursor_modes.bits()

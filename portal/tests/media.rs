@@ -86,8 +86,9 @@ fn startup_binds_the_globals_and_reports_the_capabilities() {
         }
     );
 
-    // Every global of 03 §8.1 but the seat, at the versions the media thread asks for:
-    // linux-dmabuf is offered at 5 and bound at 4.
+    // Every global of 03 §8.1, at the versions the media thread asks for: linux-dmabuf is
+    // offered at 5 and bound at 4, the seat at 9 and bound at 7. The seat's pointer is taken only
+    // when a cursor session needs it.
     let mut binds: Vec<String> = skarn
         .requests()
         .into_iter()
@@ -104,11 +105,13 @@ fn startup_binds_the_globals_and_reports_the_capabilities() {
             "bind skarn_portal_manager_v1 1",
             "bind wl_output 4 DP-1",
             "bind wl_output 4 HDMI-A-1",
+            "bind wl_seat 7",
             "bind wl_shm 1",
             "bind zwp_linux_dmabuf_v1 4",
             "bind zxdg_output_manager_v1 3",
         ]
     );
+    assert_eq!(skarn.count("get_pointer"), 0);
 
     // The first batch is waiting when the startup returns.
     match events.try_recv() {
@@ -116,6 +119,33 @@ fn startup_binds_the_globals_and_reports_the_capabilities() {
         other => panic!("expected the first environment batch, got {other:?}"),
     }
     assert_eq!(skarn.count("ready"), 0, "ready before the D-Bus side asked");
+}
+
+/// The Metadata cursor mode (AvailableCursorModes 7) needs Skarn's cursor sessions and a seat
+/// with a pointer for them to follow.
+#[test]
+fn metadata_needs_cursor_sessions_and_a_pointer() {
+    let capabilities = |setup: Setup| {
+        let (_skarn, media, _events) = connect(setup);
+        media.capabilities()
+    };
+    let with = capabilities(Setup {
+        capabilities: Capability::CursorSessions,
+        ..Setup::default()
+    });
+    assert!(with.cursor_sessions);
+    assert_eq!(with.cursor_modes, CursorModes::all());
+    assert_eq!(with.cursor_modes.bits(), 7);
+
+    let without_seat = capabilities(Setup {
+        capabilities: Capability::CursorSessions,
+        seat: false,
+        ..Setup::default()
+    });
+    assert_eq!(without_seat.cursor_modes, CursorModes::HIDDEN | CursorModes::EMBEDDED);
+
+    let without_sessions = capabilities(Setup::default());
+    assert_eq!(without_sessions.cursor_modes.bits(), 3);
 }
 
 /// Skarn raises a protocol error on a second `ready`; the media thread sends it once, however

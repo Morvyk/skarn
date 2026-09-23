@@ -9,10 +9,11 @@
 //! The consumer runs on a thread of its own with its own PipeWire loop, like an application:
 //! it offers the four 8-bit layouts ([`Wants`]: as dma-bufs with the modifiers it takes, the
 //! way OBS offers them, and as memfds), takes buffers with the header, damage and transform
-//! metadata, and reports what it sees ([`Seen`]): the formats it negotiated, and every frame
-//! with its metadata and a copy of its pixels. It reads a dma-buf through its fd, which works
-//! for the stand-in GPU's memfds (`gpu.rs`) and leaves a real GPU's frames without pixels. The
-//! test can pause and resume it ([`Consumer::set_active`]) and make it slow
+//! metadata (and the pointer's, as OBS asks for it, when it wants the pointer), and reports what
+//! it sees ([`Seen`]): the formats it negotiated, and every buffer with its metadata and a copy
+//! of its pixels (none for a buffer of the pointer alone). It reads a dma-buf through its fd,
+//! which works for the stand-in GPU's memfds (`gpu.rs`) and leaves a real GPU's frames without
+//! pixels. The test can pause and resume it ([`Consumer::set_active`]) and make it slow
 //! ([`Consumer::start_slow`]).
 
 use std::cell::RefCell;
@@ -194,6 +195,8 @@ pub struct Wants {
     pub modifiers: Vec<u64>,
     /// Whether it takes memfds too, after the dma-bufs.
     pub shm: bool,
+    /// Whether it asks for the pointer's metadata (the Metadata cursor mode).
+    pub cursor: bool,
 }
 
 impl Wants {
@@ -203,6 +206,7 @@ impl Wants {
             max_fps,
             modifiers: Vec::new(),
             shm: true,
+            cursor: false,
         }
     }
 
@@ -212,11 +216,36 @@ impl Wants {
             max_fps,
             modifiers: modifiers.to_vec(),
             shm,
+            cursor: false,
         }
     }
 }
 
-/// One frame the consumer got.
+/// The pointer as a buffer's cursor metadata has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pointer {
+    /// 0: no pointer over the source.
+    pub id: u32,
+    pub position: (i32, i32),
+    pub hotspot: (i32, i32),
+    /// The image, when the buffer carries one.
+    pub bitmap: Option<PointerBitmap>,
+    /// The size of the metadata the buffers have.
+    pub meta_size: u32,
+}
+
+/// A pointer image as a buffer's cursor metadata has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointerBitmap {
+    /// The SPA video format.
+    pub format: u32,
+    pub size: (u32, u32),
+    pub stride: i32,
+    /// `0xAARRGGBB` per pixel, row after row, read as BGRA.
+    pub pixels: Vec<u32>,
+}
+
+/// One buffer the consumer got: a frame, or the pointer alone.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Received {
     pub seq: u64,
@@ -231,9 +260,14 @@ pub struct Received {
     pub data_flags: u32,
     pub offset: u32,
     pub stride: i32,
+    /// The first chunk's size (0: the pointer alone) and flags.
+    pub chunk_size: u32,
+    pub chunk_flags: i32,
     pub format: Format,
-    /// The frame as `0xRRGGBB` per pixel, row after row.
+    /// The frame as `0xRRGGBB` per pixel, row after row; none for the pointer alone.
     pub pixels: Vec<u32>,
+    /// The pointer, when the buffers carry it.
+    pub pointer: Option<Pointer>,
 }
 
 /// A consumer of one node of a [`PrivatePipeWire`], on its own thread. Dropped, it
@@ -364,6 +398,8 @@ struct ConsumerData {
     seen: mpsc::Sender<Seen>,
     linker: Rc<RefCell<Linker>>,
     format: Option<Format>,
+    /// It asks for the pointer.
+    cursor: bool,
 }
 
 /// Links the target's output port to the consumer's input port once both exist, as a session
@@ -512,8 +548,9 @@ fn enum_format(max_fps: u32) -> Object {
 }
 
 /// What the consumer asks of the buffers once a format is chosen: dma-bufs for a format with a
-/// modifier, else memfds, and the header, damage and transform metadata.
-fn buffer_params(dmabuf: bool) -> Vec<Vec<u8>> {
+/// modifier, else memfds, and the header, damage and transform metadata; with `cursor` the
+/// pointer's too, as OBS asks for it: from 1 × 1 to 1024 × 1024 pixels, 64 × 64 preferred.
+fn buffer_params(dmabuf: bool, cursor: bool) -> Vec<Vec<u8>> {
     let data_type = if dmabuf {
         sys::SPA_DATA_DmaBuf
     } else {
@@ -530,7 +567,7 @@ fn buffer_params(dmabuf: bool) -> Vec<Vec<u8>> {
         })
     };
     let region = size_of::<sys::spa_meta_region>() as i32;
-    vec![
+    let mut params = vec![
         serialize(Object {
             type_: sys::SPA_TYPE_OBJECT_ParamBuffers,
             id: sys::SPA_PARAM_Buffers,
@@ -564,7 +601,62 @@ fn buffer_params(dmabuf: bool) -> Vec<Vec<u8>> {
             sys::SPA_META_VideoTransform,
             Value::Int(size_of::<sys::spa_meta_videotransform>() as i32),
         ),
-    ]
+    ];
+    if cursor {
+        let size = |side: i32| {
+            (size_of::<sys::spa_meta_cursor>() + size_of::<sys::spa_meta_bitmap>()) as i32 + side * side * 4
+        };
+        params.push(meta(
+            sys::SPA_META_Cursor,
+            Value::Choice(ChoiceValue::Int(Choice(
+                ChoiceFlags::empty(),
+                ChoiceEnum::Range {
+                    default: size(64),
+                    min: size(1),
+                    max: size(1024),
+                },
+            ))),
+        ));
+    }
+    params
+}
+
+/// The pointer in the cursor metadata of `spa_buffer`, if it has any.
+///
+/// # Safety
+///
+/// `spa_buffer` must be a buffer the consumer dequeued.
+unsafe fn read_pointer(spa_buffer: *mut sys::spa_buffer) -> Option<Pointer> {
+    unsafe {
+        let meta = sys::spa_buffer_find_meta(spa_buffer, sys::SPA_META_Cursor).as_ref()?;
+        let bytes = std::slice::from_raw_parts(meta.data.cast::<u8>(), meta.size as usize);
+        let cursor = bytes.as_ptr().cast::<sys::spa_meta_cursor>().read_unaligned();
+        let bitmap = (cursor.id != 0 && cursor.bitmap_offset != 0).then(|| {
+            let rest = &bytes[cursor.bitmap_offset as usize..];
+            let bitmap = rest.as_ptr().cast::<sys::spa_meta_bitmap>().read_unaligned();
+            let data = &rest[bitmap.offset as usize..];
+            let mut pixels = Vec::new();
+            for row in 0..bitmap.size.height as usize {
+                let line = &data[row * bitmap.stride as usize..];
+                for pixel in line[..bitmap.size.width as usize * 4].chunks_exact(4) {
+                    pixels.push(u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]));
+                }
+            }
+            PointerBitmap {
+                format: bitmap.format,
+                size: (bitmap.size.width, bitmap.size.height),
+                stride: bitmap.stride,
+                pixels,
+            }
+        });
+        Some(Pointer {
+            id: cursor.id,
+            position: (cursor.position.x, cursor.position.y),
+            hotspot: (cursor.hotspot.x, cursor.hotspot.y),
+            bitmap,
+            meta_size: meta.size,
+        })
+    }
 }
 
 fn pods(params: &[Vec<u8>]) -> Vec<&Pod> {
@@ -676,8 +768,11 @@ unsafe fn read(buffer: *mut pw::sys::pw_buffer, format: Format) -> Received {
             data_flags: data.flags,
             offset: chunk.offset,
             stride: chunk.stride,
+            chunk_size: chunk.size,
+            chunk_flags: chunk.flags,
             format,
             pixels,
+            pointer: read_pointer(spa_buffer),
         }
     }
 }
@@ -744,6 +839,7 @@ fn consume(
         seen,
         linker,
         format: None,
+        cursor: wants.cursor,
     };
     let _listener = stream
         .add_local_listener_with_user_data(data)
@@ -764,7 +860,7 @@ fn consume(
             let (size, rate, max) = (info.size(), info.framerate(), info.max_framerate());
             let modifier = modifier(pod);
             // Asked for either way, as OBS does: the producer sets its own only once it chose.
-            let params = buffer_params(modifier.is_some());
+            let params = buffer_params(modifier.is_some(), data.cursor);
             if let Some(Err(candidates)) = modifier {
                 data.format = None;
                 let _ = data.seen.send(Seen::Unfixed(candidates));

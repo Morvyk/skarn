@@ -2,8 +2,10 @@
 //! whose events feed the [`Model`].
 //!
 //! Everything is bound once at startup (03 §8.1): each output with its xdg-output, the toplevel
-//! list, the capture managers, wl_shm, linux-dmabuf and Skarn's portal manager
-//! (`skarn_portal.rs`). Outputs come and go with the registry while the portal runs. The other
+//! list, the capture managers, wl_shm, linux-dmabuf, the seat and Skarn's portal manager
+//! (`skarn_portal.rs`). Outputs come and go with the registry while the portal runs. The seat's
+//! pointer is what cursor sessions follow (the Metadata cursor mode): the portal takes it when
+//! the first one needs it, and never gets its events, having no surfaces. The other
 //! globals belong to Skarn for its whole lifetime: one that is missing at startup shows in the
 //! capabilities, which the D-Bus side fixes before it claims its name, so a late one is bound
 //! but changes nothing that was announced.
@@ -14,7 +16,9 @@ use std::ops::RangeInclusive;
 use skarn_protocols::portal::v1::client::skarn_portal_manager_v1::SkarnPortalManagerV1;
 use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::wl_output::{self, WlOutput};
+use wayland_client::protocol::wl_pointer::WlPointer;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
+use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
@@ -48,6 +52,9 @@ const DMABUF_VERSION: RangeInclusive<u32> = 4..=4;
 /// The protocols the capture engine needs, all at version 1.
 const CAPTURE_VERSION: RangeInclusive<u32> = 1..=1;
 
+/// Any seat hands out its pointer; `wl_pointer.release` needs 3.
+const SEAT_VERSION: RangeInclusive<u32> = 1..=7;
+
 /// The globals the media thread binds, and the objects of the outputs and windows.
 #[derive(Debug, Default)]
 pub struct Wayland {
@@ -56,6 +63,11 @@ pub struct Wayland {
     pub output_sources: Option<ExtOutputImageCaptureSourceManagerV1>,
     pub toplevel_sources: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
     pub copy_capture: Option<ExtImageCopyCaptureManagerV1>,
+    seat: Option<WlSeat>,
+    /// The seat has a pointer.
+    seat_pointer: bool,
+    /// The seat's pointer, once a cursor session needed it, while the seat has one.
+    pointer: Option<WlPointer>,
     xdg_outputs: Option<ZxdgOutputManagerV1>,
     toplevel_list: Option<ExtForeignToplevelListV1>,
     outputs: Vec<OutputObjects>,
@@ -77,6 +89,11 @@ impl Wayland {
     /// Whether the toplevel list is bound: windows are known.
     pub fn lists_toplevels(&self) -> bool {
         self.toplevel_list.is_some()
+    }
+
+    /// Whether the seat has a pointer for cursor sessions to follow.
+    pub fn has_pointer(&self) -> bool {
+        self.seat.is_some() && self.seat_pointer
     }
 
     /// The `wl_output` of the output with registry name `global`.
@@ -217,6 +234,8 @@ pub(super) fn bind_global(
         bind!(copy_capture, CAPTURE_VERSION);
     } else if interface == ExtForeignToplevelListV1::interface().name {
         bind!(toplevel_list, CAPTURE_VERSION);
+    } else if interface == WlSeat::interface().name {
+        bind!(seat, SEAT_VERSION);
     } else if interface == SkarnPortalManagerV1::interface().name && state.portal.bind(registry, qh, global, version) {
         wayland
             .singletons
@@ -392,6 +411,52 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for MediaState {
         }
     }
 }
+
+impl MediaState {
+    /// The seat's pointer, which cursor sessions follow: taken when the first one needs it.
+    /// `None` without a seat that has a pointer.
+    pub(crate) fn seat_pointer(&mut self) -> Option<WlPointer> {
+        let wayland = &mut self.wayland;
+        let seat = wayland.seat.as_ref().filter(|_| wayland.seat_pointer)?;
+        let pointer = wayland
+            .pointer
+            .get_or_insert_with(|| seat.get_pointer(self.capture.queue_handle(), ()));
+        Some(pointer.clone())
+    }
+}
+
+/// The seat says whether it has a pointer; the portal's is released when it no longer has.
+impl Dispatch<WlSeat, ()> for MediaState {
+    fn event(
+        state: &mut MediaState,
+        _seat: &WlSeat,
+        event: wl_seat::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<MediaState>,
+    ) {
+        let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(capabilities),
+        } = event
+        else {
+            return;
+        };
+        let wayland = &mut state.wayland;
+        wayland.seat_pointer = capabilities.contains(wl_seat::Capability::Pointer);
+        if wayland.seat_pointer {
+            return;
+        }
+        if let Some(pointer) = wayland.pointer.take() {
+            tracing::info!("the seat has no pointer any more");
+            if pointer.version() >= 3 {
+                pointer.release();
+            }
+        }
+    }
+}
+
+// The portal has no surfaces: its pointer never enters one, and brings no events.
+wayland_client::delegate_noop!(MediaState: ignore WlPointer);
 
 // The formats wl_shm announces come again in every capture session's constraints, and
 // linux-dmabuf 4 sends no events on the manager itself.

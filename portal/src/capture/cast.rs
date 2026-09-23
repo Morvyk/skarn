@@ -27,6 +27,15 @@
 //! a format again) get no frame of an idle source either, save the first of a session: the cast
 //! then restarts the capture.
 //!
+//! In the Metadata cursor mode the frames come without the pointer, and the cast follows it
+//! through a cursor session instead (`cursor.rs`): every buffer it queues says where the pointer
+//! is, and the first one after a new image of it carries the image. When only the pointer
+//! changed, the cast sends it alone, in a buffer the capture has free, queued without a frame
+//! ([`Stream::queue_pointer`]); Skarn's capture of an idle source goes on waiting. That buffer
+//! goes a frame interval after the one before and two after the last frame: while the source
+//! changes, its frames carry the pointer, and a buffer of the pointer alone between two of them
+//! would hold the next back.
+//!
 //! When dma-bufs fail, a cast gives up on them for good and offers memfds only, which makes
 //! PipeWire and the consumer replace the buffers: when no buffer can be allocated in the layout
 //! and with the modifiers the consumer took, or when Skarn refuses to import one
@@ -59,20 +68,23 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
+use wayland_client::protocol::wl_output::Transform;
 use wayland_client::protocol::wl_shm::{Format, WlShm};
+use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_cursor_session_v1;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 
 use super::buffers::{BufferSlot, Damage, Memory, SlotKey};
 use super::constraints::Constraints;
+use super::cursor::{self, Cursor};
 use super::dmabuf::{Devices, FAIL_IMPORT_ENV};
-use super::frame::Frame;
+use super::frame::{self, Frame};
 use super::pacing::{self, MAX_FPS, Throttle};
 use super::shm;
 use super::{Allocation, CaptureEnd, CaptureEngine, CaptureEvent, CaptureId, CaptureOptions};
 use crate::media::MediaState;
 use crate::media::api::{
-    CastError, CastId, CastRequest, CursorMode, EndReason, EventSender, MediaEvent, PersistedSource, SessionKey,
-    SourceRef, SourceTypes, StreamInfo,
+    CastError, CastId, CastRequest, CursorMode, CursorModes, EndReason, EventSender, MediaEvent, PersistedSource,
+    SessionKey, SourceRef, SourceTypes, StreamInfo,
 };
 use crate::media::model::Model;
 use crate::media::restore_match;
@@ -249,6 +261,17 @@ struct Cast {
     /// The capture delivered a frame since its session began: Skarn draws the next one only
     /// once the source changed.
     captured: bool,
+    /// The pointer beside the frames (the Metadata cursor mode).
+    cursor: Option<Cursor>,
+    /// When the stream last got a buffer, and a frame, since its buffers came: the pointer goes
+    /// alone only after both ([`Cast::pointer_due`]).
+    queued_at: Option<Instant>,
+    framed_at: Option<Instant>,
+    /// The sequence number and transform of the last frame queued, which a buffer of the pointer
+    /// alone repeats: it brings no new frame.
+    last_frame: (u64, Transform),
+    /// No buffer was at hand for the pointer alone: it waits for one to come back.
+    pointer_starved: bool,
     /// Start was answered with this cast: its end is news for the D-Bus side.
     started: bool,
     /// Skarn is still to tell the logical size of the window captured (`query_toplevel`), which
@@ -349,6 +372,7 @@ impl Cast {
         busy |= !dequeued.is_empty();
         if !dequeued.is_empty() {
             self.undelivered = false;
+            self.pointer_starved = false;
         } else if self.retry_due(cx.now) {
             tracing::trace!(
                 cast = self.id,
@@ -375,6 +399,7 @@ impl Cast {
         match change {
             Change::State(State::Streaming) => {
                 self.streaming = true;
+                self.pointer_starved = false;
                 // The newest frame kept meanwhile goes to the consumer at once, with the damage
                 // of everything it missed: Skarn holds the next one until the source changes
                 // again. The capture gets the other buffers back.
@@ -412,9 +437,21 @@ impl Cast {
                 self.missed = Damage::Full;
                 self.undelivered = false;
                 self.parked = None;
+                // The consumer of the new buffers knows nothing of the pointer: their first frame
+                // tells it all.
+                self.queued_at = None;
+                self.framed_at = None;
+                self.pointer_starved = false;
+                if let Some(cursor) = &mut self.cursor {
+                    cursor.pointer.tell_again();
+                }
                 if let Some(negotiated) = negotiated {
                     let max_fps = negotiated.max_fps.unwrap_or(self.max_fps).min(self.max_fps);
                     cx.capture.set_max_fps(self.capture, max_fps);
+                    // The pointer's image (an animated one changes often) no faster either.
+                    if let Some(cursor) = &self.cursor {
+                        cx.capture.set_max_fps(cursor.capture(), max_fps);
+                    }
                     self.frame_interval = pacing::interval(max_fps);
                     // New buffers come with the format (a consumer came after another, or
                     // chose again), and the frame the capture had asked for in an old one went
@@ -539,7 +576,7 @@ impl Cast {
                 let core = pipewire
                     .core()
                     .map_err(|err| Ending::stream(format!("cannot connect to PipeWire: {err}")))?;
-                let stream = Stream::new(core, &self.description, offer)
+                let stream = Stream::new(core, &self.description, offer, self.cursor.is_some())
                     .map_err(|err| Ending::stream(format!("cannot create the PipeWire stream: {err}")))?;
                 self.stream = Some(stream);
                 self.created_at = Some(cx.now);
@@ -600,25 +637,133 @@ impl Cast {
     }
 
     /// Hands `buffer`, which holds a whole frame of `size`, to the consumer with `meta`, its
-    /// damage grown by everything the consumer missed. Returns false, and counts the damage as
-    /// missed, when the stream does not take it.
+    /// damage grown by everything the consumer missed, and the pointer in the Metadata cursor
+    /// mode. Returns false, and counts the damage as missed, when the stream does not take it.
     fn queue(&mut self, buffer: BufferId, size: (u32, u32), mut meta: FrameMeta, now: Instant) -> bool {
         let mut damage = std::mem::replace(&mut self.missed, Damage::none());
         for rect in &meta.damage {
             damage.add(*rect, size);
         }
         meta.damage = damage.rects(size);
+        let pointer = self.cursor.as_ref().map(|cursor| cursor.pointer.meta());
         match (&self.stream, self.buffers.get_mut(&buffer)) {
-            (Some(stream), Some(entry)) if stream.queue(buffer, &meta) => entry.place = Place::Stream,
+            (Some(stream), Some(entry)) if stream.queue(buffer, &meta, pointer.as_ref()) => entry.place = Place::Stream,
             _ => {
                 self.missed = damage;
                 return false;
             }
         }
+        if let Some(cursor) = &mut self.cursor {
+            cursor.pointer.told();
+        }
+        self.last_frame = (meta.seq, meta.transform);
+        self.queued_at = Some(now);
+        self.framed_at = Some(now);
         self.undelivered = true;
         self.cycled_at = Some(now);
         tracing::trace!(cast = self.id, seq = meta.seq, pts = ?meta.pts, "frame queued");
         true
+    }
+
+    /// When the pointer is due to go to the consumer alone, if it is to: it changed since the
+    /// consumer was last told, the consumer takes the pointer and runs the stream, and a frame
+    /// went since the buffers came (that frame told it everything). It goes a frame interval
+    /// after the last buffer, and two after the last frame (see the module documentation).
+    ///
+    /// Whether the consumer took the last buffer cannot be told: a reliable stream gives it back
+    /// only once the consumer took the next. One queued behind it waits in the stream, whose
+    /// cycles the cast runs until a buffer comes back, and the capture's free buffers bound how
+    /// many can wait.
+    fn pointer_due(&self) -> Option<Instant> {
+        self.cursor.as_ref().filter(|cursor| cursor.pointer.changed())?;
+        self.stream.as_ref().filter(|stream| stream.carries_pointer())?;
+        if !self.streaming || self.pointer_starved {
+            return None;
+        }
+        let queued = self.queued_at? + self.frame_interval;
+        let framed = self.framed_at.map_or(queued, |at| at + 2 * self.frame_interval);
+        Some(queued.max(framed))
+    }
+
+    /// Sends the pointer alone once it is due ([`Cast::pointer_due`]), in a buffer the capture
+    /// has free. Returns whether it went.
+    fn send_pointer(&mut self, cx: &mut CastCx) -> bool {
+        if self.pointer_due().is_none_or(|at| at > cx.now) {
+            return false;
+        }
+        let (Some(stream), Some(cursor)) = (&self.stream, &mut self.cursor) else {
+            return false;
+        };
+        let Some(slot) = cx.capture.take_free(self.capture) else {
+            self.pointer_starved = true;
+            return false;
+        };
+        let meta = FrameMeta {
+            pts: frame::monotonic_now(),
+            seq: self.last_frame.0,
+            damage: Vec::new(),
+            transform: self.last_frame.1,
+        };
+        match self.buffers.iter_mut().find(|(_, entry)| entry.slot == Some(slot)) {
+            Some((&id, entry)) if stream.queue_pointer(id, &meta, &cursor.pointer.meta()) => {
+                entry.place = Place::Stream
+            }
+            _ => {
+                // Not the stream's to take: the capture's again, and the pointer waits for another.
+                cx.capture.release(self.capture, slot, cx.now);
+                self.pointer_starved = true;
+                return false;
+            }
+        }
+        cursor.pointer.told();
+        self.queued_at = Some(cx.now);
+        self.undelivered = true;
+        self.cycled_at = Some(cx.now);
+        tracing::trace!(cast = self.id, "the pointer went alone");
+        true
+    }
+
+    /// Whether `capture` is this cast's: the source's, or the pointer's image's.
+    fn owns(&self, capture: CaptureId) -> bool {
+        self.capture == capture || self.cursor.as_ref().is_some_and(|cursor| cursor.capture() == capture)
+    }
+
+    /// An event of the capture of the pointer's image: a new image, copied out of its buffer
+    /// before the capture gets the buffer back. Its end costs the cast nothing but new images:
+    /// when the source goes, Skarn stops the source's own capture as well.
+    fn pointer_image(&mut self, event: CaptureEvent, cx: &mut CastCx) {
+        let Some(cursor) = &mut self.cursor else {
+            return;
+        };
+        match event {
+            CaptureEvent::Frame(frame) => {
+                match cursor::read_image(cx.capture, cursor.capture(), &frame) {
+                    Ok(image) => {
+                        tracing::trace!(
+                            cast = self.id,
+                            "a new pointer image of {}x{}",
+                            image.size.0,
+                            image.size.1
+                        );
+                        cursor.pointer.set_image(image);
+                    }
+                    Err(err) => tracing::warn!(cast = self.id, "{err}"),
+                }
+                cx.capture.release(cursor.capture(), frame.slot, cx.now);
+            }
+            CaptureEvent::Constraints(constraints) => {
+                tracing::debug!(cast = self.id, "the pointer's image: {constraints}");
+            }
+            // Its buffers are shm buffers of the engine's own.
+            CaptureEvent::ImportFailed(_) => {}
+            // With its source, whose own capture ends the cast.
+            CaptureEvent::Ended(CaptureEnd::Stopped) => {
+                tracing::debug!(cast = self.id, "Skarn stopped the capture of the pointer's image");
+            }
+            CaptureEvent::Ended(end) => {
+                tracing::warn!(cast = self.id, "the pointer's image is no longer captured: {end}");
+            }
+        }
     }
 
     /// Offers what new constraints asked for, once the throttle lets it.
@@ -642,7 +787,12 @@ impl Cast {
             .created_at
             .filter(|_| !self.started && self.node_missing())
             .map(|created| created + NODE_TIMEOUT);
-        offer.into_iter().chain(node).chain(self.retry_at()).min()
+        offer
+            .into_iter()
+            .chain(node)
+            .chain(self.retry_at())
+            .chain(self.pointer_due())
+            .min()
     }
 
     /// The stream as Start reports it, once its node exists.
@@ -700,10 +850,13 @@ impl Cast {
     }
 
     /// Takes the cast down: the stream first, so that PipeWire lets go of the memfds, then the
-    /// capture with its buffers.
+    /// capture with its buffers, then what follows the pointer.
     fn teardown(mut self, capture: &mut CaptureEngine) {
         drop(self.stream.take());
         capture.stop(self.capture);
+        if let Some(cursor) = self.cursor.take() {
+            cursor.stop(capture);
+        }
     }
 }
 
@@ -757,13 +910,26 @@ impl Casts {
                 self.end(id, ending, cx);
             }
             cx.capture.tick(cx.now);
-            let events = cx.capture.take_events();
+            let mut events = cx.capture.take_events();
             busy |= !events.is_empty();
+            // New images of the pointer first: Skarn sends an image's hotspot right before its
+            // frame, and a frame of the source handled in between would carry the old image
+            // with the new hotspot.
+            let pointers: Vec<CaptureId> = self
+                .casts
+                .values()
+                .filter_map(|cast| cast.cursor.as_ref().map(Cursor::capture))
+                .collect();
+            events.sort_by_key(|(capture, _)| !pointers.contains(capture));
             for (capture, event) in events {
-                let Some((id, cast)) = self.casts.iter_mut().find(|(_, cast)| cast.capture == capture) else {
+                let Some((id, cast)) = self.casts.iter_mut().find(|(_, cast)| cast.owns(capture)) else {
                     tracing::debug!(capture, "an event of a capture no cast owns: {event:?}");
                     continue;
                 };
+                if capture != cast.capture {
+                    cast.pointer_image(event, cx);
+                    continue;
+                }
                 let outcome = match event {
                     CaptureEvent::Constraints(constraints) => cast.constraints(&constraints, cx),
                     CaptureEvent::Frame(frame) => {
@@ -779,6 +945,9 @@ impl Casts {
             }
             for (id, ending) in ended {
                 self.end(id, ending, cx);
+            }
+            for cast in self.casts.values_mut() {
+                busy |= cast.send_pointer(cx);
             }
             if !busy {
                 break;
@@ -927,12 +1096,14 @@ impl MediaState {
             let _ = reply.send(Err(CastError::NoPipeWire(err)));
             return;
         }
-        let paint_cursors = match cursor {
-            CursorMode::Hidden => false,
-            CursorMode::Embedded => true,
+        let (paint_cursors, follow_pointer) = match cursor {
+            CursorMode::Hidden => (false, false),
+            CursorMode::Embedded => (true, false),
+            CursorMode::Metadata if self.capabilities().cursor_modes.contains(CursorModes::METADATA) => (false, true),
+            // Never offered then, so only a debug tool gets here: the pointer is not lost.
             CursorMode::Metadata => {
-                tracing::warn!("the Metadata cursor mode is not supported yet; embedding the cursor");
-                true
+                tracing::warn!("the Metadata cursor mode is not offered; embedding the cursor");
+                (true, false)
             }
         };
         let mut started = Vec::new();
@@ -942,7 +1113,7 @@ impl MediaState {
                 (SourceRef::Toplevel { identifier }, None) => Some(identifier.clone()),
                 _ => None,
             };
-            match self.start_cast(session.clone(), request, paint_cursors, now) {
+            match self.start_cast(session.clone(), request, paint_cursors, follow_pointer, now) {
                 Ok(id) => {
                     started.push(id);
                     if let Some(identifier) = unsized_window {
@@ -970,12 +1141,14 @@ impl MediaState {
         });
     }
 
-    /// Starts capturing `request`'s source for a cast; its stream follows the constraints.
+    /// Starts capturing `request`'s source for a cast, with the pointer painted in, or followed
+    /// beside the frames; its stream follows the constraints.
     fn start_cast(
         &mut self,
         session: SessionKey,
         request: CastRequest,
         paint_cursors: bool,
+        follow_pointer: bool,
         now: Instant,
     ) -> Result<CastId, CastError> {
         let model = self.model();
@@ -1017,6 +1190,18 @@ impl MediaState {
             buffers: Allocation::External,
         };
         let capture = self.start_capture(&request.source, options)?;
+        let cursor = if follow_pointer {
+            let cursor = self.follow_pointer(capture, max_fps, now);
+            if cursor.is_none() {
+                tracing::warn!(
+                    "cannot follow the pointer over {:?}: its stream shows none",
+                    request.source
+                );
+            }
+            cursor
+        } else {
+            None
+        };
         let (casts, _) = self.cast_parts(now);
         casts.last_id += 1;
         let id = casts.last_id;
@@ -1043,6 +1228,11 @@ impl MediaState {
                 missed: Damage::Full,
                 parked: None,
                 captured: false,
+                cursor,
+                queued_at: None,
+                framed_at: None,
+                last_frame: (0, Transform::Normal),
+                pointer_starved: false,
                 started: false,
                 sizing: false,
                 dmabuf_broken: false,
@@ -1074,6 +1264,21 @@ impl MediaState {
         match size {
             Some(size) => cast.request.logical_size = Some(size),
             None => tracing::debug!(cast = id, "no logical size for the window: reporting its buffer size"),
+        }
+    }
+
+    /// An event of the cursor session that follows the pointer over the source of capture
+    /// `capture`.
+    pub(crate) fn pointer_event(&mut self, capture: CaptureId, event: ext_image_copy_capture_cursor_session_v1::Event) {
+        let (casts, _) = self.cast_parts(Instant::now());
+        let cursor = casts
+            .casts
+            .values_mut()
+            .find(|cast| cast.capture == capture)
+            .and_then(|cast| cast.cursor.as_mut());
+        // Late events of a cast that went are nobody's.
+        if let Some(cursor) = cursor {
+            cursor.pointer.event(event);
         }
     }
 

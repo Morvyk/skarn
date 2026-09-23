@@ -29,7 +29,8 @@ Debug tools, without D-Bus (they connect through WAYLAND_SOCKET or WAYLAND_DISPL
   model               print the outputs and windows the portal sees
   capture             capture N frames (default 1) into shm buffers and write the last one
                       to FILE.ppm; --cursor paints the pointer into them
-  stream              publish a PipeWire stream, print its node id and run until Ctrl-C
+  stream              publish a PipeWire stream, print its node id and run until Ctrl-C;
+                      --cursor metadata sends the pointer beside the frames
   SOURCE is one of --output NAME, --workspace and --window ID, where ID is a window's
   identifier (see debug model) or an app id only one window has.
 
@@ -40,6 +41,8 @@ Environment:
   SKARN_PORTAL_MAX_FPS     N: offer streams at most N frames a second (default: the source's
                            refresh, at most 240)
   SKARN_PORTAL_FORCE_SHM   1: never offer dma-bufs; streams go through shm memfds
+  SKARN_PORTAL_NO_METADATA 1: never offer the Metadata cursor mode (the pointer beside the
+                           frames rather than in them)
   SKARN_PORTAL_TEST_FAIL_IMPORT
                            1: fail every dma-buf import (tests of the fallback to shm)
   SKARN_PORTAL_AUTOPICK    CONNECTOR or first: ScreenCast shares that output without showing

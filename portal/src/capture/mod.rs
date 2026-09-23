@@ -35,6 +35,10 @@
 //! news. Either way the owner of the capture holds a frame's buffer from the
 //! [`CaptureEvent::Frame`] until it releases it.
 //!
+//! The pointer's image in the Metadata cursor mode is a capture too ([`cursor`]): the one
+//! capture session a cursor session hands out, captured into own shm buffers like the debug
+//! tools' but never restarted (a cursor session hands out no second session).
+//!
 //! The engine runs on the media thread's time: its owner calls [`CaptureEngine::tick`] after
 //! every dispatch, sleeps no longer than [`CaptureEngine::next_wakeup`], and takes what happened
 //! with [`CaptureEngine::take_events`]; on the media thread's loop that is the casts' service,
@@ -45,6 +49,7 @@
 pub mod buffers;
 pub mod cast;
 pub mod constraints;
+pub mod cursor;
 pub mod dmabuf;
 pub mod frame;
 pub mod pacing;
@@ -59,6 +64,7 @@ use wayland_client::protocol::wl_output::Transform;
 use wayland_client::protocol::wl_shm::{Format, WlShm};
 use wayland_client::{Connection, Dispatch, QueueHandle};
 use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
+use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_cursor_session_v1::ExtImageCopyCaptureCursorSessionV1;
 use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_frame_v1;
 use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_manager_v1::{
     ExtImageCopyCaptureManagerV1, Options,
@@ -177,10 +183,12 @@ impl Wait {
 #[derive(Debug)]
 pub struct Capture {
     id: CaptureId,
-    /// The source and its session; `None` once the capture ended.
-    objects: Option<(ExtImageCaptureSourceV1, ExtImageCopyCaptureSessionV1)>,
-    /// What made the session, to make another when it restarts.
-    manager: ExtImageCopyCaptureManagerV1,
+    /// The source and its session, or the session alone for the pointer's image (its source is
+    /// the cursor session's); `None` once the capture ended.
+    objects: Option<(Option<ExtImageCaptureSourceV1>, ExtImageCopyCaptureSessionV1)>,
+    /// What made the session, to make another when it restarts; `None` for the pointer's image,
+    /// which cannot restart.
+    manager: Option<ExtImageCopyCaptureManagerV1>,
     /// The session's options: whether it paints the pointer.
     options: Options,
     /// For the engine's own buffers.
@@ -210,6 +218,46 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// Capture `id` in `session`, made on `source` through `manager` unless it is the pointer's
+    /// image, waiting for its first constraints from `now` on.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        id: CaptureId,
+        (source, session): (Option<ExtImageCaptureSourceV1>, ExtImageCopyCaptureSessionV1),
+        manager: Option<ExtImageCopyCaptureManagerV1>,
+        flags: Options,
+        shm: Option<WlShm>,
+        formats: &'static [Format],
+        options: CaptureOptions,
+        now: Instant,
+    ) -> Self {
+        Capture {
+            id,
+            objects: Some((source, session)),
+            manager,
+            options: flags,
+            shm,
+            allocation: options.buffers,
+            formats,
+            pending: ConstraintsBuilder::default(),
+            constraints: None,
+            slots: Slots::default(),
+            free: VecDeque::new(),
+            in_flight: None,
+            pacer: Pacer::new(options.max_fps),
+            wait: Some(Wait::Constraints(now + CONSTRAINTS_TIMEOUT)),
+            failures: 0,
+            retried: false,
+            requested: 0,
+            delivered: 0,
+        }
+    }
+
+    /// The source it captures, while it does; `None` for the pointer's image.
+    pub fn source(&self) -> Option<&ExtImageCaptureSourceV1> {
+        self.objects.as_ref().and_then(|(source, _)| source.as_ref())
+    }
+
     /// The last complete constraints.
     pub fn constraints(&self) -> Option<&Constraints> {
         self.constraints.as_ref()
@@ -516,7 +564,11 @@ impl Capture {
     /// the buffers, and waits for its constraints. A frame in flight is given up on: its buffer
     /// is free again, first in line, lacking what it lacked.
     fn restart(&mut self, cx: &mut Cx) {
-        let Some((source, session)) = self.objects.take() else {
+        let Some(manager) = self.manager.clone() else {
+            tracing::debug!(capture = self.id, "the pointer's image cannot restart");
+            return;
+        };
+        let Some((Some(source), session)) = self.objects.take() else {
             return;
         };
         if let Some(in_flight) = self.in_flight.take() {
@@ -524,8 +576,8 @@ impl Capture {
             self.give_back(in_flight.slot, true);
         }
         session.destroy();
-        let session = self.manager.create_session(&source, self.options, cx.qh, self.id);
-        self.objects = Some((source, session));
+        let session = manager.create_session(&source, self.options, cx.qh, self.id);
+        self.objects = Some((Some(source), session));
         // Equal constraints are no news to the owner: the buffers it brought still fit.
         self.pending = ConstraintsBuilder::default();
         self.wait = Some(Wait::Constraints(cx.now + CONSTRAINTS_TIMEOUT));
@@ -552,7 +604,9 @@ impl Capture {
         }
         if let Some((source, session)) = self.objects.take() {
             session.destroy();
-            source.destroy();
+            if let Some(source) = source {
+                source.destroy();
+            }
         }
     }
 }
@@ -616,36 +670,40 @@ impl CaptureEngine {
             Options::empty()
         };
         let session = manager.create_session(&source, flags, &self.qh, id);
-        let manager = manager.clone();
         tracing::debug!(
             capture = id,
             paint_cursors = options.paint_cursors,
             max_fps = options.max_fps,
             "capture session created"
         );
-        self.captures.insert(
-            id,
-            Capture {
-                id,
-                objects: Some((source, session)),
-                manager,
-                options: flags,
-                shm,
-                allocation: options.buffers,
-                formats,
-                pending: ConstraintsBuilder::default(),
-                constraints: None,
-                slots: Slots::default(),
-                free: VecDeque::new(),
-                in_flight: None,
-                pacer: Pacer::new(options.max_fps),
-                wait: Some(Wait::Constraints(now + CONSTRAINTS_TIMEOUT)),
-                failures: 0,
-                retried: false,
-                requested: 0,
-                delivered: 0,
-            },
+        let objects = (Some(source), session);
+        let capture = Capture::new(id, objects, Some(manager.clone()), flags, shm, formats, options, now);
+        self.captures.insert(id, capture);
+        id
+    }
+
+    /// Starts capturing the pointer's image through the capture session `cursor` hands out, with
+    /// own buffers made through `shm` in the first of `formats` Skarn accepts (`paint_cursors`
+    /// means nothing here). The capture then waits for its constraints; a cursor session hands
+    /// out only one session, so it never restarts.
+    pub fn start_cursor(
+        &mut self,
+        cursor: &ExtImageCopyCaptureCursorSessionV1,
+        shm: Option<WlShm>,
+        formats: &'static [Format],
+        options: CaptureOptions,
+        now: Instant,
+    ) -> CaptureId {
+        self.last_id += 1;
+        let id = self.last_id;
+        let session = cursor.get_capture_session(&self.qh, id);
+        tracing::debug!(
+            capture = id,
+            max_fps = options.max_fps,
+            "capture session of the pointer created"
         );
+        let capture = Capture::new(id, (None, session), None, Options::empty(), shm, formats, options, now);
+        self.captures.insert(id, capture);
         id
     }
 
@@ -688,6 +746,14 @@ impl CaptureEngine {
             capture.try_capture(cx);
             Ok(())
         });
+    }
+
+    /// Takes a free buffer out of capture `id` without capturing into it, the one freed last: the
+    /// owner uses it otherwise for a while (a stream sends the pointer alone in it) and
+    /// [releases](CaptureEngine::release) it, lacking what it lacked. `None` while none is free.
+    pub fn take_free(&mut self, id: CaptureId) -> Option<SlotKey> {
+        let capture = self.captures.get_mut(&id).filter(|capture| !capture.is_ended())?;
+        capture.free.pop_back()
     }
 
     /// Adds a buffer the owner made to capture `id` ([`Allocation::External`]); it is free.

@@ -6,8 +6,10 @@
 //! failed dma-bufs fall back to memfds; the source's end, StopCasts and the daemon's end take
 //! the cast down. A consumer that comes after another gets a frame of an idle source at once,
 //! one that pauses gets what changed meanwhile when it resumes, and one slower than the frame
-//! interval still gets the last image of a burst of changes. Then `debug stream` as a user runs
-//! it, on an output, a window and the workspace.
+//! interval still gets the last image of a burst of changes. In the Metadata cursor mode a
+//! consumer that asks for the pointer gets it beside the frames, and alone when only the
+//! pointer moved. Then `debug stream` as a user runs it, on an output, a window and the
+//! workspace, with the pointer beside the frames too.
 //!
 //! Nothing reaches the desktop's compositor, PipeWire or GPU: the fake serves one end of a
 //! socket pair, the daemon's socket lives in a temporary directory, and dma-bufs are the
@@ -24,9 +26,10 @@ use std::time::{Duration, Instant};
 
 use ::pipewire::spa::sys;
 use common::gpu::{self, FakeGpu};
-use common::pipewire::{Consumer, Format, PrivatePipeWire, Seen, Wants};
+use common::pipewire::{Consumer, Format, Pointer, PrivatePipeWire, Seen, Wants};
 use common::skarn::{
-    self, BLOCK_LINEAR, FakeSkarn, NOT_A_GPU, Output, RENDER_NODE, Setup, WORKSPACE, Window, XR24, frame_time, pattern,
+    self, BLOCK_LINEAR, FakeSkarn, NOT_A_GPU, Output, PointerImage, RENDER_NODE, Setup, WORKSPACE, Window, XR24,
+    frame_time, pattern,
 };
 use common::{Dirs, PATIENCE, portal};
 use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::Capability;
@@ -969,6 +972,271 @@ fn a_slow_consumer_gets_the_last_image_of_a_burst() {
 }
 
 /*
+ * The Metadata cursor mode
+ */
+
+/// [`setup`] with Skarn's cursor sessions.
+fn cursor_setup() -> Setup {
+    Setup {
+        capabilities: Capability::CursorSessions,
+        ..setup()
+    }
+}
+
+/// A consumer of `node` that asks for the pointer, as OBS does, in memfds.
+fn pointer_consumer(pipewire: &PrivatePipeWire, node: u32) -> Consumer {
+    let wants = Wants {
+        cursor: true,
+        ..Wants::shm(1000)
+    };
+    Consumer::start_with(pipewire, node, wants)
+}
+
+/// The next buffer `consumer` gets, which must hold the pointer alone: empty chunks flagged
+/// corrupted, and the frame the consumer has, `seq`, repeated in the header.
+fn pointer_alone(consumer: &Consumer, seq: u64) -> Pointer {
+    let buffer = consumer.frame();
+    assert_eq!(
+        (buffer.chunk_size, buffer.chunk_flags),
+        (0, sys::SPA_CHUNK_FLAG_CORRUPTED as i32),
+        "no frame to look at"
+    );
+    assert!(buffer.pixels.is_empty());
+    assert_eq!(buffer.seq, seq, "no new frame");
+    assert!(buffer.damage.is_empty());
+    buffer.pointer.expect("the buffers carry the pointer")
+}
+
+/// A Metadata cast captures its source without the pointer and follows the pointer through a
+/// cursor session on the seat's pointer. Every buffer says where the pointer is; when only the
+/// pointer changed, a buffer carries it alone, without a frame of the source (which stays
+/// idle): where it came in, with its image and hotspot; where it moved, without the image the
+/// consumer has; a new image with the next buffer; that it left. A frame of the source carries
+/// the pointer too. A consumer that comes later gets the image again.
+#[test]
+fn a_metadata_cast_sends_the_pointer_beside_the_frames() {
+    let Some(run) = Run::start(cursor_setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Metadata)
+        .unwrap();
+    assert_eq!(
+        run.skarn.count("create_session DP-1"),
+        1,
+        "the pointer is not painted in"
+    );
+    run.skarn.wait_for("get_pointer").unwrap();
+    run.skarn.wait_for("create_pointer_cursor_session DP-1").unwrap();
+    run.skarn.wait_for("get_capture_session DP-1").unwrap();
+    // Its image is captured into an shm buffer of the portal's own, in ARGB8888.
+    wait_count(&run.skarn, "create_buffer 16x16 stride 64 Argb8888", 1);
+
+    let node = infos[0].node_id;
+    let consumer = pointer_consumer(&run.pipewire, node);
+    let first = consumer.frame();
+    assert_eq!((first.seq, first.pixels.clone()), (0, pattern((64, 32))));
+    let pointer = first.pointer.expect("the buffers carry the pointer");
+    assert_eq!(pointer.meta_size, 28 + 20 + 256 * 256 * 4, "room for 256 x 256 pixels");
+    assert_eq!(pointer.id, 0, "the pointer is not over DP-1");
+
+    // It comes in: where, its hotspot and its image, which Skarn sends at once.
+    run.skarn.with(|skarn, _| skarn.point("DP-1", Some((10, 5))));
+    let pointer = pointer_alone(&consumer, 0);
+    assert_eq!((pointer.id, pointer.position, pointer.hotspot), (1, (10, 5), (1, 1)));
+    let arrow = PointerImage::arrow((16, 16), (1, 1), 0x202020);
+    let bitmap = pointer.bitmap.expect("the image comes with it");
+    assert_eq!(
+        (bitmap.format, bitmap.size, bitmap.stride),
+        (sys::SPA_VIDEO_FORMAT_BGRA, (16, 16), 64)
+    );
+    assert_eq!(bitmap.pixels, arrow.pixels, "premultiplied, transparency and all");
+
+    // It moves: where it is now, and nothing else.
+    run.skarn.with(|skarn, _| skarn.point("DP-1", Some((20, 7))));
+    let pointer = pointer_alone(&consumer, 0);
+    assert_eq!((pointer.id, pointer.position, pointer.hotspot), (1, (20, 7), (1, 1)));
+    assert_eq!(pointer.bitmap, None, "the consumer has the image");
+
+    // Another image, of another size: its capture gets buffers of that size, and the next
+    // buffer carries it, with its hotspot.
+    let hand = PointerImage::arrow((24, 20), (4, 2), 0x00c000);
+    let set = hand.clone();
+    run.skarn.with(move |skarn, _| skarn.set_pointer_image(set));
+    let pointer = pointer_alone(&consumer, 0);
+    assert_eq!((pointer.position, pointer.hotspot), ((20, 7), (4, 2)));
+    let bitmap = pointer.bitmap.expect("the new image");
+    assert_eq!((bitmap.size, bitmap.stride), ((24, 20), 96));
+    assert_eq!(bitmap.pixels, hand.pixels);
+    wait_count(&run.skarn, "create_buffer 24x20 stride 96 Argb8888", 1);
+
+    // DP-1 changes: a frame, which says where the pointer is too.
+    run.skarn.with(|skarn, _| skarn.paint("DP-1", [0, 0, 8, 8], 0xff0000));
+    let frame = consumer.frame();
+    assert_eq!((frame.seq, frame.chunk_size, frame.chunk_flags), (1, 64 * 32 * 4, 0));
+    assert_eq!(frame.pixels, image(&run.skarn, "DP-1"));
+    let pointer = frame.pointer.unwrap();
+    assert_eq!((pointer.id, pointer.position, pointer.bitmap), (1, (20, 7), None));
+
+    // It leaves: no pointer.
+    run.skarn.with(|skarn, _| skarn.point("DP-1", None));
+    let pointer = pointer_alone(&consumer, 1);
+    assert_eq!((pointer.id, pointer.bitmap), (0, None));
+    // Nothing more while nothing changes.
+    assert!(frames_within(&consumer, Duration::from_millis(200)).is_empty());
+
+    // A consumer that comes later gets the image with its first frame, once the pointer is
+    // back.
+    run.skarn.with(|skarn, _| skarn.point("DP-1", Some((30, 9))));
+    let pointer = pointer_alone(&consumer, 1);
+    assert_eq!((pointer.id, pointer.position, pointer.bitmap), (1, (30, 9), None));
+    drop(consumer);
+    let consumer = pointer_consumer(&run.pipewire, node);
+    let frame = consumer.frame();
+    assert_eq!(frame.seq, 2, "a new session's first frame");
+    let pointer = frame.pointer.unwrap();
+    assert_eq!((pointer.id, pointer.position, pointer.hotspot), (1, (30, 9), (4, 2)));
+    assert_eq!(pointer.bitmap.expect("the image again").pixels, hand.pixels);
+
+    // StopCasts takes the cursor session down with the rest.
+    run.media
+        .send(MediaCommand::StopCasts {
+            session: "/session/1".into(),
+        })
+        .unwrap();
+    wait_count(&run.skarn, "ext_image_copy_capture_cursor_session_v1.destroy DP-1", 1);
+    wait_count(&run.skarn, "ext_image_copy_capture_session_v1.destroy cursor DP-1", 1);
+    wait_count(&run.skarn, "ext_image_copy_capture_session_v1.destroy DP-1", 2);
+}
+
+/// A pointer that moves faster than the stream's rate goes at that rate, and its last position
+/// arrives: the buffers of the pointer alone are paced like frames, and each waits for the
+/// consumer to take the one before.
+#[test]
+fn the_pointer_alone_goes_at_the_streams_rate() {
+    let Some(run) = Run::start(cursor_setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Metadata)
+        .unwrap();
+    // A consumer asking for 20 frames a second: 50 ms between two buffers.
+    let wants = Wants {
+        cursor: true,
+        ..Wants::shm(20)
+    };
+    let consumer = Consumer::start_with(&run.pipewire, infos[0].node_id, wants);
+    consumer.frame();
+    run.skarn.with(|skarn, _| skarn.point("DP-1", Some((0, 0))));
+    pointer_alone(&consumer, 0);
+
+    // 60 moves over about 300 ms.
+    let start = Instant::now();
+    for step in 1..=60 {
+        run.skarn
+            .with(move |skarn, _| skarn.point("DP-1", Some((step, step / 2))));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let elapsed = start.elapsed();
+    let mut positions = Vec::new();
+    let deadline = Instant::now() + PATIENCE;
+    while positions.last() != Some(&(60, 30)) {
+        assert!(Instant::now() < deadline, "the last position never came: {positions:?}");
+        for buffer in frames_within(&consumer, Duration::from_millis(100)) {
+            assert_eq!(buffer.chunk_size, 0, "the pointer alone");
+            positions.push(buffer.pointer.unwrap().position);
+        }
+    }
+    let most = elapsed.as_millis() / 50 + 2;
+    assert!(
+        positions.len() as u128 <= most,
+        "{} buffers in {elapsed:?} at 20 a second: {positions:?}",
+        positions.len()
+    );
+}
+
+/// A consumer that does not ask for the pointer gets frames, and never a buffer without one.
+/// One of dma-bufs gets the pointer alone in them too, flagged so that libwebrtc does not take
+/// the dma-buf for a new frame.
+#[test]
+fn consumers_get_the_pointer_alone_only_when_they_asked_for_it() {
+    let Some(run) = Run::start(cursor_setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Metadata)
+        .unwrap();
+    let node = infos[0].node_id;
+    let consumer = Consumer::start(&run.pipewire, node, 1000);
+    let first = consumer.frame();
+    assert_eq!((first.pointer, first.pixels.clone()), (None, pattern((64, 32))));
+    run.skarn.with(|skarn, _| skarn.point("DP-1", Some((3, 4))));
+    assert!(frames_within(&consumer, Duration::from_millis(300)).is_empty());
+    run.skarn.with(|skarn, _| skarn.paint("DP-1", [0, 0, 8, 8], 0xff0000));
+    assert_eq!(consumer.frame().pixels, image(&run.skarn, "DP-1"));
+    drop(consumer);
+
+    let wants = Wants {
+        cursor: true,
+        ..Wants::dmabuf(1000, &[BLOCK_LINEAR, MOD_LINEAR], false)
+    };
+    let consumer = Consumer::start_with(&run.pipewire, node, wants);
+    let frame = consumer.frame();
+    assert_eq!(frame.data_type, sys::SPA_DATA_DmaBuf);
+    assert_eq!(frame.pointer.unwrap().position, (3, 4));
+    run.skarn.with(|skarn, _| skarn.point("DP-1", Some((5, 6))));
+    let buffer = consumer.frame();
+    assert_eq!(buffer.data_type, sys::SPA_DATA_DmaBuf);
+    assert_eq!(
+        (buffer.chunk_size, buffer.chunk_flags),
+        (0, sys::SPA_CHUNK_FLAG_CORRUPTED as i32)
+    );
+    assert_eq!(buffer.pointer.unwrap().position, (5, 6));
+}
+
+/// A Metadata cast whose source goes away ends as any other; what followed the pointer goes
+/// with it.
+#[test]
+fn the_end_of_the_source_ends_a_metadata_cast() {
+    let Some(mut run) = Run::start(cursor_setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Metadata)
+        .unwrap();
+    let consumer = pointer_consumer(&run.pipewire, infos[0].node_id);
+    consumer.frame();
+    run.skarn.with(|skarn, _| skarn.point("DP-1", Some((1, 1))));
+    pointer_alone(&consumer, 0);
+
+    run.skarn.with(|skarn, _| skarn.stop_capture("DP-1"));
+    match run.event() {
+        MediaEvent::CastEnded { reason, .. } => assert_eq!(reason, EndReason::SourceGone),
+        event => panic!("expected the end of the cast, got {event:?}"),
+    }
+    wait_count(&run.skarn, "ext_image_copy_capture_cursor_session_v1.destroy DP-1", 1);
+    wait_count(&run.skarn, "ext_image_copy_capture_session_v1.destroy cursor DP-1", 1);
+    wait_count(&run.skarn, "ext_image_copy_capture_session_v1.destroy DP-1", 1);
+    consumer.state("Paused");
+}
+
+/// Without Skarn's cursor sessions the Metadata cursor mode is not offered, and a cast asked
+/// for it (only a debug tool could) embeds the pointer rather than lose it.
+#[test]
+fn without_cursor_sessions_the_pointer_is_embedded() {
+    let Some(run) = Run::start(setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Metadata)
+        .unwrap();
+    assert_eq!(run.skarn.count("create_session DP-1 paint_cursors"), 1);
+    let consumer = pointer_consumer(&run.pipewire, infos[0].node_id);
+    assert_eq!(consumer.frame().pointer, None, "no cursor metadata");
+    assert_eq!(run.skarn.count("create_pointer_cursor_session DP-1"), 0);
+}
+
+/*
  * debug stream
  */
 
@@ -1108,6 +1376,41 @@ fn debug_stream_of_nothing_and_of_what_goes_away() {
     let mut stderr = String::new();
     std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
     assert!(stderr.contains("the stream ended: its source went away"), "{stderr}");
+}
+
+/// `debug stream --cursor metadata` streams the pointer beside the frames, as Start does for an
+/// application that asked for it; with `SKARN_PORTAL_NO_METADATA=1`, which keeps the mode from
+/// being offered, it refuses.
+#[test]
+fn debug_stream_with_the_pointer_beside_the_frames() {
+    let Some(pipewire) = PrivatePipeWire::start() else {
+        return;
+    };
+    let dirs = Dirs::new();
+    let args = ["--output", "DP-1", "--cursor", "metadata"];
+    let (skarn, mut child) = debug_stream_with(cursor_setup(), &dirs, &pipewire, &args, &[]);
+    let (node, _) = printed_node(&mut child);
+    assert_eq!(skarn.count("create_session DP-1"), 1, "the pointer is not painted in");
+    skarn.wait_for("create_pointer_cursor_session DP-1").unwrap();
+    let consumer = pointer_consumer(&pipewire, node);
+    assert_eq!(consumer.frame().pointer.unwrap().id, 0);
+    skarn.with(|skarn, _| skarn.point("DP-1", Some((8, 9))));
+    let pointer = pointer_alone(&consumer, 0);
+    assert_eq!((pointer.id, pointer.position), (1, (8, 9)));
+    rustix::process::kill_process(rustix::process::Pid::from_child(&child), rustix::process::Signal::INT).unwrap();
+    assert_eq!(exit_code(&mut child), Some(0));
+    wait_count(&skarn, "ext_image_copy_capture_cursor_session_v1.destroy DP-1", 1);
+
+    let env = [("SKARN_PORTAL_NO_METADATA", "1")];
+    let (skarn, child) = debug_stream_with(cursor_setup(), &dirs, &pipewire, &args, &env);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--cursor metadata: SKARN_PORTAL_NO_METADATA is set"),
+        "{stderr}"
+    );
+    assert_eq!(skarn.count("create_pointer_cursor_session DP-1"), 0);
 }
 
 /// `debug stream --workspace`: every output at once, from Skarn's portal manager, reported as

@@ -39,6 +39,14 @@
 //! ([`Skarn::close_dialog_parents`]); without, the answer is `parent(0, "")`, as Skarn's before
 //! it parents dialogs.
 //!
+//! The pointer is followed as Skarn follows it for cursor sessions, on the seat's pointer: the
+//! test says where it is over a source, or that it left ([`Skarn::point`]), and what it looks
+//! like ([`Skarn::set_pointer_image`]). A cursor session hears `enter`, `position` and `leave`;
+//! its capture session has the image's size and ARGB8888 only, and delivers a frame only while
+//! the pointer is inside, its first at once and later ones when the image changed, each after
+//! the image's `hotspot` when the portal does not know it. Destroying a cursor session stops its
+//! capture session.
+//!
 //! Buffers are shm buffers or dma-bufs imported through `zwp_linux_buffer_params_v1.create`,
 //! which the fake answers with `created`, or with `failed` while [`Skarn::fail_imports`] is set.
 //! The tests' dma-bufs are memfds from a stand-in GPU (`gpu.rs`), which the fake writes like shm
@@ -74,6 +82,7 @@ use wayland_protocols::ext::image_capture_source::v1::server::{
     ext_output_image_capture_source_manager_v1::{self, ExtOutputImageCaptureSourceManagerV1},
 };
 use wayland_protocols::ext::image_copy_capture::v1::server::{
+    ext_image_copy_capture_cursor_session_v1::{self, ExtImageCopyCaptureCursorSessionV1},
     ext_image_copy_capture_frame_v1::{self, ExtImageCopyCaptureFrameV1, FailureReason},
     ext_image_copy_capture_manager_v1::{self, ExtImageCopyCaptureManagerV1},
     ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
@@ -87,6 +96,8 @@ use wayland_protocols::xdg::xdg_output::zv1::server::{
 use wayland_server::backend::{ClientData, ClientId, DisconnectReason, GlobalId};
 use wayland_server::protocol::wl_buffer::{self, WlBuffer};
 use wayland_server::protocol::wl_output::{self, WlOutput};
+use wayland_server::protocol::wl_pointer::{self, WlPointer};
+use wayland_server::protocol::wl_seat::{self, WlSeat};
 use wayland_server::protocol::wl_shm::{self, WlShm};
 use wayland_server::protocol::wl_shm_pool::{self, WlShmPool};
 use wayland_server::{Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource, WEnum};
@@ -161,6 +172,31 @@ pub struct Setup {
     pub dmabuf_device: u64,
     /// The dma-buf formats of every session, with their modifiers.
     pub dmabuf_formats: Vec<(u32, Vec<u64>)>,
+    /// Whether it offers a seat, which has a pointer.
+    pub seat: bool,
+}
+
+/// What the pointer looks like: its image, `0xAARRGGBB` premultiplied for every pixel, row
+/// after row, and where its hotspot is in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointerImage {
+    pub size: (i32, i32),
+    pub hotspot: (i32, i32),
+    pub pixels: Vec<u32>,
+}
+
+impl PointerImage {
+    /// A triangle of `color` (`0xRRGGBB`, opaque) over transparency, pointing up and left, with
+    /// its hotspot at `hotspot`.
+    pub fn arrow(size: (i32, i32), hotspot: (i32, i32), color: u32) -> Self {
+        let mut pixels = Vec::new();
+        for y in 0..size.1 {
+            for x in 0..size.0 {
+                pixels.push(if x <= y { 0xff00_0000 | color } else { 0 });
+            }
+        }
+        PointerImage { size, hotspot, pixels }
+    }
 }
 
 impl Default for Setup {
@@ -190,6 +226,7 @@ impl Default for Setup {
                 .iter()
                 .map(|(fourcc, modifiers)| (*fourcc, modifiers.to_vec()))
                 .collect(),
+            seat: true,
         }
     }
 }
@@ -235,6 +272,12 @@ pub struct Skarn {
     /// The dialog clients' objects the portal has not destroyed, with the parent each was
     /// given.
     dialog_clients: Vec<(SkarnPortalDialogV1, String)>,
+    /// Every cursor session the portal created and has not destroyed.
+    cursor_sessions: Vec<CursorSession>,
+    /// Where the pointer's hotspot is over each source it is over.
+    pointer: HashMap<String, (i32, i32)>,
+    /// What the pointer looks like.
+    pointer_image: PointerImage,
     log: Log,
 }
 
@@ -491,6 +534,9 @@ fn serve(setup: Setup, socket: UnixStream, log: Log, actions: channel::Channel<R
     if setup.portal_manager {
         dh.create_global::<Skarn, SkarnPortalManagerV1, ()>(1, ());
     }
+    if setup.seat {
+        dh.create_global::<Skarn, WlSeat, ()>(9, ());
+    }
     let output_globals = setup
         .outputs
         .iter()
@@ -546,6 +592,9 @@ fn serve(setup: Setup, socket: UnixStream, log: Log, actions: channel::Channel<R
             dialogs: Vec::new(),
             dialog_parents: HashMap::new(),
             dialog_clients: Vec::new(),
+            cursor_sessions: Vec::new(),
+            pointer: HashMap::new(),
+            pointer_image: PointerImage::arrow((16, 16), (1, 1), 0x202020),
             log,
         },
         running: true,
@@ -643,9 +692,12 @@ pub const BLOCK_LINEAR: u64 = 0x0300_0000_0060_6014;
 /// XRGB8888 as a DRM fourcc.
 pub const XR24: u32 = u32::from_le_bytes(*b"XR24");
 
+/// ARGB8888 as a DRM fourcc.
+pub const AR24: u32 = u32::from_le_bytes(*b"AR24");
+
 /// The dma-buf formats of every session unless the setup says otherwise: XRGB8888 as LINEAR and
 /// NVIDIA block-linear, ARGB8888 as LINEAR.
-pub const DMABUF_FORMATS: [(u32, &[u64]); 2] = [(XR24, &[0, BLOCK_LINEAR]), (u32::from_le_bytes(*b"AR24"), &[0])];
+pub const DMABUF_FORMATS: [(u32, &[u64]); 2] = [(XR24, &[0, BLOCK_LINEAR]), (AR24, &[0])];
 
 /// The shm formats of every session, in Skarn's order.
 pub const SHM_FORMATS: [wl_shm::Format; 4] = [
@@ -701,8 +753,9 @@ pub struct BufferData {
 }
 
 impl BufferData {
-    /// Writes the pixels of `rect` of `image` (a picture of this buffer's size) into the buffer.
-    fn write(&self, image: &[u32], rect: [i32; 4]) {
+    /// Writes the pixels of `rect` of `image` (a picture of this buffer's size) into the buffer,
+    /// opaque, or with the alpha of each pixel's top byte for `alpha`.
+    fn write(&self, image: &[u32], rect: [i32; 4], alpha: bool) {
         let [x, y, width, height] = rect;
         let (buffer_width, buffer_height) = self.size;
         let (left, top) = (x.max(0), y.max(0));
@@ -718,11 +771,12 @@ impl BufferData {
             let mut bytes = Vec::new();
             for column in left..right {
                 let pixel = image[(row * buffer_width + column) as usize];
-                let [blue, green, red, _] = pixel.to_le_bytes();
+                let [blue, green, red, top] = pixel.to_le_bytes();
+                let alpha = if alpha { top } else { 0xff };
                 if rgb_first {
-                    bytes.extend_from_slice(&[red, green, blue, 0xff]);
+                    bytes.extend_from_slice(&[red, green, blue, alpha]);
                 } else {
-                    bytes.extend_from_slice(&[blue, green, red, 0xff]);
+                    bytes.extend_from_slice(&[blue, green, red, alpha]);
                 }
             }
             let offset = self.offset + row * self.stride + left * 4;
@@ -771,6 +825,8 @@ pub struct CaptureSession {
     /// What changed on the source since the session's last frame.
     damage: Vec<[i32; 4]>,
     frame: Option<CaptureFrame>,
+    /// It is a cursor session's: the pointer's image, in ARGB8888 only.
+    pointer: bool,
 }
 
 /// The one frame of a session.
@@ -803,16 +859,22 @@ impl CaptureSession {
     fn send_constraints(&self) {
         let (width, height) = self.size;
         self.resource.buffer_size(width as u32, height as u32);
-        for format in SHM_FORMATS {
+        for format in SHM_FORMATS.into_iter().filter(|format| self.accepts(*format)) {
             self.resource.shm_format(format);
         }
         let (device, formats) = &self.dmabuf;
         self.resource.dmabuf_device(device.to_ne_bytes().to_vec());
-        for (fourcc, modifiers) in formats {
+        for (fourcc, modifiers) in formats.iter().filter(|(fourcc, _)| !self.pointer || *fourcc == AR24) {
             let modifiers = modifiers.iter().flat_map(|modifier| modifier.to_ne_bytes()).collect();
             self.resource.dmabuf_format(*fourcc, modifiers);
         }
         self.resource.done();
+    }
+
+    /// Whether shm buffers in `format` are accepted: any 8-bit layout, the pointer's image only
+    /// in ARGB8888.
+    fn accepts(&self, format: wl_shm::Format) -> bool {
+        !self.pointer || format == wl_shm::Format::Argb8888
     }
 
     /// Whether the frame's buffer fits the constraints.
@@ -824,7 +886,7 @@ impl CaptureSession {
         data.is_some_and(|data| {
             data.size == self.size
                 && match data.format {
-                    BufferFormat::Shm(WEnum::Value(format)) => SHM_FORMATS.contains(&format),
+                    BufferFormat::Shm(WEnum::Value(format)) => SHM_FORMATS.contains(&format) && self.accepts(format),
                     BufferFormat::Shm(WEnum::Unknown(_)) => false,
                     BufferFormat::Dmabuf { fourcc, modifier } => self
                         .dmabuf
@@ -849,7 +911,7 @@ impl CaptureSession {
         };
         let buffer = frame.buffer.as_ref().unwrap().data::<BufferData>().unwrap();
         for rect in frame.damage.iter().chain(&damage) {
-            buffer.write(&self.image, *rect);
+            buffer.write(&self.image, *rect, self.pointer);
         }
         frame.resource.transform(wl_output::Transform::Normal);
         for [x, y, width, height] in &damage {
@@ -949,13 +1011,23 @@ impl Skarn {
     }
 
     /// Stops the sessions of source `name`, as when it goes away: `stopped`, and a pending
-    /// frame fails with `stopped`.
+    /// frame fails with `stopped`. Its cursor sessions hear `leave` if the pointer was inside,
+    /// and their capture sessions stop too.
     pub fn stop_capture(&mut self, name: &str) {
-        for session in self.sessions_of(name) {
-            session.resource.stopped();
-            session.stopped = true;
-            if let Some(frame) = session.frame.as_mut().filter(|frame| frame.pending()) {
-                frame.fail(FailureReason::Stopped);
+        let mut sources = vec![name.to_owned()];
+        for cursor in self.cursor_sessions.iter_mut().filter(|cursor| cursor.source == name) {
+            if std::mem::take(&mut cursor.inside) {
+                cursor.resource.leave();
+            }
+            sources.push(format!("cursor {name}"));
+        }
+        for source in sources {
+            for session in self.sessions_of(&source) {
+                session.resource.stopped();
+                session.stopped = true;
+                if let Some(frame) = session.frame.as_mut().filter(|frame| frame.pending()) {
+                    frame.fail(FailureReason::Stopped);
+                }
             }
         }
     }
@@ -1001,6 +1073,11 @@ impl Skarn {
     /// changed source.
     fn capture(&mut self, id: u64) {
         let answer = self.answer_captures;
+        let cursor = self
+            .cursor_sessions
+            .iter()
+            .find(|cursor| cursor.capture == Some(id))
+            .map(|cursor| cursor.id);
         let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) else {
             return;
         };
@@ -1032,10 +1109,13 @@ impl Skarn {
             frame.fail(FailureReason::Stopped);
         } else if !fits {
             frame.fail(FailureReason::BufferConstraints);
-        } else if answer && (session.delivered == 0 || !session.damage.is_empty()) {
+        } else if answer && cursor.is_none() && (session.delivered == 0 || !session.damage.is_empty()) {
             session.ready();
         }
         self.log(line);
+        if let Some(cursor) = cursor.filter(|_| answer) {
+            self.answer_pointer(cursor);
+        }
     }
 }
 
@@ -1148,6 +1228,7 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for Skarn {
                     image,
                     damage: Vec::new(),
                     frame: None,
+                    pointer: false,
                 };
                 if size.is_none() {
                     // A source that is gone gives a session that is stopped at once.
@@ -1157,6 +1238,31 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for Skarn {
                     session.send_constraints();
                 }
                 state.sessions.push(session);
+            }
+            Request::CreatePointerCursorSession {
+                session,
+                source,
+                pointer: _,
+            } => {
+                let name = source.data::<String>().cloned().unwrap_or_default();
+                state.last_session += 1;
+                let id = state.last_session;
+                let resource = data_init.init(session, id);
+                state.log(format!("create_pointer_cursor_session {name}"));
+                let mut cursor = CursorSession {
+                    id,
+                    resource,
+                    source: name,
+                    capture: None,
+                    inside: false,
+                    hotspot: None,
+                };
+                if let Some(position) = state.pointer.get(&cursor.source) {
+                    cursor.resource.enter();
+                    cursor.resource.position(position.0, position.1);
+                    cursor.inside = true;
+                }
+                state.cursor_sessions.push(cursor);
             }
             Request::Destroy => state.log("ext_image_copy_capture_manager_v1.destroy".into()),
             request => panic!("the fake Skarn does not implement {request:?}"),
@@ -1241,6 +1347,244 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, u64> for Skarn {
                 }
             }
             Request::Capture => state.capture(*id),
+            _ => {}
+        }
+    }
+}
+
+/*
+ * The seat, the pointer and cursor sessions
+ */
+
+impl GlobalDispatch<WlSeat, ()> for Skarn {
+    fn bind(
+        state: &mut Skarn,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<WlSeat>,
+        _data: &(),
+        data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        let seat = data_init.init(resource, ());
+        seat.capabilities(wl_seat::Capability::Pointer | wl_seat::Capability::Keyboard);
+        if seat.version() >= 2 {
+            seat.name("seat0".into());
+        }
+        state.log(format!("bind wl_seat {}", seat.version()));
+    }
+}
+
+impl Dispatch<WlSeat, ()> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        _seat: &WlSeat,
+        request: wl_seat::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        match request {
+            wl_seat::Request::GetPointer { id } => {
+                data_init.init(id, ());
+                state.log("get_pointer".into());
+            }
+            wl_seat::Request::Release => {}
+            request => panic!("the fake Skarn does not implement {request:?}"),
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        _pointer: &WlPointer,
+        request: wl_pointer::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        if let wl_pointer::Request::Release = request {
+            state.log("wl_pointer.release".into());
+        }
+    }
+}
+
+/// One cursor session.
+pub struct CursorSession {
+    id: u64,
+    resource: ExtImageCopyCaptureCursorSessionV1,
+    /// The output's name or the window's identifier.
+    source: String,
+    /// Its capture session's id, once the portal asked for it.
+    capture: Option<u64>,
+    /// `enter` went out, and `leave` not since.
+    inside: bool,
+    /// The last `hotspot` sent.
+    hotspot: Option<(i32, i32)>,
+}
+
+impl Skarn {
+    /// Moves the pointer's hotspot to `position` of source `name` (its buffer coordinates), or
+    /// out of it with `None`: its cursor sessions hear `enter` and `position`, or `leave`, and
+    /// a frame of the image waiting for the pointer to come in is answered.
+    pub fn point(&mut self, name: &str, position: Option<(i32, i32)>) {
+        match position {
+            Some(position) => self.pointer.insert(name.to_owned(), position),
+            None => self.pointer.remove(name),
+        };
+        let mut entered = Vec::new();
+        for cursor in self.cursor_sessions.iter_mut().filter(|cursor| cursor.source == name) {
+            match position {
+                Some((x, y)) => {
+                    if !cursor.inside {
+                        cursor.resource.enter();
+                        cursor.inside = true;
+                    }
+                    cursor.resource.position(x, y);
+                    entered.push(cursor.id);
+                }
+                None if cursor.inside => {
+                    cursor.resource.leave();
+                    cursor.inside = false;
+                }
+                None => {}
+            }
+        }
+        for id in entered {
+            self.answer_pointer(id);
+        }
+    }
+
+    /// Changes what the pointer looks like: the capture sessions of cursor sessions get new
+    /// constraints if its size changed (a frame waiting in a buffer of the old size fails with
+    /// `buffer_constraints`), and the new image once the pointer is inside.
+    pub fn set_pointer_image(&mut self, image: PointerImage) {
+        self.pointer_image = image.clone();
+        let captures: Vec<(u64, u64)> = self
+            .cursor_sessions
+            .iter()
+            .filter_map(|cursor| Some((cursor.id, cursor.capture?)))
+            .collect();
+        for (cursor, capture) in captures {
+            let Some(session) = self
+                .sessions
+                .iter_mut()
+                .find(|session| session.id == capture && !session.stopped)
+            else {
+                continue;
+            };
+            let full = [0, 0, image.size.0, image.size.1];
+            session.image = image.pixels.clone();
+            session.damage = vec![full];
+            if session.size != image.size {
+                session.size = image.size;
+                session.send_constraints();
+                if session.frame.as_ref().is_some_and(CaptureFrame::pending) && !session.buffer_fits() {
+                    session.frame.as_mut().unwrap().fail(FailureReason::BufferConstraints);
+                }
+            }
+            self.answer_pointer(cursor);
+        }
+    }
+
+    /// Answers the pending frame of cursor session `id`'s capture session as Skarn does: only
+    /// while the pointer is inside, at once for the first frame and later only for a new
+    /// image, and the image's hotspot first when the portal does not know it.
+    fn answer_pointer(&mut self, id: u64) {
+        if !self.answer_captures {
+            return;
+        }
+        let hotspot = self.pointer_image.hotspot;
+        let Some(cursor) = self.cursor_sessions.iter_mut().find(|cursor| cursor.id == id) else {
+            return;
+        };
+        let Some(session) = self
+            .sessions
+            .iter_mut()
+            .find(|session| Some(session.id) == cursor.capture && !session.stopped)
+        else {
+            return;
+        };
+        let pending = session.frame.as_ref().is_some_and(CaptureFrame::pending) && session.buffer_fits();
+        if !cursor.inside || !pending || (session.delivered > 0 && session.damage.is_empty()) {
+            return;
+        }
+        if cursor.hotspot != Some(hotspot) {
+            cursor.resource.hotspot(hotspot.0, hotspot.1);
+            cursor.hotspot = Some(hotspot);
+        }
+        session.ready();
+    }
+}
+
+/// The data is the cursor session's id.
+impl Dispatch<ExtImageCopyCaptureCursorSessionV1, u64> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        resource: &ExtImageCopyCaptureCursorSessionV1,
+        request: ext_image_copy_capture_cursor_session_v1::Request,
+        id: &u64,
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        use ext_image_copy_capture_cursor_session_v1::Request;
+        let Some(index) = state.cursor_sessions.iter().position(|cursor| cursor.id == *id) else {
+            return;
+        };
+        match request {
+            Request::GetCaptureSession { session } => {
+                if state.cursor_sessions[index].capture.is_some() {
+                    resource.post_error(
+                        ext_image_copy_capture_cursor_session_v1::Error::DuplicateSession,
+                        "the cursor session has a capture session already",
+                    );
+                    return;
+                }
+                state.last_session += 1;
+                let capture = state.last_session;
+                let resource = data_init.init(session, capture);
+                state.cursor_sessions[index].capture = Some(capture);
+                let source = state.cursor_sessions[index].source.clone();
+                state.log(format!("get_capture_session {source}"));
+                let image = &state.pointer_image;
+                let session = CaptureSession {
+                    id: capture,
+                    resource,
+                    source: format!("cursor {source}"),
+                    size: image.size,
+                    dmabuf: (state.setup.dmabuf_device, state.setup.dmabuf_formats.clone()),
+                    stopped: false,
+                    delivered: 0,
+                    image: image.pixels.clone(),
+                    damage: Vec::new(),
+                    frame: None,
+                    pointer: true,
+                };
+                session.send_constraints();
+                state.sessions.push(session);
+            }
+            Request::Destroy => {
+                let cursor = state.cursor_sessions.remove(index);
+                state.log(format!(
+                    "ext_image_copy_capture_cursor_session_v1.destroy {}",
+                    cursor.source
+                ));
+                // Its capture session stops, as Skarn stops it.
+                if let Some(session) = state
+                    .sessions
+                    .iter_mut()
+                    .find(|session| Some(session.id) == cursor.capture && !session.stopped)
+                {
+                    session.resource.stopped();
+                    session.stopped = true;
+                    if let Some(frame) = session.frame.as_mut().filter(|frame| frame.pending()) {
+                        frame.fail(FailureReason::Stopped);
+                    }
+                }
+            }
             _ => {}
         }
     }
