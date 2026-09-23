@@ -77,12 +77,12 @@ struct Run {
     events: MediaEvents,
     thread: Option<JoinHandle<Result<(), Ended>>>,
     pipewire: PrivatePipeWire,
-    /// The cycles the casts ran again for a frame their consumer was not seen to take.
+    /// The cycles the casts ran again for a buffer that waited in their stream.
     retries: Arc<AtomicU32>,
 }
 
-/// Counts the cycles the casts of the media thread run again for a frame their consumer was not
-/// seen to take, which they trace with a `retry` field.
+/// Counts the cycles the casts of the media thread run again for a buffer that waits in their
+/// stream, which they trace with a `retry` field.
 struct Retries(Arc<AtomicU32>);
 
 impl<S: tracing::Subscriber> Layer<S> for Retries {
@@ -151,8 +151,7 @@ impl Run {
         }
     }
 
-    /// How many cycles the casts ran again so far for a frame their consumer was not seen to
-    /// take.
+    /// How many cycles the casts ran again so far for a buffer that waited in their stream.
     fn retries(&self) -> u32 {
         self.retries.load(Ordering::Relaxed)
     }
@@ -1005,12 +1004,11 @@ fn a_slow_consumer_gets_the_last_image_of_a_burst() {
 }
 
 /// A consumer that keeps each frame until the next one comes, as a GStreamer sink showing the
-/// last frame does, gives nothing back while the source is idle, so the cast cannot tell whether
-/// it took the last frame. It runs another cycle for it a few frame intervals after it, then
-/// ever more rarely, rather than every frame interval for as long as the source stays idle; and
-/// a change of the source still reaches the consumer at once.
+/// last frame does, gives nothing back while the source is idle. The stream tells that it
+/// handed the frame over, so the cast runs no cycle for it, however long the source stays idle;
+/// and a change of the source still reaches the consumer at once.
 #[test]
-fn an_idle_source_runs_few_cycles_for_a_consumer_that_keeps_its_frame() {
+fn an_idle_source_runs_no_cycles_for_a_consumer_that_keeps_its_frame() {
     let Some(run) = Run::start(setup()) else {
         return;
     };
@@ -1023,10 +1021,7 @@ fn an_idle_source_runs_few_cycles_for_a_consumer_that_keeps_its_frame() {
     let before = run.retries();
     std::thread::sleep(Duration::from_secs(2));
     let retries = run.retries() - before;
-    assert!(
-        (1..=12).contains(&retries),
-        "{retries} cycles in two seconds of an idle source"
-    );
+    assert_eq!(retries, 0, "cycles in two seconds of an idle source");
 
     run.skarn.with(|skarn, _| skarn.paint("DP-1", [8, 4, 4, 4], 0x00ff00));
     let frame = consumer.frame();
