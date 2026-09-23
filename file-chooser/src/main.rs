@@ -33,21 +33,20 @@ use skarn_file_chooser::ipc::{self, Request, RequestError, Response, Warning};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-// The dialog's parts. Until the dialog itself is written, only their unit tests use them.
+mod app;
+// The header's and the sidebar's parts of these (breadcrumbs, places, their icons) are used
+// once the dialog draws the header and the sidebar.
 #[cfg_attr(not(test), allow(dead_code))]
 mod icons;
-#[cfg_attr(not(test), allow(dead_code))]
 mod mime;
 #[cfg_attr(not(test), allow(dead_code))]
 mod model;
 #[cfg_attr(not(test), allow(dead_code))]
 mod places;
-#[cfg_attr(not(test), allow(dead_code))]
 mod scan;
-#[cfg_attr(not(test), allow(dead_code))]
 mod state_store;
-#[cfg_attr(not(test), allow(dead_code))]
 mod theme;
+mod view;
 
 /// The log filter used when `SKARN_FILE_CHOOSER_LOG` is unset.
 const DEFAULT_LOG_FILTER: &str = "warn,skarn_file_chooser=info";
@@ -223,9 +222,8 @@ fn has_wayland_display() -> bool {
 
 /// Shows the dialog for `request`; the dialog writes the answer with [`respond`]. An error
 /// means it could not start.
-// The dialog is not written yet: until it is, every request that gets this far ends here.
-fn run_dialog(_request: Request) -> Result<(), String> {
-    Err("this build of skarn-file-chooser has no dialog".into())
+fn run_dialog(request: Request) -> Result<(), String> {
+    app::run(request).map_err(|err| err.to_string())
 }
 
 fn main() -> ExitCode {

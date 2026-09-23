@@ -63,3 +63,5 @@ image = { version = "0.25", optional = true, default-features = false, features 
 [dev-dependencies]
 # Folders to scan in the scanner's tests.
 tempfile = "3"
+# The view's tests: iced's headless simulator, on the same tiny-skia renderer.
+iced_test = "0.14"
