@@ -27,7 +27,9 @@
 //! a fullscreen parent, which otherwise hides every other window) and comes up with it: focusing
 //! any window of a family raises the whole family, each child above its parent
 //! ([`family_raise_order`]). A *modal* child takes the keyboard focus whenever its parent would
-//! get it ([`modal_focus`]); clicks on the parent still reach the parent. X11's
+//! get it ([`modal_focus`]); clicks on the parent still reach the parent, but open no menu that
+//! grabs the keyboard, and a focus that lands on the parent anyway moves on to the child
+//! ([`modal_dialog`]). X11's
 //! `WM_TRANSIENT_FOR` is not followed: an X11 dialog is placed and stacked like any window, though
 //! an X11 window can be the parent of a portal dialog.
 //!
@@ -548,6 +550,20 @@ fn push_family<W: PartialEq + Clone>(
     }
 }
 
+/// The modal dialog that has the keyboard focus in place of `window`, when `window` has one in
+/// `stack`: [`modal_focus`], unless that is `window` itself. While it has one, `window` keeps no
+/// keyboard focus however it came by it (a menu's grab hands the focus back to the menu's window
+/// when it ends, past [`modal_focus`]), and opens no menu that grabs the keyboard, which would
+/// take the keys from the dialog.
+pub fn modal_dialog<W: PartialEq + Clone>(
+    stack: &[W],
+    window: &W,
+    parent_of: impl Fn(&W) -> Option<(W, bool)>,
+) -> Option<W> {
+    let target = modal_focus(stack, window, parent_of);
+    (target != *window).then_some(target)
+}
+
 /// The window the keyboard focus goes to when `focused` is focused: the topmost of its modal
 /// children in `stack` (bottom to top: the windows on screen), and then that child's topmost
 /// modal child, and so on; `focused` itself when it has none. `parent_of` gives a window's
@@ -732,6 +748,30 @@ mod tests {
         assert_eq!(
             modal_focus(&stack, &"browser", |window| modal.modal_parent(window)),
             "browser"
+        );
+    }
+
+    #[test]
+    fn a_window_under_a_modal_dialog_gets_no_keys_and_no_menu_grabs() {
+        let modal = browser(true);
+        let stack = ["browser", "preferences", "file dialog", "overwrite prompt", "terminal"];
+        let dialog = |family: &Family, window| modal_dialog(&stack, &window, |window| family.modal_parent(window));
+        // A menu of the browser would take the keys from the prompt, and a focus a menu's grab
+        // hands back to the browser belongs to the prompt; the same for the file dialog.
+        assert_eq!(dialog(&modal, "browser"), Some("overwrite prompt"));
+        assert_eq!(dialog(&modal, "file dialog"), Some("overwrite prompt"));
+        // The prompt keeps the keys and opens its own menus, as do windows without modal
+        // children.
+        assert_eq!(dialog(&modal, "overwrite prompt"), None);
+        assert_eq!(dialog(&modal, "preferences"), None);
+        assert_eq!(dialog(&modal, "terminal"), None);
+        // A modeless dialog leaves the browser alone, and so does a modal one not on screen.
+        assert_eq!(dialog(&browser(false), "browser"), None);
+        assert_eq!(dialog(&browser(false), "file dialog"), Some("overwrite prompt"));
+        let stack = ["browser", "preferences"];
+        assert_eq!(
+            modal_dialog(&stack, &"browser", |window| modal.modal_parent(window)),
+            None
         );
     }
 

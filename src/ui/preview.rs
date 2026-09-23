@@ -707,7 +707,7 @@ impl Sample {
             .map(|(chord, action)| parse_keybind(chord, Action::Named(*action)).expect("a valid binding"))
             .collect();
         let grabs = ShortcutGrabs::<SkarnShortcutV1>::default();
-        let taken = shortcuts::taken(&grabs, &binds, &spec.app_id, |_| None);
+        let taken = shortcuts::taken(&grabs, &binds, &spec.app_id, &[], |_| None);
         // Without its icon, as Skarn shows it when OBS's is not installed: a generic picture.
         let obs = AppInfo {
             name: Some("OBS Studio".into()),

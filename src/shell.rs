@@ -16,7 +16,9 @@
 //!
 //! While one of Skarn's dialogs is up ([`crate::ui`]) the seat is the dialog's: interactive
 //! moves and resizes do not start (one under way ends where it is), menus cannot grab, and a
-//! window minimized meanwhile leaves the dialogs' grab alone.
+//! window minimized meanwhile leaves the dialogs' grab alone. A window under a modal dialog (a
+//! portal file chooser over it) opens no menu that grabs either: the grab would take the
+//! keyboard from the dialog ([`Skarn::modal_dialog`]).
 
 use std::cell::RefCell;
 
@@ -709,13 +711,19 @@ impl Skarn {
     /// `window` itself ([`win::modal_focus`]). A dialog that has not mapped yet takes the focus
     /// when it maps.
     pub fn modal_target(&self, window: &Window) -> Window {
+        self.modal_dialog(window).unwrap_or_else(|| window.clone())
+    }
+
+    /// The modal dialog on screen that has the keyboard in place of `window`, if it has one
+    /// ([`win::modal_dialog`]): `window` then gets no keys and opens no menu that grabs them.
+    pub fn modal_dialog(&self, window: &Window) -> Option<Window> {
         let mapped: Vec<Window> = self
             .space
             .elements()
             .filter(|element| !element.geometry().size.is_empty())
             .cloned()
             .collect();
-        win::modal_focus(&mapped, window, win::transient_parent)
+        win::modal_dialog(&mapped, window, win::transient_parent)
     }
 
     /// Marks `window` the active window (drawn with the active titlebar, `activated` for its
@@ -1272,14 +1280,25 @@ impl XdgShellHandler for Skarn {
         let Some(seat) = Seat::<Skarn>::from_resource(&seat) else {
             return;
         };
-        let kind = PopupKind::Xdg(surface);
-        let Some(root) = find_popup_root_surface(&kind)
+        let kind = PopupKind::Xdg(surface.clone());
+        let Some(window) = find_popup_root_surface(&kind)
             .ok()
             .and_then(|root| self.window_for_surface(&root))
-            .map(KeyboardFocusTarget::from)
         else {
             return;
         };
+        // Nor over a modal dialog of its window: a click on the window still reaches it, but its
+        // menu's grab would take the keyboard from the dialog, and hand it to the window when it
+        // ends, never to the dialog.
+        if let Some(dialog) = self.modal_dialog(&window) {
+            debug!(
+                dialog = win::title(&dialog),
+                "no menu for a window under a modal dialog"
+            );
+            surface.send_popup_done();
+            return;
+        }
+        let root = KeyboardFocusTarget::from(window);
         let Ok(mut grab) = self.popups.grab_popup(root, kind, &seat, serial) else {
             return;
         };

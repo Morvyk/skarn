@@ -167,7 +167,7 @@ fn wanted(store: &Store, key: &ShortcutKey) -> Option<String> {
         tracing::warn!(
             app_id = &*key.app_id,
             id = &*key.shortcut_id,
-            "the stored trigger needs Super, Ctrl or Alt: it is not grabbed"
+            "the stored trigger could type text or is a modifier key: it is not grabbed"
         );
         return None;
     }
@@ -779,7 +779,7 @@ fn assign(entry: &mut store::Entry, assigned: &Assignment) -> bool {
 fn reject_reason(reason: RejectReason) -> &'static str {
     match reason {
         RejectReason::Invalid => "the trigger is invalid",
-        RejectReason::Unsafe => "the trigger needs Super, Ctrl or Alt",
+        RejectReason::Unsafe => "the trigger could type text or is a modifier key",
         RejectReason::Reserved => "one of Skarn's bindings uses the trigger",
         RejectReason::Taken => "another shortcut uses the trigger",
         RejectReason::Unavailable => "Skarn cannot grab it",

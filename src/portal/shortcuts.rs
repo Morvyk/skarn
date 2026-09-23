@@ -15,6 +15,7 @@
 //! |------------------------------------------------------------------|-----------------------------------------|
 //! | not a chord ([`parse_chord`] fails, e.g. it names `NUM`)         | `rejected(invalid)`                     |
 //! | no Super, Ctrl or Alt, and a key that types ([`Chord::is_safe`]) | `rejected(unsafe)`                      |
+//! | a modifier or lock key as the key, whatever the modifiers        | `rejected(unsafe)`                      |
 //! | a virtual terminal switch or the chord of a `[binds]` entry      | `rejected(reserved)`                    |
 //! | the chord of another active grab, of any application            | `rejected(taken)`                       |
 //! | anything else                                                    | `registered(canonical, description)`    |
@@ -150,7 +151,8 @@ pub enum Conflict {
     Skarn(String),
     /// A virtual terminal switch ([`Chord::vt_switch`] says which).
     VtSwitch,
-    /// An active grab of another application.
+    /// An active grab of another application, or of the same one for a shortcut the dialog does
+    /// not replace.
     App { app_id: String, shortcut_id: String },
 }
 
@@ -188,20 +190,25 @@ impl<G: GrabObject> ShortcutGrabs<G> {
     }
 
     /// What `chord` collides with, for the shortcuts dialog: a virtual terminal switch, then
-    /// `[binds]`, then the active grabs of every application but `except_app`, the one the
-    /// dialog assigns shortcuts to (the portal destroys that application's grabs before it
-    /// registers what the user chose).
-    pub fn conflict(&self, chord: &Chord, binds: &[Keybind], except_app: &str) -> Option<Conflict> {
-        self.find_conflict(chord, binds, Some(except_app))
+    /// `[binds]`, then the active grabs but those the dialog replaces: the grabs of `app_id`, the
+    /// application the dialog assigns shortcuts to, whose shortcut is one of the dialog's `rows`
+    /// (the portal destroys them before it registers what the user chose). The application's
+    /// other grabs, shortcuts another of its sessions bound, stay, so they collide as any other
+    /// application's do: [`ShortcutGrabs::validate`] would answer `rejected(taken)`.
+    pub fn conflict(&self, chord: &Chord, binds: &[Keybind], app_id: &str, rows: &[&str]) -> Option<Conflict> {
+        self.find_conflict(chord, binds, Some((app_id, rows)))
     }
 
-    fn find_conflict(&self, chord: &Chord, binds: &[Keybind], except_app: Option<&str>) -> Option<Conflict> {
+    fn find_conflict(&self, chord: &Chord, binds: &[Keybind], replaced: Option<(&str, &[&str])>) -> Option<Conflict> {
         if let Some(conflict) = reserved(chord, binds) {
             return Some(conflict);
         }
+        let replaced = |grab: &Grab<G>| {
+            replaced.is_some_and(|(app_id, rows)| grab.app_id == app_id && rows.contains(&grab.shortcut_id.as_str()))
+        };
         self.grabs
             .iter()
-            .find(|grab| grab.active && grab.chord == *chord && Some(grab.app_id.as_str()) != except_app)
+            .find(|grab| grab.active && grab.chord == *chord && !replaced(grab))
             .map(|grab| Conflict::App {
                 app_id: grab.app_id.clone(),
                 shortcut_id: grab.shortcut_id.clone(),
@@ -496,6 +503,25 @@ mod tests {
                 "{trigger:?}"
             );
         }
+        // Modifier and lock keys, whatever the modifiers: the grab would swallow every press of
+        // the modifier, and clients would lose it or keep it stuck.
+        for trigger in [
+            "CTRL+Control_L",
+            "ALT+Alt_L",
+            "LOGO+Super_L",
+            "ALT+SHIFT+Shift_L",
+            "CTRL+Caps_Lock",
+            "CTRL+ISO_Level3_Shift",
+            "ALT+ISO_Next_Group",
+            "CTRL+Num_Lock",
+            "Super+Ctrl+Alt+Shift+Hyper_R",
+        ] {
+            assert_eq!(
+                h.grabs.validate(trigger, &h.binds),
+                Err(RejectReason::Unsafe),
+                "{trigger:?}"
+            );
+        }
         // Skarn's own: a virtual terminal switch and [binds], in either spelling. The safety
         // check comes first, and the chord is what counts, not how it is written.
         for trigger in [
@@ -567,7 +593,10 @@ mod tests {
         h.register("com.obsproject.Studio", "record", "Ctrl+Alt+r").unwrap();
         h.register("", "mute", "Ctrl+Alt+m").unwrap();
 
-        let conflict = |h: &Harness, trigger: &str, except: &str| h.grabs.conflict(&chord(trigger), &h.binds, except);
+        // The dialog's rows, whichever application it is for.
+        let rows = ["record", "mute"];
+        let conflict =
+            |h: &Harness, trigger: &str, app_id: &str| h.grabs.conflict(&chord(trigger), &h.binds, app_id, &rows);
         assert_eq!(conflict(&h, "Ctrl+Alt+F2", "x"), Some(Conflict::VtSwitch));
         assert_eq!(conflict(&h, "Super+Ctrl+Alt+F12", "x"), Some(Conflict::VtSwitch));
         assert_eq!(
@@ -583,9 +612,23 @@ mod tests {
             app_id: "com.obsproject.Studio".into(),
             shortcut_id: "record".into(),
         };
-        assert_eq!(conflict(&h, "Ctrl+Alt+R", "org.example.Other"), Some(obs));
-        // The dialog's own application does not conflict with itself: its grabs are replaced.
+        assert_eq!(conflict(&h, "Ctrl+Alt+R", "org.example.Other"), Some(obs.clone()));
+        // The grabs of the dialog's own rows do not conflict: the dialog's answer replaces them.
         assert_eq!(conflict(&h, "Ctrl+Alt+R", "com.obsproject.Studio"), None);
+        // The application's other grabs do: they are shortcuts of another of its sessions, which
+        // stay, and registering the chord again would be refused as taken.
+        for rows in [&["stream"][..], &[]] {
+            assert_eq!(
+                h.grabs
+                    .conflict(&chord("Ctrl+Alt+R"), &h.binds, "com.obsproject.Studio", rows),
+                Some(obs.clone()),
+                "{rows:?}"
+            );
+        }
+        assert_eq!(
+            h.register("com.obsproject.Studio", "stream", "Ctrl+Alt+r"),
+            Err(RejectReason::Taken)
+        );
         // An application without an id is one application, not a wildcard.
         let host = Conflict::App {
             app_id: String::new(),

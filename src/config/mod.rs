@@ -473,7 +473,16 @@ impl Chord {
     /// not, so a chord that types text would make the application a keylogger. Shift alone
     /// does not count: an application holding `Shift+a` … `Shift+z` would swallow every
     /// capital letter the user types and learn when it was typed. `[binds]` are not restricted.
+    ///
+    /// A modifier or lock key is never the key, whatever the modifiers (`Ctrl+Control_L`,
+    /// `Alt+Shift+Shift_L`, `Ctrl+Caps_Lock`, `Ctrl+ISO_Level3_Shift`): the xkb state takes the
+    /// key in before a grab sees it, so the grab would match every press of that modifier, and
+    /// the press it swallows never tells clients that the modifiers changed. Ctrl+C would type
+    /// a plain c, and a Ctrl swallowed on its way up would stay down in the next client.
     pub fn is_safe(&self) -> bool {
+        if self.keysym.is_modifier_key() {
+            return false;
+        }
         let raw = self.keysym.raw();
         self.logo
             || self.ctrl
@@ -1281,6 +1290,33 @@ mod tests {
             "Sys_Req",
         ];
         for text in typing {
+            assert!(!safe(text), "{text:?}");
+        }
+        // A modifier or lock key as the key, whatever the modifiers: a grab would swallow every
+        // press of that modifier. xkeysym's list covers the ISO level and group keys as well.
+        let modifiers = [
+            "Ctrl+Control_L",
+            "Ctrl+Control_R",
+            "Alt+Alt_L",
+            "Alt+Alt_R",
+            "Super+Super_L",
+            "Super+Super_R",
+            "Alt+Shift+Shift_L",
+            "Ctrl+Shift_R",
+            "Ctrl+Meta_L",
+            "Super+Hyper_R",
+            "Ctrl+Caps_Lock",
+            "Ctrl+Shift_Lock",
+            "Ctrl+Num_Lock",
+            "Ctrl+Mode_switch",
+            "Ctrl+ISO_Level3_Shift",
+            "Ctrl+ISO_Level5_Lock",
+            "Ctrl+ISO_Lock",
+            "Alt+ISO_Next_Group",
+            "Alt+ISO_Last_Group_Lock",
+            "Super+Ctrl+Alt+Shift+Control_L",
+        ];
+        for text in modifiers {
             assert!(!safe(text), "{text:?}");
         }
     }

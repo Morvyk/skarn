@@ -490,7 +490,7 @@
     <enum name="reject_reason">
       <entry name="invalid" value="0" summary="the trigger cannot be parsed, names NUM or has no key"/>
       <entry name="unsafe" value="1"
-             summary="the trigger has no Super, Ctrl or Alt modifier and its key is not F1-F24 or an XF86 key"/>
+             summary="the trigger has no Super, Ctrl or Alt modifier and its key is not F1-F24 or an XF86 key, or its key is a modifier or lock key"/>
       <entry name="reserved" value="2"
              summary="one of Skarn's key bindings or a virtual terminal switch uses the trigger"/>
       <entry name="taken" value="3" summary="another shortcut uses the trigger"/>
@@ -556,7 +556,9 @@
       used by one of Skarn's bindings, by a virtual terminal switch or by a
       registered grab of another application is shown as a conflict and
       cannot be confirmed; grabs of the application the dialog is for are
-      not conflicts, because the result replaces them.
+      not conflicts when their shortcut id is one of the dialog's rows,
+      because the result replaces them. Its grabs of other shortcuts (bound
+      by another of its sessions) stay, and are conflicts.
 
       After done or cancelled the object is inert and the portal destroys it.
       Destroying it earlier closes the dialog without an answer.
