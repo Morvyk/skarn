@@ -902,7 +902,7 @@ fn variables_too_long_for_one_event_are_not_exported() {
 }
 
 #[test]
-fn strings_over_4096_bytes_are_too_long() {
+fn strings_over_max_string_bytes_are_too_long() {
     let longest = "x".repeat(MAX_STRING);
     let too_long = "x".repeat(MAX_STRING + 1);
     assert_eq!(protocol::too_long(&[("app_id", &longest), ("trigger", "Ctrl+a")]), None);
@@ -911,11 +911,11 @@ fn strings_over_4096_bytes_are_too_long() {
         Some(("trigger", MAX_STRING + 1))
     );
 
-    // Through the wire: a string that fits a request is fine.
+    // Through the wire: the longest string fits a request, and the event that echoes it.
     let mut harness = Harness::new(false);
     let mut portal = harness.portal();
     let (manager, _) = portal.bind_manager(&mut harness, "m");
-    let long = "x".repeat(4000);
+    let long = "x".repeat(MAX_STRING);
     manager.query_toplevel(long.clone());
     portal.sync(&mut harness);
     assert_eq!(portal.take(), [format!("m.toplevel_info({long:?}, 0, 0)")]);

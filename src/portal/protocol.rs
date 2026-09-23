@@ -102,8 +102,12 @@ use crate::{
 /// so (see the `skarn-protocols` crate).
 const VERSION: u32 = 1;
 
-/// The longest string argument, in bytes.
-pub const MAX_STRING: usize = 4096;
+/// The longest string argument, in bytes. wayland-server reads a request into 4096 bytes and
+/// the portal reads an event into as many, so the limit leaves room for a message's header, the
+/// string's length, NUL and padding, and the other arguments of `toplevel_info`, which echoes a
+/// `query_toplevel` string. A request with several strings must still fit in 4096 bytes as a
+/// whole; one that does not ends the connection before it is dispatched.
+pub const MAX_STRING: usize = 4000;
 
 /// The most rows a shortcuts dialog may have.
 pub const MAX_ROWS: usize = 128;

@@ -67,8 +67,9 @@ impl Drop for Undo<'_> {
 }
 
 /// Starts the session `session` of `app_id`, whose SelectSources chose `select`, asking the
-/// user above `parent_window` among what the compositor's `capabilities` offer. Returns the
-/// streams, or the response the Start fails with.
+/// user above `parent_window` among what the compositor's `capabilities` offer. A parent window
+/// too long to be one is left out ([`options::parent_window`]). Returns the streams, or the
+/// response the Start fails with.
 pub(super) async fn start(
     media: &MediaHandle,
     capabilities: &Capabilities,
@@ -81,7 +82,7 @@ pub(super) async fn start(
     let request = PickRequest {
         app_id: app_id.to_owned(),
         app_name: String::new(),
-        parent_window: parent_window.to_owned(),
+        parent_window: options::parent_window(parent_window).to_owned(),
         types,
         multiple: select.multiple,
         persist_mode: PersistMode::None,
