@@ -411,13 +411,15 @@ impl<T: IsAlive + Clone> FocusRestore<T> {
     }
 
     /// Where the focus goes when the dialogs close: the last target asked for, if it still
-    /// exists, else the one it was taken from, if that still exists. `None` when neither does
-    /// (the topmost window gets it then).
-    pub fn target(&self) -> Option<T> {
+    /// exists and is `shown`, else the one it was taken from, if that still exists and is
+    /// shown. `None` when neither is (the topmost window gets it then). A window minimized
+    /// while the dialogs were up still exists, but typing into it would go nowhere the user
+    /// can see.
+    pub fn target(&self, shown: impl Fn(&T) -> bool) -> Option<T> {
         self.requested
             .iter()
             .chain(&self.previous)
-            .find(|target| target.alive())
+            .find(|target| target.alive() && shown(target))
             .cloned()
     }
 }
@@ -789,15 +791,16 @@ impl Ui {
         self.commands.push(UiCommand::RepaintAll);
     }
 
-    /// Ends the session: the scrims go. Returns where the keyboard focus goes.
-    pub(crate) fn end(&mut self) -> Option<KeyboardFocusTarget> {
+    /// Ends the session: the scrims go. Returns where the keyboard focus may go
+    /// ([`FocusRestore::target`]).
+    pub(crate) fn end(&mut self) -> FocusRestore<KeyboardFocusTarget> {
         self.session = None;
         self.active = None;
         self.repeat = None;
         self.cursor = None;
         self.scrims.clear();
         self.commands.push(UiCommand::RepaintAll);
-        std::mem::take(&mut self.restore).target()
+        std::mem::take(&mut self.restore)
     }
 
     /// Moves the visible dialog to `host` (its output went away) at `now`: it appears there
@@ -1440,7 +1443,7 @@ impl Skarn {
         let parent = parent.and_then(|window| self.space.element_bbox(window));
         // During a session nothing has the focus: where the user was is where it goes back to.
         let focus = if self.ui.is_modal() {
-            self.ui.restore.target()
+            self.ui.restore.target(|focus| self.ui_focus_shown(focus))
         } else {
             self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus())
         };
@@ -1448,6 +1451,20 @@ impl Skarn {
         let areas: Vec<_> = outputs.iter().map(|(_, area)| *area).collect();
         let host = choose_host(&areas, parent, focused, self.pointer.current_location())?;
         Some(outputs[host].0.clone())
+    }
+
+    /// Whether `focus` is shown, so that the keyboard focus can go back to it: a window in the
+    /// space (not minimized), a layer surface of an output, a menu of either.
+    fn ui_focus_shown(&self, focus: &KeyboardFocusTarget) -> bool {
+        let mapped = |window: &Window| self.space.elements().any(|mapped| mapped == window);
+        match focus {
+            KeyboardFocusTarget::Window(window) => mapped(window),
+            KeyboardFocusTarget::Popup(popup) => match self.window_for_surface_tree(popup.wl_surface()) {
+                Some(window) => mapped(&window),
+                None => self.layer_for_surface(popup.wl_surface()).is_some(),
+            },
+            KeyboardFocusTarget::Layer(layer) => self.layer_for_surface(layer.wl_surface()).is_some(),
+        }
     }
 
     /// Where `focus` is in the global space: its window, or a layer surface's output.
@@ -1504,10 +1521,11 @@ impl Skarn {
         debug!("dialogs hold the keyboard and the pointer");
     }
 
-    /// Gives the seat back: the keyboard focus goes where the session says, the pointer enters
-    /// whatever is under it now, the scrim goes.
+    /// Gives the seat back: the keyboard focus goes where the session says, if that is still
+    /// shown (else to the topmost window), the pointer enters whatever is under it now, the
+    /// scrim goes.
     fn ui_end_session(&mut self) {
-        let target = self.ui.end();
+        let target = self.ui.end().target(|focus| self.ui_focus_shown(focus));
         let serial = SERIAL_COUNTER.next_serial();
         let time = self.clock.now().as_millis();
         if let Some(keyboard) = self.seat.get_keyboard() {

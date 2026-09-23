@@ -367,7 +367,7 @@ fn dialogs_wait_their_turn_and_the_ninth_is_refused() {
     }
     assert_eq!(h.visible(), None);
     assert!(!h.ui.is_modal(), "the session ends with the last dialog");
-    assert!(h.ui.end().is_none() && h.ui.modals().next().is_none());
+    assert!(h.ui.end().target(|_| true).is_none() && h.ui.modals().next().is_none());
 
     // A new session starts with the next dialog.
     h.take_log();
@@ -771,26 +771,50 @@ fn focus_goes_back_where_it_was_or_was_asked_to_go() {
     let (a, b, c) = (Target::new("a"), Target::new("b"), Target::new("c"));
     // Nothing asked for: back where it was.
     let restore = FocusRestore::new(Some(a.clone()));
-    assert_eq!(restore.target(), Some(a.clone()));
+    assert_eq!(restore.target(everywhere), Some(a.clone()));
     // The last request wins.
     let mut restore = FocusRestore::new(Some(a.clone()));
     restore.request(Some(b.clone()));
     restore.request(Some(c.clone()));
-    assert_eq!(restore.target(), Some(c.clone()));
+    assert_eq!(restore.target(everywhere), Some(c.clone()));
     // A request that died falls back to where it was; asking for nothing too.
     c.kill();
-    assert_eq!(restore.target(), Some(a.clone()));
+    assert_eq!(restore.target(everywhere), Some(a.clone()));
     restore.request(Some(b.clone()));
     restore.request(None);
-    assert_eq!(restore.target(), Some(a.clone()));
+    assert_eq!(restore.target(everywhere), Some(a.clone()));
     // Nothing alive: the topmost window gets it (None).
     a.kill();
-    assert_eq!(restore.target(), None);
+    assert_eq!(restore.target(everywhere), None);
     let mut restore = FocusRestore::new(None);
-    assert_eq!(restore.target(), None);
+    assert_eq!(restore.target(everywhere), None);
     restore.request(Some(b.clone()));
-    assert_eq!(restore.target(), Some(b));
-    assert_eq!(FocusRestore::<Target>::default().target(), None);
+    assert_eq!(restore.target(everywhere), Some(b));
+    assert_eq!(FocusRestore::<Target>::default().target(everywhere), None);
+}
+
+/// Every target is shown.
+fn everywhere(_: &Target) -> bool {
+    true
+}
+
+#[test]
+fn focus_does_not_go_back_to_a_window_hidden_meanwhile() {
+    let (a, b) = (Target::new("a"), Target::new("b"));
+    let minimized = RefCell::new(Vec::<&str>::new());
+    let shown = |target: &Target| !minimized.borrow().contains(&target.0);
+    // The window the focus was taken from was minimized while the dialogs were up (a game
+    // that hides itself when it loses the keyboard): alive, but not where the focus goes.
+    let mut restore = FocusRestore::new(Some(a.clone()));
+    minimized.borrow_mut().push("a");
+    assert_eq!(restore.target(shown), None, "the topmost window gets it");
+    // A window asked for that is hidden in turn falls back to the one before, if shown.
+    restore.request(Some(b.clone()));
+    assert_eq!(restore.target(shown), Some(b.clone()));
+    minimized.borrow_mut().push("b");
+    assert_eq!(restore.target(shown), None);
+    minimized.borrow_mut().retain(|name| *name != "a");
+    assert_eq!(restore.target(shown), Some(a));
 }
 
 #[test]
