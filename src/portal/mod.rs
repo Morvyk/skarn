@@ -89,6 +89,9 @@ impl PortalState {
             | Capability::WorkspaceSource
             // Skarn draws the screencast picker (crate::ui::picker).
             | Capability::Picker
+            // Skarn grabs global shortcuts (shortcuts) and asks for their triggers in its own
+            // dialog (crate::ui::shortcuts).
+            | Capability::Shortcuts
     }
 
     /// A new output is up: every bound manager gets its identity.

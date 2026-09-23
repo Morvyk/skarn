@@ -934,7 +934,7 @@ impl Skarn {
     /// [`Skarn::ui_answer`]; the parent window's closing cancels it.
     pub fn show_screencast_picker(&mut self, picker: ObjectId, spec: PickerSpec) {
         let parent = self.resolve_parent_window(&spec.parent_window);
-        let app = self.picker_app(&spec, parent.as_ref());
+        let app = self.dialog_app(&spec.app_id, &spec.app_name, parent.as_ref());
         debug!(
             ?picker,
             app_id = spec.app_id,
@@ -948,22 +948,22 @@ impl Skarn {
         self.ui_open(Modal::new(dialog), ModalOwner::Picker(picker), parent);
     }
 
-    /// Who asks, for the picker's heading: the name the portal gave, else the application's
-    /// `.desktop` name, else its app id, else the same for the parent window's application;
-    /// the application's icon, else the parent window's, else none (a generic picture) when
-    /// neither can be found.
-    fn picker_app(&mut self, spec: &PickerSpec, parent: Option<&Window>) -> AppInfo {
+    /// Who asks, for the heading of a dialog the application `app_id` asked for from the window
+    /// `parent`: the name the portal gave (`app_name`), else the application's `.desktop` name,
+    /// else its app id, else the same for the parent window's application; the application's
+    /// icon, else the parent window's, else none (a generic picture) when neither can be found.
+    pub(crate) fn dialog_app(&mut self, app_id: &str, app_name: &str, parent: Option<&Window>) -> AppInfo {
         let mut named = |app_id: &str| {
             let app_id = app_id.trim();
             (!app_id.is_empty()).then(|| self.decorations.app_name(app_id).unwrap_or_else(|| app_id.to_owned()))
         };
         let parent_app_id = parent.map(crate::window::app_id).unwrap_or_default();
-        let name = Some(spec.app_name.trim().to_owned())
+        let name = Some(app_name.trim().to_owned())
             .filter(|name| !name.is_empty())
-            .or_else(|| named(&spec.app_id))
+            .or_else(|| named(app_id))
             .or_else(|| named(&parent_app_id));
-        let app_icon = (!spec.app_id.trim().is_empty()).then(|| IconSource {
-            app_id: spec.app_id.trim().to_owned(),
+        let app_icon = (!app_id.trim().is_empty()).then(|| IconSource {
+            app_id: app_id.trim().to_owned(),
             ..IconSource::default()
         });
         let parent_icon = parent.map(|parent| with_decoration(parent, |deco| deco.icon_source.clone()));

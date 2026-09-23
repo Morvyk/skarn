@@ -39,8 +39,16 @@
 //! a registered grab later. Destroying a grab lets go of its chord at once; a key holding it
 //! down gets no `deactivated`, and its release still goes to no client.
 //!
-//! Grabs work before the `shortcuts` capability says so: the capability waits for the shortcuts
-//! dialog, without which the portal cannot ask the user for triggers.
+//! A `skarn_shortcuts_dialog_v1` collects its rows ([`ShortcutsSpec`]) until `show`, which hands
+//! it to the compositor ([`PortalHandler::portal_show_shortcuts`]): Skarn shows its shortcuts
+//! dialog ([`crate::ui::shortcuts`]) like the picker, now or after the dialogs before it. The
+//! answer comes back through [`answer_shortcuts`], exactly once: `assigned` for every row in the
+//! order the rows were added, with the trigger in Skarn's spelling and for people (both empty for
+//! a row left unassigned), then `done`; or `cancelled` with its reason. The dialog registers
+//! nothing: the portal registers the triggers it was given. The window a shortcuts dialog was
+//! asked from only chooses its output, so there is no `parent_closed` for it: it stays up when
+//! that window closes. Destroying the object earlier closes the dialog, or drops it from the
+//! queue, without an answer ([`PortalHandler::portal_shortcuts_gone`]).
 //!
 //! # Requests of features Skarn does not have yet
 //!
@@ -49,7 +57,6 @@
 //!
 //! | Request                   | Until its feature exists                                          |
 //! |---------------------------|-------------------------------------------------------------------|
-//! | `create_shortcuts_dialog` | checked like a dialog; `show` answers `cancelled(unavailable)`    |
 //! | `create_dialog_client`    | an unprivileged client without a parent, `parent(0, "")`         |
 //!
 //! `create_workspace_source` makes a capture source of the workspace, which the capture
@@ -73,7 +80,9 @@
 //! wayland-server hands strings over as UTF-8 (converted lossily), so only their length is
 //! checked. It also reads each request into a buffer of 4096 bytes, and a request that does not
 //! fit ends the connection before it is dispatched, so a string of more than about 4080 bytes
-//! never arrives; one between [`MAX_STRING`] and that is refused with `invalid_string`.
+//! never arrives; one between [`MAX_STRING`] and that is refused with `invalid_string`. The
+//! portal reads events into as many bytes: an `assigned` event whose shortcut id is so long that
+//! it would not fit with its trigger says the row is unassigned instead.
 //!
 //! # The compositor's side
 //!
@@ -96,7 +105,7 @@ use skarn_protocols::portal::v1::server::{
     skarn_portal_manager_v1::{self, DialogFlags, SkarnPortalManagerV1},
     skarn_screencast_picker_v1::{self, PersistMode, SkarnScreencastPickerV1},
     skarn_shortcut_v1::{self, RejectReason, SkarnShortcutV1},
-    skarn_shortcuts_dialog_v1::{self, Mode, SkarnShortcutsDialogV1},
+    skarn_shortcuts_dialog_v1::{self, Mode, RowFlags, SkarnShortcutsDialogV1},
 };
 use smithay::{
     output::Output,
@@ -120,7 +129,8 @@ use crate::{
     state::Skarn,
     ui::{
         picker::{PickerSpec, MAX_PRESELECTS},
-        ModalOwner, PickerOutcome, SourceKey,
+        shortcuts::{RowSpec, ShortcutsSpec},
+        ModalOwner, PickerOutcome, ShortcutsOutcome, SourceKey,
     },
 };
 
@@ -137,6 +147,10 @@ pub const MAX_STRING: usize = 4000;
 
 /// The most rows a shortcuts dialog may have.
 pub const MAX_ROWS: usize = 128;
+
+/// The most bytes one event takes on the wire: the portal reads each event into a buffer of this
+/// size, and one that does not fit ends its connection.
+const MAX_MESSAGE: usize = 4096;
 
 /// The most global shortcut grabs a client may hold.
 pub const MAX_GRABS: usize = 1024;
@@ -179,6 +193,15 @@ pub trait PortalHandler:
     /// The shown screencast picker `picker` was destroyed before it was answered: it closes, or
     /// leaves the queue, and is never answered.
     fn portal_picker_gone(&mut self, picker: ObjectId);
+
+    /// The shortcuts dialog `dialog` was shown, described as `spec`: the user is asked, and the
+    /// answer goes to [`answer_shortcuts`] exactly once, unless the dialog goes first
+    /// ([`PortalHandler::portal_shortcuts_gone`]).
+    fn portal_show_shortcuts(&mut self, dialog: ObjectId, spec: ShortcutsSpec);
+
+    /// The shown shortcuts dialog `dialog` was destroyed before it was answered: it closes, or
+    /// leaves the queue, and is never answered.
+    fn portal_shortcuts_gone(&mut self, dialog: ObjectId);
 }
 
 /// Global data of `skarn_portal_manager_v1`.
@@ -291,15 +314,83 @@ pub fn answer_picker(portal: &mut PortalState, picker: &ObjectId, outcome: Picke
 }
 
 /// What Skarn keeps of a shortcuts dialog the portal created.
-///
-/// Until Skarn has the dialog the rows are only checked, and `show` answers
-/// `cancelled(unavailable)`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ShortcutsDialogRequest {
+    /// The object, which gets the answer.
+    resource: SkarnShortcutsDialogV1,
+    /// The description so far.
+    spec: ShortcutsSpec,
     /// The ids of the rows added so far.
-    rows: HashSet<String>,
+    ids: HashSet<String>,
     /// `show` was sent: no more rows.
     shown: bool,
+    /// The answer was sent: the object is inert.
+    answered: bool,
+}
+
+impl ShortcutsDialogRequest {
+    fn new(resource: SkarnShortcutsDialogV1, spec: ShortcutsSpec) -> ShortcutsDialogRequest {
+        ShortcutsDialogRequest {
+            resource,
+            spec,
+            ids: HashSet::new(),
+            shown: false,
+            answered: false,
+        }
+    }
+}
+
+/// How many bytes an event whose arguments are `strings` takes on the wire: the 8-byte header,
+/// and each string's length, bytes and NUL, padded to 32 bits.
+fn message_size(strings: &[&str]) -> usize {
+    8 + strings
+        .iter()
+        .map(|string| 4 + (string.len() + 1).next_multiple_of(4))
+        .sum::<usize>()
+}
+
+/// Sends the shortcuts dialog `dialog` the answer `outcome` (see the [module docs](self)), unless
+/// it is gone or was answered already.
+pub fn answer_shortcuts(portal: &mut PortalState, dialog: &ObjectId, outcome: ShortcutsOutcome) {
+    let Some(request) = portal
+        .shortcuts_dialogs
+        .get_mut(dialog)
+        .filter(|request| !request.answered)
+    else {
+        debug!(?dialog, "no shortcuts dialog to answer: it is gone");
+        return;
+    };
+    request.answered = true;
+    let resource = &request.resource;
+    match outcome {
+        ShortcutsOutcome::Done(rows) => {
+            let mut assigned = Vec::new();
+            for (id, chord) in rows {
+                let (mut trigger, mut description) = chord
+                    .map(|chord| (chord.canonical(), chord.describe()))
+                    .unwrap_or_default();
+                // The shortcut id fits a request, where it came from, not necessarily with a
+                // trigger besides: unassigned, the event always fits.
+                if message_size(&[&id, &trigger, &description]) > MAX_MESSAGE {
+                    warn!(
+                        ?dialog,
+                        bytes = id.len(),
+                        trigger,
+                        "a shortcut id too long to be answered with its trigger; answered unassigned"
+                    );
+                    (trigger, description) = (String::new(), String::new());
+                }
+                assigned.push(format!("{id}={trigger}"));
+                resource.assigned(id, trigger, description);
+            }
+            resource.done();
+            debug!(?dialog, assigned = assigned.join(" "), "shortcuts dialog answered");
+        }
+        ShortcutsOutcome::Cancel(reason) => {
+            resource.cancelled(reason);
+            debug!(?dialog, ?reason, "shortcuts dialog cancelled");
+        }
+    }
 }
 
 /// Creates the `skarn_portal_manager_v1` global. `allow_unprivileged` is the development switch
@@ -489,16 +580,27 @@ impl<D: PortalHandler> Dispatch<SkarnPortalManagerV1, ManagerData, D> for Portal
                 if !strings_fit(manager, Error::InvalidString, &strings) {
                     return;
                 }
-                if let WEnum::Unknown(mode) = mode {
-                    warn!(
-                        app_id,
-                        mode,
-                        "unknown shortcuts dialog mode, handled as {:?}",
+                let mode = match mode {
+                    WEnum::Value(mode) => mode,
+                    WEnum::Unknown(mode) => {
+                        warn!(
+                            app_id,
+                            mode,
+                            "unknown shortcuts dialog mode, handled as {:?}",
+                            Mode::Bind
+                        );
                         Mode::Bind
-                    );
-                }
+                    }
+                };
+                let spec = ShortcutsSpec {
+                    app_id,
+                    app_name,
+                    parent_window,
+                    mode,
+                    rows: Vec::new(),
+                };
                 let dialogs = &mut state.portal_state().shortcuts_dialogs;
-                dialogs.insert(dialog.id(), ShortcutsDialogRequest::default());
+                dialogs.insert(dialog.id(), ShortcutsDialogRequest::new(dialog, spec));
             }
             Request::CreateDialogClient {
                 id,
@@ -751,7 +853,7 @@ impl<D: PortalHandler> Dispatch<SkarnShortcutsDialogV1, (), D> for PortalState {
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, D>,
     ) {
-        use skarn_shortcuts_dialog_v1::{CancelReason, Error, Request};
+        use skarn_shortcuts_dialog_v1::{Error, Request};
         let Some(configured) = state.portal_state().shortcuts_dialogs.get_mut(&dialog.id()) else {
             return;
         };
@@ -769,7 +871,7 @@ impl<D: PortalHandler> Dispatch<SkarnShortcutsDialogV1, (), D> for PortalState {
                 description,
                 preferred_trigger,
                 current_trigger,
-                flags: _,
+                flags,
             } => {
                 let strings = [
                     ("shortcut_id", &*shortcut_id),
@@ -780,28 +882,40 @@ impl<D: PortalHandler> Dispatch<SkarnShortcutsDialogV1, (), D> for PortalState {
                 if !strings_fit(dialog, Error::InvalidString, &strings) {
                     return;
                 }
-                if configured.rows.contains(&shortcut_id) {
+                if configured.ids.contains(&shortcut_id) {
                     dialog.post_error(Error::DuplicateId, format!("a second row {shortcut_id:?}"));
                     return;
                 }
-                if configured.rows.len() >= MAX_ROWS {
+                if configured.ids.len() >= MAX_ROWS {
                     dialog.post_error(Error::TooMany, format!("more than {MAX_ROWS} rows"));
                     return;
                 }
-                configured.rows.insert(shortcut_id);
+                configured.ids.insert(shortcut_id.clone());
+                // Null and empty both say "none".
+                let trigger = |trigger: Option<String>| trigger.filter(|trigger| !trigger.is_empty());
+                configured.spec.rows.push(RowSpec {
+                    id: shortcut_id,
+                    description,
+                    preferred: trigger(preferred_trigger),
+                    current: trigger(current_trigger),
+                    new: known_bits(flags).contains(RowFlags::New),
+                });
             }
             Request::Show => {
                 configured.shown = true;
-                let rows = configured.rows.len();
-                debug!(dialog = ?dialog.id(), rows, "shortcuts dialog cancelled: no dialog yet");
-                dialog.cancelled(CancelReason::Unavailable);
+                let spec = configured.spec.clone();
+                state.portal_show_shortcuts(dialog.id(), spec);
             }
             _ => {}
         }
     }
 
     fn destroyed(state: &mut D, _client: ClientId, dialog: &SkarnShortcutsDialogV1, _data: &()) {
-        state.portal_state().shortcuts_dialogs.remove(&dialog.id());
+        let request = state.portal_state().shortcuts_dialogs.remove(&dialog.id());
+        if request.is_some_and(|request| request.shown && !request.answered) {
+            debug!(dialog = ?dialog.id(), "shortcuts dialog destroyed before it was answered");
+            state.portal_shortcuts_gone(dialog.id());
+        }
     }
 }
 
@@ -858,6 +972,14 @@ impl PortalHandler for Skarn {
 
     fn portal_picker_gone(&mut self, picker: ObjectId) {
         self.ui.remove_owner(ModalOwner::Picker(picker));
+    }
+
+    fn portal_show_shortcuts(&mut self, dialog: ObjectId, spec: ShortcutsSpec) {
+        self.show_shortcuts_dialog(dialog, spec);
+    }
+
+    fn portal_shortcuts_gone(&mut self, dialog: ObjectId) {
+        self.ui.remove_owner(ModalOwner::Shortcuts(dialog));
     }
 }
 
