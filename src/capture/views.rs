@@ -5,7 +5,10 @@
 //! update redraws only what changed since the last one, and records that change as the texture's
 //! damage. Whatever draws the texture in its turn (through [`SceneView::element`]) therefore sees
 //! exactly the part of it that changed, the way it sees a client surface's damage: a damage
-//! tracker drawing the view redraws, and reports, no more than that.
+//! tracker drawing the view redraws, and reports, no more than that. The view keeps the damage of
+//! its last [`DAMAGE_HISTORY`] updates ([`ViewTexture`]), so this holds for trackers that draw it
+//! less often than it is updated too: a 30 fps capture of the workspace while an output repaints
+//! at 144 Hz, a 15 fps thumbnail of a 240 Hz output.
 //!
 //! # Mirrors
 //!
@@ -67,7 +70,9 @@
 //! (its [`ThumbnailSpec::max_fps`] may ask for fewer); the capture pass runs again when one it
 //! held back is due. An idle screen thus costs its thumbnails nothing. A thumbnail that was drawn
 //! is announced through [`Skarn::on_capture_thumbnails_updated`], whose consumers repaint where
-//! they show it.
+//! they show it. A window the display shows nowhere gets its frame callbacks from the updates of
+//! its thumbnails, whether they drew something or not, at their rate
+//! ([`Skarn::thumbnail_frame_callbacks`]).
 //!
 //! `SKARN_DEBUG_THUMBNAILS=1` ([`debug_thumbnails`]) gives every output, every listed window and
 //! the workspace a thumbnail, and shows every thumbnail in a strip at the top-left corner of
@@ -79,6 +84,7 @@
 //! [`Skarn::capture_workspace`]: crate::state::Skarn::capture_workspace
 //! [`Skarn::capture_thumbnails`]: crate::state::Skarn::capture_thumbnails
 //! [`Skarn::on_capture_thumbnails_updated`]: crate::state::Skarn::on_capture_thumbnails_updated
+//! [`Skarn::thumbnail_frame_callbacks`]: crate::state::Skarn::thumbnail_frame_callbacks
 //! [`CaptureState::thumbnail_create`]: super::CaptureState::thumbnail_create
 //! [`overlay_elements`]: crate::backend::overlay::overlay_elements
 
@@ -95,12 +101,10 @@ use smithay::{
         allocator::Fourcc,
         renderer::{
             damage::{Error as DamageError, OutputDamageTracker},
-            element::{
-                texture::{TextureRenderBuffer, TextureRenderElement},
-                Kind, RenderElement,
-            },
+            element::{texture::TextureRenderElement, Id, Kind, RenderElement},
             sync::SyncPoint,
-            Bind, Color32F, Offscreen,
+            utils::DamageBag,
+            Bind, Color32F, ContextId, Offscreen, Renderer,
         },
         session::Session as _,
     },
@@ -115,9 +119,10 @@ use tracing::{debug, info, trace, warn};
 
 use super::{
     geometry::SourceGeometry,
-    render::fence_fd,
+    render::{fence_fd, CallbackPace},
     scene::{self, CapturePointer, CaptureScene},
     source::CaptureSource,
+    toplevels::ToplevelId,
     WindowPlace,
 };
 use crate::{
@@ -130,6 +135,79 @@ use crate::{
 /// for every output to repaint once, short enough to go unnoticed when one cannot.
 pub const MIRROR_WAIT: Duration = Duration::from_millis(100);
 
+/// How many updates of a view its damage history holds (see the module documentation). An
+/// element made from the view before more updates than this is drawn whole again, and reported
+/// whole as damage. Smithay's `TextureRenderBuffer` keeps 4, fewer than a mirror is updated
+/// between two frames of a 30 fps workspace capture while its output repaints at 144 Hz: every
+/// such frame would redraw the whole output, and a capture into shared memory read it back
+/// whole. 32 covers a 240 Hz output drawn 7.5 times a second, while the history stays a few
+/// rectangles per update.
+pub const DAMAGE_HISTORY: usize = 32;
+
+/// The texture of a view with the damage of its updates, which the elements made from it carry:
+/// what smithay's `TextureRenderBuffer` is, with a deeper history ([`DAMAGE_HISTORY`]). Its
+/// buffer scale is 1 and it is upright, so its logical space is its pixel space.
+#[derive(Debug)]
+pub struct ViewTexture {
+    /// The id of every element made from it: a damage tracker takes them for one element, whose
+    /// damage since it last drew it the history answers.
+    id: Id,
+    /// The renderer the texture belongs to.
+    context_id: ContextId<VulkanTexture>,
+    texture: VulkanTexture,
+    /// The damage of its last updates, in its pixels.
+    damage: DamageBag<i32, Buffer>,
+}
+
+impl ViewTexture {
+    /// `texture`, of `renderer`, as it is: elements made from it before an update carry no
+    /// damage, and a tracker that never drew it draws it whole.
+    pub fn new(renderer: &VulkanRenderer, texture: VulkanTexture) -> Self {
+        ViewTexture {
+            id: Id::new(),
+            context_id: renderer.context_id(),
+            texture,
+            damage: DamageBag::new(DAMAGE_HISTORY),
+        }
+    }
+
+    /// The texture.
+    // Read back by the tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn texture(&self) -> &VulkanTexture {
+        &self.texture
+    }
+
+    /// The texture as an element whose top-left corner is at `location` (physical, in the
+    /// target), showing `src` of it (in its pixels; `None` for all of it) drawn at `size`
+    /// (logical, scaled by the target's scale; `None` for the size of `src`), with `alpha`
+    /// (`None` for opaque). It carries the texture's damage: a damage tracker that drew an
+    /// element of it before gets only what the updates since then changed, as long as there
+    /// were at most [`DAMAGE_HISTORY`] of them. Untagged, so drawn as sRGB SDR.
+    pub fn element(
+        &self,
+        location: Point<f64, Physical>,
+        alpha: Option<f32>,
+        src: Option<Rectangle<f64, Logical>>,
+        size: Option<Size<i32, Logical>>,
+    ) -> TextureRenderElement<VulkanTexture> {
+        TextureRenderElement::from_texture_with_damage(
+            self.id.clone(),
+            self.context_id.clone(),
+            location,
+            self.texture.clone(),
+            1,
+            Transform::Normal,
+            alpha,
+            src,
+            size,
+            None,
+            self.damage.snapshot(),
+            Kind::Unspecified,
+        )
+    }
+}
+
 /// An offscreen texture that a damage tracker keeps showing an element list (see the module
 /// documentation).
 #[derive(Debug)]
@@ -141,11 +219,7 @@ pub(crate) struct SceneView {
     /// Draws the elements into the texture, damage only once it holds a frame.
     tracker: OutputDamageTracker,
     /// The texture with the damage of every update, which elements made from it carry.
-    buffer: TextureRenderBuffer<VulkanTexture>,
-    /// The texture itself (the buffer does not hand it out), for reading it back.
-    // Read back by the tests.
-    #[cfg_attr(not(test), allow(dead_code))]
-    texture: VulkanTexture,
+    texture: ViewTexture,
     /// Whether an update has drawn into the texture: until then it has no content, and the
     /// first update draws it whole.
     drawn: bool,
@@ -159,14 +233,11 @@ impl SceneView {
         scale: Scale<f64>,
     ) -> Result<Self, VulkanError> {
         let texture = renderer.create_buffer(Fourcc::Argb8888, (size.w, size.h).into())?;
-        // Buffer scale 1: the buffer's logical space is its pixel space.
-        let buffer = TextureRenderBuffer::from_texture(renderer, texture.clone(), 1, Transform::Normal, None);
         Ok(SceneView {
             size,
             scale,
             tracker: OutputDamageTracker::new(size, scale, Transform::Normal),
-            buffer,
-            texture,
+            texture: ViewTexture::new(renderer, texture),
             drawn: false,
         })
     }
@@ -187,13 +258,7 @@ impl SceneView {
     }
 
     /// The texture with the damage of every update, for elements that show only part of it.
-    pub fn buffer(&self) -> &TextureRenderBuffer<VulkanTexture> {
-        &self.buffer
-    }
-
-    /// The texture.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn texture(&self) -> &VulkanTexture {
+    pub fn texture(&self) -> &ViewTexture {
         &self.texture
     }
 
@@ -210,37 +275,33 @@ impl SceneView {
         // Age 1: the texture holds the tracker's last frame, as nothing else draws into it.
         let age = usize::from(self.drawn);
         let tracker = &mut self.tracker;
-        let mut sync = None;
-        let drawn = self.buffer.render().draw(|texture| {
-            let mut target = renderer.bind(texture)?;
-            let result = match tracker.render_output(renderer, &mut target, age, elements, clear) {
-                Ok(result) => result,
-                Err(DamageError::Rendering(err)) => return Err(err),
-                Err(DamageError::OutputNoMode(_)) => {
-                    return Err(VulkanError::Other("view tracker without a mode".into()))
-                }
-            };
-            let Some(damage) = result.damage else {
-                return Ok(Vec::new());
-            };
-            // Upright, with the origin at the top-left corner: the tracker's physical
-            // coordinates are the texture's pixels.
-            let damage: Vec<Rectangle<i32, Buffer>> = damage
-                .iter()
-                .map(|rect| Rectangle::new((rect.loc.x, rect.loc.y).into(), (rect.size.w, rect.size.h).into()))
-                .collect();
-            sync = Some(result.sync);
-            Ok(damage)
+        let rendered = renderer.bind(&mut self.texture.texture).and_then(|mut target| {
+            match tracker.render_output(renderer, &mut target, age, elements, clear) {
+                Ok(result) => Ok(result),
+                Err(DamageError::Rendering(err)) => Err(err),
+                Err(DamageError::OutputNoMode(_)) => Err(VulkanError::Other("view tracker without a mode".into())),
+            }
         });
-        if let Err(err) = drawn {
-            self.tracker = OutputDamageTracker::new(self.size, self.scale, Transform::Normal);
-            self.drawn = false;
-            return Err(err);
-        }
-        if sync.is_some() {
-            self.drawn = true;
-        }
-        Ok(sync)
+        let result = match rendered {
+            Ok(result) => result,
+            Err(err) => {
+                self.tracker = OutputDamageTracker::new(self.size, self.scale, Transform::Normal);
+                self.drawn = false;
+                return Err(err);
+            }
+        };
+        let Some(damage) = result.damage else {
+            return Ok(None);
+        };
+        // Upright, with the origin at the top-left corner: the tracker's physical coordinates are
+        // the texture's pixels.
+        self.texture.damage.add(
+            damage
+                .iter()
+                .map(|rect| Rectangle::new((rect.loc.x, rect.loc.y).into(), (rect.size.w, rect.size.h).into())),
+        );
+        self.drawn = true;
+        Ok(Some(result.sync))
     }
 
     /// The whole view as an element whose top-left corner is at `location` (physical, in the
@@ -254,14 +315,7 @@ impl SceneView {
         size: Size<i32, Logical>,
     ) -> TextureRenderElement<VulkanTexture> {
         let src = Rectangle::from_size((f64::from(self.size.w), f64::from(self.size.h)).into());
-        TextureRenderElement::from_texture_render_buffer(
-            location,
-            &self.buffer,
-            None,
-            Some(src),
-            Some(size),
-            Kind::Unspecified,
-        )
+        self.texture.element(location, None, Some(src), Some(size))
     }
 }
 
@@ -401,14 +455,13 @@ pub struct ThumbnailView<'a> {
     /// Whether the source still exists. The image of a source that went away keeps what it last
     /// showed.
     pub source_alive: bool,
-    buffer: &'a TextureRenderBuffer<VulkanTexture>,
+    texture: &'a ViewTexture,
 }
 
 impl<'a> ThumbnailView<'a> {
-    /// The image with its damage, for callers that make their element themselves. Its buffer
-    /// scale is 1 and it is upright, so its logical space is its pixel space.
-    pub fn buffer(&self) -> &'a TextureRenderBuffer<VulkanTexture> {
-        self.buffer
+    /// The image with its damage, for callers that make their element themselves.
+    pub fn texture(&self) -> &'a ViewTexture {
+        self.texture
     }
 
     /// The image as an element whose top-left corner is at `location` (physical, relative to the
@@ -426,14 +479,8 @@ impl<'a> ThumbnailView<'a> {
     ) -> TextureRenderElement<VulkanTexture> {
         // Without a `src`, the element would take `size` for the part of the image it shows.
         let whole = Rectangle::from_size((f64::from(self.size.w), f64::from(self.size.h)).into());
-        TextureRenderElement::from_texture_render_buffer(
-            location,
-            self.buffer,
-            Some(alpha),
-            Some(src.unwrap_or(whole)),
-            Some(size),
-            Kind::Unspecified,
-        )
+        self.texture
+            .element(location, Some(alpha), Some(src.unwrap_or(whole)), Some(size))
     }
 }
 
@@ -698,6 +745,10 @@ pub struct Thumbnails {
     pointer: Option<PointerState>,
     /// The outputs asked to repaint for a mirror they did not have, until they have one.
     requested: HashSet<WeakOutput>,
+    /// When the thumbnails last sent each window they show its frame callbacks while the display
+    /// showed it nowhere, by the window's identifier. The thumbnails of one window share it: a
+    /// window two dialogs show gets its callbacks no more often than one of them would send them.
+    callbacks: HashMap<ToplevelId, CallbackPace>,
     /// The thumbnails `SKARN_DEBUG_THUMBNAILS` made, with their sources.
     debug: Vec<(CaptureSource, ThumbnailId)>,
 }
@@ -724,6 +775,12 @@ impl Thumbnails {
             debug!(thumbnail = id.0, "thumbnail destroyed");
         }
         self.debug.retain(|(_, debug)| *debug != id);
+        let thumbnails = &self.thumbnails;
+        self.callbacks.retain(|window, _| {
+            thumbnails
+                .values()
+                .any(|thumbnail| matches!(&thumbnail.spec.source, CaptureSource::Toplevel(shown) if shown == window))
+        });
     }
 
     /// The image of thumbnail `id`, once it was drawn.
@@ -733,7 +790,7 @@ impl Thumbnails {
         Some(ThumbnailView {
             size: image.size(),
             source_alive: thumbnail.alive,
-            buffer: image.buffer(),
+            texture: image.texture(),
         })
     }
 
@@ -752,6 +809,7 @@ impl Thumbnails {
         self.committed.clear();
         self.pointer = None;
         self.requested.clear();
+        self.callbacks.clear();
     }
 
     /// Whether a thumbnail is drawn from the mirror of `output`: one of that output, or of the
@@ -819,6 +877,38 @@ impl Thumbnails {
     /// The thumbnail `id`.
     pub(crate) fn get_mut(&mut self, id: ThumbnailId) -> Option<&mut Thumbnail> {
         self.thumbnails.get_mut(&id)
+    }
+
+    /// The thumbnail `id`, of a window the display shows nowhere, was brought up to date at
+    /// `now`, and `drawn` says whether that drew something: whether the window gets its frame
+    /// callbacks now ([`Skarn::thumbnail_frame_callbacks`]). After a drawn image it always does,
+    /// as the thumbnail's rate paces those. After an update that drew nothing (its client may
+    /// have committed only to ask for its next callback) it does at most once per the
+    /// thumbnail's interval since the window's thumbnails last sent it any; `Err` holds when it
+    /// may, and the thumbnail is due again, so that a pass then looks at it once more. A
+    /// thumbnail that is gone, or of no window, paces nothing.
+    pub(crate) fn frame_callbacks(&mut self, id: ThumbnailId, now: Instant, drawn: bool) -> Result<(), Instant> {
+        let Some(thumbnail) = self.thumbnails.get_mut(&id) else {
+            return Ok(());
+        };
+        let CaptureSource::Toplevel(window) = &thumbnail.spec.source else {
+            return Ok(());
+        };
+        let pace = self.callbacks.entry(window.clone()).or_default();
+        if drawn {
+            pace.sent(now);
+            return Ok(());
+        }
+        // A snapshot has no rate of its own (it is drawn whole, once): the fastest one.
+        let interval = thumbnail
+            .throttle
+            .interval
+            .unwrap_or(Duration::from_secs(1) / MAX_THUMBNAIL_FPS);
+        let paced = pace.try_send(now, interval);
+        if paced.is_err() {
+            thumbnail.throttle.mark_dirty();
+        }
+        paced
     }
 
     /// Brings every thumbnail in step with its source, `sources` saying how each one's looks now
@@ -1003,10 +1093,11 @@ impl Skarn {
         let display_color = renderer.output_color();
         renderer.set_output_color(OutputColorState::SDR);
         // The scenes of the thumbnails drawn, kept until the GPU is done with them; the outputs
-        // whose mirror is missing; the windows whose thumbnail was drawn.
+        // whose mirror is missing; the windows whose thumbnail was brought up to date, with the
+        // thumbnail and whether that drew something.
         let mut kept: Vec<(Option<OwnedFd>, Rc<CaptureScene>)> = Vec::new();
         let mut unmirrored: Vec<Output> = Vec::new();
-        let mut windows: Vec<Window> = Vec::new();
+        let mut windows: Vec<(ThumbnailId, Window, bool)> = Vec::new();
         for ThumbnailWork {
             id,
             area,
@@ -1062,12 +1153,12 @@ impl Skarn {
             match thumbnail.update(renderer, sizes, &geometry, &scene.elements(paint_cursor), scene.clear()) {
                 Ok(drawn) => {
                     thumbnail.updated(now, geometry, complete);
-                    if let Some(sync) = drawn {
+                    if let Some(sync) = &drawn {
                         trace!(thumbnail = id.0, source = %thumbnail.spec.source, "thumbnail drawn");
-                        kept.push((fence_fd(&sync), scene.clone()));
-                        if let ThumbnailPlace::Window(place) = place {
-                            windows.push(place.window);
-                        }
+                        kept.push((fence_fd(sync), scene.clone()));
+                    }
+                    if let ThumbnailPlace::Window(place) = place {
+                        windows.push((id, place.window, drawn.is_some()));
                     }
                 }
                 Err(err) => thumbnail.failed(now, &err),
@@ -1085,23 +1176,32 @@ impl Skarn {
                 self.schedule_repaint_output(&output);
             }
         }
-        for window in windows {
-            self.thumbnail_frame_callbacks(&window);
+        for (id, window, drawn) in windows {
+            self.thumbnail_frame_callbacks(id, &window, drawn, now);
         }
         if updated {
             self.on_capture_thumbnails_updated();
         }
     }
 
-    /// The thumbnail of `window` was drawn: when the display shows the window nowhere (it is
-    /// covered or off-screen), the window gets its frame callbacks from here, as after a captured
-    /// frame. The display sends such a window its callbacks once a second, and its thumbnail
-    /// would be anything but live; this way the thumbnail's rate paces it. A minimized window
-    /// gets none: it is suspended.
-    fn thumbnail_frame_callbacks(&mut self, window: &Window) {
-        if let Some(output) = self.hidden_window_output(window) {
-            window.send_frame(&output, self.clock.now(), None, |_, _| Some(output.clone()));
+    /// The thumbnail `id` of `window` was brought up to date at `now`, and `drawn` says whether
+    /// that drew something: when the display shows the window nowhere (it is covered or
+    /// off-screen), the window gets its frame callbacks from here, as from a window capture.
+    /// The display sends such a window its callbacks once a second, and its thumbnail would be
+    /// anything but live; this way the thumbnail's rate paces it. An update that drew nothing
+    /// sends them too, at that rate at most ([`Thumbnails::frame_callbacks`]): its client may
+    /// have committed only to ask for its next callback, and would otherwise wait for the
+    /// display's; when they come too early, the pass runs again once they may be sent. A
+    /// minimized window gets none: it is suspended.
+    fn thumbnail_frame_callbacks(&mut self, id: ThumbnailId, window: &Window, drawn: bool, now: Instant) {
+        let Some(output) = self.hidden_window_output(window) else {
+            return;
+        };
+        if let Err(next) = self.capture.thumbnails.frame_callbacks(id, now, drawn) {
+            self.capture_wake_at(next);
+            return;
         }
+        window.send_frame(&output, self.clock.now(), None, |_, _| Some(output.clone()));
     }
 
     /// Gives every output, every listed window and the workspace a thumbnail for the debug strip
@@ -1234,7 +1334,7 @@ mod tests {
             .unwrap()
             .is_some());
         assert!(view.is_drawn());
-        let pixels = read(&mut renderer, view.texture());
+        let pixels = read(&mut renderer, view.texture().texture());
         assert_eq!(pixel(&pixels, 64, 12, 12), RED);
         assert_eq!(pixel(&pixels, 64, 40, 30), BLUE);
         let seen = view.element(Point::default(), (64, 48).into()).current_commit();
@@ -1263,7 +1363,7 @@ mod tests {
         }
         let area: i32 = damage.iter().map(|rect| rect.size.w * rect.size.h).sum();
         assert!(area < 64 * 48 / 2, "only what changed: {damage:?}");
-        let pixels = read(&mut renderer, view.texture());
+        let pixels = read(&mut renderer, view.texture().texture());
         assert_eq!(pixel(&pixels, 64, 12, 12), BLUE, "the old place is redrawn");
         assert_eq!(pixel(&pixels, 64, 45, 25), RED);
     }
@@ -1331,8 +1431,8 @@ mod tests {
                 .unwrap();
         }
         let workspace = read(&mut renderer, &frame);
-        let mirror_a = read(&mut renderer, mirrors.get(&a).unwrap().texture());
-        let mirror_b = read(&mut renderer, mirrors.get(&b).unwrap().texture());
+        let mirror_a = read(&mut renderer, mirrors.get(&a).unwrap().texture().texture());
+        let mirror_b = read(&mut renderer, mirrors.get(&b).unwrap().texture().texture());
         let at = |x, y| pixel(&workspace, 192, x, y);
 
         // A at twice its size, B at its own: exactly what the mirrors hold.
@@ -1388,6 +1488,68 @@ mod tests {
             None,
             "reported once"
         );
+    }
+
+    /// A mirror updated many times between two frames of the workspace (a 144 Hz output under a
+    /// 30 fps capture, a 240 Hz one under a 15 fps thumbnail) hands the workspace what those
+    /// updates changed, not the whole output, as far back as its damage history reaches; beyond
+    /// that, the whole mirror.
+    #[test]
+    #[ignore = "needs a Vulkan device: cargo test -- --ignored"]
+    fn a_mirror_read_less_often_than_it_is_updated_hands_on_only_what_changed() {
+        let mut renderer = renderer();
+        let a = output("A");
+        let screen = Rectangle::<i32, Logical>::from_size((256, 128).into());
+        let (size, clear) = (Size::from((256, 128)), Color32F::BLACK);
+        let geometry = SourceGeometry::workspace([(screen, 1.0)]).unwrap();
+        // A white 4 × 4 square over grey, moved a pixel to the right by every update.
+        let (square, background) = (Id::new(), Id::new());
+        let scene = |x| {
+            vec![
+                solid(&square, rect(x, 8, 4, 4), Color32F::new(1.0, 1.0, 1.0, 1.0)),
+                solid(&background, rect(0, 0, 256, 128), Color32F::new(0.5, 0.5, 0.5, 1.0)),
+            ]
+        };
+        let mut mirrors = Mirrors::default();
+        let update = |renderer: &mut VulkanRenderer, mirrors: &mut Mirrors, x: i32| {
+            let elements = scene(x);
+            let drawn = mirrors.update(renderer, &a, size, Scale::from(1.0), &paint_list(&elements), clear);
+            assert!(drawn.unwrap().is_some(), "update {x} drew");
+        };
+        let mut pipeline = ScenePipeline::new(geometry.size, geometry.scale);
+        let mut frame = |renderer: &mut VulkanRenderer, mirrors: &Mirrors| {
+            let scene = workspace_scene(renderer, &[(screen, mirrors.get(&a).unwrap())], &geometry, None);
+            pipeline
+                .probe(&scene.elements(false), scene.clear())
+                .expect("the mirror changed")
+        };
+        update(&mut renderer, &mut mirrors, 0);
+        let whole = rect(0, 0, 256, 128);
+        assert_eq!(frame(&mut renderer, &mirrors), vec![whole], "the first frame is whole");
+
+        // As many updates as the history holds: only the square's way.
+        let history = DAMAGE_HISTORY as i32;
+        for x in 1..=history {
+            update(&mut renderer, &mut mirrors, x);
+        }
+        let damage = frame(&mut renderer, &mirrors);
+        let way = rect(0, 8, history + 4, 4);
+        assert!(
+            damage.iter().all(|damaged| way.contains_rect(*damaged)),
+            "only where the square was: {damage:?}"
+        );
+        let now = rect(history, 8, 4, 4);
+        assert!(
+            damage.iter().any(|damaged| damaged.contains_rect(now)),
+            "where it is now: {damage:?}"
+        );
+
+        // One more than it holds: the whole mirror.
+        for x in history + 1..=history * 2 + 1 {
+            update(&mut renderer, &mut mirrors, x);
+        }
+        let damage = frame(&mut renderer, &mirrors);
+        assert!(damage.iter().any(|damaged| damaged.contains_rect(whole)), "{damage:?}");
     }
 
     /*
@@ -1677,6 +1839,131 @@ mod tests {
         assert_eq!(pass(&mut thumbnails, later, None, sources()), (Vec::new(), None));
     }
 
+    /// The thumbnails a pass brought up to date, each with whether its window got its frame
+    /// callbacks (`Err`: when it may), and when the pass asked to run again.
+    type WindowPass = (Vec<(ThumbnailId, Result<(), Instant>)>, Option<Instant>);
+
+    /// A capture pass at `now` over `sources`, windows the display shows nowhere, bringing up to
+    /// date every thumbnail that is due as the pass does, those in `drawing` drawing something
+    /// and the others nothing.
+    fn window_pass(
+        thumbnails: &mut Thumbnails,
+        now: Instant,
+        sources: Vec<(ThumbnailId, Option<SourceState<()>>)>,
+        drawing: &[ThumbnailId],
+    ) -> WindowPass {
+        let schedule = thumbnails.schedule(now, None, sources);
+        let callbacks = schedule
+            .due
+            .into_iter()
+            .map(|work| {
+                thumbnails.get_mut(work.id).unwrap().updated(now, work.geometry, true);
+                let drawn = drawing.contains(&work.id);
+                (work.id, thumbnails.frame_callbacks(work.id, now, drawn))
+            })
+            .collect();
+        (callbacks, schedule.wake)
+    }
+
+    /// A window the display shows nowhere gets its frame callbacks from its thumbnail also after
+    /// an update that drew nothing: its client may have committed only to ask for its next
+    /// callback, which the display would send it a second later. They come at the thumbnail's
+    /// rate at most, however many thumbnails show the window.
+    #[test]
+    fn a_hidden_window_gets_its_callbacks_from_its_thumbnails_at_their_rate() {
+        use smithay::reexports::wayland_server::Display;
+
+        use crate::client::{test_client, ClientState};
+
+        let display = Display::<Skarn>::new().unwrap();
+        let (client, _stream) = test_client(&display, ClientState::default());
+        let mut thumbnails = Thumbnails::default();
+        let one = thumbnails.create(spec(CaptureSource::Toplevel("window".into())));
+        let window = area(100, 100, 800, 600);
+        let sources = |ids: &[ThumbnailId]| {
+            ids.iter()
+                .map(|id| (*id, state(window, Some(&client))))
+                .collect::<Vec<_>>()
+        };
+        let interval = Duration::from_secs(1) / MAX_THUMBNAIL_FPS;
+        let start = Instant::now();
+
+        // The first image is drawn, and the window gets its callbacks.
+        assert_eq!(
+            window_pass(&mut thumbnails, start, sources(&[one]), &[one]),
+            (vec![(one, Ok(()))], None)
+        );
+        // Its client asks for its next callback with a commit that brings nothing new: the
+        // thumbnail is looked at once its rate allows, draws nothing, and the window gets its
+        // callbacks all the same.
+        thumbnails.client_committed(&client.id());
+        let soon = start + Duration::from_millis(5);
+        assert_eq!(
+            window_pass(&mut thumbnails, soon, sources(&[one]), &[]),
+            (Vec::new(), Some(start + interval))
+        );
+        let due = start + interval;
+        assert_eq!(
+            window_pass(&mut thumbnails, due, sources(&[one]), &[]),
+            (vec![(one, Ok(()))], None)
+        );
+        // Nothing changes any more: nothing is looked at, and no pass is asked for.
+        let idle = due + Duration::from_secs(1);
+        assert_eq!(
+            window_pass(&mut thumbnails, idle, sources(&[one]), &[]),
+            (Vec::new(), None)
+        );
+
+        // A second dialog shows the window: its first image sends the window its callbacks.
+        let two = thumbnails.create(spec(CaptureSource::Toplevel("window".into())));
+        let later = idle + Duration::from_secs(1);
+        let both = || sources(&[one, two]);
+        assert_eq!(
+            window_pass(&mut thumbnails, later, both(), &[two]),
+            (vec![(two, Ok(()))], None)
+        );
+        // The client asks again. The first thumbnail is looked at at once, draws nothing, and
+        // sends nothing that soon after the second one did: it is due again, and looked at once
+        // its rate allows.
+        thumbnails.client_committed(&client.id());
+        let soon = later + interval / 2;
+        assert_eq!(
+            window_pass(&mut thumbnails, soon, both(), &[]),
+            (vec![(one, Err(later + interval))], Some(later + interval))
+        );
+        // The second one's rate allows it first: it draws nothing, and sends the callbacks.
+        let due = later + interval;
+        assert_eq!(
+            window_pass(&mut thumbnails, due, both(), &[]),
+            (vec![(two, Ok(()))], Some(soon + interval))
+        );
+        // The first one, looked at again, is held back by those until an interval after them.
+        // The pass then, which it asked for, finds it due once its own rate allows, and it sends
+        // the callbacks then; after that, nothing is looked at any more.
+        assert_eq!(
+            window_pass(&mut thumbnails, soon + interval, both(), &[]),
+            (vec![(one, Err(due + interval))], None)
+        );
+        assert_eq!(
+            window_pass(&mut thumbnails, due + interval, both(), &[]),
+            (Vec::new(), Some(soon + interval * 2))
+        );
+        assert_eq!(
+            window_pass(&mut thumbnails, soon + interval * 2, both(), &[]),
+            (vec![(one, Ok(()))], None)
+        );
+        assert_eq!(
+            window_pass(&mut thumbnails, idle + Duration::from_secs(10), both(), &[]),
+            (Vec::new(), None)
+        );
+
+        // The thumbnails go: so does what paced their window.
+        thumbnails.destroy(one);
+        assert_eq!(thumbnails.callbacks.len(), 1, "the second one still shows it");
+        thumbnails.destroy(two);
+        assert!(thumbnails.callbacks.is_empty());
+    }
+
     #[test]
     fn a_source_that_moved_or_changed_size_is_drawn_again() {
         let mut thumbnails = Thumbnails::default();
@@ -1815,7 +2102,7 @@ mod tests {
         assert!(drawn.unwrap().is_some());
         let image = thumbnail.image.as_ref().expect("the thumbnail");
         assert_eq!(image.size(), physical(4, 2));
-        let pixels = read(&mut renderer, image.texture());
+        let pixels = read(&mut renderer, image.texture().texture());
         let mixed = [128, 0, 128, 255];
         for y in 0..2 {
             for x in 0..2 {
@@ -1878,7 +2165,10 @@ mod tests {
                 .unwrap()
         };
         let image = |renderer: &mut VulkanRenderer, thumbnails: &Thumbnails| {
-            read(renderer, thumbnails.thumbnails[&id].image.as_ref().unwrap().texture())
+            read(
+                renderer,
+                thumbnails.thumbnails[&id].image.as_ref().unwrap().texture().texture(),
+            )
         };
 
         assert!(draw(&mut renderer, &mirrors, &mut thumbnails).is_some());
