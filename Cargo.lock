@@ -1523,6 +1523,7 @@ dependencies = [
  "byteorder-lite",
  "moxcms",
  "num-traits",
+ "png 0.18.1",
 ]
 
 [[package]]
@@ -3184,8 +3185,10 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
+ "freedesktop-icons",
  "glob",
  "iced",
+ "image",
  "roxmltree 0.21.1",
  "rustix 1.1.4",
  "serde",
