@@ -44,6 +44,8 @@ Environment:
                            1: fail every dma-buf import (tests of the fallback to shm)
   SKARN_PORTAL_AUTOPICK    CONNECTOR or first: ScreenCast shares that output without showing
                            the picker (development builds only; release builds ignore it)
+  SKARN_FILE_CHOOSER       /ABSOLUTE/PATH: the file chooser to run (default: skarn-file-chooser
+                           next to the portal, else in the helper directory; never from PATH)
 
 Exit status: 0 Skarn closed the connection, a signal, or the bus name was lost; 1 a fatal
 error; 2 no session bus; 3 the bus name belongs to another running instance.

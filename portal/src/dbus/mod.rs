@@ -32,6 +32,7 @@ use zbus::message::Header;
 use zbus::names::{BusName, OwnedUniqueName};
 
 use crate::Exit;
+use crate::file_chooser::{self, FileChooser};
 use crate::media::api::{Capabilities, MediaCommand, MediaEvent, MediaEvents, MediaHandle};
 use crate::runtime_state::SessionRecords;
 use crate::screencast::{self, ScreenCast};
@@ -272,11 +273,11 @@ fn bus_failed(err: zbus::Error) -> Exit {
 /// Serves the portal interfaces at [`PORTAL_PATH`]. This runs before the name is claimed: the
 /// frontend copies the interfaces' properties once, when it first sees the name.
 async fn serve_interfaces(core: &Arc<PortalCore>) -> zbus::Result<()> {
-    // The object server also serves the Request and Session objects. FileChooser is served here
-    // once it exists.
+    // The object server also serves the Request and Session objects.
     let server = core.connection().object_server();
     server.at(PORTAL_PATH, ScreenCast::new(core)).await?;
     server.at(PORTAL_PATH, GlobalShortcuts::new(core)).await?;
+    server.at(PORTAL_PATH, FileChooser::new(core)).await?;
     Ok(())
 }
 
@@ -371,9 +372,8 @@ async fn handle_event(core: &PortalCore, event: MediaEvent) -> Option<Exit> {
             shortcuts::shortcut_event(core, event).await;
             None
         }
-        // Dialog parents go to FileChooser, once it exists.
-        event => {
-            tracing::debug!("no handler for {event:?}");
+        MediaEvent::DialogParentClosed { id } => {
+            file_chooser::parent_closed(core, id).await;
             None
         }
     }

@@ -9,10 +9,12 @@ use xdg_desktop_portal_skarn::dbus::BUS_NAME;
 /// The interfaces Skarn serves, and the routing file sends to it. Each interface package adds
 /// its own when it is implemented (routing one earlier breaks it rather than falling back).
 /// GlobalShortcuts is served whatever Skarn can do: without Skarn's shortcuts capability its
-/// BindShortcuts answers 2, as the frontend expects of a backend that cannot bind.
-const INTERFACES: [&str; 2] = [
+/// BindShortcuts answers 2, as the frontend expects of a backend that cannot bind. So is
+/// FileChooser: without Skarn's dialog clients the chooser is unparented.
+const INTERFACES: [&str; 3] = [
     "org.freedesktop.impl.portal.ScreenCast",
     "org.freedesktop.impl.portal.GlobalShortcuts",
+    "org.freedesktop.impl.portal.FileChooser",
 ];
 
 /// The keys of `group` in a key file, without comments.

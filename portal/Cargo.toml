@@ -32,7 +32,7 @@ tracing-appender = "0.2"
 # The D-Bus side: zbus on a tokio current-thread runtime, with cancellation tokens for the
 # requests and sessions it serves.
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
-tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal", "process", "io-util"] }
 tokio-util = "0.7"
 futures-util = { version = "0.3", default-features = false }
 # The media thread runs a calloop loop; the D-Bus side sends it commands on a calloop channel.
@@ -44,15 +44,22 @@ calloop-wayland-source = "0.4"
 # PipeWire, whose loop runs inside the media thread's. `DONT_FIXATE` (dma-buf modifier
 # negotiation) needs 0.3.33's API; 0.3.49 is what the design verified.
 pipewire = { version = "0.10.1", features = ["v0_3_49"] }
-# The capture engine's shm buffers (memfds), CLOCK_MONOTONIC for frame timestamps, and the poll
-# of the debug tools' loop. The version Skarn uses.
-rustix = { version = "1", features = ["event", "fs", "time"] }
+# The capture engine's shm buffers (memfds), CLOCK_MONOTONIC for frame timestamps, the poll
+# of the debug tools' loop, and the signals that end a file chooser's process group. The
+# version Skarn uses.
+rustix = { version = "1", features = ["event", "fs", "time", "process"] }
 # The dma-bufs of PipeWire buffers, allocated on the capture's render node. Without the default
 # features, which would pull in wayland-server for buffer imports the portal never makes.
 gbm = { version = "0.18", default-features = false }
 # The global shortcut assignments, global-shortcuts.toml in Skarn's config directory. The
 # version Skarn uses.
 toml = "1"
+# The file chooser's JSON IPC (`skarn_file_chooser::ipc`) and its file:// URIs: the chooser's
+# library alone, on serde, without the dialog (iced) behind its default feature.
+skarn-file-chooser = { path = "../file-chooser", default-features = false }
+# What the file chooser's process runs between fork and exec: its death signal, and
+# close_range, which rustix does not wrap.
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
@@ -64,6 +71,6 @@ wayland-protocols = { version = "0.32.13", features = ["client", "server", "stag
 # The stream tests' private PipeWire daemon dies with the test that started it, even when the
 # test process crashes, and `debug stream` gets its Ctrl-C.
 rustix = { version = "1", features = ["process"] }
-# examples/screencast.rs and examples/shortcuts.rs: an application's side of ScreenCast and
-# GlobalShortcuts, through xdg-desktop-portal.
-ashpd = { version = "0.13", features = ["screencast", "global_shortcuts"] }
+# examples/screencast.rs, examples/shortcuts.rs and examples/file_chooser.rs: an application's
+# side of ScreenCast, GlobalShortcuts and FileChooser, through xdg-desktop-portal.
+ashpd = { version = "0.13", features = ["screencast", "global_shortcuts", "file_chooser"] }

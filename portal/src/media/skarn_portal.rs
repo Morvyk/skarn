@@ -43,12 +43,25 @@
 //! exceed the 4096 bytes libwayland accepts although each string alone is short enough, and the
 //! connection would end. What would not fit is left out or cut ([`request_size`]).
 //!
-//! Dialog clients, the rest of the manager, come with the file chooser.
+//! The file chooser is a process of its own, which Skarn parents to the requesting window
+//! through a dialog client (`create_dialog_client`): the portal hands Skarn one end of a socket
+//! pair, which Skarn takes as a new, unprivileged client whose windows are transient children of
+//! the parent window, and the chooser gets the other end as its Wayland connection. Skarn
+//! answers once with the parent it found (`skarn_portal_dialog_v1.parent`, whose application id
+//! the chooser gets as the key of its memory), which goes back to the command that asked, and
+//! later tells when the parent window went away (`parent_closed`), which the D-Bus side hears
+//! of as an event. Releasing a dialog client destroys its object; the client itself stays until
+//! the chooser's process exits. A Skarn without the `dialog_clients` capability takes dialog
+//! clients too, without a parent; without the manager there is nobody to hand the socket to.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::os::fd::{AsFd, OwnedFd};
 
-use skarn_protocols::portal::v1::client::skarn_portal_manager_v1::{self, Capability, SkarnPortalManagerV1};
+use skarn_protocols::portal::v1::client::skarn_portal_dialog_v1::{self, SkarnPortalDialogV1};
+use skarn_protocols::portal::v1::client::skarn_portal_manager_v1::{
+    self, Capability, DialogFlags, SkarnPortalManagerV1,
+};
 use skarn_protocols::portal::v1::client::skarn_screencast_picker_v1::{
     self, CancelReason, SkarnScreencastPickerV1, SourceType,
 };
@@ -61,8 +74,9 @@ use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_
 
 use super::MediaState;
 use super::api::{
-    Assignment, Capabilities, DialogMode, MediaEvent, OpId, PersistMode, PickOutcome, PickRequest, PickerCancel,
-    PickerTypes, Registration, RejectReason, ShortcutKey, ShortcutsDialogOutcome, ShortcutsDialogRequest, SourceRef,
+    Assignment, Capabilities, DialogMode, DialogParent, MediaEvent, OpId, PersistMode, PickOutcome, PickRequest,
+    PickerCancel, PickerTypes, Registration, RejectReason, ShortcutKey, ShortcutsDialogOutcome, ShortcutsDialogRequest,
+    SourceRef,
 };
 use super::model::{Model, OutputIdentity};
 
@@ -206,6 +220,13 @@ struct Grab {
     reply: Option<oneshot::Sender<Registration>>,
 }
 
+/// A dialog client handed to Skarn, and where the parent it found goes.
+struct DialogClient {
+    dialog: SkarnPortalDialogV1,
+    /// `None` once Skarn answered.
+    reply: Option<oneshot::Sender<DialogParent>>,
+}
+
 /// Where `ready` stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Ready {
@@ -237,6 +258,8 @@ pub struct SkarnPortal {
     dialogs: HashMap<OpId, ShortcutsDialog>,
     /// The shortcut grabs, one per shortcut of an application.
     grabs: HashMap<ShortcutKey, Grab>,
+    /// The dialog clients not released, by the D-Bus side's number.
+    dialog_clients: HashMap<OpId, DialogClient>,
     /// `SKARN_PORTAL_AUTOPICK`.
     autopick: Option<AutoPick>,
 }
@@ -247,6 +270,8 @@ impl fmt::Debug for SkarnPortal {
         pickers.sort_unstable();
         let mut dialogs: Vec<&OpId> = self.dialogs.keys().collect();
         dialogs.sort_unstable();
+        let mut dialog_clients: Vec<&OpId> = self.dialog_clients.keys().collect();
+        dialog_clients.sort_unstable();
         f.debug_struct("SkarnPortal")
             .field("manager", &self.manager)
             .field("capabilities", &self.capabilities)
@@ -257,6 +282,7 @@ impl fmt::Debug for SkarnPortal {
             .field("pickers", &pickers)
             .field("dialogs", &dialogs)
             .field("grabs", &self.grabs.len())
+            .field("dialog_clients", &dialog_clients)
             .field("autopick", &self.autopick)
             .finish()
     }
@@ -616,6 +642,65 @@ impl SkarnPortal {
             grab.grab.destroy();
         }
     }
+
+    /// Hands Skarn `socket` as dialog client `id`, parented to `parent_window` (with `modal`,
+    /// the parent's keyboard focus goes to the dialog), and keeps `reply` for the parent Skarn
+    /// finds, or hands `reply` back without the manager, closing the socket. A parent window too
+    /// long for the request is left out: the dialog is then unparented.
+    fn create_dialog_client(
+        &mut self,
+        id: OpId,
+        socket: OwnedFd,
+        parent_window: &str,
+        modal: bool,
+        qh: &QueueHandle<MediaState>,
+        reply: oneshot::Sender<DialogParent>,
+    ) -> Result<(), oneshot::Sender<DialogParent>> {
+        let Some(manager) = &self.manager else {
+            tracing::debug!("no skarn_portal_manager_v1: nobody to hand a dialog client to");
+            return Err(reply);
+        };
+        // The new id and the flags; the fd travels beside the message, not in it.
+        let mut parent_window = parent_window;
+        if request_size(2, &[Some(parent_window)]) > MAX_REQUEST {
+            tracing::warn!(
+                "leaving the parent window of {} bytes out of the dialog client",
+                parent_window.len()
+            );
+            parent_window = "";
+        }
+        if let Some(old) = self.dialog_clients.remove(&id) {
+            tracing::warn!(dialog = id, "handing Skarn a dialog client under a number still in use");
+            old.dialog.destroy();
+        }
+        let flags = if modal {
+            DialogFlags::Modal
+        } else {
+            DialogFlags::empty()
+        };
+        // The connection sends a duplicate of the socket with the request and closes that once
+        // it is sent; this one closes here, so that Skarn's end lives in Skarn alone.
+        let dialog = manager.create_dialog_client(socket.as_fd(), parent_window.to_owned(), flags, qh, id);
+        drop(socket);
+        tracing::debug!(dialog = id, modal, parent_window, "handing Skarn a dialog client");
+        self.dialog_clients.insert(
+            id,
+            DialogClient {
+                dialog,
+                reply: Some(reply),
+            },
+        );
+        Ok(())
+    }
+
+    /// Releases dialog client `id`: its process exited. Destroying the object ends the parent
+    /// relationship; Skarn drops the client itself once the process's connection closes.
+    fn release_dialog_client(&mut self, id: OpId) {
+        if let Some(client) = self.dialog_clients.remove(&id) {
+            tracing::debug!(dialog = id, "releasing the dialog client");
+            client.dialog.destroy();
+        }
+    }
 }
 
 impl MediaState {
@@ -711,6 +796,31 @@ impl MediaState {
     /// Releases the grab of `key` (`MediaCommand::UnregisterShortcut`).
     pub fn unregister_shortcut(&mut self, key: &ShortcutKey) {
         self.portal.unregister_shortcut(key);
+    }
+
+    /// Hands Skarn a dialog process's socket (`MediaCommand::CreateDialogClient`) and answers
+    /// `reply` with the parent Skarn found: none at once when there is nobody to hand it to.
+    pub fn create_dialog_client(
+        &mut self,
+        id: OpId,
+        socket: OwnedFd,
+        parent_window: &str,
+        modal: bool,
+        reply: oneshot::Sender<DialogParent>,
+    ) {
+        let qh = self.capture().queue_handle().clone();
+        if let Err(reply) = self
+            .portal
+            .create_dialog_client(id, socket, parent_window, modal, &qh, reply)
+        {
+            // The D-Bus side may have given up waiting.
+            let _ = reply.send(DialogParent::default());
+        }
+    }
+
+    /// Releases dialog client `id` (`MediaCommand::ReleaseDialogClient`).
+    pub fn release_dialog_client(&mut self, id: OpId) {
+        self.portal.release_dialog_client(id);
     }
 }
 
@@ -1028,6 +1138,45 @@ impl Dispatch<SkarnShortcutsDialogV1, OpId> for MediaState {
         dialog.destroy();
         // The D-Bus side may have given up waiting.
         let _ = reply.send(outcome);
+    }
+}
+
+/// The user data is the D-Bus side's number of the dialog client.
+impl Dispatch<SkarnPortalDialogV1, OpId> for MediaState {
+    fn event(
+        state: &mut MediaState,
+        dialog: &SkarnPortalDialogV1,
+        event: skarn_portal_dialog_v1::Event,
+        id: &OpId,
+        _conn: &Connection,
+        _qh: &QueueHandle<MediaState>,
+    ) {
+        use skarn_portal_dialog_v1::Event;
+        // A dialog client released meanwhile has nobody to tell.
+        let clients = &mut state.portal.dialog_clients;
+        let Some(client) = clients.get_mut(id).filter(|client| client.dialog == *dialog) else {
+            return;
+        };
+        match event {
+            Event::Parent { found, app_id } => {
+                let Some(reply) = client.reply.take() else {
+                    tracing::warn!(dialog = id, "Skarn sent a dialog client's parent twice");
+                    return;
+                };
+                tracing::debug!(dialog = id, found, app_id, "Skarn resolved the dialog's parent");
+                // The D-Bus side may have given up waiting.
+                let _ = reply.send(DialogParent {
+                    found: found != 0,
+                    app_id,
+                });
+            }
+            Event::ParentClosed => {
+                tracing::debug!(dialog = id, "the dialog's parent window went away");
+                // The D-Bus side may have ended first.
+                let _ = state.events.send(MediaEvent::DialogParentClosed { id: *id });
+            }
+            _ => {}
+        }
     }
 }
 

@@ -874,7 +874,10 @@ mod tests {
             devices.allocatable(&device, XR24, &[MOD_LINEAR, MOD_INVALID, BLOCK_LINEAR]),
             [MOD_LINEAR, BLOCK_LINEAR]
         );
-        assert_eq!(devices.allocatable(&device, XR30, &[MOD_LINEAR, BLOCK_LINEAR]), []);
+        assert_eq!(
+            devices.allocatable(&device, XR30, &[MOD_LINEAR, BLOCK_LINEAR]),
+            [0_u64; 0]
+        );
         let probes = attempts.borrow().len();
         assert_eq!(
             devices.allocatable(&device, XR24, &[BLOCK_LINEAR, MOD_LINEAR]),
@@ -938,7 +941,7 @@ mod tests {
         let allocatable = devices.allocatable(&device, XR24, &mixed);
         assert_eq!(allocatable, mixed, "every block height and LINEAR");
         // No 10-bit dma-bufs on this driver.
-        assert_eq!(devices.allocatable(&device, XR30, &mixed), []);
+        assert_eq!(devices.allocatable(&device, XR30, &mixed), [0_u64; 0]);
         assert!(device.allocate(XR30, (64, 32), &mixed).is_err());
     }
 }

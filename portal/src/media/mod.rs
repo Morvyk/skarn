@@ -48,10 +48,7 @@ use crate::capture::CaptureEngine;
 use crate::capture::cast::{CastCx, Casts};
 use crate::capture::dmabuf::Devices;
 use crate::pipewire::PipeWire;
-use api::{
-    Capabilities, CastError, CursorModes, DialogParent, EventSender, MediaCommand, MediaEnd, MediaEvent, PickOutcome,
-    Registration, RejectReason, ShortcutsDialogOutcome, SourceTypes,
-};
+use api::{Capabilities, CursorModes, EventSender, MediaCommand, MediaEnd, MediaEvent, SourceTypes};
 use model::Model;
 use skarn_portal::{AutoPick, SkarnPortal};
 use wayland::Wayland;
@@ -256,11 +253,18 @@ impl MediaState {
             MediaCommand::CancelShortcutsDialog { id } => self.cancel_shortcuts_dialog(id),
             MediaCommand::RegisterShortcut { key, trigger, reply } => self.register_shortcut(key, trigger, reply),
             MediaCommand::UnregisterShortcut { key } => self.unregister_shortcut(&key),
+            MediaCommand::CreateDialogClient {
+                id,
+                socket,
+                parent_window,
+                modal,
+                reply,
+            } => self.create_dialog_client(id, socket, &parent_window, modal, reply),
+            MediaCommand::ReleaseDialogClient { id } => self.release_dialog_client(id),
             MediaCommand::Shutdown => {
                 tracing::debug!("the media thread shuts down");
                 self.running = false;
             }
-            command => not_yet(command),
         }
     }
 
@@ -320,40 +324,6 @@ impl fmt::Display for MediaState {
             )?;
         }
         write!(f, "{}", self.model)
-    }
-}
-
-/// Answers a command whose feature the media thread does not have yet the way Skarn answers a
-/// request it lacks the capability for: unavailable, rejected, nothing found. A dialog client's
-/// socket is closed unused.
-fn not_yet(command: MediaCommand) {
-    tracing::warn!("the media thread cannot do this yet: {command:?}");
-    match command {
-        MediaCommand::Pick { reply, .. } => {
-            let _ = reply.send(PickOutcome::Unavailable);
-        }
-        MediaCommand::ResolveRestore { sources, reply, .. } => {
-            let _ = reply.send(vec![None; sources.len()]);
-        }
-        MediaCommand::StartCasts { reply, .. } => {
-            let _ = reply.send(Err(CastError::Unsupported));
-        }
-        MediaCommand::ShortcutsDialog { reply, .. } => {
-            let _ = reply.send(ShortcutsDialogOutcome::Unavailable);
-        }
-        MediaCommand::RegisterShortcut { reply, .. } => {
-            let _ = reply.send(Registration::Rejected(RejectReason::Unavailable));
-        }
-        MediaCommand::CreateDialogClient { reply, .. } => {
-            let _ = reply.send(DialogParent::default());
-        }
-        MediaCommand::CancelPick { .. }
-        | MediaCommand::StopCasts { .. }
-        | MediaCommand::CancelShortcutsDialog { .. }
-        | MediaCommand::UnregisterShortcut { .. }
-        | MediaCommand::ReleaseDialogClient { .. }
-        | MediaCommand::Ready
-        | MediaCommand::Shutdown => {}
     }
 }
 
