@@ -41,9 +41,11 @@
 //! * another application's shortcut: "Used by Firefox: mute";
 //! * another row of the dialog: "Also used for Toggle stream".
 //!
-//! The application's own shortcuts are no clash: what the dialog answers replaces them. What
-//! Skarn and the other applications have ([`Taken`]) is read when the dialog appears and at
-//! every tick, so a config reload or another application's new shortcut shows within a tick.
+//! The shortcuts of the rows are no clash where the application has them already: what the
+//! dialog answers replaces them. Its other shortcuts, which another of its sessions bound, stay,
+//! and clash as another application's do ("Used by OBS Studio: stream"). What Skarn and the
+//! applications have ([`Taken`]) is read when the dialog appears and at every tick, so a config
+//! reload or another application's new shortcut shows within a tick.
 //!
 //! # The answer
 //!
@@ -134,8 +136,8 @@ pub enum Clash {
     VtSwitch(i32),
     /// One of Skarn's key bindings, by what it does in the config's words.
     Skarn(String),
-    /// Another application's shortcut: the application's name (`None` when it is not known)
-    /// and its id of the shortcut.
+    /// Another application's shortcut, or one of the application's own that is none of the
+    /// rows: the application's name (`None` when it is not known) and its id of the shortcut.
     App { app: Option<String>, shortcut: String },
     /// Another row of the dialog, by what it does.
     Row(String),
@@ -173,9 +175,9 @@ impl Taken {
 }
 
 /// What a shortcuts dialog for the application `app_id` must not assign: the chords of `binds`
-/// and of the active `grabs` of other applications, each with what
-/// [`ShortcutGrabs::conflict`] says has it. `app_name` names an application by its id, when it
-/// can; an application without a name is called by its id, one without an id is "another
+/// and of the active `grabs` but those of `app_id` for the dialog's `rows` (by shortcut id), each
+/// with what [`ShortcutGrabs::conflict`] says has it. `app_name` names an application by its id,
+/// when it can; an application without a name is called by its id, one without an id is "another
 /// application".
 ///
 /// A chord conflicts only with a virtual terminal switch or with one of these, so the list and
@@ -184,6 +186,7 @@ pub fn taken<G: GrabObject>(
     grabs: &ShortcutGrabs<G>,
     binds: &[Keybind],
     app_id: &str,
+    rows: &[&str],
     mut app_name: impl FnMut(&str) -> Option<String>,
 ) -> Taken {
     let chords = binds
@@ -195,7 +198,7 @@ pub fn taken<G: GrabObject>(
         if taken.iter().any(|(known, _)| *known == chord) {
             continue;
         }
-        let clash = match grabs.conflict(&chord, binds, app_id) {
+        let clash = match grabs.conflict(&chord, binds, app_id, rows) {
             None => continue,
             Some(Conflict::VtSwitch) => Clash::VtSwitch(chord.vt_switch().unwrap_or_default()),
             Some(Conflict::Skarn(action)) => Clash::Skarn(action),
@@ -570,9 +573,10 @@ impl Dialog for ShortcutsDialog {
         }
     }
 
-    /// Reads what Skarn and the other applications have now.
+    /// Reads what Skarn and the applications have now.
     fn refresh(&mut self, skarn: &mut Skarn) -> bool {
-        let taken = skarn.shortcuts_taken(&self.app_id);
+        let rows: Vec<&str> = self.rows.iter().map(|row| row.id.as_str()).collect();
+        let taken = skarn.shortcuts_taken(&self.app_id, &rows);
         self.update(taken)
     }
 
@@ -802,16 +806,16 @@ impl Skarn {
         self.ui_open(Modal::new(modal), ModalOwner::Shortcuts(dialog), parent);
     }
 
-    /// What a shortcuts dialog for the application `app_id` must not assign ([`taken`]), the
-    /// other applications named as their `.desktop` files name them.
-    fn shortcuts_taken(&mut self, app_id: &str) -> Taken {
+    /// What a shortcuts dialog for the application `app_id` with the shortcuts `rows` must not
+    /// assign ([`taken`]), the applications named as their `.desktop` files name them.
+    fn shortcuts_taken(&mut self, app_id: &str, rows: &[&str]) -> Taken {
         let Skarn {
             portal,
             binds,
             decorations,
             ..
         } = self;
-        taken(&portal.grabs, binds, app_id, |app_id| decorations.app_name(app_id))
+        taken(&portal.grabs, binds, app_id, rows, |id| decorations.app_name(id))
     }
 }
 
@@ -865,8 +869,9 @@ mod tests {
 
     /// Skarn's bindings and applications' shortcuts: `Super+Shift+R` reloads the config,
     /// `Super+Return` starts a terminal, Firefox has `Ctrl+Alt+M` as "mute", an application
-    /// that is not sandboxed `Ctrl+Alt+P` as "pause", OBS itself `Ctrl+Alt+S` as "stream".
-    fn taken_for(app_id: &str) -> Taken {
+    /// that is not sandboxed `Ctrl+Alt+P` as "pause", OBS itself `Ctrl+Alt+S` as "stream"; as a
+    /// dialog for `app_id` with the shortcuts `rows` reads them.
+    fn taken_for(app_id: &str, rows: &[&str]) -> Taken {
         let binds = vec![
             parse_keybind("Super+Shift+R", Action::Named(NamedAction::ReloadConfig)).unwrap(),
             parse_keybind("Super+Return", Action::spawn(Command::Shell("kitty".into()))).unwrap(),
@@ -881,7 +886,7 @@ mod tests {
         grabs.add(Grab(2), String::new(), "pause".into(), chord("Ctrl+Alt+p"));
         grabs.add(Grab(3), OBS.into(), "stream".into(), chord("Ctrl+Alt+s"));
         let name = |app_id: &str| (app_id == "org.mozilla.firefox").then(|| "Firefox".to_owned());
-        taken(&grabs, &binds, app_id, name)
+        taken(&grabs, &binds, app_id, rows, name)
     }
 
     /// A row `id` doing `description`, suggesting `preferred`, given `current` before.
@@ -897,6 +902,8 @@ mod tests {
 
     /// OBS's dialog in `mode` with `rows`, given what is taken and shown at 0.
     fn dialog(mode: Mode, rows: Vec<RowSpec>) -> (ShortcutsDialog, WidgetState) {
+        let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
         let spec = ShortcutsSpec {
             app_id: OBS.into(),
             mode,
@@ -908,8 +915,8 @@ mod tests {
             icon: IconSource::default(),
         };
         let mut dialog = ShortcutsDialog::new(spec, app);
-        assert!(dialog.update(taken_for(OBS)), "the first model is a change");
-        assert!(!dialog.update(taken_for(OBS)), "the same one is not");
+        assert!(dialog.update(taken_for(OBS, &ids)), "the first model is a change");
+        assert!(!dialog.update(taken_for(OBS, &ids)), "the same one is not");
         let mut state = WidgetState::default();
         dialog.shown(&mut state, ZERO);
         (dialog, state)
@@ -985,7 +992,7 @@ mod tests {
 
     #[test]
     fn taken_names_what_has_each_chord() {
-        let taken = taken_for(OBS);
+        let taken = taken_for(OBS, &["stream", "record"]);
         let clash = |trigger: &str| taken.clash(&chord(trigger));
         assert_eq!(clash("LOGO+SHIFT+r"), Some(Clash::Skarn("reload-config".into())));
         assert_eq!(clash("Super+Return"), Some(Clash::Skarn("spawn kitty".into())));
@@ -1009,20 +1016,36 @@ mod tests {
         // Virtual terminals are Skarn's without a binding.
         assert_eq!(clash("Ctrl+Alt+F2"), Some(Clash::VtSwitch(2)));
         assert_eq!(clash("XF86Switch_VT_7"), Some(Clash::VtSwitch(7)));
-        // The dialog's own application does not clash with itself, nor does a free chord.
+        // The application's shortcut of a row does not clash (the answer replaces it), nor does a
+        // free chord.
         assert_eq!(clash("Ctrl+Alt+s"), None);
         assert_eq!(clash("Ctrl+Alt+r"), None);
-        // For another application, OBS's shortcut is one; an application without a name goes
-        // by its id.
+        // Its shortcut of another session, which is none of the rows, does.
         assert_eq!(
-            taken_for("org.example.App").clash(&chord("Ctrl+Alt+s")),
+            taken_for(OBS, &["record"]).clash(&chord("Ctrl+Alt+s")),
             Some(Clash::App {
                 app: Some(OBS.into()),
                 shortcut: "stream".into()
             })
         );
-        // And for the application without an id, its own shortcut is no clash.
-        assert_eq!(taken_for("").clash(&chord("Ctrl+Alt+p")), None);
+        // For another application, OBS's shortcut is one; an application without a name goes
+        // by its id.
+        assert_eq!(
+            taken_for("org.example.App", &["stream"]).clash(&chord("Ctrl+Alt+s")),
+            Some(Clash::App {
+                app: Some(OBS.into()),
+                shortcut: "stream".into()
+            })
+        );
+        // And for the application without an id, its own shortcut is no clash when it is a row.
+        assert_eq!(taken_for("", &["pause"]).clash(&chord("Ctrl+Alt+p")), None);
+        assert_eq!(
+            taken_for("", &["mute"]).clash(&chord("Ctrl+Alt+p")),
+            Some(Clash::App {
+                app: None,
+                shortcut: "pause".into()
+            })
+        );
 
         assert_eq!(Clash::VtSwitch(2).text(), "Switches to virtual terminal 2");
         assert_eq!(
@@ -1101,6 +1124,25 @@ mod tests {
             triggers(&dialog),
             [None, None, None, None, None, Some("Ctrl+Alt+R".into())]
         );
+    }
+
+    #[test]
+    fn the_applications_shortcuts_of_other_sessions_clash() {
+        // OBS has Ctrl+Alt+S as "stream", from another of its sessions: this dialog, whose one
+        // row is "record", does not replace it, so Skarn would refuse the chord as taken.
+        let (mut dialog, mut state) = dialog(Mode::Bind, vec![spec_row("record", Some("Ctrl+Alt+s"), None, true)]);
+        assert_eq!(triggers(&dialog), [None], "the suggestion is taken");
+        wait(&mut dialog, 0);
+        press(&mut dialog, &mut state, Keysym::s, CTRL_ALT);
+        assert_eq!(triggers(&dialog), [Some("Ctrl+Alt+S".into())]);
+        assert_eq!(
+            dialog.rows[0].clash,
+            Some(Clash::App {
+                app: Some(OBS.into()),
+                shortcut: "stream".into()
+            })
+        );
+        assert!(!dialog.can_confirm(ms(10_000)));
     }
 
     #[test]
@@ -1292,7 +1334,7 @@ mod tests {
 
         // What is taken changes under a row (a config reload): it clashes at once.
         let (mut dialog, _) = self::dialog(Mode::Bind, vec![spec_row("record", Some("Ctrl+Alt+r"), None, true)]);
-        let mut taken = taken_for(OBS);
+        let mut taken = taken_for(OBS, &["record"]);
         taken.0.push((chord("Ctrl+Alt+r"), Clash::Skarn("cycle-window".into())));
         assert!(dialog.update(taken));
         assert_eq!(dialog.rows[0].clash, Some(Clash::Skarn("cycle-window".into())));

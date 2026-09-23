@@ -263,7 +263,8 @@ impl PortalHandler for TestState {
     /// the grabs and the binds here (no parent and no application names: nothing resolves them).
     fn portal_show_shortcuts(&mut self, dialog: ObjectId, spec: ShortcutsSpec) {
         self.shortcuts.push((dialog.clone(), spec.clone()));
-        let taken = taken(&self.portal.grabs, &self.binds, &spec.app_id, |_| None);
+        let rows: Vec<&str> = spec.rows.iter().map(|row| row.id.as_str()).collect();
+        let taken = taken(&self.portal.grabs, &self.binds, &spec.app_id, &rows, |_| None);
         let mut modal = ShortcutsDialog::new(spec, AppInfo::default());
         modal.update(taken);
         let owner = ModalOwner::Shortcuts(dialog);
