@@ -15,6 +15,7 @@ pub mod capture;
 pub mod cli;
 pub mod dbus;
 pub mod debug;
+pub mod dismissals;
 pub mod file_chooser;
 pub mod logging;
 pub mod media;

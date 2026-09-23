@@ -29,6 +29,7 @@ use zbus::{fdo, interface};
 
 use crate::dbus::PortalCore;
 use crate::dbus::options::{self, Options, Reply, Response, Results};
+use crate::dismissals::Dismissals;
 use crate::media::api::{Capabilities, CastId, EndReason, SessionKey};
 use session::{ScreenCastSession, SelectOpts};
 
@@ -46,7 +47,7 @@ pub struct ScreenCast {
     capabilities: Capabilities,
     /// The applications whose user dismissed their picker lately, which are not asked again for
     /// a while.
-    dismissals: start::Dismissals,
+    dismissals: Dismissals,
 }
 
 impl ScreenCast {
@@ -55,7 +56,7 @@ impl ScreenCast {
         ScreenCast {
             core: Arc::downgrade(core),
             capabilities: *core.capabilities(),
-            dismissals: start::Dismissals::new(core.dismissal_cooldown()),
+            dismissals: Dismissals::new(core.dismissal_cooldown()),
         }
     }
 

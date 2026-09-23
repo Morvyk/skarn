@@ -28,8 +28,16 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::paths;
+
 /// The file's name in Skarn's config directory.
 pub const FILE_NAME: &str = "global-shortcuts.toml";
+
+/// Where the portal keeps the assignments: [`FILE_NAME`] in Skarn's config directory; none
+/// without one.
+pub fn default_file() -> Option<PathBuf> {
+    paths::config_dir().map(|dir| dir.join(FILE_NAME))
+}
 
 /// Bytes read at most: a file this big was not written by the portal.
 const MAX_FILE_SIZE: u64 = 1 << 20;

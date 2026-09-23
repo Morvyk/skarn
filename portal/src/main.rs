@@ -18,7 +18,8 @@ use tokio::signal::unix::{SignalKind, signal};
 use wayland_client::{ConnectError, Connection};
 use xdg_desktop_portal_skarn::media::api::MediaEvent;
 use xdg_desktop_portal_skarn::media::{self, Ended, api};
-use xdg_desktop_portal_skarn::{Exit, cli, dbus, debug, env_flag, logging, paths, screencast, session_env};
+use xdg_desktop_portal_skarn::shortcuts::store;
+use xdg_desktop_portal_skarn::{Exit, cli, dbus, debug, dismissals, env_flag, logging, paths, session_env};
 
 /// How long the exit waits for the media thread to let go of its streams and objects.
 const MEDIA_PATIENCE: Duration = Duration::from_secs(1);
@@ -143,7 +144,8 @@ fn serve(connection: Connection, via: &str, options: cli::ServeOptions) -> Exit 
         runtime_dir: paths::runtime_dir(),
         environment,
         restart_stale_frontend: !env_flag(session_env::NO_RESTART_ENV),
-        dismissal_cooldown: screencast::start::DISMISSAL_COOLDOWN,
+        dismissal_cooldown: dismissals::DISMISSAL_COOLDOWN,
+        shortcuts_store: store::default_file(),
     };
     let exit = runtime.block_on(async move {
         let stop = match terminated() {

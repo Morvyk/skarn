@@ -12,7 +12,9 @@
 //! description and kept in the store, and a grab taken back by a configuration reload
 //! (`ShortcutsChanged`); ConfigureShortcuts swapping two triggers (released before registered,
 //! C6) and telling every session; an answer later than a second; and an edit of the store by
-//! hand. Last, ignored by default since it needs the installed xdg-desktop-portal, the example
+//! hand. Then the D-Bus side against the fake media thread, with a store of the test's own: an
+//! application that asks again right after its user dismissed the dialog is not asked for a
+//! while. Last, ignored by default since it needs the installed xdg-desktop-portal, the example
 //! client through the real frontend, routed by the data files of `data/`.
 //!
 //! Nothing reaches the desktop's session bus, compositor or configuration.
@@ -28,7 +30,7 @@ use std::sync::mpsc::Receiver;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use common::skarn::{DialogAnswer, GrabState, NOT_A_GPU, Setup};
+use common::skarn::{self, DialogAnswer, GrabState, NOT_A_GPU, Setup};
 use common::*;
 use futures_util::StreamExt;
 use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::Capability;
@@ -36,10 +38,10 @@ use skarn_protocols::portal::v1::server::skarn_shortcuts_dialog_v1::CancelReason
 use tokio::sync::oneshot;
 use wayland_client::Connection as WaylandConnection;
 use xdg_desktop_portal_skarn::dbus::options::Results;
-use xdg_desktop_portal_skarn::dbus::{BUS_NAME, PORTAL_PATH, request, session};
+use xdg_desktop_portal_skarn::dbus::{self, BUS_NAME, PORTAL_PATH, request, session};
 use xdg_desktop_portal_skarn::media::api::{
-    self, Assignment, DialogMode, MediaCommand, MediaEvent, MediaEvents, MediaHandle, Registration, RejectReason,
-    ShortcutKey, ShortcutRow, ShortcutsDialogOutcome, ShortcutsDialogRequest,
+    self, Assignment, Capabilities, DialogMode, MediaCommand, MediaEvent, MediaEvents, MediaHandle, Registration,
+    RejectReason, ShortcutKey, ShortcutRow, ShortcutsDialogOutcome, ShortcutsDialogRequest,
 };
 use xdg_desktop_portal_skarn::media::{Ended, Media};
 use xdg_desktop_portal_skarn::shortcuts::INTERFACE;
@@ -793,8 +795,9 @@ async fn assignments_survive_a_restart() {
     terminate(&mut child).await;
 }
 
-/// The dialog decides: dismissed is 1, unavailable 2, and both bind and store nothing; closing
-/// the request or the session while the dialog is up closes the dialog and answers 1.
+/// The dialog decides: unavailable is 2, dismissed 1, and both bind and store nothing; closing
+/// the request or the session while the dialog is up closes the dialog and answers 1. Asked
+/// again right after the dismissal, the portal answers 1 without a dialog.
 #[tokio::test]
 async fn each_way_the_dialog_ends_is_a_response() {
     let bus = PrivateBus::start();
@@ -804,32 +807,37 @@ async fn each_way_the_dialog_ends_is_a_response() {
     serving(&client).await;
     create_session(&client, SESSION).await;
 
-    skarn.with(|skarn, _| skarn.dialog_answer = DialogAnswer::Cancel(CancelReason::Dismissed));
-    assert_eq!(bind(&client, SESSION, &ASKED).await, (1, Results::new()));
     skarn.with(|skarn, _| skarn.dialog_answer = DialogAnswer::Unavailable);
     assert_eq!(bind(&client, SESSION, &ASKED).await, (2, Results::new()));
-    assert!(!dirs.shortcuts_file().exists(), "nothing stored");
-    assert_eq!(listed(&list(&client, SESSION).await), [], "nothing bound");
 
     skarn.with(|skarn, _| skarn.dialog_answer = DialogAnswer::Wait);
     let (handle, task) = bind_task(&client, SESSION, &ASKED);
-    until("the dialog", || skarn.count("dialog show") == 3).await;
+    until("the dialog", || skarn.count("dialog show") == 2).await;
     close(&client, handle.as_str(), request::INTERFACE).await.unwrap();
+    assert_eq!(within("BindShortcuts", task).await.unwrap(), (1, Results::new()));
+    until("the dialog's end", || {
+        skarn.count("skarn_shortcuts_dialog_v1.destroy") == 2
+    })
+    .await;
+
+    let (_handle, task) = bind_task(&client, SESSION, &ASKED);
+    until("the dialog", || skarn.count("dialog show") == 3).await;
+    close(&client, SESSION, session::INTERFACE).await.unwrap();
     assert_eq!(within("BindShortcuts", task).await.unwrap(), (1, Results::new()));
     until("the dialog's end", || {
         skarn.count("skarn_shortcuts_dialog_v1.destroy") == 3
     })
     .await;
-
-    let (_handle, task) = bind_task(&client, SESSION, &ASKED);
-    until("the dialog", || skarn.count("dialog show") == 4).await;
-    close(&client, SESSION, session::INTERFACE).await.unwrap();
-    assert_eq!(within("BindShortcuts", task).await.unwrap(), (1, Results::new()));
-    until("the dialog's end", || {
-        skarn.count("skarn_shortcuts_dialog_v1.destroy") == 4
-    })
-    .await;
     assert_eq!(skarn.query(|skarn, _| skarn.waiting_dialogs()), 0);
+
+    // Neither closing held the application back; the user's dismissal does.
+    create_session(&client, OTHER_SESSION).await;
+    skarn.with(|skarn, _| skarn.dialog_answer = DialogAnswer::Cancel(CancelReason::Dismissed));
+    assert_eq!(bind(&client, OTHER_SESSION, &ASKED).await, (1, Results::new()));
+    assert_eq!(bind(&client, OTHER_SESSION, &ASKED).await, (1, Results::new()));
+    assert_eq!(skarn.count("dialog show"), 4, "not asked again at once");
+    assert!(!dirs.shortcuts_file().exists(), "nothing stored");
+    assert_eq!(listed(&list(&client, OTHER_SESSION).await), [], "nothing bound");
     terminate(&mut child).await;
 }
 
@@ -1106,6 +1114,128 @@ async fn an_edit_by_hand_is_picked_up() {
         "never grabbed"
     );
     terminate(&mut child).await;
+}
+
+/*
+ * The D-Bus side against the fake media thread, with a store of the test's own
+ */
+
+/// The D-Bus side with Skarn's shortcuts, its store in `dirs`, holding a dialog back for
+/// `cooldown` after a dismissal.
+async fn shortcuts_portal(bus: &PrivateBus, dirs: &Dirs, cooldown: Duration) -> TestPortal {
+    let config = dbus::Config {
+        capabilities: Capabilities {
+            shortcuts: true,
+            ..Capabilities::default()
+        },
+        dismissal_cooldown: cooldown,
+        shortcuts_store: Some(dirs.shortcuts_file()),
+        ..config(None)
+    };
+    let mut portal = TestPortal::new(bus, config).await;
+    portal.start().await;
+    portal
+}
+
+/// CreateSession of application `app_id` at `session`.
+async fn create_session_of(client: &Connection, session: &str, app_id: &str) {
+    let body = (handle(), path(session), app_id, empty());
+    let reply: Reply = call(client, PORTAL_PATH, INTERFACE, "CreateSession", &body)
+        .await
+        .unwrap();
+    assert_eq!(reply.0, 0);
+}
+
+/// The shortcuts dialog the D-Bus side asked the fake media thread for next.
+async fn dialog_asked(media: &mut FakeMedia) -> (ShortcutsDialogRequest, oneshot::Sender<ShortcutsDialogOutcome>) {
+    match media.command().await {
+        MediaCommand::ShortcutsDialog { req, reply, .. } => (req, reply),
+        command => panic!("expected a shortcuts dialog, got {command:?}"),
+    }
+}
+
+/// Answers the grab the D-Bus side asks for next as Skarn registers it.
+async fn grab_registered(media: &mut FakeMedia) {
+    match media.command().await {
+        MediaCommand::RegisterShortcut { trigger, reply, .. } => {
+            let (trigger, trigger_description) = skarn::canonical(&trigger).unwrap();
+            reply
+                .send(Registration::Registered {
+                    trigger,
+                    trigger_description,
+                })
+                .unwrap();
+        }
+        command => panic!("expected a grab, got {command:?}"),
+    }
+}
+
+/// The shortcuts dialog is system-modal like the picker, so an application that asks again
+/// right after its user dismissed the dialog is not asked for a while: its BindShortcuts of new
+/// shortcuts answer 1 without a dialog, its ConfigureShortcuts show none, and another
+/// application is asked. After the cooldown the dialog comes back, and an answer through it
+/// forgets the dismissals; a dismissed ConfigureShortcuts holds the application back as well.
+#[tokio::test]
+async fn an_application_is_not_asked_again_right_after_a_dismissal() {
+    let bus = PrivateBus::start();
+    let client = bus.connect().await;
+    let dirs = Dirs::new();
+    let cooldown = Duration::from_secs(1);
+    let mut portal = shortcuts_portal(&bus, &dirs, cooldown).await;
+    let session = |name: &str| format!("/org/freedesktop/portal/desktop/session/1_42/{name}");
+    let after = |instant: Instant| tokio::time::sleep_until(tokio::time::Instant::from_std(instant));
+
+    // Dismissed, then asked for again at once: nobody is asked.
+    create_session(&client, &session("b1")).await;
+    let (_handle, task) = bind_task(&client, &session("b1"), &ASKED[..1]);
+    let (req, reply) = dialog_asked(&mut portal.media).await;
+    assert_eq!((req.app_id.as_str(), req.mode), (APP, DialogMode::Bind));
+    reply.send(ShortcutsDialogOutcome::Cancelled).unwrap();
+    assert_eq!(within("BindShortcuts", task).await.unwrap(), (1, Results::new()));
+    let dismissed = Instant::now();
+    create_session(&client, &session("b2")).await;
+    assert_eq!(bind(&client, &session("b2"), &ASKED[..1]).await, (1, Results::new()));
+    assert!(portal.media.try_command().is_none(), "no dialog");
+
+    // Another application is asked.
+    let other = session("o1");
+    create_session_of(&client, &other, "org.example.Other").await;
+    let (_handle, task) = bind_task(&client, &other, &ASKED[..1]);
+    let (req, reply) = dialog_asked(&mut portal.media).await;
+    assert_eq!(req.app_id, "org.example.Other");
+    reply.send(ShortcutsDialogOutcome::Cancelled).unwrap();
+    assert_eq!(within("BindShortcuts", task).await.unwrap(), (1, Results::new()));
+
+    // The cooldown over, the dialog comes back; the user allows the shortcut.
+    after(dismissed + cooldown).await;
+    let (_handle, task) = bind_task(&client, &session("b2"), &ASKED[..1]);
+    let (_req, reply) = dialog_asked(&mut portal.media).await;
+    let allowed = Assignment {
+        id: "record".into(),
+        trigger: "Super+Shift+r".into(),
+        trigger_description: "Super+Shift+R".into(),
+    };
+    reply.send(ShortcutsDialogOutcome::Done(vec![allowed])).unwrap();
+    grab_registered(&mut portal.media).await;
+    let reply = within("BindShortcuts", task).await.unwrap();
+    assert_eq!(listed(&reply), [shortcut("record", "Start recording", "Super+Shift+R")]);
+
+    // The answer forgot the dismissal: ConfigureShortcuts asks at once. Dismissed, it holds back
+    // the next ConfigureShortcuts, and a BindShortcuts of a new shortcut.
+    configure(&client, &session("b2")).await;
+    let (req, reply) = dialog_asked(&mut portal.media).await;
+    assert_eq!(req.mode, DialogMode::Configure);
+    reply.send(ShortcutsDialogOutcome::Cancelled).unwrap();
+    // The answer is taken on a task of its own.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    configure(&client, &session("b2")).await;
+    create_session(&client, &session("b3")).await;
+    assert_eq!(bind(&client, &session("b3"), &ASKED[1..2]).await, (1, Results::new()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(portal.media.try_command().is_none(), "no dialog");
+    // What is known binds without a dialog, whatever the cooldown.
+    let reply = bind(&client, &session("b3"), &ASKED[..1]).await;
+    assert_eq!(listed(&reply), [shortcut("record", "Start recording", "Super+Shift+R")]);
 }
 
 /*
