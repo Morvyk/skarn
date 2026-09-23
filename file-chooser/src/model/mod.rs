@@ -218,6 +218,19 @@ pub enum Prompt {
     },
 }
 
+impl Prompt {
+    /// The answer Enter gives, the prompt's default button. Replace for the one file of a Save
+    /// dialog (D48): the user pressed Save once already, on a name they chose. Keep both when
+    /// several files are at stake: their names came from the application, and replacing is
+    /// the guess that loses data if it is wrong.
+    pub fn default_answer(&self) -> PromptAnswer {
+        match self {
+            Prompt::Overwrite { .. } => PromptAnswer::Replace,
+            Prompt::SaveFilesConflict { .. } => PromptAnswer::KeepBoth,
+        }
+    }
+}
+
 /// The buttons of a [`Prompt`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptAnswer {
@@ -709,12 +722,13 @@ impl Model {
         if code == KeyCode::Escape {
             return self.escape();
         }
-        if matches!(self.overlay, Overlay::Prompt(_)) {
-            // The prompt holds the keyboard. Enter takes its default, Replace (D48): the user
-            // pressed Save once already. An input still holding the focus submits instead
+        if let Overlay::Prompt(prompt) = &self.overlay {
+            // The prompt holds the keyboard. Enter takes its default button (see
+            // `Prompt::default_answer`). An input still holding the focus submits instead
             // (`name_submitted`), so the Enter that raised the prompt does not answer it too.
             return if code == KeyCode::Enter && !captured {
-                self.prompt_answer(PromptAnswer::Replace)
+                let answer = prompt.default_answer();
+                self.prompt_answer(answer)
             } else {
                 Vec::new()
             };
@@ -962,8 +976,9 @@ impl Model {
         if self.finished || self.mode != Mode::Save {
             return Vec::new();
         }
-        if self.prompt().is_some() {
-            return self.prompt_answer(PromptAnswer::Replace);
+        if let Some(prompt) = self.prompt() {
+            let answer = prompt.default_answer();
+            return self.prompt_answer(answer);
         }
         match self.highlighted(Field::Name) {
             Some(index) => self.pick(index),
@@ -1148,7 +1163,7 @@ impl Model {
         self.rescan(Pending::select(name.into()))
     }
 
-    /// A button of the prompt, or Enter (Replace) or Esc (Cancel) while it is up.
+    /// A button of the prompt, or Enter (its default) or Esc (Cancel) while it is up.
     pub fn prompt_answer(&mut self, answer: PromptAnswer) -> Vec<Effect> {
         if self.finished {
             return Vec::new();

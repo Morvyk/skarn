@@ -559,6 +559,32 @@ fn session_6_save_files_keeps_both() {
     assert_eq!(s.response().results.writable, None);
 }
 
+/// Enter on the SaveFiles prompt keeps both: with several files at stake, the default is the
+/// answer that loses nothing. The single file of a Save dialog is replaced (session 4).
+#[test]
+fn enter_on_the_save_files_prompt_keeps_both() {
+    let fs = FakeFs::new();
+    fs.file("/home/u/docs/a.txt");
+    let options = Options {
+        current_folder: folder(DOCS),
+        files: Some(vec![
+            FsPath::Utf8("a.txt".into()),
+            FsPath::Utf8("b.txt".into()),
+        ]),
+        ..Options::default()
+    };
+    let mut s = Session::start(request(RequestKind::SaveFiles, options), &fs);
+    s.scan();
+    s.accept();
+    let prompt = s.model.prompt().expect("the conflict prompt");
+    assert_eq!(prompt.default_answer(), PromptAnswer::KeepBoth);
+    s.press(KeyCode::Enter);
+    assert_eq!(
+        s.uris(),
+        uris(&["/home/u/docs/a (1).txt", "/home/u/docs/b.txt"])
+    );
+}
+
 /// Replace keeps the names as given; without conflicts nothing is asked.
 #[test]
 fn save_files_replace_keeps_the_names() {
