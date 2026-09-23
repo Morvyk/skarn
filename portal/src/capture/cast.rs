@@ -26,7 +26,9 @@
 //! would not draw another before the source changes. The damage of frames the consumer never got
 //! goes with the next one it gets. New buffers (a consumer that came after another one, or chose
 //! a format again) get no frame of an idle source either, save the first of a session: the cast
-//! then restarts the capture.
+//! then restarts the capture. So it does when a consumer runs the stream again and no frame was
+//! kept: that consumer may be a new one, which PipeWire linked to the format and buffers the last
+//! one had, without new ones, because it came before the node was paused; it has no frame.
 //!
 //! In the Metadata cursor mode the frames come without the pointer, and the cast follows it
 //! through a cursor session instead (`cursor.rs`): every buffer it queues says where the pointer
@@ -435,11 +437,19 @@ impl Cast {
     fn change(&mut self, change: Change, cx: &mut CastCx) -> Result<(), Ending> {
         match change {
             Change::State(State::Streaming) => {
+                let resumed = !self.streaming;
                 self.streaming = true;
                 self.pointer_starved = false;
+                // The consumer that runs the stream now may be a new one, which PipeWire linked
+                // to the format and buffers the last one had, without a word, when it came
+                // before the node was paused: it knows nothing of the pointer, and has no frame.
+                if let Some(cursor) = self.cursor.as_mut().filter(|_| resumed) {
+                    cursor.pointer.tell_again();
+                }
                 // The newest frame kept meanwhile goes to the consumer at once, with the damage
                 // of everything it missed: Skarn holds the next one until the source changes
-                // again. The capture gets the other buffers back.
+                // again.
+                let mut sent = false;
                 if let Some(parked) = self.parked.take() {
                     let kept = self
                         .buffers
@@ -447,9 +457,21 @@ impl Cast {
                         .is_some_and(|buffer| buffer.place == Place::Parked);
                     // One the stream does not take goes to the capture with the others.
                     if kept {
-                        self.queue(parked.buffer, parked.size, parked.meta, cx.now);
+                        sent = self.queue(parked.buffer, parked.size, parked.meta, cx.now);
                     }
                 }
+                // None was kept: the source stayed idle, and Skarn would draw no frame before it
+                // changes. A new session of the capture draws one at once, and whole, which a
+                // new consumer needs and one that only paused takes as the source is now.
+                if resumed && !sent && std::mem::take(&mut self.captured) {
+                    tracing::debug!(cast = self.id, "the stream runs again: restarting the capture");
+                    self.missed = Damage::Full;
+                    // The pointer waits for that frame, which tells the consumer everything.
+                    self.queued_at = None;
+                    self.framed_at = None;
+                    cx.capture.restart(self.capture, cx.now);
+                }
+                // The capture gets the other buffers back.
                 let parked: Vec<BufferId> = self
                     .buffers
                     .iter()

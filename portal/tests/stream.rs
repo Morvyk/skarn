@@ -5,11 +5,11 @@
 //! modifiers, with the header, damage and transform metadata; a resized source renegotiates;
 //! failed dma-bufs fall back to memfds; the source's end, StopCasts and the daemon's end take
 //! the cast down. A consumer that comes after another gets a frame of an idle source at once,
-//! one that pauses gets what changed meanwhile when it resumes, and one slower than the frame
-//! interval still gets the last image of a burst of changes. In the Metadata cursor mode a
-//! consumer that asks for the pointer gets it beside the frames, and alone when only the
-//! pointer moved. Then `debug stream` as a user runs it, on an output, a window and the
-//! workspace, with the pointer beside the frames too.
+//! one that pauses gets what changed meanwhile when it resumes (the source as it is when nothing
+//! changed), and one slower than the frame interval still gets the last image of a burst of
+//! changes. In the Metadata cursor mode a consumer that asks for the pointer gets it beside the
+//! frames, and alone when only the pointer moved. Then `debug stream` as a user runs it, on an
+//! output, a window and the workspace, with the pointer beside the frames too.
 //!
 //! Nothing reaches the desktop's compositor, PipeWire or GPU: the fake serves one end of a
 //! socket pair, the daemon's socket lives in a temporary directory, and dma-bufs are the
@@ -963,6 +963,38 @@ fn what_changed_while_paused_arrives_on_resume() {
     let frame = consumer.frame();
     assert_eq!((frame.seq, &frame.damage[..]), (3, &[(20, 10, 4, 4)][..]));
     assert_eq!(frame.pixels, image(&run.skarn, "DP-1"));
+}
+
+/// A consumer that runs the stream again while the source stayed idle gets a frame at once,
+/// whole, and with the pointer's image in the Metadata cursor mode: the stream cannot tell it
+/// from a new consumer that PipeWire linked to the format and buffers the last one had, which
+/// happens when it comes before the node was paused, and which has neither. The capture starts
+/// a new session, whose first frame Skarn draws at once.
+#[test]
+fn a_consumer_that_runs_the_stream_again_gets_a_frame_at_once() {
+    let Some(run) = Run::start(cursor_setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Metadata)
+        .unwrap();
+    let consumer = pointer_consumer(&run.pipewire, infos[0].node_id);
+    assert_eq!(consumer.frame().pixels, pattern((64, 32)));
+    run.skarn.with(|skarn, _| skarn.point("DP-1", Some((10, 5))));
+    assert!(pointer_alone(&consumer, 0).bitmap.is_some());
+    consumer.set_active(false);
+    consumer.state("Paused");
+    // Time for the portal's stream to pause too.
+    std::thread::sleep(Duration::from_millis(300));
+
+    consumer.set_active(true);
+    let frame = consumer.frame();
+    assert_eq!((frame.seq, &frame.damage[..]), (1, &[(0, 0, 64, 32)][..]));
+    assert_eq!(frame.pixels, pattern((64, 32)));
+    let pointer = frame.pointer.unwrap();
+    assert_eq!(pointer.position, (10, 5));
+    assert!(pointer.bitmap.is_some(), "the image again");
+    assert_eq!(run.skarn.count("create_session DP-1"), 2, "a new session");
 }
 
 /// A consumer that takes longer over a frame than the stream's frame interval (OBS waiting for
