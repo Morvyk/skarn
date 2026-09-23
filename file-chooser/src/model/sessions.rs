@@ -540,6 +540,10 @@ fn session_5_a_name_with_a_folder_saves_there() {
     let completion = s.model.completion().unwrap();
     assert_eq!(completion.field, Field::Name);
     assert_eq!(completion.candidates[0].text, "notes.txt");
+    // Esc closes the popup, and the name gets the keyboard back.
+    assert_eq!(s.press(KeyCode::Escape), [Effect::Focus(Field::Name)]);
+    assert!(s.model.completion().is_none());
+    assert_eq!(s.model.name(), "sub/n");
 
     let effects = s.model.name_edited("sub/new.txt".into());
     // The folder was listed already.
@@ -691,7 +695,9 @@ fn session_7_escape_closes_the_innermost_first() {
     assert!(s.model.location_edited("/ho".into()).is_empty());
     assert_eq!(texts(&s), ["home/"]);
 
-    assert!(s.press(KeyCode::Escape).is_empty());
+    // The input let go of the keyboard at Esc, and gets it back: the next Enter is its own,
+    // not the list's.
+    assert_eq!(s.press(KeyCode::Escape), [Effect::Focus(Field::Location)]);
     assert!(s.model.completion().is_none());
     assert_eq!(s.model.location(), Some("/ho"));
     assert!(s.press(KeyCode::Escape).is_empty());

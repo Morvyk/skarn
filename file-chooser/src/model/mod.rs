@@ -1316,7 +1316,12 @@ impl Model {
     fn escape(&mut self) -> Vec<Effect> {
         match self.overlay {
             Overlay::Prompt(_) => return self.prompt_answer(PromptAnswer::Cancel),
-            _ if self.completion().is_some() => self.completion = None,
+            // The input let go of the keyboard at Esc, as iced's text input does, and gets it
+            // back: the user goes on typing, and the next Enter is the input's, not the list's.
+            _ if self.completion().is_some() => {
+                let field = self.completion.take().map(|completion| completion.field);
+                return field.into_iter().map(Effect::Focus).collect();
+            }
             Overlay::NewFolder(_) => self.overlay = Overlay::None,
             Overlay::Location(_) => self.close_location(),
             Overlay::None => return self.cancel(),
