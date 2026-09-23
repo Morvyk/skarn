@@ -52,23 +52,23 @@ const STRIP_BACKDROP: Color32F = Color32F::new(0.0, 0.0, 0.0, 0.6);
 /// that the rest of a render does not touch, next to the output's surface and renderer.
 pub(crate) struct OverlayContext<'a> {
     /// The compositor's dialogs.
-    // Read by the dialogs, which do not exist yet.
-    #[allow(dead_code)]
     pub ui: &'a mut Ui,
     /// Capture thumbnails, for the dialogs' live previews and the debug strip.
     pub capture: &'a CaptureState,
     /// Fonts, text, icons and glyphs.
-    // Read by the dialogs, which do not exist yet.
-    #[allow(dead_code)]
     pub decorations: &'a mut Decorations,
 }
 
 /// The overlay elements for `output`, front to back, drawn at `scale` for the colour state
 /// `output_color`; locations are physical pixels relative to the output's top-left corner.
+///
+/// The order stays the same from frame to frame (the damage tracker redraws every element whose
+/// place in the list changes): the debug strip, then the dialog's card on its host output, then
+/// the scrim that dims every output while a dialog is up.
 pub(crate) fn overlay_elements(
     ctx: &mut OverlayContext<'_>,
     output: &Output,
-    _renderer: &mut VulkanRenderer,
+    renderer: &mut VulkanRenderer,
     scale: Scale<f64>,
     output_color: &OutputColorState,
 ) -> Vec<SkarnRenderElement> {
@@ -76,6 +76,14 @@ pub(crate) fn overlay_elements(
     if debug_thumbnails() {
         elements.extend(thumbnail_strip(ctx.capture, output, scale, output_color));
     }
+    elements.extend(ctx.ui.output_elements(
+        output,
+        renderer,
+        ctx.decorations,
+        Some(ctx.capture),
+        scale,
+        output_color,
+    ));
     elements
 }
 

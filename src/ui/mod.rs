@@ -13,11 +13,1463 @@
 //! frame to frame, so an idle dialog costs nothing to redraw. Every string they show is in
 //! [`strings`]. `skarn --ui-preview` ([`preview`]) renders sample dialogs offscreen, checks them
 //! and writes them to PNGs, without KMS.
+//!
+//! # Modal dialogs
+//!
+//! Every dialog is system-modal. While one is up the keyboard and the pointer are its alone
+//! ([`grab`]), no client has the keyboard focus, and a scrim dims every output behind it; the
+//! dialog's card is drawn over the scrim on one output, its host. Only switching virtual
+//! terminals and the `exit` binding still work ([`crate::input`]), so a dialog can never trap
+//! the user, and Esc always cancels it.
+//!
+//! [`Ui`] is the modal manager. A dialog is asked for with [`Skarn::ui_open`], by the protocol
+//! object that gets its answer (its [`ModalOwner`]) and the window it was asked from, if any.
+//! One dialog shows at a time; the others wait in the order they came, [`MAX_MODALS`] in all,
+//! and the next is refused. A dialog goes on the output that shows most of the window it was
+//! asked from, else of the window the user was working in, else under the pointer, and moves
+//! when that output goes away. What a dialog shows and what it does with input is the
+//! [`Dialog`]'s business: the manager lays it out, paints it, and turns keys and clicks into
+//! navigation between its widgets and activations of them.
+//!
+//! From the first dialog shown to the last closed, the seat is held (a session): the keyboard
+//! focus of that moment, and any focus change asked for while the dialogs are up, is applied
+//! when the session ends, so the user is back where they were, or where a window that appeared
+//! meanwhile asked to be.
+//!
+//! # Deferred work
+//!
+//! Smithay calls grab callbacks with the seat's internal lock held, and a call on the keyboard
+//! or the pointer from there would deadlock. The grabs therefore only change the [`Ui`], which
+//! records what that leaves to do (answers to send, the next dialog to show, the end of the
+//! session, repaints, the pointer's shape) for [`Skarn::ui_apply`]. It runs right after each
+//! input event ([`crate::input`]) and, for grab callbacks reached from anywhere else, from a
+//! ping source, which the event loop dispatches as soon as it polls again. Nothing waits for an
+//! idle callback: calloop runs one inserted while idle callbacks are dispatched only after the
+//! next event.
+//!
+//! # Time
+//!
+//! While dialogs are up, a tick every [`TICK`] brings the visible one up to date with the
+//! compositor (outputs, windows, titles), moves it off an output that went away and lets it act
+//! on time (such as ignoring clicks in the first moments after it appeared). Navigation keys
+//! repeat at the keyboard's rate, as they would in a client. Everything that depends on the
+//! time takes it as an argument (the monotonic clock, as a [`Duration`]), so the tests run on a
+//! made-up clock.
 
+pub mod grab;
 pub mod kit;
 pub mod preview;
 pub mod strings;
 
-/// The compositor-drawn UI. It shows nothing yet.
-#[derive(Debug, Default)]
-pub struct Ui {}
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt,
+    time::Duration,
+};
+
+use skarn_protocols::portal::v1::server::skarn_screencast_picker_v1::CancelReason;
+use smithay::{
+    backend::{
+        input::ButtonState,
+        renderer::{
+            element::{solid::SolidColorRenderElement, Id, Kind},
+            utils::CommitCounter,
+            Color32F,
+        },
+    },
+    desktop::{find_popup_root_surface, PopupManager, Window},
+    input::{
+        keyboard::{Keycode, Keysym, KeysymHandle, ModifiersState},
+        pointer::{CursorIcon, Focus, MotionEvent},
+    },
+    output::{Output, WeakOutput},
+    reexports::{
+        calloop::{
+            ping::{make_ping, Ping},
+            timer::{TimeoutAction, Timer},
+        },
+        wayland_server::backend::ObjectId,
+    },
+    utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, SERIAL_COUNTER},
+};
+use tracing::{debug, warn};
+
+use self::{
+    grab::{UiKeyboardGrab, UiPointerGrab},
+    kit::{
+        centred,
+        nav::{self, Direction, NavKey},
+        paint::{Painter, ThumbImage, ThumbSource},
+        Frame, Theme, ThumbKey, WidgetId, WidgetState,
+    },
+};
+use crate::{
+    backend::render_elements::{ColorManaged, SkarnRenderElement},
+    capture::CaptureState,
+    color::{ImageDescription, OutputColorState},
+    decor::Decorations,
+    render::VulkanRenderer,
+    state::{KeyboardFocusTarget, Skarn},
+};
+
+/// The most dialogs there are at once, the visible one and those waiting; the next one asked
+/// for is refused (`unavailable`), so no application can pile dialogs up without end.
+pub const MAX_MODALS: usize = 8;
+
+/// How often the visible dialog is brought up to date while dialogs are up.
+pub const TICK: Duration = Duration::from_millis(250);
+
+/// Two clicks on one widget closer together than this are a double click.
+pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// The Linux input code of the left mouse button, the one that operates dialogs.
+const BTN_LEFT: u32 = 0x110;
+
+// ---- what dialogs answer --------------------------------------------------------------------
+
+/// Who asked for a dialog: the protocol object that gets its answer.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ModalOwner {
+    /// A `skarn_screencast_picker_v1`.
+    Picker(ObjectId),
+}
+
+impl ModalOwner {
+    /// The answer that cancels this owner's dialog for `reason`.
+    pub fn cancelled(&self, reason: Cancel) -> Outcome {
+        match self {
+            ModalOwner::Picker(_) => Outcome::Picker(PickerOutcome::Cancel(match reason {
+                Cancel::Dismissed => CancelReason::Dismissed,
+                Cancel::ParentClosed => CancelReason::ParentClosed,
+                Cancel::Unavailable => CancelReason::Unavailable,
+            })),
+        }
+    }
+}
+
+/// A source the screencast picker offers, by the name the portal knows it by.
+// Made by the screencast picker, which does not exist yet.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SourceKey {
+    /// An output, by connector name.
+    Output(String),
+    /// A toplevel, by its `ext_foreign_toplevel_handle_v1` identifier.
+    Toplevel(String),
+    /// Every output at once ("All monitors").
+    Workspace,
+}
+
+/// The screencast picker's answer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PickerOutcome {
+    /// Share `sources`, in the order they were chosen; a window with its logical size at the
+    /// time. The switches as the user left them.
+    // Made by the screencast picker, which does not exist yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Share {
+        sources: Vec<(SourceKey, Option<Size<i32, Logical>>)>,
+        cursor_visible: bool,
+        remember: bool,
+    },
+    /// Nothing is shared.
+    Cancel(CancelReason),
+}
+
+/// A dialog's answer to its owner.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    Picker(PickerOutcome),
+}
+
+/// Why a dialog ends without an answer of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cancel {
+    /// The user cancelled it (Esc, the Cancel button).
+    Dismissed,
+    /// The window it was asked from closed.
+    // Sent by the screencast picker, which does not exist yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    ParentClosed,
+    /// Skarn cannot show it: no output, or too many dialogs.
+    Unavailable,
+}
+
+// ---- dialogs --------------------------------------------------------------------------------
+
+/// How a widget was activated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activation {
+    /// Clicked; `double` for the second click on it within [`DOUBLE_CLICK`] of the first.
+    Click { double: bool },
+    /// Enter (or the keypad's) with the keyboard focus on it.
+    Enter,
+    /// Space with the keyboard focus on it.
+    Space,
+}
+
+/// What a dialog made of some input.
+#[derive(Debug)]
+pub enum Reaction {
+    /// Nothing: a key the manager handles itself, or input without an effect.
+    Ignored,
+    /// The dialog's model changed: it is laid out and drawn again.
+    // The dialogs that change and answer do not exist yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Changed,
+    /// The dialog is done: `outcome` goes to its owner, and it closes.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Answer(Outcome),
+}
+
+/// A key pressed while dialogs are up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UiKey {
+    pub keycode: Keycode,
+    /// The keysym with the modifiers applied (`E` with Shift, `ISO_Left_Tab` for Shift+Tab).
+    pub modified: Keysym,
+    /// The layout-independent level-0 keysym (`e`), the one key bindings match on.
+    pub raw_latin: Option<Keysym>,
+    pub mods: ModifiersState,
+}
+
+impl UiKey {
+    /// The key `keycode`, as `handle` reads it, pressed with `mods` held.
+    pub fn new(keycode: Keycode, mods: &ModifiersState, handle: &KeysymHandle<'_>) -> UiKey {
+        UiKey {
+            keycode,
+            modified: handle.modified_sym(),
+            raw_latin: handle.raw_latin_sym_or_raw_current_sym(),
+            mods: *mods,
+        }
+    }
+}
+
+/// A dialog the modal manager shows: the screencast picker, the global shortcuts dialog.
+///
+/// The manager keeps the dialog's [`WidgetState`] and its laid-out [`Frame`], which it lays out
+/// again only when the dialog, the state, the host output or the theme changed; it handles
+/// navigation (Tab, the arrows, Home, End, Page Up and Down), Esc (the dialog is cancelled as
+/// [`Cancel::Dismissed`]), Enter and Space on the focused widget and clicks, and hands the
+/// dialog what they activate.
+pub trait Dialog {
+    /// Lays the dialog out for a host output of logical size `host` (see [`kit`]): a pure
+    /// function of the dialog's model, `state` and `theme`.
+    fn layout(&self, theme: &Theme, state: &WidgetState, host: Size<i32, Logical>) -> Frame;
+
+    /// The dialog becomes the visible one, at `now`; it may choose the widget that has the
+    /// keyboard focus first.
+    fn shown(&mut self, _state: &mut WidgetState, _now: Duration) {}
+
+    /// A key press, before the manager's own keys: a dialog that takes keys as they are (a
+    /// shortcut being assigned) answers anything but [`Reaction::Ignored`] to keep one.
+    fn key(&mut self, _key: &UiKey, _state: &mut WidgetState, _now: Duration) -> Reaction {
+        Reaction::Ignored
+    }
+
+    /// Widget `id` was activated, `how`, at `now`.
+    fn activate(&mut self, id: WidgetId, how: Activation, now: Duration) -> Reaction;
+
+    /// Brings the model up to date with the compositor (outputs, windows, titles); called by
+    /// the tick. Returns whether it changed.
+    fn refresh(&mut self, _skarn: &Skarn) -> bool {
+        false
+    }
+
+    /// Lets time pass up to `now`; called by the tick. Returns whether the model changed.
+    fn tick(&mut self, _now: Duration) -> bool {
+        false
+    }
+
+    /// The live picture of the thumbnail slot `key`, from the thumbnails of `capture` (absent
+    /// in the offscreen preview, whose dialogs bring stand-ins).
+    fn thumbnail<'a>(&'a self, _key: ThumbKey, _capture: Option<&'a CaptureState>) -> Option<ThumbImage<'a>> {
+        None
+    }
+}
+
+/// A dialog to show (see [`Skarn::ui_open`]).
+pub struct Modal(Box<dyn Dialog>);
+
+impl Modal {
+    pub fn new(dialog: impl Dialog + 'static) -> Modal {
+        Modal(Box::new(dialog))
+    }
+}
+
+impl fmt::Debug for Modal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Modal")
+    }
+}
+
+/// The keyboard's repeat settings, which the dialogs' navigation keys follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RepeatInfo {
+    /// How long a key is held before it repeats.
+    pub delay: Duration,
+    /// The time between repeats; `None` when keys do not repeat.
+    pub interval: Option<Duration>,
+}
+
+impl RepeatInfo {
+    /// From `[general] repeat_delay` (milliseconds) and `repeat_rate` (repeats a second, 0 for
+    /// none), as the keyboard uses them.
+    pub fn new(delay_ms: i32, rate: i32) -> RepeatInfo {
+        RepeatInfo {
+            delay: Duration::from_millis(delay_ms.max(0) as u64),
+            interval: (rate > 0).then(|| Duration::from_secs(1) / rate as u32),
+        }
+    }
+}
+
+/// The keyboard focus a session of dialogs took away, and the last one asked for while the
+/// dialogs were up.
+#[derive(Clone, Debug)]
+pub struct FocusRestore<T> {
+    previous: Option<T>,
+    requested: Option<T>,
+}
+
+impl<T> Default for FocusRestore<T> {
+    fn default() -> Self {
+        FocusRestore {
+            previous: None,
+            requested: None,
+        }
+    }
+}
+
+impl<T: IsAlive + Clone> FocusRestore<T> {
+    /// A session that took the focus away from `previous`.
+    pub fn new(previous: Option<T>) -> Self {
+        FocusRestore {
+            previous,
+            requested: None,
+        }
+    }
+
+    /// The focus was asked to go to `focus` (a window that mapped, a launcher, the window under
+    /// one that closed). The last request wins; asking for no focus leaves it to the previous.
+    pub fn request(&mut self, focus: Option<T>) {
+        self.requested = focus;
+    }
+
+    /// Where the focus goes when the dialogs close: the last target asked for, if it still
+    /// exists, else the one it was taken from, if that still exists. `None` when neither does
+    /// (the topmost window gets it then).
+    pub fn target(&self) -> Option<T> {
+        self.requested
+            .iter()
+            .chain(&self.previous)
+            .find(|target| target.alive())
+            .cloned()
+    }
+}
+
+// ---- the manager ----------------------------------------------------------------------------
+
+/// What the `Ui` leaves for [`Skarn::ui_apply`], which has the whole compositor to do it with
+/// (see the module documentation).
+#[derive(Debug)]
+enum UiCommand {
+    /// Send `outcome` to the owner of a dialog that closed.
+    Answer(ModalOwner, Outcome),
+    /// The visible dialog closed: show the next one, or end the session.
+    Next,
+    /// The visible dialog changed: draw its output again.
+    RepaintHost,
+    /// The scrim came, went or moved: draw every output again.
+    RepaintAll,
+    /// The pointer's shape over the dialogs.
+    Cursor(CursorIcon),
+    /// A navigation key went down: repeat it after `after`, while repeat `serial` lasts.
+    Repeat { serial: u64, after: Duration },
+    /// Something else took the keyboard or the pointer from the dialogs: take them back.
+    Regrab,
+}
+
+/// A dialog and who asked for it.
+pub(crate) struct Entry {
+    dialog: Box<dyn Dialog>,
+    owner: ModalOwner,
+    /// The window it was asked from.
+    parent: Option<Window>,
+}
+
+/// What a frame was laid out for.
+#[derive(Clone, Debug, PartialEq)]
+struct LayoutKey {
+    state: WidgetState,
+    host: Size<i32, Logical>,
+    scale: f64,
+    theme: Theme,
+}
+
+/// A laid-out frame and what it was laid out for.
+struct Layout {
+    frame: Frame,
+    key: LayoutKey,
+}
+
+/// The visible dialog.
+struct ActiveModal {
+    entry: Entry,
+    /// The output its card is on.
+    host: WeakOutput,
+    state: WidgetState,
+    /// The frame as last laid out.
+    layout: Option<Layout>,
+    /// The dialog's model changed since.
+    dirty: bool,
+    painter: Painter,
+    /// The pointer's position and the host output's area in the global space, while the
+    /// pointer is on the host output.
+    pointer: Option<(Point<f64, Logical>, Rectangle<i32, Logical>)>,
+    /// The last click: on which widget and when.
+    last_click: Option<(WidgetId, Duration)>,
+}
+
+impl ActiveModal {
+    /// Lays the dialog out again if anything it is laid out from changed; false when there is
+    /// nothing to lay it out for (its output is gone).
+    fn ensure_layout(&mut self, theme: &Theme) -> bool {
+        let Some((host, scale)) = self.host.upgrade().as_ref().and_then(output_logical) else {
+            return false;
+        };
+        let key = LayoutKey {
+            state: self.state.clone(),
+            host,
+            scale,
+            theme: theme.clone(),
+        };
+        let current = !self.dirty && self.layout.as_ref().is_some_and(|layout| layout.key == key);
+        if !current {
+            let frame = self.entry.dialog.layout(theme, &self.state, host);
+            self.layout = Some(Layout { frame, key });
+            self.dirty = false;
+        }
+        true
+    }
+
+    /// Where the pointer is on the card (card-local); `None` off the host output.
+    fn card_point(&self) -> Option<Point<f64, Logical>> {
+        let (location, area) = self.pointer?;
+        let layout = self.layout.as_ref()?;
+        if !area.to_f64().contains(location) {
+            return None;
+        }
+        let origin = card_origin(layout.key.host, layout.frame.size);
+        Some(location - area.loc.to_f64() - origin.to_f64())
+    }
+
+    /// The card's render elements, front to back, for its host output drawn at `scale`.
+    fn paint(
+        &mut self,
+        theme: &Theme,
+        renderer: &mut VulkanRenderer,
+        deco: &mut Decorations,
+        capture: Option<&CaptureState>,
+        scale: Scale<f64>,
+        output_color: &OutputColorState,
+    ) -> Vec<SkarnRenderElement> {
+        if !self.ensure_layout(theme) {
+            return Vec::new();
+        }
+        let Some(layout) = &self.layout else {
+            return Vec::new();
+        };
+        let origin = card_origin(layout.key.host, layout.frame.size);
+        let pictures = DialogPictures {
+            dialog: &*self.entry.dialog,
+            capture,
+        };
+        self.painter
+            .elements(&layout.frame, origin, scale, renderer, deco, &pictures, output_color)
+    }
+}
+
+/// The live pictures of a dialog's thumbnail slots.
+struct DialogPictures<'a> {
+    dialog: &'a dyn Dialog,
+    capture: Option<&'a CaptureState>,
+}
+
+impl ThumbSource for DialogPictures<'_> {
+    fn thumbnail(&self, key: ThumbKey) -> Option<ThumbImage<'_>> {
+        self.dialog.thumbnail(key, self.capture)
+    }
+}
+
+/// A navigation key held down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Repeat {
+    /// Tells this repeat's timer from those of earlier ones.
+    serial: u64,
+    keycode: Keycode,
+    key: NavKey,
+    /// When it repeats next.
+    next: Duration,
+    interval: Duration,
+}
+
+/// What dims one output behind the dialogs: one element over the whole output, which keeps its
+/// identity while the session lasts, so it is drawn when it appears and when it goes and never
+/// in between.
+#[derive(Debug)]
+struct Scrim {
+    id: Id,
+    commit: CommitCounter,
+    size: Size<i32, Physical>,
+    color: Color32F,
+}
+
+impl Scrim {
+    fn new() -> Scrim {
+        Scrim {
+            id: Id::new(),
+            commit: CommitCounter::default(),
+            size: Size::default(),
+            color: Color32F::TRANSPARENT,
+        }
+    }
+
+    /// The scrim over an output of `size` pixels, in `color` (premultiplied).
+    fn element(&mut self, size: Size<i32, Physical>, color: Color32F) -> SolidColorRenderElement {
+        if size != self.size || color != self.color {
+            self.size = size;
+            self.color = color;
+            self.commit.increment();
+        }
+        SolidColorRenderElement::new(
+            self.id.clone(),
+            Rectangle::from_size(size),
+            self.commit,
+            color,
+            Kind::Unspecified,
+        )
+    }
+}
+
+/// The modal manager (see the module documentation).
+#[derive(Default)]
+pub struct Ui {
+    /// The visible dialog.
+    active: Option<ActiveModal>,
+    /// The dialogs waiting, oldest first.
+    queue: VecDeque<Entry>,
+    /// The serial of the session running, if one is.
+    session: Option<u64>,
+    /// The last session's serial.
+    sessions: u64,
+    /// Where the keyboard focus goes when the session ends.
+    restore: FocusRestore<KeyboardFocusTarget>,
+    /// The theme the dialogs are laid out and drawn with.
+    theme: Option<Theme>,
+    /// The scrim of each output, by output name.
+    scrims: HashMap<String, Scrim>,
+    /// The pointer's shape last asked for.
+    cursor: Option<CursorIcon>,
+    /// The navigation key being repeated.
+    repeat: Option<Repeat>,
+    /// The last repeat's serial.
+    repeats: u64,
+    /// What is left for [`Skarn::ui_apply`].
+    commands: Vec<UiCommand>,
+    /// Runs [`Skarn::ui_apply`] after a grab callback (made when the first dialog is asked for).
+    wake: Option<Ping>,
+    /// A grab callback is running: [`Skarn::ui_apply`] must not be (a debug check).
+    in_grab: bool,
+}
+
+impl fmt::Debug for Ui {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ui")
+            .field("active", &self.active.as_ref().map(|active| &active.entry.owner))
+            .field("queued", &self.queue.len())
+            .field("session", &self.session)
+            .field("commands", &self.commands)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Ui {
+    /// Whether dialogs hold the seat: from the moment the first one is shown until the last
+    /// one closed. Key bindings other than VT switching and `exit` do not run
+    /// ([`crate::input`]), and interactive moves and resizes do not start ([`crate::shell`]).
+    pub fn is_modal(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// The output the visible dialog is on.
+    pub fn host(&self) -> Option<Output> {
+        self.active.as_ref()?.host.upgrade()
+    }
+
+    /// The dialogs there are, the visible one first, then those waiting in order: who asked for
+    /// each and the window it was asked from.
+    // Read by the screencast picker's owner, which does not exist yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn modals(&self) -> impl Iterator<Item = (&ModalOwner, Option<&Window>)> {
+        self.active
+            .iter()
+            .map(|active| &active.entry)
+            .chain(&self.queue)
+            .map(|entry| (&entry.owner, entry.parent.as_ref()))
+    }
+
+    /// The owner's protocol object is gone (the application closed its request, or the portal
+    /// went away): its dialog closes, or leaves the queue, without an answer.
+    // Called by the portal protocol, whose dialogs do not exist yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn remove_owner(&mut self, owner: ModalOwner) {
+        if self.active.as_ref().is_some_and(|active| active.entry.owner == owner) {
+            self.finish(None);
+        }
+        self.queue.retain(|entry| entry.owner != owner);
+        self.wake();
+    }
+
+    /// Cancels the owner's dialog, visible or waiting, for `reason`: the owner is answered and
+    /// the dialog closes.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn cancel(&mut self, owner: ModalOwner, reason: Cancel) {
+        if self.active.as_ref().is_some_and(|active| active.entry.owner == owner) {
+            self.finish(Some(owner.cancelled(reason)));
+        } else if let Some(index) = self.queue.iter().position(|entry| entry.owner == owner) {
+            self.queue.remove(index);
+            self.commands
+                .push(UiCommand::Answer(owner.clone(), owner.cancelled(reason)));
+        }
+        self.wake();
+    }
+
+    /// Cancels every dialog for `reason`.
+    pub(crate) fn cancel_all(&mut self, reason: Cancel) {
+        if let Some(outcome) = self.active.as_ref().map(|active| active.entry.owner.cancelled(reason)) {
+            self.finish(Some(outcome));
+        }
+        for entry in self.queue.drain(..) {
+            let outcome = entry.owner.cancelled(reason);
+            self.commands.push(UiCommand::Answer(entry.owner, outcome));
+        }
+    }
+
+    /// Queues `modal` for `owner`, asked from `parent`. False when it is refused because there
+    /// are [`MAX_MODALS`] dialogs already: the owner is answered `unavailable`.
+    pub(crate) fn enqueue(&mut self, modal: Modal, owner: ModalOwner, parent: Option<Window>) -> bool {
+        let count = self.queue.len() + usize::from(self.active.is_some());
+        if count >= MAX_MODALS {
+            warn!(?owner, "{MAX_MODALS} dialogs are up or waiting already; refused");
+            self.refuse(owner, Cancel::Unavailable);
+            return false;
+        }
+        debug!(?owner, waiting = self.queue.len(), "dialog asked for");
+        self.queue.push_back(Entry {
+            dialog: modal.0,
+            owner,
+            parent,
+        });
+        true
+    }
+
+    /// Answers `owner` that its dialog cannot be shown, for `reason`.
+    pub(crate) fn refuse(&mut self, owner: ModalOwner, reason: Cancel) {
+        let outcome = owner.cancelled(reason);
+        self.commands.push(UiCommand::Answer(owner, outcome));
+    }
+
+    /// The dialog to show next, oldest first.
+    pub(crate) fn next_entry(&mut self) -> Option<Entry> {
+        self.queue.pop_front()
+    }
+
+    /// Starts a session that took the keyboard focus from `previous`. Returns its serial.
+    pub(crate) fn begin(&mut self, previous: Option<KeyboardFocusTarget>) -> u64 {
+        self.sessions += 1;
+        self.session = Some(self.sessions);
+        self.restore = FocusRestore::new(previous);
+        self.cursor = None;
+        self.sessions
+    }
+
+    /// Shows `entry` on `host`, laid out with `theme`, at `now`.
+    pub(crate) fn show(&mut self, mut entry: Entry, host: &Output, theme: Theme, now: Duration) {
+        let mut state = WidgetState::default();
+        entry.dialog.shown(&mut state, now);
+        debug!(owner = ?entry.owner, output = host.name(), "dialog shown");
+        self.active = Some(ActiveModal {
+            entry,
+            host: host.downgrade(),
+            state,
+            layout: None,
+            dirty: false,
+            painter: Painter::new(),
+            pointer: None,
+            last_click: None,
+        });
+        self.theme = Some(theme);
+        self.commands.push(UiCommand::RepaintAll);
+    }
+
+    /// Ends the session: the scrims go. Returns where the keyboard focus goes.
+    pub(crate) fn end(&mut self) -> Option<KeyboardFocusTarget> {
+        self.session = None;
+        self.active = None;
+        self.repeat = None;
+        self.cursor = None;
+        self.scrims.clear();
+        self.commands.push(UiCommand::RepaintAll);
+        std::mem::take(&mut self.restore).target()
+    }
+
+    /// Moves the visible dialog to `host` (its output went away).
+    pub(crate) fn move_to(&mut self, host: &Output) {
+        if let Some(active) = &mut self.active {
+            debug!(owner = ?active.entry.owner, output = host.name(), "dialog moved to another output");
+            active.host = host.downgrade();
+            active.layout = None;
+            active.pointer = None;
+            self.commands.push(UiCommand::RepaintAll);
+        }
+    }
+
+    /// Forgets the scrims of outputs other than `outputs` (by name).
+    pub(crate) fn prune_scrims(&mut self, outputs: &[String]) {
+        self.scrims.retain(|name, _| outputs.contains(name));
+    }
+
+    /// The visible dialog's model changed ([`Dialog::refresh`]).
+    pub(crate) fn model_changed(&mut self) {
+        self.react(Reaction::Changed);
+    }
+
+    /// Lets the visible dialog act on the time, `now` ([`Dialog::tick`]).
+    pub(crate) fn tick(&mut self, now: Duration) {
+        if self.active.as_mut().is_some_and(|active| active.entry.dialog.tick(now)) {
+            self.react(Reaction::Changed);
+        }
+    }
+
+    /// The visible dialog is done: `outcome` goes to its owner (none when the owner is gone),
+    /// and the next dialog is shown.
+    fn finish(&mut self, outcome: Option<Outcome>) {
+        let Some(active) = self.active.take() else {
+            return;
+        };
+        match outcome {
+            Some(outcome) => {
+                debug!(owner = ?active.entry.owner, ?outcome, "dialog answered");
+                self.commands.push(UiCommand::Answer(active.entry.owner, outcome));
+            }
+            None => debug!(owner = ?active.entry.owner, "dialog closed without an answer"),
+        }
+        self.repeat = None;
+        self.commands.push(UiCommand::Next);
+    }
+
+    /// Acts on what the visible dialog made of some input.
+    fn react(&mut self, reaction: Reaction) {
+        match reaction {
+            Reaction::Ignored => {}
+            Reaction::Changed => {
+                if let Some(active) = &mut self.active {
+                    active.dirty = true;
+                }
+                self.commands.push(UiCommand::RepaintHost);
+            }
+            Reaction::Answer(outcome) => self.finish(Some(outcome)),
+        }
+    }
+
+    // ---- input ------------------------------------------------------------------------------
+
+    /// A key went down at `now`; navigation keys repeat as `repeat` says.
+    pub(crate) fn key(&mut self, key: &UiKey, now: Duration, repeat: RepeatInfo) {
+        // Another key ends the repeat of the last.
+        self.repeat = None;
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        // The dialog first: one that takes keys as they are gets them all.
+        let before = active.state.clone();
+        let reaction = active.entry.dialog.key(key, &mut active.state, now);
+        if active.state != before {
+            self.commands.push(UiCommand::RepaintHost);
+        }
+        if !matches!(reaction, Reaction::Ignored) {
+            self.react(reaction);
+            return;
+        }
+        if key.modified == Keysym::Escape {
+            let outcome = active.entry.owner.cancelled(Cancel::Dismissed);
+            self.finish(Some(outcome));
+            return;
+        }
+        // Chords are not navigation.
+        if key.mods.ctrl || key.mods.alt || key.mods.logo {
+            return;
+        }
+        if let Some(nav) = nav_key(key) {
+            self.navigate(nav);
+            if let Some(interval) = repeat.interval {
+                self.repeats += 1;
+                self.repeat = Some(Repeat {
+                    serial: self.repeats,
+                    keycode: key.keycode,
+                    key: nav,
+                    next: now + repeat.delay,
+                    interval,
+                });
+                self.commands.push(UiCommand::Repeat {
+                    serial: self.repeats,
+                    after: repeat.delay,
+                });
+            }
+            return;
+        }
+        let how = match key.modified {
+            Keysym::Return | Keysym::KP_Enter => Activation::Enter,
+            Keysym::space => Activation::Space,
+            _ => return,
+        };
+        self.activate_focused(how, now);
+    }
+
+    /// A key went up.
+    pub(crate) fn key_released(&mut self, keycode: Keycode) {
+        if self.repeat.is_some_and(|repeat| repeat.keycode == keycode) {
+            self.repeat = None;
+        }
+    }
+
+    /// Repeat `serial`'s timer fired at `now`: the key repeats if it is due. Returns how long
+    /// until it is due next, `None` when it has ended.
+    pub(crate) fn repeat(&mut self, serial: u64, now: Duration) -> Option<Duration> {
+        let repeat = self.repeat.filter(|repeat| repeat.serial == serial)?;
+        if now < repeat.next {
+            return Some(repeat.next - now);
+        }
+        self.navigate(repeat.key);
+        self.repeat = Some(Repeat {
+            next: now + repeat.interval,
+            ..repeat
+        });
+        Some(repeat.interval)
+    }
+
+    /// Moves the keyboard focus as `nav` says.
+    fn navigate(&mut self, nav: NavKey) {
+        let (Some(active), Some(theme)) = (&mut self.active, &self.theme) else {
+            return;
+        };
+        if !active.ensure_layout(theme) {
+            return;
+        }
+        let Some(layout) = &active.layout else {
+            return;
+        };
+        if nav::navigate(&layout.frame, &mut active.state, nav) {
+            self.commands.push(UiCommand::RepaintHost);
+        }
+    }
+
+    /// Activates the widget with the keyboard focus, `how`.
+    fn activate_focused(&mut self, how: Activation, now: Duration) {
+        let (Some(active), Some(theme)) = (&mut self.active, &self.theme) else {
+            return;
+        };
+        if !active.ensure_layout(theme) {
+            return;
+        }
+        // Only a widget that can still be focused (a button may have been disabled since).
+        let focused = active.state.focused.filter(|id| {
+            active
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.frame.stop_of(*id).is_some())
+        });
+        let Some(id) = focused else {
+            return;
+        };
+        let reaction = active.entry.dialog.activate(id, how, now);
+        self.react(reaction);
+    }
+
+    /// The pointer moved to `location` (global); `host_area` is the host output's area in the
+    /// global space.
+    pub(crate) fn pointer_motion(&mut self, location: Point<f64, Logical>, host_area: Option<Rectangle<i32, Logical>>) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        active.pointer = host_area.map(|area| (location, area));
+        self.hover();
+    }
+
+    /// Updates what the pointer hovers, after it or the dialog under it moved.
+    fn hover(&mut self) {
+        let (Some(active), Some(theme)) = (&mut self.active, &self.theme) else {
+            return;
+        };
+        if !active.ensure_layout(theme) {
+            return;
+        }
+        let point = active.card_point();
+        let Some(layout) = &active.layout else {
+            return;
+        };
+        let before = active.state.hover;
+        let cursor = nav::pointer_motion(&layout.frame, &mut active.state, point);
+        if active.state.hover != before {
+            self.commands.push(UiCommand::RepaintHost);
+        }
+        if self.cursor != Some(cursor) {
+            self.cursor = Some(cursor);
+            self.commands.push(UiCommand::Cursor(cursor));
+        }
+    }
+
+    /// A pointer button went down or up at `now`. The left one operates the dialog; a click
+    /// anywhere but on its widgets does nothing.
+    pub(crate) fn pointer_button(&mut self, button: u32, state: ButtonState, now: Duration) {
+        if button != BTN_LEFT {
+            return;
+        }
+        let (Some(active), Some(theme)) = (&mut self.active, &self.theme) else {
+            return;
+        };
+        if !active.ensure_layout(theme) {
+            return;
+        }
+        let point = active.card_point();
+        let Some(layout) = &active.layout else {
+            return;
+        };
+        let before = active.state.clone();
+        let clicked = match (state, point) {
+            (ButtonState::Pressed, Some(point)) => {
+                nav::press(&layout.frame, &mut active.state, point);
+                None
+            }
+            (ButtonState::Released, Some(point)) => nav::release(&layout.frame, &mut active.state, point),
+            (ButtonState::Released, None) => {
+                active.state.pressed = None;
+                None
+            }
+            (ButtonState::Pressed, None) => None,
+        };
+        if active.state != before {
+            self.commands.push(UiCommand::RepaintHost);
+        }
+        let Some(id) = clicked else {
+            return;
+        };
+        let double = active
+            .last_click
+            .is_some_and(|(last, at)| last == id && now.saturating_sub(at) < DOUBLE_CLICK);
+        // A third click starts over.
+        active.last_click = (!double).then_some((id, now));
+        let reaction = active.entry.dialog.activate(id, Activation::Click { double }, now);
+        self.react(reaction);
+    }
+
+    /// The wheel or a touchpad scrolled `delta` logical pixels (positive: down): the scroll view
+    /// under the pointer scrolls.
+    pub(crate) fn pointer_axis(&mut self, delta: f64) {
+        let (Some(active), Some(theme)) = (&mut self.active, &self.theme) else {
+            return;
+        };
+        if !active.ensure_layout(theme) {
+            return;
+        }
+        let (Some(point), Some(layout)) = (active.card_point(), &active.layout) else {
+            return;
+        };
+        if nav::scroll(&layout.frame, &mut active.state, point, delta) {
+            self.commands.push(UiCommand::RepaintHost);
+            // The content moved under the pointer.
+            self.hover();
+        }
+    }
+
+    /// The keyboard focus was asked to go to `focus` while the dialogs hold the keyboard: it
+    /// goes there when they close.
+    pub(crate) fn focus_requested(&mut self, focus: Option<KeyboardFocusTarget>) {
+        if self.is_modal() {
+            self.restore.request(focus);
+        }
+    }
+
+    /// One of the grabs ended. Unless the session ended it, something else took its place.
+    pub(crate) fn grab_ended(&mut self) {
+        if self.is_modal() {
+            self.commands.push(UiCommand::Regrab);
+        }
+    }
+
+    // ---- deferred work ----------------------------------------------------------------------
+
+    /// Whether [`Skarn::ui_apply`] has something to do.
+    pub(crate) fn has_commands(&self) -> bool {
+        !self.commands.is_empty()
+    }
+
+    fn take_commands(&mut self) -> Vec<UiCommand> {
+        std::mem::take(&mut self.commands)
+    }
+
+    /// Has [`Skarn::ui_apply`] run once the event loop polls again, if there is something to do.
+    fn wake(&self) {
+        if let (false, Some(ping)) = (self.commands.is_empty(), &self.wake) {
+            ping.ping();
+        }
+    }
+
+    // ---- drawing ----------------------------------------------------------------------------
+
+    /// The dialogs' render elements on `output`, front to back: the visible dialog's card on its
+    /// host, and the scrim on every output while dialogs are up. Drawn at `scale` for the colour
+    /// state `output_color`; the pictures come from `capture` (none in the offscreen preview).
+    pub(crate) fn output_elements(
+        &mut self,
+        output: &Output,
+        renderer: &mut VulkanRenderer,
+        deco: &mut Decorations,
+        capture: Option<&CaptureState>,
+        scale: Scale<f64>,
+        output_color: &OutputColorState,
+    ) -> Vec<SkarnRenderElement> {
+        if !self.is_modal() {
+            return Vec::new();
+        }
+        // A config reload restyles the dialogs.
+        let generation = deco.generation();
+        let theme = match self.theme.take() {
+            Some(theme) if theme.generation == generation => theme,
+            _ => Theme::new(deco.config(), generation),
+        };
+        let mut elements = Vec::new();
+        if let Some(active) = self.active.as_mut().filter(|active| active.host == *output) {
+            elements = active.paint(&theme, renderer, deco, capture, scale, output_color);
+        }
+        if let Some(mode) = output.current_mode() {
+            let size = output.current_transform().transform_size(mode.size);
+            let scrim = self.scrims.entry(output.name()).or_insert_with(Scrim::new);
+            let element = scrim.element(size, theme.scrim.to_color32f());
+            elements.push(SkarnRenderElement::Solid(ColorManaged::new(
+                element,
+                ImageDescription::SDR_SRGB,
+                output_color,
+            )));
+        }
+        self.theme = Some(theme);
+        elements
+    }
+
+    /// The visible dialog's widget state (for the preview's checks).
+    pub(crate) fn widget_state(&self) -> Option<&WidgetState> {
+        self.active.as_ref().map(|active| &active.state)
+    }
+}
+
+/// The navigation a key asks for: Tab and Shift+Tab, the arrows, Home and End, Page Up and
+/// Page Down, the keypad's too.
+fn nav_key(key: &UiKey) -> Option<NavKey> {
+    Some(match key.modified {
+        Keysym::Tab if key.mods.shift => NavKey::Previous,
+        Keysym::Tab => NavKey::Next,
+        Keysym::ISO_Left_Tab => NavKey::Previous,
+        Keysym::Up | Keysym::KP_Up => NavKey::Arrow(Direction::Up),
+        Keysym::Down | Keysym::KP_Down => NavKey::Arrow(Direction::Down),
+        Keysym::Left | Keysym::KP_Left => NavKey::Arrow(Direction::Left),
+        Keysym::Right | Keysym::KP_Right => NavKey::Arrow(Direction::Right),
+        Keysym::Home | Keysym::KP_Home => NavKey::First,
+        Keysym::End | Keysym::KP_End => NavKey::Last,
+        Keysym::Page_Up | Keysym::KP_Page_Up => NavKey::PageUp,
+        Keysym::Page_Down | Keysym::KP_Page_Down => NavKey::PageDown,
+        _ => return None,
+    })
+}
+
+/// Where a card of size `card` goes on a host output of logical size `host`: centred on the
+/// whole output (not the part panels leave free, so a panel coming or going does not move it),
+/// output-local.
+pub fn card_origin(host: Size<i32, Logical>, card: Size<i32, Logical>) -> Point<i32, Logical> {
+    centred(Rectangle::from_size(host), card).loc
+}
+
+/// The size of `output` in logical pixels, as the space lays it out, and its scale; `None`
+/// without a mode.
+pub fn output_logical(output: &Output) -> Option<(Size<i32, Logical>, f64)> {
+    let mode = output.current_mode()?;
+    let scale = output.current_scale().fractional_scale();
+    let size = output
+        .current_transform()
+        .transform_size(mode.size)
+        .to_f64()
+        .to_logical(scale)
+        .to_i32_ceil();
+    Some((size, scale))
+}
+
+/// Which of `outputs` (their areas in the global space) a dialog goes on: the one that shows
+/// most of `parent`, the window it was asked from; else the one that shows most of `focused`,
+/// where the user was working; else the one under `pointer`; else the first. The first of
+/// outputs that show as much. `None` without outputs.
+fn choose_host(
+    outputs: &[Rectangle<i32, Logical>],
+    parent: Option<Rectangle<i32, Logical>>,
+    focused: Option<Rectangle<i32, Logical>>,
+    pointer: Point<f64, Logical>,
+) -> Option<usize> {
+    let most = |area: Rectangle<i32, Logical>| {
+        outputs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, output)| {
+                let shown = output.intersection(area)?;
+                Some((index, i64::from(shown.size.w) * i64::from(shown.size.h)))
+            })
+            .filter(|(_, shown)| *shown > 0)
+            .fold(None, |best: Option<(usize, i64)>, (index, shown)| match best {
+                Some((_, most)) if most >= shown => best,
+                _ => Some((index, shown)),
+            })
+            .map(|(index, _)| index)
+    };
+    parent
+        .and_then(most)
+        .or_else(|| focused.and_then(most))
+        .or_else(|| outputs.iter().position(|output| output.to_f64().contains(pointer)))
+        .or_else(|| (!outputs.is_empty()).then_some(0))
+}
+
+// ---- the compositor's side ------------------------------------------------------------------
+
+impl Skarn {
+    /// Shows `modal` for `owner`, asked from the window `parent`: now, or after the dialogs
+    /// before it. The owner is answered through [`Skarn::ui_answer`] exactly once, unless it
+    /// goes away first ([`Ui::remove_owner`]); at once with `unavailable` when there is no
+    /// output or there are [`MAX_MODALS`] dialogs already.
+    // Called by the portal protocol for the screencast picker, which does not exist yet.
+    #[allow(dead_code)]
+    pub fn ui_open(&mut self, modal: Modal, owner: ModalOwner, parent: Option<Window>) {
+        self.ui_ensure_wake();
+        if self.space.outputs().next().is_none() {
+            debug!(?owner, "no output to show a dialog on; refused");
+            self.ui.refuse(owner, Cancel::Unavailable);
+        } else if self.ui.enqueue(modal, owner, parent) && !self.ui.is_modal() {
+            self.ui_show_next();
+        }
+        self.ui_apply();
+    }
+
+    /// Does what the UI left to do (see the module documentation): sends answers, shows the
+    /// next dialog or ends the session, repaints, sets the pointer's shape, arms key repeat and
+    /// takes the seat back. Never called from a grab callback.
+    pub fn ui_apply(&mut self) {
+        debug_assert!(!self.ui.in_grab, "ui_apply runs inside a grab callback");
+        let (mut repaint_host, mut repaint_all) = (false, false);
+        loop {
+            let commands = self.ui.take_commands();
+            if commands.is_empty() {
+                break;
+            }
+            for command in commands {
+                match command {
+                    UiCommand::Answer(owner, outcome) => self.ui_answer(owner, outcome),
+                    UiCommand::Next => self.ui_show_next(),
+                    UiCommand::RepaintHost => repaint_host = true,
+                    UiCommand::RepaintAll => repaint_all = true,
+                    UiCommand::Cursor(icon) => self.ui_set_cursor(icon),
+                    UiCommand::Repeat { serial, after } => self.ui_arm_repeat(serial, after),
+                    UiCommand::Regrab => self.ui_regrab(),
+                }
+            }
+        }
+        if repaint_all {
+            self.schedule_repaint_all();
+        } else if let Some(host) = self.ui.host().filter(|_| repaint_host) {
+            self.schedule_repaint_output(&host);
+        }
+    }
+
+    /// Sends `outcome` to `owner`, whose dialog closed. Nothing asks for dialogs yet, so
+    /// nothing is sent; the screencast picker's answer will go through
+    /// [`crate::portal::protocol`] from here.
+    fn ui_answer(&mut self, owner: ModalOwner, outcome: Outcome) {
+        debug!(?owner, ?outcome, "dialog answer");
+    }
+
+    /// A key went down while dialogs are up (the keyboard filter hands it over, see
+    /// [`crate::input`]).
+    pub(crate) fn ui_key(&mut self, key: UiKey) {
+        let now = self.clock.now().into();
+        let general = &self.config.general;
+        let repeat = RepeatInfo::new(general.repeat_delay, general.repeat_rate);
+        self.ui.key(&key, now, repeat);
+        self.ui_apply();
+    }
+
+    /// A key went up whose press went to the dialogs.
+    pub(crate) fn ui_key_released(&mut self, keycode: Keycode) {
+        self.ui.key_released(keycode);
+    }
+
+    /// Shows the next waiting dialog, starting a session if none runs; ends the session when
+    /// none is left. A dialog that has no output to go on is answered `unavailable`.
+    fn ui_show_next(&mut self) {
+        while let Some(entry) = self.ui.next_entry() {
+            let Some(host) = self.ui_host(entry.parent.as_ref()) else {
+                debug!(owner = ?entry.owner, "no output to show a dialog on; refused");
+                self.ui.refuse(entry.owner, Cancel::Unavailable);
+                continue;
+            };
+            if !self.ui.is_modal() {
+                self.ui_start_session();
+            }
+            let theme = Theme::new(self.decorations.config(), self.decorations.generation());
+            self.ui.show(entry, &host, theme, self.clock.now().into());
+            // What the pointer is over, and its shape, from the start.
+            let area = self.space.output_geometry(&host);
+            self.ui.pointer_motion(self.pointer.current_location(), area);
+            return;
+        }
+        if self.ui.is_modal() {
+            self.ui_end_session();
+        }
+    }
+
+    /// The output a dialog asked from `parent` goes on (see [`choose_host`]).
+    fn ui_host(&self, parent: Option<&Window>) -> Option<Output> {
+        let outputs: Vec<(Output, Rectangle<i32, Logical>)> = self
+            .space
+            .outputs()
+            .filter_map(|output| Some((output.clone(), self.space.output_geometry(output)?)))
+            .collect();
+        let parent = parent.and_then(|window| self.space.element_bbox(window));
+        // During a session nothing has the focus: where the user was is where it goes back to.
+        let focus = if self.ui.is_modal() {
+            self.ui.restore.target()
+        } else {
+            self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus())
+        };
+        let focused = focus.and_then(|focus| self.ui_focus_area(&focus));
+        let areas: Vec<_> = outputs.iter().map(|(_, area)| *area).collect();
+        let host = choose_host(&areas, parent, focused, self.pointer.current_location())?;
+        Some(outputs[host].0.clone())
+    }
+
+    /// Where `focus` is in the global space: its window, or a layer surface's output.
+    fn ui_focus_area(&self, focus: &KeyboardFocusTarget) -> Option<Rectangle<i32, Logical>> {
+        match focus {
+            KeyboardFocusTarget::Window(window) => self.space.element_bbox(window),
+            KeyboardFocusTarget::Popup(popup) => self
+                .window_for_surface_tree(popup.wl_surface())
+                .and_then(|window| self.space.element_bbox(&window)),
+            KeyboardFocusTarget::Layer(layer) => self
+                .layer_for_surface(layer.wl_surface())
+                .and_then(|(output, _)| self.space.output_geometry(&output)),
+        }
+    }
+
+    /// The keyboard focus a session that starts with `focus` gives back when it ends. A menu
+    /// (a popup with the focus) is closed: the dialogs take over its grab, without which it
+    /// would stay open and deaf to clicks elsewhere. The focus then goes back to its window or
+    /// layer surface.
+    fn ui_focus_before(&self, focus: Option<KeyboardFocusTarget>) -> Option<KeyboardFocusTarget> {
+        let Some(KeyboardFocusTarget::Popup(popup)) = focus else {
+            return focus;
+        };
+        let root = find_popup_root_surface(&popup).ok()?;
+        let popups: Vec<_> = PopupManager::popups_for_surface(&root)
+            .map(|(popup, _)| popup)
+            .collect();
+        for popup in popups {
+            // Children of a popup dismissed before are dismissed already.
+            let _ = PopupManager::dismiss_popup(&root, &popup);
+        }
+        if let Some(window) = self.window_for_surface(&root) {
+            return Some(KeyboardFocusTarget::Window(window));
+        }
+        self.layer_for_surface(&root)
+            .map(|(_, layer)| KeyboardFocusTarget::Layer(layer))
+    }
+
+    /// Takes the seat for the dialogs: clears the keyboard focus (clients get `leave`, so no
+    /// key or modifier stays pressed in them) and grabs the keyboard and the pointer, which
+    /// ends an interactive move or resize, a drag and a menu's grab.
+    fn ui_start_session(&mut self) {
+        let keyboard = self.seat.get_keyboard();
+        let previous = keyboard.as_ref().and_then(|keyboard| keyboard.current_focus());
+        let previous = self.ui_focus_before(previous);
+        let session = self.ui.begin(previous);
+        let serial = SERIAL_COUNTER.next_serial();
+        if let Some(keyboard) = keyboard {
+            // A menu's grab first, which would keep the focus where it is.
+            keyboard.unset_grab(self);
+            keyboard.set_focus(self, None, serial);
+            keyboard.set_grab(self, UiKeyboardGrab::default(), serial);
+        }
+        let pointer = self.pointer.clone();
+        let grab = UiPointerGrab::new(pointer.current_location());
+        pointer.set_grab(self, grab, serial, Focus::Clear);
+        self.ui_arm_tick(session);
+        // Global shortcuts held down are to be released here, once applications can have them.
+        debug!("dialogs hold the keyboard and the pointer");
+    }
+
+    /// Gives the seat back: the keyboard focus goes where the session says, the pointer enters
+    /// whatever is under it now, the scrim goes.
+    fn ui_end_session(&mut self) {
+        let target = self.ui.end();
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = self.clock.now().as_millis();
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.unset_grab(self);
+            match target {
+                Some(target) => keyboard.set_focus(self, Some(target), serial),
+                None => self.refocus_topmost(serial),
+            }
+        }
+        let pointer = self.pointer.clone();
+        pointer.unset_grab(self, serial, time);
+        // Not necessarily what was under it when the dialogs appeared.
+        let location = pointer.current_location();
+        let under = self.surface_under(location);
+        let over_surface = under.is_some();
+        let motion = MotionEvent {
+            location,
+            serial: SERIAL_COUNTER.next_serial(),
+            time,
+        };
+        pointer.motion(self, under, &motion);
+        pointer.frame(self);
+        self.ui_cursor = None;
+        self.update_decoration_hover(location, over_surface);
+        self.refresh_cursor_status();
+        debug!("dialogs gave the keyboard and the pointer back");
+    }
+
+    /// Takes the keyboard or the pointer back from whatever grab replaced the dialogs' (a
+    /// client that guessed the serial of a grab, for instance).
+    fn ui_regrab(&mut self) {
+        if !self.ui.is_modal() {
+            return;
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            if !keyboard
+                .with_grab(|_, grab| grab.is::<UiKeyboardGrab>())
+                .unwrap_or(false)
+            {
+                warn!("another grab took the keyboard from the dialogs; taking it back");
+                keyboard.unset_grab(self);
+                keyboard.set_focus(self, None, serial);
+                keyboard.set_grab(self, UiKeyboardGrab::default(), serial);
+            }
+        }
+        let pointer = self.pointer.clone();
+        if !pointer.with_grab(|_, grab| grab.is::<UiPointerGrab>()).unwrap_or(false) {
+            warn!("another grab took the pointer from the dialogs; taking it back");
+            let grab = UiPointerGrab::new(pointer.current_location());
+            pointer.set_grab(self, grab, serial, Focus::Clear);
+        }
+    }
+
+    /// The pointer's shape over the dialogs, while they are up.
+    fn ui_set_cursor(&mut self, icon: CursorIcon) {
+        if self.ui.is_modal() && self.ui_cursor != Some(icon) {
+            self.ui_cursor = Some(icon);
+            self.refresh_cursor_status();
+        }
+    }
+
+    /// Makes [`Skarn::ui_apply`] run from a ping source when grab callbacks leave work for it.
+    fn ui_ensure_wake(&mut self) {
+        if self.ui.wake.is_some() {
+            return;
+        }
+        let (ping, source) = match make_ping() {
+            Ok(ping) => ping,
+            Err(err) => {
+                warn!("dialogs react to clicks only with the next input event: {err}");
+                return;
+            }
+        };
+        match self.handle.insert_source(source, |(), _, state| state.ui_apply()) {
+            Ok(_) => self.ui.wake = Some(ping),
+            Err(err) => warn!("dialogs react to clicks only with the next input event: {}", err.error),
+        }
+    }
+
+    /// Starts the tick of session `session`; it stops with the session.
+    fn ui_arm_tick(&mut self, session: u64) {
+        let timer = Timer::from_duration(TICK);
+        if let Err(err) = self
+            .handle
+            .insert_source(timer, move |_, _, state| state.ui_tick(session))
+        {
+            warn!("dialogs will not follow outputs and windows: {}", err.error);
+        }
+    }
+
+    /// The tick (see the module documentation).
+    fn ui_tick(&mut self, session: u64) -> TimeoutAction {
+        if self.ui.session != Some(session) {
+            return TimeoutAction::Drop;
+        }
+        // A dialog whose output went away moves to another one; with none left, every
+        // dialog is cancelled.
+        let lost = self
+            .ui
+            .active
+            .as_ref()
+            .filter(|active| {
+                !active
+                    .host
+                    .upgrade()
+                    .is_some_and(|host| self.space.outputs().any(|output| *output == host))
+            })
+            .map(|active| active.entry.parent.clone());
+        if let Some(parent) = lost {
+            match self.ui_host(parent.as_ref()) {
+                Some(host) => self.ui.move_to(&host),
+                None => self.ui.cancel_all(Cancel::Unavailable),
+            }
+        }
+        let outputs: Vec<String> = self.space.outputs().map(|output| output.name()).collect();
+        self.ui.prune_scrims(&outputs);
+        // The dialog reads the compositor while it is out of the `Ui`.
+        if let Some(mut active) = self.ui.active.take() {
+            let changed = active.entry.dialog.refresh(self);
+            self.ui.active = Some(active);
+            if changed {
+                self.ui.model_changed();
+            }
+        }
+        self.ui.tick(self.clock.now().into());
+        self.ui_apply();
+        TimeoutAction::ToDuration(TICK)
+    }
+
+    /// Repeats the navigation key of repeat `serial` after `after`, and on at the keyboard's
+    /// rate while it is held.
+    fn ui_arm_repeat(&mut self, serial: u64, after: Duration) {
+        let timer = Timer::from_duration(after);
+        let inserted = self.handle.insert_source(timer, move |_, _, state| {
+            let next = state.ui.repeat(serial, state.clock.now().into());
+            state.ui_apply();
+            match next {
+                Some(after) => TimeoutAction::ToDuration(after),
+                None => TimeoutAction::Drop,
+            }
+        });
+        if let Err(err) = inserted {
+            warn!("the dialogs' navigation keys do not repeat: {}", err.error);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
