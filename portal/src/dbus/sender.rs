@@ -72,6 +72,11 @@ impl SenderCheck {
         Ok(SenderCheck { owner: Some(rx) })
     }
 
+    /// Whether every caller is accepted (`--allow-any-sender`).
+    pub fn allows_any(&self) -> bool {
+        self.owner.is_none()
+    }
+
     /// Follows the frontend from now on, to hear when it goes away.
     pub fn watch_frontend(&self) -> FrontendWatch {
         let mut owner = self.owner.clone();

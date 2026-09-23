@@ -54,7 +54,8 @@ const NAME_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 /// How the D-Bus side is set up.
 #[derive(Clone, Debug, Default)]
 pub struct Config {
-    /// `--allow-any-sender`: skip the check that calls come from the frontend.
+    /// `--allow-any-sender`: skip the check that calls come from the frontend, and what relies
+    /// on a frontend: noticing that it went away, and that a session's application did.
     pub allow_any_sender: bool,
     /// What the compositor offers.
     pub capabilities: Capabilities,

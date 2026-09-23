@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::*;
+use futures_util::StreamExt;
 use tokio::sync::mpsc;
 use xdg_desktop_portal_skarn::Exit;
 use xdg_desktop_portal_skarn::dbus::options::{self, Options, Response, Results};
@@ -461,9 +462,12 @@ async fn only_the_frontend_may_call() {
     let (mut portal, mut requests) = portal_with_test_interface(&bus, config).await;
     portal.start().await;
     let denied = "org.freedesktop.DBus.Error.AccessDenied";
+    // The stranger is also the application whose sessions the frontend opens.
+    let first = session_of(&stranger, "s1");
+    let second = session_of(&stranger, "s2");
 
     // No frontend yet: nobody may call.
-    let err = create_session(&frontend, "/r/1", SESSION).await.unwrap_err();
+    let err = create_session(&frontend, "/r/1", &first).await.unwrap_err();
     assert_eq!(error_name(&err), denied);
 
     frontend
@@ -472,17 +476,17 @@ async fn only_the_frontend_may_call() {
         .unwrap();
     // The portal follows the owner through NameOwnerChanged.
     let deadline = Instant::now() + PATIENCE;
-    while let Err(err) = create_session(&frontend, "/r/1", SESSION).await {
+    while let Err(err) = create_session(&frontend, "/r/1", &first).await {
         assert_eq!(error_name(&err), denied);
         assert!(Instant::now() < deadline, "the frontend stayed refused");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(portal.core.sessions().contains(SESSION));
+    assert!(portal.core.sessions().contains(&first));
 
     // Others still may not: not the methods, not the frontend's sessions and requests.
-    let err = create_session(&stranger, "/r/2", OTHER_SESSION).await.unwrap_err();
+    let err = create_session(&stranger, "/r/2", &second).await.unwrap_err();
     assert_eq!(error_name(&err), denied);
-    let err = call_on(&stranger, SESSION, session::INTERFACE, "Close")
+    let err = call_on(&stranger, &first, session::INTERFACE, "Close")
         .await
         .unwrap_err();
     assert_eq!(error_name(&err), denied);
@@ -504,10 +508,10 @@ async fn only_the_frontend_may_call() {
         .await
         .unwrap_err();
     assert_eq!(error_name(&err), denied);
-    assert!(portal.core.sessions().contains(SESSION));
+    assert!(portal.core.sessions().contains(&first));
     assert!(!pending.is_finished());
     // Property reads are not checked.
-    assert_eq!(session_version(&stranger, SESSION).await.unwrap(), 1);
+    assert_eq!(session_version(&stranger, &first).await.unwrap(), 1);
 
     call_on(&frontend, HANDLE, request::INTERFACE, "Close").await.unwrap();
     assert_eq!(within("the reply", pending).await.unwrap().unwrap().0, 1);
@@ -515,8 +519,8 @@ async fn only_the_frontend_may_call() {
     // Once the frontend is gone, its unique name is refused too.
     frontend.release_name("org.freedesktop.portal.Desktop").await.unwrap();
     let deadline = Instant::now() + PATIENCE;
-    while create_session(&frontend, "/r/3", OTHER_SESSION).await.is_ok() {
-        portal.core.close_session(OTHER_SESSION, false).await;
+    while create_session(&frontend, "/r/3", &second).await.is_ok() {
+        portal.core.close_session(&second, false).await;
         assert!(Instant::now() < deadline, "the old frontend stayed allowed");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -588,6 +592,73 @@ async fn the_frontends_sessions_close_when_it_goes_away() {
     }
     assert!(portal.core.sessions().is_empty());
     no_closed(&mut signals).await;
+}
+
+/// The frontend closes a session as soon as its application leaves the bus, even while
+/// CreateSession is still running: that Close comes before the Session object exists, and finds
+/// nothing. So once the object is served, the portal asks whether the application the session
+/// path names is still there: it is not, so the session is closed again and CreateSession
+/// fails, rather than leaving the session open until the portal exits.
+#[tokio::test]
+async fn a_session_whose_application_left_during_create_session_is_closed() {
+    let bus = PrivateBus::start();
+    let frontend = bus.connect().await;
+    become_frontend(&frontend).await;
+    let config = dbus::Config {
+        allow_any_sender: false,
+        ..config(None)
+    };
+    let (mut portal, _requests) = portal_with_test_interface(&bus, config).await;
+    portal.start().await;
+    let app = bus.connect().await;
+    let app_name = app.unique_name().unwrap().to_owned();
+    let session = session_of(&app, "s1");
+    app.close().await.unwrap();
+    let bus_proxy = fdo::DBusProxy::new(&frontend).await.unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while bus_proxy.name_has_owner(app_name.as_ref().into()).await.unwrap() {
+        assert!(Instant::now() < deadline, "the application stayed on the bus");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // CreateSession and, right behind it, the Close the application's leaving caused.
+    let create = zbus::Message::method_call(PORTAL_PATH, "CreateSession")
+        .unwrap()
+        .destination(BUS_NAME)
+        .unwrap()
+        .interface(TEST_INTERFACE)
+        .unwrap()
+        .build(&(path(HANDLE), path(&session), "org.example.App"))
+        .unwrap();
+    let close = zbus::Message::method_call(session.as_str(), "Close")
+        .unwrap()
+        .destination(BUS_NAME)
+        .unwrap()
+        .interface(session::INTERFACE)
+        .unwrap()
+        .build(&())
+        .unwrap();
+    let serial = create.primary_header().serial_num();
+    let mut replies = zbus::MessageStream::from(&frontend);
+    frontend.send(&create).await.unwrap();
+    frontend.send(&close).await.unwrap();
+    let created = loop {
+        let reply = within("the reply of CreateSession", replies.next())
+            .await
+            .unwrap()
+            .unwrap();
+        if reply.header().reply_serial() == Some(serial) {
+            break reply;
+        }
+    };
+    assert_eq!(created.message_type(), zbus::message::Type::Error, "{created:?}");
+    match portal.media.command().await {
+        MediaCommand::StopCasts { session: stopped } => assert_eq!(&*stopped, session),
+        command => panic!("expected StopCasts, got {command:?}"),
+    }
+    assert!(portal.core.sessions().is_empty());
+    let err = session_version(&frontend, &session).await.unwrap_err();
+    assert_eq!(error_name(&err), "org.freedesktop.DBus.Error.UnknownObject");
 }
 
 /// Every application that calls the portal gets nodes of its own on the way to its objects
