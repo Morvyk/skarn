@@ -51,6 +51,10 @@
 //! ([`ShortcutsOutcome::Done`]), and never in the first half second after the dialog appeared
 //! ([`GUARD`], as the picker's Share). Esc and Cancel cancel (`dismissed`). The dialog registers
 //! nothing itself: the portal stores the answer and registers the grabs.
+//!
+//! An application has one shortcuts dialog up or waiting at a time, as it has one picker
+//! ([`Dialog::one_per_app`]): one that asked again for every dismissal would otherwise queue
+//! dialogs that come up the moment the user dismissed the one before.
 
 use std::time::Duration;
 
@@ -487,6 +491,12 @@ impl Dialog for ShortcutsDialog {
     fn reshown(&mut self, now: Duration) -> bool {
         self.shown_at = Some(now);
         std::mem::replace(&mut self.armed, false)
+    }
+
+    /// An application has one shortcuts dialog up or waiting at a time, whichever its mode (see
+    /// [`super::Ui::enqueue`]); applications the portal could not name are not told apart.
+    fn one_per_app(&self) -> Option<&str> {
+        Some(self.app_id.trim()).filter(|app_id| !app_id.is_empty())
     }
 
     /// While a row waits, every key is its (see the module documentation); otherwise Backspace

@@ -2179,9 +2179,10 @@ fn a_shortcuts_dialog_is_cancelled_or_closed_for_every_reason() {
     let mut portal = harness.portal();
     let (manager, _) = portal.bind_manager(&mut harness, "m");
     let qh = portal.qh.clone();
+    // Each for an application of its own: an application has one up or waiting at a time.
     let show = |label: &str, mode| {
         let dialog = manager.create_shortcuts_dialog(
-            "org.example.App".into(),
+            format!("org.example.{label}"),
             String::new(),
             String::new(),
             mode,
@@ -2277,6 +2278,57 @@ fn a_shortcuts_dialog_is_cancelled_or_closed_for_every_reason() {
     dialog.show();
     portal.sync(&mut harness);
     assert_eq!(portal.take(), ["d.cancelled(Unavailable)"]);
+}
+
+#[test]
+fn an_application_has_one_shortcuts_dialog_up_or_waiting_at_a_time() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let qh = portal.qh.clone();
+    let show = |label: &str, app_id: &str, mode| {
+        let dialog =
+            manager.create_shortcuts_dialog(app_id.into(), String::new(), String::new(), mode, &qh, label.into());
+        dialog.add_shortcut(
+            "s".into(),
+            "Something".into(),
+            Some("Ctrl+Alt+s".into()),
+            None,
+            RowFlags::New,
+        );
+        dialog.show();
+        dialog
+    };
+
+    // OBS's dialog is up and Firefox's waits: another one of either is refused at once, in
+    // either mode.
+    let _d0 = show("d0", "com.obsproject.Studio", Mode::Bind);
+    let _d1 = show("d1", "org.mozilla.firefox", Mode::Bind);
+    let _d2 = show("d2", "com.obsproject.Studio", Mode::Configure);
+    let _d3 = show("d3", "org.mozilla.firefox", Mode::Bind);
+    portal.sync(&mut harness);
+    assert_eq!(
+        portal.take(),
+        ["d2.cancelled(Unavailable)", "d3.cancelled(Unavailable)"]
+    );
+    assert_eq!(harness.dialogs(), ["d0", "d1"]);
+    // A picker of OBS is another kind of dialog: it waits.
+    let picker = manager.create_screencast_picker(&portal.qh, "p".into());
+    picker.set_app("com.obsproject.Studio".into(), String::new());
+    picker.show();
+    // Applications that do not say who they are are not told apart: their dialogs wait.
+    let _d4 = show("d4", "", Mode::Bind);
+    let _d5 = show("d5", "", Mode::Bind);
+    portal.sync(&mut harness);
+    assert!(portal.take().is_empty());
+    assert_eq!(harness.dialogs(), ["d0", "d1", "p0", "d4", "d5"]);
+    // Dismissed, OBS asks again: its new dialog waits behind the others.
+    harness.key(Keysym::Escape, false, 100);
+    let _d6 = show("d6", "com.obsproject.Studio", Mode::Bind);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["d0.cancelled(Dismissed)"]);
+    assert_eq!(harness.dialogs(), ["d1", "p0", "d4", "d5", "d6"]);
 }
 
 /*
