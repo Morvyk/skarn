@@ -43,6 +43,9 @@ pub struct ScreenCast {
     /// the object server.
     core: Weak<PortalCore>,
     capabilities: Capabilities,
+    /// The applications whose user dismissed their picker lately, which are not asked again for
+    /// a while.
+    dismissals: start::Dismissals,
 }
 
 impl ScreenCast {
@@ -51,6 +54,7 @@ impl ScreenCast {
         ScreenCast {
             core: Arc::downgrade(core),
             capabilities: *core.capabilities(),
+            dismissals: start::Dismissals::new(core.dismissal_cooldown()),
         }
     }
 
@@ -152,6 +156,7 @@ impl ScreenCast {
             .run(start::start(
                 core.media(),
                 &self.capabilities,
+                &self.dismissals,
                 &key,
                 &app_id,
                 &parent_window,

@@ -200,7 +200,7 @@ impl SessionObject {
 /// The unique name of the application a session path names. The frontend names sessions
 /// `…/session/SENDER/TOKEN`, and nests `/RANDOM` below a taken one; SENDER is the application's
 /// unique name without the colon, with `_` for `.`.
-fn application_of(path: &str) -> Option<OwnedUniqueName> {
+pub fn application_of(path: &str) -> Option<OwnedUniqueName> {
     let sender = path
         .strip_prefix(PORTAL_PATH)?
         .strip_prefix("/session/")?

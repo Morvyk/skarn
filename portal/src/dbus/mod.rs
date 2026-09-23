@@ -70,6 +70,11 @@ pub struct Config {
     /// Whether a frontend or xdg-desktop-portal-gtk started for another session is restarted
     /// once the name is claimed; off with `SKARN_PORTAL_NO_XDP_RESTART=1`.
     pub restart_stale_frontend: bool,
+    /// How long ScreenCast Starts of an application are cancelled without asking after its
+    /// user dismissed its picker, the first time; it grows when that happens again soon
+    /// ([`screencast::start::Dismissals`]). The portal uses
+    /// [`screencast::start::DISMISSAL_COOLDOWN`]; zero asks every time.
+    pub dismissal_cooldown: Duration,
 }
 
 /// What every interface of the D-Bus side shares.
@@ -85,6 +90,8 @@ pub struct PortalCore {
     environment: Vec<(String, String)>,
     /// [`Config::restart_stale_frontend`].
     restart_stale_frontend: bool,
+    /// [`Config::dismissal_cooldown`].
+    dismissal_cooldown: Duration,
 }
 
 impl PortalCore {
@@ -109,6 +116,7 @@ impl PortalCore {
             sender,
             environment: config.environment,
             restart_stale_frontend: config.restart_stale_frontend,
+            dismissal_cooldown: config.dismissal_cooldown,
         }))
     }
 
@@ -130,6 +138,11 @@ impl PortalCore {
     /// The open sessions.
     pub fn sessions(&self) -> &SessionTable {
         &self.sessions
+    }
+
+    /// [`Config::dismissal_cooldown`].
+    pub fn dismissal_cooldown(&self) -> Duration {
+        self.dismissal_cooldown
     }
 
     /// The check every method runs on its caller.
