@@ -8,9 +8,11 @@
 //! The startup order matters to the frontend, which keeps the environment it was started with,
 //! and copies the interfaces' properties once, when it first sees the name. So Skarn's
 //! environment is exported first (a frontend activated for the name finds Skarn), and the
-//! interfaces are served before the name is claimed. Then the sessions a crashed instance left
-//! open are closed, a frontend left behind by another session is restarted, and only then does
-//! Skarn hear `ready` and start the applications that might call the portal.
+//! interfaces are served before the name is claimed. A name another process owns holds the
+//! export back until the claim succeeds: a portal that gives up on it (exit 3) leaves the other
+//! session's environment alone. Then the sessions a crashed instance left open are closed, a
+//! frontend left behind by another session is restarted, and only then does Skarn hear `ready`
+//! and start the applications that might call the portal.
 
 pub mod options;
 pub mod request;
@@ -57,7 +59,8 @@ pub struct Config {
     /// Where the session record lives ([`crate::paths::runtime_dir`]); none records nothing.
     pub runtime_dir: Option<PathBuf>,
     /// The first environment batch Skarn sent (an empty value unsets), exported before the name
-    /// is claimed. Later batches arrive as media events.
+    /// is claimed, or once it is when another process owned it. Later batches arrive as media
+    /// events.
     pub environment: Vec<(String, String)>,
     /// Whether a frontend or xdg-desktop-portal-gtk started for another session is restarted
     /// once the name is claimed; off with `SKARN_PORTAL_NO_XDP_RESTART=1`.
@@ -205,19 +208,31 @@ pub async fn run(core: Arc<PortalCore>, mut events: MediaEvents, stop: impl Futu
 /// Exports the first environment batch, serves the interfaces, claims the name, closes stale
 /// sessions, restarts a stale frontend and sends `ready`. Returns the stream that reports the
 /// loss of the name.
+///
+/// While another process owns the name, the batch waits until the claim succeeds. That owner is
+/// most likely the portal of another Skarn session of the same user: should it stay, this portal
+/// gives up (exit 3), and must not have pointed that session's activated services at this
+/// session's display first. A previous instance that is still exiting frees the name within the
+/// retries, and the batch then goes out before anything else is done.
 async fn start(core: &Arc<PortalCore>) -> Result<fdo::NameLostStream, Exit> {
-    session_env::apply(core.connection(), &core.environment).await;
+    let bus = fdo::DBusProxy::new(core.connection()).await.map_err(bus_failed)?;
+    let taken = name_taken(&bus).await;
+    if !taken {
+        session_env::apply(core.connection(), &core.environment).await;
+    }
     if let Err(err) = serve_interfaces(core).await {
         tracing::error!("cannot serve the portal interfaces: {err}");
         return Err(Exit::NoSessionBus);
     }
-    let bus = fdo::DBusProxy::new(core.connection()).await.map_err(bus_failed)?;
     let name_lost = bus
         .receive_name_lost_with_args(&[(0, BUS_NAME)])
         .await
         .map_err(bus_failed)?;
     claim_name(core.connection()).await?;
     tracing::info!("serving as {BUS_NAME}");
+    if taken {
+        session_env::apply(core.connection(), &core.environment).await;
+    }
     core.reap_stale_sessions().await;
     restart_stale_frontend(core).await;
     if core.media().send(MediaCommand::Ready).is_err() {
@@ -286,6 +301,26 @@ pub async fn claim_name(conn: &Connection) -> Result<(), Exit> {
                 tracing::error!("cannot claim {BUS_NAME}: {err}");
                 return Err(Exit::NoSessionBus);
             }
+        }
+    }
+}
+
+/// Whether another process owns [`BUS_NAME`] before the portal asks for it. A bus that cannot
+/// tell counts as free, which exports the first batch at once as usual.
+async fn name_taken(bus: &fdo::DBusProxy<'_>) -> bool {
+    match bus
+        .name_has_owner(BusName::from_static_str(BUS_NAME).expect("a valid bus name"))
+        .await
+    {
+        Ok(taken) => {
+            if taken {
+                tracing::info!("{BUS_NAME} is taken: exporting the environment only once it is ours");
+            }
+            taken
+        }
+        Err(err) => {
+            tracing::debug!("cannot tell whether {BUS_NAME} is taken: {err}");
+            false
         }
     }
 }

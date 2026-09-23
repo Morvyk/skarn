@@ -8,7 +8,9 @@
 //! from then on find Skarn: the xdg-desktop-portal frontend first of all, which picks its
 //! backends by `XDG_CURRENT_DESKTOP`, and xdg-desktop-portal-gtk, whose dialogs must open on
 //! Skarn's display. The first batch is applied before the portal claims its name, since a
-//! frontend activated for an application may look for the name at once.
+//! frontend activated for an application may look for the name at once; only while another
+//! process owns the name does it wait for the claim, so that a portal that gives up on the name
+//! (exit 3) leaves the other session's environment alone.
 //!
 //! A frontend that already runs keeps what it started with. It reads its routing
 //! (`skarn-portals.conf`, found through `XDG_CURRENT_DESKTOP`) once, and copies the backend's

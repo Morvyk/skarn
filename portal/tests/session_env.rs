@@ -82,6 +82,14 @@ fn first_batch_set() -> Call {
     )
 }
 
+/// The assignments of the first batch, sorted by name.
+fn first_batch_set_names() -> Vec<String> {
+    match first_batch_set() {
+        Call::Set(assignments, _) => assignments,
+        call => unreachable!("{call:?}"),
+    }
+}
+
 /// A call the fake systemd received.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Call {
@@ -447,6 +455,40 @@ async fn batches_reach_dbus_activation_and_systemd() {
     assert!(env.contains(&"DISPLAY=:3".to_owned()), "{env:?}");
     assert!(env.contains(&"XCURSOR_THEME=".to_owned()), "{env:?}");
     assert!(env.contains(&format!("WAYLAND_DISPLAY={DISPLAY}")), "{env:?}");
+}
+
+/// A portal whose name another live instance owns (another Skarn session of the same user)
+/// exports nothing before it gives up with exit 3: the activation environment belongs to that
+/// session, whose services would otherwise open on this one's display. One whose name is freed
+/// during the retries (a previous instance still exiting) exports the first batch once it owns
+/// the name, before `ready`.
+#[tokio::test]
+async fn a_taken_name_holds_the_first_batch_back_until_it_is_claimed() {
+    let dump = EnvDump::new();
+    let bus = PrivateBus::with_services(&dump.services());
+    let client = bus.connect().await;
+    let holder = bus.connect().await;
+    holder.request_name(BUS_NAME).await.unwrap();
+    let mut systemd = FakeSystemd::start(&bus).await;
+    let ours = format!("WAYLAND_DISPLAY={DISPLAY}");
+
+    let mut portal = TestPortal::new(&bus, session_config(&FIRST_BATCH)).await;
+    portal.run();
+    assert_eq!(portal.exit().await, Exit::NameTaken);
+    assert_eq!(systemd.received(), []);
+    let env = dump.activation_environment(&client).await;
+    assert!(!env.contains(&ours), "the exit-3 portal exported: {env:?}");
+    drop(portal);
+
+    let mut portal = TestPortal::new(&bus, session_config(&FIRST_BATCH)).await;
+    portal.run();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(systemd.received(), [], "exported while the name was taken");
+    holder.release_name(BUS_NAME).await.unwrap();
+    portal.ready().await;
+    assert_eq!(systemd.received(), [Call::Set(first_batch_set_names(), true)]);
+    let env = dump.activation_environment(&client).await;
+    assert!(env.contains(&ours), "{env:?}");
 }
 
 /// Without systemd (a session need not have one) the batch still reaches D-Bus activation and
