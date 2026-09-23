@@ -125,6 +125,16 @@ struct Manager {
     /// The unit that runs each process.
     units: Arc<Mutex<HashMap<u32, String>>>,
     jobs: AtomicU32,
+    /// What units started now would get, as `NAME=value` entries.
+    environment: Arc<Mutex<Vec<String>>>,
+}
+
+/// Sets `assignment` (`NAME=value`) in `environment`, replacing an entry of that name.
+fn assign(environment: &Mutex<Vec<String>>, assignment: &str) {
+    let name = assignment.split_once('=').unwrap().0;
+    let mut environment = environment.lock().unwrap();
+    environment.retain(|entry| entry.split_once('=').unwrap().0 != name);
+    environment.push(assignment.to_owned());
 }
 
 #[interface(name = "org.freedesktop.systemd1.Manager")]
@@ -136,11 +146,23 @@ impl Manager {
             .name_has_owner(BusName::from_static_str(BUS_NAME).unwrap())
             .await
             .unwrap();
+        for assignment in &assignments {
+            assign(&self.environment, assignment);
+        }
         let _ = self.calls.send(Call::Set(assignments, claimed));
     }
 
     async fn unset_environment(&self, names: Vec<String>) {
+        self.environment
+            .lock()
+            .unwrap()
+            .retain(|entry| !names.iter().any(|name| entry.split_once('=').unwrap().0 == name));
         let _ = self.calls.send(Call::Unset(names));
+    }
+
+    #[zbus(property)]
+    fn environment(&self) -> Vec<String> {
+        self.environment.lock().unwrap().clone()
     }
 
     async fn subscribe(&self) {
@@ -190,6 +212,7 @@ struct FakeSystemd {
     conn: Connection,
     calls: mpsc::UnboundedReceiver<Call>,
     units: Arc<Mutex<HashMap<u32, String>>>,
+    environment: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeSystemd {
@@ -197,14 +220,32 @@ impl FakeSystemd {
         let conn = bus.connect().await;
         let (tx, calls) = mpsc::unbounded_channel();
         let units = Arc::new(Mutex::new(HashMap::new()));
+        let environment = Arc::new(Mutex::new(Vec::new()));
         let manager = Manager {
             calls: tx,
             units: units.clone(),
             jobs: AtomicU32::new(0),
+            environment: environment.clone(),
         };
         conn.object_server().at(SYSTEMD_PATH, manager).await.unwrap();
         conn.request_name(SYSTEMD).await.unwrap();
-        FakeSystemd { conn, calls, units }
+        FakeSystemd {
+            conn,
+            calls,
+            units,
+            environment,
+        }
+    }
+
+    /// Sets `assignment` (`NAME=value`) as someone other than the portal would: without a call
+    /// the test hears of.
+    fn assign(&self, assignment: &str) {
+        assign(&self.environment, assignment);
+    }
+
+    /// What units started now would get.
+    fn environment(&self) -> Vec<String> {
+        self.environment.lock().unwrap().clone()
     }
 
     /// Has `unit` run process `pid`.
@@ -489,6 +530,49 @@ async fn a_taken_name_holds_the_first_batch_back_until_it_is_claimed() {
     assert_eq!(systemd.received(), [Call::Set(first_batch_set_names(), true)]);
     let env = dump.activation_environment(&client).await;
     assert!(env.contains(&ours), "{env:?}");
+}
+
+/// dbus-broker answers UpdateActivationEnvironment at once, and its launcher forwards the update
+/// to systemd later, on a connection of its own, as a SetEnvironment with the unset variables set
+/// empty. When that forward arrives after the portal's UnsetEnvironment, systemd keeps `DISPLAY=`
+/// rather than no DISPLAY, and units started later believe there is an X server. The portal
+/// looks again a moment later and unsets such a variable once more; one that has a real value by
+/// then is left alone.
+#[tokio::test]
+async fn an_unset_overtaken_by_the_buss_own_forward_is_repeated() {
+    let bus = PrivateBus::start();
+    let mut systemd = FakeSystemd::start(&bus).await;
+    let mut first = FIRST_BATCH.to_vec();
+    first.extend([("DISPLAY", ""), ("XCURSOR_THEME", "")]);
+    let mut portal = TestPortal::new(&bus, session_config(&first)).await;
+    portal.run();
+    assert_eq!(systemd.call().await, first_batch_set());
+    assert_eq!(
+        systemd.call().await,
+        Call::Unset(vec!["DISPLAY".into(), "XCURSOR_THEME".into()])
+    );
+    // The bus's forward, late; and a cursor theme someone set meanwhile.
+    systemd.assign("DISPLAY=");
+    systemd.assign("XCURSOR_THEME=Adwaita");
+    assert_eq!(systemd.call().await, Call::Unset(vec!["DISPLAY".into()]));
+    portal.ready().await;
+    let environment = systemd.environment();
+    assert!(
+        !environment.iter().any(|entry| entry.starts_with("DISPLAY=")),
+        "{environment:?}"
+    );
+    assert!(
+        environment.contains(&"XCURSOR_THEME=Adwaita".to_owned()),
+        "{environment:?}"
+    );
+
+    // Without a forward overtaking it, one unset is enough.
+    portal
+        .media
+        .emit(MediaEvent::Environment(batch(&[("XCURSOR_THEME", "")])));
+    assert_eq!(systemd.call().await, Call::Unset(vec!["XCURSOR_THEME".into()]));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(systemd.received(), []);
 }
 
 /// Without systemd (a session need not have one) the batch still reaches D-Bus activation and
