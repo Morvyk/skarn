@@ -60,8 +60,8 @@
 //!
 //! wayland-server hands strings over as UTF-8 (converted lossily), so only their length is
 //! checked. It also reads each request into a buffer of 4096 bytes, and a request that does not
-//! fit ends the connection before it is dispatched: in practice a string too long for this
-//! protocol never arrives, and the check only keeps the limit the protocol states.
+//! fit ends the connection before it is dispatched, so a string of more than about 4080 bytes
+//! never arrives; one between [`MAX_STRING`] and that is refused with `invalid_string`.
 //!
 //! # The compositor's side
 //!

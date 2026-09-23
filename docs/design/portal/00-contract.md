@@ -61,6 +61,14 @@ reaping") is written from M2.4 on (Session objects) and reaped at startup, so a 
 **A5 — Bare Print, Pause and Scroll_Lock are safe triggers.** `Chord::is_safe` also accepts these keys without a
 modifier (next to F1–F24 and `XF86*`): screenshot tools want bare Print, and none of them can leak typing.
 
+**A6 — Strings are at most 4000 bytes, and a request must fit in one 4096-byte message.**
+(Added 2026-09-23 after the M2 review.) wayland-backend buffers 4096 bytes per message and
+disconnects a peer whose message does not fit, so `MAX_STRING` is 4000 in Skarn and the portal (not
+4096 as the XML text in §3.2 once said), the portal measures each request's encoded size before
+sending it, and a portal `parent_window` longer than 1024 bytes is dropped. Events Skarn sends are
+bounded the same way (toplevel titles and app ids are clipped to 1024 bytes, exported variables to
+4000).
+
 ---
 
 **Verification done for this contract** (details in §3.3):
