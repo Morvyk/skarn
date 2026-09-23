@@ -7,7 +7,10 @@
 //! mapped in the [`Space`] (each window's surfaces and popups, then its decoration, see
 //! [`crate::decor`]) or, when a window is fullscreen on that output, only that window on an
 //! opaque black background. The latter lets the compositor put the client buffer straight onto
-//! the primary plane (direct scanout) because nothing else has to be composited.
+//! the primary plane (direct scanout) because nothing else has to be composited. Only the
+//! fullscreen window's transient children (its dialogs, see [`crate::window`]) are drawn over
+//! it, with their decorations: a file chooser opened from a fullscreen video player has to be
+//! seen. While one is up, the window is composited like any other.
 //!
 //! Colour management: every element is wrapped in a [`ColorManaged`] that carries the
 //! [`ImageDescription`] of its pixels (the surface's `wp_color_management_v1` description, sRGB
@@ -517,6 +520,23 @@ pub fn output_elements_at(
             output_color,
             &mut content,
         ));
+        // Its dialogs, front to back, between the overlay layer and the window.
+        if let Some(output_geometry) = space.output_geometry(output) {
+            let stack: Vec<Window> = space.elements().cloned().collect();
+            let dialogs = crate::window::transient_descendants(&stack, &window, crate::window::transient_parent_window);
+            for dialog in dialogs.iter().rev() {
+                elements.extend(framed_window_elements(
+                    dialog,
+                    space,
+                    decorations,
+                    output_geometry,
+                    renderer,
+                    scale,
+                    output_color,
+                    &mut content,
+                ));
+            }
+        }
         let mut descriptions = SurfaceDescriptions::default();
         descriptions.add_window(&window);
         content.fullscreen = window
@@ -545,37 +565,69 @@ pub fn output_elements_at(
     // attributes to it: a window that just moved here must be drawn before the next
     // `Space::refresh`. Front to back, like `Space::render_elements_for_output`.
     for window in space.elements().rev() {
-        let (Some(bbox), Some(location)) = (space.element_bbox(window), space.element_location(window)) else {
-            continue;
-        };
-        let frame = decoration_frame(decorations, space, window);
-        let overlaps = output_geometry.overlaps(bbox)
-            || frame
-                .as_ref()
-                .map(|(rect, _)| output_geometry.overlaps(*rect))
-                .unwrap_or(false);
-        if !overlaps {
-            continue;
-        }
-        let mut descriptions = SurfaceDescriptions::default();
-        descriptions.add_window(window);
-        let render_location = location - window.geometry().loc - output_geometry.loc;
-        // The client area's bottom corners are rounded to match the frame. Only elements that
-        // lie inside the client rectangle are clipped: a popup or a subsurface reaching out of
-        // the window must not be cut off by it.
-        let client_clip = frame.as_ref().and_then(|(rect, layout)| {
-            let client = crate::decor::physical_rect(rect.loc - output_geometry.loc, layout.client, scale);
-            let radii = layout.client_radii().map(|radius| radius * scale.x as f32);
-            Some(CornerClip { rect: client, radii }).filter(CornerClip::rounds)
-        });
-        let window_elements: Vec<WaylandSurfaceRenderElement<VulkanRenderer>> = AsRenderElements::<VulkanRenderer>::render_elements(
+        elements.extend(framed_window_elements(
+            window,
+            space,
+            decorations,
+            output_geometry,
+            renderer,
+            scale,
+            output_color,
+            &mut content,
+        ));
+    }
+    elements.extend(below);
+    (elements, CLEAR_COLOR, content)
+}
+
+/// The elements of `window` on the output at `output_geometry`, front to back: its surfaces and
+/// popups, then its decoration. Nothing when neither the window nor its frame overlaps the
+/// output. `content` learns whether any of its surfaces is HDR.
+#[allow(clippy::too_many_arguments)]
+fn framed_window_elements(
+    window: &Window,
+    space: &Space<Window>,
+    decorations: &mut Decorations,
+    output_geometry: Rectangle<i32, Logical>,
+    renderer: &mut VulkanRenderer,
+    scale: Scale<f64>,
+    output_color: &OutputColorState,
+    content: &mut OutputContent,
+) -> Vec<SkarnRenderElement> {
+    let (Some(bbox), Some(location)) = (space.element_bbox(window), space.element_location(window)) else {
+        return Vec::new();
+    };
+    let frame = decoration_frame(decorations, space, window);
+    let overlaps = output_geometry.overlaps(bbox)
+        || frame
+            .as_ref()
+            .map(|(rect, _)| output_geometry.overlaps(*rect))
+            .unwrap_or(false);
+    if !overlaps {
+        return Vec::new();
+    }
+    let mut descriptions = SurfaceDescriptions::default();
+    descriptions.add_window(window);
+    let render_location = location - window.geometry().loc - output_geometry.loc;
+    // The client area's bottom corners are rounded to match the frame. Only elements that
+    // lie inside the client rectangle are clipped: a popup or a subsurface reaching out of
+    // the window must not be cut off by it.
+    let client_clip = frame.as_ref().and_then(|(rect, layout)| {
+        let client = crate::decor::physical_rect(rect.loc - output_geometry.loc, layout.client, scale);
+        let radii = layout.client_radii().map(|radius| radius * scale.x as f32);
+        Some(CornerClip { rect: client, radii }).filter(CornerClip::rounds)
+    });
+    let window_elements: Vec<WaylandSurfaceRenderElement<VulkanRenderer>> =
+        AsRenderElements::<VulkanRenderer>::render_elements(
             window,
             renderer,
             render_location.to_physical_precise_round(scale),
             scale,
             1.0,
         );
-        elements.extend(window_elements.into_iter().map(|element| {
+    let mut elements: Vec<SkarnRenderElement> = window_elements
+        .into_iter()
+        .map(|element| {
             let source = descriptions.get(element.id());
             content.hdr_content |= source.is_hdr();
             let corner = client_clip.filter(|clip| {
@@ -587,21 +639,20 @@ pub fn output_elements_at(
                 geometry.is_empty() || tolerance.contains_rect(geometry)
             });
             SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color).with_corner(corner))
-        }));
-        if let Some((rect, layout)) = frame {
-            elements.extend(decorations.window_elements(
-                renderer,
-                window,
-                &layout,
-                rect.loc,
-                output_geometry.loc,
-                scale,
-                output_color,
-            ));
-        }
+        })
+        .collect();
+    if let Some((rect, layout)) = frame {
+        elements.extend(decorations.window_elements(
+            renderer,
+            window,
+            &layout,
+            rect.loc,
+            output_geometry.loc,
+            scale,
+            output_color,
+        ));
     }
-    elements.extend(below);
-    (elements, CLEAR_COLOR, content)
+    elements
 }
 
 /// The frame rectangle (global logical) and layout of `window`'s decoration; `None` for

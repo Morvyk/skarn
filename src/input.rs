@@ -653,18 +653,20 @@ impl Skarn {
             }
         }
 
-        // A fullscreen window on the output under the pointer takes precedence, even for
-        // clicks on its letterbox bars: no other window is visible there.
+        // A fullscreen window on the output under the pointer takes the clicks on its
+        // letterbox bars as well: nothing else is visible there. Its dialogs, which are drawn
+        // over it, are what `pointer_target` found.
         let fullscreen = self
             .space
             .output_under(location)
             .next()
             .and_then(crate::shell::fullscreen_window);
-        let window = fullscreen.or_else(|| match target {
+        let window = match target {
             Some(PointerTarget::Surface(surface, _)) => self.window_for_surface_tree(&surface),
             Some(PointerTarget::Decoration(window, _)) => Some(window),
             None => None,
-        });
+        }
+        .or(fullscreen);
 
         match window {
             Some(window) => self.focus_window(&window, serial),

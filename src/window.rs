@@ -16,8 +16,24 @@
 //! and Electron windows, which never create the object, keep their own header bars instead of
 //! being given a second titlebar on top. X11 windows follow `_MOTIF_WM_HINTS`: a window that
 //! asks for no decorations is left alone, everything else is decorated.
+//!
+//! # Transient windows
+//!
+//! A dialog belongs to the window it was opened for, its *transient parent* ([`Transient`], kept
+//! in the dialog's user data). The file chooser's windows are children of the application window
+//! that asked the portal for them ([`crate::portal::dialog`]); a toplevel whose client gave it a
+//! parent (`xdg_toplevel.set_parent`, or `set_parent_of` of an xdg-foreign import) is a child of
+//! that window. A child is placed centred over its parent when it maps, stays above it (also above
+//! a fullscreen parent, which otherwise hides every other window) and comes up with it: focusing
+//! any window of a family raises the whole family, each child above its parent
+//! ([`family_raise_order`]). A *modal* child takes the keyboard focus whenever its parent would
+//! get it ([`modal_focus`]); clicks on the parent still reach the parent. X11's
+//! `WM_TRANSIENT_FOR` is not followed: an X11 dialog is placed and stacked like any window, though
+//! an X11 window can be the parent of a portal dialog.
+//!
+//! The ordering functions are generic over what they order, so they are tested without windows.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use smithay::{
     desktop::{Window, WindowSurface},
@@ -29,13 +45,15 @@ use smithay::{
         },
         wayland_server::protocol::wl_surface::WlSurface,
     },
-    utils::{Logical, Rectangle, Size},
+    utils::{IsAlive, Logical, Rectangle, Size},
     wayland::{
         compositor::with_states,
         shell::xdg::{ToplevelSurface, XdgToplevelSurfaceData},
     },
 };
 use tracing::warn;
+
+use crate::client::DialogId;
 
 /// What a toplevel's client asked for through `zxdg_toplevel_decoration_v1`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -387,6 +405,169 @@ pub fn decoration_reply(requested: Option<DecorationMode>) -> (DecorationMode, D
     }
 }
 
+/*
+ * Transient windows
+ */
+
+/// Why a window is a transient child of another (see the [module docs](self)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransientKind {
+    /// A toplevel of the dialog client the portal connected as this dialog: a child of the window
+    /// the application named, until the portal ends the link or that window closes.
+    PortalDialog(DialogId),
+    /// The toplevel's own parent, which its client set (`xdg_toplevel.set_parent`) or an
+    /// xdg-foreign import set for it. Never modal: xdg-shell has no such notion.
+    Toplevel,
+}
+
+/// A window's transient parent, kept in the child's user data (see the [module docs](self)).
+#[derive(Clone, Debug)]
+pub struct Transient {
+    /// The window this one belongs to.
+    pub parent: Window,
+    /// The keyboard focus goes to this window whenever it would go to the parent.
+    pub modal: bool,
+    /// Who made it a child.
+    pub kind: TransientKind,
+}
+
+/// The transient marker, stored in a window's user data.
+type TransientCell = RefCell<Option<Transient>>;
+
+/// The transient marker of `window`, if it has one. Its parent may be gone by now: see
+/// [`transient_parent`].
+pub fn transient(window: &Window) -> Option<Transient> {
+    window
+        .user_data()
+        .get::<TransientCell>()
+        .and_then(|cell| cell.borrow().clone())
+}
+
+/// Makes `window` a transient child as `transient` says, or an ordinary window again (`None`).
+pub fn set_transient(window: &Window, transient: Option<Transient>) {
+    window.user_data().insert_if_missing(TransientCell::default);
+    let cell = window
+        .user_data()
+        .get::<TransientCell>()
+        .expect("the transient marker was inserted above");
+    *cell.borrow_mut() = transient;
+}
+
+/// The window `window` is a transient child of, while that window lives, and whether the child is
+/// modal.
+pub fn transient_parent(window: &Window) -> Option<(Window, bool)> {
+    transient(window)
+        .filter(|transient| transient.parent.alive())
+        .map(|transient| (transient.parent, transient.modal))
+}
+
+/// [`transient_parent`] without the modality: the parent a family is stacked by.
+pub fn transient_parent_window(window: &Window) -> Option<Window> {
+    transient_parent(window).map(|(parent, _)| parent)
+}
+
+/// The parent of `window` by `parent_of`, if it is one of `stack`: a parent that is not on screen
+/// (minimized, say) does not hold its family together.
+fn parent_in<W: PartialEq>(stack: &[W], window: &W, parent_of: &impl Fn(&W) -> Option<W>) -> Option<W> {
+    parent_of(window).filter(|parent| parent != window && stack.contains(parent))
+}
+
+/// The transient parents of `window` among `stack`, nearest first. A chain that loops (which only
+/// the portal's parents could make: xdg-shell refuses one) ends where it would repeat itself.
+fn ancestors<W: PartialEq + Clone>(stack: &[W], window: &W, parent_of: &impl Fn(&W) -> Option<W>) -> Vec<W> {
+    let mut chain: Vec<W> = Vec::new();
+    let mut current = window.clone();
+    while let Some(parent) = parent_in(stack, &current, parent_of) {
+        if parent == *window || chain.contains(&parent) {
+            break;
+        }
+        chain.push(parent.clone());
+        current = parent;
+    }
+    chain
+}
+
+/// The windows of `stack` (bottom to top) that are transient descendants of `root` (its children,
+/// their children and so on), in their stacking order. `parent_of` gives a window's transient
+/// parent.
+pub fn transient_descendants<W: PartialEq + Clone>(
+    stack: &[W],
+    root: &W,
+    parent_of: impl Fn(&W) -> Option<W>,
+) -> Vec<W> {
+    stack
+        .iter()
+        .filter(|window| *window != root && ancestors(stack, window, &parent_of).contains(root))
+        .cloned()
+        .collect()
+}
+
+/// The order in which to raise the family of `focused` so that it comes up as a whole: the topmost
+/// transient ancestor of `focused` in `stack` (bottom to top) first, then each of its descendants
+/// after its own parent. Siblings keep their stacking order, except that the branch holding
+/// `focused` comes last. Raising the windows one after the other in this order leaves every child
+/// above its parent and `focused` above all of its family but its own descendants. A window
+/// without a parent or children is a family of its own.
+pub fn family_raise_order<W: PartialEq + Clone>(
+    stack: &[W],
+    focused: &W,
+    parent_of: impl Fn(&W) -> Option<W>,
+) -> Vec<W> {
+    let mut branch = ancestors(stack, focused, &parent_of);
+    let root = branch.last().cloned().unwrap_or_else(|| focused.clone());
+    branch.push(focused.clone());
+    let mut order = Vec::new();
+    push_family(stack, root, &parent_of, &branch, &mut order);
+    order
+}
+
+/// Adds `window` and its descendants to `order` (see [`family_raise_order`]); `branch` is the
+/// focused window and its ancestors.
+fn push_family<W: PartialEq + Clone>(
+    stack: &[W],
+    window: W,
+    parent_of: &impl Fn(&W) -> Option<W>,
+    branch: &[W],
+    order: &mut Vec<W>,
+) {
+    order.push(window.clone());
+    let mut children: Vec<W> = stack
+        .iter()
+        .filter(|child| !order.contains(child) && parent_in(stack, child, parent_of).as_ref() == Some(&window))
+        .cloned()
+        .collect();
+    if let Some(index) = children.iter().position(|child| branch.contains(child)) {
+        let focused_branch = children.remove(index);
+        children.push(focused_branch);
+    }
+    for child in children {
+        // A loop reaches a window twice.
+        if !order.contains(&child) {
+            push_family(stack, child, parent_of, branch, order);
+        }
+    }
+}
+
+/// The window the keyboard focus goes to when `focused` is focused: the topmost of its modal
+/// children in `stack` (bottom to top: the windows on screen), and then that child's topmost
+/// modal child, and so on; `focused` itself when it has none. `parent_of` gives a window's
+/// transient parent and whether the window is modal.
+pub fn modal_focus<W: PartialEq + Clone>(stack: &[W], focused: &W, parent_of: impl Fn(&W) -> Option<(W, bool)>) -> W {
+    let mut target = focused.clone();
+    // Each step goes one generation down; a loop would go on for ever.
+    for _ in 0..stack.len() {
+        let child = stack
+            .iter()
+            .rev()
+            .find(|window| **window != target && parent_of(window) == Some((target.clone(), true)));
+        match child {
+            Some(child) => target = child.clone(),
+            None => break,
+        }
+    }
+    target
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,5 +595,151 @@ mod tests {
         assert!(!Decorations::Client.server_side());
         assert!(Decorations::Server.server_side());
         assert_eq!(Decorations::default(), Decorations::ClientOnly);
+    }
+
+    /// Windows named by strings, and their transient parents: `(child, parent, modal)`.
+    struct Family(Vec<(&'static str, &'static str, bool)>);
+
+    impl Family {
+        fn parent(&self, window: &&'static str) -> Option<&'static str> {
+            self.modal_parent(window).map(|(parent, _)| parent)
+        }
+
+        fn modal_parent(&self, window: &&'static str) -> Option<(&'static str, bool)> {
+            self.0
+                .iter()
+                .find(|(child, _, _)| child == window)
+                .map(|&(_, parent, modal)| (parent, modal))
+        }
+    }
+
+    /// A browser with a file dialog and its overwrite prompt, a preferences window, and an
+    /// unrelated terminal; `modal` for the file dialog.
+    fn browser(modal: bool) -> Family {
+        Family(vec![
+            ("file dialog", "browser", modal),
+            ("overwrite prompt", "file dialog", true),
+            ("preferences", "browser", false),
+        ])
+    }
+
+    fn raise_order(stack: &[&'static str], family: &Family, focused: &'static str) -> Vec<&'static str> {
+        family_raise_order(stack, &focused, |window| family.parent(window))
+    }
+
+    /// `stack` after raising `order`, each window to the top in turn, as `Space::raise_element`
+    /// does.
+    fn raised(stack: &[&'static str], order: &[&'static str]) -> Vec<&'static str> {
+        let mut stack = stack.to_vec();
+        for window in order {
+            stack.retain(|other| other != window);
+            stack.push(window);
+        }
+        stack
+    }
+
+    #[test]
+    fn focusing_a_parent_brings_its_dialogs_up_with_it() {
+        let family = browser(true);
+        let stack = ["preferences", "file dialog", "overwrite prompt", "browser", "terminal"];
+        let order = raise_order(&stack, &family, "browser");
+        assert_eq!(order, ["browser", "preferences", "file dialog", "overwrite prompt"]);
+        assert_eq!(
+            raised(&stack, &order),
+            ["terminal", "browser", "preferences", "file dialog", "overwrite prompt"]
+        );
+    }
+
+    #[test]
+    fn a_focused_dialog_ends_up_above_its_siblings() {
+        let family = browser(true);
+        let stack = ["browser", "file dialog", "overwrite prompt", "preferences", "terminal"];
+        // The preferences window was above the file dialog: it has to stay a child of the browser
+        // but go under the dialog the user picked.
+        let order = raise_order(&stack, &family, "file dialog");
+        assert_eq!(order, ["browser", "preferences", "file dialog", "overwrite prompt"]);
+        let order = raise_order(&stack, &family, "preferences");
+        assert_eq!(order, ["browser", "file dialog", "overwrite prompt", "preferences"]);
+        // The prompt's own branch is the file dialog's: the family comes up from the browser.
+        let order = raise_order(&stack, &family, "overwrite prompt");
+        assert_eq!(order, ["browser", "preferences", "file dialog", "overwrite prompt"]);
+    }
+
+    #[test]
+    fn a_window_without_a_family_is_raised_alone() {
+        let family = browser(true);
+        let stack = ["browser", "file dialog", "terminal"];
+        assert_eq!(raise_order(&stack, &family, "terminal"), ["terminal"]);
+        // A child whose parent is not on screen (minimized) is a family of its own.
+        let stack = ["file dialog", "overwrite prompt", "terminal"];
+        assert_eq!(
+            raise_order(&stack, &family, "overwrite prompt"),
+            ["file dialog", "overwrite prompt"]
+        );
+    }
+
+    #[test]
+    fn a_loop_of_parents_ends() {
+        let family = Family(vec![("a", "b", true), ("b", "a", true), ("c", "c", true)]);
+        let stack = ["a", "b", "c"];
+        let order = raise_order(&stack, &family, "a");
+        assert_eq!(order.len(), 2, "{order:?}");
+        assert!(order.contains(&"a") && order.contains(&"b"));
+        // Its own parent is no parent.
+        assert_eq!(raise_order(&stack, &family, "c"), ["c"]);
+        assert_eq!(
+            transient_descendants(&stack, &"c", |window| family.parent(window)),
+            Vec::<&str>::new()
+        );
+        let target = modal_focus(&stack, &"a", |window| family.modal_parent(window));
+        assert!(target == "a" || target == "b");
+    }
+
+    #[test]
+    fn descendants_come_in_stacking_order() {
+        let family = browser(true);
+        let stack = ["overwrite prompt", "browser", "terminal", "preferences", "file dialog"];
+        let descendants = |root| transient_descendants(&stack, &root, |window| family.parent(window));
+        assert_eq!(
+            descendants("browser"),
+            ["overwrite prompt", "preferences", "file dialog"]
+        );
+        assert_eq!(descendants("file dialog"), ["overwrite prompt"]);
+        assert_eq!(descendants("terminal"), Vec::<&str>::new());
+        // A dialog over a minimized window belongs to none on screen.
+        let stack = ["file dialog", "overwrite prompt"];
+        assert_eq!(
+            transient_descendants(&stack, &"browser", |window| family.parent(window)),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn a_modal_dialog_takes_the_keyboard_from_its_parent() {
+        let modal = browser(true);
+        let stack = ["browser", "preferences", "file dialog", "overwrite prompt"];
+        let focus = |family: &Family, focused| modal_focus(&stack, &focused, |window| family.modal_parent(window));
+        // Down to the prompt, which is modal for the file dialog.
+        assert_eq!(focus(&modal, "browser"), "overwrite prompt");
+        assert_eq!(focus(&modal, "file dialog"), "overwrite prompt");
+        // A window without modal children keeps it.
+        assert_eq!(focus(&modal, "preferences"), "preferences");
+        assert_eq!(focus(&modal, "terminal"), "terminal");
+        // A modeless file dialog leaves it with the browser.
+        assert_eq!(focus(&browser(false), "browser"), "browser");
+        // A modal child that is not on screen does not count.
+        let stack = ["browser", "preferences"];
+        assert_eq!(
+            modal_focus(&stack, &"browser", |window| modal.modal_parent(window)),
+            "browser"
+        );
+    }
+
+    #[test]
+    fn the_topmost_of_two_modal_dialogs_gets_the_keyboard() {
+        let family = Family(vec![("open", "editor", true), ("save", "editor", true)]);
+        let focus = |stack: &[&'static str]| modal_focus(stack, &"editor", |window| family.modal_parent(window));
+        assert_eq!(focus(&["editor", "open", "save"]), "save");
+        assert_eq!(focus(&["editor", "save", "open"]), "open");
     }
 }

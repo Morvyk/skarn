@@ -652,23 +652,42 @@ impl Skarn {
         })
     }
 
-    /// Gives the keyboard focus to `window` and raises it.
+    /// Gives the keyboard focus to `window` and raises it with its family: its transient parents
+    /// and children come up with it, each child above its parent and `window` above its siblings
+    /// ([`crate::window::family_raise_order`]). When `window` has a modal child on screen (a
+    /// portal file chooser), the keyboard focus goes to that child instead, which comes out on
+    /// top ([`Skarn::modal_target`]): clicking the parent of a modal dialog raises both and leaves
+    /// the keys in the dialog, while the click itself still reaches the parent.
     pub fn focus_window(&mut self, window: &Window, serial: Serial) {
         // X11 menus and tooltips manage their own focus; the compositor never takes it away
         // from the window that opened them.
         if crate::window::is_override_redirect(window) {
             return;
         }
-        self.space.raise_element(window, true);
+        let target = self.modal_target(window);
+        if target != *window {
+            debug!(
+                dialog = crate::window::title(&target),
+                "the keyboard focus goes to a modal dialog"
+            );
+        }
+        let stack: Vec<Window> = self.space.elements().cloned().collect();
+        let family = crate::window::family_raise_order(&stack, &target, crate::window::transient_parent_window);
+        for member in &family {
+            self.space.raise_element(member, false);
+        }
+        self.activate_only(&target);
         if let Some(keyboard) = self.seat.get_keyboard() {
-            keyboard.set_focus(self, Some(KeyboardFocusTarget::Window(window.clone())), serial);
+            keyboard.set_focus(self, Some(KeyboardFocusTarget::Window(target)), serial);
         }
         for element in self.space.elements() {
             // A toplevel that has not committed yet gets its initial configure from the
             // commit handler, in reply to its first commit as xdg-shell requires.
             crate::window::send_configure(element, false);
         }
-        self.raise_x11_window(window);
+        for member in &family {
+            self.raise_x11_window(member);
+        }
         self.schedule_repaint_all();
     }
 
@@ -1044,7 +1063,7 @@ impl CompositorHandler for Skarn {
                     });
                     if let Some(offset) = buffer_offset {
                         if let Some(location) = self.space.element_location(&window) {
-                            self.space.map_element(window.clone(), location + offset, false);
+                            self.map_window(&window, location + offset, false);
                             // An X client has to be told where it ended up.
                             self.configure_x11_from_space(&window);
                         }

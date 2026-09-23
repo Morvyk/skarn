@@ -11,8 +11,10 @@
 //! services and holds `[general] startup` back until it is ready. The portal talks to Skarn
 //! through `skarn_portal_v1` ([`protocol`]): Skarn tells it what it implements, the identities
 //! of the outputs and the environment, and answers what it asks for. Applications' global
-//! shortcuts are grabs Skarn keeps in [`shortcuts`].
+//! shortcuts are grabs Skarn keeps in [`shortcuts`]. The portal's file dialogs connect through
+//! Skarn as dialog clients, whose windows go over the application's window ([`dialog`]).
 
+pub mod dialog;
 pub mod parent;
 pub mod protocol;
 pub mod shortcuts;
@@ -31,6 +33,7 @@ use smithay::{
 use tracing::warn;
 
 use crate::{client::DialogId, config::GeneralConfig, state::Skarn};
+use dialog::DialogLink;
 use protocol::{PickerRequest, ShortcutsDialogRequest};
 use shortcuts::ShortcutGrabs;
 use supervisor::{StartupGate, Supervisor};
@@ -51,6 +54,8 @@ pub struct PortalState {
     pickers: HashMap<ObjectId, PickerRequest>,
     /// The shortcuts dialogs the portal created, by object.
     shortcuts_dialogs: HashMap<ObjectId, ShortcutsDialogRequest>,
+    /// The dialog clients the portal connected and has not let go of, by id.
+    dialogs: HashMap<DialogId, DialogLink>,
     /// The last id given to a dialog client.
     last_dialog: DialogId,
 }
@@ -74,6 +79,7 @@ impl PortalState {
             grabs: ShortcutGrabs::default(),
             pickers: HashMap::new(),
             shortcuts_dialogs: HashMap::new(),
+            dialogs: HashMap::new(),
             last_dialog: 0,
         }
     }
@@ -94,6 +100,8 @@ impl PortalState {
             | Capability::Shortcuts
             // Cursor sessions report the pointer over a source (crate::capture::cursor).
             | Capability::CursorSessions
+            // Dialog clients' windows go over the window they were asked from (dialog).
+            | Capability::DialogClients
     }
 
     /// A new output is up: every bound manager gets its identity.
