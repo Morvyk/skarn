@@ -178,9 +178,9 @@ impl Decorations {
         decorations
     }
 
-    /// `[decorations]` of the config text `text`, read leniently: a key that is missing keeps
-    /// its default, and so does one whose value is unusable, which the list returned
-    /// describes. Unknown keys and the other tables are ignored, whatever they hold, but
+    /// `[decorations]` of the config text `text`, read leniently: a key that is missing or
+    /// `""` keeps its default (as it does for Skarn), and so does one whose value is unusable,
+    /// which the list returned describes. Unknown keys and the other tables are ignored, whatever they hold, but
     /// without valid TOML there is nothing to read at all.
     pub fn read(text: &str) -> (Decorations, Vec<String>) {
         let mut decorations = Decorations::default();
@@ -228,10 +228,12 @@ struct Keys<'a> {
 }
 
 impl Keys<'_> {
-    /// Sets `value` to what `parse` makes of `key`'s value, if the section has the key and
-    /// `parse` accepts its value; otherwise records why not and leaves `value` alone.
+    /// Sets `value` to what `parse` makes of `key`'s value, if the section has the key, its
+    /// value is not `""` and `parse` accepts it; otherwise records why not (unless the key is
+    /// missing or empty) and leaves `value` alone.
     fn take<T>(&mut self, key: &str, parse: fn(&toml::Value) -> Result<T, String>, value: &mut T) {
-        match self.section.get(key).map(parse) {
+        let given = self.section.get(key).filter(|given| given.as_str() != Some(""));
+        match given.map(parse) {
             None => {}
             Some(Ok(parsed)) => *value = parsed,
             Some(Err(reason)) => self.ignored.push(format!("decorations.{key}: {reason}")),
@@ -478,6 +480,24 @@ mod tests {
         assert_eq!(read("[decorations]\nfont_size = inf").font_size, 13.0);
         assert_eq!(read("[decorations]\nfont_size = nan").font_size, 13.0);
         assert_eq!(read("[decorations]\nfont_size = 16").font_size, 16.0);
+    }
+
+    #[test]
+    fn an_empty_value_keeps_the_default_quietly() {
+        let (decorations, ignored) = Decorations::read(
+            "[decorations]\n\
+             active_background = \"\"\n\
+             font = \"\"\n\
+             close_hover = \"#c01c28\"\n",
+        );
+        assert!(ignored.is_empty(), "{ignored:?}");
+        assert_eq!(
+            decorations,
+            Decorations {
+                close_hover: Rgba::rgb(0xc0, 0x1c, 0x28),
+                ..Decorations::default()
+            }
+        );
     }
 
     #[test]

@@ -213,7 +213,8 @@ vrr = "auto"
 
 # ---------------------------------------------------------------------------
 # [decorations]: the server-side titlebar (icon left, title centre, minimize /
-# maximize / close right) and the border. Colours are "#rrggbb" or "#rrggbbaa".
+# maximize / close right) and the border. Colours are "#rrggbb" or "#rrggbbaa". Any
+# key of this section set to "" keeps its default.
 #
 # Clients that draw their own decorations keep them: a window is only given a Skarn
 # titlebar if it asks for server-side decorations (or is an X11 window that does not

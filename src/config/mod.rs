@@ -622,15 +622,34 @@ pub fn load(path: &Path) -> Result<Config, String> {
     parse(&text).map_err(|err| format!("{}: {err}", path.display()))
 }
 
-/// Parses config text; errors carry the line and column of the offending token.
+/// Parses config text; errors carry the line and column of the offending token. A key of
+/// `[decorations]` set to `""` keeps its default, so `active_background = ""` means what
+/// `font = ""` does.
 pub fn parse(text: &str) -> Result<Config, String> {
-    toml::from_str::<Config>(text).map_err(|err| match err.span() {
+    let located = |err: toml::de::Error| match err.span() {
         Some(span) => {
             let (line, column) = line_column(text, span.start);
             format!("line {line}, column {column}: {}", err.message())
         }
         None => err.message().to_string(),
-    })
+    };
+    let mut document = toml::de::DeTable::parse(text).map_err(located)?;
+    if let Some(toml::de::DeValue::Table(decorations)) =
+        document.get_mut().get_mut("decorations").map(|value| value.get_mut())
+    {
+        let empty: Vec<String> = decorations
+            .iter()
+            .filter(|(_, value)| {
+                matches!(value.get_ref(), toml::de::DeValue::String(text) if text.is_empty())
+            })
+            .map(|(key, _)| key.get_ref().to_string())
+            .collect();
+        for key in empty {
+            decorations.remove(key.as_str());
+        }
+    }
+    // The document keeps its spans, so errors still point into `text`.
+    Config::deserialize(toml::de::Deserializer::from(document)).map_err(located)
 }
 
 /// 1-based line and column of a byte offset.
@@ -1370,6 +1389,26 @@ button_hover = "#ffffff40"
         assert_eq!(binds.len(), 9);
         assert!(parse("[decorations]\nactive_background = \"red\"\n").is_err());
         assert!(parse("[decorations]\nnope = 1\n").is_err());
+    }
+
+    #[test]
+    fn an_empty_decorations_key_keeps_its_default() {
+        let config = parse(
+            "[decorations]\nborder_width = 0\nactive_background = \"\"\nclose_hover = \"\"\n\
+             font = \"\"\n",
+        )
+        .unwrap();
+        let defaults = crate::decor::DecorationsConfig::default();
+        assert_eq!(config.decorations.active_background, defaults.active_background);
+        assert_eq!(config.decorations.close_hover, defaults.close_hover);
+        assert_eq!(config.decorations.font, "");
+        assert_eq!(config.decorations.border_width, 0);
+        // Only an empty string: blanks are still no colour, and errors after a removed key
+        // still point at the right line.
+        assert!(parse("[decorations]\nactive_background = \" \"\n").is_err());
+        let err = parse("[decorations]\nactive_text = \"\"\ntitlebar_height = \"tall\"\n")
+            .unwrap_err();
+        assert!(err.starts_with("line 3, column "), "{err}");
     }
 
     #[test]
