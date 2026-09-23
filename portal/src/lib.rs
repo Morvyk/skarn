@@ -20,6 +20,7 @@ pub mod logging;
 pub mod media;
 pub mod paths;
 pub mod pipewire;
+pub mod routing;
 pub mod runtime_state;
 pub mod screencast;
 pub mod session_env;

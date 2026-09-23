@@ -8,7 +8,8 @@
 //! the first stream through `gst-launch-1.0` on the PipeWire remote the portal opened, as a
 //! sandboxed application would; without, it prints the command that plays it.
 //!
-//! Inside a Skarn session with the portal routed (`make install-user`):
+//! Inside a Skarn session (the portal installs its routing files when it starts, unless a
+//! system-wide installation provides them):
 //!
 //! ```text
 //! cargo run -p xdg-desktop-portal-skarn --example screencast -- --cursor embedded --play

@@ -5,7 +5,8 @@
 //! prints the files the user chose, one URI a line, and the value of each choice. ashpd reads
 //! neither the current filter nor `writable` of an answer, so these are not printed.
 //!
-//! Inside a Skarn session with FileChooser routed to the portal (`make install-user`):
+//! Inside a Skarn session (the portal installs the routing files that send FileChooser to it when
+//! it starts, unless a system-wide installation provides them):
 //!
 //! ```text
 //! cargo run -p xdg-desktop-portal-skarn --example file_chooser -- open --multiple \

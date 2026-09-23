@@ -45,9 +45,10 @@ calloop-wayland-source = "0.4"
 # negotiation) needs 0.3.33's API; 0.3.49 is what the design verified.
 pipewire = { version = "0.10.1", features = ["v0_3_49"] }
 # The capture engine's shm buffers (memfds), CLOCK_MONOTONIC for frame timestamps, the poll
-# of the debug tools' loop, and the signals that end a file chooser's process group. The
-# version Skarn uses.
-rustix = { version = "1", features = ["event", "fs", "time", "process"] }
+# of the debug tools' loop, the signals that end a file chooser's process group, and
+# CLOCK_BOOTTIME with the clock tick of /proc's process start times (the stale-frontend check).
+# The version Skarn uses.
+rustix = { version = "1", features = ["event", "fs", "time", "process", "param"] }
 # The dma-bufs of PipeWire buffers, allocated on the capture's render node. Without the default
 # features, which would pull in wayland-server for buffer imports the portal never makes.
 gbm = { version = "0.18", default-features = false }

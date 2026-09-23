@@ -13,25 +13,37 @@
 //! (exit 3) leaves the other session's environment alone.
 //!
 //! A frontend that already runs keeps what it started with. It reads its routing
-//! (`skarn-portals.conf`, found through `XDG_CURRENT_DESKTOP`) once, and copies the backend's
-//! ScreenCast `version` once, when it creates its proxy (`MIN (impl, 6)`, `screen-cast.c` of
-//! xdg-desktop-portal 1.22). So once the portal owns its name, it looks at the owners of the
-//! frontend's name and of xdg-desktop-portal-gtk's, and has systemd restart one that is stale:
+//! (`skarn.portal`, and `skarn-portals.conf`, found through `XDG_CURRENT_DESKTOP`; see
+//! [`crate::routing`]) once, and copies the backend's ScreenCast `version` once, when it creates
+//! its proxy (`MIN (impl, 6)`, `screen-cast.c` of xdg-desktop-portal 1.22). So once the portal
+//! owns its name, it looks at the owners of the frontend's name and of xdg-desktop-portal-gtk's,
+//! and has systemd restart one that is stale:
 //!
 //! * its `XDG_CURRENT_DESKTOP` has no `skarn` entry, or its `WAYLAND_DISPLAY` is not the one Skarn
 //!   exported, as `/proc/<pid>/environ` shows: it belongs to another session;
 //! * or, the frontend only, its public ScreenCast `version` is 0 while the portal serves
-//!   ScreenCast: it started while nobody owned the portal's name, and stays at 0 for good.
+//!   ScreenCast: it started while nobody owned the portal's name, and stays at 0 for good;
+//! * or, the frontend only, a routing file it reads changed after it started (the file's ctime
+//!   against the start in `/proc/<pid>/stat`): it started without the portal's routing, or with
+//!   an older one. Such a frontend offers no ScreenCast at all, not version 0, so the criterion
+//!   before misses it; since the portal installs its routing at startup ([`crate::routing`]),
+//!   this is what has a frontend that started earlier read it.
 //!
-//! When it started does not count. A frontend started after an earlier instance of the portal
-//! claimed the name is healthy, since its proxies follow the name to each new owner; restarting
-//! it whenever the portal restarts would break the portals other applications are using. Only
-//! systemd restarts anything, and only the unit that runs the stale process: the portal never
-//! kills a process, and never activates one of the two services.
+//! When it started does not count otherwise. A frontend started after an earlier instance of the
+//! portal claimed the name is healthy, since its proxies follow the name to each new owner;
+//! restarting it whenever the portal restarts would break the portals other applications are
+//! using. The routing files change only when they are installed or updated, not when the portal
+//! restarts, so their criterion restarts a frontend once. Only systemd restarts anything, and
+//! only the unit that runs the stale process: the portal never kills a process, and never
+//! activates one of the two services.
+//!
+//! A frontend that still offers no ScreenCast afterwards, while the portal serves it, gets a
+//! warning that names the routing files and where the portal looked for them.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -42,6 +54,7 @@ use zbus::proxy::CacheProperties;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath};
 
 use crate::dbus::{BUS_NAME, PORTAL_PATH, sender};
+use crate::routing::{BootTime, Change, Routing};
 
 /// Turns the restart of stale services off: `SKARN_PORTAL_NO_XDP_RESTART=1`.
 pub const NO_RESTART_ENV: &str = "SKARN_PORTAL_NO_XDP_RESTART";
@@ -319,6 +332,34 @@ impl Environ {
     }
 }
 
+/// When process `pid` started, at the latest, on the boot clock. `/proc/<pid>/stat` gives the
+/// start in clock ticks since the boot, rounded down, so one tick is added: a file that changed
+/// after this moment surely changed after the process started, and a file written in the tick
+/// the process started in does not make it stale.
+pub fn started(pid: u32) -> std::io::Result<BootTime> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
+    start_in_stat(&stat, rustix::param::clock_ticks_per_second())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "no start time in /proc/<pid>/stat"))
+}
+
+/// The start time in the contents of a `/proc/<pid>/stat` file, one tick later (see
+/// [`started`]). The start is the 22nd field; the second, the command in parentheses, may hold
+/// spaces and parentheses of its own, so the fields are counted from the last `)`.
+fn start_in_stat(stat: &[u8], ticks_per_second: u64) -> Option<BootTime> {
+    let after_command = stat.iter().rposition(|&byte| byte == b')')? + 1;
+    let fields = std::str::from_utf8(&stat[after_command..]).ok()?;
+    // The third field (the state) is the first after the command.
+    let ticks: u64 = fields.split_ascii_whitespace().nth(22 - 3)?.parse().ok()?;
+    if ticks_per_second == 0 {
+        return None;
+    }
+    let ticks = ticks.checked_add(1)?;
+    let nanos = (ticks % ticks_per_second) * 1_000_000_000 / ticks_per_second;
+    Some(BootTime(
+        Duration::from_secs(ticks / ticks_per_second) + Duration::from_nanos(nanos),
+    ))
+}
+
 /// Whether an `XDG_CURRENT_DESKTOP` value names Skarn: one of its `:`-separated entries is
 /// `skarn`, in any case, as Skarn itself decides it.
 pub fn names_skarn(desktop: &OsStr) -> bool {
@@ -376,6 +417,8 @@ pub enum Stale {
     Display { theirs: Option<String>, ours: String },
     /// Its public ScreenCast `version` is 0: it started while nobody owned the portal's name.
     NoScreenCast,
+    /// It started before this routing file was installed or last changed.
+    Routing(PathBuf),
 }
 
 impl fmt::Display for Stale {
@@ -392,6 +435,11 @@ impl fmt::Display for Stale {
                 f,
                 "its ScreenCast version is 0, so it started while nobody owned {BUS_NAME}"
             ),
+            Stale::Routing(path) => write!(
+                f,
+                "it started before {} was installed or changed, and reads its routing only when it starts",
+                path.display()
+            ),
         }
     }
 }
@@ -406,14 +454,18 @@ pub struct Owner {
     /// The frontend's public ScreenCast `version`; none without the interface, when it cannot
     /// be read, and for xdg-desktop-portal-gtk.
     pub screencast: Option<u32>,
+    /// When it started, at the latest ([`started`]); none when `/proc` does not show it, which
+    /// leaves the routing files out of the judgement, and for xdg-desktop-portal-gtk.
+    pub started: Option<BootTime>,
 }
 
 impl Owner {
     /// Why the owner must be restarted, if it must: its environment is another session's than
-    /// the one whose `WAYLAND_DISPLAY` Skarn exported as `display`, or it reports ScreenCast
-    /// version 0 while the portal serves ScreenCast (`serving_screencast`). When it started does
-    /// not count.
-    pub fn staleness(&self, display: &str, serving_screencast: bool) -> Option<Stale> {
+    /// the one whose `WAYLAND_DISPLAY` Skarn exported as `display`, it reports ScreenCast
+    /// version 0 while the portal serves ScreenCast (`serving_screencast`), or it started before
+    /// `routing`, the last change to a routing file it reads (given for the frontend only).
+    /// When it started counts against nothing else.
+    pub fn staleness(&self, display: &str, serving_screencast: bool, routing: Option<&Change>) -> Option<Stale> {
         let lossy = |value: &OsStr| value.to_string_lossy().into_owned();
         if let Some(environ) = &self.environ {
             let desktop = environ.get("XDG_CURRENT_DESKTOP");
@@ -428,7 +480,13 @@ impl Owner {
                 });
             }
         }
-        (serving_screencast && self.screencast == Some(0)).then_some(Stale::NoScreenCast)
+        if serving_screencast && self.screencast == Some(0) {
+            return Some(Stale::NoScreenCast);
+        }
+        match (routing, self.started) {
+            (Some(change), Some(started)) if change.at > started => Some(Stale::Routing(change.path.clone())),
+            _ => None,
+        }
     }
 }
 
@@ -488,21 +546,29 @@ async fn owner_of(conn: &Connection, bus: &DBusProxy<'_>, service: Service) -> O
             None
         }
     };
-    let screencast = match service {
-        Service::Frontend => version_of(conn, unique.as_ref(), PUBLIC_SCREENCAST).await,
-        Service::Gtk => None,
+    let (screencast, started) = match service {
+        Service::Frontend => {
+            let started = started(pid)
+                .inspect_err(|err| tracing::debug!("cannot tell when xdg-desktop-portal (pid {pid}) started: {err}"))
+                .ok();
+            (version_of(conn, unique.as_ref(), PUBLIC_SCREENCAST).await, started)
+        }
+        Service::Gtk => (None, None),
     };
     Some(Owner {
         pid,
         environ,
         screencast,
+        started,
     })
 }
 
 /// Restarts the frontend and xdg-desktop-portal-gtk if they are stale (see the module
-/// documentation), and waits up to a second for systemd to finish. `display` is the
-/// `WAYLAND_DISPLAY` Skarn exported. Called once the portal owns its name.
-pub async fn restart_stale(conn: &Connection, display: &str) {
+/// documentation), waits up to a second for systemd to finish, and warns when the frontend then
+/// offers no ScreenCast while the portal serves it. `display` is the `WAYLAND_DISPLAY` Skarn
+/// exported; `routing` what the portal found of the routing files at startup (none leaves them
+/// out). Called once the portal owns its name.
+pub async fn restart_stale(conn: &Connection, display: &str, routing: Option<&Routing>) {
     let bus = match DBusProxy::new(conn).await {
         Ok(bus) => bus,
         Err(err) => {
@@ -519,33 +585,76 @@ pub async fn restart_stale(conn: &Connection, display: &str) {
         None => false,
     };
 
+    // Only the frontend reads the routing files.
+    let change = routing.and_then(Routing::last_change);
     let mut stale = Vec::new();
+    // The frontend, when it is not stale.
+    let mut frontend = None;
     for service in Service::ALL {
         let Some(owner) = owner_of(conn, &bus, service).await else {
             continue;
         };
-        match owner.staleness(display, serving_screencast) {
+        let change = change.as_ref().filter(|_| service == Service::Frontend);
+        match owner.staleness(display, serving_screencast, change) {
             Some(reason) => {
                 tracing::info!("{} (pid {}) is stale: {reason}", service.label(), owner.pid);
                 stale.push((service, owner.pid));
             }
-            None if service == Service::Frontend && serving_screencast && owner.screencast.is_none() => {
-                tracing::warn!(
-                    "xdg-desktop-portal (pid {}) offers no ScreenCast: are skarn.portal and skarn-portals.conf installed?",
-                    owner.pid
-                );
+            None => {
+                tracing::debug!("{} (pid {}) serves this session", service.label(), owner.pid);
+                if service == Service::Frontend {
+                    frontend = Some(owner);
+                }
             }
-            None => tracing::debug!("{} (pid {}) serves this session", service.label(), owner.pid),
         }
     }
-    if !stale.is_empty() {
-        restart(conn, &stale).await;
+    let restarted = if stale.is_empty() {
+        Vec::new()
+    } else {
+        restart(conn, &stale).await
+    };
+    if !serving_screencast {
+        return;
+    }
+    // The frontend as applications now find it: the one systemd started in place of a stale one
+    // (a restart that did not end was warned about), else the one that was there.
+    if restarted.contains(&Service::Frontend) {
+        frontend = owner_of(conn, &bus, Service::Frontend).await;
+    }
+    if let Some(frontend) = frontend.filter(|frontend| frontend.screencast.is_none()) {
+        no_screencast(&frontend, routing);
+    }
+}
+
+/// Warns that the frontend offers no ScreenCast while the portal serves it: applications show
+/// no way to share the screen. What routes ScreenCast to the portal is the routing files, so the
+/// warning says where the portal looked for them and what it found.
+fn no_screencast(frontend: &Owner, routing: Option<&Routing>) {
+    let desktop = frontend
+        .environ
+        .as_ref()
+        .and_then(|environ| environ.get("XDG_CURRENT_DESKTOP"))
+        .map_or_else(|| "unknown".into(), OsStr::to_string_lossy);
+    match routing {
+        Some(routing) => tracing::warn!(
+            "xdg-desktop-portal (pid {}) offers no ScreenCast, so applications cannot share the screen: it \
+             routes ScreenCast to the portal only with {} (its XDG_CURRENT_DESKTOP is {desktop}, which must \
+             name skarn)",
+            frontend.pid,
+            routing.describe()
+        ),
+        None => tracing::warn!(
+            "xdg-desktop-portal (pid {}) offers no ScreenCast, so applications cannot share the screen: are \
+             skarn.portal and skarn-portals.conf installed? (its XDG_CURRENT_DESKTOP is {desktop})",
+            frontend.pid
+        ),
     }
 }
 
 /// Has systemd restart the units of the `stale` services, each only if it runs the stale
-/// process, and waits up to [`RESTART_WAIT`] for the jobs to end.
-async fn restart(conn: &Connection, stale: &[(Service, u32)]) {
+/// process, and waits up to [`RESTART_WAIT`] for the jobs to end. Returns the services whose
+/// restart ended as it should.
+async fn restart(conn: &Connection, stale: &[(Service, u32)]) -> Vec<Service> {
     let by_hand = || {
         stale
             .iter()
@@ -560,7 +669,7 @@ async fn restart(conn: &Connection, stale: &[(Service, u32)]) {
                 "cannot reach the systemd user manager ({err}): restart {} by hand",
                 by_hand()
             );
-            return;
+            return Vec::new();
         }
     };
     // Subscribed before any restart is asked for, so that no job's end goes unseen.
@@ -576,7 +685,7 @@ async fn restart(conn: &Connection, stale: &[(Service, u32)]) {
                 "cannot reach the systemd user manager ({err}): restart {} by hand",
                 by_hand()
             );
-            return;
+            return Vec::new();
         }
     };
 
@@ -609,6 +718,7 @@ async fn restart(conn: &Connection, stale: &[(Service, u32)]) {
         }
     }
 
+    let mut restarted = Vec::new();
     let deadline = tokio::time::Instant::now() + RESTART_WAIT;
     while !jobs.is_empty() {
         let signal = match tokio::time::timeout_at(deadline, jobs_removed.next()).await {
@@ -628,13 +738,17 @@ async fn restart(conn: &Connection, stale: &[(Service, u32)]) {
         };
         let (_, service) = jobs.swap_remove(index);
         match *args.result() {
-            "done" => tracing::info!("restarted {}", service.unit()),
+            "done" => {
+                tracing::info!("restarted {}", service.unit());
+                restarted.push(service);
+            }
             result => tracing::warn!("restarting {} ended with {result}", service.unit()),
         }
     }
     if let Err(err) = timed(systemd.unsubscribe()).await {
         tracing::debug!("cannot unsubscribe from systemd: {err}");
     }
+    restarted
 }
 
 /// The name of the unit systemd runs `pid` in.
@@ -677,6 +791,7 @@ mod tests {
             pid: 42,
             environ: Some(environ(vars)),
             screencast,
+            started: None,
         }
     }
 
@@ -721,8 +836,9 @@ mod tests {
             pid: child.id(),
             environ: Some(read),
             screencast: Some(6),
+            started: None,
         };
-        assert_eq!(owner.staleness("wayland-1", true), None);
+        assert_eq!(owner.staleness("wayland-1", true, None), None);
     }
 
     #[test]
@@ -742,11 +858,11 @@ mod tests {
                 &[("XDG_CURRENT_DESKTOP", "KDE"), ("WAYLAND_DISPLAY", "wayland-1")],
                 Some(6)
             )
-            .staleness("wayland-1", true),
+            .staleness("wayland-1", true, None),
             Some(Stale::Desktop(Some("KDE".into())))
         );
         assert_eq!(
-            owner(&[("WAYLAND_DISPLAY", "wayland-1")], Some(6)).staleness("wayland-1", true),
+            owner(&[("WAYLAND_DISPLAY", "wayland-1")], Some(6)).staleness("wayland-1", true, None),
             Some(Stale::Desktop(None))
         );
         // Another desktop listing Skarn among its names is Skarn's.
@@ -755,7 +871,7 @@ mod tests {
                 &[("XDG_CURRENT_DESKTOP", "sway:Skarn"), ("WAYLAND_DISPLAY", "wayland-1")],
                 Some(6)
             )
-            .staleness("wayland-1", true),
+            .staleness("wayland-1", true, None),
             None
         );
     }
@@ -767,14 +883,14 @@ mod tests {
                 &[("XDG_CURRENT_DESKTOP", "skarn"), ("WAYLAND_DISPLAY", "wayland-0")],
                 Some(6)
             )
-            .staleness("wayland-1", true),
+            .staleness("wayland-1", true, None),
             Some(Stale::Display {
                 theirs: Some("wayland-0".into()),
                 ours: "wayland-1".into()
             })
         );
         assert_eq!(
-            owner(&[("XDG_CURRENT_DESKTOP", "skarn")], Some(6)).staleness("wayland-1", true),
+            owner(&[("XDG_CURRENT_DESKTOP", "skarn")], Some(6)).staleness("wayland-1", true, None),
             Some(Stale::Display {
                 theirs: None,
                 ours: "wayland-1".into()
@@ -785,21 +901,21 @@ mod tests {
     #[test]
     fn screencast_version_0_is_stale_while_the_portal_serves_screencast() {
         assert_eq!(
-            owner(&SKARNS, Some(0)).staleness("wayland-1", true),
+            owner(&SKARNS, Some(0)).staleness("wayland-1", true, None),
             Some(Stale::NoScreenCast)
         );
         // Before the portal serves ScreenCast, every frontend reports 0.
-        assert_eq!(owner(&SKARNS, Some(0)).staleness("wayland-1", false), None);
+        assert_eq!(owner(&SKARNS, Some(0)).staleness("wayland-1", false, None), None);
         // Any version but 0 is ours: the frontend follows the name to each new owner.
         for version in [1, 5, 6] {
-            assert_eq!(owner(&SKARNS, Some(version)).staleness("wayland-1", true), None);
+            assert_eq!(owner(&SKARNS, Some(version)).staleness("wayland-1", true, None), None);
         }
         // Without the interface (not routed to Skarn, or xdg-desktop-portal-gtk) only the
         // environment counts.
-        assert_eq!(owner(&SKARNS, None).staleness("wayland-1", true), None);
+        assert_eq!(owner(&SKARNS, None).staleness("wayland-1", true, None), None);
         // The environment is judged first.
         assert!(matches!(
-            owner(&[("XDG_CURRENT_DESKTOP", "KDE")], Some(0)).staleness("wayland-1", true),
+            owner(&[("XDG_CURRENT_DESKTOP", "KDE")], Some(0)).staleness("wayland-1", true, None),
             Some(Stale::Desktop(_))
         ));
     }
@@ -810,13 +926,97 @@ mod tests {
             pid: 42,
             environ: None,
             screencast: Some(6),
+            started: None,
         };
-        assert_eq!(unknown.staleness("wayland-1", true), None);
+        assert_eq!(unknown.staleness("wayland-1", true, None), None);
         let unknown = Owner {
             screencast: Some(0),
             ..unknown
         };
-        assert_eq!(unknown.staleness("wayland-1", true), Some(Stale::NoScreenCast));
+        assert_eq!(unknown.staleness("wayland-1", true, None), Some(Stale::NoScreenCast));
+    }
+
+    /// A frontend that started before a routing file it reads changed has not seen it.
+    #[test]
+    fn a_routing_file_changed_after_the_start_makes_the_frontend_stale() {
+        let path = PathBuf::from("/home/u/.local/share/xdg-desktop-portal/skarn-portals.conf");
+        let change = |millis| Change {
+            path: path.clone(),
+            at: BootTime(Duration::from_millis(millis)),
+        };
+        let frontend = Owner {
+            started: Some(BootTime(Duration::from_secs(100))),
+            ..owner(&SKARNS, None)
+        };
+        assert_eq!(
+            frontend.staleness("wayland-1", true, Some(&change(100_001))),
+            Some(Stale::Routing(path.clone()))
+        );
+        // FileChooser and GlobalShortcuts are routed by the same files.
+        assert_eq!(
+            frontend.staleness("wayland-1", false, Some(&change(100_001))),
+            Some(Stale::Routing(path.clone()))
+        );
+        // A file changed before it started, or in its last tick, it has read.
+        for millis in [100_000, 99_000, 0] {
+            assert_eq!(frontend.staleness("wayland-1", true, Some(&change(millis))), None);
+        }
+        // Without a change or a start there is nothing to compare.
+        assert_eq!(frontend.staleness("wayland-1", true, None), None);
+        let unknown = Owner {
+            started: None,
+            ..frontend.clone()
+        };
+        assert_eq!(unknown.staleness("wayland-1", true, Some(&change(100_001))), None);
+        // The environment and the version come first.
+        let elsewhere = Owner {
+            environ: Some(environ(&[("XDG_CURRENT_DESKTOP", "KDE")])),
+            ..frontend.clone()
+        };
+        assert!(matches!(
+            elsewhere.staleness("wayland-1", true, Some(&change(100_001))),
+            Some(Stale::Desktop(_))
+        ));
+        let version_0 = Owner {
+            screencast: Some(0),
+            ..frontend
+        };
+        assert_eq!(
+            version_0.staleness("wayland-1", true, Some(&change(100_001))),
+            Some(Stale::NoScreenCast)
+        );
+    }
+
+    /// The start is the 22nd field, counted after the command, whatever its name holds.
+    #[test]
+    fn the_start_in_proc_stat() {
+        let stat = b"4242 (a (b) c) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 12345 1000 100 184467";
+        // 12345 ticks, one tick later.
+        assert_eq!(start_in_stat(stat, 100), Some(BootTime(Duration::from_millis(123_460))));
+        assert_eq!(start_in_stat(stat, 250), Some(BootTime(Duration::from_millis(49_384))));
+        assert_eq!(start_in_stat(b"4242 (sleep) S 1 4242", 100), None);
+        assert_eq!(start_in_stat(b"no command", 100), None);
+        assert_eq!(start_in_stat(stat, 0), None);
+    }
+
+    /// A real process started between two readings of the boot clock, and /proc says so to
+    /// the tick.
+    #[test]
+    fn the_start_of_a_process() {
+        let before = BootTime::now();
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("sleep");
+        let after = BootTime::now();
+        let read = started(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let read = read.unwrap();
+        let tick = Duration::from_nanos(1_000_000_000 / rustix::param::clock_ticks_per_second());
+        assert!(read > before, "{read:?} {before:?}");
+        assert!(read.0 <= after.0 + tick, "{read:?} {after:?}");
     }
 
     #[test]
@@ -874,6 +1074,11 @@ mod tests {
             }
             .to_string(),
             "it was started for WAYLAND_DISPLAY=wayland-0, not wayland-1"
+        );
+        assert_eq!(
+            Stale::Routing("/usr/share/xdg-desktop-portal/skarn-portals.conf".into()).to_string(),
+            "it started before /usr/share/xdg-desktop-portal/skarn-portals.conf was installed or changed, and \
+             reads its routing only when it starts"
         );
     }
 }
