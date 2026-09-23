@@ -80,8 +80,6 @@ pub trait ThumbSource {
 }
 
 /// No pictures at all: every slot shows its placeholder.
-// For dialogs without live pictures, which do not exist yet.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoThumbnails;
 

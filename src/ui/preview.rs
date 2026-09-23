@@ -31,6 +31,13 @@
 //! * **Other outputs.** A second output next to the host shows the scrim over the desktop and
 //!   nothing else.
 //!
+//! The sharing indicator ([`Indicator`]) is rendered for the same outputs as the overlays draw
+//! it, over the stand-in desktop, once sharing has gone on for its delay, and written to
+//! `<out-dir>/indicator-<scale>x-<sdr|hdr>.png`. Its pixels are checked against the model like
+//! a dialog's, and the middle of its dot and of the pill beside it on their own (the grid seldom
+//! lands there); it sits in the top-right corner, an idle second render damages nothing, the
+//! output next to it shows it too, and when sharing ends it goes and leaves the desktop alone.
+//!
 //! The PNGs are 8-bit sRGB, and for HDR 16-bit PQ/BT.2020 with a `cICP` chunk, which
 //! HDR-capable viewers show as an HDR output would.
 
@@ -66,6 +73,7 @@ use smithay::{
 
 use super::{
     card_origin,
+    indicator::{self, Indicator},
     kit::{
         grow, nav,
         paint::{Painter, ThumbImage, ThumbSource},
@@ -133,6 +141,12 @@ pub fn run(out_dir: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
                     &mut report,
                 )?;
             }
+        }
+    }
+    for (size, scale) in OUTPUTS {
+        for hdr in [false, true] {
+            let output = PreviewOutput::new(size.into(), scale, hdr);
+            preview_indicator(&mut renderer, &mut deco, &output, &dir, &mut report)?;
         }
     }
     renderer.set_output_color(OutputColorState::SDR);
@@ -221,9 +235,10 @@ impl PreviewOutput {
         }
     }
 
-    fn name(&self, sample: Sample) -> String {
+    /// The name of the render of `what` (a sample dialog, the indicator) for this output.
+    fn name(&self, what: &str) -> String {
         let mode = if self.color.is_hdr() { "hdr" } else { "sdr" };
-        format!("{}-{}x-{mode}", sample.name(), self.scale)
+        format!("{what}-{}x-{mode}", self.scale)
     }
 
     /// The colour of pixel (`x`, `y`) of a readback as floats (R, G, B, A), in the output's
@@ -968,7 +983,7 @@ fn preview(
     dir: &Path,
     report: &mut Report,
 ) -> Result<(), Box<dyn Error>> {
-    let name = output.name(sample);
+    let name = output.name(sample.name());
     let host = output.logical();
     let scale = Scale::from(output.scale);
     // The dialog's output, and another one right of it.
@@ -1088,6 +1103,171 @@ fn preview(
         report,
     );
     Ok(())
+}
+
+// ---- the sharing indicator ----------------------------------------------------------------
+
+/// Renders the sharing indicator for `output` as the overlays draw it on every output, over the
+/// stand-in desktop, checks it and writes its PNG.
+fn preview_indicator(
+    renderer: &mut VulkanRenderer,
+    deco: &mut Decorations,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    let name = output.name("indicator");
+    let host = output.logical();
+    let scale = Scale::from(output.scale);
+    // The output it is checked on, and another one right of it: it shows on both.
+    let host_output = output.output("PREVIEW-1", (0, 0).into());
+    let other_output = output.output("PREVIEW-2", (host.w, 0).into());
+
+    // Sharing started at 0: the indicator waits for the delay, then shows.
+    let mut sharing = Indicator::default();
+    let waiting = sharing.update(1, true, Duration::ZERO);
+    let shown = sharing.update(1, true, indicator::DELAY);
+    report.check(
+        &format!("{name}: shown after the delay"),
+        !waiting.repaint && waiting.arm == Some(indicator::DELAY) && shown.repaint && sharing.visible(),
+        format!("{waiting:?}, then {shown:?}"),
+    );
+
+    // What the indicator draws on an output, over the desktop; and how many elements are its.
+    let behind = backdrop(host);
+    let no_pictures = Pictures(HashMap::new());
+    let mut backdrop_painter = Painter::new();
+    let mut paint = |sharing: &mut Indicator, renderer: &mut VulkanRenderer, deco: &mut Decorations, on: &Output| {
+        let mut elements = sharing.output_elements(on, renderer, deco, scale, &output.color);
+        let pill = elements.len();
+        elements.extend(backdrop_painter.elements(
+            &behind,
+            (0, 0).into(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        (elements, pill)
+    };
+
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let (elements, pill) = paint(&mut sharing, renderer, deco, &host_output);
+    let damage = render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    report.check(
+        &format!("{name}: first render"),
+        damage.is_some() && pill > 0,
+        format!("{} elements, {pill} of them the indicator's", elements.len()),
+    );
+    let Some((frame, origin)) = sharing
+        .drawn(&host_output)
+        .map(|(frame, origin)| (frame.clone(), origin))
+    else {
+        report.check(&format!("{name}: laid out"), false, "nothing was drawn");
+        return Ok(());
+    };
+    let corner = Point::from((host.w - indicator::MARGIN - frame.size.w, indicator::MARGIN));
+    report.check(
+        &format!("{name}: top-right corner"),
+        origin == corner && frame.size.w > 2 * frame.size.h,
+        format!("{:?} at {origin:?}", frame.size),
+    );
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let drawn = [(&behind, (0, 0).into()), (&frame, origin)];
+    check_pixels(&name, output, &pixels, &drawn, &no_pictures, report);
+    check_pill(&name, output, &pixels, &frame, origin, report);
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+
+    // Drawn again, nothing changed: nothing is damaged.
+    let (elements, _) = paint(&mut sharing, renderer, deco, &host_output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // The other output shows it too, in its own top-right corner.
+    let mut other = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut other_tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let (elements, pill) = paint(&mut sharing, renderer, deco, &other_output);
+    render(renderer, &mut other_tracker, &mut other, 0, &elements)?;
+    let same = sharing
+        .drawn(&other_output)
+        .is_some_and(|(other_frame, other_origin)| *other_frame == frame && other_origin == origin);
+    report.check(
+        &format!("{name}: other output"),
+        pill > 0 && same,
+        format!("{pill} elements of the indicator's"),
+    );
+    let pixels = read(renderer, &other, output.fourcc())?;
+    let other_name = format!("{name} other output");
+    check_pixels(&other_name, output, &pixels, &drawn, &no_pictures, report);
+    check_pill(&other_name, output, &pixels, &frame, origin, report);
+
+    // Sharing ends: the indicator goes. The output is drawn again (whatever is behind it moved
+    // in the element list), and shows the desktop alone.
+    let hidden = sharing.update(0, true, indicator::DELAY * 3);
+    let (elements, pill) = paint(&mut sharing, renderer, deco, &host_output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: hidden"),
+        hidden.repaint && !sharing.visible() && pill == 0 && damage.is_some(),
+        format!("{hidden:?}, {pill} elements of the indicator's"),
+    );
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let desktop = [(&behind, (0, 0).into())];
+    let hidden_name = format!("{name} hidden");
+    check_pixels(&hidden_name, output, &pixels, &desktop, &no_pictures, report);
+    Ok(())
+}
+
+/// Checks the colours of the pill itself, which the grid over the output rarely lands on: the
+/// middle of the dot, and the pill between the dot and the label.
+fn check_pill(
+    name: &str,
+    output: &PreviewOutput,
+    pixels: &[u8],
+    frame: &Frame,
+    origin: Point<i32, Logical>,
+    report: &mut Report,
+) {
+    // The edge, the body and the dot, then the label.
+    let fills: Vec<(Rect, Rgba)> = frame
+        .prims
+        .iter()
+        .filter_map(|prim| match prim {
+            Prim::Fill { rect, color, .. } => Some((*rect, *color)),
+            _ => None,
+        })
+        .collect();
+    let label = frame.prims.iter().find_map(|prim| match prim {
+        Prim::Text { rect, .. } => Some(*rect),
+        _ => None,
+    });
+    let (Some((_, body)), Some((dot, danger)), Some(label)) = (fills.get(1), fills.get(2), label) else {
+        report.check(&format!("{name}: the pill"), false, "no dot or no label");
+        return;
+    };
+    let origin = origin.to_f64();
+    let between = Point::from((f64::from(dot.loc.x + dot.size.w + label.loc.x) / 2.0, middle(*dot).y));
+    let failures: Vec<String> = [(origin + middle(*dot), *danger), (origin + between, *body)]
+        .into_iter()
+        .filter_map(|(p, colour)| matches(output, pixels, p, &[colour]).err())
+        .collect();
+    for failure in &failures {
+        println!("      {failure}");
+    }
+    report.check(
+        &format!("{name}: the dot and the pill"),
+        failures.is_empty(),
+        format!("{} of 2 points wrong", failures.len()),
+    );
 }
 
 /// What a render damaged.
@@ -1583,6 +1763,7 @@ mod tests {
         let written = fs::read_dir(&dir).map(|entries| entries.count()).unwrap_or(0);
         let _ = fs::remove_dir_all(&dir);
         result.expect("the preview passes");
-        assert_eq!(written, Sample::ALL.len() * OUTPUTS.len() * 2);
+        // Every dialog and the indicator, at every scale, SDR and HDR.
+        assert_eq!(written, (Sample::ALL.len() + 1) * OUTPUTS.len() * 2);
     }
 }

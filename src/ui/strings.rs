@@ -1,6 +1,6 @@
-//! Every string the compositor's dialogs show, in one place: English only for now, and the
-//! one module a translation would replace. Nothing else in `crate::ui` spells out text a user
-//! reads.
+//! Every string the compositor's dialogs and the sharing indicator show, in one place: English
+//! only for now, and the one module a translation would replace. Nothing else in `crate::ui`
+//! spells out text a user reads.
 
 /// The button that closes a dialog without an answer.
 pub const CANCEL: &str = "Cancel";
@@ -130,6 +130,11 @@ pub fn shortcuts_confirm(configure: bool) -> &'static str {
         "Allow"
     }
 }
+
+// ---- sharing indicator --------------------------------------------------------------------
+
+/// The sharing indicator's label.
+pub const SHARING: &str = "Sharing your screen";
 
 #[cfg(test)]
 mod tests {
