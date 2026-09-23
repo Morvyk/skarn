@@ -16,7 +16,10 @@
 //!
 //! Screencast pickers are answered as [`Skarn::picker_answer`] says: by default as Skarn
 //! without a picker answers them, `cancelled(unavailable)`; the requests that described them are
-//! logged.
+//! logged. The workspace source of `skarn_portal_manager_v1.create_workspace_source` is the
+//! source [`WORKSPACE`]: with the `workspace_source` capability it is as big as Skarn makes it,
+//! the outputs' bounding box at their largest scale; without, it is inert, as Skarn's is, and
+//! its sessions stop at once.
 //!
 //! Buffers are shm buffers or dma-bufs imported through `zwp_linux_buffer_params_v1.create`,
 //! which the fake answers with `created`, or with `failed` while [`Skarn::fail_imports`] is set.
@@ -552,6 +555,10 @@ impl Dispatch<WlShm, ()> for Skarn {
  * Captures
  */
 
+/// The source name of the workspace, all outputs as laid out, in the log and for
+/// [`Skarn::paint`] and the like.
+pub const WORKSPACE: &str = "workspace";
+
 /// `/dev/dri/renderD128`, the `dmabuf_device` of every session unless the setup says otherwise.
 pub const RENDER_NODE: u64 = (226 << 8) | 128;
 
@@ -781,8 +788,12 @@ impl CaptureSession {
 }
 
 impl Skarn {
-    /// The size of source `name`: an output's mode, a window's size.
+    /// The size of source `name`: an output's mode, a window's size, the workspace's. `None`
+    /// for a source that is gone or inert.
     fn source_size(&self, name: &str) -> Option<(i32, i32)> {
+        if name == WORKSPACE {
+            return self.workspace_size();
+        }
         let output = self.output(name).map(|output| output.mode);
         output.or_else(|| {
             self.setup
@@ -791,6 +802,30 @@ impl Skarn {
                 .find(|window| window.identifier == name)
                 .map(|window| window.size)
         })
+    }
+
+    /// The workspace's size as Skarn makes it: the logical bounding box of the outputs at their
+    /// largest scale, lowered so that no side exceeds 8192 pixels. `None` without outputs, or
+    /// without the `workspace_source` capability, which makes workspace sources inert.
+    fn workspace_size(&self) -> Option<(i32, i32)> {
+        if !self.setup.capabilities.contains(Capability::WorkspaceSource) {
+            return None;
+        }
+        let outputs = &self.setup.outputs;
+        let left = outputs.iter().map(|output| output.position.0).min()?;
+        let top = outputs.iter().map(|output| output.position.1).min()?;
+        let right = outputs
+            .iter()
+            .map(|output| output.position.0 + output.logical_size.0)
+            .max()?;
+        let bottom = outputs
+            .iter()
+            .map(|output| output.position.1 + output.logical_size.1)
+            .max()?;
+        let (width, height) = (f64::from(right - left), f64::from(bottom - top));
+        let scale = outputs.iter().map(|output| output.scale).max()?;
+        let scale = f64::from(scale).min(8192.0 / width).min(8192.0 / height);
+        Some(((width * scale).round() as i32, (height * scale).round() as i32))
     }
 
     /// The live sessions of source `name`.
@@ -1484,6 +1519,10 @@ impl Dispatch<SkarnPortalManagerV1, ()> for Skarn {
             Request::CreateScreencastPicker { id } => {
                 data_init.init(id, ());
                 state.log("create_screencast_picker".into());
+            }
+            Request::CreateWorkspaceSource { source } => {
+                data_init.init(source, WORKSPACE.to_owned());
+                state.log("create_workspace_source".into());
             }
             Request::QueryToplevel { identifier } => {
                 let size = state

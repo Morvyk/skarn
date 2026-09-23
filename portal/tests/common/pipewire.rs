@@ -160,6 +160,8 @@ fn spawn(dir: &Path) -> std::io::Result<Child> {
 /// What the consumer saw.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Seen {
+    /// The node it plays, by its description, as the registry announced it.
+    Node(String),
     /// Its stream reached a state (`Paused`, `Streaming`, `Error(…)`, …).
     State(String),
     /// A dma-buf format whose modifier the producer is still to choose, among these.
@@ -265,6 +267,16 @@ impl Consumer {
     /// The next thing the consumer saw, failing the test after [`PATIENCE`].
     pub fn next(&self) -> Seen {
         self.seen.recv_timeout(PATIENCE).expect("the consumer saw nothing more")
+    }
+
+    /// The description of the node it plays (`node.description`), which the registry announces
+    /// before the consumer is linked to it. Skips what comes before.
+    pub fn description(&self) -> String {
+        loop {
+            if let Seen::Node(description) = self.next() {
+                return description;
+            }
+        }
     }
 
     /// Skips what comes before the next format.
@@ -673,7 +685,13 @@ fn consume(socket: &str, target: u32, wants: &Wants, seen: mpsc::Sender<Seen>, q
         .add_listener_local()
         .global({
             let linker = linker.clone();
+            let seen = seen.clone();
             move |global| {
+                if global.type_ == pw::types::ObjectType::Node && global.id == target {
+                    let description = global.props.and_then(|props| props.get("node.description"));
+                    let _ = seen.send(Seen::Node(description.unwrap_or_default().to_owned()));
+                    return;
+                }
                 let Some(props) = global.props.filter(|_| global.type_ == pw::types::ObjectType::Port) else {
                     return;
                 };

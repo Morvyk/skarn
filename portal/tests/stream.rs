@@ -4,7 +4,8 @@
 //! links to it and gets the capture's frames in memfd buffers, or in dma-bufs when it takes
 //! modifiers, with the header, damage and transform metadata; a resized source renegotiates;
 //! failed dma-bufs fall back to memfds; the source's end, StopCasts and the daemon's end take
-//! the cast down. Then `debug stream` as a user runs it.
+//! the cast down. Then `debug stream` as a user runs it, on an output, a window and the
+//! workspace.
 //!
 //! Nothing reaches the desktop's compositor, PipeWire or GPU: the fake serves one end of a
 //! socket pair, the daemon's socket lives in a temporary directory, and dma-bufs are the
@@ -23,9 +24,10 @@ use ::pipewire::spa::sys;
 use common::gpu::{self, FakeGpu};
 use common::pipewire::{Consumer, Format, PrivatePipeWire, Seen, Wants};
 use common::skarn::{
-    self, BLOCK_LINEAR, FakeSkarn, NOT_A_GPU, Output, RENDER_NODE, Setup, Window, XR24, frame_time, pattern,
+    self, BLOCK_LINEAR, FakeSkarn, NOT_A_GPU, Output, RENDER_NODE, Setup, WORKSPACE, Window, XR24, frame_time, pattern,
 };
 use common::{Dirs, PATIENCE, portal};
+use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::Capability;
 use tokio::sync::oneshot;
 use wayland_client::Connection;
 use xdg_desktop_portal_skarn::capture::dmabuf::{Devices, MOD_LINEAR, open_gbm};
@@ -422,7 +424,7 @@ fn a_window_streams_with_alpha() {
 }
 
 /// A Start that cannot finish takes down what it started: a source that does not exist, the
-/// workspace (not yet), or no PipeWire.
+/// workspace of a Skarn without working workspace sources, or no PipeWire.
 #[test]
 fn a_failed_start_takes_its_casts_down() {
     let Some(run) = Run::start(setup()) else {
@@ -806,9 +808,20 @@ fn consumers_negotiate_modifiers_on_this_gpu() {
 /// own process has no stand-in GPU: the fake names a device that is none, so that it streams
 /// memfds rather than allocate on this machine's GPU.
 fn debug_stream(dirs: &Dirs, pipewire: &PrivatePipeWire, args: &[&str], env: &[(&str, &str)]) -> (FakeSkarn, Child) {
+    debug_stream_with(setup(), dirs, pipewire, args, env)
+}
+
+/// [`debug_stream`] on a fake Skarn with `setup`.
+fn debug_stream_with(
+    setup: Setup,
+    dirs: &Dirs,
+    pipewire: &PrivatePipeWire,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> (FakeSkarn, Child) {
     let (skarn, portal_end) = FakeSkarn::start(Setup {
         dmabuf_device: NOT_A_GPU,
-        ..setup()
+        ..setup
     });
     let mut command = portal(dirs);
     command
@@ -927,4 +940,41 @@ fn debug_stream_of_nothing_and_of_what_goes_away() {
     let mut stderr = String::new();
     std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
     assert!(stderr.contains("the stream ended: its source went away"), "{stderr}");
+}
+
+/// `debug stream --workspace`: every output at once, from Skarn's portal manager, reported as
+/// their logical bounding box and offered at the fastest output's rate; the node is called
+/// "All monitors".
+#[test]
+fn debug_stream_of_the_workspace() {
+    let Some(pipewire) = PrivatePipeWire::start() else {
+        return;
+    };
+    let dirs = Dirs::new();
+    let setup = Setup {
+        capabilities: Capability::WorkspaceSource,
+        ..setup()
+    };
+    let (skarn, mut child) = debug_stream_with(setup, &dirs, &pipewire, &["--workspace"], &[]);
+    let (node, lines) = printed_node(&mut child);
+    assert!(
+        lines
+            .last()
+            .unwrap()
+            .starts_with("streaming the workspace (all monitors) (112x32 logical) as PipeWire node"),
+        "{lines:?}"
+    );
+    assert_eq!(skarn.count("create_workspace_source"), 1);
+
+    let consumer = Consumer::start(&pipewire, node, 1000);
+    assert_eq!(consumer.format(), bgrx((112, 32), 144), "HDMI-A-1's rate");
+    assert_eq!(consumer.frame().pixels, pattern((112, 32)));
+
+    rustix::process::kill_process(rustix::process::Pid::from_child(&child), rustix::process::Signal::INT).unwrap();
+    assert_eq!(exit_code(&mut child), Some(0));
+    wait_count(
+        &skarn,
+        &format!("ext_image_copy_capture_session_v1.destroy {WORKSPACE}"),
+        1,
+    );
 }

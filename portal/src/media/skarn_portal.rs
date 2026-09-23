@@ -22,8 +22,13 @@
 //! the answer is unavailable at once. `SKARN_PORTAL_AUTOPICK`, a switch for development builds,
 //! skips the picker and shares an output as if the user had chosen it ([`AutoPick`]).
 //!
-//! Dialogs, shortcut grabs, dialog clients and workspace sources, the rest of the manager, come
-//! with the features that need them.
+//! The picker names outputs and windows, which the standard source managers turn into capture
+//! sources; "All monitors", the workspace, only the manager can make
+//! (`create_workspace_source`). Skarn without the `workspace_source` capability hands out inert
+//! ones, whose capture stops at once, so the portal asks for one only with the capability.
+//!
+//! Dialogs, shortcut grabs and dialog clients, the rest of the manager, come with the features
+//! that need them.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -35,6 +40,7 @@ use skarn_protocols::portal::v1::client::skarn_screencast_picker_v1::{
 use tokio::sync::oneshot;
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
 
 use super::MediaState;
 use super::api::{
@@ -249,6 +255,18 @@ impl SkarnPortal {
         manager.query_toplevel(identifier.to_owned());
         self.queries.push_back((identifier.to_owned(), reply));
         Ok(())
+    }
+
+    /// A capture source of every output as laid out (`create_workspace_source`), made on `qh`;
+    /// `None` without the manager, or when Skarn's workspace sources are inert (no
+    /// `workspace_source` capability).
+    pub(crate) fn create_workspace_source(&self, qh: &QueueHandle<MediaState>) -> Option<ExtImageCaptureSourceV1> {
+        let manager = self.manager.as_ref()?;
+        if !self.capability().contains(Capability::WorkspaceSource) {
+            tracing::debug!("Skarn's workspace sources are inert (no workspace_source capability)");
+            return None;
+        }
+        Some(manager.create_workspace_source(qh, ()))
     }
 
     /// Shows picker `id` as `req` describes it and keeps `reply` for its answer, or hands
