@@ -473,7 +473,7 @@ impl Shortcuts {
                 let req = ShortcutsDialogRequest {
                     app_id: app_id.to_owned(),
                     app_name: String::new(),
-                    parent_window: parent_window.to_owned(),
+                    parent_window: options::parent_window(parent_window).to_owned(),
                     mode: DialogMode::Bind,
                     rows,
                 };
@@ -933,7 +933,7 @@ impl GlobalShortcuts {
         let req = ShortcutsDialogRequest {
             app_id: app_id.to_string(),
             app_name: String::new(),
-            parent_window,
+            parent_window: options::parent_window(&parent_window).to_owned(),
             mode: DialogMode::Configure,
             rows,
         };

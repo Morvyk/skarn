@@ -80,8 +80,9 @@ pub const MAX_STRING: usize = 4000;
 const MAX_MESSAGE: usize = 4096;
 
 /// The most bytes a request of the shortcut grabs and dialogs takes on the wire, its header
-/// included: libwayland refuses messages over 4096 bytes, which ends the connection.
-pub const MAX_REQUEST: usize = 4000;
+/// included. It stays within [`MAX_MESSAGE`], and as it is no more than [`MAX_STRING`], no string
+/// in such a request can be longer than Skarn accepts either.
+pub const MAX_REQUEST: usize = MAX_STRING;
 
 /// Skarn refuses a shortcuts dialog with more rows.
 const MAX_DIALOG_ROWS: usize = 128;
@@ -111,14 +112,10 @@ const MAX_PRESELECTS: usize = 16;
 /// The development switch that shares an output without asking.
 pub const AUTOPICK_ENV: &str = "SKARN_PORTAL_AUTOPICK";
 
-/// The bytes a request whose arguments are `strings` takes on the wire: an 8-byte header, then
-/// per string its length (4 bytes) and its bytes with a closing NUL, padded to 4 bytes.
+/// The bytes a request whose only arguments are `strings` takes on the wire ([`request_size`]).
 pub fn request_len(strings: &[&str]) -> usize {
-    let strings: usize = strings
-        .iter()
-        .map(|string| 4 + (string.len() + 1).next_multiple_of(4))
-        .sum();
-    8 + strings
+    let strings: Vec<Option<&str>> = strings.iter().copied().map(Some).collect();
+    request_size(0, &strings)
 }
 
 /// Whether Skarn can take a request whose arguments are `strings`: none longer than

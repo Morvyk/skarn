@@ -220,8 +220,13 @@ impl Skarn {
             return;
         };
         trace!(?keycode, ?key_state, "key");
-        // When a global shortcut goes down or up: CLOCK_MONOTONIC, as the protocol has it.
-        let now = Duration::from(self.clock.now());
+        // When a global shortcut goes down or up, CLOCK_MONOTONIC as the protocol has it: the time
+        // libinput gives the event (when the key actually moved, which a push-to-talk wants),
+        // else now.
+        let now = match Event::time(&event) {
+            0 => Duration::from(self.clock.now()),
+            usec => Duration::from_micros(usec),
+        };
         if key_state == KeyState::Pressed {
             // A key a global shortcut still holds that goes down again lost its release: the
             // grab lets go of it (see `ShortcutGrabs`), so the key's next release goes where
