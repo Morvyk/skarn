@@ -3,7 +3,9 @@
 #
 #   make                  release build of the whole workspace
 #   make install          installs under $(PREFIX), staged under $(DESTDIR) when given
-#   make install-user     development: only the portal's routing files, for the current user
+#   make install-user     only the portal's routing files, for the current user. Optional: the
+#                         portal installs its own copies there when nothing system-wide provides
+#                         them, so `cargo run` is all a development build needs
 #   make uninstall, make uninstall-user, make check
 #
 # Packages use PREFIX=/usr LIBEXECDIR=/usr/lib (Arch) or LIBEXECDIR=/usr/libexec

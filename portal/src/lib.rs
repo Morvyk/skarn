@@ -22,6 +22,7 @@ pub mod media;
 pub mod paths;
 pub mod permissions;
 pub mod pipewire;
+pub mod routing;
 pub mod runtime_state;
 pub mod screencast;
 pub mod screenshot;

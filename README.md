@@ -48,6 +48,17 @@ cargo build --release --workspace
 `cargo build --release` builds Skarn alone, and Skarn then runs without its portal. `cargo run`
 needs no flag: it starts Skarn through `tools/cargo-runner.sh`, which builds both first.
 
+Applications reach the portal through xdg-desktop-portal, which routes to it only with two files
+from `data/`: `skarn.portal` and `skarn-portals.conf`. `make install` installs them system-wide
+with the programs (`PREFIX=/usr/local` by default), and packages do the same. A development build
+needs nothing installed: when no system-wide installation provides both files, the portal writes
+its own copies into `~/.local/share/xdg-desktop-portal` (`$XDG_DATA_HOME`) as it starts, and has
+systemd restart an xdg-desktop-portal that started before they were there. `make install-user`
+copies `data/` there by hand, and `SKARN_PORTAL_NO_ROUTING_INSTALL=1` keeps the portal from
+writing. The portal replaces only copies it recognises as its own (one `make install-user` made,
+or one that starts with its `# Installed by xdg-desktop-portal-skarn` line): to keep an edited
+copy, delete that line.
+
 The release profile is tuned for this machine: `opt-level = 3`, fat LTO, one codegen unit and
 `-C target-cpu=native` (from `.cargo/config.toml`, so the binary is not portable to older CPUs;
 delete that file for a generic build). Line tables are kept for readable backtraces.

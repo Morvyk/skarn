@@ -328,12 +328,14 @@ pub async fn no_closed(signals: &mut MessageStream) {
 }
 
 /// Private directories for one portal run: `state` for the logs, `run` as `XDG_RUNTIME_DIR`,
-/// `config` as `XDG_CONFIG_HOME` (the global shortcuts).
+/// `config` as `XDG_CONFIG_HOME` (the global shortcuts), `data` as `XDG_DATA_HOME` (where the
+/// portal installs its routing files, never the user's own).
 pub struct Dirs {
     _root: tempfile::TempDir,
     pub state: PathBuf,
     pub run: PathBuf,
     pub config: PathBuf,
+    pub data: PathBuf,
 }
 
 impl Dirs {
@@ -342,12 +344,14 @@ impl Dirs {
         let state = root.path().join("state");
         let run = root.path().join("run");
         let config = root.path().join("config");
+        let data = root.path().join("data");
         std::fs::create_dir(&run).unwrap();
         Dirs {
             _root: root,
             state,
             run,
             config,
+            data,
         }
     }
 
@@ -368,8 +372,8 @@ impl Dirs {
 }
 
 /// The portal binary with a clean environment: no Wayland connection, no log settings, private
-/// directories, and a session bus address that leads nowhere (tests that want a bus set their
-/// own).
+/// directories (the routing files it installs go to a private `XDG_DATA_HOME`), and a session
+/// bus address that leads nowhere (tests that want a bus set their own).
 pub fn portal(dirs: &Dirs) -> Command {
     let mut command = Command::new(PORTAL);
     command
@@ -377,9 +381,11 @@ pub fn portal(dirs: &Dirs) -> Command {
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("SKARN_PORTAL_LOG")
         .env_remove("SKARN_PORTAL_LOG_STDERR")
+        .env_remove("SKARN_PORTAL_NO_ROUTING_INSTALL")
         .env("XDG_STATE_HOME", &dirs.state)
         .env("XDG_RUNTIME_DIR", &dirs.run)
         .env("XDG_CONFIG_HOME", &dirs.config)
+        .env("XDG_DATA_HOME", &dirs.data)
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
             format!("unix:path={}", dirs.run.join("no-bus").display()),

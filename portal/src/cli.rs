@@ -60,6 +60,16 @@ Environment:
                            1: fail every dma-buf import (tests of the fallback to shm)
   SKARN_PORTAL_AUTOPICK    CONNECTOR or first: ScreenCast shares that output without showing
                            the picker (development builds only; release builds ignore it)
+  SKARN_PORTAL_NO_ROUTING_INSTALL
+                           1: never write skarn.portal and skarn-portals.conf, which
+                           xdg-desktop-portal needs to route to the portal, into
+                           $XDG_DATA_HOME/xdg-desktop-portal (by default the portal keeps
+                           its own copies there unless a system-wide installation provides
+                           both; --dev never writes them)
+  SKARN_PORTAL_NO_XDP_RESTART
+                           1: never restart an xdg-desktop-portal or -gtk started for
+                           another session, before the portal claimed its name, or before
+                           the routing files changed
   SKARN_FILE_CHOOSER       /ABSOLUTE/PATH: the file chooser to run (default: skarn-file-chooser
                            next to the portal, else in the helper directory; never from PATH)
 

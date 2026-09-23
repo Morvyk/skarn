@@ -22,6 +22,7 @@ use tokio::sync::mpsc;
 use xdg_desktop_portal_skarn::Exit;
 use xdg_desktop_portal_skarn::dbus::{BUS_NAME, Config, PORTAL_PATH};
 use xdg_desktop_portal_skarn::media::api::MediaEvent;
+use xdg_desktop_portal_skarn::routing::{self, Locations};
 use xdg_desktop_portal_skarn::session_env::Service;
 use zbus::fdo;
 use zbus::names::BusName;
@@ -685,6 +686,69 @@ async fn only_a_frontend_that_saw_no_backend_is_restarted_across_portal_restarts
     let mut portal = TestPortal::new(&bus, session_config(&FIRST_BATCH)).await;
     portal.start().await;
     assert_eq!(systemd.received(), [first_batch_set()]);
+}
+
+/// A frontend that started before the portal installed its routing files has not read them: it
+/// offers no ScreenCast at all, not version 0. Once the portal has installed them it is
+/// restarted, once: the frontend systemd starts in its place is left alone when the portal
+/// restarts, since the files then stay as they are.
+#[tokio::test]
+async fn a_frontend_older_than_the_routing_files_is_restarted_once() {
+    let bus = PrivateBus::start();
+    let mut systemd = FakeSystemd::start(&bus).await;
+    let root = tempfile::tempdir().unwrap();
+    let setup = routing::Setup {
+        locations: Locations {
+            data_home: Some(root.path().join("data")),
+            data_dirs: vec![root.path().join("system")],
+            config_home: Some(root.path().join("config")),
+            config_dirs: Vec::new(),
+            datadir: root.path().join("system"),
+            sysconfdir: root.path().join("etc"),
+        },
+        read_only: None,
+    };
+    let config = || Config {
+        routing: Some(setup.clone()),
+        ..session_config(&FIRST_BATCH)
+    };
+    let frontend = FakeService::start(&bus, Service::Frontend, &OURS, None).await;
+    systemd.runs(frontend.pid(), "xdg-desktop-portal.service").await;
+    // /proc gives start times in ticks of 10 ms: the files are to be written well after it.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut portal = TestPortal::new(&bus, config()).await;
+    portal.run();
+    assert_eq!(systemd.call().await, first_batch_set());
+    // Installed before the environment was exported.
+    let routing_file = root.path().join("data/xdg-desktop-portal/skarn-portals.conf");
+    assert!(routing_file.exists());
+    assert!(
+        root.path()
+            .join("data/xdg-desktop-portal/portals/skarn.portal")
+            .exists()
+    );
+    assert_eq!(systemd.call().await, Call::Subscribe);
+    assert_eq!(systemd.call().await, Call::UnitByPid(frontend.pid()));
+    let job = restart_of(&mut systemd, "xdg-desktop-portal.service").await;
+    // systemd starts it anew, and it finds the portal's routing.
+    drop(frontend);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let frontend = FakeService::start(&bus, Service::Frontend, &OURS, Some(5)).await;
+    systemd.runs(frontend.pid(), "xdg-desktop-portal.service").await;
+    systemd.finish(&job, "xdg-desktop-portal.service", "done").await;
+    portal.ready().await;
+    assert_eq!(systemd.received(), [Call::Unsubscribe]);
+
+    // The portal restarts: the files are current and stay untouched, and so does the frontend.
+    let written = std::fs::read(&routing_file).unwrap();
+    portal.stop();
+    assert_eq!(portal.exit().await, Exit::Normal);
+    drop(portal);
+    let mut portal = TestPortal::new(&bus, config()).await;
+    portal.start().await;
+    assert_eq!(systemd.received(), [first_batch_set()]);
+    assert_eq!(std::fs::read(&routing_file).unwrap(), written);
 }
 
 /// A stale process that systemd does not run as the service's unit (started by hand, or by a

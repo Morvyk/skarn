@@ -9,7 +9,8 @@
 mod common;
 
 use std::os::unix::net::UnixListener;
-use std::process::{Command, Output, Stdio};
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{Dirs, FakeSkarn, PrivateBus, portal};
@@ -38,6 +39,7 @@ fn help_and_version() {
         "--allow-any-sender",
         "debug capture",
         "SKARN_PORTAL_LOG",
+        "SKARN_PORTAL_NO_ROUTING_INSTALL",
     ] {
         assert!(usage.contains(text), "{text:?} missing from:\n{usage}");
     }
@@ -167,6 +169,80 @@ fn started_by_skarn_it_runs_until_the_connection_closes() {
         log, "",
         "SKARN_PORTAL_LOG=off, yet the portal logged (RUST_LOG=trace read?)"
     );
+}
+
+/// Waits up to ten seconds for `child` to exit after Skarn went away, and asserts that it
+/// exited 0.
+fn exits_normally(mut child: Child) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("the portal did not exit after Skarn closed the connection");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(status.code(), Some(0), "stderr:\n{}", stderr(&output));
+}
+
+/// Started by Skarn, the portal installs the routing files xdg-desktop-portal needs into
+/// `XDG_DATA_HOME` before it is ready, since no system-wide installation provides them; with
+/// `SKARN_PORTAL_NO_ROUTING_INSTALL=1` it writes nothing.
+///
+/// The frontend's own datadir and sysconfdir (/usr/share, /etc) cannot be pointed elsewhere: a
+/// system-wide installation there leaves nothing to install, which is checked instead.
+#[test]
+fn started_by_skarn_it_installs_its_routing_files() {
+    let installed_system_wide = Path::new("/usr/share/xdg-desktop-portal/portals/skarn.portal").exists()
+        && ["/etc", "/usr/share"]
+            .iter()
+            .any(|dir| Path::new(dir).join("xdg-desktop-portal/skarn-portals.conf").exists());
+    for install in [true, false] {
+        let dirs = Dirs::new();
+        let bus = PrivateBus::start();
+        let (skarn, portal_end) = FakeSkarn::new();
+        let nowhere = dirs.run.join("nowhere");
+        let mut command = portal(&dirs);
+        command
+            .env("WAYLAND_SOCKET", "0")
+            .env("DBUS_SESSION_BUS_ADDRESS", bus.address())
+            .env("SKARN_PORTAL_LOG", "off")
+            .env("XDG_DATA_DIRS", &nowhere)
+            .env("XDG_CONFIG_DIRS", &nowhere)
+            .stdin(Stdio::from(portal_end))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if !install {
+            command.env("SKARN_PORTAL_NO_ROUTING_INSTALL", "1");
+        }
+        let mut child = command.spawn().expect("spawn xdg-desktop-portal-skarn");
+        if let Err(err) = skarn.wait_for("ready") {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!("{err}; the portal exited with {}:\n{}", output.status, stderr(&output));
+        }
+
+        let routing = dirs.data.join("xdg-desktop-portal");
+        if install && !installed_system_wide {
+            for (file, data) in [
+                ("portals/skarn.portal", include_str!("../../data/skarn.portal")),
+                ("skarn-portals.conf", include_str!("../../data/skarn-portals.conf")),
+            ] {
+                let text = std::fs::read_to_string(routing.join(file)).unwrap_or_else(|err| panic!("{file}: {err}"));
+                assert!(text.starts_with("# Installed by xdg-desktop-portal-skarn"), "{text}");
+                assert!(text.ends_with(data), "{text}");
+            }
+        } else {
+            assert!(!routing.exists(), "written with install {install}");
+        }
+
+        drop(skarn);
+        exits_normally(child);
+    }
 }
 
 /// `debug model` prints what the media thread sees: each output with its geometry and the

@@ -20,7 +20,7 @@ use xdg_desktop_portal_skarn::media::api::MediaEvent;
 use xdg_desktop_portal_skarn::media::{self, Ended, api};
 use xdg_desktop_portal_skarn::shortcuts::store;
 use xdg_desktop_portal_skarn::{
-    Exit, cli, dbus, debug, dismissals, env_flag, logging, paths, permissions, session_env,
+    Exit, cli, dbus, debug, dismissals, env_flag, logging, paths, permissions, routing, session_env,
 };
 
 /// How long the exit waits for the media thread to let go of its streams and objects.
@@ -146,6 +146,18 @@ fn serve(connection: Connection, via: &str, options: cli::ServeOptions) -> Exit 
         runtime_dir: paths::runtime_dir(),
         environment,
         restart_stale_frontend: !env_flag(session_env::NO_RESTART_ENV),
+        // `--dev` runs beside a session's own portal as often as not, and must not change what
+        // the frontend routes to.
+        routing: Some(routing::Setup {
+            locations: routing::Locations::from_env(),
+            read_only: if options.dev {
+                Some("--dev")
+            } else if env_flag(routing::NO_INSTALL_ENV) {
+                Some(routing::NO_INSTALL_ENV)
+            } else {
+                None
+            },
+        }),
         dismissal_cooldown: dismissals::DISMISSAL_COOLDOWN,
         screenshot_dir: None,
         shortcuts_store: store::default_file(),

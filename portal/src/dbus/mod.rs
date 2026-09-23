@@ -5,14 +5,15 @@
 //! task of its own, so a Start waiting for the picker holds up nothing else, and all state is
 //! shared through the [`PortalCore`]. The media thread is reached only through its channels.
 //!
-//! The startup order matters to the frontend, which keeps the environment it was started with,
-//! and copies the interfaces' properties once, when it first sees the name. So Skarn's
-//! environment is exported first (a frontend activated for the name finds Skarn), and the
-//! interfaces are served before the name is claimed. A name another process owns holds the
-//! export back until the claim succeeds: a portal that gives up on it (exit 3) leaves the other
-//! session's environment alone. Then the sessions a crashed instance left open are closed, a
-//! frontend left behind by another session is restarted, and only then does Skarn hear `ready`
-//! and start the applications that might call the portal.
+//! The startup order matters to the frontend, which keeps the routing files and the environment
+//! it was started with, and copies the interfaces' properties once, when it first sees the name.
+//! So the routing files are put in place first ([`crate::routing`]), then Skarn's environment is
+//! exported (a frontend activated for the name finds both), and the interfaces are served before
+//! the name is claimed. A name another process owns holds the export back until the claim
+//! succeeds: a portal that gives up on it (exit 3) leaves the other session's environment alone.
+//! Then the sessions a crashed instance left open are closed, a frontend left behind by another
+//! session or started before the routing files is restarted, and only then does Skarn hear
+//! `ready` and start the applications that might call the portal.
 
 pub mod options;
 pub mod request;
@@ -34,6 +35,7 @@ use zbus::names::{BusName, OwnedUniqueName};
 use crate::Exit;
 use crate::file_chooser::{self, FileChooser};
 use crate::media::api::{Capabilities, MediaCommand, MediaEvent, MediaEvents, MediaHandle};
+use crate::routing::{self, Routing};
 use crate::runtime_state::SessionRecords;
 use crate::screencast::{self, ScreenCast};
 use crate::screenshot::Screenshot;
@@ -71,6 +73,10 @@ pub struct Config {
     /// Whether a frontend or xdg-desktop-portal-gtk started for another session is restarted
     /// once the name is claimed; off with `SKARN_PORTAL_NO_XDP_RESTART=1`.
     pub restart_stale_frontend: bool,
+    /// Where the frontend looks for the routing files, and whether the portal may install its
+    /// own copies there, first thing at startup ([`routing::ensure`]). None leaves the files
+    /// alone and out of the stale-frontend check (the tests of the D-Bus side).
+    pub routing: Option<routing::Setup>,
     /// How long the calls of an application that would show its picker or shortcuts dialog are
     /// cancelled without asking after its user dismissed that dialog, the first time; it grows
     /// when that happens again soon ([`crate::dismissals`]). The portal uses
@@ -98,6 +104,8 @@ pub struct PortalCore {
     environment: Vec<(String, String)>,
     /// [`Config::restart_stale_frontend`].
     restart_stale_frontend: bool,
+    /// [`Config::routing`].
+    routing: Option<routing::Setup>,
     /// [`Config::dismissal_cooldown`].
     dismissal_cooldown: Duration,
     /// [`Config::screenshot_dir`].
@@ -128,6 +136,7 @@ impl PortalCore {
             sender,
             environment: config.environment,
             restart_stale_frontend: config.restart_stale_frontend,
+            routing: config.routing,
             dismissal_cooldown: config.dismissal_cooldown,
             screenshot_dir: config.screenshot_dir,
             shortcuts_store: config.shortcuts_store,
@@ -252,9 +261,9 @@ pub async fn run(core: Arc<PortalCore>, mut events: MediaEvents, stop: impl Futu
     exit
 }
 
-/// Exports the first environment batch, serves the interfaces, claims the name, closes stale
-/// sessions, restarts a stale frontend and sends `ready`. Returns the stream that reports the
-/// loss of the name.
+/// Puts the routing files in place, exports the first environment batch, serves the interfaces,
+/// claims the name, closes stale sessions, restarts a stale frontend and sends `ready`. Returns
+/// the stream that reports the loss of the name.
 ///
 /// While another process owns the name, the batch waits until the claim succeeds. That owner is
 /// most likely the portal of another Skarn session of the same user: should it stay, this portal
@@ -262,6 +271,9 @@ pub async fn run(core: Arc<PortalCore>, mut events: MediaEvents, stop: impl Futu
 /// session's display first. A previous instance that is still exiting frees the name within the
 /// retries, and the batch then goes out before anything else is done.
 async fn start(core: &Arc<PortalCore>) -> Result<fdo::NameLostStream, Exit> {
+    // A few small files, read and written before anything else: from here on, a frontend that
+    // starts routes to the portal.
+    let routing = core.routing.as_ref().map(routing::ensure);
     let bus = fdo::DBusProxy::new(core.connection()).await.map_err(bus_failed)?;
     let taken = name_taken(&bus).await;
     if !taken {
@@ -281,23 +293,24 @@ async fn start(core: &Arc<PortalCore>) -> Result<fdo::NameLostStream, Exit> {
         session_env::apply(core.connection(), &core.environment).await;
     }
     core.reap_stale_sessions().await;
-    restart_stale_frontend(core).await;
+    restart_stale_frontend(core, routing.as_ref()).await;
     if core.media().send(MediaCommand::Ready).is_err() {
         tracing::warn!("cannot tell Skarn that the portal is ready: the media thread is gone");
     }
     Ok(name_lost)
 }
 
-/// Restarts a frontend or xdg-desktop-portal-gtk started for another session, or before the
-/// portal owned its name (D38). Without a display Skarn exported there is nothing to compare
-/// with, and a restart would not lead to Skarn (`--dev` without Skarn's portal protocol).
-async fn restart_stale_frontend(core: &PortalCore) {
+/// Restarts a frontend or xdg-desktop-portal-gtk started for another session, before the
+/// portal owned its name (D38), or before the `routing` files changed. Without a display Skarn
+/// exported there is nothing to compare with, and a restart would not lead to Skarn (`--dev`
+/// without Skarn's portal protocol).
+async fn restart_stale_frontend(core: &PortalCore, routing: Option<&Routing>) {
     if !core.restart_stale_frontend {
         tracing::info!("{}: not checking the frontend", session_env::NO_RESTART_ENV);
         return;
     }
     match session_env::exported_display(&core.environment) {
-        Some(display) => session_env::restart_stale(core.connection(), display).await,
+        Some(display) => session_env::restart_stale(core.connection(), display, routing).await,
         None => tracing::debug!("no WAYLAND_DISPLAY was exported: not checking the frontend"),
     }
 }

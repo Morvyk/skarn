@@ -6,7 +6,8 @@
 //! them as the portal answered, then every activation, deactivation and change of the session's
 //! shortcuts until Ctrl-C, or until the portal closes the session.
 //!
-//! Inside a Skarn session with the portal routed (`make install-user`):
+//! Inside a Skarn session (the portal installs its routing files when it starts, unless a
+//! system-wide installation provides them):
 //!
 //! ```text
 //! cargo run -p xdg-desktop-portal-skarn --example shortcuts

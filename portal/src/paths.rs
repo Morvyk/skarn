@@ -24,7 +24,7 @@ pub const FILE_CHOOSER_ENV: &str = "SKARN_FILE_CHOOSER";
 /// An XDG base directory: `value` (`$XDG_…_HOME`) when it is absolute, else `$HOME/fallback`.
 /// The base directory spec has relative values ignored; a relative or empty `HOME` gives
 /// nothing rather than a directory relative to wherever the portal was started.
-fn xdg_home(value: Option<OsString>, home: Option<OsString>, fallback: &str) -> Option<PathBuf> {
+pub(crate) fn xdg_home(value: Option<OsString>, home: Option<OsString>, fallback: &str) -> Option<PathBuf> {
     value.map(PathBuf::from).filter(|path| path.is_absolute()).or_else(|| {
         home.map(PathBuf::from)
             .filter(|home| home.is_absolute())
