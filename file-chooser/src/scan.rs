@@ -4,7 +4,8 @@
 //! folder of a few thousand files can take seconds. [`spawn`] lists a folder on a thread of its
 //! own and streams what it finds in batches, so the list fills as the disk delivers and a
 //! navigation away is never kept waiting. The completion of the location entry lists names
-//! alone, the same way ([`spawn_names`]).
+//! alone, the same way ([`spawn_names`]), and the watch on the folder on show reads the entries
+//! it hears have changed as a scan reads them ([`read_named`]).
 //!
 //! A scan stops at the next entry once its cancel flag is set or its receiver is dropped (the
 //! dialog aborts the stream's task on navigation), so an abandoned folder costs at most the
@@ -13,7 +14,7 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, DirEntry, File, FileType};
+use std::fs::{self, DirEntry, File, FileType, Metadata};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
@@ -36,6 +37,10 @@ const BATCH_LEN: usize = 256;
 /// The longest a found entry waits before it is sent: a slow disk still shows the list
 /// filling, and the first rows arrive within a frame or two.
 const BATCH_INTERVAL: Duration = Duration::from_millis(30);
+
+/// The file of a folder that lists names to hide besides those starting with `.`: a GTK and
+/// Nautilus convention, which KDE follows.
+pub const HIDDEN_FILE: &str = ".hidden";
 
 /// How much of a `.hidden` file is read. It lists a few names; the rest of an outsized one is
 /// ignored.
@@ -222,68 +227,100 @@ impl Scan {
         }
     }
 
-    /// The entry for `dir_entry`, the `id`th of the folder.
-    ///
-    /// The kind, size and time come from the entry itself (`lstat`), or for a symbolic link
-    /// from its target (`stat`). A link whose target cannot be reached is a `BROKEN` file, and
-    /// an entry whose own metadata cannot be read (a folder the user may list but not search,
-    /// mode `r--`) is `UNREADABLE`, of the kind the folder's listing gives.
+    /// The entry for `dir_entry`, the `id`th of the folder (see [`describe`]). An entry whose
+    /// own metadata cannot be read (a folder the user may list but not search, mode `r--`) is
+    /// `UNREADABLE`, of the kind the folder's listing gives.
     fn read_entry(&self, id: EntryId, dir_entry: &DirEntry, hidden: &HashSet<Vec<u8>>) -> Entry {
         let name = dir_entry.file_name();
-        let mut flags = EntryFlags::empty();
-        if is_hidden(&name, hidden) {
-            flags.insert(EntryFlags::HIDDEN);
+        if let Ok(own) = dir_entry.metadata() {
+            return describe(id, name, own, || dir_entry.path(), hidden, &self.mime);
         }
-        let mut metadata = None;
-        let kind = match dir_entry.metadata() {
-            Ok(own) if own.file_type().is_symlink() => {
+        let mut flags = hidden_flag(&name, hidden) | EntryFlags::UNREADABLE;
+        // The type the folder's listing recorded, which needs no `stat`.
+        let kind = match dir_entry.file_type() {
+            Ok(file_type) if file_type.is_symlink() => {
                 flags.insert(EntryFlags::SYMLINK);
-                match fs::metadata(dir_entry.path()) {
-                    Ok(target) => {
-                        let kind = kind_of(target.file_type());
-                        metadata = Some(target);
-                        kind
-                    }
-                    Err(_) => {
-                        flags.insert(EntryFlags::BROKEN);
-                        Kind::File
-                    }
-                }
+                Kind::File
             }
-            Ok(own) => {
-                let kind = kind_of(own.file_type());
-                metadata = Some(own);
-                kind
-            }
+            Ok(file_type) => kind_of(file_type),
+            Err(_) => Kind::File,
+        };
+        make_entry(id, name, kind, flags, None, &self.mime)
+    }
+}
+
+/// The entry `id` called `name`, whose own metadata (`lstat`) is `own`.
+///
+/// The kind, size and time come from the entry itself, or for a symbolic link from its target
+/// at `path` (`stat`). A link whose target cannot be reached is a `BROKEN` file.
+fn describe(
+    id: EntryId,
+    name: OsString,
+    own: Metadata,
+    path: impl FnOnce() -> PathBuf,
+    hidden: &HashSet<Vec<u8>>,
+    mime: &MimeDb,
+) -> Entry {
+    let mut flags = hidden_flag(&name, hidden);
+    let (kind, metadata) = if own.file_type().is_symlink() {
+        flags.insert(EntryFlags::SYMLINK);
+        match fs::metadata(path()) {
+            Ok(target) => (kind_of(target.file_type()), Some(target)),
             Err(_) => {
-                flags.insert(EntryFlags::UNREADABLE);
-                // The type the folder's listing recorded, which needs no `stat`.
-                match dir_entry.file_type() {
-                    Ok(file_type) if file_type.is_symlink() => {
-                        flags.insert(EntryFlags::SYMLINK);
-                        Kind::File
-                    }
-                    Ok(file_type) => kind_of(file_type),
-                    Err(_) => Kind::File,
-                }
-            }
-        };
-        let mime = match kind {
-            Kind::Dir => MimeId::DIRECTORY,
-            Kind::File => self.mime.lookup(&name),
-            // The database the dialog reads has no types for these (`inode/fifo` and the
-            // like are only in its list of all types).
-            Kind::Other => MimeId::OCTET_STREAM,
-        };
-        let mut entry = Entry::new(id, name, kind, mime);
-        entry.flags = flags;
-        if let Some(metadata) = metadata {
-            entry.mtime = metadata.modified().ok();
-            if kind == Kind::File {
-                entry.size = metadata.len();
+                flags.insert(EntryFlags::BROKEN);
+                (Kind::File, None)
             }
         }
-        entry
+    } else {
+        (kind_of(own.file_type()), Some(own))
+    };
+    make_entry(id, name, kind, flags, metadata.as_ref(), mime)
+}
+
+/// The entry `id` called `name`, of `kind`, with `flags`, and the size and time of `metadata`
+/// when it could be read. Files get their type from `mime` by name.
+fn make_entry(
+    id: EntryId,
+    name: OsString,
+    kind: Kind,
+    flags: EntryFlags,
+    metadata: Option<&Metadata>,
+    mime: &MimeDb,
+) -> Entry {
+    let mime = match kind {
+        Kind::Dir => MimeId::DIRECTORY,
+        Kind::File => mime.lookup(&name),
+        // The database the dialog reads has no types for these (`inode/fifo` and the like
+        // are only in its list of all types).
+        Kind::Other => MimeId::OCTET_STREAM,
+    };
+    let mut entry = Entry::new(id, name, kind, mime);
+    entry.flags = flags;
+    if let Some(metadata) = metadata {
+        entry.mtime = metadata.modified().ok();
+        if kind == Kind::File {
+            entry.size = metadata.len();
+        }
+    }
+    entry
+}
+
+/// The entry called `name` in `dir`, read on its own as a scan reads it: for the watch on the
+/// folder (`crate::watch`), which hears of changes by name. Its id is 0, which means nothing
+/// here. `Ok(None)` when there is no such entry any more. An error when its metadata cannot be
+/// read, which only a listing of the whole folder can make up for: the listing records the
+/// type of an entry that cannot be `stat`ed.
+pub fn read_named(
+    dir: &Path,
+    name: OsString,
+    hidden: &HashSet<Vec<u8>>,
+    mime: &MimeDb,
+) -> io::Result<Option<Entry>> {
+    let path = dir.join(&name);
+    match fs::symlink_metadata(&path) {
+        Ok(own) => Ok(Some(describe(EntryId(0), name, own, || path, hidden, mime))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
@@ -311,11 +348,20 @@ fn is_hidden(name: &OsStr, hidden: &HashSet<Vec<u8>>) -> bool {
     bytes.starts_with(b".") || bytes.ends_with(b"~") || hidden.contains(bytes)
 }
 
+/// [`EntryFlags::HIDDEN`] for a name [`is_hidden`], else no flags.
+fn hidden_flag(name: &OsStr, hidden: &HashSet<Vec<u8>>) -> EntryFlags {
+    if is_hidden(name, hidden) {
+        EntryFlags::HIDDEN
+    } else {
+        EntryFlags::empty()
+    }
+}
+
 /// The names `dir/.hidden` lists, one per line, as GLib and the GTK and KDE file managers
 /// read it: whole lines, no comments, no patterns. A missing or unreadable file lists none.
-fn read_hidden_file(dir: &Path) -> HashSet<Vec<u8>> {
+pub fn read_hidden_file(dir: &Path) -> HashSet<Vec<u8>> {
     let mut text = Vec::new();
-    match File::open(dir.join(".hidden")) {
+    match File::open(dir.join(HIDDEN_FILE)) {
         Ok(file) => {
             if let Err(err) = file.take(HIDDEN_FILE_LIMIT).read_to_end(&mut text) {
                 debug!(dir = %dir.display(), "cannot read .hidden: {err}");
@@ -808,6 +854,33 @@ mod tests {
 
     fn block_on_names(receiver: oneshot::Receiver<Vec<(OsString, bool)>>) -> Vec<(OsString, bool)> {
         iced::futures::executor::block_on(receiver).unwrap()
+    }
+
+    #[test]
+    fn an_entry_read_by_name_is_as_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        write(&path.join("photo.png"), 12);
+        fs::create_dir(path.join(".config")).unwrap();
+        symlink("photo.png", path.join("link")).unwrap();
+        symlink("missing", path.join("dangling")).unwrap();
+        fs::write(path.join(HIDDEN_FILE), "photo.png\n").unwrap();
+        let db = fixture_db();
+        let hidden = read_hidden_file(path);
+        let (listed, _) = listing(scan(path, &db));
+        for entry in &listed {
+            let read = read_named(path, entry.name.to_os_string(), &hidden, &db).unwrap();
+            let mut read = read.unwrap_or_else(|| panic!("{:?} not read", entry.name));
+            read.id = entry.id;
+            assert_eq!(&read, entry);
+        }
+        let photo = find(&listed, "photo.png");
+        assert_eq!(photo.flags, EntryFlags::HIDDEN);
+        assert_eq!(
+            find(&listed, "dangling").flags,
+            EntryFlags::SYMLINK | EntryFlags::BROKEN
+        );
+        assert_eq!(read_named(path, "gone".into(), &hidden, &db).unwrap(), None);
     }
 
     #[test]

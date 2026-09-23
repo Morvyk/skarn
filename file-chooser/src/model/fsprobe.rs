@@ -103,6 +103,15 @@ mod fake {
             self.add(path.as_ref(), false)
         }
 
+        /// Removes `path` and everything below it.
+        pub fn remove(&self, path: impl AsRef<Path>) -> &FakeFs {
+            let path = path.as_ref();
+            self.0
+                .borrow_mut()
+                .retain(|known, _| !known.starts_with(path));
+            self
+        }
+
         /// Makes `path`, which exists, read-only.
         pub fn read_only(&self, path: impl AsRef<Path>) -> &FakeFs {
             let mut nodes = self.0.borrow_mut();
@@ -240,6 +249,10 @@ mod tests {
         );
         fs.clone().mkdir(Path::new("/home/u/a/b")).unwrap();
         assert_eq!(fs.probe(Path::new("/home/u/a/b")), Probe::Dir);
+        fs.file("/home/u/a/b/c").remove("/home/u/a/b");
+        assert_eq!(fs.probe(Path::new("/home/u/a/b/c")), Probe::Missing);
+        assert_eq!(fs.probe(Path::new("/home/u/a/b")), Probe::Missing);
+        fs.mkdir(Path::new("/home/u/a/b")).unwrap();
         assert_eq!(
             fs.mkdir(Path::new("/home/u/a/x.txt")).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists

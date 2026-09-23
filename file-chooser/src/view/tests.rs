@@ -40,10 +40,11 @@ use crate::model::entry::{Entry, EntryFlags, EntryId, Kind};
 use crate::model::fsprobe::FakeFs;
 use crate::model::keys::{KeyCode, KeyPress, Mods};
 use crate::model::sort::SortColumn;
-use crate::model::{Env, Model, PromptAnswer, ScanState, MAX_CANDIDATES};
+use crate::model::{Effect, Env, Model, PromptAnswer, ScanState, MAX_CANDIDATES};
 use crate::places::{Place, Places};
 use crate::scan::ScanError;
 use crate::state_store::AppMemory;
+use crate::watch::Change;
 
 const HOME: &str = "/home/u";
 const DOCS: &str = "/home/u/docs";
@@ -70,6 +71,8 @@ struct Dialog {
     app: App,
     fs: FakeFs,
     db: Arc<MimeDb>,
+    /// The generation of the watch on the first folder, which the fake disk has none of.
+    watch: u64,
 }
 
 impl Dialog {
@@ -91,10 +94,15 @@ impl Dialog {
             fs: Box::new(fs.clone()),
         };
         let (model, effects) = Model::new(&request, env, &AppMemory::default());
+        let watch = effects.iter().find_map(|effect| match effect {
+            Effect::Watch { generation, .. } => Some(*generation),
+            _ => None,
+        });
         Dialog {
             app: App::for_tests(model, effects, Arc::clone(&db), record),
             fs: fs.clone(),
             db,
+            watch: watch.expect("the first folder is watched"),
         }
     }
 
@@ -647,6 +655,36 @@ fn the_list_is_virtualised() {
     // End moves the cursor to the last row, and scrolls the list there.
     dialog.send(Message::Key(KeyPress::new(KeyCode::End)));
     assert!(dialog.shows("file-0999.txt"));
+}
+
+/// What the watch on the folder reports shows at once, the selection kept (04 FC-11); a folder
+/// listed again after a change says nothing of loading.
+#[test]
+fn the_list_follows_the_folder() {
+    let mut dialog = Dialog::new(
+        request(RequestKind::OpenFile, in_docs(Options::default())),
+        &docs(),
+    );
+    dialog.send(Message::RowPressed(dialog.id("b.txt")));
+    assert!(!dialog.shows("new.txt"));
+    let entry = scanned(&dialog.db, EntryId(0), "new.txt".into(), false);
+    let changes = vec![Change::Entry(entry), Change::Gone("a.txt".into())];
+    dialog.send(Message::EntriesChanged(dialog.watch, changes));
+    assert!(dialog.shows("new.txt"));
+    assert!(!dialog.shows("a.txt"));
+    assert!(dialog.app.model().is_selected(dialog.id("b.txt")));
+
+    dialog.fs.file("/home/u/docs/c.txt");
+    dialog.send(Message::FolderChanged(dialog.watch));
+    let generation = dialog.app.scanning().expect("the folder listed again");
+    dialog.send(Message::ScanSlow(generation));
+    assert!(!dialog.shows("Loading…"));
+    assert!(dialog.shows("new.txt"));
+    dialog.scan();
+    assert!(dialog.shows("c.txt"));
+    assert!(dialog.shows("a.txt"));
+    assert!(!dialog.shows("new.txt"));
+    assert!(dialog.app.model().is_selected(dialog.id("b.txt")));
 }
 
 /// "Loading…" only once a folder takes a while, and what an empty folder says.

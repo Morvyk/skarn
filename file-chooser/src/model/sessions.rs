@@ -31,6 +31,8 @@ struct Session {
     scan: Option<(PathBuf, u64)>,
     /// How many entries that scan has sent.
     sent: u32,
+    /// The generation of the watch the model started last.
+    watch: u64,
 }
 
 impl Session {
@@ -55,21 +57,50 @@ impl Session {
             effects: Vec::new(),
             scan: None,
             sent: 0,
+            watch: 0,
         };
         session.took(effects);
         session
     }
 
-    /// Keeps `effects` as the last input's, noting a scan they start.
+    /// Keeps `effects` as the last input's, noting a scan or a watch they start.
     fn took(&mut self, effects: Vec<Effect>) -> &[Effect] {
         for effect in &effects {
-            if let Effect::StartScan { dir, generation } = effect {
-                self.scan = Some((dir.clone(), *generation));
-                self.sent = 0;
+            match effect {
+                Effect::StartScan { dir, generation } => {
+                    self.scan = Some((dir.clone(), *generation));
+                    self.sent = 0;
+                }
+                Effect::Watch { generation, .. } => self.watch = *generation,
+                _ => {}
             }
         }
         self.effects = effects;
         &self.effects
+    }
+
+    /// What the watch reports: `changes` to the folder on show.
+    fn changed(&mut self, changes: Vec<Change>) -> &[Effect] {
+        let effects = self.model.entries_changed(self.watch, changes);
+        self.took(effects)
+    }
+
+    /// The entry the watch reads for the file or folder `name` of the folder on show, which
+    /// the fake disk then holds too.
+    fn appeared(&self, name: &str, is_dir: bool) -> Change {
+        let path = self.model.cwd().join(name);
+        if is_dir {
+            self.fs.dir(path);
+        } else {
+            self.fs.file(path);
+        }
+        Change::Entry(scanned(&self.db, EntryId(0), name.into(), is_dir))
+    }
+
+    /// What the watch reports for the file or folder `name`, deleted from the folder on show.
+    fn deleted(&self, name: &str) -> Change {
+        self.fs.remove(self.model.cwd().join(name));
+        Change::Gone(name.into())
     }
 
     /// Answers the scan under way with what the fake disk holds, in batches of three, and
@@ -330,9 +361,14 @@ fn session_2_enter_on_a_folder_goes_into_it() {
     assert_eq!(s.cursor().as_deref(), Some("sub"));
     assert!(s.model.can_accept());
     let effects = s.press(KeyCode::Enter).to_vec();
+    // The folder is watched before it is listed, so no change is missed (04 FC-11).
     assert_eq!(
         effects,
         [
+            Effect::Watch {
+                dir: "/home/u/docs/sub".into(),
+                generation: 2
+            },
             Effect::StartScan {
                 dir: "/home/u/docs/sub".into(),
                 generation: 2
@@ -410,7 +446,7 @@ fn session_4_saving_over_a_file_asks_first() {
     let mut s = Session::start(save_docs("report.pdf"), &fs);
     // The name entry has the focus, with the stem selected.
     assert_eq!(
-        s.effects[1..],
+        s.effects[2..],
         [
             Effect::Focus(Field::Name),
             Effect::Select(Field::Name, 0, 6)
@@ -679,7 +715,7 @@ fn session_8_going_up_selects_the_folder_left() {
     s.scan();
     let effects = s.press(KeyCode::Backspace).to_vec();
     assert_eq!(
-        effects[0],
+        effects[1],
         Effect::StartScan {
             dir: "/a".into(),
             generation: 2
@@ -1125,7 +1161,8 @@ fn opening_folders_goes_into_them() {
     assert_eq!(s.model.cwd(), Path::new("/home/u/docs/sub"));
     s.scan();
     let effects = s.model.go_back();
-    assert_eq!(s.took(effects).len(), 2);
+    // The watch, the scan and the scroll.
+    assert_eq!(s.took(effects).len(), 3);
     s.scan();
     assert!(s.model.can_go_forward());
     let effects = s.model.go_forward();
@@ -1582,7 +1619,11 @@ fn reloading_keeps_the_selection() {
     s.model.modifiers_changed(Mods::NONE);
     s.fs.file("/home/u/docs/0.txt");
     s.press(KeyCode::F5);
-    assert!(matches!(s.effects[0], Effect::StartScan { .. }));
+    // Under a new watch: the folder may have been deleted and made again.
+    assert!(matches!(
+        s.effects[..],
+        [Effect::Watch { .. }, Effect::StartScan { .. }]
+    ));
     assert!(s.selected().is_empty());
     s.scan();
     assert_eq!(s.rows(), ["sub", "0.txt", "a.txt", "b.txt", "c.txt"]);
@@ -1591,4 +1632,303 @@ fn reloading_keeps_the_selection() {
     s.key(ctrl('r'));
     s.scan();
     assert_eq!(s.selected(), ["a.txt", "c.txt"]);
+}
+
+// The folder changing while it is on show (04 FC-11): what the watch reports, made up.
+
+/// A file that appears is listed where it sorts; the selection and the cursor stay.
+#[test]
+fn a_file_that_appears_is_listed_where_it_sorts() {
+    let mut s = Session::start(open_docs(true, false), &docs());
+    s.scan();
+    s.click("a.txt");
+    s.model.modifiers_changed(Mods::CTRL);
+    s.click("c.txt");
+    s.model.modifiers_changed(Mods::NONE);
+    let (a, c) = (s.id("a.txt"), s.id("c.txt"));
+
+    let change = s.appeared("b2.txt", false);
+    assert!(s.changed(vec![change]).is_empty());
+    assert_eq!(s.rows(), ["sub", "a.txt", "b.txt", "b2.txt", "c.txt"]);
+    assert_eq!(s.selected(), ["a.txt", "c.txt"]);
+    assert_eq!(s.cursor().as_deref(), Some("c.txt"));
+    // The entries that were there keep their ids.
+    assert_eq!((s.id("a.txt"), s.id("c.txt")), (a, c));
+    // Folders go with the folders, and hidden entries are hidden.
+    let changes = vec![s.appeared("new", true), s.appeared(".cache", true)];
+    s.changed(changes);
+    assert_eq!(
+        s.rows(),
+        ["new", "sub", "a.txt", "b.txt", "b2.txt", "c.txt"]
+    );
+    s.model.set_hidden(true);
+    assert_eq!(s.rows()[..3], [".cache", "new", "sub"]);
+    s.accept();
+    assert_eq!(
+        s.uris(),
+        uris(&["/home/u/docs/a.txt", "/home/u/docs/c.txt"])
+    );
+}
+
+/// An entry that changed keeps its id, and with it the selection, wherever it sorts now.
+#[test]
+fn a_changed_entry_keeps_its_selection() {
+    let mut s = Session::start(open_docs(false, false), &docs());
+    s.scan();
+    s.model.header_clicked(SortColumn::Size);
+    s.click("a.txt");
+    let id = s.id("a.txt");
+    let mut bigger = scanned(&s.db, EntryId(0), "a.txt".into(), false);
+    bigger.size = 2048;
+    s.changed(vec![Change::Entry(bigger.clone())]);
+    assert_eq!(s.rows(), ["sub", "b.txt", "c.txt", "a.txt"]);
+    assert_eq!(s.id("a.txt"), id);
+    assert_eq!(s.model.entry(id).size, 2048);
+    assert_eq!(s.selected(), ["a.txt"]);
+    assert_eq!(s.cursor().as_deref(), Some("a.txt"));
+    // What did not change changes nothing.
+    assert!(s.changed(vec![Change::Entry(bigger)]).is_empty());
+    assert_eq!(s.rows(), ["sub", "b.txt", "c.txt", "a.txt"]);
+}
+
+/// An entry that goes takes its selection along, and passes the cursor on to the row after
+/// it, else the one before.
+#[test]
+fn an_entry_that_goes_passes_the_cursor_on() {
+    let mut s = Session::start(open_docs(true, false), &docs());
+    s.scan();
+    s.click("a.txt");
+    s.model.modifiers_changed(Mods::CTRL);
+    s.click("c.txt");
+    s.model.modifiers_changed(Mods::NONE);
+    let change = s.deleted("c.txt");
+    s.changed(vec![change]);
+    assert_eq!(s.rows(), ["sub", "a.txt", "b.txt"]);
+    assert_eq!(s.selected(), ["a.txt"]);
+    assert_eq!(s.cursor().as_deref(), Some("b.txt"));
+    let changes = vec![s.deleted("a.txt"), s.deleted("b.txt")];
+    s.changed(changes);
+    assert_eq!(s.rows(), ["sub"]);
+    assert!(s.selected().is_empty());
+    assert_eq!(s.cursor().as_deref(), Some("sub"));
+    // The list goes on as usual, its entries numbered anew.
+    let change = s.appeared("d.txt", false);
+    s.changed(vec![change]);
+    s.press(KeyCode::Down);
+    assert_eq!(s.selected(), ["d.txt"]);
+    let rows = s.model.rows();
+    assert!(rows.iter().all(|&id| s.model.entry(id).id == id));
+}
+
+/// The folder the user chose goes: its neighbour gets the cursor, but is no choice.
+#[test]
+fn a_folder_dialog_does_not_take_the_neighbour_of_a_folder_that_went() {
+    let fs = docs();
+    fs.dir("/home/u/docs/other");
+    let mut s = Session::start(open_docs(false, true), &fs);
+    s.scan();
+    s.click("other");
+    assert_eq!(s.selected(), ["other"]);
+    let change = s.deleted("other");
+    s.changed(vec![change]);
+    assert_eq!(s.cursor().as_deref(), Some("sub"));
+    assert!(s.selected().is_empty());
+    s.accept();
+    assert_eq!(s.uris(), [uri(DOCS)]);
+}
+
+/// An entry that changed so that the filter refuses it leaves the list, as one gone does.
+#[test]
+fn an_entry_the_filter_now_refuses_leaves_the_list() {
+    let options = Options {
+        multiple: Some(true),
+        current_folder: folder(DOCS),
+        filters: Some(vec![filter("Text", &[(0, "*.txt")])]),
+        ..Options::default()
+    };
+    let mut s = Session::start(request(RequestKind::OpenFile, options), &docs());
+    s.scan();
+    s.click("a.txt");
+    s.model.modifiers_changed(Mods::CTRL);
+    s.click("sub");
+    s.model.modifiers_changed(Mods::NONE);
+    assert_eq!(s.selected(), ["sub", "a.txt"]);
+    // The folder is a file now, which the filter refuses.
+    s.fs.remove("/home/u/docs/sub");
+    let change = s.appeared("sub", false);
+    s.changed(vec![change]);
+    assert_eq!(s.rows(), ["a.txt", "b.txt", "c.txt"]);
+    assert_eq!(s.selected(), ["a.txt"]);
+    assert_eq!(s.cursor().as_deref(), Some("a.txt"));
+}
+
+/// While the folder is listed, what the watch reports waits for the listing to be complete:
+/// the listing may have read an entry before its change or after it.
+#[test]
+fn changes_while_the_folder_is_listed_wait_for_the_listing() {
+    let mut s = Session::start(open_docs(false, false), &docs());
+    s.batch(&names(&["sub", "a.txt"]));
+    let changes = vec![s.deleted("a.txt"), s.appeared("z.txt", false)];
+    assert!(s.changed(changes).is_empty());
+    assert_eq!(s.rows(), ["sub", "a.txt"]);
+    // The listing read the new file too, which is listed once.
+    s.batch(&names(&["b.txt", "c.txt", "z.txt"]));
+    let effects = s.done(Ok(()));
+    assert!(s.took(effects).is_empty());
+    assert_eq!(s.rows(), ["sub", "b.txt", "c.txt", "z.txt"]);
+
+    // Asked to list the folder again while it is listed, the dialog lists it once more when
+    // the listing is done.
+    let mut s = Session::start(open_docs(false, false), &docs());
+    s.batch(&names(&["sub", "a.txt", "b.txt", "c.txt"]));
+    assert!(s.model.folder_changed(s.watch).is_empty());
+    // What is reported after that is the next listing's.
+    let change = s.appeared("x.txt", false);
+    assert!(s.changed(vec![change]).is_empty());
+    let (_, listing) = s.scan.clone().unwrap();
+    let effects = s.done(Ok(()));
+    assert_eq!(
+        s.took(effects),
+        [Effect::StartScan {
+            dir: DOCS.into(),
+            generation: listing + 1
+        }]
+    );
+    assert_eq!(s.rows(), ["sub", "a.txt", "b.txt", "c.txt"]);
+    s.scan();
+    assert_eq!(s.rows(), ["sub", "a.txt", "b.txt", "c.txt", "x.txt"]);
+}
+
+/// What the watch cannot tell lists the folder again quietly: the list stays as it is until the
+/// new listing is complete, which it then takes entry by entry.
+#[test]
+fn a_folder_that_changed_beyond_words_is_listed_again_quietly() {
+    let fs = docs();
+    let mut s = Session::start(open_docs(true, false), &fs);
+    s.scan();
+    s.click("b.txt");
+    s.model.modifiers_changed(Mods::CTRL);
+    s.click("c.txt");
+    s.model.modifiers_changed(Mods::NONE);
+    fs.file("/home/u/docs/0.txt").remove("/home/u/docs/a.txt");
+    let effects = s.model.folder_changed(s.watch);
+    // No new watch, and no scroll to the top.
+    assert!(matches!(
+        s.took(effects),
+        [Effect::StartScan { dir, .. }] if dir == Path::new(DOCS)
+    ));
+    assert_eq!(s.rows(), ["sub", "a.txt", "b.txt", "c.txt"]);
+    assert_eq!(s.model.scan_state(), &ScanState::Ready);
+    assert_eq!(s.model.list_message(), None);
+    // What the watch reports meanwhile goes in after the listing.
+    let change = s.appeared("1.txt", false);
+    assert!(s.changed(vec![change]).is_empty());
+    s.batch(&names(&["c.txt", "0.txt"]));
+    assert_eq!(s.rows(), ["sub", "a.txt", "b.txt", "c.txt"]);
+    s.batch(&names(&["b.txt", "sub"]));
+    let effects = s.done(Ok(()));
+    s.took(effects);
+    assert_eq!(s.rows(), ["sub", "0.txt", "1.txt", "b.txt", "c.txt"]);
+    assert_eq!(s.selected(), ["b.txt", "c.txt"]);
+    assert_eq!(s.cursor().as_deref(), Some("c.txt"));
+    assert_eq!(s.model.scan_state(), &ScanState::Ready);
+}
+
+/// The folder on show deleted: the list says so, and the folder is listed again when the
+/// watch hears of it anew.
+#[test]
+fn a_folder_that_went_away_says_so() {
+    let mut s = Session::start(open_docs(false, false), &docs());
+    s.scan();
+    s.click("a.txt");
+    let effects = s.model.folder_changed(s.watch);
+    s.took(effects);
+    let effects = s.done(Err(ScanError::NotFound));
+    assert!(s.took(effects).is_empty());
+    assert!(s.rows().is_empty());
+    assert_eq!(s.cursor(), None);
+    assert_eq!(
+        s.model.list_message().as_deref(),
+        Some("This folder no longer exists")
+    );
+    let change = s.appeared("x.txt", false);
+    assert!(matches!(
+        s.changed(vec![change]),
+        [Effect::StartScan { .. }]
+    ));
+    s.scan();
+    assert_eq!(s.rows(), ["sub", "a.txt", "b.txt", "c.txt", "x.txt"]);
+    assert_eq!(s.model.scan_state(), &ScanState::Ready);
+}
+
+/// The rows in view stay there whatever comes and goes above them; at its very top the list
+/// stays at the top.
+#[test]
+fn the_rows_in_view_stay_where_they_are() {
+    let fs = FakeFs::new();
+    for i in 0..40 {
+        fs.file(Path::new(DOCS).join(format!("f{i}.txt")));
+    }
+    let mut s = Session::start(open_docs(false, false), &fs);
+    s.scan();
+    // Ten rows show, from the eleventh on, scrolled a little into it.
+    let y = 10.0 * ROW_HEIGHT + 5.0;
+    s.model.scrolled(y, 10.0 * ROW_HEIGHT);
+    let changes = vec![s.appeared("a.txt", false), s.appeared("b.txt", false)];
+    assert_eq!(
+        s.changed(changes),
+        [Effect::ScrollTo {
+            y: y + 2.0 * ROW_HEIGHT
+        }]
+    );
+    assert_eq!(s.model.scroll_y(), y + 2.0 * ROW_HEIGHT);
+    let change = s.appeared("z.txt", false);
+    assert!(s.changed(vec![change]).is_empty());
+    // Rows gone above: the list goes up by as much, the row at its top (f10.txt) gone too.
+    let changes = vec![s.deleted("a.txt"), s.deleted("f10.txt")];
+    assert_eq!(s.changed(changes), [Effect::ScrollTo { y: y + ROW_HEIGHT }]);
+    // At the top, what appears first is seen.
+    s.model.scrolled(0.0, 10.0 * ROW_HEIGHT);
+    let change = s.appeared("0.txt", false);
+    assert!(s.changed(vec![change]).is_empty());
+    assert_eq!(s.rows()[..3], ["0.txt", "b.txt", "f0.txt"]);
+    // At the bottom, rows gone pull the list up no further than its end: 19 rows go above
+    // the top row, f31.txt, and 6 below, which leaves 17 rows.
+    assert_eq!(s.rows().len(), 42);
+    s.model.scrolled(32.0 * ROW_HEIGHT, 10.0 * ROW_HEIGHT);
+    assert_eq!(s.rows()[32], "f31.txt");
+    let mut changes: Vec<Change> = (0..20)
+        .chain(35..40)
+        .filter(|&i| i != 10)
+        .map(|i| s.deleted(&format!("f{i}.txt")))
+        .collect();
+    changes.push(s.deleted("z.txt"));
+    assert_eq!(
+        s.changed(changes),
+        [Effect::ScrollTo {
+            y: 7.0 * ROW_HEIGHT
+        }]
+    );
+    assert_eq!(s.rows().len(), 17);
+}
+
+/// What the watch of a folder the dialog left reports is dropped, as everything once the
+/// dialog answered.
+#[test]
+fn reports_of_a_watch_left_behind_are_dropped() {
+    let mut s = Session::start(open_docs(false, false), &docs());
+    s.scan();
+    let left = s.watch;
+    let effects = s.model.navigate("sub".into());
+    s.took(effects);
+    assert!(s.watch > left);
+    s.scan();
+    let x = |s: &Session| Change::Entry(scanned(&s.db, EntryId(0), "x.txt".into(), false));
+    assert!(s.model.entries_changed(left, vec![x(&s)]).is_empty());
+    assert!(s.model.folder_changed(left).is_empty());
+    assert!(s.rows().is_empty());
+    s.model.cancel();
+    assert!(s.model.entries_changed(s.watch, vec![x(&s)]).is_empty());
+    assert!(s.model.folder_changed(s.watch).is_empty());
+    assert!(s.rows().is_empty());
 }
