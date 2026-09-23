@@ -12,7 +12,8 @@
 //! The frontend copies `version` once, when it first sees the portal's name, so the interface
 //! is served before the name is claimed; a frontend that reports version 0 started before, and
 //! is restarted (`session_env`). The source types and cursor modes are what Skarn offers:
-//! monitors and windows, with the cursor hidden or embedded.
+//! monitors (all of them at once, too, as "All monitors") and windows, with the cursor hidden
+//! or embedded.
 
 pub mod session;
 pub mod start;
@@ -146,7 +147,14 @@ impl ScreenCast {
             }
         };
         let started = request
-            .run(start::start(core.media(), &key, &app_id, &parent_window, &select))
+            .run(start::start(
+                core.media(),
+                &self.capabilities,
+                &key,
+                &app_id,
+                &parent_window,
+                &select,
+            ))
             .await;
         let reply = match started {
             Some(Ok(streams)) => {

@@ -8,9 +8,12 @@
 //! thread starts one stream per chosen source (`MediaCommand::StartCasts`) and answers once
 //! every one has its node, or with why it could not (2).
 //!
-//! Only monitors are offered for now, one at a time, and the choice is not remembered. The
-//! streams show the cursor as the application asked, unless the user turned the picker's switch
-//! the other way.
+//! The picker offers what SelectSources allowed: monitors, with "All monitors" (the workspace)
+//! beside them when Skarn's workspace sources work, and windows; several at once when the
+//! application asked for several. Every source the user chose becomes one stream, numbered in
+//! the order they were chosen (the `id` of the results). The streams show the cursor as the
+//! application asked, unless the user turned the picker's switch the other way: off hides it,
+//! on embeds it. The choice is not remembered yet.
 //!
 //! The Start runs inside its request ([`RequestGuard::run`]): closing the request, or its
 //! session, drops it wherever it waits, and what it asked for goes too: an open picker is
@@ -25,8 +28,8 @@ use tokio::sync::oneshot;
 use super::session::SelectOpts;
 use crate::dbus::options::{self, Response, Results};
 use crate::media::api::{
-    CastError, CastRequest, CursorMode, MediaCommand, MediaGone, MediaHandle, OpId, PersistMode, PickOutcome,
-    PickRequest, PickerCancel, PickerTypes, SessionKey, SourceTypes, StreamInfo,
+    Capabilities, CastError, CastRequest, CursorMode, MediaCommand, MediaGone, MediaHandle, OpId, PersistMode,
+    PickOutcome, PickRequest, PickerCancel, PickerTypes, SessionKey, SourceRef, StreamInfo,
 };
 
 /// The numbers of the pickers, which close them again.
@@ -64,20 +67,23 @@ impl Drop for Undo<'_> {
 }
 
 /// Starts the session `session` of `app_id`, whose SelectSources chose `select`, asking the
-/// user above `parent_window`. Returns the streams, or the response the Start fails with.
+/// user above `parent_window` among what the compositor's `capabilities` offer. Returns the
+/// streams, or the response the Start fails with.
 pub(super) async fn start(
     media: &MediaHandle,
+    capabilities: &Capabilities,
     session: &SessionKey,
     app_id: &str,
     parent_window: &str,
     select: &SelectOpts,
 ) -> Result<Vec<StreamInfo>, Response> {
+    let types = PickerTypes::for_request(select.types, capabilities.workspace_source);
     let request = PickRequest {
         app_id: app_id.to_owned(),
         app_name: String::new(),
         parent_window: parent_window.to_owned(),
-        types: PickerTypes::for_request(select.types & SourceTypes::MONITOR, false),
-        multiple: false,
+        types,
+        multiple: select.multiple,
         persist_mode: PersistMode::None,
         cursor_default_visible: select.cursor_mode != CursorMode::Hidden,
         remember_default: false,
@@ -110,6 +116,11 @@ pub(super) async fn start(
             return Err(Response::Other);
         }
     };
+    let sources = offered(sources, types, select.multiple);
+    if sources.is_empty() {
+        tracing::warn!(%session, "the picker chose nothing the application may share");
+        return Err(Response::Other);
+    }
     let casts = sources
         .into_iter()
         .enumerate()
@@ -173,6 +184,39 @@ async fn start_casts(
     streams
 }
 
+/// What of the picker's answer `sources` is shared: the sources of the `types` it offered, and
+/// only the first unless `multiple`. Skarn's picker keeps to both; should it not, a source goes
+/// no further than the log rather than to an application that did not ask for it.
+fn offered(
+    sources: Vec<(SourceRef, Option<(i32, i32)>)>,
+    types: PickerTypes,
+    multiple: bool,
+) -> Vec<(SourceRef, Option<(i32, i32)>)> {
+    let mut offered: Vec<_> = sources
+        .into_iter()
+        .filter(|(source, _)| {
+            let kind = match source {
+                SourceRef::Output { .. } => PickerTypes::MONITOR,
+                SourceRef::Toplevel { .. } => PickerTypes::WINDOW,
+                SourceRef::Workspace => PickerTypes::WORKSPACE,
+            };
+            let allowed = types.contains(kind);
+            if !allowed {
+                tracing::warn!("the picker chose {source:?}, which it did not offer; leaving it out");
+            }
+            allowed
+        })
+        .collect();
+    if !multiple && offered.len() > 1 {
+        tracing::warn!(
+            "the picker chose {} sources where one was asked for; sharing the first",
+            offered.len()
+        );
+        offered.truncate(1);
+    }
+    offered
+}
+
 /// The cursor mode of the streams: what the application asked for (`requested`), after the
 /// picker's Show cursor switch (`visible`, which starts on unless the application asked for
 /// Hidden): off hides the cursor, on shows it the way the application asked, or embedded when
@@ -221,7 +265,7 @@ fn stream_properties(stream: &StreamInfo) -> Results {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::api::PersistedSource;
+    use crate::media::api::{PersistedSource, SourceTypes};
     use zbus::zvariant::{OwnedValue, Value};
 
     #[test]
@@ -292,5 +336,33 @@ mod tests {
             assert_eq!(u32::try_from(&results["persist_mode"]), Ok(0));
             assert!(!results.contains_key("restore_data"));
         }
+    }
+
+    #[test]
+    fn only_what_the_picker_offered_is_shared() {
+        let window = (
+            SourceRef::Toplevel {
+                identifier: "f3a9".into(),
+            },
+            Some((800, 600)),
+        );
+        let monitor = (SourceRef::Output { name: "DP-1".into() }, None);
+        let workspace = (SourceRef::Workspace, None);
+        let chosen = vec![window.clone(), monitor.clone(), workspace.clone()];
+        assert_eq!(offered(chosen.clone(), PickerTypes::all(), true), chosen);
+        // Without Skarn's workspace sources the picker was not offered the workspace.
+        let without_workspace = PickerTypes::MONITOR | PickerTypes::WINDOW;
+        assert_eq!(
+            offered(chosen.clone(), without_workspace, true),
+            [window.clone(), monitor.clone()]
+        );
+        assert_eq!(
+            offered(chosen.clone(), PickerTypes::WINDOW, true),
+            std::slice::from_ref(&window)
+        );
+        // One source was asked for: the first the user chose.
+        assert_eq!(offered(chosen.clone(), PickerTypes::all(), false), [window]);
+        assert_eq!(offered(chosen, PickerTypes::MONITOR, false), [monitor]);
+        assert_eq!(offered(vec![workspace], PickerTypes::MONITOR, true), []);
     }
 }
