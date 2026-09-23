@@ -59,12 +59,14 @@ pub const SHARE: &str = "Share";
 
 // ---- global shortcuts dialog --------------------------------------------------------------
 
-/// The shortcuts dialog's heading: asked to bind, or to change an application's shortcuts.
-pub fn shortcuts_heading(app: &str, configure: bool) -> String {
-    if configure {
-        format!("Shortcuts of {app}")
-    } else {
-        format!("{app} wants to use global shortcuts")
+/// The shortcuts dialog's heading: asked to bind, or to change an application's shortcuts;
+/// `app` is the application's name, when known.
+pub fn shortcuts_heading(app: Option<&str>, configure: bool) -> String {
+    match (app.map(str::trim).filter(|app| !app.is_empty()), configure) {
+        (Some(app), false) => format!("{app} wants to use global shortcuts"),
+        (Some(app), true) => format!("Shortcuts of {app}"),
+        (None, false) => "An application wants to use global shortcuts".to_owned(),
+        (None, true) => "Shortcuts of an application".to_owned(),
     }
 }
 
@@ -79,9 +81,45 @@ pub const PRESS_SHORTCUT: &str = "Press a shortcut…";
 /// Why a trigger without a modifier is refused.
 pub const ADD_MODIFIER: &str = "Add Super, Ctrl or Alt";
 
+/// A shortcut waiting for its new trigger while modifiers are held: the modifiers as a trigger
+/// names them, then an ellipsis for the key to come ("Super+Shift+…").
+pub fn modifiers_held(logo: bool, ctrl: bool, alt: bool, shift: bool) -> String {
+    let held = [(logo, "Super"), (ctrl, "Ctrl"), (alt, "Alt"), (shift, "Shift")];
+    let mut text: String = held
+        .into_iter()
+        .filter(|(held, _)| *held)
+        .map(|(_, name)| format!("{name}+"))
+        .collect();
+    text.push('…');
+    text
+}
+
 /// A trigger that one of Skarn's own key bindings uses (`action` as the config names it).
 pub fn used_by_skarn(action: &str) -> String {
     format!("Used by Skarn: {action}")
+}
+
+/// A trigger that switches to virtual terminal `vt`.
+pub fn switches_vt(vt: i32) -> String {
+    format!("Switches to virtual terminal {vt}")
+}
+
+/// A trigger that another application has, for its shortcut `shortcut` (the application's id
+/// of it); `app` is the application's name, when known.
+pub fn used_by_app(app: Option<&str>, shortcut: &str) -> String {
+    match app.map(str::trim).filter(|app| !app.is_empty()) {
+        Some(app) => format!("Used by {app}: {shortcut}"),
+        None => format!("Used by another application: {shortcut}"),
+    }
+}
+
+/// A trigger that another shortcut of the same dialog has too; `description` says what that
+/// one does.
+pub fn also_used_for(description: &str) -> String {
+    match description.trim() {
+        "" => "Also used for another shortcut".to_owned(),
+        description => format!("Also used for {description}"),
+    }
 }
 
 /// The button that confirms the shortcuts: granting them, or saving changes to them.
@@ -112,11 +150,23 @@ mod tests {
         assert_eq!(output_detail("eDP-1", 2880, 1800, 1.75), "eDP-1 · 2880×1800 · 175%");
         assert_eq!(all_monitors_detail(["DP-1", "HDMI-A-1"]), "DP-1 + HDMI-A-1");
         assert_eq!(
-            shortcuts_heading("OBS Studio", false),
+            shortcuts_heading(Some("OBS Studio"), false),
             "OBS Studio wants to use global shortcuts"
         );
-        assert_eq!(shortcuts_heading("OBS Studio", true), "Shortcuts of OBS Studio");
+        assert_eq!(shortcuts_heading(Some("OBS Studio"), true), "Shortcuts of OBS Studio");
+        assert_eq!(
+            shortcuts_heading(Some(" "), false),
+            "An application wants to use global shortcuts"
+        );
+        assert_eq!(shortcuts_heading(None, true), "Shortcuts of an application");
         assert_eq!((shortcuts_confirm(false), shortcuts_confirm(true)), ("Allow", "Save"));
+        assert_eq!(modifiers_held(true, false, false, true), "Super+Shift+…");
+        assert_eq!(modifiers_held(true, true, true, true), "Super+Ctrl+Alt+Shift+…");
         assert_eq!(used_by_skarn("reload-config"), "Used by Skarn: reload-config");
+        assert_eq!(switches_vt(2), "Switches to virtual terminal 2");
+        assert_eq!(used_by_app(Some("Firefox"), "mute"), "Used by Firefox: mute");
+        assert_eq!(used_by_app(None, "mute"), "Used by another application: mute");
+        assert_eq!(also_used_for("Toggle stream"), "Also used for Toggle stream");
+        assert_eq!(also_used_for(" "), "Also used for another shortcut");
     }
 }

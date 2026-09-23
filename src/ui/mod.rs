@@ -61,6 +61,7 @@ pub mod grab;
 pub mod kit;
 pub mod picker;
 pub mod preview;
+pub mod shortcuts;
 pub mod strings;
 pub mod thumbs;
 
@@ -70,7 +71,9 @@ use std::{
     time::Duration,
 };
 
-use skarn_protocols::portal::v1::server::skarn_screencast_picker_v1::CancelReason;
+use skarn_protocols::portal::v1::server::{
+    skarn_screencast_picker_v1::CancelReason, skarn_shortcuts_dialog_v1::CancelReason as ShortcutsCancelReason,
+};
 use smithay::{
     backend::{
         input::ButtonState,
@@ -110,6 +113,7 @@ use crate::{
     backend::render_elements::{ColorManaged, SkarnRenderElement},
     capture::CaptureState,
     color::{ImageDescription, OutputColorState},
+    config::Chord,
     decor::Decorations,
     render::VulkanRenderer,
     state::{KeyboardFocusTarget, Skarn},
@@ -135,6 +139,8 @@ const BTN_LEFT: u32 = 0x110;
 pub enum ModalOwner {
     /// A `skarn_screencast_picker_v1`.
     Picker(ObjectId),
+    /// A `skarn_shortcuts_dialog_v1`.
+    Shortcuts(ObjectId),
 }
 
 impl ModalOwner {
@@ -145,6 +151,13 @@ impl ModalOwner {
                 Cancel::Dismissed => CancelReason::Dismissed,
                 Cancel::ParentClosed => CancelReason::ParentClosed,
                 Cancel::Unavailable => CancelReason::Unavailable,
+            })),
+            ModalOwner::Shortcuts(_) => Outcome::Shortcuts(ShortcutsOutcome::Cancel(match reason {
+                // A shortcuts dialog's window only chose its output: it is never cancelled for
+                // closing ([`Skarn::ui_window_closed`]), and the protocol has no reason for it.
+                // Were it, nobody allowed anything, as when the user cancels.
+                Cancel::Dismissed | Cancel::ParentClosed => ShortcutsCancelReason::Dismissed,
+                Cancel::Unavailable => ShortcutsCancelReason::Unavailable,
             })),
         }
     }
@@ -175,10 +188,21 @@ pub enum PickerOutcome {
     Cancel(CancelReason),
 }
 
+/// The global shortcuts dialog's answer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShortcutsOutcome {
+    /// The user allowed (or saved) the shortcuts: every row's id with its trigger, `None` for a
+    /// row left unassigned, in the order the rows were added.
+    Done(Vec<(String, Option<Chord>)>),
+    /// Nothing is assigned.
+    Cancel(ShortcutsCancelReason),
+}
+
 /// A dialog's answer to its owner.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
     Picker(PickerOutcome),
+    Shortcuts(ShortcutsOutcome),
 }
 
 /// Why a dialog ends without an answer of its own.
@@ -259,6 +283,13 @@ pub trait Dialog {
     /// shortcut being assigned) answers anything but [`Reaction::Ignored`] to keep one.
     fn key(&mut self, _key: &UiKey, _state: &mut WidgetState, _now: Duration) -> Reaction {
         Reaction::Ignored
+    }
+
+    /// The modifiers held are `mods` now, after a key came up (a key going down brings its own
+    /// to [`Dialog::key`]). Returns whether the model changed: a dialog that shows the
+    /// modifiers held (a shortcut being assigned) follows them.
+    fn modifiers_changed(&mut self, _mods: &ModifiersState) -> bool {
+        false
     }
 
     /// Widget `id` was activated, `how`, at `now`.
@@ -846,6 +877,17 @@ impl Ui {
         }
     }
 
+    /// The modifiers held are `mods` now, after a key went up ([`Dialog::modifiers_changed`]).
+    pub(crate) fn modifiers_changed(&mut self, mods: &ModifiersState) {
+        if self
+            .active
+            .as_mut()
+            .is_some_and(|active| active.entry.dialog.modifiers_changed(mods))
+        {
+            self.react(Reaction::Changed);
+        }
+    }
+
     /// Repeat `serial`'s timer fired at `now`: the key repeats if it is due. Returns how long
     /// until it is due next, `None` when it has ended.
     pub(crate) fn repeat(&mut self, serial: u64, now: Duration) -> Option<Duration> {
@@ -1265,6 +1307,12 @@ impl Skarn {
             (ModalOwner::Picker(picker), Outcome::Picker(outcome)) => {
                 crate::portal::protocol::answer_picker(&mut self.portal, &picker, outcome);
             }
+            (ModalOwner::Shortcuts(dialog), Outcome::Shortcuts(outcome)) => {
+                crate::portal::protocol::answer_shortcuts(&mut self.portal, &dialog, outcome);
+            }
+            // A dialog answers in its own kind, and a cancelled one as its owner says
+            // (`ModalOwner::cancelled`): anything else is a bug, and the owner gets nothing.
+            (owner, outcome) => warn!(?owner, ?outcome, "a dialog answered what its owner does not take"),
         }
     }
 
@@ -1291,6 +1339,10 @@ impl Skarn {
     /// A key went up whose press went to the dialogs.
     pub(crate) fn ui_key_released(&mut self, keycode: Keycode) {
         self.ui.key_released(keycode);
+        // The keyboard's modifiers are those after the release: the keyboard handling is over.
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            self.ui.modifiers_changed(&keyboard.modifier_state());
+        }
     }
 
     /// Shows the next waiting dialog, starting a session if none runs; ends the session when

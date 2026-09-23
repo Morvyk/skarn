@@ -87,7 +87,13 @@ impl KeyboardGrab<Skarn> for UiKeyboardGrab {
                 let repeat = RepeatInfo::new(general.repeat_delay, general.repeat_rate);
                 in_grab(data, |data| data.ui.key(&key, now, repeat));
             }
-            KeyState::Released => in_grab(data, |data| data.ui.key_released(keycode)),
+            KeyState::Released => {
+                let mods = handle.modifier_state();
+                in_grab(data, |data| {
+                    data.ui.key_released(keycode);
+                    data.ui.modifiers_changed(&mods);
+                });
+            }
         }
     }
 

@@ -2,18 +2,20 @@
 //!
 //! The screencast picker ([`ScreencastPicker`]) in three configurations — one, two and three
 //! made-up monitors; with fourteen windows and with none open; one source and several; with and
-//! without the Remember switch — and a sample global shortcuts dialog built with the kit are
-//! shown by the modal manager ([`Ui`]) over a stand-in desktop, as they would be on a real
-//! output: the manager puts the card on its host output and the scrim over it, and draws them
-//! with the real [`Painter`]. They are rendered through an [`OutputDamageTracker`] into
-//! offscreen textures, at scales 1, 1.5 and 2, once into an sRGB target and once into an FP16
-//! PQ/BT.2020 one as on an HDR output. The picker's live thumbnails are stand-ins: textures of
-//! one colour each, drawn through the same thumbnail path as the real ones and keyed as the
-//! picker keys them; the one-monitor picker and one window have none and show placeholders. The
-//! dialogs are brought into the state they are shown in with the manager's input handling,
-//! which must reach the state the kit's own input handling does: the keyboard focused the first
-//! tile, the wheel scrolled the picker's list so that the viewport cuts through pictures, the
-//! pointer hovers a tile.
+//! without the Remember switch — and the global shortcuts dialog ([`ShortcutsDialog`]) with a
+//! row of every kind are shown by the modal manager ([`Ui`]) over a stand-in desktop, as they
+//! would be on a real output: the manager puts the card on its host output and the scrim over
+//! it, and draws them with the real [`Painter`]. They are rendered through an
+//! [`OutputDamageTracker`] into offscreen textures, at scales 1, 1.5 and 2, once into an sRGB
+//! target and once into an FP16 PQ/BT.2020 one as on an HDR output. The picker's live
+//! thumbnails are stand-ins: textures of one colour each, drawn through the same thumbnail path
+//! as the real ones and keyed as the picker keys them; the one-monitor picker and one window
+//! have none and show placeholders. The dialogs are brought into the state they are shown in
+//! with the manager's input handling, which must reach the state the kit's own input handling
+//! (and, for what the keys do to the shortcuts dialog, the dialog's own) does: the keyboard
+//! focused the first tile, the wheel scrolled the picker's list so that the viewport cuts
+//! through pictures, the pointer hovers a tile; the keyboard made the last row of the shortcuts
+//! dialog wait for a shortcut and pressed a key that could type, the pointer hovers Cancel.
 //!
 //! Each render is checked, and written to `<out-dir>/<dialog>-<scale>x-<sdr|hdr>.png`:
 //!
@@ -43,7 +45,11 @@ use std::{
     time::Duration,
 };
 
-use skarn_protocols::portal::v1::server::skarn_screencast_picker_v1::{PersistMode, SourceType};
+use skarn_protocols::portal::v1::server::{
+    skarn_screencast_picker_v1::{PersistMode, SourceType},
+    skarn_shortcut_v1::SkarnShortcutV1,
+    skarn_shortcuts_dialog_v1::Mode as DialogMode,
+};
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -63,22 +69,20 @@ use super::{
     kit::{
         grow, nav,
         paint::{Painter, ThumbImage, ThumbSource},
-        rect, row_end, widget_id,
-        widgets::{
-            badge, button, card, chip, label, scroll_view, separator, ButtonKind, ChipState, Ctx, BUTTON_HEIGHT,
-        },
-        Align, Column, Frame, Prim, Rect, TextStyle, Theme, ThumbKey, WidgetId, WidgetState,
+        rect, widget_id, Frame, Prim, Rect, Theme, ThumbKey, WidgetId, WidgetState,
     },
     output_logical,
     picker::{self, thumb_key, tile_id, AppInfo, OutputEntry, PickerSpec, ScreencastPicker, WindowEntry},
+    shortcuts::{self, chip_id, RowSpec, ShortcutsDialog, ShortcutsSpec},
     strings, Activation, Dialog, Modal, ModalOwner, Reaction, RepeatInfo, SourceKey, Ui, UiKey,
 };
 use crate::{
     backend::render_elements::SkarnRenderElement,
     capture::CaptureState,
     color::{math, ImageDescription, OutputColorState, SdrTransfer},
-    config,
-    decor::{buttons::Glyph, physical_rect, Decorations, IconSource, Rgba},
+    config::{self, parse_keybind, Action, NamedAction},
+    decor::{physical_rect, Decorations, IconSource, Rgba},
+    portal::shortcuts::ShortcutGrabs,
     render::{VulkanRenderer, VulkanTexture},
 };
 
@@ -249,16 +253,6 @@ impl PreviewOutput {
 
 // ---- the sample dialogs -------------------------------------------------------------------
 
-/// Padding inside the card.
-const PAD: i32 = 24;
-/// Space between parts of a dialog.
-const GAP: i32 = 16;
-/// Room inside a scroll viewport around its content, where the widgets' rings go.
-const MARGIN: i32 = 8;
-/// The height of a dialog's header: the application icon beside the heading and one line.
-const HEADER: i32 = 48;
-/// The size of the application icon in the header.
-const HEADER_ICON: i32 = 40;
 /// How far the picker's list is scrolled.
 const PICKER_SCROLL: f64 = 90.0;
 
@@ -461,55 +455,71 @@ impl Window {
     }
 }
 
-/// A made-up global shortcut: description, whether it is new, trigger, state and the conflict
-/// or hint shown under it.
+/// A made-up global shortcut of OBS Studio's: its id, what it does, the trigger OBS suggests, the
+/// one the user gave it before, and whether OBS asks for it for the first time.
 struct Shortcut {
+    id: &'static str,
     description: &'static str,
+    preferred: Option<&'static str>,
+    current: Option<&'static str>,
     new: bool,
-    trigger: &'static str,
-    state: ChipState,
-    note: Option<Note>,
 }
 
-enum Note {
-    Conflict(&'static str),
-    Hint(&'static str),
+impl Shortcut {
+    /// The row as the portal adds it.
+    fn row(&self) -> RowSpec {
+        RowSpec {
+            id: self.id.into(),
+            description: self.description.into(),
+            preferred: self.preferred.map(Into::into),
+            current: self.current.map(Into::into),
+            new: self.new,
+        }
+    }
 }
 
+/// The rows of the shortcuts dialog: one suggested and free, one without a trigger, one whose
+/// trigger Skarn's `reload-config` binding has now ([`BINDS`]), and one the keyboard makes wait
+/// ([`WAITING`]).
 const SHORTCUTS: [Shortcut; 4] = [
     Shortcut {
+        id: "toggle-recording",
         description: "Toggle recording",
+        preferred: Some("CTRL+ALT+r"),
+        current: None,
         new: true,
-        trigger: "Ctrl+Alt+R",
-        state: ChipState::Normal,
-        note: None,
     },
     Shortcut {
+        id: "push-to-talk",
         description: "Push to talk",
+        preferred: None,
+        current: None,
         new: false,
-        trigger: strings::NOT_ASSIGNED,
-        state: ChipState::Empty,
-        note: None,
     },
     Shortcut {
+        id: "toggle-stream",
         description: "Toggle stream",
+        preferred: None,
+        current: Some("Super+r"),
         new: false,
-        trigger: "Super+R",
-        state: ChipState::Conflict,
-        note: Some(Note::Conflict("reload-config")),
     },
     Shortcut {
+        id: "mute-microphone",
         description: "Mute microphone",
+        preferred: None,
+        current: None,
         new: true,
-        trigger: strings::PRESS_SHORTCUT,
-        state: ChipState::Capturing,
-        note: Some(Note::Hint(strings::ADD_MODIFIER)),
     },
 ];
 
-/// A shortcut row's height, without and with a line under it.
-const ROW: i32 = 44;
-const CHIP: (i32, i32) = (180, 32);
+/// Skarn's key bindings in the shortcuts sample.
+const BINDS: [(&str, NamedAction); 2] = [
+    ("Super+R", NamedAction::ReloadConfig),
+    ("Super+Shift+E", NamedAction::Exit),
+];
+
+/// The row of the shortcuts dialog that waits for a shortcut, after a key that could type.
+const WAITING: usize = 3;
 
 /// The sample dialogs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -526,7 +536,9 @@ enum Sample {
     /// monitors" selected, windows allowed but none open, the cursor hidden, remembered only
     /// while the application runs (off).
     PickerThreeMonitors,
-    /// A global shortcuts dialog for OBS Studio (the kit's sample until the dialog exists).
+    /// The global shortcuts dialog as OBS Studio asks for its shortcuts ([`SHORTCUTS`]): one
+    /// row's trigger is Skarn's now, so Allow is disabled, and the last row waits for a shortcut
+    /// after a key that could type.
     Shortcuts,
 }
 
@@ -608,12 +620,66 @@ impl Sample {
         Some(picker)
     }
 
-    /// The dialog laid out for an output of logical size `host`.
-    fn layout(self, theme: &Theme, state: &WidgetState, host: Size<i32, Logical>) -> Frame {
-        match self.picker() {
-            Some(picker) => picker.layout(theme, state, host),
-            None => shortcuts(theme, state, host),
+    /// The real global shortcuts dialog of the sample as it appears, shown at 0 and up for
+    /// longer than its guard; `None` for the other dialogs.
+    fn shortcuts(self) -> Option<ShortcutsDialog> {
+        if self != Sample::Shortcuts {
+            return None;
         }
+        let spec = ShortcutsSpec {
+            app_id: "com.obsproject.Studio".into(),
+            mode: DialogMode::Bind,
+            rows: SHORTCUTS.iter().map(Shortcut::row).collect(),
+            ..ShortcutsSpec::default()
+        };
+        let binds: Vec<_> = BINDS
+            .iter()
+            .map(|(chord, action)| parse_keybind(chord, Action::Named(*action)).expect("a valid binding"))
+            .collect();
+        let grabs = ShortcutGrabs::<SkarnShortcutV1>::default();
+        let taken = shortcuts::taken(&grabs, &binds, &spec.app_id, |_| None);
+        // Without its icon, as Skarn shows it when OBS's is not installed: a generic picture.
+        let obs = AppInfo {
+            name: Some("OBS Studio".into()),
+            icon: IconSource::default(),
+        };
+        let mut dialog = ShortcutsDialog::new(spec, obs);
+        dialog.update(taken);
+        dialog.shown(&mut WidgetState::default(), Duration::ZERO);
+        dialog.tick(picker::GUARD);
+        Some(dialog)
+    }
+
+    /// The real dialog of the sample, as it appears.
+    fn dialog(self) -> Box<dyn Dialog> {
+        match self.picker() {
+            Some(picker) => Box::new(picker),
+            None => Box::new(self.shortcuts().expect("the shortcuts sample")),
+        }
+    }
+
+    /// The dialog laid out for an output of logical size `host`, as it is rendered: the
+    /// shortcuts dialog with the row [`WAITING`] waiting after a key that could type, as the
+    /// keys of [`Sample::keys`] leave it.
+    fn layout(self, theme: &Theme, state: &WidgetState, host: Size<i32, Logical>) -> Frame {
+        if let Some(picker) = self.picker() {
+            return picker.layout(theme, state, host);
+        }
+        let mut dialog = self.shortcuts().expect("the shortcuts sample");
+        dialog.activate(chip_id(WAITING), Activation::Enter, picker::GUARD);
+        dialog.key(&press(Keysym::m), &mut WidgetState::default(), picker::GUARD);
+        dialog.layout(theme, state, host)
+    }
+
+    /// The keys pressed in the dialog before it is rendered: Home, and for the shortcuts dialog
+    /// Tab to the row [`WAITING`], Enter (the row waits) and a key that could type.
+    fn keys(self) -> Vec<Keysym> {
+        let mut keys = vec![Keysym::Home];
+        if self == Sample::Shortcuts {
+            keys.extend(std::iter::repeat(Keysym::Tab).take(WAITING));
+            keys.extend([Keysym::Return, Keysym::m]);
+        }
+        keys
     }
 
     /// The stand-in pictures the dialog shows.
@@ -654,6 +720,12 @@ impl Sample {
             // The wheel over the list: the viewport now cuts through pictures.
             if let Some(area) = frame.scrolls.first() {
                 nav::scroll(&frame, &mut state, middle(area.viewport), PICKER_SCROLL);
+            }
+        } else {
+            // Tab to the row that waits (Enter made it wait, which is the dialog's business).
+            for _ in 0..WAITING {
+                let frame = self.layout(theme, &state, host);
+                nav::navigate(&frame, &mut state, nav::NavKey::Next);
             }
         }
         let frame = self.layout(theme, &state, host);
@@ -697,10 +769,6 @@ fn window_key(index: usize) -> String {
     format!("uipreview{index:023}")
 }
 
-fn chip_id(index: usize) -> WidgetId {
-    widget_id(&format!("chip/{index}"))
-}
-
 /// The middle of `r`.
 fn middle(r: Rect) -> Point<f64, Logical> {
     let r = r.to_f64();
@@ -712,157 +780,6 @@ fn point_at(frame: &Frame, state: &mut WidgetState, id: WidgetId) {
     if let Some(hit) = frame.hits.iter().find(|hit| hit.id == id) {
         nav::pointer_motion(frame, state, Some(middle(hit.rect)));
     }
-}
-
-/// The header: the application's icon, the heading and a line under it.
-fn header(frame: &mut Frame, ctx: &Ctx<'_>, content_w: i32, app_id: &str, title: &str, body: &str) {
-    let icon = IconSource {
-        app_id: app_id.to_owned(),
-        ..Default::default()
-    };
-    frame.icon(
-        (widget_id("header/icon"), 0),
-        rect(PAD, PAD + 4, HEADER_ICON, HEADER_ICON),
-        &icon,
-    );
-    let x = PAD + HEADER_ICON + GAP;
-    let w = content_w - HEADER_ICON - GAP;
-    let title_h = ctx.theme.line(TextStyle::Title);
-    label(
-        frame,
-        ctx,
-        rect(x, PAD, w, title_h),
-        title,
-        TextStyle::Title,
-        None,
-        Align::Start,
-    );
-    label(
-        frame,
-        ctx,
-        rect(x, PAD + title_h + 4, w, ctx.theme.line(TextStyle::Body)),
-        body,
-        TextStyle::Body,
-        Some(ctx.theme.text_dim),
-        Align::Start,
-    );
-}
-
-/// The height of a shortcut row with its note.
-fn shortcut_height(theme: &Theme, shortcut: &Shortcut) -> i32 {
-    ROW + shortcut.note.as_ref().map_or(0, |_| theme.line(TextStyle::Caption) + 4)
-}
-
-/// A global shortcuts dialog for OBS Studio: four shortcuts, new, unassigned, in conflict and
-/// being captured; Allow is disabled by the conflict.
-fn shortcuts(theme: &Theme, state: &WidgetState, host: Size<i32, Logical>) -> Frame {
-    let ctx = Ctx { theme, state };
-    let card_w = (host.w - 64).min(560);
-    let content_w = card_w - 2 * PAD;
-    let content_h: i32 = SHORTCUTS.iter().map(|s| shortcut_height(theme, s)).sum::<i32>() + 2 * MARGIN;
-    let chrome = PAD + HEADER + GAP + GAP + 1 + GAP + BUTTON_HEIGHT + PAD;
-    let card_h = (chrome + content_h).min(host.h - 64);
-    let mut frame = Frame::new((card_w, card_h).into());
-    let bounds = frame.bounds();
-    card(&mut frame, &ctx, bounds);
-    header(
-        &mut frame,
-        &ctx,
-        content_w,
-        "com.obsproject.Studio",
-        &strings::shortcuts_heading("OBS Studio", false),
-        strings::SHORTCUTS_BODY,
-    );
-
-    let list_top = PAD + HEADER + GAP;
-    let list_h = card_h - chrome;
-    let viewport = rect(PAD - MARGIN, list_top, content_w + 2 * MARGIN, list_h);
-    let conflict = SHORTCUTS.iter().any(|s| s.state == ChipState::Conflict);
-    scroll_view(
-        &mut frame,
-        &ctx,
-        widget_id("shortcuts"),
-        viewport,
-        content_h,
-        |frame, top| {
-            let mut column = Column::new(PAD, top + MARGIN, content_w);
-            let caption = theme.line(TextStyle::Caption);
-            for (index, shortcut) in SHORTCUTS.iter().enumerate() {
-                let row = column.take(ROW);
-                let chip_rect = rect(
-                    row.loc.x + row.size.w - CHIP.0,
-                    row.loc.y + (ROW - CHIP.1) / 2,
-                    CHIP.0,
-                    CHIP.1,
-                );
-                let mut text_w = content_w - CHIP.0 - GAP;
-                if shortcut.new {
-                    let new = strings::NEW.to_uppercase();
-                    let r = rect(chip_rect.loc.x - GAP - 44, row.loc.y + (ROW - 20) / 2, 44, 20);
-                    badge(frame, &ctx, widget_id(&format!("badge/{index}")), r, &new);
-                    text_w -= 44 + GAP;
-                }
-                label(
-                    frame,
-                    &ctx,
-                    rect(row.loc.x, row.loc.y, text_w, ROW),
-                    shortcut.description,
-                    TextStyle::Body,
-                    None,
-                    Align::Start,
-                );
-                chip(frame, &ctx, chip_id(index), chip_rect, shortcut.trigger, shortcut.state);
-                if let Some(note) = &shortcut.note {
-                    let line = column.take(caption + 4);
-                    let (text, colour, glyph) = match note {
-                        Note::Conflict(action) => (strings::used_by_skarn(action), theme.danger, Some(Glyph::Warning)),
-                        Note::Hint(hint) => ((*hint).to_owned(), theme.text_dim, None),
-                    };
-                    let mut x = line.loc.x;
-                    if let Some(glyph) = glyph {
-                        frame.glyph(
-                            (widget_id(&format!("note/{index}")), 0),
-                            rect(x, line.loc.y, caption, caption),
-                            glyph,
-                            colour,
-                        );
-                        x += caption + 6;
-                    }
-                    let r = rect(x, line.loc.y, line.size.w - (x - line.loc.x), caption);
-                    label(frame, &ctx, r, &text, TextStyle::Caption, Some(colour), Align::Start);
-                }
-            }
-        },
-    );
-
-    let rule = list_top + list_h + GAP;
-    separator(
-        &mut frame,
-        &ctx,
-        widget_id("footer/rule"),
-        rect(PAD, rule, content_w, 1),
-    );
-    let footer = rect(PAD, rule + 1 + GAP, content_w, BUTTON_HEIGHT);
-    let buttons = row_end(footer, &[96, 96], 8);
-    button(
-        &mut frame,
-        &ctx,
-        widget_id("button/cancel"),
-        buttons[0],
-        strings::CANCEL,
-        ButtonKind::Secondary,
-        true,
-    );
-    button(
-        &mut frame,
-        &ctx,
-        widget_id("button/allow"),
-        buttons[1],
-        strings::shortcuts_confirm(false),
-        ButtonKind::Primary,
-        !conflict,
-    );
-    frame
 }
 
 /// The stand-in desktop under the dialog: a background and two windows.
@@ -895,34 +812,32 @@ fn scrim(theme: &Theme, host: Size<i32, Logical>) -> Frame {
 
 // ---- through the modal manager ------------------------------------------------------------
 
-/// A sample dialog as the modal manager shows it: the real picker, or the sample shortcuts
-/// dialog, with stand-in pictures. It answers nothing.
+/// A sample dialog as the modal manager shows it: the real picker or shortcuts dialog, with
+/// stand-in pictures. Nobody gets its answer.
 struct PreviewDialog {
-    sample: Sample,
-    picker: Option<ScreencastPicker>,
+    dialog: Box<dyn Dialog>,
     pictures: Rc<Pictures>,
 }
 
 impl Dialog for PreviewDialog {
     fn layout(&self, theme: &Theme, state: &WidgetState, host: Size<i32, Logical>) -> Frame {
-        match &self.picker {
-            Some(picker) => picker.layout(theme, state, host),
-            None => self.sample.layout(theme, state, host),
-        }
+        self.dialog.layout(theme, state, host)
     }
 
     fn shown(&mut self, state: &mut WidgetState, now: Duration) {
-        if let Some(picker) = &mut self.picker {
-            picker.shown(state, now);
-        }
+        self.dialog.shown(state, now);
     }
 
-    fn activate(&mut self, _id: WidgetId, _how: Activation, _now: Duration) -> Reaction {
-        Reaction::Ignored
+    fn key(&mut self, key: &UiKey, state: &mut WidgetState, now: Duration) -> Reaction {
+        self.dialog.key(key, state, now)
+    }
+
+    fn activate(&mut self, id: WidgetId, how: Activation, now: Duration) -> Reaction {
+        self.dialog.activate(id, how, now)
     }
 
     fn tick(&mut self, now: Duration) -> bool {
-        self.picker.as_mut().is_some_and(|picker| picker.tick(now))
+        self.dialog.tick(now)
     }
 
     fn thumbnail<'a>(&'a self, key: ThumbKey, _capture: Option<&'a CaptureState>) -> Option<ThumbImage<'a>> {
@@ -936,8 +851,7 @@ impl Dialog for PreviewDialog {
 fn manager(sample: Sample, pictures: &Rc<Pictures>, theme: &Theme, host: &Output) -> Ui {
     let mut ui = Ui::default();
     let dialog = PreviewDialog {
-        sample,
-        picker: sample.picker(),
+        dialog: sample.dialog(),
         pictures: pictures.clone(),
     };
     ui.enqueue(Modal::new(dialog), ModalOwner::Picker(ObjectId::null()), None);
@@ -967,11 +881,13 @@ fn point_ui_at(ui: &mut Ui, frame: &Frame, host: Size<i32, Logical>, id: WidgetI
 }
 
 /// Brings the dialog `ui` shows into the state [`Sample::interact`] reaches, through the modal
-/// manager's input handling: Home, and for the picker the wheel over its list, then the pointer
-/// over a widget.
+/// manager's input handling: the keys of [`Sample::keys`], for the picker the wheel over its
+/// list, then the pointer over a widget.
 fn interact_with(ui: &mut Ui, sample: Sample, theme: &Theme, host: Size<i32, Logical>) {
     let no_repeat = RepeatInfo::new(0, 0);
-    ui.key(&press(Keysym::Home), Duration::ZERO, no_repeat);
+    for keysym in sample.keys() {
+        ui.key(&press(keysym), Duration::ZERO, no_repeat);
+    }
     if sample.picker().is_some() {
         let state = ui.widget_state().cloned().unwrap_or_default();
         let frame = sample.layout(theme, &state, host);

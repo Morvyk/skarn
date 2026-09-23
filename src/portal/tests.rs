@@ -11,13 +11,15 @@
 //! what a bind gets and in which order, the identities of outputs that appear later, export
 //! batches, `ready` and the startup gate, screencast pickers from their configuration to every
 //! answer and every reason to cancel, global shortcut grabs from their registration to every
-//! key and every way to let go of them, every request of a feature Skarn does not have yet with
-//! its checks and errors, the workspace source, dialog clients and the sockets they come from,
-//! window sizes, and what becomes of a string that is too long.
+//! key and every way to let go of them, shortcuts dialogs in both modes from their rows to every
+//! answer and every reason to cancel, with their checks and errors, the workspace source, dialog
+//! clients and the sockets they come from, window sizes, and what becomes of a string that is
+//! too long.
 //!
-//! The pickers are real ([`ScreencastPicker`]), shown by a real modal manager ([`Ui`]) without a
-//! seat, and operated with keys on a made-up clock, as the portal's `portal-probe` operates them
-//! on a running Skarn with a keyboard. Keys for global shortcuts go through the real keyboard
+//! The pickers and shortcuts dialogs are real ([`ScreencastPicker`], [`ShortcutsDialog`]), shown
+//! by a real modal manager ([`Ui`]) without a seat, and operated with keys on a made-up clock,
+//! as the portal's `portal-probe` operates them on a running Skarn with a keyboard. Keys for
+//! global shortcuts, and the chords assigned in shortcuts dialogs, go through the real keyboard
 //! filter ([`KeyFilter`]) first, as Skarn's keyboard handling sends them.
 
 use std::{
@@ -37,8 +39,9 @@ use skarn_protocols::portal::v1::client::{
     skarn_shortcut_v1::{self, SkarnShortcutV1},
     skarn_shortcuts_dialog_v1::{self, Mode, RowFlags, SkarnShortcutsDialogV1},
 };
-use skarn_protocols::portal::v1::server::skarn_screencast_picker_v1::{
-    PersistMode as ServerPersistMode, SourceType as ServerSourceType,
+use skarn_protocols::portal::v1::server::{
+    skarn_screencast_picker_v1::{PersistMode as ServerPersistMode, SourceType as ServerSourceType},
+    skarn_shortcuts_dialog_v1::{CancelReason as ServerCancelReason, Mode as ServerMode},
 };
 use smithay::{
     input::keyboard::{Keycode, Keysym, ModifiersState},
@@ -68,12 +71,15 @@ use crate::{
     backend::scanner::OutputIdentity,
     capture::CaptureSource,
     client::{test_client, ClientRole, ClientState, DialogId, ForeignClientData},
-    config::{default_binds, parse_keybind, Action, Command, GeneralConfig, Keybind, NamedAction},
+    config::{default_binds, parse_chord, parse_keybind, Action, Command, GeneralConfig, Keybind, NamedAction},
     input::{KeyAction, KeyFilter},
     state::Skarn,
     ui::{
+        kit::widget_id,
         picker::{AppInfo, OutputEntry, PickerSpec, ScreencastPicker, WindowEntry, MAX_PRESELECTS},
-        Cancel, Modal, ModalOwner, Outcome, PickerOutcome, RepeatInfo, SourceKey, Ui, UiKey, MAX_MODALS,
+        shortcuts::{taken, RowSpec, ShortcutsDialog, ShortcutsSpec},
+        Cancel, Modal, ModalOwner, Outcome, PickerOutcome, RepeatInfo, ShortcutsOutcome, SourceKey, Ui, UiKey,
+        MAX_MODALS,
     },
 };
 
@@ -103,7 +109,9 @@ struct TestState {
     now: Duration,
     /// The pickers shown, and how they were configured.
     pickers: Vec<(ObjectId, PickerSpec)>,
-    /// The shown pickers destroyed before they were answered.
+    /// The shortcuts dialogs shown, and how they were described.
+    shortcuts: Vec<(ObjectId, ShortcutsSpec)>,
+    /// The shown pickers and shortcuts dialogs destroyed before they were answered.
     gone: Vec<ObjectId>,
     /// Skarn's key bindings, which global shortcuts never take.
     binds: Vec<Keybind>,
@@ -123,6 +131,10 @@ impl TestState {
                 (ModalOwner::Picker(picker), Outcome::Picker(outcome)) => {
                     protocol::answer_picker(&mut self.portal, &picker, outcome);
                 }
+                (ModalOwner::Shortcuts(dialog), Outcome::Shortcuts(outcome)) => {
+                    protocol::answer_shortcuts(&mut self.portal, &dialog, outcome);
+                }
+                (owner, outcome) => panic!("{owner:?} was answered {outcome:?}"),
             }
         }
         if !modal && self.ui.is_modal() {
@@ -210,6 +222,28 @@ impl PortalHandler for TestState {
         self.ui.remove_owner(ModalOwner::Picker(picker));
         self.apply_ui();
     }
+
+    /// What `Skarn::show_shortcuts_dialog` and `Skarn::ui_open` do, with what is taken read from
+    /// the grabs and the binds here (no parent and no application names: nothing resolves them).
+    fn portal_show_shortcuts(&mut self, dialog: ObjectId, spec: ShortcutsSpec) {
+        self.shortcuts.push((dialog.clone(), spec.clone()));
+        let taken = taken(&self.portal.grabs, &self.binds, &spec.app_id, |_| None);
+        let mut modal = ShortcutsDialog::new(spec, AppInfo::default());
+        modal.update(taken);
+        let owner = ModalOwner::Shortcuts(dialog);
+        if self.outputs.is_empty() {
+            self.ui.refuse(owner, Cancel::Unavailable);
+        } else {
+            self.ui.enqueue(Modal::new(modal), owner, None);
+        }
+        self.apply_ui();
+    }
+
+    fn portal_shortcuts_gone(&mut self, dialog: ObjectId) {
+        self.gone.push(dialog.clone());
+        self.ui.remove_owner(ModalOwner::Shortcuts(dialog));
+        self.apply_ui();
+    }
 }
 crate::delegate_portal!(TestState);
 crate::delegate_capture_sources!(TestState);
@@ -243,6 +277,7 @@ impl Harness {
             ui: Ui::default(),
             now: Duration::ZERO,
             pickers: Vec::new(),
+            shortcuts: Vec::new(),
             gone: Vec::new(),
             binds: default_binds(),
             suppressed: Vec::new(),
@@ -371,6 +406,22 @@ impl Harness {
         action
     }
 
+    /// Presses and releases the key `keycode` at `at` milliseconds, as [`Harness::press`] and
+    /// [`Harness::release`] do; what the filter made of the press.
+    fn tap(&mut self, keycode: u32, mods: ModifiersState, keysym: Keysym, at: u64) -> Option<KeyAction> {
+        let action = self.press(keycode, mods, keysym, at);
+        self.release(keycode, at);
+        action
+    }
+
+    /// Whether the last widget of the visible dialog is its Cancel button: the button after it
+    /// (Allow, Save, Share) does not work. End moves the keyboard focus there.
+    fn last_is_cancel(&mut self, at: u64) -> bool {
+        self.key(Keysym::End, false, at);
+        let focused = self.state.ui.widget_state().and_then(|state| state.focused);
+        focused == Some(widget_id("button/cancel"))
+    }
+
     /// Lets the time pass to `at` milliseconds and does what the session notifier does when
     /// another virtual terminal takes the keyboard.
     fn pause_session(&mut self, at: u64) {
@@ -390,11 +441,27 @@ impl Harness {
 
     /// The pickers the modal manager has, the visible one first, by the order they were shown.
     fn modals(&self) -> Vec<usize> {
-        let index = |owner: &ModalOwner| {
-            let ModalOwner::Picker(id) = owner;
-            self.state.pickers.iter().position(|(picker, _)| picker == id)
+        let index = |owner: &ModalOwner| match owner {
+            ModalOwner::Picker(id) => self.state.pickers.iter().position(|(picker, _)| picker == id),
+            ModalOwner::Shortcuts(_) => None,
         };
         self.state.ui.modals().filter_map(|(owner, _)| index(owner)).collect()
+    }
+
+    /// The dialogs the modal manager has, the visible one first: `p` and the order they were shown
+    /// in for pickers, `d` and that for shortcuts dialogs.
+    fn dialogs(&self) -> Vec<String> {
+        let label = |owner: &ModalOwner| match owner {
+            ModalOwner::Picker(id) => {
+                let index = self.state.pickers.iter().position(|(picker, _)| picker == id);
+                format!("p{}", index.unwrap())
+            }
+            ModalOwner::Shortcuts(id) => {
+                let index = self.state.shortcuts.iter().position(|(dialog, _)| dialog == id);
+                format!("d{}", index.unwrap())
+            }
+        };
+        self.state.ui.modals().map(|(owner, _)| label(owner)).collect()
     }
 
     /// The compositor's object of the picker shown `index`th.
@@ -582,6 +649,12 @@ impl wayland_client::Dispatch<SkarnShortcutsDialogV1, String> for Seen {
     ) {
         use skarn_shortcuts_dialog_v1::Event;
         let event = match event {
+            Event::Assigned {
+                shortcut_id,
+                trigger,
+                trigger_description,
+            } => format!("assigned({shortcut_id:?}, {trigger:?}, {trigger_description:?})"),
+            Event::Done => "done".into(),
             Event::Cancelled { reason } => format!("cancelled({})", value(reason)),
             event => format!("{event:?}"),
         };
@@ -753,7 +826,7 @@ fn only_the_portal_sees_the_manager_and_regular_clients_with_the_switch() {
         // error).
         if allow_unprivileged {
             let (_manager, bind) = regular_peer.bind_manager(&mut harness, "m");
-            assert_eq!(bind.first().map(String::as_str), Some("m.capabilities(0x3)"));
+            assert_eq!(bind.first().map(String::as_str), Some("m.capabilities(0x7)"));
         }
 
         // A client that does not see the manager cannot bind it by its name either (global
@@ -792,7 +865,7 @@ fn a_bind_gets_capabilities_then_identities_then_the_environment() {
     let mut portal = harness.portal();
     let (_manager, bind) = portal.bind_manager(&mut harness, "m");
     let mut expected = vec![
-        "m.capabilities(0x3)".to_string(),
+        "m.capabilities(0x7)".to_string(),
         r#"m.output_identity("DP-1", "DEL", "DELL U2723QE", "7XK2F83")"#.into(),
         r#"m.output_identity("HDMI-A-1", "", "", "")"#.into(),
     ];
@@ -809,8 +882,8 @@ fn a_bind_gets_capabilities_then_identities_then_the_environment() {
     use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::Capability;
     assert_eq!(
         harness.state.portal.capabilities(),
-        Capability::WorkspaceSource | Capability::Picker,
-        "workspace sources capture and Skarn draws the picker; global shortcuts wait for their dialog"
+        Capability::WorkspaceSource | Capability::Picker | Capability::Shortcuts,
+        "workspace sources capture, Skarn draws the picker, grabs global shortcuts and draws their dialog"
     );
 }
 
@@ -863,7 +936,7 @@ fn environment_changes_reach_every_manager_as_batches() {
     // whole map.
     harness.state.env.push(("XCURSOR_SIZE", "32".into()));
     let (second, bind) = portal.bind_manager(&mut harness, "m2");
-    let mut expected = vec!["m2.capabilities(0x3)".to_string()];
+    let mut expected = vec!["m2.capabilities(0x7)".to_string()];
     expected.extend(batch("m1", &[("XCURSOR_SIZE", "32")]));
     expected.extend(batch(
         "m2",
@@ -1548,26 +1621,45 @@ fn a_client_holds_at_most_1024_grabs() {
 }
 
 /*
- * Requests of features Skarn does not have yet
+ * Shortcuts dialogs
  */
 
+const KEY_BACKSPACE: u32 = 22;
+const KEY_P: u32 = 33;
+const KEY_X: u32 = 53;
+const KEY_M: u32 = 58;
+
+fn nothing_held() -> ModifiersState {
+    ModifiersState::default()
+}
+
+/// Creates a shortcuts dialog labelled `label` for the application `app_id` in `mode`, asked
+/// from an X11 window.
+fn shortcuts_dialog(
+    manager: &SkarnPortalManagerV1,
+    peer: &Peer,
+    app_id: &str,
+    mode: Mode,
+    label: &str,
+) -> SkarnShortcutsDialogV1 {
+    manager.create_shortcuts_dialog(
+        app_id.into(),
+        String::new(),
+        "x11:4600003".into(),
+        mode,
+        &peer.qh,
+        label.into(),
+    )
+}
+
 #[test]
-fn a_shortcuts_dialog_is_checked_and_cancelled_as_unavailable() {
+fn a_shortcuts_dialog_is_described_by_its_rows_until_it_is_shown() {
     let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
     let mut portal = harness.portal();
     let (manager, _) = portal.bind_manager(&mut harness, "m");
-    let qh = portal.qh.clone();
-    let create = |mode| {
-        manager.create_shortcuts_dialog(
-            "com.obsproject.Studio".into(),
-            String::new(),
-            "x11:4600003".into(),
-            mode,
-            &qh,
-            "d".into(),
-        )
-    };
-    let dialog = create(Mode::Bind);
+    let dialog = shortcuts_dialog(&manager, &portal, "com.obsproject.Studio", Mode::Configure, "d");
+    // An unknown flag next to `new` is ignored; an empty trigger is none, as a null one is.
     dialog.add_shortcut(
         "toggle-recording".into(),
         "Toggle recording".into(),
@@ -1578,19 +1670,53 @@ fn a_shortcuts_dialog_is_checked_and_cancelled_as_unavailable() {
     dialog.add_shortcut(
         "push-to-talk".into(),
         "Push to talk".into(),
-        None,
         Some(String::new()),
+        Some("Super+t".into()),
         RowFlags::empty(),
     );
+    portal.sync(&mut harness);
+    assert!(harness.state.shortcuts.is_empty(), "nothing is shown before show");
+
     dialog.show();
     portal.sync(&mut harness);
-    assert_eq!(portal.take(), ["d.cancelled(Unavailable)"]);
-    dialog.destroy();
-    portal.sync(&mut harness);
+    assert!(portal.take().is_empty(), "the user has not answered yet");
+    let expected = ShortcutsSpec {
+        app_id: "com.obsproject.Studio".into(),
+        app_name: String::new(),
+        parent_window: "x11:4600003".into(),
+        mode: ServerMode::Configure,
+        rows: vec![
+            RowSpec {
+                id: "toggle-recording".into(),
+                description: "Toggle recording".into(),
+                preferred: Some("CTRL+ALT+r".into()),
+                current: None,
+                new: true,
+            },
+            RowSpec {
+                id: "push-to-talk".into(),
+                description: "Push to talk".into(),
+                preferred: None,
+                current: Some("Super+t".into()),
+                new: false,
+            },
+        ],
+    };
+    assert_eq!(harness.state.shortcuts[0].1, expected);
+    assert_eq!(harness.dialogs(), ["d0"], "shown");
+
+    // Rows end with `show`. The error ends the portal's connection, and the dialog closes with
+    // its object.
+    dialog.add_shortcut("other".into(), "Other".into(), None, None, RowFlags::empty());
+    assert_error(portal.roundtrip(&mut harness), "skarn_shortcuts_dialog_v1", 0);
     assert!(harness.state.portal.shortcuts_dialogs.is_empty());
+    assert_eq!(harness.state.gone, [harness.state.shortcuts[0].0.clone()]);
+    assert!(!harness.state.ui.is_modal());
 
     // A full dialog is fine; one row more is not.
-    let dialog = create(Mode::Configure);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let dialog = shortcuts_dialog(&manager, &portal, "org.example.App", Mode::Bind, "d");
     for row in 0..MAX_ROWS {
         dialog.add_shortcut(format!("row-{row}"), "A row".into(), None, None, RowFlags::empty());
     }
@@ -1598,29 +1724,282 @@ fn a_shortcuts_dialog_is_checked_and_cancelled_as_unavailable() {
     dialog.add_shortcut("one-too-many".into(), "A row".into(), None, None, RowFlags::empty());
     assert_error(portal.roundtrip(&mut harness), "skarn_shortcuts_dialog_v1", 2);
 
-    // Two rows with one id; a row after `show`.
-    for show in [false, true] {
+    // Two rows with one id; a description that is too long.
+    for long in [false, true] {
         let mut portal = harness.portal();
         let (manager, _) = portal.bind_manager(&mut harness, "m");
-        let dialog = manager.create_shortcuts_dialog(
-            "org.example.App".into(),
-            "Example".into(),
-            String::new(),
-            Mode::Bind,
-            &portal.qh,
-            "d".into(),
-        );
+        let dialog = shortcuts_dialog(&manager, &portal, "org.example.App", Mode::Bind, "d");
         dialog.add_shortcut("same".into(), "First".into(), None, None, RowFlags::empty());
-        if show {
-            dialog.show();
-            dialog.add_shortcut("other".into(), "Second".into(), None, None, RowFlags::empty());
-            assert_error(portal.roundtrip(&mut harness), "skarn_shortcuts_dialog_v1", 0);
+        if long {
+            let description = "x".repeat(MAX_STRING + 1);
+            dialog.add_shortcut("other".into(), description, None, None, RowFlags::empty());
+            assert_error(portal.roundtrip(&mut harness), "skarn_shortcuts_dialog_v1", 3);
         } else {
             dialog.add_shortcut("same".into(), "Second".into(), None, None, RowFlags::empty());
             assert_error(portal.roundtrip(&mut harness), "skarn_shortcuts_dialog_v1", 1);
         }
     }
 }
+
+#[test]
+fn a_shortcuts_dialog_answers_the_triggers_the_user_allowed() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    // Another application's shortcut, which OBS's suggestion cannot have, and OBS's own, which
+    // its dialog replaces.
+    let _talk = register(&manager, &portal, "org.mumble.Mumble", "talk", "Ctrl+Alt+t", "t");
+    let _stream = register(&manager, &portal, "com.obsproject.Studio", "stream", "Ctrl+Alt+s", "s");
+    portal.sync(&mut harness);
+    portal.take();
+
+    let dialog = shortcuts_dialog(&manager, &portal, "com.obsproject.Studio", Mode::Bind, "d");
+    dialog.add_shortcut(
+        "toggle-recording".into(),
+        "Toggle recording".into(),
+        Some("CTRL+ALT+r".into()),
+        None,
+        RowFlags::New,
+    );
+    dialog.add_shortcut(
+        "push-to-talk".into(),
+        "Push to talk".into(),
+        Some("Ctrl+Alt+t".into()),
+        None,
+        RowFlags::New,
+    );
+    dialog.add_shortcut(
+        "toggle-stream".into(),
+        "Toggle stream".into(),
+        None,
+        Some("Ctrl+Alt+s".into()),
+        RowFlags::empty(),
+    );
+    dialog.show();
+    portal.sync(&mut harness);
+    assert!(harness.state.ui.is_modal());
+
+    // Push to talk, whose suggestion Mumble has, gets Ctrl+Alt+P: Tab to its chip, Enter, the
+    // chord.
+    harness.keys(&[Keysym::Tab, Keysym::Return], 100);
+    harness.tap(KEY_P, ctrl_alt(), Keysym::p, 150);
+    // Toggle stream is left unassigned: Tab, Backspace.
+    harness.key(Keysym::Tab, false, 200);
+    harness.tap(KEY_BACKSPACE, nothing_held(), Keysym::BackSpace, 200);
+    // Toggle recording waits, gets a key that could type (and the hint), then Esc: it keeps its
+    // suggestion, and the dialog stays.
+    harness.keys(&[Keysym::Home, Keysym::space], 300);
+    let typed = harness.tap(KEY_A, nothing_held(), Keysym::a, 310);
+    assert!(matches!(typed, Some(KeyAction::Ui(_))), "{typed:?}");
+    harness.tap(KEY_ESC, nothing_held(), Keysym::Escape, 320);
+    assert!(harness.state.ui.is_modal(), "Esc ended the wait, not the dialog");
+    portal.sync(&mut harness);
+    assert!(portal.take().is_empty(), "the user has not answered yet");
+
+    // Allow, the last widget, once the guard is over.
+    harness.tick(500);
+    assert!(!harness.last_is_cancel(500));
+    harness.key(Keysym::Return, false, 500);
+    portal.sync(&mut harness);
+    assert_eq!(
+        portal.take(),
+        [
+            r#"d.assigned("toggle-recording", "Ctrl+Alt+r", "Ctrl+Alt+R")"#,
+            r#"d.assigned("push-to-talk", "Ctrl+Alt+p", "Ctrl+Alt+P")"#,
+            r#"d.assigned("toggle-stream", "", "")"#,
+            "d.done",
+        ]
+    );
+    assert!(!harness.state.ui.is_modal(), "the dialog closed");
+    // The dialog registered nothing: the grabs are the ones there were.
+    assert_eq!(harness.state.portal.grabs.iter().count(), 2);
+
+    // Answered, the object is inert: destroying it closes nothing.
+    dialog.destroy();
+    portal.sync(&mut harness);
+    assert!(harness.state.gone.is_empty());
+    assert!(harness.state.portal.shortcuts_dialogs.is_empty());
+}
+
+#[test]
+fn a_trigger_someone_else_has_blocks_save_until_it_is_changed() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    let spawn = Action::spawn(Command::Shell("kitty".into()));
+    harness.state.binds = vec![
+        parse_keybind("Super+Return", spawn).unwrap(),
+        parse_keybind("Super+Shift+E", Action::EXIT).unwrap(),
+    ];
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let _mute = register(&manager, &portal, "org.mozilla.firefox", "mute", "Ctrl+Alt+m", "f");
+    portal.sync(&mut harness);
+    portal.take();
+
+    // The trigger the user gave "record" before is Skarn's terminal binding now: the row shows
+    // it, and Save does not work (Cancel is the last widget).
+    let dialog = shortcuts_dialog(&manager, &portal, "com.obsproject.Studio", Mode::Configure, "d");
+    dialog.add_shortcut(
+        "record".into(),
+        "Record".into(),
+        None,
+        Some("Super+Return".into()),
+        RowFlags::empty(),
+    );
+    dialog.add_shortcut("talk".into(), "Talk".into(), None, None, RowFlags::empty());
+    dialog.show();
+    portal.sync(&mut harness);
+    harness.tick(500);
+    assert!(harness.last_is_cancel(500));
+
+    // Skarn's binding pressed while the row waits is the row's, not Skarn's; it still clashes.
+    let super_only = held(true, false, false);
+    harness.keys(&[Keysym::Home, Keysym::Return], 600);
+    let terminal = harness.tap(KEY_RETURN, super_only, Keysym::Return, 610);
+    assert!(matches!(terminal, Some(KeyAction::Ui(_))), "{terminal:?}");
+    assert!(harness.last_is_cancel(620));
+    // So does another application's shortcut.
+    harness.keys(&[Keysym::Home, Keysym::Return], 700);
+    harness.tap(KEY_M, ctrl_alt(), Keysym::m, 710);
+    assert!(harness.last_is_cancel(720));
+    // A free chord: Save works. The other row takes it too: both clash.
+    harness.keys(&[Keysym::Home, Keysym::Return], 800);
+    harness.tap(KEY_X, super_only, Keysym::x, 810);
+    assert!(!harness.last_is_cancel(820));
+    harness.keys(&[Keysym::Home, Keysym::Tab, Keysym::Return], 900);
+    harness.tap(KEY_X, super_only, Keysym::x, 910);
+    assert!(harness.last_is_cancel(920));
+    // The other row gets another chord: Save works, and saves.
+    harness.keys(&[Keysym::Home, Keysym::Tab, Keysym::Return], 1000);
+    harness.tap(KEY_T, ctrl_alt(), Keysym::t, 1010);
+    assert!(!harness.last_is_cancel(1020));
+    harness.key(Keysym::Return, false, 1030);
+    portal.sync(&mut harness);
+    // Firefox's shortcut was never activated while the dialog had the keyboard.
+    assert_eq!(
+        portal.take(),
+        [
+            r#"d.assigned("record", "Super+x", "Super+X")"#,
+            r#"d.assigned("talk", "Ctrl+Alt+t", "Ctrl+Alt+T")"#,
+            "d.done",
+        ]
+    );
+    // It is Firefox's again once the dialog closed.
+    let mute = harness.tap(KEY_M, ctrl_alt(), Keysym::m, 2000);
+    assert!(matches!(mute, Some(KeyAction::ShortcutDown(..))), "{mute:?}");
+}
+
+#[test]
+fn a_shortcuts_dialog_is_cancelled_or_closed_for_every_reason() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let qh = portal.qh.clone();
+    let show = |label: &str, mode| {
+        let dialog = manager.create_shortcuts_dialog(
+            "org.example.App".into(),
+            String::new(),
+            String::new(),
+            mode,
+            &qh,
+            label.into(),
+        );
+        dialog.add_shortcut(
+            "s".into(),
+            "Something".into(),
+            Some("Ctrl+Alt+s".into()),
+            None,
+            RowFlags::New,
+        );
+        dialog.show();
+        dialog
+    };
+
+    // Esc in either mode, and the Cancel button (the last widget within the guard): dismissed.
+    let _d0 = show("d0", Mode::Bind);
+    portal.sync(&mut harness);
+    harness.key(Keysym::Escape, false, 100);
+    let _d1 = show("d1", Mode::Configure);
+    portal.sync(&mut harness);
+    harness.key(Keysym::Escape, false, 200);
+    let _d2 = show("d2", Mode::Bind);
+    portal.sync(&mut harness);
+    harness.keys(&[Keysym::End, Keysym::Return], 300);
+    portal.sync(&mut harness);
+    assert_eq!(
+        portal.take(),
+        [
+            "d0.cancelled(Dismissed)",
+            "d1.cancelled(Dismissed)",
+            "d2.cancelled(Dismissed)"
+        ]
+    );
+
+    // Behind a picker, dialogs wait. Destroyed while it waits, or while it is up, a dialog closes
+    // unanswered.
+    let picker = manager.create_screencast_picker(&portal.qh, "p".into());
+    picker.show();
+    let d3 = show("d3", Mode::Bind);
+    let d4 = show("d4", Mode::Configure);
+    portal.sync(&mut harness);
+    assert_eq!(harness.dialogs(), ["p0", "d3", "d4"]);
+    d3.destroy();
+    portal.sync(&mut harness);
+    assert_eq!(harness.dialogs(), ["p0", "d4"]);
+    harness.key(Keysym::Escape, false, 400);
+    assert_eq!(harness.dialogs(), ["d4"]);
+    d4.destroy();
+    portal.sync(&mut harness);
+    assert!(!harness.state.ui.is_modal());
+    assert_eq!(portal.take(), ["p.cancelled(Dismissed)"]);
+    let gone: Vec<ObjectId> = [3, 4]
+        .into_iter()
+        .map(|index| harness.state.shortcuts[index].0.clone())
+        .collect();
+    assert_eq!(harness.state.gone, gone);
+
+    // With eight dialogs up or waiting, the ninth is unavailable at once.
+    let dialogs: Vec<_> = (0..MAX_MODALS)
+        .map(|index| show(&format!("q{index}"), Mode::Bind))
+        .collect();
+    let _ninth = show("q8", Mode::Bind);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["q8.cancelled(Unavailable)"]);
+    for _ in 0..MAX_MODALS {
+        harness.key(Keysym::Escape, false, 500);
+    }
+    portal.sync(&mut harness);
+    let dismissed: Vec<String> = (0..MAX_MODALS)
+        .map(|index| format!("q{index}.cancelled(Dismissed)"))
+        .collect();
+    assert_eq!(portal.take(), dismissed);
+    drop(dialogs);
+
+    // A dialog is answered once: its closing later sends nothing more.
+    let _d5 = show("d5", Mode::Bind);
+    portal.sync(&mut harness);
+    let last = harness.state.shortcuts.last().unwrap().0.clone();
+    let unavailable = ShortcutsOutcome::Cancel(ServerCancelReason::Unavailable);
+    protocol::answer_shortcuts(&mut harness.state.portal, &last, unavailable);
+    harness.key(Keysym::Escape, false, 600);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["d5.cancelled(Unavailable)"]);
+
+    // Without an output there is nowhere to show a dialog.
+    let mut harness = Harness::new(false);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let dialog = shortcuts_dialog(&manager, &portal, "org.example.App", Mode::Bind, "d");
+    dialog.show();
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["d.cancelled(Unavailable)"]);
+}
+
+/*
+ * Workspace sources and window sizes
+ */
 
 #[test]
 fn the_workspace_source_is_a_capture_source_of_the_workspace() {
@@ -1751,5 +2130,38 @@ fn strings_over_max_string_bytes_are_too_long() {
     assert!(
         harness.state.portal.supervisor.managers().is_empty(),
         "Skarn dropped the client"
+    );
+}
+
+#[test]
+fn a_shortcut_id_too_long_to_come_back_with_its_trigger_comes_back_unassigned() {
+    let mut harness = Harness::new(false);
+    harness.output("DP-1", None);
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let dialog = shortcuts_dialog(&manager, &portal, "org.example.App", Mode::Bind, "d");
+    // Both rows fit their requests.
+    let (short, long) = ("x".repeat(3900), "y".repeat(MAX_STRING));
+    for id in [&short, &long] {
+        dialog.add_shortcut(id.clone(), String::new(), None, None, RowFlags::empty());
+    }
+    dialog.show();
+    portal.sync(&mut harness);
+
+    // A long trigger, 37 bytes in either spelling: with the shorter id it fits an event of
+    // 4096 bytes, with the longer one it does not, and the row comes back unassigned.
+    let chord = parse_chord("Super+Ctrl+Alt+Shift+XF86AudioMicMute").unwrap();
+    let rows = vec![(short.clone(), Some(chord)), (long.clone(), Some(chord))];
+    let shown = harness.state.shortcuts[0].0.clone();
+    protocol::answer_shortcuts(&mut harness.state.portal, &shown, ShortcutsOutcome::Done(rows));
+    portal.sync(&mut harness);
+    let trigger = chord.canonical();
+    assert_eq!(
+        portal.take(),
+        [
+            format!("d.assigned({short:?}, {trigger:?}, {trigger:?})"),
+            format!("d.assigned({long:?}, \"\", \"\")"),
+            "d.done".into(),
+        ]
     );
 }
