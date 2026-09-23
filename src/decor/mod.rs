@@ -1025,7 +1025,8 @@ impl Skarn {
     /// front to back: for every window its surfaces (popups included) are tested first, then
     /// its frame, so a titlebar lying over a lower window's client area receives the pointer
     /// and a client surface above a frame wins over it. A fullscreen window on the output
-    /// takes everything (its letterbox bars included).
+    /// takes everything (its letterbox bars included) but its dialogs, which are drawn above
+    /// it (see `crate::backend::render_elements`).
     pub fn pointer_target(&self, pos: Point<f64, Logical>) -> Option<PointerTarget> {
         use smithay::desktop::WindowSurfaceType;
         // The overlay layer is above everything, a fullscreen window included (see
@@ -1037,6 +1038,16 @@ impl Skarn {
             if let (Some(window), Some(geometry)) =
                 (crate::shell::fullscreen_window(output), self.space.output_geometry(output))
             {
+                let stack: Vec<Window> = self.space.elements().cloned().collect();
+                let dialogs =
+                    crate::window::transient_descendants(&stack, &window, crate::window::transient_parent_window);
+                if let Some(target) = dialogs
+                    .iter()
+                    .rev()
+                    .find_map(|dialog| self.window_target(dialog, pos, Some(geometry)))
+                {
+                    return Some(target);
+                }
                 return window
                     .surface_under(pos - geometry.loc.to_f64(), WindowSurfaceType::ALL)
                     .map(|(surface, loc)| PointerTarget::Surface(surface, (loc + geometry.loc).to_f64()));
@@ -1051,31 +1062,45 @@ impl Skarn {
             .output_under(pos)
             .next()
             .and_then(|output| self.space.output_geometry(output));
-        for window in self.space.elements().rev() {
-            let (Some(bbox), Some(location)) = (self.space.element_bbox(window), self.space.element_location(window)) else {
-                continue;
-            };
-            let render_location = location - window.geometry().loc;
-            if bbox.to_f64().contains(pos) {
-                if let Some((surface, loc)) = window.surface_under(pos - render_location.to_f64(), WindowSurfaceType::ALL) {
-                    return Some(PointerTarget::Surface(surface, (loc + render_location).to_f64()));
-                }
-            }
-            if let Some((frame, layout)) = self.window_frame(window) {
-                if let Some(hit) = layout.hit_test(pos - frame.loc.to_f64()) {
-                    // The invisible band outside the frame stops at the outputs the window is
-                    // drawn on, as it does at the edge of the screen: on a neighbouring output
-                    // it would be a handle of a window that is not there, or that a fullscreen
-                    // window hides.
-                    let in_band = !frame.to_f64().contains(pos);
-                    if !in_band || pointer_output.is_some_and(|output| output.overlaps(frame)) {
-                        return Some(PointerTarget::Decoration(window.clone(), hit));
-                    }
-                }
-            }
+        if let Some(target) = self
+            .space
+            .elements()
+            .rev()
+            .find_map(|window| self.window_target(window, pos, pointer_output))
+        {
+            return Some(target);
         }
         // Docks and the wallpaper, below every window.
         self.layer_target(&crate::layer::BELOW, pos)
+    }
+
+    /// What of `window` the pointer is over at `pos`: one of its surfaces (popups included), else
+    /// a part of its frame. `pointer_output` is the geometry of the output under the pointer.
+    fn window_target(
+        &self,
+        window: &Window,
+        pos: Point<f64, Logical>,
+        pointer_output: Option<Rectangle<i32, Logical>>,
+    ) -> Option<PointerTarget> {
+        use smithay::desktop::WindowSurfaceType;
+        let (Some(bbox), Some(location)) = (self.space.element_bbox(window), self.space.element_location(window))
+        else {
+            return None;
+        };
+        let render_location = location - window.geometry().loc;
+        if bbox.to_f64().contains(pos) {
+            if let Some((surface, loc)) = window.surface_under(pos - render_location.to_f64(), WindowSurfaceType::ALL) {
+                return Some(PointerTarget::Surface(surface, (loc + render_location).to_f64()));
+            }
+        }
+        let (frame, layout) = self.window_frame(window)?;
+        let hit = layout.hit_test(pos - frame.loc.to_f64())?;
+        // The invisible band outside the frame stops at the outputs the window is drawn on, as
+        // it does at the edge of the screen: on a neighbouring output it would be a handle of a
+        // window that is not there, or that a fullscreen window hides.
+        let in_band = !frame.to_f64().contains(pos);
+        (!in_band || pointer_output.is_some_and(|output| output.overlaps(frame)))
+            .then(|| PointerTarget::Decoration(window.clone(), hit))
     }
 
     /// The decoration under `pos`, if a decoration (and not a client surface) is on top there.

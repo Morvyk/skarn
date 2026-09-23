@@ -513,7 +513,7 @@ impl XwmHandler for Skarn {
             return;
         }
         if let Some(window) = window.filter(|window| !self.is_minimized(window)) {
-            self.space.map_element(window, geometry.loc, false);
+            self.map_window(&window, geometry.loc, false);
             self.schedule_repaint_all();
         }
     }
@@ -538,7 +538,7 @@ impl XwmHandler for Skarn {
             if surface.is_override_redirect() {
                 self.x11_companions_changed();
             }
-            self.space.map_element(window, geometry.loc, false);
+            self.map_window(&window, geometry.loc, false);
         }
         self.schedule_repaint_all();
     }

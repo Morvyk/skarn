@@ -50,21 +50,22 @@
 //! that window closes. Destroying the object earlier closes the dialog, or drops it from the
 //! queue, without an answer ([`PortalHandler::portal_shortcuts_gone`]).
 //!
-//! # Requests of features Skarn does not have yet
+//! # Dialog clients
 //!
-//! Every request is answered whether its feature exists or not, so the portal never waits for
-//! nothing; the capabilities tell it beforehand what works.
+//! `create_dialog_client` adds the socket it hands in as a client of its own, with the role
+//! [`ClientRole::PortalDialog`]: like a client of the display socket, except that it may list
+//! windows but never capture or see this protocol. Skarn answers `parent` at once, with whether
+//! `parent_window` named a live window and that window's application id, and from then on every
+//! toplevel of the client is a transient child of that window ([`super::dialog`]): placed over
+//! it, kept above it and, with the `modal` flag, taking the keyboard focus whenever the parent
+//! would get it. When the parent closes for good, `parent_closed` goes out once. Destroying the
+//! object ends the relationship ([`PortalHandler::portal_dialog_gone`]) but not the client.
 //!
-//! | Request                   | Until its feature exists                                          |
-//! |---------------------------|-------------------------------------------------------------------|
-//! | `create_dialog_client`    | an unprivileged client without a parent, `parent(0, "")`         |
+//! # Other requests
 //!
 //! `create_workspace_source` makes a capture source of the workspace, which the capture
-//! subsystem captures like any other ([`crate::capture::views`]).
-//!
-//! A dialog client is accepted like any client of the display socket, with the role
-//! [`ClientRole::PortalDialog`]: it may list windows but never capture or see this protocol.
-//! `query_toplevel` is answered from the toplevel list.
+//! subsystem captures like any other ([`crate::capture::views`]). `query_toplevel` is answered
+//! from the toplevel list.
 //!
 //! # Errors
 //!
@@ -93,10 +94,7 @@
 use std::{
     collections::HashSet,
     os::{fd::OwnedFd, unix::net::UnixStream},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use rustix::net::{sockopt, AddressFamily, SocketType};
@@ -108,6 +106,7 @@ use skarn_protocols::portal::v1::server::{
     skarn_shortcuts_dialog_v1::{self, Mode, RowFlags, SkarnShortcutsDialogV1},
 };
 use smithay::{
+    desktop::Window,
     output::Output,
     reexports::{
         wayland_protocols::ext::image_capture_source::v1::server::ext_image_capture_source_v1::ExtImageCaptureSourceV1,
@@ -120,7 +119,7 @@ use smithay::{
 };
 use tracing::{debug, error, info, warn};
 
-use super::{shortcuts::ShortcutGrabs, PortalState, ALLOW_UNPRIVILEGED_ENV};
+use super::{dialog::create_dialog_client, shortcuts::ShortcutGrabs, PortalState, ALLOW_UNPRIVILEGED_ENV};
 use crate::{
     backend::scanner::OutputIdentity,
     capture::{init_source, source::CaptureSourceData, CaptureSource},
@@ -202,6 +201,15 @@ pub trait PortalHandler:
     /// The shown shortcuts dialog `dialog` was destroyed before it was answered: it closes, or
     /// leaves the queue, and is never answered.
     fn portal_shortcuts_gone(&mut self, dialog: ObjectId);
+
+    /// The window `parent_window` names ([`Skarn::resolve_parent_window`]), mapped or minimized:
+    /// what the toplevels of a dialog client become transient children of. `None` when it names
+    /// no live window.
+    fn portal_parent_window(&self, parent_window: &str) -> Option<Window>;
+
+    /// The link of dialog client `dialog` ended (its `skarn_portal_dialog_v1` was destroyed): the
+    /// client's toplevels are ordinary windows from now on.
+    fn portal_dialog_gone(&mut self, dialog: DialogId);
 }
 
 /// Global data of `skarn_portal_manager_v1`.
@@ -623,9 +631,7 @@ impl<D: PortalHandler> Dispatch<SkarnPortalManagerV1, ManagerData, D> for Portal
                     }
                 };
                 let modal = known_bits(flags).contains(DialogFlags::Modal);
-                insert_dialog_client(dh, client, socket, dialog_id, &parent_window, modal);
-                // Nothing parents dialogs yet: the client's windows are ordinary windows.
-                dialog.parent(0, String::new());
+                create_dialog_client(state, dh, client, dialog, dialog_id, socket, &parent_window, modal);
             }
             Request::QueryToplevel { identifier } => {
                 if !strings_fit(manager, Error::InvalidString, &[("identifier", &identifier)]) {
@@ -686,33 +692,6 @@ fn register_shortcut(
             debug!(app_id, shortcut_id, trigger, ?reason, "global shortcut grab rejected");
             grab.rejected(reason);
         }
-    }
-}
-
-/// Inserts `socket`, handed in by `portal` through `create_dialog_client`, as the dialog client
-/// `dialog`: an unprivileged client like one of the display socket. Its program is unknown (the
-/// socket's peer credentials name the portal, which created it). A failure is logged; the
-/// portal still gets its `parent` answer and sees its dialog process fail to connect.
-fn insert_dialog_client(
-    dh: &DisplayHandle,
-    portal: &Client,
-    socket: UnixStream,
-    dialog: DialogId,
-    parent_window: &str,
-    modal: bool,
-) {
-    let data = Arc::new(ClientState::with_role(ClientRole::PortalDialog { dialog }));
-    match dh.clone().insert_client(socket, data.clone()) {
-        Ok(client) => info!(
-            client = ?client.id(),
-            portal = ?portal.id(),
-            dialog,
-            parent_window,
-            modal,
-            role = %data.role,
-            "wayland client connected"
-        ),
-        Err(err) => warn!(dialog, "cannot add the portal's dialog client: {err}"),
     }
 }
 
@@ -933,8 +912,16 @@ impl<D: PortalHandler> Dispatch<SkarnPortalDialogV1, DialogId, D> for PortalStat
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, D>,
     ) {
-        // `destroy` is the only request, and a dialog without a parent has no relationship to
-        // end. Its client stays until its process exits.
+        // `destroy` is the only request; the link ends in `destroyed`, which a disconnect of the
+        // portal reaches as well.
+    }
+
+    fn destroyed(state: &mut D, _client: ClientId, _dialog: &SkarnPortalDialogV1, data: &DialogId) {
+        // The client stays until its process exits; its windows are ordinary windows now.
+        if state.portal_state().dialog_ended(*data) {
+            debug!(dialog = data, "dialog client link ended");
+            state.portal_dialog_gone(*data);
+        }
     }
 }
 
@@ -980,6 +967,14 @@ impl PortalHandler for Skarn {
 
     fn portal_shortcuts_gone(&mut self, dialog: ObjectId) {
         self.ui.remove_owner(ModalOwner::Shortcuts(dialog));
+    }
+
+    fn portal_parent_window(&self, parent_window: &str) -> Option<Window> {
+        self.resolve_parent_window(parent_window)
+    }
+
+    fn portal_dialog_gone(&mut self, dialog: DialogId) {
+        self.dialog_link_ended(dialog);
     }
 }
 

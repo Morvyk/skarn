@@ -22,6 +22,7 @@ impl Skarn {
     pub fn on_window_closed(&mut self, window: &Window) {
         self.capture.toplevels_changed();
         self.ui_window_closed(window);
+        self.portal_window_closed(window);
     }
 
     /// A new output is up: called at the end of a successful `connector_connected` (after

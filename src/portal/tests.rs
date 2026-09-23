@@ -13,8 +13,13 @@
 //! answer and every reason to cancel, global shortcut grabs from their registration to every
 //! key and every way to let go of them, shortcuts dialogs in both modes from their rows to every
 //! answer and every reason to cancel, with their checks and errors, the workspace source, dialog
-//! clients and the sockets they come from, window sizes, and what becomes of a string that is
-//! too long.
+//! clients (the sockets they come from, what they see, the parent they get, `parent_closed` and
+//! the end of the link), window sizes, and what becomes of a string that is too long.
+//!
+//! The parents of dialog clients are real windows: toplevels of an application's connection
+//! (xdg-shell), which a test names with a `parent_window` of its choosing, as
+//! `Skarn::resolve_parent_window` would resolve it. Closing one tells the portal state what
+//! `Skarn::on_window_closed` tells it.
 //!
 //! The pickers and shortcuts dialogs are real ([`ScreencastPicker`], [`ShortcutsDialog`]), shown
 //! by a real modal manager ([`Ui`]) without a seat, and operated with keys on a made-up clock,
@@ -29,6 +34,7 @@ use std::{
         fd::{AsFd, OwnedFd},
         unix::net::{UnixDatagram, UnixStream},
     },
+    sync::Arc,
     time::Duration,
 };
 
@@ -44,24 +50,38 @@ use skarn_protocols::portal::v1::server::{
     skarn_shortcuts_dialog_v1::{CancelReason as ServerCancelReason, Mode as ServerMode},
 };
 use smithay::{
-    input::keyboard::{Keycode, Keysym, ModifiersState},
+    delegate_compositor, delegate_xdg_shell,
+    desktop::Window,
+    input::{
+        keyboard::{Keycode, Keysym, ModifiersState},
+        SeatHandler, SeatState,
+    },
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
     reexports::{
         wayland_protocols::ext::image_capture_source::v1::server::ext_image_capture_source_v1::ExtImageCaptureSourceV1 as ServerSource,
         wayland_server::{
             backend::{ClientData, ObjectId},
+            protocol::{wl_seat, wl_surface::WlSurface as ServerSurface},
             Client, Display,
         },
     },
-    utils::{Logical, Size},
-    wayland::security_context::SecurityContext,
+    utils::{IsAlive, Logical, Serial, Size},
+    wayland::{
+        compositor::{CompositorClientState, CompositorHandler, CompositorState},
+        security_context::SecurityContext,
+        shell::xdg::{PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState},
+    },
 };
 use wayland_client::{
     backend::protocol::ProtocolError,
-    protocol::{wl_callback::WlCallback, wl_registry::WlRegistry},
+    delegate_noop,
+    protocol::{wl_callback::WlCallback, wl_compositor::WlCompositor, wl_registry::WlRegistry, wl_surface::WlSurface},
     Connection, DispatchError, EventQueue, Proxy, QueueHandle, WEnum,
 };
-use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
+use wayland_protocols::{
+    ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+    xdg::shell::client::{xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel, xdg_wm_base::XdgWmBase},
+};
 
 use super::{
     protocol::{self, PortalHandler, MAX_GRABS, MAX_ROWS, MAX_STRING},
@@ -69,7 +89,11 @@ use super::{
 };
 use crate::{
     backend::scanner::OutputIdentity,
-    capture::CaptureSource,
+    capture::{
+        policy::{CapturePolicy, PolicyCell},
+        toplevels::MAX_TEXT,
+        CaptureSource,
+    },
     client::{test_client, ClientRole, ClientState, DialogId, ForeignClientData},
     config::{default_binds, parse_chord, parse_keybind, Action, Command, GeneralConfig, Keybind, NamedAction},
     input::{KeyAction, KeyFilter},
@@ -117,6 +141,18 @@ struct TestState {
     binds: Vec<Keybind>,
     /// The keys whose releases the keyboard filter swallows for Skarn.
     suppressed: Vec<Keycode>,
+    /// `wl_compositor`, xdg-shell and a seat state for it: the applications' windows.
+    compositor: CompositorState,
+    xdg_shell: XdgShellState,
+    seat_state: SeatState<TestState>,
+    /// The toplevels clients created that no test made a window of yet.
+    new_toplevels: Vec<ToplevelSurface>,
+    /// The windows dialog clients may go over, by the `parent_window` that names them.
+    parents: HashMap<String, Window>,
+    /// The dialog clients whose parent closed, in the order they were told.
+    parents_closed: Vec<DialogId>,
+    /// The dialog clients whose link ended.
+    dialogs_gone: Vec<DialogId>,
 }
 
 impl TestState {
@@ -244,9 +280,75 @@ impl PortalHandler for TestState {
         self.ui.remove_owner(ModalOwner::Shortcuts(dialog));
         self.apply_ui();
     }
+
+    fn portal_parent_window(&self, parent_window: &str) -> Option<Window> {
+        self.parents.get(parent_window).filter(|window| window.alive()).cloned()
+    }
+
+    fn portal_dialog_gone(&mut self, dialog: DialogId) {
+        self.dialogs_gone.push(dialog);
+    }
 }
 crate::delegate_portal!(TestState);
 crate::delegate_capture_sources!(TestState);
+
+impl CompositorHandler for TestState {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client
+            .get_data::<ClientState>()
+            .expect("a client with a ClientState")
+            .compositor_state
+    }
+
+    fn commit(&mut self, _surface: &ServerSurface) {}
+}
+delegate_compositor!(TestState);
+
+impl XdgShellHandler for TestState {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg_shell
+    }
+
+    fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        self.new_toplevels.push(surface);
+    }
+
+    fn new_popup(&mut self, _surface: PopupSurface, _positioner: PositionerState) {}
+
+    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {}
+
+    fn reposition_request(&mut self, _surface: PopupSurface, _positioner: PositionerState, _token: u32) {}
+
+    /// What `Skarn::on_window_closed` tells the portal state (`Skarn::portal_window_closed`).
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        let closed: Vec<Window> = self
+            .parents
+            .values()
+            .filter(|window| window.toplevel() == Some(&surface))
+            .cloned()
+            .collect();
+        for window in closed {
+            let dialogs = self.portal.dialog_parent_closed(&window);
+            self.parents_closed.extend(dialogs);
+        }
+    }
+}
+delegate_xdg_shell!(TestState);
+
+/// xdg-shell's popups need a seat handler; no seat is created.
+impl SeatHandler for TestState {
+    type KeyboardFocus = ServerSurface;
+    type PointerFocus = ServerSurface;
+    type TouchFocus = ServerSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<Self> {
+        &mut self.seat_state
+    }
+}
 
 /// The display serving [`TestState`].
 struct Harness {
@@ -264,6 +366,8 @@ impl Harness {
         let skarn = Display::<Skarn>::new().unwrap();
         let portal = PortalState::new(&skarn.handle(), &GeneralConfig::default());
         protocol::create_global::<TestState>(&display.handle(), allow_unprivileged);
+        let compositor = CompositorState::new::<TestState>(&display.handle());
+        let xdg_shell = XdgShellState::new::<TestState>(&display.handle());
         let state = TestState {
             portal,
             outputs: Vec::new(),
@@ -281,6 +385,13 @@ impl Harness {
             gone: Vec::new(),
             binds: default_binds(),
             suppressed: Vec::new(),
+            compositor,
+            xdg_shell,
+            seat_state: SeatState::new(),
+            new_toplevels: Vec::new(),
+            parents: HashMap::new(),
+            parents_closed: Vec::new(),
+            dialogs_gone: Vec::new(),
         };
         Harness {
             display,
@@ -325,6 +436,21 @@ impl Harness {
     /// The portal's connection.
     fn portal(&mut self) -> Peer {
         self.connect(ClientState::with_role(ClientRole::Portal)).1
+    }
+
+    /// An application's connection.
+    fn app(&mut self) -> Peer {
+        self.connect(ClientState::default()).1
+    }
+
+    /// A window of `app` with the application id `app_id`, which `parent_window` names, and the
+    /// application's toplevel.
+    fn app_window(&mut self, app: &mut Peer, app_id: &str, parent_window: &str) -> (XdgToplevel, Window) {
+        let toplevel = app.toplevel(self, app_id);
+        let surface = self.state.new_toplevels.pop().expect("the compositor saw the toplevel");
+        let window = Window::new_wayland_window(surface);
+        self.state.parents.insert(parent_window.into(), window.clone());
+        (toplevel, window)
     }
 
     /// Handles what the clients sent and sends the answers.
@@ -674,6 +800,7 @@ impl wayland_client::Dispatch<SkarnPortalDialogV1, String> for Seen {
         use skarn_portal_dialog_v1::Event;
         let event = match event {
             Event::Parent { found, app_id } => format!("parent({found}, {app_id:?})"),
+            Event::ParentClosed => "parent_closed".into(),
             event => format!("{event:?}"),
         };
         seen.log(label, event);
@@ -681,6 +808,12 @@ impl wayland_client::Dispatch<SkarnPortalDialogV1, String> for Seen {
 }
 
 wayland_client::delegate_noop!(Seen: ExtImageCaptureSourceV1);
+delegate_noop!(Seen: WlCompositor);
+// Nothing is committed that would be configured, and the compositor never pings.
+delegate_noop!(Seen: ignore WlSurface);
+delegate_noop!(Seen: ignore XdgWmBase);
+delegate_noop!(Seen: ignore XdgSurface);
+delegate_noop!(Seen: ignore XdgToplevel);
 
 /// One client connection.
 struct Peer {
@@ -776,6 +909,39 @@ impl Peer {
     fn take(&mut self) -> Vec<String> {
         std::mem::take(&mut self.seen.events)
     }
+
+    /// The name of the global `interface`.
+    fn global(&self, interface: &str) -> u32 {
+        let (name, _, _) = self
+            .seen
+            .globals
+            .iter()
+            .find(|(_, listed, _)| listed == interface)
+            .unwrap_or_else(|| panic!("{interface} is listed"));
+        *name
+    }
+
+    /// Whether the registry announced `interface`.
+    fn sees(&mut self, harness: &mut Harness, interface: &str) -> bool {
+        self.sync(harness);
+        self.seen.globals.iter().any(|(_, listed, _)| listed == interface)
+    }
+
+    /// A toplevel with the application id `app_id`, which the compositor has seen when this
+    /// returns (nothing is committed: it never maps).
+    fn toplevel(&mut self, harness: &mut Harness, app_id: &str) -> XdgToplevel {
+        if self.seen.globals.is_empty() {
+            self.sync(harness);
+        }
+        let compositor: WlCompositor = self.registry.bind(self.global("wl_compositor"), 1, &self.qh, ());
+        let wm_base: XdgWmBase = self.registry.bind(self.global("xdg_wm_base"), 1, &self.qh, ());
+        let surface = compositor.create_surface(&self.qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let toplevel = xdg_surface.get_toplevel(&self.qh, ());
+        toplevel.set_app_id(app_id.into());
+        self.sync(harness);
+        toplevel
+    }
 }
 
 /// Asserts that `result` is the protocol error `code` of `interface`.
@@ -826,7 +992,7 @@ fn only_the_portal_sees_the_manager_and_regular_clients_with_the_switch() {
         // error).
         if allow_unprivileged {
             let (_manager, bind) = regular_peer.bind_manager(&mut harness, "m");
-            assert_eq!(bind.first().map(String::as_str), Some("m.capabilities(0x17)"));
+            assert_eq!(bind.first().map(String::as_str), Some("m.capabilities(0x1f)"));
         }
 
         // A client that does not see the manager cannot bind it by its name either (global
@@ -865,7 +1031,7 @@ fn a_bind_gets_capabilities_then_identities_then_the_environment() {
     let mut portal = harness.portal();
     let (_manager, bind) = portal.bind_manager(&mut harness, "m");
     let mut expected = vec![
-        "m.capabilities(0x17)".to_string(),
+        "m.capabilities(0x1f)".to_string(),
         r#"m.output_identity("DP-1", "DEL", "DELL U2723QE", "7XK2F83")"#.into(),
         r#"m.output_identity("HDMI-A-1", "", "", "")"#.into(),
     ];
@@ -882,9 +1048,13 @@ fn a_bind_gets_capabilities_then_identities_then_the_environment() {
     use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::Capability;
     assert_eq!(
         harness.state.portal.capabilities(),
-        Capability::WorkspaceSource | Capability::Picker | Capability::Shortcuts | Capability::CursorSessions,
+        Capability::WorkspaceSource
+            | Capability::Picker
+            | Capability::Shortcuts
+            | Capability::CursorSessions
+            | Capability::DialogClients,
         "workspace sources capture, Skarn draws the picker, grabs global shortcuts and draws their dialog, \
-         and cursor sessions report the pointer"
+         cursor sessions report the pointer and dialog clients' windows go over their parents"
     );
 }
 
@@ -937,7 +1107,7 @@ fn environment_changes_reach_every_manager_as_batches() {
     // whole map.
     harness.state.env.push(("XCURSOR_SIZE", "32".into()));
     let (second, bind) = portal.bind_manager(&mut harness, "m2");
-    let mut expected = vec!["m2.capabilities(0x17)".to_string()];
+    let mut expected = vec!["m2.capabilities(0x1f)".to_string()];
     expected.extend(batch("m1", &[("XCURSOR_SIZE", "32")]));
     expected.extend(batch(
         "m2",
@@ -2037,24 +2207,48 @@ fn query_toplevel_answers_the_window_size_or_zero() {
  * Dialog clients
  */
 
+/// Creates a dialog client through the portal's `manager` for `parent_window`, labelled `label`,
+/// and returns its object and the dialog process's end of the socket once `parent` arrived.
+fn dialog_client(
+    harness: &mut Harness,
+    portal: &mut Peer,
+    manager: &SkarnPortalManagerV1,
+    parent_window: &str,
+    flags: DialogFlags,
+    label: &str,
+) -> (SkarnPortalDialogV1, UnixStream) {
+    let (skarn_end, chooser_end) = UnixStream::pair().unwrap();
+    let dialog = manager.create_dialog_client(skarn_end.as_fd(), parent_window.into(), flags, &portal.qh, label.into());
+    drop(skarn_end);
+    portal.sync(harness);
+    (dialog, chooser_end)
+}
+
 #[test]
-fn a_dialog_client_is_accepted_without_a_parent() {
-    // With the development switch, so that a regular client would see the manager.
+fn a_dialog_client_is_unprivileged() {
+    const OUTPUT_SOURCES: &str = "ext_output_image_capture_source_manager_v1";
+    const TOPLEVEL_SOURCES: &str = "ext_foreign_toplevel_image_capture_source_manager_v1";
+    // With the development switch and the policy that lets regular clients capture, so that a
+    // regular client would see the manager and the capture source managers.
     let mut harness = Harness::new(true);
+    let policy = Arc::new(PolicyCell::new(CapturePolicy::Unsandboxed));
+    crate::capture::source::create_globals::<TestState>(&harness.display.handle(), &policy);
+    let mut regular = harness.app();
+    for interface in [MANAGER, OUTPUT_SOURCES, TOPLEVEL_SOURCES] {
+        assert!(regular.sees(&mut harness, interface), "{interface}");
+    }
     let mut portal = harness.portal();
     let (manager, _) = portal.bind_manager(&mut harness, "m");
-    let (skarn_end, chooser_end) = UnixStream::pair().unwrap();
-    // An unknown flag next to `modal` is ignored.
-    let flags = DialogFlags::Modal | DialogFlags::from_bits_retain(0x8);
-    let _dialog = manager.create_dialog_client(skarn_end.as_fd(), "x11:4600003".into(), flags, &portal.qh, "c".into());
-    drop(skarn_end);
-    portal.sync(&mut harness);
+    let (_dialog, chooser_end) = dialog_client(&mut harness, &mut portal, &manager, "", DialogFlags::Modal, "c");
     assert_eq!(portal.take(), [r#"c.parent(0, "")"#]);
 
-    // The chooser's end is a connection of its own: a dialog client, which does not see the
-    // manager although a regular client would.
+    // The chooser's end is a connection of its own: a dialog client, which sees neither the
+    // manager nor the capture source managers, and the rest as any client does.
     let mut chooser = Peer::new(chooser_end);
-    assert!(!chooser.sees_manager(&mut harness));
+    for interface in [MANAGER, OUTPUT_SOURCES, TOPLEVEL_SOURCES] {
+        assert!(!chooser.sees(&mut harness, interface), "{interface}");
+    }
+    assert!(chooser.sees(&mut harness, "xdg_wm_base"));
     let handle = harness.display.handle().backend_handle();
     let mut clients = Vec::new();
     handle.with_all_clients(|client| clients.push(client));
@@ -2070,6 +2264,153 @@ fn a_dialog_client_is_accepted_without_a_parent() {
         })
         .collect();
     assert_eq!(dialogs, [(1, None)], "the first dialog client, of no known program");
+}
+
+#[test]
+fn a_dialog_client_is_told_the_parent_skarn_found() {
+    let mut harness = Harness::new(false);
+    let mut app = harness.app();
+    let (_editor, editor) = harness.app_window(&mut app, "org.example.Editor", "wayland:editor");
+    // An application id too long for the event is clipped, as the toplevel list clips it.
+    let long_app_id = "x".repeat(2000);
+    let (_long, long) = harness.app_window(&mut app, &long_app_id, "x11:4600003");
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let unknown_flag = DialogFlags::from_bits_retain(0x8);
+    let requests = [
+        ("wayland:editor", DialogFlags::Modal, "modal"),
+        // An unknown flag is ignored: without `modal` the dialog is modeless.
+        ("wayland:editor", unknown_flag, "modeless"),
+        ("x11:4600003", DialogFlags::Modal | unknown_flag, "long"),
+        // A window that closed since, or never existed, is no parent; nor is none at all.
+        ("wayland:unknown", DialogFlags::Modal, "unknown"),
+        ("", DialogFlags::Modal, "none"),
+    ];
+    let mut dialogs = Vec::new();
+    for (parent_window, flags, label) in requests {
+        dialogs.push(dialog_client(
+            &mut harness,
+            &mut portal,
+            &manager,
+            parent_window,
+            flags,
+            label,
+        ));
+    }
+    assert_eq!(
+        portal.take(),
+        [
+            r#"modal.parent(1, "org.example.Editor")"#.to_string(),
+            r#"modeless.parent(1, "org.example.Editor")"#.to_string(),
+            format!("long.parent(1, {:?})", "x".repeat(MAX_TEXT)),
+            r#"unknown.parent(0, "")"#.to_string(),
+            r#"none.parent(0, "")"#.to_string(),
+        ]
+    );
+    // What the toplevels of each client become children of, by the ids given in order.
+    let state = &harness.state.portal;
+    assert_eq!(state.dialog_parent(1), Some((editor.clone(), true)));
+    assert_eq!(state.dialog_parent(2), Some((editor, false)));
+    assert_eq!(state.dialog_parent(3), Some((long, true)));
+    assert_eq!(state.dialog_parent(4), None);
+    assert_eq!(state.dialog_parent(5), None);
+    assert_eq!(state.dialog_parent(6), None, "no such dialog client");
+}
+
+#[test]
+fn parent_closed_goes_out_once_when_the_parent_closes() {
+    let mut harness = Harness::new(false);
+    let mut app = harness.app();
+    let (editor_toplevel, editor) = harness.app_window(&mut app, "org.example.Editor", "wayland:editor");
+    let (_viewer_toplevel, viewer) = harness.app_window(&mut app, "org.example.Viewer", "wayland:viewer");
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let mut dialogs = Vec::new();
+    for (parent_window, label) in [
+        ("wayland:editor", "open"),
+        ("wayland:editor", "save"),
+        ("wayland:viewer", "view"),
+        ("", "none"),
+    ] {
+        dialogs.push(dialog_client(
+            &mut harness,
+            &mut portal,
+            &manager,
+            parent_window,
+            DialogFlags::Modal,
+            label,
+        ));
+    }
+    portal.take();
+
+    // The editor closes: both of its dialogs are told, once each, and have no parent any more.
+    editor_toplevel.destroy();
+    app.sync(&mut harness);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["open.parent_closed", "save.parent_closed"]);
+    assert_eq!(harness.state.parents_closed, [1, 2]);
+    assert_eq!(harness.state.portal.dialog_parent(1), None);
+    assert_eq!(harness.state.portal.dialog_parent(2), None);
+    // Nothing tells them a second time.
+    assert_eq!(
+        harness.state.portal.dialog_parent_closed(&editor),
+        Vec::<DialogId>::new()
+    );
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), Vec::<String>::new());
+    // The viewer's dialog is still its child; the one without a parent heard nothing.
+    assert_eq!(harness.state.portal.dialog_parent(3), Some((viewer, true)));
+}
+
+#[test]
+fn destroying_the_dialog_object_ends_the_link_but_not_the_client() {
+    let mut harness = Harness::new(false);
+    let mut app = harness.app();
+    let (editor_toplevel, _editor) = harness.app_window(&mut app, "org.example.Editor", "wayland:editor");
+    let mut portal = harness.portal();
+    let (manager, _) = portal.bind_manager(&mut harness, "m");
+    let (open, chooser_end) = dialog_client(
+        &mut harness,
+        &mut portal,
+        &manager,
+        "wayland:editor",
+        DialogFlags::Modal,
+        "open",
+    );
+    let (save, _) = dialog_client(
+        &mut harness,
+        &mut portal,
+        &manager,
+        "wayland:editor",
+        DialogFlags::Modal,
+        "save",
+    );
+    let mut chooser = Peer::new(chooser_end);
+    chooser.sync(&mut harness);
+    portal.take();
+
+    open.destroy();
+    portal.sync(&mut harness);
+    assert_eq!(
+        harness.state.dialogs_gone,
+        [1],
+        "the client's windows become ordinary windows"
+    );
+    assert_eq!(harness.state.portal.dialog_parent(1), None);
+    // The dialog process is still connected, until it exits.
+    chooser.sync(&mut harness);
+
+    // When the editor closes, only the dialog still linked to it is told.
+    editor_toplevel.destroy();
+    app.sync(&mut harness);
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), ["save.parent_closed"]);
+    assert_eq!(harness.state.parents_closed, [2]);
+    // A link whose parent closed ends like any other.
+    save.destroy();
+    portal.sync(&mut harness);
+    assert_eq!(harness.state.dialogs_gone, [1, 2]);
+    chooser.sync(&mut harness);
 }
 
 #[test]
