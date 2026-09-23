@@ -5,11 +5,11 @@
 //! modifiers, with the header, damage and transform metadata; a resized source renegotiates;
 //! failed dma-bufs fall back to memfds; the source's end, StopCasts and the daemon's end take
 //! the cast down. A consumer that comes after another gets a frame of an idle source at once,
-//! one that pauses gets what changed meanwhile when it resumes, and one slower than the frame
-//! interval still gets the last image of a burst of changes. In the Metadata cursor mode a
-//! consumer that asks for the pointer gets it beside the frames, and alone when only the
-//! pointer moved. Then `debug stream` as a user runs it, on an output, a window and the
-//! workspace, with the pointer beside the frames too.
+//! one that pauses gets what changed meanwhile when it resumes (the source as it is when nothing
+//! changed), and one slower than the frame interval still gets the last image of a burst of
+//! changes. In the Metadata cursor mode a consumer that asks for the pointer gets it beside the
+//! frames, and alone when only the pointer moved. Then `debug stream` as a user runs it, on an
+//! output, a window and the workspace, with the pointer beside the frames too.
 //!
 //! Nothing reaches the desktop's compositor, PipeWire or GPU: the fake serves one end of a
 //! socket pair, the daemon's socket lives in a temporary directory, and dma-bufs are the
@@ -77,12 +77,12 @@ struct Run {
     events: MediaEvents,
     thread: Option<JoinHandle<Result<(), Ended>>>,
     pipewire: PrivatePipeWire,
-    /// The cycles the casts ran again for a frame their consumer was not seen to take.
+    /// The cycles the casts ran again for a buffer that waited in their stream.
     retries: Arc<AtomicU32>,
 }
 
-/// Counts the cycles the casts of the media thread run again for a frame their consumer was not
-/// seen to take, which they trace with a `retry` field.
+/// Counts the cycles the casts of the media thread run again for a buffer that waits in their
+/// stream, which they trace with a `retry` field.
 struct Retries(Arc<AtomicU32>);
 
 impl<S: tracing::Subscriber> Layer<S> for Retries {
@@ -151,8 +151,7 @@ impl Run {
         }
     }
 
-    /// How many cycles the casts ran again so far for a frame their consumer was not seen to
-    /// take.
+    /// How many cycles the casts ran again so far for a buffer that waited in their stream.
     fn retries(&self) -> u32 {
         self.retries.load(Ordering::Relaxed)
     }
@@ -966,6 +965,38 @@ fn what_changed_while_paused_arrives_on_resume() {
     assert_eq!(frame.pixels, image(&run.skarn, "DP-1"));
 }
 
+/// A consumer that runs the stream again while the source stayed idle gets a frame at once,
+/// whole, and with the pointer's image in the Metadata cursor mode: the stream cannot tell it
+/// from a new consumer that PipeWire linked to the format and buffers the last one had, which
+/// happens when it comes before the node was paused, and which has neither. The capture starts
+/// a new session, whose first frame Skarn draws at once.
+#[test]
+fn a_consumer_that_runs_the_stream_again_gets_a_frame_at_once() {
+    let Some(run) = Run::start(cursor_setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Metadata)
+        .unwrap();
+    let consumer = pointer_consumer(&run.pipewire, infos[0].node_id);
+    assert_eq!(consumer.frame().pixels, pattern((64, 32)));
+    run.skarn.with(|skarn, _| skarn.point("DP-1", Some((10, 5))));
+    assert!(pointer_alone(&consumer, 0).bitmap.is_some());
+    consumer.set_active(false);
+    consumer.state("Paused");
+    // Time for the portal's stream to pause too.
+    std::thread::sleep(Duration::from_millis(300));
+
+    consumer.set_active(true);
+    let frame = consumer.frame();
+    assert_eq!((frame.seq, &frame.damage[..]), (1, &[(0, 0, 64, 32)][..]));
+    assert_eq!(frame.pixels, pattern((64, 32)));
+    let pointer = frame.pointer.unwrap();
+    assert_eq!(pointer.position, (10, 5));
+    assert!(pointer.bitmap.is_some(), "the image again");
+    assert_eq!(run.skarn.count("create_session DP-1"), 2, "a new session");
+}
+
 /// A consumer that takes longer over a frame than the stream's frame interval (OBS waiting for
 /// its graphics lock, a browser importing a large frame) gets the last image of a burst of
 /// changes, however many frames it skipped, and the frames of later changes too. A frame
@@ -1005,12 +1036,11 @@ fn a_slow_consumer_gets_the_last_image_of_a_burst() {
 }
 
 /// A consumer that keeps each frame until the next one comes, as a GStreamer sink showing the
-/// last frame does, gives nothing back while the source is idle, so the cast cannot tell whether
-/// it took the last frame. It runs another cycle for it a few frame intervals after it, then
-/// ever more rarely, rather than every frame interval for as long as the source stays idle; and
-/// a change of the source still reaches the consumer at once.
+/// last frame does, gives nothing back while the source is idle. The stream tells that it
+/// handed the frame over, so the cast runs no cycle for it, however long the source stays idle;
+/// and a change of the source still reaches the consumer at once.
 #[test]
-fn an_idle_source_runs_few_cycles_for_a_consumer_that_keeps_its_frame() {
+fn an_idle_source_runs_no_cycles_for_a_consumer_that_keeps_its_frame() {
     let Some(run) = Run::start(setup()) else {
         return;
     };
@@ -1023,10 +1053,7 @@ fn an_idle_source_runs_few_cycles_for_a_consumer_that_keeps_its_frame() {
     let before = run.retries();
     std::thread::sleep(Duration::from_secs(2));
     let retries = run.retries() - before;
-    assert!(
-        (1..=12).contains(&retries),
-        "{retries} cycles in two seconds of an idle source"
-    );
+    assert_eq!(retries, 0, "cycles in two seconds of an idle source");
 
     run.skarn.with(|skarn, _| skarn.paint("DP-1", [8, 4, 4, 4], 0x00ff00));
     let frame = consumer.frame();

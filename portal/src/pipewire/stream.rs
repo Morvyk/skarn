@@ -39,13 +39,16 @@
 //! were read. Older daemons ignore the property and have the lag.
 //!
 //! A reliable stream hands a queued buffer over only in a cycle that finds the consumer done
-//! with the one before, though, and gives nothing back while a buffer waits. A frame queued
+//! with the one before, though, and gives nothing back while a buffer waits: its dequeue then
+//! fails with `EAGAIN` ([`Stream::waiting`]) rather than `EPIPE`, no buffer free. A frame queued
 //! while a slow consumer still reads the previous one (OBS waiting for its graphics lock, a
 //! browser importing a large frame, any consumer slower than the frame interval) stays with the
 //! stream, and so would every later frame, since the capture gets no buffer to write them into:
-//! the cast [runs another cycle](Stream::retrigger) every frame interval until a buffer comes
-//! back, which shows that the consumer took what was queued, and less often after the first few,
-//! since a consumer may keep the last frame until the next one comes.
+//! the cast [runs another cycle](Stream::retrigger) every frame interval while one waits, and
+//! less often after the first few. It runs none while nothing waits, however long the consumer
+//! keeps the last buffer: on a busy machine, a cycle with nothing to hand over run right before
+//! the cycle of a buffer queued a moment later now and then left that buffer with the stream,
+//! and no later cycle handed it over.
 //!
 //! PipeWire's callbacks run inside its loop iteration and get only this stream's [`Shared`]
 //! state (03 §5.4): they record what happened as [`Change`]s, which the cast takes and acts on
@@ -169,6 +172,9 @@ struct Shared {
     node: Option<Node>,
     /// The buffers the stream holds: dequeued, and neither queued nor removed since.
     dequeued: HashSet<BufferId>,
+    /// The last dequeue found a buffer queued that PipeWire has not handed over yet
+    /// ([`Stream::waiting`]).
+    waiting: bool,
     /// The layout of every data of every buffer, restored before a buffer is queued.
     layouts: HashMap<BufferId, Vec<Layout>>,
 }
@@ -234,6 +240,7 @@ impl Stream {
             streaming: false,
             node: None,
             dequeued: HashSet::new(),
+            waiting: false,
             layouts: HashMap::new(),
         }));
         let listener = stream
@@ -296,9 +303,22 @@ impl Stream {
             return None;
         }
         // SAFETY: the stream is alive; what comes back is null or one of its buffers.
-        let buffer = NonNull::new(unsafe { self.stream.dequeue_raw_buffer() }).map(BufferId)?;
-        self.shared.borrow_mut().dequeued.insert(buffer);
+        let raw = unsafe { self.stream.dequeue_raw_buffer() };
+        // A reliable stream hands nothing out, with EAGAIN, while a buffer queued before is
+        // still its own; otherwise no buffer is free (EPIPE).
+        let waiting = raw.is_null() && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
+        let mut shared = self.shared.borrow_mut();
+        shared.waiting = waiting;
+        let buffer = NonNull::new(raw).map(BufferId)?;
+        shared.dequeued.insert(buffer);
         Some(buffer)
+    }
+
+    /// Whether the last [dequeue](Stream::dequeue) found a buffer queued that the stream has not
+    /// handed to the consumer yet: it waits for a cycle that finds the consumer done with the
+    /// one before.
+    pub fn waiting(&self) -> bool {
+        self.shared.borrow().waiting
     }
 
     /// Whether the buffers carry the pointer: the stream asked for it, and the consumer took it.

@@ -18,16 +18,17 @@
 //! holds; a frame goes to the consumer with its metadata (the presentation time, the damage, the
 //! transform), and when the consumer gives the buffer back, the capture may write into it again.
 //! A frame queued while the consumer was still reading the one before waits in the stream for
-//! another graph cycle, which the cast runs every frame interval until a buffer comes back, and
-//! ever more rarely after the first few: a consumer may keep the last frame until the next one
-//! comes, and an idle source would otherwise cost a cycle every frame interval for nothing.
+//! another graph cycle, which the cast runs every frame interval for as long as the stream says
+//! that a buffer waits, and ever more rarely after the first few; none while nothing waits.
 //! While no consumer runs the stream (none linked yet, or it paused), what comes back and the
 //! frames the capture finishes are kept, so the capture soon has nothing to write into and
 //! stops. Once a consumer runs the stream again, the newest frame kept goes to it at once: Skarn
 //! would not draw another before the source changes. The damage of frames the consumer never got
 //! goes with the next one it gets. New buffers (a consumer that came after another one, or chose
 //! a format again) get no frame of an idle source either, save the first of a session: the cast
-//! then restarts the capture.
+//! then restarts the capture. So it does when a consumer runs the stream again and no frame was
+//! kept: that consumer may be a new one, which PipeWire linked to the format and buffers the last
+//! one had, without new ones, because it came before the node was paused; it has no frame.
 //!
 //! In the Metadata cursor mode the frames come without the pointer, and the cast follows it
 //! through a cursor session instead (`cursor.rs`): every buffer it queues says where the pointer
@@ -112,8 +113,8 @@ pub const WORKSPACE_MAPPING_ID: &str = "skarn-workspace";
 /// for the next dispatch.
 const ROUNDS: usize = 8;
 
-/// How many cycles the stream runs a frame interval apart for a frame the consumer has not been
-/// seen to take, before it waits twice as long before each next one ([`retry_wait`]).
+/// How many cycles the stream runs a frame interval apart for a buffer that waits in it, before
+/// it waits twice as long before each next one ([`retry_wait`]).
 const RETRIES_AT_RATE: u32 = 4;
 
 /// The longest wait between two of those cycles.
@@ -146,15 +147,14 @@ pub fn offered_fps(refresh_fps: u32, cap: Option<u32>) -> u32 {
     cap.map_or(refresh_fps, |cap| refresh_fps.min(cap)).clamp(1, MAX_FPS)
 }
 
-/// How long after the last cycle the stream runs another for a frame the consumer has not been
-/// seen to take, `retries` cycles after the frame: the frame `interval` for the first
+/// How long after the last cycle the stream runs another for a buffer that waits in it,
+/// `retries` cycles after the buffer was queued: the frame `interval` for the first
 /// [`RETRIES_AT_RATE`], then twice as long each time, up to [`MAX_RETRY_WAIT`] (or the interval,
 /// should that be longer).
 ///
 /// A consumer that is slow for a moment gets the frame a frame interval after it is done, or,
-/// once it took longer than a few, as long after as it took; one that keeps the last frame until
-/// the next one comes (a GStreamer sink showing it) gives nothing back while the source is idle,
-/// and costs a cycle a second rather than one every frame interval. A frame of a change to the
+/// once it took longer than a few, as long after as it took, and one that keeps a frame for long
+/// costs a cycle a second rather than one every frame interval. A frame of a change to the
 /// source runs its own cycle, whatever the wait.
 fn retry_wait(interval: Duration, retries: u32) -> Duration {
     let doublings = retries.saturating_add(1).saturating_sub(RETRIES_AT_RATE).min(16);
@@ -272,13 +272,12 @@ struct Cast {
     buffers: HashMap<BufferId, PwBuffer>,
     /// A consumer runs the stream.
     streaming: bool,
-    /// A frame went to the stream, and no buffer came back since: the consumer may not have
-    /// taken it yet, and the stream may be waiting for another cycle to hand it over (see
-    /// [`Cast::drain_stream`]).
+    /// A buffer queued waits in the stream for a cycle that hands it to the consumer: the stream
+    /// said so when the cast last looked ([`Stream::waiting`]), or one was queued since.
     undelivered: bool,
     /// When the stream last ran a cycle.
     cycled_at: Option<Instant>,
-    /// The cycles it ran again since the last frame went, for that one ([`retry_wait`]).
+    /// The cycles it ran again since the last buffer was queued, for that one ([`retry_wait`]).
     retries: u32,
     /// The time between two frames at the rate the consumer chose.
     frame_interval: Duration,
@@ -363,9 +362,9 @@ impl Cast {
         self.stream.as_ref().is_some_and(|stream| stream.node().is_none())
     }
 
-    /// When the stream is to run another cycle for a frame the consumer has not been seen to
-    /// take, while a consumer runs the stream: a frame interval after the last one at first,
-    /// then later and later ([`retry_wait`]).
+    /// When the stream is to run another cycle for a buffer that waits in it, while a consumer
+    /// runs the stream: a frame interval after the last one at first, then later and later
+    /// ([`retry_wait`]).
     fn retry_at(&self) -> Option<Instant> {
         let cycled_at = self.cycled_at.filter(|_| self.streaming && self.undelivered)?;
         Some(cycled_at + retry_wait(self.frame_interval, self.retries))
@@ -376,13 +375,29 @@ impl Cast {
         self.retry_at().is_some_and(|at| at <= now)
     }
 
+    /// Runs another cycle for a buffer that waits in the stream, once that is due
+    /// ([`Cast::retry_at`]): a buffer queued while the consumer was still reading the one before
+    /// waits for a cycle that finds it done, and nothing else would run one (see `stream.rs`).
+    ///
+    /// Called last in a round of [`Casts::service`], after what the round queued: a buffer
+    /// queued ran its own cycle, which makes the retry wait again, rather than follow a retry
+    /// cycle at once.
+    fn retry(&mut self, now: Instant) {
+        let Some(stream) = self.stream.as_ref().filter(|_| self.retry_due(now)) else {
+            return;
+        };
+        tracing::trace!(
+            cast = self.id,
+            retry = self.retries,
+            "a queued buffer waits for the consumer: running another cycle"
+        );
+        self.cycled_at = Some(now);
+        self.retries = self.retries.saturating_add(1);
+        stream.retrigger();
+    }
+
     /// Takes what happened to the stream and the buffers the consumer gave back. Returns
     /// whether anything did.
-    ///
-    /// A reliable stream gives a buffer back only once the consumer took everything queued
-    /// before. Until one comes back after a frame was queued, the stream runs another cycle
-    /// now and then ([`Cast::retry_at`]): a frame queued while the consumer was still reading
-    /// the one before waits for one, and nothing else would run it (see `stream.rs`).
     fn drain_stream(&mut self, cx: &mut CastCx) -> Result<bool, Ending> {
         let Some(stream) = &self.stream else {
             return Ok(false);
@@ -400,18 +415,11 @@ impl Cast {
         let dequeued: Vec<BufferId> = (0..self.buffers.len()).filter_map(|_| stream.dequeue()).collect();
         busy |= !dequeued.is_empty();
         if !dequeued.is_empty() {
-            self.undelivered = false;
             self.pointer_starved = false;
-        } else if self.retry_due(cx.now) {
-            tracing::trace!(
-                cast = self.id,
-                retry = self.retries,
-                "the queued frame was not taken yet: running another cycle"
-            );
-            self.cycled_at = Some(cx.now);
-            self.retries = self.retries.saturating_add(1);
-            stream.retrigger();
         }
+        // Whether a buffer queued waits for another cycle, as the stream tells. A consumer that
+        // keeps the last buffer gives nothing back, but costs no cycle once it was handed over.
+        self.undelivered = stream.waiting();
         for buffer in dequeued {
             let Some(entry) = self.buffers.get_mut(&buffer) else {
                 tracing::warn!(cast = self.id, "PipeWire handed back a buffer it never added");
@@ -429,11 +437,19 @@ impl Cast {
     fn change(&mut self, change: Change, cx: &mut CastCx) -> Result<(), Ending> {
         match change {
             Change::State(State::Streaming) => {
+                let resumed = !self.streaming;
                 self.streaming = true;
                 self.pointer_starved = false;
+                // The consumer that runs the stream now may be a new one, which PipeWire linked
+                // to the format and buffers the last one had, without a word, when it came
+                // before the node was paused: it knows nothing of the pointer, and has no frame.
+                if let Some(cursor) = self.cursor.as_mut().filter(|_| resumed) {
+                    cursor.pointer.tell_again();
+                }
                 // The newest frame kept meanwhile goes to the consumer at once, with the damage
                 // of everything it missed: Skarn holds the next one until the source changes
-                // again. The capture gets the other buffers back.
+                // again.
+                let mut sent = false;
                 if let Some(parked) = self.parked.take() {
                     let kept = self
                         .buffers
@@ -441,9 +457,21 @@ impl Cast {
                         .is_some_and(|buffer| buffer.place == Place::Parked);
                     // One the stream does not take goes to the capture with the others.
                     if kept {
-                        self.queue(parked.buffer, parked.size, parked.meta, cx.now);
+                        sent = self.queue(parked.buffer, parked.size, parked.meta, cx.now);
                     }
                 }
+                // None was kept: the source stayed idle, and Skarn would draw no frame before it
+                // changes. A new session of the capture draws one at once, and whole, which a
+                // new consumer needs and one that only paused takes as the source is now.
+                if resumed && !sent && std::mem::take(&mut self.captured) {
+                    tracing::debug!(cast = self.id, "the stream runs again: restarting the capture");
+                    self.missed = Damage::Full;
+                    // The pointer waits for that frame, which tells the consumer everything.
+                    self.queued_at = None;
+                    self.framed_at = None;
+                    cx.capture.restart(self.capture, cx.now);
+                }
+                // The capture gets the other buffers back.
                 let parked: Vec<BufferId> = self
                     .buffers
                     .iter()
@@ -704,8 +732,8 @@ impl Cast {
     ///
     /// Whether the consumer took the last buffer cannot be told: a reliable stream gives it back
     /// only once the consumer took the next. One queued behind it waits in the stream, whose
-    /// cycles the cast runs until a buffer comes back, and the capture's free buffers bound how
-    /// many can wait.
+    /// cycles the cast runs while it waits, and the capture's free buffers bound how many can
+    /// wait.
     fn pointer_due(&self) -> Option<Instant> {
         self.cursor.as_ref().filter(|cursor| cursor.pointer.changed())?;
         self.stream.as_ref().filter(|stream| stream.carries_pointer())?;
@@ -985,6 +1013,7 @@ impl Casts {
             }
             for cast in self.casts.values_mut() {
                 busy |= cast.send_pointer(cx);
+                cast.retry(cx.now);
             }
             if !busy {
                 break;
@@ -1364,17 +1393,17 @@ mod tests {
         assert_eq!(parse_max_fps(Some("thirty")), None);
     }
 
-    /// A frame the consumer was not seen to take gets a few more cycles a frame interval apart,
-    /// then ever fewer, a second apart at the most.
+    /// A buffer that waits in the stream gets a few more cycles a frame interval apart, then
+    /// ever fewer, a second apart at the most.
     #[test]
-    fn cycles_for_an_untaken_frame_thin_out() {
+    fn cycles_for_a_waiting_buffer_thin_out() {
         let interval = pacing::interval(60);
         let waits: Vec<Duration> = (0..12).map(|retries| retry_wait(interval, retries)).collect();
         assert_eq!(waits[..RETRIES_AT_RATE as usize], [interval; RETRIES_AT_RATE as usize]);
         assert_eq!(waits[4..9], [2, 4, 8, 16, 32].map(|factor| interval * factor));
         assert_eq!(waits[9..], [MAX_RETRY_WAIT; 3]);
         assert_eq!(retry_wait(interval, u32::MAX), MAX_RETRY_WAIT);
-        // Over the two seconds after an idle source's frame: 9 cycles rather than 120.
+        // Over the two seconds a consumer keeps the frame before: 9 cycles rather than 120.
         let mut at = Duration::ZERO;
         let cycles = (0..)
             .take_while(|&retries| {

@@ -17,6 +17,15 @@
 //! Every grab asked for gets a serial. Skarn's answer is applied only to the grab it answers:
 //! one released or replaced in the meantime has nobody left to answer.
 //!
+//! The registry also knows which shortcuts are held down: activated, not deactivated since.
+//! Skarn sends no `deactivated` for a grab the portal releases while its trigger is held (the
+//! portal knows), so the portal tells the sessions itself: a grab released or replaced while
+//! down (its trigger changed or was cleared, the last session bound another list), or a session
+//! that stops binding a shortcut held down, leaves a [`Deactivation`] for each session that heard
+//! `Activated`, which the owner takes ([`Registry::take_deactivations`]) and emits once it let go
+//! of the lock. A session that closes hears nothing more, and whether a shortcut is down goes
+//! with the last session holding it.
+//!
 //! The registry is plain data, locked by its owner for short synchronous work; the commands its
 //! answers call for are sent by the owner while it holds the lock, so that they reach the media
 //! thread in the order the registry changed.
@@ -68,6 +77,16 @@ struct Holders {
     /// The sessions that bound it, in the order they did.
     sessions: Vec<SessionKey>,
     grab: Option<Grab>,
+    /// The sessions heard `Activated`, and no `Deactivated` since: the trigger is held down.
+    down: bool,
+}
+
+/// A session to tell that a shortcut it heard activated is no longer (`Deactivated`): the grab
+/// went while its trigger was held down, or the session no longer binds the shortcut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Deactivation {
+    pub session: SessionKey,
+    pub id: Arc<str>,
 }
 
 /// One session of the interface.
@@ -92,6 +111,9 @@ pub struct Registry {
     sessions: HashMap<SessionKey, SessionShortcuts>,
     registrations: HashMap<ShortcutKey, Holders>,
     last_serial: u64,
+    /// The sessions to tell that a shortcut held down is no longer, since the owner last took
+    /// them.
+    deactivations: Vec<Deactivation>,
 }
 
 /// The keys in a stable order: by application, then shortcut.
@@ -99,6 +121,18 @@ fn sorted<'a>(keys: impl Iterator<Item = &'a ShortcutKey>) -> Vec<ShortcutKey> {
     let mut keys: Vec<ShortcutKey> = keys.cloned().collect();
     keys.sort_by(|a, b| (&a.app_id, &a.shortcut_id).cmp(&(&b.app_id, &b.shortcut_id)));
     keys
+}
+
+/// The grab of `key` went while its trigger was held down: every session of `holders` is to
+/// hear that the shortcut is no longer.
+fn release_down(holders: &mut Holders, key: &ShortcutKey, deactivations: &mut Vec<Deactivation>) {
+    if !std::mem::take(&mut holders.down) {
+        return;
+    }
+    deactivations.extend(holders.sessions.iter().map(|session| Deactivation {
+        session: session.clone(),
+        id: key.shortcut_id.clone(),
+    }));
 }
 
 impl Registry {
@@ -149,7 +183,8 @@ impl Registry {
     }
 
     /// Binds `shortcuts` to `session`, in place of what it bound before. Returns the grabs to
-    /// release: those of shortcuts it no longer binds and no other session holds.
+    /// release: those of shortcuts it no longer binds and no other session holds. The session
+    /// is to hear that those of them held down are no longer.
     pub fn bind(&mut self, session: &str, shortcuts: Vec<Bound>) -> Vec<ShortcutKey> {
         let Some((session, entry)) = self.sessions.get_key_value(session) else {
             return Vec::new();
@@ -167,7 +202,7 @@ impl Registry {
             .keys(&session)
             .into_iter()
             .filter(|key| !keys.contains(key))
-            .filter_map(|key| self.leave(&session, key))
+            .filter_map(|key| self.leave(&session, key, true))
             .collect();
         for key in keys {
             let holders = self.registrations.entry(key).or_default();
@@ -182,22 +217,31 @@ impl Registry {
     }
 
     /// Forgets `session`. Returns the grabs to release: those of shortcuts no other session
-    /// holds.
+    /// holds. The session, gone, hears nothing of those held down.
     pub fn close(&mut self, session: &str) -> Vec<ShortcutKey> {
         let released = self
             .keys(session)
             .into_iter()
-            .filter_map(|key| self.leave(session, key))
+            .filter_map(|key| self.leave(session, key, false))
             .collect();
         self.sessions.remove(session);
         released
     }
 
-    /// Takes `session` out of the holders of `key`; a shortcut it held alone goes. Returns the
-    /// key when Skarn holds its grab, or may still grant it: the grab to release.
-    fn leave(&mut self, session: &str, key: ShortcutKey) -> Option<ShortcutKey> {
+    /// Takes `session` out of the holders of `key`; a shortcut it held alone goes, and whether
+    /// it was down with it. A session that stays on (`tell`) is to hear that the shortcut is no
+    /// longer if it is held down: its release will not reach it. Returns the key when Skarn holds
+    /// its grab, or may still grant it: the grab to release.
+    fn leave(&mut self, session: &str, key: ShortcutKey, tell: bool) -> Option<ShortcutKey> {
         let holders = self.registrations.get_mut(&key)?;
-        holders.sessions.retain(|known| &**known != session);
+        let index = holders.sessions.iter().position(|known| &**known == session)?;
+        let session = holders.sessions.remove(index);
+        if tell && holders.down {
+            self.deactivations.push(Deactivation {
+                session,
+                id: key.shortcut_id.clone(),
+            });
+        }
         if !holders.sessions.is_empty() {
             return None;
         }
@@ -208,7 +252,8 @@ impl Registry {
     /// Compares every bound shortcut's grab with the trigger `wanted` gives it (`None`: no grab)
     /// and plans what to ask of Skarn (C6): a grab whose trigger changed or was cleared is
     /// released, and a wanted trigger without a grab registered. The new grabs are recorded as
-    /// pending. A grab with the wanted trigger is kept, whatever its state.
+    /// pending. A grab with the wanted trigger is kept, whatever its state. The sessions of one
+    /// that goes while held down are to hear that it is no longer.
     pub fn plan(&mut self, wanted: impl Fn(&ShortcutKey) -> Option<String>) -> Plan {
         let mut plan = Plan::default();
         for key in sorted(self.registrations.keys()) {
@@ -224,6 +269,8 @@ impl Registry {
                     plan.unregister.push(key.clone());
                 }
                 holders.grab = None;
+                // Skarn tells nothing of a grab released while its trigger is held.
+                release_down(holders, &key, &mut self.deactivations);
             }
             if let Some(trigger) = wanted {
                 self.last_serial += 1;
@@ -266,12 +313,17 @@ impl Registry {
     /// grab pending belongs to the grab it replaced, whose events may still have been on their
     /// way, and is ignored.
     pub fn rejected(&mut self, key: &ShortcutKey, reason: RejectReason) -> Option<String> {
-        let grab = self.registrations.get_mut(key)?.grab.as_mut()?;
+        let holders = self.registrations.get_mut(key)?;
+        let grab = holders.grab.as_mut()?;
         if !matches!(grab.state, GrabState::Active { .. }) {
             return None;
         }
         grab.state = GrabState::Rejected(reason);
-        Some(grab.trigger.clone())
+        let trigger = grab.trigger.clone();
+        // Skarn deactivates a trigger held down before it takes the grab back; should it not
+        // have, the sessions still hear of it.
+        release_down(holders, key, &mut self.deactivations);
+        Some(trigger)
     }
 
     /// The grab of `key`, if one was asked for.
@@ -299,6 +351,23 @@ impl Registry {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Skarn activated (`down`) or deactivated `key`: records whether it is held down, and
+    /// returns the sessions to tell ([`Registry::targets`]). A deactivation finds nobody when
+    /// the shortcut is not down: its sessions heard of it when its grab went.
+    pub fn activation(&mut self, key: &ShortcutKey, down: bool) -> Vec<SessionKey> {
+        let sessions = self.targets(key);
+        let Some(holders) = self.registrations.get_mut(key).filter(|_| !sessions.is_empty()) else {
+            return sessions;
+        };
+        let was_down = std::mem::replace(&mut holders.down, down);
+        if down || was_down { sessions } else { Vec::new() }
+    }
+
+    /// The sessions to tell that a shortcut held down is no longer, since the last call.
+    pub fn take_deactivations(&mut self) -> Vec<Deactivation> {
+        std::mem::take(&mut self.deactivations)
     }
 
     /// The shortcuts of `session` as it lists them, if BindShortcuts ran.
@@ -569,5 +638,46 @@ mod tests {
         assert!(registry.listings().contains_key(&s2));
         assert_eq!(registry.listings_of(&key(APP, "b")).len(), 1);
         assert_eq!(registry.bound(&s1).unwrap().len(), 2);
+    }
+
+    /// A grab that goes while its trigger is held down leaves a deactivation for each session
+    /// that heard the press, and Skarn's release then reaches nobody; a session that binds a list
+    /// without a shortcut held down gets one of its own, a session that closes none.
+    #[test]
+    fn a_grab_that_goes_while_held_down_is_deactivated() {
+        let mut registry = Registry::default();
+        let (s1, s2) = (session("s1"), session("s2"));
+        registry.open(s1.clone(), APP);
+        registry.open(s2.clone(), APP);
+        registry.bind(&s1, bound(&["a", "b"]));
+        registry.bind(&s2, bound(&["a"]));
+        for (key, trigger, serial) in registry.plan(store(&[("a", "Ctrl+a"), ("b", "Ctrl+b")])).register {
+            registry.answered(&key, serial, registered(&trigger));
+        }
+        let told = |session: &SessionKey, id: &str| Deactivation {
+            session: session.clone(),
+            id: Arc::from(id),
+        };
+
+        assert_eq!(registry.activation(&key(APP, "a"), true), [s1.clone(), s2.clone()]);
+        assert!(registry.take_deactivations().is_empty());
+        registry.plan(store(&[("a", "Ctrl+x"), ("b", "Ctrl+b")]));
+        assert_eq!(registry.take_deactivations(), [told(&s1, "a"), told(&s2, "a")]);
+        assert!(registry.activation(&key(APP, "a"), false).is_empty(), "told already");
+
+        registry.activation(&key(APP, "b"), true);
+        assert_eq!(registry.bind(&s1, bound(&["a"])), [key(APP, "b")]);
+        assert_eq!(registry.take_deactivations(), [told(&s1, "b")]);
+        assert!(registry.activation(&key(APP, "b"), false).is_empty(), "gone");
+
+        // The pending grab of the new trigger counts.
+        assert_eq!(registry.activation(&key(APP, "a"), true).len(), 2);
+        registry.close(&s2);
+        assert!(registry.take_deactivations().is_empty(), "closed, it hears nothing");
+        assert_eq!(registry.activation(&key(APP, "a"), false), std::slice::from_ref(&s1));
+        registry.activation(&key(APP, "a"), true);
+        assert_eq!(registry.close(&s1), [key(APP, "a")]);
+        assert!(registry.take_deactivations().is_empty());
+        assert!(!registry.has_bindings(), "nothing is left of it");
     }
 }

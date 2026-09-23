@@ -37,6 +37,15 @@
 //! its request ([`RequestGuard::run`]): closing the request drops it, closes the picker or
 //! stops the capture, and answers 1.
 //!
+//! Both pickers are system-modal, and Skarn shows the next dialog as soon as one ends: an
+//! application that asked again after every Esc would leave the user nothing but VT switching
+//! and the exit binding. So once the user dismissed an application's screenshot picker, its
+//! Screenshots that would show it are cancelled (1) without asking for a while, longer when the
+//! dismissals go on ([`crate::dismissals`]); a screenshot taken without asking is not held
+//! back, and a choice in the picker forgets the dismissals. The colour picker keeps its own:
+//! a dismissed one holds back the application's PickColor alone, a pixel picked forgets them.
+//! Closing the request is no dismissal.
+//!
 //! [`RequestGuard::run`]: crate::dbus::request::RequestGuard::run
 
 pub mod png;
@@ -44,7 +53,7 @@ pub mod png;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 use zbus::message::Header;
@@ -53,6 +62,7 @@ use zbus::{fdo, interface};
 
 use crate::dbus::PortalCore;
 use crate::dbus::options::{self, Options, Reply, Response, Results};
+use crate::dismissals::{self, Dismissals, Refusal};
 use crate::media::api::{
     self, Capabilities, ColorPick, Image, MediaCommand, MediaGone, MediaHandle, OpId, PersistMode, PickOutcome,
     PickRequest, PickerCancel, PickerTypes, ScreenshotSource, SourceRef, SourceTypes, Undo,
@@ -166,6 +176,11 @@ pub struct Screenshot {
     /// Where screenshots go; `None`: `Screenshots` in the user's pictures directory, looked up
     /// for each ([`png::screenshots_dir`]).
     dir: Option<PathBuf>,
+    /// The applications whose user dismissed their screenshot picker lately, which are not
+    /// asked again for a while.
+    pickers: Dismissals,
+    /// The same for the colour picker.
+    color_pickers: Dismissals,
 }
 
 impl Screenshot {
@@ -175,6 +190,8 @@ impl Screenshot {
             core: Arc::downgrade(core),
             capabilities: *core.capabilities(),
             dir: core.screenshot_dir().map(PathBuf::from),
+            pickers: Dismissals::new(core.dismissal_cooldown()),
+            color_pickers: Dismissals::new(core.dismissal_cooldown()),
         }
     }
 
@@ -186,11 +203,13 @@ impl Screenshot {
     }
 
     /// Takes a screenshot for `app_id` above `parent_window` as `opts` asks, writes it and
-    /// returns its URI, or the response the call fails with.
+    /// returns its URI, or the response the call fails with. The picker is not shown while
+    /// `requester` ([`dismissals::requester`]) is held back after a dismissal.
     async fn take(
         &self,
         media: &MediaHandle,
         app_id: &str,
+        requester: &str,
         parent_window: &str,
         opts: &ScreenshotOpts,
     ) -> Result<String, Response> {
@@ -200,7 +219,12 @@ impl Screenshot {
                 (ScreenshotSource::Screen, false)
             }
             Plan::Ask(types) => {
-                let (source, cursor_visible) = ask(media, app_id, parent_window, types).await?;
+                if held_back(&self.pickers, requester, app_id, "screenshot picker") {
+                    return Err(Response::Cancelled);
+                }
+                let asked = ask(media, app_id, parent_window, types).await;
+                picker_ended(&self.pickers, requester, &asked);
+                let (source, cursor_visible) = asked?;
                 (ScreenshotSource::Source(source), cursor_visible)
             }
         };
@@ -227,6 +251,52 @@ impl Screenshot {
         tracing::info!(app_id, "screenshot saved as {}", path.display());
         Ok(uri)
     }
+
+    /// Lets the user point at a pixel for `app_id` above `parent_window` and returns its
+    /// colour, unless `requester` is held back after a dismissal of its colour picker.
+    async fn pick_pixel_color(
+        &self,
+        media: &MediaHandle,
+        app_id: &str,
+        requester: &str,
+        parent_window: &str,
+    ) -> Result<(f64, f64, f64), Response> {
+        if held_back(&self.color_pickers, requester, app_id, "colour picker") {
+            return Err(Response::Cancelled);
+        }
+        let picked = pick_pixel(media, parent_window).await;
+        picker_ended(&self.color_pickers, requester, &picked);
+        let (output, x, y) = picked?;
+        color_at(media, output, x, y).await
+    }
+}
+
+/// Whether a picker of `requester` is held back: its user dismissed one a moment ago
+/// ([`Dismissals`]). Says so once per dismissal at info level, then at debug level.
+fn held_back(dismissals: &Dismissals, requester: &str, app_id: &str, picker: &str) -> bool {
+    let Some(Refusal { left, first }) = dismissals.refused(requester, Instant::now()) else {
+        return false;
+    };
+    if first {
+        tracing::info!(
+            app_id,
+            "the user dismissed this application's {picker} a moment ago: cancelling without asking for {left:.1?}"
+        );
+    } else {
+        tracing::debug!(app_id, "cancelling without the {picker} for {left:.1?}");
+    }
+    true
+}
+
+/// Remembers how a picker of `requester` ended: dismissed (response 1), it holds the next ones
+/// back for a while; answered, the earlier dismissals are forgotten. The other failures are no
+/// answer of the user's.
+fn picker_ended<T>(dismissals: &Dismissals, requester: &str, outcome: &Result<T, Response>) {
+    match outcome {
+        Ok(_) => dismissals.accepted(requester),
+        Err(Response::Cancelled) => dismissals.dismissed(requester, Instant::now()),
+        Err(_) => {}
+    }
 }
 
 #[interface(name = "org.freedesktop.impl.portal.Screenshot")]
@@ -246,8 +316,9 @@ impl Screenshot {
         let request = core.export_request(&handle, None).await?;
         let opts = ScreenshotOpts::parse(&options);
         tracing::debug!(app_id, "Screenshot: {opts:?}");
+        let requester = dismissals::requester(&app_id, handle.as_str());
         let taken = request
-            .run(self.take(core.media(), &app_id, &parent_window, &opts))
+            .run(self.take(core.media(), &app_id, &requester, &parent_window, &opts))
             .await;
         let reply = match taken {
             Some(Ok(uri)) => {
@@ -278,7 +349,10 @@ impl Screenshot {
         let core = self.core()?;
         core.check_sender(&hdr)?;
         let request = core.export_request(&handle, None).await?;
-        let picked = request.run(pick_color(core.media(), &parent_window)).await;
+        let requester = dismissals::requester(&app_id, handle.as_str());
+        let picked = request
+            .run(self.pick_pixel_color(core.media(), &app_id, &requester, &parent_window))
+            .await;
         let reply = match picked {
             Some(Ok(color)) => {
                 tracing::info!(app_id, "picked the colour {color:?}");
@@ -424,9 +498,10 @@ async fn still(media: &MediaHandle, source: ScreenshotSource, paint_cursors: boo
     }
 }
 
-/// Lets the user point at a pixel with Skarn's colour picker above `parent_window`, and returns
-/// its colour, red, green and blue from 0 to 1.
-async fn pick_color(media: &MediaHandle, parent_window: &str) -> Result<(f64, f64, f64), Response> {
+/// Lets the user point at a pixel with Skarn's colour picker above `parent_window`: the output
+/// and the pixel of its captures. Fails with [`Response::Cancelled`] only when the user
+/// dismissed the picker.
+async fn pick_pixel(media: &MediaHandle, parent_window: &str) -> Result<(String, i32, i32), Response> {
     let id: OpId = NEXT_COLOR_PICKER.fetch_add(1, Ordering::Relaxed);
     let (reply, answer) = oneshot::channel();
     let command = MediaCommand::PickColor {
@@ -438,21 +513,26 @@ async fn pick_color(media: &MediaHandle, parent_window: &str) -> Result<(f64, f6
     let undo = Undo::new(media, MediaCommand::CancelPickColor { id });
     let outcome = answer.await;
     undo.disarm();
-    let (output, x, y) = match outcome {
-        Ok(ColorPick::Picked { output, x, y }) => (output, x, y),
+    match outcome {
+        Ok(ColorPick::Picked { output, x, y }) => Ok((output, x, y)),
         Ok(ColorPick::Cancelled) => {
             tracing::info!("the user cancelled the colour picker");
-            return Err(Response::Cancelled);
+            Err(Response::Cancelled)
         }
         Ok(ColorPick::Unavailable) => {
             tracing::warn!("Skarn cannot show a colour picker");
-            return Err(Response::Other);
+            Err(Response::Other)
         }
         Err(_) => {
             tracing::warn!("no answer from the colour picker: {MediaGone}");
-            return Err(Response::Other);
+            Err(Response::Other)
         }
-    };
+    }
+}
+
+/// The colour of pixel (`x`, `y`) of a frame of `output`, taken without the pointer: red, green
+/// and blue from 0 to 1.
+async fn color_at(media: &MediaHandle, output: String, x: i32, y: i32) -> Result<(f64, f64, f64), Response> {
     let source = ScreenshotSource::Source(SourceRef::Output { name: output.clone() });
     let image = still(media, source, false).await?;
     let pixel = u32::try_from(x)

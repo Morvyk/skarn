@@ -283,6 +283,23 @@ impl FakeSystemd {
     }
 }
 
+/// Stops `portal` as SIGTERM does and waits until the bus has let its name go, as it has once
+/// the process of a portal that exited is gone. The bus notices a connection that closed in its
+/// own time: a portal started right after the last one dropped its connection may still find
+/// the name taken, and then exports the first batch only once it claimed the name.
+async fn stop_and_let_go(mut portal: TestPortal, systemd: &FakeSystemd) {
+    portal.stop();
+    assert_eq!(portal.exit().await, Exit::Normal);
+    drop(portal);
+    let bus = fdo::DBusProxy::new(&systemd.conn).await.unwrap();
+    let name = BusName::from_static_str(BUS_NAME).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while bus.name_has_owner(name.clone()).await.unwrap() {
+        assert!(Instant::now() < deadline, "the stopped portal kept its name");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// Expects the portal to ask for a restart of `unit` next, and returns the job.
 async fn restart_of(systemd: &mut FakeSystemd, unit: &str) -> String {
     match systemd.call().await {
@@ -680,9 +697,7 @@ async fn only_a_frontend_that_saw_no_backend_is_restarted_across_portal_restarts
     assert_eq!(systemd.received(), [Call::Unsubscribe]);
 
     // The portal restarts (a crash, pkill, portal = false → true).
-    portal.stop();
-    assert_eq!(portal.exit().await, Exit::Normal);
-    drop(portal);
+    stop_and_let_go(portal, &systemd).await;
     let mut portal = TestPortal::new(&bus, session_config(&FIRST_BATCH)).await;
     portal.start().await;
     assert_eq!(systemd.received(), [first_batch_set()]);
@@ -742,9 +757,7 @@ async fn a_frontend_older_than_the_routing_files_is_restarted_once() {
 
     // The portal restarts: the files are current and stay untouched, and so does the frontend.
     let written = std::fs::read(&routing_file).unwrap();
-    portal.stop();
-    assert_eq!(portal.exit().await, Exit::Normal);
-    drop(portal);
+    stop_and_let_go(portal, &systemd).await;
     let mut portal = TestPortal::new(&bus, config()).await;
     portal.start().await;
     assert_eq!(systemd.received(), [first_batch_set()]);
@@ -811,9 +824,7 @@ async fn no_restart_when_turned_off_or_without_a_display() {
     let mut portal = TestPortal::new(&bus, config).await;
     portal.start().await;
     assert_eq!(systemd.received(), [first_batch_set()]);
-    portal.stop();
-    assert_eq!(portal.exit().await, Exit::Normal);
-    drop(portal);
+    stop_and_let_go(portal, &systemd).await;
 
     let mut portal = TestPortal::new(&bus, session_config(&[])).await;
     portal.start().await;

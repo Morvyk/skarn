@@ -17,10 +17,10 @@
 //! The file lives in Skarn's config directory, whose watcher only reacts to `config.toml`. It is
 //! written atomically (a temporary file renamed over it, 0600) and read again whenever its
 //! modification time, size or inode changed, so that edits by hand are picked up; the portal
-//! checks before it reads and before it writes. A file that does not parse is not overwritten
-//! unseen: the portal keeps what it knew and moves the broken file aside to
-//! `global-shortcuts.toml.bad` before it next writes. Reading is lenient: an entry that is not
-//! what it should be is skipped, and the rest is kept.
+//! checks before it reads and before it writes. A file that does not parse, or cannot be read
+//! (not UTF-8, larger than a MiB), is not overwritten unseen: the portal keeps what it knew and
+//! moves the broken file aside to `global-shortcuts.toml.bad` before it next writes. Reading is
+//! lenient: an entry that is not what it should be is skipped, and the rest is kept.
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
@@ -81,7 +81,7 @@ pub struct Store {
     stamp: Option<Stamp>,
     /// Whether the file was looked at yet: nothing is read before the first use.
     loaded: bool,
-    /// The file on disk does not parse: moved aside before the next write.
+    /// The file on disk does not parse, or cannot be read: moved aside before the next write.
     broken: bool,
     /// A reading of the file changed the assignments since [`Store::take_reloaded`].
     reloaded: bool,
@@ -118,8 +118,8 @@ impl Store {
         &self.assignments
     }
 
-    /// Whether the file could not be read (it does not parse, or cannot be looked at) or written
-    /// the last time: the assignments may not be what it holds. The reason was logged.
+    /// Whether the file could not be read (it does not parse, cannot be read or looked at) or
+    /// written the last time: the assignments may not be what it holds. The reason was logged.
     pub fn failed(&self) -> bool {
         self.failed
     }
@@ -174,8 +174,14 @@ impl Store {
                     return false;
                 }
             },
+            // Not UTF-8 (an editor saved it as Latin-1), too large or unreadable: the user's
+            // edit is kept aside as a file that does not parse is, not written over.
             Err(err) => {
-                tracing::warn!("cannot read {}: {err}", file.display());
+                tracing::warn!(
+                    "cannot read {}; keeping the global shortcuts known before: {err}",
+                    file.display()
+                );
+                self.broken = true;
                 self.failed = true;
                 return false;
             }
@@ -567,6 +573,38 @@ mod tests {
             parse(&std::fs::read_to_string(&file).unwrap()).unwrap(),
             Assignments::new()
         );
+    }
+
+    /// A file that cannot be read (an edit saved as Latin-1, a file too large) is kept aside
+    /// like one that does not parse: the next write does not replace the user's edit with the
+    /// assignments known before.
+    #[test]
+    fn a_file_that_cannot_be_read_is_kept_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE_NAME);
+        let aside = dir.path().join(format!("{FILE_NAME}.bad"));
+        let latin1 = b"[apps.\"org.example.App\"]\nrecord = { description = \"Enregistr\xe9\" }\n".to_vec();
+        let too_large = vec![b'#'; MAX_FILE_SIZE as usize + 1];
+        for edit in [latin1, too_large] {
+            std::fs::write(&file, render(&obs())).unwrap();
+            let mut store = Store::new(Some(file.clone()));
+            store.reload_if_changed();
+            std::fs::write(&file, &edit).unwrap();
+            assert!(!store.reload_if_changed(), "what was known stays");
+            assert_eq!(store.assignments(), &obs());
+            assert!(store.failed(), "the file was not read");
+            store.update(|assignments| {
+                assignments.remove("com.obsproject.Studio");
+                true
+            });
+            assert!(!store.failed(), "written again");
+            assert_eq!(std::fs::read(&aside).unwrap(), edit, "the edit is kept");
+            assert_eq!(
+                parse(&std::fs::read_to_string(&file).unwrap()).unwrap(),
+                Assignments::new()
+            );
+            std::fs::remove_file(&aside).unwrap();
+        }
     }
 
     #[test]
