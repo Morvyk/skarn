@@ -104,6 +104,7 @@ fn golden_responses_are_what_the_chooser_writes() {
 /// The binary, spawned as the portal spawns it (the binary exists with the `ui` feature).
 #[cfg(feature = "ui")]
 mod cli {
+    use std::ffi::OsStr;
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Output, Stdio};
@@ -114,15 +115,23 @@ mod cli {
 
     const CANCELLED: &str = "{\"version\":1,\"response\":1}\n";
 
-    /// The chooser with `args`, stdin, stdout and stderr piped, without a Wayland display and
-    /// with the default log filter, whatever the environment of the test.
+    /// The chooser with `args`, stdin, stdout and stderr piped, without a Wayland display, with
+    /// the default log filter and without the startup trace, whatever the environment of the
+    /// test.
     fn spawn(args: &[&str]) -> Child {
+        spawn_with(args, &[])
+    }
+
+    /// [`spawn`], with the variables `env` set.
+    fn spawn_with(args: &[&str], env: &[(&str, &OsStr)]) -> Child {
         Command::new(env!("CARGO_BIN_EXE_skarn-file-chooser"))
             .args(args)
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("WAYLAND_SOCKET")
             .env_remove("SKARN_FILE_CHOOSER_LOG")
+            .env_remove("SKARN_FC_TRACE_STARTUP")
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -132,7 +141,12 @@ mod cli {
 
     /// Runs the chooser with `args` and `stdin` written to it and closed.
     fn run(args: &[&str], stdin: &[u8]) -> Output {
-        let mut child = spawn(args);
+        run_with(args, stdin, &[])
+    }
+
+    /// [`run`], with the variables `env` set.
+    fn run_with(args: &[&str], stdin: &[u8], env: &[(&str, &OsStr)]) -> Output {
+        let mut child = spawn_with(args, env);
         let mut pipe = child.stdin.take().unwrap();
         let stdin = stdin.to_vec();
         // From a thread: the chooser stops reading a request that is too large and answers
@@ -278,6 +292,44 @@ mod cli {
             message.contains("WAYLAND_SOCKET") && message.contains("WAYLAND_DISPLAY"),
             "{message}"
         );
+    }
+
+    /// Without the check before the dialog starts, iced's event loop would panic: status 101.
+    #[test]
+    fn a_display_without_a_compositor_is_status_2() {
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let env = [
+            ("XDG_RUNTIME_DIR", runtime_dir.path().as_os_str()),
+            ("WAYLAND_DISPLAY", OsStr::new("wayland-gone")),
+        ];
+        let (status, message) = failure(&run_with(&[], REQUESTS[0].as_bytes(), &env));
+        assert_eq!(status, Some(2), "{message}");
+        assert!(
+            message.starts_with("cannot connect to the Wayland display /"),
+            "{message}"
+        );
+
+        // The dialog socket the portal hands down, but the request's pipe instead.
+        let env = [("WAYLAND_SOCKET", OsStr::new("0"))];
+        let (status, message) = failure(&run_with(&[], REQUESTS[0].as_bytes(), &env));
+        assert_eq!(status, Some(2), "{message}");
+        assert!(
+            message.starts_with("WAYLAND_SOCKET=0 is not a socket but pipe:"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn the_startup_trace_logs_the_steps_it_reaches() {
+        let env = [("SKARN_FC_TRACE_STARTUP", OsStr::new("1"))];
+        let output = run_with(&[], REQUESTS[0].as_bytes(), &env);
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("startup: request read at "), "{stderr}");
+
+        let output = run(&[], REQUESTS[0].as_bytes());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("startup:"), "{stderr}");
     }
 
     #[test]

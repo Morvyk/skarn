@@ -18,6 +18,9 @@
 //! before the window touches Wayland or the environment behind std's back (contract §4.1): the
 //! scan is plain file I/O. The icon worker, which may run `gsettings`, starts once the window's
 //! connection has taken the dialog's socket out of the environment.
+//!
+//! The startup trace ([`Startup`]) hears from here when the dialog is prepared, connected and
+//! listed, and watches the window's frames until the first.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -51,7 +54,7 @@ use crate::places::{Place, Places};
 use crate::scan::{self, ScanError, ScanEvent};
 use crate::state_store::{self, StateStore, MIN_SIZE};
 use crate::theme::Theme;
-use crate::view;
+use crate::{trace_awaits_first_frame, trace_startup, view, Startup};
 
 /// The application id of the dialog's window: what Skarn, and the `.desktop` file that gives
 /// the titlebar its icon, know it by.
@@ -75,6 +78,8 @@ pub enum Message {
     Rescaled(f32),
     /// The window's close button.
     CloseRequested,
+    /// The window's first frame, drawn from that instant: the end of the startup trace.
+    FirstFrame(Instant),
 
     // The workers.
     ScanBatch(u64, Vec<Entry>),
@@ -127,6 +132,7 @@ pub enum Message {
 pub fn run(request: Request) -> iced::Result {
     let (mut app, effects) = App::new(&request);
     let first = app.run(effects);
+    trace_startup(Startup::Prepared);
     let settings = iced::Settings {
         default_font: app.theme.font,
         default_text_size: app.theme.text_size.into(),
@@ -136,6 +142,7 @@ pub fn run(request: Request) -> iced::Result {
     // iced boots the dialog through an `Fn`, once, when the window exists.
     let boot = Cell::new(Some((app, first)));
     let boot = move || {
+        trace_startup(Startup::Connected);
         let (mut app, first) = boot.take().expect("the dialog boots once");
         let icons = app.start_icon_worker();
         // The scale icons are looked up for: the window's now, `Rescaled` when it changes.
@@ -333,7 +340,14 @@ impl App {
     // Input.
 
     fn subscription(&self) -> Subscription<Message> {
-        event::listen_with(on_event)
+        let events = event::listen_with(on_event);
+        // Frames that are only watched cost nothing: the first is the window's first drawing,
+        // and the watch ends with it.
+        if trace_awaits_first_frame() {
+            Subscription::batch([events, window::frames().map(Message::FirstFrame)])
+        } else {
+            events
+        }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -360,6 +374,10 @@ impl App {
                 Vec::new()
             }
             Message::CloseRequested | Message::Cancel => self.model.cancel(),
+            Message::FirstFrame(drawn) => {
+                trace_startup(Startup::FirstFrame(drawn));
+                Vec::new()
+            }
 
             Message::ScanBatch(generation, entries) => self.model.scan_batch(generation, entries),
             Message::ScanDone(generation, result) => {
@@ -370,7 +388,9 @@ impl App {
                 {
                     self.scan = None;
                 }
-                self.model.scan_done(generation, result)
+                let effects = self.model.scan_done(generation, result);
+                trace_startup(Startup::Listed(self.model.rows().len()));
+                effects
             }
             Message::ScanSlow(generation) => {
                 if self
