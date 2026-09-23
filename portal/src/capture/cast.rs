@@ -37,7 +37,9 @@
 //! Start reports each stream as ScreenCast describes it (D21): a monitor at its logical place
 //! and size; the workspace, whose node is called [`WORKSPACE_DESCRIPTION`], as a monitor at the
 //! logical bounding box of every output, whatever the pixel size of its buffers; a window at the
-//! logical size the picker saw, without a place.
+//! logical size the picker saw, without a place. A window restored without the picker has its
+//! logical size from Skarn (`query_toplevel`), which Start waits for; without an answer (no
+//! portal manager) it is reported at the size of its buffers.
 //!
 //! Start is answered once every cast of the request has its node, or with an error when one
 //! fails or does not get a node within [`NODE_TIMEOUT`] of its stream; the casts of a failed
@@ -218,6 +220,9 @@ struct Cast {
     missed: Damage,
     /// Start was answered with this cast: its end is news for the D-Bus side.
     started: bool,
+    /// Skarn is still to tell the logical size of the window captured (`query_toplevel`), which
+    /// Start waits for: a window restored without the picker comes without one.
+    sizing: bool,
     /// dma-bufs failed: the stream offers memfds only.
     dmabuf_broken: bool,
 }
@@ -734,7 +739,7 @@ impl Casts {
                     .casts
                     .iter()
                     .map(|id| {
-                        let cast = self.casts.get(id)?;
+                        let cast = self.casts.get(id).filter(|cast| !cast.sizing)?;
                         let node = cast.stream.as_ref()?.node()?;
                         Some(cast.info(node, cx.model))
                     })
@@ -831,8 +836,18 @@ impl MediaState {
         };
         let mut started = Vec::new();
         for request in requests {
+            // The picker saw a window's logical size; for one restored without it Skarn is asked.
+            let unsized_window = match (&request.source, request.logical_size) {
+                (SourceRef::Toplevel { identifier }, None) => Some(identifier.clone()),
+                _ => None,
+            };
             match self.start_cast(session.clone(), request, paint_cursors, now) {
-                Ok(id) => started.push(id),
+                Ok(id) => {
+                    started.push(id);
+                    if let Some(identifier) = unsized_window {
+                        self.query_window_size(id, &identifier);
+                    }
+                }
                 Err(err) => {
                     tracing::warn!("cannot start the casts of {session}: {err}");
                     let (casts, cx) = self.cast_parts(now);
@@ -923,10 +938,37 @@ impl MediaState {
                 streaming: false,
                 missed: Damage::Full,
                 started: false,
+                sizing: false,
                 dmabuf_broken: false,
             },
         );
         Ok(id)
+    }
+
+    /// Asks Skarn for the logical size of the window cast `id` captures, which its Start waits
+    /// for.
+    fn query_window_size(&mut self, id: CastId, identifier: &str) {
+        let (casts, _) = self.cast_parts(Instant::now());
+        let Some(cast) = casts.casts.get_mut(&id) else {
+            return;
+        };
+        cast.sizing = true;
+        self.query_toplevel(identifier, Box::new(move |state, size| state.window_sized(id, size)));
+    }
+
+    /// Skarn told the logical size of the window cast `id` captures, or that it knows none: the
+    /// stream reports its buffer size then.
+    fn window_sized(&mut self, id: CastId, size: Option<(i32, i32)>) {
+        let (casts, _) = self.cast_parts(Instant::now());
+        // Gone with its Start.
+        let Some(cast) = casts.casts.get_mut(&id) else {
+            return;
+        };
+        cast.sizing = false;
+        match size {
+            Some(size) => cast.request.logical_size = Some(size),
+            None => tracing::debug!(cast = id, "no logical size for the window: reporting its buffer size"),
+        }
     }
 
     /// Stops every cast of `session` (`MediaCommand::StopCasts`).

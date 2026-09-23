@@ -383,11 +383,23 @@ fn the_end_of_the_source_ends_the_cast() {
     assert_eq!(run.skarn.count("ext_image_copy_capture_session_v1.destroy HDMI-A-1"), 0);
 }
 
-/// A window streams with alpha first, reported with its logical size when the picker gave one
-/// and its buffer size otherwise.
+/// [`setup`] with the window on an output of scale 2: 20x15 logical, captured at 40x30.
+fn scaled_window() -> Setup {
+    Setup {
+        windows: vec![Window {
+            size: (20, 15),
+            scale: 2,
+            ..Window::new("f3a9", "org.gnome.Nautilus", "Home")
+        }],
+        ..setup()
+    }
+}
+
+/// A window streams with alpha first, reported with its logical size: the one the picker gave,
+/// or, restored without the picker, the one Skarn tells when asked (`query_toplevel`).
 #[test]
 fn a_window_streams_with_alpha() {
-    let Some(run) = Run::start(setup()) else {
+    let Some(run) = Run::start(scaled_window()) else {
         return;
     };
     let window = SourceRef::Toplevel {
@@ -400,6 +412,11 @@ fn a_window_streams_with_alpha() {
             CursorMode::Hidden,
         )
         .unwrap();
+    assert_eq!(
+        run.skarn.count("query_toplevel f3a9"),
+        1,
+        "only for the window without a size"
+    );
     for info in &infos {
         assert_eq!(info.source_type, SourceTypes::WINDOW);
         assert_eq!(info.position, None);
@@ -413,7 +430,7 @@ fn a_window_streams_with_alpha() {
             }
         );
     }
-    assert_eq!((infos[0].size, infos[1].size), ((20, 15), (40, 30)));
+    assert_eq!((infos[0].size, infos[1].size), ((20, 15), (20, 15)));
 
     let consumer = Consumer::start(&run.pipewire, infos[0].node_id, 1000);
     let format = consumer.format();
@@ -421,6 +438,26 @@ fn a_window_streams_with_alpha() {
     let frame = consumer.frame();
     assert_eq!(frame.pixels, pattern((40, 30)));
     assert!(run.skarn.count("create_buffer 40x30 stride 160 Argb8888") >= 2);
+}
+
+/// Without Skarn's portal manager nobody tells a window's logical size: a window without one
+/// from the picker is reported at the size of its buffers.
+#[test]
+fn a_window_nobody_tells_the_size_of_has_its_buffer_size() {
+    let setup = Setup {
+        portal_manager: false,
+        ..scaled_window()
+    };
+    let Some(run) = Run::start(setup) else {
+        return;
+    };
+    let window = SourceRef::Toplevel {
+        identifier: "f3a9".into(),
+    };
+    let infos = run
+        .start_casts("/session/1", &[(window, None)], CursorMode::Hidden)
+        .unwrap();
+    assert_eq!(infos[0].size, (40, 30));
 }
 
 /// A Start that cannot finish takes down what it started: a source that does not exist, the
