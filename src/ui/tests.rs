@@ -201,6 +201,8 @@ struct Asked {
     repaint_host: usize,
     repaint_all: usize,
     regrabs: usize,
+    /// Dialogs that closed and gave back what they hold.
+    closed: usize,
 }
 
 /// A modal manager on a 1920 x 1080 output at the origin of the global space.
@@ -273,6 +275,7 @@ impl Harness {
             for command in commands {
                 match command {
                     UiCommand::Answer(owner, outcome) => self.answers.push((owner, outcome)),
+                    UiCommand::Closed(_) => self.asked.closed += 1,
                     UiCommand::Next => self.show_next(now),
                     UiCommand::RepaintHost => self.asked.repaint_host += 1,
                     UiCommand::RepaintAll => self.asked.repaint_all += 1,
@@ -391,6 +394,7 @@ fn a_dialog_goes_when_its_owner_does() {
     h.apply(ZERO);
     assert_eq!(h.visible(), Some("c"));
     assert!(h.take_answers().is_empty());
+    assert_eq!(h.asked.closed, 1, "a closed, b never showed");
     // An owner that has nothing (any more) changes nothing.
     h.ui.remove_owner(a);
     h.apply(ZERO);
@@ -415,6 +419,10 @@ fn a_dialog_goes_when_its_owner_does() {
     assert_eq!(h.take_answers(), [(e, unavailable.clone()), (f, unavailable)]);
     assert!(!h.ui.is_modal());
     assert_eq!(h.take_log(), ["a shown", "c shown", "e shown"], "f was never shown");
+    assert_eq!(
+        h.asked.closed, 3,
+        "every dialog that showed gave back what it holds, once"
+    );
 }
 
 #[test]

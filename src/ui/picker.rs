@@ -38,9 +38,11 @@
 //!
 //! # Pictures
 //!
-//! Every tile has a picture slot keyed by [`thumb_key`] of its source, the id of the tile. The
-//! slots show their placeholders (a monitor, a window) until live thumbnails are drawn for them
-//! through [`Dialog::thumbnail`].
+//! Every tile has a picture slot keyed by [`thumb_key`] of its source, the id of the tile, which
+//! shows a live thumbnail of the source ([`thumbs`]): of the monitor, of every monitor as laid
+//! out, of the window's client area. The tiles in view and those a row away have one, drawn at
+//! the size of the slot on the picker's output; each slot shows its placeholder (a monitor, a
+//! window) until its thumbnail is first drawn. The thumbnails go when the picker closes.
 
 use std::time::Duration;
 
@@ -57,16 +59,21 @@ use tracing::debug;
 
 use super::{
     kit::{
-        columns, grid, grid_height, inset, rect, row_end, widget_id,
+        columns, grid, grid_height, inset,
+        paint::ThumbImage,
+        rect, row_end, widget_id,
         widgets::{
             button, card, label, scroll_view, section, separator, switch, switch_height, switch_width, tile,
             tile_height, ButtonKind, Ctx, TileContent, BUTTON_HEIGHT, TILE_PADDING,
         },
         Align, Column, Frame, Rect, TextStyle, Theme, ThumbKey, WidgetId, WidgetState,
     },
-    strings, Activation, Dialog, Modal, ModalOwner, Outcome, PickerOutcome, Reaction, SourceKey, UiKey,
+    strings,
+    thumbs::{self, ThumbSet},
+    Activation, Dialog, Modal, ModalOwner, Outcome, PickerOutcome, Reaction, SourceKey, UiKey,
 };
 use crate::{
+    capture::{CaptureSource, CaptureState},
     client::{client_role, ClientRole},
     decor::{buttons::Glyph, with_decoration, IconSource},
     state::Skarn,
@@ -263,6 +270,8 @@ pub struct ScreencastPicker {
     armed: bool,
     /// The preselects were applied, to the first model.
     preselected: bool,
+    /// The live pictures of the tiles.
+    thumbs: ThumbSet,
 }
 
 impl ScreencastPicker {
@@ -280,6 +289,7 @@ impl ScreencastPicker {
             shown_at: None,
             armed: false,
             preselected: false,
+            thumbs: ThumbSet::default(),
         }
     }
 
@@ -495,6 +505,26 @@ impl Dialog for ScreencastPicker {
         let changed = due && !self.armed;
         self.armed |= due;
         changed
+    }
+
+    fn thumbnail<'a>(&'a self, key: ThumbKey, capture: Option<&'a CaptureState>) -> Option<ThumbImage<'a>> {
+        self.thumbs.picture(key, capture?)
+    }
+
+    /// Gives the tiles in view (and a row around them) their thumbnails; see [`thumbs`].
+    fn update_thumbnails(&mut self, skarn: &mut Skarn, frame: &Frame, scale: f64, now: Duration) {
+        let sources: Vec<(ThumbKey, CaptureSource)> = self
+            .offered()
+            .iter()
+            .filter_map(|key| Some((thumb_key(key), skarn.picker_source(key)?)))
+            .collect();
+        let slots = thumbs::in_view(frame, scale);
+        self.thumbs.update(&mut skarn.capture, &slots, &sources, now);
+    }
+
+    /// Drops the thumbnails: each one of an output keeps a copy of the whole output.
+    fn closed(&mut self, skarn: &mut Skarn) {
+        self.thumbs.clear(&mut skarn.capture);
     }
 }
 
@@ -945,6 +975,22 @@ impl Skarn {
             .find(|icon| self.decorations.icon(icon, HEADER_ICON as u32 * 2).is_some())
             .unwrap_or_default();
         AppInfo { name, icon }
+    }
+
+    /// What the tile of `key` shows, for its thumbnail; `None` when the source is gone.
+    fn picker_source(&self, key: &SourceKey) -> Option<CaptureSource> {
+        match key {
+            SourceKey::Output(name) => self
+                .space
+                .outputs()
+                .find(|output| output.name() == *name)
+                .map(|output| CaptureSource::Output(output.downgrade())),
+            SourceKey::Toplevel(identifier) => self
+                .capture
+                .toplevel(identifier)
+                .map(|toplevel| CaptureSource::Toplevel(toplevel.identifier.clone())),
+            SourceKey::Workspace => Some(CaptureSource::Workspace),
+        }
     }
 
     /// The outputs the picker offers, left to right (and top to bottom) as they are laid out.
@@ -1723,6 +1769,58 @@ mod tests {
         let named = ScreencastPicker::new(PickerSpec::default(), app);
         let frame = named.layout(&theme, &WidgetState::default(), (1920, 1080).into());
         assert!(shows(&frame, &strings::picker_body(Some("Firefox"))));
+    }
+
+    #[test]
+    fn only_tiles_in_view_and_a_row_around_them_get_pictures() {
+        let theme = theme();
+        let windows = (0..24).map(|i| window(&format!("w{i}"))).collect();
+        let picker = picker(ALL, true, monitors(2), windows);
+        let host = Size::from((1920, 1080));
+        // The slots that get a thumbnail at scale 1.5, checked against the frame: every picture
+        // that shows has one, and none is further from the list's viewport than its tile is
+        // high.
+        let slots_at = |offset: i32| {
+            let mut state = WidgetState::default();
+            state.scroll.insert(LIST, offset);
+            let frame = picker.layout(&theme, &state, host);
+            let slots = thumbs::in_view(&frame, 1.5);
+            for prim in &frame.prims {
+                let Prim::Thumb {
+                    key,
+                    rect,
+                    source,
+                    clip: Some(viewport),
+                    ..
+                } = prim
+                else {
+                    continue;
+                };
+                let slot = slots.iter().find(|slot| slot.key == *source);
+                if rect.overlaps(*viewport) {
+                    assert!(slot.is_some(), "{source:?} shows at {offset}");
+                }
+                let tile = frame.stop_of(key.0).expect("a tile").rect;
+                let (top, bottom) = (viewport.loc.y, viewport.loc.y + viewport.size.h);
+                let away = (tile.loc.y - bottom).max(top - (tile.loc.y + tile.size.h)).max(0);
+                assert_eq!(slot.is_some(), away < tile.size.h, "{source:?} at {offset}");
+                if let Some(slot) = slot {
+                    let pixels = rect.size.to_f64().to_physical(1.5).to_i32_round();
+                    assert_eq!(slot.size, pixels);
+                }
+            }
+            slots.iter().map(|slot| slot.key).collect::<Vec<_>>()
+        };
+        // At the top: the monitors and the first windows, not the last.
+        let top = slots_at(0);
+        assert_eq!(top[0], thumb_key(&output("DP-1")));
+        assert!(top.contains(&thumb_key(&SourceKey::Workspace)));
+        assert!(!top.contains(&thumb_key(&toplevel("w23"))));
+        assert!(top.len() < picker.offered().len());
+        // At the end: the last windows, not the monitors.
+        let end = slots_at(100_000);
+        assert!(!end.contains(&thumb_key(&output("DP-1"))));
+        assert_eq!(end.last(), Some(&thumb_key(&toplevel("w23"))));
     }
 
     #[test]
