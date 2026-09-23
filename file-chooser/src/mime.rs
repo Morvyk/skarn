@@ -388,6 +388,7 @@ impl MimeDb {
     }
 
     /// How many globs the database has; 0 when no database is installed.
+    #[cfg(test)]
     pub fn glob_count(&self) -> usize {
         self.globs
     }

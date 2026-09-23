@@ -1,0 +1,1001 @@
+//! The dialog's glue to iced (04 §7): the window, the messages its widgets and workers send,
+//! and what the model's effects become.
+//!
+//! Everything the dialog decides is the model's ([`Model`]); iced lives here and in the view. A
+//! [`Message`] is an input the model takes: a key, a click, a batch from a folder scan, an icon
+//! the icon worker found. What the model asks for in return ([`Effect`]) becomes a task: a
+//! scan on a thread of its own, a widget operation (the keyboard focus, a selection in a text
+//! input, the list's scroll position), or the answer, after which the dialog remembers what it
+//! leaves behind and ends.
+//!
+//! Two things iced does not tell the model. Which text input has the keyboard: iced sends no
+//! focus events, so the keys whose meaning depends on it wait for one widget operation that
+//! looks it up (04 §10.2). And time: the executor has no timers, so the one delay the dialog
+//! needs, before the list says a folder is still being read, runs on a thread.
+//!
+//! The first folder's scan starts before the window, whose Wayland connection and first frame
+//! take a few dozen milliseconds: a folder of a fast disk is listed by then. Nothing started
+//! before the window touches Wayland or the environment behind std's back (contract §4.1): the
+//! scan is plain file I/O. The icon worker, which may run `gsettings`, starts once the window's
+//! connection has taken the dialog's socket out of the environment.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use iced::advanced::widget::operation::{focusable, Focusable, Outcome};
+use iced::advanced::widget::{operate, Id, Operation};
+use iced::futures::channel::oneshot;
+use iced::keyboard::key::{Named, Physical};
+use iced::keyboard::{self, Key};
+use iced::task;
+use iced::widget::{operation, scrollable};
+use iced::window::settings::PlatformSpecific;
+use iced::{event, window, Event, Rectangle, Size, Subscription, Task};
+use skarn_file_chooser::ipc::{Request, Response};
+use tracing::{debug, warn};
+
+use crate::icons::{self, Chain, IconEvent, IconHandle, IconKey, IconWorker};
+use crate::mime::{MimeDb, MimeId};
+use crate::model::entry::{Entry, EntryFlags, EntryId};
+use crate::model::fsprobe::RealFs;
+use crate::model::keys::{KeyCode, KeyPress, Mods, TextFocus};
+use crate::model::sort::SortColumn;
+use crate::model::{Effect, Env, Model, PromptAnswer};
+use crate::places::Places;
+use crate::scan::{self, ScanError, ScanEvent};
+use crate::state_store::{self, StateStore, MIN_SIZE};
+use crate::theme::Theme;
+use crate::view;
+
+/// The application id of the dialog's window: what Skarn, and the `.desktop` file that gives
+/// the titlebar its icon, know it by.
+pub const APP_ID: &str = "skarn-file-chooser";
+
+/// How long a folder is read before the list says "Loading…": a folder of a fast disk is
+/// listed by then, and a note that shows for a frame is only a flicker (04 §8.2).
+const LOADING_DELAY: Duration = Duration::from_millis(150);
+
+/// Everything the dialog hears of: the window's input, its widgets and its workers.
+#[derive(Clone, Debug)]
+pub enum Message {
+    // The window.
+    /// A key pressed; its `focus` is not known yet (see [`needs_focus`]).
+    Key(KeyPress),
+    /// A key whose meaning depends on the focus, with the focus looked up.
+    FocusedKey(KeyPress),
+    Modifiers(keyboard::Modifiers),
+    Resized(Size),
+    /// The window's scale factor changed: icons are looked up for the new one.
+    Rescaled(f32),
+    /// The window's close button.
+    CloseRequested,
+
+    // The workers.
+    ScanBatch(u64, Vec<Entry>),
+    ScanDone(u64, Result<(), ScanError>),
+    /// The scan of that generation has run for [`LOADING_DELAY`].
+    ScanSlow(u64),
+    Completions(u64, Vec<(OsString, bool)>),
+    Icon(IconEvent),
+
+    // The list.
+    RowPressed(EntryId),
+    RowEntered(EntryId),
+    RowLeft(EntryId),
+    HeaderClicked(SortColumn),
+    ListScrolled(scrollable::Viewport),
+    NewFolderEdited(String),
+    NewFolderSubmitted,
+
+    // The header, the location entry and the sidebar, whose views (M5.11) send them; until
+    // those exist, only the tests do.
+    /// A place of the sidebar or a breadcrumb.
+    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
+    Navigate(PathBuf),
+    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
+    Back,
+    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
+    Forward,
+    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
+    Up,
+    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
+    NewFolder,
+    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
+    ToggleLocation,
+    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
+    LocationEdited(String),
+    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
+    LocationSubmitted,
+    #[cfg_attr(not(test), expect(dead_code, reason = "M5.11's views"))]
+    CompletionPicked(usize),
+
+    // The footer.
+    NameEdited(String),
+    NameSubmitted,
+    FilterPicked(usize),
+    /// Option `.1` of the list choice `.0`.
+    ChoicePicked(usize, usize),
+    ChoiceToggled(usize, bool),
+    HiddenToggled(bool),
+    Accept,
+    Cancel,
+
+    // Over the list.
+    Prompt(PromptAnswer),
+    DismissBanner,
+}
+
+/// Shows the dialog for `request` until it has answered. An error is iced's: the window or its
+/// renderer could not be made, and the dialog has not answered.
+pub fn run(request: Request) -> iced::Result {
+    let (mut app, effects) = App::new(&request);
+    let first = app.run(effects);
+    let settings = iced::Settings {
+        default_font: app.theme.font,
+        default_text_size: app.theme.text_size.into(),
+        ..iced::Settings::default()
+    };
+    let window = app.window_settings();
+    // iced boots the dialog through an `Fn`, once, when the window exists.
+    let boot = Cell::new(Some((app, first)));
+    let boot = move || {
+        let (mut app, first) = boot.take().expect("the dialog boots once");
+        let icons = app.start_icon_worker();
+        // The scale icons are looked up for: the window's now, `Rescaled` when it changes.
+        let scale = window::latest()
+            .and_then(window::scale_factor)
+            .map(Message::Rescaled);
+        (app, Task::batch([first, icons, scale]))
+    };
+    iced::application(boot, App::update, view::view)
+        .title(App::title)
+        .theme(App::iced_theme)
+        .subscription(App::subscription)
+        .settings(settings)
+        .window(window)
+        .run()
+}
+
+/// The dialog: its model, and what it takes to show it and to let it work.
+pub struct App {
+    model: Model,
+    theme: Theme,
+    iced_theme: iced::Theme,
+    mime: Arc<MimeDb>,
+    icons: Icons,
+    /// Where the dialog remembers its state; `None` without a state directory.
+    store: Option<StateStore>,
+    /// The requesting application's key in the store.
+    app_key: String,
+    scan: Option<RunningScan>,
+    /// Whether the scan under way has run long enough to say so.
+    slow_scan: bool,
+    /// When the dialog started: the list's dates are "today" or "yesterday" from then.
+    now: SystemTime,
+    /// Writes the answer: [`crate::respond`], or a recorder in the tests.
+    respond: fn(&Response),
+}
+
+/// The folder scan under way.
+struct RunningScan {
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+    task: task::Handle,
+}
+
+impl App {
+    /// The dialog for `request`, and the effects its model starts with: the first folder's
+    /// scan, and a Save dialog's focus on the name.
+    fn new(request: &Request) -> (App, Vec<Effect>) {
+        let theme = Theme::load();
+        let store = StateStore::open();
+        let app_key = state_store::app_key(request).to_owned();
+        let memory = store
+            .as_ref()
+            .map(|store| store.load(&app_key))
+            .unwrap_or_default();
+        let mime = Arc::new(MimeDb::load());
+        let env = Env {
+            home: dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")),
+            places: Places::load(),
+            mime: Arc::clone(&mime),
+            fs: Box::new(RealFs),
+        };
+        let (model, effects) = Model::new(request, env, &memory);
+        let mut app = App::with(model, theme, mime);
+        app.store = store;
+        app.app_key = app_key;
+        (app, effects)
+    }
+
+    /// The dialog showing `model`, with no store to remember it in and no icon worker yet.
+    fn with(model: Model, theme: Theme, mime: Arc<MimeDb>) -> App {
+        App {
+            model,
+            iced_theme: theme.iced(),
+            theme,
+            mime,
+            icons: Icons::new(),
+            store: None,
+            app_key: String::new(),
+            scan: None,
+            slow_scan: false,
+            now: SystemTime::now(),
+            respond: crate::respond,
+        }
+    }
+
+    /// The window: at the size the application's dialog was left at, never smaller than the
+    /// dialog can be laid out in, closing only when the dialog has answered.
+    fn window_settings(&self) -> window::Settings {
+        let size = self.model.window_size();
+        window::Settings {
+            size: Size::new(size.width as f32, size.height as f32),
+            min_size: Some(Size::new(MIN_SIZE.width as f32, MIN_SIZE.height as f32)),
+            // The close button cancels, and the dialog ends once it has answered.
+            exit_on_close_request: false,
+            platform_specific: PlatformSpecific {
+                application_id: APP_ID.to_owned(),
+                ..PlatformSpecific::default()
+            },
+            ..window::Settings::default()
+        }
+    }
+
+    /// Starts the icon worker, whose answers come back as [`Message::Icon`].
+    fn start_icon_worker(&mut self) -> Task<Message> {
+        let (worker, events) = IconWorker::spawn(self.theme.icon_theme.clone());
+        self.icons.worker = Some(worker);
+        self.request_icons();
+        Task::run(events, Message::Icon)
+    }
+
+    // What the view shows.
+
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    /// Whether the folder being read has taken long enough for the list to say so.
+    pub fn slow_scan(&self) -> bool {
+        self.slow_scan
+    }
+
+    /// The time the list's dates are shown relative to.
+    pub fn now(&self) -> SystemTime {
+        self.now
+    }
+
+    /// The icon of the row `id`: the icon theme's, once the worker found it, else the
+    /// dialog's own folder or file icon.
+    pub fn entry_icon(&self, id: EntryId) -> IconHandle {
+        let key = self
+            .icons
+            .key(self.chain(self.model.entry(id)), icons::LIST_SIZE);
+        self.icons.handle(&key)
+    }
+
+    /// The icon of the folder being made: a plain folder's.
+    pub fn new_folder_icon(&self) -> IconHandle {
+        self.icons.handle(&self.new_folder_key())
+    }
+
+    fn new_folder_key(&self) -> IconKey {
+        self.icons
+            .key(Chain::folder(Path::new(""), &[]), icons::LIST_SIZE)
+    }
+
+    fn title(&self) -> String {
+        self.model.title().to_owned()
+    }
+
+    pub fn iced_theme(&self) -> iced::Theme {
+        self.iced_theme.clone()
+    }
+
+    // Input.
+
+    fn subscription(&self) -> Subscription<Message> {
+        event::listen_with(on_event)
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        let effects = match message {
+            Message::Key(key) if needs_focus(key.key) => {
+                return operate(FocusedInput::default()).map(move |focus| {
+                    Message::FocusedKey(KeyPress {
+                        focus,
+                        ..key.clone()
+                    })
+                });
+            }
+            Message::Key(key) | Message::FocusedKey(key) => self.model.key(key, Instant::now()),
+            Message::Modifiers(modifiers) => {
+                self.model.modifiers_changed(mods(modifiers));
+                Vec::new()
+            }
+            Message::Resized(size) => {
+                self.resized(size);
+                Vec::new()
+            }
+            Message::Rescaled(factor) => {
+                self.icons.scale = icons::lookup_scale(factor);
+                Vec::new()
+            }
+            Message::CloseRequested | Message::Cancel => self.model.cancel(),
+
+            Message::ScanBatch(generation, entries) => self.model.scan_batch(generation, entries),
+            Message::ScanDone(generation, result) => {
+                if self
+                    .scan
+                    .as_ref()
+                    .is_some_and(|scan| scan.generation == generation)
+                {
+                    self.scan = None;
+                }
+                self.model.scan_done(generation, result)
+            }
+            Message::ScanSlow(generation) => {
+                if self
+                    .scan
+                    .as_ref()
+                    .is_some_and(|scan| scan.generation == generation)
+                {
+                    self.slow_scan = true;
+                }
+                Vec::new()
+            }
+            Message::Completions(generation, names) => self.model.completions(generation, names),
+            Message::Icon(event) => {
+                self.icons.answered(event);
+                Vec::new()
+            }
+
+            Message::RowPressed(id) => self.model.row_pressed(id, Instant::now()),
+            Message::RowEntered(id) => {
+                self.model.row_hovered(Some(id));
+                Vec::new()
+            }
+            // The row the pointer left, unless it entered another already: rows higher in
+            // the list hear of the pointer first.
+            Message::RowLeft(id) => {
+                if self.model.hovered() == Some(id) {
+                    self.model.row_hovered(None);
+                }
+                Vec::new()
+            }
+            Message::HeaderClicked(column) => self.model.header_clicked(column),
+            Message::ListScrolled(viewport) => {
+                let height = viewport.bounds().height;
+                self.model.scrolled(viewport.absolute_offset().y, height);
+                Vec::new()
+            }
+            Message::NewFolderEdited(name) => {
+                self.model.new_folder_edited(name);
+                Vec::new()
+            }
+            Message::NewFolderSubmitted => self.model.new_folder_submitted(),
+
+            Message::Navigate(dir) => self.model.navigate(dir),
+            Message::Back => self.model.go_back(),
+            Message::Forward => self.model.go_forward(),
+            Message::Up => self.model.go_up(),
+            Message::NewFolder => self.model.new_folder(),
+            Message::ToggleLocation => self.model.toggle_location(),
+            Message::LocationEdited(text) => self.model.location_edited(text),
+            Message::LocationSubmitted => self.model.location_submitted(),
+            Message::CompletionPicked(index) => self.model.completion_picked(index),
+
+            Message::NameEdited(name) => self.model.name_edited(name),
+            Message::NameSubmitted => self.model.name_submitted(),
+            Message::FilterPicked(index) => self.model.filter_picked(index),
+            Message::ChoicePicked(choice, option) => {
+                self.model.choice_picked(choice, option);
+                Vec::new()
+            }
+            Message::ChoiceToggled(choice, on) => {
+                self.model.choice_toggled(choice, on);
+                Vec::new()
+            }
+            Message::HiddenToggled(on) => self.model.set_hidden(on),
+            Message::Accept => self.model.accept(),
+
+            Message::Prompt(answer) => self.model.prompt_answer(answer),
+            Message::DismissBanner => {
+                self.model.dismiss_banner();
+                Vec::new()
+            }
+        };
+        let task = self.run(effects);
+        self.request_icons();
+        task
+    }
+
+    /// The window's new size, which the model remembers when it is the user's doing. Wayland
+    /// sends the size again when the scale changes, which is no resize.
+    fn resized(&mut self, size: Size) {
+        let known = self.model.window_size();
+        let (width, height) = (size.width.round() as u32, size.height.round() as u32);
+        if (width, height) != (known.width, known.height) {
+            self.model.resized(size.width, size.height);
+        }
+    }
+
+    // Effects.
+
+    /// What the model asked for, as one task. Workers run side by side; the widget operations
+    /// run one after the other in the model's order, as a text input's selection must follow
+    /// its focus, which puts the text cursor at the end.
+    fn run(&mut self, effects: Vec<Effect>) -> Task<Message> {
+        let mut tasks = Vec::new();
+        let mut operations = Task::none();
+        for effect in effects {
+            let operation = match effect {
+                Effect::StartScan { dir, generation } => {
+                    tasks.push(self.start_scan(dir, generation));
+                    continue;
+                }
+                Effect::ListCompletions { dir, generation } => {
+                    tasks.push(list_completions(dir, generation));
+                    continue;
+                }
+                Effect::Finish(response) => {
+                    tasks.push(self.finish(&response));
+                    continue;
+                }
+                Effect::ScrollTo { y } => operation::scroll_to(
+                    view::LIST,
+                    operation::AbsoluteOffset {
+                        x: None,
+                        y: Some(y),
+                    },
+                ),
+                Effect::Focus(field) => operation::focus(view::input_id(field)),
+                Effect::Unfocus => operate(focusable::unfocus()),
+                Effect::Select(field, start, end) => {
+                    operation::select_range(view::input_id(field), start, end)
+                }
+            };
+            operations = operations.chain(operation);
+        }
+        tasks.push(operations);
+        Task::batch(tasks)
+    }
+
+    /// Lists `dir` for the model, in place of the scan under way, which is stopped.
+    fn start_scan(&mut self, dir: PathBuf, generation: u64) -> Task<Message> {
+        self.stop_scan();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let events = scan::spawn(dir, Arc::clone(&self.mime), generation, Arc::clone(&cancel));
+        let (scan, task) = Task::run(events, |event| match event {
+            ScanEvent::Batch(generation, entries) => Message::ScanBatch(generation, entries),
+            ScanEvent::Done(generation, result) => Message::ScanDone(generation, result),
+        })
+        .abortable();
+        self.scan = Some(RunningScan {
+            generation,
+            cancel,
+            task,
+        });
+        self.slow_scan = false;
+        let slow = after(LOADING_DELAY).map(move |()| Message::ScanSlow(generation));
+        Task::batch([scan, slow])
+    }
+
+    /// Stops the scan under way: its thread at the next entry, and its task at once, so no
+    /// batch it has sent is handed on.
+    fn stop_scan(&mut self) {
+        if let Some(scan) = self.scan.take() {
+            scan.cancel.store(true, Ordering::Relaxed);
+            scan.task.abort();
+        }
+    }
+
+    /// Answers the request (04 §4.5, step 9): writes the response line, remembers the
+    /// dialog's state for the application's next dialog, and ends. The model takes no input
+    /// after this.
+    fn finish(&mut self, response: &Response) -> Task<Message> {
+        (self.respond)(response);
+        self.stop_scan();
+        if let Some(store) = &self.store {
+            // Nothing precious: the answer is out, and the next dialog starts from the
+            // defaults.
+            if let Err(err) = store.save(&self.app_key, &self.model.memory()) {
+                warn!(dir = %store.dir().display(), "cannot remember the dialog's state: {err}");
+            }
+        }
+        iced::exit()
+    }
+
+    // Icons.
+
+    /// The icon chain of `entry`: its type's, made once per type, or that of the folder or
+    /// broken link it is.
+    fn chain(&self, entry: &Entry) -> Chain {
+        if entry.is_dir() || entry.flags.contains(EntryFlags::BROKEN) {
+            let special = &self.model.places().places;
+            return Chain::entry(entry, self.model.cwd(), &self.mime, special);
+        }
+        let mut files = self.icons.file_chains.borrow_mut();
+        let chain = files
+            .entry(entry.mime)
+            .or_insert_with(|| Chain::file(&self.mime, entry.mime));
+        chain.clone()
+    }
+
+    /// Asks the icon worker for the icons of the rows the list builds that it was not asked
+    /// for yet.
+    fn request_icons(&mut self) {
+        if self.icons.worker.is_none() {
+            return;
+        }
+        let rows = &self.model.rows()[view::list::built_rows(&self.model)];
+        let mut keys: Vec<IconKey> = rows
+            .iter()
+            .map(|&id| {
+                self.icons
+                    .key(self.chain(self.model.entry(id)), icons::LIST_SIZE)
+            })
+            .collect();
+        if self.model.new_folder_name().is_some() {
+            keys.push(self.new_folder_key());
+        }
+        self.icons.ask(keys);
+    }
+}
+
+#[cfg(test)]
+impl App {
+    /// The dialog showing `model`, for the tests, started with `effects` as the model's first:
+    /// in Skarn's default colours, answering into `respond`, with neither a store nor an icon
+    /// worker.
+    pub fn for_tests(
+        model: Model,
+        effects: Vec<Effect>,
+        mime: Arc<MimeDb>,
+        respond: fn(&Response),
+    ) -> App {
+        let theme = Theme::new(&crate::theme::Decorations::default());
+        let mut app = App::with(model, theme, mime);
+        app.respond = respond;
+        let _ = app.run(effects);
+        app
+    }
+
+    /// Takes `message` as the running dialog does. The tasks it makes are dropped: a key that
+    /// waits for the focus to be looked up is lost (send [`Message::FocusedKey`]), and scans
+    /// run but send nothing.
+    pub fn send(&mut self, message: Message) {
+        let _ = self.update(message);
+    }
+
+    /// The generation of the folder scan under way.
+    pub fn scanning(&self) -> Option<u64> {
+        self.scan.as_ref().map(|scan| scan.generation)
+    }
+
+    pub fn model_mut(&mut self) -> &mut Model {
+        &mut self.model
+    }
+}
+
+/// The icons the list draws: what the icon worker found, and what it was asked for.
+struct Icons {
+    worker: Option<IconWorker>,
+    /// The scale icons are looked up at (see [`icons::lookup_scale`]).
+    scale: u16,
+    found: HashMap<IconKey, IconHandle>,
+    asked: HashSet<IconKey>,
+    /// The icon chain of each file type met: the MIME database lists a type's icon names
+    /// anew on each call, and the view asks for every row on every frame.
+    file_chains: RefCell<HashMap<MimeId, Chain>>,
+}
+
+impl Icons {
+    /// No icons yet, and no worker to find them, at scale 1 until the window says otherwise.
+    fn new() -> Icons {
+        Icons {
+            worker: None,
+            scale: 1,
+            found: HashMap::new(),
+            asked: HashSet::new(),
+            file_chains: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn key(&self, chain: Chain, size: u16) -> IconKey {
+        IconKey::new(chain, size, self.scale)
+    }
+
+    /// The icon of `key` as found, else what stands in for it until then.
+    fn handle(&self, key: &IconKey) -> IconHandle {
+        match self.found.get(key) {
+            Some(handle) => handle.clone(),
+            None => key.placeholder(),
+        }
+    }
+
+    /// Asks the worker for those of `keys` it was not asked for yet, each once.
+    fn ask(&mut self, keys: Vec<IconKey>) {
+        let Some(worker) = &self.worker else {
+            return;
+        };
+        let mut new = Vec::new();
+        for key in keys {
+            if self.asked.insert(key.clone()) {
+                new.push(key);
+            }
+        }
+        if !new.is_empty() {
+            debug!(icons = new.len(), "asking for icons");
+            worker.resolve(new);
+        }
+    }
+
+    fn answered(&mut self, event: IconEvent) {
+        match event {
+            IconEvent::Resolved(key, handle) => {
+                self.found.insert(key, handle);
+            }
+            // The sidebar asks whether its bookmarks' folders exist (M5.11).
+            IconEvent::FolderChecked(..) => {}
+        }
+    }
+}
+
+/// The window's events the dialog takes: keys, and what happens to the window.
+pub fn on_event(event: Event, status: event::Status, _window: window::Id) -> Option<Message> {
+    match event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            physical_key,
+            modifiers,
+            text,
+            ..
+        }) => Some(Message::Key(KeyPress {
+            key: key_code(&key, physical_key),
+            mods: mods(modifiers),
+            text: text.map(|text| text.to_string()),
+            captured: status == event::Status::Captured,
+            focus: TextFocus::None,
+        })),
+        Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+            Some(Message::Modifiers(modifiers))
+        }
+        Event::Window(window::Event::Resized(size)) => Some(Message::Resized(size)),
+        Event::Window(window::Event::Rescaled(factor)) => Some(Message::Rescaled(factor)),
+        Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested),
+        _ => None,
+    }
+}
+
+/// `key` as the model's key map knows it. A character key is the character its key has on a
+/// Latin layout, in lower case, so Ctrl+L is Ctrl+L on a Cyrillic layout too, as Skarn's
+/// bindings are.
+fn key_code(key: &Key, physical: Physical) -> KeyCode {
+    match key {
+        Key::Named(named) => match named {
+            Named::ArrowUp => KeyCode::Up,
+            Named::ArrowDown => KeyCode::Down,
+            Named::ArrowLeft => KeyCode::Left,
+            Named::ArrowRight => KeyCode::Right,
+            Named::PageUp => KeyCode::PageUp,
+            Named::PageDown => KeyCode::PageDown,
+            Named::Home => KeyCode::Home,
+            Named::End => KeyCode::End,
+            Named::Enter => KeyCode::Enter,
+            Named::Escape => KeyCode::Escape,
+            Named::Backspace => KeyCode::Backspace,
+            Named::Tab => KeyCode::Tab,
+            Named::Space => KeyCode::Space,
+            Named::F5 => KeyCode::F5,
+            _ => KeyCode::Other,
+        },
+        Key::Character(text) if text.as_str() == " " => KeyCode::Space,
+        _ => match key.to_latin(physical) {
+            Some(c) => KeyCode::Char(c.to_lowercase().next().unwrap_or(c)),
+            None => KeyCode::Other,
+        },
+    }
+}
+
+fn mods(modifiers: keyboard::Modifiers) -> Mods {
+    Mods {
+        ctrl: modifiers.control(),
+        shift: modifiers.shift(),
+        alt: modifiers.alt(),
+        logo: modifiers.logo(),
+    }
+}
+
+/// Whether what `key` does depends on the text input that has the keyboard, which the glue
+/// then looks up (04 §10.2): the arrows and pages move the list's cursor or the completion's
+/// highlight, Space selects in the list, Tab completes or moves the focus. A text input takes
+/// the other keys it handles itself, which `captured` tells.
+fn needs_focus(key: KeyCode) -> bool {
+    matches!(
+        key,
+        KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Space
+            | KeyCode::Tab
+    )
+}
+
+/// Finds the dialog's text input that has the keyboard focus.
+///
+/// It always answers, [`TextFocus::None`] when no input has the focus. iced's own
+/// `is_focused` answers only when its input is on screen, and a task waiting for an input that
+/// is not (the name entry of an Open dialog) would wait for ever, and the key with it.
+#[derive(Default)]
+struct FocusedInput(TextFocus);
+
+impl Operation<TextFocus> for FocusedInput {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<TextFocus>)) {
+        operate(self);
+    }
+
+    fn focusable(&mut self, id: Option<&Id>, _bounds: Rectangle, state: &mut dyn Focusable) {
+        if state.is_focused() {
+            if let Some(focus) = id.and_then(view::focus_of) {
+                self.0 = focus;
+            }
+        }
+    }
+
+    fn finish(&self) -> Outcome<TextFocus> {
+        Outcome::Some(self.0)
+    }
+}
+
+/// The names of `dir` for the completion, as [`Message::Completions`]. A lister that could not
+/// start lists nothing.
+fn list_completions(dir: PathBuf, generation: u64) -> Task<Message> {
+    Task::future(scan::spawn_names(dir))
+        .map(move |names| Message::Completions(generation, names.unwrap_or_default()))
+}
+
+/// A task that ends after `delay`, timed on a thread of its own: the executor has no timers.
+/// If the thread cannot start, it ends at once.
+fn after(delay: Duration) -> Task<()> {
+    let (done, finished) = oneshot::channel();
+    let timer = thread::Builder::new().name("timer".into()).spawn(move || {
+        thread::sleep(delay);
+        let _ = done.send(());
+    });
+    if let Err(err) = timer {
+        warn!("cannot start a timer: {err}");
+    }
+    Task::future(finished).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use iced::futures::executor::block_on;
+    use iced::futures::StreamExt;
+    use iced::keyboard::key::Code;
+    use iced::keyboard::Modifiers;
+    use iced_test::runtime::task::into_stream;
+    use iced_test::runtime::Action;
+
+    const IGNORED: event::Status = event::Status::Ignored;
+
+    /// What the window's key press becomes.
+    fn press(
+        key: Key,
+        physical: Physical,
+        modifiers: Modifiers,
+        text: Option<&str>,
+        status: event::Status,
+    ) -> KeyPress {
+        let event = Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: physical,
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: text.map(Into::into),
+            repeat: false,
+        });
+        match on_event(event, status, window::Id::unique()) {
+            Some(Message::Key(key)) => key,
+            other => panic!("not a key: {other:?}"),
+        }
+    }
+
+    fn character(text: &str) -> Key {
+        Key::Character(text.into())
+    }
+
+    #[test]
+    fn keys_are_taken_on_a_latin_layout() {
+        // Ctrl+L on a Cyrillic layout is Ctrl+L.
+        let key = press(
+            character("д"),
+            Physical::Code(Code::KeyL),
+            Modifiers::CTRL,
+            None,
+            IGNORED,
+        );
+        assert_eq!(key.key, KeyCode::Char('l'));
+        assert!(key.mods.ctrl && !key.mods.shift);
+        assert_eq!(key.focus, TextFocus::None);
+        // A capital types its capital, and is its letter's key.
+        let key = press(
+            character("A"),
+            Physical::Code(Code::KeyA),
+            Modifiers::SHIFT,
+            Some("A"),
+            IGNORED,
+        );
+        assert_eq!(key.key, KeyCode::Char('a'));
+        assert_eq!(key.text.as_deref(), Some("A"));
+        assert!(key.mods.shift);
+        assert_eq!(key.printable(), Some("A"));
+        // `~` opens the location entry.
+        let key = press(
+            character("~"),
+            Physical::Code(Code::Backquote),
+            Modifiers::SHIFT,
+            Some("~"),
+            IGNORED,
+        );
+        assert_eq!(key.key, KeyCode::Char('~'));
+    }
+
+    #[test]
+    fn named_keys_and_space() {
+        let unidentified = Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
+        let named = |named: Named| {
+            let key = press(
+                Key::Named(named),
+                unidentified,
+                Modifiers::default(),
+                None,
+                IGNORED,
+            );
+            key.key
+        };
+        assert_eq!(named(Named::ArrowUp), KeyCode::Up);
+        assert_eq!(named(Named::ArrowLeft), KeyCode::Left);
+        assert_eq!(named(Named::PageDown), KeyCode::PageDown);
+        assert_eq!(named(Named::End), KeyCode::End);
+        assert_eq!(named(Named::Enter), KeyCode::Enter);
+        assert_eq!(named(Named::Escape), KeyCode::Escape);
+        assert_eq!(named(Named::Backspace), KeyCode::Backspace);
+        assert_eq!(named(Named::Tab), KeyCode::Tab);
+        assert_eq!(named(Named::F5), KeyCode::F5);
+        assert_eq!(named(Named::F6), KeyCode::Other);
+        assert_eq!(named(Named::Space), KeyCode::Space);
+        // winit names Space; iced's simulator types it.
+        let space = press(
+            character(" "),
+            unidentified,
+            Modifiers::default(),
+            Some(" "),
+            IGNORED,
+        );
+        assert_eq!(space.key, KeyCode::Space);
+        assert_eq!(space.printable(), Some(" "));
+        // A text input took Enter: captured.
+        let enter = press(
+            Key::Named(Named::Enter),
+            unidentified,
+            Modifiers::default(),
+            None,
+            event::Status::Captured,
+        );
+        assert!(enter.captured);
+    }
+
+    #[test]
+    fn only_the_list_and_completion_keys_ask_for_the_focus() {
+        for key in [
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Space,
+            KeyCode::Tab,
+        ] {
+            assert!(needs_focus(key), "{key:?}");
+        }
+        for key in [
+            KeyCode::Enter,
+            KeyCode::Escape,
+            KeyCode::Home,
+            KeyCode::Backspace,
+            KeyCode::Char('l'),
+        ] {
+            assert!(!needs_focus(key), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn window_events() {
+        let id = window::Id::unique();
+        let window = |event| on_event(Event::Window(event), IGNORED, id);
+        assert!(matches!(
+            window(window::Event::CloseRequested),
+            Some(Message::CloseRequested)
+        ));
+        assert!(matches!(
+            window(window::Event::Resized(Size::new(800.0, 600.0))),
+            Some(Message::Resized(size)) if size == Size::new(800.0, 600.0)
+        ));
+        assert!(matches!(
+            window(window::Event::Rescaled(1.5)),
+            Some(Message::Rescaled(1.5))
+        ));
+        assert!(window(window::Event::Focused).is_none());
+        let modifiers = Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::ALT));
+        assert!(matches!(
+            on_event(modifiers, IGNORED, id),
+            Some(Message::Modifiers(Modifiers::ALT))
+        ));
+        assert_eq!(
+            mods(Modifiers::CTRL | Modifiers::LOGO),
+            Mods {
+                ctrl: true,
+                logo: true,
+                ..Mods::default()
+            }
+        );
+    }
+
+    /// A focusable widget's state, for [`FocusedInput`].
+    struct State(bool);
+
+    impl Focusable for State {
+        fn is_focused(&self) -> bool {
+            self.0
+        }
+
+        fn focus(&mut self) {
+            self.0 = true;
+        }
+
+        fn unfocus(&mut self) {
+            self.0 = false;
+        }
+    }
+
+    #[test]
+    fn the_focused_input_is_always_answered() {
+        let bounds = Rectangle::default();
+        let mut operation = FocusedInput::default();
+        // Focused widgets that are not the dialog's inputs, and inputs without the focus.
+        operation.focusable(None, bounds, &mut State(true));
+        operation.focusable(Some(&view::LIST), bounds, &mut State(true));
+        operation.focusable(Some(&view::LOCATION), bounds, &mut State(false));
+        assert!(matches!(operation.finish(), Outcome::Some(TextFocus::None)));
+        operation.focusable(Some(&view::NEW_FOLDER), bounds, &mut State(true));
+        assert!(matches!(
+            operation.finish(),
+            Outcome::Some(TextFocus::NewFolder)
+        ));
+    }
+
+    #[test]
+    fn the_timer_ends_after_its_delay() {
+        let start = Instant::now();
+        let delay = Duration::from_millis(30);
+        let mut actions = into_stream(after(delay)).expect("a task that does something");
+        assert!(matches!(block_on(actions.next()), Some(Action::Output(()))));
+        assert!(start.elapsed() >= delay);
+    }
+}
