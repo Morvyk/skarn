@@ -762,12 +762,14 @@ impl Ui {
         self.sessions
     }
 
-    /// Shows `entry` on `host`, laid out with `theme`, at `now`.
+    /// Shows `entry` on `host`, laid out with `theme`, at `now`. The widget the dialog gives the
+    /// keyboard focus first is scrolled into view: a selected tile further down the picker's
+    /// list must not be shared unseen.
     pub(crate) fn show(&mut self, mut entry: Entry, host: &Output, theme: Theme, now: Duration) {
         let mut state = WidgetState::default();
         entry.dialog.shown(&mut state, now);
         debug!(owner = ?entry.owner, output = host.name(), "dialog shown");
-        self.active = Some(ActiveModal {
+        let mut active = ActiveModal {
             entry,
             host: host.downgrade(),
             state,
@@ -776,7 +778,13 @@ impl Ui {
             painter: Painter::new(),
             pointer: None,
             last_click: None,
-        });
+        };
+        if active.ensure_layout(&theme) {
+            if let (Some(layout), Some(id)) = (&active.layout, active.state.focused) {
+                nav::scroll_into_view(&layout.frame, &mut active.state, id);
+            }
+        }
+        self.active = Some(active);
         self.theme = Some(theme);
         self.commands.push(UiCommand::RepaintAll);
     }

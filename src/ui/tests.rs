@@ -696,6 +696,56 @@ fn the_seat_is_taken_back_only_while_dialogs_are_up() {
     assert_eq!(h.asked.regrabs, 1);
 }
 
+#[test]
+fn a_dialog_shows_the_widget_it_gives_the_focus_first() {
+    use picker::{tile_id, AppInfo, OutputEntry, PickerSpec, ScreencastPicker, WindowEntry};
+    use skarn_protocols::portal::v1::server::skarn_screencast_picker_v1::SourceType;
+
+    // A picker whose portal preselected the last of more windows than the output shows: its
+    // tile has the focus, and the list is scrolled to it.
+    let objects = Objects::new();
+    let windows = (0..30)
+        .map(|index| WindowEntry {
+            identifier: format!("w{index}"),
+            title: format!("Window {index}"),
+            app: "Foot".into(),
+            icon: Default::default(),
+            size: (1280, 800).into(),
+        })
+        .collect();
+    let monitor = OutputEntry {
+        name: "DP-1".into(),
+        label: "Monitor".into(),
+        detail: String::new(),
+        size: (1920, 1080).into(),
+    };
+    let last = SourceKey::Toplevel("w29".into());
+    let spec = PickerSpec {
+        types: SourceType::all(),
+        multiple: true,
+        preselect: vec![last.clone()],
+        ..PickerSpec::default()
+    };
+    let mut picker = ScreencastPicker::new(spec, AppInfo::default());
+    picker.update(vec![monitor], windows);
+    let mut ui = Ui::default();
+    assert!(ui.enqueue(Modal::new(picker), objects.owner(), None));
+    let entry = ui.next_entry().unwrap();
+    ui.begin(None);
+    let host = output("TEST-1", (1920, 1080), 1.0, Transform::Normal);
+    ui.show(entry, &host, theme(), ZERO);
+
+    let state = ui.widget_state().unwrap().clone();
+    assert_eq!(state.focused, Some(tile_id(&last)));
+    let active = ui.active.as_mut().unwrap();
+    assert!(active.ensure_layout(&theme()));
+    let frame = &active.layout.as_ref().unwrap().frame;
+    let list = &frame.scrolls[0];
+    assert!(list.offset > 0 && list.offset == list.max_offset(), "{list:?}");
+    let tile = frame.stop_of(tile_id(&last)).unwrap().rect;
+    assert!(list.viewport.contains_rect(tile), "{tile:?} out of {list:?}");
+}
+
 /// A focus target that can die.
 #[derive(Clone, Debug, PartialEq)]
 struct Target(&'static str, Rc<Cell<bool>>);
