@@ -1291,8 +1291,8 @@ fn offscreen_checks(
         2,
     );
 
-    // Frame 2 redraws only an 8x8 square, through a `TextureRenderBuffer` (what capture views
-    // and thumbnails are built on), and is not waited for either.
+    // Frame 2 redraws only an 8x8 square, through a `TextureRenderBuffer` (a partial redraw of a
+    // bound texture, as capture views and thumbnails do), and is not waited for either.
     let mut buffer = TextureRenderBuffer::from_texture(&*renderer, offscreen.clone(), 1, Transform::Normal, None);
     let mut redraw_sync = None;
     buffer

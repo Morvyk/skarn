@@ -191,7 +191,7 @@ impl ThumbSet {
     pub fn picture<'a>(&self, key: ThumbKey, capture: &'a CaptureState) -> Option<ThumbImage<'a>> {
         let view = capture.thumbnail_view(self.thumbs.get(&key)?.id)?;
         Some(ThumbImage {
-            buffer: view.buffer(),
+            texture: view.texture(),
             size: view.size,
         })
     }

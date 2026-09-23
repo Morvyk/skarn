@@ -54,8 +54,7 @@ use smithay::{
     backend::{
         allocator::Fourcc,
         renderer::{
-            damage::OutputDamageTracker, element::texture::TextureRenderBuffer, Bind, Color32F, ExportMem, Frame as _,
-            Offscreen, Renderer, Texture as _,
+            damage::OutputDamageTracker, Bind, Color32F, ExportMem, Frame as _, Offscreen, Renderer, Texture as _,
         },
     },
     input::keyboard::{Keycode, Keysym, ModifiersState},
@@ -78,7 +77,7 @@ use super::{
 };
 use crate::{
     backend::render_elements::SkarnRenderElement,
-    capture::CaptureState,
+    capture::{views::ViewTexture, CaptureState},
     color::{math, ImageDescription, OutputColorState, SdrTransfer},
     config::{self, parse_keybind, Action, NamedAction},
     decor::{physical_rect, Decorations, IconSource, Rgba},
@@ -906,7 +905,7 @@ fn interact_with(ui: &mut Ui, sample: Sample, theme: &Theme, host: Size<i32, Log
 
 /// A stand-in for a live thumbnail: a texture of one colour.
 struct Picture {
-    buffer: TextureRenderBuffer<VulkanTexture>,
+    texture: ViewTexture,
     size: Size<i32, Physical>,
     colour: Rgba,
 }
@@ -931,11 +930,10 @@ impl Pictures {
             };
             sync.wait()
                 .map_err(|err| format!("a stand-in picture did not finish: {err:?}"))?;
-            let buffer = TextureRenderBuffer::from_texture(&*renderer, texture, 1, Transform::Normal, None);
             map.insert(
                 *key,
                 Picture {
-                    buffer,
+                    texture: ViewTexture::new(renderer, texture),
                     size: *size,
                     colour: *colour,
                 },
@@ -948,7 +946,7 @@ impl Pictures {
 impl ThumbSource for Pictures {
     fn thumbnail(&self, key: ThumbKey) -> Option<ThumbImage<'_>> {
         self.0.get(&key).map(|picture| ThumbImage {
-            buffer: &picture.buffer,
+            texture: &picture.texture,
             size: picture.size,
         })
     }

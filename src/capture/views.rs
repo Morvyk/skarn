@@ -5,7 +5,10 @@
 //! update redraws only what changed since the last one, and records that change as the texture's
 //! damage. Whatever draws the texture in its turn (through [`SceneView::element`]) therefore sees
 //! exactly the part of it that changed, the way it sees a client surface's damage: a damage
-//! tracker drawing the view redraws, and reports, no more than that.
+//! tracker drawing the view redraws, and reports, no more than that. The view keeps the damage of
+//! its last [`DAMAGE_HISTORY`] updates ([`ViewTexture`]), so this holds for trackers that draw it
+//! less often than it is updated too: a 30 fps capture of the workspace while an output repaints
+//! at 144 Hz, a 15 fps thumbnail of a 240 Hz output.
 //!
 //! # Mirrors
 //!
@@ -98,12 +101,10 @@ use smithay::{
         allocator::Fourcc,
         renderer::{
             damage::{Error as DamageError, OutputDamageTracker},
-            element::{
-                texture::{TextureRenderBuffer, TextureRenderElement},
-                Kind, RenderElement,
-            },
+            element::{texture::TextureRenderElement, Id, Kind, RenderElement},
             sync::SyncPoint,
-            Bind, Color32F, Offscreen,
+            utils::DamageBag,
+            Bind, Color32F, ContextId, Offscreen, Renderer,
         },
         session::Session as _,
     },
@@ -134,6 +135,79 @@ use crate::{
 /// for every output to repaint once, short enough to go unnoticed when one cannot.
 pub const MIRROR_WAIT: Duration = Duration::from_millis(100);
 
+/// How many updates of a view its damage history holds (see the module documentation). An
+/// element made from the view before more updates than this is drawn whole again, and reported
+/// whole as damage. Smithay's `TextureRenderBuffer` keeps 4, fewer than a mirror is updated
+/// between two frames of a 30 fps workspace capture while its output repaints at 144 Hz: every
+/// such frame would redraw the whole output, and a capture into shared memory read it back
+/// whole. 32 covers a 240 Hz output drawn 7.5 times a second, while the history stays a few
+/// rectangles per update.
+pub const DAMAGE_HISTORY: usize = 32;
+
+/// The texture of a view with the damage of its updates, which the elements made from it carry:
+/// what smithay's `TextureRenderBuffer` is, with a deeper history ([`DAMAGE_HISTORY`]). Its
+/// buffer scale is 1 and it is upright, so its logical space is its pixel space.
+#[derive(Debug)]
+pub struct ViewTexture {
+    /// The id of every element made from it: a damage tracker takes them for one element, whose
+    /// damage since it last drew it the history answers.
+    id: Id,
+    /// The renderer the texture belongs to.
+    context_id: ContextId<VulkanTexture>,
+    texture: VulkanTexture,
+    /// The damage of its last updates, in its pixels.
+    damage: DamageBag<i32, Buffer>,
+}
+
+impl ViewTexture {
+    /// `texture`, of `renderer`, as it is: elements made from it before an update carry no
+    /// damage, and a tracker that never drew it draws it whole.
+    pub fn new(renderer: &VulkanRenderer, texture: VulkanTexture) -> Self {
+        ViewTexture {
+            id: Id::new(),
+            context_id: renderer.context_id(),
+            texture,
+            damage: DamageBag::new(DAMAGE_HISTORY),
+        }
+    }
+
+    /// The texture.
+    // Read back by the tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn texture(&self) -> &VulkanTexture {
+        &self.texture
+    }
+
+    /// The texture as an element whose top-left corner is at `location` (physical, in the
+    /// target), showing `src` of it (in its pixels; `None` for all of it) drawn at `size`
+    /// (logical, scaled by the target's scale; `None` for the size of `src`), with `alpha`
+    /// (`None` for opaque). It carries the texture's damage: a damage tracker that drew an
+    /// element of it before gets only what the updates since then changed, as long as there
+    /// were at most [`DAMAGE_HISTORY`] of them. Untagged, so drawn as sRGB SDR.
+    pub fn element(
+        &self,
+        location: Point<f64, Physical>,
+        alpha: Option<f32>,
+        src: Option<Rectangle<f64, Logical>>,
+        size: Option<Size<i32, Logical>>,
+    ) -> TextureRenderElement<VulkanTexture> {
+        TextureRenderElement::from_texture_with_damage(
+            self.id.clone(),
+            self.context_id.clone(),
+            location,
+            self.texture.clone(),
+            1,
+            Transform::Normal,
+            alpha,
+            src,
+            size,
+            None,
+            self.damage.snapshot(),
+            Kind::Unspecified,
+        )
+    }
+}
+
 /// An offscreen texture that a damage tracker keeps showing an element list (see the module
 /// documentation).
 #[derive(Debug)]
@@ -145,11 +219,7 @@ pub(crate) struct SceneView {
     /// Draws the elements into the texture, damage only once it holds a frame.
     tracker: OutputDamageTracker,
     /// The texture with the damage of every update, which elements made from it carry.
-    buffer: TextureRenderBuffer<VulkanTexture>,
-    /// The texture itself (the buffer does not hand it out), for reading it back.
-    // Read back by the tests.
-    #[cfg_attr(not(test), allow(dead_code))]
-    texture: VulkanTexture,
+    texture: ViewTexture,
     /// Whether an update has drawn into the texture: until then it has no content, and the
     /// first update draws it whole.
     drawn: bool,
@@ -163,14 +233,11 @@ impl SceneView {
         scale: Scale<f64>,
     ) -> Result<Self, VulkanError> {
         let texture = renderer.create_buffer(Fourcc::Argb8888, (size.w, size.h).into())?;
-        // Buffer scale 1: the buffer's logical space is its pixel space.
-        let buffer = TextureRenderBuffer::from_texture(renderer, texture.clone(), 1, Transform::Normal, None);
         Ok(SceneView {
             size,
             scale,
             tracker: OutputDamageTracker::new(size, scale, Transform::Normal),
-            buffer,
-            texture,
+            texture: ViewTexture::new(renderer, texture),
             drawn: false,
         })
     }
@@ -191,13 +258,7 @@ impl SceneView {
     }
 
     /// The texture with the damage of every update, for elements that show only part of it.
-    pub fn buffer(&self) -> &TextureRenderBuffer<VulkanTexture> {
-        &self.buffer
-    }
-
-    /// The texture.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn texture(&self) -> &VulkanTexture {
+    pub fn texture(&self) -> &ViewTexture {
         &self.texture
     }
 
@@ -214,37 +275,33 @@ impl SceneView {
         // Age 1: the texture holds the tracker's last frame, as nothing else draws into it.
         let age = usize::from(self.drawn);
         let tracker = &mut self.tracker;
-        let mut sync = None;
-        let drawn = self.buffer.render().draw(|texture| {
-            let mut target = renderer.bind(texture)?;
-            let result = match tracker.render_output(renderer, &mut target, age, elements, clear) {
-                Ok(result) => result,
-                Err(DamageError::Rendering(err)) => return Err(err),
-                Err(DamageError::OutputNoMode(_)) => {
-                    return Err(VulkanError::Other("view tracker without a mode".into()))
-                }
-            };
-            let Some(damage) = result.damage else {
-                return Ok(Vec::new());
-            };
-            // Upright, with the origin at the top-left corner: the tracker's physical
-            // coordinates are the texture's pixels.
-            let damage: Vec<Rectangle<i32, Buffer>> = damage
-                .iter()
-                .map(|rect| Rectangle::new((rect.loc.x, rect.loc.y).into(), (rect.size.w, rect.size.h).into()))
-                .collect();
-            sync = Some(result.sync);
-            Ok(damage)
+        let rendered = renderer.bind(&mut self.texture.texture).and_then(|mut target| {
+            match tracker.render_output(renderer, &mut target, age, elements, clear) {
+                Ok(result) => Ok(result),
+                Err(DamageError::Rendering(err)) => Err(err),
+                Err(DamageError::OutputNoMode(_)) => Err(VulkanError::Other("view tracker without a mode".into())),
+            }
         });
-        if let Err(err) = drawn {
-            self.tracker = OutputDamageTracker::new(self.size, self.scale, Transform::Normal);
-            self.drawn = false;
-            return Err(err);
-        }
-        if sync.is_some() {
-            self.drawn = true;
-        }
-        Ok(sync)
+        let result = match rendered {
+            Ok(result) => result,
+            Err(err) => {
+                self.tracker = OutputDamageTracker::new(self.size, self.scale, Transform::Normal);
+                self.drawn = false;
+                return Err(err);
+            }
+        };
+        let Some(damage) = result.damage else {
+            return Ok(None);
+        };
+        // Upright, with the origin at the top-left corner: the tracker's physical coordinates are
+        // the texture's pixels.
+        self.texture.damage.add(
+            damage
+                .iter()
+                .map(|rect| Rectangle::new((rect.loc.x, rect.loc.y).into(), (rect.size.w, rect.size.h).into())),
+        );
+        self.drawn = true;
+        Ok(Some(result.sync))
     }
 
     /// The whole view as an element whose top-left corner is at `location` (physical, in the
@@ -258,14 +315,7 @@ impl SceneView {
         size: Size<i32, Logical>,
     ) -> TextureRenderElement<VulkanTexture> {
         let src = Rectangle::from_size((f64::from(self.size.w), f64::from(self.size.h)).into());
-        TextureRenderElement::from_texture_render_buffer(
-            location,
-            &self.buffer,
-            None,
-            Some(src),
-            Some(size),
-            Kind::Unspecified,
-        )
+        self.texture.element(location, None, Some(src), Some(size))
     }
 }
 
@@ -405,14 +455,13 @@ pub struct ThumbnailView<'a> {
     /// Whether the source still exists. The image of a source that went away keeps what it last
     /// showed.
     pub source_alive: bool,
-    buffer: &'a TextureRenderBuffer<VulkanTexture>,
+    texture: &'a ViewTexture,
 }
 
 impl<'a> ThumbnailView<'a> {
-    /// The image with its damage, for callers that make their element themselves. Its buffer
-    /// scale is 1 and it is upright, so its logical space is its pixel space.
-    pub fn buffer(&self) -> &'a TextureRenderBuffer<VulkanTexture> {
-        self.buffer
+    /// The image with its damage, for callers that make their element themselves.
+    pub fn texture(&self) -> &'a ViewTexture {
+        self.texture
     }
 
     /// The image as an element whose top-left corner is at `location` (physical, relative to the
@@ -430,14 +479,8 @@ impl<'a> ThumbnailView<'a> {
     ) -> TextureRenderElement<VulkanTexture> {
         // Without a `src`, the element would take `size` for the part of the image it shows.
         let whole = Rectangle::from_size((f64::from(self.size.w), f64::from(self.size.h)).into());
-        TextureRenderElement::from_texture_render_buffer(
-            location,
-            self.buffer,
-            Some(alpha),
-            Some(src.unwrap_or(whole)),
-            Some(size),
-            Kind::Unspecified,
-        )
+        self.texture
+            .element(location, Some(alpha), Some(src.unwrap_or(whole)), Some(size))
     }
 }
 
@@ -747,7 +790,7 @@ impl Thumbnails {
         Some(ThumbnailView {
             size: image.size(),
             source_alive: thumbnail.alive,
-            buffer: image.buffer(),
+            texture: image.texture(),
         })
     }
 
@@ -1291,7 +1334,7 @@ mod tests {
             .unwrap()
             .is_some());
         assert!(view.is_drawn());
-        let pixels = read(&mut renderer, view.texture());
+        let pixels = read(&mut renderer, view.texture().texture());
         assert_eq!(pixel(&pixels, 64, 12, 12), RED);
         assert_eq!(pixel(&pixels, 64, 40, 30), BLUE);
         let seen = view.element(Point::default(), (64, 48).into()).current_commit();
@@ -1320,7 +1363,7 @@ mod tests {
         }
         let area: i32 = damage.iter().map(|rect| rect.size.w * rect.size.h).sum();
         assert!(area < 64 * 48 / 2, "only what changed: {damage:?}");
-        let pixels = read(&mut renderer, view.texture());
+        let pixels = read(&mut renderer, view.texture().texture());
         assert_eq!(pixel(&pixels, 64, 12, 12), BLUE, "the old place is redrawn");
         assert_eq!(pixel(&pixels, 64, 45, 25), RED);
     }
@@ -1388,8 +1431,8 @@ mod tests {
                 .unwrap();
         }
         let workspace = read(&mut renderer, &frame);
-        let mirror_a = read(&mut renderer, mirrors.get(&a).unwrap().texture());
-        let mirror_b = read(&mut renderer, mirrors.get(&b).unwrap().texture());
+        let mirror_a = read(&mut renderer, mirrors.get(&a).unwrap().texture().texture());
+        let mirror_b = read(&mut renderer, mirrors.get(&b).unwrap().texture().texture());
         let at = |x, y| pixel(&workspace, 192, x, y);
 
         // A at twice its size, B at its own: exactly what the mirrors hold.
@@ -1445,6 +1488,68 @@ mod tests {
             None,
             "reported once"
         );
+    }
+
+    /// A mirror updated many times between two frames of the workspace (a 144 Hz output under a
+    /// 30 fps capture, a 240 Hz one under a 15 fps thumbnail) hands the workspace what those
+    /// updates changed, not the whole output, as far back as its damage history reaches; beyond
+    /// that, the whole mirror.
+    #[test]
+    #[ignore = "needs a Vulkan device: cargo test -- --ignored"]
+    fn a_mirror_read_less_often_than_it_is_updated_hands_on_only_what_changed() {
+        let mut renderer = renderer();
+        let a = output("A");
+        let screen = Rectangle::<i32, Logical>::from_size((256, 128).into());
+        let (size, clear) = (Size::from((256, 128)), Color32F::BLACK);
+        let geometry = SourceGeometry::workspace([(screen, 1.0)]).unwrap();
+        // A white 4 × 4 square over grey, moved a pixel to the right by every update.
+        let (square, background) = (Id::new(), Id::new());
+        let scene = |x| {
+            vec![
+                solid(&square, rect(x, 8, 4, 4), Color32F::new(1.0, 1.0, 1.0, 1.0)),
+                solid(&background, rect(0, 0, 256, 128), Color32F::new(0.5, 0.5, 0.5, 1.0)),
+            ]
+        };
+        let mut mirrors = Mirrors::default();
+        let update = |renderer: &mut VulkanRenderer, mirrors: &mut Mirrors, x: i32| {
+            let elements = scene(x);
+            let drawn = mirrors.update(renderer, &a, size, Scale::from(1.0), &paint_list(&elements), clear);
+            assert!(drawn.unwrap().is_some(), "update {x} drew");
+        };
+        let mut pipeline = ScenePipeline::new(geometry.size, geometry.scale);
+        let mut frame = |renderer: &mut VulkanRenderer, mirrors: &Mirrors| {
+            let scene = workspace_scene(renderer, &[(screen, mirrors.get(&a).unwrap())], &geometry, None);
+            pipeline
+                .probe(&scene.elements(false), scene.clear())
+                .expect("the mirror changed")
+        };
+        update(&mut renderer, &mut mirrors, 0);
+        let whole = rect(0, 0, 256, 128);
+        assert_eq!(frame(&mut renderer, &mirrors), vec![whole], "the first frame is whole");
+
+        // As many updates as the history holds: only the square's way.
+        let history = DAMAGE_HISTORY as i32;
+        for x in 1..=history {
+            update(&mut renderer, &mut mirrors, x);
+        }
+        let damage = frame(&mut renderer, &mirrors);
+        let way = rect(0, 8, history + 4, 4);
+        assert!(
+            damage.iter().all(|damaged| way.contains_rect(*damaged)),
+            "only where the square was: {damage:?}"
+        );
+        let now = rect(history, 8, 4, 4);
+        assert!(
+            damage.iter().any(|damaged| damaged.contains_rect(now)),
+            "where it is now: {damage:?}"
+        );
+
+        // One more than it holds: the whole mirror.
+        for x in history + 1..=history * 2 + 1 {
+            update(&mut renderer, &mut mirrors, x);
+        }
+        let damage = frame(&mut renderer, &mirrors);
+        assert!(damage.iter().any(|damaged| damaged.contains_rect(whole)), "{damage:?}");
     }
 
     /*
@@ -1997,7 +2102,7 @@ mod tests {
         assert!(drawn.unwrap().is_some());
         let image = thumbnail.image.as_ref().expect("the thumbnail");
         assert_eq!(image.size(), physical(4, 2));
-        let pixels = read(&mut renderer, image.texture());
+        let pixels = read(&mut renderer, image.texture().texture());
         let mixed = [128, 0, 128, 255];
         for y in 0..2 {
             for x in 0..2 {
@@ -2060,7 +2165,10 @@ mod tests {
                 .unwrap()
         };
         let image = |renderer: &mut VulkanRenderer, thumbnails: &Thumbnails| {
-            read(renderer, thumbnails.thumbnails[&id].image.as_ref().unwrap().texture())
+            read(
+                renderer,
+                thumbnails.thumbnails[&id].image.as_ref().unwrap().texture().texture(),
+            )
         };
 
         assert!(draw(&mut renderer, &mirrors, &mut thumbnails).is_some());

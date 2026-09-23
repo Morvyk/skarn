@@ -45,7 +45,6 @@ use std::{
 use smithay::{
     backend::renderer::element::{
         memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
-        texture::{TextureRenderBuffer, TextureRenderElement},
         Kind,
     },
     utils::{Logical, Physical, Point, Rectangle, Scale, Size},
@@ -55,6 +54,7 @@ use tracing::warn;
 use super::{Align, Font, Frame, Prim, PrimKey, Rect, ThumbKey};
 use crate::{
     backend::render_elements::{ColorManaged, SkarnRenderElement},
+    capture::views::ViewTexture,
     color::{ImageDescription, OutputColorState},
     decor::{
         buttons::{render_glyph, Glyph},
@@ -62,14 +62,14 @@ use crate::{
         text::FontSpec,
         Decorations, IconSource, Image, Rgba, SolidPart,
     },
-    render::{CornerClip, VulkanRenderer, VulkanTexture},
+    render::{CornerClip, VulkanRenderer},
 };
 
 /// A live picture: the damage-tracked texture, whose logical space is its pixel space (buffer
 /// scale 1, upright), and its size in pixels.
 #[derive(Clone, Copy, Debug)]
 pub struct ThumbImage<'a> {
-    pub buffer: &'a TextureRenderBuffer<VulkanTexture>,
+    pub texture: &'a ViewTexture,
     pub size: Size<i32, Physical>,
 }
 
@@ -285,13 +285,11 @@ impl Painter {
                     let dest = fit_picture(slot, picture.size, sf);
                     let logical = logical_for(dest.size, sf);
                     if let Some(placement) = place(dest, logical, picture.size, clip, sf) {
-                        let element = TextureRenderElement::from_texture_render_buffer(
+                        let element = picture.texture.element(
                             placement.location.to_f64(),
-                            picture.buffer,
                             None,
                             Some(placement.src),
                             Some(placement.size),
-                            Kind::Unspecified,
                         );
                         elements.push(SkarnRenderElement::Thumbnail(
                             ColorManaged::new(element, ImageDescription::SDR_SRGB, output_color)
