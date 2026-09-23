@@ -1,14 +1,17 @@
 //! `skarn --ui-preview [out-dir]`: the widget kit rendered offscreen, without KMS.
 //!
 //! Two sample dialogs built with the kit — a screencast picker and a global shortcuts dialog,
-//! with made-up monitors, windows and shortcuts — are laid out over a dimmed stand-in desktop
-//! and rendered with the real [`Painter`] through an [`OutputDamageTracker`] into offscreen
-//! textures, at scales 1, 1.5 and 2, once into an sRGB target and once into an FP16
-//! PQ/BT.2020 one as on an HDR output. The picker's live thumbnails are stand-ins: textures of
-//! one colour each, drawn through the same thumbnail path as the real ones; one window has
-//! none and shows its placeholder. The dialogs are brought into the state they are shown in
-//! with the kit's own input handling: the keyboard focused the first tile, the wheel scrolled
-//! the picker's list so that the viewport cuts through pictures, the pointer hovers a tile.
+//! with made-up monitors, windows and shortcuts — are shown by the modal manager ([`Ui`]) over
+//! a stand-in desktop, as they would be on a real output: the manager puts the card on its
+//! host output and the scrim over it, and draws them with the real [`Painter`]. They are
+//! rendered through an [`OutputDamageTracker`] into offscreen textures, at scales 1, 1.5 and
+//! 2, once into an sRGB target and once into an FP16 PQ/BT.2020 one as on an HDR output. The
+//! picker's live thumbnails are stand-ins: textures of one colour each, drawn through the same
+//! thumbnail path as the real ones; one window has none and shows its placeholder. The dialogs
+//! are brought into the state they are shown in with the manager's input handling, which must
+//! reach the state the kit's own input handling does: the keyboard focused the first tile, the
+//! wheel scrolled the picker's list so that the viewport cuts through pictures, the pointer
+//! hovers a tile.
 //!
 //! Each render is checked, and written to `<out-dir>/<dialog>-<scale>x-<sdr|hdr>.png`:
 //!
@@ -19,8 +22,10 @@
 //!   whose pixels depend on rounding and rasterisation, are left out. Pictures cut by the
 //!   scroll viewport are checked right inside the viewport's edge (the picture) and right
 //!   outside it (not the picture).
-//! * **Damage.** Laying the dialog out again and rendering it again into the same texture
-//!   damages nothing; moving the pointer to another widget damages only the two widgets.
+//! * **Damage.** Drawing the dialog again into the same texture damages nothing; moving the
+//!   pointer to another widget damages only the two widgets.
+//! * **Other outputs.** A second output next to the host shows the scrim over the desktop and
+//!   nothing else.
 //!
 //! The PNGs are 8-bit sRGB, and for HDR 16-bit PQ/BT.2020 with a `cICP` chunk, which
 //! HDR-capable viewers show as an HDR output would.
@@ -32,6 +37,8 @@ use std::{
     fs,
     io::BufWriter,
     path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
 };
 
 use smithay::{
@@ -42,12 +49,16 @@ use smithay::{
             Offscreen, Renderer, Texture as _,
         },
     },
+    input::keyboard::{Keycode, Keysym, ModifiersState},
+    output::{Mode, Output, PhysicalProperties, Subpixel},
+    reexports::wayland_server::backend::ObjectId,
     utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform},
 };
 
 use super::{
+    card_origin,
     kit::{
-        centred, columns, grid, grid_height, grow, nav,
+        columns, grid, grid_height, grow, nav,
         paint::{Painter, ThumbImage, ThumbSource},
         rect, row_end, widget_id,
         widgets::{
@@ -56,10 +67,11 @@ use super::{
         },
         Align, Column, Frame, Prim, Rect, TextStyle, Theme, ThumbKey, WidgetId, WidgetState,
     },
-    strings,
+    output_logical, strings, Activation, Dialog, Modal, ModalOwner, Reaction, RepeatInfo, Ui, UiKey,
 };
 use crate::{
     backend::render_elements::SkarnRenderElement,
+    capture::CaptureState,
     color::{math, ImageDescription, OutputColorState, SdrTransfer},
     config,
     decor::{buttons::Glyph, physical_rect, Decorations, IconSource, Rgba},
@@ -98,7 +110,7 @@ pub fn run(out_dir: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
     let mut report = Report::default();
     for sample in Sample::ALL {
         renderer.set_output_color(OutputColorState::SDR);
-        let pictures = Pictures::new(&mut renderer, &sample.pictures())?;
+        let pictures = Rc::new(Pictures::new(&mut renderer, &sample.pictures())?);
         for (size, scale) in OUTPUTS {
             for hdr in [false, true] {
                 let output = PreviewOutput::new(size.into(), scale, hdr);
@@ -165,12 +177,32 @@ impl PreviewOutput {
         PreviewOutput { size, scale, color }
     }
 
-    /// The output's size in logical pixels.
+    /// The output's size in logical pixels, as the space lays it out.
     fn logical(&self) -> Size<i32, Logical> {
-        Size::from((
-            (f64::from(self.size.w) / self.scale).round() as i32,
-            (f64::from(self.size.h) / self.scale).round() as i32,
-        ))
+        self.size.to_f64().to_logical(self.scale).to_i32_ceil()
+    }
+
+    /// The output as the compositor would have it, named `name`, at `location` in the global
+    /// space.
+    fn output(&self, name: &str, location: Point<i32, Logical>) -> Output {
+        let properties = PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "Skarn".into(),
+            model: "UI preview".into(),
+        };
+        let output = Output::new(name.to_owned(), properties);
+        let mode = Mode {
+            size: self.size,
+            refresh: 60_000,
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            Some(smithay::output::Scale::Fractional(self.scale)),
+            Some(location),
+        );
+        output
     }
 
     fn fourcc(&self) -> Fourcc {
@@ -849,8 +881,8 @@ fn shortcuts(theme: &Theme, state: &WidgetState, host: Size<i32, Logical>) -> Fr
     frame
 }
 
-/// The stand-in desktop under the dialog: a background, two windows and the scrim.
-fn backdrop(theme: &Theme, host: Size<i32, Logical>) -> Frame {
+/// The stand-in desktop under the dialog: a background and two windows.
+fn backdrop(host: Size<i32, Logical>) -> Frame {
     let mut frame = Frame::new(host);
     let id = widget_id("backdrop");
     let (w, h) = (host.w, host.h);
@@ -867,8 +899,92 @@ fn backdrop(theme: &Theme, host: Size<i32, Logical>) -> Frame {
         Rgba::rgb(0x88, 0xc0, 0xd0),
         [10.0; 4],
     );
-    frame.fill((id, 3), frame.bounds(), theme.scrim, [0.0; 4]);
     frame
+}
+
+/// The model of the scrim the modal manager draws over an output of logical size `host`.
+fn scrim(theme: &Theme, host: Size<i32, Logical>) -> Frame {
+    let mut frame = Frame::new(host);
+    frame.fill((widget_id("scrim"), 0), frame.bounds(), theme.scrim, [0.0; 4]);
+    frame
+}
+
+// ---- through the modal manager ------------------------------------------------------------
+
+/// A sample dialog as the modal manager shows it. It answers nothing.
+struct PreviewDialog {
+    sample: Sample,
+    pictures: Rc<Pictures>,
+}
+
+impl Dialog for PreviewDialog {
+    fn layout(&self, theme: &Theme, state: &WidgetState, host: Size<i32, Logical>) -> Frame {
+        self.sample.layout(theme, state, host)
+    }
+
+    fn activate(&mut self, _id: WidgetId, _how: Activation, _now: Duration) -> Reaction {
+        Reaction::Ignored
+    }
+
+    fn thumbnail<'a>(&'a self, key: ThumbKey, _capture: Option<&'a CaptureState>) -> Option<ThumbImage<'a>> {
+        self.pictures.thumbnail(key)
+    }
+}
+
+/// A modal manager showing `sample` on `host` (at the origin of the global space), without a
+/// seat: nobody gets its answer, nothing is grabbed.
+fn manager(sample: Sample, pictures: &Rc<Pictures>, theme: &Theme, host: &Output) -> Ui {
+    let mut ui = Ui::default();
+    let dialog = PreviewDialog {
+        sample,
+        pictures: pictures.clone(),
+    };
+    ui.enqueue(Modal::new(dialog), ModalOwner::Picker(ObjectId::null()), None);
+    let entry = ui.next_entry().expect("the dialog was queued");
+    ui.begin(None);
+    ui.show(entry, host, theme.clone(), Duration::ZERO);
+    ui
+}
+
+/// A key press with no modifiers held.
+fn press(keysym: Keysym) -> UiKey {
+    UiKey {
+        keycode: Keycode::new(0),
+        modified: keysym,
+        raw_latin: Some(keysym),
+        mods: ModifiersState::default(),
+    }
+}
+
+/// Moves the pointer over the middle of widget `id` of `frame`, the dialog on `host`.
+fn point_ui_at(ui: &mut Ui, frame: &Frame, host: Size<i32, Logical>, id: WidgetId) {
+    if let Some(hit) = frame.hits.iter().find(|hit| hit.id == id) {
+        let origin = card_origin(host, frame.size).to_f64();
+        ui.pointer_motion(origin + middle(hit.rect), Some(Rectangle::from_size(host)));
+    }
+}
+
+/// Brings the dialog `ui` shows into the state [`Sample::interact`] reaches, through the modal
+/// manager's input handling: Home, and for the picker the wheel over its list, then the pointer
+/// over a widget.
+fn interact_with(ui: &mut Ui, sample: Sample, theme: &Theme, host: Size<i32, Logical>) {
+    let no_repeat = RepeatInfo::new(0, 0);
+    ui.key(&press(Keysym::Home), Duration::ZERO, no_repeat);
+    let state = ui.widget_state().cloned().unwrap_or_default();
+    let frame = sample.layout(theme, &state, host);
+    match sample {
+        Sample::Picker => {
+            if let Some(area) = frame.scrolls.first() {
+                let origin = card_origin(host, frame.size).to_f64();
+                ui.pointer_motion(origin + middle(area.viewport), Some(Rectangle::from_size(host)));
+                ui.pointer_axis(PICKER_SCROLL);
+            }
+            let state = ui.widget_state().cloned().unwrap_or_default();
+            let frame = sample.layout(theme, &state, host);
+            point_ui_at(ui, &frame, host, widget_id("tile/workspace"));
+        }
+        Sample::Shortcuts => point_ui_at(ui, &frame, host, widget_id("button/cancel")),
+    }
 }
 
 // ---- stand-in pictures --------------------------------------------------------------------
@@ -925,7 +1041,7 @@ impl ThumbSource for Pictures {
 
 // ---- rendering ----------------------------------------------------------------------------
 
-/// Renders `sample` for `output`, checks it and writes its PNG.
+/// Renders `sample` for `output` through the modal manager, checks it and writes its PNG.
 #[allow(clippy::too_many_arguments)]
 fn preview(
     renderer: &mut VulkanRenderer,
@@ -933,32 +1049,48 @@ fn preview(
     theme: &Theme,
     sample: Sample,
     output: &PreviewOutput,
-    pictures: &Pictures,
+    pictures: &Rc<Pictures>,
     dir: &Path,
     report: &mut Report,
 ) -> Result<(), Box<dyn Error>> {
     let name = output.name(sample);
     let host = output.logical();
     let scale = Scale::from(output.scale);
+    // The dialog's output, and another one right of it.
+    let host_output = output.output("PREVIEW-1", (0, 0).into());
+    let other_output = output.output("PREVIEW-2", (host.w, 0).into());
+    let mut ui = manager(sample, pictures, theme, &host_output);
+    interact_with(&mut ui, sample, theme, host);
     let state = sample.interact(theme, host);
+    let reached = ui.widget_state().cloned().unwrap_or_default();
+    report.check(
+        &format!("{name}: input through the manager"),
+        reached == state && output_logical(&host_output) == Some((host, output.scale)),
+        format!(
+            "focus {:?}, hover {:?}, scroll {:?}",
+            reached.focused, reached.hover, reached.scroll
+        ),
+    );
     let frame = sample.layout(theme, &state, host);
-    let origin = centred(Rectangle::from_size(host), frame.size).loc;
-    let behind = backdrop(theme, host);
+    let origin = card_origin(host, frame.size);
+    let behind = backdrop(host);
+    let dimmed = scrim(theme, host);
 
-    let mut dialog_painter = Painter::new();
+    // What the manager draws on an output, over the desktop; and how many elements are its.
     let mut backdrop_painter = Painter::new();
-    let mut paint = |renderer: &mut VulkanRenderer, deco: &mut Decorations, frame: &Frame| {
-        let mut elements = dialog_painter.elements(frame, origin, scale, renderer, deco, pictures, &output.color);
+    let mut paint = |ui: &mut Ui, renderer: &mut VulkanRenderer, deco: &mut Decorations, on: &Output| {
+        let mut elements = ui.output_elements(on, renderer, deco, None, scale, &output.color);
+        let dialog = elements.len();
         elements.extend(backdrop_painter.elements(
             &behind,
             (0, 0).into(),
             scale,
             renderer,
             deco,
-            pictures,
+            &**pictures,
             &output.color,
         ));
-        elements
+        (elements, dialog)
     };
 
     renderer.set_output_color(output.color);
@@ -966,7 +1098,7 @@ fn preview(
     let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
 
     // The first render draws everything.
-    let elements = paint(renderer, deco, &frame);
+    let (elements, _) = paint(&mut ui, renderer, deco, &host_output);
     let damage = render(renderer, &mut tracker, &mut target, 0, &elements)?;
     report.check(
         &format!("{name}: first render"),
@@ -974,37 +1106,36 @@ fn preview(
         format!("{} elements", elements.len()),
     );
     let pixels = read(renderer, &target, output.fourcc())?;
+    let under = [(&behind, (0, 0).into()), (&dimmed, (0, 0).into())];
     check_pixels(
         &name,
         output,
         &pixels,
-        &[(&behind, (0, 0).into()), (&frame, origin)],
+        &[under[0], under[1], (&frame, origin)],
         pictures,
         report,
     );
-    check_cuts(&name, output, &pixels, &frame, origin, &behind, pictures, report);
+    check_cuts(&name, output, &pixels, &frame, origin, &under, pictures, report);
     let path = dir.join(format!("{name}.png"));
     write_png(&path, output, &pixels)?;
     println!("wrote {}", path.display());
 
-    // Laid out and painted again, nothing changed: nothing is damaged.
-    let again = sample.layout(theme, &state, host);
-    let elements = paint(renderer, deco, &again);
+    // Drawn again, nothing changed: nothing is damaged.
+    let (elements, _) = paint(&mut ui, renderer, deco, &host_output);
     let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
     report.check(
         &format!("{name}: idle second render"),
-        again == frame && damage.is_none(),
+        damage.is_none(),
         format!("damage {damage:?}"),
     );
 
     // The pointer moves to another widget: only the two widgets are damaged.
-    let mut moved = state.clone();
     let before = state.hover;
-    point_at(&frame, &mut moved, sample.next_hover());
-    let after = sample.layout(theme, &moved, host);
-    let elements = paint(renderer, deco, &after);
+    point_ui_at(&mut ui, &frame, host, sample.next_hover());
+    let after = ui.widget_state().and_then(|state| state.hover);
+    let (elements, _) = paint(&mut ui, renderer, deco, &host_output);
     let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
-    let allowed: Vec<Rectangle<i32, Physical>> = [before, moved.hover]
+    let allowed: Vec<Rectangle<i32, Physical>> = [before, after]
         .into_iter()
         .flatten()
         .filter_map(|id| frame.hits.iter().find(|hit| hit.id == id))
@@ -1018,8 +1149,28 @@ fn preview(
     };
     report.check(
         &format!("{name}: hover moved"),
-        moved.hover != before && !damage.is_empty() && damage.iter().all(inside),
+        after == Some(sample.next_hover()) && after != before && !damage.is_empty() && damage.iter().all(inside),
         format!("damage {damage:?} within {allowed:?}"),
+    );
+
+    // The other output: the scrim over the desktop, and nothing else.
+    let mut other = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut other_tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let (elements, dialog) = paint(&mut ui, renderer, deco, &other_output);
+    render(renderer, &mut other_tracker, &mut other, 0, &elements)?;
+    report.check(
+        &format!("{name}: other output"),
+        dialog == 1,
+        format!("{dialog} elements of the manager's (the scrim)"),
+    );
+    let pixels = read(renderer, &other, output.fourcc())?;
+    check_pixels(
+        &format!("{name} other output"),
+        output,
+        &pixels,
+        &under,
+        pictures,
+        report,
     );
     Ok(())
 }
@@ -1232,7 +1383,7 @@ fn check_pixels(
 }
 
 /// Checks the pictures the scroll viewport cuts: the picture right inside the viewport's edge,
-/// something else right outside it.
+/// something else right outside it. `behind` is what is drawn under the dialog.
 #[allow(clippy::too_many_arguments)]
 fn check_cuts(
     name: &str,
@@ -1240,7 +1391,7 @@ fn check_cuts(
     pixels: &[u8],
     frame: &Frame,
     origin: Point<i32, Logical>,
-    behind: &Frame,
+    behind: &[(&Frame, Point<i32, Logical>)],
     pictures: &Pictures,
     report: &mut Report,
 ) {
@@ -1276,8 +1427,10 @@ fn check_cuts(
             for (y, is_picture) in [(inside, true), (outside, false)] {
                 let p = origin.to_f64() + Point::from((x, y));
                 let mut layers = Vec::new();
-                let known = model(behind, (0, 0).into(), p, pictures, &mut layers)
-                    .and_then(|()| model(frame, origin, p, pictures, &mut layers));
+                let known = behind
+                    .iter()
+                    .chain([&(frame, origin)])
+                    .try_for_each(|(frame, origin)| model(frame, *origin, p, pictures, &mut layers));
                 let result = match known {
                     None => Err(format!("the model does not know ({x}, {y})")),
                     Some(()) if layers.contains(&picture.colour) != is_picture => {
@@ -1448,11 +1601,13 @@ mod tests {
     fn the_model_blends_fills_and_leaves_edges_out() {
         let theme = theme();
         let host = Size::from((800, 600));
-        let behind = backdrop(&theme, host);
+        let behind = backdrop(host);
+        let dimmed = scrim(&theme, host);
         let pictures = Pictures(HashMap::new());
         let mut layers = Vec::new();
         // In the middle of the background: the background under the scrim.
         assert!(model(&behind, (0, 0).into(), (20.5, 580.5).into(), &pictures, &mut layers).is_some());
+        assert!(model(&dimmed, (0, 0).into(), (20.5, 580.5).into(), &pictures, &mut layers).is_some());
         assert_eq!(layers, vec![Rgba::rgb(0x2e, 0x34, 0x40), theme.scrim]);
         // On the first window's edge, or in its rounded corner: unknown.
         layers.clear();

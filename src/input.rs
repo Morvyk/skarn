@@ -9,6 +9,10 @@
 //! Intercepted key presses remember their key code so the matching release is swallowed too
 //! and clients never see half a chord.
 //!
+//! While one of Skarn's dialogs is up ([`crate::ui`]) only VT switching and the `exit` binding
+//! still run, so a dialog can never trap the user; every other key press goes to the dialog,
+//! never to a client, and so does its release.
+//!
 //! Pointer events over window decorations never reach a client: motion updates the hovered
 //! button and the cursor shape (resize arrows over borders), a left press on the titlebar
 //! starts a move grab (a double click toggles maximize), on a border a resize grab, and a
@@ -27,7 +31,7 @@ use smithay::{
     },
     desktop::Window,
     input::{
-        keyboard::{keysyms, FilterResult, Keysym, KeysymHandle, ModifiersState},
+        keyboard::{keysyms, FilterResult, Keycode, Keysym, KeysymHandle, ModifiersState},
         pointer::{AxisFrame, ButtonEvent, CursorIcon, GrabStartData, MotionEvent, RelativeMotionEvent},
     },
     reexports::wayland_server::{protocol::wl_surface::WlSurface, Resource},
@@ -41,6 +45,7 @@ use crate::{
     decor::{with_decoration, Button, DecorationHit, PointerTarget},
     shell::ResizeEdge,
     state::{KeyboardFocusTarget, Skarn},
+    ui::UiKey,
 };
 
 /// The Linux input code of the left mouse button.
@@ -89,8 +94,11 @@ pub enum KeyAction {
     Bind(Action),
     /// Switch to the given virtual terminal (`Ctrl+Alt+F1..F12`).
     VtSwitch(i32),
-    /// The key was intercepted but nothing more happens (releases of bound keys).
-    None,
+    /// A key pressed while one of Skarn's dialogs is up: it goes to the dialog.
+    Ui(UiKey),
+    /// A key whose press was intercepted came up: nothing more happens, except that a dialog
+    /// stops repeating it.
+    Release(Keycode),
 }
 
 /// Maps a pressed key to an action, if it is bound.
@@ -118,6 +126,16 @@ fn key_action_for_handle(binds: &[Keybind], mods: &ModifiersState, handle: &Keys
     key_action(binds, mods, handle.raw_latin_sym_or_raw_current_sym(), handle.modified_sym())
 }
 
+/// Whether `action` still runs while one of Skarn's dialogs is up: switching virtual terminals
+/// (the keys or a `vt` binding) and `exit`, so that a dialog can never trap the user. Every
+/// other key goes to the dialog.
+fn passes_modal(action: &KeyAction) -> bool {
+    matches!(
+        action,
+        KeyAction::VtSwitch(_) | KeyAction::Bind(Action::Named(NamedAction::Exit) | Action::Vt(_))
+    )
+}
+
 impl Skarn {
     /// Dispatches one input event.
     pub fn process_input_event<B: InputBackend>(&mut self, event: InputEvent<B>) {
@@ -129,6 +147,10 @@ impl Skarn {
             InputEvent::PointerAxis { event } => self.on_pointer_axis::<B>(event),
             // Touch, tablets and gestures are not supported in this milestone.
             _ => {}
+        }
+        // What the dialogs' grabs left to do, now that the seat is free.
+        if self.ui.has_commands() {
+            self.ui_apply();
         }
     }
 
@@ -145,17 +167,26 @@ impl Skarn {
         let mut suppressed = std::mem::take(&mut self.suppressed_keys);
         let action = keyboard.input::<KeyAction, _>(self, keycode, key_state, serial, time, |state, mods, handle| {
             match key_state {
-                KeyState::Pressed => match key_action_for_handle(&state.binds, mods, &handle) {
-                    Some(action) => {
+                KeyState::Pressed => {
+                    let action = key_action_for_handle(&state.binds, mods, &handle);
+                    // The dialog gets the key once this returns: the filter runs inside
+                    // Smithay's keyboard handling.
+                    if state.ui.is_modal() && !action.as_ref().is_some_and(passes_modal) {
                         suppressed.push(keycode);
-                        FilterResult::Intercept(action)
+                        return FilterResult::Intercept(KeyAction::Ui(UiKey::new(keycode, mods, &handle)));
                     }
-                    None => FilterResult::Forward,
-                },
+                    match action {
+                        Some(action) => {
+                            suppressed.push(keycode);
+                            FilterResult::Intercept(action)
+                        }
+                        None => FilterResult::Forward,
+                    }
+                }
                 KeyState::Released => match suppressed.iter().position(|code| *code == keycode) {
                     Some(index) => {
                         suppressed.remove(index);
-                        FilterResult::Intercept(KeyAction::None)
+                        FilterResult::Intercept(KeyAction::Release(keycode))
                     }
                     None => FilterResult::Forward,
                 },
@@ -166,7 +197,9 @@ impl Skarn {
         match action {
             Some(KeyAction::Bind(action)) => self.run_action(&action),
             Some(KeyAction::VtSwitch(vt)) => self.switch_vt(vt),
-            Some(KeyAction::None) | None => {}
+            Some(KeyAction::Ui(key)) => self.ui_key(key),
+            Some(KeyAction::Release(keycode)) => self.ui_key_released(keycode),
+            None => {}
         }
     }
 
@@ -692,6 +725,25 @@ mod tests {
             Some(KeyAction::VtSwitch(12))
         );
         assert_eq!(key_action(&binds, &mods(false, false), Some(Keysym::e), Keysym::e), None);
+    }
+
+    #[test]
+    fn only_vt_switches_and_exit_pass_a_dialog() {
+        let binds = vec![
+            parse_keybind("Super+Return", Action::spawn(Command::Shell("kitty".into()))).unwrap(),
+            parse_keybind("Super+Shift+E", Action::EXIT).unwrap(),
+            parse_keybind("Super+F2", Action::vt(2)).unwrap(),
+            parse_keybind("Super+Q", Action::Named(NamedAction::CloseWindow)).unwrap(),
+        ];
+        let passes = |mods: ModifiersState, raw: Keysym, modified: Keysym| {
+            key_action(&binds, &mods, Some(raw), modified).is_some_and(|action| passes_modal(&action))
+        };
+        assert!(passes(mods(false, false), Keysym::XF86_Switch_VT_3, Keysym::XF86_Switch_VT_3));
+        assert!(passes(mods(true, true), Keysym::e, Keysym::E), "exit");
+        assert!(passes(mods(true, false), Keysym::F2, Keysym::F2), "a vt binding");
+        assert!(!passes(mods(true, false), Keysym::Return, Keysym::Return), "spawn");
+        assert!(!passes(mods(true, false), Keysym::q, Keysym::q), "close-window");
+        assert!(!passes(mods(false, false), Keysym::Escape, Keysym::Escape), "not bound");
     }
 
     #[test]

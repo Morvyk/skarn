@@ -8,6 +8,9 @@
 //! [`Skarn::minimized`] with their location. A window that goes fullscreen is remembered on
 //! its output so the backend can render it alone and let the DRM compositor scan the client
 //! buffer out directly.
+//!
+//! While one of Skarn's dialogs is up ([`crate::ui`]) the seat is the dialog's: interactive
+//! moves and resizes do not start (one under way ends where it is) and menus cannot grab.
 
 use std::cell::RefCell;
 
@@ -371,6 +374,8 @@ pub struct ResizeSurfaceGrab {
     edges: ResizeEdge,
     initial_rect: Rectangle<i32, Logical>,
     last_window_size: Size<i32, Logical>,
+    /// The resize is over: the button came up, or another grab took the pointer.
+    ended: bool,
 }
 
 impl ResizeSurfaceGrab {
@@ -394,7 +399,24 @@ impl ResizeSurfaceGrab {
             edges,
             initial_rect,
             last_window_size: initial_rect.size,
+            ended: false,
         })
+    }
+
+    /// Ends the resize at the size it reached: the window stops resizing, and its client's
+    /// next commit puts its far edge in place ([`finish_resize`]).
+    fn finish(&self, data: &Skarn) {
+        win::set_resizing(&self.window, false);
+        win::set_size(&self.window, Some(self.last_window_size), data.space.element_bbox(&self.window));
+        win::send_configure(&self.window, false);
+        if let Some(toplevel) = self.window.toplevel() {
+            ResizeSurfaceState::with(toplevel.wl_surface(), |state| {
+                *state = ResizeSurfaceState::WaitingForLastCommit {
+                    edges: self.edges,
+                    initial_rect: self.initial_rect,
+                };
+            });
+        }
     }
 }
 
@@ -473,19 +495,9 @@ impl PointerGrab<Skarn> for ResizeSurfaceGrab {
             return;
         }
         let notify = self.start_data.focus.is_some();
+        self.ended = true;
         end_grab(self, data, handle, event, notify);
-
-        win::set_resizing(&self.window, false);
-        win::set_size(&self.window, Some(self.last_window_size), data.space.element_bbox(&self.window));
-        win::send_configure(&self.window, false);
-        if let Some(toplevel) = self.window.toplevel() {
-            ResizeSurfaceState::with(toplevel.wl_surface(), |state| {
-                *state = ResizeSurfaceState::WaitingForLastCommit {
-                    edges: self.edges,
-                    initial_rect: self.initial_rect,
-                };
-            });
-        }
+        self.finish(data);
     }
 
     fn axis(&mut self, data: &mut Skarn, handle: &mut PointerInnerHandle<'_, Skarn>, details: AxisFrame) {
@@ -534,6 +546,12 @@ impl PointerGrab<Skarn> for ResizeSurfaceGrab {
 
     fn unset(&mut self, data: &mut Skarn) {
         data.interactive = None;
+        // Another grab took the pointer before the button came up (one of Skarn's dialogs
+        // appeared): the resize ends where it is.
+        if !std::mem::replace(&mut self.ended, true) {
+            debug!("resize grab taken over");
+            self.finish(data);
+        }
     }
 }
 
@@ -862,6 +880,10 @@ impl Skarn {
         if win::is_override_redirect(window) {
             return;
         }
+        // The pointer belongs to Skarn's dialogs while one is up.
+        if self.ui.is_modal() {
+            return;
+        }
         let pointer = self.pointer.clone();
         let Some(initial_window_location) = self.space.element_location(window) else {
             debug!("move request for a window that is not mapped");
@@ -903,6 +925,10 @@ impl Skarn {
             return;
         };
         if win::is_maximized(window) || win::is_fullscreen(window) || win::is_override_redirect(window) {
+            return;
+        }
+        // The pointer belongs to Skarn's dialogs while one is up.
+        if self.ui.is_modal() {
             return;
         }
         let initial_rect = Rectangle::new(location, window.geometry().size);
@@ -1068,6 +1094,11 @@ impl XdgShellHandler for Skarn {
     }
 
     fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        // No menu opens over one of Skarn's dialogs: its grab would take the seat from it.
+        if self.ui.is_modal() {
+            surface.send_popup_done();
+            return;
+        }
         let Some(seat) = Seat::<Skarn>::from_resource(&seat) else {
             return;
         };
