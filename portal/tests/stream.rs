@@ -4,9 +4,10 @@
 //! links to it and gets the capture's frames in memfd buffers, or in dma-bufs when it takes
 //! modifiers, with the header, damage and transform metadata; a resized source renegotiates;
 //! failed dma-bufs fall back to memfds; the source's end, StopCasts and the daemon's end take
-//! the cast down. A consumer that pauses gets what changed meanwhile when it resumes, and one
-//! slower than the frame interval still gets the last image of a burst of changes. Then `debug
-//! stream` as a user runs it, on an output, a window and the workspace.
+//! the cast down. A consumer that comes after another gets a frame of an idle source at once,
+//! one that pauses gets what changed meanwhile when it resumes, and one slower than the frame
+//! interval still gets the last image of a burst of changes. Then `debug stream` as a user runs
+//! it, on an output, a window and the workspace.
 //!
 //! Nothing reaches the desktop's compositor, PipeWire or GPU: the fake serves one end of a
 //! socket pair, the daemon's socket lives in a temporary directory, and dma-bufs are the
@@ -814,6 +815,43 @@ fn frames_within(consumer: &Consumer, wait: Duration) -> Vec<common::pipewire::R
             _ => None,
         })
         .collect()
+}
+
+/// A consumer that comes after another one left gets a frame at once, although the source is
+/// idle: Skarn draws a session's first frame at once but later ones only once its source
+/// changed, and the frame it held went with the old buffers, so the capture starts a new
+/// session. The frame is whole, shows what the source shows, and its sequence number goes on.
+/// The same for a consumer of dma-bufs after one of memfds and the other way round.
+#[test]
+fn a_new_consumer_of_an_idle_source_gets_a_frame_at_once() {
+    let Some(run) = Run::start(setup()) else {
+        return;
+    };
+    let infos = run
+        .start_casts("/session/1", &[output("DP-1")], CursorMode::Hidden)
+        .unwrap();
+    let node = infos[0].node_id;
+    let consumer = Consumer::start(&run.pipewire, node, 1000);
+    assert_eq!(consumer.frame().pixels, pattern((64, 32)));
+    run.skarn.with(|skarn, _| skarn.paint("DP-1", [0, 0, 8, 8], 0xff0000));
+    assert_eq!(consumer.frame().seq, 1);
+    drop(consumer);
+
+    let dmabufs = Wants::dmabuf(1000, &[BLOCK_LINEAR, MOD_LINEAR], true);
+    for (round, wants) in [dmabufs, Wants::shm(1000)].into_iter().enumerate() {
+        let consumer = Consumer::start_with(&run.pipewire, node, wants);
+        let frame = consumer.frame();
+        assert_eq!(frame.seq, 2 + round as u64);
+        assert_eq!(frame.damage, [(0, 0, 64, 32)]);
+        assert_eq!(frame.pixels, image(&run.skarn, "DP-1"));
+        assert_ne!(frame.pixels, pattern((64, 32)), "the new session sees the change");
+        assert_eq!(run.skarn.count("create_session DP-1"), 2 + round);
+        assert_eq!(
+            run.skarn.count("ext_image_copy_capture_session_v1.destroy DP-1"),
+            1 + round
+        );
+        drop(consumer);
+    }
 }
 
 /// A consumer that pauses its stream, as OBS does with the sources of a scene it switches away

@@ -23,7 +23,9 @@
 //! frames the capture finishes are kept, so the capture soon has nothing to write into and
 //! stops. Once a consumer runs the stream again, the newest frame kept goes to it at once: Skarn
 //! would not draw another before the source changes. The damage of frames the consumer never got
-//! goes with the next one it gets.
+//! goes with the next one it gets. New buffers (a consumer that came after another one, or chose
+//! a format again) get no frame of an idle source either, save the first of a session: the cast
+//! then restarts the capture.
 //!
 //! When dma-bufs fail, a cast gives up on them for good and offers memfds only, which makes
 //! PipeWire and the consumer replace the buffers: when no buffer can be allocated in the layout
@@ -241,6 +243,9 @@ struct Cast {
     missed: Damage,
     /// The newest frame kept while no consumer ran the stream.
     parked: Option<ParkedFrame>,
+    /// The capture delivered a frame since its session began: Skarn draws the next one only
+    /// once the source changed.
+    captured: bool,
     /// Start was answered with this cast: its end is news for the D-Bus side.
     started: bool,
     /// dma-bufs failed: the stream offers memfds only.
@@ -405,6 +410,14 @@ impl Cast {
                     let max_fps = negotiated.max_fps.unwrap_or(self.max_fps).min(self.max_fps);
                     cx.capture.set_max_fps(self.capture, max_fps);
                     self.frame_interval = pacing::interval(max_fps);
+                    // New buffers come with the format (a consumer came after another, or
+                    // chose again), and the frame the capture had asked for in an old one went
+                    // with it. Skarn would draw the next only once the source changed: a new
+                    // session gets the consumer a frame of an idle source at once, and whole.
+                    if std::mem::take(&mut self.captured) {
+                        tracing::debug!(cast = self.id, "new buffers: restarting the capture");
+                        cx.capture.restart(self.capture, cx.now);
+                    }
                 }
             }
             Change::BufferAdded(buffer, memory) => {
@@ -555,6 +568,7 @@ impl Cast {
             // PipeWire removed the buffer before the frame came round.
             return;
         };
+        self.captured = true;
         let mut meta = FrameMeta {
             pts: frame.timestamp,
             seq: frame.seq,
@@ -1019,6 +1033,7 @@ impl MediaState {
                 frame_interval: pacing::interval(max_fps),
                 missed: Damage::Full,
                 parked: None,
+                captured: false,
                 started: false,
                 dmabuf_broken: false,
             },
