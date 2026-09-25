@@ -528,7 +528,9 @@ OpenFile, SaveFile and SaveFiles each run `skarn-file-chooser` once, found like 
   local folders count, and a bookmark of a folder the sidebar shows already is left out.
 * **Live folders.** The folder on show is watched with inotify: a file that appears, changes or
   goes shows within about 0.15 s, where it sorts, with the cursor, the selection and the rows in
-  view kept. Bursts of more than 256 names, a change to `.hidden` and a folder deleted or moved
+  view kept. When the entry under the cursor goes, the cursor moves on to its neighbour, which the
+  user did not choose: Enter does nothing there, and Open does not go into it, until the user
+  moves the cursor or selects that row; what is still selected, Open still takes. Bursts of more than 256 names, a change to `.hidden` and a folder deleted or moved
   list the folder again quietly. When inotify's limits (`fs.inotify.max_user_instances`,
   `fs.inotify.max_user_watches`) are used up the list stays static and a line is logged.
 * **Look and memory.** The colours, font and icon theme come from Skarn's `[decorations]`, read

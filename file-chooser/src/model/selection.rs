@@ -72,6 +72,9 @@ pub struct Selection {
     selected: HashSet<EntryId>,
     /// Whether the user has put the cursor anywhere since the folder opened.
     moved: bool,
+    /// Whether the cursor only took the place of the entry it was on, gone from the list (see
+    /// [`replace_cursor`](Self::replace_cursor)), and the user has not put it anywhere since.
+    stand_in: bool,
 }
 
 impl Selection {
@@ -96,6 +99,12 @@ impl Selection {
     /// then takes the cursor's folder rather than the one on show (04 §9.4).
     pub fn moved(&self) -> bool {
         self.moved
+    }
+
+    /// Whether the cursor stands in for the entry the user put it on, which went: its row is
+    /// none the user chose, and Enter is not for it (see [`replace_cursor`](Self::replace_cursor)).
+    pub fn stand_in(&self) -> bool {
+        self.stand_in
     }
 
     pub fn is_selected(&self, id: EntryId) -> bool {
@@ -193,6 +202,7 @@ impl Selection {
         }
         self.cursor = Some(id);
         self.moved = true;
+        self.stand_in = false;
     }
 
     /// Space: adds the cursor's row to the selection or takes it out, or, when only one entry
@@ -208,6 +218,7 @@ impl Selection {
             self.selected.insert(id);
         }
         self.anchor = Some(id);
+        self.stand_in = false;
         true
     }
 
@@ -223,6 +234,7 @@ impl Selection {
     pub fn restore_cursor(&mut self, id: EntryId) {
         self.cursor = Some(id);
         self.anchor = Some(id);
+        self.stand_in = false;
     }
 
     /// Selects `id` again, as it was before a rescan, or as the entry the dialog came back
@@ -240,6 +252,7 @@ impl Selection {
         self.selected.retain(|&id| shown(id));
         if self.cursor.is_some_and(|id| !shown(id)) {
             self.cursor = None;
+            self.stand_in = false;
         }
         if self.anchor.is_some_and(|id| !shown(id)) {
             self.anchor = None;
@@ -256,6 +269,7 @@ impl Selection {
         selectable: impl Fn(EntryId) -> bool,
     ) {
         self.cursor = self.cursor.and_then(&map);
+        self.stand_in &= self.cursor.is_some();
         self.anchor = self.anchor.and_then(&map);
         self.selected = self
             .selected
@@ -267,11 +281,14 @@ impl Selection {
 
     /// Puts the cursor on `id`, which takes the place of the entry the cursor was on, gone
     /// from the list. The user did not choose `id`: until they move the cursor again, a folder
-    /// dialog takes the folder on show rather than the neighbour of the one they moved to.
+    /// dialog takes the folder on show rather than the neighbour of the one they moved to, and
+    /// the cursor is a [`stand_in`](Self::stand_in), which an Enter meant for the entry that
+    /// went must not open or go into.
     pub fn replace_cursor(&mut self, id: EntryId) {
         self.cursor = Some(id);
         self.anchor = self.anchor.or(Some(id));
         self.moved = false;
+        self.stand_in = true;
     }
 }
 
@@ -583,9 +600,25 @@ mod tests {
         selection.replace_cursor(EntryId(4));
         assert_eq!(selection.cursor(), Some(EntryId(4)));
         assert!(!selection.moved());
+        assert!(selection.stand_in());
+        // Its entry changing leaves it standing in; a move of the user's makes it theirs.
+        selection.remap(Some, any);
+        assert!(selection.stand_in());
         // A Shift move ranges from the anchor, which was kept.
         selection.step(rows, Step::Up, 3, Extend::Range, any);
         assert_eq!(selected(&selection, rows), [1, 2, 3]);
+        assert!(!selection.stand_in());
+        // So do Space, and the cursor put back where it was; a cursor gone stands in for none.
+        for settle in [
+            |s: &mut Selection| assert!(s.toggle_cursor(any)),
+            |s: &mut Selection| s.restore_cursor(EntryId(2)),
+            |s: &mut Selection| s.remap(|_| None, any),
+            |s: &mut Selection| s.retain(|_| false),
+        ] {
+            selection.replace_cursor(EntryId(3));
+            settle(&mut selection);
+            assert!(!selection.stand_in());
+        }
     }
 
     #[test]

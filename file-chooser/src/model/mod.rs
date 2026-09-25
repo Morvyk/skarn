@@ -544,8 +544,9 @@ impl Model {
     }
 
     /// Whether the default button does something (04 §9.4): with files or a folder to open
-    /// selected, or the cursor on a folder to go into; with a name to save as; always when
-    /// choosing a folder, which is the one on show if no other.
+    /// selected, or the cursor on a folder to go into (not one it only moved on to, see
+    /// [`chosen_cursor`](Self::chosen_cursor)); with a name to save as; always when choosing a
+    /// folder, which is the one on show if no other.
     pub fn can_accept(&self) -> bool {
         match &self.mode {
             Mode::Open {
@@ -553,8 +554,7 @@ impl Model {
             } => {
                 !self.selection.is_empty()
                     || self
-                        .selection
-                        .cursor()
+                        .chosen_cursor()
                         .is_some_and(|id| self.entry(id).is_dir())
             }
             Mode::Open {
@@ -1334,12 +1334,27 @@ impl Model {
         Vec::new()
     }
 
-    /// Enter in the list: activates the cursor's row, or accepts when there is none.
+    /// Enter in the list: activates the cursor's row, or accepts when there is none. A cursor
+    /// that moved on from the entry the user put it on, gone from the list, is on no row of
+    /// theirs (see [`chosen_cursor`](Self::chosen_cursor)): the Enter was meant for the entry
+    /// that went, and does nothing, rather than open the neighbour or go into it, until the
+    /// user moves the cursor or selects its row. What is still selected, the default button
+    /// takes.
     fn activate_cursor(&mut self) -> Vec<Effect> {
         match self.selection.cursor() {
-            Some(id) => self.activate(id),
+            Some(id) if self.chosen_cursor() == Some(id) => self.activate(id),
+            Some(_) => Vec::new(),
             None => self.accept(),
         }
+    }
+
+    /// The cursor's entry, when the user chose it: not when the cursor only took the place of
+    /// the entry they put it on, gone from the list ([`Selection::stand_in`]), and they have
+    /// not selected its row either. The watch moved it there, perhaps just before a key the
+    /// user meant for the entry that went.
+    fn chosen_cursor(&self) -> Option<EntryId> {
+        let cursor = self.selection.cursor()?;
+        (!self.selection.stand_in() || self.selection.is_selected(cursor)).then_some(cursor)
     }
 
     /// Enter in a Save dialog's list: saves the name the entry shows, unless the user moved
@@ -1714,7 +1729,8 @@ impl Model {
 
     // Accepting.
 
-    /// Open: the selected files; or into the folder selected or under the cursor.
+    /// Open: the selected files; or into the folder selected or under the cursor, one the user
+    /// chose.
     fn accept_files(&mut self) -> Vec<Effect> {
         let selected = self.selection.selected(&self.view);
         let (dirs, files): (Vec<EntryId>, Vec<EntryId>) = selected
@@ -1724,8 +1740,7 @@ impl Model {
             // Only folders: the cursor's, if it is one of them or nothing is selected, else
             // the first.
             let cursor = self
-                .selection
-                .cursor()
+                .chosen_cursor()
                 .filter(|&id| self.entry(id).is_dir())
                 .filter(|id| dirs.is_empty() || dirs.contains(id));
             return match cursor.or_else(|| dirs.first().copied()) {
