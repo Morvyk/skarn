@@ -17,15 +17,18 @@
 //! output; and each shortcut with its trigger. `revoke` deletes an application's entries of this
 //! portal from the permission store and its shortcuts from the store, so that its next Start
 //! shows the picker and its next BindShortcuts the dialog. Entries of other portals are listed
-//! but left alone. A portal that runs reads the shortcut store again at its next GlobalShortcuts
-//! call, and lets go of the grabs of revoked shortcuts then. Choices remembered only while an
-//! application runs (`persist_mode` 1) live in the frontend's memory and are neither listed nor
-//! revoked; they go with the application.
+//! but left alone. An entry the store fails to change is left and the others are revoked all the
+//! same; one that went meanwhile is looked for again under its new token ([`revoke_screencasts`]).
+//! Neither tool prints an entry's id, which is the token itself, even from the store's errors. A
+//! portal that runs reads the shortcut store again at its next GlobalShortcuts call, and lets go
+//! of the grabs of revoked shortcuts then. Choices remembered only while an application runs
+//! (`persist_mode` 1) live in the frontend's memory and are neither listed nor revoked; they go
+//! with the application.
 //!
 //! Every string printed came from an application or a file, and is printed with its control
 //! characters escaped: a shortcut description must not send the terminal escape sequences.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -130,36 +133,81 @@ fn remembered(data: OwnedValue) -> Remembered {
 /// Every entry of [`TABLE`] in the permission store on `bus`, in the store's order.
 pub async fn screencasts(bus: &Connection) -> Result<Vec<Entry>, String> {
     let store = permission_store(bus).await?;
-    let ids = patiently("list the remembered screencasts", store.list(TABLE)).await?;
+    let ids = patiently("list the remembered screencasts", None, store.list(TABLE))
+        .await
+        .map_err(|failed| failed.message)?;
     let mut entries = Vec::with_capacity(ids.len());
     for id in ids {
-        match patiently("read a remembered screencast", store.lookup(TABLE, &id)).await {
+        let lookup = store.lookup(TABLE, &id);
+        match patiently("read a remembered screencast", Some(&id), lookup).await {
             Ok((permissions, data)) => entries.push(entry(&id, permissions, data)),
             // Deleted meanwhile, by the frontend or another revoke.
-            Err(err) => tracing::debug!("skipping an entry of the {TABLE} table: {err}"),
+            Err(failed) => tracing::debug!("skipping an entry of the {TABLE} table: {}", failed.message),
         }
     }
     Ok(entries)
 }
 
+/// What [`revoke_screencasts`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Revoked {
+    /// How many remembered screencasts it forgot.
+    pub forgotten: usize,
+    /// Whether it failed to forget one, or to read the table again; the log says which.
+    pub failed: bool,
+}
+
+/// How often [`revoke_screencasts`] reads the table: once, and again after entries that went
+/// meanwhile, a bounded number of times.
+const READINGS: usize = 3;
+
 /// Forgets the screencasts of this portal the permission store on `bus` remembers for
 /// `app_id`: an entry only it may use goes, from one it shares with others only its permission.
-/// Returns how many it forgot.
-pub async fn revoke_screencasts(bus: &Connection, app_id: &str) -> Result<usize, String> {
-    let entries = screencasts(bus).await?;
+///
+/// An entry the store fails to change is left, with an error in the log, and the others are
+/// forgotten all the same. One that is gone when its turn comes was deleted meanwhile: by
+/// another revoke, or by the frontend, which replaces an entry with a new one under a new token
+/// each time the application restores it. So the table is then read again, and entries of the
+/// application that were not there before are forgotten too. Fails only when the table cannot
+/// be read at all.
+pub async fn revoke_screencasts(bus: &Connection, app_id: &str) -> Result<Revoked, String> {
     let store = permission_store(bus).await?;
-    let mut revoked = 0;
-    for entry in entries {
-        if !entry.ours() || !entry.apps.iter().any(|app| app == app_id) {
-            continue;
+    let mut revoked = Revoked::default();
+    let mut seen = HashSet::new();
+    for reading in 0..READINGS {
+        let entries = match screencasts(bus).await {
+            Ok(entries) => entries,
+            Err(err) if reading == 0 => return Err(err),
+            Err(err) => {
+                tracing::error!("{err}; entries added since it was first read are left");
+                revoked.failed = true;
+                break;
+            }
+        };
+        let mut gone = false;
+        for entry in entries {
+            if !entry.ours() || !entry.apps.iter().any(|app| app == app_id) || !seen.insert(entry.id.clone()) {
+                continue;
+            }
+            let what = "forget a remembered screencast";
+            let forgot = if entry.apps.len() == 1 {
+                patiently(what, Some(&entry.id), store.delete(TABLE, &entry.id)).await
+            } else {
+                let revoke = store.delete_permission(TABLE, &entry.id, app_id);
+                patiently(what, Some(&entry.id), revoke).await
+            };
+            match forgot {
+                Ok(()) => revoked.forgotten += 1,
+                Err(failed) if failed.not_found => gone = true,
+                Err(failed) => {
+                    tracing::error!("{}; it is left", failed.message);
+                    revoked.failed = true;
+                }
+            }
         }
-        if entry.apps.len() == 1 {
-            patiently("forget a remembered screencast", store.delete(TABLE, &entry.id)).await?;
-        } else {
-            let revoke = store.delete_permission(TABLE, &entry.id, app_id);
-            patiently("forget a remembered screencast", revoke).await?;
+        if !gone {
+            break;
         }
-        revoked += 1;
     }
     Ok(revoked)
 }
@@ -171,15 +219,41 @@ async fn permission_store(bus: &Connection) -> Result<PermissionStoreProxy<'stat
         .map_err(|err| format!("cannot reach the permission store: {err}"))
 }
 
-/// Awaits the call `call`, which is to `what`, for [`PATIENCE`] at most.
-async fn patiently<T>(what: &str, call: impl Future<Output = zbus::Result<T>>) -> Result<T, String> {
-    match tokio::time::timeout(PATIENCE, call).await {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(err)) => Err(format!("cannot {what} in the permission store: {err}")),
-        Err(_) => Err(format!(
-            "cannot {what}: the permission store did not answer within {PATIENCE:?}"
-        )),
+/// The error the permission store answers for an entry it does not have (`No entry for <id>`).
+const NOT_FOUND: &str = "org.freedesktop.portal.Error.NotFound";
+
+/// A call to the permission store that failed.
+#[derive(Debug)]
+struct Failed {
+    /// Why, in words that hold no token.
+    message: String,
+    /// The store answered [`NOT_FOUND`].
+    not_found: bool,
+}
+
+/// Awaits the call `call`, which is to `what`, for [`PATIENCE`] at most. `id`, the entry the
+/// call names, is taken out of what the store answers: its messages name the entry, and an
+/// entry's id is the token an application restores with, which is never printed.
+async fn patiently<T>(what: &str, id: Option<&str>, call: impl Future<Output = zbus::Result<T>>) -> Result<T, Failed> {
+    let err = match tokio::time::timeout(PATIENCE, call).await {
+        Ok(Ok(value)) => return Ok(value),
+        Ok(Err(err)) => err,
+        Err(_) => {
+            return Err(Failed {
+                message: format!("cannot {what}: the permission store did not answer within {PATIENCE:?}"),
+                not_found: false,
+            });
+        }
+    };
+    let not_found = matches!(&err, zbus::Error::MethodError(name, ..) if name.as_str() == NOT_FOUND);
+    let mut said = err.to_string();
+    if let Some(id) = id.filter(|id| !id.is_empty()) {
+        said = said.replace(id, "(its token)");
     }
+    Err(Failed {
+        message: format!("cannot {what} in the permission store: {said}"),
+        not_found,
+    })
 }
 
 /// What one application may do without asking.
@@ -381,11 +455,19 @@ async fn revoke(bus: Result<Connection, String>, file: Option<PathBuf>, app_id: 
         Ok(bus) => revoke_screencasts(&bus, app_id).await,
         Err(err) => Err(err),
     };
-    let screencasts = revoked.unwrap_or_else(|err| {
-        tracing::error!("{err}; the remembered screencasts of {} are left", application(app_id));
-        exit = Exit::Fatal;
-        0
-    });
+    let screencasts = match revoked {
+        Ok(revoked) => {
+            if revoked.failed {
+                exit = Exit::Fatal;
+            }
+            revoked.forgotten
+        }
+        Err(err) => {
+            tracing::error!("{err}; the remembered screencasts of {} are left", application(app_id));
+            exit = Exit::Fatal;
+            0
+        }
+    };
     let mut store = Store::new(file);
     let mut shortcuts = 0;
     store.update(|assignments| {
@@ -396,7 +478,8 @@ async fn revoke(bus: Result<Connection, String>, file: Option<PathBuf>, app_id: 
         exit = Exit::Fatal;
     }
     let app = application(app_id);
-    if screencasts == 0 && shortcuts == 0 {
+    // Not when something could not be read or forgotten: it may be there still.
+    if screencasts == 0 && shortcuts == 0 && exit == Exit::Normal {
         println!("{app}: nothing to forget");
     } else {
         println!(

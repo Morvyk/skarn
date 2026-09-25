@@ -634,7 +634,11 @@ GlobalShortcuts call. Entries of other desktops' portals in the shared table are
 alone. Choices remembered with `persist_mode` 1 live in the frontend's memory and go with the
 application. The screenshot permission is the frontend's own (its Access dialog) and is not
 covered. Both commands log to stderr only and exit 1 when they could not read or change
-everything, after doing what they could.
+everything, after doing what they could: `revoke` goes on past an entry the permission store
+fails to delete, and counts only what it forgot. The frontend gives an entry a new token each
+time the application restores it, so when an entry is gone by the time `revoke` gets to it,
+`revoke` reads the table again for the new one. Tokens are never printed, not even in the
+store's error messages.
 
 ## Environment variables
 
