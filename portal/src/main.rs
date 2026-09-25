@@ -1,9 +1,9 @@
 //! xdg-desktop-portal-skarn: the xdg-desktop-portal backend of the Skarn compositor.
 //!
 //! Skarn spawns the portal with a privileged Wayland connection in `WAYLAND_SOCKET` and restarts
-//! it when it dies. The portal serves ScreenCast, GlobalShortcuts and FileChooser on the session
-//! bus as `org.freedesktop.impl.portal.desktop.skarn`. The command line is in `cli.rs`; all but
-//! this entry point lives in the library.
+//! it when it dies. The portal serves ScreenCast, Screenshot, GlobalShortcuts and FileChooser on
+//! the session bus as `org.freedesktop.impl.portal.desktop.skarn`. The command line is in
+//! `cli.rs`; all but this entry point lives in the library.
 //!
 //! Startup runs in a fixed order: the command line, then the Wayland connection (taken from the
 //! environment before any thread exists, see [`connect`]), then logging, then the work: the

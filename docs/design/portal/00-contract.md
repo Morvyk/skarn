@@ -69,6 +69,153 @@ sending it, and a portal `parent_window` longer than 1024 bytes is dropped. Even
 bounded the same way (toplevel titles and app ids are clipped to 1024 bytes, exported variables to
 4000).
 
+*A7–A15 were added on 2026-09-25 by M6.7 (documentation) and record, as built, what the packages
+since M6.1 changed against the text below and what their notes left for the lead. `docs/PORTAL.md`
+describes the result for users.*
+
+**A7 — D38 gains a third staleness criterion: routing files newer than the frontend.** (M6.routing.)
+xdg-desktop-portal 1.22 started without the portal's routing files serves no public ScreenCast
+interface at all (`screen-cast.c`, `init_screen_cast` returns when no backend is configured), not
+version 0, so D38's version-0 criterion never sees it. The frontend (not xdg-desktop-portal-gtk)
+is therefore also stale when a routing file it reads (the first `skarn.portal` on its search path,
+every `skarn-portals.conf`) changed after it started: the file's **ctime** (package managers keep a
+package's mtimes; the ctime is when the file was written here) is later than the process's start
+in `/proc/<pid>/stat`, both on `CLOCK_BOOTTIME`, with one clock tick of slack. This replaces D38's
+"Start time is not a criterion" and "restarted only on the environment criterion" for this one
+case: the routing files change only when they are installed or updated, never when the portal
+restarts, so a healthy frontend is restarted at most once for them. A frontend that still offers
+no ScreenCast after the check, while the portal serves it, gets a warning naming the routing files
+and every directory the portal looked in. The order of the checks: environment, version 0,
+routing (`portal/src/session_env.rs`).
+
+**A8 — The portal installs its routing files; `make install-user` is optional (§5.2, §5.6).**
+(M6.routing.) At every start, before it exports the first batch, the portal looks for
+`skarn.portal` and `skarn-portals.conf` where xdg-desktop-portal 1.22 looks (`xdp-portal-config.c`)
+and:
+* writes nothing when copies outside `$XDG_DATA_HOME` provide both files (a system-wide
+  installation; a `skarn-portals.conf` in `$XDG_CONFIG_HOME` counts). A differing copy of its own in
+  `$XDG_DATA_HOME` is then left alone with a warning, so that an installed and a development build
+  cannot keep rewriting each other's copies and restarting the frontend;
+* otherwise keeps its own copies, the text of `data/` built into it (`include_str!`) under two
+  comment lines starting with `# Installed by xdg-desktop-portal-skarn`, in
+  `$XDG_DATA_HOME/xdg-desktop-portal/` (mode 0644, written to a hidden temporary file and renamed).
+  A copy whose non-comment lines equal `data/` is current and left as it is; a copy with the marker
+  line, or byte-for-byte an earlier text of `data/` (a `make install-user` copy), is the portal's
+  and replaced; any other copy is the user's and kept, with a warning saying how it differs;
+* never writes with `--dev` or `SKARN_PORTAL_NO_ROUTING_INSTALL=1` (A9), and only reports errors.
+
+Every text `data/skarn.portal` and `data/skarn-portals.conf` have had is listed in
+`PORTAL_VERSIONS`/`CONFIG_VERSIONS` of `portal/src/routing.rs`, and a test fails until a changed
+file's new text is appended there. The Makefile keeps `install-user` (now optional) and gains
+`uninstall-user`; both use `USER_DATADIR ?= $(or $(XDG_DATA_HOME),$(HOME)/.local/share)`, and the
+build honours `CARGO_TARGET_DIR`. The acceptance "`make install-user`" in the milestone tests of §6
+is no longer needed: a `cargo run` from a TTY routes by itself.
+
+**A9 — §5.7 additions.**
+* Read by the portal: `SKARN_PORTAL_NO_ROUTING_INSTALL=1`: never write the routing files (A8).
+  Every portal switch is on when set to anything but an empty string, `0`, `false` or `no`.
+* Read by Skarn: `SKARN_PORTAL_NO_XDP_RESTART` (with the portal's reading): at a graceful exit, do
+  not restart a frontend still running with Skarn's environment (A11); `CHROME_EXTRA_FLAGS`
+  (inherited, A12).
+* The chooser row `ICED_BACKEND` is void: the chooser has no `gpu` feature and always renders with
+  tiny-skia.
+
+**A10 — ScreenCast is served at version 6, not 5.** (Since the first ScreenCast package, recorded now.) `version = 6`: 4 brought
+restore data, 5 `mapping_id`, 6 `pipewire-serial` (each stream reports its node's
+`object.serial`). The frontend copies `MIN(impl, 6)`. The document table's "ScreenCast v5" is
+superseded.
+
+**A11 — `[general] export_environment` and the restore at exit (D36).** (Recorded now.)
+`export_environment = true` (default) is D36 as written. `false` exports nothing: the fallback
+never runs and the portal's batches are empty, so it also has no display to compare frontends
+with and restarts none; switching it on later exports the whole map at once. Because the D-Bus
+activation environment and the systemd user manager are shared by every graphical session of the
+user and outlive Skarn, Skarn records, before it first exports a variable (through the portal or
+the fallback), what the user manager holds for it (`src/portal/shared_env.rs`), and at a graceful
+exit (the `exit` binding, SIGTERM, SIGINT; at most 500 ms) puts back what still holds its own
+values (ownership by value; a variable another session changed since is left alone), sets the
+D-Bus activation environment to match (`NAME=` for an unset one) and runs
+`systemctl --user try-restart` for `xdg-desktop-portal.service` / `xdg-desktop-portal-gtk.service`
+when their process's `/proc/<pid>/environ` holds Skarn's `WAYLAND_DISPLAY` or an
+`XDG_CURRENT_DESKTOP` listing `skarn` (off with `SKARN_PORTAL_NO_XDP_RESTART`). Nothing is put back
+without an export, after exit code 3, or after a crash.
+
+**A12 — `[general] chromium_prefer_qt6` (D36, D37).** (pkg/M6.qt6.) A new key, default `true`:
+`child_env()` (D37) gains `CHROME_EXTRA_FLAGS`, the inherited value with `--qt-version=6` added,
+unless it already holds a `--qt-version` Chromium acts on (the last one before a `--`, whose value
+parses as an unsigned 5 or 6); the switch goes before a `--` or after closing an unclosed quote,
+so that Chromium sees it. The variable is part of D36's exported map and is restored at exit like
+the others (A11). Switched off by a reload, children get the inherited value and the exported
+value becomes the inherited one, or unset when Skarn inherited none; a value never exported in
+this run is left alone. Services already running keep the value they started with. The
+supervisor's `apply_env_config` applies the Chromium flags before switching the export on, so one
+reload doing both never exports a stale `--qt-version=6`.
+
+**A13 — Repeated requests: dismissal cooldowns and one dialog per application (D28).**
+(Screencast: M3.fix3; GlobalShortcuts: M6.5; Screenshot and PickColor: M45.fix3.) Every consent dialog
+is system-modal and Skarn shows the next one as soon as one ends, so an application answering each
+dismissal with a new request would leave the user only VT switching and `exit`. Two rules:
+* Skarn: an application (by `app_id`, when not empty) has at most one screencast-or-screenshot
+  picker (they share `ModalOwner::Picker`) and one shortcuts dialog up or waiting; another one is
+  answered `unavailable` (so Start and Screenshot answer 2). The colour picker has no such limit
+  (its request carries no app id).
+* The portal (`portal/src/dismissals.rs`): after the user dismissed a dialog of an application,
+  that application's calls that would show that kind of dialog again are answered 1 without
+  asking, for `DISMISSAL_COOLDOWN` = 3 s, doubled for each dismissal within 60 s after the last
+  cooldown ended, at most 60 s. Four independent kinds: the screencast picker (Start), the
+  shortcuts dialog (BindShortcuts answers 1, ConfigureShortcuts shows nothing; both modes share
+  one state per application), the screenshot picker and the colour picker. An answer through the
+  dialog forgets the dismissals; closing the request is no dismissal; a restore without the
+  picker and a screenshot taken without asking are never held back. Host applications, which
+  have no app id, are told apart by the bus connection named in their request or session path.
+
+**A14 — Global shortcuts refinements (D18, D33, D34, A5).** (M45.fix2, M45.fix3.)
+* A modifier or lock key is never a safe key, whatever the modifiers: `Chord::is_safe` first
+  refuses `keysym.is_modifier_key()` (Shift_L…Hyper_R, Caps/Shift/Num Lock, the ISO level and group
+  keys, Mode_switch), so `Ctrl+Control_L` or `Alt+Shift+Shift_L` is `rejected(unsafe)`; the
+  portal's `Trigger::is_safe` recognises the same keys by name (and `0x` keysym numbers). A5's bare
+  Print, Pause and Scroll_Lock stay allowed.
+* The shortcuts dialog replaces only the grabs of its own rows: the application's other grabs
+  (another session's shortcuts) clash like another application's ("Used by <app>: <id>")
+  (`ShortcutGrabs::conflict(app_id, rows)`; the XML description of `skarn_shortcuts_dialog_v1`
+  says so).
+* Skarn sends no `deactivated` for a grab the portal destroys while its trigger is held (§3.2), so
+  the portal emits `Deactivated` itself, with CLOCK_MONOTONIC now, to every session that heard
+  `Activated`: when a grab is released or replaced while down, or a session binds a list without
+  the held shortcut. A session that closes hears nothing more.
+* D34: a store that cannot be read (not UTF-8, over 1 MiB, an I/O error) is treated like one that
+  does not parse: kept aside as `global-shortcuts.toml.bad` before the next write.
+* `xdg-desktop-portal-skarn permissions list [APP_ID]` / `permissions revoke APP_ID` (M6.5): the
+  frontend's permission-store table `screencast` (persist_mode 2 only; persist_mode 1 lives in the
+  frontend's memory) and the shortcut store. `revoke` deletes only entries whose restore data has
+  vendor `skarn`, other desktops' entries being listed and left alone, uses `DeletePermission`
+  where other applications share an entry, and `""` stands for host applications; a running
+  portal lets go of revoked grabs at its next GlobalShortcuts call. Titles, EDID identities,
+  identifiers and tokens are never printed. Exit 1 when any part failed, after doing the rest; the
+  tools log to stderr only.
+
+**A15 — Screenshot, PickColor, dialog parents and live folders as built (Appendix A, D49,
+04 FC-11).** (M6.3, M45.fix2, M6.6.)
+* Files go to `Screenshots/` in the pictures directory (`XDG_PICTURES_DIR` from `user-dirs.dirs`,
+  looked up for each screenshot), else `$HOME/Screenshots/` (Appendix A's "fallback `$HOME`"), as
+  8-bit sRGB PNG (RGB for monitors, RGBA with un-premultiplied alpha for a window). A name taken in
+  the same second gets ` - 2`, ` - 3`, …; no file is overwritten.
+* `AvailableTargets` is computed from the capture capabilities (MONITOR → screen, WINDOW →
+  window): 3 with Skarn, smaller only under `--dev` against another compositor. A `target` that is
+  not offered, or of the wrong type, counts as none, with a warning. A request for a window
+  (`target` 2) always shows the picker. A non-interactive checked request with two or more outputs
+  and no workspace sources answers 2.
+* The colour picker also picks with Enter and Space, ignores clicks and keys for its first 500 ms
+  (the picker's `GUARD`, again after it reappears) and clicks on its card, and its card names the
+  parent window's application.
+* D49 is refined: while a modal dialog of a window is on screen, that window's popup grabs are
+  refused (`popup_done`), and a keyboard focus that lands on it anyway (a menu closing hands it
+  back) moves on to the dialog (`window::modal_dialog`). Clicks on the parent still reach it.
+* 04 FC-11: the folder watch uses inotify through `rustix` (no `inotify` crate), a 150 ms debounce
+  (not 300 ms), in-place merges that keep entry ids for bursts of up to 256 names, and a quiet full
+  relist for more, for a queue overflow, a `.hidden` change or the folder going away; F5 restarts
+  the watch.
+
 ---
 
 **Verification done for this contract** (details in §3.3):

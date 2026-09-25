@@ -42,18 +42,38 @@ ground truth for trait shapes.
 
 ## Crate layout
 
+The repository is a Cargo workspace: the compositor (`skarn`, the root package) and three members,
+`protocols/` (`skarn-protocols`, the private `skarn_portal_v1` protocol generated with
+wayland-scanner, server bindings for Skarn and client bindings for the portal), `portal/`
+(`xdg-desktop-portal-skarn`) and `file-chooser/` (`skarn-file-chooser`). A plain `cargo build`
+builds the compositor alone; `--workspace`, `make` or `cargo run` (through
+`tools/cargo-runner.sh`) build the helpers next to it.
+
 ```
 src/
-  main.rs            CLI entry: `skarn` (run the compositor), `skarn --test-renderer`
-  state.rs           Skarn (global state), ClientState, all wayland handler impls
+  main.rs            CLI entry: `skarn` (run the compositor), `--test-renderer`, `--check-config`,
+                     `--ui-preview`
+  state.rs           Skarn (global state), all wayland handler impls not owned by a subsystem
+  client.rs          ClientState, ClientRole (regular, portal, dialog, sandboxed),
+                     wp_security_context_v1 listeners
+  hooks.rs           Cross-subsystem notifications (window closed, output added/removed, ...)
   shell.rs           xdg-shell / decoration handling, window placement, focus
-  input.rs           libinput event -> seat dispatch, keybindings (Super+Shift+E)
+  window.rs          xdg-shell vs X11 windows, transient (dialog) windows
+  input.rs           libinput event -> seat dispatch, keybindings, global shortcut grabs
   cursor.rs          Xcursor loading with an embedded fallback; MemoryRenderBuffer
+  foreign.rs         xdg-foreign v1 + v2 (handles the portal resolves to parent windows)
+  capture/           Screen capture: toplevel list, capture sources, copy-capture sessions,
+                     cursor sessions, capture rendering, mirrors and thumbnails, policy
+  portal/            The portal's supervisor and session environment, skarn_portal_v1,
+                     shortcut grabs, dialog clients, parent windows
+  ui/                Skarn's own dialogs (picker, shortcuts dialog, colour picker), the sharing
+                     indicator, the modal manager, the widget kit (ui/kit/), --ui-preview
   backend/
     mod.rs           Backend: session, udev, devices, the render loop glue
     device.rs        Per-GPU state: DrmDevice, GbmDevice, VulkanRenderer, surfaces
     surface.rs       Per-CRTC state: Output, DrmCompositor, frame scheduling
     scanner.rs       Minimal connector/CRTC scanner (replacement for smithay-drm-extras)
+    overlay.rs       Overlays: the dialogs, the scrim, the indicator, debug thumbnails
   render/
     mod.rs           VulkanRenderer + the Smithay trait impls (RendererSuper, Renderer,
                      Bind<Dmabuf>, ImportDma, ImportDmaWl, ImportMem, ImportMemWl,
@@ -67,8 +87,14 @@ src/
     pipeline.rs      Pipelines (texture, solid), pipeline layout, descriptor pool
     sync.rs          VulkanFence (Smithay `Fence` impl), sync_fd export/import
     upload.rs        Staging buffers for shm uploads (ImportMem)
+    offscreen.rs     Offscreen textures (capture staging images, mirrors, thumbnails)
+    export.rs        Readback (ExportMem), synchronous and asynchronous
     selftest.rs      `--test-renderer`: render + readback on the render node, no KMS
 shaders/             GLSL sources, compiled by build.rs with glslc (prebuilt fallback)
+protocols/           skarn-protocols: protocols/skarn-portal-v1.xml, roundtrip test, portal-probe
+portal/              xdg-desktop-portal-skarn (see below)
+file-chooser/        skarn-file-chooser (see below)
+data/                skarn.portal, skarn-portals.conf, skarn.desktop, skarn-file-chooser.desktop
 ```
 
 ## Renderer design
@@ -236,7 +262,22 @@ GL renderer uses), updates only the damage rects.
 `copy_framebuffer` / `copy_texture` record an image->host-visible buffer copy
 into a one-shot command buffer, submit, and hand back a `VulkanTextureMapping`
 holding the buffer. `map_texture` waits the copy fence and maps the memory. Used
-by the self test.
+by the self test and `--ui-preview`. Screen captures into shm buffers must never
+block the event loop, so `copy_texture_async` (`export.rs`) submits the same copy
+with a fence of its own exported as a `sync_file`; the capture code watches that
+fd in the event loop and maps the copy once it is readable.
+
+### Offscreen textures (offscreen.rs)
+
+`Offscreen<VulkanTexture>` + `Bind<VulkanTexture>`: device-local optimal-tiling
+images the renderer draws into and samples from, for content that never leaves
+the GPU (a capture session's staging image, an output's mirror, a thumbnail).
+Unlike a dma-buf they belong to our queue for their whole life: no queue-family
+transfers and no `GENERAL` layout. They rest in `SHADER_READ_ONLY_OPTIMAL`; a
+frame moves them to `COLOR_ATTACHMENT_OPTIMAL` and back, a readback to
+`TRANSFER_SRC_OPTIMAL` and back, and since every use is a submit on the one
+queue these barriers order a render before whatever samples or copies the image
+next, without a CPU wait.
 
 ## Backend design
 
@@ -283,6 +324,19 @@ ShmHandler, DmabufHandler, DrmSyncobjHandler, SeatHandler, DataDeviceHandler
 PresentationState), FractionalScaleHandler, ViewporterState, XdgActivation is
 omitted for now. The `desktop::Space<Window>` holds toplevels; `PopupManager`
 holds popups.
+
+Subsystems that came later own their protocols (the rule of `docs/design/portal`
+D7): a subsystem module creates its globals in its constructor and puts its
+`delegate_*!`, dispatch and handler impls in its own files, and `state.rs` only
+holds the field. `CaptureState` (`src/capture/`) has ext-foreign-toplevel-list-v1,
+ext-image-capture-source-v1 and ext-image-copy-capture-v1; `PortalState`
+(`src/portal/`) has `skarn_portal_manager_v1` and `skarn_screenshot_manager_v1`;
+`ForeignState` (`src/foreign.rs`) has xdg-foreign v1 and v2; `src/client.rs` has
+`wp_security_context_v1`. An event several subsystems care about (a window
+closed for good, an output added or removed, the set of capture sessions or
+thumbnails changed) is reported by its event site calling one hook of
+`src/hooks.rs`, to which each subsystem adds a line; no event site reaches into
+another subsystem's state.
 
 ## Window decorations (src/decor)
 
@@ -436,13 +490,16 @@ re-apply it (`Skarn::apply_pointer_config`). A device whose acceleration is not 
 which does not offer the requested profile, is left with its own defaults rather than errored at.
 
 * Keyboard: `keyboard.input(self, keycode, state, serial, time, |state, mods, handle| ...)`.
-  The filter intercepts `Super+Shift+E` regardless of the case of the keysym:
-  it compares `handle.modified_sym()` against both `Keysym::e` and `Keysym::E`
-  and additionally `handle.raw_latin_sym_or_raw_current_sym()` against
-  `Keysym::e`, so Shift producing an uppercase keysym cannot break the binding.
-  On press it returns `FilterResult::Intercept(Action::Quit)`; the release is
-  intercepted too so clients never see the half of a chord. Everything else is
-  forwarded.
+  The filter (`KeyFilter`) gives a press to the first of: VT switching
+  (`XF86Switch_VT_1..12`, always); Skarn's dialogs while one is up (every key but
+  the `exit` and `vt` bindings, so a dialog can never trap the user); the compiled
+  `[binds]` in the order their keys sort; applications' global shortcut grabs
+  (`src/portal/shortcuts.rs`, `activated` on press and `deactivated` on release);
+  the focused client. Bindings and grabs match both
+  `handle.raw_latin_sym_or_raw_current_sym()` and the lowered
+  `handle.modified_sym()`, so neither the layout nor Shift/Caps Lock can break
+  them. A press that was intercepted has its release intercepted too, so clients
+  never see half a chord.
 * Pointer: relative motion (clamped to the union of output geometries), absolute
   motion (mapped to the output), buttons (click focuses and raises the window
   under the cursor), axis events (v120 / discrete / continuous mapped to
@@ -451,13 +508,340 @@ which does not offer the requested profile, is left with its own defaults rather
   `MemoryRenderBufferRenderElement` with `Kind::Cursor` so DrmCompositor can put
   it on the cursor plane.
 
+## Client roles (src/client.rs)
+
+Every client Skarn inserts carries a `ClientState` whose `ClientRole` is chosen by the code that
+accepted the connection and never changes: `Regular` (the listening socket), `Portal`
+(xdg-desktop-portal-skarn, inserted by the supervisor over a socket pair and handed down as
+`WAYLAND_SOCKET`), `PortalDialog { dialog }` (a socket the portal passes in for its file
+chooser) and `Sandboxed(SecurityContext)` (a connection through a `wp_security_context_v1`
+listener, which is how Flatpak connects its applications). XWayland keeps Smithay's
+`XWaylandClientData` and has no role; every check treats a missing role as the least
+privileged. The privileged globals and the capture policy decide from the role alone: there is
+no second listening socket and no pid check, the socket pair is the privilege. The security
+context manager is shown to regular clients and the portal only, and a listener whose fd fails
+is closed on its own rather than taking the event loop down; the display socket rests after a
+failed `accept` and listens again.
+
+## Screen capture (src/capture)
+
+`CaptureState` owns the capture protocols and creates their globals itself:
+ext-foreign-toplevel-list-v1 (the window list), ext-image-capture-source-v1 (what to capture:
+an output, a window of the list, or, through `skarn_portal_manager_v1.create_workspace_source`,
+every output at once) and ext-image-copy-capture-v1 (sessions, frames and cursor sessions).
+wlr-screencopy is not implemented.
+
+**Policy (`policy.rs`).** A `ClientClass` derived from the role decides who sees what: the
+portal always captures; regular clients capture iff `[capture] clients = "unsandboxed"`
+(the default); dialog clients may list windows but never capture; sandboxed clients and
+XWayland see neither. The policy lives in a `PolicyCell` read by the global filters, so a
+reload changes what new binds see without recreating globals, and sessions of clients that
+may no longer capture are stopped.
+
+**The toplevel list (`toplevels.rs`).** A window is listed when it is an xdg toplevel with a
+buffer or a managed X11 window (minimized ones stay listed). Event sites only mark the list
+dirty; the capture pass reconciles it once per loop turn. Titles and app ids are clipped so an
+event always fits a Wayland message. Identifiers are 32 random alphanumerics per handle, never
+reused, good within one run only (restoring a window after a restart is the portal's job).
+
+**Sessions and frames (`protocol.rs`, `session.rs`, `geometry.rs`).** A session sends its
+buffer constraints (size, shm formats, dma-buf device and formats) and sends them again when
+they change; a source that goes away, or a client that may no longer capture, gets `stopped`.
+At most one frame per session exists at a time: `Building → Pending → InFlight → ready /
+failed`. Captures are upright with their origin at the buffer's top-left, so buffer
+coordinates are physical coordinates. Buffer sizes: an output's mode (sides swapped when
+rotated), a window's geometry at its output's scale, the workspace's bounding box at the
+largest output scale lowered to at most 8192 pixels a side. A window's sessions do not follow
+every step of an interactive resize: `ResizeDebounce` holds the size back until the window
+settled, and the window is letterboxed into the buffers they have meanwhile.
+
+**What a capture shows (`scene.rs`).** Captures never copy what the display scanned out (the
+swapchain misses whatever is on a plane and holds PQ pixels on an HDR output). Each builds its
+own element list in `OutputColorState::SDR`: SDR content comes out bit-exact, HDR content
+clipped at reference white. An output's scene is its own element list, upright; a window's is
+its client area (window geometry, popups, no decorations, no rounded corners, no client-side
+shadows, plus the overlapping override-redirect menus of an X11 client); the workspace is the
+outputs' mirrors in the global layout over opaque black. The pointer comes first unless the
+session does not paint cursors. Overlays are never in these lists.
+
+**When frames are drawn (`render.rs`, `pipeline.rs`).** An output capture is drawn in the
+output's own repaint, right after its frame was queued (`capture_after_output_render`), so it
+never delays the flip and sees exactly what that frame shows. Windows, the workspace and
+cursor images are drawn in the capture pass (`Skarn::capture_refresh`, once per main-loop
+turn after the focus was refreshed), windows when their client committed and at most every
+`MIN_WINDOW_FRAME_INTERVAL`. Every session draws through a `ScenePipeline` of two damage
+trackers: the *probe* only computes damage against the last delivered frame (no damage, no
+new content, the frame waits), the *painter* draws with age 1 plus whatever the target buffer
+missed (`DamageHistory` knows which frame each buffer holds; a `DamageInjector` reports the
+difference as damage). An idle source thus costs a capturing client nothing. A dma-buf is
+rendered into directly; an shm buffer gets its frame through the session's offscreen staging
+texture, of which only the part the buffer lacks is read back with `copy_texture_async`. A
+frame is `ready` only once the GPU is done (NVIDIA has no implicit sync and the protocol
+carries no fences): the render's `sync_file` goes into the event loop, and
+`Skarn::capture_gpu_done` finishes the frame. A covered or off-screen window being captured
+gets its frame callbacks from the capture, so the consumer's pace drives it; a minimized one
+freezes on its last frame.
+
+**Mirrors and thumbnails (`views.rs`).** A `SceneView` is an offscreen texture a damage
+tracker keeps up to date with an element list, recording each update's damage so whatever
+draws the view sees only what changed. The workspace is composed of one *mirror* per output
+(what that screen shows, cut at its edges), not of the outputs' element lists, so a
+translucent window spanning two outputs is not blended twice and nothing shows in the gaps.
+Mirrors are updated in every repaint of their output while a workspace session or a
+thumbnail needs them, and dropped otherwise (each holds a whole output's worth of video
+memory). Thumbnails, the pictures in Skarn's picker, are not sessions: they are drawn in two
+steps (a view at twice the size, then halved, a box filter), at most 15 times a second, only
+when their source changed, and never show overlays. `SKARN_DEBUG_THUMBNAILS=1` shows them all
+in a strip.
+
+**Cursor sessions (`cursor.rs`).** For the portal's Metadata cursor mode: `enter`/`leave` as
+the pointer's image comes over the source and leaves it, `position` of the hotspot in the
+source's buffer coordinates at most once per pass, `hotspot` before the first frame of a new
+image, and the image itself as the frames of a capture session of its own (ARGB8888, at the
+source's scale), drawn only when it changed. Cursor sessions do not count as sharing.
+
+**Hooks.** The capture pass reports a changed set of image sessions to
+`Skarn::on_capture_sessions_changed` (the sharing indicator) and drawn thumbnails to
+`on_capture_thumbnails_updated` (the picker repaints). `CaptureState::stop_all` (the
+`stop-sharing` binding) stops every session. `src/capture/tests.rs` drives the protocol layer
+with a fake compositor through `CaptureHandler`; `examples/capture-probe.rs` exercises it
+against a running Skarn.
+
+## Overlays and Skarn's own dialogs (src/backend/overlay.rs, src/ui)
+
+**Overlays.** `overlay_elements` is the only place Skarn's own drawing on an output is
+assembled: the dialogs and their scrim, the colour picker's crosshair, the sharing indicator
+and debug aids. `render_frame` puts them in front of the whole scene, behind only the pointer
+and the drag icon, so no client can cover or imitate them (not a fullscreen window, not the
+overlay layer). Captures and thumbnails build their own element lists and never contain them.
+Every overlay element is sRGB SDR through `ColorManaged`, like decorations.
+
+**The modal manager (`ui/mod.rs`, `grab.rs`).** `Ui` shows one dialog at a time; the others
+wait in order, `MAX_MODALS` (8) in all, and the next is refused (`unavailable`). An
+application has at most one picker and one shortcuts dialog up or waiting
+(`Dialog::one_per_app`), so it cannot line dialogs up for the user to dismiss one after
+another. A dialog goes on the output showing most of the window it was asked from, else the
+focused window's, else the pointer's, and moves when that output goes. While any dialog is up
+(a *session*), keyboard and pointer grabs take the seat: no client has the keyboard focus, a
+scrim dims every output (the colour picker dims nothing), menus cannot grab and interactive
+moves cannot start, and focus changes asked for meanwhile are applied when the session ends.
+Smithay calls grab callbacks with the seat's lock held, so they only change the `Ui`, which
+records what to do (answers, the next dialog, repaints, the pointer shape) for
+`Skarn::ui_apply`, run after each input event or from a ping. A tick every 250 ms brings the
+visible dialog up to date with outputs, windows and titles. Every dialog ignores activation in
+its first 500 ms (`GUARD`), and again after it reappears, so a click meant for the window
+underneath cannot answer it; Esc always cancels. All time comes in as an argument, so the
+tests run on a made-up clock.
+
+**The widget kit (`ui/kit`).** A dialog is laid out by a pure function of its model, a
+`WidgetState` (hovered, pressed, focused, scrolled) and a `Theme` (from `[decorations]`) into a
+`Frame`: a display list of primitives plus hit rectangles, focus stops and scroll areas. The
+frame is cached until something it was built from changes, so hit testing and keyboard
+navigation (`nav.rs`: Tab order, spatial arrows, grouped tiles, Page Up/Down) never lay out
+again. The `Painter` turns a frame into render elements whose ids stay the same from frame to
+frame and whose commit counters move only when a primitive changes; every widget draws the same
+primitives in every state (rings and highlights are there, transparent, while off), so an idle
+dialog damages nothing and a hover change damages two widgets. Text, icons and glyphs come from
+`crate::decor`, rasterised at the output's exact scale; live pictures are the capture
+subsystem's thumbnails drawn as `SkarnRenderElement::Thumbnail`. Every user-visible string is
+in `strings.rs`.
+
+**The dialogs.** `picker.rs`: the screencast picker (monitors with their EDID names, "All
+monitors" with two outputs or more, windows topmost first; single or multiple selection;
+"Show cursor"; "Remember" when the application asked to persist), which also serves the
+portal's screenshot picker (one source, no Remember). `thumbs.rs` keeps live thumbnails only
+for the tiles in view and a row around them. `shortcuts.rs`: the global shortcuts dialog (a row
+per shortcut, a chip that waits for a chord, clashes with `[binds]`, VT switches, other
+applications and other rows shown and blocking Allow). `color_picker.rs`: a crosshair over the
+output under the pointer and a small card; it answers the output and the pixel of that output's
+captures, and the portal reads the colour from its own capture. `indicator.rs`: the sharing
+indicator, shown once image sessions have existed for 500 ms without a break (`[capture]
+indicator`), never in a capture, taking no input. `skarn --ui-preview` (`preview.rs`) renders
+the dialogs and the indicator offscreen at scales 1, 1.5 and 2 into SDR and PQ targets, checks
+their pixels against a CPU model and their damage, and writes PNGs.
+
+## The portal, compositor side (src/portal, src/foreign.rs)
+
+**The supervisor (`supervisor.rs`).** `start_portal` runs once the outputs exist and XWayland
+was started, after the config is applied and before the config watcher. It looks the binary up
+(`$SKARN_PORTAL`, next to Skarn's executable, `$SKARN_LIBEXECDIR`, never `PATH`), inserts one
+end of a `UnixStream::pair()` as a `Portal` client whose `ClientState` carries a disconnect
+`Ping`, and spawns the portal with the other end as `WAYLAND_SOCKET`. States: `Idle` (before
+`start_portal`; config changes are only recorded, so the portal is never spawned twice),
+`Running`, `Backoff`, `Disabled` (`[general] portal = false`) and `Failed`. Exit is seen
+through a pidfd; a lost connection gets SIGTERM, then SIGKILL after 2 s. `RestartPolicy`
+restarts every end but exit codes 2 and 3 after `1 s · 2ⁿ` (at most 30 s) and gives up on the
+sixth within 60 s. `[general] startup` waits behind a `StartupGate` released by the portal's
+`ready`, after 2 s, or when the supervisor is disabled or failed.
+
+**The session environment (`supervisor.rs`, `shared_env.rs`).** Skarn decides what services
+must see (`ExportedEnv`: `WAYLAND_DISPLAY`, the desktop variables and cursor of `child_env()`,
+`CHROME_EXTRA_FLAGS`, `DISPLAY`), and the portal applies it: the whole map at every bind of its
+manager, then changes as batches (an empty value unsets). While the portal is disabled or
+failed, `EnvFallback` runs `dbus-update-activation-environment --systemd` instead, except after
+exit code 3 (the name, and the environment, belong to another Skarn session of the user).
+`[general] export_environment = false` sends empty batches. Before a variable is first exported
+`SharedEnv` records what the systemd user manager held; a graceful exit puts back what still
+holds Skarn's values and has systemd restart an xdg-desktop-portal or -gtk still running with
+Skarn's environment. Skarn has no D-Bus library: it runs `systemctl --user` and
+`dbus-update-activation-environment` behind the `SessionTools` trait, with timeouts, and the
+unit tests put a stand-in there.
+
+**`skarn_portal_v1` (`protocol.rs`, `protocols/protocols/skarn-portal-v1.xml`).** Two
+portal-only globals: `skarn_portal_manager_v1` and `skarn_screenshot_manager_v1`, shown to the
+`Portal` role only (and to regular clients with the development switch
+`SKARN_ALLOW_UNPRIVILEGED_PORTAL=1`, logging an error per bind). A bind gets `capabilities`
+(picker, workspace sources, shortcuts, dialog clients, cursor sessions), one `output_identity`
+per output (the raw EDID vendor id, model and serial, as matching keys for restore data) and the
+whole environment; the first `ready` releases the startup gate. The manager creates screencast
+pickers, shortcut grabs, shortcuts dialogs, dialog clients and workspace sources, and answers
+`query_toplevel` with a window's logical size; the screenshot manager creates screenshot
+pickers and colour pickers. Pickers and dialogs collect their configuration until `show`, are
+handed to the modal manager, and answer exactly once. Strings are at most 4000 bytes and every
+message stays within wayland-backend's 4096-byte buffer, which disconnects a peer whose message
+does not fit. `src/portal/tests.rs` runs the protocol in process, with wayland-client peers of
+every role over socket pairs.
+
+**Global shortcut grabs (`shortcuts.rs`).** `register_shortcut` is validated in order:
+not a chord → `invalid`; no Super, Ctrl or Alt on a key that types, or a modifier or lock key as
+the key → `unsafe` (`Chord::is_safe`; F1–F24, `XF86*`, Print, Pause and Scroll Lock may go
+bare); a VT switch or a `[binds]` chord → `reserved`; another grab's chord → `taken`; else
+`registered` with Skarn's canonical spelling and a description for people. A reload that gives
+a grab's chord to `[binds]` sends `deactivated` (if held) then `rejected(reserved)`. A grab is
+held down from press to release; when Skarn stops delivering keys (a VT switch, a dialog) held
+grabs are let go of at once and the release is still swallowed.
+
+**Dialog clients and parents (`dialog.rs`, `parent.rs`, `foreign.rs`, `window.rs`).**
+`create_dialog_client` inserts the socket the portal hands in as a `PortalDialog` client and
+answers `parent` at once, resolving `parent_window`: `wayland:HANDLE` through xdg-foreign,
+`x11:XID` through the X11 window manager (a menu resolves to its `WM_TRANSIENT_FOR`), anything
+else to none. Every toplevel of the client becomes a transient child (`Transient` in the
+window's user data): centred over the parent, stacked above it (also above a fullscreen
+parent), raised with it, and with the modal flag taking the keyboard whenever the parent would
+get it, and refusing the parent's popup grabs. `parent_closed` goes out once when the parent
+closes for good. xdg-foreign is implemented in tree because Smithay 0.7 keeps its handle table
+private; it speaks v1 and v2 on one table (GTK 3 uses v1, Qt 6 only v2), makes handles of 32
+random alphanumerics, and raises only the errors the protocols define.
+
+## xdg-desktop-portal-skarn (portal/)
+
+The backend is a library plus a thin `main.rs`, so the tests in `portal/tests/` run the D-Bus
+side against a private bus and a fake media thread, and the media thread against a fake Skarn.
+Two threads share the work and nothing else:
+
+* **The D-Bus side (`dbus/`)** owns every D-Bus object on a tokio current-thread runtime
+  (zbus 5). `PortalCore` holds the connection, the media handle, the session table and the
+  sender check (every method checks that its caller is the owner of
+  `org.freedesktop.portal.Desktop`: a host process calling the backend directly could hand
+  SelectSources forged restore data). zbus answers each call on a task of its own, so a Start
+  waiting for the picker holds nothing up; a method that waits for the user runs inside its
+  Request (`RequestGuard::run`), so closing the request drops it wherever it waits and undoes
+  what it asked for (a picker closed, streams stopped, a chooser ended). The interfaces live in
+  `screencast/`, `screenshot/`, `shortcuts/` and `file_chooser/`; `dismissals.rs` holds
+  applications back after a dismissed dialog.
+* **The media thread (`media/`)** owns the Wayland connection (taken from `WAYLAND_SOCKET`
+  before any thread exists, since `connect_to_env` removes the variable), the model of Skarn's
+  outputs and windows (`model.rs`, output identities paired by name), `skarn_portal_v1`
+  (`skarn_portal.rs`), the capture engine and PipeWire, on one calloop loop with the PipeWire
+  loop's fd inside it. The two sides talk over the channels of `media/api.rs`
+  (`MediaCommand`, `MediaEvent`).
+
+**Startup order (`main.rs`, `dbus/mod.rs`).** Command line; Wayland connection; logging;
+media thread and the roundtrips that bring Skarn's capabilities, identities and first
+environment batch; then on the runtime: the routing files (`routing.rs`), the first batch
+(`session_env.rs`), the interfaces, the bus name (5 × 500 ms retries, then exit 3), `Closed`
+for the sessions of a crashed instance (`runtime_state.rs`, a record in
+`$XDG_RUNTIME_DIR/xdg-desktop-portal-skarn/sessions` rewritten on every change), the
+stale-frontend check, and `ready`. The frontend copies a backend's properties once, so the
+interfaces are served before the name is claimed.
+
+**The capture engine (`capture/`).** One `ext_image_copy_capture_session_v1` per capture, with
+states `awaiting constraints → idle → in flight → idle`, paced to the consumer's rate
+(`pacing.rs`), retried after `failed(unknown)` and moved to new buffers after
+`failed(buffer_constraints)`. Skarn holds a capture until its source changes, so an owner that
+needs a frame of an idle source restarts the capture. `cast.rs` publishes a capture as a
+PipeWire stream (`pipewire/stream.rs`: a driver that allocates its own buffers, `node.reliable`
+so consumers get a buffer in the cycle that produced it), offering dma-bufs first
+(`dmabuf.rs`: GBM on the capture's render node, only modifiers a test allocation proved, never
+`INVALID`, never `create_immed`) and memfds after; `cursor.rs` follows a cursor session for the
+Metadata mode and writes `SPA_META_Cursor`, queuing pointer-only buffers when only the pointer
+moved; `still.rs` takes one frame for a screenshot or a colour.
+
+**Restore data (`screencast/restore.rs`, `media/restore_match.rs`).** `(suv)`: vendor
+`skarn`, format version 1, and a dictionary naming the application, the source types, the
+cursor switch and up to 16 sources (connector plus EDID identity, window app id, title and
+identifier, or the workspace). Decoding is strict and bounded; nothing of it is logged.
+Matching is a set of pure functions over the model: a unique monitor by its serial anywhere,
+twins only on their connector, a window by identifier, else by app id and title, else by app
+id alone.
+
+**GlobalShortcuts (`shortcuts/`).** `store.rs` keeps the assignments in
+`~/.config/skarn/global-shortcuts.toml` (0600, atomic, re-read on change, a broken file moved
+aside to `.bad`); `registry.rs` holds one Skarn grab per shortcut of an application however many
+sessions bound it, released and registered in the order that never finds a trigger still taken
+by a swap, and emits `Deactivated` for grabs released while held; `trigger.rs` converts between
+the XDG spelling and Skarn's and applies `is_safe` as defence in depth.
+
+**Session environment and routing (`session_env.rs`, `routing.rs`).** The batches go to
+`UpdateActivationEnvironment` and systemd's `SetEnvironment`/`UnsetEnvironment`. The routing
+files are built into the portal from `data/` and installed into `$XDG_DATA_HOME` when no
+system-wide installation provides both; every earlier text of the two files is listed in
+`PORTAL_VERSIONS`/`CONFIG_VERSIONS`, which a test holds to the current `data/`. A frontend or
+gtk backend is stale when its `/proc` environment is another session's, when the frontend
+reports ScreenCast version 0, or when a routing file it reads changed (ctime) after it started
+(`/proc/<pid>/stat`, on the boot clock); only systemd restarts it.
+
+**Tools.** `cli.rs` parses by hand; `permissions.rs` lists and revokes remembered screencasts in
+the frontend's permission store (vendor `skarn` only) and the shortcut store; `debug.rs` runs the
+capture engine and PipeWire without D-Bus; `logging.rs` logs to journald
+(`xdg-desktop-portal-skarn`), `$XDG_STATE_HOME/skarn/portal.<date>.log` and, when asked, stderr.
+
+## skarn-file-chooser (file-chooser/)
+
+The portal runs the chooser once per FileChooser call: no arguments, the JSON request on stdin
+(closed after writing), exactly one JSON response line on stdout, stderr inherited, fd 3 the
+dialog client's socket (`WAYLAND_SOCKET=3`, no `WAYLAND_DISPLAY`), `$HOME` as its working
+directory, its own process group, `PR_SET_PDEATHSIG`. The first complete line is the answer;
+cancelling is SIGTERM to the group, SIGKILL a second later. The library target
+(`ipc.rs`, `uri.rs`, serde only) is the one source of the schema and the only part the portal
+links (`default-features = false`); the dialog behind the default feature `ui` uses iced 0.14 on
+the tiny-skia CPU renderer, which starts several times faster than wgpu and has no Vulkan
+driver in its failure modes.
+
+* **Model and view.** `model/` is plain data and pure logic without iced, threads or I/O beyond
+  a few file probes: every input is a method call returning `Effect`s (start a scan, move the
+  focus, scroll, answer), so sessions of the dialog are tested without a window. `view/` draws
+  what the model's accessors return; `app.rs` is the glue to iced, including the key queue that
+  keeps keys in order while one waits for a focus lookup (iced sends no focus events).
+* **Workers.** `scan.rs` lists a folder on a thread of its own and streams batches, cancelled at
+  the next entry on navigation; the first folder's scan starts before the window connects.
+  `icons.rs` looks icons up in the icon themes on a worker thread (a miss costs milliseconds)
+  and draws built-in icons until an answer comes; it also checks whether bookmarked folders
+  still exist, since a `stat` can block on a sleeping disk. `watch.rs` watches the folder on show
+  with inotify (through rustix) and reports changed names after a 150 ms debounce, or a rescan
+  for bursts over 256 names, queue overflows, `.hidden` changes and a folder that went; the
+  model merges changes in place, keeping entry ids, so the cursor, the selection and the rows in
+  view stay with their files.
+* **Data.** `mime.rs` indexes the shared-mime-info globs once for lookups by name (never by
+  content); `places.rs` reads the user directories, GTK's bookmarks, KDE's `user-places.xbel`
+  (with roxmltree) and `/proc/self/mountinfo` once; `theme.rs` reads Skarn's `[decorations]`
+  leniently (a copy of Skarn's defaults, held to `config.example.toml` by a test);
+  `state_store.rs` keeps per-application folders and sizes in
+  `$XDG_STATE_HOME/skarn/file-chooser.json`, merged under a `flock` so dialogs ending together do
+  not undo each other.
+* **Trust.** The request comes from an application, perhaps a hostile sandboxed one, so
+  `Request::sanitize` bounds it before anything shows it, labels are display-sanitised (no bidi
+  overrides or control characters), and the portal checks every result against what it asked
+  before it replies.
+
 ## Exit
 
-`Action::Quit` sets `running = false`; the event loop exits, surfaces and
-devices drop (restoring the VT), and `main` returns 0.
+`Action::Quit` (or SIGTERM/SIGINT) sets `running = false`; the event loop exits. On the way
+out Skarn sends the portal SIGTERM without waiting (`stop_portal`) and puts back the session
+environment it found (`restore_session_env`, half a second at most). Surfaces and devices then
+drop (restoring the VT), and `main` returns 0. A crash restores nothing.
 
-## Roadmap after this milestone
+## Roadmap
 
-HDR (colorspace / HDR_OUTPUT_METADATA, 10/16-bit render targets, color management
-protocol), VRR (`DrmCompositor::use_vrr`), rounded corners / blur /
-transparency / borders (compositor-side effects render pipelines), multi-GPU.
+Blur, per-window transparency rules, a window switcher, keyboard-driven window placement,
+linear-light compositing (blending currently happens in the encoded space), multi-GPU.

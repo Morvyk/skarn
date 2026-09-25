@@ -4,7 +4,8 @@
 //! screenshot or for the colour of a pixel as applications do, through ashpd, and prints the
 //! screenshot's URI or the colour.
 //!
-//! Inside a Skarn session with Screenshot routed to the portal (`make install-user`):
+//! Inside a Skarn session (the portal installs the routing files that send Screenshot to it when
+//! it starts, unless a system-wide installation provides them):
 //!
 //! ```text
 //! cargo run -p xdg-desktop-portal-skarn --example screenshot -- --interactive

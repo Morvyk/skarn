@@ -43,11 +43,14 @@ repeat_rate = 25
 xwayland = true
 
 # Start xdg-desktop-portal-skarn, through which applications (browsers, OBS, Flatpak
-# apps) share the screen, open file dialogs and bind global shortcuts. Skarn starts
-# it itself and restarts it when it crashes; false stops it. The portal also exports
-# WAYLAND_DISPLAY, DISPLAY and the desktop variables to D-Bus-activated services; while
-# it is off (or cannot run) Skarn does that with dbus-update-activation-environment.
-# SKARN_PORTAL=/path/to/binary in Skarn's environment overrides the binary.
+# apps) share the screen, take screenshots, open file dialogs and bind global shortcuts.
+# Skarn starts it itself and restarts it when it crashes; false stops it (and false, then
+# true again, restarts one Skarn gave up on). The portal also exports WAYLAND_DISPLAY,
+# DISPLAY and the desktop variables to D-Bus-activated services; while it is off (or cannot
+# run) Skarn does that with dbus-update-activation-environment. It installs the routing
+# files xdg-desktop-portal needs into ~/.local/share/xdg-desktop-portal unless a
+# system-wide installation provides them. SKARN_PORTAL=/path/to/binary in Skarn's
+# environment overrides the binary. See docs/PORTAL.md.
 portal = true
 
 # Export WAYLAND_DISPLAY, DISPLAY and the desktop variables (XDG_CURRENT_DESKTOP=skarn) to
@@ -257,7 +260,9 @@ vrr = "auto"
 # to leave them bare. Either way they can be resized by dragging an edge.
 # The titlebar is dragged to move the window (double click maximizes), the edges to
 # resize it. Maximized windows keep the titlebar and lose the border; fullscreen
-# windows have neither. Applied live like everything else.
+# windows have neither. Applied live like everything else. Skarn's own dialogs (the
+# screen sharing picker, the shortcuts dialog), the sharing indicator and the portal's
+# file dialog take their colours and font from here too.
 # ---------------------------------------------------------------------------
 [decorations]
 

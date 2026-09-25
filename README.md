@@ -22,9 +22,11 @@ icon, title and minimize/maximize/close buttons, resize borders, rounded corners
 `xdg_toplevel_icon_v1`), HDR output
 modes (FP16 PQ swapchain, `Colorspace`/`HDR_OUTPUT_METADATA`, `hdr = "auto"`),
 `wp_color_management_v1`, a live-reloaded config file (outputs, HDR, key bindings, decorations,
-cursor, keyboard) and logging to stderr, journald and a rotated file. See `docs/ARCHITECTURE.md`
-for the design, `docs/HDR.md` for the colour pipeline and `docs/apimaps/` for the verified Smithay
-0.7 API notes the code follows.
+cursor, keyboard), screen capture for grim-style tools, its own xdg-desktop-portal backend (screen
+sharing, screenshots, global shortcuts and file dialogs, with the consent dialogs drawn by the
+compositor) and logging to stderr, journald and a rotated file. See `docs/ARCHITECTURE.md` for the
+design, `docs/PORTAL.md` for the portal, `docs/HDR.md` for the colour pipeline and `docs/apimaps/`
+for the verified Smithay 0.7 API notes the code follows.
 
 ## Requirements
 
@@ -36,6 +38,10 @@ for the design, `docs/HDR.md` for the colour pipeline and `docs/apimaps/` for th
 * A seat: systemd-logind or seatd (via libseat), plus libinput, libudev, libgbm, libdrm, libxkbcommon.
 * Rust 1.80+ and `glslc` (shaderc) to compile the GLSL shaders. Prebuilt SPIR-V is committed under
   `shaders/prebuilt/` and used automatically when `glslc` is missing.
+* For the portal and its file dialog (the whole workspace): Rust 1.88+, libclang and the
+  libpipewire-0.3 headers to build; PipeWire, xdg-desktop-portal and xdg-desktop-portal-gtk (which
+  serves every portal Skarn does not) at run time. Developed with PipeWire 1.6 and
+  xdg-desktop-portal 1.22.
 
 ## Building
 
@@ -44,24 +50,22 @@ cargo build --release --workspace
 ```
 
 `--workspace` builds the programs Skarn starts next to it as well: `xdg-desktop-portal-skarn`
-(screen sharing, global shortcuts, file dialogs) and `skarn-file-chooser`. A plain
+(screen sharing, screenshots, global shortcuts, file dialogs) and `skarn-file-chooser`. A plain
 `cargo build --release` builds Skarn alone, and Skarn then runs without its portal. `cargo run`
-needs no flag: it starts Skarn through `tools/cargo-runner.sh`, which builds both first.
+needs no flag: it starts Skarn through `tools/cargo-runner.sh` (the Cargo runner set in
+`.cargo/config.toml`), which builds both first with the same profile.
 
-Applications reach the portal through xdg-desktop-portal, which routes to it only with two files
-from `data/`: `skarn.portal` and `skarn-portals.conf`. `make install` installs them system-wide
-with the programs (`PREFIX=/usr/local` by default), and packages do the same. A development build
-needs nothing installed: when no system-wide installation provides both files, the portal writes
-its own copies into `~/.local/share/xdg-desktop-portal` (`$XDG_DATA_HOME`) as it starts, and has
-systemd restart an xdg-desktop-portal that started before they were there. `make install-user`
-copies `data/` there by hand, and `SKARN_PORTAL_NO_ROUTING_INSTALL=1` keeps the portal from
-writing. The portal replaces only copies it recognises as its own (one `make install-user` made,
-or one that starts with its `# Installed by xdg-desktop-portal-skarn` line): to keep an edited
-copy, delete that line.
+`make` builds the workspace in release mode, and `make install` installs Skarn under
+`$(PREFIX)/bin`, the portal and the chooser under `$(LIBEXECDIR)/skarn/` (a directory baked in at
+build time), the portal's routing files and the session entry `skarn.desktop`
+(`PREFIX=/usr/local` by default; packages use `PREFIX=/usr LIBEXECDIR=/usr/lib` or
+`LIBEXECDIR=/usr/libexec`). A development build needs nothing installed: see
+[The portal](#the-portal).
 
 The release profile is tuned for this machine: `opt-level = 3`, fat LTO, one codegen unit and
 `-C target-cpu=native` (from `.cargo/config.toml`, so the binary is not portable to older CPUs;
-delete that file for a generic build). Line tables are kept for readable backtraces.
+delete its `rustflags` line for a generic build, and keep the `runner` below it). Line tables are
+kept for readable backtraces.
 
 ## Running
 
@@ -69,7 +73,7 @@ Switch to a text console (for example `Ctrl+Alt+F3`), log in, and run:
 
 ```sh
 cargo run --release
-# or
+# or, after cargo build --release --workspace
 ./target/release/skarn
 ```
 
@@ -180,6 +184,79 @@ ones and the same size as a Wayland window asking for the same logical size. Cha
 save: the DPI follows and the X windows are reconfigured. With several outputs at different
 scales, X clients still see the first one's DPI.
 
+## Screen capture
+
+Screenshot and recording tools capture through ext-image-copy-capture-v1 (with
+ext-image-capture-source-v1 and ext-foreign-toplevel-list-v1): grim ≥ 1.5 (`grim`, `grim -o DP-1`,
+`grim -T <window>`), wl-screenrec, OBS's wlrobs. wlr-screencopy is not implemented. An output is
+captured as the screen shows it, a fullscreen window on a plane included; a window as its client
+drew it, without Skarn's titlebar, border or rounded corners. Captures are 8-bit sRGB: HDR content
+is clipped at SDR reference white. Skarn's own dialogs and indicator never appear in a capture, and
+an idle screen costs a capturing client nothing: frames come when something changed.
+
+`[capture] clients` decides who may capture directly. `"unsandboxed"` (the default) lets every
+client that did not connect through a sandbox's security context capture, as on wlroots
+compositors; `"portal"` leaves capturing to the portal, so every capture asks first. Sandboxed
+(Flatpak) and X11 applications never see the capture protocols and go through the portal. While
+anything captures the screen for more than half a second, `[capture] indicator` (on by default)
+shows a "Sharing your screen" pill in the top-right corner of every output; the `stop-sharing`
+action ends every capture at once.
+
+## The portal
+
+Browsers, OBS, Flatpak applications and most toolkits share the screen, take screenshots, bind
+global shortcuts and open file dialogs through xdg-desktop-portal, which hands each request to a
+backend. Skarn's backend is `xdg-desktop-portal-skarn`; everything it does not implement goes to
+xdg-desktop-portal-gtk. `docs/PORTAL.md` describes it in full; in short:
+
+* **Skarn starts it**, with `[general] portal = true` (the default), and restarts it when it
+  dies. It gets its Wayland connection from Skarn as one end of a socket pair (`WAYLAND_SOCKET`),
+  which is the whole of its privilege: nothing else can connect as the portal. That is also why
+  there is **no D-Bus service file and no systemd unit** for it: a D-Bus-activated instance would
+  have no privileged connection, and would race the real one for its bus name.
+* **Routing.** The frontend routes to the portal only with two files from `data/`:
+  `skarn.portal` (the interfaces it implements) and `skarn-portals.conf` (ScreenCast, Screenshot,
+  GlobalShortcuts and FileChooser to Skarn, everything else to gtk), which it reads while
+  `XDG_CURRENT_DESKTOP` names `skarn`, as Skarn sets it for its children and the session.
+  `make install` installs them system-wide. Without a system-wide installation the portal writes its
+  own copies into `~/.local/share/xdg-desktop-portal/` (`$XDG_DATA_HOME`) at startup, so a
+  `cargo run` needs nothing installed; `make install-user` does the same by hand and is optional,
+  and `SKARN_PORTAL_NO_ROUTING_INSTALL=1` keeps the portal from writing. It replaces only copies
+  it recognises as its own; to keep an edited copy, delete its first two comment lines.
+* **The session environment.** With `[general] export_environment = true` (the default) the
+  portal exports `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_CURRENT_DESKTOP=skarn` and the rest of the
+  session environment to D-Bus-activated services and the systemd user manager, and has systemd
+  restart an xdg-desktop-portal that was started for another desktop, before the portal was
+  there, or before its routing files were installed (`SKARN_PORTAL_NO_XDP_RESTART=1` turns the
+  restart off). Skarn puts back what it found there when it exits.
+* **Screen sharing.** Skarn's picker asks which monitors, "All monitors" (every output as laid
+  out, in one stream) or windows to share, with live thumbnails, a "Show cursor" switch and, when
+  the application asks to keep the choice, "Remember" (on by default): the application then gets a
+  restore token and shares the same monitors and windows again next time without asking. Streams
+  go through PipeWire as dma-bufs where the consumer takes them; the cursor can be embedded or sent
+  as metadata.
+* **Screenshots** show the same picker for one source; a request that is not interactive, from
+  an application the user allowed in xdg-desktop-portal's Access dialog, takes every monitor
+  without asking. They are saved to `Screenshots/` in the pictures directory. **PickColor** shows
+  a crosshair colour picker.
+* **Global shortcuts.** Skarn asks in its shortcuts dialog which keys an application gets, and
+  the portal remembers the answer in `~/.config/skarn/global-shortcuts.toml`. A trigger needs
+  Super, Ctrl or Alt, or a key that types nothing (F1–F24, `XF86` media and hardware keys, Print,
+  Pause, Scroll Lock); Skarn's own `[binds]` and the VT switches always win.
+* **File dialogs** are `skarn-file-chooser`, an iced dialog that Skarn places over the
+  application's window. Its sidebar shows the user directories, the bookmarks of both GTK
+  (`~/.config/gtk-3.0/bookmarks`) and KDE (Dolphin's places, `~/.local/share/user-places.xbel`)
+  and the mounted volumes; it follows changes to the folder on show, takes its colours and font
+  from `[decorations]`, and remembers each application's last folder. It is English only and has
+  no screen reader support: to use GTK's dialog instead, route FileChooser to `gtk` in a
+  `~/.config/xdg-desktop-portal/skarn-portals.conf` (see `docs/PORTAL.md`).
+* **Consent.** Skarn's dialogs are system-modal and drawn over everything, so no application can
+  cover or answer them; Esc cancels, and an application whose dialog the user just dismissed is
+  not asked again for a few seconds. `xdg-desktop-portal-skarn permissions list` shows the
+  remembered screencasts and shortcuts, and `permissions revoke APP_ID` takes them back (the
+  portal is not in `PATH`: run `/usr/lib/skarn/xdg-desktop-portal-skarn`, or wherever
+  `$(LIBEXECDIR)/skarn` is, or `target/release/xdg-desktop-portal-skarn` in a source tree).
+
 ## Chromium-based browsers and Qt
 
 A Chromium-based browser that uses Qt (the Qt appearance in its settings, or `--ui-toolkit=qt`)
@@ -225,7 +302,8 @@ optional: without it every output runs at its preferred mode in SDR and the only
 copy it into place and edit it.
 
 The config directory is watched with inotify, so every successful save is applied at once (outputs,
-HDR mode and metadata, key bindings, cursor theme/size, keyboard repeat, all without restarting). A
+HDR mode and metadata, key bindings, cursor theme/size, keyboard repeat, the capture policy, the
+portal, all without restarting). A
 file that does not parse is logged with its line and column and the previous configuration stays in
 effect. `reload-config` can also be bound to a key. Unknown keys are errors, so typos are caught at
 load time.
@@ -234,11 +312,12 @@ The tables, briefly (see the example file for details):
 
 | Table | Keys |
 |-------|------|
-| `[general]` | `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `keyboard_layout`/`keyboard_variant`/`keyboard_model`/`keyboard_options`/`keyboard_rules` (the system's layout when unset), `xwayland` (true), `chromium_prefer_qt6` (true, see [Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)), `startup` (commands run once through `sh -c`) |
+| `[general]` | `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `keyboard_layout`/`keyboard_variant`/`keyboard_model`/`keyboard_options`/`keyboard_rules` (the system's layout when unset), `xwayland` (true), `portal` (true: start xdg-desktop-portal-skarn, see [The portal](#the-portal)), `export_environment` (true: export the session environment to D-Bus and systemd), `chromium_prefer_qt6` (true, see [Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)), `startup` (commands run once through `sh -c`, once the portal is ready or after 2 s) |
 | `[outputs."DP-1"]` (or `"*"` for defaults) | `enabled`, `mode` (`"3840x2160@144"`, `"max"`), `position`, `scale` (`1.5`), `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` (`"off"`/`"on"`/`"auto"`) |
 | `[input]` | `accel_profile` (`"adaptive"`/`"flat"`), `accel_speed` (-1 to 1, 0) |
 | `[binds]` | `"Chord" = action` entries, see below |
-| `[decorations]` | `titlebar_height` (30), `border_width` (4), `resize_handle_width` (8), `corner_radius` (10), `font`, `font_size` (13), `bold`, `icon_theme`, `active_background`, `active_text`, `inactive_background`, `inactive_text`, `active_border`, `inactive_border`, `button_hover`, `close_hover` (`"#rrggbb[aa]"`) |
+| `[decorations]` | `titlebar_height` (30), `border_width` (4), `resize_handle_width` (8), `corner_radius` (10), `font`, `font_size` (13), `bold`, `icon_theme`, `active_background`, `active_text`, `inactive_background`, `inactive_text`, `active_border`, `inactive_border`, `button_hover`, `close_hover` (`"#rrggbb[aa]"`); Skarn's dialogs and the file chooser use them too |
+| `[capture]` | `clients` (`"unsandboxed"`/`"portal"`: who may capture without the portal, see [Screen capture](#screen-capture)), `indicator` (true: show the sharing indicator) |
 
 ### Key bindings
 
@@ -264,6 +343,7 @@ two chords that match the same press resolve to the one that sorts first.
 "Super+N" = "minimize-window"
 "Super+Shift+N" = "restore-window"
 "Super+Tab" = "cycle-window"
+"Super+Shift+Escape" = "stop-sharing"                # end every screen capture
 "Super+F2" = { vt = 2 }
 ```
 
@@ -275,10 +355,11 @@ inside an action table (`{ spawn = "kitty", bogus = 1 }`) are parse errors.
 Spawned processes are detached (own process group, stdio to `/dev/null`) and reaped by the
 compositor once they exit, so they never become zombies; a program that cannot be started (a typo
 in a bind) is logged and nothing else happens. They inherit `WAYLAND_DISPLAY` and get
-`XDG_SESSION_TYPE=wayland` plus `XCURSOR_THEME`/`XCURSOR_SIZE` when the config sets a cursor theme or
-size and `CHROME_EXTRA_FLAGS` with `--qt-version=6` (see
-[Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)); `DISPLAY` is removed because there
-is no X server.
+`XDG_SESSION_TYPE=wayland`, `XDG_SESSION_DESKTOP=skarn` and `XDG_CURRENT_DESKTOP=skarn` (an inherited
+value that lists `skarn`, like `skarn:wlroots`, is kept), `XCURSOR_THEME`/`XCURSOR_SIZE` when the
+config sets a cursor theme or size, `CHROME_EXTRA_FLAGS` with `--qt-version=6` (see
+[Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)) and XWayland's `DISPLAY` once it
+is up; an inherited `DISPLAY` is removed.
 
 ## Logging
 
@@ -291,7 +372,10 @@ is no X server.
 * a daily-rotated file `$XDG_STATE_HOME/skarn/skarn.<date>.log` (`~/.local/state/skarn/`), with
   `skarn.log` linking to the current one; skipped with a warning when the directory cannot be created.
 
-The config and log paths are logged at startup. `--test-renderer` logs to stderr only.
+The config and log paths are logged at startup. `--test-renderer` logs to stderr only. The portal
+logs to journald as `xdg-desktop-portal-skarn` and to `portal.<date>.log` in the same directory,
+filtered by `SKARN_PORTAL_LOG`; what it and the file chooser write to stderr ends up in Skarn's
+log. See `docs/PORTAL.md`.
 
 ### Checking a config file
 
@@ -300,8 +384,9 @@ skarn --check-config                      # ~/.config/skarn/config.toml
 skarn --check-config path/to/config.toml
 ```
 
-Parses the file exactly as the compositor does and prints the outputs and bindings it
-understood, or the error with its line and column. Exit status 1 on failure.
+Parses the file exactly as the compositor does and prints what it understood (the general,
+keyboard, input, capture and decoration settings, the outputs and the bindings), or the error with
+its line and column. Exit status 1 on failure.
 
 ### Renderer self test (no TTY needed)
 
@@ -331,6 +416,32 @@ buffer to prove the GPU wrote straight into the dma-buf.
 | `SKARN_VK_VALIDATION=1` | Enable the Khronos validation layer (if installed) and log its messages |
 | `XKB_DEFAULT_LAYOUT` etc. | Keyboard layout (standard xkbcommon variables) |
 | `CHROME_EXTRA_FLAGS` | Handed on to children; `[general] chromium_prefer_qt6` adds `--qt-version=6` unless it already holds a `--qt-version` of 5 or 6 |
+| `XDG_CURRENT_DESKTOP` | Kept for children and the exported environment when one of its entries is `skarn`, else replaced by `skarn` |
+| `SKARN_PORTAL=/path` | The portal binary to start instead of `xdg-desktop-portal-skarn` next to `skarn` or in the helper directory (development) |
+| `SKARN_ALLOW_UNPRIVILEGED_PORTAL=1` | Development: regular clients may bind the portal protocol too (`xdg-desktop-portal-skarn --dev`); every such bind is logged as an error |
+| `SKARN_PORTAL_NO_XDP_RESTART=1` | Do not restart an xdg-desktop-portal still running with Skarn's environment when Skarn exits (the portal reads it too, see below) |
+| `SKARN_DEBUG_THUMBNAILS=1` | Give every output, window and the workspace a live thumbnail and show them in a strip at the top-left of every output |
+| `SKARN_LIBEXECDIR` (build time) | The directory of the portal and the file chooser baked into Skarn and the portal (default `/usr/lib/skarn`; the Makefile sets `$(LIBEXECDIR)/skarn`) |
+
+The portal and the file chooser read variables of their own; `docs/PORTAL.md` has the details.
+The portal's switches are on when set to anything but empty, `0`, `false` or `no`.
+
+| Variable | Read by | Effect |
+|----------|---------|--------|
+| `WAYLAND_SOCKET` | portal | The privileged connection Skarn hands down; without it (and `--dev`) the portal exits 1 |
+| `SKARN_PORTAL_LOG` | portal | Log filter in `RUST_LOG` syntax (default `info,xdg_desktop_portal_skarn=debug`); `RUST_LOG` is not read |
+| `SKARN_PORTAL_LOG_STDERR=1` | portal | Log to stderr, i.e. Skarn's log, as well |
+| `SKARN_PORTAL_NO_ROUTING_INSTALL=1` | portal | Never write the routing files into `$XDG_DATA_HOME/xdg-desktop-portal` |
+| `SKARN_PORTAL_NO_XDP_RESTART=1` | portal | Never restart a stale xdg-desktop-portal or xdg-desktop-portal-gtk |
+| `SKARN_PORTAL_NO_METADATA=1` | portal | Never offer the Metadata cursor mode (the pointer beside the frames) |
+| `SKARN_PORTAL_MAX_FPS=N` | portal | Offer streams at most N frames a second (default: the source's refresh, at most 240) |
+| `SKARN_PORTAL_FORCE_SHM=1` | portal | Never offer dma-bufs to PipeWire consumers |
+| `SKARN_PORTAL_TEST_FAIL_IMPORT=1` | portal | Test: fail every dma-buf import, to exercise the fallback to shm |
+| `SKARN_PORTAL_AUTOPICK=DP-1` or `first` | portal | Development builds only: share that output without the picker |
+| `SKARN_FILE_CHOOSER=/abs/path` | portal | The file chooser to run |
+| `PIPEWIRE_DEBUG` | portal | libpipewire's own logging |
+| `SKARN_FILE_CHOOSER_LOG` | chooser | Log filter in `RUST_LOG` syntax (default `warn,skarn_file_chooser=info`) |
+| `SKARN_FC_TRACE_STARTUP=1` | chooser | Log the steps from its start to its first frame |
 
 ## Layout
 
@@ -345,9 +456,25 @@ src/decor/           titlebars and borders: layout, hit testing, text (cosmic-te
                      (xdg-toplevel-icon, .desktop files, icon themes, PNG/SVG), button glyphs
 src/window.rs        the one place that knows whether a window is xdg-shell or X11
 src/xwayland.rs      XWayland: the X11 window manager, DPI/scale, clipboard bridging
-src/backend/         libseat session, udev, DRM devices, outputs, frame scheduling, dma-buf feedback
+src/backend/         libseat session, udev, DRM devices, outputs, frame scheduling, dma-buf feedback,
+                     overlays
 src/render/          Vulkan renderer (Smithay renderer traits), shaders live in shaders/
+src/client.rs        client roles (regular, portal, dialog, sandboxed), wp_security_context_v1
+src/capture/         screen capture protocols, capture rendering, mirrors, thumbnails, policy
+src/portal/          the portal's supervisor, session environment, skarn_portal_v1, shortcut grabs,
+                     dialog clients
+src/ui/              Skarn's own dialogs (picker, shortcuts dialog, colour picker), the sharing
+                     indicator, the widget kit
+src/foreign.rs       xdg-foreign v1 and v2 (parent windows for portal dialogs)
+src/hooks.rs         notifications that cross subsystems
+protocols/           skarn-protocols: the private skarn_portal_v1 protocol, portal-probe
+portal/              xdg-desktop-portal-skarn, the portal backend
+file-chooser/        skarn-file-chooser, the portal's file dialog (iced)
+data/                routing files, session entry, the chooser's desktop file
+tools/cargo-runner.sh builds the portal and the chooser before `cargo run` starts Skarn
 docs/ARCHITECTURE.md Design contract between the modules
+docs/PORTAL.md       The portal: setup, behaviour, configuration, troubleshooting, testing
+docs/design/portal/  The portal's design and its contract
 docs/apimaps/        Verified Smithay 0.7 API notes
 ```
 
@@ -358,7 +485,9 @@ Done: the Vulkan renderer with direct scanout, xdg-shell, XWayland, HDR (FP16/10
 config and logging, server-side decorations (titlebar, buttons, borders, rounded corners,
 minimize, `xdg_toplevel_icon_v1`), fractional scaling, `wp_cursor_shape_v1`, pointer
 constraints, variable refresh rate, client-side decoration support, `zwlr_layer_shell_v1`
-(bars, launchers, wallpapers, notifications).
+(bars, launchers, wallpapers, notifications), screen capture (ext-image-copy-capture-v1 with
+cursor sessions, `wp_security_context_v1`, xdg-foreign) and the portal backend (ScreenCast with
+restore tokens, Screenshot and PickColor, GlobalShortcuts, FileChooser, the sharing indicator).
 
 Remaining: blur, per-window transparency rules, a window switcher, keyboard-driven window
 placement, linear-light compositing (blending currently happens in the encoded space), multi-GPU.
