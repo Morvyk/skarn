@@ -604,8 +604,9 @@ danger colour (`[decorations] close_hover`, red by default) in the top-right cor
 output once image capture sessions have existed for half a second without a break (so a grim
 screenshot does not flash it), and hides it the moment the last one ends. It counts every
 capture session, the portal's and direct ones alike; the pointer-only sessions of the Metadata
-cursor mode and the picker's thumbnails do not count. It never appears in a capture and takes no
-clicks. The `stop-sharing` action (`[binds]`, e.g. `"Super+Shift+Escape" = "stop-sharing"`) stops
+cursor mode and the picker's thumbnails do not count. Skarn counts once per turn of its event
+loop, so a session that a client replaces with another in one go, as the portal does whenever a
+shared window changes size, is no break. It never appears in a capture and takes no clicks. The `stop-sharing` action (`[binds]`, e.g. `"Super+Shift+Escape" = "stop-sharing"`) stops
 every capture session: portal streams end and their applications hear `Closed`, direct recorders
 see their session stop.
 

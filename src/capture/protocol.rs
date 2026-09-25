@@ -56,8 +56,11 @@
 //! (for cursor sessions), a frame that became pending (for the renderer to draw), and a change
 //! in the set of image sessions (the sharing indicator shows it). Sessions change inside requests
 //! (created, destroyed) and outside them (stopped by a policy change, [`CaptureState::stop_all`]
-//! or a source going away); the latter are reported by [`report_session_changes`], which Skarn
-//! calls in every capture pass.
+//! or a source going away); all of it is reported by [`report_session_changes`], which Skarn
+//! calls in every capture pass, once per main-loop turn. Not at once inside the request: a
+//! client that replaces a session (the portal restarting a capture destroys the session and
+//! creates another in one flush) would otherwise be reported with none for a moment, and the
+//! indicator would go and wait its delay again, for as long as a shared window is resized.
 
 use std::sync::Arc;
 
@@ -177,7 +180,8 @@ pub fn report_session_changes<D: CaptureHandler>(state: &mut D) {
 }
 
 /// Opens `session`, which `client` just created: with its constraints, or stopped at once when
-/// its source is gone or the client may not capture (any more).
+/// its source is gone or the client may not capture (any more). The handler hears of it with
+/// the capture pass.
 fn open_session<D: CaptureHandler>(state: &mut D, client: &Client, session: Session) {
     let allowed = state.capture_state().may_capture(client);
     let constraints = match &session.source {
@@ -195,7 +199,6 @@ fn open_session<D: CaptureHandler>(state: &mut D, client: &Client, session: Sess
         "capture session created"
     );
     state.capture_state().add_session(session, constraints);
-    report_session_changes(state);
 }
 
 /*
@@ -315,9 +318,10 @@ impl<D: CaptureHandler> Dispatch<ExtImageCopyCaptureSessionV1, SessionData, D> f
         }
     }
 
+    /// The handler hears of it with the capture pass, which nets it out against a session the
+    /// client created in the same turn.
     fn destroyed(state: &mut D, _client: ClientId, _session: &ExtImageCopyCaptureSessionV1, data: &SessionData) {
         state.capture_state().remove_session(data.id);
-        report_session_changes(state);
     }
 }
 

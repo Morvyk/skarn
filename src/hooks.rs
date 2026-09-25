@@ -50,9 +50,10 @@ impl Skarn {
     }
 
     /// The set of image capture sessions changed (created, stopped or destroyed; not cursor
-    /// sessions or thumbnails). Called from Skarn's `CaptureHandler::capture_sessions_changed`,
-    /// in a request that created or destroyed a session or in the capture pass. The sharing
-    /// indicator needs it: on an idle screen nothing else repaints to show or hide it.
+    /// sessions or thumbnails). Called from Skarn's `CaptureHandler::capture_sessions_changed`
+    /// by the capture pass, once per main-loop turn, so that a session a client replaced within
+    /// the turn (the portal restarting a capture) is no change. The sharing indicator needs it:
+    /// on an idle screen nothing else repaints to show or hide it.
     pub fn on_capture_sessions_changed(&mut self) {
         self.ui_sharing_changed();
     }
