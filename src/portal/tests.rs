@@ -92,6 +92,7 @@ use wayland_protocols::{
 
 use super::{
     protocol::{self, PortalHandler, MAX_GRABS, MAX_ROWS, MAX_STRING},
+    supervisor::apply_env_config,
     PortalState,
 };
 use crate::{
@@ -1258,6 +1259,34 @@ fn environment_changes_reach_every_manager_as_batches() {
     assert!(portal.take().is_empty(), "nobody to send it to");
     let (_manager, bind) = portal.bind_manager(&mut harness, "m3");
     assert!(bind.contains(&r#"m3.export_environment("DISPLAY", ":1")"#.to_string()));
+}
+
+#[test]
+fn a_reload_sends_what_it_changed_to_every_manager_once() {
+    let mut harness = Harness::new(false);
+    let mut portal = harness.portal();
+    let (_first, _) = portal.bind_manager(&mut harness, "m1");
+    let (_second, _) = portal.bind_manager(&mut harness, "m2");
+
+    // A reload that configures a cursor: `Skarn::apply_config` hands the session environment,
+    // now with the cursor, to the supervisor.
+    let general = GeneralConfig {
+        cursor_theme: Some("Adwaita".into()),
+        cursor_size: Some(32),
+        chromium_prefer_qt6: false,
+        ..GeneralConfig::default()
+    };
+    harness.state.env.extend(crate::config::cursor_env(&general));
+    for _ in 0..2 {
+        let env = harness.state.env.clone();
+        apply_env_config(&mut harness.state.portal.supervisor, &general, &env, None, &[]);
+    }
+    harness.display.flush_clients().unwrap();
+    portal.receive();
+    let changes = [("XCURSOR_SIZE", "32"), ("XCURSOR_THEME", "Adwaita")];
+    let mut expected = batch("m1", &changes);
+    expected.extend(batch("m2", &changes));
+    assert_eq!(portal.take(), expected, "the same config again changes nothing");
 }
 
 #[test]

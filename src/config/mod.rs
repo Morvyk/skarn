@@ -966,7 +966,8 @@ pub fn child_env(
 /// `--qt-version=6` of Skarn's stays behind. Switched off, a variable not in the exported
 /// environment of this run is left alone: whatever the shared environment holds for it is not
 /// Skarn's. Called with every config applied, before the export is switched on
-/// ([`crate::portal::supervisor::apply_env_config`]); an unchanged value is no change.
+/// ([`crate::portal::supervisor::apply_env_config`], which then hands the change on); an
+/// unchanged value is no change.
 ///
 /// Programs Skarn spawns need nothing of this: each gets [`Skarn::child_env`] as it is when it
 /// starts.
@@ -976,7 +977,41 @@ pub fn export_chromium_flags(supervisor: &mut Supervisor, inherited: Option<&str
         None if supervisor.env_value(CHROMIUM_FLAGS_ENV).is_some() => inherited.unwrap_or_default().to_owned(),
         None => return,
     };
-    supervisor.set_env(CHROMIUM_FLAGS_ENV, &value);
+    supervisor.update_env([(CHROMIUM_FLAGS_ENV, value.as_str())]);
+}
+
+/// The cursor variables [`cursor_env`] sets.
+const CURSOR_VARS: [&str; 2] = ["XCURSOR_THEME", "XCURSOR_SIZE"];
+
+/// The cursor variables Skarn inherited, which a child gets for one `[general]` does not
+/// configure. Skarn never sets them in its own environment.
+pub fn inherited_cursor_env() -> Vec<(&'static str, String)> {
+    CURSOR_VARS
+        .into_iter()
+        .filter_map(|name| Some((name, std::env::var(name).ok()?)))
+        .collect()
+}
+
+/// Hands the configured cursor to the session environment `supervisor` exports: the value of
+/// each variable `general` configures ([`cursor_env`]), and for one it no longer configures what
+/// a child started now gets, its value in `inherited` ([`inherited_cursor_env`], `""`, which
+/// unsets it, when it is not there), so that no theme or size of Skarn's stays behind. One not in
+/// the exported environment of this run is left alone, as [`export_chromium_flags`] leaves
+/// Chromium's flags. Called with every config applied, before the export is switched on
+/// ([`crate::portal::supervisor::apply_env_config`], which then hands the changes on); an
+/// unchanged value is no change.
+pub fn export_cursor(supervisor: &mut Supervisor, general: &GeneralConfig, inherited: &[(&str, String)]) {
+    let configured = cursor_env(general);
+    let value_in =
+        |env: &[(&str, String)], name: &str| env.iter().find(|(key, _)| *key == name).map(|(_, value)| value.clone());
+    for name in CURSOR_VARS {
+        let value = match value_in(&configured, name) {
+            Some(value) => value,
+            None if supervisor.env_value(name).is_some() => value_in(inherited, name).unwrap_or_default(),
+            None => continue,
+        };
+        supervisor.update_env([(name, value.as_str())]);
+    }
 }
 
 /// Reaps the exited children of `children` with `try_wait`, keeping the running ones.
@@ -1112,7 +1147,8 @@ impl Skarn {
     /// Reloads the cursor when the configured theme or size differs from the loaded one
     /// ([`Skarn::cursor_selection`]). The process environment is never touched: the theme is
     /// passed to [`crate::cursor::Cursor::load_theme`] directly, to clients through
-    /// [`cursor_env`] and to the session environment through the portal supervisor.
+    /// [`cursor_env`] and to the session environment by [`Skarn::apply_config`]
+    /// ([`export_cursor`]).
     fn apply_cursor_config(&mut self, general: &GeneralConfig) {
         let wanted = cursor_selection(general);
         if self.cursor_selection == wanted {
@@ -1122,18 +1158,6 @@ impl Skarn {
         self.cursor_selection = wanted;
         self.update_xwayland_cursor();
         self.schedule_repaint_all();
-        // A variable that is no longer configured goes back to what a child started now
-        // inherits, and is unset ("") when Skarn inherited none.
-        let configured = cursor_env(general);
-        for name in ["XCURSOR_THEME", "XCURSOR_SIZE"] {
-            let value = configured
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| value.clone())
-                .or_else(|| std::env::var(name).ok())
-                .unwrap_or_default();
-            self.portal.supervisor.set_env(name, &value);
-        }
     }
 
     /// Reloads the config file and applies it (used by the file watcher and the

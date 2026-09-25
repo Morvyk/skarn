@@ -43,11 +43,14 @@ repeat_rate = 25
 xwayland = true
 
 # Start xdg-desktop-portal-skarn, through which applications (browsers, OBS, Flatpak
-# apps) share the screen, open file dialogs and bind global shortcuts. Skarn starts
-# it itself and restarts it when it crashes; false stops it. The portal also exports
-# WAYLAND_DISPLAY, DISPLAY and the desktop variables to D-Bus-activated services; while
-# it is off (or cannot run) Skarn does that with dbus-update-activation-environment.
-# SKARN_PORTAL=/path/to/binary in Skarn's environment overrides the binary.
+# apps) share the screen, take screenshots, open file dialogs and bind global shortcuts.
+# Skarn starts it itself and restarts it when it crashes; false stops it (and false, then
+# true again, restarts one Skarn gave up on). The portal also exports WAYLAND_DISPLAY,
+# DISPLAY and the desktop variables to D-Bus-activated services; while it is off (or cannot
+# run) Skarn does that with dbus-update-activation-environment. It installs the routing
+# files xdg-desktop-portal needs into ~/.local/share/xdg-desktop-portal unless a
+# system-wide installation provides them. SKARN_PORTAL=/path/to/binary in Skarn's
+# environment overrides the binary. See docs/PORTAL.md.
 portal = true
 
 # Export WAYLAND_DISPLAY, DISPLAY and the desktop variables (XDG_CURRENT_DESKTOP=skarn) to
@@ -59,9 +62,12 @@ portal = true
 # a Plasma session on another VT gets its own portal back (SKARN_PORTAL_NO_XDP_RESTART=1
 # turns the restart off). A crash cannot put anything back. While Skarn runs, services
 # another desktop of yours starts end up talking to Skarn, so to test Skarn from a TTY
-# next to a running Plasma session without touching it, set this to false. Without it,
-# screen sharing and portal dialogs only work in the session whose portal frontend runs.
-# CHROME_EXTRA_FLAGS (see chromium_prefer_qt6) is exported and put back the same way.
+# next to a running Plasma session without touching it, set this to false before starting
+# Skarn: switched off while it runs, it only stops later exports, and what went out stays
+# until Skarn exits. Without the export, screen sharing and portal dialogs only work in
+# the session whose portal frontend runs. With xwayland = false, DISPLAY is exported
+# unset. The configured cursor (XCURSOR_THEME, XCURSOR_SIZE) and CHROME_EXTRA_FLAGS (see
+# chromium_prefer_qt6) are exported and put back the same way.
 export_environment = true
 
 # Make Chromium-based browsers try Qt 6 before Qt 5, by adding --qt-version=6 to
@@ -257,7 +263,9 @@ vrr = "auto"
 # to leave them bare. Either way they can be resized by dragging an edge.
 # The titlebar is dragged to move the window (double click maximizes), the edges to
 # resize it. Maximized windows keep the titlebar and lose the border; fullscreen
-# windows have neither. Applied live like everything else.
+# windows have neither. Applied live like everything else. Skarn's own dialogs (the
+# screen sharing picker, the shortcuts dialog), the sharing indicator and the portal's
+# file dialog take their colours and font from here too.
 # ---------------------------------------------------------------------------
 [decorations]
 

@@ -3,8 +3,8 @@
 //!
 //! The frontend reaches a backend only through two files, which it reads once, when it starts:
 //! `portals/skarn.portal`, which names the portal's bus name and the interfaces it implements,
-//! and `skarn-portals.conf`, which routes ScreenCast, GlobalShortcuts and FileChooser to it
-//! while `XDG_CURRENT_DESKTOP` names Skarn. Without them the frontend offers no ScreenCast at
+//! and `skarn-portals.conf`, which routes ScreenCast, Screenshot, GlobalShortcuts and FileChooser
+//! to it while `XDG_CURRENT_DESKTOP` names Skarn. Without them the frontend offers no ScreenCast at
 //! all, and applications show no way to share the screen. Packages install both system-wide
 //! (`make install`); a development build started with `cargo run` has nothing installed.
 //!

@@ -15,11 +15,11 @@
 //! cargo run -p xdg-desktop-portal-skarn --example screencast -- --cursor embedded --play
 //! ```
 //!
-//! Until Skarn shows a picker, Start fails (response 2), unless the portal is a development
-//! build and Skarn was started with `SKARN_PORTAL_AUTOPICK=DP-1` (or `first`) in its
-//! environment, which the portal it spawns inherits: the portal then shares that monitor
-//! without asking. A Skarn built with `cargo build --workspace` and started from `target/debug`
-//! spawns the development build of the portal next to it.
+//! Start shows Skarn's picker. A development build of the portal skips it when Skarn was started
+//! with `SKARN_PORTAL_AUTOPICK=DP-1` (or `first`) in its environment, which the portal it spawns
+//! inherits: the portal then shares that monitor without asking. A Skarn built with
+//! `cargo build --workspace` (or started with `cargo run`) from `target/debug` spawns the
+//! development build of the portal next to it.
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::pin::pin;
