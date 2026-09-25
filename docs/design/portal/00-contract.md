@@ -149,7 +149,7 @@ manager, and through the fallback while Skarn exports the environment itself; sw
 on sends the whole map once instead. Before, a reload with the export on recorded a new
 `XCURSOR_*` and sent it only with the next other change. A cursor variable the config no longer
 sets goes back to the value Skarn inherited, or is unset; one never set in this run is left alone.
-This supersedes the callers listed at `set_env` in §4.
+This supersedes the callers listed at `set_env` in §2.8 (and the `config/mod.rs` use of `Supervisor::set_env` in §2.9).
 
 **A12 — `[general] chromium_prefer_qt6` (D36, D37).** (pkg/M6.qt6.) A new key, default `true`:
 `child_env()` (D37) gains `CHROME_EXTRA_FLAGS`, the inherited value with `--qt-version=6` added,

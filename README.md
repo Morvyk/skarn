@@ -51,7 +51,8 @@ cargo build --release --workspace
 
 `--workspace` builds the programs Skarn starts next to it as well: `xdg-desktop-portal-skarn`
 (screen sharing, screenshots, global shortcuts, file dialogs) and `skarn-file-chooser`. A plain
-`cargo build --release` builds Skarn alone, and Skarn then runs without its portal. `cargo run`
+`cargo build --release` builds Skarn alone: Skarn then starts whatever portal an earlier build left next
+to it (however old), else the installed one, and runs without one only when neither exists. `cargo run`
 needs no flag: it starts Skarn through `tools/cargo-runner.sh` (the Cargo runner set in
 `.cargo/config.toml`), which builds both first with the same profile.
 
@@ -228,15 +229,16 @@ xdg-desktop-portal-gtk. `docs/PORTAL.md` describes it in full; in short:
   session environment to D-Bus-activated services and the systemd user manager, and has systemd
   restart an xdg-desktop-portal that was started for another desktop, before the portal was
   there, or before its routing files were installed (`SKARN_PORTAL_NO_XDP_RESTART=1` turns the
-  restart off). `DISPLAY` is XWayland's once it is up, and is exported empty, which unsets it,
-  while `[general] xwayland` is off or XWayland is gone for good. Skarn puts back what it found
+  restart off). `DISPLAY` is exported empty, which unsets it, until XWayland is up, then as
+  XWayland's; it stays empty while `[general] xwayland` is off or once XWayland is gone for good. Skarn puts back what it found
   there when it exits. Switched off while Skarn runs, the export only stops: what went out stays
   until the exit, so set it to `false` before starting Skarn next to another desktop of yours.
 * **Screen sharing.** Skarn's picker asks which monitors, "All monitors" (every output as laid
   out, in one stream) or windows to share, with live thumbnails, a "Show cursor" switch and, when
-  the application asks to keep the choice, "Remember this selection" (on by default): the
-  application then gets a restore token and shares the same monitors and windows again next time
-  without asking. Streams go through PipeWire as dma-bufs where the consumer takes them; the cursor
+  the application asks to keep the choice, a "Remember" switch (on by default): "Remember this
+  selection" gives the application a restore token that shares the same monitors and windows again
+  next time without asking, and "Remember while the app runs" (when it asks only for that) keeps
+  the choice until it exits. Streams go through PipeWire as dma-bufs where the consumer takes them; the cursor
   can be embedded or sent as metadata.
 * **Screenshots** show the same picker for one source; a request that is not interactive, from
   an application the user allowed in xdg-desktop-portal's Access dialog, takes every monitor

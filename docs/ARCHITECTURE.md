@@ -679,7 +679,7 @@ sixth within 60 s. `[general] startup` waits behind a `StartupGate` released by 
 
 **The session environment (`supervisor.rs`, `shared_env.rs`).** Skarn decides what services
 must see (`ExportedEnv`: `WAYLAND_DISPLAY`, the desktop variables and cursor of `child_env()`,
-`CHROME_EXTRA_FLAGS`, `DISPLAY`, empty while XWayland is off or gone for good), and the portal
+`CHROME_EXTRA_FLAGS`, `DISPLAY`, empty until XWayland is up and while it is off or gone for good), and the portal
 applies it: the whole map at every bind of its manager, then changes as batches (an empty value
 unsets). XWayland's `DISPLAY` goes out through `Supervisor::set_env` at once; what a config
 reload changes (the cursor, Chromium's flags) `apply_env_config` records and sends at its end

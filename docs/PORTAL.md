@@ -248,9 +248,10 @@ portal, which has a bus connection anyway, applies it:
 
 * the map is `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP=skarn`,
   `XDG_SESSION_TYPE=wayland`, `XCURSOR_THEME`/`XCURSOR_SIZE` when configured,
-  `CHROME_EXTRA_FLAGS` when `[general] chromium_prefer_qt6` makes one, and `DISPLAY` once XWayland
-  is up. With `[general] xwayland = false`, or once XWayland is gone for good, `DISPLAY` is
-  exported empty, which unsets whatever an earlier session left there;
+  `CHROME_EXTRA_FLAGS` when `[general] chromium_prefer_qt6` makes one, and `DISPLAY`: empty until
+  XWayland is up (so the first map the portal gets may carry it empty, followed by XWayland's
+  `:N` as soon as it is ready), and empty for good with `[general] xwayland = false` or once
+  XWayland is gone for good. An empty value unsets whatever an earlier session left there;
 * the whole map goes to the portal at every bind of its manager, then each change as a batch: a
   new `DISPLAY` after XWayland restarted, and what a config reload changed (the cursor, Chromium's
   flags) together in one batch. A cursor variable the config no longer sets goes back to the value
