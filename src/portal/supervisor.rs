@@ -32,8 +32,9 @@
 //! `WAYLAND_DISPLAY`, the desktop variables, the configured cursor and Chromium's extra flags
 //! every child gets ([`Skarn::child_env`]) and `DISPLAY`. The portal applies it, since it has a
 //! bus connection anyway: the whole map on every bind of its manager, then each change as a
-//! batch to every bound manager ([`Supervisor::manager_bound`]), the first batch before it
-//! claims its bus name. While the portal is `Disabled` or `Failed` Skarn runs
+//! batch to every bound manager ([`Supervisor::manager_bound`]; what one config reload changes
+//! goes in one batch, [`apply_env_config`]), the first batch before it claims its bus name.
+//! While the portal is `Disabled` or `Failed` Skarn runs
 //! `dbus-update-activation-environment --systemd` itself ([`EnvFallback`]), for the whole map
 //! and then for every change (a new `DISPLAY` after XWayland restarted must not be lost), except
 //! after exit code 3: the name then belongs to the portal of another Skarn session of the same
@@ -670,16 +671,24 @@ impl Supervisor {
         self.env.get(name)
     }
 
-    /// Sets one variable of the exported environment (`""` unsets it): `DISPLAY` when XWayland
-    /// comes up or is gone for good, the cursor variables and `CHROME_EXTRA_FLAGS` when the
-    /// config changes them. The whole map is built afresh whenever the portal starts or binds
-    /// its manager ([`Skarn::refresh_portal_env`]), so this only carries later changes.
-    ///
-    /// The change goes to every bound manager as a batch at once, and while the portal is
-    /// disabled or failed it is exported through the fallback too. Otherwise (the portal is
-    /// starting, or waits for a restart) it waits for the next bind, which sends the whole map.
+    /// Sets one variable of the exported environment (`""` unsets it) and hands the change on
+    /// at once ([`Supervisor::send_env_changes`]): `DISPLAY` when XWayland comes up or is gone for
+    /// good. The whole map is built afresh whenever the portal starts or binds its manager
+    /// ([`Skarn::refresh_portal_env`]), so this only carries later changes; those of a config
+    /// reload go through [`apply_env_config`].
     pub fn set_env(&mut self, name: &str, value: &str) {
-        if !self.env.set(name, value) || !self.export {
+        if self.env.set(name, value) {
+            self.send_env_changes();
+        }
+    }
+
+    /// Hands on the variables that changed since the last batch, whatever recorded them
+    /// ([`Supervisor::set_env`], [`Supervisor::update_env`]): to every bound manager as one batch,
+    /// and while the portal is disabled or failed through the fallback too. Otherwise (the portal
+    /// is starting, or waits for a restart) they wait for the next bind, which sends the whole
+    /// map. Nothing goes out while the export is off, nor when nothing changed.
+    pub fn send_env_changes(&mut self) {
+        if !self.export {
             return;
         }
         let fallback = self.exports_env();
@@ -687,6 +696,9 @@ impl Supervisor {
             return;
         }
         let changes = self.take_env_changes();
+        if changes.is_empty() {
+            return;
+        }
         self.before_export(&changes);
         for manager in &self.managers {
             protocol::send_env(manager, &changes);
@@ -878,22 +890,32 @@ impl Supervisor {
 
 /// Applies the session-environment part of `general` to `supervisor`, with every config
 /// ([`Skarn::apply_config`]): Chromium's extra flags ([`config::export_chromium_flags`], made of
-/// `inherited_chromium_flags`), then `export_environment` ([`Supervisor::set_export`]). In that
-/// order, since switching the export on hands on the whole environment at once: the flags in it
-/// must already be those of `general`, not the `--qt-version=6` of the config before, taken back
-/// only afterwards. `session_env` is the environment as it is now, for `general`
-/// ([`Skarn::session_env`]); switched on, the export takes it in first, so that it is current.
+/// `inherited_chromium_flags`) and the cursor ([`config::export_cursor`], falling back on
+/// `inherited_cursor`), then `export_environment` ([`Supervisor::set_export`]). In that order,
+/// since switching the export on hands on the whole environment at once: the flags and the cursor
+/// in it must already be those of `general`, not the `--qt-version=6` or the theme of the config
+/// before, taken back only afterwards. `session_env` is the environment as it is now, for
+/// `general` ([`Skarn::session_env`]); with the export on, it is taken in first, so that it is
+/// current.
+///
+/// Everything is only recorded until the end, where what changed goes out as one batch
+/// ([`Supervisor::send_env_changes`]): a reload that changes the cursor and the flags hands on
+/// each changed variable once, together, and one that switches the export on sends the whole map
+/// and nothing more.
 pub fn apply_env_config(
     supervisor: &mut Supervisor,
     general: &GeneralConfig,
     session_env: &[(&'static str, String)],
     inherited_chromium_flags: Option<&str>,
+    inherited_cursor: &[(&'static str, String)],
 ) {
     config::export_chromium_flags(supervisor, inherited_chromium_flags, general.chromium_prefer_qt6);
+    config::export_cursor(supervisor, general, inherited_cursor);
     if general.export_environment {
         supervisor.update_env(session_env.iter().map(|(name, value)| (*name, value.as_str())));
     }
     supervisor.set_export(general.export_environment);
+    supervisor.send_env_changes();
 }
 
 /// Asks `process` to stop: SIGTERM now, SIGKILL after [`KILL_TIMEOUT`] if it is still there.
@@ -929,8 +951,8 @@ impl Skarn {
         }
     }
 
-    /// Applies `[general] chromium_prefer_qt6` and `export_environment` to the session
-    /// environment ([`apply_env_config`]).
+    /// Applies `[general] chromium_prefer_qt6`, the cursor and `export_environment` to the
+    /// session environment ([`apply_env_config`]).
     pub fn apply_env_config(&mut self, general: &GeneralConfig) {
         let env = self.session_env();
         apply_env_config(
@@ -938,6 +960,7 @@ impl Skarn {
             general,
             &env,
             config::inherited_chromium_flags(),
+            &config::inherited_cursor_env(),
         );
     }
 
@@ -978,9 +1001,10 @@ impl Skarn {
 
     /// Builds the exported environment afresh from [`Skarn::session_env`]: whenever the portal
     /// starts or binds its manager, and before Skarn exports the environment itself. Changes
-    /// that come in between reach it through [`Supervisor::set_env`], but the configured cursor
-    /// and Chromium's extra flags are only known from the config: it is loaded at startup before
-    /// anything could report them.
+    /// that come in between reach it through [`Supervisor::set_env`] (`DISPLAY`) and
+    /// [`apply_env_config`] (config reloads), but the configured cursor and Chromium's extra
+    /// flags are only known from the config: it is loaded at startup before anything could report
+    /// them.
     pub fn refresh_portal_env(&mut self) {
         let env = self.session_env();
         self.portal
@@ -1980,7 +2004,7 @@ mod tests {
     /// disabled, builds the map afresh ([`Skarn::refresh_portal_env`]) and exports it itself.
     fn start_without_portal(supervisor: &mut Supervisor, general: &GeneralConfig, inherited: Option<&str>) {
         let env = session_env_for(general, inherited);
-        apply_env_config(supervisor, general, &env, inherited);
+        apply_env_config(supervisor, general, &env, inherited, &[]);
         supervisor.update_env(env.iter().map(|(name, value)| (*name, value.as_str())));
         supervisor.disable();
     }
@@ -2061,6 +2085,7 @@ mod tests {
                 &reloaded,
                 &session_env_for(&reloaded, inherited),
                 inherited,
+                &[],
             );
             let log = session.take_log();
             assert!(log.iter().all(|line| !line.contains("--qt-version")), "{log:?}");
@@ -2079,7 +2104,7 @@ mod tests {
             ..GeneralConfig::default()
         };
         let reload = |supervisor: &mut Supervisor, general: &GeneralConfig| {
-            apply_env_config(supervisor, general, &session_env_for(general, None), None);
+            apply_env_config(supervisor, general, &session_env_for(general, None), None, &[]);
         };
         let flags = |exports: Vec<Vec<String>>| -> Vec<String> {
             exports
@@ -2125,6 +2150,100 @@ mod tests {
         assert!(flags(exports(&mut supervisor)).is_empty());
         supervisor.restore_environment(false);
         assert_eq!(supervisor.session.get().systemd, crashed);
+    }
+
+    // --- Config reloads ------------------------------------------------------------------------
+
+    /// What a config reload does to the session environment with `general`, with `inherited` as
+    /// the cursor variables Skarn inherited: [`Skarn::apply_config`] applies it (Skarn on
+    /// `wayland-1`, XWayland on `:1`), and nothing else a reload runs touches it.
+    fn reload_with(supervisor: &mut Supervisor, general: &GeneralConfig, inherited: &[(&'static str, String)]) {
+        apply_env_config(supervisor, general, &session_env_for(general, None), None, inherited);
+    }
+
+    #[test]
+    fn a_reload_hands_on_what_it_changed_once() {
+        let plain = GeneralConfig::default();
+        let cursor = GeneralConfig {
+            cursor_theme: Some("Adwaita".into()),
+            cursor_size: Some(32),
+            ..GeneralConfig::default()
+        };
+        let mut supervisor = Supervisor::new(&plain);
+        start_without_portal(&mut supervisor, &plain, None);
+        assert_eq!(exports(&mut supervisor).len(), 1, "the whole map");
+
+        // With the export on, a new cursor goes out at once, in one batch.
+        reload_with(&mut supervisor, &cursor, &[]);
+        assert_eq!(
+            exports(&mut supervisor),
+            [vec!["XCURSOR_SIZE=32", "XCURSOR_THEME=Adwaita"]]
+        );
+        // The same config again changes nothing.
+        reload_with(&mut supervisor, &cursor, &[]);
+        assert!(exports(&mut supervisor).is_empty());
+
+        // The cursor and Chromium's flags together: one batch with both.
+        let both = GeneralConfig {
+            cursor_size: Some(48),
+            chromium_prefer_qt6: false,
+            ..cursor.clone()
+        };
+        reload_with(&mut supervisor, &both, &[]);
+        assert_eq!(
+            exports(&mut supervisor),
+            [vec!["CHROME_EXTRA_FLAGS=", "XCURSOR_SIZE=48"]]
+        );
+
+        // A cursor no longer configured goes back to what a child gets: the inherited value, or
+        // none.
+        let inherited = [("XCURSOR_THEME", "breeze".to_string())];
+        reload_with(&mut supervisor, &plain, &inherited);
+        assert_eq!(
+            exports(&mut supervisor),
+            [vec![
+                "CHROME_EXTRA_FLAGS=--qt-version=6",
+                "XCURSOR_SIZE=",
+                "XCURSOR_THEME=breeze"
+            ]]
+        );
+
+        // Switched off, the export takes nothing out; switched on again, the whole map goes out
+        // once, with the cursor of the config that switched it on.
+        let unexported = GeneralConfig {
+            export_environment: false,
+            ..cursor.clone()
+        };
+        reload_with(&mut supervisor, &unexported, &inherited);
+        assert!(exports(&mut supervisor).is_empty());
+        reload_with(&mut supervisor, &cursor, &inherited);
+        let exported = exports(&mut supervisor);
+        assert_eq!(exported.len(), 1, "{exported:?}");
+        assert!(
+            exported[0].contains(&"XCURSOR_THEME=Adwaita".to_string()),
+            "{exported:?}"
+        );
+        assert!(exported[0].contains(&"XCURSOR_SIZE=32".to_string()), "{exported:?}");
+        assert!(
+            exported[0].contains(&"WAYLAND_DISPLAY=wayland-1".to_string()),
+            "{exported:?}"
+        );
+    }
+
+    #[test]
+    fn a_cursor_never_configured_is_left_alone() {
+        let plain = GeneralConfig::default();
+        let mut supervisor = Supervisor::new(&plain);
+        start_without_portal(&mut supervisor, &plain, None);
+        exports(&mut supervisor);
+        // Only the size is configured: the theme stays whatever the shared environment holds.
+        let size = GeneralConfig {
+            cursor_size: Some(32),
+            ..GeneralConfig::default()
+        };
+        reload_with(&mut supervisor, &size, &[("XCURSOR_THEME", "breeze".to_string())]);
+        assert_eq!(exports(&mut supervisor), [vec!["XCURSOR_SIZE=32"]]);
+        assert_eq!(supervisor.env_value("XCURSOR_THEME"), None);
     }
 
     // --- The startup gate ---------------------------------------------------------------------
