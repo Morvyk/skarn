@@ -57,10 +57,10 @@ needs no flag: it starts Skarn through `tools/cargo-runner.sh` (the Cargo runner
 
 `make` builds the workspace in release mode, and `make install` installs Skarn under
 `$(PREFIX)/bin`, the portal and the chooser under `$(LIBEXECDIR)/skarn/` (a directory baked in at
-build time), the portal's routing files and the session entry `skarn.desktop`
-(`PREFIX=/usr/local` by default; packages use `PREFIX=/usr LIBEXECDIR=/usr/lib` or
-`LIBEXECDIR=/usr/libexec`). A development build needs nothing installed: see
-[The portal](#the-portal).
+build time), the portal's routing files, the session entry `skarn.desktop` and the chooser's
+hidden desktop entry, `$(DATADIR)/applications/skarn-file-chooser.desktop` (`PREFIX=/usr/local` by
+default; packages use `PREFIX=/usr LIBEXECDIR=/usr/lib` or `LIBEXECDIR=/usr/libexec`). A
+development build needs nothing installed: see [The portal](#the-portal).
 
 The release profile is tuned for this machine: `opt-level = 3`, fat LTO, one codegen unit and
 `-C target-cpu=native` (from `.cargo/config.toml`, so the binary is not portable to older CPUs;
@@ -228,13 +228,16 @@ xdg-desktop-portal-gtk. `docs/PORTAL.md` describes it in full; in short:
   session environment to D-Bus-activated services and the systemd user manager, and has systemd
   restart an xdg-desktop-portal that was started for another desktop, before the portal was
   there, or before its routing files were installed (`SKARN_PORTAL_NO_XDP_RESTART=1` turns the
-  restart off). Skarn puts back what it found there when it exits.
+  restart off). `DISPLAY` is XWayland's once it is up, and is exported empty, which unsets it,
+  while `[general] xwayland` is off or XWayland is gone for good. Skarn puts back what it found
+  there when it exits. Switched off while Skarn runs, the export only stops: what went out stays
+  until the exit, so set it to `false` before starting Skarn next to another desktop of yours.
 * **Screen sharing.** Skarn's picker asks which monitors, "All monitors" (every output as laid
   out, in one stream) or windows to share, with live thumbnails, a "Show cursor" switch and, when
-  the application asks to keep the choice, "Remember" (on by default): the application then gets a
-  restore token and shares the same monitors and windows again next time without asking. Streams
-  go through PipeWire as dma-bufs where the consumer takes them; the cursor can be embedded or sent
-  as metadata.
+  the application asks to keep the choice, "Remember this selection" (on by default): the
+  application then gets a restore token and shares the same monitors and windows again next time
+  without asking. Streams go through PipeWire as dma-bufs where the consumer takes them; the cursor
+  can be embedded or sent as metadata.
 * **Screenshots** show the same picker for one source; a request that is not interactive, from
   an application the user allowed in xdg-desktop-portal's Access dialog, takes every monitor
   without asking. They are saved to `Screenshots/` in the pictures directory. **PickColor** shows

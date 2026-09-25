@@ -617,12 +617,13 @@ overlay layer). Captures and thumbnails build their own element lists and never 
 Every overlay element is sRGB SDR through `ColorManaged`, like decorations.
 
 **The modal manager (`ui/mod.rs`, `grab.rs`).** `Ui` shows one dialog at a time; the others
-wait in order, `MAX_MODALS` (8) in all, and the next is refused (`unavailable`). An
-application has at most one picker and one shortcuts dialog up or waiting
+wait in order, `MAX_MODALS` (8) in all, and the next is refused (`unavailable`). An application
+with a non-empty app id has at most one picker and one shortcuts dialog up or waiting
 (`Dialog::one_per_app`), so it cannot line dialogs up for the user to dismiss one after
-another. A dialog goes on the output showing most of the window it was asked from, else the
-focused window's, else the pointer's, and moves when that output goes. While any dialog is up
-(a *session*), keyboard and pointer grabs take the seat: no client has the keyboard focus, a
+another; host applications without one are held only by `MAX_MODALS`, and the colour picker has
+no such limit. A dialog goes on the output showing most of the window it was asked from, else
+the focused window's, else the pointer's, and moves when that output goes. While any dialog is
+up (a *session*), keyboard and pointer grabs take the seat: no client has the keyboard focus, a
 scrim dims every output (the colour picker dims nothing), menus cannot grab and interactive
 moves cannot start, and focus changes asked for meanwhile are applied when the session ends.
 Smithay calls grab callbacks with the seat's lock held, so they only change the `Ui`, which
@@ -630,8 +631,9 @@ records what to do (answers, the next dialog, repaints, the pointer shape) for
 `Skarn::ui_apply`, run after each input event or from a ping. A tick every 250 ms brings the
 visible dialog up to date with outputs, windows and titles. Every dialog ignores activation in
 its first 500 ms (`GUARD`), and again after it reappears, so a click meant for the window
-underneath cannot answer it; Esc always cancels. All time comes in as an argument, so the
-tests run on a made-up clock.
+underneath cannot answer it. Esc cancels, except in a shortcuts dialog whose row waits for a
+key, where it only stops the waiting. All time comes in as an argument, so the tests run on a
+made-up clock.
 
 **The widget kit (`ui/kit`).** A dialog is laid out by a pure function of its model, a
 `WidgetState` (hovered, pressed, focused, scrolled) and a `Theme` (from `[decorations]`) into a
@@ -648,7 +650,8 @@ in `strings.rs`.
 
 **The dialogs.** `picker.rs`: the screencast picker (monitors with their EDID names, "All
 monitors" with two outputs or more, windows topmost first; single or multiple selection;
-"Show cursor"; "Remember" when the application asked to persist), which also serves the
+"Show cursor"; a Remember switch when the application asked to persist, "Remember this
+selection" or, for `persist_mode` 1, "Remember while the app runs"), which also serves the
 portal's screenshot picker (one source, no Remember). `thumbs.rs` keeps live thumbnails only
 for the tiles in view and a row around them. `shortcuts.rs`: the global shortcuts dialog (a row
 per shortcut, a chip that waits for a chord, clashes with `[binds]`, VT switches, other
@@ -676,16 +679,20 @@ sixth within 60 s. `[general] startup` waits behind a `StartupGate` released by 
 
 **The session environment (`supervisor.rs`, `shared_env.rs`).** Skarn decides what services
 must see (`ExportedEnv`: `WAYLAND_DISPLAY`, the desktop variables and cursor of `child_env()`,
-`CHROME_EXTRA_FLAGS`, `DISPLAY`), and the portal applies it: the whole map at every bind of its
-manager, then changes as batches (an empty value unsets). While the portal is disabled or
-failed, `EnvFallback` runs `dbus-update-activation-environment --systemd` instead, except after
-exit code 3 (the name, and the environment, belong to another Skarn session of the user).
+`CHROME_EXTRA_FLAGS`, `DISPLAY`, empty while XWayland is off or gone for good), and the portal
+applies it: the whole map at every bind of its manager, then changes as batches (an empty value
+unsets). XWayland's `DISPLAY` goes out through `Supervisor::set_env` at once; what a config
+reload changes (the cursor, Chromium's flags) `apply_env_config` records and sends at its end
+as one batch (`send_env_changes`), or with the whole map when the reload switches the export
+on. While the portal is disabled or failed, `EnvFallback` runs
+`dbus-update-activation-environment --systemd` instead, except after exit code 3 (the name, and
+the environment, belong to another Skarn session of the user).
 `[general] export_environment = false` sends empty batches. Before a variable is first exported
 `SharedEnv` records what the systemd user manager held; a graceful exit puts back what still
 holds Skarn's values and has systemd restart an xdg-desktop-portal or -gtk still running with
 Skarn's environment. Skarn has no D-Bus library: it runs `systemctl --user` and
-`dbus-update-activation-environment` behind the `SessionTools` trait, with timeouts, and the
-unit tests put a stand-in there.
+`dbus-update-activation-environment` behind the `SessionTools` trait, with timeouts, and the unit
+tests put a stand-in there.
 
 **`skarn_portal_v1` (`protocol.rs`, `protocols/protocols/skarn-portal-v1.xml`).** Two
 portal-only globals: `skarn_portal_manager_v1` and `skarn_screenshot_manager_v1`, shown to the

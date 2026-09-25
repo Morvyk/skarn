@@ -19,9 +19,9 @@ usage: xdg-desktop-portal-skarn [--dev] [--allow-any-sender]
        xdg-desktop-portal-skarn permissions revoke APP_ID
        xdg-desktop-portal-skarn --help | --version
 
-The xdg-desktop-portal backend of the Skarn compositor (ScreenCast, GlobalShortcuts and
-FileChooser). Skarn starts it itself and hands it a privileged Wayland connection in
-WAYLAND_SOCKET; started without one, it exits with status 1.
+The xdg-desktop-portal backend of the Skarn compositor (ScreenCast, Screenshot with
+PickColor, GlobalShortcuts and FileChooser). Skarn starts it itself and hands it a privileged
+Wayland connection in WAYLAND_SOCKET; started without one, it exits with status 1.
 
   --dev               without WAYLAND_SOCKET, connect through WAYLAND_DISPLAY as an ordinary,
                       unprivileged client (Skarn only shows it the portal protocol with

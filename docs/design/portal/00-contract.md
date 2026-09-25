@@ -138,7 +138,18 @@ D-Bus activation environment to match (`NAME=` for an unset one) and runs
 `systemctl --user try-restart` for `xdg-desktop-portal.service` / `xdg-desktop-portal-gtk.service`
 when their process's `/proc/<pid>/environ` holds Skarn's `WAYLAND_DISPLAY` or an
 `XDG_CURRENT_DESKTOP` listing `skarn` (off with `SKARN_PORTAL_NO_XDP_RESTART`). Nothing is put back
-without an export, after exit code 3, or after a crash.
+without an export, after exit code 3, or after a crash. Switching the export off in a running
+session only stops later exports; what went out stays until the exit puts it back.
+
+Config reloads (M6.7, fixing a bug found in the M6 notes): `Supervisor::set_env` sends at once and
+has one caller left, XWayland (`DISPLAY`). The supervisor's `apply_env_config` records what a
+config changes (Chromium's flags, A12; the configured cursor, which `apply_cursor_config` no longer
+exports) and ends with `send_env_changes`: the changed variables go out as one batch to every bound
+manager, and through the fallback while Skarn exports the environment itself; switching the export
+on sends the whole map once instead. Before, a reload with the export on recorded a new
+`XCURSOR_*` and sent it only with the next other change. A cursor variable the config no longer
+sets goes back to the value Skarn inherited, or is unset; one never set in this run is left alone.
+This supersedes the callers listed at `set_env` in §4.
 
 **A12 — `[general] chromium_prefer_qt6` (D36, D37).** (pkg/M6.qt6.) A new key, default `true`:
 `child_env()` (D37) gains `CHROME_EXTRA_FLAGS`, the inherited value with `--qt-version=6` added,
@@ -157,8 +168,9 @@ is system-modal and Skarn shows the next one as soon as one ends, so an applicat
 dismissal with a new request would leave the user only VT switching and `exit`. Two rules:
 * Skarn: an application (by `app_id`, when not empty) has at most one screencast-or-screenshot
   picker (they share `ModalOwner::Picker`) and one shortcuts dialog up or waiting; another one is
-  answered `unavailable` (so Start and Screenshot answer 2). The colour picker has no such limit
-  (its request carries no app id).
+  answered `unavailable` (so Start, Screenshot and BindShortcuts answer 2). Host applications with
+  an empty `app_id` meet only `MAX_MODALS`. The colour picker has no such limit (its request
+  carries no app id).
 * The portal (`portal/src/dismissals.rs`): after the user dismissed a dialog of an application,
   that application's calls that would show that kind of dialog again are answered 1 without
   asking, for `DISMISSAL_COOLDOWN` = 3 s, doubled for each dismissal within 60 s after the last
@@ -185,6 +197,8 @@ dismissal with a new request would leave the user only VT switching and `exit`. 
   the held shortcut. A session that closes hears nothing more.
 * D34: a store that cannot be read (not UTF-8, over 1 MiB, an I/O error) is treated like one that
   does not parse: kept aside as `global-shortcuts.toml.bad` before the next write.
+* D28 in the shortcuts dialog: a row waiting for a key takes Esc, which stops the waiting and keeps
+  the row's trigger; Esc cancels once no row waits. Allow (Save) keeps the 500 ms guard.
 * `xdg-desktop-portal-skarn permissions list [APP_ID]` / `permissions revoke APP_ID` (M6.5): the
   frontend's permission-store table `screencast` (persist_mode 2 only; persist_mode 1 lives in the
   frontend's memory) and the shortcut store. `revoke` deletes only entries whose restore data has
@@ -199,7 +213,8 @@ dismissal with a new request would leave the user only VT switching and `exit`. 
 * Files go to `Screenshots/` in the pictures directory (`XDG_PICTURES_DIR` from `user-dirs.dirs`,
   looked up for each screenshot), else `$HOME/Screenshots/` (Appendix A's "fallback `$HOME`"), as
   8-bit sRGB PNG (RGB for monitors, RGBA with un-premultiplied alpha for a window). A name taken in
-  the same second gets ` - 2`, ` - 3`, …; no file is overwritten.
+  the same second gets ` - 2`, ` - 3`, … up to ` - 100`; no file is overwritten, so with all 100
+  names of one second taken the request answers 2.
 * `AvailableTargets` is computed from the capture capabilities (MONITOR → screen, WINDOW →
   window): 3 with Skarn, smaller only under `--dev` against another compositor. A `target` that is
   not offered, or of the wrong type, counts as none, with a warning. A request for a window

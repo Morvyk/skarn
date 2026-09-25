@@ -3,6 +3,8 @@
 //! Usage:
 //!   skarn                         run the compositor (from a TTY)
 //!   skarn --test-renderer [N]     render + read back a test frame on render node N (no KMS needed)
+//!   skarn --check-config [path]   parse a config file (default ~/.config/skarn/config.toml) and
+//!                                 print what it sets, or the error
 //!   skarn --ui-preview [out-dir]  render Skarn's dialogs offscreen, check them and write PNGs
 //!                                 (no KMS needed)
 //!

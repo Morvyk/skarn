@@ -66,9 +66,10 @@ identity of every output and the first batch of the session environment.
 
 `cargo run [--release]` builds the portal and the file chooser next to Skarn (through
 `tools/cargo-runner.sh`, the Cargo runner of `.cargo/config.toml`), and so does
-`cargo build --release --workspace` and `make`. A plain `cargo build` builds Skarn alone; unless
-a portal is installed in the helper directory, Skarn then logs that it found none and runs without
-one (its startup commands start at once).
+`cargo build --release --workspace` and `make`. A plain `cargo build` builds Skarn alone, and Skarn
+then starts whichever portal it finds: one an earlier `cargo run` or `--workspace` build left next
+to it in `target/<profile>/`, however old, else the one in the helper directory. With neither,
+Skarn logs that it found none and runs without one (its startup commands start at once).
 
 ### The startup order
 
@@ -122,8 +123,12 @@ removes its session record.
 `xdg-desktop-portal-skarn --dev` connects through `WAYLAND_DISPLAY` as an ordinary client. Skarn
 shows it the portal protocol only when Skarn itself was started with
 `SKARN_ALLOW_UNPRIVILEGED_PORTAL=1`, a development switch that logs an error for every such bind.
-`--dev` never writes routing files, and a session's own portal must not be running (the bus name
-is taken otherwise). Everything else about the portal's command line:
+A session's own portal must not be running (the bus name is taken otherwise). `--dev` never writes
+routing files, but once Skarn shows it the protocol it is otherwise the portal: Skarn hands it the
+whole session environment, which it exports to D-Bus and systemd and uses to check the frontend,
+restarting a stale one ([The stale-frontend restart](#the-stale-frontend-restart);
+`export_environment = false` and `SKARN_PORTAL_NO_XDP_RESTART=1` apply as usual), and its file
+choosers are parented through Skarn. Everything else about the portal's command line:
 
 ```text
 xdg-desktop-portal-skarn [--dev] [--allow-any-sender]
@@ -244,9 +249,12 @@ portal, which has a bus connection anyway, applies it:
 * the map is `WAYLAND_DISPLAY`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP=skarn`,
   `XDG_SESSION_TYPE=wayland`, `XCURSOR_THEME`/`XCURSOR_SIZE` when configured,
   `CHROME_EXTRA_FLAGS` when `[general] chromium_prefer_qt6` makes one, and `DISPLAY` once XWayland
-  is up;
-* the whole map goes to the portal at every bind of its manager, then each change as a batch (a
-  new `DISPLAY` after XWayland restarted, a reloaded cursor);
+  is up. With `[general] xwayland = false`, or once XWayland is gone for good, `DISPLAY` is
+  exported empty, which unsets whatever an earlier session left there;
+* the whole map goes to the portal at every bind of its manager, then each change as a batch: a
+  new `DISPLAY` after XWayland restarted, and what a config reload changed (the cursor, Chromium's
+  flags) together in one batch. A cursor variable the config no longer sets goes back to the value
+  Skarn inherited, or is unset;
 * the portal applies each batch with `org.freedesktop.DBus.UpdateActivationEnvironment` and
   `org.freedesktop.systemd1.Manager.SetEnvironment`; an empty value means "unset", which systemd
   gets as `UnsetEnvironment` (D-Bus cannot unset, so it gets `""`). The first batch goes out before
@@ -259,11 +267,14 @@ portal, which has a bus connection anyway, applies it:
 
 `export_environment = false` exports nothing (the portal's batches are empty, so it restarts no
 frontend either): only programs Skarn starts itself get the variables. Screen sharing and portal
-dialogs then work only in the session whose frontend runs.
+dialogs then work only in the session whose frontend runs. Switched on by a reload, the whole map
+goes out at once; switched off in a running session, it only stops later exports, and what was
+exported stays until Skarn exits and puts it back.
 
 Both environments are shared by every graphical session of the user and outlive Skarn: while Skarn
 runs, services another desktop of the same user starts end up talking to Skarn. To try Skarn from
-a TTY next to a running Plasma session without touching it, set `export_environment = false`.
+a TTY next to a running Plasma session without touching it, set `export_environment = false`
+before Skarn starts.
 
 ### Restore on exit
 
@@ -344,8 +355,8 @@ was working in, else under the pointer:
 * "Show cursor" starts on unless the application asked for a hidden cursor. Off hides the pointer;
   on shows it as metadata beside the frames for an application that asked for metadata, and
   embedded for any other;
-* "Remember" appears only when the application asked to keep the choice (`persist_mode` 1 or 2),
-  and starts on;
+* a Remember switch appears only when the application asked to keep the choice, and starts on:
+  "Remember this selection" for `persist_mode` 2, "Remember while the app runs" for 1;
 * a click or Space selects a tile, Enter or a double click selects and shares (single selection),
   Ctrl+Enter shares from anywhere, Esc and Cancel cancel. Share does nothing in the first half
   second after the picker appeared, or appeared anew (back from another VT, moved to another
@@ -384,13 +395,14 @@ unplugged, the window closed, `stop-sharing`, PipeWire restarted), which the app
 
 ### Remembering a choice
 
-With "Remember" on, Start returns restore data, which the frontend stores under a restore token
-(in its permission store for `persist_mode` 2, in memory while the application runs for 1) and
-hands back to SelectSources when the application presents the token. With the switch off, Start
-answers `persist_mode` 0 explicitly. The data names the sources: a monitor by its connector and
-the identity Skarn reads from its EDID (make, model, serial), a window by its app id, title and
-identifier, and "All monitors"; plus the application it was issued to and the cursor switch. No
-restore data of another portal, of another application or that cannot be decoded is used.
+With the Remember switch on, Start returns restore data, which the frontend stores under a
+restore token (in its permission store for `persist_mode` 2, in memory while the application runs
+for 1) and hands back to SelectSources when the application presents the token. With the switch
+off, Start answers `persist_mode` 0 explicitly. The data names the sources: a monitor by its
+connector and the identity Skarn reads from its EDID (make, model, serial), a window by its app
+id, title and identifier, and "All monitors"; plus the application it was issued to and the cursor
+switch. No restore data of another portal, of another application or that cannot be decoded is
+used.
 
 A restore finds each source again among the outputs and windows there are now: a monitor that was
 the only one of its identity by its serial wherever it is plugged in, else on its connector; twins
@@ -418,8 +430,9 @@ The portal serves `org.freedesktop.impl.portal.Screenshot` version 3 with `Avail
 The screenshot is one frame of the source, written as an 8-bit sRGB PNG (RGB for a monitor, RGBA
 for a window) to `Screenshots/` in the pictures directory (`XDG_PICTURES_DIR` from
 `~/.config/user-dirs.dirs`), else `~/Screenshots/`, named `Screenshot from YYYY-MM-DD HH-MM-SS.png`
-in local time; a name already taken gets ` - 2`, ` - 3`, ..., and no file is ever overwritten. The
-result is its `file://` URI, which the frontend hands a sandboxed application through the document
+in local time; a name already taken gets ` - 2`, ` - 3`, ..., up to ` - 100`. No file is ever
+overwritten: once all hundred names of one second are taken, the request answers 2. The result is
+the file's `file://` URI, which the frontend hands a sandboxed application through the document
 portal.
 
 PickColor shows Skarn's colour picker: nothing is dimmed, a small card at the top of the output
@@ -430,7 +443,7 @@ once, without the pointer, and returns the pixel's colour as red, green and blue
 an HDR output clipped at reference white).
 
 Cancelled: 1. The window went away, no picker, the capture failed or the file could not be
-written: 2.
+written (no free name included): 2.
 
 ## GlobalShortcuts
 
@@ -439,8 +452,14 @@ The portal serves `org.freedesktop.impl.portal.GlobalShortcuts` version 2.
 * The first time an application binds shortcuts, Skarn's shortcuts dialog asks: one row per
   shortcut with what it does, the trigger the application suggests or the user gave it before, and
   a "NEW" badge for a shortcut asked for the first time. Activating a row's chip waits for a key:
-  the chord pressed becomes the trigger; Backspace or Delete leaves the row unassigned. Allow
-  answers every row; Esc or Cancel answers 1.
+  the chord pressed becomes the trigger; Backspace or Delete leaves the row unassigned, and Esc
+  only stops the waiting, leaving the trigger as it was. Allow (Save when configuring) answers
+  every row, and does nothing in the dialog's first half second, as the picker's Share; Esc while
+  no row waits, or Cancel, answers 1.
+* BindShortcuts takes at most 64 shortcuts (the rest are ignored), each with an id of 1 to 256
+  bytes (one with an empty or longer id, or asked for twice, is skipped); descriptions are cut to
+  1024 bytes. Without Skarn's shortcuts capability (a `--dev` portal Skarn does not show its
+  protocol) BindShortcuts answers 2 and ConfigureShortcuts shows nothing.
 * The answer is stored, unassigned shortcuts too (as declined), so later sessions bind the same
   shortcuts without asking, and a declined one is not asked for again. ConfigureShortcuts opens the
   dialog to change them. ListShortcuts answers from the store.
@@ -535,15 +554,19 @@ Every dialog Skarn draws (the screencast and screenshot picker, the shortcuts di
 picker) is system-modal: the keyboard and pointer are its alone, no client has the focus, and a
 scrim dims every output (except for the colour picker). Only VT switching (Ctrl+Alt+F1…F12 and
 `vt` bindings) and the `exit` binding still work, so a dialog can never trap the user, and Esc
-always cancels. One dialog shows at a time; the others wait in the order they came, eight in all,
-and the next one is refused.
+cancels (in the shortcuts dialog, a row waiting for a key takes the first Esc). Share, Allow or
+Save and the colour picker's pick do nothing in a dialog's first half second, and again after it
+reappears, so a click meant for the window underneath cannot answer it. One dialog shows at a
+time; the others wait in the order they came, eight in all, and the next one is refused.
 
 An application could answer every dismissal by asking again and leave the user nothing but VT
 switching. Two rules stop that:
 
-* **One dialog per application.** An application has at most one picker (screencast and screenshot
-  pickers count together) and one shortcuts dialog up or waiting; another one it asks for meanwhile
-  is refused (Start and Screenshot answer 2).
+* **One dialog per application.** An application with an application id has at most one picker
+  (screencast and screenshot pickers count together) and one shortcuts dialog up or waiting;
+  another one it asks for meanwhile is refused (Start, Screenshot and BindShortcuts answer 2). Host
+  applications without an id are not told apart here and meet only the limit of eight dialogs in
+  all, and the colour picker has no per-application limit.
 * **Dismissal cooldowns.** Once the user dismissed a dialog of an application, its calls that would
   show that kind of dialog again are cancelled without asking (response 1): for 3 s at first,
   twice as long for each dismissal that follows within a minute after the last cooldown ended, at
@@ -650,8 +673,10 @@ Read by the portal:
 
 The portal's switches are on when set to anything but an empty string, `0`, `false` or `no`.
 
-Given by the portal to the chooser: `WAYLAND_SOCKET=3` without `WAYLAND_DISPLAY` for a parented
-dialog, the inherited `WAYLAND_DISPLAY` without dialog clients (`--dev`).
+Given by the portal to the chooser: `WAYLAND_SOCKET=3` without `WAYLAND_DISPLAY` whenever Skarn
+parents dialogs, which it does for every portal that binds its protocol (a `--dev` portal under
+`SKARN_ALLOW_UNPRIVILEGED_PORTAL=1` too); the inherited `WAYLAND_DISPLAY` only for a `--dev` portal
+Skarn does not show its protocol.
 
 Read by the chooser:
 
@@ -706,12 +731,14 @@ environment and looks for Skarn's backends. Skarn restarts it when it exits grac
 crash, or with `SKARN_PORTAL_NO_XDP_RESTART=1`, run `systemctl --user restart xdg-desktop-portal`
 from Plasma (and export Plasma's `WAYLAND_DISPLAY`/`XDG_CURRENT_DESKTOP` again with
 `dbus-update-activation-environment --systemd` if its other services misbehave). Running Skarn
-with `export_environment = false` next to a Plasma session avoids all of it.
+with `export_environment = false`, set before it starts, next to a Plasma session avoids all of it.
 
-**A stale frontend is not restarted.** The portal logs its judgement of each owner at debug level
-("serves this session" or "is stale: ..."). It restarts only through systemd: a frontend started
-outside `xdg-desktop-portal.service` gets a warning to restart it by hand. With `--dev` or
-`export_environment = false` there is no exported display to compare with, and nothing is checked.
+**A stale frontend is not restarted.** The portal logs its judgement of each owner: "is stale: ..."
+at info level, "serves this session" at debug level. It restarts only through systemd: a frontend
+started outside `xdg-desktop-portal.service` gets a warning to restart it by hand. With
+`export_environment = false`, or a `--dev` portal Skarn does not show its protocol, there is no
+exported display to compare with, and nothing is checked; a `--dev` portal under
+`SKARN_ALLOW_UNPRIVILEGED_PORTAL=1` checks, and restarts, like the real one.
 
 **Start or Screenshot answers at once without a picker.** The application was held back after a
 dismissal (the portal logs "cancelling without asking" once per cooldown), has another picker up or
