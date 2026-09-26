@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use skarn_e2e::dirs::{Env, NEVER};
+use skarn_e2e::image::pq_to_nits;
 use skarn_e2e::session::environ;
 use skarn_e2e::testctl::{BTN_LEFT, Press};
 use skarn_e2e::*;
@@ -273,6 +274,129 @@ scenario! {
         let corner_readback = readback.crop(0, 0, 96, 96);
         let corner_capture = captured.crop(0, 0, 96, 96);
         assert_ne!(corner_readback, corner_capture, "the readback has no pointer");
+        Ok(())
+    }
+}
+
+/// A readback of `rect` of `output` with the encoding Skarn reports for it.
+fn readback_encoded(s: &Session, output: &str, rect: Option<LogicalRect>) -> (String, Image) {
+    let path = s.dirs().path().join(format!("hdr-{}.png", std::process::id()));
+    let info = s.ctl().readback(output, &path, rect);
+    let image = Image::load(&path).unwrap_or_else(|err| panic!("{err}"));
+    (info.encoding, image)
+}
+
+/// The encoding `output`'s readback is in once it is idle: `srgb8` or `pq16`.
+fn encoding(s: &Session, output: &str) -> String {
+    s.wait_idle();
+    readback_encoded(s, output, Some(LogicalRect::new(0, 0, 8, 8))).0
+}
+
+/// Asserts that every pixel of a 16-bit PQ image is grey at `nits` cd/m², within `percent`.
+fn assert_pq_grey(image: &Image, nits: f64, percent: f64, what: &str) {
+    assert_eq!(image.depth, 16, "{what}: not 16 bits");
+    for y in 0..image.height {
+        for x in 0..image.width {
+            let samples = image.samples(x, y);
+            for sample in samples {
+                let shown = pq_to_nits(f64::from(sample) / 65535.0);
+                assert!(
+                    (shown - nits).abs() <= nits * percent / 100.0,
+                    "{what}: ({x}, {y}) is {samples:?} = {shown:.1} cd/m², not {nits} ± {percent}%"
+                );
+            }
+        }
+    }
+}
+
+scenario! {
+    /// HL-7: a headless HDR output with `hdr = "on"` reads back as 16-bit PQ; an sRGB client on
+    /// it is at `sdr_white` (203 cd/m²), a PQ client at the luminances it painted; `toggle-hdr`
+    /// switches the output to SDR (8-bit sRGB) and back.
+    fn hl7_hdr_output_and_a_pq_client() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new()
+            .no_outputs()
+            .hdr_output("HEADLESS-1", 1920, 1080, 60)
+            .config("[outputs.HEADLESS-1]\nhdr = \"on\"\n")
+            .start()?;
+        let pq = s.spawn(&["e2e-pq-window", "--app-id", "pq", "--size", "1200x600", "--nits", "203", "--highlight", "1000"]);
+        let ready = pq.wait_json(|line| line["event"] == "ready" || line.get("error").is_some());
+        assert_eq!(ready["event"], "ready", "{ready}");
+        let pq_window = s.wait_window(|w| w.app_id == "pq" && w.visible);
+        let _srgb = s.solid_window_with("srgb", [255, 255, 255], &["--size", "300x200"]);
+        let srgb_window = s.wait_window(|w| w.app_id == "srgb" && w.visible && w.focused);
+        let outputs = s.ipc().outputs();
+        let out = output(&outputs, "HEADLESS-1");
+        s.park_pointer();
+        s.wait_idle();
+
+        let (encoded, whole) = readback_encoded(&s, "HEADLESS-1", None);
+        assert_eq!(encoded, "pq16");
+        assert_eq!((whole.width, whole.height, whole.depth), (1920, 1080, 16));
+
+        // The sRGB client: white at SDR white.
+        let (_, srgb) = readback_encoded(&s, "HEADLESS-1", Some(inside(&srgb_window, out, 4)));
+        assert_pq_grey(&srgb, 203.0, 2.0, "the sRGB client");
+
+        // The PQ client: paper white on its left, the highlight on its right, where the sRGB
+        // window (centred over it) does not cover it.
+        let geometry = pq_window.geometry;
+        assert_eq!((geometry.width, geometry.height), (1200, 600));
+        let strip = |x: i32| {
+            LogicalRect::new(geometry.x - out.logical.x + x, geometry.y - out.logical.y + 20, 150, geometry.height - 40)
+        };
+        let (_, paper) = readback_encoded(&s, "HEADLESS-1", Some(strip(20)));
+        assert_pq_grey(&paper, 203.0, 5.0, "the PQ client's paper white");
+        let (_, highlight) = readback_encoded(&s, "HEADLESS-1", Some(strip(geometry.width - 170)));
+        assert_pq_grey(&highlight, 1000.0, 5.0, "the PQ client's highlight");
+
+        // `toggle-hdr` switches the output's framebuffer to SDR and back.
+        s.ipc().action(json!({ "toggle-hdr": "HEADLESS-1" })).expect("toggle-hdr failed");
+        wait_until("SDR after toggle-hdr", PATIENCE, || (encoding(&s, "HEADLESS-1") == "srgb8").then_some(()));
+        let (_, srgb) = readback_encoded(&s, "HEADLESS-1", Some(inside(&srgb_window, out, 4)));
+        assert!(srgb.all_near(Rgb(255, 255, 255), 0), "{}", srgb.describe());
+        s.ipc().action(json!({ "toggle-hdr": "HEADLESS-1" })).expect("toggle-hdr failed");
+        wait_until("HDR after toggle-hdr", PATIENCE, || (encoding(&s, "HEADLESS-1") == "pq16").then_some(()));
+        let (_, srgb) = readback_encoded(&s, "HEADLESS-1", Some(inside(&srgb_window, out, 4)));
+        assert_pq_grey(&srgb, 203.0, 2.0, "the sRGB client after toggling back");
+        Ok(())
+    }
+}
+
+scenario! {
+    /// HL-7 with `hdr = "auto"`: the output is SDR until a PQ client shows, HDR while it does, and
+    /// SDR again `auto_hdr_timeout` after it went; an output without `,hdr` stays SDR.
+    fn hl7_auto_hdr_follows_a_pq_client() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new()
+            .no_outputs()
+            .hdr_output("HEADLESS-1", 1280, 720, 60)
+            .output("HEADLESS-2", 1280, 720, 60)
+            .config(
+                "[outputs.HEADLESS-1]\nhdr = \"auto\"\nauto_hdr_timeout = 0.2\n\
+                 [outputs.HEADLESS-2]\nhdr = \"on\"\n",
+            )
+            .start()?;
+        let _srgb = s.solid_window("srgb", [0, 128, 255]);
+        s.wait_window(|w| w.app_id == "srgb" && w.visible);
+        s.park_pointer();
+        assert_eq!(encoding(&s, "HEADLESS-1"), "srgb8");
+        assert_eq!(encoding(&s, "HEADLESS-2"), "srgb8", "an output without ,hdr went HDR");
+
+        let mut pq = s.spawn(&["e2e-pq-window", "--app-id", "pq", "--size", "400x300", "--nits", "600"]);
+        let ready = pq.wait_json(|line| line["event"] == "ready" || line.get("error").is_some());
+        assert_eq!(ready["event"], "ready", "{ready}");
+        let window = s.wait_window(|w| w.app_id == "pq" && w.visible);
+        assert_eq!(window.output.as_deref(), Some("HEADLESS-1"));
+        wait_until("HDR for the PQ client", PATIENCE, || (encoding(&s, "HEADLESS-1") == "pq16").then_some(()));
+        let outputs = s.ipc().outputs();
+        let (_, shown) = readback_encoded(&s, "HEADLESS-1", Some(inside(&window, output(&outputs, "HEADLESS-1"), 8)));
+        assert_pq_grey(&shown, 600.0, 5.0, "the PQ client");
+
+        pq.terminate();
+        s.ipc().wait_no_window(|w| w.app_id == "pq", PATIENCE);
+        wait_until("SDR once the PQ client went", PATIENCE, || (encoding(&s, "HEADLESS-1") == "srgb8").then_some(()));
         Ok(())
     }
 }

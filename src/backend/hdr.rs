@@ -28,6 +28,11 @@
 //!    output goes back to SDR and the HDR state is remembered as failed until a config reload,
 //!    `toggle-hdr` or the next session activation retries it explicitly.
 //!
+//! A headless output (`skarn --headless --output NAME=WxH,hdr`, 04 §4.2) switches the same way
+//! without the KMS parts: step 2 replaces its offscreen target by one in the new format
+//! ([`HEADLESS_HDR_FORMATS`] or the SDR format again), and there are no connector properties to
+//! commit, re-apply or fall back from.
+//!
 //! `hdr = "auto"` is driven by [`Skarn::update_auto_hdr`], called after every render with the
 //! knowledge whether an HDR surface was visible: HDR is requested as soon as one is, SDR is
 //! requested by a timer [`OutputConfig::auto_hdr_timeout`] seconds after the last one went away.
@@ -70,6 +75,7 @@ use tracing::{debug, error, info, warn};
 
 use super::{
     scanner::HdrCapabilities,
+    sink::HEADLESS_HDR_FORMATS,
     surface::{classify_frame_error, SkarnFrameError},
 };
 use crate::{
@@ -457,6 +463,8 @@ pub struct OutputColor {
     pub state: OutputColorState,
     /// Whether HDR can be enabled: PQ and BT.2020 RGB in the EDID, the connector properties,
     /// FP16 on the primary plane and as a render target (and not disabled by `SKARN_DISABLE_HDR`).
+    /// A headless output has neither connector nor planes: `,hdr` and FP16 as an offscreen
+    /// target are enough ([`OutputColor::headless`]).
     pub hdr_capable: bool,
     /// The display's EDID capabilities.
     pub capabilities: HdrCapabilities,
@@ -559,6 +567,32 @@ impl OutputColor {
         };
         color.apply_config(config);
         color.state = color.sdr_state();
+        color
+    }
+
+    /// Creates the state for a headless output (04 §4.2 "HDR"): what `capabilities` claims
+    /// (`,hdr`) is taken as the display's, and HDR only needs the renderer to render FP16
+    /// offscreen (`fp16_render`), since the switch is a new target rather than connector
+    /// properties and a primary plane's format.
+    pub fn headless(
+        config: &OutputConfig,
+        capabilities: HdrCapabilities,
+        fp16_render: bool,
+        sdr_format: Fourcc,
+        disable_hdr: bool,
+    ) -> Self {
+        let hdr_capable = !disable_hdr && capabilities.supports_pq_bt2020() && fp16_render;
+        let mut color = OutputColor::new(
+            config,
+            capabilities,
+            None,
+            None,
+            false,
+            fp16_render,
+            sdr_format,
+            disable_hdr,
+        );
+        color.hdr_capable = hdr_capable;
         color
     }
 
@@ -924,7 +958,7 @@ impl Skarn {
             return false;
         };
         let Some(kms) = device.kms.as_ref() else {
-            return false;
+            return self.apply_headless_color_state(node, crtc, target, reason);
         };
         let allocator = kms.drm_output_manager.allocator().clone();
         let render_formats = device.renderer.render_formats();
@@ -1119,6 +1153,79 @@ impl Skarn {
                 .unwrap_or_default()
         );
         // 4. Everyone else.
+        crate::color::protocol::ColorManagementState::output_changed(self, &output, &target);
+        self.schedule_repaint_output(&output);
+        true
+    }
+
+    /// [`Skarn::apply_color_state`] for a headless output (04 §4.2 "HDR"): the target's format
+    /// follows the state (FP16 for HDR, the SDR format again for SDR), then the frame is redrawn
+    /// completely and the clients are told, as on KMS. There are no connector properties, and
+    /// the device is never inactive. A target that cannot be created is remembered as failed,
+    /// like a swapchain format KMS rejects.
+    fn apply_headless_color_state(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        target: OutputColorState,
+        reason: ColorChangeReason,
+    ) -> bool {
+        let Some(device) = self.backend.devices.get_mut(&node) else {
+            return false;
+        };
+        let Some(surface) = device.surfaces.get_mut(&crtc) else {
+            return false;
+        };
+        let output = surface.output.clone();
+        let output_name = output.name();
+        let Some(sink) = surface.sink.headless_mut() else {
+            return false;
+        };
+        surface.color.pending = None;
+        // Consumed as on KMS; nothing is committed that could need checking.
+        surface.color.reapply = false;
+        let current = surface.color.state;
+        let want_hdr = target.is_hdr();
+        if want_hdr && !surface.color.hdr_capable {
+            warn!(output = output_name, %reason, "HDR requested but the output does not support it");
+            return false;
+        }
+        if target == current {
+            surface.color.state_applied(target);
+            return true;
+        }
+        if current.is_hdr() != want_hdr {
+            let sdr_format = [surface.color.sdr_format];
+            let formats = if want_hdr {
+                HEADLESS_HDR_FORMATS
+            } else {
+                &sdr_format[..]
+            };
+            if let Err(err) = sink.set_format(&mut device.renderer, &output, formats) {
+                error!(
+                    output = output_name,
+                    %reason,
+                    "cannot switch the headless target for {}: {err}; staying in {}",
+                    describe_state(&target),
+                    describe_state(&current)
+                );
+                surface.color.failed = Some(target);
+                return false;
+            }
+        }
+        // The SDR mapping alone may have changed: what is on the target was drawn with the old
+        // conversion, and nothing damages it.
+        surface.sink.reset_buffers();
+        let format = surface.sink.format();
+        surface.color.state_applied(target);
+        info!(
+            output = output_name,
+            %reason,
+            ?format,
+            "colour state: {} -> {}",
+            describe_state(&current),
+            describe_state(&target)
+        );
         crate::color::protocol::ColorManagementState::output_changed(self, &output, &target);
         self.schedule_repaint_output(&output);
         true
