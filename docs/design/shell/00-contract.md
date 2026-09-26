@@ -956,6 +956,16 @@ Deviations accepted from package reports; later packages follow these over the t
   D-Bus calls time out after 30 s; failure reasons are cut to 1024 bytes.
 * **L52 (wave 9, QS.2).** `Windows.iconFor` also uses the icon's `file`; the
   `fullscreenOnFocusedOutput` debug field is QS.4's.
+* **L53 (fix-qs, after wave 10).** Four blockers QS.4 found with the real port, fixed:
+  closing a layer surface and unlocking no longer kill the client (`crate::dead_roles`: commits on a
+  surface whose layer or lock role object is gone pass Smithay's role checks; a null buffer on a
+  released lock surface is set aside); reads of the keyboard focus go through
+  `Skarn::keyboard_focus()` and focus changes from inside `SeatHandler::focus_changed` through
+  `defer_while_keyboard_busy` (the keyboard-lock deadlock); a popup grab that arrives before the
+  popup has a parent (Qt sends `xdg_popup.grab` before `zwlr_layer_surface_v1.get_popup`) is kept
+  and carried out when the layer shell gives it its parent. Every grab refusal is logged at debug.
+  Known limits: a click on the port's own wallpaper does not close a bar popup (Smithay's popup grab
+  keeps same-client clicks); keys typed right as the lock screen appears can be lost by Qt.
 
 ## 1. Global rules
 
