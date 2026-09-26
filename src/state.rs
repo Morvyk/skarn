@@ -374,6 +374,8 @@ pub struct Skarn {
     pub retired_xwm: Option<smithay::xwayland::X11Wm>,
     /// How often XWayland has been restarted.
     pub xwayland_restarts: u32,
+    /// Workspaces (see [`crate::workspace`]).
+    pub workspaces: crate::workspace::WorkspaceState,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -494,6 +496,7 @@ impl Skarn {
         let capture = CaptureState::new(&dh, config.capture.clients);
         let portal = PortalState::new(&dh, &config.general);
         let foreign = ForeignState::new(&dh);
+        let workspaces = crate::workspace::WorkspaceState::new(&dh, &config.workspaces);
 
         Ok(Skarn {
             display_handle: dh,
@@ -553,6 +556,7 @@ impl Skarn {
             xwayland_shell_state,
             retired_xwm: None,
             xwayland_restarts: 0,
+            workspaces,
         })
     }
 

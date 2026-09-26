@@ -57,6 +57,8 @@ pub struct Config {
     pub input: InputConfig,
     /// Screen capture and sharing.
     pub capture: CaptureConfig,
+    /// Workspace behaviour and rules.
+    pub workspaces: crate::workspace::WorkspacesConfig,
 }
 
 /// `[capture]`: who may capture the screen directly, and whether sharing is shown.

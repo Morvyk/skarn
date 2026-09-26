@@ -3192,6 +3192,7 @@ dependencies = [
  "resvg 0.47.0",
  "rustix 1.1.4",
  "serde",
+ "skarn-ipc",
  "skarn-protocols",
  "smithay",
  "thiserror 2.0.20",
