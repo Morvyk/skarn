@@ -26,9 +26,14 @@
 //! # Not yet
 //!
 //! The editor (`"interactive"` and `edit`) is S1.SHOT.7's and answers `unsupported` until then;
-//! the clipboard (S1.SHOT.10) and notifications (S1.SHOT.8) are not delivered yet: a request whose
-//! only delivery is the clipboard answers `unsupported`, and one that also saves or writes an fd
-//! is taken without it (logged).
+//! the clipboard (S1.SHOT.10) is not delivered yet: a request whose only delivery is the
+//! clipboard answers `unsupported`, and one that also saves or writes an fd is taken without it
+//! (logged).
+//!
+//! # Notifications
+//!
+//! With `notify` on, a delivered or failed screenshot is announced through the portal
+//! ([`notify`]); a cancelled one is not.
 
 // The editor (SHOT.7) is what uses the annotations, OCR and the display copies outside the tests.
 #[allow(dead_code)]
@@ -36,6 +41,7 @@ pub mod annotate;
 pub mod compose;
 pub mod config;
 pub mod freeze;
+pub mod notify;
 #[allow(dead_code)]
 pub mod ocr;
 pub mod png;
@@ -50,7 +56,7 @@ pub mod worker;
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -206,10 +212,24 @@ pub struct ScreenshotState {
     buckets: HashMap<u64, TokenBucket>,
     /// Started on first use.
     worker: Option<Worker>,
+    /// Where notification thumbnails go ([`notify::thumbnail_dir`]); `None` without a runtime
+    /// directory, and in unit tests, which must not touch the user's.
+    thumbnails: Option<PathBuf>,
 }
 
 impl ScreenshotState {
+    /// The state at startup. Thumbnails a previous Skarn left beyond the last
+    /// [`notify::KEEP_THUMBNAILS`] are deleted now, before the loop runs (a directory listing in
+    /// `$XDG_RUNTIME_DIR`, a tmpfs).
     pub fn new(config: &ScreenshotConfig) -> ScreenshotState {
+        let thumbnails = if cfg!(test) { None } else { notify::thumbnail_dir() };
+        if let Some(dir) = &thumbnails {
+            match notify::prune_thumbnails(dir, notify::KEEP_THUMBNAILS) {
+                Ok(0) => {}
+                Ok(removed) => debug!(dir = %dir.display(), removed, "old screenshot thumbnails deleted"),
+                Err(err) => warn!(dir = %dir.display(), "cannot delete old screenshot thumbnails: {err}"),
+            }
+        }
         ScreenshotState {
             config: config.clone(),
             path_env: PathEnv::current(),
@@ -218,6 +238,7 @@ impl ScreenshotState {
             interactive: None,
             buckets: HashMap::new(),
             worker: None,
+            thumbnails,
         }
     }
 
@@ -1000,6 +1021,11 @@ impl Skarn {
                 overwrite: *overwrite,
             }),
         };
+        // A notification without a file shows the image through a thumbnail.
+        let thumbnail = match (&save, &self.screenshot.thumbnails) {
+            (None, Some(dir)) if job.deliveries.notify => Some(notify::thumbnail_path(dir, id)),
+            _ => None,
+        };
         let work = worker::Job {
             id,
             image,
@@ -1012,13 +1038,13 @@ impl Skarn {
                 family: None,
                 bold: config.text_bold,
             },
-            // The clipboard and notifications come with S1.SHOT.10 and S1.SHOT.8.
+            // The clipboard comes with S1.SHOT.10.
             clipboard_png: false,
             save,
             fd: job.deliveries.fd.take(),
             compression: config.png_compression,
             ocr: None,
-            thumbnail: None,
+            thumbnail,
             cancel: job.cancel.clone(),
         };
         if self.screenshot.worker.is_none() {
@@ -1078,8 +1104,7 @@ impl Skarn {
             ),
         }
         if job.deliveries.notify {
-            // Notifications come with S1.SHOT.8.
-            debug!(id = id.0, "no notification: notifications are not delivered yet");
+            self.screenshot_notify(id, notify::Outcome::delivered(&done, output.thumbnail.as_deref()));
         }
         self.on_screenshot_taken(&done.taken());
         if let Some(reply) = job.reply {
@@ -1099,8 +1124,27 @@ impl Skarn {
             (Requester::Bind, code) => warn!(id = id.0, %code, "the screenshot failed: {}", err.message),
             (requester, code) => info!(id = id.0, %code, "the screenshot for {requester} failed: {}", err.message),
         }
+        if job.deliveries.notify {
+            let outcome = match err.code {
+                ErrorCode::Cancelled => notify::Outcome::Cancelled,
+                _ => notify::Outcome::Failed(&err.message),
+            };
+            self.screenshot_notify(id, outcome);
+        }
         if let Some(reply) = job.reply {
             reply(self, Err(err));
+        }
+    }
+
+    /// Announces how screenshot `id` ended, through the portal; without one the notification is
+    /// dropped (logged).
+    fn screenshot_notify(&mut self, id: ScreenshotId, outcome: notify::Outcome<'_>) {
+        let Some(notification) = notify::notification(outcome) else {
+            return;
+        };
+        match self.notify(notification) {
+            Ok(serial) => debug!(id = id.0, serial, "screenshot notification sent"),
+            Err(err) => debug!(id = id.0, "no screenshot notification: {err}"),
         }
     }
 

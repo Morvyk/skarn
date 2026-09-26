@@ -31,7 +31,9 @@
     reaches the compositor over a socket Skarn created and handed down in
     WAYLAND_SOCKET. Every other client, XWayland, sandboxed clients and the
     portal's own dialog clients included, never sees the global; binding it
-    anyway is the usual wl_registry error.
+    anyway is the usual wl_registry error. A third global, skarn_notifier_v1,
+    is advertised to the same client by a Skarn that sends desktop
+    notifications through the portal.
 
     The protocol carries what the standard protocols cannot express:
 
@@ -754,5 +756,77 @@
       <description summary="no pixel was chosen"/>
       <arg name="reason" type="uint" enum="cancel_reason"/>
     </event>
+  </interface>
+
+  <interface name="skarn_notifier_v1" version="1">
+    <description summary="desktop notifications on Skarn's behalf">
+      A third global of this protocol, advertised to exactly the same client as
+      skarn_portal_manager_v1, by a Skarn that sends notifications: its
+      presence is the capability. Skarn has no D-Bus connection of its own;
+      it asks the portal to show notifications through the session bus's
+      org.freedesktop.Notifications service.
+
+      Skarn sends notify events. The portal answers each with exactly one
+      sent or failed request naming its serial, and carries out the actions
+      the user invokes itself. Serials start at 1 for each bound object, grow
+      by one per notify, and are never 0. Skarn keeps every notify within the
+      4096-byte message limit (summary at most 256 bytes, body at most 1024,
+      paths at most 1024; a longer path is sent as the empty string with no
+      actions).
+    </description>
+
+    <enum name="error">
+      <entry name="invalid_string" value="0" summary="a string argument is too long or not UTF-8"/>
+      <entry name="invalid_serial" value="1" summary="sent or failed for a serial never notified, or answered twice"/>
+    </enum>
+
+    <enum name="action" bitfield="true">
+      <entry name="open" value="1" summary="clicking the notification opens file with the default application"/>
+      <entry name="show_in_folder" value="2" summary="a 'Show in Folder' button shows file in the file manager"/>
+    </enum>
+
+    <enum name="urgency">
+      <entry name="low" value="0"/>
+      <entry name="normal" value="1"/>
+      <entry name="critical" value="2"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="stop receiving notifications">
+        Notifications already shown are not affected.
+      </description>
+    </request>
+
+    <event name="notify">
+      <description summary="show a notification">
+        image is the absolute path of an image to show (the image-path
+        hint), or empty. file is the absolute path the actions act on, or
+        empty, in which case actions is 0. timeout is in milliseconds; -1
+        leaves it to the server, 0 never expires.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="app_name" type="string"/>
+      <arg name="app_icon" type="string"/>
+      <arg name="summary" type="string"/>
+      <arg name="body" type="string"/>
+      <arg name="image" type="string"/>
+      <arg name="file" type="string"/>
+      <arg name="actions" type="uint" enum="action"/>
+      <arg name="urgency" type="uint" enum="urgency"/>
+      <arg name="timeout" type="int"/>
+    </event>
+
+    <request name="sent">
+      <description summary="the notification server took the notification"/>
+      <arg name="serial" type="uint"/>
+    </request>
+
+    <request name="failed">
+      <description summary="the notification could not be shown">
+        reason is for Skarn's log (no notification server, a D-Bus error).
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="reason" type="string"/>
+    </request>
   </interface>
 </protocol>

@@ -8,7 +8,8 @@
 //! `portal-probe` can run from a terminal, and every such bind is logged as an error. Sandboxed
 //! clients, dialog clients and XWayland never see it; binding it anyway (the name of a global is
 //! the same for every client) is the usual `wl_registry` error. The screenshot manager, the
-//! protocol's second global, is shown to exactly the same clients.
+//! protocol's second global, and the notifier ([`super::notify`]), its third, are shown to
+//! exactly the same clients.
 //!
 //! # A bind
 //!
@@ -121,6 +122,7 @@ use std::{
 use rustix::net::{sockopt, AddressFamily, SocketType};
 use skarn_protocols::portal::v1::server::{
     skarn_color_picker_v1::{self, SkarnColorPickerV1},
+    skarn_notifier_v1::SkarnNotifierV1,
     skarn_portal_dialog_v1::{self, SkarnPortalDialogV1},
     skarn_portal_manager_v1::{self, DialogFlags, SkarnPortalManagerV1},
     skarn_screencast_picker_v1::{self, PersistMode, SkarnScreencastPickerV1},
@@ -142,7 +144,9 @@ use smithay::{
 };
 use tracing::{debug, error, info, warn};
 
-use super::{dialog::create_dialog_client, shortcuts::ShortcutGrabs, PortalState, ALLOW_UNPRIVILEGED_ENV};
+use super::{
+    dialog::create_dialog_client, notify::NotifierData, shortcuts::ShortcutGrabs, PortalState, ALLOW_UNPRIVILEGED_ENV,
+};
 use crate::{
     backend::scanner::OutputIdentity,
     capture::{init_source, source::CaptureSourceData, CaptureSource},
@@ -191,6 +195,8 @@ pub trait PortalHandler:
     + GlobalDispatch<SkarnScreenshotManagerV1, ManagerGlobalData>
     + Dispatch<SkarnScreenshotManagerV1, ()>
     + Dispatch<SkarnColorPickerV1, ()>
+    + GlobalDispatch<SkarnNotifierV1, ManagerGlobalData>
+    + Dispatch<SkarnNotifierV1, NotifierData>
     + Dispatch<ExtImageCaptureSourceV1, CaptureSourceData>
     + 'static
 {
@@ -251,8 +257,8 @@ pub trait PortalHandler:
     fn portal_color_picker_gone(&mut self, picker: ObjectId);
 }
 
-/// Global data of `skarn_portal_manager_v1` and of `skarn_screenshot_manager_v1`, which the
-/// same clients see.
+/// Global data of `skarn_portal_manager_v1`, `skarn_screenshot_manager_v1` and
+/// `skarn_notifier_v1`, which the same clients see.
 #[derive(Debug)]
 pub struct ManagerGlobalData {
     /// The development switch: regular clients see the manager too.
@@ -527,7 +533,7 @@ pub fn send_env(manager: &SkarnPortalManagerV1, vars: &[(String, String)]) {
 /// Whether every string argument of a request is at most [`MAX_STRING`] bytes long. When one is
 /// not, `code` (the `invalid_string` error of the request's interface) is posted on `resource`,
 /// which ends the client, and the request goes no further.
-fn strings_fit(resource: &impl Resource, code: impl Into<u32>, strings: &[(&str, &str)]) -> bool {
+pub(super) fn strings_fit(resource: &impl Resource, code: impl Into<u32>, strings: &[(&str, &str)]) -> bool {
     match too_long(strings) {
         None => true,
         Some((name, len)) => {
@@ -1182,8 +1188,8 @@ impl PortalHandler for Skarn {
     }
 }
 
-/// Delegates the dispatch of `skarn_portal_manager_v1`, `skarn_screenshot_manager_v1` and the
-/// objects they create to [`PortalState`]. The state implements [`PortalHandler`]; the all-outputs source
+/// Delegates the dispatch of `skarn_portal_manager_v1`, `skarn_screenshot_manager_v1`,
+/// `skarn_notifier_v1` and the objects they create to [`PortalState`]. The state implements [`PortalHandler`]; the all-outputs source
 /// source is the capture subsystem's (`crate::delegate_capture!`).
 #[macro_export]
 macro_rules! delegate_portal {
@@ -1214,6 +1220,12 @@ macro_rules! delegate_portal {
         ] => $crate::portal::PortalState);
         ::smithay::reexports::wayland_server::delegate_dispatch!($ty: [
             ::skarn_protocols::portal::v1::server::skarn_color_picker_v1::SkarnColorPickerV1: ()
+        ] => $crate::portal::PortalState);
+        ::smithay::reexports::wayland_server::delegate_global_dispatch!($ty: [
+            ::skarn_protocols::portal::v1::server::skarn_notifier_v1::SkarnNotifierV1: $crate::portal::protocol::ManagerGlobalData
+        ] => $crate::portal::PortalState);
+        ::smithay::reexports::wayland_server::delegate_dispatch!($ty: [
+            ::skarn_protocols::portal::v1::server::skarn_notifier_v1::SkarnNotifierV1: $crate::portal::notify::NotifierData
         ] => $crate::portal::PortalState);
     };
 }
