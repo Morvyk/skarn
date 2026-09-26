@@ -271,6 +271,8 @@ struct Peer {
     seen: Seen,
     /// Its server side.
     client: Client,
+    /// The connection's socket, for [`Peer::disconnect`].
+    socket: UnixStream,
 }
 
 impl Peer {
@@ -283,6 +285,7 @@ impl Peer {
             .display_handle
             .insert_client(server, data)
             .expect("the client is inserted");
+        let socket = client.try_clone().expect("a second handle on the socket");
         let conn = Connection::from_socket(client).expect("client connection");
         let queue = conn.new_event_queue();
         let qh = queue.handle();
@@ -294,9 +297,17 @@ impl Peer {
             registry,
             seen: Seen::default(),
             client: server,
+            socket,
         };
         peer.sync(harness);
         peer
+    }
+
+    /// Ends the connection, as a client that exits does. Shut down, not only dropped: a child
+    /// another test forks holds a copy of the socket until it executes its program, and until
+    /// then a dropped end is still open to the display, which sees no disconnect.
+    fn disconnect(self) {
+        self.socket.shutdown(std::net::Shutdown::Both).unwrap();
     }
 
     fn with_role(harness: &mut Harness, role: ClientRole) -> Peer {
@@ -769,7 +780,7 @@ fn a_destroyed_pointer_releases_its_buttons() {
         app.peer.events_of(&mut harness, "pointer.button"),
         [button(BTN_RIGHT, true)]
     );
-    drop(tool);
+    tool.peer.disconnect();
     harness.dispatch();
     assert_eq!(
         app.peer.events_of(&mut harness, "pointer.button"),

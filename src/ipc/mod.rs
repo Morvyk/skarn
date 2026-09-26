@@ -422,20 +422,33 @@ impl Dispatcher for Skarn {
         server::unsupported(feature)
     }
 
+    /// In 02 §5's order. The ones every build has are listed too, so that a client can check
+    /// for a feature instead of reasoning from the protocol's minor; the others only while this
+    /// session has them.
     fn features(&self) -> Vec<String> {
-        let mut features = Vec::new();
+        // Workspaces, screenshots and both pickers, output power and runtime binds are always
+        // built, whatever the backend; the typist (`type`, `send-keys`) too, as it needs no
+        // global the config can take away.
+        let mut features: Vec<&str> = vec!["workspaces", "screenshot", "pick-color", "pick-window", "dpms"];
+        // The virtual keyboard and pointer managers for wtype and wlrctl, offered while
+        // `[input] virtual_devices` is on.
+        if self.synthetic.virtual_devices() {
+            features.extend(["virtual-keyboard", "virtual-pointer"]);
+        }
+        features.push("typing");
         if self.ipc.icons.running() {
-            features.push("icons".to_owned());
+            features.push("icons");
             // `_NET_WM_ICON` pixels (the X11 helper connected to XWayland).
             if self.x11_icons_available() {
-                features.push("x11-icons".to_owned());
+                features.push("x11-icons");
             }
         }
+        features.push("runtime-binds");
         // Headless outputs keep the configuration they were created with.
         if self.backend.headless.is_none() {
-            features.push("configure-output".to_owned());
+            features.push("configure-output");
         }
-        features
+        features.into_iter().map(str::to_owned).collect()
     }
 
     fn connection_closed(&mut self, conn: ConnId) {
@@ -761,5 +774,48 @@ impl Skarn {
                 self.portal.supervisor.set_env("SKARN_SOCKET", "");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod feature_tests {
+    use super::server::Dispatcher;
+    use crate::input::seat_tests::Harness;
+
+    /// `version.features` without the icon features, which follow the icon thread.
+    fn features(harness: &Harness) -> Vec<String> {
+        let mut features = Dispatcher::features(&harness.state);
+        features.retain(|feature| !feature.ends_with("icons"));
+        features
+    }
+
+    /// The features every build has are reported, the virtual devices only while
+    /// `[input] virtual_devices` offers them, and `configure-output` off `--headless`.
+    #[test]
+    fn features_name_what_this_session_has() {
+        let Some(mut harness) = Harness::new() else {
+            return;
+        };
+        harness.state.synthetic_set_virtual_devices(true);
+        let all = [
+            "workspaces",
+            "screenshot",
+            "pick-color",
+            "pick-window",
+            "dpms",
+            "virtual-keyboard",
+            "virtual-pointer",
+            "typing",
+            "runtime-binds",
+            "configure-output",
+        ];
+        assert_eq!(features(&harness), all);
+
+        harness.state.synthetic_set_virtual_devices(false);
+        let without: Vec<&str> = all
+            .into_iter()
+            .filter(|feature| !feature.starts_with("virtual-"))
+            .collect();
+        assert_eq!(features(&harness), without);
     }
 }

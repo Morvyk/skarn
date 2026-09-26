@@ -184,7 +184,7 @@ reply is `unsupported-version` and the connection is closed after it.
 
 ```text
 → {"id":1,"method":"hello","params":{"client":"skarn-msg","ipc_major":1}}
-← {"id":1,"ok":{"compositor":"0.1.0","commit":null,"ipc":{"major":1,"minor":0},"features":["icons","configure-output"],"permissions":{"peer":{"pid":4711,"program":"skarn"},"sandboxed":false,"allowed":["read","cursor","window","output","input","capture","binds","exec","session"]}}}
+← {"id":1,"ok":{"compositor":"0.1.0","commit":null,"ipc":{"major":1,"minor":0},"features":["workspaces","screenshot","pick-color","pick-window","dpms","virtual-keyboard","virtual-pointer","typing","icons","runtime-binds","configure-output"],"permissions":{"peer":{"pid":4711,"program":"skarn"},"sandboxed":false,"allowed":["read","cursor","window","output","input","capture","binds","exec","session"]}}}
 → {"id":2,"method":"action","params":{"focus-workspace":3}}
 ← {"id":2,"ok":{"workspace":"3","output":"DP-1"}}
 → {"id":3,"method":"action","params":{"move-window-to-workspace":{"id":"Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv","workspace":"special:magic"}}}
@@ -216,18 +216,26 @@ report. This is **protocol 1.0**.
 ### Features
 
 `version.features` names optional capabilities of this build and session, so a client need not guess
-from the version. Skarn reports:
+from the version. Skarn reports, in this order:
 
 | Feature | Present when |
 |---------|--------------|
+| `workspaces` | always: the workspace actions, `workspaces` and the `workspaces` topic |
+| `screenshot` | always: the [`screenshot`](#the-screenshot-method) method and action |
+| `pick-color` | always: [`pick-color`](#pick-color) |
+| `pick-window` | always: [`pick-window`](#pick-window) |
+| `dpms` | always: `set-output-power`, and `power` in outputs |
+| `virtual-keyboard` | `[input] virtual_devices` is on (the default): `zwp_virtual_keyboard_manager_v1` is offered to applications such as wtype ([synthetic input](#synthetic-input)) |
+| `virtual-pointer` | `[input] virtual_devices` is on: `zwlr_virtual_pointer_manager_v1` is offered to applications such as wlrctl |
+| `typing` | always: the typist's `type` and `send-keys` |
 | `icons` | the icon thread runs: window icon descriptors and `window-icon` |
 | `x11-icons` | besides `icons`, the X11 helper is connected to XWayland, so X11 windows' `_NET_WM_ICON` pixels are read |
+| `runtime-binds` | always: [`register-bind`](#runtime-binds) and `unregister-bind` |
 | `configure-output` | the backend applies `configure-output` (not with `--headless`) |
 
-The design lists more (`workspaces`, `screenshot`, `pick-color`, `pick-window`, `dpms`,
-`virtual-keyboard`, `virtual-pointer`, `typing`, `runtime-binds`); they are not reported because
-every Skarn with protocol 1.0 has them. An unavailable action or method answers `unsupported`
-with `data.feature` in any case.
+A reload that turns `[input] virtual_devices` off or on changes the answer of the next `version`.
+Whether a connection may use a feature is a separate question, which its [classes](#classes)
+answer. An unavailable action or method answers `unsupported` with `data.feature` in any case.
 
 ### Changes
 

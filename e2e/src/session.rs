@@ -82,6 +82,7 @@ pub struct SessionBuilder {
     xwayland: bool,
     portal: bool,
     quickshell: Option<PathBuf>,
+    quickshell_env: Vec<(OsString, OsString)>,
     parent_env: Option<Env>,
 }
 
@@ -108,6 +109,7 @@ impl SessionBuilder {
             xwayland: false,
             portal: false,
             quickshell: None,
+            quickshell_env: Vec::new(),
             parent_env: None,
         }
     }
@@ -190,6 +192,13 @@ impl SessionBuilder {
     /// [`SessionBuilder::quickshell`] with the Quickshell config at `dir` (a fixture).
     pub fn quickshell_config(mut self, dir: &Path) -> SessionBuilder {
         self.quickshell = Some(dir.to_owned());
+        self
+    }
+
+    /// Sets `name` in the environment of the session's `qs`, over the test seams it gets anyway
+    /// ([`quickshell::seams`]). [`Session::set_qs_env`] changes it for a later start.
+    pub fn quickshell_env(mut self, name: &str, value: impl Into<OsString>) -> SessionBuilder {
+        self.quickshell_env.push((name.into(), value.into()));
         self
     }
 
@@ -300,6 +309,7 @@ impl SessionBuilder {
             validation,
             qs: Mutex::new(None),
             qs_config: None,
+            qs_env: Mutex::new(Env::new()),
             readbacks: Mutex::new(0),
             log_path,
             config_path,
@@ -333,6 +343,9 @@ impl SessionBuilder {
             let installed = quickshell::install(source, &session.dirs.config, &session.dirs.path().join("pam"))
                 .unwrap_or_else(|err| panic!("cannot copy the Quickshell config {}: {err}", source.display()));
             session.qs_config = Some(installed);
+            let mut env = quickshell::seams(&session.dirs).expect("cannot make the port's test directories");
+            env.extend(self.quickshell_env.iter().cloned());
+            *session.qs_env.lock().unwrap() = env;
             session.start_qs();
         }
         Ok(session)
@@ -533,6 +546,8 @@ pub struct Session {
     validation: bool,
     qs: Mutex<Option<Client>>,
     qs_config: Option<PathBuf>,
+    /// What `qs` gets on top of the clients' environment: the test seams and the builder's.
+    qs_env: Mutex<Env>,
     readbacks: Mutex<u32>,
     log_path: PathBuf,
     config_path: PathBuf,
@@ -590,11 +605,13 @@ impl Session {
         crate::wait_until("XWayland to be ready", PATIENCE, || x_display_in(&self.log()))
     }
 
-    /// Starts `qs -c skarn` on the installed config (again, after [`Session::stop_qs`]).
+    /// Starts `qs -c skarn` on the installed config (again, after [`Session::stop_qs`]), with
+    /// the test seams ([`Session::qs_env`]).
     pub fn start_qs(&self) {
         let mut qs = self.qs.lock().unwrap();
         assert!(qs.is_none(), "qs is running already");
-        let client = self.spawn(&["qs", "-c", "skarn"]);
+        let env = self.qs_env();
+        let client = self.spawn_env(&["qs", "-c", "skarn"], env.iter());
         *qs = Some(client);
         drop(qs);
         quickshell::wait_ready(&self.env_map()).unwrap_or_else(|err| {
@@ -611,6 +628,23 @@ impl Session {
             client.terminate();
             kill_and_wait(&children);
         }
+    }
+
+    /// The variables `qs` gets on top of the clients' environment ([`Session::env`]): the port's
+    /// test seams ([`quickshell::seams`]) and those of [`SessionBuilder::quickshell_env`] and
+    /// [`Session::set_qs_env`].
+    pub fn qs_env(&self) -> Env {
+        self.qs_env.lock().unwrap().clone()
+    }
+
+    /// Sets `name` in `qs`'s environment from its next start on ([`Session::start_qs`]).
+    pub fn set_qs_env(&self, name: &str, value: impl Into<OsString>) {
+        self.qs_env.lock().unwrap().insert(name.into(), value.into());
+    }
+
+    /// The process id of the session's `qs`, while it runs.
+    pub fn qs_pid(&self) -> Option<u32> {
+        self.qs.lock().unwrap().as_ref().map(Client::pid)
     }
 
     /// `qs`'s log so far.
@@ -718,13 +752,22 @@ impl Session {
 
     /// [`Session::spawn`] with extra environment variables.
     pub fn spawn_with(&self, argv: &[&str], extra_env: &[(&str, &str)]) -> Client {
+        self.spawn_env(argv, extra_env.iter().map(|&(key, value)| (key, value)))
+    }
+
+    /// [`Session::spawn_with`] for any strings.
+    fn spawn_env<K: AsRef<OsStr>, V: AsRef<OsStr>>(
+        &self,
+        argv: &[&str],
+        extra_env: impl IntoIterator<Item = (K, V)>,
+    ) -> Client {
         let (program, args) = argv.split_first().expect("spawn needs a program");
         let name = Path::new(program).file_name().unwrap().to_string_lossy().into_owned();
         let log_path = unique_path(&self.dirs.logs, &name, "log");
         let log = OpenOptions::new().create(true).append(true).open(&log_path).unwrap();
         let mut env = self.env_map();
         for (key, value) in extra_env {
-            env.insert(key.into(), value.into());
+            env.insert(key.as_ref().to_owned(), value.as_ref().to_owned());
         }
         let program_path = if program.contains('/') {
             PathBuf::from(program)

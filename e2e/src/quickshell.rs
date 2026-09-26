@@ -7,16 +7,24 @@
 //! `pam_exec` against [`TEST_PASSWORD`] instead of the user's password, so the lock screen can
 //! be unlocked by a test and the user's account is never asked. The checking script lives
 //! outside the copy. The source is only read; `.git` is not copied.
+//!
+//! **Offline and away from the user's files.** Every session's `qs` gets the port's test seams
+//! ([`seams`]): no request leaves the machine (no place lookup, no forecast but the fixture's, no
+//! exchange rates), the GPU dials read a command's fixed line instead of `nvidia-smi`, the
+//! wallpaper picker lists a folder of the session's, and web searches and the power menu's
+//! verbs are written to files of the session's instead of being carried out.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::PATIENCE;
-use crate::dirs::Env;
+use crate::dirs::{Env, PrivateDirs};
+use crate::session::Session;
+use crate::testctl::LogicalRect;
+use crate::{PATIENCE, wait_until};
 
 /// The variable naming the Quickshell config to test.
 pub const CONFIG_VAR: &str = "SKARN_E2E_QS_CONFIG";
@@ -41,6 +49,81 @@ const EXPECTED: &[&str] = &[
     "StatusNotifierWatcher",
     "tray",
 ];
+
+/// No lookup of the weather's place, no exchange-rate download: nothing leaves the machine.
+pub const OFFLINE: &str = "QS_SKARN_OFFLINE";
+/// The forecast's URL: [`weather_fixture`].
+pub const WEATHER_URL: &str = "QS_SKARN_WEATHER_URL";
+/// A shell command printing `utilization,used_mib,total_mib` lines in place of `nvidia-smi`.
+pub const GPU_STATS: &str = "QS_SKARN_GPU_STATS";
+/// The folder the wallpaper picker lists.
+pub const WALLPAPER_DIR: &str = "QS_SKARN_WALLPAPER_DIR";
+/// The file web searches are appended to instead of being opened.
+pub const OPEN_URL: &str = "QS_SKARN_OPEN_URL";
+/// The file the power menu writes suspend, reboot and power off to instead of doing them.
+pub const POWER_DRYRUN: &str = "QS_SKARN_POWER_DRYRUN";
+
+/// What [`GPU_STATS`]'s command prints: the GPU 42 % busy, 1024 of 32768 MiB of VRAM used.
+pub const GPU_LINE: (u32, u32, u32) = (42, 1024, 32768);
+
+/// The Open-Meteo answer the forecast comes from.
+pub fn weather_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/open-meteo.json")
+}
+
+/// The port's test seams for the session in `dirs` (each is described where the port reads
+/// it): the whole environment `qs` needs on top of the clients' to stay offline and in the
+/// session's directories. Makes the wallpaper folder.
+pub fn seams(dirs: &PrivateDirs) -> io::Result<Env> {
+    let wallpapers = dirs.pictures.join("wallpapers");
+    fs::create_dir_all(&wallpapers)?;
+    let (gpu, used, total) = GPU_LINE;
+    // The command keeps running, as nvidia-smi does, until the dials stop it.
+    let gpu_stats = format!("printf '{gpu},{used},{total}\\n'; exec sleep 3600");
+    let mut weather = OsString::from("file://");
+    weather.push(weather_fixture());
+    let seams: [(&str, OsString); 6] = [
+        (OFFLINE, "1".into()),
+        (WEATHER_URL, weather),
+        (GPU_STATS, gpu_stats.into()),
+        (WALLPAPER_DIR, wallpapers.into()),
+        (OPEN_URL, dirs.path().join("open-url").into()),
+        (POWER_DRYRUN, dirs.path().join("power-dryrun").into()),
+    ];
+    Ok(seams.into_iter().map(|(name, value)| (name.into(), value)).collect())
+}
+
+/// Where the port's bar on `output` shows `button` (`launcher`, `clock`, `notifications`,
+/// `mixer`, `controlcentre`), globally: the bar's place from Skarn's IPC, the button's in the
+/// bar from the port's debug state. Waits until the bar has laid it out.
+pub fn bar_button(s: &Session, output: &str, button: &str) -> LogicalRect {
+    let bar = s.ipc().wait_for_layer(
+        |layer| layer.namespace == "quickshell-bar" && layer.output.as_deref() == Some(output),
+        PATIENCE,
+    );
+    wait_until(&format!("the bar's {button} button on {output}"), PATIENCE, || {
+        let state = s.qs_state();
+        let bars = state["bars"].as_array()?;
+        let rect = bars.iter().find(|b| b["screen"] == output)?["buttons"][button]
+            .as_array()?
+            .clone();
+        let [x, y, width, height] = <[i32; 4]>::try_from(
+            rect.iter()
+                .map(|v| v.as_i64().and_then(|v| i32::try_from(v).ok()))
+                .collect::<Option<Vec<i32>>>()?,
+        )
+        .ok()?;
+        (width > 0 && height > 0).then(|| LogicalRect::new(bar.geometry.x + x, bar.geometry.y + y, width, height))
+    })
+}
+
+/// The middle of `rect`, where a click lands.
+pub fn centre(rect: LogicalRect) -> (f64, f64) {
+    (
+        f64::from(rect.x) + f64::from(rect.width) / 2.0,
+        f64::from(rect.y) + f64::from(rect.height) / 2.0,
+    )
+}
 
 /// Where the port is taken from.
 pub fn port_source() -> PathBuf {
@@ -222,6 +305,28 @@ mod tests {
         assert!(check(TEST_PASSWORD));
         assert!(!check("wrong"));
         assert!(!check(""));
+    }
+
+    #[test]
+    fn the_seams_keep_qs_offline_and_in_the_session() {
+        let dirs = PrivateDirs::new().unwrap();
+        let seams = seams(&dirs).unwrap();
+        let get = |name: &str| seams.get(OsStr::new(name)).unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!(get(OFFLINE), "1");
+        let weather = get(WEATHER_URL).to_str().unwrap();
+        let fixture = weather.strip_prefix("file:///").expect("a file URL");
+        assert!(Path::new("/").join(fixture).is_file(), "{weather}");
+        for name in [WALLPAPER_DIR, OPEN_URL, POWER_DRYRUN] {
+            assert!(
+                Path::new(get(name)).starts_with(dirs.path()),
+                "{name} is outside the session"
+            );
+        }
+        assert!(Path::new(get(WALLPAPER_DIR)).is_dir());
+        // The GPU command prints its line (and would then wait).
+        let command = get(GPU_STATS).to_str().unwrap().replace("exec sleep 3600", "true");
+        let out = Command::new("sh").args(["-c", &command]).output().unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "42,1024,32768\n");
     }
 
     #[test]

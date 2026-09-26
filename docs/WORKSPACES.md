@@ -305,8 +305,13 @@ Every key press goes to the first of these that wants it:
    `when-inhibited = true` and `toggle-shortcuts-inhibit` fire, every other key goes to the
    focused client.
 5. **The bindings**: Skarn's defaults and `[binds]`, in the order above.
-6. **Applications' global shortcuts** (through the portal).
-7. **The focused client.**
+6. **Runtime binds**: chords a program registered over the IPC (`register-bind`, `skarn msg bind`;
+   `docs/IPC.md`, "Runtime binds"). A match notifies its connection instead of running an action,
+   and the press is swallowed with its release, except on a bare modifier key, which notifies and
+   still reaches the client. Never while the session is locked, a dialog is up or shortcuts are
+   inhibited, since the steps above take those keys first.
+7. **Applications' global shortcuts** (through the portal).
+8. **The focused client.**
 
 A key whose press was taken by one of these has its release taken too, so clients never see half a
 chord.
