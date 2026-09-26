@@ -28,6 +28,7 @@ mod lock;
 mod portal;
 mod power;
 mod render;
+mod selection;
 mod shell;
 mod state;
 mod ui;

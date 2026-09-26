@@ -49,6 +49,8 @@ serde_json = "1"
 [dev-dependencies]
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+# The selection harness (src/selection/tests.rs) speaks wlr-data-control as clipboard managers do.
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 # The portal protocol's tests (src/portal/tests.rs) speak it as the portal does.
 skarn-protocols = { path = "protocols", features = ["server", "client"] }
 # examples/capture-probe.rs allocates its dma-bufs with GBM, as the portal does. The version

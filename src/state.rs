@@ -80,13 +80,7 @@ use smithay::{
         relative_pointer::RelativePointerManagerState,
         seat::WaylandFocus,
         security_context::SecurityContextState,
-        selection::{
-            data_device::{
-                set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
-                ServerDndGrabHandler,
-            },
-            SelectionHandler, SelectionSource, SelectionTarget,
-        },
+        selection::data_device::{ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler},
         shell::xdg::{decoration::XdgDecorationState, XdgShellState},
         shm::{ShmHandler, ShmState},
         socket::ListeningSocketSource,
@@ -380,6 +374,8 @@ pub struct Skarn {
     pub focus_before_layer: Option<KeyboardFocusTarget>,
     /// Workspaces (see [`crate::workspace`]).
     pub workspaces: crate::workspace::WorkspaceState,
+    /// The primary selection, data-control and Skarn's own selections (see [`crate::selection`]).
+    pub selection: crate::selection::SelectionState,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -501,6 +497,7 @@ impl Skarn {
         let portal = PortalState::new(&dh, &config.general);
         let foreign = ForeignState::new(&dh);
         let workspaces = crate::workspace::WorkspaceState::new(&dh, &config.workspaces);
+        let selection = crate::selection::SelectionState::new::<Skarn>(&dh);
 
         Ok(Skarn {
             display_handle: dh,
@@ -562,6 +559,7 @@ impl Skarn {
             xwayland_restarts: 0,
             focus_before_layer: None,
             workspaces,
+            selection,
         })
     }
 
@@ -1264,7 +1262,7 @@ impl SeatHandler for Skarn {
         let client = focused
             .and_then(|target| target.surface())
             .and_then(|surface| dh.get_client(surface.id()).ok());
-        set_data_device_focus(dh, seat, client);
+        crate::selection::set_selection_focus(dh, seat, client);
         // A window with the keyboard is the active window: its focus stamp orders it first.
         if let Some(KeyboardFocusTarget::Window(window)) = focused {
             crate::window::stamp_focus(window, self.clock.now().into());
@@ -1282,27 +1280,6 @@ impl SeatHandler for Skarn {
     }
 }
 delegate_seat!(Skarn);
-
-impl SelectionHandler for Skarn {
-    type SelectionUserData = ();
-
-    /// A Wayland client took the selection: offer it to the X clients too.
-    fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
-        crate::xwayland::wayland_selection_changed(self, ty, source);
-    }
-
-    /// A Wayland client wants to read a selection owned by an X client.
-    fn send_selection(
-        &mut self,
-        ty: SelectionTarget,
-        mime_type: String,
-        fd: std::os::fd::OwnedFd,
-        seat: Seat<Self>,
-        _user_data: &(),
-    ) {
-        crate::xwayland::wayland_selection_requested(self, ty, mime_type, fd, seat);
-    }
-}
 
 impl DataDeviceHandler for Skarn {
     fn data_device_state(&self) -> &DataDeviceState {
