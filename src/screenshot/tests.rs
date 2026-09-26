@@ -144,6 +144,7 @@ fn job(requester: Requester, stage: Stage) -> Job {
         hdr_content: false,
         taken: SystemTime::now(),
         timer: None,
+        clipboard: None,
     }
 }
 
@@ -250,19 +251,19 @@ fn what_cannot_be_delivered_is_refused() {
         Err(ErrorCode::InvalidParams)
     );
     assert_eq!(code(path("/tmp/a\0b.png")), Err(ErrorCode::InvalidParams));
-    // The clipboard is not delivered yet: alone it is unsupported, with more it is left out.
+    // The clipboard is a delivery of its own, alone or with more.
     let clipboard = Deliveries {
         clipboard: true,
         ..Deliveries::default()
     };
-    assert_eq!(code(clipboard), Err(ErrorCode::Unsupported));
+    assert_eq!(code(clipboard), Ok(()));
     let both = check_deliveries(Deliveries {
         clipboard: true,
         save: SaveTarget::Template,
         ..Deliveries::default()
     })
     .unwrap();
-    assert!(!both.clipboard && both.save == SaveTarget::Template);
+    assert!(both.clipboard && both.save == SaveTarget::Template);
     // Pixels in memory deliver nothing else.
     let memory = check_deliveries(Deliveries {
         memory: true,
@@ -1275,4 +1276,187 @@ fn a_closed_connection_cancels_its_screenshot() {
         assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
         assert!(harness.state.screenshot.jobs.is_empty());
     }
+}
+
+/*
+ * The clipboard (03 §9.3, §11)
+ */
+
+/// Screenshot `id` waiting on the worker for `requester`, wanting the clipboard as `clipboard`
+/// says, finished with `action`; its reply is recorded.
+fn worker_job(harness: &mut Harness, id: u64, clipboard: bool, action: FinishAction) -> (ScreenshotId, Outcome) {
+    let (outcome, reply) = recorder();
+    let id = ScreenshotId(id);
+    let mut job = job(Requester::Bind, Stage::Worker);
+    job.deliveries = Deliveries {
+        clipboard,
+        save: SaveTarget::Template,
+        ..Deliveries::default()
+    };
+    job.action = action;
+    job.reply = Some(reply);
+    harness.state.screenshot.jobs.insert(id, job);
+    (id, outcome)
+}
+
+/// The bytes Skarn's own clipboard selection offers as `mime_type`, if it owns the clipboard.
+fn owned_clipboard(harness: &Harness, mime_type: &str) -> Option<Vec<u8>> {
+    let selection = harness
+        .state
+        .owned_selection(smithay::wayland::selection::SelectionTarget::Clipboard)?;
+    selection.bytes(mime_type).map(|bytes| bytes.to_vec())
+}
+
+#[test]
+fn the_fast_png_goes_on_the_clipboard_before_the_job_is_done() {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    let png: Arc<[u8]> = Arc::from(&b"\x89PNG not really"[..]);
+
+    // A job that does not want the clipboard leaves it alone.
+    let (id, outcome) = worker_job(&mut harness, 1, false, FinishAction::Done);
+    harness
+        .state
+        .screenshot_worker_event(WorkerEvent::ClipboardPng { id, png: png.clone() });
+    assert_eq!(owned_clipboard(&harness, "image/png"), None);
+    let result = WorkerEvent::Done {
+        id,
+        result: Ok(WorkerOutput::default()),
+    };
+    harness.state.screenshot_worker_event(result);
+    let done = outcome.borrow_mut().take().unwrap().unwrap();
+    assert_eq!(done.clipboard, None);
+
+    // One that does: the PNG is the clipboard at once, and the reply says so.
+    let (id, outcome) = worker_job(&mut harness, 2, true, FinishAction::Done);
+    harness
+        .state
+        .screenshot_worker_event(WorkerEvent::ClipboardPng { id, png: png.clone() });
+    assert_eq!(owned_clipboard(&harness, "image/png").as_deref(), Some(&png[..]));
+    assert!(outcome.borrow().is_none(), "no reply before the job is done");
+    let result = WorkerEvent::Done {
+        id,
+        result: Ok(WorkerOutput::default()),
+    };
+    harness.state.screenshot_worker_event(result);
+    let done = outcome.borrow_mut().take().unwrap().unwrap();
+    assert_eq!(done.clipboard, Some(ClipboardContent::Image));
+    assert_eq!(done.info().clipboard, Some(skarn_ipc::model::ClipboardContent::Image));
+
+    // A save that fails after the copy leaves the clipboard set (03 §3.5).
+    let other: Arc<[u8]> = Arc::from(&b"\x89PNG another"[..]);
+    let (id, outcome) = worker_job(&mut harness, 3, true, FinishAction::Copy);
+    harness
+        .state
+        .screenshot_worker_event(WorkerEvent::ClipboardPng { id, png: other.clone() });
+    let failed = WorkerEvent::Done {
+        id,
+        result: Err(ScreenshotError::new(ErrorCode::WriteFailed, "the disk is full")),
+    };
+    harness.state.screenshot_worker_event(failed);
+    let err = outcome.borrow_mut().take().unwrap().unwrap_err();
+    assert_eq!(err.code, ErrorCode::WriteFailed);
+    assert_eq!(owned_clipboard(&harness, "image/png").as_deref(), Some(&other[..]));
+
+    // The PNG of a screenshot cancelled meanwhile is dropped.
+    harness.state.screenshot_worker_event(WorkerEvent::ClipboardPng {
+        id: ScreenshotId(9),
+        png,
+    });
+    assert_eq!(owned_clipboard(&harness, "image/png").as_deref(), Some(&other[..]));
+}
+
+#[test]
+fn ocr_text_goes_on_the_clipboard_unless_there_is_none() {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    let text = |text: &str| WorkerOutput {
+        text: Some(text.into()),
+        ..WorkerOutput::default()
+    };
+
+    let (id, outcome) = worker_job(&mut harness, 1, false, FinishAction::Ocr);
+    let result = WorkerEvent::Done {
+        id,
+        result: Ok(text("SKARN 123\nåäö")),
+    };
+    harness.state.screenshot_worker_event(result);
+    let done = outcome.borrow_mut().take().unwrap().unwrap();
+    assert_eq!(done.clipboard, Some(ClipboardContent::Text));
+    for mime in crate::selection::TEXT_MIME_TYPES {
+        let got = owned_clipboard(&harness, mime);
+        assert_eq!(got.as_deref(), Some("SKARN 123\nåäö".as_bytes()), "{mime}");
+    }
+    assert_eq!(owned_clipboard(&harness, "image/png"), None, "the text, not the image");
+
+    // "No text found": the clipboard keeps what it had.
+    let (id, outcome) = worker_job(&mut harness, 2, false, FinishAction::Ocr);
+    let result = WorkerEvent::Done {
+        id,
+        result: Ok(text(" \n")),
+    };
+    harness.state.screenshot_worker_event(result);
+    let done = outcome.borrow_mut().take().unwrap().unwrap();
+    assert_eq!(done.clipboard, None);
+    let kept = owned_clipboard(&harness, "text/plain;charset=utf-8");
+    assert_eq!(kept.as_deref(), Some("SKARN 123\nåäö".as_bytes()));
+
+    // Only OCR's text is copied: another job's text (none today) is not.
+    let (id, outcome) = worker_job(&mut harness, 3, false, FinishAction::Save);
+    let result = WorkerEvent::Done {
+        id,
+        result: Ok(text("elsewhere")),
+    };
+    harness.state.screenshot_worker_event(result);
+    assert_eq!(outcome.borrow_mut().take().unwrap().unwrap().clipboard, None);
+    let kept = owned_clipboard(&harness, "text/plain;charset=utf-8");
+    assert_eq!(kept.as_deref(), Some("SKARN 123\nåäö".as_bytes()));
+}
+
+/// A PNG's size, colour type and decoded samples.
+fn decode(png: &[u8]) -> (u32, u32, ::png::ColorType, Vec<u8>) {
+    let mut reader = ::png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    pixels.truncate(info.buffer_size());
+    (info.width, info.height, info.color_type, pixels)
+}
+
+#[test]
+#[ignore = "needs a Vulkan device: cargo test -- --ignored"]
+fn the_clipboard_holds_the_same_pixels_as_the_file() {
+    let Some(mut harness) = compositor() else {
+        return;
+    };
+    let mut app = harness.connect();
+    let _window = app.window_filled(&mut harness, 200, 150, RED);
+    let area = client_area(&harness);
+    let dir = scratch("clipboard");
+    let path = dir.join("copied.png");
+    let region = Rectangle::new(area.loc - Point::from((10, 10)), (120, 90).into());
+    let mut request = ScreenshotRequest::new(ScreenshotTarget::Region(region), Requester::Bind);
+    request.deliveries = Some(Deliveries {
+        save: SaveTarget::Path {
+            path: path.clone(),
+            overwrite: false,
+        },
+        clipboard: true,
+        ..Deliveries::default()
+    });
+    let done = take(&mut harness, request).unwrap();
+    assert_eq!(done.clipboard, Some(ClipboardContent::Image));
+    let copied = owned_clipboard(&harness, "image/png").expect("the PNG is on the clipboard");
+    let file = std::fs::read(&path).unwrap();
+    let (width, height, colour, pixels) = decode(&copied);
+    assert_eq!((width, height), (done.width, done.height));
+    let (_, _, file_colour, file_pixels) = decode(&file);
+    assert_eq!(colour, file_colour);
+    assert_eq!(pixels, file_pixels, "the clipboard's pixels are the file's");
+    // The window's red and the background both made it (an opaque image is RGB).
+    let channels = colour.samples();
+    assert!(pixels.chunks_exact(channels).any(|px| px[..3] == [255, 0, 0]));
+    assert!(pixels.chunks_exact(channels).any(|px| px[..3] != [255, 0, 0]));
+    let _ = std::fs::remove_dir_all(dir);
 }

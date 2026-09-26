@@ -6,6 +6,7 @@
 //!                  [--icon-colour RRGGBB] [--fullscreen] [--maximized]
 //!                  [--request-activation] [--request-activation-after MS]
 //!                  [--change-colour-after MS] [--then-colour RRGGBB] [--inhibit-idle]
+//!                  [--text TEXT]
 //! ```
 //!
 //! The buffer is Xrgb8888 at scale 1, so an opaque colour passes through Skarn bit-exact. It
@@ -14,7 +15,9 @@
 //! asks xdg-activation to activate it with a token it asked for itself without an input serial,
 //! as a program in the background does, which a compositor answers by
 //! marking it urgent; `--change-colour-after` repaints it in `--then-colour` (blue by default);
-//! `--inhibit-idle` holds a zwp_idle_inhibitor_v1 on its surface, as a video player does.
+//! `--inhibit-idle` holds a zwp_idle_inhibitor_v1 on its surface, as a video player does;
+//! `--text` writes TEXT in black over the colour, 48 px high from (24, 24), for the OCR scenario
+//! (only the letters of `SKARN`, the digits 1 to 3 and spaces: [`GLYPHS`]).
 //!
 //! It reports on stdout, one JSON object a line: `configure` (size and states), `pointer-enter`,
 //! `pointer-leave`, `button`, `keyboard-enter`, `keyboard-leave`, `key`, `closed`. Lines on stdin
@@ -71,6 +74,8 @@ struct State {
     popup: Option<Popup>,
     /// The activation token the compositor made for `--request-activation`, until it is used.
     token: Option<String>,
+    /// `--text`.
+    text: Option<String>,
 }
 
 /// The popup of the `popup` command.
@@ -97,7 +102,10 @@ impl State {
     /// Attaches a buffer of the current size and colour and commits.
     fn paint(&mut self, qh: &QueueHandle<State>) {
         let (width, height) = self.size();
-        let pixels = wl::solid(wl_shm::Format::Xrgb8888, width, height, self.colour.map(u16::from));
+        let mut pixels = wl::solid(wl_shm::Format::Xrgb8888, width, height, self.colour.map(u16::from));
+        if let Some(text) = &self.text {
+            draw_text(&mut pixels, width, height, text);
+        }
         let buffer = ShmBuffer::new(&self.shm, qh, width, height, wl_shm::Format::Xrgb8888, &pixels)
             .expect("cannot make a buffer");
         self.surface.attach(Some(&buffer.buffer), 0, 0);
@@ -173,6 +181,7 @@ fn run(args: &[String]) -> Result<(), String> {
         closed: false,
         popup: None,
         token: None,
+        text: arg_value(args, "--text").map(str::to_owned),
     };
 
     // The icon is set before the first commit, so the window has it when it is listed.
@@ -262,6 +271,135 @@ fn run(args: &[String]) -> Result<(), String> {
     emit(json!({ "event": "closed" }));
     conn.flush().ok();
     Ok(())
+}
+
+/// A polyline of a glyph, in glyph units.
+type Stroke = &'static [(f32, f32)];
+
+/// A stroke font for `--text`: each glyph a list of polylines in a box 4 units wide and 6 high
+/// (x right, y down). Drawn with round, anti-aliased strokes it reads as ordinary sans-serif
+/// capitals, which Tesseract recognises reliably where a blocky bitmap font's K and N are not.
+const GLYPHS: &[(char, &[Stroke])] = &[
+    (
+        'S',
+        &[&[
+            (4.0, 0.8),
+            (3.0, 0.0),
+            (1.0, 0.0),
+            (0.0, 0.8),
+            (0.0, 2.2),
+            (1.0, 3.0),
+            (3.0, 3.0),
+            (4.0, 3.8),
+            (4.0, 5.2),
+            (3.0, 6.0),
+            (1.0, 6.0),
+            (0.0, 5.2),
+        ]],
+    ),
+    (
+        'K',
+        &[
+            &[(0.0, 0.0), (0.0, 6.0)],
+            &[(4.0, 0.0), (0.0, 3.6)],
+            &[(1.3, 2.6), (4.0, 6.0)],
+        ],
+    ),
+    ('A', &[&[(0.0, 6.0), (2.0, 0.0), (4.0, 6.0)], &[(0.8, 3.8), (3.2, 3.8)]]),
+    (
+        'R',
+        &[
+            &[
+                (0.0, 6.0),
+                (0.0, 0.0),
+                (3.0, 0.0),
+                (4.0, 0.8),
+                (4.0, 2.2),
+                (3.0, 3.0),
+                (0.0, 3.0),
+            ],
+            &[(2.0, 3.0), (4.0, 6.0)],
+        ],
+    ),
+    ('N', &[&[(0.0, 6.0), (0.0, 0.0), (4.0, 6.0), (4.0, 0.0)]]),
+    ('1', &[&[(0.8, 1.2), (2.0, 0.0), (2.0, 6.0)], &[(0.8, 6.0), (3.2, 6.0)]]),
+    (
+        '2',
+        &[&[
+            (0.0, 1.0),
+            (1.0, 0.0),
+            (3.0, 0.0),
+            (4.0, 1.0),
+            (4.0, 2.2),
+            (0.0, 6.0),
+            (4.0, 6.0),
+        ]],
+    ),
+    (
+        '3',
+        &[
+            &[
+                (0.0, 0.8),
+                (1.0, 0.0),
+                (3.0, 0.0),
+                (4.0, 0.8),
+                (4.0, 2.2),
+                (3.0, 3.0),
+                (1.6, 3.0),
+            ],
+            &[(3.0, 3.0), (4.0, 3.8), (4.0, 5.2), (3.0, 6.0), (1.0, 6.0), (0.0, 5.2)],
+        ],
+    ),
+];
+
+/// Pixels per glyph unit: glyphs are 48 px high.
+const TEXT_SCALE: f32 = 8.0;
+/// Half a stroke's width, in glyph units.
+const STROKE: f32 = 0.4;
+/// Where the text starts, in pixels from the top-left corner.
+const TEXT_ORIGIN: (f32, f32) = (24.0, 24.0);
+/// The advance from one glyph to the next, in glyph units.
+const ADVANCE: f32 = 6.5;
+
+/// The distance from (`x`, `y`) to the segment from `a` to `b`.
+fn distance(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let t = (((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+    (x - (a.0 + t * dx)).hypot(y - (a.1 + t * dy))
+}
+
+/// Writes `text` in black over `pixels` (Xrgb8888, `width` × `height`), blending the strokes'
+/// anti-aliased edges into the colour under them.
+fn draw_text(pixels: &mut [u8], width: u32, height: u32, text: &str) {
+    for (index, ch) in text.chars().enumerate() {
+        let Some((_, strokes)) = GLYPHS.iter().find(|(glyph, _)| *glyph == ch) else {
+            continue;
+        };
+        let left = TEXT_ORIGIN.0 + index as f32 * ADVANCE * TEXT_SCALE;
+        let (x0, x1) = ((left - TEXT_SCALE) as u32, (left + 5.0 * TEXT_SCALE) as u32);
+        let (y0, y1) = (
+            (TEXT_ORIGIN.1 - TEXT_SCALE) as u32,
+            (TEXT_ORIGIN.1 + 7.0 * TEXT_SCALE) as u32,
+        );
+        for y in y0..y1.min(height) {
+            for x in x0..x1.min(width) {
+                let ux = (x as f32 + 0.5 - left) / TEXT_SCALE;
+                let uy = (y as f32 + 0.5 - TEXT_ORIGIN.1) / TEXT_SCALE;
+                let d = strokes
+                    .iter()
+                    .flat_map(|stroke| stroke.windows(2))
+                    .map(|pair| distance(ux, uy, pair[0], pair[1]))
+                    .fold(f32::INFINITY, f32::min);
+                let coverage = ((STROKE - d) * TEXT_SCALE + 0.5).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    let at = (y as usize * width as usize + x as usize) * 4;
+                    for channel in &mut pixels[at..at + 3] {
+                        *channel = (f32::from(*channel) * (1.0 - coverage)).round() as u8;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// `popup X Y WxH RRGGBB`: an xdg_popup of the window, anchored at the point (X, Y) of it and

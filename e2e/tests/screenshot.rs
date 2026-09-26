@@ -233,3 +233,94 @@ scenario! {
         Ok(())
     }
 }
+
+/// Runs `argv` in the session to its end: whether it succeeded, and its output.
+fn run(s: &Session, argv: &[&str]) -> (bool, String) {
+    let mut client = s.spawn(argv);
+    let status = client
+        .wait_exit(PATIENCE)
+        .unwrap_or_else(|| panic!("{} did not finish:\n{}", argv.join(" "), client.log()));
+    (status.success(), client.log())
+}
+
+/// The clipboard's `image/png`, decoded, if it offers one (`wl-paste` writes the bytes to its
+/// log, and nothing else when it succeeds).
+fn pasted_png(s: &Session) -> Option<Image> {
+    let mut paste = s.spawn(&["wl-paste", "--no-newline", "--type", "image/png"]);
+    let status = paste.wait_exit(PATIENCE)?;
+    let bytes = std::fs::read(paste.log_path()).ok()?;
+    status.success().then(|| Image::decode(&bytes).ok()).flatten()
+}
+
+scenario! {
+    /// SH-1: `Print`, a region dragged over a red window, Enter: the PNG is saved at the
+    /// configured path and red, and the clipboard offers `image/png` with the file's pixels,
+    /// which a `wl-paste --type image --watch cliphist store` history records. Ctrl+C (the window green by
+    /// then) copies and also saves (`copy_saves`, contract A19).
+    fn sh1_done_and_ctrl_c_save_and_copy() -> Result<(), Skip> {
+        gate()?;
+        tools::require_tools(&["wl-paste", "cliphist"])?;
+        let s = SessionBuilder::new().start()?;
+        // Images are watched on their own: without a type, wl-paste picks a text one, and
+        // there is none (cliphist's README sets up a watcher per kind the same way).
+        let _history = s.spawn(&["wl-paste", "--type", "image", "--watch", "cliphist", "store"]);
+        let mut client = s.solid_window_with("red", [255, 0, 0], &["--size", "600x400"]);
+        let window = s.wait_window(|w| w.app_id == "red" && w.visible);
+        s.park_pointer();
+        s.wait_idle();
+        for (key, colour) in [("Return", Rgb(255, 0, 0)), ("Ctrl+c", Rgb(0, 255, 0))] {
+            if key != "Return" {
+                client.send_line("colour 00ff00");
+                wait_until("the window's green", PATIENCE, || patch(&s, &window).all_near(colour, 1).then_some(()));
+            }
+            let before = saved(&s);
+            open_editor(&s, &window, colour);
+            let (from, to) = inner(&window, 20);
+            drag(&s, from, to);
+            s.ctl().tap(key);
+            let image = new_png(&s, &before);
+            assert!(image.width > 100 && image.height > 100, "{key}: {}", image.describe());
+            assert!(image.all_near(colour, 1), "{key}: not the window's colour: {}", image.describe());
+            // The clipboard's PNG is encoded apart from the file's (fast), so its pixels are compared.
+            wait_until("the screenshot on the clipboard", PATIENCE, || {
+                pasted_png(&s).filter(|pasted| *pasted == image)
+            });
+        }
+        let (ok, types) = run(&s, &["wl-paste", "--list-types"]);
+        assert!(ok && types.lines().any(|line| line == "image/png"), "offered: {types}");
+        wait_until("cliphist to record the screenshot", PATIENCE, || {
+            let (ok, list) = run(&s, &["cliphist", "list"]);
+            (ok && list.contains("png")).then_some(())
+        });
+        Ok(())
+    }
+}
+
+scenario! {
+    /// SH-4: OCR (Ctrl+T) of a window showing `SKARN 123` puts text containing `SKARN` on the
+    /// clipboard through Tesseract, and saves the image as well (`ocr_save`, contract A19).
+    fn sh4_ocr_copies_the_text_and_saves_the_image() -> Result<(), Skip> {
+        gate()?;
+        tools::require_tools(&["wl-paste", "tesseract"])?;
+        let s = SessionBuilder::new().start()?;
+        let _text = s.solid_window_with("ocr", [255, 255, 255], &["--size", "640x200", "--text", "SKARN 123"]);
+        let window = s.wait_window(|w| w.app_id == "ocr" && w.visible);
+        s.park_pointer();
+        s.wait_idle();
+        let before = saved(&s);
+        // The patch the editor darkens is the window's middle, below the text.
+        open_editor(&s, &window, Rgb(255, 255, 255));
+        let (from, to) = inner(&window, 4);
+        drag(&s, from, to);
+        s.ctl().tap("Ctrl+t");
+        let image = new_png(&s, &before);
+        let ink = image.fraction(|p| p.near(Rgb(0, 0, 0), 64));
+        assert!(ink > 0.01, "the saved image has no text: {}", image.describe());
+        let text = wait_until("the recognised text on the clipboard", PATIENCE, || {
+            let (ok, text) = run(&s, &["wl-paste", "--no-newline"]);
+            (ok && text.contains("SKARN")).then_some(text)
+        });
+        assert!(text.contains("123"), "{text:?}");
+        Ok(())
+    }
+}
