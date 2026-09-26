@@ -1,8 +1,9 @@
 # Skarn
 
-Skarn is a Wayland compositor written in Rust on top of [Smithay](https://github.com/Smithay/smithay) 0.7
-with its own Vulkan renderer. It runs on KMS/DRM only: there is no nested (winit/X11) mode and no EGL or
-OpenGL anywhere in the process.
+Skarn is a floating Wayland compositor written in Rust on top of
+[Smithay](https://github.com/Smithay/smithay) 0.7 with its own Vulkan renderer. It runs on KMS/DRM
+only: there is no nested (winit/X11) mode and no EGL or OpenGL anywhere in the process. (For tests
+it also runs headless, on offscreen outputs; see [Headless mode and the end-to-end tests](#headless-mode-and-the-end-to-end-tests).)
 
 Design priorities, in order:
 
@@ -16,17 +17,43 @@ Design priorities, in order:
    tracked) and rasterising the titlebar text, icons and button glyphs, which happens once per
    change and is cached as a texture; every frame is composed on the GPU.
 
-Current state: the Vulkan renderer, direct scanout on primary/overlay/cursor planes, keyboard and
-pointer through Smithay, xdg-shell and XWayland windows with server-side decorations (titlebar with
-icon, title and minimize/maximize/close buttons, resize borders, rounded corners, minimize,
-`xdg_toplevel_icon_v1`), HDR output
-modes (FP16 PQ swapchain, `Colorspace`/`HDR_OUTPUT_METADATA`, `hdr = "auto"`),
-`wp_color_management_v1`, a live-reloaded config file (outputs, HDR, key bindings, decorations,
-cursor, keyboard), screen capture for grim-style tools, its own xdg-desktop-portal backend (screen
-sharing, screenshots, global shortcuts and file dialogs, with the consent dialogs drawn by the
-compositor) and logging to stderr, journald and a rotated file. See `docs/ARCHITECTURE.md` for the
-design, `docs/PORTAL.md` for the portal, `docs/HDR.md` for the colour pipeline and `docs/apimaps/`
-for the verified Smithay 0.7 API notes the code follows.
+Current state:
+
+* **The compositor**: the Vulkan renderer, direct scanout on primary/overlay/cursor planes, keyboard
+  and pointer through Smithay, xdg-shell and XWayland windows with server-side decorations (titlebar
+  with icon, title and minimize/maximize/close buttons, resize borders, rounded corners,
+  `xdg_toplevel_icon_v1`), HDR output modes (FP16 PQ swapchain, `Colorspace`/`HDR_OUTPUT_METADATA`,
+  `hdr = "auto"`), `wp_color_management_v1`, variable refresh rate, fractional scaling and a
+  live-reloaded config file.
+* **Window management**: numbered and special (scratchpad) workspaces, each on one output; a
+  universal set of default key bindings that the config is merged over; `Super` + drag to move and
+  resize windows; optional focus follows mouse.
+* **What a desktop shell needs**: layer shell, ext-workspace, wlr-foreign-toplevel-management,
+  live window previews (hyprland-toplevel-export), a session lock (ext-session-lock), idle
+  notification and inhibition, switching the screens off (DPMS), xdg-activation, the primary
+  selection and clipboard managers (data-control), keyboard-shortcuts-inhibit and virtual
+  keyboards and pointers.
+* **An IPC**: a JSON socket and the `skarn msg` command that query and drive everything above, with
+  an event stream for bars and scripts.
+* **A screenshot tool** of its own: the screen freezes, you select and annotate, and Skarn renders
+  the image itself, with HDR content rolled off to SDR instead of clipped.
+* **Screen capture and the portal**: ext-image-copy-capture for grim-style tools, and its own
+  xdg-desktop-portal backend (screen sharing, screenshots, global shortcuts and file dialogs, with the
+  consent dialogs drawn by the compositor).
+* Logging to stderr, journald and a rotated file.
+
+The documents:
+
+| Document | Describes |
+|----------|-----------|
+| `docs/WORKSPACES.md` | workspaces, the default bindings and how `[binds]` merges over them, pointer bindings, the shell protocols, the lock, idle, DPMS and selections |
+| `docs/IPC.md` | the socket, every method, action and event, the security classes, `skarn msg`, using it from Quickshell and from Rust |
+| `docs/SCREENSHOT.md` | the screenshot tool and its editor, `[screenshot]`, taking screenshots from programs |
+| `docs/PORTAL.md` | the portal backend |
+| `docs/HDR.md` | the colour pipeline, HDR output and the screenshot's tone curve |
+| `docs/ARCHITECTURE.md` | the design: how the modules fit together |
+| `e2e/README.md`, `docs/S1-TTY-CHECKLIST.md` | the headless end-to-end suite, and what only a real session can check |
+| `docs/design/` | the designs and contracts the code was built from; `docs/apimaps/` the verified Smithay 0.7 API notes |
 
 ## Requirements
 
@@ -42,6 +69,9 @@ for the verified Smithay 0.7 API notes the code follows.
   libpipewire-0.3 headers to build; PipeWire, xdg-desktop-portal and xdg-desktop-portal-gtk (which
   serves every portal Skarn does not) at run time. Developed with PipeWire 1.6 and
   xdg-desktop-portal 1.22.
+* Optional at run time: `tesseract` for the screenshot editor's OCR, a notification server for
+  screenshot notifications (they go through the portal), and a terminal: the default `Super+Return`
+  runs `$TERMINAL`, else `kitty`.
 
 ## Building
 
@@ -50,8 +80,9 @@ cargo build --release --workspace
 ```
 
 `--workspace` builds the programs Skarn starts next to it as well: `xdg-desktop-portal-skarn`
-(screen sharing, screenshots, global shortcuts, file dialogs) and `skarn-file-chooser`. A plain
-`cargo build --release` builds Skarn alone: Skarn then starts whatever portal an earlier build left next
+(screen sharing, screenshots, global shortcuts, file dialogs) and `skarn-file-chooser`, besides the
+`skarn-ipc` library and the end-to-end suite's test clients. A plain `cargo build --release` builds
+Skarn alone (`skarn msg` is part of it): Skarn then starts whatever portal an earlier build left next
 to it (however old), else the installed one, and runs without one only when neither exists. `cargo run`
 needs no flag: it starts Skarn through `tools/cargo-runner.sh` (the Cargo runner set in
 `.cargo/config.toml`), which builds both first with the same profile.
@@ -61,7 +92,9 @@ needs no flag: it starts Skarn through `tools/cargo-runner.sh` (the Cargo runner
 build time), the portal's routing files, the session entry `skarn.desktop` and the chooser's
 hidden desktop entry, `$(DATADIR)/applications/skarn-file-chooser.desktop` (`PREFIX=/usr/local` by
 default; packages use `PREFIX=/usr LIBEXECDIR=/usr/lib` or `LIBEXECDIR=/usr/libexec`). A
-development build needs nothing installed: see [The portal](#the-portal).
+development build needs nothing installed: see [The portal](#the-portal). `make check` runs
+`cargo test --workspace` and `make e2e` the end-to-end suite
+([below](#headless-mode-and-the-end-to-end-tests)).
 
 The release profile is tuned for this machine: `opt-level = 3`, fat LTO, one codegen unit and
 `-C target-cpu=native` (from `.cargo/config.toml`, so the binary is not portable to older CPUs;
@@ -79,13 +112,17 @@ cargo run --release
 ```
 
 Skarn takes the seat through libseat, opens the primary GPU, enables every connected output at its
-preferred mode and creates a Wayland socket (the name is logged and exported as `WAYLAND_DISPLAY`).
-Clients started from another console can connect with that `WAYLAND_DISPLAY` and the same
-`XDG_RUNTIME_DIR`.
+preferred mode and creates a Wayland socket (the name is logged and exported as `WAYLAND_DISPLAY`)
+and, next to it, the IPC socket (`$XDG_RUNTIME_DIR/skarn/<WAYLAND_DISPLAY>.sock`, exported as
+`SKARN_SOCKET`). Clients started from another console can connect with that `WAYLAND_DISPLAY` and the
+same `XDG_RUNTIME_DIR`. `Super+Return` opens a terminal and `Super+Shift+E` leaves; the other keys are
+under [Key bindings](#key-bindings).
 
-Pointer: click focuses and raises a window; wheel, finger and continuous scroll are forwarded with
-v120 information. `[input] accel_profile` picks libinput's acceleration (`"adaptive"`, its default,
-or `"flat"` for raw 1:1 motion) and `accel_speed` the speed within it (-1 to 1, 0 being the
+Pointer: click focuses and raises a window; `Super` + left drag moves the window under the pointer
+and `Super` + right drag resizes it; wheel, finger and continuous scroll are forwarded with v120
+information. `[input] focus_follows_mouse = true` gives the keyboard to the window the pointer moves
+onto, without raising it. `[input] accel_profile` picks libinput's acceleration (`"adaptive"`, its
+default, or `"flat"` for raw 1:1 motion) and `accel_speed` the speed within it (-1 to 1, 0 being the
 device's own rate); both apply to every pointing device, including one plugged in later, and are
 re-applied on reload. Cursor images come from the Xcursor theme (`[general] cursor_theme`/`cursor_size`
 in the config, else `XCURSOR_THEME`/`XCURSOR_SIZE`) or a built-in arrow, and go to the hardware
@@ -116,33 +153,42 @@ on displays where switching needs a modeset it happens with the next frame after
 
 ## Window management
 
-Every window gets a server-side frame: a titlebar with the application icon on the left, the
-title in the centre and minimize, maximize and close buttons on the right, inside a border
+Skarn is a floating compositor: windows sit where they are put, overlap, and are moved and resized
+with the pointer. Every window gets a server-side frame: a titlebar with the application icon on the
+left, the title in the centre and minimize, maximize and close buttons on the right, inside a border
 that surrounds the whole window. The outer corners are rounded (`corner_radius`), and so are
 the titlebar's top corners and the client area's bottom ones, cut by the shader with an
 antialiased edge; the border keeps its thickness around the curve.
 
-* Drag the titlebar to move the window; double-click it to maximize or restore. Drag an edge or
-  corner to resize (the cursor shows the direction). The resize handle is `resize_handle_width`
-  wide, the border included: what the border does not cover is an invisible band outside it, so
-  a thin border, or none at all (`border_width = 0`), still leaves an edge to grab.
-* Maximized windows fill their output minus the titlebar and lose the border, the resize
-  handle and the rounded corners; fullscreen windows (`toggle-fullscreen` or the client's request) have no frame at
-  all. Both keep square edges so their buffers can still go straight onto a display plane.
-  Rounding a window means compositing it instead, so set `corner_radius = 0` if you want
-  direct scanout for every window.
+* Drag the titlebar to move the window, or hold `Super` and drag anywhere in it; double-click the
+  titlebar to maximize or restore. Drag an edge or corner to resize (the cursor shows the
+  direction), or hold `Super` and drag with the right button. The resize handle is
+  `resize_handle_width` wide, the border included: what the border does not cover is an invisible
+  band outside it, so a thin border, or none at all (`border_width = 0`), still leaves an edge to
+  grab.
+* Maximized windows fill their output's work area (what the panels leave) minus the titlebar and
+  lose the border, the resize handle and the rounded corners; fullscreen windows
+  (`toggle-fullscreen` or the client's request) have no frame at all. Both keep square edges so
+  their buffers can still go straight onto a display plane. Rounding a window means compositing it
+  instead, so set `corner_radius = 0` if you want direct scanout for every window.
 * Minimized windows leave the screen (and are told they are suspended, so they stop rendering).
-  Bring them back with `cycle-window` or `restore-window`; `cycle-window` also walks through the
-  visible windows in least-recently-used order, like Alt+Tab without a switcher.
+  Bring them back with `restore-window` (`Super+Shift+N`) or `cycle-window` (`Super+Tab`), which
+  also walks through the windows of the focused output in least-recently-used order, like Alt+Tab
+  without a switcher.
 * The icon comes from `xdg_toplevel_icon_v1` (a themed name, or pixel buffers the client
   provides, copied out of the buffer as it arrives so a client that frees it early is not
   disconnected), else from the `Icon=` of the `.desktop` file matching the window's app id (looked
   up by file name, `StartupWMClass` and the last segment of reverse-DNS ids), resolved through
   the icon theme (`[decorations] icon_theme`, the GNOME setting or `hicolor`); PNG and SVG icons
-  are supported.
+  are supported. An X11 window without a desktop entry (a Wine or Proton game) shows its
+  `_NET_WM_ICON`.
 * The title is shaped and rasterised with cosmic-text (fontconfig fonts, font fallback, emoji)
   when it changes and cached; long titles are shortened with an ellipsis. Colours, sizes, the
   font and the icon theme are in `[decorations]` and reload live.
+* A window that asks to be brought forward (xdg-activation: a link opened in a browser, a
+  notification clicked) is activated only with a token the user gave it (a program Skarn started,
+  or a client that had the keyboard focus); otherwise it is marked urgent, for a bar to show, and
+  the focus stays where it is.
 
 Windows that draw their own decorations keep them. A window is only given a Skarn titlebar when
 its client asks for server-side decorations, which is what `xdg-decoration` means by "if
@@ -154,28 +200,149 @@ window's, and the resize handle, so they can be resized by dragging an edge; onl
 is left to the client. With `border_width = 0` nothing is drawn around them and their corners
 stay as they drew them, but the invisible handle remains.
 
+### Workspaces
+
+Workspaces are numbered (1 … 9999, optionally named) or special (`special:NAME`, scratchpads shown
+over an output's workspace). Every workspace is on one output at a time; every output shows one
+numbered workspace and at most one special one, and the windows of the others are hidden where
+they were left. `Super+1` … `Super+9` show a workspace on the focused output (the one the pointer is
+on, by default) and `Super+Shift+1` … `Super+Shift+9` send the focused window there. A workspace
+shown on another output is brought over and the two outputs swap (`[workspaces] on_other_output`).
+Activating a window on a hidden workspace (a taskbar click, a notification) shows that workspace.
+Rules give workspaces names, home outputs and persistence:
+
+```toml
+[workspaces.rules]
+"1" = { name = "web", output = "DP-1", persistent = true }
+"special:magic" = { output = "DP-1" }
+```
+
+Unplugging an output moves its workspaces to another one, and plugging it back brings home the ones
+it was showing. `docs/WORKSPACES.md` has every rule, the reference syntax (`"+1"`, `"name:web"`,
+`"previous"`, …) and the `[workspaces]` keys.
+
+## Key bindings
+
+Skarn has a universal default set, made for a floating compositor that needs nothing but Skarn and
+a terminal. It binds no media or volume keys, launcher, lock screen or special workspace: those
+depend on what you run, and are yours to add.
+
+| Chord | Action |
+|-------|--------|
+| `Super+Shift+E` / `Super+Shift+R` | exit / reload the config |
+| `Super+Return` | a terminal (`$TERMINAL`, else `kitty`) |
+| `Super+Q`, `Alt+F4` | close the focused window |
+| `Super+M`, `Super+Up` / `Super+Down` | toggle maximize, maximize / restore |
+| `Super+F` | toggle fullscreen |
+| `Super+N` / `Super+Shift+N` | minimize / restore the last minimized window |
+| `Super+Tab` | cycle through the windows, least recently used first |
+| `Super+1` … `Super+9` | show workspace 1 … 9 |
+| `Super+Shift+1` … `Super+Shift+9` | move the focused window to workspace 1 … 9, and follow it |
+| `Super+Page_Up` / `Super+Page_Down` | the previous / next workspace of the focused output |
+| `Super+Shift+Left` / `Super+Shift+Right` | move the focused window to the output on the left / right |
+| `Print` | the screenshot editor |
+| `Shift+Print` / `Alt+Print` | a screenshot of the focused output / window, at once |
+| `Super+H` | toggle HDR on the output under the pointer |
+| `Super+Escape` | take the keyboard back from an application that inhibits shortcuts (a virtual machine), or give it back |
+| `Super+Shift+Escape` | end every screen capture |
+| `Super` + left / right drag | move / resize the window under the pointer |
+
+`Ctrl+Alt+F1` … `F12` (virtual terminal switching) is built in and not a binding.
+
+`[binds]` is **merged over** the defaults, chord by chord: an entry replaces the default of the same
+chord however it is spelt, `"none"` removes one, and every other entry is added, so a config lists
+only what it adds or changes. `[general] default_binds = false` starts from nothing instead. Something
+must stay bound to `exit`: when nothing is, `Super+Shift+E` is put back and an error is logged.
+
+```toml
+[binds]
+"Super+D" = { spawn = ["fuzzel", "--no-icons"] }     # exec directly; a string runs through sh -c
+"Super+L" = { spawn = "swaylock" }
+"Alt+F4" = "none"                                    # free a default
+"Super+Grave" = { toggle-special-workspace = "magic" }
+"Super+Shift+Grave" = { move-window-to-workspace = "special:magic" }
+"Super+C" = "inhibit-idle"                           # a caffeine toggle
+"XF86AudioRaiseVolume" = { spawn = "wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+", repeat = true, when-locked = true }
+"Super+F2" = { vt = 2 }
+```
+
+Chords are modifiers joined with `+` and one key: modifiers `Super` (`Logo`, `Mod4`, `Win`), `Shift`,
+`Ctrl` (`Control`) and `Alt` (`Mod1`, `Meta`); the key is any xkb keysym name, case-insensitive
+(`Return`, `e`, `F2`, `space`, `Page_Up`, `XF86AudioMute`), or `MouseLeft`, `MouseRight`,
+`MouseMiddle`, `MouseBack`, `MouseForward` for a pointer binding (which takes
+`move-window-interactive` or `resize-window-interactive` only). A binding matches on the
+layout-independent latin keysym as well as the (lowered) modified keysym, so `Super+Shift+E` fires
+whether Shift produces `E` or the layout is Cyrillic; the modifiers must match exactly (Caps/Num Lock
+are ignored). Intercepted presses swallow their release too, so clients never see half a chord. The
+defaults are tried first, then the table's other chords in the sorted order of their strings (not
+file order), and the first match wins. The flags `repeat`, `when-locked` and `when-inhibited` make a
+binding repeat while held, fire while the session is locked, or fire while an application inhibits
+shortcuts. Unknown keys inside an action table (`{ spawn = "kitty", bogus = 1 }`) are parse errors,
+as are the IPC's input actions (`key`, `type`, …).
+
+The actions are the IPC's: `config.example.toml` lists the common ones, `docs/IPC.md` every one with
+its arguments, and `docs/WORKSPACES.md` the order a key goes through (VT switch, the lock, Skarn's
+dialogs, shortcuts inhibit, the bindings, applications' global shortcuts, the focused client). Global
+shortcuts that applications request through the portal come after the bindings, so a chord a
+default uses (`Super+1`, `Print`, `Alt+F4`) is not available to them until `"none"` frees it.
+
+Spawned processes are detached (own process group, stdio to `/dev/null`) and reaped by the
+compositor once they exit, so they never become zombies; a program that cannot be started (a typo
+in a bind) is logged and nothing else happens. They inherit `WAYLAND_DISPLAY` and get
+`XDG_SESSION_TYPE=wayland`, `XDG_SESSION_DESKTOP=skarn` and `XDG_CURRENT_DESKTOP=skarn` (an inherited
+value that lists `skarn`, like `skarn:wlroots`, is kept), `XCURSOR_THEME`/`XCURSOR_SIZE` when the
+config sets a cursor theme or size, `CHROME_EXTRA_FLAGS` with `--qt-version=6` (see
+[Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)), `SKARN_SOCKET` (the IPC socket)
+and `SKARN_EXE` (Skarn's own executable, for `"$SKARN_EXE" msg …`), the variables of
+`[general] env`, a fresh activation token (`XDG_ACTIVATION_TOKEN`, `DESKTOP_STARTUP_ID`) so their
+first window comes forward, and XWayland's `DISPLAY` once it is up; an inherited `DISPLAY` or
+activation token is removed.
+
 ## Panels, launchers and wallpapers (layer shell)
 
 `zwlr_layer_shell_v1` surfaces are drawn around the windows: `overlay` (notifications, on-screen
 displays) above everything, `top` (panels, launchers) above the windows, `bottom` and
 `background` (docks, wallpapers) below them. What a panel reserves for itself with an exclusive
-zone is taken out of the *work area*: maximized windows fill what is left, and new windows are
-centred in it, so a bar is never covered. A fullscreen window covers every layer except the
-overlay, and while nothing is on that layer it still goes straight to the display's plane.
+zone is taken out of the *work area*: maximized windows fill what is left and grow back when a
+panel shrinks or goes, new windows are centred in it, and window menus are kept inside it, so a
+bar is never covered. A fullscreen window covers every layer except the overlay, and while nothing
+is on that layer it still goes straight to the display's plane.
 
-Keyboard focus follows `keyboard_interactivity`: a surface asking for `exclusive` (a launcher,
-a lock screen) is given the keyboard while it is mapped and cannot lose it to a click
-elsewhere; `on_demand` takes it when clicked; `none` never receives keys. When the surface goes
-away the focus returns to the topmost window.
+Keyboard focus follows `keyboard_interactivity`: a surface asking for `exclusive` (a launcher)
+is given the keyboard while it is mapped and cannot lose it to a click elsewhere; `on_demand` takes
+it when clicked and keeps it until a click elsewhere; `none` never receives keys, except through a
+popup that grabs them (a bar's menu, closed by Esc). When the surface goes away the focus returns
+to the window that had it.
+
+## The session: lock, idle and the screens
+
+* **Locking**: a lock screen (Quickshell's `WlSessionLock`, swaylock) takes the session through
+  ext-session-lock. Every output then shows only its lock surface, on `[lock] color` until it has
+  drawn; keys go to it, apart from VT switching and bindings marked `when-locked = true`. If the
+  lock screen dies the session **stays locked**, `[lock] recovery` is run once, and a new lock
+  screen (`WAYLAND_DISPLAY=wayland-1 swaylock` from another VT) can take over and unlock it.
+* **Idle**: idle daemons (swayidle, Quickshell's `IdleMonitor`) learn through ext-idle-notify when
+  nobody has used the machine; a visible video player's idle inhibitor, or the `inhibit-idle` action,
+  holds that back. Input from scripts (`skarn msg key`, `type`) is not activity. Skarn has no idle
+  timeout of its own: the daemon decides.
+* **Screens off (DPMS)**: `{ set-output-power = "off" }`, `skarn msg set-output-power off` or
+  wlr-output-power-management (`wlopm`) switch outputs off; a key press or the pointer turns them
+  back on (`[idle] wake_on_key`, `wake_on_pointer`).
+* **Selections**: the clipboard and the primary selection (middle-click paste) are bridged to X11
+  both ways; clipboard managers (`wl-paste --watch cliphist store`, `wl-clip-persist`) use
+  ext/wlr-data-control, which only unsandboxed clients see.
+
+`docs/WORKSPACES.md` describes each in full, with the list of every protocol Skarn serves and who
+may bind it.
 
 ## X11 applications (XWayland)
 
 `[general] xwayland` (on by default) starts XWayland, and X11 windows then behave exactly like
 Wayland ones: the same titlebar and border, the same buttons, the same key bindings, the same
 move, resize, maximize, fullscreen and minimize paths. Menus and tooltips (override-redirect
-windows) are left to place themselves and are never decorated or focused. The clipboard is
-bridged both ways, so copy and paste works between X11 and Wayland clients. `DISPLAY` is
-exported to everything Skarn spawns once the server is up.
+windows) are left to place themselves and are never decorated or focused. The clipboard and the
+primary selection are bridged both ways, so copy and paste works between X11 and Wayland clients.
+`DISPLAY` is exported to everything Skarn spawns once the server is up.
 
 X11 has one DPI for the whole screen, so Skarn runs XWayland at the scale of the first output and
 tells X clients about it as a DPI: a scale of 1.5 becomes 144 dpi (96 × 1.5), published through
@@ -185,15 +352,64 @@ ones and the same size as a Wayland window asking for the same logical size. Cha
 save: the DPI follows and the X windows are reconfigured. With several outputs at different
 scales, X clients still see the first one's DPI.
 
+## The IPC and `skarn msg`
+
+Programs of your session query and drive Skarn over a Unix socket, `$XDG_RUNTIME_DIR/skarn/<WAYLAND_DISPLAY>.sock`
+(in `SKARN_SOCKET` for everything Skarn starts): JSON Lines, one request answered by one reply, and
+after `subscribe` a stream of events, a snapshot first and then whole-object changes, so a bar never
+polls. The actions are exactly those of `[binds]`, with the same names and arguments. `skarn msg` is
+the command-line client:
+
+```sh
+skarn msg windows                                    # every window, with its id
+skarn msg -j focused-window | jq -r .window.title
+skarn msg focus-workspace 3
+skarn msg move-window-to-workspace special:magic follow=false
+skarn msg focus-window app_id=firefox || firefox &   # run or raise
+skarn msg set-output-power off
+skarn msg screenshot region "$(slurp)" -o ~/shot.png
+skarn msg --json event-stream windows workspaces focus
+skarn msg watch workspaces                           # the answer again after every change
+```
+
+Only programs of your own user outside a sandbox may connect; Flatpak and Snap applications are
+refused unless `[ipc] sandboxed_read` lets them read. What a program may do is split into classes
+(`read`, `cursor`, `window`, `output`, `input`, `capture`, `binds`, `exec`, `session`), all allowed
+by default; `[ipc] allow` narrows them, and `[ipc] enable = false` closes the socket. The IPC can also
+type text and move the pointer (`skarn msg type`, `skarn msg click`), which never reaches the lock
+screen or Skarn's dialogs, and programs can register key chords of their own (`skarn msg bind`)
+without editing the config. Rust programs use the `skarn-ipc` crate (`ipc/`), which holds every
+type of the wire. `docs/IPC.md` is the reference.
+
+## Screenshots
+
+`Print` freezes the screen and opens Skarn's screenshot editor: drag a region, or click a window or
+an output, annotate with a pen, arrows, rectangles, ellipses and text, then Enter saves and copies
+it, `Ctrl+C` copies, `Ctrl+S` saves and `Ctrl+T` reads its text (OCR, with tesseract) onto the
+clipboard. `Shift+Print` and `Alt+Print` take the focused output and window at once. Skarn renders
+the image itself from the scene it composites, at each output's native resolution, so it never
+contains its own overlays (the editor, the sharing indicator, the portal's pickers), and SDR content
+comes out bit-exact; HDR content is rolled off smoothly so highlights keep their detail and white
+stays white (`[screenshot] tone_mapping`). Images are 8-bit PNGs saved to
+`$XDG_PICTURES_DIR/Screenshots/` by default (`[screenshot] path`), copied as `image/png`, and
+announced with a notification (through the portal) that opens the file or its folder.
+
+Programs take screenshots the same way: `skarn msg screenshot` (every target: the editor, an
+output, a window by id, a region, all outputs; to a file, stdout or the clipboard) and the IPC's
+`screenshot` method. `docs/SCREENSHOT.md` has the editor's keys, every `[screenshot]` key and the
+limits.
+
 ## Screen capture
 
 Screenshot and recording tools capture through ext-image-copy-capture-v1 (with
 ext-image-capture-source-v1 and ext-foreign-toplevel-list-v1): grim ≥ 1.5 (`grim`, `grim -o DP-1`,
 `grim -T <window>`), wl-screenrec, OBS's wlrobs. wlr-screencopy is not implemented. An output is
 captured as the screen shows it, a fullscreen window on a plane included; a window as its client
-drew it, without Skarn's titlebar, border or rounded corners. Captures are 8-bit sRGB: HDR content
-is clipped at SDR reference white. Skarn's own dialogs and indicator never appear in a capture, and
-an idle screen costs a capturing client nothing: frames come when something changed.
+drew it, without Skarn's titlebar, border or rounded corners, also while it is minimized or on a
+hidden workspace. Captures are 8-bit sRGB: HDR content is clipped at SDR reference white. Skarn's
+own dialogs and indicator never appear in a capture, and an idle screen costs a capturing client
+nothing: frames come when something changed. Panels get live window previews through
+hyprland-toplevel-export (Quickshell's `ScreencopyView`), addressed by wlr-foreign-toplevel handles.
 
 `[capture] clients` decides who may capture directly. `"unsandboxed"` (the default) lets every
 client that did not connect through a sandbox's security context capture, as on wlroots
@@ -201,7 +417,8 @@ compositors; `"portal"` leaves capturing to the portal, so every capture asks fi
 (Flatpak) and X11 applications never see the capture protocols and go through the portal. While
 anything captures the screen for more than half a second, `[capture] indicator` (on by default)
 shows a "Sharing your screen" pill in the top-right corner of every output; the `stop-sharing`
-action ends every capture at once.
+action (`Super+Shift+Escape`) ends every capture at once. Window previews do not count as sharing
+unless `[capture] indicator_previews = true`.
 
 ## The portal
 
@@ -225,14 +442,15 @@ xdg-desktop-portal-gtk. `docs/PORTAL.md` describes it in full; in short:
   and `SKARN_PORTAL_NO_ROUTING_INSTALL=1` keeps the portal from writing. It replaces only copies
   it recognises as its own; to keep an edited copy, delete its first two comment lines.
 * **The session environment.** With `[general] export_environment = true` (the default) the
-  portal exports `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_CURRENT_DESKTOP=skarn` and the rest of the
-  session environment to D-Bus-activated services and the systemd user manager, and has systemd
-  restart an xdg-desktop-portal that was started for another desktop, before the portal was
-  there, or before its routing files were installed (`SKARN_PORTAL_NO_XDP_RESTART=1` turns the
-  restart off). `DISPLAY` is exported empty, which unsets it, until XWayland is up, then as
-  XWayland's; it stays empty while `[general] xwayland` is off or once XWayland is gone for good. Skarn puts back what it found
-  there when it exits. Switched off while Skarn runs, the export only stops: what went out stays
-  until the exit, so set it to `false` before starting Skarn next to another desktop of yours.
+  portal exports `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_CURRENT_DESKTOP=skarn`, `SKARN_SOCKET`,
+  `SKARN_EXE` and the rest of the session environment to D-Bus-activated services and the systemd
+  user manager, and has systemd restart an xdg-desktop-portal that was started for another desktop,
+  before the portal was there, or before its routing files were installed
+  (`SKARN_PORTAL_NO_XDP_RESTART=1` turns the restart off). `DISPLAY` is exported empty, which unsets
+  it, until XWayland is up, then as XWayland's; it stays empty while `[general] xwayland` is off or
+  once XWayland is gone for good. Skarn puts back what it found there when it exits. Switched off
+  while Skarn runs, the export only stops: what went out stays until the exit, so set it to `false`
+  before starting Skarn next to another desktop of yours.
 * **Screen sharing.** Skarn's picker asks which monitors, "All monitors" (every output as laid
   out, in one stream) or windows to share, with live thumbnails, a "Show cursor" switch and, when
   the application asks to keep the choice, a "Remember" switch (on by default): "Remember this
@@ -247,7 +465,8 @@ xdg-desktop-portal-gtk. `docs/PORTAL.md` describes it in full; in short:
 * **Global shortcuts.** Skarn asks in its shortcuts dialog which keys an application gets, and
   the portal remembers the answer in `~/.config/skarn/global-shortcuts.toml`. A trigger needs
   Super, Ctrl or Alt, or a key that types nothing (F1–F24, `XF86` media and hardware keys, Print,
-  Pause, Scroll Lock); Skarn's own `[binds]` and the VT switches always win.
+  Pause, Scroll Lock); Skarn's own bindings (its defaults included), the IPC's runtime binds and
+  the VT switches always win.
 * **File dialogs** are `skarn-file-chooser`, an iced dialog that Skarn places over the
   application's window. Its sidebar shows the user directories, the bookmarks of both GTK
   (`~/.config/gtk-3.0/bookmarks`) and KDE (Dolphin's places, `~/.local/share/user-places.xbel`)
@@ -255,12 +474,38 @@ xdg-desktop-portal-gtk. `docs/PORTAL.md` describes it in full; in short:
   from `[decorations]`, and remembers each application's last folder. It is English only and has
   no screen reader support: to use GTK's dialog instead, route FileChooser to `gtk` in a
   `~/.config/xdg-desktop-portal/skarn-portals.conf` (see `docs/PORTAL.md`).
+* **Notifications.** Skarn has no D-Bus connection of its own; its screenshot notifications go
+  through the portal to the notification server.
 * **Consent.** Skarn's dialogs are system-modal and drawn over everything, so no application can
   cover or answer them; Esc cancels, and an application whose dialog the user just dismissed is
   not asked again for a few seconds. `xdg-desktop-portal-skarn permissions list` shows the
   remembered screencasts and shortcuts, and `permissions revoke APP_ID` takes them back (the
   portal is not in `PATH`: run `/usr/lib/skarn/xdg-desktop-portal-skarn`, or wherever
   `$(LIBEXECDIR)/skarn` is, or `target/release/xdg-desktop-portal-skarn` in a source tree).
+
+## A desktop shell: the Quickshell port
+
+Skarn draws no bar, launcher or lock screen itself. The shell it was built for is a port of a
+Quickshell configuration, run with `qs -c skarn` and started by Skarn through
+`[general] startup = ["qs -c skarn"]`. It lives in a git repository of its own under
+`~/.config/quickshell/skarn`, which belongs to its user and is not part of this repository. It
+uses only what Skarn offers any client, and shows what a shell can build on it:
+
+* a bar along the bottom with workspace pills (ext-workspace), a taskbar whose buttons show live
+  window previews on hover (wlr-foreign-toplevel-management and hyprland-toplevel-export), and the
+  windows, focus and icons from the IPC's event stream (`skarn msg --json event-stream`, through
+  `SKARN_EXE`);
+* notifications and toasts, a clipboard history on data-control, a polkit agent, media and volume
+  keys, a control centre (clock, weather, media player, system monitor, a power menu whose "log
+  out" is the IPC's `exit`) and an application launcher with search, arithmetic and conversions;
+* a lock screen on ext-session-lock and idle handling on ext-idle-notify, switching the screens
+  off with `skarn msg set-output-power off`;
+* screenshots through Skarn's own tool (`Print`, or `skarn msg screenshot`).
+
+Its README holds its user's `~/.config/skarn/config.toml` snippet: their own bindings (the
+launcher, the clipboard picker, the lock, …) merged over Skarn's defaults, which never depend on
+Quickshell. `docs/IPC.md` ("Using it from Quickshell") shows how such a shell talks to Skarn. Any
+other shell that speaks these protocols works the same way (Waybar, swaylock, swayidle, fuzzel).
 
 ## Chromium-based browsers and Qt
 
@@ -302,69 +547,33 @@ browser the same way. Install qt6-wayland then, or set `chromium_prefer_qt6 = fa
 ## Configuration
 
 Skarn reads `$XDG_CONFIG_HOME/skarn/config.toml` (usually `~/.config/skarn/config.toml`). The file is
-optional: without it every output runs at its preferred mode in SDR and the only binding is
-`Super+Shift+E` = exit. `config.example.toml` in this repository documents every key with its default;
-copy it into place and edit it.
+optional: without it every output runs at its preferred mode in SDR and the
+[default bindings](#key-bindings) apply. `config.example.toml` in this repository documents every key
+with its default; copy it into place and edit it (its `[binds]` table repeats the defaults, and can be
+deleted without changing anything).
 
 The config directory is watched with inotify, so every successful save is applied at once (outputs,
 HDR mode and metadata, key bindings, cursor theme/size, keyboard repeat, the capture policy, the
-portal, all without restarting). A
+portal, workspace rules, the IPC's classes, the screenshot settings, all without restarting). A
 file that does not parse is logged with its line and column and the previous configuration stays in
-effect. `reload-config` can also be bound to a key. Unknown keys are errors, so typos are caught at
-load time.
+effect. `reload-config` (`Super+Shift+R`) reloads at once. Unknown keys are errors, so typos are
+caught at load time.
 
 The tables, briefly (see the example file for details):
 
 | Table | Keys |
 |-------|------|
-| `[general]` | `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `keyboard_layout`/`keyboard_variant`/`keyboard_model`/`keyboard_options`/`keyboard_rules` (the system's layout when unset), `xwayland` (true), `portal` (true: start xdg-desktop-portal-skarn, see [The portal](#the-portal)), `export_environment` (true: export the session environment to D-Bus and systemd), `chromium_prefer_qt6` (true, see [Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)), `startup` (commands run once through `sh -c`, once the portal is ready or after 2 s) |
+| `[general]` | `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `keyboard_layout`/`keyboard_variant`/`keyboard_model`/`keyboard_options`/`keyboard_rules` (the system's layout when unset), `xwayland` (true), `portal` (true: start xdg-desktop-portal-skarn, see [The portal](#the-portal)), `export_environment` (true: export the session environment to D-Bus and systemd), `chromium_prefer_qt6` (true, see [Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)), `startup` (commands run once through `sh -c`, once the portal is ready or after 2 s), `env` (variables for every program Skarn starts), `default_binds` (true: start from the [default bindings](#key-bindings)) |
 | `[outputs."DP-1"]` (or `"*"` for defaults) | `enabled`, `mode` (`"3840x2160@144"`, `"max"`), `position`, `scale` (`1.5`), `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` (`"off"`/`"on"`/`"auto"`) |
-| `[input]` | `accel_profile` (`"adaptive"`/`"flat"`), `accel_speed` (-1 to 1, 0) |
-| `[binds]` | `"Chord" = action` entries, see below |
-| `[decorations]` | `titlebar_height` (30), `border_width` (4), `resize_handle_width` (8), `corner_radius` (10), `font`, `font_size` (13), `bold`, `icon_theme`, `active_background`, `active_text`, `inactive_background`, `inactive_text`, `active_border`, `inactive_border`, `button_hover`, `close_hover` (`"#rrggbb[aa]"`); Skarn's dialogs and the file chooser use them too |
-| `[capture]` | `clients` (`"unsandboxed"`/`"portal"`: who may capture without the portal, see [Screen capture](#screen-capture)), `indicator` (true: show the sharing indicator) |
-
-### Key bindings
-
-Chords are modifiers joined with `+` and one key: modifiers `Super` (`Logo`, `Mod4`, `Win`), `Shift`,
-`Ctrl` (`Control`) and `Alt` (`Mod1`, `Meta`); the key is any xkb keysym name, case-insensitive
-(`Return`, `e`, `F2`, `space`, `XF86AudioMute`). A binding matches on the layout-independent latin
-keysym as well as the (lowered) modified keysym, so `Super+Shift+E` fires whether Shift produces `E`
-or the layout is Cyrillic; the modifiers must match exactly (Caps/Num Lock are ignored). Intercepted
-presses swallow their release too, so clients never see half a chord. Bindings are tried in the sorted
-order of their chord strings (the table is a `BTreeMap`, not file order) and the first match wins, so
-two chords that match the same press resolve to the one that sorts first.
-
-```toml
-[binds]
-"Super+Shift+E" = "exit"
-"Super+Return" = { spawn = "kitty" }                 # sh -c
-"Super+D" = { spawn = ["fuzzel", "--no-icons"] }     # exec directly
-"Super+Q" = "close-window"
-"Super+H" = { toggle-hdr = "*" }                     # "*" = output under the pointer
-"Super+Shift+R" = "reload-config"
-"Super+M" = "toggle-maximize"
-"Super+F" = "toggle-fullscreen"
-"Super+N" = "minimize-window"
-"Super+Shift+N" = "restore-window"
-"Super+Tab" = "cycle-window"
-"Super+Shift+Escape" = "stop-sharing"                # end every screen capture
-"Super+F2" = { vt = 2 }
-```
-
-When `[binds]` has at least one entry it replaces the built-in `Super+Shift+E`, so keep an `exit`
-binding; if none survives parsing the default one is added back and an error is logged.
-`Ctrl+Alt+F1`..`F12` (virtual terminal switching) is built in and always available. Unknown keys
-inside an action table (`{ spawn = "kitty", bogus = 1 }`) are parse errors.
-
-Spawned processes are detached (own process group, stdio to `/dev/null`) and reaped by the
-compositor once they exit, so they never become zombies; a program that cannot be started (a typo
-in a bind) is logged and nothing else happens. They inherit `WAYLAND_DISPLAY` and get
-`XDG_SESSION_TYPE=wayland`, `XDG_SESSION_DESKTOP=skarn` and `XDG_CURRENT_DESKTOP=skarn` (an inherited
-value that lists `skarn`, like `skarn:wlroots`, is kept), `XCURSOR_THEME`/`XCURSOR_SIZE` when the
-config sets a cursor theme or size, `CHROME_EXTRA_FLAGS` with `--qt-version=6` (see
-[Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)) and XWayland's `DISPLAY` once it
-is up; an inherited `DISPLAY` is removed.
+| `[input]` | `accel_profile` (`"adaptive"`/`"flat"`), `accel_speed` (-1 to 1, 0), `virtual_devices` (true: unsandboxed programs may add virtual keyboards and pointers), `shortcuts_inhibit` (true: honour an application's keyboard-shortcuts-inhibit), `focus_follows_mouse` (false) |
+| `[binds]` | `"Chord" = action` entries merged over the defaults, see [Key bindings](#key-bindings) |
+| `[decorations]` | `titlebar_height` (30), `border_width` (4), `resize_handle_width` (8), `corner_radius` (10), `font`, `font_size` (13), `bold`, `icon_theme`, `active_background`, `active_text`, `inactive_background`, `inactive_text`, `active_border`, `inactive_border`, `button_hover`, `close_hover` (`"#rrggbb[aa]"`); Skarn's dialogs, the screenshot editor and the file chooser use them too |
+| `[capture]` | `clients` (`"unsandboxed"`/`"portal"`: who may capture without the portal, see [Screen capture](#screen-capture)), `indicator` (true: show the sharing indicator), `indicator_previews` (false: live window previews do not count as sharing) |
+| `[workspaces]` | `on_other_output` (`"swap"`/`"pull"`/`"jump"`), `back_and_forth` (false), `wrap` (true), `hide_special_on_switch` (true), `suspend_hidden` (true), `focus_follows_pointer` (true), `rules` (per workspace: `name`, `output`, `persistent`); see `docs/WORKSPACES.md` |
+| `[ipc]` | `enable` (true), `allow` (every class), `sandboxed_read` (none), `audit` (true); see `docs/IPC.md` |
+| `[screenshot]` | `path`, `save`, `clipboard`, `notify`, `copy_saves`, `freeze`, `cursor`, `tone_mapping`, `tone_mapping_knee`, `tone_mapping_peak`, `png_compression`, `ocr_command`, `ocr_language`, `ocr_save`, `colors`, `widths`, `text_sizes`, `text_font`, `text_bold`, `dim`, `window_snap`; see `docs/SCREENSHOT.md` |
+| `[idle]` | `wake_on_key`, `wake_on_pointer` (true: input turns outputs that are off back on) |
+| `[lock]` | `color` (`"#000000"`: what a locked output shows before the lock screen has drawn), `recovery` (a command run when the lock screen dies) |
 
 ## Logging
 
@@ -377,10 +586,11 @@ is up; an inherited `DISPLAY` is removed.
 * a daily-rotated file `$XDG_STATE_HOME/skarn/skarn.<date>.log` (`~/.local/state/skarn/`), with
   `skarn.log` linking to the current one; skipped with a warning when the directory cannot be created.
 
-The config and log paths are logged at startup. `--test-renderer` logs to stderr only. The portal
-logs to journald as `xdg-desktop-portal-skarn` and to `portal.<date>.log` in the same directory,
-filtered by `SKARN_PORTAL_LOG`; what it and the file chooser write to stderr ends up in Skarn's
-log. See `docs/PORTAL.md`.
+The config and log paths are logged at startup. `--test-renderer` logs to stderr only. The IPC's
+connections and privileged requests are logged under the target `skarn::ipc::audit` (`[ipc] audit`).
+The portal logs to journald as `xdg-desktop-portal-skarn` and to `portal.<date>.log` in the same
+directory, filtered by `SKARN_PORTAL_LOG`; what it and the file chooser write to stderr ends up in
+Skarn's log. See `docs/PORTAL.md`.
 
 ### Checking a config file
 
@@ -390,20 +600,59 @@ skarn --check-config path/to/config.toml
 ```
 
 Parses the file exactly as the compositor does and prints what it understood (the general,
-keyboard, input, capture and decoration settings, the outputs and the bindings), or the error with
-its line and column. Exit status 1 on failure.
+keyboard, input, capture, workspace, IPC, screenshot, idle, lock and decoration settings, the
+outputs and every binding, key and pointer, with `(default)` or `(config)` after it), or the error
+with its line and column. The `screenshot:` line shows the path the next screenshot would get and
+whether the OCR program is found. Exit status 1 on failure.
 
-### Renderer self test (no TTY needed)
+### Renderer self test and UI preview (no TTY needed)
 
 ```sh
 cargo run -- --test-renderer            # uses /dev/dri/renderD128
 cargo run -- --test-renderer /dev/dri/renderD129
+cargo run -- --ui-preview out/          # Skarn's dialogs, rendered and checked, as PNGs
 ```
 
-This can run inside any existing session. It allocates GBM buffers on the render node, imports them
-into Vulkan, renders clears, solid rectangles, textured quads with blending and every output transform,
-waits on the exported `sync_file`, reads the pixels back and checks them. It also CPU-maps a linear
-buffer to prove the GPU wrote straight into the dma-buf.
+These can run inside any existing session. `--test-renderer` allocates GBM buffers on the render
+node, imports them into Vulkan, renders clears, solid rectangles, textured quads with blending,
+every output transform and the screenshot's HDR roll-off, waits on the exported `sync_file`, reads
+the pixels back and checks them. It also CPU-maps a linear buffer to prove the GPU wrote straight
+into the dma-buf. `--ui-preview` renders Skarn's dialogs, the screenshot editor and the sharing
+indicator offscreen at scales 1, 1.5 and 2 into SDR and PQ targets, checks their pixels and their
+damage, and writes PNGs into the directory.
+
+## Headless mode and the end-to-end tests
+
+```sh
+skarn --headless [--output NAME=WxH[@HZ][,hdr]]... [--render-node PATH] [--socket NAME] \
+                 [--test-socket PATH] [--ready-fd FD]
+```
+
+`--headless` runs the same binary without a seat, KMS or libinput: its outputs are offscreen
+targets on a DRM render node (`HEADLESS-1=1920x1080@60` when no `--output` is given, `,hdr` for one
+that can switch to HDR), and clients, the IPC, the portal and XWayland work as on a real session. It
+never exports the session environment and treats a config that does not parse as fatal (exit 3).
+`--test-socket` opens a control socket through which a test reads the screens back, waits for them
+to go quiet, plugs and unplugs outputs, and is the keyboard and the mouse; it exists only headless.
+Headless Skarn is for tests, not for use: it has no input devices of its own.
+
+The end-to-end suite (`e2e/`, the crate `skarn-e2e`) starts such a Skarn per test, in private
+directories with a private D-Bus, and drives it the way a user would: real clients (its own test
+clients, `wayland-info`, `wl-copy`, Xwayland, the Quickshell port) on it, keys and the pointer
+through the test socket, requests and events through the IPC, and checks of what the screen shows.
+
+```sh
+make e2e                                  # build, export the Quickshell port's main branch, run everything
+SKARN_E2E_VALIDATION=1 make e2e           # the same under the Vulkan validation layer
+make e2e E2E_ARGS=hl5                     # only the scenarios whose names contain "hl5"
+```
+
+The suite is gated: `cargo test --workspace` compiles it and runs its unit tests but starts no
+session unless `SKARN_E2E=1`, which `make e2e` sets. It tests the port as committed (a `git archive`
+of `~/.config/quickshell/skarn`'s `main`, `QS_PORT` and `QS_BRANCH` to change it), never the live
+directory a session runs. Scenarios that need a tool the machine lacks are skipped.
+`e2e/README.md` describes the harness and how to write a test; `docs/S1-TTY-CHECKLIST.md` lists
+what only a real session on the real machine can check.
 
 ### Environment variables
 
@@ -412,6 +661,7 @@ buffer to prove the GPU wrote straight into the dma-buf.
 | `RUST_LOG` | Log filter for stderr, journald and the log file (default `info,skarn=debug`); plane assignment results are logged at debug level when they change |
 | `XDG_CONFIG_HOME` | Config file location (`$XDG_CONFIG_HOME/skarn/config.toml`, default `~/.config/skarn/config.toml`) |
 | `XDG_STATE_HOME` | Log file location (`$XDG_STATE_HOME/skarn/`, default `~/.local/state/skarn/`) |
+| `XDG_RUNTIME_DIR` | Where the Wayland and IPC sockets go; it must be the user's own and mode 0700, or the IPC stays off |
 | `SKARN_DRM_DEVICE` | Path of the DRM device to use instead of udev's primary GPU |
 | `SKARN_DISABLE_DIRECT_SCANOUT=1` | Always composite; never put client buffers on planes |
 | `SKARN_NO_OVERLAY_PLANES=1` | Ignore overlay planes (anvil and cosmic-comp do this on NVIDIA by default; Skarn keeps them on) |
@@ -419,14 +669,21 @@ buffer to prove the GPU wrote straight into the dma-buf.
 | `SKARN_DISABLE_10BIT=1` | Do not try 10-bit swapchain formats |
 | `SKARN_DISABLE_HDR=1` | Report every output as HDR-incapable and stay in SDR regardless of the config |
 | `SKARN_VK_VALIDATION=1` | Enable the Khronos validation layer (if installed) and log its messages |
+| `SKARN_XWAYLAND_DPI=N` | Tell X clients this DPI (24–768) instead of 96 × the first output's scale, for an application that places its click targets as if at 96 dpi |
+| `SKARN_EXPORT_NO_DMABUF=1` | Offer live window previews (hyprland-toplevel-export) shm buffers only |
 | `XKB_DEFAULT_LAYOUT` etc. | Keyboard layout (standard xkbcommon variables) |
 | `CHROME_EXTRA_FLAGS` | Handed on to children; `[general] chromium_prefer_qt6` adds `--qt-version=6` unless it already holds a `--qt-version` of 5 or 6 |
 | `XDG_CURRENT_DESKTOP` | Kept for children and the exported environment when one of its entries is `skarn`, else replaced by `skarn` |
 | `SKARN_PORTAL=/path` | The portal binary to start instead of `xdg-desktop-portal-skarn` next to `skarn` or in the helper directory (development) |
 | `SKARN_ALLOW_UNPRIVILEGED_PORTAL=1` | Development: regular clients may bind the portal protocol too (`xdg-desktop-portal-skarn --dev`); every such bind is logged as an error |
 | `SKARN_PORTAL_NO_XDP_RESTART=1` | Do not restart an xdg-desktop-portal still running with Skarn's environment when Skarn exits (the portal reads it too, see below) |
-| `SKARN_DEBUG_THUMBNAILS=1` | Give every output, window and the workspace a live thumbnail and show them in a strip at the top-left of every output |
+| `SKARN_DEBUG_THUMBNAILS=1` | Give every output, window and the all-outputs source a live thumbnail and show them in a strip at the top-left of every output |
 | `SKARN_LIBEXECDIR` (build time) | The directory of the portal and the file chooser baked into Skarn and the portal (default `/usr/lib/skarn`; the Makefile sets `$(LIBEXECDIR)/skarn`) |
+
+Skarn sets `SKARN_SOCKET` and `SKARN_EXE` for the programs it starts; `skarn msg` reads
+`SKARN_SOCKET`, else finds the socket from `XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY` (see
+`docs/IPC.md`). The end-to-end
+suite's own variables are in `e2e/README.md`.
 
 The portal and the file chooser read variables of their own; `docs/PORTAL.md` has the details.
 The portal's switches are on when set to anything but empty, `0`, `false` or `no`.
@@ -451,35 +708,55 @@ The portal's switches are on when set to anything but empty, `0`, `false` or `no
 ## Layout
 
 ```
-src/main.rs          CLI entry
-src/state.rs         Skarn state and all Wayland protocol handlers
+src/main.rs          CLI entry: the compositor, --headless, --check-config, --test-renderer,
+                     --ui-preview, `skarn msg`
+src/state.rs         Skarn state and the Wayland protocol handlers no subsystem owns
 src/shell.rs         xdg-shell, decorations, grabs, window placement, focus
-src/input.rs         libinput -> seat dispatch, key binding actions
-src/config/          config file, key binding parsing, process spawning, inotify live reload
+src/workspace/       workspaces: the pure model, references, [workspaces], ext-workspace
+src/input.rs         the seat pipeline: libinput and synthetic input, the key filter, bindings
+src/pointer_binds.rs Super+drag bindings, focus follows mouse
+src/config/          config file, key binding parsing and the default set, process spawning,
+                     inotify live reload
+src/ipc/             the IPC server: socket, admission, actions, queries, events, icons, runtime binds
+src/synthetic/       synthetic input: the IPC's pointer and keys, virtual keyboards and pointers,
+                     the typist
+src/screenshot/      the screenshot tool: stills, composition, annotations, PNG, saving, OCR
+src/layer.rs         layer shell
+src/lock.rs          ext-session-lock
+src/idle.rs          ext-idle-notify, idle inhibitors
+src/power.rs         wlr-output-power-management, DPMS, [idle]
+src/activation.rs    xdg-activation and urgency
+src/selection.rs     primary selection, data-control, Skarn's own clipboard
+src/toplevel_management.rs  wlr-foreign-toplevel-management
+src/shortcuts_inhibit.rs    keyboard-shortcuts-inhibit
 src/cursor.rs        Xcursor loading (arrow and resize shapes), fallback arrow
 src/decor/           titlebars and borders: layout, hit testing, text (cosmic-text), icons
                      (xdg-toplevel-icon, .desktop files, icon themes, PNG/SVG), button glyphs
 src/window.rs        the one place that knows whether a window is xdg-shell or X11
-src/xwayland.rs      XWayland: the X11 window manager, DPI/scale, clipboard bridging
+src/xwayland.rs      XWayland: the X11 window manager, DPI/scale, selection bridging
+src/x11_helper.rs    a second X connection: _NET_WM_ICON, X client pids, XKillClient
 src/backend/         libseat session, udev, DRM devices, outputs, frame scheduling, dma-buf feedback,
-                     overlays
+                     overlays, HDR modes; the headless backend and its test socket
 src/render/          Vulkan renderer (Smithay renderer traits), shaders live in shaders/
-src/client.rs        client roles (regular, portal, dialog, sandboxed), wp_security_context_v1
-src/capture/         screen capture protocols, capture rendering, mirrors, thumbnails, policy
+src/color/           colour management: wp_color_management_v1, conversions, tone mapping
+src/client.rs        client roles (regular, portal, dialog, sandboxed, typist), wp_security_context_v1
+src/capture/         screen capture protocols, hyprland-toplevel-export, capture rendering,
+                     mirrors, thumbnails, the policy of who sees which global
 src/portal/          the portal's supervisor, session environment, skarn_portal_v1, shortcut grabs,
-                     dialog clients
-src/ui/              Skarn's own dialogs (picker, shortcuts dialog, colour picker), the sharing
-                     indicator, the widget kit
+                     dialog clients, notifications
+src/ui/              Skarn's own dialogs (picker, shortcuts dialog, colour and window pickers, the
+                     screenshot editor), the sharing indicator, the widget kit
 src/foreign.rs       xdg-foreign v1 and v2 (parent windows for portal dialogs)
 src/hooks.rs         notifications that cross subsystems
-protocols/           skarn-protocols: the private skarn_portal_v1 protocol, portal-probe
+protocols/           skarn-protocols: skarn_portal_v1, the vendored hyprland-toplevel-export, portal-probe
+ipc/                 skarn-ipc: every type of the IPC's wire, the client and `skarn msg`
 portal/              xdg-desktop-portal-skarn, the portal backend
 file-chooser/        skarn-file-chooser, the portal's file dialog (iced)
+e2e/                 skarn-e2e: the headless end-to-end suite and its test clients
 data/                routing files, session entry, the chooser's desktop file
 tools/cargo-runner.sh builds the portal and the chooser before `cargo run` starts Skarn
-docs/ARCHITECTURE.md Design contract between the modules
-docs/PORTAL.md       The portal: setup, behaviour, configuration, troubleshooting, testing
-docs/design/portal/  The portal's design and its contract
+docs/                ARCHITECTURE, WORKSPACES, IPC, SCREENSHOT, PORTAL, HDR, the TTY checklist
+docs/design/         the designs and contracts (portal/, shell/)
 docs/apimaps/        Verified Smithay 0.7 API notes
 ```
 
@@ -493,6 +770,15 @@ constraints, variable refresh rate, client-side decoration support, `zwlr_layer_
 (bars, launchers, wallpapers, notifications), screen capture (ext-image-copy-capture-v1 with
 cursor sessions, `wp_security_context_v1`, xdg-foreign) and the portal backend (ScreenCast with
 restore tokens, Screenshot and PickColor, GlobalShortcuts, FileChooser, the sharing indicator).
+Milestone S1, the shell: workspaces, the default bindings, pointer bindings and focus follows
+mouse; ext-workspace, wlr-foreign-toplevel-management, hyprland-toplevel-export, ext-session-lock,
+ext-idle-notify and idle-inhibit, wlr-output-power-management, xdg-activation, the primary selection
+and data-control, keyboard-shortcuts-inhibit, single-pixel-buffer, virtual keyboards and pointers;
+the IPC and `skarn msg`; the screenshot tool; the headless backend and the end-to-end suite; and the
+Quickshell port.
 
-Remaining: blur, per-window transparency rules, a window switcher, keyboard-driven window
-placement, linear-light compositing (blending currently happens in the encoded space), multi-GPU.
+Remaining: a panel drawn by Skarn itself (S2); window rules (`app_id` → workspace, opacity), pinned
+or sticky and always-on-top windows; wheel bindings (`Super` + wheel through workspaces) and
+touchpad workspace swipes; EIS/libei and a RemoteDesktop portal; an HDR file next to the SDR
+screenshot; blur and animations; a window switcher; linear-light compositing (blending currently
+happens in the encoded space); multi-GPU.
