@@ -133,6 +133,8 @@ fn job(requester: Requester, stage: Stage) -> Job {
         target: TakenTarget::AllOutputs,
         deliveries: Deliveries::default(),
         stage,
+        action: FinishAction::Done,
+        annotations: Vec::new(),
         cancel: Arc::new(AtomicBool::new(false)),
         reply: None,
         region: Rectangle::default(),
@@ -1198,13 +1200,18 @@ fn the_arm_answers_pending_and_completes_with_the_screenshot() {
     run_until(&mut harness, |harness| harness.state.screenshot.jobs.is_empty());
     assert!(dir.join("shot-3.png").is_file(), "the template never overwrites");
 
-    // The editor comes with S1.SHOT.7.
+    // The editor (S1.SHOT.7) answers when the user is done with it; the connection closing
+    // cancels it and closes it.
     let editor = ScreenshotAction::default();
     let start = harness.state.run_action(&Action::Screenshot(editor), &ipc);
-    let ActionStart::Done(Err(err)) = start else {
-        panic!("{start:?}");
-    };
-    assert_eq!(err.code, ErrorCode::Unsupported);
+    assert!(matches!(start, ActionStart::Pending(_)), "{start:?}");
+    assert!(harness.state.screenshot_interactive().is_some());
+    assert!(harness.state.ui.is_modal(), "the editor shows");
+    harness.state.screenshot_connection_closed(77);
+    harness.state.ui_apply();
+    assert_eq!(harness.state.screenshot_interactive(), None);
+    assert!(harness.state.screenshot.jobs.is_empty());
+    assert!(!harness.state.ui.is_modal(), "the editor closed");
     let _ = std::fs::remove_dir_all(dir);
 }
 

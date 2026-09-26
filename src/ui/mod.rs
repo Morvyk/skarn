@@ -78,6 +78,7 @@ pub mod indicator;
 pub mod kit;
 pub mod picker;
 pub mod preview;
+pub mod screenshot;
 pub mod shortcuts;
 pub mod strings;
 pub mod thumbs;
@@ -163,7 +164,6 @@ pub enum ModalOwner {
     /// A `skarn_color_picker_v1`.
     ColorPicker(ObjectId),
     /// An interactive screenshot ([`crate::screenshot`]): Skarn's own, answered on the main loop.
-    #[allow(dead_code)] // Opened by the screenshot tool (SHOT.7).
     Screenshot(ScreenshotId),
 }
 
@@ -245,7 +245,6 @@ pub enum ColorOutcome {
 pub enum ScreenshotOutcome {
     /// The user finished with `action`: the image is the snapped `selection` (global logical
     /// coordinates) with `annotations` drawn on it (none for OCR).
-    #[allow(dead_code)] // Answered by the screenshot tool (SHOT.7).
     Finish {
         action: FinishAction,
         selection: Rectangle<f64, Logical>,
@@ -277,7 +276,6 @@ pub struct PointerSpot {
     pub pixel: Point<i32, Buffer>,
     /// Where the pointer is in the global space: a dialog that spans outputs (the screenshot
     /// tool's selection) works there.
-    #[cfg_attr(not(test), allow(dead_code))] // Read by the screenshot tool (SHOT.7).
     pub global: Point<f64, Logical>,
 }
 
@@ -578,10 +576,8 @@ pub enum DamagedOutputs {
     #[default]
     None,
     /// These, by name.
-    #[allow(dead_code)] // Reported by the screenshot tool (SHOT.7).
     Outputs(Vec<String>),
     /// Every output.
-    #[allow(dead_code)] // Reported by the screenshot tool (SHOT.7).
     All,
 }
 
@@ -1927,6 +1923,7 @@ impl Skarn {
             (ModalOwner::ColorPicker(picker), Outcome::ColorPicker(outcome)) => {
                 crate::portal::protocol::answer_color_picker(&mut self.portal, &picker, outcome);
             }
+            (ModalOwner::Screenshot(id), Outcome::Screenshot(outcome)) => self.screenshot_ui_answered(id, outcome),
             // A dialog answers in its own kind, and a cancelled one as its owner says
             // (`ModalOwner::cancelled`): anything else is a bug, and the owner gets nothing.
             (owner, outcome) => warn!(?owner, ?outcome, "a dialog answered what its owner does not take"),

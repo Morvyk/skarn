@@ -96,6 +96,22 @@ pub fn color_picker_body(app: Option<&str>) -> String {
     }
 }
 
+// ---- screenshot editor -------------------------------------------------------------------
+
+/// The screenshot editor's caption when a program asked for the screenshot over the IPC: the
+/// user's confirmation in the editor is the consent (03 §15), so the editor names who asks.
+pub fn screenshot_for(program: &str) -> String {
+    match program.trim() {
+        "" => "Screenshot for another program".to_owned(),
+        program => format!("Screenshot for {program}"),
+    }
+}
+
+/// The size label next to the selection: the exported image's size in pixels.
+pub fn screenshot_size(width: i32, height: i32) -> String {
+    format!("{width} × {height}")
+}
+
 // ---- global shortcuts dialog --------------------------------------------------------------
 
 /// The shortcuts dialog's heading: asked to bind, or to change an application's shortcuts;
@@ -231,5 +247,8 @@ mod tests {
         assert_eq!(used_by_app(None, "mute"), "Used by another application: mute");
         assert_eq!(also_used_for("Toggle stream"), "Also used for Toggle stream");
         assert_eq!(also_used_for(" "), "Also used for another shortcut");
+        assert_eq!(screenshot_for("skarn"), "Screenshot for skarn");
+        assert_eq!(screenshot_for(" "), "Screenshot for another program");
+        assert_eq!(screenshot_size(1202, 902), "1202 × 902");
     }
 }

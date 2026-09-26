@@ -342,7 +342,7 @@ impl Skarn {
     }
 
     /// Every window's rectangles, front to back.
-    fn frozen_windows(&self) -> Vec<FrozenWindow> {
+    pub(crate) fn frozen_windows(&self) -> Vec<FrozenWindow> {
         self.space
             .elements()
             .rev()

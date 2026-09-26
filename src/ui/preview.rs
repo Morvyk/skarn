@@ -70,8 +70,10 @@ use skarn_protocols::portal::v1::server::{
 use smithay::{
     backend::{
         allocator::Fourcc,
+        input::ButtonState,
         renderer::{
-            damage::OutputDamageTracker, Bind, Color32F, ExportMem, Frame as _, Offscreen, Renderer, Texture as _,
+            damage::OutputDamageTracker, Bind, Color32F, ExportMem, Frame as _, ImportMem, Offscreen, Renderer,
+            Texture as _,
         },
     },
     input::{
@@ -96,6 +98,7 @@ use super::{
     picker::{
         self, thumb_key, tile_id, AppInfo, OutputEntry, PickerPurpose, PickerSpec, ScreencastPicker, WindowEntry,
     },
+    screenshot as ui_screenshot,
     shortcuts::{self, chip_id, RowSpec, ShortcutsDialog, ShortcutsSpec},
     strings, Activation, Dialog, Modal, ModalOwner, PointerSpot, Reaction, RepeatInfo, SourceKey, Ui, UiCommand, UiKey,
 };
@@ -107,6 +110,12 @@ use crate::{
     decor::{physical_rect, Decorations, IconSource, Rgba},
     portal::shortcuts::ShortcutGrabs,
     render::{VulkanRenderer, VulkanTexture},
+    screenshot::{
+        compose::GridOutput,
+        config::ScreenshotConfig,
+        freeze::{FrozenView, FrozenWindow},
+        InteractiveStart, ScreenshotId,
+    },
 };
 
 /// The outputs the dialogs are rendered for: size in pixels and scale.
@@ -168,6 +177,14 @@ pub fn run(out_dir: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
         for hdr in [false, true] {
             let output = PreviewOutput::new(size.into(), scale, hdr);
             preview_color_picker(&mut renderer, &mut deco, &theme, &output, &dir, &mut report)?;
+        }
+    }
+    for shot in Shot::ALL {
+        for (size, scale) in OUTPUTS {
+            for hdr in [false, true] {
+                let output = PreviewOutput::new(size.into(), scale, hdr);
+                preview_screenshot(&mut renderer, &mut deco, &theme, shot, &output, &dir, &mut report)?;
+            }
         }
     }
     renderer.set_output_color(OutputColorState::SDR);
@@ -1654,6 +1671,897 @@ fn read(renderer: &mut VulkanRenderer, texture: &VulkanTexture, fourcc: Fourcc) 
     Ok(renderer.map_texture(&mapping)?.to_vec())
 }
 
+// ---- the screenshot editor ----------------------------------------------------------------
+
+/// The screenshot editor's samples (03 §16.4), each reached through the modal manager's input
+/// handling as the user would reach it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shot {
+    /// Nothing selected: every output dimmed.
+    Idle,
+    /// A selection with room below it: the toolbar below.
+    Selected,
+    /// A selection down to the bottom edge: the toolbar above.
+    Bottom,
+    /// The whole output (F): the toolbar inside.
+    Full,
+    /// One of each shape in the palette's colours, and a text box being typed into.
+    Annotated,
+    /// A selection over the host and the 1.0 output right of it, its bottom centre on the latter.
+    TwoOutputs,
+    /// Window snap (W) over a stand-in window.
+    WindowSnap,
+}
+
+impl Shot {
+    const ALL: [Shot; 7] = [
+        Shot::Idle,
+        Shot::Selected,
+        Shot::Bottom,
+        Shot::Full,
+        Shot::Annotated,
+        Shot::TwoOutputs,
+        Shot::WindowSnap,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Shot::Idle => "screenshot-idle",
+            Shot::Selected => "screenshot-selected",
+            Shot::Bottom => "screenshot-bottom",
+            Shot::Full => "screenshot-full",
+            Shot::Annotated => "screenshot-annotated",
+            Shot::TwoOutputs => "screenshot-two-outputs",
+            Shot::WindowSnap => "screenshot-window-snap",
+        }
+    }
+}
+
+/// The screenshot samples' second output, right of the host: 1920×1080 at 1.0.
+const SHOT_OTHER: (i32, i32) = (1920, 1080);
+
+/// The stand-in window of the window-snap sample, as fractions of the host: its frame.
+const SNAP_WINDOW: (f64, f64, f64, f64) = (0.2, 0.25, 0.35, 0.4);
+
+/// The shapes of the annotated sample, as fractions of the host: the tool's key and the drag.
+/// A point of the host as fractions of its logical size.
+type Fraction = (f64, f64);
+
+const SHOT_SHAPES: [(Keysym, Fraction, Fraction); 4] = [
+    (Keysym::_2, (0.15, 0.2), (0.3, 0.2)),
+    (Keysym::_3, (0.15, 0.3), (0.3, 0.3)),
+    (Keysym::_4, (0.35, 0.2), (0.5, 0.35)),
+    (Keysym::_6, (0.35, 0.4), (0.5, 0.55)),
+];
+
+/// Where the annotated sample's text box is, and what is typed into it.
+const SHOT_TEXT_AT: (f64, f64) = (0.15, 0.45);
+const SHOT_TEXT: &str = "Skarn åäö";
+
+/// The colour of a stand-in frozen picture at pixel (`x`, `y`) of one `w` × `h`: a gradient
+/// with dark stripes, like lines of text, as sRGB-encoded values.
+fn stand_in_colour(x: usize, y: usize, w: usize, h: usize) -> [f32; 3] {
+    let stripe = (y / 6) % 4 == 0 && (x / 5) % 3 != 0;
+    let base = [x as f32 / w as f32, y as f32 / h as f32, 0.5];
+    if stripe {
+        base.map(|c| c / 3.0)
+    } else {
+        base
+    }
+}
+
+/// Whether pixel (`x`, `y`) of the HDR stand-in is in its bright patch.
+fn stand_in_patch(x: usize, y: usize, w: usize, h: usize) -> bool {
+    (w * 6 / 10..w * 3 / 4).contains(&x) && (h * 15 / 100..h * 3 / 10).contains(&y)
+}
+
+/// Encodes `value` (normal, or small enough to be 0) as IEEE 754 binary16 bits, rounding to
+/// nearest.
+fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let abs = bits & 0x7fff_ffff;
+    if abs < 0x3880_0000 {
+        return sign;
+    }
+    let v = abs - 0x3800_0000;
+    let half = (v >> 13) + u32::from(v & 0x1fff >= 0x1000);
+    sign | half.min(0x7bff) as u16
+}
+
+/// A stand-in frozen picture of `size` pixels as the screenshot tool would have drawn it for an
+/// output in `color`: `Abgr8888` sRGB for SDR, `Abgr16161616f` PQ for HDR with a patch at
+/// 1000 cd/m². Returns the texture and its bytes as uploaded.
+fn stand_in_view(
+    renderer: &mut VulkanRenderer,
+    size: Size<i32, Physical>,
+    color: &OutputColorState,
+) -> Result<(VulkanTexture, Vec<u8>), Box<dyn Error>> {
+    let (w, h) = (size.w as usize, size.h as usize);
+    let hdr = color.is_hdr();
+    let mut data = Vec::with_capacity(w * h * if hdr { 8 } else { 4 });
+    for y in 0..h {
+        for x in 0..w {
+            let rgb = stand_in_colour(x, y, w, h);
+            if hdr {
+                let nits = if stand_in_patch(x, y, w, h) {
+                    [1000.0; 3]
+                } else {
+                    rgb.map(|c| math::eotf(crate::color::TransferFunction::Srgb, c) * 203.0 + 0.1)
+                };
+                for value in nits.map(|n| math::inverse_eotf(crate::color::TransferFunction::Pq, n / 10_000.0)) {
+                    data.extend_from_slice(&f32_to_f16(value).to_le_bytes());
+                }
+                data.extend_from_slice(&f32_to_f16(1.0).to_le_bytes());
+            } else {
+                data.extend(rgb.map(|c| (c * 255.0).round() as u8));
+                data.push(0xff);
+            }
+        }
+    }
+    let fourcc = if hdr { Fourcc::Abgr16161616f } else { Fourcc::Abgr8888 };
+    let texture = renderer.import_memory(&data, fourcc, (size.w, size.h).into(), false)?;
+    Ok((texture, data))
+}
+
+/// The stand-in picture's pixel (`x`, `y`) as the output encodes it (R, G, B, A).
+fn view_pixel(data: &[u8], size: Size<i32, Physical>, hdr: bool, x: i32, y: i32) -> [f32; 4] {
+    let index = (y * size.w + x) as usize;
+    if hdr {
+        let px = &data[index * 8..index * 8 + 8];
+        let half = |i: usize| f16_to_f32(u16::from_le_bytes([px[2 * i], px[2 * i + 1]]));
+        [half(0), half(1), half(2), half(3)]
+    } else {
+        let px = &data[index * 4..index * 4 + 4];
+        [px[0], px[1], px[2], px[3]].map(|c| f32::from(c) / 255.0)
+    }
+}
+
+/// Whether a render's pixel (`x`, `y`) holds exactly the stand-in's bytes: the frozen picture
+/// is drawn 1:1, a passthrough.
+fn exact_view(output: &PreviewOutput, pixels: &[u8], data: &[u8], x: i32, y: i32) -> bool {
+    let index = (y * output.size.w + x) as usize;
+    if output.color.is_hdr() {
+        pixels[index * 8..index * 8 + 6] == data[index * 8..index * 8 + 6]
+    } else {
+        let got = &pixels[index * 4..index * 4 + 3];
+        let want = &data[index * 4..index * 4 + 3];
+        // The target is Argb8888 (B, G, R in memory), the picture Abgr8888 (R, G, B).
+        got[0] == want[2] && got[1] == want[1] && got[2] == want[0]
+    }
+}
+
+/// `layers` blended back to front over `below` (already in the output's encoding), as
+/// [`expected`] blends over the clear colour.
+fn over(output: &PreviewOutput, below: [f32; 4], layers: &[Rgba]) -> [f32; 4] {
+    let conversion = math::conversion(&ImageDescription::SDR_SRGB, &output.color);
+    layers.iter().fold(below, |below, layer| {
+        let above = math::convert_pixel(&conversion, layer.to_color32f().components());
+        let mut out = above;
+        for (o, b) in out.iter_mut().zip(below) {
+            *o += b * (1.0 - above[3]);
+        }
+        out
+    })
+}
+
+/// Whether the render's pixel (`x`, `y`) is `want` within the output's tolerance.
+fn near(output: &PreviewOutput, pixels: &[u8], x: i32, y: i32, want: [f32; 4], tolerance: f32) -> Result<(), String> {
+    let got = output.pixel(pixels, x, y);
+    if got.iter().zip(want).take(3).all(|(g, w)| (g - w).abs() <= tolerance) {
+        Ok(())
+    } else {
+        Err(format!("pixel ({x}, {y}) is {got:.4?}, expected {want:.4?}"))
+    }
+}
+
+/// One output of a screenshot sample: its name, area, scale, the preview output it renders as
+/// and its stand-in picture.
+struct ShotOutput {
+    output: Output,
+    area: Rectangle<i32, Logical>,
+    preview: PreviewOutput,
+    view: VulkanTexture,
+    data: Vec<u8>,
+}
+
+/// The modal manager showing the screenshot editor over two outputs, driven as the grabs drive
+/// it: the pointer's motion and buttons, keys, and the card moving to the output it asks for.
+struct ShotDriver<'a> {
+    ui: Ui,
+    outputs: &'a [ShotOutput],
+    /// The output the card is on.
+    host: usize,
+    now: Duration,
+}
+
+impl ShotDriver<'_> {
+    /// Carries out what the manager asks of the compositor that matters here: moving the card.
+    fn apply(&mut self) {
+        for command in self.ui.take_commands() {
+            if let UiCommand::Host(name) = command {
+                if let Some(index) = self.outputs.iter().position(|output| output.output.name() == name) {
+                    self.ui.rehost(&self.outputs[index].output);
+                    self.host = index;
+                }
+            }
+        }
+    }
+
+    fn point(&mut self, p: Point<f64, Logical>) {
+        self.ui.pointer_motion(p, Some(self.outputs[self.host].area));
+        let spot = self
+            .outputs
+            .iter()
+            .find_map(|output| PointerSpot::on(&output.output, output.area, p));
+        self.ui.pointer_spot(spot);
+        self.apply();
+    }
+
+    fn button(&mut self, state: ButtonState) {
+        self.now += Duration::from_millis(50);
+        self.ui.pointer_button(0x110, state, self.now);
+        self.apply();
+    }
+
+    fn drag(&mut self, from: Point<f64, Logical>, to: Point<f64, Logical>) {
+        self.point(from);
+        self.button(ButtonState::Pressed);
+        self.point(Point::from(((from.x + to.x) / 2.0, (from.y + to.y) / 2.0)));
+        self.point(to);
+        self.button(ButtonState::Released);
+    }
+
+    fn key(&mut self, keysym: Keysym, text: Option<char>) {
+        self.now += Duration::from_millis(50);
+        let key = UiKey {
+            keycode: Keycode::new(30),
+            modified: keysym,
+            raw_latin: Some(keysym),
+            text,
+            mods: ModifiersState::default(),
+        };
+        self.ui.key(&key, self.now, RepeatInfo::new(600, 0));
+        self.apply();
+    }
+
+    /// The card as laid out, and where it is on its host (output-local).
+    fn card(&mut self) -> Option<(Frame, Point<i32, Logical>)> {
+        let theme = self.ui.theme.clone()?;
+        let active = self.ui.active.as_mut()?;
+        // Laid out for the model as it is now, as the next paint would.
+        active.ensure_layout(&theme);
+        let layout = active.layout.as_ref()?;
+        let origin = active.entry.dialog.card_origin(layout.key.host, layout.frame.size);
+        Some((layout.frame.clone(), origin))
+    }
+
+    /// Clicks widget `id` of the card.
+    fn click_widget(&mut self, id: WidgetId) {
+        let Some((frame, origin)) = self.card() else {
+            return;
+        };
+        let Some(hit) = frame.hits.iter().find(|hit| hit.id == id) else {
+            return;
+        };
+        let area = self.outputs[self.host].area;
+        let p = area.loc.to_f64() + origin.to_f64() + middle(hit.rect);
+        self.point(p);
+        self.button(ButtonState::Pressed);
+        self.button(ButtonState::Released);
+    }
+}
+
+/// What a sample selected, for the checks: the snapped selection (global) and the annotations'
+/// bounds (global), which the checks keep away from.
+struct ShotModel {
+    selection: Option<Rectangle<f64, Logical>>,
+    annotations: Vec<Rectangle<f64, Logical>>,
+    /// The centre points of the strokes and their colours.
+    strokes: Vec<(Point<f64, Logical>, Rgba)>,
+    highlight: Option<Rectangle<i32, Logical>>,
+}
+
+/// Brings the editor into `shot`'s state through the manager; returns what the checks need.
+fn drive_shot(driver: &mut ShotDriver<'_>, shot: Shot, grid: &[GridOutput]) -> ShotModel {
+    let host = driver.outputs[0].area;
+    let at = |(x, y): (f64, f64)| {
+        let size = host.size.to_f64();
+        Point::from(((size.w * x).floor() + 0.5, (size.h * y).floor() + 0.5))
+    };
+    let snapped = |a: Point<f64, Logical>, b: Point<f64, Logical>| {
+        ui_screenshot::select::snap(ui_screenshot::select::span(a, b), grid, 16384)
+    };
+    let mut model = ShotModel {
+        selection: None,
+        annotations: Vec::new(),
+        strokes: Vec::new(),
+        highlight: None,
+    };
+    match shot {
+        Shot::Idle => driver.point(at((0.5, 0.5))),
+        Shot::Selected => {
+            let (a, b) = (at((0.15, 0.15)), at((0.45, 0.45)));
+            driver.drag(a, b);
+            model.selection = snapped(a, b);
+        }
+        Shot::Bottom => {
+            let (a, b) = (
+                at((0.3, 0.7)),
+                Point::from((at((0.6, 0.0)).x, f64::from(host.size.h) - 0.5)),
+            );
+            driver.drag(a, b);
+            model.selection = snapped(a, b);
+        }
+        Shot::Full => {
+            driver.point(at((0.5, 0.5)));
+            driver.key(Keysym::f, None);
+            model.selection = Some(host.to_f64());
+        }
+        Shot::Annotated => {
+            let (a, b) = (at((0.1, 0.1)), at((0.7, 0.7)));
+            driver.drag(a, b);
+            model.selection = snapped(a, b);
+            let config = ScreenshotConfig::default();
+            for (index, (tool, from, to)) in SHOT_SHAPES.into_iter().enumerate() {
+                driver.click_widget(ui_screenshot::toolbar::color_id(index));
+                driver.key(tool, None);
+                let (from, to) = (at(from), at(to));
+                driver.drag(from, to);
+                let colour = config.colors[index];
+                let bounds = ui_screenshot::select::span(from, to);
+                let grown = Rectangle::new(
+                    (bounds.loc.x - 20.0, bounds.loc.y - 20.0).into(),
+                    (bounds.size.w + 40.0, bounds.size.h + 40.0).into(),
+                );
+                model.annotations.push(grown);
+                // A stroke's middle; a rectangle's and an ellipse's top edge in the middle.
+                let centre = Point::from(((from.x + to.x) / 2.0, from.y));
+                model.strokes.push((centre, colour));
+            }
+            driver.click_widget(ui_screenshot::toolbar::color_id(6));
+            driver.key(Keysym::_5, None);
+            let text_at = at(SHOT_TEXT_AT);
+            driver.point(text_at);
+            driver.button(ButtonState::Pressed);
+            driver.button(ButtonState::Released);
+            for c in SHOT_TEXT.chars() {
+                driver.key(Keysym::from_char(c), Some(c));
+            }
+            model.annotations.push(Rectangle::new(
+                (text_at.x - 10.0, text_at.y - 10.0).into(),
+                (600.0, 120.0).into(),
+            ));
+            // The pointer off the shapes.
+            driver.point(at((0.9, 0.9)));
+        }
+        Shot::TwoOutputs => {
+            let (a, b) = (
+                Point::from((f64::from(host.size.w) - 300.5, 300.5)),
+                Point::from((f64::from(host.size.w) + 500.5, 700.5)),
+            );
+            driver.drag(a, b);
+            model.selection = snapped(a, b);
+        }
+        Shot::WindowSnap => {
+            driver.key(Keysym::w, None);
+            let (x, y, w, h) = SNAP_WINDOW;
+            driver.point(at((x + w / 2.0, y + h / 2.0)));
+            model.highlight = Some(snap_window(host.size));
+        }
+    }
+    model
+}
+
+/// The stand-in window of the window-snap sample on a host of `size`.
+fn snap_window(size: Size<i32, Logical>) -> Rectangle<i32, Logical> {
+    let (x, y, w, h) = SNAP_WINDOW;
+    let (sw, sh) = (f64::from(size.w), f64::from(size.h));
+    Rectangle::new(
+        ((sw * x) as i32, (sh * y) as i32).into(),
+        ((sw * w) as i32, (sh * h) as i32).into(),
+    )
+}
+
+/// The rectangle `r` (global logical) on `output`, in its pixels, grown by `by` pixels.
+fn shot_pixels(output: &ShotOutput, r: Rectangle<f64, Logical>, by: i32) -> Rectangle<i32, Physical> {
+    let p = ui_screenshot::canvas::physical_selection(r, output.area.loc, output.preview.scale);
+    Rectangle::new(
+        (p.loc.x - by, p.loc.y - by).into(),
+        (p.size.w + 2 * by, p.size.h + 2 * by).into(),
+    )
+}
+
+/// Checks a render of `output`: its frozen picture exactly inside the selection, dimmed outside
+/// it, on a grid kept away from what the editor draws over it (`avoid`, physical).
+fn check_shot_pixels(
+    name: &str,
+    output: &ShotOutput,
+    pixels: &[u8],
+    selection: Option<Rectangle<f64, Logical>>,
+    avoid: &[Rectangle<i32, Physical>],
+    report: &mut Report,
+) {
+    let preview = &output.preview;
+    let scale = preview.scale;
+    let hdr = preview.color.is_hdr();
+    let dim = Rgba::rgba(0, 0, 0, (ScreenshotConfig::default().dim * 255.0).round() as u8);
+    // The handles reach 5 logical pixels into the selection, the border 2 out of it.
+    let inner = (6.0 * scale).ceil() as i32 + 2;
+    let outer = (3.0 * scale).ceil() as i32 + 2;
+    let (inside, around) = match selection {
+        Some(selection) => (
+            Some(shot_pixels(output, selection, -inner)),
+            Some(shot_pixels(output, selection, outer)),
+        ),
+        None => (None, None),
+    };
+    let (mut exact, mut dimmed, mut failures) = (0usize, 0usize, Vec::new());
+    for y in (5..preview.size.h).step_by(29) {
+        for x in (5..preview.size.w).step_by(31) {
+            let p = Point::<i32, Physical>::from((x, y));
+            if avoid.iter().any(|r| r.contains(p)) {
+                continue;
+            }
+            if inside.is_some_and(|r| r.contains(p)) {
+                exact += 1;
+                if !exact_view(preview, pixels, &output.data, x, y) {
+                    failures.push(format!(
+                        "pixel ({x}, {y}) is {:?}, the frozen picture's {:?}",
+                        preview.pixel(pixels, x, y),
+                        view_pixel(&output.data, preview.size, hdr, x, y)
+                    ));
+                }
+            } else if !around.is_some_and(|r| r.contains(p)) {
+                dimmed += 1;
+                let want = over(preview, view_pixel(&output.data, preview.size, hdr, x, y), &[dim]);
+                if let Err(err) = near(preview, pixels, x, y, want, preview.tolerance()) {
+                    failures.push(err);
+                }
+            }
+        }
+    }
+    for failure in failures.iter().take(8) {
+        println!("      {failure}");
+    }
+    // Where the selection is on this output at all, some of it is checked.
+    let shown = inside.and_then(|r| r.intersection(Rectangle::from_size(preview.size)));
+    let enough = exact + dimmed >= 200 && (shown.map_or(true, |r| r.is_empty()) || exact > 0);
+    report.check(
+        &format!("{name}: pixels"),
+        failures.is_empty() && enough,
+        format!(
+            "{exact} are the frozen picture, {dimmed} dimmed, {} wrong",
+            failures.len()
+        ),
+    );
+}
+
+/// Renders the screenshot editor's `shot` for `output` (the host) and the 1.0 output right of
+/// it, checks them and writes their PNGs.
+#[allow(clippy::too_many_arguments)]
+fn preview_screenshot(
+    renderer: &mut VulkanRenderer,
+    deco: &mut Decorations,
+    theme: &Theme,
+    shot: Shot,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    let name = output.name(shot.name());
+    let host = output.logical();
+    let other_preview = PreviewOutput {
+        size: SHOT_OTHER.into(),
+        scale: 1.0,
+        color: output.color,
+    };
+    renderer.set_output_color(OutputColorState::SDR);
+    let mut outputs = Vec::new();
+    for (index, preview) in [output, &other_preview].into_iter().enumerate() {
+        let location: Point<i32, Logical> = if index == 0 { (0, 0).into() } else { (host.w, 0).into() };
+        let (view, data) = stand_in_view(renderer, preview.size, &output.color)?;
+        outputs.push(ShotOutput {
+            output: preview.output(&format!("PREVIEW-{}", index + 1), location),
+            area: Rectangle::new(location, preview.logical()),
+            preview: PreviewOutput {
+                size: preview.size,
+                scale: preview.scale,
+                color: preview.color,
+            },
+            view,
+            data,
+        });
+    }
+    let grid: Vec<GridOutput> = outputs
+        .iter()
+        .map(|output| GridOutput {
+            area: output.area,
+            scale: output.preview.scale,
+        })
+        .collect();
+    let prepared = ui_screenshot::Prepared {
+        outputs: outputs
+            .iter()
+            .filter_map(|output| ui_screenshot::OutputInfo::of(&output.output, output.area))
+            .collect(),
+        views: outputs
+            .iter()
+            .map(|output| FrozenView {
+                name: output.output.name(),
+                area: output.area,
+                texture: output.view.clone(),
+                description: output.color_description(),
+                id: smithay::backend::renderer::element::Id::new(),
+            })
+            .collect(),
+        windows: vec![FrozenWindow {
+            identifier: None,
+            frame: snap_window(host),
+            client: snap_window(host),
+        }],
+        focused_output: None,
+        focused_window: None,
+        max_side: 16384,
+        clipboard: false,
+    };
+    let config = ui_screenshot::UiConfig::new(&ScreenshotConfig::default(), &deco.config().font);
+    let dialog =
+        ui_screenshot::ScreenshotUi::with_views(ScreenshotId(1), InteractiveStart::Region, None, config, prepared);
+    let mut ui = Ui::default();
+    ui.enqueue(Modal::new(dialog), ModalOwner::Screenshot(ScreenshotId(1)), None);
+    let entry = ui.next_entry().expect("the editor was queued");
+    ui.begin(None);
+    ui.show(entry, &outputs[0].output, theme.clone(), Duration::ZERO);
+    let mut driver = ShotDriver {
+        ui,
+        outputs: &outputs,
+        host: 0,
+        now: Duration::ZERO,
+    };
+    driver.apply();
+    let model = drive_shot(&mut driver, shot, &grid);
+    let expected_host = match shot {
+        Shot::TwoOutputs => "PREVIEW-2",
+        _ => "PREVIEW-1",
+    };
+    let host_name = driver.ui.host().map(|host| host.name());
+    report.check(
+        &format!("{name}: the toolbar's output"),
+        host_name.as_deref() == Some(expected_host),
+        format!("{host_name:?}"),
+    );
+    let card = driver.card().filter(|(frame, _)| !frame.size.is_empty());
+    let card_host = driver.host;
+
+    let mut renders = Vec::new();
+    for (index, shot_output) in outputs.iter().enumerate() {
+        let preview = &shot_output.preview;
+        let scale = Scale::from(preview.scale);
+        renderer.set_output_color(preview.color);
+        let mut target = renderer.create_buffer(preview.fourcc(), (preview.size.w, preview.size.h).into())?;
+        let mut tracker = OutputDamageTracker::new(preview.size, scale, Transform::Normal);
+        let elements = driver
+            .ui
+            .output_elements(&shot_output.output, renderer, deco, None, scale, &preview.color);
+        render(renderer, &mut tracker, &mut target, 0, &elements)?;
+        let pixels = read(renderer, &target, preview.fourcc())?;
+        let render_name = if index == 0 {
+            name.clone()
+        } else {
+            format!("{name} other output")
+        };
+        // What the editor draws over the picture, which the grid keeps away from: the card, the
+        // size label, the annotations, the highlight.
+        let mut avoid = Vec::new();
+        if let (Some((frame, origin)), true) = (&card, card_host == index) {
+            let r = physical_rect(*origin, frame.bounds(), scale);
+            avoid.push(Rectangle::new(
+                (r.loc.x - 4, r.loc.y - 4).into(),
+                (r.size.w + 8, r.size.h + 8).into(),
+            ));
+        }
+        if let Some(selection) = model.selection {
+            // The label above the selection's corner, or inside it at the top.
+            let corner = shot_pixels(shot_output, selection, 0).loc;
+            let (w, h) = ((260.0 * preview.scale) as i32, (60.0 * preview.scale) as i32);
+            avoid.push(Rectangle::new((corner.x - 8, corner.y - h).into(), (w, 2 * h).into()));
+        }
+        for bounds in &model.annotations {
+            avoid.push(shot_pixels(shot_output, *bounds, 4));
+        }
+        if let Some(window) = model.highlight {
+            let r = shot_pixels(shot_output, window.to_f64(), 6);
+            let inner = shot_pixels(shot_output, window.to_f64(), -6);
+            // Only the frame the lines are on.
+            for side in [
+                Rectangle::new(r.loc, (r.size.w, inner.loc.y - r.loc.y).into()),
+                Rectangle::new(
+                    (r.loc.x, inner.loc.y + inner.size.h).into(),
+                    (r.size.w, r.loc.y + r.size.h - inner.loc.y - inner.size.h).into(),
+                ),
+                Rectangle::new(r.loc, (inner.loc.x - r.loc.x, r.size.h).into()),
+                Rectangle::new(
+                    (inner.loc.x + inner.size.w, r.loc.y).into(),
+                    (r.loc.x + r.size.w - inner.loc.x - inner.size.w, r.size.h).into(),
+                ),
+            ] {
+                avoid.push(side);
+            }
+        }
+        check_shot_pixels(&render_name, shot_output, &pixels, model.selection, &avoid, report);
+        if index == 0 || shot == Shot::TwoOutputs {
+            let path = dir.join(format!(
+                "{}.png",
+                if index == 0 {
+                    name.clone()
+                } else {
+                    output.name(&format!("{}-other", shot.name()))
+                }
+            ));
+            write_png(&path, preview, &pixels)?;
+            println!("wrote {}", path.display());
+        }
+        renders.push((target, tracker, pixels));
+    }
+    let (host_output, host_preview) = (&outputs[0], &outputs[0].preview);
+    let host_pixels = &renders[0].2;
+    let scale = host_preview.scale;
+
+    // The toolbar, where it is, per the kit's model: its card is opaque, so what is under it
+    // does not show.
+    if let (Some((frame, origin)), 0) = (&card, card_host) {
+        let mut failures = Vec::new();
+        let mut checked = 0;
+        let no_pictures = Pictures(HashMap::new());
+        let bounds = frame.bounds();
+        for y in bounds.loc.y + 3..bounds.loc.y + bounds.size.h - 3 {
+            for x in bounds.loc.x + 3..bounds.loc.x + bounds.size.w - 3 {
+                let p = origin.to_f64() + Point::from((f64::from(x) + 0.5, f64::from(y) + 0.5));
+                let mut layers = Vec::new();
+                if model_opaque(frame, *origin, p, &no_pictures, &mut layers).is_none() {
+                    continue;
+                }
+                checked += 1;
+                if let Err(err) = matches(host_preview, host_pixels, p, &layers) {
+                    failures.push(err);
+                }
+            }
+        }
+        for failure in failures.iter().take(8) {
+            println!("      {failure}");
+        }
+        report.check(
+            &format!("{name}: the toolbar"),
+            failures.is_empty() && checked >= 50,
+            format!("{checked} match the model, {} do not", failures.len()),
+        );
+    } else if shot != Shot::Idle && shot != Shot::WindowSnap && shot != Shot::TwoOutputs {
+        report.check(&format!("{name}: the toolbar"), false, "no toolbar on the host");
+    }
+
+    // The border's two lines and the handles' centres (the selection tool).
+    if let (Some(selection), false) = (model.selection, shot == Shot::Annotated) {
+        let sel = ui_screenshot::canvas::physical_selection(selection, host_output.area.loc, scale);
+        let t = (scale.round() as i32).max(1);
+        let y = sel.loc.y + sel.size.h / 4;
+        let hdr = host_preview.color.is_hdr();
+        let dim = Rgba::rgba(0, 0, 0, (ScreenshotConfig::default().dim * 255.0).round() as u8);
+        let mut failures = Vec::new();
+        if sel.loc.x - 2 * t >= 0 {
+            // The outer line's sides reach under the inner line.
+            let (inner, outer) = (ui_screenshot::canvas::BORDER_INNER, ui_screenshot::canvas::BORDER_OUTER);
+            for (x, colours) in [(sel.loc.x - 1, vec![outer, inner]), (sel.loc.x - t - 1, vec![outer])] {
+                let below = over(
+                    host_preview,
+                    view_pixel(&host_output.data, host_preview.size, hdr, x, y),
+                    &[dim],
+                );
+                let want = over(host_preview, below, &colours);
+                if let Err(err) = near(host_preview, host_pixels, x, y, want, host_preview.tolerance()) {
+                    failures.push(err);
+                }
+            }
+        }
+        // The top-left handle, white through and through at its centre.
+        let corner = Point::<f64, Logical>::from((selection.loc.x.round(), selection.loc.y.round()));
+        let (hx, hy) = pixel_at(host_preview, corner);
+        if hx > 0 && hy > 0 {
+            let want = over(host_preview, [0.0; 4], &[ui_screenshot::canvas::HANDLE_FILL]);
+            if let Err(err) = near(host_preview, host_pixels, hx, hy, want, host_preview.tolerance()) {
+                failures.push(format!("the handle: {err}"));
+            }
+        }
+        for failure in &failures {
+            println!("      {failure}");
+        }
+        report.check(
+            &format!("{name}: the border and the handles"),
+            failures.is_empty(),
+            format!("{} wrong", failures.len()),
+        );
+    }
+
+    // The strokes' middles in their colours.
+    if !model.strokes.is_empty() {
+        let mut failures = Vec::new();
+        for (p, colour) in &model.strokes {
+            let (x, y) = pixel_at(host_preview, *p);
+            let want = over(host_preview, [0.0; 4], &[*colour]);
+            let tolerance = if host_preview.color.is_hdr() {
+                host_preview.tolerance()
+            } else {
+                2.0 / 255.0 + 1e-4
+            };
+            if let Err(err) = near(host_preview, host_pixels, x, y, want, tolerance) {
+                failures.push(err);
+            }
+        }
+        for failure in &failures {
+            println!("      {failure}");
+        }
+        report.check(
+            &format!("{name}: the strokes"),
+            failures.is_empty(),
+            format!("{} of {} wrong", failures.len(), model.strokes.len()),
+        );
+    }
+
+    // The window-snap highlight's top line, in the accent colour.
+    if let Some(window) = model.highlight {
+        let p = Point::from((
+            f64::from(window.loc.x) + f64::from(window.size.w) / 3.0,
+            f64::from(window.loc.y) + 1.0,
+        ));
+        let (x, y) = pixel_at(host_preview, p);
+        let want = over(host_preview, [0.0; 4], &[theme.accent]);
+        let result = near(host_preview, host_pixels, x, y, want, host_preview.tolerance());
+        report.check(
+            &format!("{name}: the window-snap highlight"),
+            result.is_ok(),
+            result.err().unwrap_or_else(|| "in the accent colour".into()),
+        );
+    }
+
+    // Drawn again, nothing changed: nothing is damaged, on either output.
+    let mut idle = Vec::new();
+    for (shot_output, (target, tracker, _)) in outputs.iter().zip(&mut renders) {
+        let preview = &shot_output.preview;
+        renderer.set_output_color(preview.color);
+        let elements = driver.ui.output_elements(
+            &shot_output.output,
+            renderer,
+            deco,
+            None,
+            Scale::from(preview.scale),
+            &preview.color,
+        );
+        idle.push(render(renderer, tracker, target, 1, &elements)?);
+    }
+    report.check(
+        &format!("{name}: idle second render"),
+        idle.iter().all(Option::is_none),
+        format!("damage {idle:?}"),
+    );
+
+    // Edits damage what they change: a pen segment its bounds; a moved selection its border,
+    // its dim, its label and the toolbar, not the picture inside it.
+    let (edit, untouched): (_, Option<(&str, Damage)>) = match shot {
+        Shot::Annotated => {
+            let at = |fx: f64, fy: f64| {
+                let size = host_output.area.size.to_f64();
+                Point::<f64, Logical>::from(((size.w * fx).floor() + 0.5, (size.h * fy).floor() + 0.5))
+            };
+            // The text box committed and the pen chosen, drawn first.
+            driver.key(Keysym::Escape, None);
+            driver.key(Keysym::_2, None);
+            renderer.set_output_color(host_preview.color);
+            let elements = driver.ui.output_elements(
+                &host_output.output,
+                renderer,
+                deco,
+                None,
+                Scale::from(scale),
+                &host_preview.color,
+            );
+            let (target, tracker, _) = &mut renders[0];
+            render(renderer, tracker, target, 1, &elements)?;
+            let (from, to) = (at(0.55, 0.6), at(0.6, 0.62));
+            driver.point(from);
+            driver.button(ButtonState::Pressed);
+            driver.point(to);
+            let segment = ui_screenshot::select::span(from, to);
+            let grown = Rectangle::new(
+                (segment.loc.x - 16.0, segment.loc.y - 16.0).into(),
+                (segment.size.w + 32.0, segment.size.h + 32.0).into(),
+            );
+            (Some(("a pen segment", shot_pixels(host_output, grown, 64))), None)
+        }
+        Shot::Selected => {
+            let selection = model.selection.expect("a selection");
+            let middle = Point::from((
+                selection.loc.x + selection.size.w / 2.0,
+                selection.loc.y + selection.size.h / 2.0,
+            ));
+            driver.point(middle);
+            driver.button(ButtonState::Pressed);
+            let moved = Point::from((middle.x + 12.0, middle.y + 8.0));
+            driver.point(moved);
+            driver.button(ButtonState::Released);
+            let moved_by = Rectangle::new((selection.loc.x + 12.0, selection.loc.y + 8.0).into(), selection.size);
+            let lines = [selection, moved_by]
+                .into_iter()
+                .flat_map(|r| {
+                    let r = shot_pixels(host_output, r, 2);
+                    [
+                        Rectangle::new(r.loc, (r.size.w, 2).into()),
+                        Rectangle::new(r.loc, (2, r.size.h).into()),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            (None, Some(("the moved selection", lines)))
+        }
+        _ => (None, None),
+    };
+    if edit.is_some() || untouched.is_some() {
+        renderer.set_output_color(host_preview.color);
+        let elements = driver.ui.output_elements(
+            &host_output.output,
+            renderer,
+            deco,
+            None,
+            Scale::from(scale),
+            &host_preview.color,
+        );
+        let (target, tracker, _) = &mut renders[0];
+        let damage = render(renderer, tracker, target, 1, &elements)?.unwrap_or_default();
+        if let Some((what, within)) = edit {
+            let outside: Vec<_> = damage.iter().filter(|d| !within.contains_rect(**d)).collect();
+            report.check(
+                &format!("{name}: {what} damages its bounds"),
+                !damage.is_empty() && outside.is_empty(),
+                format!("{} damage rectangles, outside {within:?}: {outside:?}", damage.len()),
+            );
+        }
+        if let Some((what, lines)) = untouched {
+            let area = |r: Option<Rectangle<i32, Physical>>| r.map_or(0, |r| i64::from(r.size.w) * i64::from(r.size.h));
+            let whole = Rectangle::from_size(host_preview.size);
+            let uncovered: Vec<_> = lines
+                .iter()
+                .filter_map(|line| line.intersection(whole))
+                .filter(|line| damage.iter().map(|d| area(line.intersection(*d))).sum::<i64>() < area(Some(*line)))
+                .collect();
+            report.check(
+                &format!("{name}: {what} draws its old and new border again"),
+                uncovered.is_empty(),
+                format!("{} damage rectangles; not damaged: {uncovered:?}", damage.len()),
+            );
+        }
+    }
+    renderer.set_output_color(OutputColorState::SDR);
+    Ok(())
+}
+
+impl ShotOutput {
+    /// The description the stand-in picture was drawn in: the output's own, a passthrough.
+    fn color_description(&self) -> ImageDescription {
+        self.preview.color.description
+    }
+}
+
+/// [`model`] for a card that is opaque: `None` also where the first colour under `point` is not
+/// opaque (the card's edge, whose outline blends with what is under the card).
+fn model_opaque(
+    frame: &Frame,
+    origin: Point<i32, Logical>,
+    point: Point<f64, Logical>,
+    pictures: &Pictures,
+    layers: &mut Vec<Rgba>,
+) -> Option<()> {
+    model(frame, origin, point, pictures, layers)?;
+    (layers.first()?.a == 255).then_some(())
+}
+
 // ---- the model ----------------------------------------------------------------------------
 
 /// How far from an edge a point must be for the model to know its colour (logical pixels):
@@ -2115,7 +3023,11 @@ mod tests {
         let written = fs::read_dir(&dir).map(|entries| entries.count()).unwrap_or(0);
         let _ = fs::remove_dir_all(&dir);
         result.expect("the preview passes");
-        // Every dialog, the indicator and the colour picker, at every scale, SDR and HDR.
-        assert_eq!(written, (Sample::ALL.len() + 2) * OUTPUTS.len() * 2);
+        // Every dialog, the indicator, the colour picker and the screenshot editor's samples (the
+        // two-output one for both outputs), at every scale, SDR and HDR.
+        assert_eq!(
+            written,
+            (Sample::ALL.len() + 2 + Shot::ALL.len() + 1) * OUTPUTS.len() * 2
+        );
     }
 }
