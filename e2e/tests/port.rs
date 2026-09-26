@@ -163,11 +163,7 @@ scenario! {
         s.require_ipc()?;
         let _under = s.solid_window("under", [0, 0, 255]);
         let window = s.wait_window(|w| w.app_id == "under" && w.visible && w.focused);
-        let bar = s.ipc().wait_for_layer(|layer| layer.namespace == "quickshell-bar", PATIENCE);
-        let clock = (
-            f64::from(bar.geometry.x + bar.geometry.width / 2),
-            f64::from(bar.geometry.y + bar.geometry.height / 2),
-        );
+        let clock = quickshell::centre(quickshell::bar_button(&s, "HEADLESS-1", "clock"));
         s.wait_idle();
 
         // Esc closes it: the calendar has the keyboard.
@@ -197,6 +193,46 @@ scenario! {
         let grabs = s.log().lines().filter(|line| line.contains("popup grab started")).count();
         assert_eq!(grabs, 3, "every calendar grabbed");
         assert_shell_alive(&s);
+        Ok(())
+    }
+}
+
+scenario! {
+    /// The port runs offline and away from the user's files (as HL-8 checks Skarn's clients):
+    /// `qs` has the harness's test seams, and the wallpaper picker lists the session's folder,
+    /// not the user's pictures.
+    fn qs_the_shell_runs_offline_and_in_the_session() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().quickshell().start()?;
+        let seams = s.qs_env();
+        let pid = s.qs_pid().expect("qs runs");
+        let env = session::environ(pid).expect("qs's environment");
+        let get = |name: &str| env.get(std::ffi::OsStr::new(name)).map(|value| value.to_string_lossy().into_owned());
+        for (name, value) in &seams {
+            assert_eq!(env.get(name), Some(value), "{name:?} is not qs's");
+        }
+        assert_eq!(get(quickshell::OFFLINE).as_deref(), Some("1"));
+        let weather = get(quickshell::WEATHER_URL).expect("no weather seam");
+        assert!(weather.starts_with("file:///"), "the forecast comes from {weather}");
+        assert!(get(quickshell::GPU_STATS).is_some_and(|command| !command.contains("nvidia-smi")));
+        let session_dir = s.dirs().path();
+        for name in [quickshell::WALLPAPER_DIR, quickshell::OPEN_URL, quickshell::POWER_DRYRUN] {
+            let path = get(name).unwrap_or_else(|| panic!("no {name}"));
+            assert!(std::path::Path::new(&path).starts_with(session_dir), "{name}={path} is not the session's");
+        }
+
+        // What the wallpaper picker lists comes from the session's folder.
+        let folder = std::path::PathBuf::from(get(quickshell::WALLPAPER_DIR).unwrap());
+        let png = folder.join("only.png");
+        Image::from_rgb8(8, 8, &[0; 8 * 8 * 3]).save(&png).unwrap();
+        s.stop_qs();
+        s.start_qs();
+        let state = wait_until("the wallpaper listing", PATIENCE, || {
+            let state = s.qs_state();
+            state["wallpapers"].as_array().is_some_and(|list| !list.is_empty()).then_some(state)
+        });
+        assert_eq!(state["wallpaperFolder"], json!(folder), "{state}");
+        assert_eq!(state["wallpapers"], json!([png]), "{state}");
         Ok(())
     }
 }
@@ -708,9 +744,10 @@ scenario! {
         let _window = s.solid_window_with("elsewhere", [255, 0, 0], &["--size", "400x300"]);
         let window = s.wait_window(|w| w.app_id == "elsewhere" && w.visible);
         let bar = bar_on(&s, "HEADLESS-1");
-        let clock = (1280.0, f64::from(bar.geometry.y + BAR / 2));
+        let button = quickshell::bar_button(&s, "HEADLESS-1", "clock");
+        let clock = quickshell::centre(button);
         // A patch just above the bar, centred on the clock, inside the calendar when it is open.
-        let above = LogicalRect::new(1280 - 40, bar.geometry.y - 40, 80, 25);
+        let above = LogicalRect::new(button.x + button.width / 2 - 40, bar.geometry.y - 40, 80, 25);
         let shows = |dark_patch: bool| {
             wait_until(if dark_patch { "the calendar above the clock" } else { "no calendar" }, PATIENCE, || {
                 s.park_pointer();
@@ -792,16 +829,6 @@ scenario! {
     }
 }
 
-/// Restarts the port's `qs` with extra environment variables (the port's test knobs); the
-/// returned client is it (killed when dropped), and `Session::qs_log` no longer covers it.
-fn restart_qs_with(s: &Session, env: &[(&str, &str)]) -> Client {
-    s.stop_qs();
-    let qs = s.spawn_with(&["qs", "-c", "skarn"], env);
-    let session_env: dirs::Env = s.env().into_iter().collect();
-    quickshell::wait_ready(&session_env).unwrap_or_else(|err| panic!("qs did not start: {err}\n{}", qs.log()));
-    qs
-}
-
 /// The outputs' power states as the IPC reports them (`"on"`, `"off"`).
 fn powers(s: &Session) -> Vec<String> {
     let reply = s
@@ -827,7 +854,11 @@ scenario! {
         s.require_ipc()?;
         let _red = s.solid_window("secret", [255, 0, 0]);
         s.wait_window(|w| w.app_id == "secret" && w.visible);
-        let qs = restart_qs_with(&s, &[("QS_SKARN_LOCK_AFTER", "2"), ("QS_SKARN_DPMS_AFTER", "4")]);
+        // Restarted with the shortened timeouts, after the window came.
+        s.stop_qs();
+        s.set_qs_env("QS_SKARN_LOCK_AFTER", "2");
+        s.set_qs_env("QS_SKARN_DPMS_AFTER", "4");
+        s.start_qs();
         let idle_since = std::time::Instant::now();
         s.park_pointer();
 
@@ -867,7 +898,7 @@ scenario! {
                 break;
             }
         }
-        assert_eq!(skarn_locked(&s), Some(false), "the test password did not unlock\n{}", qs.log());
+        assert_eq!(skarn_locked(&s), Some(false), "the test password did not unlock\n{}", s.qs_log());
         Ok(())
     }
 }
@@ -996,9 +1027,10 @@ scenario! {
             .collect();
         assert_eq!(names, ["1", "2"], "{state}");
 
-        // The pills start after the launcher button (4 px margin, 32 px, 8 px spacing).
-        let bar = bar_on(&s, "HEADLESS-1");
-        s.ctl().pointer_move(48.0, f64::from(bar.geometry.y + BAR / 2));
+        // The pills start after the launcher button (and 8 px of spacing).
+        let launcher = quickshell::bar_button(&s, "HEADLESS-1", "launcher");
+        let (_, middle) = quickshell::centre(launcher);
+        s.ctl().pointer_move(f64::from(launcher.x + launcher.width + 12), middle);
         s.wait_idle();
         s.ctl().axis(-15.0, 0.0, Some(-120));
         wait_until("pill 1 active after the wheel", PATIENCE, || (active(&s).as_deref() == Some("1")).then_some(()));
@@ -1109,19 +1141,6 @@ scenario! {
  * The control centre and its power menu (S1.QS.7): QS-16, QS-17
  */
 
-/// Restarts `qs` with test seams in its environment (04 §2.21: `QS_SKARN_WEATHER_URL`,
-/// `QS_SKARN_GPU_STATS`, `QS_SKARN_POWER_DRYRUN`), after `edit` has changed the installed
-/// port. The returned client is the new `qs` (its log is [`Client::log`], not
-/// [`Session::qs_log`]); dropping it stops `qs`.
-fn restart_qs(s: &Session, env: &[(&str, &str)], edit: impl FnOnce(&std::path::Path)) -> Client {
-    s.stop_qs();
-    edit(s.qs_config().expect("the session runs qs"));
-    let qs = s.spawn_with(&["qs", "-c", "skarn"], env);
-    let env: skarn_e2e::dirs::Env = s.env().into_iter().collect();
-    quickshell::wait_ready(&env).unwrap_or_else(|err| panic!("qs did not start again: {err}\n{}", qs.log()));
-    qs
-}
-
 /// The port's `controlCentre` debug field.
 fn control_centre(s: &Session) -> Value {
     s.qs_state()["controlCentre"].clone()
@@ -1136,7 +1155,7 @@ fn point(value: &Value) -> Option<(f64, f64)> {
 /// its popup is, so the pointer goes to a spot the popup covers (just above the bar's right
 /// end) and the port reports where that is in the popup. Returns what to add to a point of the
 /// popup (`controlCentre.geometry`) to get a global one.
-fn open_control_centre(s: &Session, qs: &Client) -> (f64, f64) {
+fn open_control_centre(s: &Session) -> (f64, f64) {
     // Qt makes a grabbing popup only for a window that had input (as a user's shell has had), so
     // a click on an empty stretch of the bar comes first.
     let bar = s
@@ -1165,7 +1184,7 @@ fn open_control_centre(s: &Session, qs: &Client) -> (f64, f64) {
         offset.1 + size.1 <= f64::from(bar.geometry.y) + 0.5,
         "the control centre ({offset:?}, {size:?}) is not above the bar {:?}\n{}",
         bar.geometry,
-        qs.log()
+        s.qs_log()
     );
     offset
 }
@@ -1203,37 +1222,30 @@ fn today() -> (String, String, String) {
 
 scenario! {
     /// QS-16: the control centre opens above the bar with the IPC; the weather card shows the
-    /// fixture's forecast for the place in settings.json, over the fixture condition's
-    /// background; the clock card shows today; the player shows two tabs with the playing player
-    /// first and selected, and its play/pause button reaches that player; the GPU dials read the
-    /// test command's numbers.
+    /// fixture's forecast (the session's weather seam) for the place in settings.json, over the
+    /// fixture condition's background; the clock card shows today; the player shows two tabs
+    /// with the playing player first and selected, and its play/pause button reaches that
+    /// player; the GPU dials read the GPU seam's numbers.
     fn qs_16_control_centre() -> Result<(), Skip> {
         gate()?;
         let s = SessionBuilder::new().quickshell().start()?;
         s.require_ipc()?;
         let first = services::FakeService::mpris(s.bus_address(), "first", "Paused Song", false);
         let second = services::FakeService::mpris(s.bus_address(), "second", "Playing Song", true);
-        let fixture = format!("file://{}/fixtures/open-meteo.json", env!("CARGO_MANIFEST_DIR"));
-        let qs = restart_qs(
-            &s,
-            &[
-                ("QS_SKARN_WEATHER_URL", &fixture),
-                ("QS_SKARN_GPU_STATS", "printf '42,1024,32768\\n'; exec sleep 60"),
-            ],
-            |port| {
-                let path = port.join("settings.json");
-                let mut settings: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-                settings["weather"] = json!({
-                    "place": "Fixture Town",
-                    "latitude": 59.33,
-                    "longitude": 18.07,
-                    "units": "celsius"
-                });
-                std::fs::write(&path, settings.to_string()).unwrap();
-            },
-        );
+        // The place is set before qs starts again, as a user's settings.json is.
+        s.stop_qs();
+        let path = s.qs_config().expect("the session runs qs").join("settings.json");
+        let mut settings: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        settings["weather"] = json!({
+            "place": "Fixture Town",
+            "latitude": 59.33,
+            "longitude": 18.07,
+            "units": "celsius"
+        });
+        std::fs::write(&path, settings.to_string()).unwrap();
+        s.start_qs();
 
-        let offset = open_control_centre(&s, &qs);
+        let offset = open_control_centre(&s);
         let cc = control_centre(&s);
         assert_eq!(cc["open"], true, "{cc}");
 
@@ -1279,19 +1291,20 @@ scenario! {
             first.calls()
         );
 
-        // The system monitor: the test command's GPU line (1024 of 32768 MiB is 3 %).
+        // The system monitor: the GPU seam's line (1024 of 32768 MiB is 3 %).
+        let (gpu, used, total) = quickshell::GPU_LINE;
         let stats = wait_until("the GPU dials", PATIENCE, || {
             let stats = control_centre(&s)["stats"].clone();
-            (stats["gpu"] == 42).then_some(stats)
+            (stats["gpu"] == gpu).then_some(stats)
         });
-        assert_eq!(stats["vram"], 3, "{stats}");
+        assert_eq!(stats["vram"], (used * 100 + total / 2) / total, "{stats}");
         assert!(stats["cpu"].is_number() || stats["cpu"].is_null(), "{stats}");
         assert!(stats["ram"].as_f64().is_some_and(|ram| ram > 0.0 && ram <= 100.0), "{stats}");
 
         s.qs_call("controlcentre", "close", &[]);
         wait_popup(&s, "");
         assert_eq!(control_centre(&s)["open"], false);
-        let log = qs.log();
+        let log = s.qs_log();
         let problems = quickshell::log_problems(&log);
         assert!(problems.is_empty(), "{problems:#?}");
         Ok(())
@@ -1300,8 +1313,8 @@ scenario! {
 
 /// Opens the power menu from the control centre's power button; waits until it has the keyboard
 /// with Lock chosen.
-fn open_power_menu(s: &Session, qs: &Client) -> Layer {
-    let offset = open_control_centre(s, qs);
+fn open_power_menu(s: &Session) -> Layer {
+    let offset = open_control_centre(s);
     click_in_control_centre(s, offset, "power");
     let layer = s
         .ipc()
@@ -1339,17 +1352,16 @@ fn dry_run(path: &std::path::Path) -> String {
 
 scenario! {
     /// QS-17: the power button opens a layer covering the focused output, which Esc closes;
-    /// with `QS_SKARN_POWER_DRYRUN`, Suspend writes `suspend` at once, Reboot writes `reboot`
+    /// with `QS_SKARN_POWER_DRYRUN` (every session's), Suspend writes `suspend` at once, Reboot writes `reboot`
     /// only at the second press, and Log out pressed twice ends Skarn cleanly.
     fn qs_17_power_menu() -> Result<(), Skip> {
         gate()?;
         let s = SessionBuilder::new().quickshell().start()?;
         s.require_ipc()?;
-        let file = s.dirs().path().join("power-dryrun");
-        let qs = restart_qs(&s, &[("QS_SKARN_POWER_DRYRUN", file.to_str().unwrap())], |_| {});
+        let file = std::path::PathBuf::from(&s.qs_env()[std::ffi::OsStr::new(quickshell::POWER_DRYRUN)]);
 
         // It covers the focused output and Esc closes it.
-        let layer = open_power_menu(&s, &qs);
+        let layer = open_power_menu(&s);
         let output = s
             .ipc()
             .outputs()
@@ -1364,14 +1376,14 @@ scenario! {
         assert_eq!(control_centre(&s)["power"], false);
 
         // Suspend acts at the first press.
-        open_power_menu(&s, &qs);
+        open_power_menu(&s);
         choose(&s, "suspend");
         s.ctl().tap("Return");
         wait_until("suspend in the dry-run file", PATIENCE, || (dry_run(&file) == "suspend\n").then_some(()));
         wait_layer_gone(&s, "quickshell-power");
 
         // Reboot asks for a second press.
-        open_power_menu(&s, &qs);
+        open_power_menu(&s);
         choose(&s, "reboot");
         s.ctl().tap("Return");
         wait_until("reboot armed", PATIENCE, || (control_centre(&s)["powerArmed"] == "reboot").then_some(()));
@@ -1383,7 +1395,7 @@ scenario! {
         wait_layer_gone(&s, "quickshell-power");
 
         // Log out twice: Skarn's IPC exit, and Skarn ends with success.
-        open_power_menu(&s, &qs);
+        open_power_menu(&s);
         choose(&s, "logout");
         s.ctl().tap("Return");
         wait_until("log out armed", PATIENCE, || (control_centre(&s)["powerArmed"] == "logout").then_some(()));
@@ -1412,54 +1424,28 @@ const LAUNCHER_APPS: &[(&str, &str, &str)] = &[
 /// The pane's categories those entries give, in the launcher's fixed order.
 const LAUNCHER_CATEGORIES: &[&str] = &["Audio & Video", "Development", "Games", "Utilities", "Other"];
 
-/// `qs` started by the launcher scenario itself, for the environment the session's own `qs` does
-/// not get: only the fixture apps (`XDG_DATA_DIRS` names an empty directory, so the machine's
-/// apps stay out) and the web-search seam.
+/// The session's `qs`, seen through its launcher.
 struct LauncherShell<'a> {
     session: &'a Session,
-    qs: Option<Client>,
-    data_dirs: String,
-    open_url: String,
 }
 
 impl LauncherShell<'_> {
-    fn start(&mut self) {
-        assert!(self.qs.is_none());
-        let qs = self.session.spawn_with(
-            &["qs", "-c", "skarn"],
-            &[
-                ("XDG_DATA_DIRS", &self.data_dirs),
-                ("QS_SKARN_OPEN_URL", &self.open_url),
-            ],
-        );
-        self.qs = Some(qs);
-        let env = self.session.env().into_iter().collect();
-        quickshell::wait_ready(&env).unwrap_or_else(|err| panic!("qs did not start: {err}\n{}", self.log()));
-    }
-
-    fn restart(&mut self) {
-        if let Some(mut qs) = self.qs.take() {
-            qs.terminate();
-        }
-        self.start();
+    fn restart(&self) {
+        self.session.stop_qs();
+        self.session.start_qs();
     }
 
     fn log(&self) -> String {
-        self.qs.as_ref().map(Client::log).unwrap_or_default()
+        self.session.qs_log()
     }
 
     fn call(&self, target: &str, function: &str, args: &[&str]) -> String {
-        let env = self.session.env().into_iter().collect();
-        quickshell::call(&env, target, function, args)
-            .unwrap_or_else(|err| panic!("qs ipc call {target} {function}: {err}\n{}", self.log()))
+        self.session.qs_call(target, function, args)
     }
 
     /// The debug state's `launcher` object.
     fn state(&self) -> Value {
-        let text = self.call("debug", "state", &[]);
-        let state: Value =
-            serde_json::from_str(&text).unwrap_or_else(|err| panic!("debug.state is not JSON ({err}): {text}"));
-        state["launcher"].clone()
+        self.session.qs_state()["launcher"].clone()
     }
 
     /// Waits until the launcher's state satisfies `check`.
@@ -1529,17 +1515,15 @@ scenario! {
             );
             std::fs::write(applications.join(format!("{id}.desktop")), entry).unwrap();
         }
+        // Only the fixture apps: `XDG_DATA_DIRS` names an empty directory, so the machine's
+        // apps stay out.
         let no_data = s.dirs().path().join("no-data");
         std::fs::create_dir_all(&no_data).unwrap();
-        let open_url = s.dirs().path().join("open-url");
         s.stop_qs();
-        let mut shell = LauncherShell {
-            session: &s,
-            qs: None,
-            data_dirs: no_data.to_string_lossy().into_owned(),
-            open_url: open_url.to_string_lossy().into_owned(),
-        };
-        shell.start();
+        s.set_qs_env("XDG_DATA_DIRS", &no_data);
+        s.start_qs();
+        let shell = LauncherShell { session: &s };
+        let open_url = std::path::PathBuf::from(&s.qs_env()[std::ffi::OsStr::new(quickshell::OPEN_URL)]);
 
         // The Favourites tab when it opens; the categories.
         shell.call("launcher", "toggle", &[]);

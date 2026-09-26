@@ -494,11 +494,18 @@ scenario! {
             s.readback("HEADLESS-1", Some(LogicalRect::new(20, 20, 40, 40))).all_near(white, 2).then_some(())
         });
         let bar = port_bar(&s, "HEADLESS-1");
-        let y = f64::from(bar.geometry.y + bar.geometry.height / 2);
         let dark = |p: Rgb| p.0 < 100 && p.1 < 100 && p.2 < 100;
-        // Just above the bar: centred on the clock, and at the right end over the mixer button.
-        let over_clock = LogicalRect::new(1280 - 40, bar.geometry.y - 40, 80, 25);
-        let over_mixer = LogicalRect::new(2560 - 60, bar.geometry.y - 40, 40, 25);
+        // The buttons wherever the bar puts them (the port's debug state), and just above the
+        // bar a patch centred on each, which its popup covers: it is centred on its button and
+        // only slides along the bar to stay on the output.
+        let clock_button = quickshell::bar_button(&s, "HEADLESS-1", "clock");
+        let mixer_button = quickshell::bar_button(&s, "HEADLESS-1", "mixer");
+        let (clock, mixer) = (quickshell::centre(clock_button), quickshell::centre(mixer_button));
+        let above = |button: LogicalRect, width: i32| {
+            LogicalRect::new(button.x + button.width / 2 - width / 2, bar.geometry.y - 40, width, 25)
+        };
+        let over_clock = above(clock_button, 80);
+        let over_mixer = above(mixer_button, 40);
         let shows = |rect: LogicalRect, panel: bool| {
             wait_until("the popup's panel", PATIENCE, || {
                 s.park_pointer();
@@ -509,24 +516,24 @@ scenario! {
             })
         };
 
-        s.ctl().click(1280.0, y);
+        s.ctl().click(clock.0, clock.1);
         port_popup(&s, "calendar");
         shows(over_clock, true);
         s.ctl().tap("Escape");
         port_popup(&s, "");
         shows(over_clock, false);
 
-        s.ctl().click(1280.0, y);
+        s.ctl().click(clock.0, clock.1);
         port_popup(&s, "calendar");
         shows(over_clock, true);
         s.ctl().click(300.0, 300.0);
         port_popup(&s, "");
         shows(over_clock, false);
 
-        s.ctl().click(1280.0, y);
+        s.ctl().click(clock.0, clock.1);
         port_popup(&s, "calendar");
         shows(over_clock, true);
-        s.ctl().click(2550.0, y);
+        s.ctl().click(mixer.0, mixer.1);
         port_popup(&s, "mixer");
         shows(over_mixer, true);
         shows(over_clock, false);

@@ -105,6 +105,11 @@ Nothing a session starts can reach the session the tests run from (04 TD9):
   unless a test asks for them;
 * the port is copied into the session, with its `pam/password.conf` replaced by one that accepts
   only `skarn-e2e` (`quickshell::TEST_PASSWORD`), so the user's password is never asked for;
+* `qs` runs offline, with the port's test seams (`quickshell::seams`): `QS_SKARN_OFFLINE=1` (no
+  lookup of the weather's place, no exchange-rate download), the forecast from
+  `fixtures/open-meteo.json`, a fixed GPU line instead of `nvidia-smi`, the wallpaper picker on
+  `pictures/wallpapers` of the session, and web searches and the power menu's verbs written to
+  files of the session instead of being carried out (a scenario in `port.rs` checks them);
 * when a session ends, Skarn gets SIGTERM, then SIGKILL after 3 s, and every process it started is
   killed.
 
@@ -155,7 +160,8 @@ scenario! {
   `.hdr_output(…)` add outputs, `.scale(output, s)` changes one, `.config(toml)` merges a snippet
   into the generated config, `.bind(chord, action)` adds a bind (a snippet never brings its own
   `[binds]`), `.xwayland()`, `.portal()`, `.quickshell()` (the port under test) or
-  `.quickshell_config(dir)` (a fixture).
+  `.quickshell_config(dir)` (a fixture), `.quickshell_env(name, value)` (for `qs`, over the test
+  seams).
 * **Wait on state, never on sleeps**: IPC events (`s.ipc().wait_for`, `wait_event` after a
   `mark()`), `s.wait_window`, `s.ipc().wait_for_layer`, `s.qs_state()`, `s.wait_idle()`, a client's
   `wait_json`; `wait_until` for what can only be polled. `PATIENCE` (10 s) is the timeout.
@@ -174,7 +180,10 @@ scenario! {
   ext-workspace, session lock, idle, toplevel export, output capture). A binary of this crate is
   found by its name; each documents its options at the top of `src/bin/<name>.rs`.
 * **The port**: `s.qs_call(target, function, args)` runs `qs -c skarn ipc call`, `s.qs_state()` is
-  the port's `debug.state`, `quickshell::log_problems(&s.qs_log())` finds QML errors.
+  the port's `debug.state`, `quickshell::log_problems(&s.qs_log())` finds QML errors,
+  `quickshell::bar_button(&s, output, "mixer")` is where a bar button is (never a fixed
+  position: the bar lays its buttons out as their contents need). To run `qs` with other
+  variables, `s.stop_qs()`, `s.set_qs_env(name, value)`, `s.start_qs()`: the seams stay.
 * **Cleaning up is the harness's**: a `Client` is killed when dropped, and a session ends Skarn
   and everything Skarn started.
 
