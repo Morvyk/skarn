@@ -21,9 +21,17 @@
 //! # Ordering (02 §4.7)
 //!
 //! Requests of a connection are answered in the order they were read: synchronous ones at
-//! once, `sync` at the end of the turn (after the turn's events, IPC.5), with nothing read after
-//! it answered first; an asynchronous request (a job, [`IpcState::new_job`]) is answered when it
-//! completes, possibly after later requests.
+//! once, `sync` and `subscribe` at the end of the turn (after the turn's events), with nothing
+//! read after them answered first; an asynchronous request (a job, [`IpcState::new_job`]) is
+//! answered when it completes, possibly after later requests.
+//!
+//! # Events
+//!
+//! The end of every loop turn ([`refresh`]) publishes the turn's events first
+//! ([`super::publisher`]): the dispatcher builds what changed, the batch goes to every
+//! subscriber, the turn's `subscribe`s are answered with their snapshots, and subscribers that
+//! had fallen behind and caught up get what they missed. Replies read during the turn are
+//! queued before that, so the reply to an action always comes before the events of its effect.
 
 use std::{
     os::{fd::OwnedFd, unix::net::UnixStream},
@@ -34,7 +42,7 @@ use std::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use skarn_ipc::{
-    event::Event,
+    event::{Event, TopicSet},
     model::{Peer, Permissions, Version},
     request::{BatchParams, BatchReply, BatchResult, HelloParams, HelloReply, SyncReply},
     wire::{to_line, ClientMessage, Reply},
@@ -53,6 +61,7 @@ use super::{
     actions::{ActionContext, ActionOrigin, ActionStart, IpcError},
     admission::{self, Fast, PeerInfo, PeerKind, Refusal},
     conn::{ConnState, Connection, ReadOutcome, TokenBucket},
+    publisher::{self, Update},
     socket::{IpcSocket, SocketError},
     Admitting, ConnId, IpcState, JobId, ADMISSION_DEADLINE, MAX_ASYNC, MAX_ASYNC_ICONS, MAX_BATCH, MAX_CONNECTIONS,
     MAX_PIPELINED, READS_PER_WAKE, REPLY_HARD_LIMIT, REQUEST_BURST, REQUEST_RATE, SHUTDOWN_FLUSH, STALL_CHECK,
@@ -104,6 +113,14 @@ pub trait Dispatcher: Sized + 'static {
 
     /// The IPC clock (`time_ms` on the wire): milliseconds of Skarn's monotonic clock.
     fn time_ms(&self) -> u64;
+
+    /// The objects the event stream needs at the end of this turn
+    /// ([`crate::state::Skarn::ipc_event_update`]): everything of the topics
+    /// [`publisher::Publisher::uninstalled`] names, and what may have changed of the others.
+    /// Nothing, for a dispatcher without state.
+    fn event_update(&mut self, _now: Instant) -> Update {
+        Update::default()
+    }
 }
 
 /// The classes a peer of `kind` may use under `config`, worked out at each request so that a
@@ -248,21 +265,26 @@ fn close_socket<D: Dispatcher>(d: &mut D) {
     ipc.socket = None;
 }
 
-/// The end of a loop turn (after the turn's events): answers the `sync`s read this turn,
-/// closes what is past a deadline, and carries on with connections that have work left.
+/// The end of a loop turn: publishes the turn's events, answers the `subscribe`s and `sync`s
+/// read this turn, closes what is past a deadline, and carries on with connections that have
+/// work left.
 pub fn refresh<D: Dispatcher>(d: &mut D, now: Instant) {
+    publish(d, now);
     let ipc = d.ipc();
     if ipc.connections.is_empty() && ipc.admitting.is_empty() {
         return;
     }
+    // A subscriber that has fallen behind gets its `sync` answer after what it missed (02 §10.5).
+    let publisher = &ipc.publisher;
     let syncs: Vec<(ConnId, Option<RequestId>)> = ipc
         .connections
         .values_mut()
+        .filter(|conn| !publisher.in_pending(conn.id))
         .filter_map(|conn| conn.sync.take().map(|id| (conn.id, id)))
         .collect();
     if !syncs.is_empty() {
         let reply = SyncReply {
-            seq: d.ipc().seq,
+            seq: d.ipc().publisher.seq(),
             time_ms: d.time_ms(),
         };
         for (conn, id) in syncs {
@@ -272,6 +294,89 @@ pub fn refresh<D: Dispatcher>(d: &mut D, now: Instant) {
     }
     check_deadlines(d, now);
     service_pending(d, now);
+}
+
+/// The event stream's part of the end of a turn (02 §10.4): the dispatcher builds what changed,
+/// the batch goes out, the turn's `subscribe`s are answered, and subscribers whose output drained
+/// get what they missed. A throttled change arms a wake-up for the turn it is due in.
+pub fn publish<D: Dispatcher>(d: &mut D, now: Instant) {
+    if d.ipc().publisher.idle() {
+        return;
+    }
+    let update = d.event_update(now);
+    let time_ms = d.time_ms();
+    let ipc = d.ipc();
+    let IpcState {
+        publisher,
+        connections,
+        needs_service,
+        ..
+    } = ipc;
+    if let Some(batch) = publisher.apply(update, now, time_ms) {
+        publisher.fan_out(&batch, connections, now);
+        // Written by the connections' own service, which the refresh runs next.
+        needs_service.extend(publisher.subscriptions().map(|(conn, _)| conn));
+    }
+    // Reading goes on after a `subscribe` is answered.
+    needs_service.extend(publisher.answer_subscribes(connections, now, time_ms));
+    needs_service.extend(publisher.flush_drained(connections, now, time_ms));
+    let wake = publisher.take_wake();
+    if let Some(at) = wake {
+        arm_event_timer(d, at, now);
+    }
+}
+
+/// Wakes the loop at `at` (a throttled change is due then), unless a wake-up comes earlier.
+fn arm_event_timer<D: Dispatcher>(d: &mut D, at: Instant, now: Instant) {
+    if d.ipc().event_timer.is_some_and(|(armed, _)| armed <= at && armed > now) {
+        return;
+    }
+    let handle = d.loop_handle();
+    if let Some((_, token)) = d.ipc().event_timer.take() {
+        handle.remove(token);
+    }
+    // The timer only wakes the loop: the turn it ends publishes what is due.
+    let timer = handle.insert_source(Timer::from_deadline(at), move |_, _, d: &mut D| {
+        if d.ipc().event_timer.is_some_and(|(armed, _)| armed == at) {
+            d.ipc().event_timer = None;
+        }
+        TimeoutAction::Drop
+    });
+    match timer {
+        Ok(token) => d.ipc().event_timer = Some((at, token)),
+        Err(err) => warn!("cannot arm the IPC event timer: {}", err.error),
+    }
+}
+
+/// `[ipc] allow` changed: every subscriber loses the topics it may no longer read, and is told
+/// with `unsubscribed {reason: "permission"}` (02 §3.2).
+pub fn revoke_topics<D: Dispatcher>(d: &mut D, now: Instant) {
+    let ipc = d.ipc();
+    let mut revoked = Vec::new();
+    for (conn, topics) in ipc.publisher.subscriptions() {
+        let Some(connection) = ipc.connections.get(&conn) else {
+            continue;
+        };
+        let classes = allowed(&ipc.config, &connection.peer.kind);
+        let lost: TopicSet = topics.iter().filter(|topic| !classes.contains(topic.class())).collect();
+        if !lost.is_empty() {
+            revoked.push((conn, lost));
+        }
+    }
+    for (conn, lost) in revoked {
+        ipc.publisher.unsubscribe(conn, lost);
+        let event = Event::Unsubscribed {
+            topics: lost.iter().collect(),
+            reason: "permission".into(),
+        };
+        if let Some(connection) = ipc.connections.get_mut(&conn) {
+            connection.queue(to_line(&event), false, now);
+        }
+        ipc.needs_service.insert(conn);
+    }
+    if ipc.publisher.wanted().is_empty() {
+        ipc.marks = Default::default();
+    }
 }
 
 /// Services every connection that has work left over.
@@ -534,6 +639,11 @@ fn close<D: Dispatcher>(d: &mut D, id: ConnId, limit: Option<&'static str>) {
     }
     ipc.jobs.retain(|_, job| job.conn != id);
     ipc.needs_service.remove(&id);
+    ipc.publisher.remove(id);
+    if ipc.publisher.wanted().is_empty() {
+        // Nothing marked is built any more: the marks would only keep dead windows alive.
+        ipc.marks = Default::default();
+    }
     debug!(conn = %id, client = conn.client_name.as_deref(), "IPC connection closed");
     drop(conn);
     d.connection_closed(id);
@@ -594,7 +704,7 @@ pub fn service<D: Dispatcher>(d: &mut D, id: ConnId, now: Instant) {
             }
             return;
         }
-        if conn.sync.is_some() || conn.unanswered() >= MAX_PIPELINED {
+        if conn.sync.is_some() || ipc.publisher.awaits(id) || conn.unanswered() >= MAX_PIPELINED {
             return;
         }
         if processed >= READS_PER_WAKE {
@@ -748,6 +858,26 @@ fn handle_request<D: Dispatcher>(d: &mut D, id: ConnId, message: ClientMessage, 
                 conn.sync = Some(request_id);
             }
             return;
+        }
+        Request::Subscribe(params) => {
+            // Answered with its snapshot at the end of the turn (see `publish`).
+            let topics = match params.topics {
+                Some(topics) => topics.into_iter().collect(),
+                None => TopicSet::DEFAULT,
+            };
+            d.ipc().publisher.subscribe(id, request_id, topics, params.snapshot);
+            return;
+        }
+        Request::Unsubscribe(params) => {
+            let topics = match params.topics {
+                Some(topics) => topics.into_iter().collect(),
+                None => TopicSet::ALL,
+            };
+            let left = d.ipc().publisher.unsubscribe(id, topics);
+            if d.ipc().publisher.wanted().is_empty() {
+                d.ipc().marks = Default::default();
+            }
+            Some(Reply::ok(request_id.clone(), &publisher::unsubscribe_reply(left)))
         }
         Request::Action(action) => {
             if action_may_wait(&action) && jobs >= MAX_ASYNC {

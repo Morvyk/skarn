@@ -1014,6 +1014,7 @@ impl Skarn {
         // `window-icon-changed`, when the window's data changed here: by now any file the
         // descriptor names is in place.
         IpcWindowData::of(window).set_icon(icon);
+        self.ipc.touch_window(window);
     }
 
     /// A window is gone: its pushed file is let go of (it stays for [`RELEASE_GRACE`]).

@@ -1417,7 +1417,7 @@ impl Skarn {
     /// `reload-config` action). A parse error is logged and the old config stays in effect.
     pub fn reload_config(&mut self) {
         let path = config_path();
-        match load(&path) {
+        let result = match load(&path) {
             Ok(config) => {
                 self.config = config.clone();
                 // Before the environment is applied, which carries `SKARN_SOCKET`.
@@ -1427,9 +1427,14 @@ impl Skarn {
                 // `[capture] indicator` shows or hides it at once.
                 self.ui_sharing_changed();
                 info!(path = %path.display(), "config reloaded");
+                Ok(())
             }
-            Err(err) => error!("config not reloaded, keeping the previous one: {err}"),
-        }
+            Err(err) => {
+                error!("config not reloaded, keeping the previous one: {err}");
+                Err(err)
+            }
+        };
+        self.on_config_reloaded(&result);
     }
 }
 

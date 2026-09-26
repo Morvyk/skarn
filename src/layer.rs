@@ -105,6 +105,8 @@ impl Skarn {
     /// a bar that only shrinks its exclusive zone, or one that went away (unmapping arranges the
     /// map already, so the arrange here reports nothing), still gives the space back.
     pub fn arrange_layers(&mut self, output: &Output) {
+        // Every new, committed or destroyed layer surface comes through here.
+        self.ipc.touch(skarn_ipc::Topic::Layers);
         let (changed, zone) = {
             let mut map = layer_map_for_output(output);
             let changed = map.arrange();
