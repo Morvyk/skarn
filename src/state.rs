@@ -386,6 +386,9 @@ pub struct Skarn {
     pub synthetic: crate::synthetic::SyntheticInput,
     /// xdg-activation's global and tokens (see [`crate::activation`]).
     pub activation: crate::activation::ActivationState,
+    /// wlr-foreign-toplevel-management: the taskbars' handles (see
+    /// [`crate::toplevel_management`]).
+    pub ftm: crate::toplevel_management::ForeignToplevelManagementState,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -529,6 +532,7 @@ impl Skarn {
         let ipc = crate::ipc::IpcState::new(config.ipc.clone());
         let screenshot = crate::screenshot::ScreenshotState::new(&config.screenshot);
         let activation = crate::activation::ActivationState::new(&dh);
+        let ftm = crate::toplevel_management::new_state(&dh);
 
         Ok(Skarn {
             display_handle: dh,
@@ -595,6 +599,7 @@ impl Skarn {
             screenshot,
             synthetic: Default::default(),
             activation,
+            ftm,
         })
     }
 

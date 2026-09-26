@@ -113,6 +113,13 @@ pub fn may_control_selection(class: ClientClass) -> bool {
     class == ClientClass::Regular
 }
 
+/// Whether a client of `class` may see wlr-foreign-toplevel-management, which activates, closes,
+/// minimizes and fullscreens every window: taskbars and docks are unsandboxed parts of the user's
+/// session, and neither the portal nor its dialogs need it.
+pub fn may_manage_windows(class: ClientClass) -> bool {
+    class == ClientClass::Regular
+}
+
 /// The current [`CapturePolicy`], shared between [`crate::capture::CaptureState`] and the
 /// capture globals' filters. Atomic because global data must be `Send + Sync`; everything runs
 /// on the main thread, so relaxed ordering is enough.
@@ -203,6 +210,12 @@ mod tests {
     fn only_regular_clients_control_selections() {
         let controlling: Vec<ClientClass> = CLASSES.into_iter().filter(|class| may_control_selection(*class)).collect();
         assert_eq!(controlling, [ClientClass::Regular]);
+    }
+
+    #[test]
+    fn only_regular_clients_manage_windows() {
+        let managing: Vec<ClientClass> = CLASSES.into_iter().filter(|class| may_manage_windows(*class)).collect();
+        assert_eq!(managing, [ClientClass::Regular]);
     }
 
     #[test]

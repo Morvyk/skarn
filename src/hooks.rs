@@ -76,6 +76,7 @@ impl Skarn {
         self.portal_window_closed(window);
         self.ipc_window_closed(window);
         self.workspace_window_closed(window);
+        self.ftm.mark_dirty();
     }
 
     /// A managed window is listed from now on: an xdg toplevel got its first buffer and was
@@ -85,6 +86,7 @@ impl Skarn {
     /// changes of windows they have not seen opened.
     pub fn on_window_opened(&mut self, window: &Window) {
         self.ipc_window_opened(window);
+        self.ftm.mark_dirty();
     }
 
     /// Something about `window` changed, as `change` says. Called from:
@@ -111,6 +113,9 @@ impl Skarn {
             self.window_icon_changed(window);
         }
         self.ipc_window_changed(window, change);
+        if change.intersects(!(WindowChange::ICON | WindowChange::URGENT)) {
+            self.ftm.mark_dirty();
+        }
     }
 
     /// The keyboard focus moved to `focus`; `None` = nothing has it. Called from
@@ -122,6 +127,7 @@ impl Skarn {
         self.ipc_focus_changed(focus);
         self.workspace_focus_changed(focus);
         self.activation_focus_changed(focus);
+        self.ftm.mark_dirty();
     }
 
     /// The workspace model changed: a workspace was created, destroyed, renamed, shown, hidden or
@@ -130,6 +136,7 @@ impl Skarn {
     /// a window joined or left a workspace; several calls may come in one main-loop turn.
     pub fn on_workspaces_changed(&mut self) {
         self.ipc_workspaces_changed();
+        self.ftm.mark_dirty();
     }
 
     /// The focused output changed (`None`: no output left). Called by `apply_workspace_changes`
@@ -171,7 +178,9 @@ impl Skarn {
 
     /// A client bound `wl_output` of `output` (`OutputHandler::output_bound`): lists that name
     /// outputs by the client's `wl_output`s (the window protocols) send it what is on it.
-    pub fn on_output_bound(&mut self, _output: &Output, _wl_output: &WlOutput) {}
+    pub fn on_output_bound(&mut self, output: &Output, wl_output: &WlOutput) {
+        self.ftm_output_bound(output, wl_output);
+    }
 
     /// A new output is up: called at the end of a successful `connector_connected` (after
     /// `initialize_output`), never for an output whose initialisation failed and whose global
@@ -180,6 +189,7 @@ impl Skarn {
         self.portal.output_added(output);
         self.workspace_output_added(output);
         self.ipc_outputs_changed();
+        self.ftm.mark_dirty();
     }
 
     /// An output is about to be removed (start of `remove_output`; also for `enabled = false`).
@@ -187,6 +197,7 @@ impl Skarn {
         self.capture.output_removed(output);
         self.workspace_output_removed(output);
         self.ipc_outputs_changed();
+        self.ftm.mark_dirty();
     }
 
     /// Capture thumbnails changed: the capture pass drew at least one of them.

@@ -36,6 +36,7 @@ mod selection;
 mod shell;
 mod state;
 mod synthetic;
+mod toplevel_management;
 mod ui;
 mod window;
 mod workspace;
