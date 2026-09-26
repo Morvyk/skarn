@@ -96,7 +96,8 @@ impl Default for CaptureConfig {
     }
 }
 
-/// `[input]`: how libinput treats pointing devices, and who may add virtual ones.
+/// `[input]`: how libinput treats pointing devices, who may add virtual ones, and whether the
+/// keyboard focus follows the pointer.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct InputConfig {
@@ -108,6 +109,9 @@ pub struct InputConfig {
     /// zwp_virtual_keyboard_v1 and zwlr_virtual_pointer_v1 for unsandboxed clients (wtype,
     /// wlrctl, wayvnc, lan-mouse, fcitx5). Applied on reload: the globals appear or go.
     pub virtual_devices: bool,
+    /// The keyboard focus follows the pointer onto windows, without raising them
+    /// ([`crate::pointer_binds`]). Off by default: a click focuses (and raises).
+    pub focus_follows_mouse: bool,
 }
 
 impl Default for InputConfig {
@@ -116,6 +120,7 @@ impl Default for InputConfig {
             accel_profile: PointerAccel::default(),
             accel_speed: 0.0,
             virtual_devices: true,
+            focus_follows_mouse: false,
         }
     }
 }
@@ -618,17 +623,7 @@ pub fn parse_chord(chord: &str) -> Result<Chord, String> {
         shift: false,
         keysym: Keysym::NoSymbol,
     };
-    for modifier in modifiers.split('+').map(str::trim).filter(|_| !modifiers.is_empty()) {
-        match modifier.to_ascii_lowercase().as_str() {
-            "super" | "logo" | "mod4" | "win" => parsed.logo = true,
-            "shift" => parsed.shift = true,
-            "ctrl" | "control" => parsed.ctrl = true,
-            "alt" | "mod1" | "meta" => parsed.alt = true,
-            "num" | "caps" => return Err(format!("chord {chord:?}: {modifier:?} is a lock, which chords ignore")),
-            "" => return Err(format!("chord {chord:?} has an empty modifier")),
-            other => return Err(format!("chord {chord:?}: unknown modifier {other:?}")),
-        }
-    }
+    parse_modifiers(chord, modifiers, &mut parsed)?;
     // xkbcommon's lookup takes a C string and panics on a NUL inside the name.
     let keysym = if key_name.contains('\0') {
         Keysym::NoSymbol
@@ -640,6 +635,24 @@ pub fn parse_chord(chord: &str) -> Result<Chord, String> {
     }
     parsed.keysym = keysym_to_lower(keysym);
     Ok(parsed)
+}
+
+/// Sets the modifiers `modifiers` (the part of `chord` before its key, `"Super+Shift"`) names on
+/// `parsed`. Shared with pointer chords ([`crate::pointer_binds::parse_pointer_chord`]), so both
+/// kinds of chord spell their modifiers alike.
+pub(crate) fn parse_modifiers(chord: &str, modifiers: &str, parsed: &mut Chord) -> Result<(), String> {
+    for modifier in modifiers.split('+').map(str::trim).filter(|_| !modifiers.is_empty()) {
+        match modifier.to_ascii_lowercase().as_str() {
+            "super" | "logo" | "mod4" | "win" => parsed.logo = true,
+            "shift" => parsed.shift = true,
+            "ctrl" | "control" => parsed.ctrl = true,
+            "alt" | "mod1" | "meta" => parsed.alt = true,
+            "num" | "caps" => return Err(format!("chord {chord:?}: {modifier:?} is a lock, which chords ignore")),
+            "" => return Err(format!("chord {chord:?} has an empty modifier")),
+            other => return Err(format!("chord {chord:?}: unknown modifier {other:?}")),
+        }
+    }
+    Ok(())
 }
 
 /// Parses a `[binds]` entry: its chord ([`parse_chord`]) and what it does, without bind flags.
@@ -724,8 +737,32 @@ pub fn parse(text: &str) -> Result<Config, String> {
             decorations.remove(key.as_str());
         }
     }
+    // Where each `[binds]` entry is, for the checks serde cannot make: a pointer chord takes a
+    // pointer action only, and a pointer action a pointer chord only (contract A34).
+    let bind_spans: Vec<(String, std::ops::Range<usize>, std::ops::Range<usize>)> =
+        match document.get_ref().get("binds").map(|binds| binds.get_ref()) {
+            Some(toml::de::DeValue::Table(binds)) => binds
+                .iter()
+                .map(|(chord, value)| (chord.get_ref().to_string(), chord.span(), value.span()))
+                .collect(),
+            _ => Vec::new(),
+        };
     // The document keeps its spans, so errors still point into `text`.
-    Config::deserialize(toml::de::Deserializer::from(document)).map_err(located)
+    let config = Config::deserialize(toml::de::Deserializer::from(document)).map_err(located)?;
+    for (chord, chord_span, value_span) in &bind_spans {
+        let Some(value) = config.binds.get(chord) else {
+            continue;
+        };
+        if let Err(problem) = crate::pointer_binds::check_bind(chord, value) {
+            let (span, message) = match problem {
+                crate::pointer_binds::BindProblem::Chord(message) => (chord_span, message),
+                crate::pointer_binds::BindProblem::Value(message) => (value_span, message),
+            };
+            let (line, column) = line_column(text, span.start);
+            return Err(format!("line {line}, column {column}: {message}"));
+        }
+    }
+    Ok(config)
 }
 
 /// 1-based line and column of a byte offset.
@@ -737,8 +774,10 @@ fn line_column(text: &str, offset: usize) -> (usize, usize) {
     (line, column)
 }
 
-/// Skarn's default key bindings (contract A33), as a `[binds]` table: one universal set for a
-/// floating compositor that needs nothing but Skarn and a terminal (`$TERMINAL`, else kitty).
+/// Skarn's default key bindings (contract A33), and its two pointer bindings (`Super` + left drag
+/// moves, `Super` + right drag resizes, A34, [`crate::pointer_binds`]), as a `[binds]` table: one
+/// universal set for a floating compositor that needs nothing but Skarn and a terminal
+/// (`$TERMINAL`, else kitty).
 /// `config.example.toml`'s `[binds]` lists the same set (a unit test compares them). It is
 /// written in the config's own syntax, so the defaults read exactly as a user overrides them.
 /// Media keys, a launcher, a lock screen, special workspaces and `Super+0` are the user's to
@@ -785,27 +824,36 @@ const DEFAULT_BINDS: &str = r#"
 "Super+H" = { toggle-hdr = "*" }
 "Super+Escape" = "toggle-shortcuts-inhibit"
 "Super+Shift+Escape" = "stop-sharing"
+"Super+MouseLeft" = "move-window-interactive"
+"Super+MouseRight" = "resize-window-interactive"
 "#;
 
 /// The chord [`compile_binds`] gives `exit` back when nothing else is bound to it.
 const EXIT_CHORD: &str = "Super+Shift+E";
 
-/// Skarn's default key bindings ([`DEFAULT_BINDS`]), each with [`BindOrigin::Default`] and no
-/// flags, in the sorted order of their chord strings. [`compile_binds`] merges `[binds]` over
-/// them. Parsed once: the text is a constant, and the unit tests prove every entry parses.
+/// The table [`DEFAULT_BINDS`] holds, key and pointer chords together. Parsed once: the text is
+/// a constant, and the unit tests prove every entry parses.
+pub(crate) fn default_bind_table() -> &'static BTreeMap<String, BindValue> {
+    static TABLE: OnceLock<BTreeMap<String, BindValue>> = OnceLock::new();
+    TABLE.get_or_init(|| parse(DEFAULT_BINDS).expect("the default binds parse").binds)
+}
+
+/// Skarn's default key bindings ([`DEFAULT_BINDS`] without its pointer chords, which
+/// [`crate::pointer_binds::compile_pointer_binds`] takes), each with [`BindOrigin::Default`] and
+/// no flags, in the sorted order of their chord strings. [`compile_binds`] merges `[binds]` over
+/// them.
 pub fn default_binds() -> Vec<Keybind> {
     static DEFAULTS: OnceLock<Vec<Keybind>> = OnceLock::new();
     DEFAULTS
         .get_or_init(|| {
-            let table = parse(DEFAULT_BINDS).expect("the default binds parse");
-            table
-                .binds
-                .into_iter()
+            default_bind_table()
+                .iter()
+                .filter(|(chord, _)| !crate::pointer_binds::is_pointer_chord(chord))
                 .map(|(chord, value)| {
                     let BindValue::Bind { action, flags } = value else {
                         unreachable!("no default bind is \"none\"");
                     };
-                    let mut bind = parse_bind(&chord, action, flags).expect("a default chord parses");
+                    let mut bind = parse_bind(chord, action.clone(), *flags).expect("a default chord parses");
                     bind.origin = BindOrigin::Default;
                     bind
                 })
@@ -820,8 +868,11 @@ pub fn default_binds() -> Vec<Keybind> {
 /// ([`Chord::canonical`]): an entry replaces the default of its chord and `"none"` removes it.
 /// Chords the defaults do not have follow them in the sorted order of the table's keys (as
 /// `BTreeMap` keeps them), and binds are matched in the resulting order. Invalid chords are
-/// logged and skipped, and so is a pointer-only action (`move-window-interactive`) on a key
-/// chord: pointer binds never go through the key path (contract A34).
+/// logged and skipped. Pointer chords (`Super+MouseLeft`) are left to
+/// [`crate::pointer_binds::compile_pointer_binds`]; a pointer-only action
+/// (`move-window-interactive`) on a key chord is a config error ([`parse`]), and is skipped here
+/// should a config built in code hold one: pointer binds never go through the key path (contract
+/// A34).
 ///
 /// When nothing is bound to `exit` after the merge, `Super+Shift+E = "exit"` is put back
 /// (replacing whatever that chord did) and an error is logged, so the compositor can always be
@@ -838,6 +889,9 @@ pub fn compile_binds(config: &Config) -> Vec<Keybind> {
     // The chords the table has bound so far, to point out one chord spelt twice.
     let mut configured = BTreeSet::new();
     for (chord, value) in &config.binds {
+        if crate::pointer_binds::is_pointer_chord(chord) {
+            continue;
+        }
         let canonical = match parse_chord(chord) {
             Ok(parsed) => parsed.canonical(),
             Err(err) => {
@@ -1370,7 +1424,12 @@ impl Skarn {
     /// theme/size. Output settings are applied by [`crate::state::Skarn::apply_config`].
     pub fn apply_input_config(&mut self, config: &Config) {
         self.binds = compile_binds(config);
-        info!(binds = self.binds.len(), "key bindings applied");
+        self.pointer_binds = crate::pointer_binds::compile_pointer_binds(config);
+        info!(
+            binds = self.binds.len(),
+            pointer_binds = self.pointer_binds.len(),
+            "key bindings applied"
+        );
         // Skarn's own bindings win: an application's global shortcut on a chord they use now is
         // rejected.
         self.portal.grabs.revalidate(&self.binds, self.clock.now().into());
@@ -2521,16 +2580,23 @@ button_hover = "#ffffff40"
     }
 
     #[test]
-    fn none_and_pointer_only_actions_bind_no_key() {
-        let config =
-            table_only("\"Super+Q\" = \"none\"\n\"Super+M\" = \"move-window-interactive\"\n\"Super+E\" = \"exit\"\n");
+    fn none_and_pointer_chords_bind_no_key() {
+        let config = table_only(
+            "\"Super+Q\" = \"none\"\n\"Super+MouseLeft\" = \"move-window-interactive\"\n\"Super+E\" = \"exit\"\n",
+        );
         assert_eq!(config.binds["Super+Q"], BindValue::Unbind);
         let binds = compile_binds(&config);
         assert_eq!(binds.len(), 1);
         assert_eq!(binds[0].action, Action::EXIT);
-        // A pointer-only action does not replace the default of its chord either: the entry is
-        // an error and is skipped whole.
-        let binds = compile_binds(&parse("[binds]\n\"Super+M\" = \"move-window-interactive\"\n").unwrap());
+        // A pointer-only action on a key chord is a config error (contract A34); one a config
+        // built in code holds does not replace the default of its chord either: it is skipped
+        // whole.
+        assert!(parse("[binds]\n\"Super+M\" = \"move-window-interactive\"\n").is_err());
+        let mut config = Config::default();
+        config
+            .binds
+            .insert("Super+M".into(), BindValue::action(Action::MoveWindowInteractive {}));
+        let binds = compile_binds(&config);
         assert_eq!(bound(&binds, "Super+M").unwrap().action, Action::ToggleMaximize {});
         // The new spellings of the catalogue parse too.
         let config = table_only("\"Super+1\" = { focus-workspace = 1 }\n\"Super+E\" = \"exit\"\n");
@@ -2577,6 +2643,32 @@ button_hover = "#ffffff40"
         assert!(merged.iter().all(|bind| bind.origin == BindOrigin::Config));
         // No config at all is exactly the defaults.
         assert_eq!(compile_binds(&Config::default()), defaults);
+
+        // The pointer binds too (contract A34): the example lists Skarn's two.
+        let pointer = |binds: Vec<crate::pointer_binds::PointerBind>| -> Vec<(String, &'static str)> {
+            let mut spelt: Vec<_> = binds
+                .into_iter()
+                .map(|bind| (bind.chord.describe(), bind.action.name()))
+                .collect();
+            spelt.sort();
+            spelt
+        };
+        let pointer_defaults = crate::pointer_binds::compile_pointer_binds(&Config::default());
+        let expected = vec![
+            ("Super+MouseLeft".to_owned(), "move-window-interactive"),
+            ("Super+MouseRight".to_owned(), "resize-window-interactive"),
+        ];
+        assert_eq!(pointer(pointer_defaults.clone()), expected);
+        assert!(pointer_defaults.iter().all(|bind| bind.origin == BindOrigin::Default));
+        assert_eq!(
+            pointer(crate::pointer_binds::compile_pointer_binds(&example)),
+            expected,
+            "the example's table alone"
+        );
+        let merged =
+            crate::pointer_binds::compile_pointer_binds(&parse(include_str!("../../config.example.toml")).unwrap());
+        assert_eq!(pointer(merged.clone()), expected);
+        assert!(merged.iter().all(|bind| bind.origin == BindOrigin::Config));
     }
 
     #[test]

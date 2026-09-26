@@ -562,6 +562,7 @@ impl Skarn {
         self.update_decoration_hover(location, over_surface);
         // Crossing onto another output makes it the focused output (01 W10).
         self.workspace_pointer_moved();
+        self.focus_follows_mouse();
         self.schedule_repaint_all();
     }
 
@@ -641,6 +642,7 @@ impl Skarn {
         }
         self.update_decoration_hover(location, over_surface);
         self.workspace_pointer_moved();
+        self.focus_follows_mouse();
         self.schedule_repaint_all();
         Ok(())
     }
@@ -770,8 +772,9 @@ impl Skarn {
     }
 
     /// A pointer button (a Linux input code, `BTN_LEFT` …) went down or up where the pointer is:
-    /// a press focuses and raises what is under it, a left press on a decoration starts what the
-    /// part does, and the client under the pointer gets the event.
+    /// a physical press that is a pointer bind's starts its grab ([`crate::pointer_binds`]),
+    /// otherwise a press focuses and raises what is under it, a left press on a decoration starts
+    /// what the part does, and the client under the pointer gets the event.
     pub(crate) fn pointer_button(&mut self, button: u32, state: ButtonState, time_msec: u32, source: InputSource) {
         let deliver = match state {
             // A synthetic release is always delivered (see the module docs).
@@ -779,6 +782,11 @@ impl Skarn {
             _ => self.pointer_input_allowed(source, ActivityKind::Pointer),
         };
         if !deliver {
+            return;
+        }
+        // A pointer bind (`Super` + drag) takes a physical press before the focus-on-click.
+        if source == InputSource::Physical && self.pointer_bind_press(button, state, time_msec) {
+            self.finish_seat_input();
             return;
         }
         self.deliver_button(button, state, time_msec);

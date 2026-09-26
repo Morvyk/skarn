@@ -50,6 +50,8 @@ pub enum ActivationSource {
     Bind,
     /// The screencast picker.
     Picker,
+    /// The pointer moved onto the window (`[input] focus_follows_mouse`).
+    Pointer,
 }
 
 /// Where a frame at `frame` goes to be shown in `work_area` (global logical coordinates): its

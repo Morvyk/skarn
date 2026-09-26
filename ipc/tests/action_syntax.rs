@@ -813,6 +813,8 @@ fn skarns_bind_spellings_parse_to_the_expected_actions() {
             ("Super+Shift+N", BindValue::action(Action::RestoreWindow { id: None })),
             ("Super+Tab", BindValue::action(Action::CycleWindow {})),
             ("Super+Shift+Escape", BindValue::action(Action::StopSharing {})),
+            ("Super+MouseLeft", BindValue::action(Action::MoveWindowInteractive {})),
+            ("Super+MouseRight", BindValue::action(Action::ResizeWindowInteractive {})),
         ]
         .map(|(chord, value)| (chord.to_owned(), value)),
     );
