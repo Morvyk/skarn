@@ -55,7 +55,9 @@ use smithay::{
         wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1,
         wayland_server::{
             backend::ClientId,
-            protocol::{wl_buffer::WlBuffer, wl_data_source::WlDataSource, wl_surface::WlSurface},
+            protocol::{
+                wl_buffer::WlBuffer, wl_data_source::WlDataSource, wl_output::WlOutput, wl_surface::WlSurface,
+            },
             Client, Display, DisplayHandle, Resource,
         },
     },
@@ -734,10 +736,51 @@ impl Skarn {
             Some(window) => self.focus_window(&window, serial),
             None => {
                 if let Some(keyboard) = self.seat.get_keyboard() {
+                    let had_focus = keyboard.current_focus().is_some();
                     keyboard.set_focus(self, None, serial);
+                    // Smithay reports a new focus through `SeatHandler::focus_changed`, but not
+                    // a cleared one.
+                    if had_focus {
+                        self.on_focus_changed(None);
+                    }
                 }
             }
         }
+    }
+
+    /// Moves the pointer to `location` (global logical coordinates, kept on the outputs as
+    /// input keeps it, [`Skarn::clamp_to_outputs`]) with a synthetic motion: pointer focus, the
+    /// hovered decoration and the cursor follow, as if the user had moved there. A grab in
+    /// progress gets the motion, as it would a real one. Used where the compositor decides where
+    /// the pointer goes (focusing an output, the IPC's `warp_pointer`).
+    #[allow(dead_code)] // Called by the workspaces (WM.4) and the IPC (IPC.6).
+    pub fn warp_pointer(&mut self, location: Point<f64, Logical>) {
+        let location = self.clamp_to_outputs(location);
+        let pointer = self.pointer.clone();
+        let under = self.surface_under(location);
+        let over_surface = under.is_some();
+        let focus_surface = under.as_ref().map(|(surface, _)| surface.clone());
+        let motion = smithay::input::pointer::MotionEvent {
+            location,
+            serial: smithay::utils::SERIAL_COUNTER.next_serial(),
+            time: self.clock.now().as_millis(),
+        };
+        pointer.motion(self, under, &motion);
+        pointer.frame(self);
+        if let Some(surface) = focus_surface {
+            self.activate_pointer_constraint(&surface, location);
+        }
+        self.update_decoration_hover(location, over_surface);
+        self.refresh_cursor_status();
+        self.schedule_repaint_all();
+    }
+
+    /// Delivers a synthetic motion at the pointer's current location, so that pointer focus and
+    /// the hovered decoration follow a change under a pointer that did not move (windows shown
+    /// or hidden with their workspace, the session locked or unlocked).
+    #[allow(dead_code)] // Called by the workspaces (WM.4) and the session lock (WM.13).
+    pub fn refresh_pointer_focus(&mut self) {
+        self.warp_pointer(self.pointer.current_location());
     }
 
     /// Releases commit-timing barriers that fall before `frame_target` for every surface shown
@@ -1203,6 +1246,11 @@ impl SeatHandler for Skarn {
             .and_then(|target| target.surface())
             .and_then(|surface| dh.get_client(surface.id()).ok());
         set_data_device_focus(dh, seat, client);
+        // A window with the keyboard is the active window: its focus stamp orders it first.
+        if let Some(KeyboardFocusTarget::Window(window)) = focused {
+            crate::window::stamp_focus(window, self.clock.now().into());
+        }
+        self.on_focus_changed(focused);
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
@@ -1333,7 +1381,11 @@ delegate_pointer_constraints!(Skarn);
 // outputs / presentation / scaling / viewporter / fifo / commit timing
 // ---------------------------------------------------------------------------------------------
 
-impl OutputHandler for Skarn {}
+impl OutputHandler for Skarn {
+    fn output_bound(&mut self, output: Output, wl_output: WlOutput) {
+        self.on_output_bound(&output, &wl_output);
+    }
+}
 delegate_output!(Skarn);
 delegate_presentation!(Skarn);
 delegate_viewporter!(Skarn);

@@ -208,16 +208,18 @@ impl Skarn {
     }
 
     /// Makes every window whose transient marker `matches` an ordinary window, mapped or
-    /// minimized.
-    fn clear_transients(&self, matches: impl Fn(&Transient) -> bool) {
-        let windows = self
+    /// minimized, and reports each (`PARENT`).
+    fn clear_transients(&mut self, matches: impl Fn(&Transient) -> bool) {
+        let children: Vec<Window> = self
             .space
             .elements()
-            .chain(self.minimized.iter().map(|minimized| &minimized.window));
-        for child in windows {
-            if window::transient(child).is_some_and(|transient| matches(&transient)) {
-                window::set_transient(child, None);
-            }
+            .chain(self.minimized.iter().map(|minimized| &minimized.window))
+            .filter(|child| window::transient(child).is_some_and(|transient| matches(&transient)))
+            .cloned()
+            .collect();
+        for child in &children {
+            window::set_transient(child, None);
+            self.on_window_changed(child, crate::hooks::WindowChange::PARENT);
         }
     }
 }

@@ -689,7 +689,12 @@ impl Skarn {
                     // the deactivated state) from the commit handler.
                     crate::window::send_configure(window, false);
                 }
+                let had_focus = keyboard.current_focus().is_some();
                 keyboard.set_focus(self, None, serial);
+                // Smithay does not report a cleared focus through `SeatHandler::focus_changed`.
+                if had_focus {
+                    self.on_focus_changed(None);
+                }
                 self.schedule_repaint_all();
             }
         }
