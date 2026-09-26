@@ -317,9 +317,10 @@ fn main() -> ExitCode {
                     );
                     eprintln!("  keyboard: {}", config::keyboard::settings(&cfg.general).describe());
                     eprintln!(
-                        "  input: accel_profile={} accel_speed={}",
+                        "  input: accel_profile={} accel_speed={} virtual_devices={}",
                         cfg.input.accel_profile.as_str(),
-                        cfg.input.speed()
+                        cfg.input.speed(),
+                        cfg.input.virtual_devices
                     );
                     eprintln!(
                         "  capture: clients={} indicator={}",

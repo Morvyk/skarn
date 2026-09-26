@@ -88,8 +88,8 @@ impl Default for CaptureConfig {
     }
 }
 
-/// `[input]`: how libinput treats pointing devices.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+/// `[input]`: how libinput treats pointing devices, and who may add virtual ones.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct InputConfig {
     /// Pointer acceleration profile.
@@ -97,6 +97,19 @@ pub struct InputConfig {
     /// Pointer speed from -1 (slowest) to 1 (fastest); 0 is the device's own rate, which
     /// with the flat profile means one device unit gives one pixel of motion.
     pub accel_speed: f64,
+    /// zwp_virtual_keyboard_v1 and zwlr_virtual_pointer_v1 for unsandboxed clients (wtype,
+    /// wlrctl, wayvnc, lan-mouse, fcitx5). Applied on reload: the globals appear or go.
+    pub virtual_devices: bool,
+}
+
+impl Default for InputConfig {
+    fn default() -> Self {
+        InputConfig {
+            accel_profile: PointerAccel::default(),
+            accel_speed: 0.0,
+            virtual_devices: true,
+        }
+    }
 }
 
 /// Pointer acceleration profile (`[input] accel_profile`).
@@ -1332,6 +1345,7 @@ impl Skarn {
 
         self.apply_cursor_config(general);
         self.apply_pointer_config(&config.input);
+        self.synthetic_set_virtual_devices(config.input.virtual_devices);
     }
 
     /// Applies `[input]` to every pointing device currently attached (a device plugged in
@@ -1444,6 +1458,16 @@ mod tests {
         assert_eq!(parse("[input]\naccel_profile = \"linear\"\n").unwrap().input.accel_profile, PointerAccel::Flat);
         assert!(parse("[input]\naccel_profile = \"turbo\"\n").is_err());
         assert!(parse("[input]\nspeed = 1\n").is_err(), "unknown keys are rejected");
+    }
+
+    #[test]
+    fn virtual_devices_default_on_and_parse() {
+        assert!(Config::default().input.virtual_devices, "wtype and wlrctl work out of the box");
+        assert!(parse("[input]\n").unwrap().input.virtual_devices);
+        let off = parse("[input]\nvirtual_devices = false\n").unwrap().input;
+        assert!(!off.virtual_devices);
+        assert_eq!(off.accel_profile, PointerAccel::Adaptive, "the other keys keep their defaults");
+        assert!(parse("[input]\nvirtual_devices = \"yes\"\n").is_err());
     }
 
     #[test]
