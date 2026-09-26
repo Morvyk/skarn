@@ -656,18 +656,19 @@ impl App {
     }
 
     /// Watches `dir` for the model, in place of the folder watched before, whose watch stops.
-    /// A folder that cannot be watched is shown as it was listed, until the user lists it
-    /// again.
+    /// The watch follows the path: a folder that is not there is waited for, and listed when
+    /// it comes (see [`crate::watch`]). A folder that cannot be watched is shown as it was
+    /// listed, until the user lists it again.
     fn watch(&mut self, dir: PathBuf, generation: u64) -> Task<Message> {
         self.stop_watch();
         let (watch, events) = match watch::spawn(dir.clone(), Arc::clone(&self.mime), generation) {
             Ok(watch) => watch,
             Err(err) => {
                 let dir = dir.display();
-                // A folder that is missing or unreadable says so in the list. Any other folder
-                // is shown without following its changes: the user's inotify limits are hit.
+                // A folder that is unreadable says so in the list. Any other folder is shown
+                // without following its changes: the user's inotify limits are hit.
                 match err.kind() {
-                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+                    io::ErrorKind::PermissionDenied => {
                         debug!(%dir, "cannot watch the folder: {err}");
                     }
                     _ => info!(%dir, "cannot watch the folder for changes: {err}"),
@@ -1096,6 +1097,9 @@ fn after(delay: Duration) -> Task<()> {
 mod tests {
     use super::*;
 
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
     use iced::futures::executor::block_on;
     use iced::futures::StreamExt;
     use iced::keyboard::key::Code;
@@ -1380,9 +1384,17 @@ mod tests {
         let (model, effects) = Model::new(&request, env, &state_store::AppMemory::default());
         let mut app = App::for_tests(model, effects, mime, |_| {});
         assert!(app.watching());
-        // A folder that cannot be watched is shown without.
+        // A folder that is not there is waited for.
         app.send(Message::Navigate(path.join("missing")));
-        assert!(!app.watching());
+        assert!(app.watching());
+        // One that cannot be watched is shown without.
+        let locked = path.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, Permissions::from_mode(0o000)).unwrap();
+        app.send(Message::Navigate(locked.clone()));
+        let privileged = std::fs::read_dir(&locked).is_ok();
+        std::fs::set_permissions(&locked, Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(app.watching(), privileged);
         app.send(Message::Navigate(path.join("sub")));
         assert!(app.watching());
         app.send(Message::Cancel);

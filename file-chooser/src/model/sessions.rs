@@ -2051,7 +2051,8 @@ fn a_folder_that_changed_beyond_words_is_listed_again_quietly() {
 }
 
 /// The folder on show deleted: the list says so, and the folder is listed again when the
-/// watch hears of it anew.
+/// watch hears of it anew: a change to a folder that could not be listed, or the rescan the
+/// watch reports when a folder is back at the path.
 #[test]
 fn a_folder_that_went_away_says_so() {
     let mut s = Session::start(open_docs(false, false), &docs());
@@ -2072,9 +2073,15 @@ fn a_folder_that_went_away_says_so() {
         s.changed(vec![change]),
         [Effect::StartScan { .. }]
     ));
+    let effects = s.done(Err(ScanError::NotFound));
+    assert!(s.took(effects).is_empty());
+    // Under the same watch, which follows the path.
+    let effects = s.model.folder_changed(s.watch);
+    assert!(matches!(s.took(effects), [Effect::StartScan { .. }]));
     s.scan();
     assert_eq!(s.rows(), ["sub", "a.txt", "b.txt", "c.txt", "x.txt"]);
     assert_eq!(s.model.scan_state(), &ScanState::Ready);
+    assert_eq!(s.model.list_message(), None);
 }
 
 /// The rows in view stay there whatever comes and goes above them; at its very top the list

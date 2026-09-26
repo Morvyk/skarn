@@ -1554,8 +1554,8 @@ impl Model {
             scroll_y: Some(self.scroll_y),
             found: false,
         };
-        // A new watch too: the last one may have ended with a folder that went away, and
-        // another of the same name be there now.
+        // A new watch too: the last one may have ended, or never started, on a folder it could
+        // not watch (its permissions, the inotify limits), which it may watch now.
         self.watch_and_rescan(pending)
     }
 
@@ -2196,7 +2196,9 @@ impl Model {
     }
 
     /// The folder on show cannot be listed (any more): the list says why. What the watch
-    /// reported meanwhile is of no use; the next change it reports lists the folder again.
+    /// reported meanwhile is of no use; the next change it reports lists the folder again, as
+    /// does the rescan it reports when a folder that went is back at the path (see
+    /// [`crate::watch`]).
     fn failed(&mut self, err: ScanError) {
         self.scan = ScanState::Failed(err);
         self.forget_changes();
