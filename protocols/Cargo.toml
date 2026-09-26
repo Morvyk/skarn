@@ -15,7 +15,7 @@ client = ["dep:wayland-client", "wayland-protocols/client"]
 # The requirements are semver-compatible with Smithay 0.7's (wayland-server 0.31.9+,
 # wayland-protocols 0.32.8+), so Cargo resolves one crate instance of each and the generated
 # server code names the very types `smithay::reexports` does: the `ext_image_capture_source_v1`
-# that `create_workspace_source` creates must be Smithay's. Never pin a different minor.
+# that `create_all_outputs_source` creates must be Smithay's. Never pin a different minor.
 [dependencies]
 bitflags = "2"
 wayland-backend = "0.3.17"
@@ -31,6 +31,9 @@ wayland-protocols = { version = "0.32.13", features = ["staging", "server", "cli
 # portal-probe waits on its connection and its command sources at once, and hands dialog
 # processes their socket.
 rustix = { version = "1", features = ["event"] }
+# The wire test compares the XML with the one before S1's rename (tests/fixtures), as the file
+# chooser's version reads it.
+roxmltree = "0.21"
 
 [[test]]
 name = "roundtrip"

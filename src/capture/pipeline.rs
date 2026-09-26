@@ -198,7 +198,7 @@ impl RenderElement<VulkanRenderer> for DamageInjector {
 pub(crate) enum PaintElement<'a> {
     Injector(&'a DamageInjector),
     Scene(&'a SkarnRenderElement),
-    /// A view drawn as a texture: an output's mirror in the workspace.
+    /// A view drawn as a texture: an output's mirror in the all-outputs source.
     Texture(&'a TextureRenderElement<VulkanTexture>),
 }
 

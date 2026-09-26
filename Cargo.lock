@@ -3242,6 +3242,7 @@ name = "skarn-protocols"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.1",
+ "roxmltree 0.21.1",
  "rustix 1.1.4",
  "wayland-backend",
  "wayland-client",

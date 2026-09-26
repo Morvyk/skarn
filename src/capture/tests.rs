@@ -13,10 +13,10 @@
 //! on request), buffers that do not match, who sees the manager, frames that complete (and the
 //! damage of one destroyed while it was rendered), when the handler hears that the set of
 //! sessions changed, that the toplevel list keeps its clients however long a window's title is,
-//! workspace sessions (their source made through the portal protocol, as the portal makes it)
+//! all-outputs sessions (their source made through the portal protocol, as the portal makes it)
 //! whose constraints follow the outputs, and cursor sessions: when they report the pointer
-//! entering and leaving, where they place it in the buffers of an output, a window and the
-//! workspace, the hotspot that comes with their frames, and how they end. The fake places the
+//! entering and leaving, where they place it in the buffers of an output, a window and all
+//! outputs, the hotspot that comes with their frames, and how they end. The fake places the
 //! pointer and picks its image; the mapping into the source is Skarn's own
 //! ([`CursorView::new`]).
 
@@ -210,7 +210,7 @@ impl TestState {
             CaptureSource::Toplevel(identifier) => self.windows.get(&**identifier).copied(),
             // As Skarn places its outputs: each at its location, as large as its mode at its
             // scale, upright (as `Space::output_geometry` computes it).
-            CaptureSource::Workspace => SourceGeometry::workspace(self.shown.iter().filter_map(|output| {
+            CaptureSource::AllOutputs => SourceGeometry::all_outputs(self.shown.iter().filter_map(|output| {
                 let scale = output.current_scale().fractional_scale();
                 let mode = output.current_transform().transform_size(output.current_mode()?.size);
                 let area = Rectangle::new(output.current_location(), mode.to_f64().to_logical(scale).to_i32_ceil());
@@ -279,7 +279,7 @@ impl ForeignToplevelListHandler for TestState {
 }
 smithay::delegate_foreign_toplevel_list!(TestState);
 
-/// The portal manager, for the one request that makes a capture source: the workspace's.
+/// The portal manager, for the one request that makes a capture source: the all-outputs source's.
 impl GlobalDispatch<ServerPortalManager, ()> for TestState {
     fn bind(
         _state: &mut Self,
@@ -305,8 +305,8 @@ impl Dispatch<ServerPortalManager, ()> for TestState {
     ) {
         match request {
             // Exactly what the portal protocol does with the request.
-            server_portal_manager::Request::CreateWorkspaceSource { source } => {
-                capture_source::init_source(data_init, source, CaptureSource::Workspace);
+            server_portal_manager::Request::CreateAllOutputsSource { source } => {
+                capture_source::init_source(data_init, source, CaptureSource::AllOutputs);
             }
             request => panic!("not used by these tests: {request:?}"),
         }
@@ -1019,11 +1019,11 @@ fn constraints_follow_the_source() {
     assert_eq!(peer.take(&frame).last(), Some(&Event::Ready));
 }
 
-/// A workspace source made through the portal protocol, as the portal makes it, is captured like
+/// An all-outputs source made through the portal protocol, as the portal makes it, is captured like
 /// any other; its buffer size follows the outputs: plugged in, rotated, unplugged. Without any
 /// output there is nothing to capture, and its sessions stop.
 #[test]
-fn workspace_constraints_follow_the_outputs() {
+fn all_outputs_constraints_follow_the_outputs() {
     let mut harness = Harness::new();
     harness
         .display
@@ -1032,13 +1032,13 @@ fn workspace_constraints_follow_the_outputs() {
     let mut portal = harness.connect(ClientState::with_role(ClientRole::Portal));
     let manager: ExtImageCopyCaptureManagerV1 = portal.bind(&mut harness, 1);
     let portal_manager: SkarnPortalManagerV1 = portal.bind(&mut harness, 1);
-    let source = portal_manager.create_workspace_source(&portal.qh, ());
+    let source = portal_manager.create_all_outputs_source(&portal.qh, ());
     let session = portal.session(&manager, &source, Options::PaintCursors);
     portal.sync(&mut harness);
-    // DP-1 alone (1920 × 1080 at scale 1): the workspace is that output.
+    // DP-1 alone (1920 × 1080 at scale 1): the all-outputs source is that output.
     assert_eq!(portal.take(&session), full_batch(1920, 1080));
     let id = session_id(&harness, &portal, &session);
-    assert!(harness.state.capture.is_capturing(&CaptureSource::Workspace));
+    assert!(harness.state.capture.is_capturing(&CaptureSource::AllOutputs));
 
     // A frame is pending when a 2560 × 1440 output at scale 2 (logical 1280 × 720) is plugged
     // in right of DP-1: the bounding box 3200 × 1080 at the largest scale.
@@ -1051,7 +1051,7 @@ fn workspace_constraints_follow_the_outputs() {
     assert_eq!(portal.take(&pending), [Event::Failed(FailureReason::BufferConstraints)]);
     pending.destroy();
 
-    // Rotated: logical 720 × 1280, upright in the workspace.
+    // Rotated: logical 720 × 1280, upright in the all-outputs source.
     dp2.change_current_state(None, Some(Transform::_90), None, None);
     harness.capture_pass();
     portal.receive();
@@ -1073,7 +1073,7 @@ fn workspace_constraints_follow_the_outputs() {
     harness.capture_pass();
     portal.receive();
     assert_eq!(portal.take(&session), [Event::Stopped]);
-    assert!(!harness.state.capture.is_capturing(&CaptureSource::Workspace));
+    assert!(!harness.state.capture.is_capturing(&CaptureSource::AllOutputs));
 }
 
 /*
@@ -1890,7 +1890,7 @@ fn a_hidden_pointer_leaves() {
 
 /// Positions are the buffer coordinates of the source, as its image sessions' buffers show it:
 /// an output's native pixels at its fractional scale, a window letterboxed into the buffers its
-/// sessions have, the workspace at the largest output scale. Each session enters and leaves on
+/// sessions have, the all-outputs source at the largest output scale. Each session enters and leaves on
 /// its own.
 #[test]
 fn cursor_positions_are_in_the_buffer_coordinates_of_the_source() {
@@ -1900,7 +1900,7 @@ fn cursor_positions_are_in_the_buffer_coordinates_of_the_source() {
         .handle()
         .create_global::<TestState, ServerPortalManager, _>(1, ());
     // DP-1 right of a 1920 × 1080 output at scale 1: 2880 × 1620 pixels at scale 1.5, so also
-    // logical 1920 × 1080. The workspace is 3840 × 1080 at scale 1.5.
+    // logical 1920 × 1080. The all-outputs source is 3840 × 1080 at scale 1.5.
     let mode = Mode {
         size: (2880, 1620).into(),
         refresh: 60_000,
@@ -1920,10 +1920,10 @@ fn cursor_positions_are_in_the_buffer_coordinates_of_the_source() {
     // sessions had before it was resized.
     let boxed = window((100, 100, 1000, 500), 1.0).letterboxed((800, 800).into());
     let window_source = portal.window_source(&mut harness, "Editor", boxed);
-    let workspace_source = portal_manager.create_workspace_source(&portal.qh, ());
+    let all_outputs_source = portal_manager.create_all_outputs_source(&portal.qh, ());
     let on_output = portal.cursor_session(&mut harness, &manager, &output_source);
     let on_window = portal.cursor_session(&mut harness, &manager, &window_source);
-    let on_workspace = portal.cursor_session(&mut harness, &manager, &workspace_source);
+    let on_all_outputs = portal.cursor_session(&mut harness, &manager, &all_outputs_source);
     portal.sync(&mut harness);
     harness.capture_pass();
     portal.receive();
@@ -1934,7 +1934,7 @@ fn cursor_positions_are_in_the_buffer_coordinates_of_the_source() {
     harness.capture_pass();
     portal.receive();
     assert_eq!(portal.take(&on_output), [Event::Enter, Event::Position(150, 150)]);
-    assert_eq!(portal.take(&on_workspace), [Event::Enter, Event::Position(3030, 150)]);
+    assert_eq!(portal.take(&on_all_outputs), [Event::Enter, Event::Position(3030, 150)]);
     assert!(portal.take(&on_window).is_empty());
 
     // Over the window, halfway across and down: the middle of its fitted content, which is
@@ -1944,7 +1944,7 @@ fn cursor_positions_are_in_the_buffer_coordinates_of_the_source() {
     portal.receive();
     assert_eq!(portal.take(&on_output), [Event::Leave]);
     assert_eq!(portal.take(&on_window), [Event::Enter, Event::Position(400, 400)]);
-    assert_eq!(portal.take(&on_workspace), [Event::Position(900, 525)]);
+    assert_eq!(portal.take(&on_all_outputs), [Event::Position(900, 525)]);
     // Its top-left corner is at the top of the fitted content.
     harness.state.pointer = (100.0, 100.0).into();
     harness.capture_pass();

@@ -266,6 +266,23 @@ share makes a new source object and captures as usual.
   the name later (the other session gone) let the exit put back the dead session's
   `WAYLAND_DISPLAY` and `XDG_CURRENT_DESKTOP=skarn`.
 
+**A20 — The workspace source is the all-outputs source; the wire is unchanged.** (Added
+2026-09-26 by S1.WM.1, shell contract A26.) From S1 on, "workspace" means only Skarn's virtual
+desktops, so the capture source of every output composed (D19, D21, D22: the picker's "All
+monitors") is called the **all-outputs source** in code, in the XML element names and in the docs:
+`create_workspace_source` is `create_all_outputs_source`, the capability `workspace_source` is
+`all_outputs_source`, the source type `workspace` is `all_outputs`, `preselect_workspace` and
+`selected_workspace` are `preselect_all_outputs` and `selected_all_outputs`; in Rust
+`CaptureSource::AllOutputs`, `SourceRef::AllOutputs`, `PersistedSource::AllOutputs`,
+`PickerTypes::ALL_OUTPUTS`. Every element keeps its place, arguments and value and every
+interface stays version 1, so a portal and a Skarn built on either side of the rename work
+together (`protocols/tests/roundtrip.rs` compares the XML with the one before it, kept in
+`protocols/tests/fixtures/`). Unchanged: the restore data's `"kind": "workspace"`, which the
+portal keeps writing and now reads as `"all-outputs"` too; the PipeWire `mapping_id`
+`"skarn-workspace"`; the picker label "All monitors". The debug CLI's source flag is
+`--all-outputs`, with `--workspace` kept as an alias (in `capture-probe` too). The rest of this
+contract keeps the old names as a record of what was built.
+
 ---
 
 **Verification done for this contract** (details in §3.3):

@@ -19,9 +19,9 @@
 //! without a picker answers them, `cancelled(unavailable)`; the requests that described them are
 //! logged. With [`Setup::screenshots`] the fake offers `skarn_screenshot_manager_v1` as well: its
 //! screenshot pickers are answered like screencast pickers, and its colour pickers as
-//! [`Skarn::color_answer`] says, by default `cancelled(unavailable)`. The workspace source of
-//! `skarn_portal_manager_v1.create_workspace_source` is the source [`WORKSPACE`]: with the
-//! `workspace_source` capability it is as big as Skarn makes it, the outputs' bounding box at
+//! [`Skarn::color_answer`] says, by default `cancelled(unavailable)`. The all-outputs source of
+//! `skarn_portal_manager_v1.create_all_outputs_source` is the source [`ALL_OUTPUTS`]: with the
+//! `all_outputs_source` capability it is as big as Skarn makes it, the outputs' bounding box at
 //! their largest scale; without, it is inert, as Skarn's is, and its sessions stop at once.
 //!
 //! Global shortcuts are grabbed and the shortcuts dialog answered as Skarn at M4.3 does, by a
@@ -692,9 +692,9 @@ impl Dispatch<WlShm, ()> for Skarn {
  * Captures
  */
 
-/// The source name of the workspace, all outputs as laid out, in the log and for
+/// The source name of all outputs as laid out, in the log and for
 /// [`Skarn::paint`] and the like.
-pub const WORKSPACE: &str = "workspace";
+pub const ALL_OUTPUTS: &str = "all-outputs";
 
 /// `/dev/dri/renderD128`, the `dmabuf_device` of every session unless the setup says otherwise.
 pub const RENDER_NODE: u64 = (226 << 8) | 128;
@@ -947,11 +947,11 @@ impl CaptureSession {
 }
 
 impl Skarn {
-    /// The size of source `name`: an output's mode, a window's size at its scale, the
-    /// workspace's. `None` for a source that is gone or inert.
+    /// The size of source `name`: an output's mode, a window's size at its scale, that of
+    /// all outputs. `None` for a source that is gone or inert.
     fn source_size(&self, name: &str) -> Option<(i32, i32)> {
-        if name == WORKSPACE {
-            return self.workspace_size();
+        if name == ALL_OUTPUTS {
+            return self.all_outputs_size();
         }
         let output = self.output(name).map(|output| output.mode);
         output.or_else(|| {
@@ -963,11 +963,11 @@ impl Skarn {
         })
     }
 
-    /// The workspace's size as Skarn makes it: the logical bounding box of the outputs at their
+    /// The size of all outputs as Skarn makes it: the logical bounding box of the outputs at their
     /// largest scale, lowered so that no side exceeds 8192 pixels. `None` without outputs, or
-    /// without the `workspace_source` capability, which makes workspace sources inert.
-    fn workspace_size(&self) -> Option<(i32, i32)> {
-        if !self.setup.capabilities.contains(Capability::WorkspaceSource) {
+    /// without the `all_outputs_source` capability, which makes all-outputs sources inert.
+    fn all_outputs_size(&self) -> Option<(i32, i32)> {
+        if !self.setup.capabilities.contains(Capability::AllOutputsSource) {
             return None;
         }
         let outputs = &self.setup.outputs;
@@ -1968,9 +1968,9 @@ impl Dispatch<SkarnPortalManagerV1, ()> for Skarn {
                 data_init.init(id, ());
                 state.log("create_screencast_picker".into());
             }
-            Request::CreateWorkspaceSource { source } => {
-                data_init.init(source, WORKSPACE.to_owned());
-                state.log("create_workspace_source".into());
+            Request::CreateAllOutputsSource { source } => {
+                data_init.init(source, ALL_OUTPUTS.to_owned());
+                state.log("create_all_outputs_source".into());
             }
             Request::QueryToplevel { identifier } => {
                 let size = state
@@ -2063,7 +2063,8 @@ pub enum Picked {
     Output(String),
     /// A window, by identifier, with its logical size.
     Toplevel(String, (i32, i32)),
-    Workspace,
+    /// All outputs.
+    AllOutputs,
 }
 
 /// How the fake answers a screencast picker once it is shown.
@@ -2111,7 +2112,7 @@ impl PickerAnswer {
                         Picked::Toplevel(identifier, (width, height)) => {
                             picker.selected_toplevel(identifier.clone(), *width, *height)
                         }
-                        Picked::Workspace => picker.selected_workspace(),
+                        Picked::AllOutputs => picker.selected_all_outputs(),
                     }
                 }
                 picker.done((*cursor_visible).into(), (*remember).into());
@@ -2171,7 +2172,7 @@ impl Dispatch<SkarnScreencastPickerV1, ()> for Skarn {
             Request::SetPersist { mode, remember } => format!("set_persist {} {remember}", enum_name(mode)),
             Request::PreselectOutput { name } => format!("preselect_output {name}"),
             Request::PreselectToplevel { identifier } => format!("preselect_toplevel {identifier}"),
-            Request::PreselectWorkspace => "preselect_workspace".into(),
+            Request::PreselectAllOutputs => "preselect_all_outputs".into(),
             Request::Show => {
                 if !state.picker_answer.send(picker) {
                     state.pickers.push(picker.clone());

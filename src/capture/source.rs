@@ -7,7 +7,7 @@
 //!   (`grim -o`, the portal's monitor streams);
 //! * `ext_foreign_toplevel_image_capture_source_manager_v1.create_source(handle)`: a window of the
 //!   toplevel list ([`super::toplevels`]; `grim -T`, the portal's window streams);
-//! * `skarn_portal_manager_v1.create_workspace_source`: every output at once, the portal's "All
+//! * `skarn_portal_manager_v1.create_all_outputs_source`: every output at once, the portal's "All
 //!   monitors", through [`init_source`].
 //!
 //! Every source object carries a [`CaptureSourceData`] whichever factory made it, so the capture
@@ -76,8 +76,8 @@ pub enum CaptureSource {
     /// A window of the toplevel list, by its identifier there.
     Toplevel(ToplevelId),
     /// Every output, composed in the global layout. Only
-    /// `skarn_portal_manager_v1.create_workspace_source` makes one.
-    Workspace,
+    /// `skarn_portal_manager_v1.create_all_outputs_source` makes one.
+    AllOutputs,
     /// Made from an inert object: the `wl_output` of an output that is gone, or a toplevel handle
     /// the list closed. Sessions on it are stopped at once.
     Invalid,
@@ -106,7 +106,7 @@ impl CaptureSource {
     }
 }
 
-/// How a source is named in the log: `output DP-1`, `toplevel <identifier>`, `workspace` or
+/// How a source is named in the log: `output DP-1`, `toplevel <identifier>`, `all-outputs` or
 /// `invalid`.
 impl fmt::Display for CaptureSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -116,7 +116,7 @@ impl fmt::Display for CaptureSource {
                 None => f.write_str("output (removed)"),
             },
             CaptureSource::Toplevel(identifier) => write!(f, "toplevel {identifier}"),
-            CaptureSource::Workspace => f.write_str("workspace"),
+            CaptureSource::AllOutputs => f.write_str("all-outputs"),
             CaptureSource::Invalid => f.write_str("invalid"),
         }
     }
@@ -132,7 +132,7 @@ pub struct CaptureSourceData {
 }
 
 /// Initialises `id`, a source created by a request of another protocol, as `source`. This is how
-/// `skarn_portal_manager_v1.create_workspace_source` makes the workspace source: the `New` its
+/// `skarn_portal_manager_v1.create_all_outputs_source` makes the all-outputs source: the `New` its
 /// generated request carries names wayland-protocols' `ExtImageCaptureSourceV1`, the very type
 /// Smithay re-exports, so it comes here unchanged.
 pub fn init_source<D>(
@@ -370,7 +370,7 @@ mod tests {
     const TOPLEVEL_MANAGER: &str = "ext_foreign_toplevel_image_capture_source_manager_v1";
 
     /// A compositor with nothing but what sources are made of: outputs, the toplevel list, the
-    /// source managers and the portal manager's workspace source.
+    /// source managers and the portal manager's all-outputs source.
     struct TestState {
         toplevels: ForeignToplevelListState,
     }
@@ -426,8 +426,8 @@ mod tests {
         ) {
             match request {
                 // Exactly what the portal protocol does with the request.
-                skarn_portal_manager_v1::Request::CreateWorkspaceSource { source } => {
-                    crate::capture::init_source(data_init, source, crate::capture::CaptureSource::Workspace);
+                skarn_portal_manager_v1::Request::CreateAllOutputsSource { source } => {
+                    crate::capture::init_source(data_init, source, crate::capture::CaptureSource::AllOutputs);
                 }
                 request => panic!("not used by these tests: {request:?}"),
             }
@@ -817,19 +817,19 @@ mod tests {
     }
 
     #[test]
-    fn the_portal_makes_the_workspace_source_through_init_source() {
+    fn the_portal_makes_the_all_outputs_source_through_init_source() {
         let mut harness = Harness::new();
         let (portal, mut wire) = harness.connect(ClientState::with_role(ClientRole::Portal));
         let registry = harness.registry(&mut wire);
         let manager = wire.bind(&registry, "skarn_portal_manager_v1", 1);
         let source = wire.new_id();
-        let opcode = skarn_portal_manager_v1::REQ_CREATE_WORKSPACE_SOURCE_OPCODE;
+        let opcode = skarn_portal_manager_v1::REQ_CREATE_ALL_OUTPUTS_SOURCE_OPCODE;
         wire.send(manager, opcode, &[Arg::Uint(source)]);
         let answer = harness.roundtrip(&mut wire);
         assert!(!answer.iter().any(Message::is_display_error));
 
-        assert_eq!(harness.source(&portal, source), Some(CaptureSource::Workspace));
-        assert_eq!(CaptureSource::Workspace.to_string(), "workspace");
+        assert_eq!(harness.source(&portal, source), Some(CaptureSource::AllOutputs));
+        assert_eq!(CaptureSource::AllOutputs.to_string(), "all-outputs");
     }
 
     #[test]

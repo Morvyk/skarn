@@ -46,14 +46,14 @@
 //! dma-bufs out of every offer.
 //!
 //! New constraints (a mode or scale change, a resized window, an output plugged in beside the
-//! workspace) make the stream offer the new size, at most every [`Throttle::RENEGOTIATION`]: a
+//! others) make the stream offer the new size, at most every [`Throttle::RENEGOTIATION`]: a
 //! window being resized updates four times a second instead of flooding PipeWire. The capture
 //! meanwhile writes only into buffers of the new size, which come with the new format. The
-//! stream's rate is its source's refresh (the fastest output's for a window or the workspace),
+//! stream's rate is its source's refresh (the fastest output's for a window or all outputs),
 //! capped by `SKARN_PORTAL_MAX_FPS`; the capture is paced to what the consumer chose.
 //!
 //! Start reports each stream as ScreenCast describes it (D21): a monitor at its logical place
-//! and size; the workspace, whose node is called [`WORKSPACE_DESCRIPTION`], as a monitor at the
+//! and size; all outputs, whose node is called [`ALL_OUTPUTS_DESCRIPTION`], as a monitor at the
 //! logical bounding box of every output, whatever the pixel size of its buffers; a window at the
 //! logical size the picker saw, without a place. A window restored without the picker has its
 //! logical size from Skarn (`query_toplevel`), which Start waits for; without an answer (no
@@ -103,11 +103,12 @@ pub const NODE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The variable that caps the frame rate streams offer (`SKARN_PORTAL_MAX_FPS=30`).
 pub const MAX_FPS_ENV: &str = "SKARN_PORTAL_MAX_FPS";
 
-/// The node description of the workspace's stream: the name of its tile in the picker (D22).
-pub const WORKSPACE_DESCRIPTION: &str = "All monitors";
+/// The node description of the all-outputs stream: the name of its tile in the picker (D22).
+pub const ALL_OUTPUTS_DESCRIPTION: &str = "All monitors";
 
-/// The `mapping_id` of the workspace's stream (D21).
-pub const WORKSPACE_MAPPING_ID: &str = "skarn-workspace";
+/// The `mapping_id` of the all-outputs stream (D21); it keeps the name it had before S1, which
+/// applications may have stored.
+pub const ALL_OUTPUTS_MAPPING_ID: &str = "skarn-workspace";
 
 /// How many times one service goes round (streams, capture, events) before it leaves the rest
 /// for the next dispatch.
@@ -163,10 +164,10 @@ fn retry_wait(interval: Duration, retries: u32) -> Duration {
         .min(MAX_RETRY_WAIT.max(interval))
 }
 
-/// Where the workspace lies in the global layout, as its stream reports it: the logical
+/// Where all outputs lie in the global layout, as its stream reports it: the logical
 /// bounding box of `model`'s outputs, as its top-left corner (the smallest x and y of them) and
 /// its size. `None` without outputs.
-fn workspace_bounds(model: &Model) -> Option<((i32, i32), (i32, i32))> {
+fn all_outputs_bounds(model: &Model) -> Option<((i32, i32), (i32, i32))> {
     let (left, top, right, bottom) = model
         .outputs()
         .map(|output| {
@@ -886,14 +887,14 @@ impl Cast {
                 )
             }
             // A monitor as big as all of them: its buffers are at the largest output scale.
-            SourceRef::Workspace => {
-                let bounds = workspace_bounds(model);
+            SourceRef::AllOutputs => {
+                let bounds = all_outputs_bounds(model);
                 (
                     SourceTypes::MONITOR,
                     bounds.map(|(position, _)| position),
                     bounds.map_or(buffer_size, |(_, size)| size),
-                    WORKSPACE_MAPPING_ID.into(),
-                    PersistedSource::Workspace,
+                    ALL_OUTPUTS_MAPPING_ID.into(),
+                    PersistedSource::AllOutputs,
                 )
             }
         };
@@ -1247,7 +1248,7 @@ impl MediaState {
                     .unwrap_or(identifier);
                 (shm::ALPHA_FIRST, fastest(), format!("Window — {name}"))
             }
-            SourceRef::Workspace => (shm::OPAQUE_FIRST, fastest(), WORKSPACE_DESCRIPTION.to_owned()),
+            SourceRef::AllOutputs => (shm::OPAQUE_FIRST, fastest(), ALL_OUTPUTS_DESCRIPTION.to_owned()),
         };
         let max_fps = offered_fps(refresh, max_fps_cap());
         let options = CaptureOptions {
@@ -1437,16 +1438,16 @@ mod tests {
     }
 
     #[test]
-    fn the_workspace_is_the_bounding_box_of_the_outputs() {
+    fn all_outputs_are_the_bounding_box_of_the_outputs() {
         let mut model = Model::default();
-        assert_eq!(workspace_bounds(&model), None);
+        assert_eq!(all_outputs_bounds(&model), None);
         plug(&mut model, 1, "DP-1", (0, 0), (2560, 1440));
-        assert_eq!(workspace_bounds(&model), Some(((0, 0), (2560, 1440))));
+        assert_eq!(all_outputs_bounds(&model), Some(((0, 0), (2560, 1440))));
         // 1920x1080 at scale 2, right of it and lower: logical sizes, whatever the modes.
         plug(&mut model, 2, "HDMI-A-1", (2560, 900), (960, 540));
-        assert_eq!(workspace_bounds(&model), Some(((0, 0), (3520, 1440))));
+        assert_eq!(all_outputs_bounds(&model), Some(((0, 0), (3520, 1440))));
         // Left of and above the others: the corner moves with it.
         plug(&mut model, 3, "eDP-1", (-1280, -200), (1280, 800));
-        assert_eq!(workspace_bounds(&model), Some(((-1280, -200), (4800, 1640))));
+        assert_eq!(all_outputs_bounds(&model), Some(((-1280, -200), (4800, 1640))));
     }
 }

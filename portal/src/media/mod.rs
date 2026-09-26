@@ -362,7 +362,7 @@ impl fmt::Display for MediaState {
         if self.portal.is_bound() {
             let flags = [
                 ("picker", capabilities.picker),
-                ("workspace_source", capabilities.workspace_source),
+                ("all_outputs_source", capabilities.all_outputs_source),
                 ("shortcuts", capabilities.shortcuts),
                 ("dialog_clients", capabilities.dialog_clients),
                 ("cursor_sessions", capabilities.cursor_sessions),

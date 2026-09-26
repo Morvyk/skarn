@@ -69,11 +69,11 @@ use wayland_protocols::ext::{
 /// The commands, as `help` prints them.
 const HELP: &str = "\
 ready                               skarn_portal_manager_v1.ready (a second one is an error)
-pick [monitor] [window] [workspace] [types=N] [multiple] [cursor]
+pick [monitor] [window] [all-outputs] [types=N] [multiple] [cursor]
      [persist=none|transient|persistent] [remember] [app=ID] [name=NAME] [parent=WINDOW]
-     [preselect-output=NAME]... [preselect-toplevel=ID]... [preselect-workspace]
+     [preselect-output=NAME]... [preselect-toplevel=ID]... [preselect-all-outputs]
                                     a screencast picker pN: the setters given, then show
-workspace                           a workspace capture source wN and a capture session on it
+all-outputs                         an all-outputs capture source wN and a capture session on it
 shortcut APP ID TRIGGER             register_shortcut: a grab gN
 shortcuts-dialog bind|configure APP [name=NAME] [parent=WINDOW]
      [row ID DESCRIPTION [preferred=TRIGGER] [current=TRIGGER] [new] [flags=N]]...
@@ -357,7 +357,7 @@ enum Object {
     /// `cN`
     Dialog(SkarnPortalDialogV1),
     /// `wN`: the source and the capture session on it.
-    Workspace(ExtImageCaptureSourceV1, Option<ExtImageCopyCaptureSessionV1>),
+    AllOutputs(ExtImageCaptureSourceV1, Option<ExtImageCopyCaptureSessionV1>),
 }
 
 /// A row of a shortcuts dialog, as `add_shortcut` takes it.
@@ -373,7 +373,7 @@ struct Row {
 enum Preselect {
     Output(String),
     Toplevel(String),
-    Workspace,
+    AllOutputs,
 }
 
 /// Everything the probe knows and holds.
@@ -525,7 +525,7 @@ impl Probe {
         match (verb, args) {
             ("ready", []) => manager.ready(),
             ("pick", args) => self.pick(manager, args, qh)?,
-            ("workspace", []) => self.workspace(manager, qh),
+            ("all-outputs", []) => self.all_outputs(manager, qh),
             ("shortcut", [app_id, shortcut_id, trigger]) => {
                 let name = self.name('g');
                 let grab =
@@ -563,11 +563,11 @@ impl Probe {
                 None => match arg.as_str() {
                     "monitor" => *types.get_or_insert(SourceType::empty()) |= SourceType::Monitor,
                     "window" => *types.get_or_insert(SourceType::empty()) |= SourceType::Window,
-                    "workspace" => *types.get_or_insert(SourceType::empty()) |= SourceType::Workspace,
+                    "all-outputs" => *types.get_or_insert(SourceType::empty()) |= SourceType::AllOutputs,
                     "multiple" => multiple = true,
                     "cursor" => cursor = true,
                     "remember" => remember = true,
-                    "preselect-workspace" => preselects.push(Preselect::Workspace),
+                    "preselect-all-outputs" => preselects.push(Preselect::AllOutputs),
                     _ => return Err(format!("pick: unknown argument {arg:?}")),
                 },
                 Some(_) => return Err(format!("pick: unknown argument {arg:?}")),
@@ -597,7 +597,7 @@ impl Probe {
             match preselect {
                 Preselect::Output(output) => picker.preselect_output(output),
                 Preselect::Toplevel(identifier) => picker.preselect_toplevel(identifier),
-                Preselect::Workspace => picker.preselect_workspace(),
+                Preselect::AllOutputs => picker.preselect_all_outputs(),
             }
         }
         picker.show();
@@ -606,11 +606,11 @@ impl Probe {
         Ok(())
     }
 
-    /// `workspace`: a workspace source, and a capture session on it when Skarn shows this client
+    /// `all-outputs`: an all-outputs source, and a capture session on it when Skarn shows this client
     /// the capture manager.
-    fn workspace(&mut self, manager: &SkarnPortalManagerV1, qh: &QueueHandle<Probe>) {
+    fn all_outputs(&mut self, manager: &SkarnPortalManagerV1, qh: &QueueHandle<Probe>) {
         let name = self.name('w');
-        let source = manager.create_workspace_source(qh, name.clone());
+        let source = manager.create_all_outputs_source(qh, name.clone());
         let session = self
             .capture
             .as_ref()
@@ -620,7 +620,7 @@ impl Probe {
                 "{name}: source created; no ext_image_copy_capture_manager_v1 for a session"
             ));
         }
-        self.objects.push((name, Object::Workspace(source, session)));
+        self.objects.push((name, Object::AllOutputs(source, session)));
     }
 
     /// `shortcuts-dialog`: a shortcuts dialog, its rows, then `show`.
@@ -753,7 +753,7 @@ impl Probe {
                 self.dialogs.remove(name);
                 dialog.destroy();
             }
-            Object::Workspace(source, session) => {
+            Object::AllOutputs(source, session) => {
                 if let Some(session) = session {
                     session.destroy();
                 }
@@ -958,7 +958,7 @@ impl Dispatch<SkarnScreencastPickerV1, String> for Probe {
                 width,
                 height,
             } => format!("selected_toplevel {identifier} ({width}x{height})"),
-            Event::SelectedWorkspace => "selected_workspace".into(),
+            Event::SelectedAllOutputs => "selected_all_outputs".into(),
             Event::Done {
                 cursor_visible,
                 remember,
@@ -1192,7 +1192,7 @@ mod tests {
         assert_eq!(number("8"), Ok(8));
         assert_eq!(number("0x18"), Ok(0x18));
         assert!(number("eight").is_err());
-        assert_eq!(snake("WorkspaceSource"), "workspace_source");
+        assert_eq!(snake("AllOutputsSource"), "all_outputs_source");
         assert_eq!(
             value(WEnum::Value(skarn_screencast_picker_v1::CancelReason::ParentClosed)),
             "parent_closed"

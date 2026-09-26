@@ -1,8 +1,8 @@
 //! ScreenCast on a private bus.
 //!
 //! First the D-Bus side against the fake media thread (`common/mod.rs`): the properties, the
-//! order of the methods, what Start asks the picker for (D21: the workspace only with Skarn's
-//! workspace sources), how the answers become responses (D32) and results, an application that
+//! order of the methods, what Start asks the picker for (D21: all outputs only with Skarn's
+//! all-outputs sources), how the answers become responses (D32) and results, an application that
 //! asks again right after a dismissal (not asked for a while), several sources as several
 //! streams, closing the request or the session while Start waits, and the end of the
 //! streams; restore data that finds everything again (no picker), that does not (the picker with
@@ -29,7 +29,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use common::pipewire::{Consumer, PrivatePipeWire};
-use common::skarn::{NOT_A_GPU, Output, Picked, PickerAnswer, Setup, WORKSPACE, Window, pattern};
+use common::skarn::{ALL_OUTPUTS, NOT_A_GPU, Output, Picked, PickerAnswer, Setup, Window, pattern};
 use common::*;
 use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::Capability;
 use skarn_protocols::portal::v1::server::skarn_screencast_picker_v1::CancelReason;
@@ -79,11 +79,11 @@ async fn screencast_portal_with(bus: &PrivateBus, capabilities: Capabilities) ->
     portal
 }
 
-/// Skarn with its picker and workspace sources.
+/// Skarn with its picker and all-outputs sources.
 fn picker_capabilities() -> Capabilities {
     Capabilities {
         picker: true,
-        workspace_source: true,
+        all_outputs_source: true,
         ..skarn_capabilities()
     }
 }
@@ -353,7 +353,7 @@ async fn a_monitor_is_shared() {
             app_id: APP.into(),
             app_name: String::new(),
             parent_window: "x11:2a".into(),
-            // Monitors and windows, several of them, without the workspace: Skarn's workspace
+            // Monitors and windows, several of them, without all outputs: Skarn's all-outputs
             // sources are not known to work. Remember starts on.
             types: PickerTypes::MONITOR | PickerTypes::WINDOW,
             multiple: true,
@@ -507,17 +507,17 @@ async fn select_sources_reads_its_options() {
     assert_eq!(answered(task).await, (2, Results::new()));
 }
 
-/// The picker offers what SelectSources allowed (D21): monitors bring the workspace ("All
-/// monitors") along when Skarn's workspace sources work, windows come alone; several sources
+/// The picker offers what SelectSources allowed (D21): monitors bring all outputs ("All
+/// monitors") along when Skarn's all-outputs sources work, windows come alone; several sources
 /// when the application asked for several.
 #[tokio::test]
 async fn the_picker_offers_what_the_application_may_share() {
     let bus = PrivateBus::start();
     let client = bus.connect().await;
     let mut portal = screencast_portal_with(&bus, picker_capabilities()).await;
-    let everything = PickerTypes::MONITOR | PickerTypes::WORKSPACE | PickerTypes::WINDOW;
+    let everything = PickerTypes::MONITOR | PickerTypes::ALL_OUTPUTS | PickerTypes::WINDOW;
     for (index, (types, multiple, offered)) in [
-        (1u32, false, PickerTypes::MONITOR | PickerTypes::WORKSPACE),
+        (1u32, false, PickerTypes::MONITOR | PickerTypes::ALL_OUTPUTS),
         (2, true, PickerTypes::WINDOW),
         (3, true, everything),
         // VIRTUAL is dropped, the rest stays.
@@ -572,7 +572,7 @@ async fn several_sources_become_several_streams() {
     };
     reply
         .send(PickOutcome::Selected {
-            sources: vec![(window.clone(), Some((800, 600))), (SourceRef::Workspace, None)],
+            sources: vec![(window.clone(), Some((800, 600))), (SourceRef::AllOutputs, None)],
             cursor_visible: false,
             remember: false,
         })
@@ -587,7 +587,7 @@ async fn several_sources_become_several_streams() {
                 logical_size: Some((800, 600)),
             },
             CastRequest {
-                source: SourceRef::Workspace,
+                source: SourceRef::AllOutputs,
                 stream_id: "1".into(),
                 logical_size: None,
             },
@@ -609,7 +609,7 @@ async fn several_sources_become_several_streams() {
             identifier: "f3a9".into(),
         },
     };
-    let workspace_stream = StreamInfo {
+    let all_outputs_stream = StreamInfo {
         cast: 2,
         node_id: 41,
         serial: Some(1041),
@@ -618,26 +618,26 @@ async fn several_sources_become_several_streams() {
         size: (3840, 1080),
         mapping_id: "skarn-workspace".into(),
         stream_id: "1".into(),
-        persisted: PersistedSource::Workspace,
+        persisted: PersistedSource::AllOutputs,
     };
-    reply.send(Ok(vec![window_stream, workspace_stream])).unwrap();
+    reply.send(Ok(vec![window_stream, all_outputs_stream])).unwrap();
 
     let (response, results) = answered(task).await;
     assert_eq!(response, 0);
-    let [(window_node, window), (workspace_node, workspace)] = &streams(&results)[..] else {
+    let [(window_node, window), (all_outputs_node, all_outputs)] = &streams(&results)[..] else {
         panic!("two streams expected: {results:?}");
     };
-    assert_eq!((*window_node, *workspace_node), (40, 41));
+    assert_eq!((*window_node, *all_outputs_node), (40, 41));
     assert_eq!(property(window, "id"), Value::from("0"));
     assert_eq!(property(window, "source_type"), Value::from(2u32));
     assert!(!window.contains_key("position"), "only monitors have a position");
     assert_eq!(property(window, "size"), Value::from((800, 600)));
     assert_eq!(property(window, "mapping_id"), Value::from("window:f3a9"));
-    assert_eq!(property(workspace, "id"), Value::from("1"));
-    assert_eq!(property(workspace, "source_type"), Value::from(1u32));
-    assert_eq!(property(workspace, "position"), Value::from((-1920, 0)));
-    assert_eq!(property(workspace, "size"), Value::from((3840, 1080)));
-    assert_eq!(property(workspace, "mapping_id"), Value::from("skarn-workspace"));
+    assert_eq!(property(all_outputs, "id"), Value::from("1"));
+    assert_eq!(property(all_outputs, "source_type"), Value::from(1u32));
+    assert_eq!(property(all_outputs, "position"), Value::from((-1920, 0)));
+    assert_eq!(property(all_outputs, "size"), Value::from((3840, 1080)));
+    assert_eq!(property(all_outputs, "mapping_id"), Value::from("skarn-workspace"));
 }
 
 /// Only what the picker offered is shared: of a single selection the first source, and nothing
@@ -1594,7 +1594,7 @@ fn a_picker_describes_the_request_and_brings_the_answer() {
             sources: vec![
                 Picked::Toplevel("f3a9c0de5b7a4e1f".into(), (800, 600)),
                 Picked::Output("DP-1".into()),
-                Picked::Workspace,
+                Picked::AllOutputs,
             ],
             cursor_visible: true,
             remember: true,
@@ -1604,7 +1604,7 @@ fn a_picker_describes_the_request_and_brings_the_answer() {
         app_id: APP.into(),
         app_name: "Recorder".into(),
         parent_window: "wayland:2f1e".into(),
-        types: PickerTypes::MONITOR | PickerTypes::WINDOW | PickerTypes::WORKSPACE,
+        types: PickerTypes::MONITOR | PickerTypes::WINDOW | PickerTypes::ALL_OUTPUTS,
         multiple: true,
         persist_mode: PersistMode::Persistent,
         cursor_default_visible: true,
@@ -1614,7 +1614,7 @@ fn a_picker_describes_the_request_and_brings_the_answer() {
             SourceRef::Toplevel {
                 identifier: "f3a9c0de5b7a4e1f".into(),
             },
-            SourceRef::Workspace,
+            SourceRef::AllOutputs,
         ],
     });
     assert_eq!(
@@ -1628,7 +1628,7 @@ fn a_picker_describes_the_request_and_brings_the_answer() {
                     Some((800, 600))
                 ),
                 (SourceRef::Output { name: "DP-1".into() }, None),
-                (SourceRef::Workspace, None),
+                (SourceRef::AllOutputs, None),
             ],
             cursor_visible: true,
             remember: true,
@@ -1645,7 +1645,7 @@ fn a_picker_describes_the_request_and_brings_the_answer() {
             "set_persist Persistent 1".into(),
             "preselect_output DP-1".into(),
             "preselect_toplevel f3a9c0de5b7a4e1f".into(),
-            "preselect_workspace".into(),
+            "preselect_all_outputs".into(),
             "show".into(),
         ]
     );
@@ -1827,8 +1827,8 @@ fn small_setup() -> Setup {
     }
 }
 
-/// Skarn with its picker and workspace sources: DP-1 at 16,8, 64x32 logical at scale 2 (a
-/// 128x64 mode), and HDMI-A-1 at 80,0, 48x24; the workspace is their bounding box, 112x40
+/// Skarn with its picker and all-outputs sources: DP-1 at 16,8, 64x32 logical at scale 2 (a
+/// 128x64 mode), and HDMI-A-1 at 80,0, 48x24; all outputs are their bounding box, 112x40
 /// logical at 16,0, captured at the larger scale, 224x80. One window of 40x30. Memfds, as in
 /// [`small_setup`].
 fn picker_setup() -> Setup {
@@ -1845,7 +1845,7 @@ fn picker_setup() -> Setup {
         ..Output::new("HDMI-A-1", 80, None)
     };
     Setup {
-        capabilities: Capability::Picker | Capability::WorkspaceSource,
+        capabilities: Capability::Picker | Capability::AllOutputsSource,
         outputs: vec![dp1, hdmi],
         windows: vec![Window {
             size: (40, 30),
@@ -1987,7 +1987,7 @@ async fn the_autopicked_monitor_streams_until_it_goes_away() {
 }
 
 /// Without the switch Start asks Skarn's picker, which Skarn without the picker capability
-/// answers unavailable: response 2. Without Skarn's workspace sources the picker offers monitors
+/// answers unavailable: response 2. Without Skarn's all-outputs sources the picker offers monitors
 /// and windows only. Closing the request while a picker is up closes Skarn's picker.
 #[tokio::test]
 async fn without_the_switch_skarns_picker_is_asked() {
@@ -2223,7 +2223,7 @@ async fn a_window_is_shared_at_the_size_the_picker_saw() {
     terminate(&mut child).await;
 }
 
-/// "All monitors" beside a window: the workspace comes from Skarn's portal manager and is
+/// "All monitors" beside a window: all outputs come from Skarn's portal manager and are
 /// reported as one monitor at the logical bounding box of the outputs (D21), whatever the size
 /// of its buffers; its node is called "All monitors" (D22).
 #[tokio::test]
@@ -2238,27 +2238,27 @@ async fn all_monitors_are_shared_as_one_monitor() {
     serving(&client).await;
 
     let answer = PickerAnswer::Share {
-        sources: vec![Picked::Workspace, Picked::Toplevel("f3a9".into(), (40, 30))],
+        sources: vec![Picked::AllOutputs, Picked::Toplevel("f3a9".into(), (40, 30))],
         cursor_visible: false,
         remember: false,
     };
     let options = vec![("types", Value::from(3u32)), ("multiple", Value::from(true))];
     let (response, results) = share(&client, &skarn, SESSION, options, answer).await;
     assert_eq!(response, 0);
-    let [(workspace_node, workspace), (_, window)] = &streams(&results)[..] else {
+    let [(all_outputs_node, all_outputs), (_, window)] = &streams(&results)[..] else {
         panic!("two streams expected: {results:?}");
     };
-    assert_eq!(property(workspace, "id"), Value::from("0"));
-    assert_eq!(property(workspace, "source_type"), Value::from(1u32));
-    assert_eq!(property(workspace, "position"), Value::from((16, 0)));
-    assert_eq!(property(workspace, "size"), Value::from((112, 40)));
-    assert_eq!(property(workspace, "mapping_id"), Value::from("skarn-workspace"));
+    assert_eq!(property(all_outputs, "id"), Value::from("0"));
+    assert_eq!(property(all_outputs, "source_type"), Value::from(1u32));
+    assert_eq!(property(all_outputs, "position"), Value::from((16, 0)));
+    assert_eq!(property(all_outputs, "size"), Value::from((112, 40)));
+    assert_eq!(property(all_outputs, "mapping_id"), Value::from("skarn-workspace"));
     assert_eq!(property(window, "id"), Value::from("1"));
     assert_eq!(property(window, "mapping_id"), Value::from("window:f3a9"));
-    assert_eq!(skarn.count("create_workspace_source"), 1);
-    assert_eq!(skarn.count(&format!("create_session {WORKSPACE}")), 1);
+    assert_eq!(skarn.count("create_all_outputs_source"), 1);
+    assert_eq!(skarn.count(&format!("create_session {ALL_OUTPUTS}")), 1);
 
-    let consumer = Consumer::start(&pipewire, *workspace_node, 1000);
+    let consumer = Consumer::start(&pipewire, *all_outputs_node, 1000);
     assert_eq!(consumer.description(), "All monitors");
     // At the larger output scale.
     assert_eq!(consumer.frame().pixels, pattern((224, 80)));
@@ -2266,7 +2266,7 @@ async fn all_monitors_are_shared_as_one_monitor() {
     call_on(&client, SESSION, session::INTERFACE, "Close").await.unwrap();
     wait_count(
         &skarn,
-        &format!("ext_image_copy_capture_session_v1.destroy {WORKSPACE}"),
+        &format!("ext_image_copy_capture_session_v1.destroy {ALL_OUTPUTS}"),
         1,
     );
     wait_count(&skarn, "ext_image_copy_capture_session_v1.destroy f3a9", 1);
@@ -2276,7 +2276,7 @@ async fn all_monitors_are_shared_as_one_monitor() {
 
 /// Each way Skarn's picker ends without a choice is the response D32 names: the requesting
 /// window went away, 2; no picker to show, 2; the user dismissed it, 1. A choice the picker was
-/// not offered (the workspace where only windows may be shared) starts nothing: 2. Asked again
+/// not offered (all outputs where only windows may be shared) starts nothing: 2. Asked again
 /// right after the dismissal, the portal answers 1 without a picker.
 #[tokio::test]
 async fn each_way_the_picker_ends_is_a_response() {
@@ -2286,14 +2286,14 @@ async fn each_way_the_picker_ends_is_a_response() {
     let (skarn, mut child) = spawn_portal_with(picker_setup(), &dirs, &bus, None, &[]);
     serving(&client).await;
 
-    let workspace = PickerAnswer::Share {
-        sources: vec![Picked::Workspace],
+    let all_outputs = PickerAnswer::Share {
+        sources: vec![Picked::AllOutputs],
         cursor_visible: false,
         remember: false,
     };
     let options = vec![("types", Value::from(2u32))];
     assert_eq!(
-        share(&client, &skarn, SESSION, options, workspace).await,
+        share(&client, &skarn, SESSION, options, all_outputs).await,
         (2, Results::new())
     );
     let cancel = PickerAnswer::Cancel;
@@ -2316,7 +2316,7 @@ async fn each_way_the_picker_ends_is_a_response() {
         4,
         "no picker after the dismissal"
     );
-    assert_eq!(skarn.count("create_workspace_source"), 0);
+    assert_eq!(skarn.count("create_all_outputs_source"), 0);
     assert!(
         !skarn
             .requests()

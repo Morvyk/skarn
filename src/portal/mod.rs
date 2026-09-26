@@ -97,12 +97,12 @@ impl PortalState {
     /// What this Skarn implements of the portal protocol, the `capabilities` every manager gets
     /// first. It is the same for every bind while Skarn runs. A missing bit is never an error
     /// for the portal: pickers and shortcuts dialogs are cancelled and grabs rejected as
-    /// `unavailable`, workspace sources capture nothing and dialog clients are accepted without
+    /// `unavailable`, all-outputs sources capture nothing and dialog clients are accepted without
     /// a parent. Each feature sets its bit here once it exists.
     pub fn capabilities(&self) -> Capability {
         Capability::empty()
-            // Workspace sources capture every output (crate::capture::views).
-            | Capability::WorkspaceSource
+            // All-outputs sources capture every output (crate::capture::views).
+            | Capability::AllOutputsSource
             // Skarn draws the screencast picker (crate::ui::picker).
             | Capability::Picker
             // Skarn grabs global shortcuts (shortcuts) and asks for their triggers in its own

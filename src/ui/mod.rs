@@ -191,7 +191,7 @@ pub enum SourceKey {
     /// A toplevel, by its `ext_foreign_toplevel_handle_v1` identifier.
     Toplevel(String),
     /// Every output at once ("All monitors").
-    Workspace,
+    AllOutputs,
 }
 
 /// The screencast picker's answer.

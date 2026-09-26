@@ -87,8 +87,8 @@ fn find(model: &Model, source: &PersistedSource, types: PickerTypes) -> Option<S
         } if types.contains(PickerTypes::WINDOW) => {
             find_window(model, identifier, app_id, title).map(|identifier| SourceRef::Toplevel { identifier })
         }
-        PersistedSource::Workspace if types.contains(PickerTypes::WORKSPACE) => {
-            model.outputs().next().map(|_| SourceRef::Workspace)
+        PersistedSource::AllOutputs if types.contains(PickerTypes::ALL_OUTPUTS) => {
+            model.outputs().next().map(|_| SourceRef::AllOutputs)
         }
         _ => None,
     }
@@ -187,9 +187,9 @@ fn find_window(model: &Model, identifier: &str, app_id: &str, title: &str) -> Op
 impl MediaState {
     /// Finds the live sources restore data describes (`MediaCommand::ResolveRestore`), of those
     /// the application may share: the D-Bus source `types`, where monitors bring "All monitors"
-    /// along when Skarn's workspace sources work, as the picker would offer them.
+    /// along when Skarn's all-outputs sources work, as the picker would offer them.
     pub fn resolve_restore(&self, sources: &[PersistedSource], types: SourceTypes) -> Vec<Option<SourceRef>> {
-        let types = PickerTypes::for_request(types, self.capabilities().workspace_source);
+        let types = PickerTypes::for_request(types, self.capabilities().all_outputs_source);
         resolve(self.model(), sources, types)
     }
 }
@@ -490,9 +490,9 @@ mod tests {
     #[test]
     fn all_monitors_are_found_while_there_is_a_monitor() {
         let now = model(&[("DP-1", Some(DELL))], &[]);
-        let workspace = PersistedSource::Workspace;
-        assert_eq!(found(&now, &workspace), Some(SourceRef::Workspace));
-        assert_eq!(found(&model(&[], &[]), &workspace), None);
+        let all_outputs = PersistedSource::AllOutputs;
+        assert_eq!(found(&now, &all_outputs), Some(SourceRef::AllOutputs));
+        assert_eq!(found(&model(&[], &[]), &all_outputs), None);
     }
 
     #[test]
@@ -501,20 +501,20 @@ mod tests {
         let sources = [
             monitor(["DP-1", "DEL", "DELL U2723QE", "7XK2F83"]),
             window(["aa11", "org.gnome.Nautilus", "Home"]),
-            PersistedSource::Workspace,
+            PersistedSource::AllOutputs,
         ];
         assert_eq!(
             resolve(&now, &sources, PickerTypes::WINDOW),
             [None, toplevel("aa11"), None]
         );
-        // Monitors, but without working workspace sources.
+        // Monitors, but without working all-outputs sources.
         assert_eq!(
             resolve(&now, &sources, PickerTypes::MONITOR),
             [output("DP-1"), None, None]
         );
         assert_eq!(
             resolve(&now, &sources, EVERYTHING),
-            [output("DP-1"), toplevel("aa11"), Some(SourceRef::Workspace)]
+            [output("DP-1"), toplevel("aa11"), Some(SourceRef::AllOutputs)]
         );
     }
 
@@ -529,10 +529,10 @@ mod tests {
             resolve(&now, &[dell.clone(), first, dell, second], EVERYTHING),
             [output("DP-1"), toplevel("aa11"), None, None]
         );
-        let workspace = PersistedSource::Workspace;
+        let all_outputs = PersistedSource::AllOutputs;
         assert_eq!(
-            resolve(&now, &[workspace.clone(), workspace], EVERYTHING),
-            [Some(SourceRef::Workspace), None]
+            resolve(&now, &[all_outputs.clone(), all_outputs], EVERYTHING),
+            [Some(SourceRef::AllOutputs), None]
         );
     }
 }

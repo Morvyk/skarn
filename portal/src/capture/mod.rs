@@ -1,7 +1,7 @@
 //! The capture engine: ext-image-copy-capture sessions on the media thread.
 //!
 //! A capture is one `ext_image_copy_capture_session_v1` on one source, an output, a window or
-//! the workspace (every output as laid out), and the buffers it captures into. It runs through
+//! all outputs (every output as laid out), and the buffers it captures into. It runs through
 //! these states:
 //!
 //! ```text
@@ -928,10 +928,10 @@ impl CaptureEngine {
 
 impl MediaState {
     /// Starts capturing `source` ([`CaptureEngine::start`]): an output by its name, a window
-    /// by its identifier, or the workspace, all outputs as laid out, through Skarn's portal
-    /// manager. Own buffers are in an opaque layout for an output and the workspace, whose gaps
-    /// Skarn fills black, and in one with alpha for a window. Fails when the source is gone (a
-    /// workspace without outputs is nothing) or the compositor does not offer what it takes.
+    /// by its identifier, or all outputs as laid out, through Skarn's portal manager. Own
+    /// buffers are in an opaque layout for an output and for all outputs, whose gaps Skarn fills
+    /// black, and in one with alpha for a window. Fails when the source is gone (all outputs
+    /// without an output are nothing) or the compositor does not offer what it takes.
     pub fn start_capture(&mut self, source: &SourceRef, options: CaptureOptions) -> Result<CaptureId, CastError> {
         let wayland = self.wayland();
         let manager = wayland.copy_capture.clone().ok_or(CastError::Unsupported)?;
@@ -947,13 +947,13 @@ impl MediaState {
                 let handle = self.toplevel_handle(identifier).ok_or(CastError::SourceGone)?;
                 (sources.create_source(handle, qh, ()), shm::ALPHA_FIRST)
             }
-            SourceRef::Workspace => {
+            SourceRef::AllOutputs => {
                 if self.model().outputs().next().is_none() {
                     return Err(CastError::SourceGone);
                 }
                 let source = self
                     .portal()
-                    .create_workspace_source(qh)
+                    .create_all_outputs_source(qh)
                     .ok_or(CastError::Unsupported)?;
                 (source, shm::OPAQUE_FIRST)
             }

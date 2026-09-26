@@ -13,7 +13,7 @@
 //! batches, `ready` and the startup gate, screencast pickers from their configuration to every
 //! answer and every reason to cancel, global shortcut grabs from their registration to every
 //! key and every way to let go of them, shortcuts dialogs in both modes from their rows to every
-//! answer and every reason to cancel, with their checks and errors, the workspace source, dialog
+//! answer and every reason to cancel, with their checks and errors, the all-outputs source, dialog
 //! clients (the sockets they come from, what they see, the parent they get, `parent_closed` and
 //! the end of the link), window sizes, screenshot pickers (one source, nothing remembered),
 //! colour pickers from a click to its answer and every reason to cancel, and what becomes of a
@@ -817,7 +817,7 @@ impl wayland_client::Dispatch<SkarnScreencastPickerV1, String> for Seen {
                 width,
                 height,
             } => format!("selected_toplevel({identifier:?}, {width}, {height})"),
-            Event::SelectedWorkspace => "selected_workspace".into(),
+            Event::SelectedAllOutputs => "selected_all_outputs".into(),
             Event::Done {
                 cursor_visible,
                 remember,
@@ -1176,12 +1176,12 @@ fn a_bind_gets_capabilities_then_identities_then_the_environment() {
     use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::Capability;
     assert_eq!(
         harness.state.portal.capabilities(),
-        Capability::WorkspaceSource
+        Capability::AllOutputsSource
             | Capability::Picker
             | Capability::Shortcuts
             | Capability::CursorSessions
             | Capability::DialogClients,
-        "workspace sources capture, Skarn draws the picker, grabs global shortcuts and draws their dialog, \
+        "all-outputs sources capture, Skarn draws the picker, grabs global shortcuts and draws their dialog, \
          cursor sessions report the pointer and dialog clients' windows go over their parents"
     );
 }
@@ -1480,7 +1480,7 @@ fn a_single_selection_takes_the_first_preselect_and_enter_shares_it() {
     // Remember asked for, but nothing to remember.
     picker.set_persist(PersistMode::None, 1);
     // All monitors is not allowed; of the rest a single selection keeps the first.
-    picker.preselect_workspace();
+    picker.preselect_all_outputs();
     picker.preselect_toplevel(WINDOW.0.into());
     picker.preselect_output("HDMI-A-1".into());
     picker.show();
@@ -1504,18 +1504,18 @@ fn a_single_selection_takes_the_first_preselect_and_enter_shares_it() {
 }
 
 #[test]
-fn all_monitors_is_answered_as_the_workspace() {
+fn all_monitors_is_answered_as_all_outputs() {
     let mut harness = Harness::new(false);
     harness.output("DP-1", None);
     harness.output("HDMI-A-1", None);
     let mut portal = harness.portal();
     let (manager, _) = portal.bind_manager(&mut harness, "m");
     let picker = manager.create_screencast_picker(&portal.qh, "p".into());
-    picker.set_source_types(SourceType::Monitor | SourceType::Workspace);
+    picker.set_source_types(SourceType::Monitor | SourceType::AllOutputs);
     picker.set_multiple(1);
     // All monitors and a single monitor exclude each other: the first preselect wins.
     picker.preselect_output("DP-1".into());
-    picker.preselect_workspace();
+    picker.preselect_all_outputs();
     picker.show();
     portal.sync(&mut harness);
 
@@ -1524,7 +1524,7 @@ fn all_monitors_is_answered_as_the_workspace() {
     harness.tick(500);
     harness.keys(&[Keysym::End, Keysym::Return], 600);
     portal.sync(&mut harness);
-    assert_eq!(portal.take(), ["p.selected_workspace", "p.done(0, 0)"]);
+    assert_eq!(portal.take(), ["p.selected_all_outputs", "p.done(0, 0)"]);
 }
 
 #[test]
@@ -2503,21 +2503,21 @@ fn an_application_has_one_shortcuts_dialog_up_or_waiting_at_a_time() {
 }
 
 /*
- * Workspace sources and window sizes
+ * All-outputs sources and window sizes
  */
 
 #[test]
-fn the_workspace_source_is_a_capture_source_of_the_workspace() {
+fn the_all_outputs_source_is_a_capture_source_of_all_outputs() {
     let mut harness = Harness::new(false);
     let (client, mut portal) = harness.connect(ClientState::with_role(ClientRole::Portal));
     let (manager, _) = portal.bind_manager(&mut harness, "m");
-    let source = manager.create_workspace_source(&portal.qh, ());
+    let source = manager.create_all_outputs_source(&portal.qh, ());
     portal.sync(&mut harness);
     let resource = client
         .object_from_protocol_id::<ServerSource>(&harness.display.handle(), source.id().protocol_id())
         .expect("the source exists");
     // What the capture protocol reads back; capturing it is the capture subsystem's business.
-    assert_eq!(CaptureSource::from_resource(&resource), Some(CaptureSource::Workspace));
+    assert_eq!(CaptureSource::from_resource(&resource), Some(CaptureSource::AllOutputs));
 }
 
 #[test]
@@ -2831,7 +2831,7 @@ fn a_screenshot_picker_chooses_one_source_and_remembers_nothing() {
     picker.set_persist(PersistMode::Persistent, 1);
     picker.set_cursor_visible(1);
     picker.preselect_output("HDMI-A-1".into());
-    picker.preselect_workspace();
+    picker.preselect_all_outputs();
     picker.show();
     portal.sync(&mut harness);
     let expected = PickerSpec {
@@ -2841,7 +2841,7 @@ fn a_screenshot_picker_chooses_one_source_and_remembers_nothing() {
         parent_window: "x11:4600003".into(),
         types: ServerSourceType::all(),
         cursor_visible: true,
-        preselect: vec![SourceKey::Output("HDMI-A-1".into()), SourceKey::Workspace],
+        preselect: vec![SourceKey::Output("HDMI-A-1".into()), SourceKey::AllOutputs],
         ..PickerSpec::default()
     };
     assert_eq!(harness.state.pickers[0].1, expected);

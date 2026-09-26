@@ -143,9 +143,11 @@ xdg-desktop-portal-skarn --help | --version
 
 `--allow-any-sender` accepts calls from any D-Bus peer rather than only from the frontend (tests
 on a private bus). The `debug` tools drive the capture engine and PipeWire without D-Bus:
-`SOURCE` is `--output NAME`, `--workspace` or `--window ID` (an identifier from `debug model`, or
-an app id only one window has). From a terminal they are ordinary clients, so outputs and windows
-need `[capture] clients = "unsandboxed"`, and output identities and `--workspace` need
+`SOURCE` is `--output NAME`, `--all-outputs` (every output at once, "All monitors") or
+`--window ID` (an identifier from `debug model`, or an app id only one window has); `--workspace`
+is still accepted as the old name of `--all-outputs`, from before "workspace" came to mean a
+virtual desktop. From a terminal they are ordinary clients, so outputs and windows need
+`[capture] clients = "unsandboxed"`, and output identities and `--all-outputs` need
 `SKARN_ALLOW_UNPRIVILEGED_PORTAL=1`.
 
 ## Routing
@@ -673,7 +675,7 @@ Read by Skarn:
 |----------|--------|
 | `SKARN_PORTAL=/path` | the portal binary to start (development); relative to the directory Skarn was started in |
 | `SKARN_ALLOW_UNPRIVILEGED_PORTAL=1` | development: regular clients may bind the portal protocol too (`--dev`, `portal-probe`); an error is logged for every such bind. Never sandboxed clients, dialog clients or XWayland |
-| `SKARN_DEBUG_THUMBNAILS=1` | give every output, window and the workspace a live thumbnail and show them in a strip at the top-left of every output |
+| `SKARN_DEBUG_THUMBNAILS=1` | give every output, every window and all outputs together a live thumbnail and show them in a strip at the top-left of every output |
 | `SKARN_PORTAL_NO_XDP_RESTART=1` | at exit, do not restart a frontend still running with Skarn's environment |
 | `XDG_CURRENT_DESKTOP` (inherited) | kept for children and the export when one entry is `skarn`, else replaced by `skarn` |
 | `CHROME_EXTRA_FLAGS` (inherited) | handed on; `[general] chromium_prefer_qt6` adds `--qt-version=6` (see the README) |
@@ -828,7 +830,7 @@ Other ways in:
   another request in that directory) shows the dialog through `WAYLAND_DISPLAY` and prints its
   answer; `--check` validates a request without a window.
 * **The capture protocols**: `cargo run --example capture-probe -- --output DP-1` (or
-  `--toplevel ID`, `--workspace`, `--cursor`, `--dmabuf`) reports what Skarn does frame by frame;
+  `--toplevel ID`, `--all-outputs`, `--cursor`, `--dmabuf`) reports what Skarn does frame by frame;
   `xdg-desktop-portal-skarn debug capture|stream` does the same through the portal's own capture
   engine and PipeWire.
 * **The private protocol**: start Skarn with

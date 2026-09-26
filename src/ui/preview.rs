@@ -358,7 +358,7 @@ const MONITORS: [Monitor; 3] = [
 ];
 
 /// The colour of the "All monitors" picture.
-const WORKSPACE_COLOUR: Rgba = Rgba::rgb(0x8a, 0x5c, 0x9e);
+const ALL_OUTPUTS_COLOUR: Rgba = Rgba::rgb(0x8a, 0x5c, 0x9e);
 
 /// A made-up window: title, application name and id, the size of its picture (`None`: no
 /// picture yet) and the picture's colour.
@@ -649,7 +649,7 @@ impl Sample {
                     types: SourceType::all(),
                     multiple: true,
                     persist: PersistMode::Transient,
-                    preselect: vec![SourceKey::Workspace],
+                    preselect: vec![SourceKey::AllOutputs],
                     ..PickerSpec::default()
                 };
                 let outputs = MONITORS.iter().map(Monitor::entry).collect();
@@ -754,14 +754,14 @@ impl Sample {
 
     /// The stand-in pictures the dialog shows.
     fn pictures(self) -> Vec<(ThumbKey, Size<i32, Physical>, Rgba)> {
-        let monitors = |monitors: &[Monitor], workspace: Size<i32, Physical>| {
+        let monitors = |monitors: &[Monitor], all_outputs: Size<i32, Physical>| {
             monitors
                 .iter()
                 .map(|monitor| {
                     let key = thumb_key(&SourceKey::Output(monitor.name.into()));
                     (key, monitor.picture(), monitor.colour)
                 })
-                .chain([(thumb_key(&SourceKey::Workspace), workspace, WORKSPACE_COLOUR)])
+                .chain([(thumb_key(&SourceKey::AllOutputs), all_outputs, ALL_OUTPUTS_COLOUR)])
                 .collect::<Vec<_>>()
         };
         match self {
@@ -817,7 +817,7 @@ impl Sample {
     fn hover(self) -> WidgetId {
         match self {
             Sample::PickerOneMonitor => tile_id(&SourceKey::Output(LAPTOP.name.into())),
-            Sample::PickerTwoMonitors | Sample::PickerThreeMonitors => tile_id(&SourceKey::Workspace),
+            Sample::PickerTwoMonitors | Sample::PickerThreeMonitors => tile_id(&SourceKey::AllOutputs),
             Sample::Screenshot => tile_id(&SourceKey::Output(MONITORS[1].name.into())),
             Sample::Shortcuts => widget_id("button/cancel"),
         }
@@ -2034,7 +2034,7 @@ mod tests {
         assert_eq!(area.offset, PICKER_SCROLL as i32);
         assert_eq!(state.focused, Some(tile_id(&SourceKey::Output("DP-1".into()))));
         assert!(state.focus_visible);
-        assert_eq!(state.hover, Some(tile_id(&SourceKey::Workspace)));
+        assert_eq!(state.hover, Some(tile_id(&SourceKey::AllOutputs)));
         // The viewport cuts through pictures.
         let cut = frame.prims.iter().filter(|prim| {
             matches!(prim, Prim::Thumb { rect, clip: Some(clip), .. }
