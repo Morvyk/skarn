@@ -100,6 +100,7 @@ use crate::{
     color::{math::convert_argb8888, protocol::ColorManagementState, ImageDescription, OutputColorState},
     cursor::CursorFrame,
     render::VulkanRenderer,
+    power::PowerState,
     state::{take_presentation_feedback, update_primary_scanout_output, DndIcon, Skarn},
 };
 
@@ -281,6 +282,8 @@ pub struct SurfaceData {
     last_scanout_stats: Option<ScanoutStats>,
     /// Variable refresh rate mode and state.
     pub vrr: crate::backend::vrr::VrrState,
+    /// Whether the output is lit (DPMS, [`crate::power`]).
+    pub power: PowerState,
 }
 
 impl SurfaceData {
@@ -319,6 +322,7 @@ impl SurfaceData {
             needs_repaint: false,
             consecutive_errors: 0,
             last_scanout_stats: None,
+            power: PowerState::default(),
         }
     }
 
@@ -424,7 +428,11 @@ impl SurfaceData {
     }
 
     /// Marks the output as needing a repaint; returns `true` if a render must be scheduled now.
+    /// Never for an output that is off: it renders nothing until it is switched on.
     pub fn request_repaint(&mut self) -> bool {
+        if self.power.is_off() {
+            return false;
+        }
         self.needs_repaint = true;
         if self.is_busy() {
             return false;
@@ -440,6 +448,18 @@ impl SurfaceData {
         self.repaint_scheduled = false;
         self.needs_repaint = true;
         self.consecutive_errors = 0;
+    }
+
+    /// Forgets the scheduled render of an output that was switched off, and returns the repaint
+    /// and vblank-throttle timers to remove: nothing renders for it until it is back on.
+    pub(crate) fn stop_repainting(&mut self) -> Vec<RegistrationToken> {
+        self.repaint_scheduled = false;
+        self.needs_repaint = false;
+        self.vblank_throttle_timer
+            .take()
+            .into_iter()
+            .chain(self.repaint_timer.take())
+            .collect()
     }
 
     /// The timer tokens that still reference this surface. They must be removed from the event
@@ -793,7 +813,7 @@ impl Skarn {
         }
     }
 
-    fn schedule_render_now(&mut self, node: DrmNode, crtc: crtc::Handle) {
+    pub(crate) fn schedule_render_now(&mut self, node: DrmNode, crtc: crtc::Handle) {
         self.handle.insert_idle(move |state| {
             let now = state.clock.now();
             state.render_surface(node, crtc, now);
@@ -856,11 +876,13 @@ impl Skarn {
             .devices
             .get_mut(&node)
             .and_then(|device| device.surfaces.get_mut(&crtc))
-            .map(|surface| {
+            .and_then(|surface| {
                 surface.repaint_scheduled = false;
                 surface.repaint_timer = None;
                 surface.needs_repaint = false;
-                surface.output.clone()
+                // An output that is off shows nothing: no render, no capture (its pacer runs the
+                // clients' frame callbacks).
+                (!surface.power.is_off()).then(|| surface.output.clone())
             })
         else {
             return;
@@ -1214,6 +1236,11 @@ impl Skarn {
         }
         if let Some((target, reason)) = color_change {
             self.apply_color_state(node, crtc, target, reason);
+        }
+        // An output switched off while this frame was on its way goes off now that no flip is
+        // in flight, and renders nothing more.
+        if self.power_flip_done(node, crtc) {
+            return;
         }
 
         // Render the next frame a bit before the next vblank so clients that react to the

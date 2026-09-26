@@ -865,8 +865,9 @@ fn format_error_is_transient(err: &SkarnFrameError) -> bool {
 
 impl Skarn {
     /// Requests `target` for the output on `crtc`. Applied immediately when no page flip is in
-    /// flight, otherwise right after the flip completes. HDR requests on outputs that cannot do
-    /// HDR are refused with a warning.
+    /// flight, otherwise right after the flip completes; on an output that is off, when it is
+    /// switched back on (no connector-property commit on a disabled CRTC). HDR requests on
+    /// outputs that cannot do HDR are refused with a warning.
     pub fn request_color_state(
         &mut self,
         node: DrmNode,
@@ -888,6 +889,11 @@ impl Skarn {
         }
         if surface.color.state == target {
             surface.color.pending = None;
+            return;
+        }
+        if surface.power.hold_color() {
+            debug!(output = surface.output.name(), %reason, "the output is off: holding the colour state change until it is on");
+            surface.color.pending = Some(PendingColorState { target, reason });
             return;
         }
         if surface.frame_pending() {
@@ -1140,6 +1146,18 @@ impl Skarn {
             // The kernel's VRR state may have been reset while the session was away.
             surface.vrr.reset();
             surface.color.failed = None;
+            // An output that is off stays dark: what it should show is applied when it is
+            // switched on, and its connector checked after its first frame (`power_on`).
+            if surface.power.is_off() {
+                if surface.color.pending.is_none() && surface.color.desired_state() != surface.color.state {
+                    surface.color.pending = Some(PendingColorState {
+                        target: surface.color.desired_state(),
+                        reason: ColorChangeReason::Session,
+                    });
+                }
+                surface.power.held_color |= surface.color.pending.is_some();
+                continue;
+            }
             let (target, reason) = match surface.color.pending.take() {
                 Some(pending) => (pending.target, pending.reason),
                 None => (surface.color.desired_state(), ColorChangeReason::Session),

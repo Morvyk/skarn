@@ -242,7 +242,14 @@ impl Skarn {
             }
 
             // Outputs and keyboard.
-            Action::SetOutputPower { .. } => unsupported("output-power"),
+            Action::SetOutputPower { state, output } => {
+                let cause = match origin {
+                    ActionOrigin::Bind => crate::power::PowerCause::Bind,
+                    ActionOrigin::Ipc { .. } | ActionOrigin::SyntheticBind { .. } => crate::power::PowerCause::Ipc,
+                };
+                info!(state = state.as_str(), %output, "output power requested by {origin}");
+                ActionStart::Done(self.set_output_power_action(*state, output, cause))
+            }
             Action::ConfigureOutput(_) => unsupported("configure-output"),
             Action::ToggleHdr { output } => {
                 // `"*"` keeps its old meaning, the output under the pointer (00 §1.4). The other

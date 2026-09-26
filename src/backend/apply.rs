@@ -439,6 +439,7 @@ impl Skarn {
             // outputs with whatever colour state the shared renderer had: redraw them all.
             self.backend.reset_device_buffers(Some(node));
             self.schedule_repaint_device_outputs(node);
+            self.reclear_powered_off(node);
         }
     }
 

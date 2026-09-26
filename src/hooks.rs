@@ -63,7 +63,9 @@ impl Skarn {
     /// keyboard and virtual pointer (S1.IPC.10); never for the IPC's input actions or Skarn's
     /// typist, so that a script neither keeps the session awake nor lights the screens. Comes
     /// with every event, so its bodies stay cheap (the idle notifier throttles itself).
-    pub fn on_user_activity(&mut self, _kind: ActivityKind) {}
+    pub fn on_user_activity(&mut self, kind: ActivityKind) {
+        self.power_wake(kind);
+    }
 
     /// A toplevel (xdg or X11) is gone for good: its client destroyed it, the X11 window was
     /// unmapped or destroyed, or XWayland exited. Called from `toplevel_destroyed`,
@@ -134,9 +136,12 @@ impl Skarn {
     /// output went.
     pub fn on_focused_output_changed(&mut self, _output: Option<&Output>) {}
 
-    /// `output` was powered off (`on = false`) or back on. Called by `set_output_power` (WM.14).
-    #[allow(dead_code)] // Its call sites come with output power (WM.14).
-    pub fn on_output_power_changed(&mut self, _output: &Output, _on: bool) {}
+    /// `output` was powered off (`on = false`) or back on, once the change took effect. Called
+    /// by output power ([`crate::power`]): when its CRTC was cleared (right away, or after the
+    /// flip that was in flight) and when it was switched back on.
+    pub fn on_output_power_changed(&mut self, output: &Output, on: bool) {
+        self.output_power_changed(output, on);
+    }
 
     /// The session was locked (`true`: from the moment the screens are blanked) or unlocked.
     /// Called by the session lock's state machine (WM.13).
@@ -173,6 +178,7 @@ impl Skarn {
     pub fn on_output_removed(&mut self, output: &Output) {
         self.capture.output_removed(output);
         self.workspace_output_removed(output);
+        self.output_power_removed(output);
     }
 
     /// Capture thumbnails changed: the capture pass drew at least one of them.

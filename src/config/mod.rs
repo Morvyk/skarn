@@ -65,6 +65,8 @@ pub struct Config {
     /// The native screenshot tool.
     #[serde(deserialize_with = "crate::screenshot::config::checked")]
     pub screenshot: crate::screenshot::ScreenshotConfig,
+    /// What wakes outputs that are off.
+    pub idle: crate::power::IdleConfig,
 }
 
 /// `[capture]`: who may capture the screen directly, and whether sharing is shown.

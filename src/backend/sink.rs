@@ -12,7 +12,10 @@ use ash::vk;
 use smithay::{
     backend::{
         allocator::Fourcc,
-        drm::compositor::{FrameFlags, PrimaryPlaneElement},
+        drm::{
+            compositor::{FrameFlags, PrimaryPlaneElement},
+            DrmError,
+        },
         renderer::{
             damage::{Error as DamageError, OutputDamageTracker},
             element::RenderElementStates,
@@ -117,6 +120,27 @@ impl OutputSink {
         }
     }
 
+    /// Switches what shows the frames off (`on = false`) or back on (01 §11.1). On KMS, off
+    /// disables the CRTC and its connector (`DrmCompositor::clear`, a modeset) and on drops the
+    /// swapchain's buffers: the next queued frame re-enables the CRTC. A headless sink stops
+    /// rendering and its target goes black, which is what a readback shows while it is off.
+    /// An inactive device answers [`RenderFailure::DeviceInactive`].
+    pub fn set_power(&mut self, on: bool, renderer: &mut VulkanRenderer) -> Result<(), RenderFailure> {
+        match self {
+            OutputSink::Drm(drm_output) if on => {
+                drm_output.reset_buffers();
+                Ok(())
+            }
+            OutputSink::Drm(drm_output) => drm_output
+                .with_compositor(|compositor| compositor.clear())
+                .map_err(|err| match err {
+                    DrmError::DeviceInactive => RenderFailure::DeviceInactive,
+                    other => RenderFailure::Other(other.to_string()),
+                }),
+            OutputSink::Headless(sink) => sink.set_power(on, renderer),
+        }
+    }
+
     /// The pixel format frames are rendered in.
     pub fn format(&self) -> Fourcc {
         match self {
@@ -191,6 +215,9 @@ pub struct HeadlessSink {
     pub rendered: u64,
     /// Frames retired by their timer ("presented").
     pub presented: u64,
+    /// The output is on (DPMS, [`crate::power`]): off, nothing is rendered and the target is
+    /// black.
+    pub powered: bool,
 }
 
 impl HeadlessSink {
@@ -219,6 +246,7 @@ impl HeadlessSink {
             frame_timer: None,
             rendered: 0,
             presented: 0,
+            powered: true,
         })
     }
 
@@ -230,6 +258,13 @@ impl HeadlessSink {
         elements: &[SkarnRenderElement],
         clear: Color32F,
     ) -> Result<SinkFrame, RenderFailure> {
+        if !self.powered {
+            // The frame loop does not render an output that is off; nothing to show if it did.
+            return Ok(SinkFrame {
+                rendered: false,
+                states: RenderElementStates::default(),
+            });
+        }
         // Age 1: the target holds the previous frame. Age 0: it holds nothing to build on.
         let age = if self.full_redraw { 0 } else { 1 };
         let mut framebuffer = renderer.bind(&mut self.target).map_err(|err| headless_failure(&err))?;
@@ -276,6 +311,28 @@ impl HeadlessSink {
     /// Gives up the target's content, so the next frame is drawn completely.
     fn reset_buffers(&mut self) {
         self.full_redraw = true;
+    }
+
+    /// Off: no more frames, and the target goes black, as a screen that is off is. On: the next
+    /// frame is drawn completely.
+    fn set_power(&mut self, on: bool, renderer: &mut VulkanRenderer) -> Result<(), RenderFailure> {
+        self.powered = on;
+        self.full_redraw = true;
+        if on {
+            return Ok(());
+        }
+        let mut framebuffer = renderer.bind(&mut self.target).map_err(|err| headless_failure(&err))?;
+        // Age 0 and no element: the whole target is cleared.
+        let nothing: &[SkarnRenderElement] = &[];
+        let result = self
+            .damage
+            .render_output(renderer, &mut framebuffer, 0, nothing, Color32F::BLACK)
+            .map_err(|err| match err {
+                DamageError::Rendering(err) => headless_failure(&err),
+                DamageError::OutputNoMode(_) => RenderFailure::Other("output has no mode".into()),
+            })?;
+        self.last_sync = Some(result.sync);
+        Ok(())
     }
 }
 

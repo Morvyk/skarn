@@ -514,6 +514,8 @@ impl Skarn {
                 warn!(output = output_name, "failed to initialise the drm output: {err}");
                 self.space.unmap_output(&output);
                 self.display_handle.remove_global::<Skarn>(global);
+                // Its bandwidth fallback may have committed frames on the other outputs.
+                self.reclear_powered_off(node);
                 return;
             }
         };
@@ -586,8 +588,10 @@ impl Skarn {
             }
         }
         // `initialize_output`'s bandwidth fallback may have re-created the sibling outputs'
-        // compositors and rendered empty frames on them: redraw every output of the device.
+        // compositors and rendered empty frames on them: redraw every output of the device, and
+        // keep those that are off dark (the fallback's commit re-enabled them).
         self.backend.reset_device_buffers(Some(node));
+        self.reclear_powered_off(node);
         self.schedule_repaint_device_outputs(node);
         self.on_output_added(&output);
     }
@@ -637,7 +641,9 @@ impl Skarn {
             (drm_device.is_active(), drm_device.device_fd().clone())
         });
         if let Some(mut surface) = device.surfaces.remove(&crtc) {
-            let timers = surface.take_timers();
+            let mut timers = surface.take_timers();
+            // An output that is off goes with its frame-callback pacer.
+            timers.extend(surface.power.take_pacer());
             let output = surface.output.clone();
             // smithay's surface drop only detaches the CRTC and the planes: Colorspace and
             // HDR_OUTPUT_METADATA would stay on the connector and drive whatever is plugged in
@@ -697,6 +703,8 @@ impl Skarn {
                 surface.sink.reset_buffers();
             }
         }
+        // The attempt's commits re-enabled the outputs that are off, too.
+        self.reclear_powered_off(node);
 
         let pointer_location = self.clamp_to_outputs(self.pointer.current_location());
         self.pointer.set_location(pointer_location);

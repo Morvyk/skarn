@@ -384,6 +384,8 @@ pub struct Skarn {
     /// The synthetic-input core: sources, the gate, held keys and buttons (see
     /// [`crate::synthetic`]).
     pub synthetic: crate::synthetic::SyntheticInput,
+    /// wlr-output-power-management (see [`crate::power`]).
+    pub output_power: crate::power::OutputPowerState,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -526,6 +528,7 @@ impl Skarn {
         let selection = crate::selection::SelectionState::new::<Skarn>(&dh);
         let ipc = crate::ipc::IpcState::new(config.ipc.clone());
         let screenshot = crate::screenshot::ScreenshotState::new(&config.screenshot);
+        let output_power = crate::power::OutputPowerState::new(&dh);
 
         Ok(Skarn {
             display_handle: dh,
@@ -591,6 +594,7 @@ impl Skarn {
             ipc,
             screenshot,
             synthetic: Default::default(),
+            output_power,
         })
     }
 
