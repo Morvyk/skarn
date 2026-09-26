@@ -433,11 +433,9 @@ impl Skarn {
     /// documentation). Returns at once when nothing changed and no session captures.
     pub fn capture_refresh(&mut self) {
         if self.capture.toplevels.is_dirty() {
-            let windows = self
-                .space
-                .elements()
-                .chain(self.minimized.iter().map(|minimized| &minimized.window));
-            self.capture.toplevels.sync(windows);
+            // Every managed window: those of hidden workspaces stay listed.
+            let windows: Vec<Window> = self.managed_windows().cloned().collect();
+            self.capture.toplevels.sync(&windows);
         }
         if self.capture.has_live_sessions() || self.capture.has_cursor_sessions() {
             // After the list was synced, so a window that closed stops its sessions in this pass.
@@ -498,10 +496,21 @@ impl Skarn {
                 minimized: false,
             });
         }
-        let minimized = self.minimized.iter().find(|minimized| minimized.window == *window)?;
+        if let Some(minimized) = self.minimized.iter().find(|minimized| minimized.window == *window) {
+            return Some(WindowPlace {
+                window: window.clone(),
+                area: Rectangle::new(minimized.location, window.geometry().size),
+                minimized: true,
+            });
+        }
+        // A window of a hidden workspace: where it is parked on its workspace's output. It is
+        // off screen as a minimized one is (S1.WM.5 tells the two apart), so its captures go on.
+        let set = &self.workspaces.set;
+        let offset = set.member(window)?.parked?;
+        let origin = self.window_workspace_origin(window).unwrap_or_default();
         Some(WindowPlace {
             window: window.clone(),
-            area: Rectangle::new(minimized.location, window.geometry().size),
+            area: Rectangle::new(origin + offset, window.geometry().size),
             minimized: true,
         })
     }

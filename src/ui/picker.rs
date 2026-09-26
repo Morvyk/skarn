@@ -1105,15 +1105,12 @@ impl Skarn {
     }
 
     /// The windows the picker offers: the listed toplevels (the windows that can be captured,
-    /// minimized ones included) but the portal's dialogs, the topmost first and minimized
-    /// windows last.
+    /// those of hidden workspaces and minimized ones included) but the portal's dialogs, the
+    /// topmost first, then those of hidden workspaces, minimized windows last.
     pub(crate) fn picker_windows(&mut self) -> Vec<WindowEntry> {
-        let stacking: Vec<&Window> = self
-            .space
-            .elements()
-            .rev()
-            .chain(self.minimized.iter().map(|minimized| &minimized.window))
-            .collect();
+        let mut stacking: Vec<&Window> = self.managed_windows().collect();
+        let mapped = self.space.elements().count().min(stacking.len());
+        stacking[..mapped].reverse();
         let mut listed: Vec<_> = self
             .capture
             .toplevels()

@@ -244,12 +244,18 @@ impl Skarn {
         self.screenshot.apply_config(&config.screenshot);
         self.apply_env_config(&config.general);
         self.set_portal_enabled(config.general.portal);
+        // `[workspaces]` before the outputs change, so that an output enabled below already
+        // knows the rules.
+        self.sync_workspaces_config();
         let mut nodes: Vec<DrmNode> = self.backend.devices.keys().copied().collect();
         nodes.sort_by_key(|node| node.dev_id());
         for node in nodes {
             self.apply_output_config(node);
         }
         self.layout_outputs();
+        // What an output that moved shows moves with it; only windows really left on no output
+        // are placed again below.
+        self.workspace_outputs_moved();
         self.fixup_window_positions();
         // X11 clients render at the output scale as a DPI (see `crate::xwayland`).
         self.update_xwayland_scale();

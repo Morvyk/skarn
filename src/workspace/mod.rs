@@ -7,18 +7,31 @@
 //! what the rest of Skarn (the IPC, the screenshots, the shell protocols) asks about workspaces
 //! (contract A14).
 //!
-//! The model stays empty until the compositor feeds it outputs and windows (S1.WM.4). Until
-//! then the accessors answer as Skarn did before workspaces: [`Skarn::focused_output`] is the
-//! output under the pointer and [`Skarn::managed_windows`] the space plus the minimized windows,
-//! so their callers need not wait for workspaces.
+//! The compositor side is [`shell`]: it feeds the model the outputs (hotplug and layout) and the
+//! windows ([`Skarn::assign_workspace`]), and applies what the model's operations return
+//! ([`Skarn::apply_workspace_changes`], the only place that maps and unmaps the windows of a
+//! workspace shown or hidden). [`actions`] runs the workspace and output actions for
+//! [`Skarn::run_action`].
+//!
+//! Every managed window is a member of exactly one workspace. The space holds the windows of the
+//! workspaces the outputs show; the others are *parked*: out of the space, their position kept in
+//! the model relative to the origin of their workspace's output, so that a workspace shown on
+//! another output keeps its layout. [`Skarn::map_window`] knows this: a parked window that moves
+//! (a client placing itself, an X11 configure) moves where it is parked instead of appearing.
+//! While a window is parked, the geometry it returns to from maximized or fullscreen is kept
+//! relative to that origin as well ([`crate::shell::shift_saved_geometry`]).
 
-// Read by the IPC, the screenshots and the shell protocols, which come after this; the
-// compositor side of workspaces (WM.4) fills the model and uses the rest.
+// Parts of the model and of the read accessors are for the shell protocols (ext-workspace,
+// wlr-foreign-toplevel-management) and the capture of hidden windows, which come after this.
 #![allow(dead_code)]
 
+pub mod actions;
 pub mod config;
 pub mod model;
 pub mod reference;
+#[cfg(test)]
+mod seat_tests;
+pub mod shell;
 
 use smithay::{
     desktop::{Space, Window},
@@ -31,12 +44,21 @@ use crate::state::Skarn;
 
 pub use config::WorkspacesConfig;
 pub use model::{WorkspaceId, WorkspaceSet};
+pub use shell::ActivationSource;
 
 /// The compositor's workspaces.
 #[derive(Debug)]
 pub struct WorkspaceState {
     /// The model, over Skarn's windows.
     pub(crate) set: WorkspaceSet<Window>,
+    /// The `[workspaces]` the model was given last ([`Skarn::sync_workspaces_config`]).
+    config: WorkspacesConfig,
+    /// The output the pointer was on at the last motion: the focused output follows the pointer
+    /// only when it crosses onto another one, so a motion costs one comparison.
+    pointer_output: Option<Output>,
+    /// A window joined or left a workspace since the last [`Skarn::workspace_refresh`], which
+    /// destroys the workspaces left empty and tells the listeners.
+    dirty: bool,
 }
 
 impl WorkspaceState {
@@ -45,6 +67,9 @@ impl WorkspaceState {
     pub fn new(_dh: &DisplayHandle, config: &WorkspacesConfig) -> Self {
         WorkspaceState {
             set: WorkspaceSet::new(config.behaviour(), config.rules()),
+            config: config.clone(),
+            pointer_output: None,
+            dirty: false,
         }
     }
 }
@@ -128,8 +153,8 @@ pub fn managed_windows_of<'a, W: Clone + PartialEq + 'a>(
     space.chain(parked).chain(minimized)
 }
 
-/// The focused output: the model's, else (while the model has no outputs) the output under
-/// `pointer`, else the first one.
+/// The focused output: the model's, else (while the model knows no output, which only a
+/// compositor that was never told of one has) the output under `pointer`, else the first one.
 pub fn focused_output_in(space: &Space<Window>, model: Option<&str>, pointer: Point<f64, Logical>) -> Option<Output> {
     let named = |name: &str| space.outputs().find(|output| output.name() == name).cloned();
     model

@@ -500,11 +500,9 @@ impl Skarn {
         }
     }
 
-    /// The managed X11 window `xid`, mapped or minimized.
+    /// The managed X11 window `xid`: mapped, on a hidden workspace or minimized.
     fn x11_window_by_id(&self, xid: u32) -> Option<Window> {
-        self.space
-            .elements()
-            .chain(self.minimized.iter().map(|minimized| &minimized.window))
+        self.managed_windows()
             .find(|window| {
                 window
                     .x11_surface()

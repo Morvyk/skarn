@@ -221,14 +221,25 @@ impl Skarn {
             Action::SetWindowUrgent { .. } => unsupported("set-window-urgent"),
             Action::TagWindow { .. } => unsupported("tag-window"),
 
-            // Workspaces (WM.4).
+            // Workspaces and the focused output (01 §4.1, `crate::workspace::actions`).
             Action::MoveWindowToWorkspace { .. }
             | Action::MoveWindowToOutput { .. }
             | Action::FocusWorkspace { .. }
             | Action::ToggleSpecialWorkspace { .. }
             | Action::RenameWorkspace { .. }
             | Action::MoveWorkspaceToOutput { .. }
-            | Action::FocusOutput { .. } => unsupported("workspaces"),
+            | Action::FocusOutput { .. } => {
+                let Some(workspace_action) = crate::workspace::actions::workspace_action(action) else {
+                    return unsupported("workspaces");
+                };
+                let source = match origin {
+                    ActionOrigin::Bind => crate::workspace::ActivationSource::Bind,
+                    ActionOrigin::Ipc { .. } | ActionOrigin::SyntheticBind { .. } => {
+                        crate::workspace::ActivationSource::Ipc
+                    }
+                };
+                ActionStart::Done(self.run_workspace_action(&workspace_action, source))
+            }
 
             // Outputs and keyboard.
             Action::SetOutputPower { .. } => unsupported("output-power"),

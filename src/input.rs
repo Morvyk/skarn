@@ -506,6 +506,8 @@ impl Skarn {
             self.activate_pointer_constraint(&surface, location);
         }
         self.update_decoration_hover(location, over_surface);
+        // Crossing onto another output makes it the focused output (01 W10).
+        self.workspace_pointer_moved();
         self.schedule_repaint_all();
     }
 
@@ -584,6 +586,7 @@ impl Skarn {
             self.activate_pointer_constraint(&surface, location);
         }
         self.update_decoration_hover(location, over_surface);
+        self.workspace_pointer_moved();
         self.schedule_repaint_all();
         Ok(())
     }
@@ -829,6 +832,8 @@ impl Skarn {
                 if had_focus {
                     self.on_focus_changed(None);
                 }
+                // The output clicked is the focused output (01 §3.10).
+                self.workspace_background_clicked(location);
                 self.schedule_repaint_all();
             }
         }

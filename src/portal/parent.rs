@@ -149,13 +149,11 @@ impl Skarn {
         self.window_for_surface_tree(&surface)
     }
 
-    /// The managed X11 window `xid` names, mapped or minimized, or the one a menu or tooltip
-    /// with that id belongs to.
+    /// The managed X11 window `xid` names (mapped, on a hidden workspace or minimized), or the
+    /// one a menu or tooltip with that id belongs to.
     fn x11_parent(&self, xid: u32) -> Option<Window> {
         let windows: Vec<_> = self
-            .space
-            .elements()
-            .chain(self.minimized.iter().map(|minimized| &minimized.window))
+            .managed_windows()
             .filter_map(|window| Some((window, X11Info::of(window)?)))
             .collect();
         find_x11_parent(&windows, xid).map(|&window| window.clone())
