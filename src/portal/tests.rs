@@ -506,6 +506,7 @@ impl Harness {
             keycode: Keycode::new(9),
             modified: keysym,
             raw_latin: Some(keysym),
+            text: None,
             mods: ModifiersState {
                 ctrl,
                 ..ModifiersState::default()
@@ -545,6 +546,7 @@ impl Harness {
             keycode,
             modified: keysym,
             raw_latin: Some(keysym),
+            text: None,
             mods,
         };
         let filter = KeyFilter {
@@ -625,7 +627,7 @@ impl Harness {
     fn modals(&self) -> Vec<usize> {
         let index = |owner: &ModalOwner| match owner {
             ModalOwner::Picker(id) => self.state.pickers.iter().position(|(picker, _)| picker == id),
-            ModalOwner::Shortcuts(_) | ModalOwner::ColorPicker(_) => None,
+            ModalOwner::Shortcuts(_) | ModalOwner::ColorPicker(_) | ModalOwner::Screenshot(_) => None,
         };
         self.state.ui.modals().filter_map(|(owner, _)| index(owner)).collect()
     }
@@ -646,6 +648,7 @@ impl Harness {
                 let index = self.state.color_pickers.iter().position(|(picker, _)| picker == id);
                 format!("c{}", index.unwrap())
             }
+            ModalOwner::Screenshot(id) => format!("s{id}"),
         };
         self.state.ui.modals().map(|(owner, _)| label(owner)).collect()
     }

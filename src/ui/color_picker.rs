@@ -354,11 +354,12 @@ mod tests {
         Rectangle::new(location.into(), size)
     }
 
-    fn spot(output: &str, location: (f64, f64), pixel: (i32, i32)) -> PointerSpot {
+    fn spot(output: &str, global: (f64, f64), location: (f64, f64), pixel: (i32, i32)) -> PointerSpot {
         PointerSpot {
             output: output.into(),
             location: location.into(),
             pixel: pixel.into(),
+            global: global.into(),
         }
     }
 
@@ -378,7 +379,7 @@ mod tests {
             PointerSpot::on(output, area(output, location), point.into())
         };
         let found = at(&plain, (1920, 0), (1920.0 + 10.75, 20.25)).unwrap();
-        assert_eq!(found, spot("DP-1", (10.75, 20.25), (10, 20)));
+        assert_eq!(found, spot("DP-1", (1930.75, 20.25), (10.75, 20.25), (10, 20)));
         assert_eq!(at(&plain, (1920, 0), (100.0, 20.0)), None, "on the other output");
         // At 1.5 the pixel is 1.5 times as far, and the last pixel holds the rounded-up edge.
         let hidpi = output("DP-2", (2560, 1440), 1.5, Transform::Normal, (0, 0));
@@ -555,6 +556,7 @@ mod tests {
             keycode: Keycode::new(36),
             modified: keysym,
             raw_latin: Some(keysym),
+            text: None,
             mods: ModifiersState::default(),
         };
         for release in [Cancel::Dismissed, Cancel::Unavailable] {
@@ -648,6 +650,7 @@ mod tests {
             keycode: Keycode::new(36),
             modified: keysym,
             raw_latin: Some(keysym),
+            text: None,
             mods: ModifiersState {
                 ctrl,
                 ..ModifiersState::default()
@@ -690,7 +693,7 @@ mod tests {
         ui.pointer_spot(PointerSpot::on(&right, area(&right, (1920, 0)), (1930.0, 10.0).into()));
         ui.pointer_spot(PointerSpot::on(&right, area(&right, (1920, 0)), (1930.0, 10.0).into()));
         assert_eq!(commands(&mut ui).1, ["DP-1", "DP-2"]);
-        assert_eq!(ui.spot, Some(spot("DP-2", (10.0, 10.0), (10, 10))));
+        assert_eq!(ui.spot, Some(spot("DP-2", (1930.0, 10.0), (10.0, 10.0), (10, 10))));
         assert!(!ui.active.as_ref().unwrap().entry.dialog.scrim(), "nothing is dimmed");
     }
 }

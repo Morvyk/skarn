@@ -25,7 +25,7 @@
 use smithay::input::pointer::CursorIcon;
 
 use super::{
-    faded, grow, inset, rect, widget_id, Align, Frame, Rect, ScrollArea, TextStyle, Theme, ThumbKey, WidgetId,
+    centred, faded, grow, inset, rect, widget_id, Align, Frame, Rect, ScrollArea, TextStyle, Theme, ThumbKey, WidgetId,
     WidgetState,
 };
 use crate::decor::{buttons::Glyph, IconSource, Rgba};
@@ -433,6 +433,93 @@ pub fn chip(frame: &mut Frame, ctx: &Ctx<'_>, id: WidgetId, r: Rect, text: &str,
     frame.stop(id, r);
 }
 
+/// How an [`icon_button`] looks and whether it works.
+#[cfg_attr(not(test), allow(dead_code))] // The screenshot tool's toolbar (SHOT.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IconButton {
+    pub glyph: Glyph,
+    pub kind: ButtonKind,
+    /// The tool in use: ringed in the accent colour.
+    pub selected: bool,
+    /// False: drawn at 40 % opacity, neither clickable nor focusable (an empty undo stack).
+    pub enabled: bool,
+}
+
+/// A button showing a glyph instead of a label: a toolbar's tools and actions.
+#[cfg_attr(not(test), allow(dead_code))] // The screenshot tool's toolbar (SHOT.7).
+pub fn icon_button(frame: &mut Frame, ctx: &Ctx<'_>, id: WidgetId, r: Rect, button: IconButton) {
+    let theme = ctx.theme;
+    let radius = theme.radius.min(r.size.h / 2) as f32;
+    let (background, foreground) = match button.kind {
+        ButtonKind::Primary => (theme.accent, theme.on_accent),
+        ButtonKind::Secondary => (theme.tile, theme.text),
+    };
+    let opacity = if button.enabled { 1.0 } else { 0.4 };
+    let ring = button.selected.then_some(theme.accent);
+    rings(frame, ctx, id, r, radius, ring, button.enabled);
+    frame.fill((id, PART_BODY), r, faded(background, opacity), radii(radius));
+    hover(frame, ctx, id, r, radii(radius), button.enabled);
+    // 20 of a 36 px button, as the glyphs of the titlebar buttons sit in theirs.
+    let padding = r.size.w.min(r.size.h) * 2 / 9;
+    frame.glyph(
+        (id, PART_OWN),
+        inset(r, padding),
+        button.glyph,
+        faded(foreground, opacity),
+    );
+    if button.enabled {
+        frame.hit(id, r, CursorIcon::Pointer);
+        frame.stop(id, r);
+    }
+}
+
+/// A colour to choose (a palette entry): a disc of `color`, with an edge in the outline colour
+/// that shows a colour close to the card's; the current one is ringed in the text colour, which
+/// stands out from the card whatever the palette.
+#[cfg_attr(not(test), allow(dead_code))] // The screenshot tool's toolbar (SHOT.7).
+pub fn swatch(frame: &mut Frame, ctx: &Ctx<'_>, id: WidgetId, r: Rect, color: Rgba, selected: bool) {
+    let theme = ctx.theme;
+    let radius = r.size.w.min(r.size.h) as f32 / 2.0;
+    rings(frame, ctx, id, r, radius, selected.then_some(theme.text), true);
+    frame.fill((id, PART_BODY), r, theme.outline.with_alpha(255), radii(radius));
+    frame.fill((id, PART_OWN), inset(r, 1), color, radii(radius - 1.0));
+    hover(frame, ctx, id, r, radii(radius), true);
+    frame.hit(id, r, CursorIcon::Pointer);
+    frame.stop(id, r);
+}
+
+/// A width to choose: a chip with a dot `diameter` logical pixels across in the text colour
+/// (kept inside the chip); the current one is ringed in the accent colour.
+#[cfg_attr(not(test), allow(dead_code))] // The screenshot tool's toolbar (SHOT.7).
+pub fn dot(frame: &mut Frame, ctx: &Ctx<'_>, id: WidgetId, r: Rect, diameter: i32, selected: bool) {
+    let theme = ctx.theme;
+    let radius = theme.radius.min(r.size.h / 2) as f32;
+    rings(frame, ctx, id, r, radius, selected.then_some(theme.accent), true);
+    frame.fill((id, PART_BODY), r, theme.tile, radii(radius));
+    hover(frame, ctx, id, r, radii(radius), true);
+    let diameter = diameter.clamp(1, (r.size.w.min(r.size.h) - 8).max(1));
+    frame.fill(
+        (id, PART_OWN),
+        centred(r, (diameter, diameter).into()),
+        theme.text,
+        radii(diameter as f32 / 2.0),
+    );
+    frame.hit(id, r, CursorIcon::Pointer);
+    frame.stop(id, r);
+}
+
+/// A 1 px rule down `r` (its width is ignored), in the outline colour: between a toolbar's
+/// groups.
+#[cfg_attr(not(test), allow(dead_code))] // The screenshot tool's toolbar (SHOT.7).
+pub fn vseparator(frame: &mut Frame, ctx: &Ctx<'_>, id: WidgetId, r: Rect) {
+    frame.fill(
+        (id, PART_BODY),
+        rect(r.loc.x, r.loc.y, 1, r.size.h),
+        ctx.theme.outline.with_alpha(255),
+        [0.0; 4],
+    );
+}
+
 /// A small pill with `text` in the accent colour (a "NEW" marker).
 pub fn badge(frame: &mut Frame, ctx: &Ctx<'_>, id: WidgetId, r: Rect, text: &str) {
     let theme = ctx.theme;
@@ -609,7 +696,21 @@ mod tests {
                 0 => button(&mut frame, &ctx, id, r, "OK", ButtonKind::Secondary, true),
                 1 => switch(&mut frame, &ctx, id, r, "Switch", Some("Caption"), false),
                 2 => tile(&mut frame, &ctx, id, r, &content, false),
-                _ => chip(&mut frame, &ctx, id, r, "Ctrl+A", ChipState::Normal),
+                3 => chip(&mut frame, &ctx, id, r, "Ctrl+A", ChipState::Normal),
+                4 => icon_button(
+                    &mut frame,
+                    &ctx,
+                    id,
+                    r,
+                    IconButton {
+                        glyph: Glyph::Pen,
+                        kind: ButtonKind::Secondary,
+                        selected: false,
+                        enabled: true,
+                    },
+                ),
+                5 => swatch(&mut frame, &ctx, id, r, Rgba::rgb(255, 0, 0), false),
+                _ => dot(&mut frame, &ctx, id, r, 6, false),
             }
             // What the damage tracker compares: which element, where, in which order.
             frame
@@ -635,7 +736,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        for which in 0..4 {
+        for which in 0..7 {
             let shape = draw(&states[0], which);
             for state in &states[1..] {
                 assert_eq!(draw(state, which), shape, "widget {which} in {state:?}");
@@ -796,5 +897,83 @@ mod tests {
         );
         let text = frame.prims.iter().find(|prim| matches!(prim, Prim::Text { .. }));
         assert!(matches!(text, Some(Prim::Text { color, .. }) if *color == theme.text_dim));
+    }
+
+    #[test]
+    fn toolbar_widgets_show_the_current_choice() {
+        let theme = theme();
+        let state = WidgetState::default();
+        let ctx = Ctx {
+            theme: &theme,
+            state: &state,
+        };
+        let id = widget_id("tool/pen");
+        let r = rect(10, 10, 36, 36);
+        let icon = |selected: bool, enabled: bool, kind: ButtonKind| {
+            let mut frame = Frame::new((200, 100).into());
+            let button = IconButton {
+                glyph: Glyph::Pen,
+                kind,
+                selected,
+                enabled,
+            };
+            icon_button(&mut frame, &ctx, id, r, button);
+            frame
+        };
+        let glyph = |frame: &Frame| {
+            frame.prims.iter().find_map(|prim| match prim {
+                Prim::Glyph { rect, glyph, color, .. } => Some((*rect, *glyph, *color)),
+                _ => None,
+            })
+        };
+
+        // A tool: its glyph in the text colour, centred with 8 px around it; ringed in use.
+        let idle = icon(false, true, ButtonKind::Secondary);
+        assert_eq!(fills(&idle), vec![(r, theme.tile)]);
+        assert_eq!(glyph(&idle), Some((inset(r, 8), Glyph::Pen, theme.text)));
+        assert_eq!((idle.hits.len(), idle.stops.len()), (1, 1));
+        let selected = icon(true, true, ButtonKind::Secondary);
+        assert_eq!(fills(&selected)[0], (grow(r, SELECTION_RING), theme.accent));
+        // Done is a primary button; an empty undo stack a faded, dead one.
+        let primary = icon(false, true, ButtonKind::Primary);
+        assert_eq!(fills(&primary), vec![(r, theme.accent)]);
+        assert_eq!(glyph(&primary).unwrap().2, theme.on_accent);
+        let disabled = icon(false, false, ButtonKind::Secondary);
+        assert_eq!(glyph(&disabled).unwrap().2, faded(theme.text, 0.4));
+        assert!(disabled.hits.is_empty() && disabled.stops.is_empty());
+
+        // A swatch: the colour inside a 1 px edge; the current one ringed in the text colour.
+        let red = Rgba::rgb(230, 20, 20);
+        let r = rect(10, 10, 24, 24);
+        let mut frame = Frame::new((200, 100).into());
+        swatch(&mut frame, &ctx, id, r, red, false);
+        assert_eq!(
+            fills(&frame),
+            vec![(r, theme.outline.with_alpha(255)), (inset(r, 1), red)]
+        );
+        let mut frame = Frame::new((200, 100).into());
+        swatch(&mut frame, &ctx, id, r, red, true);
+        assert_eq!(fills(&frame)[0], (grow(r, SELECTION_RING), theme.text));
+        assert_eq!(frame.hits[0].rect, r);
+
+        // A width: its dot centred in the chip, never larger than the chip leaves room for.
+        let r = rect(0, 0, 28, 28);
+        let dot_of = |diameter: i32, selected: bool| {
+            let mut frame = Frame::new((200, 100).into());
+            dot(&mut frame, &ctx, id, r, diameter, selected);
+            fills(&frame)
+        };
+        assert_eq!(
+            dot_of(6, false),
+            vec![(r, theme.tile), (rect(11, 11, 6, 6), theme.text)]
+        );
+        assert_eq!(dot_of(100, false)[1].0, rect(4, 4, 20, 20));
+        assert_eq!(dot_of(0, false)[1].0.size, (1, 1).into());
+        assert_eq!(dot_of(6, true)[0], (grow(r, SELECTION_RING), theme.accent));
+
+        // A vertical rule a pixel wide.
+        let mut frame = Frame::new((200, 100).into());
+        vseparator(&mut frame, &ctx, id, rect(50, 4, 9, 28));
+        assert_eq!(fills(&frame), vec![(rect(50, 4, 1, 28), theme.outline.with_alpha(255))]);
     }
 }

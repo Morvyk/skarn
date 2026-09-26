@@ -24,6 +24,7 @@ use super::*;
 use crate::{
     client::ClientState,
     decor::DecorationsConfig,
+    input::seat_tests::Harness as SkarnHarness,
     ui::kit::{
         rect, widget_id,
         widgets::{button, card, ButtonKind, Ctx},
@@ -203,12 +204,19 @@ struct Asked {
     regrabs: usize,
     /// Dialogs that closed and gave back what they hold.
     closed: usize,
+    /// The outputs drawn again for what a dialog draws besides its card, when the test allows
+    /// it (`None`: the test dialogs draw nothing there, and asking is a bug).
+    outputs: Option<Vec<String>>,
+    /// The outputs the visible dialog asked to move its card to.
+    hosts: Vec<String>,
 }
 
 /// A modal manager on a 1920 x 1080 output at the origin of the global space.
 struct Harness {
     ui: Ui,
     host: Output,
+    /// More outputs, with their areas in the global space (`host` is at the origin).
+    outputs: Vec<(Output, Rectangle<i32, Logical>)>,
     objects: Objects,
     names: Vec<(ModalOwner, &'static str)>,
     log: Log,
@@ -222,6 +230,7 @@ impl Harness {
         Harness {
             ui: Ui::default(),
             host: output("TEST-1", (1920, 1080), 1.0, Transform::Normal),
+            outputs: Vec::new(),
             objects: Objects::new(),
             names: Vec::new(),
             log: Log::default(),
@@ -233,8 +242,6 @@ impl Harness {
 
     /// Asks for the dialog `name` at `now`, as `Skarn::ui_open` does.
     fn open(&mut self, name: &'static str, now: Duration) -> ModalOwner {
-        let owner = self.objects.owner();
-        self.names.push((owner.clone(), name));
         let dialog = TestDialog {
             name,
             log: self.log.clone(),
@@ -242,6 +249,13 @@ impl Harness {
             shown: None,
             armed: false,
         };
+        self.open_dialog(name, dialog, now)
+    }
+
+    /// Asks for `dialog`, named `name`, at `now`, as `Skarn::ui_open` does.
+    fn open_dialog(&mut self, name: &'static str, dialog: impl Dialog + 'static, now: Duration) -> ModalOwner {
+        let owner = self.objects.owner();
+        self.names.push((owner.clone(), name));
         if self.ui.enqueue(Modal::new(dialog), owner.clone(), None) && !self.ui.is_modal() {
             self.show_next(now);
         }
@@ -278,9 +292,20 @@ impl Harness {
                     UiCommand::Closed(_) => self.asked.closed += 1,
                     UiCommand::Next => self.show_next(now),
                     UiCommand::RepaintHost => self.asked.repaint_host += 1,
-                    // The test dialogs draw nothing besides their cards.
-                    UiCommand::RepaintOutput(name) => panic!("{name} drawn again for a card"),
+                    // The test dialogs draw nothing besides their cards, unless the test says.
+                    UiCommand::RepaintOutput(name) => match &mut self.asked.outputs {
+                        Some(outputs) => outputs.push(name),
+                        None => panic!("{name} drawn again for a card"),
+                    },
                     UiCommand::RepaintAll => self.asked.repaint_all += 1,
+                    // What `Skarn::ui_rehost` does, with the outputs the harness has.
+                    UiCommand::Host(name) => {
+                        let found = self.areas().into_iter().find(|(output, _)| output.name() == name);
+                        if let Some((output, _)) = found {
+                            self.ui.rehost(&output);
+                        }
+                        self.asked.hosts.push(name);
+                    }
                     UiCommand::Cursor(icon) => self.asked.cursors.push(icon),
                     UiCommand::Repeat { serial, after } => self.asked.repeats.push((serial, after)),
                     UiCommand::Regrab => self.asked.regrabs += 1,
@@ -313,6 +338,7 @@ impl Harness {
             keycode: Keycode::new(code),
             modified: keysym,
             raw_latin: Some(keysym),
+            text: None,
             mods,
         };
         self.ui.key(&key, now, repeat);
@@ -328,6 +354,27 @@ impl Harness {
         let location = Point::from((760.0 + point.0, 440.0 + point.1));
         self.ui
             .pointer_motion(location, Some(Rectangle::from_size((1920, 1080).into())));
+        self.apply(ZERO);
+    }
+
+    /// Every output with its area in the global space, the host first.
+    fn areas(&self) -> Vec<(Output, Rectangle<i32, Logical>)> {
+        let host = (self.host.clone(), Rectangle::from_size((1920, 1080).into()));
+        std::iter::once(host).chain(self.outputs.iter().cloned()).collect()
+    }
+
+    /// Moves the pointer to `location` in the global space, as the dialogs' pointer grab does:
+    /// the card and the dialog both learn where it is.
+    fn pointer_to(&mut self, location: (f64, f64)) {
+        let location = Point::from(location);
+        let areas = self.areas();
+        let host = self.ui.host();
+        let host_area = areas.iter().find(|(output, _)| Some(output) == host.as_ref());
+        self.ui.pointer_motion(location, host_area.map(|(_, area)| *area));
+        let spot = areas
+            .iter()
+            .find_map(|(output, area)| PointerSpot::on(output, *area, location));
+        self.ui.pointer_spot(spot);
         self.apply(ZERO);
     }
 
@@ -858,6 +905,7 @@ fn keys_cards_and_outputs() {
             keycode: Keycode::new(9),
             modified: keysym,
             raw_latin: None,
+            text: None,
             mods: ModifiersState {
                 shift,
                 ..Default::default()
@@ -884,4 +932,366 @@ fn keys_cards_and_outputs() {
     assert_eq!(output_logical(&hidpi), Some(((1707, 960).into(), 1.5)));
     let portrait = output("TEST-3", (1920, 1080), 1.0, Transform::_90);
     assert_eq!(output_logical(&portrait), Some(((1080, 1920).into(), 1.0)));
+}
+
+/// A dialog about the screen that takes the pointer as it is ([`Dialog::raw_pointer`]): the card
+/// of [`TestDialog`] without Count. It writes down the buttons and the wheel it gets, draws on
+/// the outputs it is told to, asks for the output it is told to, and gives the pointer a
+/// crosshair off its card.
+struct RawDialog {
+    name: &'static str,
+    log: Log,
+    /// What [`Dialog::take_damage`] answers next.
+    damage: Rc<RefCell<DamagedOutputs>>,
+    /// What [`Dialog::preferred_host`] answers.
+    host: Rc<RefCell<Option<String>>>,
+    /// Why [`Dialog::prepare`] refuses the dialog, if it does.
+    refuse: Option<Cancel>,
+}
+
+impl RawDialog {
+    fn new(name: &'static str, log: &Log) -> RawDialog {
+        RawDialog {
+            name,
+            log: log.clone(),
+            damage: Rc::default(),
+            host: Rc::default(),
+            refuse: None,
+        }
+    }
+
+    fn write(&self, what: String) {
+        self.log.borrow_mut().push(format!("{} {what}", self.name));
+    }
+}
+
+impl Dialog for RawDialog {
+    fn layout(&self, theme: &Theme, state: &WidgetState, _host: Size<i32, Logical>) -> Frame {
+        let ctx = Ctx { theme, state };
+        let mut frame = Frame::new((400, 200).into());
+        let bounds = frame.bounds();
+        card(&mut frame, &ctx, bounds);
+        button(
+            &mut frame,
+            &ctx,
+            OK,
+            rect(280, 140, 96, 36),
+            "OK",
+            ButtonKind::Primary,
+            true,
+        );
+        frame
+    }
+
+    fn shown(&mut self, _state: &mut WidgetState, _now: Duration) {
+        self.write("shown".into());
+    }
+
+    fn reshown(&mut self, _now: Duration) -> bool {
+        self.write("reshown".into());
+        false
+    }
+
+    fn activate(&mut self, _id: WidgetId, how: Activation, _now: Duration) -> Reaction {
+        self.write(format!("ok {how:?}"));
+        Reaction::Changed
+    }
+
+    fn prepare(&mut self, _skarn: &mut Skarn) -> Result<(), Cancel> {
+        self.write("prepare".into());
+        self.refuse.map_or(Ok(()), Err)
+    }
+
+    fn closed(&mut self, _skarn: &mut Skarn) {
+        self.write("closed".into());
+    }
+
+    fn scrim(&self) -> bool {
+        false
+    }
+
+    fn raw_pointer(&self) -> bool {
+        true
+    }
+
+    fn pointer_button(
+        &mut self,
+        button: u32,
+        state: ButtonState,
+        spot: Option<&PointerSpot>,
+        mods: &ModifiersState,
+        _now: Duration,
+    ) -> Reaction {
+        let spot = spot.map_or("nowhere".into(), |spot| {
+            format!("{} ({}, {})", spot.output, spot.global.x, spot.global.y)
+        });
+        self.write(format!("button {button:#x} {state:?} at {spot} shift {}", mods.shift));
+        Reaction::Changed
+    }
+
+    fn pointer_axis(&mut self, delta: f64, spot: Option<&PointerSpot>, mods: &ModifiersState) -> Reaction {
+        let output = spot.map_or("nowhere", |spot| &spot.output);
+        self.write(format!("axis {delta} on {output} shift {}", mods.shift));
+        Reaction::Ignored
+    }
+
+    fn preferred_host(&self) -> Option<String> {
+        self.host.borrow().clone()
+    }
+
+    fn cursor_at(&self, spot: Option<&PointerSpot>) -> Option<CursorIcon> {
+        Some(if spot.is_some() {
+            CursorIcon::Crosshair
+        } else {
+            CursorIcon::NotAllowed
+        })
+    }
+
+    fn take_damage(&mut self) -> DamagedOutputs {
+        std::mem::take(&mut *self.damage.borrow_mut())
+    }
+}
+
+/// The Linux input code of the right mouse button.
+const BTN_RIGHT: u32 = 0x111;
+
+/// The global position of `point` on the card, which is centred on the 1920 x 1080 host.
+fn on_card(point: (f64, f64)) -> (f64, f64) {
+    (760.0 + point.0, 440.0 + point.1)
+}
+
+#[test]
+fn a_raw_pointer_dialog_takes_the_pointer_off_its_card() {
+    let mut h = Harness::new();
+    h.asked.outputs = Some(Vec::new());
+    let dialog = RawDialog::new("r", &h.log);
+    let damage = dialog.damage.clone();
+    h.open_dialog("r", dialog, ZERO);
+    assert_eq!(h.take_log(), ["r shown"]);
+
+    // Off the card the dialog chooses the pointer's shape; on it, its widgets do.
+    h.pointer_to((100.0, 100.0));
+    assert_eq!(h.asked.cursors.last(), Some(&CursorIcon::Crosshair));
+    h.pointer_to(on_card(ON_OK));
+    assert_eq!(h.asked.cursors.last(), Some(&CursorIcon::Pointer));
+    h.pointer_to((100.0, 100.0));
+    assert_eq!(h.asked.cursors.last(), Some(&CursorIcon::Crosshair));
+
+    // Shift goes down: the buttons come with it.
+    let shift = ModifiersState {
+        shift: true,
+        ..ModifiersState::default()
+    };
+    h.key_with(50, Keysym::Shift_L, shift, ZERO, RepeatInfo::new(600, 0));
+    // A press off the card, the right button while it is down (over the card), and its
+    // release over the card all reach the dialog; the card's button is not clicked.
+    h.ui.pointer_button(BTN_LEFT, ButtonState::Pressed, ms(10));
+    h.pointer_to(on_card(ON_OK));
+    h.ui.pointer_button(BTN_RIGHT, ButtonState::Pressed, ms(20));
+    h.ui.pointer_button(BTN_RIGHT, ButtonState::Released, ms(30));
+    h.ui.pointer_button(BTN_LEFT, ButtonState::Released, ms(40));
+    h.apply(ms(40));
+    assert_eq!(
+        h.take_log(),
+        [
+            "r button 0x110 Pressed at TEST-1 (100, 100) shift true",
+            "r button 0x111 Pressed at TEST-1 (1088, 598) shift true",
+            "r button 0x111 Released at TEST-1 (1088, 598) shift true",
+            "r button 0x110 Released at TEST-1 (1088, 598) shift true",
+        ]
+    );
+    assert_eq!(h.state().pressed, None);
+    // Shift comes up.
+    h.ui.modifiers_changed(&ModifiersState::default());
+
+    // With no raw press, the card is the widgets': a click on OK activates it, the right
+    // button there does nothing, and neither does a left press on the card released off it.
+    h.click(ms(1000));
+    h.ui.pointer_button(BTN_RIGHT, ButtonState::Pressed, ms(1100));
+    h.ui.pointer_button(BTN_RIGHT, ButtonState::Released, ms(1100));
+    h.ui.pointer_button(BTN_LEFT, ButtonState::Pressed, ms(1200));
+    h.pointer_to((100.0, 100.0));
+    h.ui.pointer_button(BTN_LEFT, ButtonState::Released, ms(1300));
+    h.apply(ms(1300));
+    assert_eq!(h.take_log(), ["r ok Click { double: false }"]);
+    assert_eq!(h.state().pressed, None);
+
+    // Off the card, every button is the dialog's, and so is the wheel; on it, the wheel
+    // scrolls the card (which has nothing to scroll).
+    h.ui.pointer_button(BTN_RIGHT, ButtonState::Pressed, ms(2000));
+    h.ui.pointer_button(BTN_RIGHT, ButtonState::Released, ms(2000));
+    h.ui.pointer_axis(45.0);
+    h.pointer_to(on_card(ON_OK));
+    h.ui.pointer_axis(45.0);
+    h.pointer_to((-5.0, -5.0));
+    h.ui.pointer_button(BTN_LEFT, ButtonState::Pressed, ms(2100));
+    h.ui.pointer_button(BTN_LEFT, ButtonState::Released, ms(2100));
+    h.apply(ms(2100));
+    assert_eq!(
+        h.take_log(),
+        [
+            "r button 0x111 Pressed at TEST-1 (100, 100) shift false",
+            "r button 0x111 Released at TEST-1 (100, 100) shift false",
+            "r axis 45 on TEST-1 shift false",
+            "r button 0x110 Pressed at nowhere shift false",
+            "r button 0x110 Released at nowhere shift false",
+        ]
+    );
+    // Over no output: the shape the dialog gives there.
+    assert_eq!(h.asked.cursors.last(), Some(&CursorIcon::NotAllowed));
+
+    // What it draws changed on some outputs: those are drawn again, each once.
+    let repaint_all = h.asked.repaint_all;
+    *damage.borrow_mut() = DamagedOutputs::Outputs(vec!["TEST-1".into(), "TEST-2".into(), "TEST-1".into()]);
+    h.ui.pointer_button(BTN_LEFT, ButtonState::Pressed, ms(3000));
+    h.apply(ms(3000));
+    assert_eq!(h.asked.outputs, Some(vec!["TEST-1".to_owned(), "TEST-2".to_owned()]));
+    *damage.borrow_mut() = DamagedOutputs::All;
+    h.ui.pointer_button(BTN_LEFT, ButtonState::Released, ms(3100));
+    h.apply(ms(3100));
+    assert_eq!(h.asked.repaint_all, repaint_all + 1);
+    // Nothing changed: nothing is drawn again.
+    h.ui.tick(ms(3200));
+    h.apply(ms(3200));
+    assert_eq!(h.asked.repaint_all, repaint_all + 1);
+    assert_eq!(h.asked.outputs.as_ref().map(Vec::len), Some(2));
+}
+
+#[test]
+fn a_dialog_moves_its_card_to_the_output_it_asks_for() {
+    let mut h = Harness::new();
+    let hidpi = output("TEST-2", (2560, 1440), 1.5, Transform::Normal);
+    h.outputs
+        .push((hidpi.clone(), Rectangle::new((1920, 0).into(), (1707, 960).into())));
+    let dialog = RawDialog::new("r", &h.log);
+    let host = dialog.host.clone();
+    h.open_dialog("r", dialog, ZERO);
+    assert_eq!(h.ui.host().as_ref(), Some(&h.host));
+    h.pointer_to(on_card(ON_OK));
+    assert_eq!(h.state().hover, Some(OK));
+
+    // It asks for the other output: the card goes there and is laid out for it, without
+    // appearing anew; the pointer is no longer over it.
+    *host.borrow_mut() = Some("TEST-2".into());
+    let repaint_all = h.asked.repaint_all;
+    h.ui.tick(ms(250));
+    h.apply(ms(250));
+    assert_eq!(h.asked.hosts, ["TEST-2"]);
+    assert_eq!(h.ui.host().as_ref(), Some(&hidpi));
+    assert_eq!(h.asked.repaint_all, repaint_all + 1);
+    let active = h.ui.active.as_ref().unwrap();
+    assert!(active.layout.is_none() && active.pointer.is_none());
+    assert_eq!(h.take_log(), ["r shown"]);
+    // The card is centred on its new host, at that output's scale.
+    h.pointer_to((1920.0 + 653.0 + ON_OK.0, 380.0 + ON_OK.1));
+    assert_eq!(h.state().hover, Some(OK));
+    let layout = h.ui.active.as_ref().unwrap().layout.as_ref().unwrap();
+    assert_eq!((layout.key.host, layout.key.scale), ((1707, 960).into(), 1.5));
+
+    // Where it is already: nothing to do. An output that does not exist: it stays.
+    h.ui.tick(ms(500));
+    h.apply(ms(500));
+    assert_eq!(h.asked.hosts.len(), 1);
+    *host.borrow_mut() = Some("DP-9".into());
+    h.ui.tick(ms(750));
+    h.apply(ms(750));
+    assert_eq!(h.asked.hosts, ["TEST-2", "DP-9"]);
+    assert_eq!(h.ui.host().as_ref(), Some(&hidpi));
+    assert!(h.take_log().is_empty());
+}
+
+#[test]
+fn a_dialog_that_cannot_prepare_is_refused() {
+    let Some(mut skarn) = SkarnHarness::new() else {
+        return;
+    };
+    skarn.add_output("HEADLESS-1", (1920, 1080), (0, 0));
+    skarn.add_output("HEADLESS-2", (1920, 1080), (1920, 0));
+    let log = Log::default();
+    let mut refused = RawDialog::new("a", &log);
+    refused.refuse = Some(Cancel::Unavailable);
+    let shown = RawDialog::new("b", &log);
+    *shown.host.borrow_mut() = Some("HEADLESS-2".into());
+    let a = ModalOwner::Screenshot(ScreenshotId(1));
+    let b = ModalOwner::Screenshot(ScreenshotId(2));
+    let state = &mut skarn.state;
+    assert!(state.ui.enqueue(Modal::new(refused), a.clone(), None));
+    assert!(state.ui.enqueue(Modal::new(shown), b.clone(), None));
+
+    state.ui_show_next();
+    // The first is answered as cancelled and gives back what it holds; the second shows, and
+    // asks for its output.
+    assert_eq!(*log.borrow(), ["a prepare", "a closed", "b prepare", "b shown"]);
+    let commands = state.ui.take_commands();
+    let answers: Vec<_> = commands
+        .iter()
+        .filter_map(|command| match command {
+            UiCommand::Answer(owner, outcome) => Some((owner.clone(), outcome.clone())),
+            _ => None,
+        })
+        .collect();
+    let cancelled = Outcome::Screenshot(ScreenshotOutcome::Cancel(Cancel::Unavailable));
+    assert_eq!(answers, [(a, cancelled)]);
+    assert!(commands
+        .iter()
+        .any(|command| matches!(command, UiCommand::Host(name) if name == "HEADLESS-2")));
+    let modals: Vec<_> = state.ui.modals().map(|(owner, _)| owner.clone()).collect();
+    assert_eq!(modals, std::slice::from_ref(&b));
+    assert!(state.ui.is_modal());
+
+    // What `Skarn::ui_apply` does with the output it asks for: the card moves there.
+    state.ui.commands = commands
+        .into_iter()
+        .filter(|command| matches!(command, UiCommand::Host(_)))
+        .collect();
+    state.ui_apply();
+    assert_eq!(state.ui.host().map(|host| host.name()).as_deref(), Some("HEADLESS-2"));
+
+    state.ui.cancel(b, Cancel::Dismissed);
+    state.ui_apply();
+    assert!(!state.ui.is_modal());
+    assert_eq!(log.borrow().last().map(String::as_str), Some("b closed"));
+}
+
+#[test]
+fn keys_type_what_the_layout_gives() {
+    assert_eq!(key_text(Keysym::a), Some('a'));
+    assert_eq!(key_text(Keysym::A), Some('A'));
+    assert_eq!(key_text(Keysym::aring), Some('å'));
+    assert_eq!(key_text(Keysym::odiaeresis), Some('ö'));
+    assert_eq!(key_text(Keysym::EuroSign), Some('€'));
+    assert_eq!(key_text(Keysym::space), Some(' '));
+    assert_eq!(key_text(Keysym::KP_1), Some('1'));
+    // Keys that type nothing, and control characters.
+    for keysym in [
+        Keysym::NoSymbol,
+        Keysym::Shift_L,
+        Keysym::Return,
+        Keysym::Tab,
+        Keysym::BackSpace,
+        Keysym::Escape,
+        Keysym::Delete,
+    ] {
+        assert_eq!(key_text(keysym), None, "{keysym:?}");
+    }
+    // Unicode keysyms: in the Private Use Area and in plane 16, and a letter.
+    assert_eq!(key_text(Keysym::new(0x0100_E000)), None);
+    assert_eq!(key_text(Keysym::new(0x0110_0000)), None);
+    assert_eq!(key_text(Keysym::new(0x0100_00E5)), Some('å'));
+}
+
+#[test]
+fn a_screenshot_is_cancelled_in_its_own_terms_and_follows_the_pointer_everywhere() {
+    for reason in [Cancel::Dismissed, Cancel::ParentClosed, Cancel::Unavailable] {
+        assert_eq!(
+            ModalOwner::Screenshot(ScreenshotId(4)).cancelled(reason),
+            Outcome::Screenshot(ScreenshotOutcome::Cancel(reason))
+        );
+    }
+    let hidpi = output("TEST-2", (2560, 1440), 1.5, Transform::Normal);
+    let area = Rectangle::new((1920, 0).into(), (1707, 960).into());
+    let spot = PointerSpot::on(&hidpi, area, (2000.5, 10.0).into()).unwrap();
+    assert_eq!(spot.global, Point::from((2000.5, 10.0)));
+    assert_eq!(spot.location, Point::from((80.5, 10.0)));
+    assert_eq!(spot.pixel, Point::from((120, 15)));
 }

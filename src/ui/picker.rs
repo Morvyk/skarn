@@ -1272,6 +1272,7 @@ mod tests {
             keycode: Keycode::new(36),
             modified: Keysym::Return,
             raw_latin: Some(Keysym::Return),
+            text: None,
             mods: ModifiersState {
                 ctrl: true,
                 ..ModifiersState::default()
