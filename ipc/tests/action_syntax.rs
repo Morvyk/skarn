@@ -745,25 +745,77 @@ fn skarns_bind_spellings_parse_to_the_expected_actions() {
         .unwrap()
         .binds;
     let shell = |line: &str| BindValue::action(Action::spawn(Command::Shell(line.into())));
-    let expected: BTreeMap<&str, BindValue> = BTreeMap::from([
-        ("Super+Shift+E", BindValue::action(Action::EXIT)),
-        ("Super+Return", shell("kitty")),
-        ("Super+Q", BindValue::action(Action::CloseWindow { id: None })),
-        ("Super+H", BindValue::action(Action::toggle_hdr(OutputRef::All))),
-        ("Super+Shift+R", BindValue::action(Action::ReloadConfig {})),
-        ("Super+M", BindValue::action(Action::ToggleMaximize {})),
-        ("Super+F", BindValue::action(Action::ToggleFullscreen {})),
-        (
-            "Super+N",
-            BindValue::action(Action::MinimizeWindow {
-                state: Toggle::On,
-                id: None,
-            }),
-        ),
-        ("Super+Shift+N", BindValue::action(Action::RestoreWindow { id: None })),
-        ("Super+Tab", BindValue::action(Action::CycleWindow {})),
-        ("Super+Shift+Escape", BindValue::action(Action::StopSharing {})),
-    ]);
+    let maximize = |state| BindValue::action(Action::MaximizeWindow { state, id: None });
+    let focus = |workspace| {
+        BindValue::action(Action::FocusWorkspace {
+            workspace,
+            output: None,
+        })
+    };
+    let to_output = |direction| {
+        BindValue::action(Action::MoveWindowToOutput {
+            output: OutputRef::Direction(direction),
+            id: None,
+            follow: true,
+        })
+    };
+    let shot = |target| {
+        BindValue::action(Action::Screenshot(ScreenshotAction {
+            target,
+            ..ScreenshotAction::default()
+        }))
+    };
+    let relative = |delta| WorkspaceRef::Relative {
+        delta,
+        scope: RelScope::Output,
+    };
+    let mut expected: BTreeMap<String, BindValue> = BTreeMap::from(
+        [
+            ("Alt+F4", BindValue::action(Action::CloseWindow { id: None })),
+            ("Super+Up", maximize(Toggle::On)),
+            ("Super+Down", maximize(Toggle::Off)),
+            ("Super+Page_Up", focus(relative(-1))),
+            ("Super+Page_Down", focus(relative(1))),
+            ("Super+Shift+Left", to_output(Direction::Left)),
+            ("Super+Shift+Right", to_output(Direction::Right)),
+            ("Print", shot(ShotTarget::Interactive)),
+            ("Shift+Print", shot(ShotTarget::FocusedOutput)),
+            ("Alt+Print", shot(ShotTarget::FocusedWindow)),
+            ("Super+Escape", BindValue::action(Action::ToggleShortcutsInhibit {})),
+        ]
+        .map(|(chord, value)| (chord.to_owned(), value)),
+    );
+    for n in 1..=9 {
+        expected.insert(format!("Super+{n}"), focus(WorkspaceRef::Number(n)));
+        let moved = Action::MoveWindowToWorkspace {
+            workspace: WorkspaceRef::Number(n),
+            id: None,
+            follow: true,
+        };
+        expected.insert(format!("Super+Shift+{n}"), BindValue::action(moved));
+    }
+    expected.extend(
+        [
+            ("Super+Shift+E", BindValue::action(Action::EXIT)),
+            ("Super+Return", shell("${TERMINAL:-kitty}")),
+            ("Super+Q", BindValue::action(Action::CloseWindow { id: None })),
+            ("Super+H", BindValue::action(Action::toggle_hdr(OutputRef::All))),
+            ("Super+Shift+R", BindValue::action(Action::ReloadConfig {})),
+            ("Super+M", BindValue::action(Action::ToggleMaximize {})),
+            ("Super+F", BindValue::action(Action::ToggleFullscreen {})),
+            (
+                "Super+N",
+                BindValue::action(Action::MinimizeWindow {
+                    state: Toggle::On,
+                    id: None,
+                }),
+            ),
+            ("Super+Shift+N", BindValue::action(Action::RestoreWindow { id: None })),
+            ("Super+Tab", BindValue::action(Action::CycleWindow {})),
+            ("Super+Shift+Escape", BindValue::action(Action::StopSharing {})),
+        ]
+        .map(|(chord, value)| (chord.to_owned(), value)),
+    );
     for (chord, value) in &example {
         assert_eq!(expected.get(chord.as_str()), Some(value), "{chord}");
     }
