@@ -12,21 +12,26 @@
 //!   answers itself; the rest go to a [`server::Dispatcher`], which is Skarn (below) and a fake
 //!   in the tests.
 //! * [`actions`]: the one action executor, for `[binds]` and the IPC alike.
+//! * [`host`]: the queries (`windows`, `focus`, `outputs`, …), built from the compositor's
+//!   state by [`model`]; [`window_data`] is what the IPC keeps in each window.
 //! * [`config`], the `[ipc]` table.
 //!
 //! The socket is opened after XWayland and before the portal and the startup commands, so that
 //! all of them see `SKARN_SOCKET` (02 §3.2), and closed on exit before the portal stops. The
-//! model, the queries and the event stream come with the packages after S1.IPC.3: until then
-//! their methods answer `unsupported`.
+//! event stream, icons, screenshots, `config-get` and runtime binds come with the packages after
+//! S1.IPC.4: until then their methods answer `unsupported`.
 
 pub mod actions;
 pub mod admission;
 pub mod config;
 pub mod conn;
+pub mod host;
+pub mod model;
 pub mod server;
 pub mod socket;
 #[cfg(test)]
 mod tests;
+pub mod window_data;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -38,7 +43,7 @@ use std::{
 
 use serde::Serialize;
 use skarn_ipc::{
-    model::Peer,
+    model::{ConfigInfo, Peer},
     wire::{to_line, Reply},
     Request, RequestId,
 };
@@ -161,6 +166,10 @@ pub struct IpcState {
     /// Other users already warned about.
     pub(crate) refused_uids: HashSet<u32>,
     pub(crate) warned_pool_full: bool,
+    /// The active window (02 I14), settled once per loop turn.
+    pub(crate) active: host::ActiveWindowState,
+    /// The config file's state (the `config` query); its path is filled in when asked.
+    pub(crate) config_info: ConfigInfo,
 }
 
 impl IpcState {
@@ -186,6 +195,11 @@ impl IpcState {
             euid: rustix::process::geteuid().as_raw(),
             refused_uids: HashSet::new(),
             warned_pool_full: false,
+            active: host::ActiveWindowState::default(),
+            config_info: ConfigInfo {
+                ok: true,
+                ..ConfigInfo::default()
+            },
         }
     }
 
@@ -300,9 +314,13 @@ impl Dispatcher for Skarn {
         Skarn::run_action(self, action, ctx)
     }
 
-    /// The model, the queries, the event stream, icons and screenshots come with S1.IPC.4,
-    /// S1.IPC.5, S1.IPC.13 and S1.IPC.15.
+    /// The queries are [`Skarn::ipc_query`]'s; the event stream, icons, screenshots,
+    /// `config-get` and runtime binds come with S1.IPC.5, S1.IPC.13, S1.IPC.15, S1.IPC.7 and
+    /// S1.IPC.14.
     fn request(&mut self, _conn: ConnId, _peer: &Peer, request: &Request, _fd: Option<OwnedFd>) -> Handled {
+        if let Some(result) = self.ipc_query(request) {
+            return Handled::Done(result);
+        }
         let feature = match request {
             Request::Subscribe(_) | Request::Unsubscribe(_) => "events",
             Request::WindowIcon(_) => "icons",
@@ -335,6 +353,8 @@ impl Skarn {
     /// IPC off, with an error in the log.
     pub fn start_ipc(&mut self) {
         self.ipc.config = self.config.ipc.clone();
+        // The config was loaded just before the backend started.
+        self.ipc.config_info.time_ms = self.time_ms();
         if !self.ipc.config.enable {
             info!("[ipc] enable = false: no IPC socket");
             return;
@@ -353,9 +373,12 @@ impl Skarn {
         server::stop(self, "exit");
     }
 
-    /// The IPC's step of the loop turn: `sync` replies, deadlines, and connections with work
-    /// left over. Nothing when there are no connections.
+    /// The IPC's step of the loop turn: the active window of the turn is settled (a focus that
+    /// bounced within the turn is no change), then `sync` replies, deadlines, and connections
+    /// with work left over. Nothing else when there are no connections.
     pub fn ipc_refresh(&mut self) {
+        // The event stream (S1.IPC.5) publishes `focus-changed` when this says so.
+        let _focus_changed = self.ipc.active.settle();
         server::refresh(self, Instant::now());
     }
 

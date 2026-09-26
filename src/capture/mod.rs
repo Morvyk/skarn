@@ -363,6 +363,69 @@ impl CaptureState {
             self.toplevels.mark_dirty();
         }
     }
+
+    /// The capture sessions the IPC lists (`capture-sessions`, 02 §19.5), by id: every session
+    /// that still captures and counts as sharing, the capture sessions of cursor sessions
+    /// included. Previews the sharing indicator leaves out (`[capture] indicator_previews =
+    /// false`) are left out here too, so the list is what the indicator counts plus the pointer
+    /// images of the screencasts it shows.
+    pub fn session_summaries(&self) -> Vec<CaptureSessionSummary> {
+        let mut summaries: Vec<CaptureSessionSummary> = self
+            .sessions
+            .values()
+            .filter(|session| Self::listed(session))
+            .map(|session| CaptureSessionSummary {
+                id: session.id.0,
+                cursor: !session.is_image(),
+                source: session.source.clone(),
+                client: session.resource.client(),
+                started: session.started,
+            })
+            .collect();
+        summaries.sort_by_key(|summary| summary.id);
+        summaries
+    }
+
+    /// Stops the listed session `id` (the IPC's `stop-capture`); `false` when no listed session
+    /// has that id.
+    #[allow(dead_code)] // Called by `stop-capture` (S1.IPC.6).
+    pub fn stop_listed_session(&mut self, id: u64) -> bool {
+        let session = SessionId(id);
+        if !self.sessions.get(&session).is_some_and(Self::listed) {
+            return false;
+        }
+        self.stop_session(session);
+        true
+    }
+
+    /// Whether a listed session captures the window `identifier` (the IPC's `Window.captured`).
+    pub fn is_captured(&self, identifier: &str) -> bool {
+        self.sessions.values().any(|session| {
+            Self::listed(session)
+                && session.is_image()
+                && matches!(&session.source, CaptureSource::Toplevel(id) if &**id == identifier)
+        })
+    }
+
+    /// Whether the IPC lists `session`.
+    fn listed(session: &Session) -> bool {
+        !session.stopped && session.counts_as_sharing
+    }
+}
+
+/// A capture session as the IPC describes it (02 §19.5).
+#[derive(Clone, Debug)]
+pub struct CaptureSessionSummary {
+    /// Its id, unique for the session and never reused (the counter frames and cursor sessions
+    /// share, so ids are increasing but not consecutive).
+    pub id: u64,
+    /// The capture session of a cursor session: it delivers the pointer's image.
+    pub cursor: bool,
+    pub source: CaptureSource,
+    /// The client that captures; `None` once it is gone.
+    pub client: Option<Client>,
+    /// When it was created, on the compositor's monotonic clock.
+    pub started: std::time::Duration,
 }
 
 impl Skarn {
@@ -591,6 +654,66 @@ mod state_tests {
         assert!(!capture.toplevels.is_dirty());
         assert!(capture.toplevels().next().is_none());
         assert!(capture.toplevel("0123456789abcdefghijABCDEFGHIJ01").is_none());
+    }
+
+    #[test]
+    fn capture_sessions_are_listed_by_id() {
+        use smithay::reexports::wayland_server::backend::ObjectId;
+
+        use crate::client::{test_client, ClientState};
+
+        let display = Display::<Skarn>::new().unwrap();
+        let mut capture = CaptureState::new(&display.handle(), CapturePolicy::default());
+        assert!(capture.session_summaries().is_empty());
+        let (client, _stream) = test_client(&display, ClientState::default());
+        let window: ToplevelId = "0123456789abcdefghijABCDEFGHIJ01".into();
+        let size: Size<i32, Buffer> = (64, 64).into();
+        // Export sessions need no protocol object of their own.
+        let add = |capture: &mut CaptureState, source: CaptureSource, kind: SessionKind, sharing: bool| {
+            let id = SessionId(capture.next_id());
+            let session = Session::export(id, ObjectId::null(), client.clone(), source, kind, sharing);
+            capture.add_session(session, Some(Constraints::image(size, None)));
+            id.0
+        };
+        let image = SessionKind::Image { paint_cursors: false };
+        let screencast = add(&mut capture, CaptureSource::AllOutputs, image, true);
+        // A panel's hover preview that does not light the indicator is not listed.
+        let preview = add(&mut capture, CaptureSource::Toplevel(window.clone()), image, false);
+        let shared_window = add(&mut capture, CaptureSource::Toplevel(window.clone()), image, true);
+        let pointer = add(
+            &mut capture,
+            CaptureSource::AllOutputs,
+            SessionKind::Cursor(session::CursorSessionId(99)),
+            true,
+        );
+
+        let summaries = capture.session_summaries();
+        let ids: Vec<u64> = summaries.iter().map(|summary| summary.id).collect();
+        assert_eq!(ids, [screencast, shared_window, pointer]);
+        assert!(
+            ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "ids increase and never repeat"
+        );
+        assert!(!ids.contains(&preview));
+        assert_eq!(
+            summaries.iter().map(|summary| summary.cursor).collect::<Vec<_>>(),
+            [false, false, true]
+        );
+        assert!(summaries.iter().all(|summary| summary.client.as_ref() == Some(&client)));
+        assert!(capture.is_captured(&window));
+        assert!(!capture.is_captured("another-window"));
+
+        // Stopping by id: a listed session stops and leaves the list; others are unknown.
+        assert!(!capture.stop_listed_session(preview), "not listed");
+        assert!(!capture.stop_listed_session(12345));
+        assert!(capture.stop_listed_session(shared_window));
+        assert!(!capture.stop_listed_session(shared_window), "already stopped");
+        let ids: Vec<u64> = capture.session_summaries().iter().map(|summary| summary.id).collect();
+        assert_eq!(ids, [screencast, pointer]);
+        assert!(!capture.is_captured(&window), "the preview does not count");
+        // Ids are never reused.
+        let next = add(&mut capture, CaptureSource::AllOutputs, image, true);
+        assert!(next > pointer);
     }
 
     #[test]
