@@ -246,6 +246,13 @@ image or client cursor surface is scaled down, its hotspot with it. The portal c
 image larger than 1024 pixels a side (it makes no buffers for such constraints and keeps the last
 image), and scales what it sends down to the cursor metadata's 256 × 256 pixels as before.
 
+**A18 — `stop-sharing` holds (D59).** (Added 2026-09-26 by M6.fix1.) `CaptureState::stop_all`
+also stops what comes after it on the same source objects: a capture session or cursor session
+opened on a source object whose sessions it stopped opens stopped (ended), for as long as that
+object exists. The portal restarts a capture with a new session on the same source object, and a
+restart in flight when the user stopped sharing would otherwise take the share up again. A new
+share makes a new source object and captures as usual.
+
 ---
 
 **Verification done for this contract** (details in §3.3):
