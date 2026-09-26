@@ -15,6 +15,8 @@
 //! * [`host`]: the queries (`windows`, `focus`, `outputs`, …), built from the compositor's
 //!   state by [`model`]; [`window_data`] is what the IPC keeps in each window.
 //! * [`icons`]: window icons, their descriptors, `window-icon` and the icon thread.
+//! * [`shot`]: `screenshot`, `pick-color` and `pick-window` over the screenshot tool, and the
+//!   `screenshot-taken` event.
 //! * [`publisher`]: the event stream; the event sites mark what may have changed
 //!   ([`IpcState::touch`], [`IpcState::touch_window`]), and [`Skarn::ipc_event_update`] builds
 //!   the marked objects once per loop turn.
@@ -22,8 +24,7 @@
 //!
 //! The socket is opened after XWayland and before the portal and the startup commands, so that
 //! all of them see `SKARN_SOCKET` (02 §3.2), and closed on exit before the portal stops.
-//! Screenshots and runtime binds come with the packages after S1.IPC.5: until then their methods
-//! answer `unsupported`.
+//! Runtime binds come with S1.IPC.14: until then their methods answer `unsupported`.
 
 pub mod actions;
 pub mod admission;
@@ -34,6 +35,7 @@ pub mod icons;
 pub mod model;
 pub mod publisher;
 pub mod server;
+pub mod shot;
 pub mod socket;
 #[cfg(test)]
 mod tests;
@@ -286,7 +288,6 @@ impl IpcState {
 
     /// A notification for the subscribers of its topic (`bind-triggered`, `screenshot-taken`,
     /// `custom`), sent with the turn's batch.
-    #[allow(dead_code)] // Sent by `emit-event`, the screenshot and runtime binds (IPC.6, IPC.15, IPC.14).
     pub fn notify(&mut self, event: Event) {
         self.publisher.notify(&event);
     }
@@ -398,19 +399,19 @@ impl Dispatcher for Skarn {
     }
 
     /// The queries are [`Skarn::ipc_query`]'s, `window-icon` is [`Skarn::ipc_window_icon`]'s,
-    /// `config-get` is [`Skarn::config_get`]'s; screenshots and runtime binds come with
-    /// S1.IPC.15 and S1.IPC.14.
+    /// `config-get` is [`Skarn::config_get`]'s, screenshots and the pickers are [`shot`]'s;
+    /// runtime binds come with S1.IPC.14.
     /// The server answers `subscribe` and `unsubscribe` itself.
-    fn request(&mut self, conn: ConnId, _peer: &Peer, request: &Request, _fd: Option<OwnedFd>) -> Handled {
+    fn request(&mut self, conn: ConnId, peer: &Peer, request: &Request, fd: Option<OwnedFd>) -> Handled {
         if let Some(result) = self.ipc_query(request) {
             return Handled::Done(result);
         }
         let feature = match request {
             Request::WindowIcon(params) => return self.ipc_window_icon(conn, params),
             Request::ConfigGet(params) => return Handled::Done(self.config_get(params.key.as_deref())),
-            Request::Screenshot(_) => "screenshot",
-            Request::PickColor(_) => "pick-color",
-            Request::PickWindow(_) => "pick-window",
+            Request::Screenshot(params) => return self.ipc_screenshot(conn, peer, params, fd),
+            Request::PickColor(_) => return self.ipc_pick_color(conn, peer),
+            Request::PickWindow(_) => return self.ipc_pick_window(conn, peer),
             Request::RegisterBind(_) | Request::UnregisterBind(_) => "runtime-binds",
             request => request.method(),
         };

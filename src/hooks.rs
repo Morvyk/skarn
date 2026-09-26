@@ -264,11 +264,13 @@ impl Skarn {
     /// IPC connection `conn` closed (the peer went away, a limit closed it, the IPC was switched
     /// off or Skarn exits), after its pending replies were dropped. Whatever the connection held
     /// goes with it: its idle inhibitor (WM.15), its screenshots (SHOT.4), its held synthetic keys
-    /// and buttons (IPC.9). Called by the IPC server ([`crate::ipc::server`]) once per connection.
+    /// and buttons (IPC.9), its colour or window picker (IPC.15). Called by the IPC server
+    /// ([`crate::ipc::server`]) once per connection.
     pub fn on_ipc_connection_closed(&mut self, conn: crate::ipc::ConnId) {
         self.synthetic_ipc_closed(conn);
         self.screenshot_connection_closed(conn.0);
         self.idle_ipc_closed(conn);
+        self.ipc_pick_connection_closed(conn);
     }
 
     /// A screenshot was delivered (its file written, its fd written and closed, its pixels
@@ -276,7 +278,9 @@ impl Skarn {
     /// per finished screenshot by the screenshot tool ([`crate::screenshot`]) before the one who
     /// asked gets the reply; never for a cancelled or failed one. `taken` has no OCR text and no
     /// pixels: the IPC turns it into the `screenshot-taken` event (S1.IPC.15).
-    pub fn on_screenshot_taken(&mut self, _taken: &crate::screenshot::ScreenshotTaken) {}
+    pub fn on_screenshot_taken(&mut self, taken: &crate::screenshot::ScreenshotTaken) {
+        self.ipc_screenshot_taken(taken);
+    }
 }
 
 #[cfg(test)]

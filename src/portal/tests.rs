@@ -638,7 +638,10 @@ impl Harness {
     fn modals(&self) -> Vec<usize> {
         let index = |owner: &ModalOwner| match owner {
             ModalOwner::Picker(id) => self.state.pickers.iter().position(|(picker, _)| picker == id),
-            ModalOwner::Shortcuts(_) | ModalOwner::ColorPicker(_) | ModalOwner::Screenshot(_) => None,
+            ModalOwner::Shortcuts(_)
+            | ModalOwner::ColorPicker(_)
+            | ModalOwner::Screenshot(_)
+            | ModalOwner::Ipc { .. } => None,
         };
         self.state.ui.modals().filter_map(|(owner, _)| index(owner)).collect()
     }
@@ -660,6 +663,7 @@ impl Harness {
                 format!("c{}", index.unwrap())
             }
             ModalOwner::Screenshot(id) => format!("s{id}"),
+            ModalOwner::Ipc { job, .. } => format!("i{}", job.0),
         };
         self.state.ui.modals().map(|(owner, _)| label(owner)).collect()
     }

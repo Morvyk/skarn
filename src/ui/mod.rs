@@ -43,7 +43,8 @@
 //! dims nothing, places its card (a hint) where it covers little, shows its own pointer shape
 //! everywhere, follows the pointer over every output ([`PointerSpot`]), draws there besides its
 //! card, and takes clicks off its card. These are hooks of [`Dialog`], which the other dialogs
-//! leave as they are.
+//! leave as they are. The window picker ([`pick_window`]), which the IPC's `pick-window` opens,
+//! is built the same way: it outlines the window under the pointer instead of a crosshair.
 //!
 //! The screenshot tool goes further ([`Dialog::raw_pointer`]): it takes every button and the
 //! wheel off its card as they are, with the modifiers held, draws on every output and tells the
@@ -76,6 +77,7 @@ pub mod color_picker;
 pub mod grab;
 pub mod indicator;
 pub mod kit;
+pub mod pick_window;
 pub mod picker;
 pub mod preview;
 pub mod screenshot;
@@ -134,6 +136,7 @@ use crate::{
     color::{ImageDescription, OutputColorState},
     config::Chord,
     decor::Decorations,
+    ipc::{ConnId, JobId},
     render::VulkanRenderer,
     screenshot::{annotate::Annotation, FinishAction, ScreenshotId},
     state::{KeyboardFocusTarget, Skarn},
@@ -165,6 +168,18 @@ pub enum ModalOwner {
     ColorPicker(ObjectId),
     /// An interactive screenshot ([`crate::screenshot`]): Skarn's own, answered on the main loop.
     Screenshot(ScreenshotId),
+    /// The IPC's `pick-color` or `pick-window` (`pick`) of connection `conn`, answered through
+    /// its job `job` ([`crate::ipc::shot`]). The connection closing removes the dialog.
+    Ipc { conn: ConnId, job: JobId, pick: IpcPick },
+}
+
+/// What an IPC dialog picks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IpcPick {
+    /// A pixel, whose colour the IPC reads (the colour picker).
+    Color,
+    /// A window ([`pick_window`]).
+    Window,
 }
 
 impl ModalOwner {
@@ -191,6 +206,17 @@ impl ModalOwner {
             })),
             // Skarn's own: the screenshot maps the reason to its error itself.
             ModalOwner::Screenshot(_) => Outcome::Screenshot(ScreenshotOutcome::Cancel(reason)),
+            // The IPC answers a pick nobody made with `null`, and one that could not be shown
+            // with an error.
+            ModalOwner::Ipc {
+                pick: IpcPick::Color, ..
+            } => Outcome::ColorPicker(ColorOutcome::Cancel(match reason {
+                Cancel::Dismissed | Cancel::ParentClosed => ColorCancelReason::Dismissed,
+                Cancel::Unavailable => ColorCancelReason::Unavailable,
+            })),
+            ModalOwner::Ipc {
+                pick: IpcPick::Window, ..
+            } => Outcome::PickWindow(WindowOutcome::Cancel(reason)),
         }
     }
 }
@@ -254,6 +280,15 @@ pub enum ScreenshotOutcome {
     Cancel(Cancel),
 }
 
+/// The window picker's answer ([`pick_window`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowOutcome {
+    /// The user clicked the window with this IPC id (its toplevel identifier).
+    Picked(String),
+    /// No window was chosen.
+    Cancel(Cancel),
+}
+
 /// A dialog's answer to its owner.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
@@ -261,6 +296,7 @@ pub enum Outcome {
     Shortcuts(ShortcutsOutcome),
     ColorPicker(ColorOutcome),
     Screenshot(ScreenshotOutcome),
+    PickWindow(WindowOutcome),
 }
 
 /// Where the pointer is, for a dialog that follows it over every output (the colour picker).
@@ -302,6 +338,15 @@ impl PointerSpot {
             global: location,
         })
     }
+}
+
+/// A window under the pointer, for a dialog that follows windows ([`Dialog::window_under`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowUnder {
+    /// Its IPC id: the identifier of its toplevel handle.
+    pub id: String,
+    /// Its frame, Skarn's decoration included, in the global space.
+    pub frame: Rectangle<i32, Logical>,
 }
 
 /// Why a dialog ends without an answer of its own.
@@ -379,7 +424,7 @@ pub fn key_text(keysym: Keysym) -> Option<char> {
 }
 
 /// A dialog the modal manager shows: the screencast picker, the global shortcuts dialog, the
-/// colour picker.
+/// colour picker, the screenshot editor, the window picker.
 ///
 /// The manager keeps the dialog's [`WidgetState`] and its laid-out [`Frame`], which it lays out
 /// again only when the dialog, the state, the host output or the theme changed; it handles
@@ -490,6 +535,18 @@ pub trait Dialog {
     fn pointer_moved(&mut self, _spot: Option<&PointerSpot>) -> bool {
         false
     }
+
+    /// Whether the dialog follows the window under the pointer ([`Dialog::window_under`]): the
+    /// compositor then works it out with every motion. Only the window picker does.
+    fn follows_windows(&self) -> bool {
+        false
+    }
+
+    /// The window under the pointer is `window` now, by Skarn's own pointer targeting (`None`:
+    /// the desktop, a layer surface, or a window that is not listed, such as an X11 menu). Told
+    /// only to a dialog that [`follows windows`](Dialog::follows_windows); what it draws
+    /// differently is reported by [`Dialog::take_damage`].
+    fn window_under(&mut self, _window: Option<&WindowUnder>) {}
 
     /// The left button was pressed and released off the card, the pointer at `spot`, at `now`.
     /// The dialogs ignore it (the default); one about the screen takes it.
@@ -1453,6 +1510,26 @@ impl Ui {
         self.dialog_called();
     }
 
+    /// Whether the visible dialog follows the window under the pointer
+    /// ([`Dialog::follows_windows`]), and is not held.
+    pub(crate) fn follows_windows(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.held.is_none() && active.entry.dialog.follows_windows())
+    }
+
+    /// The window under the pointer is `window` now: the visible dialog, if it follows windows,
+    /// is told, and what it draws differently is drawn again.
+    pub(crate) fn window_under(&mut self, window: Option<WindowUnder>) {
+        if !self.follows_windows() {
+            return;
+        }
+        if let Some(active) = self.active.as_mut() {
+            active.entry.dialog.window_under(window.as_ref());
+        }
+        self.dialog_called();
+    }
+
     /// Updates what the pointer hovers, after it or the dialog under it moved.
     fn hover(&mut self) {
         if self.held() {
@@ -1924,6 +2001,7 @@ impl Skarn {
                 crate::portal::protocol::answer_color_picker(&mut self.portal, &picker, outcome);
             }
             (ModalOwner::Screenshot(id), Outcome::Screenshot(outcome)) => self.screenshot_ui_answered(id, outcome),
+            (ModalOwner::Ipc { conn, job, pick }, outcome) => self.ipc_pick_answered(conn, job, pick, outcome),
             // A dialog answers in its own kind, and a cancelled one as its owner says
             // (`ModalOwner::cancelled`): anything else is a bug, and the owner gets nothing.
             (owner, outcome) => warn!(?owner, ?outcome, "a dialog answered what its owner does not take"),
@@ -2021,8 +2099,13 @@ impl Skarn {
     }
 
     /// Where the pointer at `location` (global) is, for the dialogs: the output under it and the
-    /// pixel of that output's captures ([`PointerSpot::on`]); `None` off every output.
-    pub(crate) fn ui_pointer_spot(&self, location: Point<f64, Logical>) -> Option<PointerSpot> {
+    /// pixel of that output's captures ([`PointerSpot::on`]); `None` off every output. A dialog
+    /// that follows windows is told the window there first ([`Ui::window_under`]).
+    pub(crate) fn ui_pointer_spot(&mut self, location: Point<f64, Logical>) -> Option<PointerSpot> {
+        if self.ui.follows_windows() {
+            let under = self.pick_window_under(location);
+            self.ui.window_under(under);
+        }
         let output = self.space.output_under(location).next()?;
         let area = self.space.output_geometry(output)?;
         PointerSpot::on(output, area, location)
