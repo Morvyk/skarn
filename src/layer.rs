@@ -205,10 +205,15 @@ impl Skarn {
 
     /// Gives the keyboard to a layer surface, remembering what had it.
     pub fn focus_layer(&mut self, layer: &LayerSurface, serial: Serial) {
+        let target = KeyboardFocusTarget::Layer(layer.clone());
+        // While the session is locked the lock surface keeps the keyboard; the layer surface
+        // gets it at unlock.
+        if self.lock_keeps_keyboard(Some(target.clone())) {
+            return;
+        }
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
-        let target = KeyboardFocusTarget::Layer(layer.clone());
         if keyboard.current_focus().as_ref() == Some(&target) {
             return;
         }
@@ -228,7 +233,7 @@ impl Skarn {
         };
         match focus {
             KeyboardFocusTarget::Window(_) => self.focus_before_layer = Some(focus),
-            KeyboardFocusTarget::Layer(_) => {}
+            KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_) => {}
             KeyboardFocusTarget::Popup(popup) => {
                 let window = find_popup_root_surface(&popup)
                     .ok()
@@ -259,6 +264,10 @@ impl Skarn {
     /// the focus goes back ([`Skarn::focus_back_from_layer`]). An `on_demand` surface holding the
     /// keyboard keeps it: only a click elsewhere takes it away (`update_keyboard_focus`).
     pub fn refocus_layers(&mut self, serial: Serial) {
+        // The lock surface has the keyboard; what the layers want is looked at again at unlock.
+        if self.is_locked() {
+            return;
+        }
         if let Some(layer) = self.exclusive_layer() {
             self.focus_layer(&layer, serial);
             return;

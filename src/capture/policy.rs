@@ -129,6 +129,13 @@ pub fn may_control_output_power(class: ClientClass) -> bool {
     class == ClientClass::Regular
 }
 
+/// Whether a client of `class` may see ext-session-lock, which takes the screens and the input
+/// from every other client: a locker is an unsandboxed tool of the user's session, and nothing
+/// else needs it.
+pub fn may_lock(class: ClientClass) -> bool {
+    class == ClientClass::Regular
+}
+
 /// Whether `client` may see the virtual keyboard manager Skarn offers its typist: the typist
 /// only. This global exists whatever `[input] virtual_devices` says, because `type` and
 /// `send-keys` are the IPC's, not a client's (02 §13.7).

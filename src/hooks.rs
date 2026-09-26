@@ -168,11 +168,14 @@ impl Skarn {
     pub fn on_output_power_changed(&mut self, output: &Output, on: bool) {
         self.output_power_changed(output, on);
         self.ipc.touch(skarn_ipc::Topic::Outputs);
+        // An output that went dark counts as locked.
+        self.lock_check();
     }
 
     /// The session was locked (`true`: from the moment the screens are blanked) or unlocked.
-    /// Called by the session lock's state machine (WM.13).
-    #[allow(dead_code)] // Its call sites come with the session lock (WM.13).
+    /// Called by the session lock ([`crate::lock`]): `start_lock` when a locker's request
+    /// blanks the screens, `finish_unlock` when the locker unlocked. A new locker taking over
+    /// an abandoned lock is no change.
     pub fn on_lock_changed(&mut self, locked: bool) {
         self.synthetic_lock_changed(locked);
         self.ipc_session_changed();
@@ -213,6 +216,7 @@ impl Skarn {
         self.ftm.mark_dirty();
         self.workspace_protocol_changed();
         self.screenshot_outputs_changed();
+        self.lock_output_added(output);
     }
 
     /// An output is about to be removed (start of `remove_output`; also for `enabled = false`).
@@ -224,6 +228,7 @@ impl Skarn {
         self.output_power_removed(output);
         self.workspace_protocol_changed();
         self.screenshot_outputs_changed();
+        self.lock_output_removed(output);
     }
 
     /// Capture thumbnails changed: the capture pass drew at least one of them.

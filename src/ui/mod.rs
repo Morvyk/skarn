@@ -908,6 +908,9 @@ pub struct Ui {
     in_grab: bool,
     /// The sharing indicator, which shows whether dialogs are up or not.
     pub(crate) indicator: indicator::Indicator,
+    /// The session is locked ([`Skarn::ui_suspend`]): the dialogs up or waiting stay, but none
+    /// shows, holds the seat or starts a session until the unlock.
+    suspended: bool,
 }
 
 impl fmt::Debug for Ui {
@@ -925,8 +928,16 @@ impl Ui {
     /// Whether dialogs hold the seat: from the moment the first one is shown until the last
     /// one closed. Key bindings other than VT switching and `exit` do not run
     /// ([`crate::input`]), and interactive moves and resizes do not start ([`crate::shell`]).
+    ///
+    /// Not while the session is locked: the dialogs are suspended then, and the shell and the
+    /// key filter behave as without them ([`Skarn::ui_suspend`]).
     pub fn is_modal(&self) -> bool {
-        self.session.is_some()
+        self.session.is_some() && !self.suspended
+    }
+
+    /// Whether the dialogs are suspended because the session is locked.
+    pub fn is_suspended(&self) -> bool {
+        self.suspended
     }
 
     /// The output the visible dialog is on.
@@ -1954,6 +1965,16 @@ impl Skarn {
     /// Shows the next waiting dialog, starting a session if none runs; ends the session when
     /// none is left. A dialog that has no output to go on is answered `unavailable`.
     fn ui_show_next(&mut self) {
+        // Nothing shows while the session is locked. A session whose dialogs all closed
+        // meanwhile ends; the focus it took goes where the lock gives the keyboard at unlock.
+        if self.ui.suspended {
+            if self.ui.session.is_some() && self.ui.active.is_none() && self.ui.queue.is_empty() {
+                let target = self.ui.end().target(|focus| self.ui_focus_shown(focus));
+                self.lock_keeps_keyboard(target);
+                debug!("the dialogs closed while the session was locked");
+            }
+            return;
+        }
         while let Some(mut entry) = self.ui.next_entry() {
             let Some(host) = self.ui_host(entry.parent.as_ref()) else {
                 debug!(owner = ?entry.owner, "no output to show a dialog on; refused");
@@ -2032,7 +2053,7 @@ impl Skarn {
 
     /// Whether `focus` is shown, so that the keyboard focus can go back to it: a window in the
     /// space (not minimized), a layer surface of an output, a menu of either.
-    fn ui_focus_shown(&self, focus: &KeyboardFocusTarget) -> bool {
+    pub(crate) fn ui_focus_shown(&self, focus: &KeyboardFocusTarget) -> bool {
         let mapped = |window: &Window| self.space.elements().any(|mapped| mapped == window);
         match focus {
             KeyboardFocusTarget::Window(window) => mapped(window),
@@ -2041,6 +2062,8 @@ impl Skarn {
                 None => self.layer_for_surface(popup.wl_surface()).is_some(),
             },
             KeyboardFocusTarget::Layer(layer) => self.layer_for_surface(layer.wl_surface()).is_some(),
+            // Only while the session is locked, and the lock never gives it back.
+            KeyboardFocusTarget::Lock(_) => false,
         }
     }
 
@@ -2054,6 +2077,7 @@ impl Skarn {
             KeyboardFocusTarget::Layer(layer) => self
                 .layer_for_surface(layer.wl_surface())
                 .and_then(|(output, _)| self.space.output_geometry(&output)),
+            KeyboardFocusTarget::Lock(_) => None,
         }
     }
 
@@ -2136,6 +2160,59 @@ impl Skarn {
         self.refresh_cursor_status();
         debug!("dialogs gave the keyboard and the pointer back");
         self.on_modal_changed(false);
+    }
+
+    /// Suspends the dialogs while the session is locked (01 §9.6): a dialog that is up gives
+    /// the keyboard and the pointer back (the lock takes them), draws nothing and takes no key;
+    /// those waiting keep waiting, and new ones are queued as usual, but none shows before the
+    /// unlock ([`Skarn::ui_resume`]).
+    pub(crate) fn ui_suspend(&mut self) {
+        if self.ui.suspended {
+            return;
+        }
+        let modal = self.ui.is_modal();
+        // First, so that the grabs' `unset` does not ask for them back.
+        self.ui.suspended = true;
+        self.ui.repeat = None;
+        if modal {
+            let serial = SERIAL_COUNTER.next_serial();
+            let time = self.clock.now().as_millis();
+            if let Some(keyboard) = self.seat.get_keyboard() {
+                keyboard.unset_grab(self);
+            }
+            let pointer = self.pointer.clone();
+            pointer.unset_grab(self, serial, time);
+            self.ui_cursor = None;
+            self.refresh_cursor_status();
+            debug!("dialogs suspended: the session is locked");
+            self.on_modal_changed(false);
+        }
+        self.schedule_repaint_all();
+    }
+
+    /// Brings the dialogs back at unlock (01 §9.6): the visible one takes the seat again and
+    /// is seen anew ([`Ui::reshown`]: keys typed into the lock screen cannot land on it), or the
+    /// next one waiting shows.
+    pub(crate) fn ui_resume(&mut self) {
+        if !self.ui.suspended {
+            return;
+        }
+        self.ui.suspended = false;
+        let now = self.clock.now().into();
+        if self.ui.session.is_some() {
+            self.ui_take_seat(true, true);
+            debug!("dialogs back: the session is unlocked");
+            self.on_modal_changed(true);
+            if self.ui.active.is_some() {
+                self.ui.reshown(now);
+                self.ui.commands.push(UiCommand::RepaintAll);
+            } else {
+                self.ui_show_next();
+            }
+        } else if !self.ui.queue.is_empty() {
+            self.ui_show_next();
+        }
+        self.ui_apply();
     }
 
     /// Takes the keyboard or the pointer back from whatever grab replaced the dialogs' (a

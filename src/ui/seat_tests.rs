@@ -442,7 +442,13 @@ impl Harness {
         let serial = SERIAL_COUNTER.next_serial();
         let keycode = Keycode::new(keycode);
         keyboard.input(&mut self.state, keycode, state, serial, 0, |_, mods, handle| {
-            let filter = KeyFilter { binds, modal, grabs };
+            let filter = KeyFilter {
+                binds,
+                modal,
+                grabs,
+                locked: false,
+                lock_focused: false,
+            };
             let action = match state {
                 KeyState::Pressed => filter.press(UiKey::new(keycode, mods, &handle), suppressed),
                 KeyState::Released => filter.release(keycode, suppressed),
