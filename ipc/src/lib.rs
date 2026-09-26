@@ -16,6 +16,10 @@
 pub mod action;
 pub mod bind;
 pub mod class;
+#[cfg(feature = "cli")]
+pub mod cli;
+#[cfg(feature = "client")]
+pub mod client;
 pub mod error;
 pub mod event;
 pub mod model;
@@ -29,6 +33,8 @@ use serde::{Deserialize, Serialize};
 pub use action::{Action, ActionReply, OutputRef, WorkspaceRef};
 pub use bind::{BindFlags, BindValue};
 pub use class::{Class, ClassSet};
+#[cfg(feature = "client")]
+pub use client::{Client, ClientError, EventStream};
 pub use error::{ErrorBody, ErrorCode};
 pub use event::{Event, Topic, TopicSet};
 pub use replica::Replica;

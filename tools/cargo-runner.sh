@@ -5,12 +5,13 @@
 # `cargo run --release` only builds the package it runs. When they are up to date this is a no-op.
 #
 # Everything else runs untouched: tests (their binaries are named skarn-<hash>), examples, the
-# helpers themselves, and Skarn's one-shot tools that never start the portal.
+# helpers themselves, Skarn's one-shot tools that never start the portal, and `msg`, which only
+# talks to a running Skarn.
 bin=$1
 
 if [ "$(basename -- "$bin")" = skarn ]; then
     case "$2" in
-        --test-renderer | --check-config | --ui-preview | --help | -h) ;;
+        --test-renderer | --check-config | --ui-preview | --help | -h | msg) ;;
         *)
             # target/<profile>/skarn: the directory is the profile, except that dev builds go to
             # debug/.
