@@ -21,6 +21,7 @@ mod foreign;
 mod hooks;
 mod idle;
 mod input;
+mod ipc;
 mod layer;
 mod lock;
 mod portal;
@@ -341,7 +342,15 @@ fn main() -> ExitCode {
                         if bind.shift {
                             chord.push("Shift");
                         }
-                        eprintln!("  bind {}+{:?} -> {:?}", chord.join("+"), bind.keysym, bind.action);
+                        let flags = [
+                            (bind.repeat, " repeat"),
+                            (bind.locked, " when-locked"),
+                            (bind.inhibited, " when-inhibited"),
+                        ]
+                        .iter()
+                        .filter_map(|(on, name)| on.then_some(*name))
+                        .collect::<String>();
+                        eprintln!("  bind {}+{:?} -> {}{flags}", chord.join("+"), bind.keysym, bind.action);
                     }
                     ExitCode::SUCCESS
                 }

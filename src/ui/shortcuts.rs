@@ -838,7 +838,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::{parse_keybind, Action, Command, NamedAction},
+        config::{parse_keybind, Action, Command},
         decor::{DecorationsConfig, IconSource},
         ui::kit::{grow, widgets::RING_REACH, Prim},
     };
@@ -883,7 +883,7 @@ mod tests {
     /// dialog for `app_id` with the shortcuts `rows` reads them.
     fn taken_for(app_id: &str, rows: &[&str]) -> Taken {
         let binds = vec![
-            parse_keybind("Super+Shift+R", Action::Named(NamedAction::ReloadConfig)).unwrap(),
+            parse_keybind("Super+Shift+R", Action::ReloadConfig {}).unwrap(),
             parse_keybind("Super+Return", Action::spawn(Command::Shell("kitty".into()))).unwrap(),
         ];
         let mut grabs = ShortcutGrabs::default();

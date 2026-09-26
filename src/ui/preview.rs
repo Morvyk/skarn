@@ -103,7 +103,7 @@ use crate::{
     backend::render_elements::SkarnRenderElement,
     capture::{views::ViewTexture, CaptureState},
     color::{math, ImageDescription, OutputColorState, SdrTransfer},
-    config::{self, parse_keybind, Action, NamedAction},
+    config::{self, parse_keybind, Action},
     decor::{physical_rect, Decorations, IconSource, Rgba},
     portal::shortcuts::ShortcutGrabs,
     render::{VulkanRenderer, VulkanTexture},
@@ -549,9 +549,9 @@ const SHORTCUTS: [Shortcut; 4] = [
 ];
 
 /// Skarn's key bindings in the shortcuts sample.
-const BINDS: [(&str, NamedAction); 2] = [
-    ("Super+R", NamedAction::ReloadConfig),
-    ("Super+Shift+E", NamedAction::Exit),
+const BINDS: [(&str, Action); 2] = [
+    ("Super+R", Action::ReloadConfig {}),
+    ("Super+Shift+E", Action::Exit {}),
 ];
 
 /// The row of the shortcuts dialog that waits for a shortcut, after a key that could type.
@@ -704,7 +704,7 @@ impl Sample {
         };
         let binds: Vec<_> = BINDS
             .iter()
-            .map(|(chord, action)| parse_keybind(chord, Action::Named(*action)).expect("a valid binding"))
+            .map(|(chord, action)| parse_keybind(chord, action.clone()).expect("a valid binding"))
             .collect();
         let grabs = ShortcutGrabs::<SkarnShortcutV1>::default();
         let taken = shortcuts::taken(&grabs, &binds, &spec.app_id, &[], |_| None);

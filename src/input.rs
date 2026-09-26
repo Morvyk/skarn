@@ -35,7 +35,6 @@ use smithay::{
             KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
         },
         renderer::utils::with_renderer_surface_state,
-        session::Session,
     },
     desktop::Window,
     input::{
@@ -46,11 +45,12 @@ use smithay::{
     utils::{Logical, Point, Serial, SERIAL_COUNTER},
     wayland::compositor::CompositorHandler,
 };
-use tracing::{debug, error, info, trace};
+use tracing::{debug, info, trace};
 
 use crate::{
-    config::{Action, Keybind, NamedAction},
+    config::{Action, Keybind},
     decor::{with_decoration, Button, DecorationHit, PointerTarget},
+    ipc::actions::{ActionContext, ActionStart},
     portal::shortcuts::{GrabObject, ShortcutGrabs},
     shell::ResizeEdge,
     state::{KeyboardFocusTarget, Skarn},
@@ -144,9 +144,7 @@ fn passes_modal(action: &KeyAction) -> bool {
     matches!(
         action,
         KeyAction::VtSwitch(_)
-            | KeyAction::Bind(
-                Action::Named(NamedAction::Exit | NamedAction::StopSharing) | Action::Vt(_)
-            )
+            | KeyAction::Bind(Action::Exit {} | Action::StopSharing {} | Action::Vt { .. })
     )
 }
 
@@ -273,7 +271,12 @@ impl Skarn {
         self.suppressed_keys = suppressed;
 
         match action {
-            Some(KeyAction::Bind(action)) => self.run_action(&action),
+            Some(KeyAction::Bind(action)) => {
+                // A bind on nothing focused is normal, so its errors are only for debugging.
+                if let ActionStart::Done(Err(err)) = self.run_action(&action, &ActionContext::bind()) {
+                    debug!(action = action.name(), "key binding: {err}");
+                }
+            }
             Some(KeyAction::VtSwitch(vt)) => self.switch_vt(vt),
             Some(KeyAction::Ui(key)) => self.ui_key(key),
             Some(KeyAction::Release(keycode)) => self.ui_key_released(keycode),
@@ -285,82 +288,12 @@ impl Skarn {
         }
     }
 
-    /// Performs a bound action.
-    pub fn run_action(&mut self, action: &Action) {
-        match action {
-            Action::Named(NamedAction::Exit) => {
-                info!("exit requested by key binding");
-                self.running = false;
-                self.loop_signal.stop();
-            }
-            Action::Named(NamedAction::CloseWindow) => self.close_focused_window(),
-            Action::Named(NamedAction::ReloadConfig) => {
-                info!("config reload requested by key binding");
-                self.reload_config();
-            }
-            Action::Named(NamedAction::ToggleMaximize) => {
-                if let Some(window) = self.focused_window() {
-                    self.toggle_maximize(&window);
-                }
-            }
-            Action::Named(NamedAction::ToggleFullscreen) => {
-                if let Some(window) = self.focused_window() {
-                    self.toggle_fullscreen(&window);
-                }
-            }
-            Action::Named(NamedAction::MinimizeWindow) => {
-                if let Some(window) = self.focused_window() {
-                    self.minimize_window(&window);
-                }
-            }
-            Action::Named(NamedAction::CycleWindow) => self.cycle_window(),
-            Action::Named(NamedAction::RestoreWindow) => self.restore_last_minimized(),
-            Action::Named(NamedAction::StopSharing) => {
-                info!(
-                    sessions = self.capture.active_sessions(),
-                    "stop sharing requested by key binding"
-                );
-                // The applications are told their sessions stopped; the capture pass then tells
-                // the sharing indicator, which goes.
-                self.capture.stop_all();
-            }
-            Action::Spawn(action) => self.spawn(&action.spawn),
-            Action::Vt(action) => self.switch_vt(action.vt),
-            Action::ToggleHdr(action) => {
-                info!(output = action.toggle_hdr, "hdr toggle requested by key binding");
-                self.toggle_hdr(&action.toggle_hdr);
-            }
-        }
-    }
-
     /// The window holding the keyboard focus (a popup counts for its parent window).
     pub fn focused_window(&self) -> Option<Window> {
         match self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus())? {
             KeyboardFocusTarget::Window(window) => Some(window),
             KeyboardFocusTarget::Popup(popup) => self.window_for_surface_tree(popup.wl_surface()),
             KeyboardFocusTarget::Layer(_) => None,
-        }
-    }
-
-    /// Asks the keyboard-focused toplevel to close (`xdg_toplevel.close`); popups and an empty
-    /// focus are ignored.
-    fn close_focused_window(&mut self) {
-        let focus = self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus());
-        match focus {
-            Some(KeyboardFocusTarget::Window(window)) => {
-                info!("closing the focused window");
-                crate::window::send_close(&window);
-            }
-            Some(KeyboardFocusTarget::Popup(_)) => trace!("close-window ignored: a popup has the focus"),
-            Some(KeyboardFocusTarget::Layer(_)) => trace!("close-window ignored: a layer surface has the focus"),
-            None => trace!("close-window ignored: nothing is focused"),
-        }
-    }
-
-    fn switch_vt(&mut self, vt: i32) {
-        info!(vt, "switching virtual terminal");
-        if let Err(err) = self.backend.session.change_vt(vt) {
-            error!(vt, "failed to switch virtual terminal: {err}");
         }
     }
 
@@ -980,7 +913,7 @@ mod tests {
 
     fn is_exit_chord(mods: &ModifiersState, raw_latin_sym: Option<Keysym>, modified_sym: Keysym) -> bool {
         key_action(&default_binds(), mods, raw_latin_sym, modified_sym)
-            == Some(KeyAction::Bind(Action::Named(NamedAction::Exit)))
+            == Some(KeyAction::Bind(Action::Exit {}))
     }
 
     #[test]
@@ -1018,9 +951,9 @@ mod tests {
         let binds = vec![
             parse_keybind("Super+Return", Action::spawn(Command::Shell("kitty".into()))).unwrap(),
             parse_keybind("Super+Shift+E", Action::EXIT).unwrap(),
-            parse_keybind("Super+Shift+Escape", Action::Named(NamedAction::StopSharing)).unwrap(),
+            parse_keybind("Super+Shift+Escape", Action::StopSharing {}).unwrap(),
             parse_keybind("Super+F2", Action::vt(2)).unwrap(),
-            parse_keybind("Super+Q", Action::Named(NamedAction::CloseWindow)).unwrap(),
+            parse_keybind("Super+Q", Action::CloseWindow { id: None }).unwrap(),
         ];
         let passes = |mods: ModifiersState, raw: Keysym, modified: Keysym| {
             key_action(&binds, &mods, Some(raw), modified).is_some_and(|action| passes_modal(&action))
@@ -1037,7 +970,7 @@ mod tests {
     #[test]
     fn the_stop_sharing_binding_goes_to_skarn() {
         const KEY_ESCAPE: u32 = 9;
-        let stop = Action::Named(NamedAction::StopSharing);
+        let stop = Action::StopSharing {};
         let binds = vec![
             parse_keybind("Super+Shift+Escape", stop.clone()).unwrap(),
             parse_keybind("Super+Shift+E", Action::EXIT).unwrap(),
@@ -1056,7 +989,7 @@ mod tests {
         assert_eq!(filter(&binds, &grabs, false).press(plain, &mut suppressed), None);
         // It works with a dialog up too, like VT switches and exit.
         let modal = filter(&binds, &grabs, true).press(press, &mut suppressed);
-        assert_eq!(modal, Some(KeyAction::Bind(Action::Named(NamedAction::StopSharing))));
+        assert_eq!(modal, Some(KeyAction::Bind(Action::StopSharing {})));
     }
 
     #[test]
@@ -1064,8 +997,8 @@ mod tests {
         let spawn = Action::spawn(Command::Shell("kitty".into()));
         let binds = vec![
             parse_keybind("Super+Return", spawn.clone()).unwrap(),
-            parse_keybind("Super+Return", Action::Named(NamedAction::Exit)).unwrap(),
-            parse_keybind("Super+Shift+E", Action::Named(NamedAction::Exit)).unwrap(),
+            parse_keybind("Super+Return", Action::Exit {}).unwrap(),
+            parse_keybind("Super+Shift+E", Action::Exit {}).unwrap(),
         ];
         assert_eq!(
             key_action(&binds, &mods(true, false), Some(Keysym::Return), Keysym::Return),
@@ -1073,7 +1006,7 @@ mod tests {
         );
         assert_eq!(
             key_action(&binds, &mods(true, true), Some(Keysym::e), Keysym::E),
-            Some(KeyAction::Bind(Action::Named(NamedAction::Exit)))
+            Some(KeyAction::Bind(Action::Exit {}))
         );
         assert_eq!(key_action(&binds, &mods(false, false), Some(Keysym::Return), Keysym::Return), None);
         assert_eq!(key_action(&binds, &mods(true, true), Some(Keysym::Return), Keysym::Return), None);

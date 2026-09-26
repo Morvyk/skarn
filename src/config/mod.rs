@@ -49,8 +49,9 @@ pub struct Config {
     pub general: GeneralConfig,
     /// Keyed by output name (`DP-1`, `HDMI-A-1`, ...) or `"*"` for defaults.
     pub outputs: BTreeMap<String, OutputConfig>,
-    /// Key bindings: `"Super+Return" = { spawn = "kitty" }`, `"Super+Shift+E" = "exit"`.
-    pub binds: BTreeMap<String, Action>,
+    /// Key bindings: `"Super+Return" = { spawn = "kitty" }`, `"Super+Shift+E" = "exit"`. A value
+    /// holding an IPC-only action is refused here, with its line and column ([`BindValue`]).
+    pub binds: BTreeMap<String, BindValue>,
     /// Titlebar and border appearance.
     pub decorations: crate::decor::DecorationsConfig,
     /// Pointer behaviour.
@@ -274,106 +275,14 @@ impl Default for OutputConfig {
     }
 }
 
-/// What a key binding does.
-///
-/// The inline-table forms are newtype structs with `deny_unknown_fields`, so a typo next to
-/// the action key (`{ spawn = "kitty", bogus = 1 }`) is a parse error instead of being
-/// silently ignored.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
-pub enum Action {
-    /// A bare string: `"exit"`, `"close-window"`, `"reload-config"`.
-    Named(NamedAction),
-    /// `{ spawn = "kitty" }` or `{ spawn = ["kitty", "--single-instance"] }`.
-    Spawn(SpawnAction),
-    /// `{ vt = 2 }`.
-    Vt(VtAction),
-    /// `{ toggle-hdr = "DP-1" }` (or `"*"` for the output under the pointer).
-    ToggleHdr(ToggleHdrAction),
-}
-
-impl Action {
-    /// The `exit` action.
-    pub const EXIT: Action = Action::Named(NamedAction::Exit);
-
-    /// `{ spawn = ... }`.
-    pub fn spawn(command: Command) -> Action {
-        Action::Spawn(SpawnAction { spawn: command })
-    }
-
-    /// `{ vt = ... }`.
-    pub fn vt(vt: i32) -> Action {
-        Action::Vt(VtAction { vt })
-    }
-
-    /// `{ toggle-hdr = ... }`.
-    pub fn toggle_hdr(output: impl Into<String>) -> Action {
-        Action::ToggleHdr(ToggleHdrAction {
-            toggle_hdr: output.into(),
-        })
-    }
-}
-
-/// `{ spawn = "kitty" }`.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct SpawnAction {
-    pub spawn: Command,
-}
-
-/// `{ vt = 2 }`.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct VtAction {
-    pub vt: i32,
-}
-
-/// `{ toggle-hdr = "DP-1" }`.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct ToggleHdrAction {
-    #[serde(rename = "toggle-hdr")]
-    pub toggle_hdr: String,
-}
-
-/// Bare-string actions.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum NamedAction {
-    Exit,
-    CloseWindow,
-    ReloadConfig,
-    /// Maximize the focused window, or restore it when it is maximized.
-    ToggleMaximize,
-    /// Make the focused window fullscreen on its output, or restore it.
-    ToggleFullscreen,
-    /// Hide the focused window (restore it with `cycle-window` or `restore-window`).
-    MinimizeWindow,
-    /// Focus the least recently used window (minimized ones first), raising it.
-    CycleWindow,
-    /// Restore the most recently minimized window.
-    RestoreWindow,
-    /// End every screen capture: screencasts, recordings, a screenshot being taken, and the
-    /// portal's cursor sessions with them (see [`crate::ui::indicator`]).
-    StopSharing,
-}
-
-/// A command line: a single string is run through `sh -c`, a list is exec'd directly.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
-pub enum Command {
-    Shell(String),
-    Argv(Vec<String>),
-}
-
-impl std::fmt::Display for Command {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Command::Shell(line) => f.write_str(line),
-            Command::Argv(argv) => f.write_str(&argv.join(" ")),
-        }
-    }
-}
+/// What a key binding does: the IPC's action type, one vocabulary for `[binds]`, the IPC's
+/// `action` method and `skarn msg` (contract A1). Its three written forms and their rules are
+/// `skarn_ipc::action`'s; an unknown key next to the action (`{ spawn = "kitty", bogus = 1 }`) is
+/// still a parse error rather than being silently ignored.
+pub use skarn_ipc::action::{Action, Command};
+/// A `[binds]` value: an action with its bind flags (`repeat`, `when-locked`, `when-inhibited`),
+/// or `"none"` (contract A2).
+pub use skarn_ipc::bind::{BindFlags, BindValue};
 
 /// A parsed key binding.
 #[derive(Clone, Debug, PartialEq)]
@@ -385,6 +294,12 @@ pub struct Keybind {
     /// Lower-case (layout-independent) keysym.
     pub keysym: Keysym,
     pub action: Action,
+    /// `when-locked`: fires while the session is locked (the key filter applies it, WM.13).
+    pub locked: bool,
+    /// `when-inhibited`: fires while keyboard shortcuts are inhibited (WM.16).
+    pub inhibited: bool,
+    /// `repeat`: repeats while the chord is held, at the keyboard's repeat delay and rate (WM.16).
+    pub repeat: bool,
 }
 
 impl Keybind {
@@ -591,8 +506,13 @@ pub fn parse_chord(chord: &str) -> Result<Chord, String> {
     Ok(parsed)
 }
 
-/// Parses a `[binds]` entry: its chord ([`parse_chord`]) and what it does.
+/// Parses a `[binds]` entry: its chord ([`parse_chord`]) and what it does, without bind flags.
 pub fn parse_keybind(chord: &str, action: Action) -> Result<Keybind, String> {
+    parse_bind(chord, action, BindFlags::default())
+}
+
+/// Parses a `[binds]` entry with its bind flags (contract A2).
+pub fn parse_bind(chord: &str, action: Action, flags: BindFlags) -> Result<Keybind, String> {
     let Chord {
         logo,
         ctrl,
@@ -607,6 +527,9 @@ pub fn parse_keybind(chord: &str, action: Action) -> Result<Keybind, String> {
         alt,
         keysym,
         action,
+        locked: flags.when_locked,
+        inhibited: flags.when_inhibited,
+        repeat: flags.repeat,
     })
 }
 
@@ -685,7 +608,10 @@ pub fn default_binds() -> Vec<Keybind> {
         ctrl: false,
         alt: false,
         keysym: Keysym::e,
-        action: Action::Named(NamedAction::Exit),
+        action: Action::EXIT,
+        locked: false,
+        inhibited: false,
+        repeat: false,
     }]
 }
 
@@ -693,6 +619,8 @@ pub fn default_binds() -> Vec<Keybind> {
 /// Bindings are matched in the order of the `[binds]` table's keys (sorted, as `BTreeMap`
 /// keeps them). A `[binds]` table without a surviving `exit` binding gets the default one
 /// appended (and an error logged) so the compositor can always be left from the keyboard.
+/// `"none"` entries bind nothing. A pointer-only action (`move-window-interactive`) on a key
+/// chord is logged and skipped: pointer binds never go through the key path (contract A34).
 pub fn compile_binds(config: &Config) -> Vec<Keybind> {
     if config.binds.is_empty() {
         return default_binds();
@@ -700,11 +628,20 @@ pub fn compile_binds(config: &Config) -> Vec<Keybind> {
     let mut binds: Vec<Keybind> = config
         .binds
         .iter()
-        .filter_map(|(chord, action)| match parse_keybind(chord, action.clone()) {
-            Ok(bind) => Some(bind),
-            Err(err) => {
-                error!("ignoring key binding: {err}");
-                None
+        .filter_map(|(chord, value)| {
+            let BindValue::Bind { action, flags } = value else {
+                return None;
+            };
+            if action.pointer_only() {
+                error!("ignoring key binding {chord:?}: `{}` is for pointer binds only", action.name());
+                return None;
+            }
+            match parse_bind(chord, action.clone(), *flags) {
+                Ok(bind) => Some(bind),
+                Err(err) => {
+                    error!("ignoring key binding: {err}");
+                    None
+                }
             }
         })
         .collect();
@@ -1181,6 +1118,7 @@ impl Skarn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skarn_ipc::OutputRef;
 
     fn mods(logo: bool, shift: bool, ctrl: bool, alt: bool) -> ModifiersState {
         ModifiersState {
@@ -1193,7 +1131,7 @@ mod tests {
     }
 
     fn exit() -> Action {
-        Action::Named(NamedAction::Exit)
+        Action::Exit {}
     }
 
     #[test]
@@ -1881,8 +1819,8 @@ button_hover = "#ffffff40"
 "##,
         )
         .unwrap();
-        assert_eq!(config.binds["Super+M"], Action::Named(NamedAction::ToggleMaximize));
-        assert_eq!(config.binds["Super+Tab"], Action::Named(NamedAction::CycleWindow));
+        assert_eq!(config.binds["Super+M"], BindValue::action(Action::ToggleMaximize {}));
+        assert_eq!(config.binds["Super+Tab"], BindValue::action(Action::CycleWindow {}));
         assert_eq!(config.decorations.titlebar_height, 28);
         assert_eq!(config.decorations.active_background, crate::decor::Rgba::rgb(0x12, 0x34, 0x56));
         assert_eq!(config.decorations.button_hover, crate::decor::Rgba::rgba(255, 255, 255, 0x40));
@@ -1903,16 +1841,16 @@ button_hover = "#ffffff40"
         assert_eq!(output.scale, Some(1.5));
         assert_eq!(output.vrr, crate::backend::vrr::VrrMode::Auto);
         assert_eq!(parse("[outputs.\"*\"]\nscale = 2\n").unwrap().outputs["*"].scale, Some(2.0));
-        assert_eq!(config.binds["Super+Shift+E"], Action::Named(NamedAction::Exit));
-        assert_eq!(config.binds["Super+Return"], Action::spawn(Command::Shell("kitty".into())));
+        assert_eq!(config.binds["Super+Shift+E"], BindValue::action(Action::Exit {}));
+        assert_eq!(config.binds["Super+Return"], BindValue::action(Action::spawn(Command::Shell("kitty".into()))));
         assert_eq!(
             config.binds["Super+T"],
-            Action::spawn(Command::Argv(vec!["kitty".into(), "--single-instance".into()]))
+            BindValue::action(Action::spawn(Command::Argv(vec!["kitty".into(), "--single-instance".into()])))
         );
-        assert_eq!(config.binds["Super+Q"], Action::Named(NamedAction::CloseWindow));
-        assert_eq!(config.binds["Super+H"], Action::toggle_hdr("*"));
-        assert_eq!(config.binds["Super+Shift+R"], Action::Named(NamedAction::ReloadConfig));
-        assert_eq!(config.binds["Super+F3"], Action::vt(3));
+        assert_eq!(config.binds["Super+Q"], BindValue::action(Action::CloseWindow { id: None }));
+        assert_eq!(config.binds["Super+H"], BindValue::action(Action::toggle_hdr(OutputRef::All)));
+        assert_eq!(config.binds["Super+Shift+R"], BindValue::action(Action::ReloadConfig {}));
+        assert_eq!(config.binds["Super+F3"], BindValue::action(Action::vt(3)));
 
         let binds = compile_binds(&config);
         assert_eq!(binds.len(), 9);
@@ -1965,14 +1903,14 @@ button_hover = "#ffffff40"
         assert!(parse("[binds]\n\"Super+H\" = \"no-such-action\"\n").is_err());
         // The well-formed shapes still parse.
         let config = parse("[binds]\n\"Super+Return\" = { spawn = \"kitty\" }\n\"Super+F2\" = { vt = 2 }\n").unwrap();
-        assert_eq!(config.binds["Super+F2"], Action::vt(2));
+        assert_eq!(config.binds["Super+F2"], BindValue::action(Action::vt(2)));
     }
 
     #[test]
     fn stop_sharing_is_a_bindable_action() {
-        let stop = Action::Named(NamedAction::StopSharing);
+        let stop = Action::StopSharing {};
         let config = parse("[binds]\n\"Super+Shift+Escape\" = \"stop-sharing\"\n").unwrap();
-        assert_eq!(config.binds["Super+Shift+Escape"], stop);
+        assert_eq!(config.binds["Super+Shift+Escape"], BindValue::action(stop.clone()));
         let binds = compile_binds(&config);
         assert_eq!(binds[0].action, stop);
         assert_eq!(binds[0].keysym, Keysym::Escape);
@@ -1981,7 +1919,7 @@ button_hover = "#ffffff40"
         assert!(underscore.is_err(), "spelt with a hyphen");
         // The example config binds it.
         let example = parse(include_str!("../../config.example.toml")).unwrap();
-        assert!(example.binds.values().any(|action| *action == stop));
+        assert!(example.binds.values().any(|value| *value == BindValue::action(stop.clone())));
     }
 
     #[test]
@@ -1999,6 +1937,65 @@ button_hover = "#ffffff40"
         let binds = compile_binds(&config);
         assert_eq!(binds.len(), 1);
         assert_eq!(binds[0].keysym, Keysym::q);
+    }
+
+    #[test]
+    fn bind_errors_name_the_line_and_column_of_the_value() {
+        // A typo next to the action, as before the action type moved to skarn-ipc.
+        let err = parse("[binds]\n\"Super+Return\" = { spawn = \"kitty\", bogus = 1 }\n").unwrap_err();
+        assert!(err.starts_with("line 2, column 18:"), "{err}");
+        // Synthetic input is IPC only (contract A1), in every written form.
+        let err = parse("[general]\n\n[binds]\n\"Super+A\" = { key = \"a\" }\n").unwrap_err();
+        assert!(err.starts_with("line 4, column 13:") && err.contains("IPC-only"), "{err}");
+        let err = parse("[binds]\n\"Super+Q\" = \"exit\"\n\"Super+R\" = \"release-input\"\n").unwrap_err();
+        assert!(err.starts_with("line 3, column "), "{err}");
+        let err = parse("[binds]\n\"Super+T\" = { type = { text = \"hi\" } }\n").unwrap_err();
+        assert!(err.starts_with("line 2, column "), "{err}");
+        // So is a bad bind flag, and 01's wrapper form.
+        let err = parse("[binds]\n\"Super+Q\" = { exit = {}, repeat = \"yes\" }\n").unwrap_err();
+        assert!(err.starts_with("line 2, column "), "{err}");
+        assert!(parse("[binds]\n\"Super+Q\" = { action = \"exit\", locked = true }\n").is_err());
+    }
+
+    #[test]
+    fn bind_flags_compile_into_the_keybind() {
+        let config = parse(
+            "[binds]\n\
+             \"XF86AudioRaiseVolume\" = { spawn = \"wpctl\", repeat = true, when-locked = true }\n\
+             \"Super+Shift+E\" = { exit = {}, when-locked = true, when-inhibited = true }\n\
+             \"Super+Q\" = \"close-window\"\n",
+        )
+        .unwrap();
+        let binds = compile_binds(&config);
+        assert_eq!(binds.len(), 3);
+        let find = |keysym: Keysym| binds.iter().find(|bind| bind.keysym == keysym).unwrap();
+        let volume = find(Keysym::XF86_AudioRaiseVolume);
+        assert!(volume.repeat && volume.locked && !volume.inhibited);
+        assert_eq!(volume.action.name(), "spawn");
+        let exit = find(Keysym::e);
+        assert!(!exit.repeat && exit.locked && exit.inhibited);
+        assert_eq!(exit.action, Action::EXIT);
+        let close = find(Keysym::q);
+        assert!(!close.repeat && !close.locked && !close.inhibited);
+        // Built-in and flagless binds have every flag off.
+        let default = &default_binds()[0];
+        assert!(!default.repeat && !default.locked && !default.inhibited);
+    }
+
+    #[test]
+    fn none_and_pointer_only_actions_bind_no_key() {
+        let config = parse(
+            "[binds]\n\"Super+Q\" = \"none\"\n\"Super+M\" = \"move-window-interactive\"\n\"Super+E\" = \"exit\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.binds["Super+Q"], BindValue::Unbind);
+        let binds = compile_binds(&config);
+        assert_eq!(binds.len(), 1);
+        assert_eq!(binds[0].action, Action::EXIT);
+        // The new spellings of the catalogue parse too (their arms answer `unsupported` until
+        // their packages land).
+        let config = parse("[binds]\n\"Super+1\" = { focus-workspace = 1 }\n\"Super+E\" = \"exit\"\n").unwrap();
+        assert_eq!(compile_binds(&config).len(), 2);
     }
 
     #[test]
