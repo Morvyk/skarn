@@ -506,7 +506,6 @@ impl Session {
 
     /// A new, not yet announced export session of the export manager `manager` of `client`,
     /// lighting the sharing indicator when `counts_as_sharing`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn export(
         id: SessionId,
         manager: ObjectId,
@@ -604,7 +603,6 @@ impl FrameRecord {
     }
 
     /// An export frame just created on `session`, which was sent `constraints`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn export(resource: Box<dyn ExportFrame>, session: SessionId, constraints: Constraints) -> Self {
         FrameRecord::with(FrameResource::Export(resource), session, Some(constraints))
     }

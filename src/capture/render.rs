@@ -1229,6 +1229,23 @@ pub(super) fn draw_test_frame(
     draw_frame(capture, renderer, &pass, frame)
 }
 
+/// Finishes capture `id` of [`draw_test_frame`] once the GPU is done with it, as
+/// [`Skarn::capture_gpu_done`] does: an shm frame is copied into its buffer, and the frame is
+/// `ready`.
+#[cfg(test)]
+pub(super) fn finish_test_frame(capture: &mut CaptureState, renderer: &mut VulkanRenderer, id: InFlightId) {
+    let entry = capture.in_flight.remove(&id).expect("a capture in flight");
+    if let Target::Shm {
+        buffer,
+        region,
+        readback,
+    } = &entry.target
+    {
+        copy_into_shm(renderer, readback, buffer, *region).expect("the copy into the shm buffer");
+    }
+    capture.frame_ready(entry.frame, &entry.damage, entry.presented);
+}
+
 /// Renders into the client's `dmabuf`, redrawing `stale` besides what changed since the
 /// session's last frame. Returns the target to keep and the fence to wait for.
 fn draw_dmabuf(

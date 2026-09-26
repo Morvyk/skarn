@@ -325,9 +325,10 @@ fn main() -> ExitCode {
                         cfg.input.virtual_devices
                     );
                     eprintln!(
-                        "  capture: clients={} indicator={}",
+                        "  capture: clients={} indicator={} indicator_previews={}",
                         cfg.capture.clients.as_str(),
-                        cfg.capture.indicator
+                        cfg.capture.indicator,
+                        cfg.capture.indicator_previews
                     );
                     eprintln!("  workspaces: {}", cfg.workspaces.describe());
                     eprintln!("  ipc: {}", cfg.ipc.describe());

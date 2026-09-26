@@ -79,6 +79,9 @@ pub struct CaptureConfig {
     /// Show an indicator on every output while an application captures the screen
     /// ([`crate::ui::indicator`]).
     pub indicator: bool,
+    /// Whether window previews (hyprland-toplevel-export streams, [`crate::capture::export`])
+    /// count as sharing: they light the indicator, are listed and are ended by `stop-sharing`.
+    pub indicator_previews: bool,
 }
 
 impl Default for CaptureConfig {
@@ -86,6 +89,7 @@ impl Default for CaptureConfig {
         CaptureConfig {
             clients: CapturePolicy::Unsandboxed,
             indicator: true,
+            indicator_previews: false,
         }
     }
 }
@@ -1541,6 +1545,13 @@ mod tests {
         assert!(parse("[capture]\nclients = \"Portal\"\n").is_err(), "spellings are lower-case");
         assert!(parse("[capture]\nindicator = \"yes\"\n").is_err());
         assert!(parse("[capture]\npolicy = \"portal\"\n").is_err(), "unknown keys are rejected");
+    }
+
+    #[test]
+    fn window_previews_are_not_sharing_unless_asked() {
+        assert!(!Config::default().capture.indicator_previews);
+        assert!(parse("[capture]\nindicator_previews = true\n").unwrap().capture.indicator_previews);
+        assert!(parse("[capture]\nindicator_previews = 1\n").is_err());
     }
 
     #[test]

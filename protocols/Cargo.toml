@@ -4,13 +4,13 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
-description = "Skarn's private Wayland protocols (skarn_portal_v1)"
+description = "Skarn's private Wayland protocols (skarn_portal_v1) and vendored ones (hyprland_toplevel_export_v1)"
 
 # `server` is what Skarn uses, `client` what xdg-desktop-portal-skarn uses; each side builds
 # only its own half of the bindings.
 [features]
-server = ["dep:wayland-server", "wayland-protocols/server"]
-client = ["dep:wayland-client", "wayland-protocols/client"]
+server = ["dep:wayland-server", "wayland-protocols/server", "wayland-protocols-wlr/server"]
+client = ["dep:wayland-client", "wayland-protocols/client", "wayland-protocols-wlr/client"]
 
 # The requirements are semver-compatible with Smithay 0.7's (wayland-server 0.31.9+,
 # wayland-protocols 0.32.8+), so Cargo resolves one crate instance of each and the generated
@@ -23,11 +23,16 @@ wayland-scanner = "0.31.11"
 wayland-server = { version = "0.31.14", optional = true }
 wayland-client = { version = "0.31.15", optional = true }
 wayland-protocols = { version = "0.32.13", features = ["staging"] }
+# The version Smithay resolves to (Cargo.lock): hyprland_toplevel_export_v1 takes a
+# `zwlr_foreign_toplevel_handle_v1`, which must be the very type Skarn's wlr-foreign-toplevel
+# handles are (`smithay::reexports::wayland_protocols_wlr`). Never pin a different minor.
+wayland-protocols-wlr = "0.3.12"
 
 [dev-dependencies]
 wayland-server = "0.31.14"
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["staging", "server", "client"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["server", "client"] }
 # portal-probe waits on its connection and its command sources at once, and hands dialog
 # processes their socket.
 rustix = { version = "1", features = ["event"] }
@@ -37,6 +42,10 @@ roxmltree = "0.21"
 
 [[test]]
 name = "roundtrip"
+required-features = ["server", "client"]
+
+[[test]]
+name = "hyprland_export"
 required-features = ["server", "client"]
 
 # A stand-in for the portal, for trying the protocol against a running Skarn by hand. Its pure

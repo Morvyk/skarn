@@ -422,6 +422,12 @@ clients = "unsandboxed"
 # applies at once, also while it shows.
 indicator = true
 
+# Whether live window previews count as sharing the screen: the hover previews of
+# panels such as Quickshell's (hyprland-toplevel-export). By default they do not:
+# they do not show the pill, and "stop-sharing" leaves them be. With true they are
+# treated like any other capture. A change applies to running previews at once.
+indicator_previews = false
+
 
 # ---------------------------------------------------------------------------
 # [workspaces]: numbered workspaces (1 ... 9999) and special ones (scratchpads,
