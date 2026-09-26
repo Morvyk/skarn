@@ -187,6 +187,11 @@ impl OutputSink {
 /// targets, so `Xrgb8888` normally gives way to `Argb8888`, whose alpha nothing reads.
 pub const HEADLESS_SDR_FORMATS: &[Fourcc] = &[Fourcc::Xrgb8888, Fourcc::Argb8888, Fourcc::Abgr8888];
 
+/// The formats a headless output renders HDR frames in: FP16, PQ-encoded, as the HDR swapchain of
+/// a KMS output is (`docs/HDR.md`). Not the 10-bit fall-back KMS has: a readback encodes FP16 as
+/// 16-bit PQ, and an HDR output that cannot render FP16 is not HDR-capable at all (04 §4.2).
+pub const HEADLESS_HDR_FORMATS: &[Fourcc] = &[Fourcc::Abgr16161616f];
+
 /// The "swapchain" of a headless output: one offscreen target every frame is drawn into, and
 /// the frame between [`OutputSink::queue_frame`] and the frame timer that stands in for the
 /// vblank (armed by [`crate::backend::surface`] once the frame is queued).
@@ -248,6 +253,42 @@ impl HeadlessSink {
             presented: 0,
             powered: true,
         })
+    }
+
+    /// Switches the target to the first of `formats` the renderer can render into offscreen (the
+    /// colour state changed between SDR and HDR, 04 §4.2 "HDR"): a new target of the same size,
+    /// a new damage tracker, and the next frame drawn completely. The old target lives on while a
+    /// render or readback still uses it (it is retired with its last submit). Unchanged on
+    /// failure, whose text is for the log.
+    pub(crate) fn set_format(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        output: &Output,
+        formats: &[Fourcc],
+    ) -> Result<Fourcc, String> {
+        let format = formats
+            .iter()
+            .copied()
+            .find(|format| renderer.offscreen_formats().contains(format))
+            .ok_or_else(|| format!("the renderer offers none of {formats:?} as a render target"))?;
+        if format == self.format {
+            return Ok(format);
+        }
+        let target = renderer
+            .create_buffer(format, (self.size.w, self.size.h).into())
+            .map_err(|err| format!("cannot create a {format:?} target: {err}"))?;
+        self.target = target;
+        self.format = format;
+        self.damage = OutputDamageTracker::from_output(output);
+        self.full_redraw = true;
+        if !self.powered {
+            // An output that is off shows black whatever its format; the new target has nothing
+            // to read back until something is drawn into it.
+            if self.clear(renderer).is_err() {
+                warn!("cannot clear the new target of an output that is off");
+            }
+        }
+        Ok(format)
     }
 
     /// Draws the damaged part of `elements` into the target. A render that draws nothing
@@ -321,6 +362,11 @@ impl HeadlessSink {
         if on {
             return Ok(());
         }
+        self.clear(renderer)
+    }
+
+    /// Clears the whole target to black.
+    fn clear(&mut self, renderer: &mut VulkanRenderer) -> Result<(), RenderFailure> {
         let mut framebuffer = renderer.bind(&mut self.target).map_err(|err| headless_failure(&err))?;
         // Age 0 and no element: the whole target is cleared.
         let nothing: &[SkarnRenderElement] = &[];

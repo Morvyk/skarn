@@ -59,10 +59,10 @@ use super::{
     apply::{parse_scale, parse_transform},
     device::{map_new_output, Device, OutputId},
     finish_startup,
-    hdr::{is_fp16, OutputColor},
+    hdr::OutputColor,
     init_render_globals, main_loop,
     scanner::{HdrCapabilities, OutputIdentity},
-    sink::{HeadlessSink, OutputSink, HEADLESS_SDR_FORMATS},
+    sink::{HeadlessSink, OutputSink, HEADLESS_HDR_FORMATS, HEADLESS_SDR_FORMATS},
     surface::SurfaceData,
     vrr::{VrrMode, VrrState},
     Backend, Options,
@@ -108,7 +108,8 @@ pub struct HeadlessOutputSpec {
     pub height: i32,
     /// The mode's refresh rate, mHz.
     pub refresh_mhz: i32,
-    /// Whether the output claims HDR (PQ, BT.2020); switching it is S1.TEST.5's.
+    /// Whether the output claims HDR (PQ, BT.2020) and can switch to it (`hdr = "on" | "auto"`,
+    /// `toggle-hdr`).
     pub hdr: bool,
 }
 
@@ -727,11 +728,10 @@ impl Skarn {
             self.display_handle.remove_global::<Skarn>(global);
             return Err(HeadlessOutputError::NotHeadless);
         };
-        let fp16_render = device
-            .renderer
-            .render_formats()
+        // HDR is a new offscreen target, not a swapchain of dma-bufs: FP16 must be one.
+        let fp16_render = HEADLESS_HDR_FORMATS
             .iter()
-            .any(|format| is_fp16(format.code) && format.modifier != Modifier::Invalid);
+            .any(|format| device.renderer.offscreen_formats().contains(format));
         let sink = match HeadlessSink::new(&mut device.renderer, &output, mode.size, HEADLESS_SDR_FORMATS) {
             Ok(sink) => sink,
             Err(err) => {
@@ -740,14 +740,11 @@ impl Skarn {
                 return Err(HeadlessOutputError::Target(name, err));
             }
         };
-        // No connector properties: the output cannot switch to HDR until the headless sink can
-        // (S1.TEST.5), whatever it claims.
-        let color = OutputColor::new(
+        // HDR as it claims, when the renderer can draw FP16; the colour state `[outputs.NAME]
+        // hdr` asks for is requested by `finish_output_setup`.
+        let color = OutputColor::headless(
             &config,
             hdr_capabilities(spec.hdr),
-            None,
-            None,
-            spec.hdr,
             fp16_render,
             sink.format,
             self.backend.options.disable_hdr,
@@ -803,9 +800,15 @@ impl Skarn {
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsFd;
+    use std::{
+        os::fd::AsFd,
+        time::{Duration, Instant},
+    };
+
+    use smithay::backend::allocator::Fourcc;
 
     use super::*;
+    use crate::{color::ColorMode, config::OutputConfig, input::seat_tests::Harness};
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()
@@ -983,6 +986,163 @@ mod tests {
         // 96 dpi.
         assert_eq!(millimetres(1920), 508);
         assert_eq!(millimetres(96), 25);
+    }
+
+    /*
+     * HDR outputs on a headless compositor (the seat harness made headless, with a render node
+     * that renders); without one they print why and pass.
+     */
+
+    /// The seat harness made headless, or `None` (and why, printed).
+    fn harness() -> Option<Harness> {
+        let mut harness = Harness::new()?;
+        if let Err(why) = headless_for_tests(&mut harness.state) {
+            eprintln!("skipped: {why}");
+            return None;
+        }
+        Some(harness)
+    }
+
+    /// Adds the output `spec` with `[outputs.NAME] hdr = mode`.
+    fn add(harness: &mut Harness, spec: &str, mode: ColorMode) -> OutputId {
+        let spec = HeadlessOutputSpec::parse(spec).unwrap();
+        harness.state.config.outputs.insert(
+            spec.name.clone(),
+            OutputConfig {
+                hdr: mode,
+                ..OutputConfig::default()
+            },
+        );
+        let output = harness
+            .state
+            .add_headless_output(&spec)
+            .expect("the output is added")
+            .expect("the output is enabled");
+        output.user_data().get::<OutputId>().copied().expect("a backend output")
+    }
+
+    fn surface(harness: &Harness, id: OutputId) -> &SurfaceData {
+        &harness.state.backend.devices[&id.node].surfaces[&id.crtc]
+    }
+
+    fn color_mut(harness: &mut Harness, id: OutputId) -> &mut OutputColor {
+        let device = harness.state.backend.devices.get_mut(&id.node).unwrap();
+        &mut device.surfaces.get_mut(&id.crtc).unwrap().color
+    }
+
+    /// The output's target format, whether its colour state is HDR, and frames rendered.
+    fn looks(harness: &Harness, id: OutputId) -> (Fourcc, bool, u64) {
+        let surface = surface(harness, id);
+        let sink = surface.sink.headless().expect("a headless sink");
+        (sink.format, surface.color.state.is_hdr(), sink.rendered)
+    }
+
+    /// Turns the event loop (with a short wait, for timers and fences) until `done` holds.
+    fn pump_until(harness: &mut Harness, what: &str, mut done: impl FnMut(&Harness) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(harness) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            harness
+                .event_loop
+                .dispatch(Some(Duration::from_millis(5)), &mut harness.state)
+                .expect("the event loop dispatches");
+        }
+    }
+
+    /// Waits for the output to be `hdr` with the matching format and a frame drawn in it.
+    fn wait_for(harness: &mut Harness, id: OutputId, hdr: bool, what: &str) {
+        let format = if hdr { Fourcc::Abgr16161616f } else { SDR_FORMAT };
+        let before = looks(harness, id).2;
+        pump_until(harness, what, |harness| {
+            let (now, is_hdr, rendered) = looks(harness, id);
+            now == format && is_hdr == hdr && rendered > before
+        });
+    }
+
+    /// What a headless SDR target is in practice (L23).
+    const SDR_FORMAT: Fourcc = Fourcc::Argb8888;
+
+    #[test]
+    fn hdr_outputs_switch_their_target() {
+        let Some(mut harness) = harness() else {
+            return;
+        };
+        let hdr = add(&mut harness, "HDR-1=320x240@60,hdr", ColorMode::Sdr);
+        let color = &surface(&harness, hdr).color;
+        if !color.hdr_capable {
+            eprintln!(
+                "skipped: the renderer cannot draw FP16 ({})",
+                color.describe_capabilities()
+            );
+            return;
+        }
+        let sdr = add(&mut harness, "SDR-1=320x240@60", ColorMode::Hdr);
+        assert!(
+            !surface(&harness, sdr).color.hdr_capable,
+            "an output without ,hdr cannot do HDR"
+        );
+        pump_until(&mut harness, "the first frames", |harness| {
+            looks(harness, hdr).2 > 0 && looks(harness, sdr).2 > 0
+        });
+        assert_eq!(looks(&harness, hdr), (SDR_FORMAT, false, looks(&harness, hdr).2));
+        // `hdr = "on"` on an output that cannot: SDR.
+        assert_eq!(looks(&harness, sdr).0, SDR_FORMAT);
+        assert!(!looks(&harness, sdr).1);
+
+        // `toggle-hdr` switches the target to FP16 and back.
+        harness.state.toggle_hdr("HDR-1");
+        wait_for(&mut harness, hdr, true, "HDR after toggle-hdr");
+        harness.state.toggle_hdr("HDR-1");
+        wait_for(&mut harness, hdr, false, "SDR after the second toggle-hdr");
+        // Nothing happens to the output that cannot.
+        harness.state.toggle_hdr("SDR-1");
+        pump_until(&mut harness, "quiet", |harness| !surface(harness, sdr).is_busy());
+        assert_eq!(looks(&harness, sdr).0, SDR_FORMAT);
+    }
+
+    #[test]
+    fn hdr_on_starts_in_hdr_and_auto_follows_the_content() {
+        let Some(mut harness) = harness() else {
+            return;
+        };
+        let on = add(&mut harness, "HDR-1=320x240@60,hdr", ColorMode::Hdr);
+        if !surface(&harness, on).color.hdr_capable {
+            eprintln!("skipped: the renderer cannot draw FP16");
+            return;
+        }
+        // Switched before its first frame.
+        assert_eq!(looks(&harness, on).0, Fourcc::Abgr16161616f);
+        wait_for(&mut harness, on, true, "the first HDR frame");
+
+        let auto = add(&mut harness, "HDR-2=320x240@60,hdr", ColorMode::Auto);
+        pump_until(&mut harness, "the first frame", |harness| looks(harness, auto).2 > 0);
+        assert_eq!(looks(&harness, auto).0, SDR_FORMAT);
+        // What a render reports when a PQ surface is visible (the e2e scenario HL-7 shows a real
+        // one): HDR, then back to SDR once the content went and the timeout passed.
+        let color = color_mut(&mut harness, auto);
+        color.auto_hdr_timeout = Duration::from_millis(50);
+        color.hdr_content = true;
+        harness.state.update_auto_hdr(auto.node, auto.crtc);
+        wait_for(&mut harness, auto, true, "HDR for HDR content");
+        let color = color_mut(&mut harness, auto);
+        color.hdr_content = false;
+        harness.state.update_auto_hdr(auto.node, auto.crtc);
+        wait_for(&mut harness, auto, false, "SDR after the timeout");
+    }
+
+    #[test]
+    fn headless_colour_states_follow_the_capabilities() {
+        let config = OutputConfig {
+            hdr: ColorMode::Hdr,
+            ..OutputConfig::default()
+        };
+        let color = OutputColor::headless(&config, hdr_capabilities(true), true, SDR_FORMAT, false);
+        assert!(color.hdr_capable);
+        assert!(!color.state.is_hdr(), "SDR until the state is requested");
+        assert!(color.desired_state().is_hdr());
+        assert!(!OutputColor::headless(&config, hdr_capabilities(false), true, SDR_FORMAT, false).hdr_capable);
+        assert!(!OutputColor::headless(&config, hdr_capabilities(true), false, SDR_FORMAT, false).hdr_capable);
+        assert!(!OutputColor::headless(&config, hdr_capabilities(true), true, SDR_FORMAT, true).hdr_capable);
     }
 
     #[test]
