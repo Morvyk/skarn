@@ -9,7 +9,33 @@ the hardware allows it, and the CPU only touches pixels when a client hands us a
 
 This document is the contract between the modules. Exact Smithay 0.7 signatures
 live in the API maps produced during design (`docs/apimaps/`), which are the
-ground truth for trait shapes.
+ground truth for trait shapes. What the user sees is described elsewhere:
+`docs/WORKSPACES.md` (workspaces, bindings, the shell protocols, lock, idle,
+DPMS, selections), `docs/IPC.md`, `docs/SCREENSHOT.md`, `docs/PORTAL.md` and
+`docs/HDR.md`; the designs the code was built from are in `docs/design/`
+(`shell/00-contract.md` is authoritative for milestone S1).
+
+## Glossary
+
+* *Workspace*: a numbered or special virtual desktop (`src/workspace/`), and
+  nothing else.
+* *All outputs*: the composite of every output that capture shares
+  (`CaptureSource::AllOutputs`, `create_all_outputs_source` in
+  `skarn_portal_v1`, `"all-outputs"` on the IPC, "All monitors" in the picker).
+  The restore-token kind `"workspace"`, the PipeWire mapping id
+  `skarn-workspace` and portal-probe's alias `--workspace` keep the old name,
+  because tokens and applications have stored them.
+* *Regular client*: an unsandboxed program of the user's session connected to
+  Skarn's Wayland socket (`ClientRole::Regular`); privileged globals are shown
+  to regular clients at most.
+* *Parked*: a window that is out of the `Space` because its workspace is hidden
+  or it is minimized; it keeps its place relative to its output.
+* *Focused output*: where workspace actions act and new windows open
+  (`WorkspaceState`'s focused output), not necessarily the output of the
+  keyboard focus.
+* *Active window*: the window with the keyboard focus, or the last one that had
+  it while a layer surface, a menu or one of Skarn's dialogs holds the keyboard
+  (the IPC's `focused` window).
 
 ## Target platform facts (probed on the development machine)
 
@@ -42,36 +68,74 @@ ground truth for trait shapes.
 
 ## Crate layout
 
-The repository is a Cargo workspace: the compositor (`skarn`, the root package) and three members,
-`protocols/` (`skarn-protocols`, the private `skarn_portal_v1` protocol generated with
-wayland-scanner, server bindings for Skarn and client bindings for the portal), `portal/`
-(`xdg-desktop-portal-skarn`) and `file-chooser/` (`skarn-file-chooser`). A plain `cargo build`
-builds the compositor alone; `--workspace`, `make` or `cargo run` (through
-`tools/cargo-runner.sh`) build the helpers next to it.
+The repository is a Cargo workspace: the compositor (`skarn`, the root package) and five members,
+`protocols/` (`skarn-protocols`: the private `skarn_portal_v1` protocol and the vendored
+hyprland-toplevel-export, generated with wayland-scanner, server bindings for Skarn and client
+bindings for the portal and the tests), `ipc/` (`skarn-ipc`: every type of the IPC's wire, the
+blocking client and `skarn msg`, depending on nothing of Skarn), `portal/`
+(`xdg-desktop-portal-skarn`), `file-chooser/` (`skarn-file-chooser`) and `e2e/` (`skarn-e2e`, the
+headless end-to-end suite and its test clients). A plain `cargo build` builds the compositor alone
+(`skarn msg` included); `--workspace`, `make` or `cargo run` (through `tools/cargo-runner.sh`) build
+the helpers next to it.
 
 ```
 src/
-  main.rs            CLI entry: `skarn` (run the compositor), `--test-renderer`, `--check-config`,
-                     `--ui-preview`
-  state.rs           Skarn (global state), all wayland handler impls not owned by a subsystem
-  client.rs          ClientState, ClientRole (regular, portal, dialog, sandboxed),
+  main.rs            CLI entry: `skarn` (run the compositor), `--headless`, `--test-renderer`,
+                     `--check-config`, `--ui-preview`, `skarn msg` (skarn_ipc::cli)
+  state.rs           Skarn (global state), all wayland handler impls not owned by a subsystem,
+                     single-pixel-buffer
+  client.rs          ClientState, ClientRole (regular, portal, dialog, sandboxed, typist),
                      wp_security_context_v1 listeners
-  hooks.rs           Cross-subsystem notifications (window closed, output added/removed, ...)
+  hooks.rs           Cross-subsystem notifications (window opened/changed/closed, focus, outputs,
+                     workspaces, lock, idle, activity, ...)
+  dead_roles.rs      Commits on a surface whose layer or lock role object is gone
   shell.rs           xdg-shell / decoration handling, window placement, focus
-  window.rs          xdg-shell vs X11 windows, transient (dialog) windows
-  input.rs           libinput event -> seat dispatch, keybindings, global shortcut grabs
+  window.rs          xdg-shell vs X11 windows, transient (dialog) windows, urgency, focus stamps
+  workspace/         Workspaces: the pure model, references, [workspaces], the compositor side,
+                     the workspace actions, ext-workspace
+  input.rs           The seat pipeline: libinput and synthetic events -> seat, the key filter,
+                     key bindings, global shortcut grabs
+  pointer_binds.rs   Pointer bindings (Super+drag), focus follows mouse
+  synthetic/         Synthetic input: the gate and rates, the IPC's input actions, virtual
+                     keyboards and pointers, the typist
+  layer.rs           zwlr_layer_shell_v1
+  lock.rs            ext-session-lock
+  idle.rs            ext-idle-notify, idle-inhibit, activity
+  power.rs           wlr-output-power-management, DPMS, [idle]
+  activation.rs      xdg-activation-v1, urgency
+  selection.rs       Primary selection, ext/wlr data-control, Skarn's own selections
+  toplevel_management.rs  wlr-foreign-toplevel-management
+  shortcuts_inhibit.rs    keyboard-shortcuts-inhibit
   cursor.rs          Xcursor loading with an embedded fallback; MemoryRenderBuffer
   foreign.rs         xdg-foreign v1 + v2 (handles the portal resolves to parent windows)
+  xwayland.rs        XWayland: the X11 window manager, DPI/scale, selection bridging
+  x11_helper.rs      A second X connection: _NET_WM_ICON, X client pids, XKillClient
+  config/            The config file, the default bindings, bind compilation, spawning, live reload
+  decor/             Titlebars and borders
+  color/             Colour management: wp_color_management_v1, conversions, tone mapping
   capture/           Screen capture: toplevel list, capture sources, copy-capture sessions,
-                     cursor sessions, capture rendering, mirrors and thumbnails, policy
+                     cursor sessions, hyprland-toplevel-export, capture rendering, mirrors and
+                     thumbnails, the policy of who sees which global
+  ipc/               The IPC server: socket, admission, connections, the action executor, queries,
+                     the event stream, icons, runtime binds, screenshots over the IPC
+  screenshot/        The screenshot tool: requests, stills, composition, annotations, the worker
+                     (PNG, saving, OCR), notifications, [screenshot]
   portal/            The portal's supervisor and session environment, skarn_portal_v1,
-                     shortcut grabs, dialog clients, parent windows
-  ui/                Skarn's own dialogs (picker, shortcuts dialog, colour picker), the sharing
-                     indicator, the modal manager, the widget kit (ui/kit/), --ui-preview
+                     shortcut grabs, dialog clients, parent windows, skarn_notifier_v1
+  ui/                Skarn's own dialogs (picker, shortcuts dialog, colour and window pickers,
+                     the screenshot editor), the sharing indicator, the modal manager, the widget
+                     kit (ui/kit/), --ui-preview
   backend/
-    mod.rs           Backend: session, udev, devices, the render loop glue
+    mod.rs           Backend: session, udev, devices, the main loop shared by both backends
     device.rs        Per-GPU state: DrmDevice, GbmDevice, VulkanRenderer, surfaces
-    surface.rs       Per-CRTC state: Output, DrmCompositor, frame scheduling
+    surface.rs       Per-output state: Output, the frame loop, frame scheduling
+    sink.rs          OutputSink: where frames go (a DRM compositor, or an offscreen target)
+    headless.rs      `--headless`: offscreen outputs on a render node, no seat
+    testctl.rs       The headless test control socket
+    apply.rs         Applying the config to outputs
+    hdr.rs           HDR output modes
+    vrr.rs           Variable refresh rate
+    render_elements.rs  An output's element list
     scanner.rs       Minimal connector/CRTC scanner (replacement for smithay-drm-extras)
     overlay.rs       Overlays: the dialogs, the scrim, the indicator, debug thumbnails
   render/
@@ -91,9 +155,12 @@ src/
     export.rs        Readback (ExportMem), synchronous and asynchronous
     selftest.rs      `--test-renderer`: render + readback on the render node, no KMS
 shaders/             GLSL sources, compiled by build.rs with glslc (prebuilt fallback)
-protocols/           skarn-protocols: protocols/skarn-portal-v1.xml, roundtrip test, portal-probe
+protocols/           skarn-protocols: skarn-portal-v1.xml, hyprland-toplevel-export-v1.xml
+                     (vendored, see protocols/README), roundtrip tests, portal-probe
+ipc/                 skarn-ipc (see "The IPC" below)
 portal/              xdg-desktop-portal-skarn (see below)
 file-chooser/        skarn-file-chooser (see below)
+e2e/                 skarn-e2e (see "Headless backend and the end-to-end suite" below)
 data/                skarn.portal, skarn-portals.conf, skarn.desktop, skarn-file-chooser.desktop
 ```
 
@@ -238,13 +305,16 @@ color alpha).
 ### Colour pipeline (shaders/color.glsl, src/color/math.rs)
 
 Every draw carries a `Conversion` (see `docs/HDR.md`): the push constant block is
-192 bytes (`mvp`, `uv_mat`, `uv_off`, `color`, `color_params`, `color_params2`
-and a 3x4 colour matrix; `shaders/push_constants.glsl` is shared by all shaders
-through `#include`). Identity conversions skip all arithmetic so SDR content on
+240 bytes (`mvp`, `uv_mat`, `uv_off`, `color`, `color_params`, `color_params2`,
+a 3x4 colour matrix whose `w` column holds the screenshot roll-off's parameters,
+and the rounded-corner clip; `shaders/push_constants.glsl` is shared by all
+shaders through `#include`; the block fits the 256 bytes the device offers and
+has no spare field). Identity conversions skip all arithmetic so SDR content on
 an SDR output and PQ content on a PQ output are bit-exact; otherwise the fragment
 shader decodes, converts primaries and re-encodes exactly as the CPU reference in
 `math.rs` does. `VulkanRenderer::set_output_color` sets the target encoding and
-`VulkanFrame::set_source_color` tags the next draw.
+`VulkanFrame::set_source_color` tags the next draw. The roll-off (`HdrToSdr::Rolloff`)
+is applied only in screenshot stills; everything else clips HDR at SDR white.
 
 ### Uploads (upload.rs, ImportMem)
 
@@ -314,29 +384,77 @@ type:
 * dma-buf feedback: default feedback from the render node with the renderer's
   import formats; per-surface feedback adds a scanout tranche when the surface's
   primary output has a compositor.
+* The frame loop (`surface.rs`) renders, queues and retires frames the same way
+  whatever shows them; what differs is behind `OutputSink` (`sink.rs`): the DRM
+  compositor of a CRTC, or the `HeadlessSink` of the headless backend (an
+  offscreen target, a timer of one frame standing in for the vblank). Everything
+  specific to KMS (modes, planes, connector properties, VRR, CRTC power) is
+  reached through `OutputSink::drm` and does nothing for other sinks.
+  `main_loop` (`backend/mod.rs`) is shared by both backends; see
+  [Headless backend and the end-to-end suite](#headless-backend-and-the-end-to-end-suite).
 
 ## Wayland state
 
 `Skarn` implements: CompositorHandler, BufferHandler, XdgShellHandler,
-XdgDecorationHandler (always ServerSide; borders are compositor-drawn later),
+XdgDecorationHandler (ServerSide when the client asks; see below),
 ShmHandler, DmabufHandler, DrmSyncobjHandler, SeatHandler, DataDeviceHandler
 (+ client/server dnd grab handlers), OutputHandler, PresentationHandler (via
-PresentationState), FractionalScaleHandler, ViewporterState, XdgActivation is
-omitted for now. The `desktop::Space<Window>` holds toplevels; `PopupManager`
+PresentationState), FractionalScaleHandler, ViewporterState and
+single-pixel-buffer. xdg-activation is `ActivationState`'s (below). The
+`desktop::Space<Window>` holds the toplevels that are shown; `PopupManager`
 holds popups.
 
 Subsystems that came later own their protocols (the rule of `docs/design/portal`
 D7): a subsystem module creates its globals in its constructor and puts its
 `delegate_*!`, dispatch and handler impls in its own files, and `state.rs` only
 holds the field. `CaptureState` (`src/capture/`) has ext-foreign-toplevel-list-v1,
-ext-image-capture-source-v1 and ext-image-copy-capture-v1; `PortalState`
-(`src/portal/`) has `skarn_portal_manager_v1` and `skarn_screenshot_manager_v1`;
-`ForeignState` (`src/foreign.rs`) has xdg-foreign v1 and v2; `src/client.rs` has
-`wp_security_context_v1`. An event several subsystems care about (a window
-closed for good, an output added or removed, the set of capture sessions or
-thumbnails changed) is reported by its event site calling one hook of
-`src/hooks.rs`, to which each subsystem adds a line; no event site reaches into
-another subsystem's state.
+ext-image-capture-source-v1, ext-image-copy-capture-v1 and hyprland-toplevel-export
+v2 (`export.rs`, whose frames are export sessions of the capture engine);
+`PortalState` (`src/portal/`) has `skarn_portal_manager_v1`,
+`skarn_screenshot_manager_v1` and `skarn_notifier_v1`; `ForeignState`
+(`src/foreign.rs`) has xdg-foreign v1 and v2; `src/client.rs` has
+`wp_security_context_v1`. The shell subsystems of milestone S1 follow the same
+rule: `WorkspaceState` (`src/workspace/`) has ext-workspace-v1 (`protocol.rs`);
+`src/toplevel_management.rs` wlr-foreign-toplevel-management v3; `LockState`
+(`src/lock.rs`) ext-session-lock; `IdleState` (`src/idle.rs`) ext-idle-notify and
+idle-inhibit; `OutputPowerState` (`src/power.rs`) wlr-output-power-management;
+`ActivationState` (`src/activation.rs`) xdg-activation; `SelectionState`
+(`src/selection.rs`) the primary selection and ext/wlr data-control;
+`src/shortcuts_inhibit.rs` keyboard-shortcuts-inhibit; `SyntheticInput`
+(`src/synthetic/`) the virtual keyboard and virtual pointer managers.
+
+Who sees a privileged global is decided from the client's role by the predicates
+of `src/capture/policy.rs` (`may_capture`, `may_list_toplevels`,
+`may_manage_windows`, `may_control_selection`, `may_control_output_power`,
+`may_lock`, `may_use_typist_keyboard`), plus `may_use_virtual_devices`
+(`src/synthetic/mod.rs`) and `may_create_security_contexts` (`src/client.rs`):
+regular clients at most, never sandboxed ones, XWayland or the portal's dialogs. `docs/WORKSPACES.md` has the table of every
+global, its version and who sees it.
+
+An event several subsystems care about (a window opened, changed or closed for
+good, the keyboard focus, an output added, removed or bound, the workspaces or
+the focused output changed, an output's power, the lock, idle inhibition, user
+activity, the set of capture sessions or thumbnails) is reported by its event
+site calling one hook of `src/hooks.rs`, to which each subsystem adds a line; no
+event site reaches into another subsystem's state.
+
+**A main-loop turn** (`backend::main_loop`): `dispatch → space.refresh → layer
+cleanup → popups.cleanup → workspace_refresh → lock_refresh → refresh_focus →
+capture_refresh (with the hidden-window suspension) → ftm_refresh →
+workspace_protocol_refresh → idle_refresh → ipc_refresh (the event batch, `sync`
+and `subscribe` replies) → color_management.flush_information → reap_children →
+flush_clients`. Each step returns at once when nothing changed, and each runs
+after the steps whose changes it reports, so a protocol's clients hear of a
+turn's changes in that turn.
+
+**Reads of the keyboard focus** go through `Skarn::keyboard_focus()`: Smithay
+holds the keyboard's lock while it calls `SeatHandler::focus_changed`, so code
+reached from there reads the focus being set, and a focus change asked for from
+inside it waits for the loop (`defer_while_keyboard_busy`). **Dead roles**
+(`src/dead_roles.rs`): Qt destroys a layer or lock surface's role object and then
+commits the bare `wl_surface`; Smithay's role checks would still run on that
+commit and disconnect the client, so a pre-commit hook added before any role
+disarms them for surfaces whose role object is gone.
 
 ## Window decorations (src/decor)
 
@@ -395,8 +513,10 @@ popup) above win over a frame below. Motion updates `decoration_hover` (button h
 resize cursor from the Xcursor theme via `cursor.rs`), a left press focuses the window and
 starts a `MoveSurfaceGrab` / `ResizeSurfaceGrab` (shared with `xdg_toplevel.move/resize`) or
 records a pressed button that fires on release over the same button. Minimized windows are
-unmapped from the `Space`, parked in `Skarn::minimized` with their location and told they are
-`Suspended`; `cycle-window` restores them first, then walks the stack bottom-up.
+unmapped from the `Space` (parked), listed in `Skarn::minimized` with their global position and
+told they are `Suspended`, and stay members of their workspace, whose model holds the offset they
+return to; `cycle-window` walks the windows of the focused output's workspaces in
+least-recently-used order (the focus stamps of `src/window.rs`), a minimized one first.
 
 ## Windows and XWayland (src/window.rs, src/xwayland.rs)
 
@@ -409,8 +529,14 @@ exactly the same paths as a Wayland one.
 `XwmHandler`. Managed windows are mapped into the space like Wayland toplevels (centred, then
 `X11Surface::configure` tells the X server where they ended up, which X clients need for their
 own menus); override-redirect windows are mapped where they ask and never decorated, focused or
-moved. Selections are bridged in both directions through `SelectionHandler` and the XWM's
-selection callbacks.
+moved. Selections (the clipboard and the primary selection) are bridged in both directions
+through `SelectionHandler` and the XWM's selection callbacks (see [Selections](#selections-srcselectionrs)).
+
+Smithay's window manager ignores the properties it does not know and keeps its connection
+private, so `src/x11_helper.rs` opens a second, ordinary X connection on the thread `skarn-x11`
+for what the IPC needs beyond it: `_NET_WM_ICON` (watched with `PropertyChange`), the pid of a
+window's client from the X-Resource extension (which a client cannot fake, unlike `_NET_WM_PID`)
+and `XKillClient`. Its answers come back to the main thread as `X11Event`s.
 
 Scaling uses Smithay's client scale: `CompositorClientState::set_client_scale(s)` makes the
 XWayland client's pixels count as `1/s` logical units, so `X11Surface::configure` sends pixel
@@ -465,17 +591,42 @@ the pointer while the lock is active so it is in the right place when the lock e
 ## Layer shell (src/layer.rs)
 
 `WlrLayerShellState` plus the `WlrLayerShellHandler` implementation. A new surface is mapped
-into the `LayerMap` of its output (Smithay keeps one per output in its user data), and
-`Skarn::arrange_layers` re-runs the layout and re-fits maximized windows whenever that map
-changes — on map, unmap, commit, and after an output's mode or scale changes.
+into the `LayerMap` of its output (Smithay keeps one per output in its user data; a surface that
+names no output goes on the focused output).
+
+**Arranging.** `Skarn::arrange_layers` runs for every new, committed and destroyed layer surface
+and after an output's mode or scale changes. `LayerMap::arrange` reports a change only when a
+surface's own geometry changed (and unmapping arranges already, so the `arrange` after it reports
+nothing), so the zone left to windows is also compared with the last one, kept in the output's
+user data (`LastZone`); when either says so, the maximized windows of the workspaces the output
+shows are re-fitted (`remaximize`). A bar that only changes its exclusive zone, or goes away,
+therefore gives the space back.
 
 `Skarn::work_area` is the output geometry minus the exclusive zones, and is what
 `maximized_geometry` and `centre_window` use instead of the raw output rectangle. Rendering
 order comes from `layer::ABOVE` and `layer::BELOW`, which `output_elements` places around the
 window list; the fullscreen path adds only the overlay layer, and adds nothing when that layer
 is empty so the window keeps its plane. `Skarn::layer_target` puts the same order into
-`pointer_target`, and `KeyboardFocusTarget::Layer` carries the keyboard focus of an `exclusive`
-or clicked `on_demand` surface (`Skarn::refocus_layers`, which `refocus_topmost` defers to).
+`pointer_target`.
+
+**Keyboard focus.** `KeyboardFocusTarget::Layer` carries the keyboard focus of an `exclusive`
+or clicked `on_demand` surface. A commit makes Skarn look at the focus again only when it changes
+the surface's `FocusMemo` (its interactivity, layer and whether it has a buffer), so a clock
+ticking in a bar does not take the keyboard from a text field in a panel. `exclusive_layer` picks
+the topmost exclusive surface with a buffer across outputs: overlay before top, the focused output
+first, a top one under a fullscreen window excluded, none while the session is locked.
+`focus_before_layer` records what a layer surface took the keyboard from, and is what the focus
+returns to when the surface goes or can no longer take it (`Skarn::refocus_layers`, else
+`refocus_topmost`).
+
+**Popups.** Popup grabs whose root is a layer surface are honoured (a bar's menu with
+`grabFocus`), whatever the surface's `keyboard_interactivity`: the grab root is
+`KeyboardFocusTarget::Layer`, and when the grab ends `refresh_focus` takes the keyboard off a root
+that may not keep it. A grab that arrives before the popup has a parent (Qt sends
+`xdg_popup.grab` before `zwlr_layer_surface_v1.get_popup`) is kept and carried out when the layer
+shell gives it its parent. Layer popups are constrained to their output; window popups to the
+union of the work areas of the window's outputs (the whole output under a fullscreen window), so
+a context menu near a bottom bar flips above it.
 
 Frame callbacks, dmabuf feedback, presentation feedback and the primary scanout output are sent
 for layer surfaces alongside the windows in `pre_repaint`/`post_repaint`: a bar whose frame
@@ -489,17 +640,39 @@ the devices appear (`backend::init_udev`): a pointing device is given `[input]` 
 re-apply it (`Skarn::apply_pointer_config`). A device whose acceleration is not configurable, or
 which does not offer the requested profile, is left with its own defaults rather than errored at.
 
+**One seat pipeline.** Every key, motion, button and scroll reaches the seat through the
+functions of `input.rs` (`Skarn::keyboard_key` and the pointer functions beside it), marked with
+its `InputSource`: `Physical` (libinput, and headless the test socket, which *is* the keyboard and
+mouse there) or `Synthetic` with the id of the source that made it (the IPC's input actions,
+virtual keyboards and pointers, the typist; see [Synthetic input](#synthetic-input-srcsynthetic)). So bindings,
+the dialogs' filter, popup grabs and focus changes treat every source alike, and what differs is
+decided in one place: only physical input and virtual devices are user activity (idle, waking the
+outputs), only physical keys switch VTs, and synthetic input never reaches Skarn's dialogs or the
+lock screen.
+
 * Keyboard: `keyboard.input(self, keycode, state, serial, time, |state, mods, handle| ...)`.
-  The filter (`KeyFilter`) gives a press to the first of: VT switching
-  (`XF86Switch_VT_1..12`, always); Skarn's dialogs while one is up (every key but
-  the `exit` and `vt` bindings, so a dialog can never trap the user); the compiled
-  `[binds]` in the order their keys sort; applications' global shortcut grabs
-  (`src/portal/shortcuts.rs`, `activated` on press and `deactivated` on release);
-  the focused client. Bindings and grabs match both
-  `handle.raw_latin_sym_or_raw_current_sym()` and the lowered
-  `handle.modified_sym()`, so neither the layout nor Shift/Caps Lock can break
-  them. A press that was intercepted has its release intercepted too, so clients
-  never see half a chord.
+  The filter (`KeyFilter`) gives a press to the first of (contract A28, the module docs of
+  `input.rs`): VT switching (`XF86Switch_VT_1..12`, always, physical keys only); the session
+  lock while locked (bindings with `when-locked = true`, else the lock surface with the keyboard
+  or nothing); Skarn's dialogs while one is up (every key but the `exit`, `vt`, `stop-sharing`
+  and `screenshot` bindings, so a dialog can never trap the user); shortcuts inhibit while the
+  focused surface's inhibitor is active (bindings with `when-inhibited = true` and
+  `toggle-shortcuts-inhibit`, else the client); the compiled bindings (the defaults first, then
+  `[binds]` in the order their chords sort; `repeat = true` bindings repeat on a timer,
+  `KeyAction::RepeatBind`); the IPC's runtime binds (`src/ipc/binds.rs`); applications' global
+  shortcut grabs (`src/portal/shortcuts.rs`, `activated` on press and `deactivated` on release);
+  the focused client. Bindings and grabs match both `handle.raw_latin_sym_or_raw_current_sym()`
+  and the lowered `handle.modified_sym()`, so neither the layout nor Shift/Caps Lock can break
+  them. A press that was intercepted has its release intercepted too, so clients never see half a
+  chord.
+* Bindings (`src/config/`): the default set is the `DEFAULT_BINDS` TOML constant, which
+  `config.example.toml`'s `[binds]` repeats (a test compares them), and `compile_binds` merges
+  `[binds]` over it chord by chord (a chord's entry replaces its default, `"none"` removes it,
+  `[general] default_binds = false` drops the defaults), putting `Super+Shift+E` back when nothing
+  is bound to `exit`. Each compiled bind records its `BindOrigin` (`(default)` or `(config)` in
+  `--check-config`). A bind's value is `skarn_ipc::BindValue`: the IPC's `Action` with its flags,
+  refusing the IPC-only input actions at parse time with the line and column. Actions run through
+  `Skarn::run_action` ([The IPC](#the-ipc-srcipc-ipc)).
 * Pointer: relative motion (clamped to the union of output geometries), absolute
   motion (mapped to the output), buttons (click focuses and raises the window
   under the cursor), axis events (v120 / discrete / continuous mapped to
@@ -507,6 +680,116 @@ which does not offer the requested profile, is left with its own defaults rather
   honoured; otherwise the Xcursor "default" image is rendered as a
   `MemoryRenderBufferRenderElement` with `Kind::Cursor` so DrmCompositor can put
   it on the cursor plane.
+* Pointer bindings (`src/pointer_binds.rs`, contract A34): a chord whose key is a mouse button
+  binds `move-window-interactive` or `resize-window-interactive` only, checked when the config is
+  parsed. A *physical* press that matches one over a window (`Skarn::pointer_bind_press`, in
+  `pointer_button` before focus-on-click) focuses and raises the window and starts the titlebar's
+  move grab or a border's resize grab (from the edges of the quarter the pointer is in); the
+  client sees neither the press nor the release, and the grab ends on that button's release.
+  Nothing matches over a layer surface, on a fullscreen window, while locked, under a dialog or a
+  grab, or on a window whose surface inhibits shortcuts.
+* Focus follows mouse (`[input] focus_follows_mouse`) runs after physical pointer motion onto a
+  window, through `activate_window_no_raise`; it never moves the focus while a button, a grab, an
+  exclusive layer surface, a dialog or the lock holds the seat.
+
+## Synthetic input (src/synthetic)
+
+`SyntheticInput` is the one policy point for input no person made on a device of the seat. Each
+producer registers a *source*: an IPC connection from its first input action until it closes
+(`pointer-move`, `pointer-button`, `key`, …, `Skarn::synthetic_ipc_action`), a
+`zwp_virtual_keyboard_v1` or `zwlr_virtual_pointer_v1` of a regular client (`[input]
+virtual_devices`), or the typist. The core keeps the **gate**, closed while the session is locked
+or one of Skarn's dialogs holds the seat (presses, motion and scrolling are refused; releases of
+what a source holds always pass); remembers what each source pressed, so a gate that closes, a
+connection that goes or `release-input` release exactly those, and a source can never lift a key a
+person holds; and meters IPC connections with a token bucket (a request that does not fit is
+refused whole, so a tap never loses its release) and virtual devices with a flood guard that
+disconnects. A synthetic `key` reaches the bindings only with `binds: true`, and a binding it fires
+runs with that connection's classes (`ActionOrigin::SyntheticBind`).
+
+**The typist** (`typist.rs`) serves `type` and `send-keys`, which must type any character
+whatever the layout: it is a Wayland client of Skarn's own (`ClientRole::Typist`, over a socket
+pair, with a virtual keyboard manager only it sees) that uploads a keymap generated for each job,
+as wtype does, so Smithay switches the focused client between that keymap and the seat's. Its
+queue lives on the main thread; it is exempt from the flood guard.
+
+## Workspaces (src/workspace)
+
+`model.rs` is the pure model (`WorkspaceSet<W>`, generic over the window type, so every operation
+and a 10 000-step random run are tested without a compositor): which workspaces exist, which
+output each is on, what every output shows, the focused output, and each hidden member's offset
+from its output's origin. Operations return `Change`s (`Hide`, `Show`, `Translate`, `Moved`,
+`Focus`, `FocusOutput`, `Updated`), and `Skarn::apply_workspace_changes` (`shell.rs` of the
+module) is the only place that maps and unmaps the windows of a workspace shown or hidden: `Hide`
+records offsets and unmaps, `Show` maps bottom to top, re-based on the output and clamped into its
+work area, then the keyboard focus settles. `reference.rs` resolves `skarn-ipc`'s `WorkspaceRef`
+(`3`, `"name:web"`, `"+1"`, `"previous"`, …); `actions.rs` runs the workspace and output actions for
+`run_action`; `config.rs` is `[workspaces]`; `protocol.rs` is ext-workspace, whose state is sent
+once per turn (`workspace_protocol_refresh`) with one `done`. `WorkspaceState` is the compositor's
+copy of the model, and its read accessors are what the rest of Skarn (the IPC, the screenshots,
+the shell protocols) asks about workspaces.
+
+Windows out of the `Space` (on hidden workspaces, minimized) are *parked*: `Skarn::map_window`
+keeps a parked window parked, `Skarn::place_window` changes where it returns to, and
+`Skarn::activate_window` shows its workspace before focusing it (a taskbar click, xdg-activation,
+the IPC). The capture pass draws parked windows where they are, so window captures and previews go
+on, and `hidden_suspension_refresh` tells idle ones they are suspended (`[workspaces]
+suspend_hidden`), resuming only those Skarn suspended. Hotplug feeds the model the outputs: an
+unplugged output's workspaces go to the focused output keeping their *home*, and come back when it
+returns.
+
+## Taskbars and activation
+
+`src/toplevel_management.rs` serves wlr-foreign-toplevel-management v3 for exactly the windows of
+ext-foreign-toplevel-list, in the order they were listed (the IPC's `created_seq`), so a client can
+pair a handle with the IPC's window of the same rank, app id and title; state comes from the
+toplevel's pending state, and changes go out once per turn (`ftm_refresh`, after the capture pass
+synced the list). Its requests go through the same paths as the bindings (`activate_window`,
+maximize, minimize, fullscreen on the window's workspace's output).
+
+`src/activation.rs` decides when a token is made whether it may activate (`TokenGrant`): a token
+Skarn made for a program it spawned (`Skarn::spawn_env` puts one in `XDG_ACTIVATION_TOKEN` and
+`DESKTOP_STARTUP_ID`) is granted, as is a client's own token when that client had the keyboard
+focus, the serial is no older than the focus it had, and neither the lock nor a dialog is up. A
+granted token used within its lifetime activates; any other only marks the window urgent. Urgency
+(`src/window.rs`) also comes from X11's `WM_HINTS` flag, a window opening on a hidden workspace and
+the IPC, and the focus clears it.
+
+## Lock, idle and power (src/lock.rs, src/idle.rs, src/power.rs)
+
+**The lock** is a state machine in `LockState`: while locked every output carries a `LockView` in
+its user data (the render path draws it instead of the scene, the pointer path hit-tests it, and
+`OutputContent.lock` tells the renderer), and `locked` is sent once each output presented a locked
+frame, is off, or is on another VT (a 500 ms timer and `lock_refresh`, run each turn before
+`refresh_focus`, check progress). An unlock is only a flag that `lock_refresh` checks against the
+lock that holds the session, so a locker that dies leaves the session locked on `[lock] color`
+(`[lock] recovery` runs once) until another locker takes over. While locked, keys with no lock
+surface focused are swallowed, Skarn's dialogs are suspended (`Ui.suspended`), popup grabs,
+screenshots, pointer bindings and synthetic input are refused, and `exclusive_layer` answers none.
+
+**Idle** (`IdleState`): `on_user_activity` (physical input and virtual devices, never the IPC's
+input actions or the typist) feeds ext-idle-notify, throttled to one call every 16 ms with a
+trailing call so none is lost, and wakes outputs that are off. `idle_refresh` applies the
+inhibition rule once per turn, after everything that shows or hides a surface: an inhibitor counts
+when its surface is visible on a lit output (counted per surface), or an IPC connection or the
+bindings hold `inhibit-idle`, and never while locked.
+
+**Power** (`OutputPowerState`): `OutputSink::set_power` switches a CRTC (`DrmCompositor::clear()`,
+waiting for a flip in flight; the headless sink's `powered`), `reclear_powered_off` switches it off
+again after a VT return or the output manager's fall-back commits, and a 1 Hz pacer keeps the frame
+callbacks of an output that is off going. Only a key going down wakes, so the release of the key
+that switched the screens off does not light them again.
+
+## Selections (src/selection.rs)
+
+`SelectionState` owns the primary selection and ext/wlr data-control. The clipboard and the
+primary selection each have one owner: a Wayland client, an X11 client (a compositor selection
+marked `SkarnSelection::X11`, relayed to the XWM) or Skarn itself (`SkarnSelection::Owned`, set by
+`Skarn::set_compositor_clipboard` for a screenshot's PNG or OCR text). Skarn serves its own
+selections through `SelectionWriters`: non-blocking fds in the event loop, each written as the
+reader drains it, at most 32 at once, given up after 30 s, never a blocking write.
+`XwmHandler::send_selection` serves an owned selection before asking Wayland clients, because
+Smithay drops an fd a handler refuses.
 
 ## Client roles (src/client.rs)
 
@@ -514,8 +797,10 @@ Every client Skarn inserts carries a `ClientState` whose `ClientRole` is chosen 
 accepted the connection and never changes: `Regular` (the listening socket), `Portal`
 (xdg-desktop-portal-skarn, inserted by the supervisor over a socket pair and handed down as
 `WAYLAND_SOCKET`), `PortalDialog { dialog }` (a socket the portal passes in for its file
-chooser) and `Sandboxed(SecurityContext)` (a connection through a `wp_security_context_v1`
-listener, which is how Flatpak connects its applications). XWayland keeps Smithay's
+chooser), `Sandboxed(SecurityContext)` (a connection through a `wp_security_context_v1`
+listener, which is how Flatpak connects its applications) and `Typist` (Skarn's own client for
+the IPC's `type` and `send-keys`, which sees its own virtual keyboard manager and nothing
+privileged). XWayland keeps Smithay's
 `XWaylandClientData` and has no role; every check treats a missing role as the least
 privileged. The privileged globals and the capture policy decide from the role alone: there is
 no second listening socket and no pid check, the socket pair is the privilege. The security
@@ -527,7 +812,7 @@ failed `accept` and listens again.
 
 `CaptureState` owns the capture protocols and creates their globals itself:
 ext-foreign-toplevel-list-v1 (the window list), ext-image-capture-source-v1 (what to capture:
-an output, a window of the list, or, through `skarn_portal_manager_v1.create_workspace_source`,
+an output, a window of the list, or, through `skarn_portal_manager_v1.create_all_outputs_source`,
 every output at once) and ext-image-copy-capture-v1 (sessions, frames and cursor sessions).
 wlr-screencopy is not implemented.
 
@@ -550,7 +835,7 @@ they change; a source that goes away, or a client that may no longer capture, ge
 At most one frame per session exists at a time: `Building → Pending → InFlight → ready /
 failed`. Captures are upright with their origin at the buffer's top-left, so buffer
 coordinates are physical coordinates. Buffer sizes: an output's mode (sides swapped when
-rotated), a window's geometry at its output's scale, the workspace's bounding box at the
+rotated), a window's geometry at its output's scale, the all-outputs bounding box at the
 largest output scale lowered to at most 8192 pixels a side. A window's sessions do not follow
 every step of an interactive resize: `ResizeDebounce` holds the size back until the window
 settled, and the window is letterboxed into the buffers they have meanwhile.
@@ -560,13 +845,13 @@ swapchain misses whatever is on a plane and holds PQ pixels on an HDR output). E
 own element list in `OutputColorState::SDR`: SDR content comes out bit-exact, HDR content
 clipped at reference white. An output's scene is its own element list, upright; a window's is
 its client area (window geometry, popups, no decorations, no rounded corners, no client-side
-shadows, plus the overlapping override-redirect menus of an X11 client); the workspace is the
+shadows, plus the overlapping override-redirect menus of an X11 client); the all-outputs source is the
 outputs' mirrors in the global layout over opaque black. The pointer comes first unless the
 session does not paint cursors. Overlays are never in these lists.
 
 **When frames are drawn (`render.rs`, `pipeline.rs`).** An output capture is drawn in the
 output's own repaint, right after its frame was queued (`capture_after_output_render`), so it
-never delays the flip and sees exactly what that frame shows. Windows, the workspace and
+never delays the flip and sees exactly what that frame shows. Windows, the all-outputs source and
 cursor images are drawn in the capture pass (`Skarn::capture_refresh`, once per main-loop
 turn after the focus was refreshed), windows when their client committed and at most every
 `MIN_WINDOW_FRAME_INTERVAL`. Every session draws through a `ScenePipeline` of two damage
@@ -584,10 +869,10 @@ freezes on its last frame.
 
 **Mirrors and thumbnails (`views.rs`).** A `SceneView` is an offscreen texture a damage
 tracker keeps up to date with an element list, recording each update's damage so whatever
-draws the view sees only what changed. The workspace is composed of one *mirror* per output
+draws the view sees only what changed. The all-outputs source is composed of one *mirror* per output
 (what that screen shows, cut at its edges), not of the outputs' element lists, so a
 translucent window spanning two outputs is not blended twice and nothing shows in the gaps.
-Mirrors are updated in every repaint of their output while a workspace session or a
+Mirrors are updated in every repaint of their output while an all-outputs session or a
 thumbnail needs them, and dropped otherwise (each holds a whole output's worth of video
 memory). Thumbnails, the pictures in Skarn's picker, are not sessions: they are drawn in two
 steps (a view at twice the size, then halved, a box filter), at most 15 times a second, only
@@ -600,10 +885,19 @@ source's buffer coordinates at most once per pass, `hotspot` before the first fr
 image, and the image itself as the frames of a capture session of its own (ARGB8888, at the
 source's scale), drawn only when it changed. Cursor sessions do not count as sharing.
 
+**hyprland-toplevel-export (`export.rs`).** Quickshell's live window previews ask for frames of a
+window by its wlr-foreign-toplevel handle (version 2 of the protocol, vendored in `protocols/`).
+Each stream is an *export session* of the same engine (`SessionResource::Export`), so its frames
+are drawn like any window capture: a window on a hidden workspace or minimized still gives frames
+(parked windows are drawn where they are), a resize letterboxes, and a dma-buf the renderer cannot
+render into fails the frame. A stream counts as captured, lifting the hidden-window suspension,
+until it idles out (5 s). Previews are not sharing: they do not light the indicator and
+`stop_all` leaves them, unless `[capture] indicator_previews`.
+
 **Hooks.** The capture pass reports a changed set of image sessions to
-`Skarn::on_capture_sessions_changed` (the sharing indicator) and drawn thumbnails to
-`on_capture_thumbnails_updated` (the picker repaints). `CaptureState::stop_all` (the
-`stop-sharing` binding) stops every session. `src/capture/tests.rs` drives the protocol layer
+`Skarn::on_capture_sessions_changed` (the sharing indicator, the IPC's capture sessions) and drawn
+thumbnails to `on_capture_thumbnails_updated` (the picker repaints). `CaptureState::stop_all` (the
+`stop-sharing` binding) stops every session that counts as sharing. `src/capture/tests.rs` drives the protocol layer
 with a fake compositor through `CaptureHandler`; `examples/capture-probe.rs` exercises it
 against a running Skarn.
 
@@ -659,9 +953,16 @@ applications and other rows shown and blocking Allow). `color_picker.rs`: a cros
 output under the pointer and a small card; it answers the output and the pixel of that output's
 captures, and the portal reads the colour from its own capture. `indicator.rs`: the sharing
 indicator, shown once image sessions have existed for 500 ms without a break (`[capture]
-indicator`), never in a capture, taking no input. `skarn --ui-preview` (`preview.rs`) renders
-the dialogs and the indicator offscreen at scales 1, 1.5 and 2 into SDR and PQ targets, checks
-their pixels against a CPU model and their damage, and writes PNGs.
+indicator`), never in a capture, taking no input. `pick_window.rs`: the IPC's window picker, built
+like the colour picker, outlining the window under the pointer on every output it is on.
+`screenshot/`: the screenshot editor ([Screenshots](#screenshots-srcscreenshot-srcuiscreenshot)).
+Dialogs asked for over the IPC (`ModalOwner::Ipc`, the screenshot editor for a program) say who
+asked. `skarn --ui-preview` (`preview.rs`) renders the dialogs, the editor and the indicator
+offscreen at scales 1, 1.5 and 2 into SDR and PQ targets, checks their pixels against a CPU model
+and their damage, and writes PNGs.
+
+While the session is locked the modal manager is suspended (`Ui.suspended`): dialogs are neither
+drawn nor given the seat, and come back at unlock; an open screenshot editor is cancelled.
 
 ## The portal, compositor side (src/portal, src/foreign.rs)
 
@@ -694,14 +995,17 @@ Skarn's environment. Skarn has no D-Bus library: it runs `systemctl --user` and
 `dbus-update-activation-environment` behind the `SessionTools` trait, with timeouts, and the unit
 tests put a stand-in there.
 
-**`skarn_portal_v1` (`protocol.rs`, `protocols/protocols/skarn-portal-v1.xml`).** Two
-portal-only globals: `skarn_portal_manager_v1` and `skarn_screenshot_manager_v1`, shown to the
+**`skarn_portal_v1` (`protocol.rs`, `protocols/protocols/skarn-portal-v1.xml`).** Three
+portal-only globals: `skarn_portal_manager_v1`, `skarn_screenshot_manager_v1` and
+`skarn_notifier_v1` (`notify.rs`: Skarn has no D-Bus connection, so its desktop notifications,
+the screenshot tool's, go to the portal as `notify` events, each answered `sent` or `failed`,
+and the portal carries out the actions the user invokes), shown to the
 `Portal` role only (and to regular clients with the development switch
 `SKARN_ALLOW_UNPRIVILEGED_PORTAL=1`, logging an error per bind). A bind gets `capabilities`
-(picker, workspace sources, shortcuts, dialog clients, cursor sessions), one `output_identity`
+(picker, all-outputs sources, shortcuts, dialog clients, cursor sessions), one `output_identity`
 per output (the raw EDID vendor id, model and serial, as matching keys for restore data) and the
 whole environment; the first `ready` releases the startup gate. The manager creates screencast
-pickers, shortcut grabs, shortcuts dialogs, dialog clients and workspace sources, and answers
+pickers, shortcut grabs, shortcuts dialogs, dialog clients and all-outputs sources, and answers
 `query_toplevel` with a window's logical size; the screenshot manager creates screenshot
 pickers and colour pickers. Pickers and dialogs collect their configuration until `show`, are
 handed to the modal manager, and answer exactly once. Strings are at most 4000 bytes and every
@@ -777,7 +1081,7 @@ moved; `still.rs` takes one frame for a screenshot or a colour.
 **Restore data (`screencast/restore.rs`, `media/restore_match.rs`).** `(suv)`: vendor
 `skarn`, format version 1, and a dictionary naming the application, the source types, the
 cursor switch and up to 16 sources (connector plus EDID identity, window app id, title and
-identifier, or the workspace). Decoding is strict and bounded; nothing of it is logged.
+identifier, or all outputs, kind `"workspace"`). Decoding is strict and bounded; nothing of it is logged.
 Matching is a set of pure functions over the model: a unique monitor by its serial anywhere,
 twins only on their connector, a window by identifier, else by app id and title, else by app
 id alone.
@@ -802,6 +1106,13 @@ reports ScreenCast version 0, or when a routing file it reads changed (ctime) af
 the frontend's permission store (vendor `skarn` only) and the shortcut store; `debug.rs` runs the
 capture engine and PipeWire without D-Bus; `logging.rs` logs to journald
 (`xdg-desktop-portal-skarn`), `$XDG_STATE_HOME/skarn/portal.<date>.log` and, when asked, stderr.
+
+**Notifications (`notify.rs`).** Skarn's `skarn_notifier_v1` notifications are shown through the
+session bus's `org.freedesktop.Notifications`, each on a task of its own on the D-Bus side's
+runtime, so a slow or activating server holds up neither the media thread nor the other D-Bus
+work; each is answered to Skarn exactly once. The server's capabilities are asked once and kept
+until a `Notify` fails (markup escaping, actions only when shown); the portal carries out the
+actions (open the file, show it in its folder).
 
 ## skarn-file-chooser (file-chooser/)
 
@@ -841,14 +1152,178 @@ driver in its failure modes.
   overrides or control characters), and the portal checks every result against what it asked
   before it replies.
 
+## The IPC (src/ipc, ipc/)
+
+**Two crates, one vocabulary.** `skarn-ipc` (`ipc/`, edition 2024) holds every type of the wire
+(requests and replies, the `Action` vocabulary with its argument types, `BindValue`, the objects,
+events, error codes, capability classes, socket discovery, a client-side `Replica`) and, behind
+features, the blocking `Client` and `skarn msg` (`cli`, which `main.rs` runs for `skarn msg`
+before any logging is set up). It depends on nothing of Skarn, and Skarn uses the same types for
+the server and for `[binds]`, so the config, the socket and the CLI cannot drift. Compatibility
+within protocol major 1 is additive: clients ignore unknown fields, events and enum values; Skarn
+rejects unknown request fields, as its config rejects unknown keys.
+
+**The server (`src/ipc/`).** The socket is `$XDG_RUNTIME_DIR/skarn/<WAYLAND_DISPLAY>.sock`
+(`socket.rs`: the runtime directory and `skarn/` must be the user's and closed to others, or the
+IPC stays off; a stale socket is replaced, a live one never taken over), opened after XWayland
+and before the portal and the startup commands so that all of them get `SKARN_SOCKET`, and closed
+on exit (every connection hears `shutdown`) before the portal stops. JSON Lines, one request
+answered by one reply, in the order read:
+
+* `admission.rs` decides who is at the other end before anything is read: the uid must be Skarn's
+  (`SO_PEERCRED`), a pidfd pins the peer, and a peer in Skarn's mount namespace is a host process.
+  One in another namespace needs a look inside its root for `.flatpak-info` (or a Snap cgroup),
+  which can block on a FUSE root, so it runs on a `skarn-ipc-admit` worker with a 1 s deadline
+  kept by the main thread; admission fails closed. Sandboxed peers are refused unless `[ipc]
+  sandboxed_read` lets them read.
+* `server.rs` owns the connections in the event loop (edge-triggered, non-blocking; it stops
+  reading a connection with too many unanswered requests, so the peer blocks on its own socket,
+  and reads at most `READS_PER_WAKE` per turn), the limits and token buckets, the classes of each
+  request (`[ipc] allow`, worked out at every request, never stored), and the methods it answers
+  itself; everything else goes to the `Dispatcher`, which is Skarn and, in the tests, a fake over
+  real sockets in a real calloop loop. Asynchronous requests (a screenshot, `send-keys`,
+  `window-icon`, an X11 `kill-window`) are jobs answered when done.
+* `actions.rs` is **the one action executor**, `Skarn::run_action`, for `[binds]`, the IPC's
+  `action` and `batch`, and bindings a synthetic key fires. Its `match` over `Action` is
+  exhaustive, so a new action does not compile until it has an arm. Every origin passes the same
+  checks (the class the action needs; binds allow every class), and the reply names what the
+  action acted on, which binds ignore.
+* `host.rs` and `model.rs` answer the queries, built at the moment they are asked from the
+  compositor's state (never cached): the window set is the toplevel list's, a window's id its
+  identifier; the active window is settled once per turn. `window_data.rs` is what the IPC keeps
+  in each window's user data (tags, the icon descriptor, the X-Resource pid).
+* `publisher.rs` is the event stream: event sites only mark what may have changed
+  (`IpcState::touch`), and once per turn `Skarn::ipc_event_update` builds the marked objects, the
+  publisher diffs them against what subscribers were last told and fans out one batch of
+  whole-object deltas closed by `done`. A topic is built only while someone follows it; a new
+  subscriber gets a snapshot at the end of its turn, one consistent cut the next batch continues.
+  A reader that falls behind has its deltas merged per object and its notifications queued, and
+  catches up with the final state, never a removal of an object it has not seen.
+* `icons.rs` gives every window an icon descriptor (where its icon comes from, for the consumer's
+  own theme lookup) and renders pixel icons and `window-icon` answers to PNGs on the `skarn-icons`
+  thread, in a content-addressed cache under `$XDG_RUNTIME_DIR/skarn/icons/`; the titlebars share
+  its desktop index. `binds.rs` holds runtime binds, chords a connection registers for itself that
+  cannot observe typing (step 6 of the key filter). `shot.rs` turns the `screenshot` method into a
+  `ScreenshotRequest` and serves `pick-color` and `pick-window`.
+
+The audit log (`skarn::ipc::audit`) records connections and privileged requests. Synthetic input
+over the IPC is [its own subsystem](#synthetic-input-srcsynthetic). `docs/IPC.md` documents the
+wire, every method, action and event, the classes and the limits.
+
+## Screenshots (src/screenshot, src/ui/screenshot)
+
+**The subsystem.** `ScreenshotState` is `Skarn::screenshot`, and every screenshot is a
+`ScreenshotRequest` handled by `Skarn::screenshot`: bindings through the `screenshot` arm of
+`run_action` (`screenshot_action`), the IPC's method through `src/ipc/shot.rs`. Only the
+`Requester` (`Bind` or `Ipc(IpcPeer)`) decides the policy (`may_screenshot`, `[capture] clients`).
+A request is checked and admitted synchronously (`admit`: one editor, one per connection, a token
+bucket, the worker queue); in the same loop turn its stills are rendered (`freeze.rs`), cropped or
+composed onto the export grid (`compose.rs`) and read back in 8 MiB strips, each strip's
+`sync_file` watched by the event loop, so the main thread never waits on the GPU. The image then
+goes to the `skarn-screenshot` worker thread (`worker.rs`, nice +5, a bounded queue): annotations
+at export resolution (`annotate.rs`), a fast PNG for the clipboard first, the configured PNG
+(`png.rs`), the file (`save.rs`, never replacing) or the fd, OCR (`ocr.rs`, tesseract in its own
+process group) and the notification thumbnail. Its results come back on a calloop channel;
+delivery calls `on_screenshot_taken` (the IPC's `screenshot-taken`) and then the requester's reply
+(`ScreenshotDone::info()`, the one wire object). Each job carries a cancel flag the worker checks
+between steps, and every job ends within `TIMEOUT` (60 s). `config.rs` is `[screenshot]`;
+`notify.rs` builds the notifications sent through `skarn_notifier_v1`.
+
+**Stills.** A still is an output's capture scene (`capture::scene`, the list a capture draws, so
+Skarn's overlays are never in it) drawn whole into a new `Abgr8888` texture in the *still state*:
+`OutputColorState::SDR` with `hdr_to_sdr` set from `[screenshot] tone_mapping` and the output's
+`display_peak()`. `HdrToSdr::Rolloff` is honoured only in stills; the display, protocol captures,
+thumbnails and mirrors keep `Clip` (portal D30). The roll-off's parameters travel in push
+constants that were already there (`docs/HDR.md`). For the editor, `screenshot_ui_prepare` also
+draws each output's *display copy* in the output's own colour state and a lossless offscreen
+format (FP16 for HDR), unless the still can double as it, and sets `OutputColor::hold` so
+`hdr = "auto"` waits until `screenshot_ui_closed`. Window stills come from `window_scene`, with the
+frame from `decoration_frame` when asked for.
+
+**The editor (`src/ui/screenshot/`).** `ScreenshotUi` is a `Dialog` of the modal manager
+(`ModalOwner::Screenshot`), with raw pointer input and a preferred host output. It draws, per
+output and front to back, its canvas (`canvas.rs`: caret, size label, handles, snap highlight, and
+the border and dim as physical-pixel solids), the annotation layer (`layer.rs`: the shared
+rasteriser into a texture, uploaded by dirty rectangles) and the frozen picture, both
+`SkarnRenderElement::Physical` (`PhysicalTexture`, placed in physical pixels so they land 1:1 at
+fractional scales); the toolbar (`toolbar.rs`) is its card. The selection (`select.rs`) is kept on
+the export grid with `compose::snap_region`. Its answer (`ScreenshotOutcome::Finish { action,
+selection, annotations }`) comes back through `screenshot_ui_answered`, and `finish_deliveries`
+turns Done, Copy, Save or OCR into what is delivered.
+
+**The clipboard.** A screenshot is set with `Skarn::set_compositor_clipboard`
+(`CompositorSelection::Png` or `Text`), Skarn's own selection ([Selections](#selections-srcselectionrs)),
+which data-control clients and the XWM read like any other.
+
+## Headless backend and the end-to-end suite
+
+**`skarn --headless` (`backend/headless.rs`).** The shipped binary with offscreen outputs instead
+of KMS: it renders on one DRM render node and never opens libseat, udev or libinput. Every output
+is a `HeadlessSink` on a `Device` of the render node without KMS, keyed by synthetic CRTC handles
+(`0xE000_0001 + n`), so the frame loop, the captures and the colour bookkeeping, keyed by
+`(node, crtc)`, run unchanged; a timer of one frame stands in for the vblank, and an idle output
+renders nothing, as on KMS. Headless Skarn never exports the session environment
+(`export_environment` is forced off), tells the portal not to restart the user's portal frontends,
+and treats a config that does not parse as fatal (exit 3). Once the outputs are mapped, the
+globals created, XWayland started (if configured) and the startup gate armed, one line of JSON goes
+to `--ready-fd`. A headless `,hdr` output has HDR capabilities and renders PQ into an FP16 target;
+`configure-output` answers `unsupported` headless.
+
+**The test control socket (`backend/testctl.rs`, `--test-socket PATH`).** Only headless, never on
+KMS (its verbs could drive a real desktop, and the IPC's stable schema has no place for them): a
+0600 Unix socket for the peer's own uid, JSON Lines, replies possibly out of order. Its verbs read
+an output back (a copy with `copy_texture_async` whose `sync_file` the loop watches, then a worker
+thread turns it upright and writes the PNG), count frames, wait for the outputs to go quiet, plug
+and unplug outputs, and are the keyboard and the mouse: input goes through the seat functions as
+`InputSource::Physical`, so test input fires bindings, reaches dialogs and the lock screen, and
+counts as user activity, exactly as libinput's does.
+
+**The suite (`e2e/`, `skarn-e2e`).** Each scenario starts a real `skarn --headless` as its own
+process in private directories (`HOME`, the XDG directories, a 0700 runtime directory) with a
+private `dbus-daemon`, a cleared environment and a generated config, drives it through the test
+socket and the IPC, runs real clients on it (the crate's own `e2e-solid-window`, `e2e-x11-window`,
+`e2e-pq-window` and `e2e-probe`, `wayland-info`, `wl-copy`, Xwayland, the Quickshell port) and
+checks what they and the screen show. Nothing a session starts can reach the session the tests run
+from. Scenarios are `skarn_e2e::scenario!` blocks in `e2e/tests/<area>.rs`, gated behind
+`SKARN_E2E=1` so `cargo test --workspace` never starts a session; `make e2e` builds, exports the
+port's committed `main` to `$(CARGO_TARGET_DIR)/e2e-qs` and runs them (`SKARN_E2E_VALIDATION=1`
+under the Vulkan validation layer). A stale-binary guard refuses a `skarn` older than its sources.
+`e2e/README.md` has the harness; `docs/S1-TTY-CHECKLIST.md` what only the real machine can check.
+
+## The Quickshell port
+
+The desktop shell Skarn was built for is not in this repository: it is a Quickshell configuration
+in a git repository of its own, the user's `~/.config/quickshell/skarn`, run as `qs -c skarn` from
+`[general] startup`. It is an ordinary regular client and uses only what Skarn offers every shell,
+so it doubles as the proof that those interfaces suffice:
+
+* the bar's workspace pills on ext-workspace, the taskbar on wlr-foreign-toplevel-management with
+  live hover previews on hyprland-toplevel-export (handles paired with IPC windows by
+  `created_seq`, then app id and title), windows, focus and icons from the IPC through
+  `"$SKARN_EXE" msg --json event-stream` and one `skarn msg` process per action (Quickshell's
+  `Socket` cannot pass descriptors nor reconnect);
+* a lock screen on ext-session-lock (tested against a PAM file of its own in the suite), idle
+  handling on ext-idle-notify, screens off through `set-output-power`, a clipboard history on
+  data-control, notifications and toasts on layer surfaces, a polkit agent, and screenshots through
+  Skarn's own tool;
+* a control centre and an application launcher, which need nothing of Skarn beyond the IPC.
+
+Skarn's defaults never depend on it: the port's README carries its user's own bindings as a
+`config.toml` snippet merged over the defaults. The end-to-end suite tests the port as committed
+(`make e2e`), never the live directory.
+
 ## Exit
 
-`Action::Quit` (or SIGTERM/SIGINT/SIGHUP) sets `running = false`; the event loop exits. On the way
-out Skarn sends the portal SIGTERM without waiting (`stop_portal`) and puts back the session
-environment it found (`restore_session_env`, half a second at most). Surfaces and devices then
-drop (restoring the VT), and `main` returns 0. A crash restores nothing.
+The `exit` action (or SIGTERM/SIGINT/SIGHUP) sets `running = false`; the event loop exits. On the
+way out Skarn tells every IPC connection `shutdown` and removes the socket (`stop_ipc`), sends the
+portal SIGTERM without waiting (`stop_portal`) and puts back the session environment it found
+(`restore_session_env`, half a second at most). Surfaces and devices then drop (restoring the VT),
+and `main` returns 0. A crash restores nothing.
 
 ## Roadmap
 
-Blur, per-window transparency rules, a window switcher, keyboard-driven window placement,
-linear-light compositing (blending currently happens in the encoded space), multi-GPU.
+S2: a panel drawn by Skarn itself, fed by a supervised helper (the `skarn-ipc` client and
+`Replica` are ready for it). Window rules, pinned or sticky and always-on-top
+windows; wheel bindings and touchpad workspace swipes; EIS/libei and a RemoteDesktop portal; an
+HDR file beside the SDR screenshot; blur and animations; a window switcher; keyboard-driven window
+placement; linear-light compositing (blending currently happens in the encoded space); multi-GPU.

@@ -36,6 +36,8 @@ repeat_rate = 25
 # keyboard_variant = "nodeadkeys"
 # keyboard_model = "pc105"
 # keyboard_options = "caps:escape"
+# The xkb rules file; almost never set ("evdev" is what every session uses).
+# keyboard_rules = "evdev"
 
 # Run XWayland so X11 applications work. They are ordinary windows: same titlebar,
 # same key bindings, same rounded corners. X clients are told the output scale as a
@@ -284,6 +286,21 @@ vrr = "auto"
 #   { move-window-to-output = "left" }
 #                               move the focused window to the output on the left
 #                               ("right", "up", "down", or an output name), and follow it
+#   { toggle-special-workspace = "magic" }
+#                               show or hide the scratchpad special:magic over the
+#                               focused output (move windows there with
+#                               { move-window-to-workspace = "special:magic" })
+#   { focus-output = "right" }  make another output the focused one
+#   { focus-window-direction = "left" }
+#                               focus the nearest window that way
+#   "focus-window-previous"     focus the window focused before this one
+#   { set-output-power = "off" }
+#                               switch every output off ("on", "toggle"); a key or the
+#                               pointer turns them back on (see [idle])
+#   "inhibit-idle"              keep the session from going idle, or stop (a caffeine
+#                               toggle)
+#   { switch-keyboard-layout = "next" }
+#                               switch between the layouts of keyboard_layout
 #   "screenshot"                the screenshot editor; { screenshot = "focused-output" }
 #                               and "focused-window" capture at once (see [screenshot])
 #   "toggle-shortcuts-inhibit"  take the keyboard back from an application that inhibits
@@ -371,8 +388,9 @@ vrr = "auto"
 # The titlebar is dragged to move the window (double click maximizes), the edges to
 # resize it. Maximized windows keep the titlebar and lose the border; fullscreen
 # windows have neither. Applied live like everything else. Skarn's own dialogs (the
-# screen sharing picker, the shortcuts dialog), the sharing indicator and the portal's
-# file dialog take their colours and font from here too.
+# screen sharing picker, the shortcuts dialog, the screenshot editor, the colour and
+# window pickers), the sharing indicator and the portal's file dialog take their
+# colours and font from here too.
 # ---------------------------------------------------------------------------
 [decorations]
 
@@ -540,13 +558,15 @@ audit = true
 # ---------------------------------------------------------------------------
 # [screenshot]: Skarn's own screenshot tool. It is rendered from what Skarn
 # composites, so it never contains Skarn's own overlays (pickers, the sharing
-# indicator), and saved as an 8-bit PNG. Bind it in [binds]:
+# indicator), and saved as an 8-bit PNG. The default binds ([binds]) are:
 #   "Print" = "screenshot"                             select a region, annotate, copy and save
 #   "Shift+Print" = { screenshot = "focused-output" }  the focused output, at once
 #   "Alt+Print" = { screenshot = "focused-window" }    the focused window's content, at once
+# and more can be added:
 #   "Ctrl+Print" = { screenshot = "all-outputs" }      every output
 #   "Super+Print" = { screenshot = { target = "focused-output", edit = true } }
 #                                                      the editor, the focused output selected
+# Programs take screenshots with `skarn msg screenshot` (docs/SCREENSHOT.md).
 # The table form also overrides save, clipboard, notify, cursor and freeze below
 # for that bind: { screenshot = { target = "focused-output", clipboard = false } }.
 # In the editor, Enter (or the tick) saves and copies as save and clipboard say,
