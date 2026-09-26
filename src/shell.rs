@@ -62,6 +62,7 @@ use tracing::{debug, warn};
 
 use crate::{
     decor::{client_size_for_frame, with_decoration, FrameLayout},
+    hooks::WindowChange,
     state::{KeyboardFocusTarget, MinimizedWindow, Skarn},
     window::{self as win, wants_decorations},
 };
@@ -105,6 +106,9 @@ struct WindowState {
     awaiting_focus: bool,
     /// Location and size before maximize/fullscreen, restored afterwards.
     saved_geometry: Option<Rectangle<i32, Logical>>,
+    /// The size of the window's geometry at its last commit: a commit that changes it reports a
+    /// `GEOMETRY` change ([`finish_resize`]).
+    committed_size: Size<i32, Logical>,
 }
 
 type WindowStateCell = RefCell<WindowState>;
@@ -700,6 +704,7 @@ impl Skarn {
     pub fn map_window(&mut self, window: &Window, location: Point<i32, Logical>, activate: bool) {
         self.space.map_element(window.clone(), location, false);
         self.raise_transients(window);
+        self.on_window_changed(window, WindowChange::GEOMETRY);
         if activate {
             let target = self.modal_target(window);
             self.activate_only(&target);
@@ -728,10 +733,16 @@ impl Skarn {
 
     /// Marks `window` the active window (drawn with the active titlebar, `activated` for its
     /// client) and every other window of the space inactive, as `Space::raise_element` does when
-    /// it activates.
-    pub fn activate_only(&self, window: &Window) {
-        for element in self.space.elements() {
-            element.set_activated(element == window);
+    /// it activates. Every window whose activation this changed is reported (`STATE`).
+    pub fn activate_only(&mut self, window: &Window) {
+        let changed: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|element| element.set_activated(*element == window))
+            .cloned()
+            .collect();
+        for element in &changed {
+            self.on_window_changed(element, WindowChange::STATE);
         }
     }
 
@@ -858,6 +869,7 @@ impl Skarn {
             win::set_maximized(window, true, Some(geometry));
             self.map_window(window, geometry.loc, true);
             win::send_configure(window, false);
+            self.on_window_changed(window, WindowChange::STATE);
             self.schedule_repaint_all();
         }
     }
@@ -874,6 +886,7 @@ impl Skarn {
             self.map_window(window, rect.loc, true);
         }
         win::send_configure(window, false);
+        self.on_window_changed(window, WindowChange::STATE);
         self.schedule_repaint_all();
     }
 
@@ -900,6 +913,7 @@ impl Skarn {
         }
         win::send_configure(window, false);
         debug!(output = output.name(), "window went fullscreen");
+        self.on_window_changed(window, WindowChange::STATE);
         self.schedule_repaint_all();
     }
 
@@ -923,6 +937,7 @@ impl Skarn {
             }
         }
         win::send_configure(window, false);
+        self.on_window_changed(window, WindowChange::STATE);
         self.schedule_repaint_all();
     }
 
@@ -959,6 +974,7 @@ impl Skarn {
             location,
         });
         debug!("window minimized");
+        self.on_window_changed(window, WindowChange::STATE);
         if had_focus {
             self.refocus_topmost(SERIAL_COUNTER.next_serial());
         }
@@ -982,6 +998,7 @@ impl Skarn {
             self.remaximize(window);
         }
         self.configure_x11_from_space(window);
+        self.on_window_changed(window, WindowChange::STATE);
         self.focus_window(window, SERIAL_COUNTER.next_serial());
         debug!("window restored");
     }
@@ -1101,11 +1118,11 @@ impl Skarn {
         }
     }
 
-    /// Copies the window's title into its decoration state, and has the toplevel list follow.
+    /// Copies the window's title into its decoration state. A title that changed is also a
+    /// [`Skarn::on_window_changed`] (`TITLE`), which its callers report.
     pub fn refresh_window_title(&mut self, window: &Window) {
         let title = win::title(window);
         with_decoration(window, |deco| deco.title = title);
-        self.capture.toplevels_changed();
     }
 
     /// Re-places every window that is no longer on any output (after outputs changed).
@@ -1416,6 +1433,7 @@ impl XdgShellHandler for Skarn {
     fn title_changed(&mut self, surface: ToplevelSurface) {
         if let Some(window) = self.window_for_surface(surface.wl_surface()) {
             self.refresh_window_title(&window);
+            self.on_window_changed(&window, WindowChange::TITLE);
             self.schedule_repaint_for_surface(surface.wl_surface());
         }
     }
@@ -1455,13 +1473,14 @@ impl XdgShellHandler for Skarn {
         });
         win::set_transient(&window, transient);
         self.restack_under_parent(&window);
+        self.on_window_changed(&window, WindowChange::PARENT);
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
         if let Some(window) = self.window_for_surface(surface.wl_surface()) {
             with_decoration(&window, |deco| deco.icon_dirty = true);
             self.refresh_window_icon(&window);
-            self.capture.toplevels_changed();
+            self.on_window_changed(&window, WindowChange::APP_ID);
             self.schedule_repaint_for_surface(surface.wl_surface());
         }
     }
@@ -1595,6 +1614,7 @@ pub fn handle_commit(state: &mut Skarn, surface: &WlSurface) {
         if place {
             state.refresh_window_title(&window);
             state.place_new_window(&window);
+            state.on_window_opened(&window);
         }
         if focus {
             state.focus_window(&window, SERIAL_COUNTER.next_serial());
@@ -1614,12 +1634,16 @@ pub fn handle_commit(state: &mut Skarn, surface: &WlSurface) {
     }
 }
 
-/// Moves a window whose top or left edge is being resized so the opposite edge stays put.
+/// Reports a commit that resized a window (`GEOMETRY`), and moves a window whose top or left
+/// edge is being resized so the opposite edge stays put.
 fn finish_resize(state: &mut Skarn, window: &Window, surface: &WlSurface) {
     let Some(mut location) = state.space.element_location(window) else {
         return;
     };
     let geometry = window.geometry();
+    if with_window_state(window, |ws| std::mem::replace(&mut ws.committed_size, geometry.size) != geometry.size) {
+        state.on_window_changed(window, WindowChange::GEOMETRY);
+    }
     let new_location: Option<Point<Option<i32>, Logical>> = ResizeSurfaceState::with(surface, |resize| {
         resize.commit().and_then(|(edges, initial_rect)| {
             edges.intersects(ResizeEdge::TOP_LEFT).then(|| {

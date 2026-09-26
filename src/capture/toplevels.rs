@@ -88,6 +88,12 @@ pub struct ToplevelInfo<'a, W = Window> {
     pub title: &'a str,
     /// The application id the list shows (the class for an X11 window).
     pub app_id: &'a str,
+    /// Its place in the order windows were listed: 1 for the first window listed in the session,
+    /// larger for every window listed after it, never reused (a window listed again after a null
+    /// buffer gets a new one, as it gets a new identifier). The IPC's `created_seq`; the window
+    /// protocols announce their handles in this order, so that a client can pair a window of one
+    /// list with the same window of another.
+    pub listing_serial: u64,
 }
 
 /// What decides whether a window is listed.
@@ -155,6 +161,7 @@ fn has_buffer(surface: &WlSurface) -> bool {
 #[derive(Debug)]
 struct Tracked<W> {
     identifier: ToplevelId,
+    listing_serial: u64,
     window: W,
     handle: ForeignToplevelHandle,
     title: String,
@@ -192,6 +199,7 @@ impl<W> Tracked<W> {
             window: &self.window,
             title: &self.title,
             app_id: &self.app_id,
+            listing_serial: self.listing_serial,
         }
     }
 }
@@ -204,6 +212,8 @@ pub struct ToplevelTracker<W = Window, D = Skarn> {
     toplevels: Vec<Tracked<W>>,
     /// Something may have changed since the last [`ToplevelTracker::sync`].
     dirty: bool,
+    /// The [`ToplevelInfo::listing_serial`] of the last window listed; 0 before the first.
+    last_serial: u64,
     _state: PhantomData<fn() -> D>,
 }
 
@@ -213,6 +223,7 @@ impl<W: fmt::Debug, D> fmt::Debug for ToplevelTracker<W, D> {
             .field("list", &self.list)
             .field("toplevels", &self.toplevels)
             .field("dirty", &self.dirty)
+            .field("last_serial", &self.last_serial)
             .finish()
     }
 }
@@ -227,6 +238,7 @@ impl<W: ToplevelWindow, D: ForeignToplevelListHandler> ToplevelTracker<W, D> {
             }),
             toplevels: Vec::new(),
             dirty: false,
+            last_serial: 0,
             _state: PhantomData,
         }
     }
@@ -283,9 +295,12 @@ impl<W: ToplevelWindow, D: ForeignToplevelListHandler> ToplevelTracker<W, D> {
                 None => {
                     let handle = self.list.new_toplevel::<D>(title.as_str(), app_id.as_str());
                     let identifier: ToplevelId = handle.identifier().into();
-                    debug!(identifier = &*identifier, title, app_id, "toplevel listed");
+                    self.last_serial += 1;
+                    let listing_serial = self.last_serial;
+                    debug!(identifier = &*identifier, listing_serial, title, app_id, "toplevel listed");
                     self.toplevels.push(Tracked {
                         identifier,
+                        listing_serial,
                         window: window.clone(),
                         handle,
                         title,
@@ -521,6 +536,39 @@ mod tests {
         // Raising `a` above `b` reorders the space, not the list; `c` is new and goes last.
         tracker.sync([&a, &c, &b, &c]);
         assert_eq!(titles(&tracker), ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn listing_serials_increase_in_listing_order_and_are_never_reused() {
+        let display = Display::<Skarn>::new().unwrap();
+        let mut tracker = tracker(&display);
+        let serials = |tracker: &ToplevelTracker<Model>| -> Vec<u64> {
+            tracker.iter().map(|info| info.listing_serial).collect()
+        };
+        let (a, b, c) = (Model::wayland("a", "a"), Model::wayland("b", "b"), Model::wayland("c", "c"));
+        tracker.sync([&b, &a]);
+        assert_eq!(serials(&tracker), [1, 2], "the first window listed is 1");
+        // Restacking changes nothing; a new window comes after every earlier one.
+        tracker.sync([&a, &c, &b]);
+        assert_eq!(titles(&tracker), ["b", "a", "c"]);
+        assert_eq!(serials(&tracker), [1, 2, 3]);
+
+        // A window that goes and comes back is listed anew, after everything listed before;
+        // the serials of windows that are gone are not handed out again.
+        a.set(|state| state.listing = Listing::Wayland { buffer: false });
+        tracker.sync([&a, &b, &c]);
+        a.set(|state| state.listing = Listing::Wayland { buffer: true });
+        tracker.sync([&a, &b, &c]);
+        assert_eq!(titles(&tracker), ["b", "c", "a"]);
+        assert_eq!(serials(&tracker), [1, 3, 4]);
+        tracker.sync([&c]);
+        let d = Model::wayland("d", "d");
+        tracker.sync([&c, &d]);
+        assert_eq!(serials(&tracker), [3, 5]);
+
+        // Strictly increasing in the list's order, whatever happened.
+        let serials = serials(&tracker);
+        assert!(serials.windows(2).all(|pair| pair[0] < pair[1]), "{serials:?}");
     }
 
     #[test]

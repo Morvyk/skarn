@@ -52,7 +52,7 @@ use smithay::{
 };
 use tracing::{debug, error, info, warn};
 
-use crate::{config::cursor_env, state::Skarn, window};
+use crate::{config::cursor_env, hooks::WindowChange, state::Skarn, window};
 
 /// How often XWayland is restarted after it exits before Skarn gives up on X11.
 const MAX_XWAYLAND_RESTARTS: u32 = 8;
@@ -432,6 +432,7 @@ impl XwmHandler for Skarn {
         self.focus_window(&window, SERIAL_COUNTER.next_serial());
         // Managed and mapped: the toplevel list shows it from now on.
         self.capture.toplevels_changed();
+        self.on_window_opened(&window);
         debug!(
             title = window::title(&window),
             class = window::app_id(&window),
@@ -548,11 +549,14 @@ impl XwmHandler for Skarn {
             return;
         };
         match property {
-            WmWindowProperty::Title => self.refresh_window_title(&window),
+            WmWindowProperty::Title => {
+                self.refresh_window_title(&window);
+                self.on_window_changed(&window, WindowChange::TITLE);
+            }
             WmWindowProperty::Class => {
                 crate::decor::with_decoration(&window, |deco| deco.icon_dirty = true);
                 self.refresh_window_icon(&window);
-                self.capture.toplevels_changed();
+                self.on_window_changed(&window, WindowChange::APP_ID);
             }
             _ => return,
         }

@@ -35,7 +35,11 @@
 //!
 //! The ordering functions are generic over what they order, so they are tested without windows.
 
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use smithay::{
     desktop::{Window, WindowSurface},
@@ -408,6 +412,131 @@ pub fn decoration_reply(requested: Option<DecorationMode>) -> (DecorationMode, D
 }
 
 /*
+ * Window facts
+ */
+
+/// What the compositor knows about a window that its client never said: whether it wants
+/// attention, when it last became the active window, whether it keeps the session awake. Kept in
+/// the window's user data, so it lives exactly as long as the window, and read by the IPC's
+/// window objects (`urgent`, `focus_seq`, `last_focused_ms`, `idle_inhibiting`).
+#[derive(Debug, Default)]
+pub struct WindowFacts {
+    urgent: Cell<bool>,
+    focus_stamp: Cell<u64>,
+    last_focused: Cell<Option<Duration>>,
+    inhibits_idle: Cell<bool>,
+}
+
+impl WindowFacts {
+    /// Sets the urgency; `true` when that changed it.
+    pub fn set_urgent(&self, urgent: bool) -> bool {
+        self.urgent.replace(urgent) != urgent
+    }
+
+    /// Whether the window wants attention.
+    pub fn is_urgent(&self) -> bool {
+        self.urgent.get()
+    }
+
+    /// Records that the window became the active window at `now` (clock time), under a fresh
+    /// stamp of [`next_focus_stamp`], which it returns.
+    pub fn stamp_focus(&self, now: Duration) -> u64 {
+        let stamp = next_focus_stamp();
+        self.focus_stamp.set(stamp);
+        self.last_focused.set(Some(now));
+        stamp
+    }
+
+    /// The stamp of the last time the window became the active window; 0 = never.
+    pub fn focus_stamp(&self) -> u64 {
+        self.focus_stamp.get()
+    }
+
+    /// When the window last became the active window (clock time); `None` = never.
+    pub fn last_focused(&self) -> Option<Duration> {
+        self.last_focused.get()
+    }
+
+    /// Sets whether a visible idle inhibitor of the window's surfaces holds the session awake;
+    /// `true` when that changed it.
+    pub fn set_inhibits_idle(&self, inhibits: bool) -> bool {
+        self.inhibits_idle.replace(inhibits) != inhibits
+    }
+
+    /// Whether the window holds the session awake.
+    pub fn inhibits_idle(&self) -> bool {
+        self.inhibits_idle.get()
+    }
+}
+
+/// The focus counter: one sequence for every window and the whole session, so stamps order the
+/// windows by how recently each was active (larger = more recent), and a stamp is never handed
+/// out twice. Atomic only because a static must be `Sync`: every caller is on the main thread
+/// (tests excepted, which run in parallel and still get distinct, increasing stamps).
+static FOCUS_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// The next focus stamp: larger than every stamp handed out before it, and never 0.
+pub fn next_focus_stamp() -> u64 {
+    FOCUS_COUNTER.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+fn with_facts<T>(window: &Window, f: impl FnOnce(&WindowFacts) -> T) -> T {
+    window.user_data().insert_if_missing(WindowFacts::default);
+    f(window
+        .user_data()
+        .get::<WindowFacts>()
+        .expect("the window facts were inserted above"))
+}
+
+/// Marks `window` as wanting attention, or not; `true` when that changed it. The caller reports
+/// a change with `on_window_changed(window, WindowChange::URGENT)`, which the workspace's urgency
+/// and the IPC follow. Sources: xdg-activation without a valid token, X11 `WM_HINTS` (WM.12), the
+/// IPC's `set-window-urgent`; the window becoming active clears it.
+#[allow(dead_code)] // Called by WM.12 and the IPC (IPC.6).
+pub fn set_urgent(window: &Window, urgent: bool) -> bool {
+    with_facts(window, |facts| facts.set_urgent(urgent))
+}
+
+/// Whether `window` wants attention.
+#[allow(dead_code)] // Read by the IPC (IPC.4) and the workspaces' urgency (WM.6, WM.12).
+pub fn is_urgent(window: &Window) -> bool {
+    with_facts(window, WindowFacts::is_urgent)
+}
+
+/// Records that `window` became the active window at `now` (clock time): it gets a fresh
+/// [`focus_stamp`]. Called when the keyboard focus moves to it.
+pub fn stamp_focus(window: &Window, now: Duration) -> u64 {
+    with_facts(window, |facts| facts.stamp_focus(now))
+}
+
+/// The focus stamp of `window`: 0 if it never was the active window, else larger the more
+/// recently it became so (the IPC's `focus_seq`, most-recently-used ordering).
+#[allow(dead_code)] // Read by the IPC (IPC.4).
+pub fn focus_stamp(window: &Window) -> u64 {
+    with_facts(window, WindowFacts::focus_stamp)
+}
+
+/// When `window` last became the active window, on the compositor's monotonic clock; `None` if
+/// it never was (the IPC's `last_focused_ms`).
+#[allow(dead_code)] // Read by the IPC (IPC.4).
+pub fn last_focused(window: &Window) -> Option<Duration> {
+    with_facts(window, WindowFacts::last_focused)
+}
+
+/// Sets whether `window` holds the session awake (a visible idle inhibitor on one of its
+/// surfaces); `true` when that changed it. Maintained by the idle code (WM.15).
+#[allow(dead_code)] // Called by WM.15.
+pub fn set_inhibits_idle(window: &Window, inhibits: bool) -> bool {
+    with_facts(window, |facts| facts.set_inhibits_idle(inhibits))
+}
+
+/// Whether `window` holds the session awake (the IPC's `idle_inhibiting`); `false` until WM.15.
+#[allow(dead_code)] // Read by the IPC (IPC.4).
+pub fn inhibits_idle(window: &Window) -> bool {
+    with_facts(window, WindowFacts::inhibits_idle)
+}
+
+/*
  * Transient windows
  */
 
@@ -773,6 +902,47 @@ mod tests {
             modal_dialog(&stack, &"browser", |window| modal.modal_parent(window)),
             None
         );
+    }
+
+    #[test]
+    fn urgency_reports_only_real_changes() {
+        let facts = WindowFacts::default();
+        assert!(!facts.is_urgent());
+        assert!(!facts.set_urgent(false), "not urgent already");
+        assert!(facts.set_urgent(true));
+        assert!(facts.is_urgent());
+        assert!(!facts.set_urgent(true), "urgent already");
+        assert!(facts.set_urgent(false));
+        assert!(!facts.is_urgent());
+    }
+
+    #[test]
+    fn idle_inhibition_reports_only_real_changes() {
+        let facts = WindowFacts::default();
+        assert!(!facts.inhibits_idle());
+        assert!(!facts.set_inhibits_idle(false));
+        assert!(facts.set_inhibits_idle(true));
+        assert!(!facts.set_inhibits_idle(true));
+        assert!(facts.inhibits_idle());
+    }
+
+    #[test]
+    fn focus_stamps_increase_strictly() {
+        let (a, b) = (WindowFacts::default(), WindowFacts::default());
+        assert_eq!((a.focus_stamp(), a.last_focused()), (0, None), "never active");
+        let first = a.stamp_focus(Duration::from_millis(5));
+        let second = b.stamp_focus(Duration::from_millis(7));
+        let third = a.stamp_focus(Duration::from_millis(9));
+        assert!(0 < first && first < second && second < third, "{first} {second} {third}");
+        assert_eq!((a.focus_stamp(), a.last_focused()), (third, Some(Duration::from_millis(9))));
+        assert_eq!((b.focus_stamp(), b.last_focused()), (second, Some(Duration::from_millis(7))));
+        // Every stamp handed out is larger than the one before, whoever asks.
+        let mut last = third;
+        for _ in 0..1000 {
+            let next = next_focus_stamp();
+            assert!(next > last);
+            last = next;
+        }
     }
 
     #[test]
