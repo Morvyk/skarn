@@ -1123,6 +1123,8 @@ pub struct BindValue {
   (`src/config/mod.rs:380`) gains `locked`, `inhibited` and `repeat`, and `compile_binds`
   (`:696`) fills them.
 * **The IPC never accepts the flags**: they are properties of binds, not of actions.
+* **`"none"`** as a bind value is `BindValue::Unbind`: it removes Skarn's default bind of that
+  chord (00 A33, §4.7).
 * The default `exit` bind that `compile_binds` appends is not `when-locked`.
   `toggle-shortcuts-inhibit` always behaves as `when-inhibited = true`.
 * `when-locked` is applied by WM.13 (§9.5), `when-inhibited` and `repeat` by WM.16 (§14.1).
@@ -1141,6 +1143,8 @@ pub struct BindValue {
 | `[idle] wake_on_pointer` | bool, `true` | pointer motion, buttons or scrolling do too |
 | `[input] shortcuts_inhibit` | bool, `true` | honour `zwp_keyboard_shortcuts_inhibitor_v1` (§14) |
 | `[capture] indicator_previews` | bool, `false` | toplevel-export sessions count for the sharing indicator (W25) |
+| `[general] default_binds` | bool, `true` | start `[binds]` from Skarn's default set (§4.7; 00 A33, WM.18) |
+| `[input] focus_follows_mouse` | bool, `false` | the keyboard focus follows the pointer onto windows, without raising (§4.8; 00 A34, WM.19) |
 
 All of them go in `config.example.toml`, and `--check-config` (`src/main.rs:272-340`) prints one
 line per new table:
@@ -1153,7 +1157,12 @@ line per new table:
 
 Every bind line prints its flags.
 
-### 4.6 Example: the user's Hyprland bindings in Skarn
+### 4.6 Example: the user's own bindings in Skarn
+
+> **Contract (U11, A33).** This is **the user's config**, written over Skarn's defaults (§4.7),
+> not a default: `[binds]` is merged over the defaults chord by chord, so the user lists only
+> what they add or change. Skarn's defaults switch workspaces with `Super+1…9` too; `Super+0`,
+> the special workspace and the media keys are the user's additions.
 
 ```toml
 [workspaces.rules]
@@ -1172,9 +1181,41 @@ Every bind line prints its flags.
 "XF86AudioRaiseVolume" = { spawn = "wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+", repeat = true, when-locked = true }
 ```
 
-* `Super+wheel` binds do not exist (Skarn has no pointer binds, `[port]` §7). The bar's wheel
-  (ext-workspace `activate`) covers it.
+* `Super` + wheel binds are an agreed follow-up (00 U10); the bar's wheel (ext-workspace
+  `activate`) covers workspace scrolling meanwhile. `Super` + left and right drag are Skarn's
+  default pointer binds (§4.8).
 * Key repeat for binds is the `repeat` flag (Contract A2), applied by WM.16.
+
+### 4.7 Skarn's default binds (00 A33, S1.WM.18)
+
+The built-in set is 00 A33's table: a universal set for a floating compositor that needs nothing
+but Skarn and a terminal (`$TERMINAL`, else kitty). `default_binds()` (`src/config/mod.rs:681`)
+returns it and `config.example.toml`'s `[binds]` lists it. `compile_binds` (`:696`) starts from it
+unless `[general] default_binds = false`, then applies `[binds]` chord by chord by canonical chord
+(an entry replaces, `"none"` removes), then routes pointer chords to §4.8, and finally puts
+`Super+Shift+E = "exit"` back when nothing is bound to `exit` (logging an error, as today). None of
+the defaults is `when-locked` or `repeat`. Tiling binds (split, pseudo-tile, float toggles) and
+the user's Hyprland-specific binds (launcher, clipboard, lock, wallpaper, special workspace,
+`Super+0`) are not defaults.
+
+### 4.8 Pointer binds and focus follows mouse (00 A34, S1.WM.19)
+
+* **Code:** `src/pointer_binds.rs` (new), with its tests; one call line each in TEST.2's
+  `pointer_button` and the motion functions (`src/input.rs`), and two small wrappers beside
+  `begin_move`/`begin_resize` (`src/shell.rs:1022`, `:1081`) that start the grabs for a bind:
+  the press was not sent to the client, so the grab's release is not either (as for a titlebar
+  drag, `end_grab(…, notify_client = false)`, `src/shell.rs:234-245`).
+* **Chords:** modifiers plus `MouseLeft`, `MouseRight`, `MouseMiddle`, `MouseBack` or
+  `MouseForward`; at least one modifier; the action `move-window-interactive` or
+  `resize-window-interactive` only (00 A1). Defaults: `Super+MouseLeft`, `Super+MouseRight`.
+* **When a pointer bind fires, and what it does:** 00 A34. The window is found as the
+  focus-on-click finds it (`pointer_target`, a surface's window or a `Decoration` hit,
+  `src/input.rs:643-681`); the resize edges come from the quarter of the window's frame the
+  pointer is in.
+* **Focus follows mouse:** 00 A34. It uses `activate_window_no_raise` (WM.4) and runs after the
+  pointer focus is updated for the motion, so the client under the pointer has both. It is
+  independent of `[workspaces] focus_follows_pointer` (W10), which only moves the focused
+  output.
 
 ---
 
@@ -1803,6 +1844,11 @@ No code change is needed:
 
 **Skarn:**
 
+> **Contract (A31).** `src/lock.rs` exists from WM.2 with `LockView`, `lock_view` (answering
+> `None`) and `Skarn::is_locked` (answering `false`); WM.13 replaces the bodies and adds
+> everything else below. The same holds for `src/power.rs` (`OutputPower`, `PowerCause`,
+> `output_power` answering `On`), which WM.14 fills (§11).
+
 * `src/lock.rs`: `LockState`, the state machine, `LockView`, and the `SessionLockHandler` impl;
 * `delegate_session_lock!(Skarn)`;
 * `src/lock/tests.rs`: the harness.
@@ -2069,7 +2115,11 @@ A dialog whose owner went away while locked is dropped as today (`remove_owner`,
 > `process_input_event`. IPC inhibitors are held with the IPC action `inhibit-idle` (one per
 > connection, `IdleInhibitOwner(conn)`, released by the `on_ipc_connection_closed` hook; binds
 > share `IdleInhibitOwner(0)`); WM.15 adds its arm. WM.15 also keeps `window::set_inhibits_idle`
-> current for the IPC's `Window.idle_inhibiting`.
+> current for the IPC's `Window.idle_inhibiting`, and its body of `on_user_activity` records the
+> clock time of the activity for `Skarn::last_activity_ms()` (the IPC's
+> `SessionState.last_activity_ms`, 00 A36). `src/idle.rs` with `IdleInhibitOwner`,
+> `IdleInhibitorInfo`, `idle_inhibited`, `idle_inhibitors` and `last_activity_ms` exists from WM.2
+> as placeholders (00 A31); WM.15 replaces their bodies and adds the rest.
 
 * **Code:** `src/idle.rs`, with `IdleState` in a Skarn field `idle`.
 
@@ -2184,7 +2234,19 @@ impl Skarn {
   (`throttle = 1 s`, `src/state.rs:803`).
 * `request_color_state` for it records the target and sets `held_color`: a connector-property commit
   on a disabled CRTC is not attempted (`src/backend/hdr.rs`).
-* Session activation after a VT switch (`reset_scheduling`, `:435-441`) leaves it off.
+* Session activation after a VT switch (`reset_scheduling`, `:435-441`) leaves it off. That takes
+  work: on `ActivateSession` Skarn calls `drm_output_manager.activate(false)`
+  (`src/backend/mod.rs:383-406`), which re-reads each CRTC's state from the kernel
+  (`smithay:src/backend/drm/output.rs:509-520`), i.e. the state the other VT left, normally lit;
+  and the output manager's bandwidth fallbacks in `initialize_output`, `use_mode` and
+  `try_to_restore_modifiers` (`smithay:…/drm/output.rs:725-800, 917-938`, reached on hotplug, a
+  mode change or `configure-output`) submit and commit a frame on **every** compositor of the
+  device, a cleared one included, which re-enables its CRTC. So right after `activate()` in
+  `ActivateSession` (one call line in `src/backend/mod.rs`) and after every call into the output
+  manager that can fall back (in `src/backend/device.rs`), `reclear_powered_off(node)` runs
+  `with_compositor(|c| c.clear())` again for every surface whose `PowerState.mode` is `Off`, and
+  `reapply_output_color` skips them (their `held_color` stays set for the way back on). TTY T25b
+  (00 §3.2) checks the VT case.
 
 **On:**
 
@@ -2644,14 +2706,19 @@ The IPC area adds its own line to each hook body (§21).
 
 > **Contract (00 §2).** The contract's package table (00 §2.1), lanes, hot files and waves are
 > binding; this section keeps the detail. Its changes: WM.2 gains `listing_serial`,
-> `last_focused`, `inhibits_idle` and all the hooks (A11, A12); WM.3 keeps only the model, the
+> `last_focused`, `inhibits_idle`, all the hooks (A11, A12) and the lock, power and idle
+> placeholders (A31); WM.3 keeps only the model, the
 > references' resolution, `[workspaces]` and the read accessors (A3, A14, A23), the `Action`
 > variants and `BindValue` being IPC.1's and IPC.2's; WM.4 adds the `run_action` arms (A22);
 > WM.9 adds `[capture] indicator_previews`; WM.10 leaves `docs/ARCHITECTURE.md` to DOC.1; WM.13
-> adds `[lock]` and `when-locked`; WM.14 adds `[idle]`, both sinks' power and the
-> `set-output-power` arm and depends on TEST.1–TEST.3; WM.15 adds `inhibit-idle`; WM.16 adds
-> `[input] shortcuts_inhibit`, `when-inhibited` and `repeat`; WM.17 writes `docs/WORKSPACES.md`.
-> Headless end-to-end acceptance of a package merged before the harness (TEST.6) is TEST.8's.
+> adds `[lock]` and `when-locked` and owns PR-4; WM.14 adds `[idle]`, both sinks' power with
+> `HeadlessSink::powered`, the VT-return and fallback re-clear (§11.1) and the `set-output-power`
+> arm, and depends on WM.2 and TEST.1–TEST.4; WM.15 adds `inhibit-idle` and `last_activity_ms`;
+> WM.16 adds `[input] shortcuts_inhibit`, `when-inhibited` and `repeat`; WM.17 writes
+> `docs/WORKSPACES.md`; new WM.18 (Skarn's default binds, 00 A33) and WM.19 (pointer binds and
+> focus follows mouse, 00 A34). A package owns an end-to-end scenario only if it depends on the
+> harness (TEST.6) and on everything the scenario needs; the others are TEST.8's or a later
+> package's (00 A32).
 
 ### 17.1 Rules
 

@@ -282,11 +282,15 @@ impl Skarn {
     pub fn screenshot(&mut self, request: ScreenshotRequest, reply: Option<ScreenshotReply>)
         -> Result<ScreenshotId, ScreenshotError>;
 
-    /// A bind action (`requester` = `Requester::Bind`), or the IPC `action` request carrying a
-    /// screenshot action (`requester` = the peer). The IPC area must use this, and never
-    /// `run_action`, for screenshot actions, so that the peer's policy applies (§15). Errors
-    /// are logged, and for binds shown as a notification when `[screenshot] notify` is on.
-    pub fn screenshot_action(&mut self, spec: &skarn_ipc::action::ScreenshotAction, requester: Requester); // S1 contract A17
+    /// The `screenshot` action. `run_action`'s `screenshot` arm (SHOT.4, S1 contract A17, A22)
+    /// calls it for a bind (`Requester::Bind`, `reply` None) and for the IPC `action` method
+    /// (`Requester::Ipc` built from the admitted peer, so the peer's policy applies, §15; `reply`
+    /// completes the IPC job with `ActionReply { screenshot: Some(done.info()) }`). Deliveries come
+    /// from `[screenshot]` overridden by the action's booleans (§3.4 first row). Errors at accept
+    /// are returned (and, for binds, logged and notified when `[screenshot] notify` is on); later
+    /// ones go to `reply` as for `screenshot`.
+    pub fn screenshot_action(&mut self, spec: &skarn_ipc::action::ScreenshotAction, requester: Requester,
+                             reply: Option<ScreenshotReply>) -> Result<ScreenshotId, ScreenshotError>;
 
     /// Cancels `id` in any stage: the UI closes (no answer to anyone else), GPU work finishes
     /// but is discarded, and the worker drops the job at its next stage boundary, removing its
@@ -370,6 +374,12 @@ pub struct ScreenshotRequest {
     /// `None`: as a bind would, from `[screenshot] save/clipboard/notify`.
     pub deliveries: Option<Deliveries>,
     pub requester: Requester,
+    /// Window targets only (the IPC's `decorations`, S1 contract A36): the frame, Skarn's titlebar
+    /// and border included, instead of the client area; `invalid-params` with any other target.
+    pub frame: bool,
+    /// The IPC's `hide_caller` (A36): surfaces of Wayland clients whose credentials pid is this are
+    /// left out of output, region and all-outputs stills (XWayland clients are not matched).
+    pub hide_pid: Option<i32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -399,6 +409,12 @@ pub enum ClipboardContent { Image, Text }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScreenshotDone {
     pub id: ScreenshotId,
+    /// Who asked (S1 contract A17: the event names the IPC peer).
+    pub requester: Requester,
+    /// What was captured, resolved (a focused-window target names the window).
+    pub target: TakenTarget,
+    /// When it finished, on the IPC's clock (02's `time_ms`).
+    pub time_ms: u64,
     /// `Done` for non-interactive requests; what the user chose otherwise.
     pub action: FinishAction,
     /// The PNG's pixel size, and the pixels per logical pixel it was taken at.
@@ -419,27 +435,43 @@ pub struct ScreenshotDone {
     pub pixels: Option<Vec<u8>>,
 }
 
+/// S1 contract A17, A21: the one error enum is the IPC's (`skarn_ipc::ErrorCode`, kebab-case on the
+/// wire); the codes of §3.5 are its variants, and a bad request is `InvalidParams` (03 no longer has
+/// an `ErrorCode` or an `InvalidRequest` of its own).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScreenshotError { pub code: ErrorCode, pub message: String }
+pub struct ScreenshotError { pub code: skarn_ipc::ErrorCode, pub message: String }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ErrorCode {                         // IPC spelling in §3.5
-    CaptureDenied, Busy, RateLimited, Locked, SessionInactive, NoOutputs, NoSuchOutput,
-    NoSuchWindow, InvalidRegion, InvalidRequest, Cancelled, OutputsChanged, RenderFailed,
-    EncodeFailed, WriteFailed, FileExists, FdWriteFailed, OcrUnavailable, OcrFailed, Timeout,
-}
+#[derive(Clone, Debug, PartialEq)]
+pub enum TakenTarget { Region(Rectangle<i32, Logical>), Output(String), Window(String), AllOutputs }
 
-/// What `Skarn::on_screenshot_taken` gets (hooks.rs, SH-29). No fds, no pixels.
+/// What `Skarn::on_screenshot_taken` gets (hooks.rs, SH-29): `ScreenshotDone` without `text` and
+/// `pixels` (`ScreenshotDone::taken()`), so the `screenshot-taken` event has every field of
+/// `ScreenshotInfo` (S1 contract A17). No fds, no pixels, no OCR text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScreenshotTaken {
     pub id: ScreenshotId,
-    pub requester: RequesterKind,           // Bind | Ipc { pid: Option<i32> }
+    pub requester: Requester,               // Bind | Ipc(IpcPeer)
     pub action: FinishAction,
-    pub target: TakenTarget,                // Region | Output(String) | Window(String) | AllOutputs
+    pub target: TakenTarget,
     pub width: u32,
     pub height: u32,
+    pub scale: f64,
+    pub region: Rectangle<f64, Logical>,
     pub path: Option<PathBuf>,
+    pub bytes: u64,
     pub clipboard: Option<ClipboardContent>,
+    pub hdr_content: bool,
+    pub time_ms: u64,
+}
+
+impl ScreenshotDone {
+    pub fn taken(&self) -> ScreenshotTaken;
+    /// The wire object (02 §15.2 as merged by A17), `text` included.
+    pub fn info(&self) -> skarn_ipc::model::ScreenshotInfo;
+}
+impl ScreenshotTaken {
+    /// The wire object with `text: None`, for the event.
+    pub fn info(&self) -> skarn_ipc::model::ScreenshotInfo;
 }
 ```
 
@@ -544,6 +576,8 @@ Request, the IPC method `screenshot` (every field but `target` optional):
  "save":"none" | "config" | {"file":"/abs/file.png","overwrite":false},
  "clipboard":false,
  "notify":false,
+ "decorations":false,
+ "hide_caller":false,
  "fd":false}}
 ```
 
@@ -556,6 +590,10 @@ Request, the IPC method `screenshot` (every field but `target` optional):
 * `fd: true`: the fd sent with this line (`SCM_RIGHTS`) receives the PNG. Without a received fd the request is
   `invalid-params`.
 * A non-interactive request with nothing to deliver is `invalid-params` (§3.5, S1 contract A21).
+* `decorations: true` (window targets only, else `invalid-params`) sets `ScreenshotRequest::frame`; `hide_caller: true`
+  sets `hide_pid` to the peer's pid (S1 contract A36).
+* The `action` method's reply to a `screenshot` action is the same `{"screenshot": …}` object, sent when the screenshot
+  is delivered (the arm answers `Pending`, S1 contract A17); a bind gets no reply.
 
 Reply, after delivery:
 
@@ -932,8 +970,9 @@ Properties (each pinned by a unit test, §16.1):
 * **C¹ at the knee.** y(k) = k and dy/dx = h'(0) = 1 with h(s) = s(1 + s/S²)/(1 + s).
 * **Strictly increasing** on [k, w]: h' has the numerator 1 + 2s/S² + s²/S² > 0.
 * **The peak lands on white:** h(S) = 1, so y(w) = 1 exactly; anything above the stated peak clips at 1.0.
-* **Paper white** (x = 1, s = 1): y = (1 + k)/2 + (1 − k)/(2S²), which is 0.950 for k = 0.9 and any peak from
-  about 300 to 10 000 cd/m² (S from 5.8 to 484), 249 of 255 after the capture's gamma 2.2.
+* **Paper white** (x = 1, s = 1): y = (1 + k)/2 + (1 − k)/(2S²), which is 0.950 (within 5e-4) for k = 0.9 and any
+  peak from 400 to 10 000 cd/m² (S from 10.7 to 484; 0.95044 at 400, 0.95003 at 1015), 249 of 255 after the
+  capture's gamma 2.2. Lower peaks lift it: 0.9515 at 300 cd/m² (S = 5.78), still 249.
 * With w ≤ 1.01 there is no roll-off (`tone = None`, the plain clip).
 
 ### 6.2 Where it lives
@@ -2135,7 +2174,7 @@ Nothing here starts Skarn on KMS, opens libseat or connects to the user's sessio
 
 | Module | What is tested |
 |--------|----------------|
-| `color::math` | `Rolloff` (S1 contract A18):<br>• the identity up to the knee, exactly (bit for bit on the CPU path);<br>• `map(L_w) = L_ref` within 1e-4, and `map(> L_w) = L_ref`;<br>• strictly increasing over 10 000 samples from the knee to L_w;<br>• value and slope continuous at the knee (finite differences, 1e-3);<br>• paper white (L_ref) maps to 0.950 ± 1e-3 for knee 0.9 and peaks 300, 1015, 4000 and 10 000 cd/m²;<br>• `map_rgb` keeps channel ratios within 1e-5;<br>• `Rolloff::new` is `None` at ≤ 1.01 × L_ref, for NaN or 0, and for a knee outside (0, 1);<br>• the §6.5 tables within 1e-3.<br>`source_peak` for PQ with and without `max_cll` and mastering, HLG, extended sRGB with a range, and invalid metadata.<br>`conversion()` with `Clip` equals a pinned snapshot for 12 sources × 3 states (D30 unchanged); with `Rolloff`, `tone` is set only for HDR-tagged sources on SDR targets and never on PQ targets, and **for every SDR source the conversion equals the `Clip` one** (white stays white); `convert_pixel` gives identical results for SDR sources in both modes. |
+| `color::math` | `Rolloff` (S1 contract A18):<br>• the identity up to the knee, exactly (bit for bit on the CPU path);<br>• `map(L_w) = L_ref` within 1e-4, and `map(> L_w) = L_ref`;<br>• strictly increasing over 10 000 samples from the knee to L_w;<br>• value and slope continuous at the knee (finite differences, 1e-3);<br>• paper white (L_ref) maps to 0.950·L_ref ± 1e-3 for knee 0.9 and peaks 400, 1015, 4000 and 10 000 cd/m², and to the closed form (1 + k)/2 + (1 − k)/(2S²) within 1e-5 for every peak from 210 to 10 000 cd/m² (300 gives 0.9515);<br>• `map_rgb` keeps channel ratios within 1e-5;<br>• `Rolloff::new` is `None` at ≤ 1.01 × L_ref, for NaN or 0, and for a knee outside (0, 1);<br>• the §6.5 tables within 1e-3.<br>`source_peak` for PQ with and without `max_cll` and mastering, HLG, extended sRGB with a range, and invalid metadata.<br>`conversion()` with `Clip` equals a pinned snapshot for 12 sources × 3 states (D30 unchanged); with `Rolloff`, `tone` is set only for HDR-tagged sources on SDR targets and never on PQ targets, and **for every SDR source the conversion equals the `Clip` one** (white stays white); `convert_pixel` gives identical results for SDR sources in both modes. |
 | `render::pipeline` | tone packing into `color_params2.w` and the matrix rows' `w`; still 240 bytes |
 | `color` | `OutputColorState::SDR` and `hdr()` are `Clip`; `is_passthrough` does not depend on `hdr_to_sdr` |
 | `backend::hdr` | `content_decision(&OutputColor)`, extracted from `update_auto_hdr` so it can be tested: with `hold` there is no timer arming or cancelling and no request, in auto, on and metadata-change situations; without `hold`, today's decisions (the existing tests keep passing) |
@@ -2226,9 +2265,12 @@ readback.
 
 > **Contract (S1 contract §2.3).** That table, with its lanes, hot files and waves, is binding; this section keeps
 > the detail. Changes: SHOT.1 is the roll-off (A18); SHOT.2 has no action types (IPC.1's) and adds
-> `tone_mapping_knee` and `copy_saves`; SHOT.4 adds `Deliveries::memory` and the `screenshot` arm; SHOT.7 follows
-> A19; SHOT.11 writes `docs/SCREENSHOT.md` and the HDR section only (README and ARCHITECTURE are DOC.1's). The
-> clipboard's provider is WM.11.
+> `tone_mapping_knee` and `copy_saves`; SHOT.4 adds `Deliveries::memory`, the `screenshot` arm with its IPC reply
+> (A17), `frame` and `hide_pid` (A36), the complete `ScreenshotDone`/`ScreenshotTaken` with `info()`, and depends on
+> SHOT.5 and IPC.3 as well; SHOT.7 follows A19 and owns the scenarios SH-2, SH-3, SH-5, SH-6, SH-8 (it depends on
+> TEST.5 and TEST.6); SHOT.10 owns SH-1 and SH-4; SHOT.11 writes `docs/SCREENSHOT.md` and the HDR section only
+> (README and ARCHITECTURE are DOC.1's). The clipboard's provider is WM.11. The lock query SHOT.4 uses is WM.2's
+> placeholder until WM.13 (A31).
 
 ### 17.0 Rules
 
@@ -2352,7 +2394,8 @@ Lanes:
 
 > **Contract (U3, U6).** Items 1–3 are decided by the user: the roll-off keeping white white (A18), Ctrl+C copying
 > and saving (`copy_saves = true`) and OCR saving the image (`ocr_save = true`) (A19). Every other item is accepted
-> as proposed, except that item 11's `hide_caller` stays out of S1 (A17).
+> as proposed. `hide_caller` (item 11) and the frame for a window target (item 8's alternative) are available to the
+> IPC on request (A36: `ScreenshotRequest::{hide_pid, frame}`); the defaults stay as items 8 and 11 say.
 
 | # | Decision taken | Alternatives |
 |---|----------------|--------------|
@@ -2398,7 +2441,7 @@ Lanes:
 | `Skarn::set_compositor_clipboard(CompositorSelection)`, with Wayland, data-control and X11 offers and non-blocking serving (§11) | wm area (compositor-owned selection) | S1.SHOT.10 | Copy disabled; IPC `clipboard` refused |
 | `Skarn::focused_output() -> Option<Output>` | wm/workspace area | `FocusedOutput`, `InteractiveStart::Output`, `{ screenshot = "focused-output" }` | the output under the pointer |
 | `window_place` / `capture.toplevel` covering windows on hidden workspaces | workspace area ([skarn] §7 "Capture" row) | the window target | hidden-workspace windows cannot be captured by id |
-| `Skarn::is_locked() -> bool` and the hook `on_lock_changed(locked)`, whose body SHOT.4 extends with `screenshot_session_locked()` (S1 contract A11) | lock area (WM.13) | §15 and SH-25 | screenshots are possible while locked (the lock area must provide this before S1 ships) |
+| `Skarn::is_locked() -> bool` and the hook `on_lock_changed(locked)`, whose body SHOT.4 extends with `screenshot_session_locked()` (S1 contract A11) | lock area: WM.2's placeholder answering `false` from wave 1 (S1 contract A31), WM.13's real state from wave 8 | §15 and SH-25 | until WM.13 merges the placeholder says unlocked, which is true: there is no session lock before WM.13 |
 | IPC admission filling `Requester::Ipc(IpcPeer { class: Regular, … })`, fd passing, JSON mapping, per-connection close notification, `skarn msg screenshot` | IPC area | §3 | no IPC screenshots |
 | Synthetic input (IPC input verbs, virtual keyboard or pointer, EIS) never delivered to a modal dialog | IPC and input areas ([consumers] R3) | §15 consent | interactive IPC consent is weakened |
 | The portal binding `skarn_notifier_v1` | this area (S1.SHOT.9) | §13 | no notifications |

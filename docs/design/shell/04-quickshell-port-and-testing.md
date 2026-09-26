@@ -104,9 +104,12 @@ Kind: **U** = the user's decision (binding), **R** = follows from the research, 
 
 ### 1.1 The port
 
-> **Contract (A24, A1, A7, A29).** QD4 and QD16 are amended in place: requests are
+> **Contract (A24, A1, A7, A29, A35, A37, U8).** QD4 and QD16 are amended in place: requests are
 > `skarn msg --json request '{"method": …, "params": …}'`, and DPMS is the action `set-output-power`.
-> QD25 holds: notifications are Skarn's, through the portal.
+> QD25 holds: notifications are Skarn's, through the portal. QD19's forwarder is an IPC peer: its
+> editor is captioned "Screenshot for skarn" with the 500 ms guard, and `skarn msg` waits for it
+> without a timeout (A35); the user's `Print` is Skarn's own default bind (A33). QD17's "no new bar
+> widget" is about the bar: the control centre (QD26) has a full player. QD26 and QD27 are new (U8).
 
 | # | Decision | Rationale / evidence | Kind |
 |---|----------|----------------------|------|
@@ -135,6 +138,9 @@ Kind: **U** = the user's decision (binding), **R** = follows from the research, 
 | QD23 | **Idle timeouts overridable by environment**: `QS_SKARN_LOCK_AFTER` (default 300 s) and `QS_SKARN_DPMS_AFTER` (default 600 s). Unset in the real session. | Lets the tests run the real idle flow in seconds | N |
 | QD24 | **Each bar lists the workspaces of its own screen**, as today. | `cfg:bar/Workspaces.qml:12-14` | R |
 | QD25 | **The shell sends no screenshot notifications**; SHOT owns them. If SHOT decides otherwise, §2.7 gives the ten-line handler. | Keeps notification logic in one place | N |
+| QD26 | **A control centre** (§2.21): a bar popup from a button at the bar's right end and `qs -c skarn ipc call controlcentre toggle`, holding the clock, weather, player and system-monitor cards and a power menu. | User decision (U8) | U |
+| QD27 | **The launcher gains favourites, categories and a search that also calculates, converts and searches the web** (§2.22). | User decision (U8) | U |
+| QD28 | **Settings the user edits live in `settings.json`** at the port's root (weather place and units, web-search URL), read by `services/Settings.qml`; state the shell writes (favourites, the weather cache) lives in the state directory (QD18). | Config in the config directory, state in the state directory | N |
 
 ### 1.2 Verification
 
@@ -142,7 +148,12 @@ Kind: **U** = the user's decision (binding), **R** = follows from the research, 
 > handlers of `src/input.rs` into source-aware functions; the test control socket calls them with
 > `InputSource::Physical`, because on a headless seat it *is* the keyboard and the mouse. So test
 > input reaches Skarn's dialogs and the lock screen as physical input does, and the IPC's gate stays
-> closed for IPC input in every mode (and is tested headless, scenario IPC-9).
+> closed for IPC input in every mode (and is tested headless, scenario IPC-9). **Contract (A30,
+> A32):** TD8's separation is enforced by a gate: every scenario returns at once unless
+> `SKARN_E2E=1`, which `make e2e` sets after building, so `cargo test --workspace` never starts a
+> session, and TD15's guard only acts behind the gate. TD12's `SKARN_E2E_QS_CONFIG` is, under
+> `make e2e`, a copy of the port repository's `main` (`target/e2e-qs`), never the live directory
+> mid-package.
 
 | # | Decision | Rationale / evidence | Kind |
 |---|----------|----------------------|------|
@@ -202,7 +213,7 @@ byte.
 | `bar/Workspaces.qml` | 61 | **Rewrite** | ext-workspace through `Quickshell.WindowManager` (§2.10) |
 | `modules/Background.qml` | 52 | Modify | first wallpaper fades in (§2.15) |
 | `modules/Clipboard.qml` | 292 | Modify | cursor from the IPC, cursor's output (§2.12) |
-| `modules/Launcher.qml` | 122 | Keep | |
+| `modules/Launcher.qml` | 122 | **Rewrite** | favourites, categories, grid, calculator and web search (§2.22, QS.8) |
 | `modules/Lock.qml` | 79 | Modify | DPMS via the IPC, overridable timeouts (§2.13) |
 | `modules/LockContent.qml` | 97 | Keep | (its blur is Qt's `MultiEffect`, not the compositor's) |
 | `modules/NotifCard.qml` | 161 | Keep | |
@@ -224,10 +235,14 @@ byte.
 | `services/Windows.qml` | 139 | **Rewrite** | on the IPC; grouping, join, icons (§2.8) |
 | `services/Skarn.qml` | — | **New** | the IPC adapter (§2.7) |
 | `services/Media.qml` | — | **New** | the player the media keys act on (§2.14) |
+| `services/Settings.qml`, `settings.json` | — | **New** (QS.1) | the user's settings (QD28) |
+| `bar/ControlCentreButton.qml`, `controlcentre/{ControlCentre,ClockCard,WeatherCard,MediaCard,MonitorCard,Dial,PowerMenu}.qml`, `controlcentre/weather/*.svg`, `services/{SystemStats,Weather}.qml` | — | **New** (QS.7) | the control centre (§2.21) |
+| `launcher/{CategoryPane,AppGrid,ResultStrip}.qml`, `services/{Apps,Calc}.qml` | — | **New** (QS.8) | the launcher (§2.22) |
 
-Totals: 28 kept, 9 modified, 5 rewritten (incl. `shell.qml`), 6 deleted (48 in all), 2 new. After the port,
-`grep -rnE 'Quickshell\.Hyprland|hyprctl|Hyprland[A-Z.]' port:` must print nothing (acceptance of
-S1.QS.1).
+Totals of the copy: 27 kept, 9 modified, 6 rewritten (incl. `shell.qml` and, in QS.8, `Launcher.qml`), 6 deleted
+(48 in all), 4 new files in QS.1–QS.4, and the files of QS.7 and QS.8. After QS.4,
+`grep -rnE --exclude-dir=.git 'Quickshell\.Hyprland|hyprctl|Hyprland[A-Z.]' port:` must print nothing (acceptance
+of S1.QS.4; QS.1 removes them from its own files only, 00 §2.5).
 
 Quickshell's `qs.` import scheme registers new singletons in `services/` by their `pragma
 Singleton`; no `qmldir` is needed.
@@ -254,6 +269,15 @@ Identifiers H1–H16 and C1–C5 are R-PORT §2a–2b.
 | `window-icon.py` | Wine `.exe` / `_NET_WM_ICON` via `/proc` and Xlib | IPC `icon` | QD10, RQ-IPC-11 |
 
 ### 2.3 `shell.qml` (rewrite)
+
+> **Contract (00 §2.5, A37).** The file below is the state after QS.4. QS.1 writes it without the
+> `screenshot` and `media` handlers and with a `debug` handler holding only what QS.1's files
+> provide (`popup`, `dnd`, `toasts`, `wallpaper`); QS.2 adds `screenshot` and the IPC and window
+> fields of `debug`, QS.3 the `workspaces` field, QS.4 `media`, `locked` and
+> `fullscreenOnFocusedOutput`. QS.7 adds `PowerMenu { onLockRequested: lock.lock() }`, the
+> `controlcentre` handler (`toggle()`, `close()`) and a `controlCentre` field in `debug`
+> (§2.21); QS.8 adds the launcher's `favourite(id: string)` and `query(text: string)` functions
+> and a `launcher` field in `debug` (§2.22).
 
 ```qml
 //@ pragma UseQApplication
@@ -1060,7 +1084,8 @@ Singleton {
 ```
 
 Served by the `media` handler of §2.3 and bound in §2.20. MPRIS controls in the bar remain only
-in the task hover preview (user decision); this adds no widget.
+in the task hover preview (user decision U2, which is about the bar); this adds no widget. The
+control centre's player (§2.21) lists every player itself.
 
 ### 2.15 `modules/Background.qml`, `common/Utils.qml` (modify)
 
@@ -1105,26 +1130,35 @@ fallbacks of `streamsFor` still apply.
 | Wallpaper fade on first map (`hypr:330-334`) | Replaced | §2.15 |
 | Workspace slide and special-workspace animations (`hypr:204-207`) | Lost | WS may add animations later; not S1 |
 | Window pop-in/out animations, shadows (`hypr:149-154, 189-191`) | Lost | Not shell-related |
-| Focus follows mouse (`follow_mouse = 1`, `hypr:104`) | Lost | Not shell-related; also affects what "focused output" means (RQ-IPC-8) |
-| Directional focus `Super+arrows` (`hypr:280-283`) | Lost | Optional IPC/WS action later |
-| `Super+wheel` workspace scroll, `Super+LMB/RMB` drag, 3-finger swipe (`hypr:297-302, 114-118`) | Lost | The bar's wheel handler covers scrolling; pointer binds and gestures are not in S1 |
+| Focus follows mouse (`follow_mouse = 1`, `hypr:104`) | Kept as an option | `[input] focus_follows_mouse` (default off, U9, 00 A34, WM.19); §2.20 shows how to turn it on. The focused output follows the pointer anyway (`[workspaces] focus_follows_pointer`, RQ-IPC-8) |
+| Directional focus `Super+arrows` (`hypr:280-283`) | Kept | `focus-window-direction` (IPC.6), bound in the user's config (§2.20) |
+| `Super+LMB/RMB` drag (`hypr:297-302`) | Kept | Skarn's default pointer binds `Super+MouseLeft`/`Super+MouseRight` (U9, 00 A33, A34) |
+| `Super+wheel` workspace scroll, 3-finger swipe (`hypr:297-302, 114-118`) | Later | Agreed follow-ups (U10); the bar's wheel on the pills scrolls workspaces meanwhile |
+| Always-on-top (window rules) | Later | Agreed follow-up (U10) |
 | `Super+V/P/J` float/pseudo/split, `Super+M` exit (`hypr:272-277`) | Dropped | Skarn is floating; exit stays `Super+Shift+E`; `Super+M` keeps Skarn's `toggle-maximize` |
 | Window rule `suppress_event maximize` (`hypr:349-353`) | Lost | Not shell-related |
 | Wine `.exe` icon for **native-Wayland** Wine windows (`window-icon.py:31-132`) | Lost unless Wine sets `xdg_toplevel_icon_v1` | Under XWayland Wine sets `_NET_WM_ICON`, which Skarn reads (RQ-IPC-11) |
-| `HYPRLAND_INSTANCE_SIGNATURE`-based Quickshell.Hyprland objects | Gone | No imports left (acceptance of S1.QS.1) |
+| `HYPRLAND_INSTANCE_SIGNATURE`-based Quickshell.Hyprland objects | Gone | No imports left (acceptance of S1.QS.4) |
 
 ### 2.20 The user's `~/.config/skarn/config.toml`
 
-> **Contract (A1, A2, A19, U4).** The snippet is in the final spellings: `move-window-to-workspace`
-> (whose `follow` defaults to true, so `Super+Shift+<digit>` follows the window, as on Hyprland),
-> `toggle-special-workspace`, `{ screenshot = "interactive" }`, and the inline bind flags `repeat` and
-> `when-locked`. `[workspaces] on_other_output` is left at its default `"swap"` (the user's choice),
-> and `[screenshot]` needs only `path`: Enter copies and saves, Ctrl+C copies and saves
-> (`copy_saves = true`) and OCR saves the image (`ocr_save = true`) by default.
+> **Contract (A1, A2, A16, A19, A33, A34, U4, U11).** The snippet is **the user's config**, not
+> Skarn's defaults: Skarn's own default binds (00 A33: `Super+1…9`, `Super+Shift+1…9`, `Super+Q`,
+> `Super+M`, `Super+F`, `Super+N`, `Super+Shift+N`, `Super+Tab`, `Print`, `Super+Shift+E`,
+> `Super+Return`, `Super` + left and right drag, …) stay in force, because `[binds]` is merged over
+> them chord by chord, and nothing in them depends on Quickshell. The snippet adds the user's own
+> binds (the launcher, the clipboard, the lock, the wallpaper picker, the control centre, the
+> programs, the special workspace, `Super+0`, the media keys, directional focus) in the final
+> spellings: `move-window-to-workspace` (whose `follow` defaults to true), `toggle-special-workspace`
+> and the inline bind flags `repeat` and `when-locked`. `[workspaces] on_other_output` is left at its
+> default `"swap"` (the user's choice), and `[screenshot]` needs only `path`: Enter copies and saves,
+> Ctrl+C copies and saves (`copy_saves = true`) and OCR saves the image (`ocr_save = true`) by
+> default. The Hyprland environment goes in `[general] env` (A16).
 
 The port does not edit the user's config. S1.QS.5 writes the snippet below into
-`port:README.md`; the user merges it and checks it with `skarn --check-config`. Unchanged sections (`[input]`, `[outputs.*]`,
-`[decorations]`, `[capture]`) are not repeated.
+`port:README.md`; the user merges it and checks it with `skarn --check-config`, which marks every
+bind `(default)` or `(config)`. Unchanged sections (`[outputs.*]`, `[decorations]`, `[capture]`) are
+not repeated.
 
 ```toml
 [general]
@@ -1133,9 +1167,11 @@ repeat_rate = 60
 xwayland = true
 portal = true
 export_environment = true
-# From Hyprland's env (hypr:68-69); optional if the environment Skarn starts from already sets them
+# From Hyprland's env (hypr:68-69)
 cursor_theme = "breeze_cursors"
 cursor_size = 24
+# From Hyprland's env (hypr:74, 77): for every program Skarn starts, and exported with the session
+env = { QT_QPA_PLATFORMTHEME = "qt6ct", XDG_MENU_PREFIX = "arch-" }
 # Run once the portal is ready (≤ 2 s). Order matters: the clipboard watchers first, then the shell,
 # then the programs that wait for its tray and notification services.
 startup = [
@@ -1147,43 +1183,29 @@ startup = [
     "gdbus wait --session --timeout 30 org.freedesktop.Notifications && limine-snapper-restore --notify",
 ]
 
+[input]
+# Keep the existing keys. Hyprland had follow_mouse = 1 (hypr:104); Skarn clicks to focus by
+# default. To keep the Hyprland habit:
+# focus_follows_mouse = true
+
 [binds]
-"Super+Shift+E" = "exit"
-"Super+Return" = { spawn = "kitty" }
+# Skarn's default binds stay (skarn --check-config lists them); these are added or replace them.
 "Super+E" = { spawn = "dolphin" }
 "Super+B" = { spawn = "helium-browser" }
 "Super+Space" = { spawn = "qs -c skarn ipc call launcher toggle" }
 "Super+C" = { spawn = "qs -c skarn ipc call clipboard toggle" }
 "Super+W" = { spawn = "qs -c skarn ipc call wallpaper toggle" }
 "Super+L" = { spawn = "qs -c skarn ipc call lock lock" }
-"Print" = { screenshot = "interactive" }
-"Super+Q" = "close-window"
-"Super+M" = "toggle-maximize"
-"Super+F" = "toggle-fullscreen"
-"Super+N" = "minimize-window"
-"Super+Shift+N" = "restore-window"
-"Super+1" = { focus-workspace = 1 }
-"Super+2" = { focus-workspace = 2 }
-"Super+3" = { focus-workspace = 3 }
-"Super+4" = { focus-workspace = 4 }
-"Super+5" = { focus-workspace = 5 }
-"Super+6" = { focus-workspace = 6 }
-"Super+7" = { focus-workspace = 7 }
-"Super+8" = { focus-workspace = 8 }
-"Super+9" = { focus-workspace = 9 }
+"Super+A" = { spawn = "qs -c skarn ipc call controlcentre toggle" }
 "Super+0" = { focus-workspace = 10 }
-"Super+Shift+1" = { move-window-to-workspace = 1 }
-"Super+Shift+2" = { move-window-to-workspace = 2 }
-"Super+Shift+3" = { move-window-to-workspace = 3 }
-"Super+Shift+4" = { move-window-to-workspace = 4 }
-"Super+Shift+5" = { move-window-to-workspace = 5 }
-"Super+Shift+6" = { move-window-to-workspace = 6 }
-"Super+Shift+7" = { move-window-to-workspace = 7 }
-"Super+Shift+8" = { move-window-to-workspace = 8 }
-"Super+Shift+9" = { move-window-to-workspace = 9 }
 "Super+Shift+0" = { move-window-to-workspace = 10 }
 "Super+S" = { toggle-special-workspace = "magic" }
 "Super+Shift+S" = { move-window-to-workspace = "special:magic" }
+# Hyprland's directional focus (hypr:280-283); replaces the defaults' Super+Up/Down (maximize/restore)
+"Super+Left" = { focus-window-direction = "left" }
+"Super+Right" = { focus-window-direction = "right" }
+"Super+Up" = { focus-window-direction = "up" }
+"Super+Down" = { focus-window-direction = "down" }
 "XF86AudioRaiseVolume" = { spawn = "wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+", repeat = true, when-locked = true }
 "XF86AudioLowerVolume" = { spawn = "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-", repeat = true, when-locked = true }
 "XF86AudioMute" = { spawn = "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle", when-locked = true }
@@ -1198,19 +1220,167 @@ path = "/mnt/HDD/Pictures/Screenshots/Screenshot_%Y%m%d_%H%M%S.png"
 ```
 
 Notes:
-* `Super+Shift+1` matches although Shift+1 types `!` on the `se` layout: Skarn matches the
-  layout-independent latin keysym as well as the modified one (`SK:src/config/mod.rs:416-437`,
+* `Super+Shift+1` (a default) matches although Shift+1 types `!` on the `se` layout: Skarn matches
+  the layout-independent latin keysym as well as the modified one (`SK:src/config/mod.rs:416-437`,
   R-SKARN §3.3).
 * Hyprland repeated `XF86AudioMute`/`MicMute` while held (`hypr:307-308`); a held mute key then
   toggles many times, so `repeat` is only on the volume keys. Say if the old behaviour is wanted.
-* `Super+Shift+N` stays `restore-window` (the letter N; the workspace moves are `Super+Shift+<digit>`).
+* Hyprland's `Super+M` (exit), `Super+V/P/J` (float, pseudo-tile, split) have no place in a
+  floating compositor; Skarn's defaults keep `exit` on `Super+Shift+E` and `Super+M` on
+  `toggle-maximize`.
 * Without the bind options (if RQ-BIND-1 slips) drop `repeat`/`when-locked`: the keys then work
   unlocked and without repeat.
-* `QT_QPA_PLATFORMTHEME=qt6ct` and `XDG_MENU_PREFIX=arch-` (`hypr:74, 77`) have no Skarn config
-  home (`GeneralConfig` has no environment table, `SK:src/config/mod.rs:167-201`): export them in
-  whatever starts Skarn. `xrdb -merge ~/.Xresources` (`hypr:43`) is not needed: `~/.Xresources`
-  sets `Xft.dpi: 144`, which equals the DPI Skarn publishes through XSETTINGS for scale 1.5
-  (`SK:docs/ARCHITECTURE.md:361-369`).
+* `xrdb -merge ~/.Xresources` (`hypr:43`) is not needed: `~/.Xresources` sets `Xft.dpi: 144`, which
+  equals the DPI Skarn publishes through XSETTINGS for scale 1.5 (`SK:docs/ARCHITECTURE.md:361-369`).
+* The weather place for the control centre is set in the port's `settings.json`
+  (`"weather": { "place": "…" }`, §2.21), not here.
+
+### 2.21 The control centre (new, S1.QS.7)
+
+> **Contract (U8, A37).** The user's specification, built in S1. Test seams, unset in the real
+> session as QD23's are: `QS_SKARN_WEATHER_URL` (a URL, `file://` included, that replaces the
+> Open-Meteo forecast request), `QS_SKARN_GPU_STATS` (a command printing
+> `utilization,used_mib,total_mib` lines in place of `nvidia-smi`), `QS_SKARN_POWER_DRYRUN` (a
+> file the power menu appends its verb to instead of acting).
+
+**Opening.** `bar/ControlCentreButton.qml` at the right end of the bar (after the tray) toggles the
+popup `controlcentre` (a `BarPopup`, §2.6, anchored above the button, 560 × 820 logical px); so does
+`qs -c skarn ipc call controlcentre toggle`. It opens on the bar's own screen; Esc and a click
+outside close it, as every popup.
+
+**Layout**, top to bottom inside `controlcentre/ControlCentre.qml` (`Theme.gap` between cards, each
+card a rounded `Theme.panel` rectangle):
+1. a header row with the power button (`system-shutdown` icon) in the top-right corner;
+2. the **clock card** (`ClockCard.qml`), full width: on the left a doughnut clock, on the right the
+   date written out;
+3. the **weather card** (`WeatherCard.qml`), full width;
+4. two squares side by side: the **player** (`MediaCard.qml`) on the left, the **system monitor**
+   (`MonitorCard.qml`) on the right.
+
+**Clock card.** A ring (`Shape` with a `PathAngleArc`, 12 px wide, `Theme.accent` over a faint
+track) whose sweep is 360° × seconds / 60, filling as the seconds pass: a 1 s `Timer` sets the
+target and a 1000 ms linear `NumberAnimation` moves the arc, and at :00 the arc restarts from 0
+without animation. In the hole `HH:mm` (large) and `dd/MM/yyyy` (smaller) below it. To the right
+the date written out in English: the day with its ordinal suffix (`st` for 1, 21, 31; `nd` for 2,
+22; `rd` for 3, 23; `th` otherwise, 11–13 included), the month's English name and the year:
+"1st January 2026", "22nd March 2026", "13th May 2026". The timer runs only while the popup is
+visible.
+
+**Weather card** (`services/Weather.qml`, a singleton):
+* **Place.** `settings.json` → `weather.place` (a name such as `"Stockholm"`), or `weather.latitude`
+  and `weather.longitude` (which win when set). A name is resolved once through Open-Meteo's
+  geocoding (`https://geocoding-api.open-meteo.com/v1/search?name=<place>&count=1&format=json`)
+  and the result cached in the state directory (`weather-place.json`) until the name changes.
+  `weather.units` is `"celsius"` (default) or `"fahrenheit"`.
+* **Request.** `curl -fsS --max-time 10` in a `Process` with a `StdioCollector`:
+  `https://api.open-meteo.com/v1/forecast?latitude=…&longitude=…&current=temperature_2m,relative_humidity_2m,weather_code,is_day&hourly=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=2&temperature_unit=…`.
+  Every 15 minutes while the shell runs, and when the popup opens with data older than 15
+  minutes; the last good answer is kept in the state directory (`weather.json`) and shown at start.
+* **Shown.** The current temperature (large), today's high and low, the relative humidity in %,
+  the condition's name, and the next 24 hourly temperatures from the current hour in a
+  horizontally scrolling row (hour, a small condition icon, the temperature). Behind it an SVG
+  (`controlcentre/weather/*.svg`, scaled to cover, under a 35 % dark scrim for contrast) chosen by
+  the WMO code and `is_day`: 0 clear (day/night), 1–2 partly cloudy (day/night), 3 cloudy, 45 and 48
+  fog, 51–57 drizzle, 61–67 and 80–82 rain, 71–77 and 85–86 snow, 95–99 thunderstorm.
+* **Failures.** No place set: "Set weather.place in settings.json". A failed request: the cached
+  data with "updated HH:mm" and a warning glyph; nothing cached: "Weather unavailable".
+
+**Player** (`MediaCard.qml`, `Quickshell.Services.Mpris`):
+* **Players.** `Mpris.players.values`, the playing ones first, then the others in their order. With
+  more than one, a row of tabs (the player's `identity`) along the top. The selected tab is the
+  one the user picked while that player exists, else the first playing one, else the first.
+* **Look.** The album cover (`trackArtUrl`) fills the square at 1.5× its size, blurred
+  (`MultiEffect`, `blur: 1.0`, `blurMax: 64`) under a dark scrim; over it the title and the
+  artist, elided. Without art, `Theme.panel`.
+* **Seek** on top: `common/Slider.qml` over `position / length`, refreshed by a 1 s timer calling
+  `positionChanged()` while playing and visible; a drag sets `position` when `canSeek`, and the
+  slider is disabled otherwise.
+* **Controls**: shuffle (toggles `shuffle`, shown when `shuffleSupported`), previous, play/pause,
+  next, loop (cycles `loopState` None → Playlist → Track, shown when `loopSupported`); each disabled
+  when its `can…` property is false.
+* **No player:** "Nothing playing".
+* The bar keeps its MPRIS controls only in the task hover preview (U2); `services/Media.qml`
+  (§2.14) is unchanged.
+
+**System monitor** (`MonitorCard.qml`, `Dial.qml`, `services/SystemStats.qml`): four speed dials in
+two columns, CPU and RAM on the first row, GPU and VRAM on the second. A dial is a 240° arc
+(`Shape`) with the value as a filled arc and a needle, the percentage in the middle and the label
+below (RAM and VRAM also "used / total GiB"); values animate over 300 ms. Sampled once a second
+while the popup is visible, and not at all otherwise:
+* CPU: `/proc/stat`'s `cpu` line through a `FileView` reloaded each tick; usage = 1 − Δidle / Δtotal
+  (idle + iowait count as idle).
+* RAM: `/proc/meminfo`: (MemTotal − MemAvailable) / MemTotal.
+* GPU and VRAM: one long-running `nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total
+  --format=csv,noheader,nounits -lms 1000` (`Process` + `SplitParser`, first GPU only), started when
+  the popup opens and stopped when it closes, so nothing polls the GPU otherwise. Without
+  `nvidia-smi`: `/sys/class/drm/card*/device/{gpu_busy_percent,mem_info_vram_used,mem_info_vram_total}`
+  (AMD); without either, the GPU row is hidden.
+
+**Power menu** (`PowerMenu.qml`, one instance in `shell.qml`, named `power` in `Popups`): the power
+button closes the control centre and opens it. A full-screen layer surface on the IPC's focused
+output (Overlay layer, exclusive keyboard, a dark scrim) with a centred row of five large buttons:
+**Lock** (`lockRequested()`, which `shell.qml` connects to `lock.lock()`), **Log out**
+(`Skarn.action("exit")`, the IPC's `exit`, class `session`), **Suspend** (`systemctl suspend`),
+**Reboot** (`systemctl reboot`), **Power off** (`systemctl poweroff`). Log out, Reboot and Power off
+ask for a second press within 3 s ("Press again to power off"). Arrows move, Enter presses, Esc or a
+click on the scrim closes. With `QS_SKARN_POWER_DRYRUN` set, Suspend, Reboot and Power off append
+their verb (`suspend`, `reboot`, `poweroff`) to that file instead of running `systemctl`; Lock and
+Log out act as usual (in the scenarios they act on the private headless session).
+
+**`debug` field** `controlCentre`: `{open, clock: {time, date, long}, weather: {place, temperature,
+high, low, humidity, hours, background}, media: {players: [identity], selected}, stats: {cpu, ram,
+gpu, vram}, power: bool}`.
+
+### 2.22 The launcher (rewrite, S1.QS.8)
+
+> **Contract (U8, A37).** The user's specification, built in S1. Test seam: `QS_SKARN_OPEN_URL` (a
+> file the web search appends its URL to instead of opening it).
+
+**Window.** `modules/Launcher.qml` stays an `Overlay` named `launcher` (§2.11: the IPC's focused
+output, exclusive keyboard), now 960 × 620 logical px: the search field across the top, a left pane
+(200 px) and the app grid filling the rest.
+
+**Left pane** (`launcher/CategoryPane.qml`): "Favourites" (selected when the launcher opens), "All
+Apps", a `Divider`, then the freedesktop main categories that have at least one app, in this
+order and with these names: Audio & Video (`AudioVideo`, `Audio`, `Video`), Development, Education,
+Games (`Game`), Graphics, Internet (`Network`), Office, Science, Settings, System, Utilities
+(`Utility`), and "Other" for apps without a main category. An app is listed under each of its main
+categories (`DesktopEntry.categories`, `services/Apps.qml`). Ctrl+Tab and Ctrl+Shift+Tab move
+through the pane; a click selects.
+
+**Grid** (`launcher/AppGrid.qml`): a `GridView` of 128 × 120 cells, a 56 px icon and the name on up
+to two lines, sorted by name. Arrows move, Enter or a click launches (`DesktopEntry.execute()`) and
+closes. A right click opens a menu (`MenuItem`s) with "Add to Favourites" or "Remove from
+Favourites". **Favourites** are a JSON list of desktop-entry ids in the state directory
+(`favourites.json`, a `FileView` with a `JsonAdapter`), in the order they were added; ids of apps
+that no longer exist are skipped when shown and kept in the file. An empty Favourites tab says
+"Right-click an app to add it here". `qs -c skarn ipc call launcher favourite <id>` toggles one
+(for the tests).
+
+**Search.** Typing goes to the search field. A non-empty query replaces the grid with every app
+matching it, scored as today (`cfg:modules/Launcher.qml:21-33`), and shows a strip of rows above
+the grid (`launcher/ResultStrip.qml`):
+* **Calculator** (`services/Calc.qml`), when the query looks like arithmetic (digits, spaces, `.`,
+  `,`, `+ - * / ^ % ( )`, with a digit and an operator), like a conversion (`<number> <unit> to|in|as
+  <unit>`, case-insensitive), or starts with `=`: `qalc -t <query>` in a `Process`, 150 ms after the
+  last key, killed after 2 s, its trimmed stdout the result (`1 + 5` → `6`, `10 km to m` → `10000 m`,
+  `10 eur to sek` → `110,15 SEK` in the user's Swedish locale). An answer that contains "error" or
+  repeats the query is no result. Currency rates come from qalc's own cache, refreshed at most once
+  a day in the background with `qalc -e -t "1 EUR to SEK"` (a stamp in the state directory) when a
+  conversion names a currency. Without `qalc` a small JavaScript evaluator handles plain arithmetic
+  (numbers, `+ - * / ^ %`, parentheses; no `eval`), and conversions give no row.
+* **Web search**: "Search the web for “…”", always last; it opens `settings.json`'s
+  `launcher.searchUrl` (default `"https://duckduckgo.com/?q=%s"`, the query URL-encoded in place of
+  `%s`) with `Qt.openUrlExternally`.
+
+Enter picks the calculator row when there is one, else the first app, else the web row; Up from the
+grid's first row selects the strip, Down from the strip goes back. **Picking the calculator row
+copies the result** to the clipboard (`Quickshell.clipboardText = result`) and closes the launcher;
+the strip shows "Enter copies". Esc clears a query first, then closes.
+
+**`debug` field** `launcher`: `{open, pane, favourites: [id], categories: [name], query, calc:
+result | null, web: url | null, results: [id] (first 20)}`; `qs -c skarn ipc call launcher query
+<text>` sets the search text (for the tests).
 
 ---
 
@@ -1572,7 +1742,16 @@ session, in every mode).
 > until IPC.3 lands, scenarios that need the IPC print `SKIP: ipc`. HL-4 checks output removal through
 > the Wayland registry and the test socket. With `SKARN_E2E_VALIDATION=1` headless Skarn runs under
 > the Vulkan validation layer (the variables of 00 §1.7) and a scenario fails on any `VUID-` or
-> hazard line in Skarn's log.
+> hazard line in Skarn's log. **A32:** every test begins with `skarn_e2e::gate()?` (a quiet skip
+> unless `SKARN_E2E=1`); `SessionBuilder::bind(chord, action)` adds to the harness's generated
+> `[binds]` (a test never writes a second `[binds]` table, and Skarn's defaults, 00 A33, stay);
+> `Session::still(output)` presses a per-output screenshot bind the harness generates
+> (`"Super+Ctrl+Alt+Shift+<n>" = { screenshot = { target = { output = "<name>" }, clipboard = false,
+> notify = false } }`, `[screenshot] path` in the private pictures directory) and reads the new PNG,
+> so stills need SHOT.4, not the IPC's `screenshot` method. `src/quickshell.rs` and
+> `SessionBuilder::quickshell()` are TEST.6's (00 §2.4); the port's scenarios are QS.6's, QS.7's and
+> QS.8's. **A30:** `make e2e` refreshes `target/e2e-qs` from the port's `main` and points
+> `SKARN_E2E_QS_CONFIG` at it.
 
 ```
 e2e/
@@ -1644,7 +1823,8 @@ impl SessionBuilder {
     pub fn new() -> Self;                                    // one HEADLESS-1 3840x2160@60, scale 1.5 (the user's DP-1)
     pub fn output(self, name: &str, w: i32, h: i32, hz: u32) -> Self;
     pub fn hdr_output(self, name: &str, w: i32, h: i32, hz: u32) -> Self;
-    pub fn config(self, toml: &str) -> Self;                 // appended to the generated config
+    pub fn config(self, toml: &str) -> Self;                 // appended to the generated config (never a [binds] table)
+    pub fn bind(self, chord: &str, action_toml: &str) -> Self; // one entry of the generated [binds] (A32)
     pub fn xwayland(self) -> Self;
     pub fn portal(self) -> Self;                             // runs the portal on the private bus
     pub fn quickshell(self) -> Self;                         // copies the port and starts `qs -c skarn`
@@ -1659,7 +1839,7 @@ impl Session {
     pub fn wait_window(&self, pred: impl Fn(&Window) -> bool) -> Window;
     pub fn wait_idle(&self);
     pub fn readback(&self, output: &str, rect: Option<LogicalRect>) -> Image;
-    pub fn still(&self, output: &str) -> Image;              // IPC screenshot of an output
+    pub fn still(&self, output: &str) -> Image;              // native still of an output through a generated bind (A32)
     pub fn qs_call(&self, target: &str, func: &str, args: &[&str]) -> String;  // `qs -c skarn ipc call …`
     pub fn qs_state(&self) -> serde_json::Value;             // qs_call("debug", "state")
     pub fn park_pointer(&self);                              // pointer to (0, 0): no bar, no toasts there
@@ -1678,8 +1858,10 @@ in-tree probes replace the first and last where the tests need them.
 
 **Environment variables of the harness.** `SKARN_E2E_SKARN`, `SKARN_E2E_PORTAL` (binaries),
 `SKARN_E2E_QS_CONFIG` (default `~/.config/quickshell/skarn`), `SKARN_E2E_RENDER_NODE`,
-`SKARN_E2E_STRICT`, `SKARN_E2E_KEEP`, `SKARN_E2E_QT_SOFTWARE`, `SKARN_E2E_VALIDATION` (Contract, 00 §1.7). `make e2e` runs
-`cargo build --bin skarn --bin xdg-desktop-portal-skarn && cargo test -p skarn-e2e -- --test-threads=4`.
+`SKARN_E2E_STRICT`, `SKARN_E2E_KEEP`, `SKARN_E2E_QT_SOFTWARE`, `SKARN_E2E_VALIDATION` (Contract, 00 §1.7), and
+`SKARN_E2E` (the gate, A32). `make e2e` runs
+`cargo build --bin skarn --bin xdg-desktop-portal-skarn`, refreshes `target/e2e-qs` from the port's `main` (A30),
+then `SKARN_E2E=1 SKARN_E2E_QS_CONFIG=target/e2e-qs cargo test -p skarn-e2e -- --test-threads=4`.
 
 ### 4.6 Writing a test
 
@@ -1711,14 +1893,16 @@ event they stand for; probe pixels away from text, icons and the pointer; give c
 
 ### 4.7 Scenario catalogue
 
-> **Contract.** Owners are the contract's packages (00 §2); scenarios of packages merged before the
-> harness are TEST.8's. Names follow 02 (A24); WS-2 expects the swap (U4); IPC-5 and PR-5 use
-> test-socket (physical) input for waking and activity (A8); SH-5 checks the roll-off of A18; IPC-9
-> is new (A9). The rows below are amended in place.
+> **Contract.** Owners are the contract's packages (00 §2), under A32's rule: a package owns a
+> scenario only if it depends on the harness and on everything the scenario exercises. Names follow
+> 02 (A24); WS-2 expects the swap (U4); IPC-5 and PR-5 use test-socket (physical) input for waking
+> and activity (A8); SH-5 checks the roll-off of A18 on a still taken through a bind (A32); IPC-9 is
+> new (A9); WS-6…WS-8, QS-16…QS-19 are new (U8, U9, U11, and the review's missing checks). The rows
+> below are amended in place.
 
 Owners in brackets write the scenarios in their packages. "qs" = needs the port.
 
-**Headless and harness [S1.TEST]**
+**Headless and harness [TEST.6; HL-7 TEST.5]**
 
 | Id | Scenario | Asserts |
 |----|----------|---------|
@@ -1731,7 +1915,7 @@ Owners in brackets write the scenarios in their packages. "qs" = needs the port.
 | HL-7 | Headless HDR output + PQ client | readback is 16-bit PQ; an sRGB client on it reads back at `sdr_white` (203 cd/m²) |
 | HL-8 | Isolation | Skarn's `/proc/<pid>/environ` holds no inherited `HYPRLAND_*`/`DISPLAY`; no process of the session has the user's bus address |
 
-**IPC [IPC]**
+**IPC [IPC-1…IPC-8 TEST.8; IPC-9 IPC.14]**
 
 | Id | Scenario | Asserts |
 |----|----------|---------|
@@ -1743,9 +1927,9 @@ Owners in brackets write the scenarios in their packages. "qs" = needs the port.
 | IPC-6 | `skarn msg` CLI | `event-stream` exit 0 when Skarn exits; `request` prints the `ok` object, exit codes 0/1/3 |
 | IPC-7 | Sandboxed peer | a peer inside `bwrap` with a fake `/.flatpak-info` is refused |
 | IPC-8 | Slow subscriber | a client that stops reading has its state deltas coalesced and is closed only after 30 s without progress; Skarn's frame counters keep moving |
-| IPC-9 | The input gate (new, Contract A9) | IPC `key`/`type` answer `input-blocked` while the screenshot UI is up and while `e2e-probe lock` holds the session; test-socket keys still reach the dialog and the lock surface |
+| IPC-9 | The input gate (new, Contract A9; IPC.14, which depends on IPC.11, WM.13 and SHOT.7) | IPC `key`/`type` answer `input-blocked` while the screenshot UI is up and while `e2e-probe lock` holds the session; test-socket keys still reach the dialog and the lock surface |
 
-**Workspaces [WS]**
+**Workspaces [WS-1…WS-3 TEST.8; WS-4, WS-5 QS.6; WS-6…WS-8 WM.19]**
 
 | Id | Scenario | Asserts |
 |----|----------|---------|
@@ -1754,8 +1938,11 @@ Owners in brackets write the scenarios in their packages. "qs" = needs the port.
 | WS-3 | `e2e-probe ext-workspaces` | one group per output, names, coordinates, `hidden` special workspace, `activate` + `commit` switches |
 | WS-4 | Special toggle | `Super+S` shows and hides the special workspace; its windows are not in the port's apps (qs) |
 | WS-5 | Fullscreen on a hidden workspace | the bar stays visible (readback) (qs) |
+| WS-6 | Pointer binds (A34): test-socket `Super` held, button press on a window, motion, release; then the right button near its bottom-right corner | the window moved by the motion and the client saw no button event; the second drag grew it from its bottom-right corner; an IPC `pointer-button` with `Super` held moves nothing; nothing moves while `e2e-probe lock` holds the session |
+| WS-7 | Focus follows mouse: `focus_follows_mouse = true`, two overlapping windows, test-socket motion onto the lower one, then onto the background | `focus-changed` names the lower window, whose stacking is unchanged (still lower); on the background the focus stays; with the default (false) motion changes nothing |
+| WS-8 | Default binds (A33): a config without `[binds]` | `Super+3` shows workspace 3, `Super+Shift+2` moves the focused window to 2 and follows it, `Alt+F4` closes it, `Super+Shift+E` exits Skarn |
 
-**Protocols [PROTO]**
+**Protocols [PR-1, PR-3 QS.6; PR-2, PR-6, PR-7, PR-9 TEST.8; PR-4 WM.13; PR-5 WM.15; PR-8 WM.9]**
 
 | Id | Scenario | Asserts |
 |----|----------|---------|
@@ -1763,13 +1950,13 @@ Owners in brackets write the scenarios in their packages. "qs" = needs the port.
 | PR-2 | Window menu near the bottom edge (a client with an xdg_popup) | popup not under the bar (readback) |
 | PR-3 | `qs` killed while a window is maximized | window grows back to the full height |
 | PR-4 | Session lock via `e2e-probe lock` | `locked` only after frames on both outputs; readback shows only lock surfaces; probe killed → still locked, black |
-| PR-5 | Idle notify / inhibit | notification after the timeout; none while an inhibitor surface is visible; test-socket input resets it, IPC input does not (A8); an `inhibit-idle` connection inhibits until it closes (A20) |
+| PR-5 | Idle notify / inhibit | notification after the timeout; none while an inhibitor surface is visible; test-socket input resets it, IPC input does not (A8), and so does `SessionState.last_activity_ms` (A36); an `inhibit-idle` connection inhibits until it closes (A20) |
 | PR-6 | Clipboard | `wl-copy x` then `wl-paste` = `x` with no focused client; `wl-paste --watch cliphist store` records it; `wl-clip-persist` keeps it after `wl-copy` exits |
 | PR-7 | wlr-foreign-toplevel | order equals IPC `created_seq`; states; `activate` of a minimized window restores it |
 | PR-8 | Toplevel export | `e2e-probe export-frame` of a red window gives red; a minimized and a hidden-workspace window still give frames; no sharing indicator (readback of the top-right corner) |
 | PR-9 | Urgency | `--request-activation` without a token → window `urgent`, ext-workspace `urgent` |
 
-**Screenshot [SHOT]**
+**Screenshot [SH-1, SH-4 SHOT.10; SH-2, SH-3, SH-5, SH-6, SH-8 SHOT.7; SH-7 IPC.15]**
 
 | Id | Scenario | Asserts |
 |----|----------|---------|
@@ -1782,7 +1969,7 @@ Owners in brackets write the scenarios in their packages. "qs" = needs the port.
 | SH-7 | IPC screenshot to a path; policy `portal` | file written before the reply; `capture-denied` under `clients = "portal"` |
 | SH-8 | Print again cancels | UI gone, no file |
 
-**The port [S1.QS.6]** (all need `qs`)
+**The port [QS-1…QS-15, QS-19 QS.6; QS-16, QS-17 QS.7; QS-18 QS.8]** (all need `qs`)
 
 | Id | Scenario | Asserts |
 |----|----------|---------|
@@ -1801,6 +1988,10 @@ Owners in brackets write the scenarios in their packages. "qs" = needs the port.
 | QS-13 | DND and state | `qs_call notifications dnd` writes `dnd` in the StateDir; restarting `qs` keeps it |
 | QS-14 | IPC restart | killing the `skarn msg … event-stream` child: `ipcReady` false, then true within 3 s |
 | QS-15 | Media | fake MPRIS player on the private bus: `qs_call media playPause` calls `PlayPause` |
+| QS-16 | Control centre (§2.21) | `qs_call controlcentre toggle` opens it above the bar on the output; with `QS_SKARN_WEATHER_URL` pointing at a fixture JSON (`e2e/fixtures/open-meteo.json`) and `weather.latitude/longitude` set: temperature, high, low, humidity, 24 hours and the fixture's background (`rain`) in `qs_state().controlCentre`; `clock.time` and `clock.date` are today's `HH:mm` and `dd/MM/yyyy`, and `clock.long` is today written out with the right ordinal suffix (the harness computes the expected string); two fake MPRIS players, the second playing: two tabs, the playing one selected, play/pause calls `PlayPause` on it; `QS_SKARN_GPU_STATS` printing `42,1024,32768`: `stats.gpu` 42, `stats.vram` 3 |
+| QS-17 | Power menu | the power button opens a layer surface covering the focused output (IPC `layers`); Esc closes it; with `QS_SKARN_POWER_DRYRUN`, Suspend writes `suspend`; Reboot pressed once writes nothing, twice `reboot`; Log out pressed twice ends Skarn (the session's process exits 0) |
+| QS-18 | Launcher (§2.22) | fixture desktop entries in the private `XDG_DATA_HOME`: the Favourites tab is selected; `qs_call launcher favourite <id>`, restart `qs`: still a favourite; `categories` are exactly the fixtures' main categories in the fixed order; `qs_call launcher query "1 + 5"` gives `calc` `6`, Enter, `wl-paste` prints `6`; `10 km to m` gives `10000 m` (SKIP: qalc); a query matching no app, Enter: `QS_SKARN_OPEN_URL` receives the search URL |
+| QS-19 | Wallpaper (the review's missing check) | `qs_call wallpaper set <png of one colour>`: the Background readback turns that colour after the cross-fade; restarting `qs` keeps it (state directory) |
 
 **Portal [portal, optional]**
 
@@ -1835,12 +2026,13 @@ vgem node).
 
 ### 4.9 TTY checklist (for the user)
 
-> **Contract.** The checklist is 00 §3.2 (T1–T30); S1.TEST.7 copies it into
+> **Contract.** The checklist is 00 §3.2 (T1–T34 with T25b); S1.TEST.7 copies it into
 > `docs/S1-TTY-CHECKLIST.md`. It carries every row that stood here (T1–T19), amended: T8 with the
 > old flow's defaults (Enter and Ctrl+C save and copy, Ctrl+T copies text and saves the image, A19);
 > T9 with "white stays white" (A18); T12 with `[lock] color`; T18 with the swap (U4) and the
 > focused-output rule (A6); T19 with `skarn msg windows` and `focus-workspace`. T20–T30 are the IPC's
-> and the screenshot's items.
+> and the screenshot's items; T25b the DPMS VT case; T31 pointer binds and focus follows mouse; T32
+> the control centre; T33 the launcher; T34 the wallpaper picker and the mixer.
 
 ---
 
@@ -1849,9 +2041,15 @@ vgem node).
 > **Contract (00 §2).** The binding package tables are 00 §2.4 (TEST) and §2.5 (QS), with 00 §2.0's
 > lanes and hot files and §2.8's waves. Changes against the tables below: TEST.2 is the seat pipeline
 > (A9); TEST.3 has no output power (WM.14's, A7); TEST.4's input is physical; TEST.6 uses `skarn-ipc`
-> and `SKARN_E2E_VALIDATION`; TEST.8 (new) writes the scenarios owed by packages merged before the
-> harness; QS.1 makes the port directory a git repository (A30); QS.2 is written against the IPC's
-> wire (A24); QS.5 uses the final spellings. The rows below are amended where they conflicted.
+> and `SKARN_E2E_VALIDATION`, is gated behind `SKARN_E2E=1` and owns `e2e/src/quickshell.rs`
+> (A32); TEST.5 owns HL-7; TEST.8 (new) writes the scenarios of packages that cannot own them (A32);
+> QS.1 makes the port directory a git repository with per-package branches (A30), adds
+> `Settings.qml` and `settings.json`, and checks only its own files; QS.2 is written against the
+> IPC's wire (A24); QS.2–QS.4 are checked by `qmllint` and a manual run, their scenarios passing
+> when QS.6 lands, and QS.4 runs the port-wide grep and `qmllint`; QS.5 writes the user's config
+> over Skarn's defaults (A33); QS.6 also writes WS-4, WS-5, PR-1, PR-3 and QS-19; QS.7 (the
+> control centre) and QS.8 (the launcher) are new (U8). The rows below are amended where they
+> conflicted.
 
 ### 5.0 Rules, lanes and hot files
 
@@ -1865,7 +2063,8 @@ Lanes: **T** `S1.TEST.1 → S1.TEST.3 → {S1.TEST.4, S1.TEST.5}`, `S1.TEST.2` �
 last. **Q** `S1.QS.1` any time → `S1.QS.2` (after IPC's stream, CLI and icons; PROTO wlr-ftm and
 toplevel export for previews) ∥ `S1.QS.3` (after WS's ext-workspace) ∥ `S1.QS.4` (after IPC cursor
 and power, PROTO lock/idle/data-control) → `S1.QS.5` (after the contract fixes bind spellings) →
-`S1.QS.6` (after `S1.TEST.6`).
+`S1.QS.6` (after `S1.TEST.6`). *Contract: the binding lanes and waves are 00 §2.0 and §2.8
+(`qs`: QS.1 → QS.5 → QS.3 → QS.2 → QS.4 → QS.7; `qs-launcher`: QS.8; QS.6 in `harness`).*
 
 | Hot file | Packages of this area | Also edited by | Kind |
 |----------|-----------------------|----------------|------|
@@ -1886,22 +2085,24 @@ and power, PROTO lock/idle/data-control) → `S1.QS.5` (after the contract fixes
 | S1.TEST.3 | Headless backend: CLI, `headless::run`, outputs from specs, `HeadlessSink` (SDR), frame timer, globals (dma-buf, syncobj), `add/remove_headless_output`, `--ready-fd`, forced `export_environment = false`, fatal config errors | `src/backend/headless.rs` (new), `src/backend/{sink,surface,device,mod}.rs`, `src/main.rs` | S1.TEST.1, S1.TEST.2 | S1.QS.* | by hand (no harness yet): `skarn --headless --output A=1920x1080@60 --ready-fd 3 3>ready.json` in a private `XDG_RUNTIME_DIR` prints the ready line; `WAYLAND_DISPLAY=… wayland-info` lists the globals; `kitty` starts on it; `examples/capture-probe --output A` writes a correct PNG; idle → no renders (debug log); the log says whether syncobj is on |
 | S1.TEST.4 | Test control socket: all verbs of §4.3, readback (sync_file wait, worker PNG encode), counters, wait-idle, output add/remove, input verbs | `src/backend/testctl.rs` (new), `src/backend/{headless,sink}.rs`, `Cargo.toml` (A, `serde_json`) | S1.TEST.3 | S1.TEST.5 | unit tests of the parser (every verb, bad lines, 64 KiB cap, unknown verb); scenarios HL-2…HL-5 once S1.TEST.6 exists |
 | S1.TEST.5 | Headless HDR outputs (`,hdr`, `apply_color_state` for the sink, 16-bit PQ readback) | `src/backend/{sink,hdr,headless}.rs` | S1.TEST.3 | S1.TEST.4 | HL-7; `toggle-hdr` switches the format; `hdr = "auto"` follows a PQ client |
-| S1.TEST.6 | Harness crate `e2e/`: session, isolation, private bus, test-socket and IPC clients, image helpers, skip logic, stale-binary guard, validation mode, `e2e-solid-window`, `e2e-x11-window`, `e2e-pq-window`, `e2e-probe`, the seven test files with HL-1…HL-8 | `e2e/**` (new), `Cargo.toml` (A, member) | S1.TEST.4, IPC.8 (`skarn-ipc` with its `Client`, Contract A25) | — | `cargo test -p skarn-e2e` runs HL-1…HL-8 green on this machine without a session; a run from a terminal inside another compositor leaves that compositor untouched (HL-8); a missing `qs` skips port tests, `SKARN_E2E_STRICT=1` fails them |
+| S1.TEST.6 | Harness crate `e2e/`: session, isolation, private bus, test-socket and IPC clients, image helpers, skip logic, stale-binary guard, validation mode, `e2e-solid-window`, `e2e-x11-window`, `e2e-pq-window`, `e2e-probe`, the seven test files with HL-1…HL-6, HL-8, the `SKARN_E2E` gate, `SessionBuilder::{bind, quickshell}`, `e2e/src/quickshell.rs` (00 A32) | `e2e/**` (new), `Cargo.toml` (A, member) | S1.TEST.4, IPC.8 (`skarn-ipc` with its `Client`, Contract A25) | — | `SKARN_E2E=1 cargo test -p skarn-e2e` runs HL-1…HL-6 and HL-8 green on this machine without a session (HL-7 is S1.TEST.5's, which then depends on S1.TEST.6), and without `SKARN_E2E` it starts nothing; a run from a terminal inside another compositor leaves that compositor untouched (HL-8); a missing `qs` skips port tests, `SKARN_E2E_STRICT=1` fails them |
 | S1.TEST.7 | `make e2e`; `docs/S1-TTY-CHECKLIST.md` (§4.9); `e2e/README.md` | `Makefile`, `docs/S1-TTY-CHECKLIST.md` (new), `e2e/README.md` | S1.TEST.6 | — | `make e2e` from a clean tree builds and runs; review |
 
 ### 5.2 Port packages
 
 | Id | Package | Files (under `~/.config/quickshell/skarn/`) | Depends on | Parallel with | Acceptance |
 |----|---------|---------------------------------------------|------------|---------------|------------|
-| S1.QS.1 | `git init` of the port directory (Contract A30); copy and mechanical port: copy `cfg:` (28 files unchanged); delete the six files; `shell.qml` (§2.3); Theme (§2.4); Bar (§2.5); BarPopup (§2.6); Toasts layout (§2.11); Background, Utils (§2.15); `debug` handler with what exists | all listed | — | S1.TEST.* | `grep -rnE 'Quickshell\.Hyprland\|hyprctl\|Hyprland[A-Z.]'` prints nothing; `qmllint` clean apart from `qs.*` imports; QS-2, QS-3 once the harness exists |
+| S1.QS.1 | `git init` of the port directory (Contract A30); copy and mechanical port: copy `cfg:` (28 files unchanged); delete the six files; `shell.qml` (§2.3, without the `screenshot` and `media` handlers); Theme (§2.4); Bar (§2.5); BarPopup (§2.6); Toasts layout (§2.11); Background, Utils (§2.15); `services/Settings.qml`, `settings.json` (QD28); `debug` handler with what exists | all listed | — | S1.TEST.* | 00 §2.5 QS.1: the copy is complete; Hyprland imports only in the files QS.2–QS.4 rewrite; `qmllint` clean on its own files apart from `qs.*` imports. The port-wide grep is QS.4's; QS-2, QS-3 run in QS.6 |
 | S1.QS.2 | IPC adapter and windows: `services/Skarn.qml`, `services/Windows.qml`, `bar/TaskButton.qml` (§2.7–2.9) | 3 files | IPC event stream, `request`, icons (RQ-IPC-1…12); PROTO wlr-ftm, toplevel export (RQ-PROTO-7, -8) for previews | S1.QS.3, S1.QS.4 | QS-1, QS-4, QS-5, QS-6, QS-14 |
 | S1.QS.3 | Workspaces widget on ext-workspace (§2.10) | `bar/Workspaces.qml` | WS ext-workspace (RQ-WS-1) | S1.QS.2, S1.QS.4 | QS-12, WS-4 |
 | S1.QS.4 | Overlays, polkit, toasts, clipboard, lock/DPMS, media (§2.11–2.14) | `common/Overlay.qml`, `modules/{Polkit,Toasts,Clipboard,Lock}.qml`, `services/Media.qml` | IPC cursor, power, focus (RQ-IPC-8, -9); PROTO lock, idle, data-control (RQ-PROTO-4…6); RQ-DPMS-1 | S1.QS.2, S1.QS.3 | QS-7…QS-11, QS-13, QS-15 |
 | S1.QS.5 | The user's config snippet (§2.20) in `README.md`, with the contract's final action spellings | `README.md` (new) | WS, SHOT, bind spellings (RQ-WS-6, RQ-SHOT-1, RQ-BIND-1) | — | `skarn --check-config` of a scratch copy of `~/.config/skarn/config.toml` with the snippet merged lists every bind; the user merges it |
-| S1.QS.6 | Port scenarios QS-1…QS-15 in `e2e/tests/port.rs`, test PAM | `e2e/tests/port.rs`, `e2e/src/quickshell.rs` | S1.TEST.6, S1.QS.1–4 | — | all green on this machine; then the user's TTY checklist (00 §3.2) |
+| S1.QS.6 | Port scenarios QS-1…QS-15, QS-19, WS-4, WS-5, PR-1, PR-3, test PAM (`e2e/src/quickshell.rs` is S1.TEST.6's, 00 A32) | `e2e/tests/{port,workspaces,protocols}.rs` (A) | S1.TEST.6, S1.QS.1–5 | — | all green with `make e2e` on this machine; then the user's TTY checklist (00 §3.2) |
+| S1.QS.7 | The control centre (§2.21) | `bar/{Bar,ControlCentreButton}.qml`, `controlcentre/**`, `services/{SystemStats,Weather}.qml`, `shell.qml` (A); `e2e/tests/port.rs` (A) | S1.QS.4, S1.TEST.6 | S1.QS.8 | QS-16, QS-17; `qmllint`; TTY T32 |
+| S1.QS.8 | The launcher (§2.22) | `modules/Launcher.qml`, `launcher/**`, `services/{Apps,Calc}.qml`, `shell.qml` (A); `e2e/tests/port.rs` (A) | S1.QS.4, S1.TEST.6 | S1.QS.7 | QS-18; `qmllint`; TTY T33 |
 
 **Milestone test (headless):** `make e2e` green, every scenario of §4.7 whose owning package is
-done. **Milestone test (human):** 00 §3.2 T1–T30.
+done. **Milestone test (human):** 00 §3.2 T1–T34 (with T25b).
 
 ---
 

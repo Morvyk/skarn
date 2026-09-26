@@ -33,20 +33,26 @@ exit criteria and the TTY checklist · §4 conflict log.
 
 ## 0. Lead decisions and amendments (final — these override everything below and 01–04)
 
-Written on 2026-09-25, after the user decided the questions the four drafts raised. Where anything
-later in this contract, or in 01–04, disagrees with this section, this section wins.
+Written on 2026-09-25, after the user decided the questions the four drafts raised, and revised on
+2026-09-26 after three adversarial reviews of the contract (consistency, feasibility, requirements)
+and the user's answers to them (U8–U11, A31–A37; §4 rows 50–80). Where anything later in this
+contract, or in 01–04, disagrees with this section, this section wins.
 
 ### 0.1 The user's decisions
 
 | # | Decision | Consequence |
 |---|----------|-------------|
 | U1 | **S1** = Skarn's shell protocols, a complete IPC, workspaces, the native screenshot tool, and the Quickshell port in `~/.config/quickshell/skarn`, which the user starts with `[general] startup = ["qs -c skarn"]`. **S2** (not designed now) = a panel drawn by Skarn, fed by a supervised Rust helper, switched by a config key `panel = true \| false` (`false` draws nothing). | S1 keeps the S2 hooks the drafts already have: `IpcState::insert_internal` (02 §25.4), the `skarn-ipc` `client` feature and `Replica`. Nothing else of S2 is built. |
-| U2 | **The port:** one full-width bar at the **bottom**; the workspace pills stay; MPRIS controls only in the task hover preview; the Agents button, service and script go; Print runs Skarn's native screenshot; live hover previews through hyprland-toplevel-export on wlr-foreign-toplevel handles. | 04 §1.1 QD12, QD17, QD19–QD21 as written; WM.7 and WM.9 are required for S1. |
+| U2 | **The port:** one full-width bar at the **bottom**; the workspace pills stay; MPRIS controls only in the task hover preview; the Agents button, service and script go; Print runs Skarn's native screenshot; live hover previews through hyprland-toplevel-export on wlr-foreign-toplevel handles. | 04 §1.1 QD12, QD17, QD19–QD21 as written; WM.7 and WM.9 are required for S1. "MPRIS only in the hover preview" is about **the bar**: the control centre of U8 has its own player. |
 | U3 | **The screenshot** is native, rendered by Skarn's renderer offscreen from the composited scene, saved as SDR PNG only. **Tone mapping keeps white white:** SDR-tagged surfaces come out bit-exact, exactly as in any other screenshot; only HDR-tagged surfaces are tone-mapped, each in the shader, with the identity below a knee and a smooth roll-off above it that brings the content's peak (capped at the display's peak) to 1.0, so HDR paper white lands at or just under 1.0. `"clip"` stays available. **The old flow's defaults stay:** Enter copies and saves; OCR copies the text and saves the image (`ocr_save = true`). Default path `$XDG_PICTURES_DIR/Screenshots/Screenshot_%Y%m%d_%H%M%S.png`; the user's config sets `/mnt/HDD/Pictures/Screenshots/`. | A18 (the curve) replaces 03 §6 and SH-14…SH-16; A19 sets the defaults. |
 | U4 | **Workspaces:** focusing a workspace shown on another output brings it to the focused output, and the other output shows what the focused output showed before: 01's `on_other_output = "swap"`, which is what the user meant by "pull". `"pull"` and `"jump"` stay as config values. **Activating a window on a hidden workspace shows that workspace on the focused output.** | 01 W5 and W13 as written; 02's "pulled" means swap by default (A5); 04's RQ-WS-2 changes (§0.3). |
 | U5 | **The IPC is complete:** everything in 02 — the niri-style snapshot then whole-object deltas, the security classes, the synthetic-input core with the virtual keyboard and `zwlr_virtual_pointer_v1`, icons including X11 `_NET_WM_ICON`, screenshots, `skarn msg`. | 02 is built in full, as amended here (16 packages). |
 | U6 | **Every other "decision the user may want to revisit"** in 02 §24, 01 §20, 03 §19 (except items 1–3, which U3 decides) and 04 §7 is **accepted as the drafts propose**, unless the drafts conflict with each other or with U1–U5. | §0.4 lists each one and the few that a conflict changed. |
-| U7 | **Out of S1** (follow-ups, §0.5): pinned or sticky windows and window rules (`app_id` → workspace and the like); EIS/libei and a RemoteDesktop portal; an HDR companion file for screenshots; blur and animations. | A10 removes pinning from the IPC. |
+| U7 | **Out of S1** (follow-ups, §0.5): pinned or sticky windows and window rules (`app_id` → workspace and the like); EIS/libei and a RemoteDesktop portal; an HDR companion file for screenshots; blur and animations. | A10 removes pinning from the IPC. U10 adds to the list. |
+| U8 | **The user's control centre and launcher extensions are built in S1**, in the port (they never existed in the Hyprland config). *Control centre:* at the bottom two squares, left an MPRIS player (the album cover oversized and blurred behind it; shuffle, back, play/pause, forward, loop; a seek slider on top; tabs when there are several players, playing ones first), right a minimal system monitor with speed dials in two columns (CPU and RAM usage; GPU and VRAM usage, from `nvidia-smi` on this RTX 5090); above both a wide card with the weather (current temperature, high and low, humidity, hourly temperatures, an SVG background for the weather; Open-Meteo, configurable location); above that a wide card with a doughnut clock (the ring fills as the seconds pass, `HH:MM` in the hole and `dd/MM/yyyy` below it in smaller text) and to its right the date written out ("1st January 2026"); in the top-right corner a power button opening a fullscreen grid (lock, log out = Skarn's IPC `exit`, suspend, reboot, power off). *Launcher:* a left pane with "Favourites" (the default tab, persisted) and "All Apps", a divider, then every XDG category; a search bar on top that also does web search, arithmetic (`1 + 5`) and unit and currency conversions (`10 eur to sek`), copying the result to the clipboard; the rest is the app grid. | A37; packages QS.7 (control centre) and QS.8 (launcher), 04 §2.21–2.22; scenarios QS-16…QS-18; TTY T32, T33. |
+| U9 | **Pointer binds and focus follows mouse are in S1:** `Super` + left drag moves a window and `Super` + right drag resizes it (the titlebar move and edge resize grabs, reused), written in `[binds]`; `[input] focus_follows_mouse` (default **off**: click to focus). | A34; package WM.19; scenarios WS-6, WS-7; TTY T31. |
+| U10 | **Agreed follow-ups, not in S1:** `Super` + wheel workspace scrolling (wheel binds in general), the three-finger touchpad workspace swipe, always-on-top, and the four of U7. | §0.5. |
+| U11 | **Skarn's default key bindings are universal and made for a floating compositor**, not a copy of the user's Hyprland binds: "this isn't a tiling window manager so hotkeys are different than hyprland. also they should be universal since I'm not the only person who will use this. workspaces should be switched with super + 1-9." | A33 (the default set, `default_binds()` and `config.example.toml`); package WM.18. The port's README (QS.5) adds the user's own binds (launcher, clipboard, lock, wallpaper, …) as **the user's config**; Skarn's defaults never depend on Quickshell. |
 
 ### 0.2 Amendments
 
@@ -70,11 +76,15 @@ particular:
   `window`.
 * `screenshot` takes 02's target spellings (A17); 03's `"region"`, `"output"`, `"window"`, `"all"`
   are not accepted.
-* New: `inhibit-idle` (A20) and `toggle-shortcuts-inhibit` (01 W20).
+* New: `inhibit-idle` (A20) and `toggle-shortcuts-inhibit` (01 W20); `move-window-interactive` and
+  `resize-window-interactive` (A34).
 * Removed: `pin-window` (A10).
 * Synthetic-input actions (`pointer-move`, `pointer-move-relative`, `pointer-button`,
   `pointer-scroll`, `key`, `send-keys`, `type`, `release-input`) are **IPC only**: a bind using one
   is a config error with its line and column (`Action::bindable()`, owner IPC.1).
+* `move-window-interactive` and `resize-window-interactive` are **pointer binds only** (A34): on a
+  key chord they are a config error with its line and column, and the IPC answers them with
+  `invalid-params` (`Action::pointer_only()`, owner IPC.1).
 
 `skarn-ipc` (IPC.1) defines every variant, WM's and SHOT's included, with its fields, primary field
 and class; the semantics belong to the package §1.4 names. Overrides 01 §4.1 and §21.3 row 1,
@@ -87,8 +97,9 @@ A bind whose action is written as a string gets flags through the table form of 
 (`{ exit = {}, when-locked = true }`). The flags are properties of binds, not of actions: they are
 parsed by `skarn_ipc::bind::BindValue` (owner IPC.1), which removes the three keys before the rest
 of the table is parsed as an `Action`, so the IPC's one-key rule for actions is untouched and the
-IPC never accepts them. 01's wrapper form `{ action = …, locked = true, inhibited = true }` is not
-accepted. `when-locked` (01's `locked`) lets the bind fire while the session is locked;
+IPC never accepts them. The string `"none"` as a bind value is `BindValue::Unbind` (IPC.1): it
+removes a default bind of that chord (A33). 01's wrapper form `{ action = …, locked = true,
+inhibited = true }` is not accepted. `when-locked` (01's `locked`) lets the bind fire while the session is locked;
 `when-inhibited` (01's `inhibited`) while keyboard shortcuts are inhibited;
 `toggle-shortcuts-inhibit` always behaves as `when-inhibited`. `repeat` repeats the action at the
 keyboard's `repeat_delay`/`repeat_rate` while the chord is held: a calloop timer armed on the
@@ -122,10 +133,14 @@ output for the operation.
 wlr-output-power-management v1, the 1 Hz frame-callback pacer. 02 §19.6 (`src/backend/power.rs`,
 `PowerOwner`, `PowerError`) is not built; IPC.7 keeps only `configure-output` and `config-get`
 (A27). WM.14 adds the `set-output-power` arm to `run_action`. The output hook goes through the
-backend's `OutputSink` (TEST.1): `OutputSink::set_power(on)`, whose `Drm` arm is WM.14's
-`DrmCompositor::clear()`/`reset_buffers` and whose `Headless` arm (TEST.3) sets
-`HeadlessSink::powered` (nothing rendered, readback black). Overrides 02 I30 (ownership only), §19.6,
-§25.3 last row, 01 §21.3 row 4.
+backend's `OutputSink` (TEST.1): `OutputSink::set_power(on)`. **WM.14 owns both arms**: the `Drm`
+arm (`DrmCompositor::clear()`/`reset_buffers`, kept off across a VT return and the output
+manager's fallback commits, 01 §11.1) and the `Headless` arm, with the field
+`HeadlessSink::powered` (default true) that WM.14 adds and that headless rendering and the test
+socket's readback honour (nothing rendered, readback black). TEST.3 only guarantees that headless
+outputs render and read back. `OutputPower`, `PowerCause` and `Skarn::output_power` exist from
+WM.2 as placeholders (A31). Overrides 02 I30 (ownership only), §19.6, §25.3 last row, 01 §21.3
+row 4.
 
 **A8 — User activity and waking, one rule.** A new hook `Skarn::on_user_activity(kind:
 ActivityKind)` (`ActivityKind = Key | Pointer`, in `src/hooks.rs`, owner TEST.2) is called by the
@@ -136,7 +151,10 @@ WM.14 appends the wake line (`[idle] wake_on_key` / `wake_on_pointer`, both defa
 output that is off, whoever turned it off). On a headless seat the test control socket's input is
 `Physical` (A9), so the idle and wake scenarios run headless. 01 §10's direct call in
 `process_input_event`, 02 §19.6's `wake_outputs()`, and 04's `note_input_activity` are this hook.
-Resolves RQ-PROTO-5 and RQ-DPMS-1 (§0.3).
+The typist is a virtual-keyboard client, but its keyboard is registered as `SourceKind::Typist` and
+the gated virtual-keyboard `Dispatch` skips the hook for it (02 §13.7). WM.15's body also records
+the time of the activity for `SessionState.last_activity_ms` (A36). Resolves RQ-PROTO-5 and
+RQ-DPMS-1 (§0.3).
 
 **A9 — One seat pipeline, one synthetic-input core.** The refactor of `src/input.rs` into
 backend-independent, source-aware functions (02 §13.4: `keyboard_key`, `pointer_motion_relative`,
@@ -173,8 +191,10 @@ body lines only (append-only, D8 of the portal contract). The IPC marks windows 
 idle inhibitor, SHOT.4 cancels its screenshots); IPC.5 `on_config_reloaded(result)`; IPC.9
 `on_modal_changed(modal)` (called where the first dialog opens and the last one closes); SHOT.4
 `on_screenshot_taken(&ScreenshotTaken)`. Names: the lock query is `Skarn::is_locked()` (01), not
-02's `session_locked()` or 03's `session_locked()`/`on_session_locked()`. Overrides 02 §19.3 (the
-rows the hooks cover), §25.3, 03 §20.2 row 4.
+02's `session_locked()` or 03's `session_locked()`/`on_session_locked()`. WM.2 also lands the
+placeholders of A31 (`is_locked`, `lock_view`, `output_power`, `idle_inhibited`, …), so that
+IPC.4 and SHOT.4 compile before WM.13, WM.14 and WM.15. Overrides 02 §19.3 (the rows the hooks
+cover), §25.3, 03 §20.2 row 4.
 
 **A12 — Window facts belong to WM.2.** `src/window.rs` gains (WM.2): `set_urgent`/`is_urgent`
 (01 §12.4), `focus_stamp` (a global counter bumped when a window becomes the active window, 02 I14),
@@ -199,7 +219,8 @@ what ext-foreign-toplevel-list and wlr-foreign-toplevel-management send, and the
 `window_placement`, `workspace_infos`) answering from the model, which stays empty until WM.4 wires
 outputs and windows into it; until then `focused_output()` is the output under the pointer and
 `managed_windows()` is `space.elements().chain(minimized)`. IPC.4 and SHOT.4 build on these, not on
-WM.4. WM.4 fills the model and adds the mutating API.
+WM.4. WM.4 fills the model and adds the mutating API. A31 applies the same pattern to the lock, power
+and idle queries.
 
 **A15 — Window icons carry a pushed path for pixel sources.** `WindowIcon` (02 §14.2) gains
 `path: Option<String>`: for the sources `toplevel-buffer` and `x11` only, a 64 px PNG rendered on
@@ -209,18 +230,42 @@ into place. A file a live window's descriptor names is never collected, and it s
 the last window naming it closed. `window-icon` requests stay for other sizes. `name` is never a
 path (a desktop entry's absolute `Icon=` is `file`). Resolves RQ-IPC-11 (owner IPC.13).
 
-**A16 — `SKARN_EXE`.** `child_env` (`src/config/mod.rs:946`) gains `SKARN_EXE`, the absolute path
-of Skarn's executable, read once at start from `/proc/self/exe` with a trailing `" (deleted)"`
-removed when the stripped path exists (a rebuilt binary replaced in place). It reaches every spawned
-program and the portal like `SKARN_SOCKET` (owner IPC.3). The port runs `skarn msg` through it,
-because Skarn is run from the development tree (04 QD5). Resolves RQ-IPC-1.
+**A16 — `SKARN_EXE`, and `[general] env`.** `child_env` (`src/config/mod.rs:946`) gains
+`SKARN_EXE`, the absolute path of Skarn's executable, read once at start from `/proc/self/exe` with
+a trailing `" (deleted)"` removed when the stripped path exists (a rebuilt binary replaced in
+place). It reaches every spawned program and the portal like `SKARN_SOCKET` (owner IPC.3). The port
+runs `skarn msg` through it, because Skarn is run from the development tree (04 QD5). Resolves
+RQ-IPC-1. IPC.3 also adds **`[general] env = { NAME = "value", … }`**: variables for every program
+Skarn starts (`child_env`), and exported with the session environment when
+`export_environment = true` (beside `export_cursor`, `src/config/mod.rs:1003`, through the same
+`Supervisor` calls, so they are put back at exit). A name must be non-empty and hold no `=` or
+NUL, and names Skarn sets itself (`WAYLAND_DISPLAY`, `DISPLAY`, `XDG_SESSION_TYPE`,
+`XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP`, `SKARN_SOCKET`, `SKARN_EXE`, `XCURSOR_THEME`,
+`XCURSOR_SIZE`) are refused;
+each error names its line and column. A reload applies it to programs started afterwards. This is
+where the user's `QT_QPA_PLATFORMTHEME=qt6ct` and `XDG_MENU_PREFIX=arch-` go (04 §2.20).
 
 **A17 — One screenshot interface.** 03 §3 is the compositor API; 02 §15.4 (`ShotRequest`,
-`screenshot_start`, `ShotTicket`, `ShotResult`) is replaced by it: the IPC calls
-`Skarn::screenshot(ScreenshotRequest, Some(reply))`, `screenshot_action(&ScreenshotAction,
-Requester)` for the `screenshot` action (`Action::Screenshot(ScreenshotAction)`, IPC.1; 03's
-`ScreenshotSpec` and `BindTarget` are not built), `screenshot_cancel(id)`, and the hook
-`on_ipc_connection_closed` reaches `screenshot_connection_closed(conn)`. On the wire:
+`screenshot_start`, `ShotTicket`, `ShotResult`) is replaced by it: the IPC method calls
+`Skarn::screenshot(ScreenshotRequest, Some(reply))`, cancellation is `screenshot_cancel(id)`, and
+the hook `on_ipc_connection_closed` reaches `screenshot_connection_closed(conn)`. **The `screenshot`
+action** (`Action::Screenshot(ScreenshotAction)`, IPC.1; 03's `ScreenshotSpec` and `BindTarget`
+are not built) goes through `run_action` like every action, from a bind and from the IPC `action`
+method alike; SHOT.4 replaces its arm (A22), which calls
+`screenshot_action(&ScreenshotAction, Requester, Option<ScreenshotReply>) ->
+Result<ScreenshotId, ScreenshotError>`:
+* `ActionOrigin::Bind`: `Requester::Bind`, no reply; the arm answers `Done(Ok({}))` at once, and
+  errors are logged (and notified when `[screenshot] notify` is on).
+* `ActionOrigin::Ipc { conn, peer }`: `Requester::Ipc(IpcPeer)` built in the arm from the admitted
+  peer; the arm allocates a job (`IpcState::new_job(conn)`, IPC.3) and passes a reply that calls
+  `IpcState::complete(job, result.map(|done| ActionReply { screenshot: Some(done.info()), .. }))`,
+  then answers `ActionStart::Pending(job)`; an `Err` at accept is `Done(Err(…))`. The `capture`
+  class was already checked by `run_action`; `[capture] clients` and the peer's class are checked
+  by `screenshot_action` from that `Requester` (03 §15).
+* `ActionOrigin::SyntheticBind { conn, .. }`: the connection's peer as requester, no reply,
+  `Done(Ok({}))`.
+
+In a `batch` the action stays `not-batchable` (02 §9.7). On the wire:
 * **Targets** (the method's `target` and the action's primary field `target`): `"interactive"`
   (default), `"focused-output"`, `"focused-window"`, `"all-outputs"`, `{"output": name}`,
   `{"window": id}`, `{"region": {x, y, width, height}}` (global logical). `edit: bool`
@@ -229,9 +274,13 @@ Requester)` for the `screenshot` action (`Action::Screenshot(ScreenshotAction)`,
   target is `invalid-params`.
 * **The `screenshot` method** (02 §15.1) takes `target`, `edit`, `cursor`, `freeze`,
   `save: "none" | "config" | {"file": abs, "overwrite": bool}` (default `"config"` without `fd`,
-  `"none"` with it), `fd`, `clipboard` (default `false`), `notify` (default `false`). 02's
-  `decorations` and `hide_caller` are not in S1 (03 §19 items 8 and 11). A non-interactive request
-  with nothing to deliver is `invalid-params`.
+  `"none"` with it), `fd`, `clipboard` (default `false`), `notify` (default `false`), and 02's
+  `decorations` and `hide_caller` (both default `false`, A36): `decorations` with a window target
+  takes the frame (Skarn's titlebar and border) instead of the client area, and is
+  `invalid-params` with any other target; `hide_caller` leaves the surfaces of the peer's own
+  Wayland clients (same pid) out of output, region and all-outputs stills. A non-interactive
+  request with nothing to deliver is `invalid-params`. The reply is `{"screenshot":
+  ScreenshotInfo}`, the same object as the action's `ActionReply.screenshot`.
 * **The `screenshot` action** (a bind, or the IPC `action` method) takes `target`, `edit`, `cursor`,
   `freeze` and the booleans `save`, `clipboard`, `notify`, which override `[screenshot]` key by key
   (03 §14.2); it behaves as a bind (03 §3.4 first row). `"screenshot"` alone is
@@ -241,12 +290,17 @@ Requester)` for the `screenshot` action (`Action::Screenshot(ScreenshotAction)`,
   "ocr", width, height, scale, target, region: {x, y, width, height} (f64 logical), path, bytes,
   clipboard: null | "image" | "text", text, hdr_content, requester: "bind" | {"ipc": Peer},
   time_ms}`. `screenshot-taken {screenshot}` goes to subscribers of the `capture` topic with `text`
-  always `null`. This merges 02 §15.2 and 03 §3.8; `tone_mapped` is `hdr_content`.
+  always `null`. This merges 02 §15.2 and 03 §3.8; `tone_mapped` is `hdr_content`. `ScreenshotDone`
+  carries every field of it (it gains `requester`, `target` and `time_ms`), and `ScreenshotTaken`,
+  the hook's payload, is `ScreenshotDone` without `text` and `pixels` (`done.taken()`); both have
+  `info() -> skarn_ipc::ScreenshotInfo` (SHOT.4, 03 §3.2), which the action's reply, IPC.15's
+  method reply and IPC.15's event all use.
 * **Pixels for `pick-color`:** `Deliveries` gains `memory: bool`; with it, for regions of at most
   64 × 64 pixels, `ScreenshotDone` gains `pixels: Option<Vec<u8>>` (RGBA8, straight alpha) and
   nothing else is delivered (owner SHOT.4). 02 §15.6 uses it.
 * **Errors** are 02's codes plus 03 §3.5's (A21); 03's `invalid-request` is `invalid-params` on the
-  wire. A region wider than the renderer's limit is exported at a lowered scale (03 SH-17), never
+  wire, and `ScreenshotError.code` is a `skarn_ipc::ErrorCode` (03 keeps no enum of its own). A
+  region wider than the renderer's limit is exported at a lowered scale (03 SH-17), never
   `too-large`.
 
 **A18 — The tone curve: "white stays white".** Replaces 03 §6 in full, SH-14, SH-15's use, SH-16's
@@ -301,10 +355,13 @@ copying the text and saving the image. The user's config sets
 `path = "/mnt/HDD/Pictures/Screenshots/Screenshot_%Y%m%d_%H%M%S.png"` (04 §2.20). Overrides 03 SH-24,
 §3.4's Copy/OCR rows, §14.1's defaults, §19 items 2 and 3.
 
-**A20 — Idle: what the IPC shows and holds.** `SessionState.idle` is not in S1: Smithay 0.7 keeps a
-notification's idle state private (`smithay:src/wayland/idle_notify/mod.rs:72-97`, `is_idle` is not
-`pub`); a client that needs it binds ext-idle-notify itself. `SessionState` has `locked` and
-`idle_inhibited`. New action **`inhibit-idle`** (class `output`, primary `state` = `"toggle"`,
+**A20 — Idle: what the IPC shows and holds.** Smithay 0.7 keeps a notification's idle state
+private (`smithay:src/wayland/idle_notify/mod.rs:72-97`, `is_idle` is not `pub`), and idleness only
+exists relative to a timeout a client chose, so 02's boolean `SessionState.idle` is replaced by
+Skarn's own record of activity: `SessionState` has `locked`, `idle_inhibited` and
+**`last_activity_ms`** (A36: the IPC clock time of the last physical or virtual-device input, null
+before the first; published at most once a second), from which a client derives any idle time; a
+client that wants notifications binds ext-idle-notify. New action **`inhibit-idle`** (class `output`, primary `state` = `"toggle"`,
 optional `reason`): an IPC connection holds at most one inhibitor (`IdleInhibitOwner(conn)`),
 released when the connection closes (the `on_ipc_connection_closed` hook); binds share one owner,
 `IdleInhibitOwner(0)` (a caffeine toggle). Owner WM.15 (01 W39, §10). Overrides 02 §7.9's
@@ -320,9 +377,11 @@ Renaming a workspace that is special is `wrong-workspace-kind` (not 02's `invali
 `match` is exhaustive over `Action`; every variant whose package has not landed answers
 `unsupported` with `data.feature`. The package that owns a variant's semantics replaces that one arm
 (an append-only edit, §2.0): WM.4 the workspace arms, `move-window-to-*`, `focus-output`; WM.14
-`set-output-power`; WM.15 `inhibit-idle`; WM.16 `toggle-shortcuts-inhibit`; SHOT.4 `screenshot`;
-IPC.6, IPC.7, IPC.9, IPC.11 the rest. Overrides 01 §4.1 "Dispatch" and 03 §14.2's `run_action`
-line (`src/input.rs:289`).
+`set-output-power`; WM.15 `inhibit-idle`; WM.16 `toggle-shortcuts-inhibit`; SHOT.4 `screenshot`
+(A17: through `screenshot_action`, with a reply for IPC origins); IPC.6, IPC.7, IPC.9, IPC.11 the
+rest. The arms of `move-window-interactive` and `resize-window-interactive` (A34) are IPC.2's and
+stay `invalid-params` ("pointer binds only"): pointer binds do not go through `run_action`.
+Overrides 01 §4.1 "Dispatch" and 03 §14.2's `run_action` line (`src/input.rs:289`).
 
 **A23 — Each subsystem owns its config table.** New tables are structs in the subsystem's module:
 `[workspaces]` in `src/workspace/config.rs` (WM.3), `[lock]` in `src/lock.rs` (WM.13), `[idle]` in
@@ -330,8 +389,9 @@ line (`src/input.rs:289`).
 (IPC.3), `[screenshot]` in `src/screenshot/config.rs` (SHOT.2). `Config` (`src/config/mod.rs:48`)
 gains one field per table, `config.example.toml` one section, `--check-config` one line: all three
 append-only. Keys added to existing tables are one field each: `[input] shortcuts_inhibit` (WM.16),
-`[input] virtual_devices` (IPC.10), `[capture] indicator_previews` (WM.9). A key is added by the
-package that uses it (01 WM.3's "parse every key early" is dropped).
+`[input] virtual_devices` (IPC.10), `[capture] indicator_previews` (WM.9), `[general] env` (IPC.3,
+A16), `[general] default_binds` (WM.18, A33), `[input] focus_follows_mouse` (WM.19, A34). A key is
+added by the package that uses it (01 WM.3's "parse every key early" is dropped).
 
 **A24 — The port speaks the IPC's wire.** `port:services/Skarn.qml` (04 §2.7) is rewritten against
 02: requests are `{"method": …, "params": …}` sent with `skarn msg --json request '<JSON>'` (not
@@ -361,7 +421,10 @@ updated by WM.13 and extended by WM.16 and IPC.14): 1. VT switch keysyms (physic
 inhibit (while active: `when-inhibited` binds and `toggle-shortcuts-inhibit`, everything else to
 the client); 5. `[binds]` (with `repeat`); 6. runtime binds (02 §16); 7. portal global shortcuts;
 8. the client. IPC key presses skip 1, and skip 5–7 unless `binds: true` (02 I22); virtual
-keyboards and the typist never enter the filter. Merges 01 §14.1 and 02 §16.
+keyboards and the typist never enter the filter. Merges 01 §14.1 and 02 §16. Pointer binds (A34)
+are not keys: they are matched in the button path, and only for physical input (the test socket
+included), never while the session is locked or one of Skarn's dialogs is up, and never on a window
+whose surface holds an active shortcuts inhibitor.
 
 **A29 — Notifications are the portal's.** 03 §13 (`skarn_notifier_v1`, portal-only, appended to
 `protocols/protocols/skarn-portal-v1.xml`) is built as written (SHOT.8, SHOT.9); no `notify-send`
@@ -370,9 +433,168 @@ SHOT's.
 
 **A30 — Where port packages commit.** The port lives outside the repository. QS.1 creates
 `~/.config/quickshell/skarn/` and makes it a git repository (`git init`, unless the directory is
-already under version control); QS packages commit there with the house commit style. No package
-writes `~/.config/quickshell/hyprland/` or `~/.config/skarn/config.toml`. QS.6's scenarios are
-repository commits (`e2e/tests/port.rs`).
+already under version control) with the branch `main`; QS packages commit there with the house
+commit style. **Branches:** each QS package works on a branch `pkg/S1.QS.<n>` of the port
+repository, created from its `main`, in a `git worktree` under its lane's target directory
+(`/mnt/HDD/Projects/Skarn/target/lanes/<lane>/port`), never in `~/.config/quickshell/skarn`
+itself; the lead merges it into `main` with `git merge --no-ff` in `~/.config/quickshell/skarn`,
+whose working tree stays on `main` between packages (it is what the user's session runs). **What
+the harness tests:** `make e2e` exports `SKARN_E2E_QS_CONFIG=target/e2e-qs`, which it refreshes from
+the port's `main` (`git -C ~/.config/quickshell/skarn archive main | tar -x -C target/e2e-qs`); a
+QS package testing its own branch points `SKARN_E2E_QS_CONFIG` at its port worktree. The live
+directory is never tested mid-package. No package writes `~/.config/quickshell/hyprland/` or
+`~/.config/skarn/config.toml`. The scenarios of QS.6, QS.7 and QS.8 are repository commits
+(`e2e/tests/port.rs`).
+
+**A31 — Early placeholders for the lock, power and idle queries.** Like A14 for workspaces, WM.2
+lands the items other areas read before their owners merge, each with a doc comment naming the
+package that replaces its body:
+* `src/lock.rs`: `LockView` (01 §9.1's fields), `pub fn lock_view(_: &Output) -> Option<LockView> {
+  None }`, `Skarn::is_locked(&self) -> bool { false }`. WM.13 replaces the bodies and adds the rest
+  of 01 §9.
+* `src/power.rs`: `OutputPower { On, Off }`, `PowerCause`, `Skarn::output_power(&self, _: &Output)
+  -> OutputPower { OutputPower::On }`. WM.14 replaces the body and adds the rest of 01 §11.
+* `src/idle.rs`: `IdleInhibitOwner(pub u64)`, `IdleInhibitorInfo`, `Skarn::idle_inhibited(&self) ->
+  bool { false }`, `idle_inhibitors(&self) -> Vec<IdleInhibitorInfo> { Vec::new() }`,
+  `last_activity_ms(&self) -> Option<u64> { None }`. WM.15 replaces the bodies and adds the rest of
+  01 §10.
+* the `mod lock; mod power; mod idle;` lines in `src/main.rs`.
+
+The owners replace bodies and add items; they never create these names a second time. IPC.4
+(`SessionState`, `Output.power`, `Focus.keyboard = "lock"`), IPC.5 and SHOT.4 (the `locked` error)
+read them from WM.2 on; a placeholder's answer is what a session without that feature would say.
+
+**A32 — The end-to-end suite runs only when asked, and scenarios have owners that can run them.**
+* Every test of `e2e/tests/*.rs` begins with `skarn_e2e::gate()?`, which returns a skip (printing
+  `gated: SKARN_E2E=1 runs it`, and passing) unless `SKARN_E2E=1`. `make e2e` builds `skarn` and
+  the portal and then runs `SKARN_E2E=1 cargo test -p skarn-e2e -- --test-threads=4`. So
+  `cargo test --workspace` compiles the harness and runs its unit tests, not the suite; the
+  stale-binary guard (04 TD15) and `SKARN_E2E_STRICT` act only behind the gate.
+* A package owns a scenario only if it depends on TEST.6 and on every package the scenario
+  exercises. Scenarios whose natural owner merges before the harness are TEST.8's (listed in its
+  row); scenarios that need later packages belong to the latest of them (the rows of §2 and
+  04 §4.7 name every owner). The port's scenarios are written by QS.6, QS.7 and QS.8; QS.2–QS.4
+  are checked by `qmllint` and a manual run and pass their scenarios when QS.6 lands.
+* `Session::still(output)` does not use the IPC: the harness's generated `[binds]` holds one bind
+  per output, `"Super+Ctrl+Alt+Shift+<n>" = { screenshot = { target = { output = "<name>" },
+  clipboard = false, notify = false } }`, with `[screenshot] path` in the session's private
+  pictures directory; `still` presses it through the test socket and reads the new PNG. Tests add
+  binds with `SessionBuilder::bind(chord, action)`, never a second `[binds]` table, and the defaults
+  of A33 stay in force.
+
+**A33 — Skarn's default binds (U11).** `default_binds()` (`src/config/mod.rs:681`, owner WM.18)
+returns one universal set for a floating compositor, the same list `config.example.toml`'s
+`[binds]` shows (a unit test compares them):
+
+| Chord | Action | |
+|-------|--------|-|
+| `Super+Shift+E` | `"exit"` | leave Skarn |
+| `Super+Shift+R` | `"reload-config"` | |
+| `Super+Return` | `{ spawn = "${TERMINAL:-kitty}" }` | a terminal: `$TERMINAL`, else kitty |
+| `Super+Q`, `Alt+F4` | `"close-window"` | |
+| `Super+M` | `"toggle-maximize"` | |
+| `Super+Up` / `Super+Down` | `{ maximize-window = "on" }` / `{ maximize-window = "off" }` | |
+| `Super+F` | `"toggle-fullscreen"` | |
+| `Super+N` / `Super+Shift+N` | `"minimize-window"` / `"restore-window"` | |
+| `Super+Tab` | `"cycle-window"` | |
+| `Super+1` … `Super+9` | `{ focus-workspace = 1 }` … `9` | |
+| `Super+Shift+1` … `Super+Shift+9` | `{ move-window-to-workspace = 1 }` … `9` | the window goes there and the focus follows it (A1) |
+| `Super+Page_Up` / `Super+Page_Down` | `{ focus-workspace = "-1" }` / `"+1"` | the output's previous and next workspace |
+| `Super+Shift+Left` / `Super+Shift+Right` | `{ move-window-to-output = "left" }` / `"right"` | |
+| `Print` | `"screenshot"` | the editor (03) |
+| `Shift+Print` / `Alt+Print` | `{ screenshot = "focused-output" }` / `{ screenshot = "focused-window" }` | at once |
+| `Super+H` | `{ toggle-hdr = "*" }` | HDR on the output under the pointer |
+| `Super+Escape` | `"toggle-shortcuts-inhibit"` | take the keyboard back from a VM or remote desktop |
+| `Super+Shift+Escape` | `"stop-sharing"` | |
+| `Super+MouseLeft` / `Super+MouseRight` | `"move-window-interactive"` / `"resize-window-interactive"` | A34 (added by WM.19) |
+
+* Nothing in the set needs Quickshell, a sound server or a particular launcher: media and volume
+  keys, a launcher, a lock screen, special workspaces and `Super+0` are the user's to add (the
+  port's README does, as the user's config, 04 §2.20).
+* **`[binds]` is merged over the defaults**, chord by chord (canonical chords, `Chord::canonical`):
+  an entry replaces the default of the same chord, `"none"` removes it (A2), and
+  **`[general] default_binds = false`** starts from no defaults (what a non-empty `[binds]` meant
+  before S1). `exit` stays reachable: when nothing is bound to `exit` after the merge,
+  `Super+Shift+E = "exit"` is put back (replacing that chord's bind) and an error is logged, as
+  `compile_binds` does today.
+* `--check-config` prints each bind with `(default)` or `(config)`.
+
+Replaces the built-in single `Super+Shift+E` bind (`src/config/mod.rs:680-712`) and
+`config.example.toml`'s "a `[binds]` table replaces the built-in bindings" (`:205-209`); 01 §4.6
+is the user's config, not a default.
+
+**A34 — Pointer binds and focus follows mouse (U9).** Owner WM.19, in `src/pointer_binds.rs`:
+* **Chords.** A `[binds]` chord whose key is `MouseLeft`, `MouseRight`, `MouseMiddle`, `MouseBack`
+  or `MouseForward` (case-insensitive; `BTN_LEFT` … `BTN_EXTRA`) is a pointer chord. It needs at
+  least one modifier, and its action must be `move-window-interactive` or
+  `resize-window-interactive`; anything else on it is a config error with its line and column
+  (wheel binds and other pointer actions are follow-ups, U10). `compile_binds` routes pointer
+  chords to `Vec<PointerBind>`.
+* **Press.** In TEST.2's `pointer_button`, before the focus-on-click, a press from
+  `InputSource::Physical` whose held modifiers and button match a pointer bind fires it when the
+  pointer is over a window (its surface or Skarn's decoration of it; layer surfaces, the background
+  and override-redirect windows never), the session is not locked, no Skarn dialog is up, no pointer
+  or keyboard grab is active and the window's surface holds no active shortcuts inhibitor. The
+  window is focused and raised, the press and its release are **not** sent to the client, and:
+  `move-window-interactive` starts the titlebar move grab (`Skarn::begin_move`, with the drag
+  threshold, so a click alone moves nothing, and a maximized window restored under the pointer
+  once dragged); `resize-window-interactive` starts `Skarn::begin_resize` with the edges of the
+  window's quarter the pointer is in (top-left quarter → top and left edges, …). A fullscreen
+  window, or a maximized one for a resize, is not grabbed and the press goes to the client as
+  usual. The grab ends on the bind's button release. IPC `pointer-button` and virtual pointers never
+  match pointer binds.
+* **Focus follows mouse.** `[input] focus_follows_mouse = false` (default: click to focus). When
+  true, after pointer motion, if the window under the pointer (surface or decoration) is not the
+  window holding the keyboard focus, it gets the keyboard focus without being raised
+  (`activate_window_no_raise`, WM.4); over the background or a layer surface the focus stays (sloppy
+  focus). Not while a button is held, a pointer or keyboard grab is active, an `exclusive` layer
+  surface or one of Skarn's dialogs has the keyboard, or the session is locked; a window appearing
+  under a still pointer does not take the focus. A click still raises. It is independent of
+  `[workspaces] focus_follows_pointer` (the focused output, 01 W10).
+
+Overrides 01 §4.6's "Skarn has no pointer binds" and 04 §2.19's "Lost" rows for these items.
+
+**A35 — `skarn msg` waits for replies that wait for the user.** The CLI applies no default
+timeout to a request whose reply comes after a person or a job acts: the methods `screenshot`,
+`pick-color` and `pick-window`, and `action` (or a `batch`) carrying `screenshot`, `send-keys`,
+`type` or `kill-window`, whether sent through a named command or `request`; `--timeout MS` still
+applies when given. So the port's `qs ipc call screenshot region`, which sends the `screenshot`
+action through `skarn msg --json request`, keeps its connection (and so its screenshot) until the
+editor closes. Because its requester is an IPC peer, that path shows the editor captioned
+"Screenshot for skarn" with the 500 ms guard (03 §15); the user's `Print` is Skarn's own bind
+(A33). Overrides 02 §17.2's timeout list.
+
+**A36 — The IPC keeps 02's screenshot options and an activity clock.** Against the first
+contract, which left them out without the user's agreement:
+* `decorations` (the frame, for window targets) and `hide_caller` (the peer's own surfaces left out
+  of output, region and all-outputs stills) are method parameters (A17). SHOT.4 builds them:
+  `ScreenshotRequest` gains `frame: bool` (the window scene then includes Skarn's titlebar and
+  border of that window, and `SourceGeometry` is the frame rectangle; the interactive window snap
+  already uses the frame) and `hide_pid: Option<i32>` (every surface of a Wayland client whose
+  credentials pid equals it is left out of the scene; XWayland clients are not matched). A program
+  that runs `skarn msg` as a child is not the caller; a client that wants to hide itself calls the
+  IPC itself (`skarn-ipc`'s `Client`).
+* `SessionState.last_activity_ms` (A20): WM.15's body of `on_user_activity` records the time; the
+  publisher (IPC.5) sends `session-changed` for it at most once a second.
+
+Overrides 02 §15.1's and 03 §19 items 8 and 11's exclusions, and 02 §7.9's missing `idle`.
+
+**A37 — The control centre and the launcher (U8).** Built in the port by QS.7 and QS.8 as 04 §2.21
+and §2.22 describe. The choices the user left open, taken here: the control centre is a bar popup
+opened by a button at the right end of the bar and by `qs -c skarn ipc call controlcentre toggle`;
+the weather location, units and the web-search URL live in the port's `settings.json` (created by
+QS.1 with `services/Settings.qml`, read through a `FileView` and `JsonAdapter`); the weather comes
+from Open-Meteo through `curl`, refreshed every 15 minutes while the shell runs and cached in the
+state directory; GPU and VRAM come from one long-running `nvidia-smi --query-gpu=… -lms 1000`
+process that runs only while the control centre is open (AMD's sysfs counters as a fallback, the
+GPU dials hidden when neither exists); arithmetic and conversions are `qalc` (libqalculate:
+units and currencies with its cached exchange rates, refreshed at most daily), with a JavaScript
+evaluator for plain arithmetic when `qalc` is missing; results go to the clipboard through
+`Quickshell.clipboardText`; favourites are a JSON list of desktop-entry ids in the state directory.
+The power menu's log out is the IPC action `exit`; suspend, reboot and power off are `systemctl`,
+and log out, reboot and power off ask for a second press within 3 s. Test seams, unset in the real
+session like 04 QD23: `QS_SKARN_WEATHER_URL`, `QS_SKARN_GPU_STATS`, `QS_SKARN_POWER_DRYRUN`,
+`QS_SKARN_OPEN_URL`.
 
 ### 0.3 The port's requirements: the ledger
 
@@ -388,7 +610,7 @@ Every requirement of 04 §3, with the package that satisfies it. None is dropped
 | RQ-IPC-6 | IPC.4 | window fields (02 §7.1): `id`, `created_seq` (04's `seq`), `app_id`, `title`, `pid`, `xwayland` (`is_xwayland`), `workspace` (`workspace_id`, a reference string or null), `output`, `geometry` (for a minimized window or one on a hidden workspace: where it returns to, its workspace output's origin plus its parked offset), `focused`, `urgent`, `fullscreen`, `maximized`, `minimized` (the `is_` prefixes go), `focus_seq` (04's `focus_timestamp`; larger is more recent), `icon`; minimized, hidden and special windows are listed |
 | RQ-IPC-7 | IPC.4 | workspace fields (02 §7.2): `id` (a reference string), `number`, `name`, `special` (`is_special`), `output`, `active`, `focused`, `urgent` |
 | RQ-IPC-8 | IPC.4 | output fields (02 §7.3): `name`, `logical {x, y, width, height}` (04's flat `x, y, width, height`), `scale`, `focused`, `active_workspace` (04's `active_workspace_id`), `power` |
-| RQ-IPC-9 | IPC.4 (`cursor`, `layers`), IPC.6 (`focus-window`, `close-window`), WM.14 (`set-output-power`, 04's `output-power {on}`), SHOT.4 (`screenshot`) | `cursor` replies `{cursor: {x, y, output, output_x, output_y, …}}` |
+| RQ-IPC-9 | IPC.4 (`cursor`, `layers`), IPC.6 (`focus-window`, `close-window`), WM.14 (`set-output-power`, 04's `output-power {on}`), SHOT.4 (`screenshot`, with its reply through the action, A17) | `cursor` replies `{cursor: {x, y, output, output_x, output_y, …}}` |
 | RQ-IPC-10 | WM.2 + IPC.4 | `created_seq` = `listing_serial`, the order wlr handles are announced in (WM.7); strings clipped identically (A13) |
 | RQ-IPC-11 | IPC.13 | the icon object of 02 §14.2 plus `path` for pixel sources (A15); `desktop_id`; `file` for an absolute `Icon=` (04 read `name`) |
 | RQ-IPC-12 | IPC.5 | geometry-only changes at most every 50 ms per window during a move or resize (02 §10.4) |
@@ -409,12 +631,12 @@ Every requirement of 04 §3, with the package that satisfies it. None is dropped
 | RQ-WS-4 | WM.4 | 01 W11 |
 | RQ-WS-5 | WM.5 | 01 §3.14 |
 | RQ-WS-6 | IPC.1 (spellings), WM.4 (semantics) | `{ focus-workspace = N }`, `{ move-window-to-workspace = N }`, `{ toggle-special-workspace = "magic" }`, `{ move-window-to-workspace = "special:magic" }` (A1) |
-| RQ-SHOT-1 | SHOT.4 | `"Print" = "screenshot"` or `{ screenshot = "interactive" }`; passes the modal filter, Print again cancels (03 SH-23) |
+| RQ-SHOT-1 | SHOT.4 (+ WM.18: `Print` is a default bind, A33) | `"Print" = "screenshot"` or `{ screenshot = "interactive" }`; passes the modal filter, Print again cancels (03 SH-23) |
 | RQ-SHOT-2 | SHOT.8, SHOT.9 | through the portal (A29); needs `[general] portal = true` (the user's setting) |
 | RQ-SHOT-3 | SHOT.2 | 03 §10 |
 | RQ-SHOT-4 | SHOT.4, IPC.15 | `screenshot {target, save: {"file": …}}` replies after the file is renamed into place |
 | RQ-BIND-1 | IPC.2 (parse), WM.13 (`when-locked`), WM.16 (`repeat`, `when-inhibited`) | A2 |
-| RQ-DPMS-1 | WM.14 (+ TEST.3 headless arm) — **changed** | physical, virtual-device and test-socket input wakes outputs; IPC input actions do not (02 §24 item 9, A8); a headless output that is off renders nothing and reads back black |
+| RQ-DPMS-1 | WM.14 (both `OutputSink::set_power` arms and `HeadlessSink::powered`, A7) — **changed** | physical, virtual-device and test-socket input wakes outputs; IPC input actions do not (02 §24 item 9, A8); a headless output that is off renders nothing and reads back black |
 
 ### 0.4 The drafts' open decisions, as decided
 
@@ -446,7 +668,7 @@ Accepted as proposed (U6) unless the Status column says otherwise.
 | 02 §24.9 | physical input wakes; IPC input and typing neither wake nor count as activity; virtual devices do | accepted (A8) |
 | 02 §24.10 | frame callbacks at 1 Hz while off | accepted (01 §11.1 agrees) |
 | 02 §24.11 | runtime binds only on safe chords; modifier-key binds never swallow | accepted |
-| 02 §24.12 | IPC screenshots follow `[capture] clients`; clipboard and notify off unless asked; `hide_caller` default false | accepted, except `hide_caller` is not in S1 (A17, 03 §19 item 11) |
+| 02 §24.12 | IPC screenshots follow `[capture] clients`; clipboard and notify off unless asked; `hide_caller` default false | accepted (`hide_caller` is in S1, A36) |
 | 02 §24.13 | no runtime config writes except `configure-output` | accepted |
 | 02 §24.14 | `focus.window` keeps the last window under a launcher | accepted |
 | 02 §24.15 | `close-window` without an id acts on the keyboard focus | accepted |
@@ -456,10 +678,10 @@ Accepted as proposed (U6) unless the Status column says otherwise.
 | 03 §19.5 | `cursor = false`, no toggle in the UI | accepted |
 | 03 §19.6 | multi-output regions at the largest scale | accepted |
 | 03 §19.7 | outputs changing cancel the UI | accepted |
-| 03 §19.8 | window target = client area, window snap = frame | accepted |
+| 03 §19.8 | window target = client area, window snap = frame | accepted; the IPC's `decorations` asks for the frame (A36) |
 | 03 §19.9 | `freeze = false` captures at confirmation | accepted |
 | 03 §19.10 | notifications only through the portal | accepted (A29) |
-| 03 §19.11 | no `hide_caller`, no HDR companion, no blur/pixelate/highlighter, no moving or deleting single annotations | accepted (U7 for the companion) |
+| 03 §19.11 | no `hide_caller`, no HDR companion, no blur/pixelate/highlighter, no moving or deleting single annotations | accepted (U7 for the companion), except that `hide_caller` is in S1 (A36) |
 | 03 §19.12 | default `path` in the pictures directory; the user sets `/mnt/HDD/…` | accepted (U3) |
 | 03 §19.13 | interactive IPC screenshots allowed under `clients = "portal"` | accepted |
 | 03 §19.14 | no indicator for IPC stills | accepted |
@@ -480,14 +702,21 @@ Accepted as proposed (U6) unless the Status column says otherwise.
 
 ### 0.5 Follow-ups (not in S1)
 
-* Pinned or sticky windows, window rules (`app_id` → workspace, opacity, always-on-top) (U7).
+Agreed with the user (U7, U10):
+* Pinned or sticky windows, window rules (`app_id` → workspace, opacity) (U7).
+* Always-on-top (U10).
+* `Super` + wheel workspace scrolling, and wheel binds in general (`"Super+WheelDown" = {
+  focus-workspace = "+1" }`, a pointer chord kind next to A34's buttons) (U10). Until then the
+  bar's wheel on the workspace pills scrolls workspaces (04 §2.10).
+* The three-finger touchpad workspace swipe (libinput gestures) (U10).
 * EIS/libei and a RemoteDesktop portal (U7; 02 §13.9 is the design to start from).
 * An HDR companion file (JPEG XL, AVIF or PNG with cICP) next to the SDR PNG (U7).
 * Blur (with `ext-background-effect-v1`, which Quickshell 0.3.1 binds) and animations (U7).
+
+Later by construction:
 * S2: the native panel and its supervised helper (U1).
-* `SessionState.idle` (A20), `decorations` and `hide_caller` for IPC screenshots (A17), pointer
-  binds and gestures (01 §4.6), a Quickshell patch exposing ext-foreign-toplevel identifiers on
-  `Toplevel` (04 V10), CI on a GPU runner (04 TD14).
+* A Quickshell patch exposing ext-foreign-toplevel identifiers on `Toplevel` (04 V10, accepted),
+  and CI on a GPU runner (04 TD14, accepted).
 
 ---
 
@@ -623,7 +852,7 @@ action's reply is an `ActionReply` (02 §9.8).
 | `focus-output` | **`output`**, `warp_pointer` = true | output | WM.4 |
 | `set-output-power` | **`state`**, `output` = "*" | output | WM.14 |
 | `configure-output` | `output`, `mode`, `scale`, `transform`, `position`, `enabled`, `vrr`, `hdr`, `sdr_white`, `reset` | output | IPC.7 |
-| `toggle-hdr` | **`toggle-hdr`**: an output name, or `"*"` for the output under the pointer (as today) | output | existing |
+| `toggle-hdr` | **`output`**: an `OutputRef`, where `"*"` means the output under the pointer here (not all outputs), as today; `{ toggle-hdr = "DP-1" }` is the primary-field form | output | existing |
 | `inhibit-idle` | **`state`** = toggle, `reason` | output | WM.15 (A20) |
 | `switch-keyboard-layout` | **`layout`** | window | IPC.6 |
 | `toggle-shortcuts-inhibit` | – | window | WM.16 |
@@ -632,8 +861,11 @@ action's reply is an `ActionReply` (02 §9.8).
 | `screenshot` | **`target`** = "interactive", `edit`, `cursor`, `freeze`, `save`, `clipboard`, `notify` (A17) | capture | SHOT.4 |
 | `stop-sharing` | – | capture | existing |
 | `stop-capture` | **`session`** | capture | IPC.6 |
+| `move-window-interactive`, `resize-window-interactive` | – | window | WM.19 — pointer binds only (A34) |
 
-* **Bind values** (A2): an action plus any of `repeat`, `when-locked`, `when-inhibited`.
+* **Bind values** (A2): an action plus any of `repeat`, `when-locked`, `when-inhibited`; or
+  `"none"`, which removes a default bind (A33).
+* **Default binds:** A33; `[binds]` is merged over them chord by chord.
 * **References:** workspaces by `WorkspaceRef` (A3: `3`, `"name:web"`, `"special"`,
   `"special:magic"`, `"+1"`/`"-1"`, `"e+1"`, `"r+1"`, `"previous"`, `"empty"`); outputs by
   `OutputRef` (`"DP-1"`, `"focused"`, `"*"` where stated, `"left"`/`"right"`/`"up"`/`"down"`,
@@ -679,35 +911,38 @@ Names and owners are binding; bodies follow the design doc.
 | `on_output_power_changed(output, on)` | WM.2 | WM.14 | WM.13 (`lock_check`), IPC.5 |
 | `on_lock_changed(locked)` | WM.2 | WM.13 | IPC.5 (`touch(Session)`), IPC.9 (`synthetic_refresh`), SHOT.4 (`screenshot_session_locked`) |
 | `on_idle_inhibit_changed(inhibited)` | WM.2 | WM.15 | IPC.5 |
-| `on_user_activity(kind)` | TEST.2 | TEST.2 (physical input), IPC.10 (virtual devices) | WM.14 (wake), WM.15 (idle) |
+| `on_user_activity(kind)` | TEST.2 | TEST.2 (physical input), IPC.10 (virtual devices, not the typist's keyboard) | WM.14 (wake), WM.15 (idle, `last_activity_ms`) |
 | `on_ipc_connection_closed(conn)` | IPC.3 | IPC.3 | WM.15, SHOT.4, IPC.9 |
 | `on_config_reloaded(result)` | IPC.5 | IPC.5 (`reload_config`, `src/config/mod.rs:1165`) | IPC.5 |
 | `on_modal_changed(modal)` | IPC.9 | IPC.9 (`src/ui/mod.rs`) | IPC.9, IPC.5 |
-| `on_screenshot_taken(&ScreenshotTaken)` | SHOT.4 | SHOT.4 | IPC.15 (`screenshot-taken`) |
+| `on_screenshot_taken(&ScreenshotTaken)` | SHOT.4 | SHOT.4 | IPC.15 (`screenshot-taken {screenshot: taken.info()}`) |
 
 **Functions other areas call.**
 
 | Provider | Items | Consumers |
 |----------|-------|-----------|
 | WM.2 | `window::{set_urgent, is_urgent, focus_stamp, last_focused, set_inhibits_idle, inhibits_idle}`, `ToplevelInfo::listing_serial`, `WindowChange`, `Skarn::{warp_pointer, refresh_pointer_focus}` | IPC.4, IPC.6, WM.7, WM.12, WM.15 |
+| WM.2 (A31, placeholders) | `lock::{LockView, lock_view}`, `Skarn::is_locked`; `power::{OutputPower, PowerCause}`, `Skarn::output_power`; `idle::{IdleInhibitOwner, IdleInhibitorInfo}`, `Skarn::{idle_inhibited, idle_inhibitors, last_activity_ms}` | IPC.4 (`SessionState`, `Output.power`, `Focus.keyboard`), IPC.5, IPC.9, SHOT.4 (the `locked` error); WM.13, WM.14, WM.15 replace the bodies |
 | WM.3 (A14) | `WorkspaceState`, `Skarn::{managed_windows, window_workspace, workspace_output, focused_output, shown_workspaces, window_placement, workspace_infos}`, `WorkspaceInfo`, `WindowPlacement`, `WorkspaceError` | IPC.4, SHOT.4, WM.4–WM.7 |
-| WM.4 | `Skarn::{run_workspace_action, activate_window(w, ActivationSource), activate_window_no_raise, move_window_to_workspace, assign_workspace, apply_workspace_changes}` | IPC.6, WM.7, WM.12 |
+| WM.4 | `Skarn::{run_workspace_action, activate_window(w, ActivationSource), activate_window_no_raise, move_window_to_workspace, assign_workspace, apply_workspace_changes}` | IPC.6, WM.7, WM.12, WM.19 |
 | WM.11 | `Skarn::{set_compositor_clipboard(CompositorSelection), set_owned_selection, clear_owned_selection}` | SHOT.10 |
-| WM.13 | `Skarn::is_locked()`, `lock::lock_view(output)` | SHOT.4, IPC (through the hook), WM.15 |
-| WM.14 | `Skarn::{set_output_power, set_all_outputs_power, output_power}`, `OutputPower`, `PowerCause`, `OutputSink::set_power` (Drm arm) | IPC.4 (`Output.power`), TEST.3 (Headless arm) |
-| WM.15 | `Skarn::{set_ipc_idle_inhibit(owner, reason), idle_inhibited, idle_inhibitors}`, `IdleInhibitOwner` | IPC (through `inhibit-idle` and the hooks) |
-| IPC.1 | the whole `skarn-ipc` crate: wire, `Action`, `BindValue`, `WorkspaceRef`, `OutputRef`, model, events, `ErrorCode`, `Class`, `discover`, `Replica` | every area, the harness |
-| IPC.2 | `Skarn::run_action(&Action, &ActionContext) -> ActionStart`, `Keybind { locked, inhibited, repeat }` | WM, SHOT (arms), the key filter |
-| IPC.3 | `IpcState`, `ConnId`, `Skarn::child_env` with `SKARN_SOCKET`, `SKARN_EXE` | IPC.*, the port |
+| WM.13 | the bodies of `Skarn::is_locked()` and `lock::lock_view(output)`; `LockState` | WM.15, WM.16, WM.19; SHOT.4 and the IPC through WM.2's placeholders and the hook |
+| WM.14 | `Skarn::{set_output_power, set_all_outputs_power}` and the body of `output_power`; both arms of `OutputSink::set_power`, `HeadlessSink::powered` | WM.13, TEST.5, the harness (IPC-5); IPC.4 through WM.2's placeholder, IPC.5 through the hook `on_output_power_changed` (`Output.power` is `on` until WM.14) |
+| WM.15 | `Skarn::set_ipc_idle_inhibit(owner, reason)` and the bodies of `idle_inhibited`, `idle_inhibitors`, `last_activity_ms` | the IPC through `inhibit-idle`, the hooks and WM.2's placeholders |
+| WM.18 | `default_binds()`, the merge in `compile_binds`, `[general] default_binds` | WM.19, QS.5 |
+| WM.19 | `pointer_binds::{PointerBind, parse_pointer_chord}`, `[input] focus_follows_mouse` | — |
+| IPC.1 | the whole `skarn-ipc` crate: wire, `Action` (with `bindable()`, `pointer_only()`), `BindValue` (with `Unbind`), `WorkspaceRef`, `OutputRef`, model, events, `ErrorCode`, `Class`, `discover`, `Replica` | every area, the harness |
+| IPC.2 | `Skarn::run_action(&Action, &ActionContext) -> ActionStart`, `Keybind { locked, inhibited, repeat }` | WM, SHOT (arms), the key filter, WM.18 |
+| IPC.3 | `IpcState` (with `new_job`, `complete`), `ConnId`, `JobId`, `Skarn::child_env` with `SKARN_SOCKET`, `SKARN_EXE` and `[general] env` | IPC.*, SHOT.4 (the action's reply), WM.15, the port |
 | IPC.9 | `SyntheticInput` core, `Skarn::{synthetic_register, synthetic_gate, synthetic_refresh, …}` | IPC.10, IPC.11 |
 | SHOT.1 | `HdrToSdr`, `color::math::Rolloff`, `source_peak`, `Conversion.tone` | SHOT.4 |
-| SHOT.4 | `Skarn::{screenshot, screenshot_action, screenshot_cancel, screenshot_connection_closed, screenshot_interactive}`, `ScreenshotRequest`, `ScreenshotTarget`, `Deliveries { memory }`, `ScreenshotDone { pixels }`, `PhysicalTexture`, `SkarnRenderElement::Physical` | IPC.15, SHOT.7 |
+| SHOT.4 | `Skarn::{screenshot, screenshot_action, screenshot_cancel, screenshot_connection_closed, screenshot_interactive}`, `ScreenshotRequest { frame, hide_pid }`, `ScreenshotTarget`, `Deliveries { memory }`, `ScreenshotDone { pixels, requester, target, time_ms }`, `ScreenshotTaken`, `info()`, `PhysicalTexture`, `SkarnRenderElement::Physical` | IPC.15, SHOT.7, SHOT.8 |
 | SHOT.5 | `OutputColor::{hold, display_peak}`, `Skarn::set_color_hold` | SHOT.4 (peak), SHOT.7 |
-| SHOT.8 | `Skarn::notify(Notification) -> Result<u32, NotifyUnavailable>` | SHOT, any later area |
+| SHOT.8 | `Skarn::notify(Notification) -> Result<u32, NotifyUnavailable>` | SHOT.9, any later area |
 | TEST.1 | `OutputSink`, `KmsDevice`, `Backend::{is_active, change_vt, is_headless}` | WM.14, TEST.3, every backend package |
-| TEST.2 | `InputSource`, `Skarn::{keyboard_key, pointer_motion_relative, pointer_motion_absolute, pointer_motion_to, pointer_button, pointer_axis}`, `synthetic::keymap::{KeyStroke, resolve_chord, keycode_for}` | IPC.9, TEST.4 |
-| TEST.3/TEST.4 | `skarn --headless`, `--ready-fd`, `--test-socket` | the harness |
-| TEST.6 | the `e2e` harness API (04 §4.5) | every area's scenarios |
+| TEST.2 | `InputSource`, `Skarn::{keyboard_key, pointer_motion_relative, pointer_motion_absolute, pointer_motion_to, pointer_button, pointer_axis}`, `synthetic::keymap::{KeyStroke, resolve_chord, keycode_for}` | IPC.9, TEST.4, WM.19 |
+| TEST.3/TEST.4 | `skarn --headless`, `--ready-fd`, `--test-socket` | the harness, WM.14 |
+| TEST.6 | the `e2e` harness API (04 §4.5), `gate()` (A32) | every package that owns scenarios (A32) |
 
 ### 1.7 Testing conventions
 
@@ -733,7 +968,8 @@ Names and owners are binding; bodies follow the design doc.
   private D-Bus; tests wait on state, never on sleeps; pixels are probed with tolerances, never
   compared with golden images of Qt text; missing tools skip (`SKIP: <tool>`),
   `SKARN_E2E_STRICT=1` makes skips fail; the stale-binary guard refuses an old `skarn`. Each area
-  appends its scenarios to its own `e2e/tests/<area>.rs`.
+  appends its scenarios to its own `e2e/tests/<area>.rs`. The suite runs only with `SKARN_E2E=1`
+  (`make e2e` sets it after building); otherwise every scenario returns at once (A32).
 * **No test touches the user's session**: never `WAYLAND_DISPLAY`/`DISPLAY` of the running session,
   never the session bus, never `~/.config/skarn`, never `~/.config/quickshell/hyprland`.
 * **Acceptance names the lowest layer that proves it**, plus an end-to-end scenario when behaviour
@@ -760,16 +996,19 @@ Names and owners are binding; bodies follow the design doc.
   at the time of writing, unless the lead names another); the lead merges with `git merge --no-ff`
   and re-runs the done checks on the result. Lockfile conflicts: `git checkout --ours Cargo.lock`,
   then `cargo metadata` (adds entries without bumping versions). An interrupted package is committed
-  as "WIP" on its branch; the next agent resets it softly and finishes.
+  as "WIP" on its branch; the next agent resets it softly and finishes. The QS packages' branches in
+  the port repository follow A30 with the same rules.
 * **Commits:** a short imperative subject, a prose body explaining the behaviour, and the
   `Co-Authored-By` trailer the session's system reminder gives.
 * **Done** (every package): its acceptance passes; `cargo test --workspace` and
-  `cargo clippy --workspace --all-targets --all-features` are clean; render, backend and UI
-  packages keep `skarn --test-renderer` and `skarn --ui-preview` green under validation (§1.7);
-  every config key it adds is in `config.example.toml` and `skarn --check-config
-  config.example.toml` passes; its scenarios in `e2e/tests/<area>.rs` pass once the harness exists
-  (TEST.6); `docs` it names are updated. Skarn links against libseat (package `seatd`): a missing
-  `-lseat` is an environment problem, not the package's.
+  `cargo clippy --workspace --all-targets --all-features` are clean (the end-to-end suite is gated
+  and does not run there, A32); render, backend and UI packages keep `skarn --test-renderer` and
+  `skarn --ui-preview` green under validation (§1.7); every config key it adds is in
+  `config.example.toml` and `skarn --check-config config.example.toml` passes; a package that owns
+  scenarios (A32) runs `make e2e` (which builds first, so the stale-binary guard only fails on a
+  build that did not happen) and its scenarios pass, and the scenarios already on the integration
+  branch still pass; `docs` it names are updated. Skarn links against libseat (package `seatd`): a
+  missing `-lseat` is an environment problem, not the package's.
 
 ---
 
@@ -801,6 +1040,7 @@ Names and owners are binding; bodies follow the design doc.
 | `clip` | WM.11 |
 | `power` | WM.14 → WM.15 |
 | `inhibit` | WM.16 |
+| `binds` | WM.18 → WM.19 |
 | `ipc-crate` | IPC.1 → IPC.8 |
 | `ipc-server` | IPC.2 → IPC.3 → IPC.4 → IPC.5 → IPC.15 → IPC.16 |
 | `ipc-actions` | IPC.6 → IPC.7 |
@@ -814,7 +1054,8 @@ Names and owners are binding; bodies follow the design doc.
 | `test` | TEST.1 → TEST.2 → TEST.3 → TEST.4 → TEST.5 |
 | `harness` | TEST.6 → TEST.7 → QS.6 |
 | `scenarios` | TEST.8 |
-| `qs` | QS.1 → QS.5 → QS.3 → QS.2 → QS.4 (QML in `~/.config/quickshell/skarn`, A30; builds Skarn only for checks) |
+| `qs` | QS.1 → QS.5 → QS.3 → QS.2 → QS.4 → QS.7 (QML in the port repository, A30; builds Skarn only for checks) |
+| `qs-launcher` | QS.8 (port repository, A30) |
 | `docs` | WM.17 → DOC.1 |
 
 * **Hot files** (packages in merge order; (A) = append-only for that package):
@@ -822,12 +1063,13 @@ Names and owners are binding; bodies follow the design doc.
 | File | Packages | Kind |
 |------|----------|------|
 | `Cargo.toml`, `Cargo.lock` | IPC.1, WM.1, IPC.2, IPC.3, SHOT.2, IPC.13, TEST.4, WM.7, IPC.11, TEST.6, WM.9 | (A) |
-| `config.example.toml` | WM.3, IPC.3, SHOT.2, IPC.10, WM.14, WM.9, WM.13, WM.16 (all A); DOC.1 (review) | (A) |
-| `src/main.rs` | IPC.8 (`msg` dispatch), TEST.3 (`--headless`) serialize; WM.3, IPC.2, IPC.12, WM.11, IPC.3, SHOT.2, TEST.2, WM.7, WM.12, WM.14, WM.13, WM.15, WM.16 (A: `mod` and `--check-config` lines) | mixed |
-| `src/state.rs` | WM.2, WM.10, WM.11, WM.4, WM.12, WM.13 serialize; WM.3, IPC.3, SHOT.2, IPC.9, WM.7, WM.14, WM.15, WM.16 (A: field + constructor) | mixed |
-| `src/config/mod.rs` | IPC.2, IPC.3, WM.12, IPC.7 serialize; WM.3, SHOT.2, IPC.10, WM.14, IPC.5, IPC.6, WM.13, WM.16, IPC.14 (A) | mixed |
-| `src/input.rs` | IPC.2, TEST.1, TEST.2, IPC.9, WM.4, SHOT.4, WM.13, WM.16, IPC.14 | serialize |
-| `src/shell.rs` | WM.2, WM.10, WM.4, IPC.6, WM.13 | serialize |
+| `config.example.toml` | WM.3, IPC.3, SHOT.2, WM.18 (its own `[binds]` section), IPC.10, WM.14, WM.9, WM.13, WM.19, WM.16 (all A); DOC.1 (review) | (A) |
+| `src/main.rs` | IPC.8 (`msg` dispatch), TEST.3 (`--headless`) serialize; WM.2, WM.3, IPC.2, IPC.12, WM.11, IPC.3, SHOT.2, TEST.2, WM.18, WM.7, WM.12, WM.14, WM.13, WM.19, WM.15, WM.16 (A: `mod` and `--check-config` lines) | mixed |
+| `src/state.rs` | WM.2, WM.10, WM.11, WM.4, WM.12, WM.13 serialize; WM.3, IPC.3, SHOT.2, IPC.9, WM.7, WM.14, WM.19, WM.15, WM.16 (A: field + constructor) | mixed |
+| `src/config/mod.rs` | IPC.2, IPC.3, WM.18, WM.12, IPC.7 serialize; WM.3, SHOT.2, IPC.10, WM.14, IPC.5, IPC.6, WM.13, WM.19, WM.16, IPC.14 (A) | mixed |
+| `src/input.rs` | IPC.2, TEST.1, TEST.2, IPC.9, WM.4, SHOT.4, WM.13, WM.16, IPC.14 serialize; WM.19 (A: one call line in `pointer_button`, one in the motion functions) | mixed |
+| `src/shell.rs` | WM.2, WM.10, WM.4, IPC.6, WM.13 serialize; WM.19 (A: the bind-started move and resize beside `begin_move`/`begin_resize`) | mixed |
+| `src/lock.rs`, `src/power.rs`, `src/idle.rs` | WM.2 (placeholders, A31), then WM.13, WM.14, WM.15 respectively serialize; IPC.7 (A: `Serialize` derives on `[lock]`, `[idle]`) | mixed |
 | `src/xwayland.rs` | WM.2, IPC.12, WM.11, WM.4, WM.12 | serialize |
 | `src/window.rs` | WM.2, WM.12, WM.15 | serialize |
 | `src/layer.rs` | WM.10, WM.4, IPC.5, WM.13 | serialize |
@@ -836,7 +1078,7 @@ Names and owners are binding; bodies follow the design doc.
 | `src/capture/mod.rs` | WM.1, WM.8, IPC.4, WM.4, SHOT.4, WM.9, WM.5 | serialize |
 | `src/capture/{render,views,scene,session,tests}.rs` | WM.1, WM.8, TEST.1, IPC.4, SHOT.4, WM.9, WM.5 | serialize |
 | `src/capture/policy.rs` | WM.9, IPC.7 serialize; WM.11, WM.6, WM.7, WM.14, IPC.11, WM.13 (A: predicates) | mixed |
-| `src/backend/{mod,apply,device,surface,hdr,sink,vrr}.rs` | SHOT.1, SHOT.5, TEST.1, IPC.3, SHOT.2, TEST.3, TEST.4, WM.4, WM.14, IPC.5, WM.13, TEST.5, IPC.7 | serialize per file |
+| `src/backend/{mod,apply,device,surface,hdr,sink,vrr,headless}.rs` | SHOT.1, SHOT.5, TEST.1, IPC.3, SHOT.2, TEST.3, TEST.4, WM.4, WM.14, IPC.5, WM.13, TEST.5, IPC.7 (per file: `mod` TEST.1, IPC.3, TEST.3, WM.4, IPC.5, IPC.7, with WM.14 (A: one call line after `activate()`); `headless` TEST.3, TEST.4, WM.14, TEST.5) | serialize per file |
 | `src/backend/render_elements.rs` | SHOT.4, WM.13 | serialize |
 | `src/backend/overlay.rs` | WM.13 | (A) |
 | `src/ui/mod.rs` | WM.1, IPC.9, SHOT.6, IPC.5, WM.13, SHOT.7, IPC.15 | serialize |
@@ -856,49 +1098,53 @@ Names and owners are binding; bodies follow the design doc.
 | `portal/src/**` | WM.1, SHOT.9 | serialize |
 | `e2e/tests/<area>.rs` | TEST.6 (creates all), TEST.8, every area's scenarios | (A) per file |
 | `README.md`, `docs/ARCHITECTURE.md` | DOC.1 only | — |
+| port: `shell.qml` | QS.1 (creates), QS.2, QS.4 serialize (lane `qs`); QS.7, QS.8 (A: one component and one `IpcHandler` each, `debug` fields) | mixed |
+| port: `bar/Bar.qml`, `services/Settings.qml`, `settings.json` | QS.1 (creates all three); QS.7 (A: the control-centre button in Bar) | (A) |
 
 ### 2.1 WM — workspaces and window-management protocols (01)
 
 | Id | Package | Files | Depends on | Acceptance |
 |----|---------|-------|------------|------------|
 | WM.1 | Rename the capture "workspace" to "all outputs" (01 §2); portal contract amendment A16 (A26) | `src/capture/{source,geometry,scene,render,views,mod,tests}.rs` [H], `src/ui/{mod,picker,strings}.rs` [H], `src/portal/{protocol,mod,tests}.rs` [H], `examples/capture-probe.rs`, `protocols/protocols/skarn-portal-v1.xml` [H], `protocols/{tests/roundtrip.rs, tests/fixtures/skarn-portal-v1-pre-s1.xml (new), examples/portal-probe.rs, Cargo.toml}`, `portal/src/**` (01 §2.2), `docs/design/portal/00-contract.md`, `docs/PORTAL.md`, `Cargo.lock` (A) | — | 01 §17.2 WM.1 (the wire test against the pre-S1 XML; `grep` finds only the kept names; old and new restore tokens decode); `cargo test --workspace --all-features` |
-| WM.2 | Hooks of A11 (all created, WM's call sites), window facts of A12, `listing_serial` in the toplevel tracker, `warp_pointer`/`refresh_pointer_focus` | `src/hooks.rs` (A), `src/window.rs` [H], `src/shell.rs` [H], `src/state.rs` [H], `src/xwayland.rs` [H], `src/capture/toplevels.rs` | — | 01 §17.2 WM.2; `listing_serial` strictly increases in creation order and never repeats (tracker unit test); `focus_stamp` strictly increases; every hook of A11 exists with a doc comment naming its callers |
+| WM.2 (changed) | Hooks of A11 (all created, WM's call sites), window facts of A12, `listing_serial` in the toplevel tracker, `warp_pointer`/`refresh_pointer_focus`, the placeholders of A31 | `src/hooks.rs` (A), `src/window.rs` [H], `src/shell.rs` [H], `src/state.rs` [H], `src/xwayland.rs` [H], `src/capture/toplevels.rs`, `src/{lock,power,idle}.rs` (new, placeholders), `src/main.rs` (A: three `mod` lines) | — | 01 §17.2 WM.2; `listing_serial` strictly increases in creation order and never repeats (tracker unit test); `focus_stamp` strictly increases; every hook of A11 exists with a doc comment naming its callers; the placeholders answer unlocked, `On`, not inhibited, no activity |
 | WM.3 (changed) | Workspace model, reference resolution (`WorkspaceRef` from `skarn-ipc`, A3), `[workspaces]` (`src/workspace/config.rs`), `WorkspaceState` field and read accessors (A14), `--check-config` line | `src/workspace/{mod,model,reference,config}.rs` (new), `src/state.rs` (A), `src/config/mod.rs` (A), `config.example.toml` (A), `src/main.rs` (A) | IPC.1 | 01 §17.2 WM.3's model tests (every §3.8/§3.9 row, invariants, the 10 000-operation random run); `WorkspaceTarget` resolution; accessors on an empty model: `focused_output()` is the output under the pointer, `managed_windows()` the space plus the minimized windows; config tests for `[workspaces]` only (A23) |
-| WM.4 | Workspaces in the compositor (01 §3.5–3.17); `run_action` arms for `focus-workspace`, `move-window-to-workspace` (`follow` default true), `move-window-to-output`, `toggle-special-workspace`, `rename-workspace`, `move-workspace-to-output`, `focus-output` (A22); call sites of `on_workspaces_changed`/`on_focused_output_changed`; `activate_window_no_raise` | `src/workspace/mod.rs` [H], `src/state.rs` [H], `src/shell.rs` [H], `src/input.rs` [H], `src/xwayland.rs` [H], `src/layer.rs` [H], `src/backend/{mod,apply,device}.rs` [H], `src/portal/{parent,dialog}.rs`, `src/ui/picker.rs` [H], `src/capture/mod.rs` [H], `src/hooks.rs` (A), `src/ipc/actions.rs` (A) | WM.2, WM.3, IPC.2 | 01 §17.2 WM.4 (unit tests, manual items → TTY T7, T26); scenarios WS-1, WS-2 (owed to TEST.8 if TEST.6 is not merged) |
+| WM.4 | Workspaces in the compositor (01 §3.5–3.17); `run_action` arms for `focus-workspace`, `move-window-to-workspace` (`follow` default true), `move-window-to-output`, `toggle-special-workspace`, `rename-workspace`, `move-workspace-to-output`, `focus-output` (A22); call sites of `on_workspaces_changed`/`on_focused_output_changed`; `activate_window_no_raise` | `src/workspace/mod.rs` [H], `src/state.rs` [H], `src/shell.rs` [H], `src/input.rs` [H], `src/xwayland.rs` [H], `src/layer.rs` [H], `src/backend/{mod,apply,device}.rs` [H], `src/portal/{parent,dialog}.rs`, `src/ui/picker.rs` [H], `src/capture/mod.rs` [H], `src/hooks.rs` (A), `src/ipc/actions.rs` (A) | WM.2, WM.3, IPC.2 | 01 §17.2 WM.4 (unit tests, manual items → TTY T7, T26); its scenarios WS-1, WS-2 are TEST.8's (A32) |
 | WM.5 | Capture of windows on hidden workspaces, `suspended` policy, picker ranking (01 §3.14) | `src/capture/{mod,render,views,cursor}.rs` [H], `src/workspace/mod.rs` [H], `src/ui/picker.rs` [H] | WM.4, WM.1 | 01 §17.2 WM.5; scenario PO-2 when the portal suite runs |
-| WM.6 | ext-workspace-v1 (01 §5) | `src/workspace/{protocol,tests}.rs` (new), `src/workspace/mod.rs` [H], `src/capture/policy.rs` (A), `src/hooks.rs` (A) | WM.4 | 01 §17.2 WM.6 harness; scenario WS-3 |
-| WM.7 | wlr-foreign-toplevel-management v3 (01 §6) | `src/toplevel_management.rs` + `tests.rs` (new), `src/state.rs` (A), `src/capture/policy.rs` (A), `src/hooks.rs` (A), `src/main.rs` (A), `Cargo.toml` (A, dev-dep `wayland-protocols-wlr` client) | WM.4 | 01 §17.2 WM.7; handles in `listing_serial` order = IPC `created_seq` order; scenario PR-7 |
+| WM.6 | ext-workspace-v1 (01 §5) | `src/workspace/{protocol,tests}.rs` (new), `src/workspace/mod.rs` [H], `src/capture/policy.rs` (A), `src/hooks.rs` (A) | WM.4 | 01 §17.2 WM.6 harness; its scenario WS-3 is TEST.8's |
+| WM.7 | wlr-foreign-toplevel-management v3 (01 §6) | `src/toplevel_management.rs` + `tests.rs` (new), `src/state.rs` (A), `src/capture/policy.rs` (A), `src/hooks.rs` (A), `src/main.rs` (A), `Cargo.toml` (A, dev-dep `wayland-protocols-wlr` client) | WM.4 | 01 §17.2 WM.7; handles in `listing_serial` order = IPC `created_seq` order; its scenario PR-7 is TEST.8's |
 | WM.8 | Capture engine: export session kind (01 §7.2) | `src/capture/{session,protocol,render,mod,tests}.rs` [H] | WM.1 | 01 §17.2 WM.8 |
-| WM.9 | hyprland-toplevel-export v2 (01 §7.1, §7.3, §7.4); `[capture] indicator_previews` (A23) | `protocols/{protocols/hyprland-toplevel-export-v1.xml (new), Cargo.toml, src/lib.rs, README (new)}` [H], `src/capture/{export (new),mod,tests}.rs` [H], `src/capture/policy.rs` [H], `config.example.toml` (A), `Cargo.lock` (A) | WM.7, WM.8 | 01 §17.2 WM.9; scenario PR-8 |
-| WM.10 | Layer fixes L1–L5, layer popup grabs, work-area popup constraint (01 §8) | `src/layer.rs` [H], `src/shell.rs` [H], `src/state.rs` [H] | WM.2 (files) | 01 §17.2 WM.10 unit tests; scenarios PR-1, PR-2, PR-3 (owed to TEST.8); TTY T3, T4. The ARCHITECTURE correction (01 §8.2) is DOC.1's |
-| WM.11 | Selections (01 §13) | `src/selection.rs` + `tests.rs` (new), `src/state.rs` [H], `src/xwayland.rs` [H], `src/capture/policy.rs` (A), `src/main.rs` (A) | — | 01 §17.2 WM.11; scenario PR-6 (owed); TTY T10 |
-| WM.12 | xdg-activation, urgency sources (X11 `WM_HINTS`), spawn tokens (01 §12) | `src/activation.rs` (new), `src/window.rs` [H], `src/state.rs` [H], `src/config/mod.rs` [H] (`Skarn::spawn`), `src/xwayland.rs` [H], `src/main.rs` (A) | WM.2, WM.4 | 01 §17.2 WM.12; scenario PR-9 |
-| WM.13 | ext-session-lock (01 §9); `[lock]` in `src/lock.rs`; `when-locked` in the key filter and the filter order of A28; `on_lock_changed` call sites | `src/lock.rs` + `tests.rs` (new), `src/state.rs` [H], `src/input.rs` [H], `src/decor/mod.rs` [H], `src/layer.rs` [H], `src/shell.rs` [H], `src/backend/{render_elements,surface,apply}.rs` [H], `src/backend/overlay.rs` (A), `src/ui/mod.rs` [H], `src/config/mod.rs` (A), `config.example.toml` (A), `src/main.rs` (A), `src/hooks.rs` (A), `src/capture/policy.rs` (A) | WM.10, WM.4, WM.14, IPC.2 | 01 §17.2 WM.13 (state machine, harness incl. the denied-unlock case, GPU test, key filter); scenario PR-4; TTY T11, T12 |
-| WM.14 | DPMS, wlr-output-power, `set-output-power` arm, `[idle] wake_on_key`/`wake_on_pointer` (in `src/power.rs`), the wake body of `on_user_activity`, `OutputSink::set_power` for both sinks (A7) | `src/power.rs` + `tests.rs` (new), `src/backend/{surface,hdr,device,sink}.rs` [H], `src/hooks.rs` (A), `src/config/mod.rs` (A), `config.example.toml` (A), `src/main.rs` (A), `src/ipc/actions.rs` (A), `src/state.rs` (A), `src/capture/policy.rs` (A) | TEST.1, TEST.2, TEST.3 | 01 §17.2 WM.14; headless: a powered-off output reads back black, a test-socket key turns it on (IPC-5); TTY T25 on NVIDIA |
-| WM.15 | Idle notify and inhibit (01 §10); `inhibit-idle` (A20); the idle body of `on_user_activity`; release on `on_ipc_connection_closed`; `window::set_inhibits_idle`; `on_idle_inhibit_changed` call site | `src/idle.rs` (new), `src/window.rs` [H], `src/state.rs` (A), `src/hooks.rs` (A), `src/ipc/actions.rs` (A), `src/main.rs` (A) | WM.13, WM.14, IPC.3 | 01 §17.2 WM.15; a connection's inhibitor goes with the connection; a bind's `inhibit-idle` toggles owner 0; scenario PR-5 |
+| WM.9 | hyprland-toplevel-export v2 (01 §7.1, §7.3, §7.4); `[capture] indicator_previews` (A23) | `protocols/{protocols/hyprland-toplevel-export-v1.xml (new), Cargo.toml, src/lib.rs, README (new)}` [H], `src/capture/{export (new),mod,tests}.rs` [H], `src/capture/policy.rs` [H], `config.example.toml` (A), `Cargo.lock` (A) | WM.7, WM.8, TEST.6 | 01 §17.2 WM.9; scenario PR-8 |
+| WM.10 | Layer fixes L1–L5, layer popup grabs, work-area popup constraint (01 §8) | `src/layer.rs` [H], `src/shell.rs` [H], `src/state.rs` [H] | WM.2 (files) | 01 §17.2 WM.10 unit tests; TTY T3, T4. Its scenarios: PR-2 is TEST.8's, PR-1 and PR-3 (they need the port) QS.6's. The ARCHITECTURE correction (01 §8.2) is DOC.1's |
+| WM.11 | Selections (01 §13) | `src/selection.rs` + `tests.rs` (new), `src/state.rs` [H], `src/xwayland.rs` [H], `src/capture/policy.rs` (A), `src/main.rs` (A) | — | 01 §17.2 WM.11; TTY T10; its scenario PR-6 is TEST.8's |
+| WM.12 | xdg-activation, urgency sources (X11 `WM_HINTS`), spawn tokens (01 §12) | `src/activation.rs` (new), `src/window.rs` [H], `src/state.rs` [H], `src/config/mod.rs` [H] (`Skarn::spawn`), `src/xwayland.rs` [H], `src/main.rs` (A) | WM.2, WM.4 | 01 §17.2 WM.12; its scenario PR-9 is TEST.8's |
+| WM.13 | ext-session-lock (01 §9) in WM.2's `src/lock.rs` (A31); `[lock]`; `when-locked` in the key filter and the filter order of A28; `on_lock_changed` call sites | `src/lock.rs` [H] + `src/lock/tests.rs` (new), `src/state.rs` [H], `src/input.rs` [H], `src/decor/mod.rs` [H], `src/layer.rs` [H], `src/shell.rs` [H], `src/backend/{render_elements,surface,apply}.rs` [H], `src/backend/overlay.rs` (A), `src/ui/mod.rs` [H], `src/config/mod.rs` (A), `config.example.toml` (A), `src/main.rs` (A), `src/hooks.rs` (A), `src/capture/policy.rs` (A) | WM.10, WM.4, WM.14, IPC.2, TEST.6 | 01 §17.2 WM.13 (state machine, harness incl. the denied-unlock case, GPU test, key filter); scenario PR-4; TTY T11, T12 |
+| WM.14 (changed) | DPMS in WM.2's `src/power.rs` (A31), wlr-output-power, `set-output-power` arm, `[idle] wake_on_key`/`wake_on_pointer`, the wake body of `on_user_activity`, both arms of `OutputSink::set_power` and `HeadlessSink::powered` (A7); off kept across a VT return and the output manager's fallback commits (01 §11.1) | `src/power.rs` [H] + `src/power/tests.rs` (new), `src/backend/{surface,hdr,device,sink,headless}.rs` [H], `src/backend/mod.rs` (A: one call line), `src/hooks.rs` (A), `src/config/mod.rs` (A), `config.example.toml` (A), `src/main.rs` (A), `src/ipc/actions.rs` (A), `src/state.rs` (A), `src/capture/policy.rs` (A) | WM.2, TEST.1, TEST.2, TEST.3, TEST.4 | 01 §17.2 WM.14; a headless unit test through the test-socket code: a powered-off output reads back black and a test-socket key turns it on; TTY T25, T25b on NVIDIA. Its scenario IPC-5 is TEST.8's |
+| WM.15 | Idle notify and inhibit (01 §10) in WM.2's `src/idle.rs` (A31); `inhibit-idle` (A20); the idle body of `on_user_activity` with `last_activity_ms` (A36); release on `on_ipc_connection_closed`; `window::set_inhibits_idle`; `on_idle_inhibit_changed` call site | `src/idle.rs` [H], `src/window.rs` [H], `src/state.rs` (A), `src/hooks.rs` (A), `src/ipc/actions.rs` (A), `src/main.rs` (A) | WM.13, WM.14, IPC.3, IPC.4 (PR-5 reads `session`), TEST.6 | 01 §17.2 WM.15; a connection's inhibitor goes with the connection; a bind's `inhibit-idle` toggles owner 0; `last_activity_ms` moves on a test-socket key and not on an IPC `key`; scenario PR-5 |
 | WM.16 | keyboard-shortcuts-inhibit, `[input] shortcuts_inhibit`, bind flags `when-inhibited` and `repeat` in the key filter (A2), `toggle-shortcuts-inhibit` arm, single-pixel-buffer (01 §14) | `src/shortcuts_inhibit.rs` (new), `src/input.rs` [H], `src/state.rs` (A), `src/config/mod.rs` (A), `config.example.toml` (A), `src/ipc/actions.rs` (A), `src/main.rs` (A) | IPC.2, WM.13 | 01 §17.2 WM.16; `repeat`: with a fake clock a held volume bind runs at `repeat_delay` then every `1000/repeat_rate` ms and stops on release, on another key, on lock and on a dialog; TTY T13 |
-| WM.17 (changed) | `docs/WORKSPACES.md` (new): workspaces, their binds and config, the shell protocols, lock, idle, DPMS, selections; the paragraphs DOC.1 moves into ARCHITECTURE | `docs/WORKSPACES.md` | WM.1–WM.16 | review; every `[workspaces]`, `[lock]`, `[idle]` key and every WM action appears |
+| WM.17 (changed) | `docs/WORKSPACES.md` (new): workspaces, the default binds and how `[binds]` merges over them, pointer binds and focus follows mouse, their config, the shell protocols, lock, idle, DPMS, selections; the paragraphs DOC.1 moves into ARCHITECTURE | `docs/WORKSPACES.md` | WM.1–WM.16, WM.18, WM.19 | review; every `[workspaces]`, `[lock]`, `[idle]` key, `[general] default_binds`, `[input] focus_follows_mouse`, every default bind and every WM action appears |
+| WM.18 (new) | Skarn's default binds (A33): `default_binds()` with the universal set, `[binds]` merged over it chord by chord, `"none"` unbinds, `[general] default_binds`, the `exit` safety net, `config.example.toml`'s `[binds]` section rewritten to the defaults (its prose included), `(default)`/`(config)` in `--check-config` | `src/config/mod.rs` [H], `config.example.toml` (A: its `[binds]` section), `src/main.rs` (A) | IPC.2 | unit tests: `default_binds()` equals the example's `[binds]`; an entry replaces the default of the same canonical chord (`super+shift+e` replaces `Super+Shift+E`); `"none"` removes one; `default_binds = false` leaves only the table; removing every `exit` puts `Super+Shift+E` back with an error; `Super+Shift+2` matches on `se` (Shift+2 types `"`); no default spawns anything but `$TERMINAL`/kitty |
+| WM.19 (new) | Pointer binds and focus follows mouse (A34): `src/pointer_binds.rs` (chords, `PointerBind`, the press path, the quarter → edges rule, focus follows mouse), the two pointer defaults, `[input] focus_follows_mouse` | `src/pointer_binds.rs` + `tests.rs` (new), `src/input.rs` (A), `src/shell.rs` (A), `src/config/mod.rs` (A), `src/state.rs` (A), `config.example.toml` (A), `src/main.rs` (A) | WM.18, WM.4, WM.13 (the lock it must respect), IPC.5 (WS-7 watches `focus-changed`), TEST.2, TEST.6 | unit tests: chord parsing (`Super+MouseLeft`, a bare `MouseLeft` and a key action on a pointer chord are errors with line and column), quarter → edges; seat-harness tests (`src/ui/seat_tests.rs` pattern): Super+press on a window starts the move grab and the client sees neither the press nor the release, nothing happens while locked, during a dialog or for an IPC `pointer-button`; focus follows mouse moves the keyboard focus without raising and never to a layer surface; scenarios WS-6, WS-7, WS-8; TTY T31 |
 
 ### 2.2 IPC (02)
 
 | Id | Package | Files | Depends on | Acceptance |
 |----|---------|-------|------------|------------|
-| IPC.1 (changed) | `skarn-ipc` (02 §6): wire, requests, replies, `Action` with every variant of §1.4 (A1), `BindValue` with the three flags (A2), `WorkspaceRef`/`OutputRef` (A3), model without `pinned` (A10) and with A12/A13/A15/A17/A20 fields, events, `ErrorCode` (A21), classes, `discover`, `Replica`; edition 2024 | `ipc/{Cargo.toml, src/{lib,wire,request,action,bind,model,event,error,class,socket,replica}.rs, tests/**}` (new), `Cargo.toml` (A), `Cargo.lock` (A) | — | 02 §21.2 S1.ipc.1; plus: every §1.4 action round-trips in its three forms, TOML and JSON; `BindValue` strips `repeat`/`when-locked`/`when-inhibited` and refuses them on the IPC; `Action::bindable()` is false exactly for the IPC-only actions; `move-to-workspace`, `toggle-special`, `output-power`, `pin-window`, `focus-workspace-previous` are unknown actions |
-| IPC.2 (changed) | Actions shared with `[binds]`: `crate::config::Action` re-exports `skarn_ipc`'s; `Config::binds` holds `BindValue`s; `Keybind { locked, inhibited, repeat }` compiled; IPC-only actions refused with line and column; `run_action` moves to `src/ipc/actions.rs` with every non-existing variant answering `unsupported` (A22) | `src/config/mod.rs` [H], `src/input.rs` [H], `src/ipc/{mod,actions}.rs` (new), `src/main.rs` (A), `Cargo.toml` (A) | IPC.1 | 02 §21.2 S1.ipc.2; flags compile into `Keybind`; `{ key = "a" }` in `[binds]` is an error at its line |
-| IPC.3 (changed) | Server core (02 §3, §4, §12, §18.1); `SKARN_SOCKET` and `SKARN_EXE` (A16); hook `on_ipc_connection_closed`; `ClientState.pid/pidfd` | `src/ipc/{mod,socket,admission,conn,server,config,tests}.rs`, `src/state.rs` (A), `src/backend/mod.rs` [H], `src/config/mod.rs` [H] (`child_env`), `config.example.toml` (A), `src/client.rs`, `src/main.rs` (A), `src/hooks.rs` (A), `Cargo.toml` (A) | IPC.2 | 02 §21.2 S1.ipc.3; `child_env` holds `SKARN_EXE` equal to the running binary, with `" (deleted)"` stripped (unit test with an injected `/proc/self/exe` reading); scenario IPC-7 |
-| IPC.4 (changed) | Model and queries (02 §7, §8.2 except `config-get`); `IpcWindowData` without the counters (A12); capture accessors (02 §19.5); marks through the hooks (A11) | `src/ipc/{model,host,window_data}.rs`, `src/ipc/mod.rs` [H], `src/hooks.rs` (A), `src/capture/{mod,session}.rs` [H] | IPC.3, WM.2, WM.3 | 02 §21.2 S1.ipc.4 minus urgency and config-get; titles clipped as A13; `created_seq`/`focus_seq` from WM.2; scenarios IPC-1, IPC-3 |
-| IPC.5 | Event stream (02 §10); `on_config_reloaded` hook | `src/ipc/{publisher,mod,server}.rs` [H], `src/hooks.rs` (A), `src/layer.rs` [H], `src/backend/{mod,apply}.rs` [H], `src/config/mod.rs` (A), `src/ui/mod.rs` [H] | IPC.4 | 02 §21.2 S1.ipc.5 (the replica property test, FIFO, stall, benchmark); scenarios IPC-2, IPC-8 |
-| IPC.6 (changed) | Window, output-focus, keyboard-layout, session and capture actions of §1.4 whose owner is IPC.6; `spawn` `cwd`/`env` through a new `spawn_command_in` beside `spawn_command` | `src/ipc/actions.rs` (A), `src/shell.rs` [H], `src/config/mod.rs` (A) | IPC.4 (IPC.12 for X11 `kill-window`) | 02 §21.2 S1.ipc.6 without workspace and pin actions |
-| IPC.7 (changed) | Config over the IPC (A27): `config-get` with `Serialize` on every config type, `configure-output` runtime overrides (02 §19.7) | `src/backend/{apply,mod,vrr}.rs` [H], `src/config/mod.rs` [H], `src/decor/mod.rs` [H], `src/color/mod.rs`, `src/capture/policy.rs` [H], `src/{workspace/config,screenshot/config,ipc/config,lock,power}.rs` (derives), `src/ipc/actions.rs` (A) | IPC.4 | `parse(example) == from_json(to_json(parse(example)))`; override merge and reset on reload; TTY T21 (`configure-output` scale, reload restores) |
-| IPC.8 | `skarn msg` (02 §17), the blocking client with fd passing, `watch`; `request` prints the reply's `ok` object (RQ-IPC-3) | `ipc/src/{client.rs, cli/**}`, `ipc/tests/cli.rs`, `src/main.rs` [H], `tools/cargo-runner.sh` | IPC.1 | 02 §21.2 S1.ipc.8; scenario IPC-6 |
-| IPC.9 (changed) | The synthetic core (02 §13.1–13.3, §13.5) on TEST.2's pipeline; IPC `pointer-*`, `key`, `release-input`; hook `on_modal_changed`; gate state from `on_lock_changed` | `src/synthetic/{mod,tests}.rs` [H], `src/input.rs` [H], `src/state.rs` (A), `src/ipc/actions.rs` (A), `src/ui/mod.rs` [H], `src/hooks.rs` (A) | IPC.3, TEST.2 | 02 §21.2 S1.ipc.9 minus the refactor (TEST.2's); IPC input is refused while a dialog is up or the session is locked, headless (scenario IPC-9, new) |
+| IPC.1 (changed) | `skarn-ipc` (02 §6): wire, requests, replies, `Action` with every variant of §1.4 (A1), `BindValue` with the three flags (A2), `WorkspaceRef`/`OutputRef` (A3), model without `pinned` (A10) and with A12/A13/A15/A17/A20 fields, events, `ErrorCode` (A21), classes, `discover`, `Replica`; edition 2024 | `ipc/{Cargo.toml, src/{lib,wire,request,action,bind,model,event,error,class,socket,replica}.rs, tests/**}` (new), `Cargo.toml` (A), `Cargo.lock` (A) | — | 02 §21.2 S1.ipc.1; plus: every §1.4 action round-trips in its three forms, TOML and JSON, `{ toggle-hdr = "*" }` and `{ toggle-hdr = "DP-1" }` included; `BindValue` strips `repeat`/`when-locked`/`when-inhibited` and refuses them on the IPC, and parses `"none"` as `Unbind`; `Action::bindable()` is false exactly for the IPC-only actions and `Action::pointer_only()` true exactly for the two interactive ones; `move-to-workspace`, `toggle-special`, `output-power`, `pin-window`, `focus-workspace-previous` are unknown actions; `ScreenshotParams` has `decorations` and `hide_caller`, `SessionState` has `last_activity_ms` (A36) |
+| IPC.2 (changed) | Actions shared with `[binds]`: `crate::config::Action` re-exports `skarn_ipc`'s; `Config::binds` holds `BindValue`s; `Keybind { locked, inhibited, repeat }` compiled; IPC-only actions refused with line and column; `run_action` moves to `src/ipc/actions.rs` with every non-existing variant answering `unsupported` (A22), and the two pointer-only actions `invalid-params` | `src/config/mod.rs` [H], `src/input.rs` [H], `src/ipc/{mod,actions}.rs` (new), `src/main.rs` (A), `Cargo.toml` (A) | IPC.1 | 02 §21.2 S1.ipc.2; flags compile into `Keybind`; `{ key = "a" }` in `[binds]` is an error at its line |
+| IPC.3 (changed) | Server core (02 §3, §4, §12, §18.1); `SKARN_SOCKET`, `SKARN_EXE` and `[general] env` (A16); `IpcState::{new_job, complete}`; hook `on_ipc_connection_closed`; `ClientState.pid/pidfd` | `src/ipc/{mod,socket,admission,conn,server,config,tests}.rs`, `src/state.rs` (A), `src/backend/mod.rs` [H], `src/config/mod.rs` [H] (`child_env`, `export_cursor`'s neighbour), `config.example.toml` (A), `src/client.rs`, `src/main.rs` (A), `src/hooks.rs` (A), `Cargo.toml` (A) | IPC.2 | 02 §21.2 S1.ipc.3; `child_env` holds `SKARN_EXE` equal to the running binary, with `" (deleted)"` stripped (unit test with an injected `/proc/self/exe` reading); `[general] env` reaches `child_env` and the exported environment, a reserved or malformed name is an error with line and column; its scenario IPC-7 is TEST.8's |
+| IPC.4 (changed) | Model and queries (02 §7, §8.2 except `config-get`); `IpcWindowData` without the counters (A12); capture accessors (02 §19.5); marks through the hooks (A11); `SessionState` and `Output.power` from WM.2's placeholders (A31) | `src/ipc/{model,host,window_data}.rs`, `src/ipc/mod.rs` [H], `src/hooks.rs` (A), `src/capture/{mod,session}.rs` [H] | IPC.3, WM.2, WM.3 | 02 §21.2 S1.ipc.4 minus urgency and config-get; titles clipped as A13; `created_seq`/`focus_seq` from WM.2; its scenarios IPC-1, IPC-3 are TEST.8's |
+| IPC.5 | Event stream (02 §10); `on_config_reloaded` hook; bodies of `on_output_power_changed`, `on_lock_changed`, `on_idle_inhibit_changed`; `last_activity_ms` at most once a second (A36) | `src/ipc/{publisher,mod,server}.rs` [H], `src/hooks.rs` (A), `src/layer.rs` [H], `src/backend/{mod,apply}.rs` [H], `src/config/mod.rs` (A), `src/ui/mod.rs` [H] | IPC.4 | 02 §21.2 S1.ipc.5 (the replica property test, FIFO, stall, benchmark); its scenarios IPC-2, IPC-8 are TEST.8's |
+| IPC.6 (changed) | Window, output-focus, keyboard-layout, session and capture actions of §1.4 whose owner is IPC.6; `spawn` `cwd`/`env` through a new `spawn_command_in` beside `spawn_command` | `src/ipc/actions.rs` (A), `src/shell.rs` [H], `src/config/mod.rs` (A) | IPC.4, WM.4 (`activate_window`, `activate_window_no_raise`), IPC.12 (X11 `kill-window`) | 02 §21.2 S1.ipc.6 without workspace and pin actions |
+| IPC.7 (changed) | Config over the IPC (A27): `config-get` with `Serialize` on every config type, `configure-output` runtime overrides (02 §19.7) | `src/backend/{apply,mod,vrr}.rs` [H], `src/config/mod.rs` [H], `src/decor/mod.rs` [H], `src/color/mod.rs`, `src/capture/policy.rs` [H], `src/{workspace/config,screenshot/config,ipc/config,lock,power}.rs` (A: derives), `src/ipc/actions.rs` (A) | IPC.4, WM.13 (files), WM.14 (files), SHOT.2 (files) | `parse(example) == from_json(to_json(parse(example)))`; override merge and reset on reload; TTY T21 (`configure-output` scale, reload restores) |
+| IPC.8 | `skarn msg` (02 §17), the blocking client with fd passing, `watch`; `request` prints the reply's `ok` object (RQ-IPC-3); no default timeout for replies that wait for the user (A35) | `ipc/src/{client.rs, cli/**}`, `ipc/tests/cli.rs`, `src/main.rs` [H], `tools/cargo-runner.sh` | IPC.1 | 02 §21.2 S1.ipc.8; `request` with a `screenshot` action has no default timeout (CLI unit test); its scenario IPC-6 is TEST.8's |
+| IPC.9 (changed) | The synthetic core (02 §13.1–13.3, §13.5) on TEST.2's pipeline; IPC `pointer-*`, `key`, `release-input`; hook `on_modal_changed`; gate state from `on_lock_changed` | `src/synthetic/{mod,tests}.rs` [H], `src/input.rs` [H], `src/state.rs` (A), `src/ipc/actions.rs` (A), `src/ui/mod.rs` [H], `src/hooks.rs` (A) | IPC.3, TEST.2, WM.2 | 02 §21.2 S1.ipc.9 minus the refactor (TEST.2's); seat-harness tests (`TestState`): after `on_lock_changed(true)`, and while an existing dialog (the colour picker) is up, IPC `key` and `pointer-button` answer `input-blocked` and a closing gate releases held keys. The end-to-end IPC-9 is IPC.14's |
 | IPC.10 | `zwp_virtual_keyboard_v1` behind the gate, `zwlr_virtual_pointer_v1` v2, `[input] virtual_devices`; virtual devices call `on_user_activity` (A8) | `src/synthetic/{virtual_keyboard,virtual_pointer,mod}.rs` [H], `src/config/mod.rs` (A), `config.example.toml` (A) | IPC.9 | 02 §21.2 S1.ipc.10; TTY T20 |
-| IPC.11 | The typist; `type`, `send-keys` | `src/synthetic/typist.rs`, `src/client.rs` (`ClientRole::Typist`), `src/capture/policy.rs` (A), `src/ipc/actions.rs` (A), `Cargo.toml` (A) | IPC.10 | 02 §21.2 S1.ipc.11 |
+| IPC.11 | The typist; `type`, `send-keys`; its keyboard registered as `SourceKind::Typist`, for which the virtual keyboard's `Dispatch` skips `on_user_activity` (02 §13.7) | `src/synthetic/{typist,virtual_keyboard}.rs`, `src/client.rs` (`ClientRole::Typist`), `src/capture/policy.rs` (A), `src/ipc/actions.rs` (A), `Cargo.toml` (A) | IPC.10 | 02 §21.2 S1.ipc.11; a `type` job calls no `on_user_activity` and does not wake an output that is off (unit test) |
 | IPC.12 | X11 helper thread (02 §14.5) | `src/x11_helper.rs` (new), `src/xwayland.rs` [H], `src/main.rs` (A) | — | 02 §21.2 S1.ipc.12 |
 | IPC.13 (changed) | Icons (02 §14) with the pushed `path` for pixel sources (A15); titlebars on the same chain | `src/ipc/{icons,model,host}.rs` [H], `src/decor/{icons,mod}.rs` [H], `Cargo.toml` (A, `sha2`) | IPC.4, IPC.12 | 02 §21.2 S1.ipc.13; `path` exists before the event naming it, survives while referenced and 60 s after; scenario IPC-4; TTY T24 |
-| IPC.14 | Runtime binds (02 §16) at step 6 of A28 | `src/ipc/{binds,server}.rs` [H], `src/input.rs` [H], `src/config/mod.rs` (A) | IPC.5, IPC.9 | 02 §21.2 S1.ipc.14; TTY T23 |
-| IPC.15 (changed) | `screenshot`, `pick-color`, `pick-window` over SHOT's API (A17) | `src/ipc/shot.rs`, `src/ui/{pick_window (new),mod,color_picker,preview}.rs` [H], `src/hooks.rs` (A) | IPC.5, SHOT.4 | 02 §21.2 S1.ipc.15 against the real `Skarn::screenshot`; `ScreenshotInfo` as A17; scenario SH-7 |
-| IPC.16 (changed) | `docs/IPC.md` (02 §21.2 S1.ipc.16) | `docs/IPC.md` (new) | IPC.1–IPC.15 | a test finds every method, action and event name of `skarn-ipc` in `docs/IPC.md` |
+| IPC.14 | Runtime binds (02 §16) at step 6 of A28 | `src/ipc/{binds,server}.rs` [H], `src/input.rs` [H], `src/config/mod.rs` (A) | IPC.5, IPC.9, IPC.11, WM.13, SHOT.7, TEST.6 | 02 §21.2 S1.ipc.14; scenario IPC-9 (the gate end to end: IPC `key`/`type` refused under the screenshot editor and under `e2e-probe lock`, test-socket keys reaching both); TTY T23 |
+| IPC.15 (changed) | `screenshot` (with `decorations`, `hide_caller`, A36), `pick-color`, `pick-window` over SHOT's API (A17); the `screenshot-taken` event from `on_screenshot_taken` | `src/ipc/shot.rs`, `src/ui/{pick_window (new),mod,color_picker,preview}.rs` [H], `src/hooks.rs` (A) | IPC.5, SHOT.4, TEST.6 | 02 §21.2 S1.ipc.15 against the real `Skarn::screenshot`; the reply `{screenshot: ScreenshotInfo}` and the event built with `info()` (A17); scenario SH-7 |
+| IPC.16 (changed) | `docs/IPC.md` (02 §21.2 S1.ipc.16) | `docs/IPC.md` (new) | IPC.1–IPC.15 | a test finds every method, action and event name of `skarn-ipc` in `docs/IPC.md` (the name test is a plain unit test, not an e2e scenario) |
 
 ### 2.3 SHOT — the native screenshot (03)
 
@@ -907,13 +1153,13 @@ Names and owners are binding; bodies follow the design doc.
 | SHOT.1 (changed) | The roll-off (A18): `HdrToSdr`, `Rolloff`, `source_peak`, `Conversion.tone`, GLSL, push-constant packing, selftest parity, `docs/HDR.md` section | `src/color/{mod,math}.rs`, `shaders/{color,push_constants}.glsl`, `shaders/prebuilt/{texture,solid}.frag.spv`, `src/render/{pipeline,selftest}.rs`, `src/backend/hdr.rs` [H] (the `sdr_state` literal, `:590-596`), `docs/HDR.md` | — | 03 §16.1 `color::math` rows as rewritten in 03 §16.1; `conversion()` with `Rolloff` equals `Clip` for every non-HDR source; `skarn --test-renderer` parity ≤ 1 LSB under validation |
 | SHOT.2 (changed) | `[screenshot]` (A19, A18 keys), `PathTemplate`, `ScreenshotState` skeleton and field, `--check-config` line; the action types are IPC.1's | `src/screenshot/{mod,config,request}.rs` (new), `src/config/mod.rs` (A), `src/main.rs` (A), `src/state.rs` (A), `src/backend/apply.rs` [H] (one line), `config.example.toml` (A), `Cargo.toml` (A, `chrono`, `dirs`) | IPC.2 | 03 §16.1 config rows with the A18/A19 keys; the user's path renders to `/mnt/HDD/Pictures/Screenshots/…` |
 | SHOT.3 | CPU pipeline: PNG, saving, OCR, worker, annotations, `render_block` | `src/screenshot/{png,save,ocr,worker,annotate}.rs` (new), `src/screenshot/testdata/*`, `src/decor/text.rs` | SHOT.2 | 03 §16.1 rows of these modules |
-| SHOT.4 (changed) | Stills, window target, export grid, compose, readback, `PhysicalTexture`, non-interactive screenshots, `screenshot_action` and the `screenshot` arm, `memory` delivery (A17), `on_screenshot_taken`, bodies of `on_lock_changed`/`on_ipc_connection_closed`/`on_output_added`/`on_output_removed`, `passes_modal` | `src/screenshot/{mod,request,freeze,compose,tests}.rs` [H], `src/capture/{scene,render,mod}.rs` [H], `src/backend/render_elements.rs` [H], `src/hooks.rs` (A), `src/input.rs` [H], `src/ipc/actions.rs` (A) | SHOT.1, SHOT.2, SHOT.3, WM.1, WM.2, WM.3 | 03 §16.2 GPU tests; an sRGB scene's still equals an ext-image-copy-capture of it byte for byte; `memory` returns the pixels of a ≤ 64×64 region; scenarios SH-5, SH-6 |
+| SHOT.4 (changed) | Stills, window target (with `frame`, A36), `hide_pid` (A36), export grid, compose, readback, `PhysicalTexture`, non-interactive screenshots, `screenshot_action` with its reply and the `screenshot` arm (A17), `memory` delivery, `ScreenshotDone`/`ScreenshotTaken` and `info()`, `on_screenshot_taken`, bodies of `on_lock_changed`/`on_ipc_connection_closed`/`on_output_added`/`on_output_removed`, `passes_modal`; the `locked` error through WM.2's `is_locked` (A31) | `src/screenshot/{mod,request,freeze,compose,tests}.rs` [H], `src/capture/{scene,render,mod}.rs` [H], `src/backend/render_elements.rs` [H], `src/hooks.rs` (A), `src/input.rs` [H], `src/ipc/actions.rs` (A) | SHOT.1, SHOT.2, SHOT.3, SHOT.5 (`display_peak`), WM.1, WM.2, WM.3, IPC.3 (`IpcState::new_job`/`complete`) | 03 §16.2 GPU tests; an sRGB scene's still equals an ext-image-copy-capture of it byte for byte; `memory` returns the pixels of a ≤ 64×64 region; a `frame` still of a window with a Skarn titlebar is the frame's size; a `hide_pid` still leaves out a test client's window; the arm answers `Pending` for an IPC origin and completes it with `{screenshot}`; `done.info()` and `done.taken().info()` are complete and differ only in `text` (unit tests). Its scenarios SH-5, SH-6 are SHOT.7's |
 | SHOT.5 | `hdr = "auto"` hold, `display_peak` (03 §5.3) | `src/backend/hdr.rs` [H] | SHOT.1 (files) | 03 §17.1 S1.shot.5 |
 | SHOT.6 | UI kit additions (03 §8) | `src/ui/mod.rs` [H], `src/ui/kit/{text_edit (new),widgets}.rs`, `src/decor/buttons.rs` | SHOT.2, SHOT.3 | 03 §17.1 S1.shot.6 |
-| SHOT.7 (changed) | The editor (03 §7) with A19's keys: Enter saves and copies, Ctrl+C copies and saves (`copy_saves`), Ctrl+T copies text and saves the image (`ocr_save`) | `src/ui/screenshot/**` (new), `src/ui/mod.rs` [H], `src/ui/{strings,preview}.rs` [H], `src/screenshot/mod.rs` [H] | SHOT.4, SHOT.5, SHOT.6 | 03 §17.1 S1.shot.7; scenarios SH-1…SH-4, SH-8 |
+| SHOT.7 (changed) | The editor (03 §7) with A19's keys: Enter saves and copies, Ctrl+C copies and saves (`copy_saves`), Ctrl+T copies text and saves the image (`ocr_save`) | `src/ui/screenshot/**` (new), `src/ui/mod.rs` [H], `src/ui/{strings,preview}.rs` [H], `src/screenshot/mod.rs` [H] | SHOT.4, SHOT.5, SHOT.6, TEST.5, TEST.6 | 03 §17.1 S1.shot.7; scenarios SH-2, SH-3, SH-5 (headless HDR output, `Session::still` through a bind, A32), SH-6, SH-8 |
 | SHOT.8 | `skarn_notifier_v1` (03 §13.2–13.3) | `protocols/protocols/skarn-portal-v1.xml` [H], `protocols/{tests/roundtrip.rs, examples/portal-probe.rs}` [H], `src/portal/{notify (new),mod,protocol,tests}.rs` [H], `src/screenshot/{notify (new),mod}.rs` [H] | SHOT.4 | 03 §17.1 S1.shot.8 |
 | SHOT.9 | Portal notifications (03 §13.4) | `portal/src/{notify (new),media/{api,skarn_portal},dbus/mod}.rs` [H], `portal/tests/{notify (new),common/skarn}.rs` | SHOT.8 | 03 §16.5; TTY T8 |
-| SHOT.10 | Clipboard (03 §11) | `src/screenshot/mod.rs` [H], `src/ui/screenshot/toolbar.rs` | SHOT.7, WM.11 | 03 §17.1 S1.shot.10; TTY T10 |
+| SHOT.10 | Clipboard (03 §11) | `src/screenshot/mod.rs` [H], `src/ui/screenshot/toolbar.rs` | SHOT.7, WM.11 | 03 §17.1 S1.shot.10; scenarios SH-1 and SH-4 (both read the clipboard); TTY T10 |
 | SHOT.11 (changed) | `docs/SCREENSHOT.md` (new), the roll-off in `docs/HDR.md` | `docs/SCREENSHOT.md`, `docs/HDR.md` | SHOT.9, SHOT.10 | review; every `[screenshot]` key documented |
 
 ### 2.4 TEST — headless backend and harness (04 §4)
@@ -922,12 +1168,12 @@ Names and owners are binding; bodies follow the design doc.
 |----|---------|-------|------------|------------|
 | TEST.1 | Backend split, no behaviour change on KMS (04 §5.1) | `src/backend/{mod,device,surface,apply,hdr,vrr}.rs` [H], `src/backend/sink.rs` (new), `src/capture/{render,views}.rs` [H], `src/input.rs` [H] | WM.1 (files) | 04 §5.1; TTY T1 |
 | TEST.2 (changed) | The seat pipeline (A9): source-aware input functions, `pointer_motion_to`, `on_user_activity` hook, `src/synthetic/{mod,keymap}.rs` | `src/input.rs` [H], `src/synthetic/{mod,keymap}.rs` (new), `src/hooks.rs` (A), `src/main.rs` (A) | TEST.1, IPC.2 (files) | the existing input and seat tests pass unchanged; 04 §5.1 TEST.2's seat-harness cases through the new functions; `resolve_chord` on us, se, de keymaps (02 §21.2 S1.ipc.9's keymap cases) |
-| TEST.3 (changed) | Headless backend (04 §4.2) without output power (A7: WM.14's) | `src/backend/headless.rs` (new), `src/backend/{sink,surface,device,mod}.rs` [H], `src/main.rs` [H] | TEST.1, TEST.2 | 04 §5.1 TEST.3 |
+| TEST.3 (changed) | Headless backend (04 §4.2) without output power (A7: both arms and `HeadlessSink::powered` are WM.14's) | `src/backend/headless.rs` (new), `src/backend/{sink,surface,device,mod}.rs` [H], `src/main.rs` [H] | TEST.1, TEST.2 | 04 §5.1 TEST.3 |
 | TEST.4 (changed) | Test control socket (04 §4.3); input verbs call TEST.2's functions with `InputSource::Physical` (A9) | `src/backend/testctl.rs` (new), `src/backend/{headless,sink}.rs` [H], `Cargo.toml` (A) | TEST.3 | 04 §5.1 TEST.4 |
-| TEST.5 | Headless HDR outputs (04 §4.2 "HDR") | `src/backend/{sink,hdr,headless}.rs` [H] | TEST.3; WM.14 (files) | scenario HL-7 |
-| TEST.6 (changed) | The `e2e/` harness (04 §4.5) with `skarn-ipc` (A25) and `SKARN_E2E_VALIDATION` (§1.7); HL-1…HL-8 | `e2e/**` (new), `Cargo.toml` (A) | TEST.4, IPC.8 | 04 §5.1 TEST.6; with `SKARN_E2E_VALIDATION=1` HL-1…HL-8 pass without a `VUID-` line |
-| TEST.7 | `make e2e`, `docs/S1-TTY-CHECKLIST.md` (= §3.2 of this contract), `e2e/README.md` | `Makefile`, `docs/S1-TTY-CHECKLIST.md` (new), `e2e/README.md` | TEST.6 | `make e2e` from a clean tree builds and runs |
-| TEST.8 (new) | Owed scenarios: every scenario of 04 §4.7 whose owning package was merged before TEST.6 (with the order of §2.8 at least WS-1, WS-2, PR-1, PR-2, PR-3, PR-6, IPC-1, IPC-3, IPC-6, IPC-7, IPC-9); a failure is reported to the lead, who opens a fix package in the owning area | `e2e/tests/{workspaces,protocols,ipc,screenshot}.rs` (A) | TEST.6 | the owed scenarios pass, or each failure has a fix package |
+| TEST.5 | Headless HDR outputs (04 §4.2 "HDR") | `src/backend/{sink,hdr,headless}.rs` [H], `e2e/tests/headless.rs` (A) | TEST.3, WM.14 (files), TEST.6 | scenario HL-7 |
+| TEST.6 (changed) | The `e2e/` harness (04 §4.5) with `skarn-ipc` (A25), `SKARN_E2E_VALIDATION` (§1.7), the `SKARN_E2E` gate (A32), `SessionBuilder::{bind, quickshell}`, `Session::still` through a bind (A32), `e2e/src/quickshell.rs` (copying the port from `SKARN_E2E_QS_CONFIG`, A30); HL-1…HL-6, HL-8 | `e2e/**` (new), `Cargo.toml` (A) | TEST.4, IPC.8 | 04 §5.1 TEST.6; with `SKARN_E2E=1 SKARN_E2E_VALIDATION=1` HL-1…HL-6 and HL-8 pass without a `VUID-` line; without `SKARN_E2E` `cargo test -p skarn-e2e` runs no session; `SessionBuilder::quickshell()` starts `qs` on a copy of a fixture config (the port's own tests are QS.6's) |
+| TEST.7 | `make e2e` (A30's port copy, A32's gate), `docs/S1-TTY-CHECKLIST.md` (= §3.2 of this contract), `e2e/README.md` | `Makefile`, `docs/S1-TTY-CHECKLIST.md` (new), `e2e/README.md` | TEST.6 | `make e2e` from a clean tree builds and runs |
+| TEST.8 (new) | Owed scenarios (A32): the scenarios of packages that cannot own them: IPC-1, IPC-2, IPC-3, IPC-4, IPC-5, IPC-6, IPC-7, IPC-8, WS-1, WS-2, WS-3, PR-2, PR-6, PR-7, PR-9; a failure is reported to the lead, who opens a fix package in the owning area | `e2e/tests/{workspaces,protocols,ipc}.rs` (A) | TEST.6, IPC.3, IPC.4, IPC.5, IPC.6, IPC.8, IPC.13, WM.4, WM.6, WM.7, WM.10, WM.11, WM.12, WM.14 | the owed scenarios pass, or each failure has a fix package |
 
 ### 2.5 QS — the Quickshell port (04 §2)
 
@@ -935,29 +1181,33 @@ All files are under `~/.config/quickshell/skarn/` (A30) unless stated.
 
 | Id | Package | Files | Depends on | Acceptance |
 |----|---------|-------|------------|------------|
-| QS.1 | Copy and mechanical port (04 §2.1–2.6, §2.11 Toasts layout, §2.15); `git init` (A30) | the tree | — | 04 §5.2 QS.1 |
-| QS.2 (changed) | `services/Skarn.qml` on the IPC's wire (A24), `services/Windows.qml`, `bar/TaskButton.qml` (04 §2.7–2.9 as amended) | 3 files | QS.1, IPC.5, IPC.8, IPC.13, WM.7, WM.9 | scenarios QS-1, QS-4, QS-5, QS-6, QS-14 |
-| QS.3 | `bar/Workspaces.qml` on ext-workspace (04 §2.10) | 1 file | QS.1, WM.6 | scenarios QS-12, WS-4 |
-| QS.4 | Overlays, polkit, toasts, clipboard, lock/DPMS, media (04 §2.11–2.14) | `common/Overlay.qml`, `modules/{Polkit,Toasts,Clipboard,Lock}.qml`, `services/Media.qml` | QS.2, WM.11, WM.13, WM.14, WM.15 | scenarios QS-7…QS-11, QS-13, QS-15 |
-| QS.5 (changed) | `README.md` with the config snippet of 04 §2.20 in the final spellings | `README.md` | QS.1, IPC.2, WM.3, SHOT.2 | `skarn --check-config` on a scratch copy of `~/.config/skarn/config.toml` with the snippet merged lists every bind with its flags |
-| QS.6 | Port scenarios QS-1…QS-15, test PAM | `e2e/tests/port.rs` (A), `e2e/src/quickshell.rs` (repository) | TEST.6, QS.2, QS.3, QS.4, QS.5 | all green on this machine |
+| QS.1 (changed) | `git init` (A30); copy and mechanical port (04 §2.1–2.6, §2.11 Toasts layout, §2.15); `services/Settings.qml` and `settings.json` (A37); `shell.qml` without the `screenshot` and `media` handlers, and a `debug` handler with only what QS.1's files provide | the tree | — | the copy is complete (48 files less the six deleted, byte-identical where 04 §2.1 says Keep); Theme, Bar, BarPopup, the Toasts layout, Background and Utils as 04 §2.4–2.6, §2.11, §2.15; `Quickshell.Hyprland` and `hyprctl` remain only in the files QS.2–QS.4 rewrite (`bar/{TaskButton,Workspaces}.qml`, `services/Windows.qml`, `common/Overlay.qml`, `modules/{Clipboard,Polkit,Toasts,Lock}.qml`; `shell.qml` and `common/BarPopup.qml` are free of them); `qmllint` clean on QS.1's own files apart from `qs.*` imports |
+| QS.2 (changed) | `services/Skarn.qml` on the IPC's wire (A24), `services/Windows.qml`, `bar/TaskButton.qml` (04 §2.7–2.9 as amended); `shell.qml`'s `screenshot` handler and its `debug` fields | 4 files | QS.1, IPC.5, IPC.8, IPC.13, WM.7, WM.9 | `qmllint` clean on its files apart from `qs.*` imports; `qs -c skarn` on a port worktree under `skarn --headless --test-socket` (by hand) logs no QML error; scenarios QS-1, QS-4, QS-5, QS-6, QS-14 pass when QS.6 lands |
+| QS.3 | `bar/Workspaces.qml` on ext-workspace (04 §2.10) | 1 file | QS.1, WM.6 | `qmllint` and the manual run as QS.2; scenarios QS-12, WS-4 pass when QS.6 lands |
+| QS.4 | Overlays, polkit, toasts, clipboard, lock/DPMS, media (04 §2.11–2.14); `shell.qml`'s `media` handler and `debug` fields | `common/Overlay.qml`, `modules/{Polkit,Toasts,Clipboard,Lock}.qml`, `services/Media.qml`, `shell.qml` | QS.2, WM.11, WM.13, WM.14, WM.15 | `grep -rnE --exclude-dir=.git 'Quickshell\.Hyprland\|hyprctl\|Hyprland[A-Z.]'` over the port prints nothing and `qmllint` reports nothing but unresolved `qs.*` imports (QS.4 is the last package to edit those files); the manual run as QS.2; scenarios QS-7…QS-11, QS-13, QS-15 pass when QS.6 lands |
+| QS.5 (changed) | `README.md` with the user's config (04 §2.20): the user's own binds over Skarn's defaults (A33), `[general] env`, in the final spellings | `README.md` | QS.1, IPC.2, IPC.3, WM.3, SHOT.2, WM.18 | `skarn --check-config` on a scratch copy of `~/.config/skarn/config.toml` with the snippet merged lists every bind with its flags and its `(default)`/`(config)` mark, including the user's `Super+Left/Right/Up/Down` = `focus-window-direction` |
+| QS.6 | Port scenarios QS-1…QS-15, QS-19, WS-4, WS-5, PR-1, PR-3; test PAM | `e2e/tests/port.rs` (A), `e2e/tests/{workspaces,protocols}.rs` (A) | TEST.6, QS.2, QS.3, QS.4, QS.5 | all green with `make e2e` on this machine (the port copied from `main`, A30) |
+| QS.7 (new) | The control centre (U8, A37; 04 §2.21): a bar button and popup with the clock card, the weather card, the MPRIS card and the system monitor; the power menu | `controlcentre/**` (new), `services/{SystemStats,Weather}.qml` (new), `bar/Bar.qml` (A), `shell.qml` (A); `e2e/tests/port.rs` (A, repository) | QS.4, TEST.6 | `qmllint` on its files; scenarios QS-16, QS-17; TTY T32 |
+| QS.8 (new) | The launcher (U8, A37; 04 §2.22): favourites, categories, grid, search with web search, arithmetic and conversions to the clipboard | `modules/Launcher.qml` (rewrite), `launcher/**` (new), `services/{Apps,Calc}.qml` (new), `shell.qml` (A); `e2e/tests/port.rs` (A, repository) | QS.4, TEST.6 | `qmllint` on its files; scenario QS-18; TTY T33 |
 
 ### 2.6 DOC
 
 | Id | Package | Files | Depends on | Acceptance |
 |----|---------|-------|------------|------------|
-| DOC.1 (new) | `README.md` and `docs/ARCHITECTURE.md` for all of S1: the glossary (workspace, all outputs), the corrected layer paragraph (01 §8.2), the IPC, screenshot, headless and port sections, the protocol list; `config.example.toml` completeness | `README.md`, `docs/ARCHITECTURE.md`, `config.example.toml` | WM.17, IPC.16, SHOT.11, TEST.7, TEST.8, QS.6 | review; `skarn --check-config config.example.toml`; every S1 config key appears in `config.example.toml` |
+| DOC.1 (new) | `README.md` and `docs/ARCHITECTURE.md` for all of S1: the glossary (workspace, all outputs), the corrected layer paragraph (01 §8.2), the IPC, screenshot, headless and port sections, the protocol list; `config.example.toml` completeness | `README.md`, `docs/ARCHITECTURE.md`, `config.example.toml` | WM.17, IPC.16, SHOT.11, TEST.7, TEST.8, QS.6, QS.7, QS.8 | review; `skarn --check-config config.example.toml`; every S1 config key appears in `config.example.toml` |
 
 ### 2.7 From the drafts' ids to the contract's
 
 | Draft id | Contract id | Change |
 |----------|-------------|--------|
-| S1.WM.1–17 | WM.1–17 | WM.2 gains `listing_serial`, `last_focused`, `inhibits_idle` and all of A11's hooks; WM.3 loses the `Action` variants and `BindValue` (IPC.1/IPC.2) and every table but `[workspaces]`, gains the read accessors (A14); WM.4 adds the `run_action` arms; WM.9 adds `[capture] indicator_previews`; WM.10 loses its ARCHITECTURE edit (DOC.1); WM.13 adds `[lock]`; WM.14 adds `[idle]`, the headless arm and the `set-output-power` arm; WM.15 adds `inhibit-idle`; WM.16 adds `[input] shortcuts_inhibit`, `repeat`, `when-inhibited`; WM.17 writes `docs/WORKSPACES.md` only |
+| S1.WM.1–17 | WM.1–17 | WM.2 gains `listing_serial`, `last_focused`, `inhibits_idle`, all of A11's hooks and A31's placeholders; WM.3 loses the `Action` variants and `BindValue` (IPC.1/IPC.2) and every table but `[workspaces]`, gains the read accessors (A14); WM.4 adds the `run_action` arms; WM.9 adds `[capture] indicator_previews`; WM.10 loses its ARCHITECTURE edit (DOC.1); WM.13 adds `[lock]`; WM.14 adds `[idle]`, both sink arms, `HeadlessSink::powered` and the `set-output-power` arm; WM.15 adds `inhibit-idle` and `last_activity_ms`; WM.16 adds `[input] shortcuts_inhibit`, `repeat`, `when-inhibited`; WM.17 writes `docs/WORKSPACES.md` only |
+| — | WM.18, WM.19 | new: default binds (A33); pointer binds and focus follows mouse (A34) |
 | S1.ipc.1–16 | IPC.1–16 | IPC.1 gains `bind.rs`, edition 2024; IPC.2 compiles bind flags; IPC.3 adds `SKARN_EXE`; IPC.4 loses urgency and `config-get`; IPC.6 loses workspace and pin actions; IPC.7 is `config-get` + `configure-output` (DPMS is WM.14); IPC.9 loses the `src/input.rs` refactor (TEST.2); IPC.13 adds the pushed `path`; IPC.15 uses SHOT's API; IPC.16 writes `docs/IPC.md` only |
 | S1.shot.1–11 | SHOT.1–11 | SHOT.1 is the roll-off; SHOT.2 loses the action types; SHOT.4 adds `memory`; SHOT.7 follows A19; SHOT.11 writes `docs/SCREENSHOT.md` and the HDR section only |
-| S1.TEST.1–7 | TEST.1–7 | TEST.2 is the seat pipeline (A9); TEST.3 has no power; TEST.4's input is physical; TEST.6 uses `skarn-ipc` and validation |
+| S1.TEST.1–7 | TEST.1–7 | TEST.2 is the seat pipeline (A9); TEST.3 has no power; TEST.4's input is physical; TEST.5 owns HL-7; TEST.6 uses `skarn-ipc` and validation, is gated (A32) and owns `quickshell.rs` |
 | — | TEST.8 | new: owed scenarios |
-| S1.QS.1–6 | QS.1–6 | QS.2 on the IPC's wire; QS.5 in final spellings; QS.1 `git init` |
+| S1.QS.1–6 | QS.1–6 | QS.1 `git init`, `Settings`, acceptance limited to its own files; QS.2 on the IPC's wire; QS.4 takes the port-wide grep and `qmllint`; QS.5 the user's config over the defaults; QS.6 also writes WS-4, WS-5, PR-1, PR-3, QS-19 |
+| — | QS.7, QS.8 | new: the control centre and the launcher (U8, A37) |
 | — | DOC.1 | new: README and ARCHITECTURE for S1 |
 
 ### 2.8 Implementation waves
@@ -976,22 +1226,34 @@ parallel rule is the law.
 | 2 | WM.3, WM.8, WM.10, IPC.2, IPC.8, IPC.12, SHOT.5 | 7 |
 | 3 | WM.11, TEST.1 | 2 |
 | 4 | IPC.3, SHOT.2, TEST.2 | 3 |
-| 5 | IPC.4, IPC.9, SHOT.3, TEST.3, QS.5 | 5 |
-| 6 | WM.4, IPC.10, IPC.13, SHOT.6, TEST.4 | 5 |
+| 5 | WM.18, IPC.4, IPC.9, SHOT.3, TEST.3 | 5 |
+| 6 | WM.4, IPC.10, IPC.13, SHOT.6, TEST.4, QS.5 | 6 |
 | 7 | WM.6, WM.7, WM.12, WM.14, IPC.5, IPC.6, IPC.11, SHOT.4, TEST.6 | 9 |
 | 8 | WM.9, WM.13, SHOT.8, TEST.5, TEST.7, TEST.8, QS.3 | 7 |
-| 9 | WM.5, WM.15, WM.16, IPC.7, SHOT.7, SHOT.9, QS.2 | 7 |
+| 9 | WM.5, WM.15, WM.16, WM.19, IPC.7, SHOT.7, SHOT.9, QS.2 | 8 |
 | 10 | WM.17, IPC.14, IPC.15, SHOT.10, QS.4 | 5 |
-| 11 | IPC.16, SHOT.11, QS.6 | 3 |
+| 11 | IPC.16, SHOT.11, QS.6, QS.7, QS.8 | 5 |
 | 12 | DOC.1 | 1 |
-| | **Total** | **59** |
+| | **Total** | **63** |
 
-The longest dependency chain is ten packages: WM.1 → TEST.1 → TEST.2 → TEST.3 → WM.14 → WM.13 →
-WM.15 → QS.4 → QS.6 → DOC.1 (the backend split and the seat pipeline come before DPMS, DPMS before
-the lock, the lock before idle, and idle before the port's lock module). The two waves beyond it
-come from the hot files `src/input.rs`, `src/config/mod.rs`, `src/state.rs` and
-`src/backend/*.rs`. The harness (TEST.6) lands in wave 7; scenarios of packages merged before it are
-TEST.8's.
+The plan was re-checked mechanically after the 2026-09-26 revision (a script over the "Depends on"
+columns, the hot-file table and the lanes): every dependency exists, there is no cycle, every
+package's dependencies are in earlier waves, no two packages of a wave serialize on one file, every
+file's serializing packages merge in the table's order, every lane's packages are in increasing
+waves, and every consumer in §1.6 depends, directly or transitively, on its provider or on WM.2's
+placeholders (A31). Inside a wave the serializing package merges first and the appending ones
+rebase onto it: wave 2 IPC.8 before WM.3, IPC.2 and IPC.12 (`src/main.rs`), WM.10 and IPC.2 before
+WM.3 (`src/state.rs`, `src/config/mod.rs`); wave 4 IPC.3 before SHOT.2; wave 5 TEST.3 before WM.18
+(`src/main.rs`); wave 7 WM.12 before WM.7, WM.14, IPC.5 and IPC.6, and IPC.5 before WM.14
+(`src/backend/mod.rs`); wave 8 WM.9 before WM.13 (`src/capture/policy.rs`); wave 9 IPC.7 before
+WM.16 and WM.19 (`src/config/mod.rs`), and WM.16 before WM.19 (`src/input.rs`).
+
+The longest dependency chain is eleven packages: WM.1 → TEST.1 → TEST.2 → TEST.3 → TEST.4 → WM.14 →
+WM.13 → WM.15 → QS.4 → QS.6 → DOC.1 (the backend split and the seat pipeline come before DPMS, the
+test socket before DPMS's headless check, DPMS before the lock, the lock before idle, and idle
+before the port's lock module); it fills the twelve waves but one, the extra wave coming from the
+hot files `src/input.rs`, `src/config/mod.rs`, `src/state.rs` and `src/backend/*.rs`. The harness
+(TEST.6) lands in wave 7; the scenarios of packages that cannot own them are TEST.8's (A32).
 
 ---
 
@@ -1001,18 +1263,21 @@ S1 is done when all of the following hold on the integration branch.
 
 ### 3.1 Automated
 
-1. All 59 packages of §2 are merged, each with its acceptance.
+1. All 63 packages of §2 are merged, each with its acceptance.
 2. `cargo test --workspace` and `cargo clippy --workspace --all-targets --all-features` are clean;
-   `cargo test --workspace -- --ignored` (the GPU tests) passes on this machine.
+   `cargo test --workspace -- --ignored` (the GPU tests) passes on this machine. (The end-to-end
+   suite is item 5; it is gated out of these runs, A32.)
 3. `skarn --test-renderer` and `skarn --ui-preview <dir>` pass under the validation layer (§1.7)
    with no `VUID-` and no hazard line, the roll-off parity and the screenshot previews included.
 4. `skarn --check-config config.example.toml` passes and lists every S1 key and bind.
-5. `make e2e` passes with `SKARN_E2E_VALIDATION=1`: every scenario of 04 §4.7 (HL, IPC, WS, PR,
-   SH, QS; PO when the portal suite runs), IPC-9 included. Skips are allowed only for tools that are
-   not installed on this machine (`grim`, `slurp`, `wtype`, `playerctl`, `lswt`), and no scenario
-   depends on one of them for an exit criterion.
-6. `grep -rnE 'Quickshell\.Hyprland|hyprctl|Hyprland[A-Z.]' ~/.config/quickshell/skarn` prints
-   nothing, and `qmllint` reports no error but unresolved `qs.*` imports.
+5. `make e2e` (which sets `SKARN_E2E=1` and tests the port's `main`, A30, A32) passes with
+   `SKARN_E2E_VALIDATION=1`: every scenario of 04 §4.7 (HL, IPC, WS, PR, SH, QS; PO when the portal
+   suite runs), IPC-9 included. Skips are allowed only for tools that are not installed on this
+   machine (`grim`, `slurp`, `wtype`, `playerctl`, `lswt`), and no scenario depends on one of them
+   for an exit criterion.
+6. `grep -rnE --exclude-dir=.git 'Quickshell\.Hyprland|hyprctl|Hyprland[A-Z.]'
+   ~/.config/quickshell/skarn` prints nothing (commit messages may name Hyprland), and `qmllint`
+   reports no error but unresolved `qs.*` imports.
 7. The documents of §2 exist and agree with the code: `docs/WORKSPACES.md`, `docs/IPC.md` (its
    name test passes), `docs/SCREENSHOT.md`, `docs/HDR.md`, `docs/S1-TTY-CHECKLIST.md`,
    `e2e/README.md`, `README.md`, `docs/ARCHITECTURE.md`, the port's `README.md`.
@@ -1050,11 +1315,16 @@ headless harness cannot show. TEST.7 copies this list into `docs/S1-TTY-CHECKLIS
 | T23 | Runtime binds | `skarn msg bind Alt+Tab` in a terminal, press Alt+Tab | one line per press; the focused client does not see the chord |
 | T24 | Icons everywhere | Firefox (Flatpak), a Chromium PWA, a Proton game | right icons in the bar and in Skarn's titlebars |
 | T25 | DPMS on NVIDIA | `skarn msg set-output-power off`; a key; `wlopm --off DP-1` if installed | DP-1 turns off; the key turns it on with HDR restored; a client waiting for frame callbacks keeps ticking about once a second while off |
+| T25b | DPMS across a VT switch | `skarn msg set-output-power off` with `[idle] wake_on_key = false` in a scratch config (so the keys below do not wake it); `Ctrl+Alt+F2`, then back to Skarn's VT; `skarn msg set-output-power on` from an SSH session or a timer | DP-1 stays dark after returning to Skarn's VT (no console picture left on it) until it is turned on, then comes back with HDR restored |
 | T26 | Workspaces in detail | a maximized window on workspace 2, switch away and back; a fullscreen mpv on workspace 3, go to 1; `Super+Shift+S` then `Super+S` over a fullscreen window | the window keeps its size; the bar shows on workspace 1; the scratchpad appears over the fullscreen window and hides again |
-| T27 | White stays white | an HDR video beside an SDR window (kitty with a white background) on DP-1; a bind `"Shift+Print" = { screenshot = "focused-output" }` added to the config; the same with `tone_mapping = "clip"` | the SDR window's pixels are identical in both PNGs and 255 where the terminal is white; HDR paper white is about 249; highlights 252–255 with the roll-off, 255 with clip |
+| T27 | White stays white | an HDR video beside an SDR window (kitty with a white background) on DP-1; the default `Shift+Print` (`{ screenshot = "focused-output" }`, A33); the same with `tone_mapping = "clip"` | the SDR window's pixels are identical in both PNGs and 255 where the terminal is white; HDR paper white is about 249; highlights 252–255 with the roll-off, 255 with clip |
 | T28 | Screenshot, scanout, `hdr = "auto"` | a fullscreen mpv, Print, Esc; `hdr = "auto"` with an HDR video, Print, close the player, wait 5 s, Esc | zero-copy right after the editor closes; the output stays HDR while frozen and switches after `auto_hdr_timeout` once it closes |
 | T29 | Screenshot over the IPC | `skarn msg screenshot focused-window -o - \| file -`; `[capture] clients = "portal"` and again; `skarn msg screenshot interactive` | a PNG; `capture-denied`; the editor captioned "Screenshot for skarn" |
 | T30 | Two scales (if a second monitor is available) | a region across a 1.5 and a 1.0 monitor | saved at 1.5; DP-1's part matches a still of DP-1 |
+| T31 | Pointer binds and focus follows mouse | `Super` + left drag on Dolphin's content, on kitty, on a Proton game (XWayland); `Super` + right drag near each corner; the same on a maximized window; then `[input] focus_follows_mouse = true`, move the pointer across two overlapping windows and over the bar | the window follows the pointer and the app sees no click; the nearest corner resizes; a maximized window is restored under the pointer when moved and not resized; with focus follows mouse the window under the pointer gets the keyboard (typing goes there) without coming to the front, the bar never takes it |
+| T32 | Control centre | open it from the bar and with `qs -c skarn ipc call controlcentre toggle`; play in Spotify and Firefox; run a GPU load; the power button | clock ring fills with the seconds, `HH:MM` and `dd/MM/yyyy` in the hole and "26th September 2026"-style date beside it; weather for the configured place with its SVG background, high, low, humidity and hourly temperatures; the playing player's tab first, its cover blurred behind, shuffle, loop, seek work; CPU, RAM, GPU and VRAM dials move under load; the power grid fills DP-1, Esc closes, Lock locks, Log out ends Skarn after the second press, Suspend suspends |
+| T33 | Launcher | `Super+Space`: the Favourites tab; add Dolphin to the favourites and restart `qs`; the categories; type "dol", Enter; type `1 + 5`, Enter, paste; `10 eur to sek`, Enter, paste; `wayland protocols`, Enter on the web row | Favourites first and kept after the restart; every XDG category with apps listed; Dolphin starts; `6` and the SEK amount are pasted; the browser opens a search |
+| T34 | The other overlays and the mixer | `Super+W`, choose an image with the keyboard; restart Skarn; the mixer's Devices tab, switch a card profile; play audio in Firefox and Helium | the picker opens on the focused monitor and the wallpaper cross-fades, and is kept after the restart; the profile switches; each app has its own stream slider that moves its volume |
 
 ---
 
@@ -1114,3 +1384,40 @@ code, with its resolution.
 | 47 | `skarn msg screenshot` targets | 02 §17.6 `output [NAME]`, `all`, `window [ID]`; the action `focused-output`, `all-outputs`, … | the action's spellings plus `output NAME`, `window ID`, `region X,Y WxH` (A1, A17) |
 | 48 | The parallel rule and the waves | the draft plan put serializing and appending packages on one file in the same wave | §2.0's rule allows it, the serializing package merging first; the plan was checked mechanically (§2.8) |
 | 49 | Where the port's changed requirements are recorded | 04 §3 kept the draft's names | 04 §3 marks every changed row and points to §0.3 |
+
+Rows 50–80 come from the three reviews of 2026-09-26 (C = consistency, F = feasibility,
+R = requirements, with the finding's number in its review) and from the mechanical re-check.
+
+| # | Topic | What the contract said | Resolution |
+|---|-------|------------------------|------------|
+| 50 | Calls into packages of later waves (C1, F1) | SHOT.4 (wave 7) used WM.13's `is_locked` (wave 8); IPC.4 (wave 5) WM.14's `output_power` and WM.15's `idle_inhibited` (waves 7, 9); nobody owned stubs | WM.2 lands placeholders the owners fill (A31); §1.6 names them |
+| 51 | IPC.6 and WM.4 (C1, F1) | IPC.6 called `activate_window` but depended on IPC.4 only | IPC.6 depends on WM.4 |
+| 52 | IPC.7's derives (F1) | IPC.7 derives `Serialize` in `src/lock.rs`, `src/power.rs`, `src/screenshot/config.rs` without depending on their owners | WM.13, WM.14, SHOT.2 are its "(files)" dependencies |
+| 53 | The screenshot action's reply (C2) | `screenshot_action(&ScreenshotAction, Requester)` returned nothing; 03 forbade `run_action` for it while A22 gave SHOT.4 the arm; 02 promised `{screenshot}` | the arm calls `screenshot_action(…, Option<ScreenshotReply>)`; IPC origins get `Pending(job)` completed with `{screenshot}` (A17) |
+| 54 | The hook's payload (C3) | `ScreenshotTaken` lacked `scale`, `region`, `bytes`, `hdr_content`, `time_ms` and the full requester | `ScreenshotDone` carries them all, `ScreenshotTaken` is it without `text`/`pixels`, both have `info()` (A17, 03 §3.2) |
+| 55 | Scenarios before their prerequisites (C4, F3) | IPC-9 in IPC.9 and TEST.8; SH-5 in SHOT.4; PR-1/PR-3 in TEST.8; QS-n in QS.2–QS.4; `quickshell.rs` in QS.6 | ownership rule and gate (A32): IPC-9 → IPC.14, SH-5/SH-6 → SHOT.7, PR-1/PR-3 → QS.6, `quickshell.rs` → TEST.6, QS.2–QS.4 checked by `qmllint` and a manual run |
+| 56 | The tone curve's unit test (C5) | paper white 0.950 ± 1e-3 at a 300 cd/m² peak (the curve gives 0.9515); 03 §6.1 "about 300 to 10 000" | peaks 400, 1015, 4000, 10 000 within 1e-3 and the closed form within 1e-5 for every peak; "400 to 10 000 (S from 10.7 to 484)" (03 §6.1, §16.1) |
+| 57 | The port's screenshot forwarder (C6) | `request` timed out after 5 s and the closed connection cancelled the editor | no default timeout for replies that wait for the user (A35) |
+| 58 | `toggle-hdr`'s field (C7) | the contract said `toggle-hdr` with `"*"` = under the pointer, 02 said `output` | `output`, an `OutputRef` whose `"*"` means the output under the pointer here (§1.4, 02 §9.2) |
+| 59 | The headless power arm (C8, F6) | A7 and the ledger gave it to TEST.3, the tables to WM.14 | WM.14 owns both arms and `HeadlessSink::powered` (A7) |
+| 60 | Screenshot reply shape and error enum (C9) | 02 §8.3 a bare `ScreenshotInfo`, 03 `{"screenshot": …}`; 03 kept its own `ErrorCode` with `InvalidRequest` | `{screenshot: ScreenshotInfo}` everywhere; `ScreenshotError.code` is `skarn_ipc::ErrorCode` (A17) |
+| 61 | Branches of the port repository (C10) | none; the harness copied the live directory | `pkg/S1.QS.<n>` worktrees, `--no-ff` into `main`, the harness tests `main` (A30) |
+| 62 | The e2e suite in every Done check (F2) | a workspace member, so `cargo test --workspace` ran it | gated behind `SKARN_E2E=1`; `make e2e` for packages owning scenarios (A32, §1.8) |
+| 63 | DPMS off after a VT switch (F4) | `activate()` and the output manager's fallback commits relight a cleared CRTC | clear again after them, keep `held_color` (01 §11.1); TTY T25b |
+| 64 | The typist and activity (F5) | the gated virtual-keyboard `Dispatch` counted every key as activity | not for `SourceKind::Typist` (A8, 02 §13.7); IPC.11's unit test |
+| 65 | The exit criterion's grep (F7) | scanned `.git/` of the port repository | `--exclude-dir=.git` (§3.1 item 6, QS.4) |
+| 66 | Control centre and launcher extensions (R1) | not designed, not deferred | in S1 (U8): QS.7, QS.8, 04 §2.21–2.22 (A37) |
+| 67 | QS.1's acceptance (R2) | the port-wide grep and `qmllint` before QS.2–QS.4 rewrote those files | QS.1 checks its own files; QS.4 runs the port-wide checks |
+| 68 | Hyprland habits dropped without agreement (R3) | pointer drags, focus follows mouse, `Super` + wheel, swipe, always-on-top out of S1 | the user decided (U9, U10): pointer binds and focus follows mouse in S1 (A34, WM.19); the rest agreed follow-ups |
+| 69 | Directional focus (R4) | "Lost" although `focus-window-direction` is in S1 | the user's config binds `Super+arrows` to it (04 §2.19, §2.20; QS.5) |
+| 70 | IPC features dropped without agreement (R5) | `SessionState.idle`, the screenshot's `decorations` and `hide_caller` | kept: `last_activity_ms`, `decorations`, `hide_caller` (A36) |
+| 71 | Port features without checks (R6) | no wallpaper, launcher or mixer check | QS-19 (wallpaper), T33, T34 |
+| 72 | The session environment (R7) | "export them in whatever starts Skarn" | `[general] env` (A16) |
+| 73 | Default binds (U11) | a lone `Super+Shift+E`; 01 §4.6 and 04 §2.20 copied the user's Hyprland binds | a universal floating set (A33, WM.18); the Hyprland-derived list is the user's config |
+| 74 | What a `[binds]` table does to the defaults | replaced them all | merged chord by chord, `"none"` unbinds, `[general] default_binds = false` opts out; `exit` stays reachable (A33) |
+| 75 | SHOT.4's peak (mechanical check) | SHOT.4 used SHOT.5's `display_peak` without depending on it | SHOT.4 depends on SHOT.5 |
+| 76 | WM.2's items (mechanical check) | WM.14 filled WM.2's placeholder and IPC.9 the hook `on_lock_changed` without depending on WM.2 | both depend on WM.2 |
+| 77 | HL-7 (mechanical check) | TEST.6's acceptance ran HL-7, which needs TEST.5's HDR outputs | HL-7 is TEST.5's, which depends on TEST.6 |
+| 78 | SH-1 and SH-4 | SHOT.7's, though both read the clipboard SHOT.10 fills | SHOT.10's |
+| 79 | WS-2's `focus-window` | TEST.8 did not depend on IPC.6 | it does |
+| 80 | `Session::still` | an IPC screenshot, so SH-5 needed IPC.15 | a bind pressed on the test socket (A32) |

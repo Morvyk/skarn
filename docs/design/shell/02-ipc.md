@@ -949,11 +949,15 @@ pub enum CaptureTarget { Output(OutputName), Window(WindowId), AllOutputs, Regio
 pub struct SessionState {
     /// ext-session-lock is locked (from the hook `on_lock_changed`, WM.13; false until provided).
     pub locked: bool,
-    // `idle` is not in S1 (Contract A20): Smithay 0.7 keeps a notification's idle state private
-    // (smithay:src/wayland/idle_notify/mod.rs:72-97).
+    // No boolean `idle` (Contract A20): Smithay 0.7 keeps a notification's idle state private
+    // (smithay:src/wayland/idle_notify/mod.rs:72-97), and idleness depends on a timeout the client chooses.
     /// Idle is inhibited: a visible zwp_idle_inhibitor_v1 or an `inhibit-idle` holder (from the hook
     /// `on_idle_inhibit_changed`, WM.15).
     pub idle_inhibited: bool,
+    /// Time (the IPC's `time_ms` clock) of the last physical or virtual-device input, null before the first
+    /// (Contract A36: WM.15's `last_activity_ms`, WM.2's placeholder answers null until then). IPC input and the
+    /// typist never move it. `session-changed` for this field alone is sent at most once a second.
+    pub last_activity_ms: Option<u64>,
 }
 
 pub struct InputDevice {
@@ -1032,7 +1036,7 @@ pub struct Permissions {
 
 | Method | Params | Reply | Class |
 |--------|--------|-------|-------|
-| `screenshot` | §15.1 | `ScreenshotInfo` (async, after the image exists) | capture |
+| `screenshot` | §15.1 | `{screenshot: ScreenshotInfo}` (async, after the image exists; the same object as `ActionReply.screenshot`, Contract A17) | capture |
 | `pick-color` | – | `{color: {r, g, b: f64 (0–1, sRGB), hex: "#rrggbb"} \| null, output, x, y}` (async; `null` when cancelled with Esc) | capture |
 | `pick-window` | – | `{window: Window \| null}` (async; crosshair, click picks, Esc → null) | read |
 
@@ -1088,6 +1092,7 @@ VtAction, ToggleHdrAction}` disappear; `Command` moves to `skarn_ipc::action::Co
 pub enum Toggle { On, Off, Toggle }
 pub enum Direction { Left, Right, Up, Down }
 /// "DP-1" | "focused" | "*" (all; only where stated) | "left" | "right" | "up" | "down" | "next" | "previous".
+/// Contract (00 §1.4): in `toggle-hdr`, "*" keeps today's meaning, the output under the pointer, not all outputs.
 pub enum OutputRef { Name(String), Focused, All, Direction(Direction), Next, Previous }
 /// A workspace, in the selector grammar of Hyprland ([PRIOR] §3.1) the user knows. WS resolves it (01 §3.4).
 /// Contract A3: this is the one grammar; there is no "id:K" (the IPC's workspace ids are these references, A4).
@@ -1191,7 +1196,7 @@ Replies are `ActionReply` fields (§9.8). All actions also exist as bind actions
 | `set-output-power` | **`state`**, *`output`* = "*" | output | DPMS (01 §11, WM.14's arm; Contract A7); `"*"` = every output; `"toggle"` = all on if any is off, else all off | `{outputs}` |
 | `inhibit-idle` | **`state`** = toggle, *`reason`* | output | holds or releases this connection's idle inhibitor (01 §10, WM.15's arm; Contract A20); released when the connection closes; binds share one | `{}` |
 | `configure-output` | `output`, *`mode`*, *`scale`*, *`transform`*, *`position`*, *`enabled`*, *`vrr`*, *`hdr`*, *`sdr_white`*, *`reset`* = false | output | a runtime override over `[outputs]` using the config's own spellings and validation (I31), applied through `apply_output_config`; `reset` drops it; bad value → `invalid-params`; KMS failure → `io-error` | `{output}` |
-| `toggle-hdr` | **`output`** | output | unchanged (`src/backend/apply.rs:263`) | `{output}` |
+| `toggle-hdr` | **`output`**: OutputRef; `"*"` = the output under the pointer (Contract, 00 §1.4) | output | unchanged (`src/backend/apply.rs:263`) | `{output}` |
 | `switch-keyboard-layout` | **`layout`** | window | sets the xkb group (`KeyboardHandle::with_xkb_state` → `set_layout`); unknown name/index → `invalid-params` | `{layout}` |
 | `toggle-shortcuts-inhibit` | – | window | toggles the focused surface's keyboard-shortcuts inhibitor (01 §14, WM.16's arm) | `{}` |
 
@@ -1212,7 +1217,7 @@ Replies are `ActionReply` fields (§9.8). All actions also exist as bind actions
 
 | Action | Fields | Class | Effect | Reply |
 |--------|--------|-------|--------|-------|
-| `screenshot` | **`target`** = "interactive", *`edit`*, *`cursor`*, *`freeze`*, *`save`*, *`clipboard`*, *`notify`* (booleans overriding `[screenshot]`; §15, Contract A17) | capture | SHOT's tool (SHOT.4's arm), behaving as a bind; the method `screenshot` has explicit delivery | `{screenshot}` |
+| `screenshot` | **`target`** = "interactive", *`edit`*, *`cursor`*, *`freeze`*, *`save`*, *`clipboard`*, *`notify`* (booleans overriding `[screenshot]`; §15, Contract A17) | capture | SHOT's tool (SHOT.4's arm, which calls `screenshot_action` with the peer as requester and a reply, Contract A17), behaving as a bind for its deliveries; the method `screenshot` has explicit delivery | `{screenshot}`, when delivered (the arm answers `Pending`); a bind gets none |
 | `stop-sharing` | – | capture | unchanged (`CaptureState::stop_all`) | `{stopped}` |
 | `stop-capture` | **`session`**: u64 | capture | stops one session (`CaptureState::stop_session`, new, §19.5) | `{stopped}` |
 
@@ -1240,7 +1245,9 @@ pub enum ActionOrigin {
 }
 pub enum ActionStart {
     Done(Result<ActionReply, IpcError>),
-    /// Completes later through `IpcState::complete(job, result)`; binds ignore it.
+    /// Completes later through `IpcState::complete(job, result)`; binds ignore it. The job comes from
+    /// `IpcState::new_job(conn) -> JobId` (IPC.3); an async arm (the typist, X11 `kill-window`, SHOT.4's
+    /// `screenshot`, Contract A17) allocates it and completes it from its callback.
     Pending(JobId),
 }
 impl Skarn {
@@ -1865,7 +1872,9 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Skarn>> for Skarn {
                data: &VirtualKeyboardUserData<Skarn>, dh: &DisplayHandle, init: &mut DataInit<'_, Skarn>) {
         // 1. source = state.synthetic.source_for(vk.id()) (registered on first request)
         // 2. Key { key, state: 1 } / Modifiers with a non-zero mask: gate closed → drop; flood guard;
-        //    track the key (release of a key not held → drop); user activity (§13.4)
+        //    track the key (release of a key not held → drop); user activity (§13.4, `on_user_activity(Key)`)
+        //    unless the source is `SourceKind::Typist` (the typist's own keyboard, registered by IPC.11 for a
+        //    client with `ClientRole::Typist`; Contract A8): IPC typing never counts as activity or wakes outputs
         // 3. forward what passes:
         <VirtualKeyboardManagerState as Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Skarn>, Skarn>>
             ::request(state, client, vk, request, data, dh, init);
@@ -2048,7 +2057,7 @@ in `changed`, followed by `window-icon-changed {id, icon}` (§10.3). A consumer 
 
 > **Contract (A17).** The compositor API is 03 §3 (`Skarn::screenshot`, `screenshot_action`, `screenshot_cancel`,
 > `screenshot_connection_closed` through the hook `on_ipc_connection_closed`); §15.4's `ShotRequest`/`screenshot_start`
-> is not built. The method's params are §15.1 without `decorations` and `hide_caller` (not in S1) and with `edit`
+> is not built. The method's params are §15.1 with `decorations` and `hide_caller` (Contract A36) and with `edit`
 > (with `focused-output`, `focused-window` or `all-outputs`: open the editor with it preselected); the reply is
 > §15.2's `ScreenshotInfo` merged with 03 §3.8: `{id, action, width, height, scale, target, region, path, bytes,
 > clipboard: null | "image" | "text", text, hdr_content, requester: "bind" | {"ipc": Peer}, time_ms}`. `pick-color`
@@ -2072,7 +2081,12 @@ pub struct ScreenshotParams {
     pub edit: bool,
     /// Paint the pointer; None = SHOT's `[screenshot]` default.
     pub cursor: Option<bool>,
-    // `decorations` and `hide_caller` are not in S1 (Contract A17; 03 §19 items 8 and 11).
+    /// Window targets only: the frame (Skarn's titlebar and border) instead of the client area (Contract A36;
+    /// 03 `ScreenshotRequest::frame`). Default false; with another target `invalid-params`.
+    pub decorations: bool,
+    /// Leave the surfaces of the peer's own Wayland clients (same pid) out of output, region and all-outputs
+    /// stills (Contract A36; 03 `ScreenshotRequest::hide_pid`). Default false.
+    pub hide_caller: bool,
     /// "none" | "config" (the [screenshot] path template) | {"file": "/abs/path.png", "overwrite": false}.
     /// Default "config" without `fd`, "none" with `fd`.
     pub save: Option<SaveTo>,
@@ -2277,8 +2291,10 @@ impl ClientBinds {
 skarn msg [--socket PATH] [--json | -j] [--pretty] [--timeout MS] <command> [args…]
   --socket PATH  the socket (default: SKARN_SOCKET, else $XDG_RUNTIME_DIR/skarn/$WAYLAND_DISPLAY.sock)
   --json, -j     print the reply's `ok` object as JSON (one line; --pretty indents); streams print JSON lines
-  --timeout MS   give up after MS milliseconds (default 5000; none for event-stream, watch, pick-*, screenshot
-                 interactive, type)
+  --timeout MS   give up after MS milliseconds (default 5000; none for event-stream and watch, and none for a
+                 reply that waits for a person or a job: the methods screenshot, pick-color, pick-window, and
+                 action or batch carrying screenshot, send-keys, type or kill-window, whether sent by a named
+                 command or by `request`; Contract A35)
 ```
 
 ### 17.3 Commands
@@ -2387,7 +2403,8 @@ Focused workspace 9 on DP-1
 `region X,Y WxH` (grim's `-g` syntax, sent as `{"region": …}`); `--edit` opens the editor preselected (with the three
 `focused-*`/`all-outputs` targets only). `-o -` sends the CLI's stdout as the fd (refused with exit 2 when
 stdout is a terminal), `-o FILE` sends `save: {"file": <absolute path of FILE>}`, `--save` sends `save: "config"`; with
-neither, the default is `--save`. Prints the path (or nothing for `-o -`); `--json` prints `ScreenshotInfo`.
+neither, the default is `--save`. `--decorations` and `--hide-caller` set those parameters (Contract A36). Prints the
+path (or nothing for `-o -`); `--json` prints the reply's `ok` object, `{"screenshot": ScreenshotInfo}`.
 
 ### 17.7 Consuming the IPC from Quickshell (for PORT)
 
@@ -2840,11 +2857,15 @@ ext-workspace through PROTO), `Window.pid` and `xwayland` and `icon` (replacing 
 ## 21. Work packages
 
 > **Contract (00 §2).** 00 §2.2 is the binding package table (with lanes, hot files and waves); this section keeps the
-> detail. Changes: IPC.1 adds `bind.rs` and edition 2024; IPC.2 compiles the bind flags; IPC.3 adds `SKARN_EXE` and
-> `on_ipc_connection_closed`; IPC.4 has no urgency store and no `config-get`; IPC.6 has no workspace or pin actions;
-> IPC.7 is `config-get` plus `configure-output` (DPMS is WM.14's); IPC.9 builds on TEST.2's refactor; IPC.13 adds
-> the pushed icon `path`; IPC.15 uses SHOT's API; IPC.16 writes `docs/IPC.md` only (README and ARCHITECTURE are
-> DOC.1's).
+> detail. Changes: IPC.1 adds `bind.rs` (with `Unbind`), `pointer_only()` and edition 2024; IPC.2 compiles the bind
+> flags; IPC.3 adds `SKARN_EXE`, `[general] env`, `IpcState::{new_job, complete}` and `on_ipc_connection_closed`;
+> IPC.4 has no urgency store and no `config-get`, and reads WM.2's placeholders for the lock, power and idle state
+> (A31); IPC.6 has no workspace or pin actions and depends on WM.4; IPC.7 is `config-get` plus `configure-output`
+> (DPMS is WM.14's); IPC.8 applies no default timeout to replies that wait for the user (A35); IPC.9 builds on
+> TEST.2's refactor and tests the gate in the seat harness; IPC.11 keeps the typist out of user activity; IPC.13
+> adds the pushed icon `path`; IPC.14 owns the end-to-end IPC-9; IPC.15 uses SHOT's API with `decorations` and
+> `hide_caller` (A36); IPC.16 writes `docs/IPC.md` only (README and ARCHITECTURE are DOC.1's). Scenarios of
+> packages that cannot own them are TEST.8's (00 A32).
 
 ### 21.1 Rules, lanes and hot files
 
@@ -2942,7 +2963,7 @@ are right in the bar and in the titlebars.
 | K6 | Diff cost with commit-heavy clients (240 Hz games) and many windows | per-window marks, no rebuild without subscribers, geometry throttle, the 20 µs budget test |
 | K7 | Large snapshots are serialised on the main thread | ~1 ms per 200 windows; can move to a worker later without changing the wire |
 | K8 | Admission: services with private mount namespaces take the slow path; toolbox/distrobox containers count as host | acceptable: the slow path is bounded, and containers of the user have the user's home anyway |
-| K9 | Interfaces with WS, SHOT and PROTO may drift | §25 is the list the contract reconciles; the IPC compiles against stubs returning `unsupported` until each area lands |
+| K9 | Interfaces with WS, SHOT and PROTO may drift | §25 is the list the contract reconciles; actions of areas not yet landed answer `unsupported` (Contract A22), and the queries read WM.3's accessors (A14) and WM.2's lock, power and idle placeholders (A31), which the owners fill, so no IPC package writes a stub of its own |
 | K10 | `skarn_ipc::Action` is edited by several areas | append-only variants, one owner per variant, the exhaustive `class()` test catches omissions |
 | K11 | Quickshell's `Socket` does not reconnect ([QS] §2.12) | §17.7 uses a restarted `skarn msg event-stream` process for events |
 | K12 | Strict request parsing makes a newer client fail on an older Skarn | `features` and `ipc.minor` let clients adapt; documented in `docs/IPC.md` |
@@ -2954,7 +2975,7 @@ are right in the bar and in the titlebars.
 
 ## 24. Decisions the user may want to revisit
 
-> **Contract (U6, 00 §0.4).** All accepted, except that `hide_caller` is not in S1 (item 12).
+> **Contract (U6, 00 §0.4).** All accepted; `hide_caller` is in S1 with the default false (item 12, Contract A36).
 
 1. **All nine classes are on by default** for unsandboxed programs (Hyprland/niri/sway parity). A stricter default would
    be `["read", "window", "cursor"]`.
@@ -3042,6 +3063,10 @@ region tool opened through the modal manager (so `Ui::is_modal()` is true while 
 `synthetic_refresh()` when it takes the seat); `memory: true` for `pick-color`.
 
 ### 25.3 Required from PROTO (shell protocols)
+
+> **Contract (A11, A31).** The names below are the drafts'; the contract's are `Skarn::is_locked()`, the hook
+> `on_lock_changed`, `Skarn::{idle_inhibited, idle_inhibitors, last_activity_ms}` and `window::inhibits_idle`, all
+> present from WM.2 (placeholders until WM.13 and WM.15).
 
 | Item | Use |
 |------|-----|
