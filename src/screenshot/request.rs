@@ -40,6 +40,21 @@ impl FinishAction {
     }
 }
 
+/// Why a screenshot failed (03 §3.5; contract A17, A21): the IPC's own error code (kebab-case on
+/// the wire) and a message for people (it names the path and the OS error of a failed write).
+/// Defined here for the worker (SHOT.3); the capture engine (SHOT.4) builds the rest of its uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenshotError {
+    pub code: skarn_ipc::ErrorCode,
+    pub message: String,
+}
+
+impl fmt::Display for ScreenshotError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
