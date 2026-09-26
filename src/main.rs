@@ -7,6 +7,7 @@
 //!                                 print what it sets, or the error
 //!   skarn --ui-preview [out-dir]  render Skarn's dialogs offscreen, check them and write PNGs
 //!                                 (no KMS needed)
+//!   skarn msg [options] <command> talk to a running Skarn over its IPC socket (see skarn msg --help)
 //!
 //! Exit the compositor with Super+Shift+E (or the `exit` binding in the config).
 
@@ -246,6 +247,11 @@ fn open_log_file(dir: &std::path::Path) -> Result<(tracing_appender::non_blockin
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `skarn msg` is a client of a running Skarn: no tracing subscriber, no log file, no panic
+    // hook. It prints its own errors, and its stdout may be a PNG or a stream of JSON lines.
+    if args.first().map(String::as_str) == Some("msg") {
+        return skarn_ipc::cli::main(&args[1..]);
+    }
     let quiet = !args.is_empty();
     let logging = init_logging(quiet);
     install_panic_hook();
@@ -355,6 +361,7 @@ fn main() -> ExitCode {
             eprintln!(
                 "usage: skarn [--test-renderer [/dev/dri/renderD128]] [--check-config [path]] [--ui-preview [out-dir]]"
             );
+            eprintln!("       skarn msg [options] <command> [args]    talk to a running Skarn (see skarn msg --help)");
             ExitCode::SUCCESS
         }
         Some(other) => {

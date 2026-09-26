@@ -38,6 +38,8 @@ png = "0.18"
 resvg = { version = "0.47", default-features = false }
 # skarn_portal_v1, the private protocol spoken with xdg-desktop-portal-skarn.
 skarn-protocols = { path = "protocols", features = ["server"] }
+# The IPC's types; `cli` is `skarn msg`, which Skarn's binary runs before anything else.
+skarn-ipc = { path = "ipc", features = ["cli"] }
 
 # The in-process capture and xdg-foreign harnesses (src/capture/tests.rs, src/foreign/tests.rs)
 # talk to the compositor as wayland-client clients. Same minor versions as Smithay's, so one crate
