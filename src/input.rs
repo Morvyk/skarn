@@ -24,6 +24,24 @@
 //! button and the cursor shape (resize arrows over borders), a left press on the titlebar
 //! starts a move grab (a double click toggles maximize), on a border a resize grab, and a
 //! button activates on release over it ([`Skarn::pointer_decoration_press`] and friends).
+//!
+//! # One seat pipeline
+//!
+//! The libinput handlers are thin adapters: they read the event's values and call the seat
+//! functions ([`Skarn::keyboard_key`], [`Skarn::pointer_motion_relative`],
+//! [`Skarn::pointer_motion_absolute`], [`Skarn::pointer_button`], [`Skarn::pointer_axis`]), which
+//! know nothing of the backend and take the [`InputSource`] with the values. Everything that
+//! feeds the seat goes through them, so binds, the dialogs' filter, global shortcuts, popup grabs
+//! and focus changes behave the same for every producer: the headless backend's test control
+//! socket passes [`InputSource::Physical`] (on a headless seat it *is* the keyboard and the
+//! mouse), the IPC's input actions [`InputSource::Synthetic`] (contract A9). Only physical input
+//! is user activity ([`Skarn::on_user_activity`], contract A8), so a script can neither keep the
+//! session awake nor light the screens by accident. A synthetic key goes through `[binds]` and
+//! global shortcuts only when its caller asks ([`KeyFilter::press_synthetic`]) and never switches
+//! virtual terminals, and while one of Skarn's dialogs is up synthetic presses, motion and
+//! scrolling are dropped here as well as by the IPC's gate: a dialog reads only what a person
+//! does. A release is always delivered, since the seat's own state (the pressed keys, the
+//! modifiers) needs it and a release cannot type.
 
 use std::time::{Duration, Instant};
 
@@ -50,12 +68,40 @@ use tracing::{debug, info, trace};
 use crate::{
     config::{Action, Keybind},
     decor::{with_decoration, Button, DecorationHit, PointerTarget},
+    hooks::ActivityKind,
     ipc::actions::{ActionContext, ActionStart},
     portal::shortcuts::{GrabObject, ShortcutGrabs},
     shell::ResizeEdge,
     state::{KeyboardFocusTarget, Skarn},
+    synthetic::SyntheticId,
     ui::UiKey,
 };
+
+#[cfg(test)]
+mod seat_tests;
+
+/// Who produced an input event: what the seat functions do with it depends on it (see the
+/// [module docs](self)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputSource {
+    /// A person: libinput's devices, and on a headless seat the test control socket.
+    Physical,
+    /// A producer of synthetic input registered with the IPC's core ([`crate::synthetic`]).
+    #[allow(dead_code)] // Constructed by the IPC's input actions (S1.IPC.9).
+    Synthetic(SyntheticId),
+}
+
+impl InputSource {
+    /// Whether the event is synthetic.
+    pub fn is_synthetic(self) -> bool {
+        matches!(self, InputSource::Synthetic(_))
+    }
+}
+
+/// An absolute motion could not move the pointer: a client holds it locked
+/// (`zwp_locked_pointer_v1`), and only relative motion reaches it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointerLocked;
 
 /// The Linux input code of the left mouse button.
 const BTN_LEFT: u32 = 0x110;
@@ -198,6 +244,28 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
         Some(KeyAction::ShortcutDown(key.keycode, grab))
     }
 
+    /// A synthetic key went down ([`InputSource::Synthetic`]): with `binds`, the bindings and then
+    /// global shortcuts may take it as they take a physical press; without, it goes to the focused
+    /// client. A key that produces an `XF86Switch_VT_n` keysym is forwarded like any other, never
+    /// acted on, not even when a binding names the keysym (02 §13.2 rule 5), and the dialogs never
+    /// get a synthetic press: the seat functions drop them while one is up.
+    pub fn press_synthetic(&self, key: UiKey, binds: bool, suppressed: &mut Vec<Keycode>) -> Option<KeyAction> {
+        let raw = key.modified.raw();
+        if !binds || (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw) {
+            return None;
+        }
+        if let Some(bind) = self
+            .binds
+            .iter()
+            .find(|bind| bind.matches(&key.mods, key.raw_latin, key.modified))
+        {
+            suppressed.push(key.keycode);
+            return Some(KeyAction::Bind(bind.action.clone()));
+        }
+        let grab = self.grabs.match_press(&key.mods, key.raw_latin, key.modified)?;
+        Some(KeyAction::ShortcutDown(key.keycode, grab))
+    }
+
     /// The key `keycode` came up: its release goes where its press went. `None` forwards it to
     /// the focused client.
     pub fn release(&self, keycode: Keycode, suppressed: &mut Vec<Keycode>) -> Option<KeyAction> {
@@ -230,21 +298,64 @@ impl Skarn {
     }
 
     fn on_keyboard_key<B: InputBackend>(&mut self, event: B::KeyboardKeyEvent) {
-        let keycode = event.key_code();
-        let key_state = event.state();
+        // CLOCK_MONOTONIC as libinput gives it (when the key actually moved, which a
+        // push-to-talk wants), if it does.
+        let time = match Event::time(&event) {
+            0 => None,
+            usec => Some(Duration::from_micros(usec)),
+        };
+        let time_msec = Event::time_msec(&event);
+        self.keyboard_key(
+            event.key_code(),
+            event.state(),
+            time_msec,
+            time,
+            InputSource::Physical,
+            true,
+        );
+    }
+
+    /// A key went down or up: `keycode` is an xkb keycode (evdev code + 8), `time_msec` the
+    /// event's time for clients, `time` its CLOCK_MONOTONIC time when the producer knows it
+    /// (global shortcuts are told when their key moved; `None` is now). The key passes the
+    /// keyboard filter (see the [module docs](self)); `binds` matters only for a synthetic key,
+    /// which reaches `[binds]` and global shortcuts only with it ([`KeyFilter::press_synthetic`]).
+    pub(crate) fn keyboard_key(
+        &mut self,
+        keycode: Keycode,
+        key_state: KeyState,
+        time_msec: u32,
+        time: Option<Duration>,
+        source: InputSource,
+        binds: bool,
+    ) {
+        if source == InputSource::Physical {
+            self.on_user_activity(ActivityKind::Key);
+        } else if key_state == KeyState::Pressed && self.ui.is_modal() {
+            trace!(?keycode, ?source, "synthetic key press dropped: a dialog is up");
+            return;
+        }
+        self.deliver_key(keycode, key_state, time_msec, time, source, binds);
+        self.finish_seat_input();
+    }
+
+    fn deliver_key(
+        &mut self,
+        keycode: Keycode,
+        key_state: KeyState,
+        time: u32,
+        event_time: Option<Duration>,
+        source: InputSource,
+        binds: bool,
+    ) {
         let serial = SERIAL_COUNTER.next_serial();
-        let time = Event::time_msec(&event);
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
-        trace!(?keycode, ?key_state, "key");
+        trace!(?keycode, ?key_state, ?source, "key");
         // When a global shortcut goes down or up, CLOCK_MONOTONIC as the protocol has it: the time
-        // libinput gives the event (when the key actually moved, which a push-to-talk wants),
-        // else now.
-        let now = match Event::time(&event) {
-            0 => Duration::from(self.clock.now()),
-            usec => Duration::from_micros(usec),
-        };
+        // the producer gives the event, else now.
+        let now = event_time.unwrap_or_else(|| Duration::from(self.clock.now()));
         if key_state == KeyState::Pressed {
             // A key a global shortcut still holds that goes down again lost its release: the
             // grab lets go of it (see `ShortcutGrabs`), so the key's next release goes where
@@ -259,9 +370,14 @@ impl Skarn {
                 modal: state.ui.is_modal(),
                 grabs: &state.portal.grabs,
             };
-            let action = match key_state {
-                KeyState::Pressed => filter.press(UiKey::new(keycode, mods, &handle), &mut suppressed),
-                KeyState::Released => filter.release(keycode, &mut suppressed),
+            let action = match (key_state, source) {
+                (KeyState::Pressed, InputSource::Physical) => {
+                    filter.press(UiKey::new(keycode, mods, &handle), &mut suppressed)
+                }
+                (KeyState::Pressed, InputSource::Synthetic(_)) => {
+                    filter.press_synthetic(UiKey::new(keycode, mods, &handle), binds, &mut suppressed)
+                }
+                (KeyState::Released, _) => filter.release(keycode, &mut suppressed),
             };
             match action {
                 Some(action) => FilterResult::Intercept(action),
@@ -272,7 +388,9 @@ impl Skarn {
 
         match action {
             Some(KeyAction::Bind(action)) => {
-                // A bind on nothing focused is normal, so its errors are only for debugging.
+                // A bind on nothing focused is normal, so its errors are only for debugging. A
+                // synthetic key's bind runs as a key binding until the IPC's core gives it its
+                // connection's classes (`ActionOrigin::SyntheticBind`, S1.IPC.9).
                 if let ActionStart::Done(Err(err)) = self.run_action(&action, &ActionContext::bind()) {
                     debug!(action = action.name(), "key binding: {err}");
                 }
@@ -298,6 +416,32 @@ impl Skarn {
     }
 
     fn on_pointer_motion<B: InputBackend>(&mut self, event: B::PointerMotionEvent) {
+        self.pointer_motion_relative(
+            event.delta(),
+            event.delta_unaccel(),
+            event.time(),
+            InputSource::Physical,
+        );
+    }
+
+    /// The pointer moved by `delta` (`delta_unaccel` before acceleration, for relative-pointer
+    /// clients) at `time_usec`: clamped to the outputs, and held by a client's pointer lock or
+    /// confinement.
+    pub(crate) fn pointer_motion_relative(
+        &mut self,
+        delta: Point<f64, Logical>,
+        delta_unaccel: Point<f64, Logical>,
+        time_usec: u64,
+        source: InputSource,
+    ) {
+        if !self.pointer_input_allowed(source, ActivityKind::Pointer) {
+            return;
+        }
+        self.deliver_motion_relative(delta, delta_unaccel, time_usec);
+        self.finish_seat_input();
+    }
+
+    fn deliver_motion_relative(&mut self, delta: Point<f64, Logical>, delta_unaccel: Point<f64, Logical>, utime: u64) {
         let serial = SERIAL_COUNTER.next_serial();
         let pointer = self.pointer.clone();
         let old_location = pointer.current_location();
@@ -308,9 +452,9 @@ impl Skarn {
             self,
             under,
             &RelativeMotionEvent {
-                delta: event.delta(),
-                delta_unaccel: event.delta_unaccel(),
-                utime: event.time(),
+                delta,
+                delta_unaccel,
+                utime,
             },
         );
 
@@ -322,7 +466,7 @@ impl Skarn {
             pointer.frame(self);
             return;
         }
-        let wanted = self.clamp_to_outputs(old_location + event.delta());
+        let wanted = self.clamp_to_outputs(old_location + delta);
         location = wanted;
         if let Some(constraint) = constraint {
             let (surface, origin, region) = (constraint.surface, constraint.origin, constraint.region);
@@ -354,7 +498,7 @@ impl Skarn {
             &MotionEvent {
                 location,
                 serial,
-                time: event.time_msec(),
+                time: (utime / 1000) as u32,
             },
         );
         pointer.frame(self);
@@ -366,7 +510,6 @@ impl Skarn {
     }
 
     fn on_pointer_motion_absolute<B: InputBackend>(&mut self, event: B::PointerMotionAbsoluteEvent) {
-        let serial = SERIAL_COUNTER.next_serial();
         // Map the device's [0, 1] range over all outputs side by side (anvil's convention).
         let max_x = self
             .space
@@ -383,31 +526,67 @@ impl Skarn {
         if max_x == 0 || max_y == 0 {
             return;
         }
-        let location = self.clamp_to_outputs((event.x_transformed(max_x), event.y_transformed(max_y)).into());
+        let location = (event.x_transformed(max_x), event.y_transformed(max_y)).into();
+        // A locked pointer stays where it is; libinput has nothing to be told.
+        let _ = self.pointer_motion_absolute(location, event.time_msec(), InputSource::Physical);
+    }
 
+    /// An absolute device put the pointer at `location` (global logical coordinates, as the
+    /// device's range maps onto the outputs), clamped to the outputs as relative motion is.
+    /// `Err` when a client's pointer lock holds the pointer, which absolute devices cannot move
+    /// either.
+    pub(crate) fn pointer_motion_absolute(
+        &mut self,
+        location: Point<f64, Logical>,
+        time_msec: u32,
+        source: InputSource,
+    ) -> Result<(), PointerLocked> {
+        if !self.pointer_input_allowed(source, ActivityKind::Pointer) {
+            return Ok(());
+        }
+        let location = self.clamp_to_outputs(location);
+        let moved = self.move_pointer_to(location, time_msec);
+        self.finish_seat_input();
+        moved
+    }
+
+    /// Moves the pointer to `location` (global logical coordinates) exactly: a warp, for the test
+    /// control socket and the IPC. Only a position outside every output moves, to the nearest
+    /// point on one ([`Skarn::clamp_to_layout`]); unlike [`Skarn::pointer_motion_absolute`] no
+    /// device range is mapped over the outputs side by side, so a warp lands where it is asked to
+    /// whatever the layout. A client's pointer lock holds the pointer here too.
+    #[allow(dead_code)] // Called by the test control socket (S1.TEST.4) and the IPC (S1.IPC.9).
+    pub(crate) fn pointer_motion_to(&mut self, location: Point<f64, Logical>, time_msec: u32, source: InputSource) {
+        if !self.pointer_input_allowed(source, ActivityKind::Pointer) {
+            return;
+        }
+        let location = self.clamp_to_layout(location);
+        if self.move_pointer_to(location, time_msec).is_err() {
+            debug!(?location, "warp ignored: a client holds the pointer locked");
+        }
+        self.finish_seat_input();
+    }
+
+    /// Moves the pointer to `location`, already clamped: the pointer focus follows, a client's
+    /// constraint is activated when the pointer enters its region, the decorations' hover
+    /// updates.
+    fn move_pointer_to(&mut self, location: Point<f64, Logical>, time: u32) -> Result<(), PointerLocked> {
+        let serial = SERIAL_COUNTER.next_serial();
         let pointer = self.pointer.clone();
         if self.active_pointer_constraint().map(|constraint| constraint.locked).unwrap_or(false) {
-            // Absolute devices cannot move a locked pointer either.
-            return;
+            return Err(PointerLocked);
         }
         let under = self.surface_under(location);
         let over_surface = under.is_some();
         let focus_surface = under.as_ref().map(|(surface, _)| surface.clone());
-        pointer.motion(
-            self,
-            under,
-            &MotionEvent {
-                location,
-                serial,
-                time: event.time_msec(),
-            },
-        );
+        pointer.motion(self, under, &MotionEvent { location, serial, time });
         pointer.frame(self);
         if let Some(surface) = focus_surface {
             self.activate_pointer_constraint(&surface, location);
         }
         self.update_decoration_hover(location, over_surface);
         self.schedule_repaint_all();
+        Ok(())
     }
 
     /// Tracks which decoration part is under the pointer at `location`: the hovered button
@@ -526,9 +705,32 @@ impl Skarn {
     }
 
     fn on_pointer_button<B: InputBackend>(&mut self, event: B::PointerButtonEvent) {
+        self.pointer_button(
+            event.button_code(),
+            event.state(),
+            event.time_msec(),
+            InputSource::Physical,
+        );
+    }
+
+    /// A pointer button (a Linux input code, `BTN_LEFT` …) went down or up where the pointer is:
+    /// a press focuses and raises what is under it, a left press on a decoration starts what the
+    /// part does, and the client under the pointer gets the event.
+    pub(crate) fn pointer_button(&mut self, button: u32, state: ButtonState, time_msec: u32, source: InputSource) {
+        let deliver = match state {
+            // A synthetic release is always delivered (see the module docs).
+            ButtonState::Released if source.is_synthetic() => true,
+            _ => self.pointer_input_allowed(source, ActivityKind::Pointer),
+        };
+        if !deliver {
+            return;
+        }
+        self.deliver_button(button, state, time_msec);
+        self.finish_seat_input();
+    }
+
+    fn deliver_button(&mut self, button: u32, state: ButtonState, time: u32) {
         let serial = SERIAL_COUNTER.next_serial();
-        let button = event.button_code();
-        let state = event.state();
         let location = self.pointer.current_location();
         if tracing::enabled!(tracing::Level::DEBUG) {
             let target = match self.pointer_target(location) {
@@ -561,7 +763,7 @@ impl Skarn {
                 button,
                 state,
                 serial,
-                time: event.time_msec(),
+                time,
             },
         );
         pointer.frame(self);
@@ -666,10 +868,71 @@ impl Skarn {
                 frame = frame.stop(Axis::Vertical);
             }
         }
+        self.pointer_axis(frame, InputSource::Physical);
+    }
 
+    /// A scroll (`frame`: amounts, discrete steps, stops and the axis source) for the client
+    /// under the pointer.
+    pub(crate) fn pointer_axis(&mut self, frame: AxisFrame, source: InputSource) {
+        if !self.pointer_input_allowed(source, ActivityKind::Pointer) {
+            return;
+        }
         let pointer = self.pointer.clone();
         pointer.axis(self, frame);
         pointer.frame(self);
+        self.finish_seat_input();
+    }
+
+    /// Whether pointer input from `source` goes on to the seat, and for physical input the user
+    /// activity it is ([`Skarn::on_user_activity`]). A synthetic press, motion or scroll is
+    /// dropped while one of Skarn's dialogs is up (see the [module docs](self)).
+    fn pointer_input_allowed(&mut self, source: InputSource, kind: ActivityKind) -> bool {
+        match source {
+            InputSource::Physical => {
+                self.on_user_activity(kind);
+                true
+            }
+            InputSource::Synthetic(_) if self.ui.is_modal() => {
+                trace!(?source, "synthetic pointer input dropped: a dialog is up");
+                false
+            }
+            InputSource::Synthetic(_) => true,
+        }
+    }
+
+    /// What every seat function ends with: what the dialogs' grabs left to do, now that the seat
+    /// is free.
+    fn finish_seat_input(&mut self) {
+        if self.ui.has_commands() {
+            self.ui_apply();
+        }
+    }
+
+    /// Clamps a position to the outputs whatever their layout: a position on an output is kept
+    /// as it is, any other goes to the nearest point on an output (the last pixel inside the far
+    /// edges, which Smithay's rectangles leave out). [`Skarn::clamp_to_outputs`] keeps the side
+    /// by side model relative motion has always had.
+    pub fn clamp_to_layout(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
+        let geometries = self
+            .space
+            .outputs()
+            .filter_map(|output| self.space.output_geometry(output))
+            .map(|geometry| geometry.to_f64());
+        let mut nearest: Option<(f64, Point<f64, Logical>)> = None;
+        for geometry in geometries {
+            let (left, top) = (geometry.loc.x, geometry.loc.y);
+            let right = (left + geometry.size.w - 1.0).max(left);
+            let bottom = (top + geometry.size.h - 1.0).max(top);
+            if geometry.contains(pos) {
+                return pos;
+            }
+            let point: Point<f64, Logical> = (pos.x.clamp(left, right), pos.y.clamp(top, bottom)).into();
+            let distance = (point.x - pos.x).powi(2) + (point.y - pos.y).powi(2);
+            if nearest.map_or(true, |(best, _)| distance < best) {
+                nearest = Some((distance, point));
+            }
+        }
+        nearest.map_or(pos, |(_, point)| point)
     }
 
     /// Clamps a pointer position to the union of the output geometries.
