@@ -928,6 +928,34 @@ Deviations accepted from package reports; later packages follow these over the t
   flip in flight.
 * **L44 (wave 8, QS.3).** `shell.qml` gains `import Quickshell.WindowManager` and the debug
   `workspaces` field (sorted as the pills are).
+* **L45 (wave 9, IPC.7).** Every config type serialises in its file spellings (new types must
+  derive Serialize: the JSON round-trip test enforces it). `configure-output` overrides live in
+  `Backend.output_overrides`, re-apply only the named output, answer `unsupported`
+  (`configure-output-headless`) headless, refuse disabling the last enabled output, and are cleared
+  by a successful reload. `config-get` also lists every existing output under `outputs`.
+* **L46 (wave 9, WM.5).** Hidden-window suspension runs at the end of `capture_refresh` and resumes
+  only windows Skarn suspended for being hidden. An export stream counts as captured until it idles
+  out (5 s).
+* **L47 (wave 9, WM.15).** Idle inhibitors are counted per surface; activity inside the 16 ms
+  throttle is passed on by a trailing timer; `idle_inhibitors()` lists holders even while locked.
+  An inhibit-idle fired by an IPC connection's synthetic bind belongs to that connection. The port's
+  IdleMonitor e2e is QS.4/QS.6's.
+* **L48 (wave 9, WM.16).** While a Skarn dialog is up, the dialog step alone decides (dialog-passing
+  binds fire even under an inhibitor). A repeat stops when lock, dialog or VT state changes.
+  `KeyAction::RepeatBind(Action)`. The seat's inhibited state is Skarn's own record.
+  `ShortcutsInhibit::inhibits(surface)` (lead) lets pointer binds keep off an inhibiting window.
+* **L49 (wave 9, WM.19).** A Skarn-started move/resize grab ends on the release of the button that
+  started it. Pointer chords refuse bind flags. A pointer-only action on a key chord is a parse
+  error. `ActivationSource::Pointer`. The inhibitor check was wired to WM.16 at merge (L48).
+* **L50 (wave 9, SHOT.7).** `screenshot_ui_prepare` returns `Prepared`; output changes are caught
+  in `Dialog::refresh` (idle callback). Border and dim are physical-pixel solids. The toolbar hides
+  during drags; handles show with the selection tool only; a wheel notch is 45 logical px. Copy is
+  disabled until SHOT.10 (Ctrl+C still saves when `copy_saves`).
+* **L51 (wave 9, SHOT.9).** Show-in-folder falls back to `xdg-open <dir>` also when `ShowItems`
+  fails; the capabilities cache clears when a Notify fails; at most 64 remembered notifications;
+  D-Bus calls time out after 30 s; failure reasons are cut to 1024 bytes.
+* **L52 (wave 9, QS.2).** `Windows.iconFor` also uses the icon's `file`; the
+  `fullscreenOnFocusedOutput` debug field is QS.4's.
 
 ## 1. Global rules
 
