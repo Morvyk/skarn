@@ -966,6 +966,16 @@ Deviations accepted from package reports; later packages follow these over the t
   and carried out when the layer shell gives it its parent. Every grab refusal is logged at debug.
   Known limits: a click on the port's own wallpaper does not close a bar popup (Smithay's popup grab
   keeps same-client clicks); keys typed right as the lock screen appears can be lost by Qt.
+* **L54 (waves 10-12 and fix-final).** Runtime binds are step 6 of the key filter
+  (`press_runtime`; a bind on a bare modifier only notifies; owner-only `bind-triggered`); the
+  pickers answer `locked`, `busy`, `outputs-changed`; pick-color's x/y is the pixel centre and its
+  still is a `screenshot-taken`. `version.features` lists every built feature (virtual devices only
+  while `[input] virtual_devices` is on). A layer surface whose client disconnects is unmapped at
+  once (QS.6). The e2e port sessions run offline: `QS_SKARN_OFFLINE=1`, the Open-Meteo fixture, a
+  fixed GPU line, a private `QS_SKARN_WALLPAPER_DIR`, web searches and power actions written to
+  files (`SessionBuilder::quickshell_env`); bar buttons are found through the port's debug `bars`.
+  Test peers shut their sockets down on disconnect (a spawned child can hold a copy). For cliphist
+  to keep screenshots, `wl-paste --type image --watch cliphist store` runs beside the text watcher.
 
 ## 1. Global rules
 
