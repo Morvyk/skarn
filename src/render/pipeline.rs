@@ -27,11 +27,14 @@ const SOLID_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/solid.frag.s
 /// * `color`: premultiplied solid colour (solid pipelines only);
 /// * `color_params`: `(src_tf, dst_tf, src_scale, dst_scale)` of the colour conversion
 ///   (`shaders/color.glsl`, mirroring [`crate::color::math`]);
-/// * `color_params2`: `(src_power, identity flag, clamp flag, 0)`; with the identity flag set
-///   the shaders do no colour arithmetic at all, with the clamp flag set they clamp the
-///   source to `[0, 1]` before decoding (bounded curves);
-/// * `color_matrix`: the row-major 3x3 source-to-output primaries matrix, one row per `vec4`
-///   (`w` unused).
+/// * `color_params2`: `(src_power, identity flag, clamp flag, roll-off flag)`; with the
+///   identity flag set the shaders do no colour arithmetic at all, with the clamp flag set they
+///   clamp the source to `[0, 1]` before decoding (bounded curves), with the roll-off flag set
+///   they apply [`Conversion::tone`] after decoding;
+/// * `color_matrix`: the row-major 3x3 source-to-output primaries matrix, one row per `vec4`;
+///   the rows' `w` carry the roll-off's parameters, `(lref, knee, s_peak)` of
+///   [`crate::color::math::Rolloff`] (0 without one). Those four slots were spare; the block
+///   stays 240 bytes, inside the 256 the target device offers, so nothing else may use them.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PushConstants {
@@ -88,13 +91,14 @@ impl PushConstants {
             conversion.src_power,
             if conversion.identity { 1.0 } else { 0.0 },
             if conversion.src_clamp { 1.0 } else { 0.0 },
-            0.0,
+            if conversion.tone.is_some() { 1.0 } else { 0.0 },
         ];
+        let (lref, knee, s_peak) = conversion.tone.map_or((0.0, 0.0, 0.0), |t| (t.lref, t.knee, t.s_peak));
         let m = &conversion.matrix;
         self.color_matrix = [
-            [m[0], m[1], m[2], 0.0],
-            [m[3], m[4], m[5], 0.0],
-            [m[6], m[7], m[8], 0.0],
+            [m[0], m[1], m[2], lref],
+            [m[3], m[4], m[5], knee],
+            [m[6], m[7], m[8], s_peak],
         ];
     }
 
@@ -115,7 +119,7 @@ impl Default for PushConstants {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::color::math::TfId;
+    use crate::color::math::{Rolloff, TfId};
 
     #[test]
     fn push_constants_are_240_bytes_of_f32() {
@@ -142,6 +146,7 @@ mod tests {
             dst_tf: TfId::Pq,
             dst_scale: 1.0 / 10000.0,
             identity: false,
+            tone: None,
         };
         let mut pc = PushConstants::new();
         pc.set_conversion(&conversion);
@@ -155,6 +160,43 @@ mod tests {
         // The identity conversion sets the identity flag and clears the clamp flag.
         pc.set_conversion(&Conversion::IDENTITY);
         assert_eq!(pc.color_params2, [1.0, 1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn set_conversion_packs_the_roll_off_into_the_spare_slots() {
+        let tone = Rolloff::new(203.0, 1015.0, 0.9).unwrap();
+        let conversion = Conversion {
+            src_tf: TfId::Pq,
+            src_power: 1.0,
+            src_clamp: false,
+            src_scale: 10000.0,
+            matrix: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+            dst_tf: TfId::Gamma22,
+            dst_scale: 1.0 / 203.0,
+            identity: false,
+            tone: Some(tone),
+        };
+        let mut pc = PushConstants::new();
+        pc.set_conversion(&conversion);
+        assert_eq!(pc.color_params2, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(pc.color_matrix[0], [1.0, 2.0, 3.0, 203.0]);
+        assert_eq!(pc.color_matrix[1], [4.0, 5.0, 6.0, 0.9]);
+        assert_eq!(pc.color_matrix[2], [7.0, 8.0, 9.0, tone.s_peak]);
+        // In the bytes: color_params2.w at 140, the rows' w at 156, 172 and 188.
+        let bytes = pc.as_bytes();
+        assert_eq!(bytes.len(), 240);
+        let at = |o: usize| f32::from_ne_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        assert_eq!([at(140), at(156), at(172), at(188)], [1.0, 203.0, 0.9, tone.s_peak]);
+        // Without a roll-off every slot is back to 0.
+        pc.set_conversion(&Conversion {
+            tone: None,
+            ..conversion
+        });
+        assert_eq!(pc.color_params2[3], 0.0);
+        assert_eq!(
+            [pc.color_matrix[0][3], pc.color_matrix[1][3], pc.color_matrix[2][3]],
+            [0.0; 3]
+        );
     }
 }
 
