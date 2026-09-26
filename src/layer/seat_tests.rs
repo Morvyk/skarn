@@ -232,12 +232,15 @@ struct Shell {
     seat: Option<WlSeat>,
     /// What must live as long as the client.
     keep: Vec<Box<dyn std::any::Any>>,
+    /// The connection's socket, for [`Shell::disconnect`].
+    socket: UnixStream,
 }
 
 impl Shell {
     fn connect(harness: &mut Harness) -> Shell {
         let (server, client) = UnixStream::pair().expect("a socket pair");
         harness.state.accept_client(server, ClientRole::Regular);
+        let socket = client.try_clone().expect("a second handle on the socket");
         let conn = Connection::from_socket(client).expect("client connection");
         let queue = conn.new_event_queue();
         let qh = queue.handle();
@@ -253,6 +256,7 @@ impl Shell {
             wm_base: None,
             seat: None,
             keep: Vec::new(),
+            socket,
         };
         assert!(shell.sync(harness));
         shell.seen.shm = Some(shell.bind("wl_shm", 1));
@@ -276,6 +280,13 @@ impl Shell {
         }
         assert!(shell.sync(harness));
         shell
+    }
+
+    /// Ends the connection, as a client that exits does. Shut down, not only dropped: a child
+    /// another test forks holds a copy of the socket until it executes its program, and until
+    /// then a dropped end is still open to the display, which sees no disconnect.
+    fn disconnect(self) {
+        self.socket.shutdown(std::net::Shutdown::Both).unwrap();
     }
 
     /// Sends what is queued and returns once the compositor answered everything; `false` when
@@ -593,7 +604,7 @@ fn a_disconnected_shell_s_bar_is_unmapped_at_once() {
     assert_eq!(zone().size.h, 1080 - 34);
 
     drop(bar);
-    drop(shell);
+    shell.disconnect();
     for _ in 0..4 {
         harness.dispatch();
     }

@@ -1006,10 +1006,13 @@ struct Peer {
     qh: QueueHandle<Seen>,
     registry: WlRegistry,
     seen: Seen,
+    /// The connection's socket, for [`Peer::disconnect`].
+    socket: UnixStream,
 }
 
 impl Peer {
     fn new(stream: UnixStream) -> Self {
+        let socket = stream.try_clone().expect("a second handle on the socket");
         let conn = Connection::from_socket(stream).expect("client connection");
         let queue = conn.new_event_queue();
         let qh = queue.handle();
@@ -1020,7 +1023,15 @@ impl Peer {
             qh,
             registry,
             seen: Seen::default(),
+            socket,
         }
+    }
+
+    /// Ends the connection, as a client that exits does. Shut down, not only dropped: a child
+    /// another test forks holds a copy of the socket until it executes its program, and until
+    /// then a dropped end is still open to the display, which sees no disconnect.
+    fn disconnect(self) {
+        self.socket.shutdown(std::net::Shutdown::Both).unwrap();
     }
 
     /// Sends what is queued and returns once everything the compositor answered has been
@@ -3222,7 +3233,10 @@ fn a_disconnected_portal_leaves_nobody_to_notify() {
     let mut harness = Harness::new(false);
     let mut portal = harness.portal();
     let _notifier = portal.bind_notifier(&mut harness, "n");
-    drop(portal);
+    // A copy of the socket, as a child another test forks holds until it executes its program:
+    // the portal's end closing must still reach the display.
+    let _forked = portal.socket.try_clone().unwrap();
+    portal.disconnect();
     harness.dispatch();
     assert_eq!(
         notify::send(&mut harness.state.portal, saved_notification()),
