@@ -1651,7 +1651,7 @@ mod tests {
             index: 0,
             generation: 0,
         };
-        let pointer = PointerImage::named(frame);
+        let pointer = PointerImage::named(frame, Scale::from(1.0));
         assert_eq!(pointer.image.size, Size::from((5, 3)));
 
         let scene = scene::cursor_scene(&mut renderer, &pointer);
@@ -1673,6 +1673,91 @@ mod tests {
             .unwrap();
         assert_eq!(renderer.map_texture(&mapping).unwrap(), &pixels[..]);
         assert_eq!(pipeline.probe(&elements, scene.clear()), None, "the same image is nothing new");
+    }
+
+    /// A compositor cursor image larger than the pointer's limit is drawn scaled down into the
+    /// smaller buffer its session has: all of it, filling that buffer.
+    #[test]
+    #[ignore = "needs a Vulkan device: cargo test -- --ignored"]
+    fn oversized_cursor_images_are_drawn_scaled_down_on_the_gpu() {
+        use smithay::{backend::renderer::element::memory::MemoryRenderBuffer, utils::Transform};
+
+        use crate::{
+            capture::cursor::{PointerImage, MAX_POINTER_SIZE},
+            cursor::CursorFrame,
+        };
+
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        let mut renderer = VulkanRenderer::new_for_any_device().expect("a Vulkan device");
+        renderer.set_output_color(OutputColorState::SDR);
+        // 1024 x 8 opaque pixels: blue on the left half, red on the right.
+        let (width, height) = (1024u32, 8u32);
+        let mut pixels: Vec<u8> = Vec::new();
+        for _ in 0..height {
+            for x in 0..width {
+                pixels.extend(if x < width / 2 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                });
+            }
+        }
+        let frame = CursorFrame {
+            nominal_size: 1024,
+            width,
+            height,
+            hotspot: (512, 4).into(),
+            delay: Duration::ZERO,
+            buffer: MemoryRenderBuffer::from_slice(
+                &pixels,
+                Fourcc::Argb8888,
+                (width as i32, height as i32),
+                1,
+                Transform::Normal,
+                None,
+            ),
+            pixels: pixels.clone().into(),
+            index: 0,
+            generation: 0,
+        };
+        let pointer = PointerImage::named(frame, Scale::from(1.0));
+        let (w, h) = (MAX_POINTER_SIZE, 2);
+        assert_eq!(pointer.image.size, Size::from((w, h)));
+        assert_eq!(pointer.image.hotspot, Point::from((128, 1)));
+
+        let scene = scene::cursor_scene(&mut renderer, &pointer);
+        let size: Size<i32, Physical> = (w, h).into();
+        let mut pipeline = ScenePipeline::new(size, pointer.scale());
+        let elements = scene.elements(false);
+        let whole = Rectangle::from_size(size);
+        assert_eq!(pipeline.probe(&elements, scene.clear()), Some(vec![whole]));
+        let texture_size: Size<i32, Buffer> = (w, h).into();
+        let mut texture = renderer.create_buffer(Fourcc::Argb8888, texture_size).unwrap();
+        {
+            let mut target = renderer.bind(&mut texture).unwrap();
+            let _ = pipeline
+                .paint(&mut renderer, &mut target, &elements, scene.clear(), vec![whole])
+                .unwrap();
+        }
+        let mapping = renderer
+            .copy_texture(&texture, Rectangle::from_size(texture_size), Fourcc::Argb8888)
+            .unwrap();
+        let drawn = renderer.map_texture(&mapping).unwrap();
+        let at = |x: usize, y: usize| &drawn[(y * w as usize + x) * 4..(y * w as usize + x) * 4 + 4];
+        for y in 0..h as usize {
+            assert_eq!(at(0, y), [255, 0, 0, 255], "the left edge, row {y}");
+            assert_eq!(
+                at(w as usize / 2 - 2, y),
+                [255, 0, 0, 255],
+                "left of the middle, row {y}"
+            );
+            assert_eq!(
+                at(w as usize / 2 + 1, y),
+                [0, 0, 255, 255],
+                "right of the middle, row {y}"
+            );
+            assert_eq!(at(w as usize - 1, y), [0, 0, 255, 255], "the right edge, row {y}");
+        }
     }
 
     #[test]

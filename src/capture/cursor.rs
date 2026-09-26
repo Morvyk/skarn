@@ -17,8 +17,10 @@
 //! * The pointer's image, through the capture session `get_capture_session` hands out: ARGB8888
 //!   frames, in shm buffers or dma-bufs of the renderer, as large as the image at the source's
 //!   scale. A named cursor is the image the display picks for that scale, pixel for pixel; a
-//!   client's cursor surface is drawn at that scale. The constraints follow the image's size; a
-//!   hidden pointer keeps them. A captured frame is drawn once the pointer is inside and shows an
+//!   client's cursor surface is drawn at that scale. An image larger than [`MAX_POINTER_SIZE`]
+//!   logical pixels a side at the source's scale is scaled down to that, keeping its aspect (a
+//!   client's cursor surface can be as large as it likes, and the portal allocates what the
+//!   constraints say). The constraints follow the image's size; a hidden pointer keeps them. A captured frame is drawn once the pointer is inside and shows an
 //!   image the session has not got yet (an animated cursor a new one at every step, a client's
 //!   cursor surface at every commit), and waits until then, as the protocol allows ("the
 //!   compositor may pause the session").
@@ -64,6 +66,23 @@ use super::{
     CaptureState,
 };
 use crate::{cursor::CursorFrame, state::Skarn};
+
+/// The most a side of the pointer's image measures in a cursor session's frames, in logical
+/// pixels of the source (so `256 × scale` pixels): a larger image is scaled down to fit. Cursor
+/// themes stop at 256, and consumers of the portal's cursor metadata get no more than that.
+pub const MAX_POINTER_SIZE: i32 = 256;
+
+/// The factor an image of `size` pixels for a source drawn at `scale` is scaled by to fit
+/// [`MAX_POINTER_SIZE`]: 1 when it fits.
+fn pointer_shrink(size: Size<i32, Buffer>, scale: f64) -> f64 {
+    let limit = (f64::from(MAX_POINTER_SIZE) * scale).ceil().max(1.0);
+    let largest = f64::from(size.w.max(size.h));
+    if largest <= limit {
+        1.0
+    } else {
+        limit / largest
+    }
+}
 
 /// The pointer as the cursor sessions of one source see it.
 #[derive(Clone, Debug, PartialEq)]
@@ -112,8 +131,13 @@ pub struct CursorImage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CursorKey {
     /// An image of the compositor's own cursor: its [`crate::cursor::Cursor::generation`] and
-    /// [`CursorFrame::index`], unique across every shape, size and animation step.
-    Named { generation: u64, index: usize },
+    /// [`CursorFrame::index`], unique across every shape, size and animation step, and the size
+    /// it is drawn at (smaller when it was scaled down).
+    Named {
+        generation: u64,
+        index: usize,
+        size: Size<i32, Buffer>,
+    },
     /// A client's cursor surface tree drawn at a scale (the bits of the `f64`): each of its
     /// surfaces with the commit it shows, and the hotspot.
     Surface {
@@ -337,7 +361,7 @@ pub(crate) struct PointerImage {
 #[derive(Clone, Debug)]
 pub(crate) enum PointerSource {
     /// An image of the compositor's cursor, picked for the source's scale and drawn pixel for
-    /// pixel with its top-left corner at the image's.
+    /// pixel with its top-left corner at the image's, or scaled down to the image's size.
     Named(CursorFrame),
     /// A client's cursor surface tree, drawn at `scale` with its root surface at `location`
     /// (physical, relative to the image's top-left corner, which is the tree's bounding box's).
@@ -358,14 +382,21 @@ impl PointerImage {
         }
     }
 
-    /// The image of the compositor's cursor `frame`.
-    pub(super) fn named(frame: CursorFrame) -> Self {
+    /// The image of the compositor's cursor `frame` for a source drawn at `scale`: pixel for
+    /// pixel, or scaled down to [`MAX_POINTER_SIZE`] when it is larger.
+    pub(super) fn named(frame: CursorFrame, scale: Scale<f64>) -> Self {
+        let full: Size<i32, Buffer> = (frame.width as i32, frame.height as i32).into();
+        let shrink = pointer_shrink(full, scale.x);
+        let scaled = |value: i32| (f64::from(value) * shrink).round() as i32;
+        let size: Size<i32, Buffer> = (scaled(full.w).max(1), scaled(full.h).max(1)).into();
+        let hotspot = |value: i32, side: i32| ((f64::from(value) * shrink) as i32).clamp(0, side - 1);
         let image = CursorImage {
-            size: (frame.width as i32, frame.height as i32).into(),
-            hotspot: (frame.hotspot.x, frame.hotspot.y).into(),
+            size,
+            hotspot: (hotspot(frame.hotspot.x, size.w), hotspot(frame.hotspot.y, size.h)).into(),
             key: CursorKey::Named {
                 generation: frame.generation,
                 index: frame.index,
+                size,
             },
         };
         PointerImage {
@@ -391,7 +422,7 @@ impl PointerImage {
                 .and_then(|attributes| attributes.lock().ok().map(|attributes| attributes.hotspot))
                 .unwrap_or_default()
         });
-        let (origin, size, image_hotspot) = surface_placement(bbox, hotspot, scale);
+        let (scale, (origin, size, image_hotspot)) = bounded_placement(bbox, hotspot, scale);
         let image = CursorImage {
             size,
             hotspot: image_hotspot,
@@ -412,6 +443,10 @@ impl PointerImage {
     }
 }
 
+/// Where a cursor surface tree lands in its image: the image's origin relative to the root
+/// surface (physical), the image's size, and the hotspot in the image.
+type Placement = (Point<i32, Physical>, Size<i32, Buffer>, Point<i32, Buffer>);
+
 /// Where a cursor surface tree whose bounding box is `bbox` (logical, relative to the root
 /// surface) and whose hotspot is `hotspot` (the same) lands in an image drawn at `scale`: the
 /// bounding box's top-left corner in physical pixels relative to the root surface, which is the
@@ -421,13 +456,33 @@ fn surface_placement(
     bbox: Rectangle<i32, Logical>,
     hotspot: Point<i32, Logical>,
     scale: Scale<f64>,
-) -> (Point<i32, Physical>, Size<i32, Buffer>, Point<i32, Buffer>) {
+) -> Placement {
     let physical = |point: Point<i32, Logical>| point.to_f64().to_physical(scale).to_i32_round::<i32>();
     let origin = physical(bbox.loc);
     let end = physical(bbox.loc + bbox.size.to_point());
     let size = ((end.x - origin.x).max(1), (end.y - origin.y).max(1));
     let hotspot = physical(hotspot) - origin;
     (origin, size.into(), (hotspot.x, hotspot.y).into())
+}
+
+/// [`surface_placement`] at `scale`, or at the smaller scale that brings the image down to
+/// [`MAX_POINTER_SIZE`] when it is larger, with the scale it is drawn at. Rounding at the smaller
+/// scale may leave the image a pixel over the limit: it is cut to it.
+fn bounded_placement(
+    bbox: Rectangle<i32, Logical>,
+    hotspot: Point<i32, Logical>,
+    scale: Scale<f64>,
+) -> (Scale<f64>, Placement) {
+    let placement = surface_placement(bbox, hotspot, scale);
+    let shrink = pointer_shrink(placement.1, scale.x);
+    if shrink >= 1.0 {
+        return (scale, placement);
+    }
+    let limit = (f64::from(MAX_POINTER_SIZE) * scale.x).ceil() as i32;
+    let smaller = Scale::from((scale.x * shrink, scale.y * shrink));
+    let (origin, size, hotspot) = surface_placement(bbox, hotspot, smaller);
+    let size = (size.w.min(limit), size.h.min(limit)).into();
+    (smaller, (origin, size, hotspot))
 }
 
 /// Every surface of the tree of `surface` with the commit it shows: a commit to any of them
@@ -475,13 +530,14 @@ impl Skarn {
 
     /// The pointer's image for a source drawn at `scale`; `None` while the pointer is hidden or
     /// its client surface shows nothing. A named cursor is the image the display picks for that
-    /// scale, at the animation step the display shows now.
+    /// scale, at the animation step the display shows now. Either is no larger than
+    /// [`MAX_POINTER_SIZE`] at that scale.
     pub(super) fn pointer_image(&self, scale: Scale<f64>) -> Option<PointerImage> {
         match &self.cursor_status {
             CursorImageStatus::Hidden => None,
             CursorImageStatus::Named(icon) => {
                 let frame = self.backend.cursor.icon(*icon, scale.x, self.clock.now().into());
-                Some(PointerImage::named(frame))
+                Some(PointerImage::named(frame, scale))
             }
             CursorImageStatus::Surface(surface) => PointerImage::surface(surface, scale),
         }
@@ -506,7 +562,7 @@ impl Skarn {
         }
         self.capture.cursor_buffer_size(cursor).unwrap_or_else(|| {
             let arrow = self.backend.cursor.icon(CursorIcon::Default, scale.x, self.clock.now().into());
-            (arrow.width as i32, arrow.height as i32).into()
+            PointerImage::named(arrow, scale).image.size
         })
     }
 }
@@ -526,6 +582,7 @@ mod tests {
             key: CursorKey::Named {
                 generation: 1,
                 index: 0,
+                size: (24, 24).into(),
             },
         }
     }
@@ -599,7 +656,7 @@ mod tests {
     fn named_images_are_the_cursor_frames() {
         let cursor = Cursor::fallback();
         let frame = cursor.frame(1.0, Duration::ZERO);
-        let pointer = PointerImage::named(frame.clone());
+        let pointer = PointerImage::named(frame.clone(), Scale::from(1.0));
         assert_eq!(pointer.image.size, Size::from((24, 24)));
         assert_eq!(pointer.image.hotspot, Point::from((0, 0)));
         assert_eq!(pointer.scale(), Scale::from(1.0), "drawn pixel for pixel");
@@ -607,12 +664,40 @@ mod tests {
             pointer.image.key,
             CursorKey::Named {
                 generation: cursor.generation(),
-                index: frame.index
+                index: frame.index,
+                size: (24, 24).into(),
             }
         );
         // Another cursor (a reloaded theme) is another image, even with the same pixels.
         let reloaded = Cursor::fallback();
-        assert_ne!(PointerImage::named(reloaded.frame(1.0, Duration::ZERO)).image.key, pointer.image.key);
+        let other = PointerImage::named(reloaded.frame(1.0, Duration::ZERO), Scale::from(1.0));
+        assert_ne!(other.image.key, pointer.image.key);
+    }
+
+    /// An image larger than [`MAX_POINTER_SIZE`] logical pixels a side at the source's scale is
+    /// scaled down to that, its aspect and its hotspot with it; one that fits is left alone.
+    #[test]
+    fn oversized_named_images_are_scaled_down() {
+        let frame = |width: u32, height: u32, hotspot: (i32, i32)| CursorFrame {
+            width,
+            height,
+            hotspot: hotspot.into(),
+            ..Cursor::fallback().frame(1.0, Duration::ZERO)
+        };
+        let huge = PointerImage::named(frame(1024, 512, (512, 100)), Scale::from(1.0));
+        assert_eq!(huge.image.size, Size::from((256, 128)));
+        assert_eq!(huge.image.hotspot, Point::from((128, 25)));
+        assert!(matches!(huge.image.key, CursorKey::Named { size, .. } if size == Size::from((256, 128))));
+        // At scale 2 the limit is 512 pixels: a 512 x 512 image fits, a 600 x 30 one does not.
+        let fits = PointerImage::named(frame(512, 512, (0, 0)), Scale::from(2.0));
+        assert_eq!(fits.image.size, Size::from((512, 512)));
+        let wide = PointerImage::named(frame(600, 30, (599, 29)), Scale::from(2.0));
+        assert_eq!(wide.image.size, Size::from((512, 26)));
+        assert_eq!(wide.image.hotspot, Point::from((511, 24)), "inside the image");
+        // A fractional scale rounds the limit up: 256 x 1.25 = 320.
+        let fractional = PointerImage::named(frame(640, 640, (0, 0)), Scale::from(1.25));
+        assert_eq!(fractional.image.size, Size::from((320, 320)));
+        assert_eq!(pointer_shrink((320, 1).into(), 1.25), 1.0);
     }
 
     #[test]
@@ -631,5 +716,30 @@ mod tests {
         // Fractional edges round as the display rounds them.
         let (_, size, hotspot) = surface_placement(rect(0, 0, 25, 25), (3, 3).into(), Scale::from(1.25));
         assert_eq!((size, hotspot), ((31, 31).into(), (4, 4).into()));
+    }
+
+    /// A client's cursor surface tree larger than [`MAX_POINTER_SIZE`] logical pixels a side is
+    /// drawn at a smaller scale, which brings it down to the limit; one that fits is drawn at the
+    /// source's.
+    #[test]
+    fn oversized_surface_trees_are_drawn_smaller() {
+        let rect = |x, y, w, h| Rectangle::<i32, Logical>::new((x, y).into(), (w, h).into());
+        let (scale, placement) = bounded_placement(rect(0, 0, 32, 32), (8, 8).into(), Scale::from(2.0));
+        assert_eq!(scale, Scale::from(2.0));
+        assert_eq!(placement, ((0, 0).into(), (64, 64).into(), (16, 16).into()));
+        // 4096 x 1024 logical at scale 1: drawn at a sixteenth, 256 x 64 pixels.
+        let (scale, (origin, size, hotspot)) =
+            bounded_placement(rect(0, 0, 4096, 1024), (2048, 512).into(), Scale::from(1.0));
+        assert_eq!(scale, Scale::from(0.0625));
+        assert_eq!(
+            (origin, size, hotspot),
+            ((0, 0).into(), (256, 64).into(), (128, 32).into())
+        );
+        // At a fractional scale, with a subsurface left of the root: within 256 x 1.5 = 384.
+        let (scale, (origin, size, _)) = bounded_placement(rect(-100, 0, 1000, 700), (0, 0).into(), Scale::from(1.5));
+        assert!(scale.x < 1.5);
+        assert!(size.w <= 384 && size.h <= 384, "{size:?}");
+        assert!(size.w >= 383, "as large as the limit allows: {size:?}");
+        assert!(origin.x < 0, "the subsurface still reaches left");
     }
 }

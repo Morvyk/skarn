@@ -46,7 +46,7 @@ use smithay::{
     desktop::{Space, Window},
     input::pointer::CursorImageStatus,
     output::Output,
-    utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale},
+    utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Size},
 };
 use tracing::warn;
 
@@ -256,19 +256,29 @@ pub(crate) fn workspace_scene(
 
 /// The scene of a cursor session's capture session showing `pointer`: its image with its
 /// top-left corner at the buffer's, as large as the buffer, over transparent. The compositor's
-/// image is drawn at its own size (the scene is drawn at scale 1), a client surface tree at the
-/// source's scale ([`PointerImage::scale`]). Both are unconverted sRGB, as a capture wants them.
+/// image is drawn at its own size (the scene is drawn at scale 1), or scaled down to the image's
+/// when it was too large, a client surface tree at the source's scale, or the smaller one it was
+/// scaled down to ([`PointerImage::scale`]). Both are unconverted sRGB, as a capture wants them.
 pub(crate) fn cursor_scene(renderer: &mut VulkanRenderer, pointer: &PointerImage) -> CaptureScene {
     let sdr = OutputColorState::SDR;
     let elements = match &pointer.source {
         PointerSource::Named(frame) => {
+            // Scaled down to the image's size when it was too large: all of the frame (the
+            // source rectangle defaults to the size drawn, which would crop it instead).
+            let size = pointer.image.size;
+            let full: Size<i32, Logical> = (frame.width as i32, frame.height as i32).into();
+            let (src, scaled) = if size == (full.w, full.h).into() {
+                (None, None)
+            } else {
+                (Some(Rectangle::from_size(full.to_f64())), Some((size.w, size.h).into()))
+            };
             let element = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 (0.0, 0.0),
                 &frame.buffer,
                 None,
-                None,
-                None,
+                src,
+                scaled,
                 Kind::Cursor,
             );
             match element {

@@ -37,7 +37,9 @@
 //!
 //! The pointer's image in the Metadata cursor mode is a capture too ([`cursor`]): the one
 //! capture session a cursor session hands out, captured into own shm buffers like the debug
-//! tools' but never restarted (a cursor session hands out no second session). So is a
+//! tools' but never restarted (a cursor session hands out no second session), and only while
+//! the image is no larger than [`cursor::MAX_IMAGE_SIZE`] a side: the engine allocates what
+//! the constraints say, and a larger image waits, uncaptured, for constraints that fit. So is a
 //! screenshot ([`still`]): one frame into an own shm buffer, then the capture goes.
 //!
 //! The engine runs on the media thread's time: its owner calls [`CaptureEngine::tick`] after
@@ -196,6 +198,9 @@ pub struct Capture {
     /// For the engine's own buffers.
     shm: Option<WlShm>,
     allocation: Allocation,
+    /// The largest side of the own buffers it makes; constraints beyond it get none, and the
+    /// capture waits for others ([`CaptureEngine::set_max_size`]).
+    max_size: Option<u32>,
     /// The shm layouts to allocate own buffers in, the preferred first.
     formats: &'static [Format],
     /// The batch being received.
@@ -240,6 +245,7 @@ impl Capture {
             options: flags,
             shm,
             allocation: options.buffers,
+            max_size: None,
             formats,
             pending: ConstraintsBuilder::default(),
             constraints: None,
@@ -349,6 +355,19 @@ impl Capture {
             return Err(CaptureEnd::Failed("Skarn offers no wl_shm".into()));
         };
         let slots = &mut self.slots;
+        let (width, height) = constraints.size;
+        if let Some(max) = self.max_size.filter(|max| width > *max || height > *max) {
+            // Nothing is captured until the constraints come within the limit again.
+            tracing::warn!(
+                capture = self.id,
+                "{width}x{height} is larger than the {max}x{max} this capture takes: waiting for smaller constraints"
+            );
+            self.free.retain(|key| {
+                slots.remove(*key);
+                false
+            });
+            return Ok(());
+        }
         self.free.retain(|key| {
             let keep = !fresh && slots.get(*key).is_some_and(|slot| slot.fits(constraints));
             if !keep {
@@ -357,7 +376,6 @@ impl Capture {
             keep
         });
         let fitting = slots.iter().filter(|(_, slot)| slot.fits(constraints)).count();
-        let (width, height) = constraints.size;
         for _ in fitting..count {
             let buffer = ShmBuffer::new(width, height, format)
                 .map_err(|err| CaptureEnd::Failed(format!("cannot make a {width}x{height} shm buffer: {err}")))?;
@@ -704,9 +722,19 @@ impl CaptureEngine {
             max_fps = options.max_fps,
             "capture session of the pointer created"
         );
-        let capture = Capture::new(id, (None, session), None, Options::empty(), shm, formats, options, now);
+        let mut capture = Capture::new(id, (None, session), None, Options::empty(), shm, formats, options, now);
+        capture.max_size = Some(cursor::MAX_IMAGE_SIZE);
         self.captures.insert(id, capture);
         id
+    }
+
+    /// Makes capture `id` take no constraints larger than `max` pixels a side into its own
+    /// buffers: beyond it, it makes none and captures nothing until smaller constraints come.
+    /// The capture of the pointer's image has [`cursor::MAX_IMAGE_SIZE`] from the start.
+    pub fn set_max_size(&mut self, id: CaptureId, max: u32) {
+        if let Some(capture) = self.captures.get_mut(&id) {
+            capture.max_size = Some(max);
+        }
     }
 
     /// Starts capture `id` afresh, with a new session on the same source and the same options,

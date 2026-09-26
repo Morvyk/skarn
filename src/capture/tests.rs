@@ -1742,7 +1742,11 @@ fn cursor_image(size: (i32, i32), hotspot: (i32, i32), index: usize) -> CursorIm
     CursorImage {
         size: size.into(),
         hotspot: hotspot.into(),
-        key: CursorKey::Named { generation: 1, index },
+        key: CursorKey::Named {
+            generation: 1,
+            index,
+            size: size.into(),
+        },
     }
 }
 

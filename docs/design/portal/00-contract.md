@@ -239,6 +239,13 @@ it only once its still of the output came or failed. Before, the seat went back 
 and the window under the pointer could change the pixel (hover, a click the user went on with)
 before the portal's frame was drawn. A cancelled picker holds nothing.
 
+**A17 — The pointer's image in the Metadata cursor mode is bounded.** (Added 2026-09-26 by
+M6.fix1.) The capture session of a cursor session shows the pointer's image no larger than 256
+logical pixels a side at the source's scale (`capture::cursor::MAX_POINTER_SIZE`): a larger named
+image or client cursor surface is scaled down, its hotspot with it. The portal captures no pointer
+image larger than 1024 pixels a side (it makes no buffers for such constraints and keeps the last
+image), and scales what it sends down to the cursor metadata's 256 × 256 pixels as before.
+
 ---
 
 **Verification done for this contract** (details in §3.3):

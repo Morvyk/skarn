@@ -390,6 +390,12 @@ What a stream shows:
 Captures are always 8-bit sRGB: HDR content is clipped at SDR reference white, the way an SDR
 output shows it. Skarn's dialogs and the sharing indicator never appear in a stream.
 
+With the pointer as metadata, every buffer says where the pointer is, and carries its image when
+the application does not have it yet: the image as the source's scale shows it, but no larger than
+256 logical pixels a side (a larger client cursor is scaled down), and scaled down further to fit
+the metadata's room of 256 × 256 pixels. An image the portal gets larger than 1024 pixels a side
+(never from Skarn) is not taken: the application keeps the last image it had, at the new positions.
+
 A session ends when the application closes it, or when its last stream ends (the monitor was
 unplugged, the window closed, `stop-sharing`, PipeWire restarted), which the application hears as
 `Closed`. A portal that crashed has its sessions closed by the next instance.
