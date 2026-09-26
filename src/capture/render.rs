@@ -392,6 +392,7 @@ impl Skarn {
             &mut self.decorations,
             &pointer,
             geometry.scale,
+            None,
         );
         let pass = CapturePass {
             node,
@@ -434,7 +435,7 @@ impl Skarn {
     /// client buffers the scene's elements hold, whose explicit-sync release points must not
     /// fire before the GPU is done with them. The event loop holds the scene: the source that
     /// watches the fence owns it and drops it once the fence is readable, which wakes the loop.
-    pub(super) fn capture_keep(&mut self, fence: Option<OwnedFd>, scene: &Rc<CaptureScene>) {
+    pub(crate) fn capture_keep(&mut self, fence: Option<OwnedFd>, scene: &Rc<CaptureScene>) {
         let Some(fence) = fence else {
             return;
         };
@@ -1324,7 +1325,7 @@ fn shm_fourccs(format: wl_shm::Format) -> Option<(Fourcc, Fourcc)> {
 
 /// The fd that becomes readable when `sync` is reached; `None` when it is already, or when it
 /// cannot be exported (then it has been waited for here).
-pub(super) fn fence_fd(sync: &SyncPoint) -> Option<OwnedFd> {
+pub(crate) fn fence_fd(sync: &SyncPoint) -> Option<OwnedFd> {
     if sync.is_reached() {
         return None;
     }

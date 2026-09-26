@@ -58,8 +58,8 @@ use super::{
 };
 use crate::{
     backend::render_elements::{
-        capture_pointer_elements, output_elements_at, surface_tree_elements, ColorManaged, SkarnRenderElement,
-        SurfaceDescriptions,
+        capture_pointer_elements, framed_window_elements, output_elements_at, output_elements_except,
+        surface_tree_elements, ColorManaged, Hidden, OutputContent, SkarnRenderElement, SurfaceDescriptions,
     },
     color::OutputColorState,
     cursor::Cursor,
@@ -71,6 +71,9 @@ use crate::{
 /// A capture's element list, front to back.
 #[derive(Debug)]
 pub(crate) struct CaptureScene {
+    /// A surface with an HDR image description is in it: the screenshot tool reports it, and a
+    /// still with one cannot double as the display copy (03 SH-7).
+    hdr_content: bool,
     /// The pointer's elements (first), then everything else.
     elements: Vec<SkarnRenderElement>,
     /// How many of `elements` are the pointer's.
@@ -99,10 +102,16 @@ impl CaptureScene {
         self.clear
     }
 
+    /// Whether a surface of the scene has an HDR image description.
+    pub fn hdr_content(&self) -> bool {
+        self.hdr_content
+    }
+
     /// A scene of `elements` (front to back) without the pointer, over `clear`.
     #[cfg(test)]
     pub fn for_test(elements: Vec<SkarnRenderElement>, clear: Color32F) -> Self {
         CaptureScene {
+            hdr_content: false,
             elements,
             pointer_len: 0,
             textures: Vec::new(),
@@ -126,6 +135,9 @@ pub(crate) struct CapturePointer<'a> {
 }
 
 /// The scene of `output`, which sits at `geometry` in the global layout, drawn at `scale`.
+/// `hidden` leaves client surfaces out (the screenshot tool's `hide_pid`, contract A36); captures
+/// pass `None`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn output_scene(
     renderer: &mut VulkanRenderer,
     output: &Output,
@@ -134,6 +146,7 @@ pub(crate) fn output_scene(
     decorations: &mut Decorations,
     pointer: &CapturePointer<'_>,
     scale: Scale<f64>,
+    hidden: Option<Hidden<'_>>,
 ) -> CaptureScene {
     let sdr = OutputColorState::SDR;
     let origin = geometry.loc.to_f64();
@@ -159,8 +172,12 @@ pub(crate) fn output_scene(
             front.extend(surface_tree_elements(renderer, &icon.surface, position, scale, Kind::Unspecified, &sdr));
         }
     }
-    let (elements, clear, _) = output_elements_at(output, space, decorations, front, renderer, &sdr, scale);
+    let (elements, clear, content) = match hidden {
+        Some(hidden) => output_elements_except(output, space, decorations, front, renderer, &sdr, scale, hidden),
+        None => output_elements_at(output, space, decorations, front, renderer, &sdr, scale),
+    };
     CaptureScene {
+        hdr_content: content.hdr_content,
         elements,
         pointer_len,
         textures: Vec::new(),
@@ -201,13 +218,15 @@ pub(crate) fn window_scene(
         );
         pointer_len = elements.len();
     }
+    let mut hdr_content = false;
     for (companion, location) in companions {
         let relative = (*location - companion.geometry().loc - area.loc).to_physical_precise_round(scale);
-        elements.extend(window_elements(renderer, companion, offset + relative, scale));
+        elements.extend(window_elements(renderer, companion, offset + relative, scale, &mut hdr_content));
     }
     let location = offset - window.geometry().loc.to_physical_precise_round(scale);
-    elements.extend(window_elements(renderer, window, location, scale));
+    elements.extend(window_elements(renderer, window, location, scale, &mut hdr_content));
     CaptureScene {
+        hdr_content,
         elements,
         pointer_len,
         textures: Vec::new(),
@@ -247,6 +266,7 @@ pub(crate) fn all_outputs_scene(
         })
         .collect();
     CaptureScene {
+        hdr_content: false,
         pointer_len: elements.len(),
         elements,
         textures,
@@ -296,8 +316,68 @@ pub(crate) fn cursor_scene(renderer: &mut VulkanRenderer, pointer: &PointerImage
         } => surface_tree_elements(renderer, surface, *location, *scale, Kind::Cursor, &sdr),
     };
     CaptureScene {
+        hdr_content: false,
         elements,
         pointer_len: 0,
+        textures: Vec::new(),
+        clear: Color32F::TRANSPARENT,
+    }
+}
+
+/// The scene of `window` with Skarn's decoration, for the screenshot tool's window target with
+/// `frame` (the IPC's `decorations`, contract A36): its frame `frame` (global logical, its
+/// titlebar and border around the client area) drawn as `geometry` says, the window with its
+/// rounded client corners as the display draws them, the X11 `companions` over it and the
+/// pointer in front when it is over the frame. The window must be in `space` (a shown window);
+/// outside the frame's rounded corners the buffer stays transparent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn framed_window_scene(
+    renderer: &mut VulkanRenderer,
+    window: &Window,
+    frame: Rectangle<i32, Logical>,
+    space: &Space<Window>,
+    decorations: &mut Decorations,
+    companions: &[(Window, Point<i32, Logical>)],
+    geometry: &SourceGeometry,
+    pointer: Option<&CapturePointer<'_>>,
+) -> CaptureScene {
+    let scale = geometry.content_scale();
+    let sdr = OutputColorState::SDR;
+    let mut elements = Vec::new();
+    let mut pointer_len = 0;
+    if let Some(pointer) = pointer.filter(|pointer| frame.to_f64().contains(pointer.location)) {
+        elements = capture_pointer_elements(
+            renderer,
+            pointer.cursor,
+            pointer.status,
+            pointer.location,
+            frame.loc.to_f64(),
+            scale,
+            pointer.now,
+        );
+        pointer_len = elements.len();
+    }
+    let mut hdr_content = false;
+    for (companion, location) in companions {
+        let relative = (*location - companion.geometry().loc - frame.loc).to_physical_precise_round(scale);
+        elements.extend(window_elements(renderer, companion, relative, scale, &mut hdr_content));
+    }
+    // The frame is an output of its own here: the display's list for one window, relative to it.
+    let mut content = OutputContent::default();
+    elements.extend(framed_window_elements(
+        window,
+        space,
+        decorations,
+        frame,
+        renderer,
+        scale,
+        &sdr,
+        &mut content,
+    ));
+    CaptureScene {
+        hdr_content: hdr_content || content.hdr_content,
+        elements,
+        pointer_len,
         textures: Vec::new(),
         clear: Color32F::TRANSPARENT,
     }
@@ -311,6 +391,7 @@ fn window_elements(
     window: &Window,
     location: Point<i32, Physical>,
     scale: Scale<f64>,
+    hdr_content: &mut bool,
 ) -> Vec<SkarnRenderElement> {
     let mut descriptions = SurfaceDescriptions::default();
     descriptions.add_window(window);
@@ -320,6 +401,7 @@ fn window_elements(
         .into_iter()
         .map(|element| {
             let source = descriptions.get(element.id());
+            *hdr_content |= source.is_hdr();
             SkarnRenderElement::Surface(ColorManaged::new(element, source, &OutputColorState::SDR))
         })
         .collect()

@@ -461,7 +461,7 @@ impl Skarn {
     /// How `source` is captured right now; `None` when it is gone (the all-outputs source is gone while
     /// there is no output). A window's geometry is the one it has now, which its sessions'
     /// buffers may not have yet ([`Skarn::window_buffer_size`]).
-    fn capture_geometry(&self, source: &CaptureSource) -> Option<SourceGeometry> {
+    pub(crate) fn capture_geometry(&self, source: &CaptureSource) -> Option<SourceGeometry> {
         match source {
             CaptureSource::Output(output) => {
                 // A source holds its output weakly, but something else may keep an unplugged
@@ -487,7 +487,7 @@ impl Skarn {
     }
 
     /// Where the listed window `identifier` is; `None` when the list has no such window.
-    fn window_place(&self, identifier: &str) -> Option<WindowPlace> {
+    pub(crate) fn window_place(&self, identifier: &str) -> Option<WindowPlace> {
         let window = self.capture.toplevel(identifier)?.window;
         if let Some(area) = self.space.element_geometry(window) {
             return Some(WindowPlace {
@@ -517,7 +517,7 @@ impl Skarn {
 
     /// The scale the window at `place` is captured at ([`geometry::toplevel_scale`]); `last` is
     /// the scale it was captured at so far.
-    fn window_scale(&self, place: &WindowPlace, last: Option<f64>) -> f64 {
+    pub(crate) fn window_scale(&self, place: &WindowPlace, last: Option<f64>) -> f64 {
         // The output the display last showed most of the window on, as long as it is still one.
         let primary = place.window.wl_surface().and_then(|surface| {
             with_states(&surface, |states| surface_primary_scanout_output(&surface, states))
@@ -535,7 +535,7 @@ impl Skarn {
 
     /// The longest side of a window capture: the longest image the renderer draws, or
     /// [`geometry::MAX_SIDE`] before there is one.
-    fn capture_max_side(&self) -> i32 {
+    pub(crate) fn capture_max_side(&self) -> i32 {
         self.backend
             .primary_device()
             .map_or(geometry::MAX_SIDE, |device| device.renderer.max_target_side())

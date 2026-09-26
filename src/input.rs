@@ -183,13 +183,17 @@ pub fn key_action(
 }
 
 /// Whether `action` still runs while one of Skarn's dialogs is up: switching virtual terminals
-/// (the keys or a `vt` binding) and `exit`, so that a dialog can never trap the user, and
-/// `stop-sharing`, which must work whatever is on screen. Every other key goes to the dialog.
+/// (the keys or a `vt` binding) and `exit`, so that a dialog can never trap the user,
+/// `stop-sharing`, which must work whatever is on screen, and `screenshot`, whose bind cancels
+/// the screenshot editor it opened and does nothing over another dialog (03 SH-23). Every other
+/// key goes to the dialog.
 fn passes_modal(action: &KeyAction) -> bool {
     matches!(
         action,
         KeyAction::VtSwitch(_)
-            | KeyAction::Bind(Action::Exit {} | Action::StopSharing {} | Action::Vt { .. })
+            | KeyAction::Bind(
+                Action::Exit {} | Action::StopSharing {} | Action::Vt { .. } | Action::Screenshot(_)
+            )
     )
 }
 

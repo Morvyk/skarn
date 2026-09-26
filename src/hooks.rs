@@ -143,6 +143,9 @@ impl Skarn {
     #[allow(dead_code)] // Its call sites come with the session lock (WM.13).
     pub fn on_lock_changed(&mut self, locked: bool) {
         self.synthetic_lock_changed(locked);
+        if locked {
+            self.screenshot_session_locked();
+        }
     }
 
     /// Skarn's dialogs took the seat (`modal = true`: the first dialog is shown, the keyboard
@@ -167,12 +170,14 @@ impl Skarn {
     pub fn on_output_added(&mut self, output: &Output) {
         self.portal.output_added(output);
         self.workspace_output_added(output);
+        self.screenshot_outputs_changed();
     }
 
     /// An output is about to be removed (start of `remove_output`; also for `enabled = false`).
     pub fn on_output_removed(&mut self, output: &Output) {
         self.capture.output_removed(output);
         self.workspace_output_removed(output);
+        self.screenshot_outputs_changed();
     }
 
     /// Capture thumbnails changed: the capture pass drew at least one of them.
@@ -202,7 +207,15 @@ impl Skarn {
     /// and buttons (IPC.9). Called by the IPC server ([`crate::ipc::server`]) once per connection.
     pub fn on_ipc_connection_closed(&mut self, conn: crate::ipc::ConnId) {
         self.synthetic_ipc_closed(conn);
+        self.screenshot_connection_closed(conn.0);
     }
+
+    /// A screenshot was delivered (its file written, its fd written and closed, its pixels
+    /// ready), whoever asked for it: a bind, the IPC's `screenshot` action or method. Called once
+    /// per finished screenshot by the screenshot tool ([`crate::screenshot`]) before the one who
+    /// asked gets the reply; never for a cancelled or failed one. `taken` has no OCR text and no
+    /// pixels: the IPC turns it into the `screenshot-taken` event (S1.IPC.15).
+    pub fn on_screenshot_taken(&mut self, _taken: &crate::screenshot::ScreenshotTaken) {}
 }
 
 #[cfg(test)]
