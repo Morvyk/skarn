@@ -790,13 +790,13 @@ impl Skarn {
      * Binds, config, capture, session
      */
 
-    /// `[binds]` in match order, then the portal's global shortcuts. Runtime binds come with
-    /// S1.IPC.14.
+    /// Every bind in match order (contract A28): `[binds]`, the connections' runtime binds, then
+    /// the portal's global shortcuts.
     pub(crate) fn ipc_binds(&self) -> Vec<Bind> {
         let config = self.binds.iter().map(|bind| {
             let chord = bind.chord();
             Bind {
-                id: format!("config:{}", chord.canonical()),
+                id: super::binds::config_bind_id(&chord),
                 chord: chord.canonical(),
                 description: chord.describe(),
                 source: BindSource::Config,
@@ -804,15 +804,16 @@ impl Skarn {
                 ..Bind::default()
             }
         });
+        let client = self.ipc.client_binds.iter().map(super::binds::ClientBind::to_model);
         let portal = self.portal.grabs.iter().map(|grab| Bind {
-            id: format!("portal:{}:{}", grab.app_id, grab.shortcut_id),
+            id: super::binds::portal_bind_id(&grab.app_id, &grab.shortcut_id),
             chord: grab.chord.canonical(),
             description: grab.chord.describe(),
             source: BindSource::Portal,
             app_id: Some(grab.app_id.clone()),
             ..Bind::default()
         });
-        config.chain(portal).collect()
+        config.chain(client).chain(portal).collect()
     }
 
     /// The config file's state (02 §7.9).

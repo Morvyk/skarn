@@ -19,7 +19,8 @@
 //! exits 1. `lock` prints `{"event":"locked"}` once the compositor confirms the lock (its lock
 //! surfaces, one an output, painted in `--colour`), then holds the lock until a line `unlock` on
 //! stdin: a probe killed while it holds the lock leaves the session locked, as a crashed locker
-//! must. `layer` prints `{"event":"configured",…}` and `{"event":"closed"}` (then exits 0) when
+//! must; meanwhile it prints the keys its lock surfaces get (`{"event":"key","key":N,"state":
+//! "pressed"|"released"}`, evdev codes). `layer` prints `{"event":"configured",…}` and `{"event":"closed"}` (then exits 0) when
 //! the compositor closes it, as it does when its output goes. `idle` prints `{"event":"idled"}`
 //! and `{"event":"resumed"}` until it is killed.
 
@@ -35,8 +36,9 @@ use skarn_e2e::wl::hyprland_toplevel_export::{
 use skarn_e2e::wl::{self, ShmBuffer, StdinLines, arg_value, emit};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
-    wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_output, wl_output::WlOutput, wl_registry::WlRegistry,
-    wl_seat::WlSeat, wl_shm, wl_shm::WlShm, wl_shm_pool::WlShmPool, wl_surface::WlSurface,
+    wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_keyboard, wl_keyboard::WlKeyboard, wl_output,
+    wl_output::WlOutput, wl_registry::WlRegistry, wl_seat::WlSeat, wl_shm, wl_shm::WlShm, wl_shm_pool::WlShmPool,
+    wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
@@ -362,6 +364,9 @@ fn lock(
     state.shm = Some(bind(globals, &qh, 1..=1)?);
     let compositor: WlCompositor = bind(globals, &qh, 4..=6)?;
     let manager: ExtSessionLockManagerV1 = bind(globals, &qh, 1..=1)?;
+    // What reaches the lock surfaces, for the input gate's scenario (IPC-9).
+    let seat: WlSeat = bind(globals, &qh, 1..=7)?;
+    let _keyboard = seat.get_keyboard(&qh, ());
     let lock = manager.lock(&qh, ());
     let outputs: Vec<WlOutput> = state.outputs.iter().map(|(o, _)| o.clone()).collect();
     for output in outputs {
@@ -971,6 +976,18 @@ delegate_noop!(State: ignore WlShm);
 delegate_noop!(State: ignore WlShmPool);
 delegate_noop!(State: ignore WlBuffer);
 delegate_noop!(State: ignore WlSeat);
+
+impl Dispatch<WlKeyboard, ()> for State {
+    fn event(_: &mut Self, _: &WlKeyboard, event: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_keyboard::Event::Key { key, state, .. } = event {
+            let state = match state {
+                WEnum::Value(wl_keyboard::KeyState::Pressed) => "pressed",
+                _ => "released",
+            };
+            emit(json!({ "event": "key", "key": key, "state": state }));
+        }
+    }
+}
 delegate_noop!(State: ignore ExtSessionLockManagerV1);
 delegate_noop!(State: ignore ExtIdleNotifierV1);
 delegate_noop!(State: ignore ExtImageCaptureSourceV1);

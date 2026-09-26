@@ -1464,6 +1464,8 @@ impl Skarn {
         // Skarn's own bindings win: an application's global shortcut on a chord they use now is
         // rejected.
         self.portal.grabs.revalidate(&self.binds, self.clock.now().into());
+        // And over the IPC's runtime binds (02 §16).
+        self.ipc_revalidate_client_binds();
 
         let general = &config.general;
         if general.repeat_delay < 0 || general.repeat_rate < 0 {

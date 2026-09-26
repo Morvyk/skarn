@@ -445,6 +445,7 @@ impl Harness {
             let filter = KeyFilter {
                 binds,
                 modal,
+                runtime: &crate::ipc::binds::ClientBinds::default(),
                 grabs,
                 locked: false,
                 lock_focused: false,

@@ -1,6 +1,7 @@
 //! The IPC server (02 §3, §4, §12): the listening socket in the event loop, admission,
 //! connections, framing, limits, classes, and the methods the server answers itself (`hello`,
-//! `version`, `permissions`, `sync`, `action`, `batch`). Every other method goes to the
+//! `version`, `permissions`, `sync`, `action`, `batch`, and the runtime binds'
+//! `register-bind` and `unregister-bind`, [`super::binds`]). Every other method goes to the
 //! [`Dispatcher`].
 //!
 //! Everything is generic over the [`Dispatcher`], which is the event loop's data: Skarn in the
@@ -46,7 +47,7 @@ use skarn_ipc::{
     model::{Peer, Permissions, Version},
     request::{BatchParams, BatchReply, BatchResult, HelloParams, HelloReply, SyncReply},
     wire::{to_line, ClientMessage, Reply},
-    Action, Class, ClassSet, ErrorBody, ErrorCode, Request, RequestId, PROTOCOL,
+    Action, BindId, Class, ClassSet, ErrorBody, ErrorCode, Request, RequestId, PROTOCOL,
 };
 use smithay::reexports::calloop::{
     channel::{self, Channel},
@@ -60,6 +61,7 @@ use tracing::{debug, info, warn};
 use super::{
     actions::{ActionContext, ActionOrigin, ActionStart, IpcError},
     admission::{self, Fast, PeerInfo, PeerKind, Refusal},
+    binds,
     conn::{ConnState, Connection, ReadOutcome, TokenBucket},
     publisher::{self, Update},
     socket::{IpcSocket, SocketError},
@@ -67,7 +69,7 @@ use super::{
     MAX_PIPELINED, READS_PER_WAKE, REPLY_HARD_LIMIT, REQUEST_BURST, REQUEST_RATE, SHUTDOWN_FLUSH, STALL_CHECK,
     STALL_TIMEOUT,
 };
-use crate::client::RetryingListener;
+use crate::{client::RetryingListener, config::Chord};
 
 /// An audit line (02 §12.7): target `skarn::ipc::audit`, at info with `[ipc] audit = true`, else
 /// at debug.
@@ -107,9 +109,21 @@ pub trait Dispatcher: Sized + 'static {
     /// `version.features` (02 §5).
     fn features(&self) -> Vec<String>;
 
-    /// A connection closed, for whatever reason: its jobs are gone, and what it held (an idle
-    /// inhibitor, a screenshot) is released ([`crate::state::Skarn::on_ipc_connection_closed`]).
+    /// A connection closed, for whatever reason: its jobs and runtime binds are gone, and what
+    /// it held (an idle inhibitor, a screenshot) is released
+    /// ([`crate::state::Skarn::on_ipc_connection_closed`]).
     fn connection_closed(&mut self, conn: ConnId);
+
+    /// The `[binds]` entry or global shortcut that has `chord` (normalised,
+    /// [`super::binds::normalise`]), by its bind id: `register-bind` refuses it
+    /// ([`super::binds::taken_by`]). `None` for a dispatcher with neither.
+    fn bind_taken(&self, _chord: &Chord) -> Option<BindId> {
+        None
+    }
+
+    /// The runtime binds changed (registered, unregistered, gone with their connection): global
+    /// shortcuts keep off their chords ([`crate::state::Skarn::ipc_client_binds_changed`]).
+    fn client_binds_changed(&mut self) {}
 
     /// The IPC clock (`time_ms` on the wire): milliseconds of Skarn's monotonic clock.
     fn time_ms(&self) -> u64;
@@ -644,8 +658,16 @@ fn close<D: Dispatcher>(d: &mut D, id: ConnId, limit: Option<&'static str>) {
         // Nothing marked is built any more: the marks would only keep dead windows alive.
         ipc.marks = Default::default();
     }
+    // Its runtime binds go with it (`bind-removed` to the `binds` subscribers).
+    let unbound = !ipc.client_binds.remove_conn(id).is_empty();
+    if unbound {
+        ipc.touch(skarn_ipc::Topic::Binds);
+    }
     debug!(conn = %id, client = conn.client_name.as_deref(), "IPC connection closed");
     drop(conn);
+    if unbound {
+        d.client_binds_changed();
+    }
     d.connection_closed(id);
 }
 
@@ -889,6 +911,14 @@ fn handle_request<D: Dispatcher>(d: &mut D, id: ConnId, message: ClientMessage, 
         Request::Batch(params) => Some(Reply::ok_or_error(
             request_id.clone(),
             run_batch(d, id, peer, allowed, params),
+        )),
+        Request::RegisterBind(params) => Some(Reply::ok_or_error(
+            request_id.clone(),
+            binds::register(d, id, peer, &params),
+        )),
+        Request::UnregisterBind(params) => Some(Reply::ok_or_error(
+            request_id.clone(),
+            binds::unregister(d, id, &params.id).map(|()| json!({})),
         )),
         request => {
             if request_async_limit(&request).is_some_and(|limit| jobs >= limit) {

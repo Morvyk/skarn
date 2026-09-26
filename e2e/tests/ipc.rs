@@ -635,3 +635,82 @@ scenario! {
         Ok(())
     }
 }
+
+/// Whether an IPC input action was refused by the input gate.
+fn input_blocked(result: Result<Value, skarn_ipc::ClientError>) -> bool {
+    matches!(result, Err(skarn_ipc::ClientError::Server(body)) if body.code == skarn_ipc::ErrorCode::InputBlocked)
+}
+
+/// The keys `client` (a solid window or a lock probe) reported, as `(evdev code, state)`.
+fn reported_keys(client: &Client) -> Vec<(u64, String)> {
+    client
+        .json_lines()
+        .into_iter()
+        .filter(|line| line["event"] == "key")
+        .map(|line| {
+            (
+                line["key"].as_u64().unwrap_or_default(),
+                line["state"].as_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect()
+}
+
+scenario! {
+    /// IPC-9 (S1.IPC.14): the input gate end to end. While the screenshot editor is up and while
+    /// `e2e-probe lock` holds the session, IPC `key` and `type` answer `input-blocked` and reach
+    /// nobody; keys on the test-socket keyboard, which is the headless seat's physical keyboard
+    /// (contract A9), still reach the editor (Escape closes it) and the lock surface.
+    fn ipc9_the_input_gate() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().start()?;
+        let ipc = s.require_ipc()?;
+        let red = s.solid_window_with("gate", [255, 0, 0], &["--size", "600x400"]);
+        let window = s.wait_window(|w| w.app_id == "gate" && w.visible && w.focused);
+        s.park_pointer();
+        s.wait_idle();
+        const KEY_A: u64 = 30;
+        const KEY_B: u64 = 48;
+
+        // The gate is open: an IPC key reaches the focused window.
+        ipc.action(json!({ "key": { "key": "a" } })).expect("key failed");
+        red.wait_json(|line| line["event"] == "key" && line["key"] == KEY_A && line["state"] == "released");
+        let before = reported_keys(&red).len();
+
+        // The screenshot editor: the screen outside the empty selection is dimmed.
+        let g = window.geometry;
+        let middle = LogicalRect::new(g.x + g.width / 2 - 4, g.y + g.height / 2 - 4, 8, 8);
+        s.ctl().tap("Print");
+        wait_until("the screenshot editor", PATIENCE, || {
+            (!s.readback("HEADLESS-1", Some(middle)).all_near(Rgb(255, 0, 0), 8)).then_some(())
+        });
+        assert!(input_blocked(ipc.action(json!({ "key": { "key": "a" } }))), "key under the editor");
+        assert!(input_blocked(ipc.action(json!({ "type": "hi" }))), "type under the editor");
+        // The test-socket keyboard reaches the editor: Escape cancels it.
+        s.ctl().tap("Escape");
+        wait_until("the editor gone", PATIENCE, || {
+            s.readback("HEADLESS-1", Some(middle)).all_near(Rgb(255, 0, 0), 1).then_some(())
+        });
+
+        // The lock.
+        let mut lock = probes::spawn(&s, &["lock", "--colour", "2040c0"]);
+        lock.wait_json(|line| line["event"] == "locked");
+        assert!(input_blocked(ipc.action(json!({ "key": { "key": "a" } }))), "key while locked");
+        assert!(input_blocked(ipc.action(json!({ "type": "hi" }))), "type while locked");
+        // The test-socket keyboard reaches the lock surface.
+        s.ctl().tap("b");
+        lock.wait_json(|line| line["event"] == "key" && line["key"] == KEY_B && line["state"] == "released");
+        let locked_keys = reported_keys(&lock);
+        assert!(
+            !locked_keys.iter().any(|(key, _)| *key == KEY_A),
+            "an IPC key reached the lock surface: {locked_keys:?}"
+        );
+        lock.send_line("unlock");
+        lock.wait_json(|line| line["event"] == "unlocked");
+
+        // Nothing the IPC sent while the gate was closed reached the window either.
+        ipc.request("sync", Value::Null).expect("sync failed");
+        let during: Vec<_> = reported_keys(&red).into_iter().skip(before).collect();
+        assert!(!during.iter().any(|(key, _)| *key == KEY_A), "an IPC key got through the gate: {during:?}");        Ok(())
+    }
+}

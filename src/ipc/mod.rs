@@ -15,6 +15,7 @@
 //! * [`host`]: the queries (`windows`, `focus`, `outputs`, …), built from the compositor's
 //!   state by [`model`]; [`window_data`] is what the IPC keeps in each window.
 //! * [`icons`]: window icons, their descriptors, `window-icon` and the icon thread.
+//! * [`binds`]: runtime binds, the key chords a connection registers for itself.
 //! * [`publisher`]: the event stream; the event sites mark what may have changed
 //!   ([`IpcState::touch`], [`IpcState::touch_window`]), and [`Skarn::ipc_event_update`] builds
 //!   the marked objects once per loop turn.
@@ -22,11 +23,11 @@
 //!
 //! The socket is opened after XWayland and before the portal and the startup commands, so that
 //! all of them see `SKARN_SOCKET` (02 §3.2), and closed on exit before the portal stops.
-//! Screenshots and runtime binds come with the packages after S1.IPC.5: until then their methods
-//! answer `unsupported`.
+//! Screenshots come with S1.IPC.15: until then their methods answer `unsupported`.
 
 pub mod actions;
 pub mod admission;
+pub mod binds;
 pub mod config;
 pub mod conn;
 pub mod host;
@@ -223,6 +224,8 @@ pub struct IpcState {
     pub(crate) config_info: ConfigInfo,
     /// Window icons and the icon thread.
     pub(crate) icons: icons::IconService,
+    /// The connections' runtime binds (02 §16).
+    pub(crate) client_binds: binds::ClientBinds,
 }
 
 impl IpcState {
@@ -256,6 +259,7 @@ impl IpcState {
                 ..ConfigInfo::default()
             },
             icons: icons::IconService::default(),
+            client_binds: binds::ClientBinds::default(),
         }
     }
 
@@ -285,8 +289,9 @@ impl IpcState {
     }
 
     /// A notification for the subscribers of its topic (`bind-triggered`, `screenshot-taken`,
-    /// `custom`), sent with the turn's batch.
-    #[allow(dead_code)] // Sent by `emit-event`, the screenshot and runtime binds (IPC.6, IPC.15, IPC.14).
+    /// `custom`), sent with the turn's batch. A runtime bind's `bind-triggered` is not one: it
+    /// goes to its owner alone ([`IpcState::notify_owner`]).
+    #[allow(dead_code)] // Sent by `emit-event` and the screenshot (IPC.6, IPC.15).
     pub fn notify(&mut self, event: Event) {
         self.publisher.notify(&event);
     }
@@ -398,9 +403,9 @@ impl Dispatcher for Skarn {
     }
 
     /// The queries are [`Skarn::ipc_query`]'s, `window-icon` is [`Skarn::ipc_window_icon`]'s,
-    /// `config-get` is [`Skarn::config_get`]'s; screenshots and runtime binds come with
-    /// S1.IPC.15 and S1.IPC.14.
-    /// The server answers `subscribe` and `unsubscribe` itself.
+    /// `config-get` is [`Skarn::config_get`]'s; screenshots come with S1.IPC.15.
+    /// The server answers `subscribe`, `unsubscribe`, `register-bind` and `unregister-bind`
+    /// itself.
     fn request(&mut self, conn: ConnId, _peer: &Peer, request: &Request, _fd: Option<OwnedFd>) -> Handled {
         if let Some(result) = self.ipc_query(request) {
             return Handled::Done(result);
@@ -411,7 +416,6 @@ impl Dispatcher for Skarn {
             Request::Screenshot(_) => "screenshot",
             Request::PickColor(_) => "pick-color",
             Request::PickWindow(_) => "pick-window",
-            Request::RegisterBind(_) | Request::UnregisterBind(_) => "runtime-binds",
             request => request.method(),
         };
         server::unsupported(feature)
@@ -435,6 +439,14 @@ impl Dispatcher for Skarn {
 
     fn connection_closed(&mut self, conn: ConnId) {
         self.on_ipc_connection_closed(conn);
+    }
+
+    fn bind_taken(&self, chord: &crate::config::Chord) -> Option<skarn_ipc::BindId> {
+        self.ipc_bind_taken(chord)
+    }
+
+    fn client_binds_changed(&mut self) {
+        self.ipc_client_binds_changed();
     }
 
     fn event_update(&mut self, now: Instant) -> Update {

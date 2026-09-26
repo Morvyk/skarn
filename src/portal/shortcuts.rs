@@ -18,6 +18,7 @@
 //! | a modifier or lock key as the key, whatever the modifiers        | `rejected(unsafe)`                      |
 //! | a virtual terminal switch or the chord of a `[binds]` entry      | `rejected(reserved)`                    |
 //! | the chord of another active grab, of any application            | `rejected(taken)`                       |
+//! | the chord of an IPC connection's runtime bind                    | `rejected(taken)`                       |
 //! | anything else                                                    | `registered(canonical, description)`    |
 //!
 //! Skarn always wins: its own bindings and the virtual terminal switches come first, and a
@@ -156,12 +157,25 @@ pub enum Conflict {
     App { app_id: String, shortcut_id: String },
 }
 
+/// A chord an IPC connection holds as a runtime bind ([`crate::ipc::binds`]): no grab may have
+/// it, as no runtime bind may have a grab's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientChord {
+    pub chord: Chord,
+    /// The program holding it, for the shortcuts dialog's warning.
+    pub owner: String,
+    /// The bind's description.
+    pub description: String,
+}
+
 /// Every global shortcut grab and the keys holding them down (see the [module docs](self)).
 #[derive(Debug)]
 pub struct ShortcutGrabs<G: GrabObject = SkarnShortcutV1> {
     /// In the order they were registered.
     grabs: Vec<Grab<G>>,
     held: Vec<Held<G::Id>>,
+    /// The runtime binds' chords, which the IPC keeps up to date.
+    client_chords: Vec<ClientChord>,
 }
 
 impl<G: GrabObject> Default for ShortcutGrabs<G> {
@@ -169,6 +183,7 @@ impl<G: GrabObject> Default for ShortcutGrabs<G> {
         ShortcutGrabs {
             grabs: Vec::new(),
             held: Vec::new(),
+            client_chords: Vec::new(),
         }
     }
 }
@@ -203,6 +218,13 @@ impl<G: GrabObject> ShortcutGrabs<G> {
         if let Some(conflict) = reserved(chord, binds) {
             return Some(conflict);
         }
+        // A runtime bind reads to the application as another application's shortcut.
+        if let Some(client) = self.client_chords.iter().find(|client| client.chord == *chord) {
+            return Some(Conflict::App {
+                app_id: client.owner.clone(),
+                shortcut_id: client.description.clone(),
+            });
+        }
         let replaced = |grab: &Grab<G>| {
             replaced.is_some_and(|(app_id, rows)| grab.app_id == app_id && rows.contains(&grab.shortcut_id.as_str()))
         };
@@ -234,6 +256,18 @@ impl<G: GrabObject> ShortcutGrabs<G> {
         for held in self.held.iter_mut().filter(|held| held.grab == *id) {
             held.down = false;
         }
+    }
+
+    /// The IPC's runtime binds are on `chords` now: grabs are refused them from here on
+    /// (`rejected(taken)`). A runtime bind is never registered on an active grab's chord, so no
+    /// grab has to go.
+    pub fn set_client_chords(&mut self, chords: Vec<ClientChord>) {
+        self.client_chords = chords;
+    }
+
+    /// The runtime binds' chords, for the shortcuts dialog.
+    pub fn client_chords(&self) -> impl Iterator<Item = &ClientChord> {
+        self.client_chords.iter()
     }
 
     /// Every grab, in the order they were registered.

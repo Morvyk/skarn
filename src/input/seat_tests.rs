@@ -658,3 +658,169 @@ fn a_click_reaches_the_client_surface_under_the_pointer() {
         "the click focused the window"
     );
 }
+
+/// An IPC connection that holds runtime binds, without the IPC's socket: Skarn's end, put where
+/// the server keeps its connections, and the shell's end, which reads what it is sent.
+struct Shell {
+    conn: crate::ipc::ConnId,
+    stream: UnixStream,
+    lines: skarn_ipc::LineBuffer,
+}
+
+impl Shell {
+    fn new(harness: &mut Harness) -> Shell {
+        use crate::ipc::{
+            admission::{PeerInfo, PeerKind},
+            conn::{Connection, TokenBucket},
+        };
+        let (skarn, shell) = UnixStream::pair().expect("a socket pair");
+        shell.set_nonblocking(true).unwrap();
+        let conn = crate::ipc::ConnId(7);
+        let now = std::time::Instant::now();
+        let peer = PeerInfo {
+            pid: None,
+            program: Some("shell".into()),
+            kind: PeerKind::Host,
+        };
+        let connection = Connection::new(conn, skarn, peer, TokenBucket::new(1.0, 1.0, now), now);
+        harness.state.ipc.connections.insert(conn, connection);
+        Shell {
+            conn,
+            stream: shell,
+            lines: skarn_ipc::LineBuffer::new(1 << 20),
+        }
+    }
+
+    /// Registers a runtime bind on `chord` that notifies presses and releases, as
+    /// `register-bind` does it.
+    fn register(&self, harness: &mut Harness, chord: &str) -> String {
+        let (chord, modifier) = crate::ipc::binds::check_chord(chord).unwrap();
+        assert_eq!(harness.state.ipc_bind_taken(&chord), None);
+        let on = skarn_ipc::model::BindOn::Both;
+        let owner = skarn_ipc::model::Peer::default();
+        let binds = &mut harness.state.ipc.client_binds;
+        let bind = binds.register(self.conn, owner, chord, modifier, on, String::new(), None);
+        bind.unwrap().id.clone()
+    }
+
+    /// What the shell was sent since the last call.
+    fn lines(&mut self, harness: &mut Harness) -> Vec<serde_json::Value> {
+        use std::io::Read;
+        let connection = harness.state.ipc.connections.get_mut(&self.conn).unwrap();
+        connection.flush(std::time::Instant::now()).unwrap();
+        let mut buf = [0u8; 4096];
+        while let Ok(read) = self.stream.read(&mut buf) {
+            self.lines.extend(&buf[..read]);
+        }
+        std::iter::from_fn(|| self.lines.next_line())
+            .map(|line| serde_json::from_slice(&line.unwrap()).unwrap())
+            .collect()
+    }
+}
+
+/// The keys the client was sent since the last call.
+fn keys(app: &mut App, harness: &mut Harness) -> Vec<String> {
+    app.sync(harness);
+    app.events()
+        .into_iter()
+        .filter(|event| event.starts_with("keyboard.key"))
+        .collect()
+}
+
+#[test]
+fn runtime_binds_notify_their_owner_alone_and_a_reload_revokes_them() {
+    const KEY_ALT_L: u32 = 64;
+    const KEY_TAB: u32 = 23;
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    harness.add_output("A", (1920, 1080), (0, 0));
+    let mut app = harness.connect();
+    let _window = app.window(&mut harness, 300, 200);
+    // Focused by a click, so that the keys that go on reach it.
+    let mapped = harness.state.space.elements().next().cloned().unwrap();
+    let at = harness.state.space.element_geometry(&mapped).unwrap().loc;
+    let centre = Point::from((f64::from(at.x + 150), f64::from(at.y + 100)));
+    harness.state.pointer_motion_to(centre, 2, InputSource::Physical);
+    harness
+        .state
+        .pointer_button(BTN_LEFT, ButtonState::Pressed, 3, InputSource::Physical);
+    harness
+        .state
+        .pointer_button(BTN_LEFT, ButtonState::Released, 4, InputSource::Physical);
+    keys(&mut app, &mut harness);
+
+    let mut shell = Shell::new(&mut harness);
+    let switcher = shell.register(&mut harness, "Alt+Tab");
+    let launcher = shell.register(&mut harness, "Super_L");
+    let triggered = |id: &str, state: &str| serde_json::json!({"event": "bind-triggered", "id": id, "state": state});
+    let alt_tab = [
+        (KEY_ALT_L, KeyState::Pressed),
+        (KEY_TAB, KeyState::Pressed),
+        (KEY_TAB, KeyState::Released),
+        (KEY_ALT_L, KeyState::Released),
+    ];
+
+    // Alt+Tab: the owner hears the press and the release; the client gets Alt, never Tab.
+    for (key, state) in alt_tab {
+        harness.key(key, state, InputSource::Physical, false);
+    }
+    assert_eq!(
+        keys(&mut app, &mut harness),
+        ["keyboard.key 56 pressed", "keyboard.key 56 released"]
+    );
+    assert_eq!(
+        shell.lines(&mut harness),
+        [triggered(&switcher, "press"), triggered(&switcher, "release")]
+    );
+
+    // An IPC key reaches the bind only with `binds: true`.
+    for binds in [false, true] {
+        for (key, state) in alt_tab {
+            harness.key(key, state, InputSource::Synthetic(1), binds);
+        }
+    }
+    let seen = keys(&mut app, &mut harness);
+    let tab = ["keyboard.key 15 pressed", "keyboard.key 15 released"];
+    assert_eq!(
+        seen.iter().filter(|key| tab.contains(&key.as_str())).count(),
+        2,
+        "{seen:?}"
+    );
+    assert_eq!(
+        shell.lines(&mut harness),
+        [triggered(&switcher, "press"), triggered(&switcher, "release")]
+    );
+
+    // Super_L: the owner hears it, and the client gets the key all the same.
+    harness.key(KEY_SUPER_L, KeyState::Pressed, InputSource::Physical, false);
+    harness.key(KEY_SUPER_L, KeyState::Released, InputSource::Physical, false);
+    assert_eq!(
+        keys(&mut app, &mut harness),
+        ["keyboard.key 125 pressed", "keyboard.key 125 released"]
+    );
+    assert_eq!(
+        shell.lines(&mut harness),
+        [triggered(&launcher, "press"), triggered(&launcher, "release")]
+    );
+
+    // A reload whose `[binds]` takes Alt+Tab revokes that bind; Alt+Tab is the config's now.
+    let config = crate::config::parse("[binds]\n\"Alt+Tab\" = \"toggle-maximize\"\n").unwrap();
+    harness.state.apply_input_config(&config);
+    assert_eq!(
+        shell.lines(&mut harness),
+        [serde_json::json!({"event": "bind-revoked", "id": switcher, "reason": "config"})]
+    );
+    let left: Vec<_> = harness
+        .state
+        .ipc
+        .client_binds
+        .iter()
+        .map(|bind| bind.id.clone())
+        .collect();
+    assert_eq!(left, [launcher]);
+    for (key, state) in alt_tab {
+        harness.key(key, state, InputSource::Physical, false);
+    }
+    assert!(shell.lines(&mut harness).is_empty());
+}

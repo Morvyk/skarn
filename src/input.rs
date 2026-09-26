@@ -20,9 +20,12 @@
 //! 5. the compiled bindings ([`Skarn::binds`], Skarn's defaults and `[binds]`), in their order;
 //!    the first match wins; a binding with `repeat = true` runs again at the keyboard's repeat
 //!    delay and rate while its key is held ([`BindRepeat`]);
-//! 6. applications' global shortcuts ([`crate::portal::shortcuts`]): the grab whose chord the
+//! 6. the IPC's runtime binds ([`crate::ipc::binds`]): the connection that registered the chord
+//!    is told (`bind-triggered`), and the key is swallowed as a binding's is, except a modifier
+//!    key, which also goes on to the client;
+//! 7. applications' global shortcuts ([`crate::portal::shortcuts`]): the grab whose chord the
 //!    press is gets `activated`, and `deactivated` when the key comes up;
-//! 7. the focused client.
+//! 8. the focused client.
 //!
 //! Bindings and global shortcuts are matched on both the layout-independent latin keysym (`e`)
 //! and the lowered modified keysym (`E` with Shift) so that neither the keyboard layout nor
@@ -47,7 +50,8 @@
 //! is user activity ([`Skarn::on_user_activity`], contract A8), so a script can neither keep the
 //! session awake nor light the screens by accident. A synthetic key goes through `[binds]` and
 //! global shortcuts only when its caller asks ([`KeyFilter::press_synthetic`]) and never switches
-//! virtual terminals, and while one of Skarn's dialogs is up synthetic presses, motion and
+//! virtual terminals (nor reaches runtime binds without it), and while one of Skarn's dialogs is
+//! up synthetic presses, motion and
 //! scrolling are dropped here as well as by the IPC's gate: a dialog reads only what a person
 //! does. A release is always delivered, since the seat's own state (the pressed keys, the
 //! modifiers) needs it and a release cannot type.
@@ -81,7 +85,7 @@ use crate::{
     config::{Action, Keybind},
     decor::{with_decoration, Button, DecorationHit, PointerTarget},
     hooks::ActivityKind,
-    ipc::actions::ActionStart,
+    ipc::{actions::ActionStart, binds::ClientBinds},
     portal::shortcuts::{GrabObject, ShortcutGrabs},
     shell::ResizeEdge,
     state::{KeyboardFocusTarget, Skarn},
@@ -177,6 +181,14 @@ pub enum KeyAction {
     /// A key pressed while the session is locked and no lock surface has the keyboard: it goes
     /// nowhere, and its release neither.
     Swallowed,
+    /// The key pressed the chord of an IPC connection's runtime bind `id`: its owner is told.
+    /// With `forward` (a bind on a modifier key) the key goes on to the client all the same;
+    /// otherwise it is swallowed with its release, as a binding's key is.
+    ClientBind {
+        keycode: Keycode,
+        id: String,
+        forward: bool,
+    },
 }
 
 /// Maps a pressed key to an action, if it is bound.
@@ -248,6 +260,8 @@ pub struct KeyFilter<'a, G: GrabObject<Id = ObjectId> = SkarnShortcutV1> {
     pub binds: &'a [Keybind],
     /// Whether one of Skarn's dialogs is up.
     pub modal: bool,
+    /// The IPC's runtime binds.
+    pub runtime: &'a ClientBinds,
     /// Applications' global shortcuts.
     pub grabs: &'a ShortcutGrabs<G>,
     /// Whether the session is locked ([`crate::lock`]).
@@ -290,8 +304,29 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
             suppressed.push(key.keycode);
             return Some(action);
         }
+        if let Some(action) = self.press_runtime(&key, suppressed) {
+            return Some(action);
+        }
         let grab = self.grabs.match_press(&key.mods, key.raw_latin, key.modified)?;
         Some(KeyAction::ShortcutDown(key.keycode, grab))
+    }
+
+    /// Step 6: the runtime bind `key` presses, if any. Its key is swallowed unless it is a
+    /// modifier key, which must reach the client for the client's modifiers to stay right. Never
+    /// while a dialog is up: the seat drops synthetic presses then, and this holds whoever calls.
+    fn press_runtime(&self, key: &UiKey, suppressed: &mut Vec<Keycode>) -> Option<KeyAction> {
+        if self.modal {
+            return None;
+        }
+        let bind = self.runtime.match_press(&key.mods, key.raw_latin, key.modified)?;
+        if !bind.modifier_key {
+            suppressed.push(key.keycode);
+        }
+        Some(KeyAction::ClientBind {
+            keycode: key.keycode,
+            id: bind.id.clone(),
+            forward: bind.modifier_key,
+        })
     }
 
     /// A key went down while the focused surface inhibits keyboard shortcuts: a VT switch key
@@ -317,9 +352,9 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
         Some(fired(bind))
     }
 
-    /// A synthetic key went down ([`InputSource::Synthetic`]): with `binds`, the bindings and then
-    /// global shortcuts may take it as they take a physical press; without, it goes to the focused
-    /// client. A key that produces an `XF86Switch_VT_n` keysym is forwarded like any other, never
+    /// A synthetic key went down ([`InputSource::Synthetic`]): with `binds`, the bindings, runtime
+    /// binds and then global shortcuts may take it as they take a physical press; without, it goes
+    /// to the focused client. A key that produces an `XF86Switch_VT_n` keysym is forwarded like any other, never
     /// acted on, not even when a binding names the keysym (02 §13.2 rule 5), and the dialogs never
     /// get a synthetic press: the seat functions drop them while one is up. While shortcuts are
     /// inhibited, only the binds that fire then may take it ([`KeyFilter::press_inhibited`]).
@@ -341,6 +376,9 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
         {
             suppressed.push(key.keycode);
             return Some(fired(bind));
+        }
+        if let Some(action) = self.press_runtime(&key, suppressed) {
+            return Some(action);
         }
         let grab = self.grabs.match_press(&key.mods, key.raw_latin, key.modified)?;
         Some(KeyAction::ShortcutDown(key.keycode, grab))
@@ -586,13 +624,22 @@ impl Skarn {
             self.portal.grabs.release(keycode, now);
         }
 
+        if key_state == KeyState::Released {
+            // Whether the press was swallowed or went on (a modifier key), a runtime bind it
+            // pressed hears of the release.
+            self.ipc_client_bind_released(keycode);
+        }
+
         let mut suppressed = std::mem::take(&mut self.suppressed_keys);
         // Read before the keyboard's lock is taken for the filter.
         let lock_focused = matches!(keyboard.current_focus(), Some(KeyboardFocusTarget::Lock(_)));
+        // A runtime bind on a modifier key, whose key the client gets as well.
+        let mut observed = None;
         let action = keyboard.input::<KeyAction, _>(self, keycode, key_state, serial, time, |state, mods, handle| {
             let filter = KeyFilter {
                 binds: &state.binds,
                 modal: state.ui.is_modal(),
+                runtime: &state.ipc.client_binds,
                 grabs: &state.portal.grabs,
                 locked: state.is_locked(),
                 lock_focused,
@@ -608,10 +655,15 @@ impl Skarn {
                 (KeyState::Released, _) => filter.release(keycode, &mut suppressed),
             };
             match action {
+                Some(action @ KeyAction::ClientBind { forward: true, .. }) => {
+                    observed = Some(action);
+                    FilterResult::Forward
+                }
                 Some(action) => FilterResult::Intercept(action),
                 None => FilterResult::Forward,
             }
         });
+        let action = action.or(observed);
         self.suppressed_keys = suppressed;
         // A repeating binding stops when another key goes down or its own comes up.
         match key_state {
@@ -634,6 +686,7 @@ impl Skarn {
             Some(KeyAction::ShortcutUp(keycode)) => {
                 self.portal.grabs.release(keycode, now);
             }
+            Some(KeyAction::ClientBind { keycode, id, .. }) => self.ipc_client_bind_pressed(keycode, &id),
             Some(KeyAction::Swallowed) | None => {}
         }
     }
@@ -1321,10 +1374,14 @@ mod tests {
         grabs
     }
 
+    /// No runtime binds.
+    static NO_RUNTIME: ClientBinds = ClientBinds::new();
+
     fn filter<'a>(binds: &'a [Keybind], grabs: &'a ShortcutGrabs<Grab>, modal: bool) -> KeyFilter<'a, Grab> {
         KeyFilter {
             binds,
             modal,
+            runtime: &NO_RUNTIME,
             grabs,
             locked: false,
             lock_focused: false,
@@ -1427,6 +1484,7 @@ mod tests {
             let locked = KeyFilter {
                 binds: &binds,
                 modal,
+                runtime: &NO_RUNTIME,
                 grabs: &grabs,
                 locked: true,
                 lock_focused: true,
@@ -1465,6 +1523,7 @@ mod tests {
         let nowhere = KeyFilter {
             binds: &binds,
             modal: false,
+            runtime: &NO_RUNTIME,
             grabs: &grabs,
             locked: true,
             lock_focused: false,
@@ -1908,5 +1967,158 @@ mod tests {
         );
         assert_eq!(key_action(&binds, &mods(false, false), Some(Keysym::Return), Keysym::Return), None);
         assert_eq!(key_action(&binds, &mods(true, true), Some(Keysym::Return), Keysym::Return), None);
+    }
+
+    /// Runtime binds of connection 1 on `chords`, registered as `register-bind` does it (a chord
+    /// `[binds]` or a grab has is refused there, so none is here).
+    fn runtime(chords: &[&str]) -> ClientBinds {
+        let mut runtime = ClientBinds::default();
+        for chord in chords {
+            let (parsed, modifier) = crate::ipc::binds::check_chord(chord).unwrap();
+            let owner = skarn_ipc::model::Peer::default();
+            let on = skarn_ipc::model::BindOn::Both;
+            runtime
+                .register(crate::ipc::ConnId(1), owner, parsed, modifier, on, String::new(), None)
+                .unwrap();
+        }
+        runtime
+    }
+
+    fn client_bind(keycode: u32, id: &str, forward: bool) -> Option<KeyAction> {
+        Some(KeyAction::ClientBind {
+            keycode: Keycode::new(keycode),
+            id: id.into(),
+            forward,
+        })
+    }
+
+    const KEY_TAB: u32 = 23;
+    const KEY_SUPER_L: u32 = 133;
+
+    #[test]
+    fn runtime_binds_come_after_binds_and_before_global_shortcuts() {
+        let spawn = Action::spawn(Command::Shell("kitty".into()));
+        let binds = vec![parse_keybind("Super+Return", spawn.clone()).unwrap()];
+        // Where a layout makes two chords one key, the order decides: Super+Return is `[binds]`'
+        // and a grab's, Alt+Tab a runtime bind's and a grab's.
+        let runtime = runtime(&["Alt+Tab", "Super+Return", "Super+d"]);
+        let grabs = grabs(&["Alt+Tab", "Super+Return", "Ctrl+Alt+r"]);
+        let filter = KeyFilter {
+            runtime: &runtime,
+            ..filter(&binds, &grabs, false)
+        };
+        let alt = ModifiersState {
+            alt: true,
+            ..ModifiersState::default()
+        };
+        let terminal = key(KEY_RETURN, mods(true, false), Keysym::Return, Keysym::Return);
+        let switcher = key(KEY_TAB, alt, Keysym::Tab, Keysym::Tab);
+        let record = key(KEY_R, ctrl_alt(), Keysym::r, Keysym::r);
+        let mut suppressed = Vec::new();
+        assert_eq!(
+            filter.press(terminal, &mut suppressed),
+            Some(KeyAction::Bind(spawn.clone()))
+        );
+        assert_eq!(
+            filter.press(switcher, &mut suppressed),
+            client_bind(KEY_TAB, "client:1", false)
+        );
+        let record_down = KeyAction::ShortcutDown(Keycode::new(KEY_R), ObjectId::null());
+        assert_eq!(filter.press(record, &mut suppressed), Some(record_down));
+        // A runtime bind's key is swallowed with its release, like a binding's.
+        assert_eq!(suppressed, [KEY_RETURN, KEY_TAB].map(Keycode::new));
+        assert_eq!(
+            filter.release(Keycode::new(KEY_TAB), &mut suppressed),
+            Some(KeyAction::Release(Keycode::new(KEY_TAB)))
+        );
+
+        // An IPC key reaches runtime binds only with `binds: true`, after `[binds]`.
+        let mut suppressed = Vec::new();
+        assert_eq!(filter.press_synthetic(switcher, false, &mut suppressed), None);
+        assert_eq!(
+            filter.press_synthetic(switcher, true, &mut suppressed),
+            client_bind(KEY_TAB, "client:1", false)
+        );
+        assert_eq!(
+            filter.press_synthetic(terminal, true, &mut suppressed),
+            Some(KeyAction::Bind(spawn))
+        );
+    }
+
+    #[test]
+    fn a_runtime_bind_on_a_modifier_key_notifies_and_forwards() {
+        let runtime = runtime(&["Super_L", "Ctrl+Alt_L"]);
+        let grabs = grabs(&[]);
+        let filter = KeyFilter {
+            runtime: &runtime,
+            ..filter(&[], &grabs, false)
+        };
+        let mut suppressed = Vec::new();
+        // xkb counts Super as held while Super_L goes down; the chord leaves its own key's out.
+        let super_l = key(KEY_SUPER_L, mods(true, false), Keysym::Super_L, Keysym::Super_L);
+        assert_eq!(
+            filter.press(super_l, &mut suppressed),
+            client_bind(KEY_SUPER_L, "client:1", true)
+        );
+        let bare = key(KEY_SUPER_L, ModifiersState::default(), Keysym::Super_L, Keysym::Super_L);
+        assert_eq!(
+            filter.press(bare, &mut suppressed),
+            client_bind(KEY_SUPER_L, "client:1", true)
+        );
+        // With Shift held it is another chord.
+        let shifted = key(KEY_SUPER_L, mods(true, true), Keysym::Super_L, Keysym::Super_L);
+        assert_eq!(filter.press(shifted, &mut suppressed), None);
+        const KEY_ALT_L: u32 = 64;
+        let alt_l = key(KEY_ALT_L, ctrl_alt(), Keysym::Alt_L, Keysym::Alt_L);
+        assert_eq!(
+            filter.press(alt_l, &mut suppressed),
+            client_bind(KEY_ALT_L, "client:2", true)
+        );
+        assert!(
+            suppressed.is_empty(),
+            "a modifier key is never swallowed: {suppressed:?}"
+        );
+        // Its release goes to the client too.
+        assert_eq!(filter.release(Keycode::new(KEY_SUPER_L), &mut suppressed), None);
+    }
+
+    #[test]
+    fn runtime_binds_do_not_fire_under_a_dialog_the_lock_or_an_inhibitor() {
+        let runtime = runtime(&["Alt+Tab", "Super_L"]);
+        let grabs = grabs(&[]);
+        let alt = ModifiersState {
+            alt: true,
+            ..ModifiersState::default()
+        };
+        let switcher = key(KEY_TAB, alt, Keysym::Tab, Keysym::Tab);
+        let super_l = key(KEY_SUPER_L, mods(true, false), Keysym::Super_L, Keysym::Super_L);
+
+        // A dialog gets the key; a modifier goes to its keyboard grab, and notifies nobody.
+        let modal = KeyFilter {
+            runtime: &runtime,
+            ..filter(&[], &grabs, true)
+        };
+        let mut suppressed = Vec::new();
+        assert_eq!(modal.press(switcher, &mut suppressed), Some(KeyAction::Ui(switcher)));
+        assert_eq!(modal.press(super_l, &mut suppressed), None);
+        for binds in [false, true] {
+            assert_eq!(modal.press_synthetic(switcher, binds, &mut suppressed), None);
+        }
+
+        for (locked, inhibited) in [(true, false), (false, true)] {
+            let filter = KeyFilter {
+                runtime: &runtime,
+                locked,
+                lock_focused: true,
+                inhibited,
+                ..filter(&[], &grabs, false)
+            };
+            let mut suppressed = Vec::new();
+            for key in [switcher, super_l] {
+                assert_eq!(filter.press(key, &mut suppressed), None, "{:?}", key.modified);
+                assert_eq!(filter.press_synthetic(key, true, &mut suppressed), None);
+            }
+            assert!(suppressed.is_empty());
+        }
     }
 }
