@@ -28,6 +28,7 @@ mod lock;
 mod portal;
 mod power;
 mod render;
+mod screenshot;
 mod selection;
 mod shell;
 mod state;
@@ -312,6 +313,7 @@ fn main() -> ExitCode {
                         cfg.capture.indicator
                     );
                     eprintln!("  workspaces: {}", cfg.workspaces.describe());
+                    eprintln!("  screenshot: {}", cfg.screenshot.describe());
                     let deco = &cfg.decorations;
                     eprintln!(
                         "  decorations: titlebar_height={} border_width={} resize_handle_width={} corner_radius={} font={:?} font_size={} bold={} icon_theme={:?}",

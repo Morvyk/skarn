@@ -42,6 +42,10 @@ skarn-protocols = { path = "protocols", features = ["server"] }
 skarn-ipc = { path = "ipc", features = ["cli"] }
 # The `data` of IPC errors (`{"feature": …}`), which skarn-ipc types as JSON.
 serde_json = "1"
+# Screenshot file names: strftime items in the local time zone, and the home and pictures
+# directories (user-dirs.dirs). The versions the portal already locks.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dirs = "6"
 
 # The in-process capture and xdg-foreign harnesses (src/capture/tests.rs, src/foreign/tests.rs)
 # talk to the compositor as wayland-client clients. Same minor versions as Smithay's, so one crate

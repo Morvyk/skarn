@@ -60,6 +60,9 @@ pub struct Config {
     pub capture: CaptureConfig,
     /// Workspace behaviour and rules.
     pub workspaces: crate::workspace::WorkspacesConfig,
+    /// The native screenshot tool.
+    #[serde(deserialize_with = "crate::screenshot::config::checked")]
+    pub screenshot: crate::screenshot::ScreenshotConfig,
 }
 
 /// `[capture]`: who may capture the screen directly, and whether sharing is shown.

@@ -3183,7 +3183,9 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "bitflags 2.13.1",
+ "chrono",
  "cosmic-text",
+ "dirs 6.0.0",
  "freedesktop-icons",
  "gbm",
  "inotify",
