@@ -869,6 +869,40 @@ Deviations accepted from package reports; later packages follow these over the t
   `Transform::transform_*_in` are the opposite for 90°/270°). `wait-idle` counts from the request.
   Readback rects must lie inside the output. `output-add` replies `{output, enabled}`.
 * **L29 (wave 6, QS.5).** The port README's `focus_follows_mouse` line stays commented until WM.19.
+* **L30 (wave 7, WM.12).** `Skarn::spawn_env()` = `child_env()` + a fresh granted activation token
+  (`XDG_ACTIVATION_TOKEN`, `DESKTOP_STARTUP_ID`); `Skarn::spawn`/`spawn_in` use it (binds, startup,
+  IPC spawn); the portal gets `child_env()` only; inherited tokens are removed. X11 urgency follows
+  only changes of the `WM_HINTS` flag (also read at map).
+* **L31 (wave 7, WM.6/WM.7).** One predicate `may_manage_windows` covers ext-workspace and
+  wlr-foreign-toplevel-management. Per-turn steps are `Skarn::workspace_protocol_refresh` and
+  `Skarn::ftm_refresh` (after `capture_refresh`). `ExtWorkspaceState::update<D>(state, snapshot)`
+  is an associated function; ftm's `update` takes an output closure. ftm states come from the
+  toplevel's pending state. A manager bound late gets its handles at the next update in the same
+  turn.
+* **L32 (wave 7, WM.14).** `OutputSink::set_power(on, &mut VulkanRenderer) -> Result<(),
+  RenderFailure>`; only a key going down on an idle keyboard wakes; predicate
+  `may_control_output_power`; `apply_surface_config` re-clears powered-off CRTCs after a mode
+  change. TTY T25/T25b (NVIDIA DPMS) are the user's.
+* **L33 (wave 7, IPC.5).** `subscribe` is answered at the end of the loop turn. Outputs are rebuilt
+  per turn only while someone follows the outputs topic. Keyboard and cursor changes are found by
+  cheap per-turn checks (no marks in input.rs). A changed bind is re-sent as `bind-added`.
+* **L34 (wave 7, IPC.6).** `reload_config` wraps `try_reload_config() -> Result<(), String>` (which
+  calls `on_config_reloaded`). Tag changes report `WindowChange::empty()`. Move/resize/centre put
+  the window on top. Geometry actions on a fullscreen window answer `unsupported`
+  (`fullscreen-geometry`). `fullscreen-window` on another output moves the window to that output's
+  active workspace.
+* **L35 (wave 7, IPC.11).** The typist has its own virtual-keyboard global (role `Typist`,
+  `may_use_typist_keyboard`), exempt from the flood guard; `KEYS_PER_KEYMAP` = 243; the queue lives
+  on the main thread; text over 4096 bytes is `too-large`.
+* **L36 (wave 7, SHOT.4).** Interactive/edit targets answer `unsupported` until SHOT.7; the
+  clipboard delivery answers `unsupported` alone and is skipped beside save/fd until SHOT.10;
+  notify is a debug line until SHOT.8. `screenshot_render_stills(.., hide_pid)`. `frame` on a
+  hidden/minimized window falls back to the client area. `Deliveries::memory` for images up to
+  64×64.
+* **L37 (wave 7, TEST.6).** Scenarios are `skarn_e2e::scenario! { fn … }` blocks; run with
+  `SKARN_E2E=1 cargo test -p skarn-e2e` (TEST.7 adds `make e2e`). The session HOME is private; long
+  `$TMPDIR`s fall back to /tmp. A finished session kills Skarn's process tree. HL-8 checks that the
+  parent's activation token never reaches the session (Skarn's own tokens are expected, L30).
 
 ## 1. Global rules
 
