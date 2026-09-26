@@ -6,7 +6,7 @@
 //! and looks its output configuration up by name, then `"*"`, then the defaults:
 //!
 //! * `enabled = false` tears the output down (the connector stays known, see
-//!   [`crate::backend::device::Device::disabled_outputs`]); `enabled = true` brings a disabled
+//!   [`crate::backend::device::KmsDevice::disabled_outputs`]); `enabled = true` brings a disabled
 //!   output back through [`Skarn::connector_connected`], which applies everything else itself.
 //! * `mode` picks the connector mode with the requested size and the nearest refresh rate
 //!   (the preferred mode when unset; the current mode stays when nothing matches).
@@ -307,10 +307,10 @@ impl Skarn {
 
     /// The connected connectors of `node` in connector order, with their CRTCs.
     fn connectors_in_order(&self, node: DrmNode) -> Vec<(connector::Info, crtc::Handle)> {
-        let Some(device) = self.backend.devices.get(&node) else {
+        let Some(kms) = self.backend.devices.get(&node).and_then(|device| device.kms.as_ref()) else {
             return Vec::new();
         };
-        let mut connectors: Vec<(connector::Info, crtc::Handle)> = device
+        let mut connectors: Vec<(connector::Info, crtc::Handle)> = kms
             .scanner
             .crtcs()
             .filter(|(info, _)| info.state() == connector::State::Connected)
@@ -329,13 +329,16 @@ impl Skarn {
                 return;
             };
             let has_surface = device.surfaces.contains_key(&crtc);
-            let was_disabled = device.disabled_outputs.contains(&connector.handle());
+            let Some(kms) = device.kms.as_mut() else {
+                return;
+            };
+            let was_disabled = kms.disabled_outputs.contains(&connector.handle());
 
             if !config.enabled {
                 if has_surface {
                     self.disable_output(node, &connector, crtc);
                 } else {
-                    device.disabled_outputs.insert(connector.handle());
+                    kms.disabled_outputs.insert(connector.handle());
                 }
                 continue;
             }
@@ -367,8 +370,8 @@ impl Skarn {
         let mut mode_changed = false;
         if let Some(wanted) = select_mode(connector.modes(), config.mode.as_deref(), &name) {
             let wanted_wl = WlMode::from(wanted);
-            if output.current_mode() != Some(wanted_wl) {
-                let result = surface.drm_output.use_mode(
+            if let Some(drm_output) = surface.sink.drm_mut().filter(|_| output.current_mode() != Some(wanted_wl)) {
+                let result = drm_output.use_mode(
                     wanted,
                     &mut device.renderer,
                     &DrmOutputRenderElements::<VulkanRenderer, SkarnRenderElement>::default(),

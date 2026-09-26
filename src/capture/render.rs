@@ -100,7 +100,6 @@ use smithay::{
         allocator::{dmabuf::Dmabuf, Fourcc},
         drm::DrmNode,
         renderer::{sync::SyncPoint, Bind, Color32F, ExportMem, Offscreen, Texture},
-        session::Session as _,
     },
     desktop::{utils::surface_primary_scanout_output, Window},
     input::pointer::CursorImageStatus,
@@ -558,7 +557,7 @@ impl Skarn {
         }
         // Nothing is drawn while the session is paused (another VT has the GPU); what changed
         // meanwhile is still recorded when it becomes active again.
-        if !self.backend.session.is_active() {
+        if !self.backend.is_active() {
             return;
         }
         schedule.due.retain(|due| sessions.iter().any(|(session, ..)| session == due));
@@ -753,7 +752,7 @@ impl Skarn {
         }
         // Nothing is drawn while the session is paused (another VT has the GPU); the outputs
         // repaint, and so bring their mirrors up to date, when it becomes active again.
-        if !self.backend.session.is_active() {
+        if !self.backend.is_active() {
             return;
         }
         let outputs: Vec<Output> = self.space.outputs().cloned().collect();
@@ -918,7 +917,7 @@ impl Skarn {
         }
         // Nothing is drawn while the session is paused (another VT has the GPU); the frames wait,
         // and the next pass after it becomes active draws them.
-        if !self.backend.session.is_active() {
+        if !self.backend.is_active() {
             return;
         }
         let mut frames: Vec<(PendingFrame, PointerImage)> = Vec::new();

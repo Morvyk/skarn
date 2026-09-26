@@ -1,5 +1,5 @@
-//! Per-CRTC state: the [`Output`], its [`DrmOutput`] (the DRM compositor), dma-buf feedback
-//! and the frame scheduling loop.
+//! Per-CRTC state: the [`Output`], its [`OutputSink`] (on KMS a [`DrmOutput`], the DRM
+//! compositor), dma-buf feedback and the frame scheduling loop.
 //!
 //! Frame loop for one output:
 //!
@@ -46,7 +46,7 @@ use smithay::{
             Fourcc,
         },
         drm::{
-            compositor::{FrameError, FrameFlags, PrimaryPlaneElement, RenderFrameError},
+            compositor::{FrameError, FrameFlags, RenderFrameError},
             exporter::gbm::{Error as GbmExportError, GbmFramebufferExporter},
             output::{DrmOutput, DrmOutputManager},
             DrmAccessError, DrmDeviceFd, DrmError, DrmEventMetadata, DrmEventTime, DrmNode,
@@ -93,6 +93,7 @@ use super::{
     hdr::{ColorChangeReason, OutputColor},
     overlay::{overlay_elements, OverlayContext},
     render_elements::{output_elements, pointer_elements, surface_tree_elements, OutputContent, SkarnRenderElement},
+    sink::{OutputSink, SinkFrame},
 };
 use crate::{
     color::{math::convert_argb8888, protocol::ColorManagementState, ImageDescription, OutputColorState},
@@ -253,8 +254,8 @@ pub struct SurfaceData {
     pub connector: connector::Handle,
     display_handle: DisplayHandle,
     global: Option<GlobalId>,
-    /// The DRM compositor handle for this CRTC.
-    pub drm_output: SkarnDrmOutput,
+    /// Where the frames go: on KMS the DRM compositor handle for this CRTC.
+    pub sink: OutputSink,
     /// Per-surface dma-buf feedback (render + scanout tranches).
     pub dmabuf_feedback: Option<SurfaceDmabufFeedback>,
     /// `SKARN_DISABLE_DIRECT_SCANOUT`: never put client buffers on planes.
@@ -288,7 +289,7 @@ impl SurfaceData {
         connector: connector::Handle,
         display_handle: DisplayHandle,
         global: GlobalId,
-        drm_output: SkarnDrmOutput,
+        sink: OutputSink,
         dmabuf_feedback: Option<SurfaceDmabufFeedback>,
         disable_direct_scanout: bool,
         extra_frame_flags: FrameFlags,
@@ -300,7 +301,7 @@ impl SurfaceData {
             connector,
             display_handle,
             global: Some(global),
-            drm_output,
+            sink,
             dmabuf_feedback,
             disable_direct_scanout,
             extra_frame_flags,
@@ -469,7 +470,7 @@ impl Drop for SurfaceData {
 }
 
 /// Why a render or page flip did not succeed.
-pub(super) enum RenderFailure {
+pub enum RenderFailure {
     /// The session is paused; rendering resumes on activation.
     DeviceInactive,
     /// Transient (`EACCES` while another master is active, swapchain exhausted): retry later.
@@ -502,7 +503,7 @@ pub(super) fn classify_frame_error(err: &SkarnFrameError) -> RenderFailure {
     }
 }
 
-fn classify_render_error(err: &SkarnRenderFrameError) -> RenderFailure {
+pub(super) fn classify_render_error(err: &SkarnRenderFrameError) -> RenderFailure {
     match err {
         RenderFrameError::PrepareFrame(err) => classify_frame_error(err),
         RenderFrameError::RenderFrame(OutputDamageTrackerError::Rendering(err)) => {
@@ -584,7 +585,9 @@ fn render_frame(
     };
     // Before composing: the frame this produces is committed with the new refresh rate mode.
     let fullscreen = crate::shell::fullscreen_window(&output).is_some();
-    crate::backend::vrr::apply(&mut surface.vrr, &surface.drm_output, &output.name(), fullscreen);
+    if let Some(drm_output) = surface.sink.drm() {
+        crate::backend::vrr::apply(&mut surface.vrr, drm_output, &output.name(), fullscreen);
+    }
     let scale = Scale::from(output.current_scale().fractional_scale());
     let color_state = surface.color.state;
     renderer.set_output_color(color_state);
@@ -636,25 +639,8 @@ fn render_frame(
 
     let flags = frame_flags(surface.disable_direct_scanout, surface.extra_frame_flags, color_state.is_hdr());
 
-    let (rendered, states) = {
-        let result = surface
-            .drm_output
-            .render_frame(renderer, &elements, clear_color, flags)
-            .map_err(|err| classify_render_error(&err))?;
-        if result.needs_sync() {
-            static WARN_ONCE: Once = Once::new();
-            WARN_ONCE.call_once(|| {
-                warn!("the render fence cannot be exported to KMS; waiting on the CPU instead")
-            });
-            if let PrimaryPlaneElement::Swapchain(ref element) = result.primary_element {
-                if element.sync.wait().is_err() {
-                    warn!("interrupted while waiting for the render fence");
-                }
-            }
-        }
-        (!result.is_empty, result.states)
-    };
-    // `result` is gone: `elements` may be moved into the frame user data now.
+    let SinkFrame { rendered, states } = surface.sink.render_frame(renderer, &elements, clear_color, flags)?;
+    // The sink's result is gone: `elements` may be moved into the frame user data now.
 
     // A converted client cursor is drawn from a memory buffer with its own element id: mirror
     // its state under the surface's id so the surface keeps its primary scanout output (frame
@@ -687,13 +673,10 @@ fn render_frame(
     if rendered {
         let presentation_feedback =
             take_presentation_feedback(context.space, &output, context.cursor_status, &states);
-        surface
-            .drm_output
-            .queue_frame(FrameUserData {
-                presentation_feedback: Some(presentation_feedback),
-                elements,
-            })
-            .map_err(|err| classify_frame_error(&err))?;
+        surface.sink.queue_frame(FrameUserData {
+            presentation_feedback: Some(presentation_feedback),
+            elements,
+        })?;
         surface.pending_frame = true;
     }
 
@@ -991,8 +974,8 @@ impl Skarn {
                     }
                     RenderFailure::TestFailed => {
                         warn!(output = output.name(), "atomic test failed, resetting the drm device");
-                        if let Some(device) = self.backend.devices.get_mut(&node) {
-                            if let Err(err) = device.drm_output_manager.device_mut().reset_state() {
+                        if let Some(kms) = self.backend.devices.get_mut(&node).and_then(|device| device.kms.as_mut()) {
+                            if let Err(err) = kms.drm_output_manager.device_mut().reset_state() {
                                 error!("failed to reset the drm device: {err}");
                             }
                         }
@@ -1119,7 +1102,7 @@ impl Skarn {
         // A colour state change requested while the flip was in flight (or a connector
         // property check after a reset) is applied now that no frame is pending.
         let mut color_change: Option<(OutputColorState, ColorChangeReason)> = None;
-        let schedule = match surface.drm_output.frame_submitted() {
+        let schedule = match surface.sink.frame_submitted() {
             Ok(user_data) => {
                 // Dropping `user_data` releases the previous frame's elements and buffers.
                 if let Some(FrameUserData {
@@ -1136,7 +1119,7 @@ impl Skarn {
                 };
                 true
             }
-            Err(err) => match classify_frame_error(&err) {
+            Err((failure, err)) => match failure {
                 RenderFailure::DeviceInactive => {
                     debug!(output = output.name(), "page flip finished on an inactive device");
                     false

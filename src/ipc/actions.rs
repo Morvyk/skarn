@@ -15,7 +15,6 @@ use std::fmt;
 
 use serde_json::json;
 use skarn_ipc::{Action, ActionReply, ClassSet, ErrorBody, ErrorCode, OutputRef};
-use smithay::backend::session::Session;
 use tracing::{error, info, trace};
 
 use super::JobId;
@@ -293,7 +292,7 @@ impl Skarn {
     /// Switches to virtual terminal `vt` (the `vt` action and the `Ctrl+Alt+F1..F12` keys).
     pub fn switch_vt(&mut self, vt: i32) {
         info!(vt, "switching virtual terminal");
-        if let Err(err) = self.backend.session.change_vt(vt) {
+        if let Err(err) = self.backend.change_vt(vt) {
             error!(vt, "failed to switch virtual terminal: {err}");
         }
     }
