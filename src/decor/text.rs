@@ -17,6 +17,9 @@
 //! Titles are one line: control characters are replaced with spaces before shaping. Text wider
 //! than the available width is shortened with U+2026 "…" by a binary search over the character
 //! prefixes, so only about `log2(len)` layouts happen instead of one per character.
+//!
+//! The screenshot tool's text boxes are the one multi-line use ([`TextRenderer::render_block`]):
+//! '\n' breaks lines, nothing wraps, and the caret stops come from the laid-out glyphs.
 
 use std::time::Instant;
 
@@ -164,6 +167,73 @@ impl TextRenderer {
         self.rasterise(&mut image, color).then_some(image)
     }
 
+    /// Rasterises `text` with its '\n' line breaks and no wrapping, for the screenshot tool's text
+    /// boxes (03 §8.4). Control characters other than '\n' become spaces of the same byte length
+    /// (U+00A0 for the two-byte C1 controls), so every byte offset of [`TextBlock::lines`] is one of
+    /// `text` itself. `None` for text of only whitespace, or without fonts.
+    ///
+    /// The image is as wide as the widest line and one [`line_height`](Self::line_height) per
+    /// line, a trailing empty line included, so a caret after a final '\n' has a line to stand on.
+    pub fn render_block(&mut self, text: &str, spec: &FontSpec, color: Rgba) -> Option<TextBlock> {
+        if self.face_count == 0 || text.trim().is_empty() {
+            return None;
+        }
+        let text = block_text(text);
+        let line_height = self.line_height(spec);
+        let attrs = spec.attrs();
+        self.buffer
+            .set_metrics_and_size(&mut self.font_system, spec.metrics(line_height), None, None);
+        self.layout(&text, &attrs);
+
+        // The line ranges come from the text, not from the layout: whether cosmic-text lays out a
+        // final empty line after a trailing '\n' does not change the block's height.
+        let mut lines: Vec<BlockLine> = Vec::new();
+        let mut start = 0;
+        for line in text.split('\n') {
+            lines.push((start..start + line.len(), Vec::new()));
+            start += line.len() + 1;
+        }
+        let mut width = 0f32;
+        for run in self.buffer.layout_runs() {
+            width = width.max(run.line_w);
+            let Some((range, stops)) = lines.get_mut(run.line_i) else {
+                continue;
+            };
+            for glyph in run.glyphs {
+                // A glyph covers the chars of its cluster (a ligature covers several): their
+                // boundaries share its advance evenly.
+                let (from, to) = if glyph.level.is_rtl() {
+                    (glyph.x + glyph.w, glyph.x)
+                } else {
+                    (glyph.x, glyph.x + glyph.w)
+                };
+                let cluster = &text[range.start + glyph.start..range.start + glyph.end];
+                let count = cluster.chars().count().max(1) as f32;
+                for (i, (offset, _)) in cluster.char_indices().enumerate() {
+                    stops.push((
+                        range.start + glyph.start + offset,
+                        from + (to - from) * i as f32 / count,
+                    ));
+                }
+                stops.push((range.start + glyph.end, to));
+            }
+        }
+        for (range, stops) in &mut lines {
+            stops.push((range.start, 0.0));
+            // Where two glyphs meet, both name the boundary; the first one found is kept.
+            stops.sort_by_key(|&(offset, _)| offset);
+            stops.dedup_by_key(|&mut (offset, _)| offset);
+        }
+
+        let height = line_height.checked_mul(lines.len() as u32)?;
+        let mut image = Image::new((width.ceil() as u32).max(1), height);
+        self.rasterise(&mut image, color).then_some(TextBlock {
+            image,
+            line_height,
+            lines,
+        })
+    }
+
     /// Lays `text` out in the shared buffer and returns its advance width in pixels.
     fn layout(&mut self, text: &str, attrs: &Attrs<'_>) -> f32 {
         self.buffer
@@ -217,6 +287,58 @@ impl TextRenderer {
 impl Default for TextRenderer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A text box's text for [`TextRenderer::render_block`]: control characters other than '\n' are
+/// replaced by characters of the same byte length (a space, or U+00A0 for the C1 controls, which
+/// take two bytes), so byte offsets into the result are offsets into `text`.
+fn block_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(|c| c.is_control() && c != '\n') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(
+        text.chars()
+            .map(|c| match c {
+                '\n' => c,
+                c if c.is_control() && c.len_utf8() == 1 => ' ',
+                c if c.is_control() => '\u{a0}',
+                c => c,
+            })
+            .collect(),
+    )
+}
+
+/// One line of a [`TextBlock`]: its byte range in the text, and its caret stops (byte offset, x).
+pub type BlockLine = (std::ops::Range<usize>, Vec<(usize, f32)>);
+
+/// A multi-line text rasterised by [`TextRenderer::render_block`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextBlock {
+    /// Premultiplied ARGB8888 (B, G, R, A in memory), as [`TextRenderer::render`]'s.
+    pub image: Image,
+    pub line_height: u32,
+    /// For each line: its byte range in the text, and the x in pixels of every char boundary in
+    /// it (byte offsets into the text, sorted, the line's start and end included).
+    pub lines: Vec<BlockLine>,
+}
+
+impl TextBlock {
+    /// The image as a tiny-skia pixmap: premultiplied RGBA, so B and R swap places.
+    pub fn to_rgba_pixmap(&self) -> resvg::tiny_skia::Pixmap {
+        let mut data = self.image.pixels.clone();
+        for pixel in data.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        let size = resvg::tiny_skia::IntSize::from_wh(self.image.width, self.image.height)
+            .expect("a text block is never empty");
+        resvg::tiny_skia::Pixmap::from_vec(data, size).expect("the data is width × height pixels")
+    }
+}
+
+impl crate::screenshot::annotate::TextRaster for TextRenderer {
+    fn block(&mut self, text: &str, font: &FontSpec, color: Rgba) -> Option<TextBlock> {
+        self.render_block(text, font, color)
     }
 }
 
@@ -402,6 +524,78 @@ mod tests {
         };
         // Falls back to some font instead of failing.
         assert!(r.render("Title", &named, 1000, Rgba::rgb(0, 0, 0)).is_some());
+    }
+
+    #[test]
+    fn block_lines_and_caret_stops() {
+        let mut r = renderer().lock().unwrap();
+        let spec = spec(16.0);
+        let text = "ab\n\nåäö test\n";
+        let Some(block) = r.render_block(text, &spec, Rgba::rgb(255, 255, 255)) else {
+            // No fonts on this machine: as the other text tests, nothing to check.
+            return;
+        };
+        assert_eq!(block.line_height, 20);
+        // Four lines, the empty one and the one after the final '\n' included.
+        let ranges: Vec<_> = block.lines.iter().map(|(range, _)| range.clone()).collect();
+        assert_eq!(ranges, [0..2, 3..3, 4..15, 16..16]);
+        assert_eq!(block.image.height, 4 * 20);
+        for (range, stops) in &block.lines {
+            // Every char boundary of the line, from its start to its end, in order, x rising.
+            let expected: Vec<usize> = text[range.clone()]
+                .char_indices()
+                .map(|(i, _)| range.start + i)
+                .chain(std::iter::once(range.end))
+                .collect();
+            let offsets: Vec<usize> = stops.iter().map(|&(offset, _)| offset).collect();
+            assert_eq!(offsets, expected, "line {range:?}");
+            assert_eq!(stops[0].1, 0.0);
+            assert!(stops.windows(2).all(|pair| pair[1].1 > pair[0].1), "{stops:?}");
+        }
+        // The widest line sets the width.
+        let widest = block
+            .lines
+            .iter()
+            .filter_map(|(_, stops)| stops.last())
+            .map(|s| s.1)
+            .fold(0.0, f32::max);
+        assert_eq!(block.image.width, widest.ceil() as u32);
+        // Ink on the first and third lines, none on the empty ones.
+        let ink = |line: u32| {
+            (line * 20..(line + 1) * 20).any(|y| {
+                block.image.pixels[block.image.offset(0, y)..block.image.offset(0, y + 1)]
+                    .iter()
+                    .any(|&b| b != 0)
+            })
+        };
+        assert!(ink(0) && !ink(1) && ink(2) && !ink(3));
+        // Premultiplied BGRA to premultiplied RGBA.
+        let red = r.render_block("x", &spec, Rgba::rgb(255, 0, 0)).unwrap();
+        let pixmap = red.to_rgba_pixmap();
+        assert_eq!((pixmap.width(), pixmap.height()), (red.image.width, red.image.height));
+        let opaque = pixmap
+            .data()
+            .chunks_exact(4)
+            .find(|p| p[3] == 255)
+            .expect("a solid pixel");
+        assert_eq!(opaque, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn block_control_characters_keep_offsets() {
+        let mut r = renderer().lock().unwrap();
+        let spec = spec(14.0);
+        assert!(r.render_block("", &spec, Rgba::rgb(0, 0, 0)).is_none());
+        assert!(r.render_block(" \n\t ", &spec, Rgba::rgb(0, 0, 0)).is_none());
+        assert_eq!(block_text("a\tb\u{85}c\nd"), "a b\u{a0}c\nd");
+        assert!(matches!(block_text("a\nb"), std::borrow::Cow::Borrowed(_)));
+        let text = "a\tb\u{85}c";
+        let Some(block) = r.render_block(text, &spec, Rgba::rgb(0, 0, 0)) else {
+            return;
+        };
+        assert_eq!(block.lines.len(), 1);
+        let offsets: Vec<usize> = block.lines[0].1.iter().map(|&(offset, _)| offset).collect();
+        assert_eq!(offsets, [0, 1, 2, 3, 5, 6]);
     }
 
     /// `cargo test decor::text::tests::timings -- --ignored --nocapture`

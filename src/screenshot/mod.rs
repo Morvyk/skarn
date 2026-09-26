@@ -6,9 +6,21 @@
 //! which [`crate::state::Skarn`] keeps as `screenshot` and which takes each (re)loaded config.
 //! Until the capture engine lands, the `screenshot` action answers `unsupported` from `run_action`
 //! (`src/ipc/actions.rs`).
+//!
+//! The CPU half of the pipeline is here too: the annotations ([`annotate`]), and the worker
+//! thread ([`worker`]) that draws them, encodes ([`png`]), saves ([`save`]) and runs OCR ([`ocr`]).
 
+// The editor (SHOT.7) and the capture engine (SHOT.4) are what use these outside the tests.
+#[allow(dead_code)]
+pub mod annotate;
 pub mod config;
+#[allow(dead_code)]
+pub mod ocr;
+pub mod png;
 pub mod request;
+pub mod save;
+#[allow(dead_code)]
+pub mod worker;
 
 pub use config::ScreenshotConfig;
 #[allow(unused_imports)] // Named by the capture engine and the editor (SHOT.4, SHOT.7).
