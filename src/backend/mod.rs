@@ -477,6 +477,7 @@ fn init_udev(
                             continue;
                         }
                     }
+                    state.reclear_powered_off(node);
                     // Forget the in-flight frame first, so the colour requests parked while
                     // the device was inactive are applied at once (before the first frame),
                     // then restore Colorspace / HDR_OUTPUT_METADATA another master may have

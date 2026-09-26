@@ -597,6 +597,26 @@ fn add_render_device(state: &mut Skarn, render_node: DrmNode, renderer: VulkanRe
     );
 }
 
+/// Makes the backend of a compositor a test built without devices (the seat harness's, which
+/// only names a render node) headless on a render node that renders, as [`run`] does: headless
+/// outputs can then be added to it, rendered and read back. An error when the machine has no
+/// render node Skarn can render on.
+#[cfg(test)]
+pub(crate) fn headless_for_tests(state: &mut Skarn) -> Result<(), String> {
+    let (render_node, renderer) = select_render_node(None)?;
+    state.backend.primary_gpu = render_node;
+    state.backend.primary_node = render_node;
+    state.backend.headless = Some(HeadlessState {
+        render_node,
+        next_index: 0,
+        test_socket: None,
+        testctl: None,
+        fatal: None,
+    });
+    add_render_device(state, render_node, renderer);
+    Ok(())
+}
+
 /// The HDR capabilities a headless output claims: none, or for `,hdr` PQ and BT.2020 with
 /// [`HDR_LUMINANCE`].
 fn hdr_capabilities(hdr: bool) -> HdrCapabilities {

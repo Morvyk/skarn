@@ -120,6 +120,12 @@ pub fn may_manage_windows(class: ClientClass) -> bool {
     class == ClientClass::Regular
 }
 
+/// Whether a client of `class` may see wlr-output-power-management, which turns the screens
+/// off: idle daemons and `wlopm` are unsandboxed tools of the user's session.
+pub fn may_control_output_power(class: ClientClass) -> bool {
+    class == ClientClass::Regular
+}
+
 /// The current [`CapturePolicy`], shared between [`crate::capture::CaptureState`] and the
 /// capture globals' filters. Atomic because global data must be `Send + Sync`; everything runs
 /// on the main thread, so relaxed ordering is enough.

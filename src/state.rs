@@ -389,6 +389,8 @@ pub struct Skarn {
     /// wlr-foreign-toplevel-management: the taskbars' handles (see
     /// [`crate::toplevel_management`]).
     pub ftm: crate::toplevel_management::ForeignToplevelManagementState,
+    /// wlr-output-power-management (see [`crate::power`]).
+    pub output_power: crate::power::OutputPowerState,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -533,6 +535,7 @@ impl Skarn {
         let screenshot = crate::screenshot::ScreenshotState::new(&config.screenshot);
         let activation = crate::activation::ActivationState::new(&dh);
         let ftm = crate::toplevel_management::new_state(&dh);
+        let output_power = crate::power::OutputPowerState::new(&dh);
 
         Ok(Skarn {
             display_handle: dh,
@@ -600,6 +603,7 @@ impl Skarn {
             synthetic: Default::default(),
             activation,
             ftm,
+            output_power,
         })
     }
 

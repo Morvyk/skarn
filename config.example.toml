@@ -590,3 +590,18 @@ dim = 0.45
 # Window snap selects a window with Skarn's titlebar and border ("frame") or its
 # content only ("client").
 window_snap = "frame"
+
+
+# ---------------------------------------------------------------------------
+# [idle]: what turns outputs that are off back on. Outputs go off with the
+# set-output-power action ({ set-output-power = "off" }, "on", "toggle"; skarn msg
+# set-output-power off) or an idle daemon's wlr-output-power request (wlopm,
+# swayidle). Input from scripts (skarn msg key, type) never wakes them.
+# ---------------------------------------------------------------------------
+[idle]
+
+# A key press turns every output that is off back on.
+wake_on_key = true
+
+# Moving the pointer, a button or scrolling does too.
+wake_on_pointer = true
