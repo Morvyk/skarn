@@ -23,25 +23,36 @@
 //! most [`worker::QUEUE`] jobs waiting for the worker. Beyond any of these the answer is `busy`
 //! or `rate-limited`. Every job ends within [`TIMEOUT`].
 //!
+//! # The editor
+//!
+//! An interactive request (`"interactive"`, or `edit` with a preselection) opens the editor
+//! ([`crate::ui::screenshot`]), a dialog of the modal manager. When it shows, every output is
+//! frozen: its still and its display copy are rendered in that loop turn
+//! ([`Skarn::screenshot_ui_prepare`]), and `hdr = "auto"` holds its decisions until the editor
+//! closes. The user's answer ([`Skarn::screenshot_ui_answered`]) is exported from the stills
+//! frozen then (or rendered at that moment without freeze) as a region is, with the annotations
+//! drawn by the worker; its timeout starts there. What each way of finishing delivers is
+//! [`finish_deliveries`] (contract A19).
+//!
 //! # Not yet
 //!
-//! The editor (`"interactive"` and `edit`) is S1.SHOT.7's and answers `unsupported` until then;
-//! the clipboard (S1.SHOT.10) is not delivered yet: a request whose only delivery is the
+//! The clipboard (S1.SHOT.10) is not delivered yet: a request whose only delivery is the
 //! clipboard answers `unsupported`, and one that also saves or writes an fd is taken without it
-//! (logged).
+//! (logged); the editor's Copy button waits for it, and its Ctrl+C only saves (`copy_saves`).
 //!
 //! # Notifications
 //!
 //! With `notify` on, a delivered or failed screenshot is announced through the portal
 //! ([`notify`]); a cancelled one is not.
 
-// The editor (SHOT.7) is what uses the annotations, OCR and the display copies outside the tests.
+// A few of the annotation model's helpers are the tests' alone.
 #[allow(dead_code)]
 pub mod annotate;
 pub mod compose;
 pub mod config;
 pub mod freeze;
 pub mod notify;
+// `run` and its plan are the worker's; the rest is the tests'.
 #[allow(dead_code)]
 pub mod ocr;
 pub mod png;
@@ -95,7 +106,12 @@ use crate::{
     color::OutputColorState,
     ipc::actions::{ActionOrigin, ActionStart, IpcError},
     state::Skarn,
+    ui::{
+        screenshot::{OutputInfo, Prepared, ScreenshotUi, UiConfig},
+        Cancel, Modal, ModalOwner, ScreenshotOutcome,
+    },
 };
+use annotate::Annotation;
 use compose::{GridOutput, Readback};
 use freeze::{output_color, render_failed, render_scene_into, Still};
 use png::RgbaImage;
@@ -154,10 +170,31 @@ impl TokenBucket {
 /// Where an accepted screenshot is.
 #[derive(Debug)]
 enum Stage {
+    /// The editor is up, or waiting to be shown.
+    Editor(Editor),
+    /// Accepted (or confirmed in the editor), its image being rendered in this loop turn.
+    Rendering,
     /// Its image is coming back from the GPU.
     Readback(Readback),
     /// The worker has it.
     Worker,
+}
+
+/// An interactive screenshot until the user answers the editor.
+#[derive(Debug)]
+struct Editor {
+    /// Draw the pointer into the stills.
+    cursor: bool,
+    /// Freeze the screen when the editor shows (`[screenshot] freeze`, SH-13).
+    freeze: bool,
+    /// The IPC's `hide_caller` (contract A36).
+    hide_pid: Option<i32>,
+    /// The stills frozen with the display copies, every output's (freeze only).
+    stills: Vec<Still>,
+    /// When they were frozen.
+    taken: SystemTime,
+    /// Why the editor could not show, reported instead of the cancel that follows.
+    failure: Option<ScreenshotError>,
 }
 
 /// An accepted screenshot, until it is delivered or fails.
@@ -166,6 +203,10 @@ struct Job {
     target: TakenTarget,
     deliveries: Deliveries,
     stage: Stage,
+    /// How the user finished (`Done` for everything but the editor).
+    action: FinishAction,
+    /// What the worker draws on the image (the editor's, and none for OCR).
+    annotations: Vec<Annotation>,
     /// Set on cancel; the worker checks it between its steps.
     cancel: Arc<AtomicBool>,
     reply: Option<ScreenshotReply>,
@@ -215,6 +256,8 @@ pub struct ScreenshotState {
     /// Where notification thumbnails go ([`notify::thumbnail_dir`]); `None` without a runtime
     /// directory, and in unit tests, which must not touch the user's.
     thumbnails: Option<PathBuf>,
+    /// The outputs whose colour the editor holds while it shows them frozen (SH-9).
+    holds: Vec<String>,
 }
 
 impl ScreenshotState {
@@ -239,6 +282,7 @@ impl ScreenshotState {
             buckets: HashMap::new(),
             worker: None,
             thumbnails,
+            holds: Vec::new(),
         }
     }
 
@@ -351,18 +395,7 @@ pub fn check_deliveries(mut deliveries: Deliveries) -> Result<Deliveries, Screen
             ..Deliveries::default()
         });
     }
-    if let SaveTarget::Path { path, .. } = &deliveries.save {
-        let bytes = path.as_os_str().as_encoded_bytes();
-        if !path.is_absolute() || bytes.len() > MAX_PATH || bytes.contains(&0) {
-            return Err(ScreenshotError::new(
-                ErrorCode::InvalidParams,
-                format!(
-                    "the screenshot's path must be absolute, at most {MAX_PATH} bytes and without NUL: {}",
-                    path.display()
-                ),
-            ));
-        }
-    }
+    check_path(&deliveries)?;
     if deliveries.clipboard {
         deliveries.clipboard = false;
         if deliveries.is_empty() {
@@ -380,6 +413,98 @@ pub fn check_deliveries(mut deliveries: Deliveries) -> Result<Deliveries, Screen
         ));
     }
     Ok(deliveries)
+}
+
+/// Checks the path an IPC peer named (03 §3.5): absolute, at most [`MAX_PATH`] bytes, no NUL.
+fn check_path(deliveries: &Deliveries) -> Result<(), ScreenshotError> {
+    if let SaveTarget::Path { path, .. } = &deliveries.save {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if !path.is_absolute() || bytes.len() > MAX_PATH || bytes.contains(&0) {
+            return Err(ScreenshotError::new(
+                ErrorCode::InvalidParams,
+                format!(
+                    "the screenshot's path must be absolute, at most {MAX_PATH} bytes and without NUL: {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What finishing the editor with `action` delivers, from `done`, the request's deliveries for
+/// Done (03 §3.4, contract A19):
+///
+/// * Done: `done` itself (by default save and copy);
+/// * Copy: the clipboard, and Done's save when `copy_saves`;
+/// * Save: the template, or `done`'s path when it names one;
+/// * OCR: the text (the clipboard's, S1.SHOT.10), and the image saved as Save would when
+///   `ocr_save` (without annotations, which the editor leaves out);
+///
+/// each notifying as `done` says, and Done, Copy and Save writing `done`'s fd. The clipboard is
+/// not delivered yet (S1.SHOT.10): a finish that would deliver only it is `unsupported`; one
+/// that would deliver nothing at all is `invalid-params`. OCR always delivers its text.
+pub fn finish_deliveries(
+    action: FinishAction,
+    done: Deliveries,
+    config: &ScreenshotConfig,
+) -> Result<Deliveries, ScreenshotError> {
+    let Deliveries {
+        save,
+        clipboard,
+        notify,
+        fd,
+        memory: _,
+    } = done;
+    let saved = |save: SaveTarget| match save {
+        SaveTarget::Path { .. } => save,
+        SaveTarget::No | SaveTarget::Template => SaveTarget::Template,
+    };
+    let (save, clipboard, fd) = match action {
+        FinishAction::Done => (save, clipboard, fd),
+        FinishAction::Copy => (if config.copy_saves { save } else { SaveTarget::No }, true, fd),
+        FinishAction::Save => (saved(save), false, fd),
+        FinishAction::Ocr => (if config.ocr_save { saved(save) } else { SaveTarget::No }, false, None),
+    };
+    let mut deliveries = Deliveries {
+        save,
+        clipboard,
+        notify,
+        fd,
+        memory: false,
+    };
+    if deliveries.clipboard {
+        deliveries.clipboard = false;
+        if deliveries.is_empty() {
+            return Err(ScreenshotError::new(
+                ErrorCode::Unsupported,
+                "screenshots cannot be copied to the clipboard by this build of Skarn yet",
+            ));
+        }
+        debug!("the screenshot is not copied: the clipboard is not delivered yet");
+    }
+    if deliveries.is_empty() && action != FinishAction::Ocr {
+        return Err(ScreenshotError::new(
+            ErrorCode::InvalidParams,
+            "the screenshot has nothing to deliver (no save, clipboard or fd)",
+        ));
+    }
+    Ok(deliveries)
+}
+
+/// The error of an editor closed without a screenshot for `reason`: the user's cancel, or the
+/// outputs changing (the modal manager's `unavailable`: its output went away, or it could not
+/// be shown on any).
+pub fn cancel_error(reason: Cancel) -> ScreenshotError {
+    match reason {
+        Cancel::Dismissed | Cancel::ParentClosed => {
+            ScreenshotError::new(ErrorCode::Cancelled, "the screenshot was cancelled")
+        }
+        Cancel::Unavailable => ScreenshotError::new(
+            ErrorCode::OutputsChanged,
+            "the outputs changed, or the screenshot editor could not be shown",
+        ),
+    }
 }
 
 /// The request a `screenshot` action makes (03 §14.2): the action's target (with `edit`, the
@@ -476,7 +601,7 @@ impl Skarn {
         let ScreenshotRequest {
             target,
             cursor,
-            freeze: _,
+            freeze,
             deliveries,
             requester,
             frame,
@@ -502,16 +627,40 @@ impl Skarn {
         if self.space.outputs().next().is_none() {
             return Err(error(ErrorCode::NoOutputs, "there is no output"));
         }
-        let deliveries = check_deliveries(resolve_deliveries(deliveries, &self.screenshot.config))?;
-        if interactive {
-            // The editor is S1.SHOT.7's.
-            return Err(ScreenshotError::new(
-                ErrorCode::Unsupported,
-                "the screenshot editor is not in this build of Skarn yet",
-            ));
-        }
-        self.screenshot.admit(&requester, interactive, Instant::now())?;
         let cursor = cursor.unwrap_or(self.screenshot.config.cursor);
+        if let ScreenshotTarget::Interactive(start) = target {
+            // The deliveries are Done's; what the other ways of finishing deliver is decided
+            // when the user chooses one (`finish_deliveries`).
+            let deliveries = resolve_deliveries(deliveries, &self.screenshot.config);
+            check_path(&deliveries)?;
+            self.screenshot.admit(&requester, true, Instant::now())?;
+            let editor = Editor {
+                cursor,
+                freeze: freeze.unwrap_or(self.screenshot.config.freeze),
+                hide_pid,
+                stills: Vec::new(),
+                taken: SystemTime::now(),
+                failure: None,
+            };
+            let (program, ipc) = match &requester {
+                Requester::Bind => (None, false),
+                Requester::Ipc(peer) => (Some(peer.program.clone().unwrap_or_default()), true),
+            };
+            match &requester {
+                Requester::Bind => debug!(?start, "screenshot editor"),
+                Requester::Ipc(_) => info!(?start, "screenshot editor for {requester}"),
+            }
+            let id = self.screenshot_new_job(requester, deliveries, reply, Stage::Editor(editor));
+            self.screenshot.interactive = Some(id);
+            let config = UiConfig::new(&self.screenshot.config, &self.decorations.config().font);
+            let dialog = ScreenshotUi::new(id, start, program, ipc, config);
+            // Shown now, or after the dialogs before it; its answer comes back through
+            // `screenshot_ui_answered`.
+            self.ui_open(Modal::new(dialog), ModalOwner::Screenshot(id), None);
+            return Ok(id);
+        }
+        let deliveries = check_deliveries(resolve_deliveries(deliveries, &self.screenshot.config))?;
+        self.screenshot.admit(&requester, interactive, Instant::now())?;
 
         let source = match &target {
             ScreenshotTarget::Window(_) | ScreenshotTarget::FocusedWindow => {
@@ -529,17 +678,65 @@ impl Skarn {
                 ),
             ));
         }
+        let logged = format!("{deliveries:?}");
+        let id = self.screenshot_new_job(requester, deliveries, reply, Stage::Rendering);
+        if let Some(job) = self.screenshot.jobs.get(&id) {
+            match &job.requester {
+                Requester::Bind => debug!(id = id.0, target = ?source.target, "screenshot"),
+                requester => {
+                    info!(id = id.0, target = ?source.target, deliveries = logged, "screenshot for {requester}")
+                }
+            }
+        }
+        if let Err(err) = self.screenshot_readback(id, source) {
+            // Refused at accept after all: the reply is dropped without being called.
+            self.screenshot_take_job(id);
+            return Err(err);
+        }
+        Ok(id)
+    }
+
+    /// Accepts a screenshot by `requester` delivering `deliveries` (and answering `reply`), in
+    /// `stage`: its id.
+    fn screenshot_new_job(
+        &mut self,
+        requester: Requester,
+        deliveries: Deliveries,
+        reply: Option<ScreenshotReply>,
+        stage: Stage,
+    ) -> ScreenshotId {
+        let id = self.screenshot.next_id();
+        self.screenshot.jobs.insert(
+            id,
+            Job {
+                requester,
+                target: TakenTarget::AllOutputs,
+                deliveries,
+                stage,
+                action: FinishAction::Done,
+                annotations: Vec::new(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                reply,
+                region: Rectangle::default(),
+                scale: 1.0,
+                width: 0,
+                height: 0,
+                hdr_content: false,
+                taken: SystemTime::now(),
+                timer: None,
+            },
+        );
+        id
+    }
+
+    /// Starts reading screenshot `id`'s image back from `source`, timed from now ([`TIMEOUT`]).
+    fn screenshot_readback(&mut self, id: ScreenshotId, source: Source) -> Result<(), ScreenshotError> {
+        let (width, height) = (source.rect.size.w as u32, source.rect.size.h as u32);
         let Some((renderer, _)) = self.backend.primary_renderer_mut() else {
             return Err(render_failed("there is no GPU to render on"));
         };
         let (readback, fences) =
             Readback::start(renderer, source.texture, source.rect, source.opaque).map_err(render_failed)?;
-
-        let id = self.screenshot.next_id();
-        match &requester {
-            Requester::Bind => debug!(id = id.0, target = ?source.target, "screenshot"),
-            Requester::Ipc(_) => info!(id = id.0, target = ?source.target, ?deliveries, "screenshot for {requester}"),
-        }
         let timer = self
             .handle
             .insert_source(Timer::from_duration(TIMEOUT), move |_, _, state| {
@@ -548,24 +745,21 @@ impl Skarn {
             })
             .map_err(|err| warn!("cannot time the screenshot out: {err}"))
             .ok();
-        self.screenshot.jobs.insert(
-            id,
-            Job {
-                requester,
-                target: source.target,
-                deliveries,
-                stage: Stage::Readback(readback),
-                cancel: Arc::new(AtomicBool::new(false)),
-                reply,
-                region: source.region,
-                scale: source.scale,
-                width,
-                height,
-                hdr_content: source.hdr_content,
-                taken: source.taken,
-                timer,
-            },
-        );
+        let Some(job) = self.screenshot.jobs.get_mut(&id) else {
+            if let Some(timer) = timer {
+                self.handle.remove(timer);
+            }
+            return Ok(());
+        };
+        job.stage = Stage::Readback(readback);
+        job.target = source.target;
+        job.region = source.region;
+        job.scale = source.scale;
+        job.width = width;
+        job.height = height;
+        job.hdr_content = source.hdr_content;
+        job.taken = source.taken;
+        job.timer = timer;
         let mut ready = Vec::new();
         for (index, fence) in fences {
             let Some(fence) = fence else {
@@ -591,7 +785,7 @@ impl Skarn {
         for index in ready {
             self.screenshot_strip_ready(id, index);
         }
-        Ok(id)
+        Ok(())
     }
 
     /// The `screenshot` action (contract A17, 03 §14.2): for a bind (`Requester::Bind`, `reply`
@@ -623,8 +817,11 @@ impl Skarn {
     pub(crate) fn screenshot_arm(&mut self, spec: &ScreenshotAction, origin: &ActionOrigin) -> ActionStart {
         match origin {
             ActionOrigin::Bind => {
-                if let Err(err) = self.screenshot_action(spec, Requester::Bind, None) {
-                    warn!(code = %err.code, "screenshot: {}", err.message);
+                match self.screenshot_action(spec, Requester::Bind, None) {
+                    // The bind pressed again over the editor it opened: that cancels it (SH-23).
+                    Err(err) if err.code == ErrorCode::Cancelled => debug!("screenshot: {}", err.message),
+                    Err(err) => warn!(code = %err.code, "screenshot: {}", err.message),
+                    Ok(_) => {}
                 }
                 ActionStart::Done(Ok(ActionReply::default()))
             }
@@ -713,6 +910,144 @@ impl Skarn {
         }
     }
 
+    /// The editor of screenshot `id` is about to show (its [`Dialog::prepare`](crate::ui::Dialog)):
+    /// with freeze, every output's still and display copy are rendered now, and their colour is
+    /// held until the editor closes (SH-9, SH-10); without, only the windows are listed. `Err`
+    /// refuses the editor, which is then answered as cancelled for that reason (a failure is
+    /// reported as itself).
+    pub(crate) fn screenshot_ui_prepare(&mut self, id: ScreenshotId) -> Result<Prepared, Cancel> {
+        let Some(Job {
+            stage: Stage::Editor(editor),
+            ..
+        }) = self.screenshot.jobs.get(&id)
+        else {
+            return Err(Cancel::Unavailable);
+        };
+        let (cursor, freeze, hide_pid) = (editor.cursor, editor.freeze, editor.hide_pid);
+        let (outputs, _) = self.screenshot_layout().map_err(|_| Cancel::Unavailable)?;
+        let infos: Vec<OutputInfo> = outputs
+            .iter()
+            .filter_map(|output| OutputInfo::of(output, self.space.output_geometry(output)?))
+            .collect();
+        let (stills, views, windows, taken) = if freeze {
+            match self.screenshot_render_stills(&outputs, cursor, true, hide_pid) {
+                Ok(frozen) => (frozen.stills, frozen.views, frozen.windows, frozen.taken),
+                Err(err) => {
+                    if let Some(Job {
+                        stage: Stage::Editor(editor),
+                        ..
+                    }) = self.screenshot.jobs.get_mut(&id)
+                    {
+                        editor.failure = Some(err);
+                    }
+                    return Err(Cancel::Unavailable);
+                }
+            }
+        } else {
+            (Vec::new(), Vec::new(), self.frozen_windows(), SystemTime::now())
+        };
+        let held: Vec<String> = views.iter().map(|view| view.name.clone()).collect();
+        if !held.is_empty() {
+            self.set_color_hold(&held, true);
+            self.screenshot.holds = held;
+        }
+        if let Some(Job {
+            stage: Stage::Editor(editor),
+            ..
+        }) = self.screenshot.jobs.get_mut(&id)
+        {
+            editor.stills = stills;
+            editor.taken = taken;
+        }
+        Ok(Prepared {
+            outputs: infos,
+            views,
+            windows,
+            focused_output: self.focused_output().map(|output| output.name()),
+            // The editor finds it: the keyboard focus is the dialogs' now.
+            focused_window: None,
+            max_side: self.capture_max_side().min(MAX_EXPORT_SIDE),
+            // The clipboard comes with S1.SHOT.10.
+            clipboard: false,
+        })
+    }
+
+    /// The editor of screenshot `id` closed, however it ended: the colours it held are released.
+    pub(crate) fn screenshot_ui_closed(&mut self, id: ScreenshotId) {
+        let holds = std::mem::take(&mut self.screenshot.holds);
+        if !holds.is_empty() {
+            debug!(id = id.0, "the screenshot editor closed; colour holds released");
+            self.set_color_hold(&holds, false);
+        }
+    }
+
+    /// The editor of screenshot `id` answered `outcome` (`ui_answer`): the selection is exported
+    /// with its annotations, delivered as the way it was finished says ([`finish_deliveries`]),
+    /// or the screenshot is cancelled.
+    pub(crate) fn screenshot_ui_answered(&mut self, id: ScreenshotId, outcome: ScreenshotOutcome) {
+        match outcome {
+            ScreenshotOutcome::Cancel(reason) => {
+                let failure = match self.screenshot.jobs.get_mut(&id) {
+                    Some(Job {
+                        stage: Stage::Editor(editor),
+                        ..
+                    }) => editor.failure.take(),
+                    _ => None,
+                };
+                self.screenshot_fail(id, failure.unwrap_or_else(|| cancel_error(reason)));
+            }
+            ScreenshotOutcome::Finish {
+                action,
+                selection,
+                annotations,
+            } => {
+                if let Err(err) = self.screenshot_finish(id, action, selection, annotations) {
+                    self.screenshot_fail(id, err);
+                }
+            }
+        }
+    }
+
+    /// Screenshot `id` was finished with `action` on `selection`: its image is made from the
+    /// frozen stills (or stills rendered now) and read back; the editor is gone with the next
+    /// frame, and another may open meanwhile.
+    fn screenshot_finish(
+        &mut self,
+        id: ScreenshotId,
+        action: FinishAction,
+        selection: Rectangle<f64, Logical>,
+        annotations: Vec<Annotation>,
+    ) -> Result<(), ScreenshotError> {
+        let Some(job) = self.screenshot.jobs.get_mut(&id) else {
+            // Cancelled meanwhile.
+            return Ok(());
+        };
+        let Stage::Editor(editor) = std::mem::replace(&mut job.stage, Stage::Rendering) else {
+            return Ok(());
+        };
+        job.action = action;
+        job.annotations = annotations;
+        let done = std::mem::take(&mut job.deliveries);
+        job.deliveries = finish_deliveries(action, done, &self.screenshot.config)?;
+        if self.screenshot.interactive == Some(id) {
+            self.screenshot.interactive = None;
+        }
+        debug!(id = id.0, ?action, ?selection, "screenshot editor finished");
+        let (outputs, grid_outputs) = self.screenshot_layout()?;
+        let frozen = editor.freeze.then_some((editor.stills, editor.taken));
+        let target = TakenTarget::Region(selection.to_i32_round());
+        let source = self.screenshot_region_source(
+            selection,
+            target,
+            &outputs,
+            &grid_outputs,
+            frozen,
+            editor.cursor,
+            editor.hide_pid,
+        )?;
+        self.screenshot_readback(id, source)
+    }
+
     /// The worker channel's callback.
     pub(crate) fn screenshot_worker_event(&mut self, event: WorkerEvent) {
         match event {
@@ -733,19 +1068,7 @@ impl Skarn {
         cursor: bool,
         hide_pid: Option<i32>,
     ) -> Result<Source, ScreenshotError> {
-        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
-        let grid_outputs: Vec<GridOutput> = outputs
-            .iter()
-            .filter_map(|output| {
-                Some(GridOutput {
-                    area: self.space.output_geometry(output)?,
-                    scale: output.current_scale().fractional_scale(),
-                })
-            })
-            .collect();
-        if grid_outputs.len() != outputs.len() {
-            return Err(render_failed("an output is not in the layout"));
-        }
+        let (outputs, grid_outputs) = self.screenshot_layout()?;
         let single = match target {
             ScreenshotTarget::Output(name) => Some(
                 outputs
@@ -789,8 +1112,43 @@ impl Skarn {
                 (bbox.to_f64(), TakenTarget::AllOutputs)
             }
         };
+        self.screenshot_region_source(region, taken_target, &outputs, &grid_outputs, None, cursor, hide_pid)
+    }
+
+    /// The outputs in space order, with their areas and scales as the export grid sees them.
+    fn screenshot_layout(&self) -> Result<(Vec<Output>, Vec<GridOutput>), ScreenshotError> {
+        let outputs: Vec<Output> = self.space.outputs().cloned().collect();
+        let grid_outputs: Vec<GridOutput> = outputs
+            .iter()
+            .filter_map(|output| {
+                Some(GridOutput {
+                    area: self.space.output_geometry(output)?,
+                    scale: output.current_scale().fractional_scale(),
+                })
+            })
+            .collect();
+        if grid_outputs.len() != outputs.len() {
+            return Err(render_failed("an output is not in the layout"));
+        }
+        Ok((outputs, grid_outputs))
+    }
+
+    /// `region` (global logical) on its export grid: cropped from one still, or composed from
+    /// the stills of the outputs it overlaps (03 §4.3, §4.4). The stills are `frozen` (every
+    /// output's, taken then) or, without, rendered now.
+    #[allow(clippy::too_many_arguments)]
+    fn screenshot_region_source(
+        &mut self,
+        region: Rectangle<f64, Logical>,
+        taken_target: TakenTarget,
+        outputs: &[Output],
+        grid_outputs: &[GridOutput],
+        frozen: Option<(Vec<Still>, SystemTime)>,
+        cursor: bool,
+        hide_pid: Option<i32>,
+    ) -> Result<Source, ScreenshotError> {
         let max_side = self.capture_max_side().min(MAX_EXPORT_SIDE);
-        let grid = compose::export_grid(region, &grid_outputs, max_side)
+        let grid = compose::export_grid(region, grid_outputs, max_side)
             .map_err(|code| error(code, format!("the region {region:?} is empty or on no output")))?;
         // The outputs the region overlaps, in space order.
         let touched: Vec<usize> = (0..outputs.len())
@@ -802,14 +1160,19 @@ impl Skarn {
                     .is_some_and(|rect| !rect.is_empty())
             })
             .collect();
-        let chosen: Vec<Output> = touched.iter().map(|index| outputs[*index].clone()).collect();
-        let frozen = self.screenshot_render_stills(&chosen, cursor, false, hide_pid)?;
-        let stills: Vec<(usize, Still)> = frozen
-            .stills
+        let (stills, taken) = match frozen {
+            Some(frozen) => frozen,
+            None => {
+                let chosen: Vec<Output> = touched.iter().map(|index| outputs[*index].clone()).collect();
+                let frozen = self.screenshot_render_stills(&chosen, cursor, false, hide_pid)?;
+                (frozen.stills, frozen.taken)
+            }
+        };
+        let stills: Vec<(usize, Still)> = stills
             .into_iter()
             .filter_map(|still| {
                 let index = outputs.iter().position(|output| output.name() == still.name)?;
-                Some((index, still))
+                touched.contains(&index).then_some((index, still))
             })
             .collect();
         let hdr_content = stills.iter().any(|(_, still)| still.hdr_content);
@@ -835,7 +1198,7 @@ impl Skarn {
                 let parts: Vec<(usize, &crate::render::VulkanTexture)> =
                     stills.iter().map(|(index, still)| (*index, &still.texture)).collect();
                 let (texture, _sync) =
-                    compose::compose(renderer, &grid, &grid_outputs, &parts).map_err(render_failed)?;
+                    compose::compose(renderer, &grid, grid_outputs, &parts).map_err(render_failed)?;
                 (texture, Rectangle::from_size((grid.size.w, grid.size.h).into()))
             }
         };
@@ -844,10 +1207,10 @@ impl Skarn {
             rect,
             opaque: true,
             target: taken_target,
-            region: grid.region(&grid_outputs),
+            region: grid.region(grid_outputs),
             scale: grid.scale,
             hdr_content,
-            taken: frozen.taken,
+            taken,
         })
     }
 
@@ -996,6 +1359,15 @@ impl Skarn {
 
     /// Screenshot `id`'s image is in: its pixels are returned, or the worker takes it.
     fn screenshot_image_ready(&mut self, id: ScreenshotId) {
+        // What the worker needs of the compositor: OCR runs as a program Skarn started would, and
+        // text boxes take `[decorations] font` when `text_font` is empty.
+        let ocr = self
+            .screenshot
+            .jobs
+            .get(&id)
+            .is_some_and(|job| job.action == FinishAction::Ocr)
+            .then(|| (self.child_env(), self.screenshot.path_env.home.clone()));
+        let text_font = UiConfig::new(&self.screenshot.config, &self.decorations.config().font).font;
         let Some(job) = self.screenshot.jobs.get_mut(&id) else {
             return;
         };
@@ -1026,24 +1398,31 @@ impl Skarn {
             (None, Some(dir)) if job.deliveries.notify => Some(notify::thumbnail_path(dir, id)),
             _ => None,
         };
+        let ocr = ocr.map(|(env, cwd)| ocr::OcrPlan {
+            command: config.ocr_command.clone(),
+            language: config.ocr_language.as_str().to_owned(),
+            dpi: ocr::dpi(job.scale),
+            timeout: ocr::TIMEOUT,
+            env,
+            cwd,
+        });
         let work = worker::Job {
             id,
             image,
-            annotations: Vec::new(),
+            // The editor's annotations, drawn at the export's resolution: the region's corner
+            // is the image's.
+            annotations: std::mem::take(&mut job.annotations),
             map: annotate::ToPixels {
                 origin: job.region.loc,
                 scale: job.scale,
             },
-            text_font: annotate::FontSpecTemplate {
-                family: None,
-                bold: config.text_bold,
-            },
+            text_font,
             // The clipboard comes with S1.SHOT.10.
             clipboard_png: false,
             save,
             fd: job.deliveries.fd.take(),
             compression: config.png_compression,
-            ocr: None,
+            ocr,
             thumbnail,
             cancel: job.cancel.clone(),
         };
@@ -1082,7 +1461,7 @@ impl Skarn {
             requester: job.requester,
             target: job.target,
             time_ms: Duration::from(self.clock.now()).as_millis() as u64,
-            action: FinishAction::Done,
+            action: job.action,
             width: job.width,
             height: job.height,
             scale: job.scale,
@@ -1119,6 +1498,11 @@ impl Skarn {
             return;
         };
         job.cancel.store(true, Ordering::Relaxed);
+        if matches!(job.stage, Stage::Editor(_)) {
+            // Its editor, up or waiting, closes without an answer (it has had its answer, if
+            // that is why it fails); the modal manager does it with its next turn.
+            self.ui.remove_owner(ModalOwner::Screenshot(id));
+        }
         match (&job.requester, err.code) {
             (_, ErrorCode::Cancelled) => debug!(id = id.0, "screenshot cancelled"),
             (Requester::Bind, code) => warn!(id = id.0, %code, "the screenshot failed: {}", err.message),
@@ -1158,5 +1542,70 @@ impl Skarn {
             self.handle.remove(timer);
         }
         Some(job)
+    }
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use super::*;
+
+    fn done(save: SaveTarget, clipboard: bool) -> Deliveries {
+        Deliveries {
+            save,
+            clipboard,
+            notify: true,
+            fd: None,
+            memory: false,
+        }
+    }
+
+    /// What each way of finishing the editor delivers (03 §3.4, contract A19), while the
+    /// clipboard is not delivered yet (S1.SHOT.10).
+    #[test]
+    fn each_way_of_finishing_delivers_what_it_says() {
+        let config = ScreenshotConfig::default();
+        let bind = || done(SaveTarget::Template, true);
+        // Done: the request's (a bind's: save and copy).
+        let got = finish_deliveries(FinishAction::Done, bind(), &config).unwrap();
+        assert_eq!(got.save, SaveTarget::Template);
+        assert!(got.notify);
+        // Copy also saves by default; without `copy_saves` it would only copy.
+        let got = finish_deliveries(FinishAction::Copy, bind(), &config).unwrap();
+        assert_eq!(got.save, SaveTarget::Template);
+        let only_copy = ScreenshotConfig {
+            copy_saves: false,
+            ..ScreenshotConfig::default()
+        };
+        let err = finish_deliveries(FinishAction::Copy, bind(), &only_copy).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unsupported, "the clipboard alone");
+        // Save saves whatever Done would do, to a path the request named.
+        let got = finish_deliveries(FinishAction::Save, done(SaveTarget::No, true), &config).unwrap();
+        assert_eq!(got.save, SaveTarget::Template);
+        assert!(!got.clipboard);
+        let path = || SaveTarget::Path {
+            path: "/tmp/a.png".into(),
+            overwrite: false,
+        };
+        let got = finish_deliveries(FinishAction::Save, done(path(), false), &config).unwrap();
+        assert_eq!(got.save, path());
+        // OCR saves the image by default, and without `ocr_save` still reads the text.
+        let got = finish_deliveries(FinishAction::Ocr, bind(), &config).unwrap();
+        assert_eq!(got.save, SaveTarget::Template);
+        let no_save = ScreenshotConfig {
+            ocr_save: false,
+            ..ScreenshotConfig::default()
+        };
+        let got = finish_deliveries(FinishAction::Ocr, bind(), &no_save).unwrap();
+        assert_eq!(got.save, SaveTarget::No);
+        // Done with nothing to deliver.
+        let err = finish_deliveries(FinishAction::Done, done(SaveTarget::No, false), &config).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidParams);
+    }
+
+    #[test]
+    fn an_editor_closed_without_an_answer_is_cancelled_or_outputs_changed() {
+        assert_eq!(cancel_error(Cancel::Dismissed).code, ErrorCode::Cancelled);
+        assert_eq!(cancel_error(Cancel::ParentClosed).code, ErrorCode::Cancelled);
+        assert_eq!(cancel_error(Cancel::Unavailable).code, ErrorCode::OutputsChanged);
     }
 }
