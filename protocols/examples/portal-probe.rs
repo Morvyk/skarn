@@ -17,6 +17,11 @@
 //! is what the portal does. An empty `SKARN_PORTAL_PROBE` runs none, so Skarn's startup commands
 //! wait for their timeout instead.
 //!
+//! When Skarn advertises `skarn_notifier_v1`, the probe binds it as the portal does: every
+//! notification Skarn sends (a screenshot's, with `notify` on) is printed as a `notify` line and
+//! answered with `sent` at once, unless the `notifier` command says otherwise. Nothing is shown
+//! on the desktop: the probe has no D-Bus connection.
+//!
 //! # Commands
 //!
 //! Commands are read line by line from stdin and from the control socket
@@ -43,6 +48,7 @@ use std::{
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use skarn_protocols::portal::v1::client::{
+    skarn_notifier_v1::{self, SkarnNotifierV1},
     skarn_portal_dialog_v1::{self, SkarnPortalDialogV1},
     skarn_portal_manager_v1::{self, DialogFlags, SkarnPortalManagerV1},
     skarn_screencast_picker_v1::{self, PersistMode, SkarnScreencastPickerV1, SourceType},
@@ -84,7 +90,12 @@ dialog [flags=N] PARENT COMMAND [ARG]...
                                     answered with parent
 query IDENTIFIER                    query_toplevel
 toplevels                           the windows of ext_foreign_toplevel_list_v1
-destroy NAME                        destroys pN, gN, dN, cN or wN, or `manager`
+notifier sent|failed [REASON]|manual
+                                    how notify events of skarn_notifier_v1 are answered: at
+                                    once with sent (the default) or failed, or by hand
+sent SERIAL                         skarn_notifier_v1.sent
+failed SERIAL [REASON]              skarn_notifier_v1.failed
+destroy NAME                        destroys pN, gN, dN, cN or wN, or `manager` or `notifier`
 help                                this
 quit                                exits";
 
@@ -376,9 +387,23 @@ enum Preselect {
     AllOutputs,
 }
 
+/// How the probe answers a `notify` event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NotifyAnswer {
+    /// `sent` at once, as the portal does when the notification server takes it.
+    Sent,
+    /// `failed` at once, with this reason.
+    Failed(String),
+    /// Not at all: the `sent` and `failed` commands answer.
+    Manual,
+}
+
 /// Everything the probe knows and holds.
 struct Probe {
     manager: Option<SkarnPortalManagerV1>,
+    /// `skarn_notifier_v1`, when Skarn advertises it, and how its notifications are answered.
+    notifier: Option<SkarnNotifierV1>,
+    notify_answer: NotifyAnswer,
     capture: Option<ExtImageCopyCaptureManagerV1>,
     toplevel_list: Option<ExtForeignToplevelListV1>,
     windows: Vec<Window>,
@@ -406,6 +431,8 @@ impl Probe {
     fn new(startup: Vec<String>) -> Self {
         Probe {
             manager: None,
+            notifier: None,
+            notify_answer: NotifyAnswer::Sent,
             capture: None,
             toplevel_list: None,
             windows: Vec::new(),
@@ -504,6 +531,7 @@ impl Probe {
                 Ok(())
             }
             "destroy" => self.destroy(args),
+            "notifier" | "sent" | "failed" => self.notifier_command(verb, args),
             verb => match self.manager.clone() {
                 Some(manager) => self.manager_command(&manager, verb, args, qh),
                 None => Err("the manager was destroyed".into()),
@@ -730,6 +758,28 @@ impl Probe {
         }
     }
 
+    /// `notifier`, `sent` and `failed`: how notifications are answered, and answers by hand.
+    fn notifier_command(&mut self, verb: &str, args: &[String]) -> Result<(), String> {
+        let notifier = self.notifier.clone().ok_or("no skarn_notifier_v1")?;
+        match (verb, args) {
+            ("notifier", [mode]) if mode == "sent" => self.notify_answer = NotifyAnswer::Sent,
+            ("notifier", [mode, reason @ ..]) if mode == "failed" => {
+                let reason = match reason {
+                    [] => "portal-probe: failed on purpose".to_string(),
+                    [reason] => expand(reason),
+                    _ => return Err("notifier failed [REASON]".into()),
+                };
+                self.notify_answer = NotifyAnswer::Failed(reason);
+            }
+            ("notifier", [mode]) if mode == "manual" => self.notify_answer = NotifyAnswer::Manual,
+            ("sent", [serial]) => notifier.sent(number(serial)?),
+            ("failed", [serial]) => notifier.failed(number(serial)?, String::new()),
+            ("failed", [serial, reason]) => notifier.failed(number(serial)?, expand(reason)),
+            _ => return Err(format!("{verb}: wrong arguments (help lists them)")),
+        }
+        Ok(())
+    }
+
     /// `destroy`: destroys an object by its name.
     fn destroy(&mut self, args: &[String]) -> Result<(), String> {
         let [name] = args else {
@@ -738,6 +788,11 @@ impl Probe {
         if name == "manager" {
             let manager = self.manager.take().ok_or("the manager was destroyed already")?;
             manager.destroy();
+            return Ok(());
+        }
+        if name == "notifier" {
+            let notifier = self.notifier.take().ok_or("there is no notifier (any more)")?;
+            notifier.destroy();
             return Ok(());
         }
         let index = self
@@ -872,6 +927,10 @@ impl Dispatch<WlRegistry, ()> for Probe {
             "skarn_portal_manager_v1" if probe.manager.is_none() => {
                 probe.manager = Some(registry.bind(name, 1, qh, ()));
             }
+            "skarn_notifier_v1" if probe.notifier.is_none() => {
+                probe.notifier = Some(registry.bind(name, 1, qh, ()));
+                probe.say("skarn_notifier_v1 bound: notifications are answered with sent");
+            }
             "ext_image_copy_capture_manager_v1" if probe.capture.is_none() => {
                 probe.capture = Some(registry.bind(name, 1, qh, ()));
             }
@@ -937,6 +996,53 @@ impl Dispatch<SkarnPortalManagerV1, ()> for Probe {
                 height,
             } => probe.say(format!("toplevel_info {identifier}: {width}x{height}")),
             event => probe.say(format!("manager: unexpected event {event:?}")),
+        }
+    }
+}
+
+impl Dispatch<SkarnNotifierV1, ()> for Probe {
+    fn event(
+        probe: &mut Self,
+        notifier: &SkarnNotifierV1,
+        event: skarn_notifier_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let skarn_notifier_v1::Event::Notify {
+            serial,
+            app_name,
+            app_icon,
+            summary,
+            body,
+            image,
+            file,
+            actions,
+            urgency,
+            timeout,
+        } = event
+        else {
+            probe.say(format!("notifier: unexpected event {event:?}"));
+            return;
+        };
+        let actions = match actions {
+            WEnum::Value(actions) if actions.is_empty() => "none".to_string(),
+            WEnum::Value(actions) => actions
+                .iter_names()
+                .map(|(name, _)| snake(name))
+                .collect::<Vec<_>>()
+                .join(" "),
+            WEnum::Unknown(bits) => format!("{bits:#x} (with bits unknown to this probe)"),
+        };
+        probe.say(format!(
+            "notify {serial}: app_name={app_name:?} app_icon={app_icon:?} summary={summary:?} body={body:?} \
+             image={image:?} file={file:?} actions={actions} urgency={} timeout={timeout}",
+            value(urgency)
+        ));
+        match probe.notify_answer.clone() {
+            NotifyAnswer::Sent => notifier.sent(serial),
+            NotifyAnswer::Failed(reason) => notifier.failed(serial, reason),
+            NotifyAnswer::Manual => {}
         }
     }
 }

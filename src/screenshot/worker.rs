@@ -383,14 +383,22 @@ fn write_file(
 }
 
 /// Writes `image` scaled down to at most [`THUMBNAIL_SIDE`] on its long side (box filter) as a
-/// fast PNG, making the directory (0700: it lives under `$XDG_RUNTIME_DIR/skarn/`).
+/// fast PNG, making the directory (0700: it lives under `$XDG_RUNTIME_DIR/skarn/`), then deletes
+/// the thumbnails there but the newest [`KEEP_THUMBNAILS`](super::notify::KEEP_THUMBNAILS).
 fn write_thumbnail(image: &RgbaImage, path: &Path) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     }
     let small = thumbnail(image);
     let bytes = png::encode_to_vec(&small, PngCompression::Fast).map_err(io::Error::other)?;
-    fs::write(path, bytes)
+    fs::write(path, bytes)?;
+    // Only the last few are kept (03 §13.1); failing to delete the others costs nothing now.
+    if let Some(dir) = path.parent() {
+        if let Err(err) = super::notify::prune_thumbnails(dir, super::notify::KEEP_THUMBNAILS) {
+            warn!(dir = %dir.display(), "cannot delete old screenshot thumbnails: {err}");
+        }
+    }
+    Ok(())
 }
 
 /// `image` shrunk by the smallest whole factor that brings its long side to at most
