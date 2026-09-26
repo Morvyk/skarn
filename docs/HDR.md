@@ -137,6 +137,18 @@ colours and PQ solids drawn through the curve into 8-bit sRGB against the CPU
 reference (within 1 LSB), and that everything below the knee, and every sRGB pixel,
 is byte for byte what the clip draws.
 
+Each still takes the peak of its own output: a region spanning outputs uses each
+output's display peak for its part, and a window the peak of the output it is shown
+on. The screenshot's reply and the IPC's `screenshot-taken` event say whether any
+pixel came from an HDR surface (`hdr_content`).
+
+The screenshot editor's frozen screen is not a still: each output shows a copy of
+what it was showing, drawn from the same scene in the output's own colour state into
+a lossless offscreen format (FP16 on an HDR output), so the picture does not change
+when it freezes, highlights included. Only the saved image is rolled off. While the
+editor is up, `hdr = "auto"` is held (below). `docs/SCREENSHOT.md` describes the tool
+itself.
+
 ## Output modes
 
 `hdr = "off"` (default): SDR. `hdr = "on"`: HDR whenever the output supports it
@@ -153,6 +165,11 @@ full frame is rendered. While an output is in HDR mode every frame is rendered w
 PQ buffers, and the primary plane accepts both), so a fullscreen PQ/BT.2020 window is
 still scanned out directly; `SKARN_PRIMARY_SCANOUT_ANY=1` forces the flag in SDR too.
 The connector state is re-applied after session activation.
+While the screenshot editor has frozen an output (`OutputColor::hold`), content-driven
+changes wait: `hdr = "auto"` neither switches nor arms or cancels its timer, and
+fullscreen metadata is not adopted; the first decision after the editor closes sees
+the content then on screen. Explicit changes (`toggle-hdr`, a reload, hotplug) are not
+held.
 Clients with a colour-management surface feedback object get `preferred_changed`.
 
 ## wp_color_management_v1
