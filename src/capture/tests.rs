@@ -16,7 +16,9 @@
 //! all-outputs sessions (their source made through the portal protocol, as the portal makes it)
 //! whose constraints follow the outputs, and cursor sessions: when they report the pointer
 //! entering and leaving, where they place it in the buffers of an output, a window and all
-//! outputs, the hotspot that comes with their frames, and how they end. The fake places the
+//! outputs, the hotspot that comes with their frames, and how they end. Export sessions (the
+//! hyprland previews) are driven through the capture state directly, with fake frame objects:
+//! whether they count as sharing, and what their frames are sent. The fake places the
 //! pointer and picks its image; the mapping into the source is Skarn's own
 //! ([`CursorView::new`]).
 
@@ -56,7 +58,7 @@ use smithay::{
             ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1 as ServerSession,
         },
         wayland_server::{
-            backend::ClientData,
+            backend::{ClientData, ObjectId as ServerObjectId},
             protocol::{wl_buffer, wl_shm as server_shm, wl_surface::WlSurface},
             Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
         },
@@ -111,7 +113,9 @@ use super::{
     protocol::{self, CaptureHandler},
     render::{self as capture_render, InFlightId, SessionRender},
     scene::CaptureScene,
-    session::{Constraints, DmabufConstraints, SessionId, SessionKind},
+    session::{
+        Constraints, DmabufConstraints, ExportFrame, FrameId, FrameRecord, FrameState, Session, SessionId, SessionKind,
+    },
     source::{self as capture_source, CaptureSource},
     toplevels::{Listing, ToplevelTracker, ToplevelWindow, MAX_TEXT},
     CaptureState,
@@ -2270,4 +2274,200 @@ fn long_titles_and_app_ids_disconnect_no_list_client() {
     assert_eq!(lengths(&later, "app_id"), [MAX_TEXT, MAX_TEXT]);
     bound.sync(&mut harness);
     assert!(bound.connected(&mut harness));
+}
+
+/*
+ * Export sessions
+ */
+
+// hyprland-toplevel-export-v1 is not served yet, so these tests make its sessions and frames
+// the way its protocol module will, with a fake frame object that records what it is sent.
+
+/// An event sent to a hyprland export frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExportEvent {
+    Flags(u32),
+    Damage(u32, u32, u32, u32),
+    Ready(u32, u32, u32),
+    Failed,
+}
+
+/// A hyprland export frame that records its events.
+#[derive(Clone, Debug, Default)]
+struct FakeExportFrame {
+    events: Rc<RefCell<Vec<ExportEvent>>>,
+}
+
+impl FakeExportFrame {
+    fn events(&self) -> Vec<ExportEvent> {
+        self.events.borrow().clone()
+    }
+}
+
+impl ExportFrame for FakeExportFrame {
+    fn is_alive(&self) -> bool {
+        true
+    }
+
+    fn flags(&self, flags: u32) {
+        self.events.borrow_mut().push(ExportEvent::Flags(flags));
+    }
+
+    fn damage(&self, x: u32, y: u32, width: u32, height: u32) {
+        self.events.borrow_mut().push(ExportEvent::Damage(x, y, width, height));
+    }
+
+    fn ready(&self, tv_sec_hi: u32, tv_sec_lo: u32, tv_nsec: u32) {
+        self.events.borrow_mut().push(ExportEvent::Ready(tv_sec_hi, tv_sec_lo, tv_nsec));
+    }
+
+    fn failed(&self) {
+        self.events.borrow_mut().push(ExportEvent::Failed);
+    }
+}
+
+/// Adds an export session of `client` on a window, with buffer constraints of `size`, that
+/// lights the sharing indicator when `counts_as_sharing`.
+fn add_export_session(
+    capture: &mut CaptureState,
+    client: &Client,
+    counts_as_sharing: bool,
+    size: (i32, i32),
+) -> SessionId {
+    let id = SessionId(capture.next_id());
+    let source = CaptureSource::Toplevel("0123456789abcdefghijABCDEFGHIJ01".into());
+    let kind = SessionKind::Image { paint_cursors: false };
+    let session = Session::export(id, ServerObjectId::null(), client.clone(), source, kind, counts_as_sharing);
+    capture.add_session(session, Some(Constraints::image(size.into(), None)));
+    id
+}
+
+/// Adds an export frame to `session`, captured with its session's constraints and waiting for
+/// the renderer.
+fn add_pending_export_frame(capture: &mut CaptureState, session: SessionId) -> (FrameId, FakeExportFrame) {
+    let fake = FakeExportFrame::default();
+    let constraints = capture.sessions[&session].constraints.clone().unwrap();
+    let mut record = FrameRecord::export(Box::new(fake.clone()), session, constraints.clone());
+    // What `capture` does with a buffer that matches (the fake has no client to make one).
+    record.size = constraints.size;
+    record.state = FrameState::Pending;
+    let frame = FrameId(capture.next_id());
+    assert!(capture.add_frame(frame, record));
+    (frame, fake)
+}
+
+#[test]
+fn previews_do_not_count_as_sharing() {
+    let mut harness = Harness::new();
+    let client = harness.connect(ClientState::default()).client;
+    let capture = &mut harness.state.capture;
+    let preview = add_export_session(capture, &client, false, (64, 32));
+    assert!(capture.has_live_sessions(), "the capture pass draws it");
+    assert_eq!(capture.active_sessions(), 0);
+    assert!(!capture.take_sessions_changed(), "a preview is no news to the indicator");
+
+    // Stopping and removing it is no news either.
+    capture.stop_session(preview);
+    assert_eq!(capture.active_sessions(), 0);
+    assert!(!capture.take_sessions_changed());
+    capture.remove_session(preview);
+    assert!(!capture.take_sessions_changed());
+
+    // Previews that count (`[capture] indicator_previews`) are sharing like any image session.
+    let counted = add_export_session(capture, &client, true, (64, 32));
+    assert_eq!(capture.active_sessions(), 1);
+    assert!(capture.take_sessions_changed());
+
+    // Stopping all sharing stops what the indicator showed, and leaves the other previews be.
+    let preview = add_export_session(capture, &client, false, (64, 32));
+    assert!(!capture.take_sessions_changed());
+    capture.stop_all();
+    assert!(capture.sessions[&counted].stopped);
+    assert!(!capture.sessions[&preview].stopped, "a preview the indicator does not show goes on");
+    assert_eq!(capture.active_sessions(), 0);
+    assert!(capture.take_sessions_changed());
+}
+
+#[test]
+fn new_constraints_neither_reach_nor_fail_an_export_frame() {
+    let mut harness = Harness::new();
+    let client = harness.connect(ClientState::default()).client;
+    let capture = &mut harness.state.capture;
+    let session = add_export_session(capture, &client, false, (64, 32));
+    let (frame, fake) = add_pending_export_frame(capture, session);
+
+    // The window was resized: the frame is still drawn, letterboxed into its buffer.
+    let resized = Constraints::image((80, 40).into(), None);
+    capture.update_constraints(session, Some(resized.clone()));
+    assert_eq!(fake.events(), [], "an export session sends nothing, and fails nothing");
+    assert_eq!(capture.frames[&frame].state, FrameState::Pending);
+    assert_eq!(capture.frames[&frame].size, (64, 32).into(), "the frame keeps its buffer's size");
+    assert_eq!(capture.sessions[&session].constraints, Some(resized), "kept for the next frame");
+    assert!(!capture.sessions[&session].stopped);
+}
+
+#[test]
+fn a_stopped_export_session_fails_its_frames() {
+    let mut harness = Harness::new();
+    let client = harness.connect(ClientState::default()).client;
+    let capture = &mut harness.state.capture;
+    let session = add_export_session(capture, &client, false, (64, 32));
+    let (frame, fake) = add_pending_export_frame(capture, session);
+
+    // Its window closed (no constraints any more): there is no `stopped` to send.
+    capture.update_constraints(session, None);
+    assert_eq!(fake.events(), [ExportEvent::Failed]);
+    assert_eq!(capture.frames[&frame].state, FrameState::Finished);
+    assert!(capture.sessions[&session].stopped);
+    assert!(!capture.take_sessions_changed(), "the preview did not count");
+    // Once only.
+    capture.stop_session(session);
+    assert_eq!(fake.events(), [ExportEvent::Failed]);
+}
+
+#[test]
+fn export_frames_are_ready_with_their_damage_unless_they_ignore_it() {
+    let mut harness = Harness::new();
+    let client = harness.connect(ClientState::default()).client;
+    let capture = &mut harness.state.capture;
+    let session = add_export_session(capture, &client, true, (64, 32));
+    let presented = Duration::new((7 << 32) | 5, 250);
+    let ready = ExportEvent::Ready(7, 5, 250);
+
+    // The first frame of a session is damaged whole.
+    let (frame, fake) = add_pending_export_frame(capture, session);
+    capture.frame_in_flight(frame);
+    capture.frame_ready(frame, &[rect(0, 0, 8, 8)], presented);
+    assert_eq!(fake.events(), [ExportEvent::Flags(0), ExportEvent::Damage(0, 0, 64, 32), ready]);
+    capture.remove_frame(frame);
+
+    let (frame, fake) = add_pending_export_frame(capture, session);
+    capture.frame_in_flight(frame);
+    capture.frame_ready(frame, &[rect(8, 4, 16, 8)], presented);
+    assert_eq!(fake.events(), [ExportEvent::Flags(0), ExportEvent::Damage(8, 4, 16, 8), ready]);
+    capture.remove_frame(frame);
+
+    // `ignore_damage`: no damage before `ready`.
+    let (frame, fake) = add_pending_export_frame(capture, session);
+    capture.frames.get_mut(&frame).unwrap().ignore_damage = true;
+    capture.frame_in_flight(frame);
+    capture.frame_ready(frame, &[rect(8, 4, 16, 8)], presented);
+    assert_eq!(fake.events(), [ExportEvent::Flags(0), ready]);
+    assert_eq!(capture.sessions[&session].delivered, 3);
+}
+
+#[test]
+fn export_sessions_of_clients_that_lose_access_stop() {
+    let mut harness = Harness::new();
+    let regular = harness.connect(ClientState::default()).client;
+    let portal = harness.connect(ClientState::with_role(ClientRole::Portal)).client;
+    let capture = &mut harness.state.capture;
+    let revoked = add_export_session(capture, &regular, false, (64, 32));
+    let (_, fake) = add_pending_export_frame(capture, revoked);
+    let kept = add_export_session(capture, &portal, false, (64, 32));
+
+    capture.set_policy(CapturePolicy::Portal);
+    assert!(capture.sessions[&revoked].stopped);
+    assert_eq!(fake.events(), [ExportEvent::Failed]);
+    assert!(!capture.sessions[&kept].stopped, "the portal captures on");
 }

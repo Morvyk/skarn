@@ -98,7 +98,7 @@ use smithay::{
             image_capture_source::v1::server::ext_image_capture_source_v1::ExtImageCaptureSourceV1,
             image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason,
         },
-        wayland_server::{backend::ClientId, Client, DisplayHandle, Resource},
+        wayland_server::{backend::ClientId, Client, DisplayHandle},
     },
     utils::{Buffer, Logical, Rectangle, Size},
     wayland::{compositor::with_states, seat::WaylandFocus},
