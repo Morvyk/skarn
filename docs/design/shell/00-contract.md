@@ -798,6 +798,24 @@ Deviations accepted from package reports; later packages follow these over the t
   KMS-only steps (`device::map_new_output`). Signal handlers are installed in `finish_startup`
   (headless gets them too). `DeviceAddError::NoSession`; `init_udev` takes the session. TTY check T1
   (no behaviour change on KMS) is the user's.
+* **L16 (wave 4, IPC.3).** `config::ipc_env(socket, exe)` is appended by `Skarn::child_env`
+  (config::child_env keeps 4 arguments); `[general] env` names are interned `EnvName`s; a removed
+  env variable goes back to the inherited value or "" at reload. `ActionOrigin::Ipc { conn, peer }`
+  exists. The portal's and dialog clients' `ClientState.pid` stay None (the state is created before
+  the spawn). `PeerInfo` has no pidfd. Received fds belong to the byte range of their recvmsg.
+  `send-keys`, `type` and `screenshot` are not batchable; an X11 `kill-window` in a batch is
+  detached (IPC.6 may refuse it). A 5 s timer closes stalled readers while the IPC is on.
+* **L17 (wave 4, SHOT.2).** `PathEnv` lives in `src/screenshot/config.rs` (SHOT.3 re-exports it).
+  `screenshot_action` is not stubbed: the IPC.2 arm answers `unsupported` until SHOT.4. The
+  `text_sizes`/`widths` cross-check reports the `[screenshot]` table's position. Unknown `$NAME`s or
+  an unclosed `${` in `path` are config errors. `ScreenshotConfig::hdr_to_sdr(display_peak)` is
+  ready for SHOT.4.
+* **L18 (wave 4, TEST.2).** `KeyFilter::press_synthetic(key, binds, suppressed)` instead of new
+  struct fields. The seat functions drop synthetic presses, motion and scroll while a modal dialog
+  is up (releases pass), besides IPC.9's gate. `Skarn::clamp_to_layout` clamps absolute synthetic
+  motion to the nearest output point. `keycode_for`/`resolve_chord` simulate xkb levels and prefer
+  keycodes ≤ 255. Until IPC.9, a synthetic key firing a bind runs as `ActionContext::bind()`. The
+  real-Skarn seat harness is `src/input/seat_tests.rs` (needs a render node; skips without one).
 
 ## 1. Global rules
 
