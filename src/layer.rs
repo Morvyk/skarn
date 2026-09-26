@@ -412,13 +412,25 @@ impl WlrLayerShellHandler for Skarn {
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
-        let Some((output, layer)) = self.layer_for_surface(surface.wl_surface()) else {
+        // When the client disconnects, its `wl_surface` may be gone before the layer surface:
+        // the surface-tree lookup then finds nothing, so the layer is also matched by handle.
+        let found = self.layer_for_surface(surface.wl_surface()).or_else(|| {
+            self.space.outputs().find_map(|output| {
+                let map = layer_map_for_output(output);
+                let layer = map.layers().find(|layer| *layer.layer_surface() == surface)?.clone();
+                Some((output.clone(), layer))
+            })
+        });
+        let Some((output, layer)) = found else {
             return;
         };
         debug!(namespace = layer.namespace(), "layer surface unmapped");
         layer_map_for_output(&output).unmap_layer(&layer);
         self.arrange_layers(&output);
         self.refocus_layers(smithay::utils::SERIAL_COUNTER.next_serial());
+        // Nothing else repaints the output: a shell that quits would leave its wallpaper and
+        // bar on screen until something else changed there.
+        self.schedule_repaint_output(&output);
     }
 }
 delegate_layer_shell!(Skarn);

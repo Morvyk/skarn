@@ -5,8 +5,9 @@
 //! test's own executable in the target directory) and refuses one older than the sources (the
 //! stale-binary guard, 04 TD15), writes the Skarn config, starts the bus and Skarn, and waits for
 //! Skarn's ready line. Dropping the [`Session`] stops everything: Skarn gets SIGTERM, then SIGKILL
-//! after 3 s. The session's directory (`logs/`, every PNG it read back, the config) is removed,
-//! unless the test failed or `SKARN_E2E_KEEP=1`, in which case its path is printed.
+//! after 3 s, and every other process of the session (found by its `XDG_RUNTIME_DIR`) SIGKILL.
+//! The session's directory (`logs/`, every PNG it read back, the config) is removed, unless the
+//! test failed or `SKARN_E2E_KEEP=1`, in which case its path is printed.
 //!
 //! **The config.** The harness writes `$XDG_CONFIG_HOME/skarn/config.toml` as one TOML document:
 //! its own settings (no environment export, the `us` layout, no portal and no XWayland unless
@@ -601,10 +602,14 @@ impl Session {
         });
     }
 
-    /// Stops `qs` (SIGTERM, as a user quitting it).
+    /// Stops `qs` (SIGTERM, as a user quitting it) and what it started: its children (the port's
+    /// `skarn msg … event-stream`, a clipboard listing) outlive it otherwise.
     pub fn stop_qs(&self) {
         if let Some(mut client) = self.qs.lock().unwrap().take() {
+            let root = client.pid();
+            let children: Vec<u32> = descendants(root).into_iter().filter(|&pid| pid != root).collect();
             client.terminate();
+            kill_and_wait(&children);
         }
     }
 
@@ -905,11 +910,14 @@ impl Drop for Session {
             let _ = skarn.wait();
         }
         drop(skarn);
-        for pid in children {
-            if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
-                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
-            }
-        }
+        kill_and_wait(&children);
+        // Then whatever of the session still runs, wherever it was reparented to: what `qs`
+        // started detached (`wl-copy`), a client's own children (`cliphist store` under
+        // `wl-paste --watch`). Each has the session's `XDG_RUNTIME_DIR`, and one still running
+        // while the directory is removed recreates what it writes to (the clipboard listing's
+        // cache directory, `cliphist`'s database, `run/pulse`), leaving a partial session
+        // directory behind after a passing test.
+        kill_and_wait(&session_processes(&self.dirs.run));
         // Checked after Skarn stopped, so the log is complete.
         let failed = std::thread::panicking() || {
             let check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.check_validation()));
@@ -983,6 +991,49 @@ fn descendants(pid: u32) -> Vec<u32> {
         i += 1;
     }
     out
+}
+
+/// The processes whose `XDG_RUNTIME_DIR` is `run`: every process of a session has the session's
+/// (the environment is built from nothing, [`dirs::base_env`]), the private bus included.
+fn session_processes(run: &Path) -> Vec<u32> {
+    let me = std::process::id();
+    fs::read_dir("/proc")
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+                .filter(|&pid| pid != me)
+                .filter(|&pid| {
+                    environ(pid).is_some_and(|env| env.get(OsStr::new("XDG_RUNTIME_DIR")).map(Path::new) == Some(run))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Kills `pids` (SIGKILL) and waits, at most 2 s, until each is gone or a zombie, so none of
+/// them writes anything afterwards.
+fn kill_and_wait(pids: &[u32]) {
+    for &pid in pids {
+        if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pids.iter().any(|&pid| running(pid)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Whether `pid` exists and is not a zombie (state `Z`, or `X` while it is being reaped).
+fn running(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let state = stat
+        .rfind(')')
+        .and_then(|end| stat[end + 1..].split_whitespace().next())
+        .unwrap_or("X");
+    !matches!(state, "Z" | "X")
 }
 
 /// The parent of `pid` (field 4 of `/proc/<pid>/stat`, after the parenthesised name).
@@ -1229,6 +1280,33 @@ mod tests {
         assert_eq!(env.len(), 1);
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_session_s_processes_are_found_by_their_runtime_directory_and_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let spawn = |run: &Path| {
+            Command::new("sleep")
+                .arg("30")
+                .env_clear()
+                .env("XDG_RUNTIME_DIR", run)
+                .spawn()
+                .unwrap()
+        };
+        let mut ours = spawn(dir.path());
+        let mut theirs = spawn(other.path());
+        let found = session_processes(dir.path());
+        assert_eq!(found, vec![ours.id()]);
+        assert!(running(ours.id()));
+        kill_and_wait(&found);
+        // Killed: a zombie until reaped, which counts as gone.
+        assert!(!running(ours.id()));
+        assert!(running(theirs.id()), "another session's process was killed");
+        ours.wait().unwrap();
+        theirs.kill().unwrap();
+        theirs.wait().unwrap();
+        assert!(!running(ours.id()));
     }
 
     #[test]
