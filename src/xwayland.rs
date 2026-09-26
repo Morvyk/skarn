@@ -52,7 +52,7 @@ use smithay::{
 };
 use tracing::{debug, error, info, warn};
 
-use crate::{config::cursor_env, hooks::WindowChange, state::Skarn, window};
+use crate::{config::cursor_env, hooks::WindowChange, state::Skarn, window, x11_helper::X11HelperLink};
 
 /// How often XWayland is restarted after it exits before Skarn gives up on X11.
 const MAX_XWAYLAND_RESTARTS: u32 = 8;
@@ -96,6 +96,8 @@ pub struct XWaylandState {
     pub display: Option<u32>,
     /// The scale X clients are rendering at.
     pub scale: f64,
+    /// The X11 helper's connection to this instance ([`crate::x11_helper`]), once it is up.
+    pub helper: Option<X11HelperLink>,
 }
 
 impl XWaylandState {
@@ -198,6 +200,7 @@ impl Skarn {
             wm: None,
             display: None,
             scale: 1.0,
+            helper: None,
         });
         // The scale has to be on the client before XWayland connects. Every output sends its
         // logical size when the client binds `zxdg_output_v1`, converted with whatever scale
@@ -244,6 +247,13 @@ impl Skarn {
             state.apply_scale(scale, cursor);
         }
         self.update_xwayland_cursor();
+
+        // The helper reads what Smithay's window manager does not (`_NET_WM_ICON`, the
+        // X-Resource pid), on a connection and a thread of its own.
+        let helper = self.start_x11_helper(display_number);
+        if let Some(state) = self.xwayland.as_mut() {
+            state.helper = helper;
+        }
     }
 
     /// XWayland is gone for good (it could not start, or exited and is not restarted): the
@@ -362,6 +372,8 @@ impl Skarn {
         };
         if surface.is_override_redirect() {
             self.x11_companions_changed();
+        } else {
+            self.x11_helper_forget(surface.window_id());
         }
         let had_focus = self
             .seat
@@ -428,6 +440,9 @@ impl XwmHandler for Skarn {
             self.place_new_window(&window);
         }
         self.configure_x11_from_space(&window);
+        if let Some(surface) = window.x11_surface() {
+            self.x11_helper_watch(surface.window_id());
+        }
         self.refresh_window_icon(&window);
         self.focus_window(&window, SERIAL_COUNTER.next_serial());
         // Managed and mapped: the toplevel list shows it from now on.
@@ -691,6 +706,9 @@ impl XwmHandler for Skarn {
         self.minimized.retain(|minimized| minimized.window.x11_surface().is_none());
         for window in &windows {
             self.on_window_closed(window);
+        }
+        if let Some(link) = self.xwayland.as_mut().and_then(|state| state.helper.take()) {
+            self.stop_x11_helper(link);
         }
         if let Some(mut state) = self.xwayland.take() {
             // The window manager is kept alive rather than dropped: a queued event would
