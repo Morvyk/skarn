@@ -395,7 +395,9 @@ impl Skarn {
                 self.toggle_hdr(name);
                 done()
             }
-            Action::InhibitIdle { .. } => unsupported("idle-inhibit"),
+            Action::InhibitIdle { state, reason } => {
+                ActionStart::Done(self.inhibit_idle_action(*state, reason.as_deref(), origin))
+            }
             Action::SwitchKeyboardLayout { layout } => ActionStart::Done(self.switch_keyboard_layout(layout)),
             Action::ToggleShortcutsInhibit {} => unsupported("shortcuts-inhibit"),
 

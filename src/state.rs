@@ -399,6 +399,8 @@ pub struct Skarn {
     pub output_power: crate::power::OutputPowerState,
     /// ext-session-lock: the session lock (see [`crate::lock`]).
     pub lock: crate::lock::LockState,
+    /// ext-idle-notify, idle inhibitors and the IPC's (see [`crate::idle`]).
+    pub idle: crate::idle::IdleState,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -545,6 +547,7 @@ impl Skarn {
         let ftm = crate::toplevel_management::new_state(&dh);
         let output_power = crate::power::OutputPowerState::new(&dh);
         let lock = crate::lock::LockState::new(&dh);
+        let idle = crate::idle::IdleState::new(&dh, handle.clone());
 
         Ok(Skarn {
             display_handle: dh,
@@ -614,6 +617,7 @@ impl Skarn {
             ftm,
             output_power,
             lock,
+            idle,
         })
     }
 
