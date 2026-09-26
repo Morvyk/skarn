@@ -614,6 +614,19 @@ pub fn centre_over(
     ))
 }
 
+/// The rectangle a window's popups are kept in, from the window's outputs as
+/// `(output geometry, work area, a window is fullscreen there)`: the union of their work areas,
+/// taking the whole output where a fullscreen window hides the panels. `None` for a window on
+/// no output. Global logical coordinates.
+fn popup_constraint(
+    outputs: impl IntoIterator<Item = (Rectangle<i32, Logical>, Rectangle<i32, Logical>, bool)>,
+) -> Option<Rectangle<i32, Logical>> {
+    outputs
+        .into_iter()
+        .map(|(geometry, work_area, fullscreen)| if fullscreen { geometry } else { work_area })
+        .reduce(|union, area| union.merge(area))
+}
+
 impl Skarn {
     /// The output a new or orphaned window should be placed on: the one under the pointer,
     /// else the first one.
@@ -1159,24 +1172,28 @@ impl Skarn {
             self.unconstrain_layer_popup(popup, &root);
             return;
         };
-        let mut outputs = self.space.outputs_for_element(&window);
-        let Some(first) = outputs.pop() else {
+        // A window's menus are drawn under the top layer, so they are kept in the work areas of
+        // the window's outputs: a context menu near a bottom bar flips or slides above it. On an
+        // output with a fullscreen window there is no top layer to avoid, and the whole output
+        // is used.
+        let areas = self
+            .space
+            .outputs_for_element(&window)
+            .into_iter()
+            .filter_map(|output| {
+                let geometry = self.space.output_geometry(&output)?;
+                let work_area = self.work_area(&output).unwrap_or(geometry);
+                Some((geometry, work_area, fullscreen_window(&output).is_some()))
+            });
+        let Some(constraint) = popup_constraint(areas) else {
             return;
         };
-        let Some(mut outputs_geometry) = self.space.output_geometry(&first) else {
-            return;
-        };
-        for output in outputs {
-            if let Some(geometry) = self.space.output_geometry(&output) {
-                outputs_geometry = outputs_geometry.merge(geometry);
-            }
-        }
         let Some(window_geometry) = self.space.element_geometry(&window) else {
             return;
         };
 
         // The positioner works relative to the parent's geometry.
-        let mut target = outputs_geometry;
+        let mut target = constraint;
         target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
         target.loc -= window_geometry.loc;
         popup.with_pending_state(|state| {
@@ -1297,25 +1314,39 @@ impl XdgShellHandler for Skarn {
         let Some(seat) = Seat::<Skarn>::from_resource(&seat) else {
             return;
         };
-        let kind = PopupKind::Xdg(surface.clone());
-        let Some(window) = find_popup_root_surface(&kind)
-            .ok()
-            .and_then(|root| self.window_for_surface(&root))
-        else {
-            return;
-        };
-        // Nor over a modal dialog of its window: a click on the window still reaches it, but its
-        // menu's grab would take the keyboard from the dialog, and hand it to the window when it
-        // ends, never to the dialog.
-        if let Some(dialog) = self.modal_dialog(&window) {
-            debug!(
-                dialog = win::title(&dialog),
-                "no menu for a window under a modal dialog"
-            );
+        // Nor while the session is locked: only the lock surface may have the keyboard.
+        if self.is_locked() {
             surface.send_popup_done();
             return;
         }
-        let root = KeyboardFocusTarget::from(window);
+        let kind = PopupKind::Xdg(surface.clone());
+        let Ok(root_surface) = find_popup_root_surface(&kind) else {
+            return;
+        };
+        let root = if let Some(window) = self.window_for_surface(&root_surface) {
+            // Nor over a modal dialog of its window: a click on the window still reaches it, but
+            // its menu's grab would take the keyboard from the dialog, and hand it to the window
+            // when it ends, never to the dialog.
+            if let Some(dialog) = self.modal_dialog(&window) {
+                debug!(
+                    dialog = win::title(&dialog),
+                    "no menu for a window under a modal dialog"
+                );
+                surface.send_popup_done();
+                return;
+            }
+            KeyboardFocusTarget::from(window)
+        } else if let Some((_, layer)) = self.layer_for_surface(&root_surface) {
+            // A bar's menu (Quickshell's `grabFocus`). It takes the keyboard whatever the bar's
+            // `keyboard_interactivity`: xdg-shell gives the keyboard to the topmost grabbing
+            // popup, and a bar that never takes the keyboard still needs Esc in its menu. When
+            // the grab ends, Smithay gives the keyboard to the bar, and `refresh_focus` takes it
+            // back to what had it before if the bar may not have it.
+            self.remember_focus_before_layer();
+            KeyboardFocusTarget::Layer(layer)
+        } else {
+            return;
+        };
         let Ok(mut grab) = self.popups.grab_popup(root, kind, &seat, serial) else {
             return;
         };
@@ -1728,5 +1759,28 @@ mod tests {
         // A parent that spans two outputs keeps its dialog on the one its middle is on.
         let parent = rect(1700, 500, 800, 400);
         assert_eq!(centre_over((400, 300).into(), parent, second), Point::from((1920, 550)));
+    }
+
+    #[test]
+    fn popups_are_kept_in_the_work_areas_of_their_windows_outputs() {
+        // A 40 px bar at the bottom of a 1920 x 1080 output: a menu is kept above it.
+        let first = rect(0, 0, 1920, 1080);
+        let first_area = rect(0, 0, 1920, 1040);
+        assert_eq!(popup_constraint([(first, first_area, false)]), Some(first_area));
+        // Across two outputs, the union of their work areas.
+        let second = rect(1920, 0, 2560, 1440);
+        let second_area = rect(1920, 30, 2560, 1410);
+        assert_eq!(
+            popup_constraint([(first, first_area, false), (second, second_area, false)]),
+            Some(rect(0, 0, 4480, 1440))
+        );
+        // A fullscreen window's output shows no panels: the whole output.
+        assert_eq!(popup_constraint([(first, first_area, true)]), Some(first));
+        assert_eq!(
+            popup_constraint([(first, first_area, true), (second, second_area, false)]),
+            Some(rect(0, 0, 4480, 1440))
+        );
+        // A window on no output has nothing to be kept in.
+        assert_eq!(popup_constraint([]), None);
     }
 }

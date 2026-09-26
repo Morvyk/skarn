@@ -187,8 +187,8 @@ impl From<PopupKind> for KeyboardFocusTarget {
     }
 }
 
-/// Only used by Smithay's popup grabs, whose root is always an xdg-shell window (an X11
-/// window can never be the root of an `xdg_popup`).
+/// Only used by Smithay's popup grabs, whose root is an xdg-shell window or a layer surface (a
+/// bar's menu); an X11 window can never be the root of an `xdg_popup`.
 impl From<KeyboardFocusTarget> for WlSurface {
     fn from(target: KeyboardFocusTarget) -> Self {
         target
@@ -374,6 +374,10 @@ pub struct Skarn {
     pub retired_xwm: Option<smithay::xwayland::X11Wm>,
     /// How often XWayland has been restarted.
     pub xwayland_restarts: u32,
+    /// The keyboard focus a layer surface took the keyboard from (a launcher, a bar's popup):
+    /// where it goes back when the layer surface lets go of it, rather than to whichever window
+    /// is topmost. Never a layer surface itself ([`Skarn::remember_focus_before_layer`]).
+    pub focus_before_layer: Option<KeyboardFocusTarget>,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -553,6 +557,7 @@ impl Skarn {
             xwayland_shell_state,
             retired_xwm: None,
             xwayland_restarts: 0,
+            focus_before_layer: None,
         })
     }
 
@@ -698,6 +703,9 @@ impl Skarn {
     /// that crashed with the focus, a layer surface whose output was unplugged). Called once
     /// per loop turn, next to the space and layer-map cleanups.
     ///
+    /// A layer surface that cannot take the keyboard but has it (a popup grab rooted on a bar
+    /// ended) gives it back to what it was taken from ([`Skarn::focus_back_from_layer`]).
+    ///
     /// When a window under a modal dialog has the keyboard, the dialog gets it, as focusing the
     /// window would give it ([`Skarn::focus_window`]): a menu's grab that ends hands the focus
     /// straight back to the menu's window, and so does one that was up when the dialog mapped.
@@ -712,6 +720,13 @@ impl Skarn {
                 if !keyboard.is_grabbed() && self.modal_dialog(&window).is_some() =>
             {
                 self.focus_window(&window, serial())
+            }
+            // A menu of a bar that does not take the keyboard (`none`) was closed: Smithay handed
+            // the keyboard back to the bar, the root of the grab, which must not have it.
+            Some(KeyboardFocusTarget::Layer(layer))
+                if !keyboard.is_grabbed() && !layer.can_receive_keyboard_focus() =>
+            {
+                self.focus_back_from_layer(serial())
             }
             _ => {}
         }
