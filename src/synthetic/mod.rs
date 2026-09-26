@@ -341,7 +341,6 @@ impl SyntheticInput {
     }
 
     /// Whether the virtual-device managers are offered now.
-    #[cfg(test)]
     pub(crate) fn virtual_devices(&self) -> bool {
         self.virtual_globals.is_some()
     }
