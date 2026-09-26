@@ -30,6 +30,7 @@ pub mod render_elements;
 pub mod scanner;
 pub mod sink;
 pub mod surface;
+pub mod testctl;
 pub mod vrr;
 
 use std::{
