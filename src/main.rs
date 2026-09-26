@@ -293,12 +293,19 @@ fn main() -> ExitCode {
                 Ok(cfg) => {
                     let binds = config::compile_binds(&cfg);
                     eprintln!("{}: OK ({} output entries, {} bindings)", path.display(), cfg.outputs.len(), binds.len());
+                    let env: Vec<String> = cfg
+                        .general
+                        .env
+                        .iter()
+                        .map(|(name, value)| format!("{}={value:?}", name.as_str()))
+                        .collect();
                     eprintln!(
-                        "  general: xwayland={} portal={} export_environment={} chromium_prefer_qt6={}",
+                        "  general: xwayland={} portal={} export_environment={} chromium_prefer_qt6={} env=[{}]",
                         cfg.general.xwayland,
                         cfg.general.portal,
                         cfg.general.export_environment,
-                        cfg.general.chromium_prefer_qt6
+                        cfg.general.chromium_prefer_qt6,
+                        env.join(", ")
                     );
                     eprintln!("  keyboard: {}", config::keyboard::settings(&cfg.general).describe());
                     eprintln!(
@@ -312,6 +319,7 @@ fn main() -> ExitCode {
                         cfg.capture.indicator
                     );
                     eprintln!("  workspaces: {}", cfg.workspaces.describe());
+                    eprintln!("  ipc: {}", cfg.ipc.describe());
                     let deco = &cfg.decorations;
                     eprintln!(
                         "  decorations: titlebar_height={} border_width={} resize_handle_width={} corner_radius={} font={:?} font_size={} bold={} icon_theme={:?}",

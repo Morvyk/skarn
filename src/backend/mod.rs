@@ -289,7 +289,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 }
 
 /// Everything after the outputs exist, shared by every backend: the signal handlers, the
-/// configuration's apply pass, XWayland, the portal, the config watcher and the startup gate.
+/// configuration's apply pass, XWayland, the IPC socket, the portal, the config watcher and the
+/// startup gate.
 pub(crate) fn finish_startup(state: &mut Skarn, event_loop: &EventLoop<'static, Skarn>, config: &Config) {
     if let Err(err) = install_signal_handler(&event_loop.handle()) {
         warn!("cannot install signal handlers: {err}");
@@ -303,6 +304,8 @@ pub(crate) fn finish_startup(state: &mut Skarn, event_loop: &EventLoop<'static, 
         // After the outputs exist, so XWayland is told the scale of the first one.
         state.start_xwayland();
     }
+    // Before the portal and the startup commands, which must find SKARN_SOCKET (02 §3.2).
+    state.start_ipc();
     // After XWayland, whose DISPLAY the portal exports once it is known. `apply_config` above
     // only recorded `[general] portal`.
     state.start_portal();
@@ -313,8 +316,9 @@ pub(crate) fn finish_startup(state: &mut Skarn, event_loop: &EventLoop<'static, 
     state.arm_startup_gate(config.general.startup.clone());
 }
 
-/// Dispatches the loop until [`Skarn::running`] is cleared, then shuts down: the portal, the
-/// environment the user's sessions share, the outputs and the devices. Shared by every backend.
+/// Dispatches the loop until [`Skarn::running`] is cleared, then shuts down: the IPC, the
+/// portal, the environment the user's sessions share, the outputs and the devices. Shared by
+/// every backend.
 pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Skarn>) {
     info!(socket = state.socket_name, "skarn is running; press Super+Shift+E to exit");
     while state.running {
@@ -332,6 +336,9 @@ pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Ska
         // After the space dropped dead windows: brings the toplevel list up to date (and runs
         // whatever capture work is due); nothing when nothing changed.
         state.capture_refresh();
+        // After everything that changes state this turn: `sync` replies, deadlines, and
+        // connections with requests left over.
+        state.ipc_refresh();
         // Events that destroy the object they are sent on cannot be sent from the request
         // that created it (see `ColorManagementState::pending_information`).
         state.color_management.flush_information();
@@ -343,6 +350,8 @@ pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Ska
     }
 
     info!("shutting down");
+    // IPC clients hear `shutdown` and the socket goes before the portal stops.
+    state.stop_ipc();
     state.stop_portal();
     // Once the portal was told to stop, so that it exports nothing more: the environment every
     // session of the user shares goes back to what Skarn found (bounded, half a second at most).

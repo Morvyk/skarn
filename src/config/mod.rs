@@ -21,11 +21,11 @@ pub mod keyboard;
 pub mod watch;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
     process::{Child, Stdio},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
 };
 
 use serde::Deserialize;
@@ -60,6 +60,8 @@ pub struct Config {
     pub capture: CaptureConfig,
     /// Workspace behaviour and rules.
     pub workspaces: crate::workspace::WorkspacesConfig,
+    /// The IPC socket.
+    pub ipc: crate::ipc::IpcConfig,
 }
 
 /// `[capture]`: who may capture the screen directly, and whether sharing is shown.
@@ -201,6 +203,12 @@ pub struct GeneralConfig {
     /// outside KDE Plasma 6, Chromium otherwise loads its Qt 5 shim first and hands it
     /// `-platform wayland`, which aborts the browser where qt5-wayland is not installed.
     pub chromium_prefer_qt6: bool,
+    /// Variables for every program Skarn starts, and for the session environment with
+    /// `export_environment` ([`child_env`], [`export_env`]): `{ QT_QPA_PLATFORMTHEME = "qt6ct" }`.
+    /// A name must be non-empty and hold no `=` or NUL, and may not be one Skarn sets itself
+    /// ([`RESERVED_ENV`]); a value may hold no NUL.
+    #[serde(deserialize_with = "env_vars")]
+    pub env: BTreeMap<EnvName, String>,
 }
 
 impl Default for GeneralConfig {
@@ -220,8 +228,84 @@ impl Default for GeneralConfig {
             portal: true,
             export_environment: true,
             chromium_prefer_qt6: true,
+            env: BTreeMap::new(),
         }
     }
+}
+
+/// The variables Skarn sets for its children itself, which `[general] env` may not set:
+/// `WAYLAND_DISPLAY` and `DISPLAY` name Skarn's servers, the desktop variables route portals and
+/// settings to Skarn ([`desktop_env`]), `SKARN_SOCKET` and `SKARN_EXE` reach Skarn's IPC
+/// ([`ipc_env`]), and the cursor has its own keys ([`cursor_env`]).
+pub const RESERVED_ENV: [&str; 9] = [
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "XDG_SESSION_TYPE",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_DESKTOP",
+    "SKARN_SOCKET",
+    "SKARN_EXE",
+    "XCURSOR_THEME",
+    "XCURSOR_SIZE",
+];
+
+/// The name of a variable of `[general] env`, validated.
+///
+/// Every variable Skarn hands its children is named by a `&'static str` (the environment is
+/// built from constant names, and the portal's export keeps them). A configured name is
+/// interned once for the life of the process ([`EnvName::new`]): there are a handful of them,
+/// and a name set again on reload is the same string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EnvName(&'static str);
+
+/// Every name [`EnvName::new`] interned, which [`export_env`] looks through for the ones a
+/// reload dropped.
+static ENV_NAMES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+
+impl EnvName {
+    /// Validates `name`: non-empty, no `=` or NUL, not one of [`RESERVED_ENV`].
+    pub fn new(name: &str) -> Result<EnvName, String> {
+        if name.is_empty() {
+            return Err("an environment variable needs a name".into());
+        }
+        if name.contains(['=', '\0']) {
+            return Err(format!("the environment variable name {name:?} holds '=' or NUL"));
+        }
+        if RESERVED_ENV.contains(&name) {
+            return Err(format!("{name} is set by Skarn itself and cannot be set in [general] env"));
+        }
+        let mut names = ENV_NAMES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(interned) = names.get(name) {
+            return Ok(EnvName(interned));
+        }
+        let interned: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        names.insert(interned);
+        Ok(EnvName(interned))
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for EnvName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        EnvName::new(&name).map_err(serde::de::Error::custom)
+    }
+}
+
+/// `[general] env`: the names validate themselves ([`EnvName`]); a value may hold no NUL, which
+/// no environment can carry.
+fn env_vars<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<EnvName, String>, D::Error> {
+    let vars = BTreeMap::<EnvName, String>::deserialize(deserializer)?;
+    if let Some((name, _)) = vars.iter().find(|(_, value)| value.contains('\0')) {
+        return Err(serde::de::Error::custom(format!(
+            "the value of {} holds a NUL character",
+            name.as_str()
+        )));
+    }
+    Ok(vars)
 }
 
 /// `[outputs."DP-1"]`.
@@ -881,7 +965,8 @@ pub fn inherited_chromium_flags() -> Option<&'static str> {
 /// through the portal the session environment), for `general`, the values Skarn inherited and
 /// the display XWayland serves once it is up: the desktop variables ([`desktop_env`]), the
 /// configured cursor ([`cursor_env`]), `CHROME_EXTRA_FLAGS` when [`chromium_flags`] makes one,
-/// and `DISPLAY`.
+/// `DISPLAY`, and last `[general] env` (so a `CHROME_EXTRA_FLAGS` of its own wins).
+/// [`Skarn::child_env`] adds the IPC's variables ([`ipc_env`]).
 pub fn child_env(
     general: &GeneralConfig,
     inherited_desktop: Option<&str>,
@@ -896,7 +981,44 @@ pub fn child_env(
     if let Some(display) = xwayland_display {
         env.push(("DISPLAY", format!(":{display}")));
     }
+    env.extend(general.env.iter().map(|(name, value)| (name.as_str(), value.clone())));
     env
+}
+
+/// The IPC's variables for Skarn's children (02 §3.3, contract A16): `SKARN_SOCKET`, the socket's
+/// path while the IPC is on, and `SKARN_EXE`, Skarn's executable ([`skarn_exe`]), with which a
+/// program Skarn started runs `skarn msg` when Skarn is not on `PATH` (run from a development
+/// tree, say). An inherited `SKARN_SOCKET` is never passed on: a child finds this Skarn or none.
+pub fn ipc_env(socket: Option<&Path>, exe: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut env = Vec::new();
+    if let Some(socket) = socket {
+        env.push(("SKARN_SOCKET", socket.to_string_lossy().into_owned()));
+    }
+    if let Some(exe) = exe {
+        env.push(("SKARN_EXE", exe.to_owned()));
+    }
+    env
+}
+
+/// The absolute path of Skarn's executable, read from `/proc/self/exe` once, on first use (the
+/// first environment built at startup).
+pub fn skarn_exe() -> Option<&'static str> {
+    static EXE: OnceLock<Option<String>> = OnceLock::new();
+    EXE.get_or_init(|| skarn_exe_from(std::fs::read_link("/proc/self/exe"), &|path| path.exists()))
+        .as_deref()
+}
+
+/// [`skarn_exe`] from what `/proc/self/exe` read (`link`): the path, without the `" (deleted)"`
+/// the kernel appends once the file was replaced when a file exists at the stripped path (a
+/// rebuilt binary, which is what a child should run). `None` when the link cannot be read or is
+/// not UTF-8.
+pub fn skarn_exe_from(link: io::Result<PathBuf>, exists: &dyn Fn(&Path) -> bool) -> Option<String> {
+    let path = link.ok()?;
+    let path = path.to_str()?;
+    match path.strip_suffix(" (deleted)") {
+        Some(stripped) if exists(Path::new(stripped)) => Some(stripped.to_owned()),
+        _ => Some(path.to_owned()),
+    }
 }
 
 /// Hands `[general] chromium_prefer_qt6` (`enabled`) to the session environment `supervisor`
@@ -953,6 +1075,39 @@ pub fn export_cursor(supervisor: &mut Supervisor, general: &GeneralConfig, inher
     }
 }
 
+/// Puts back, in the session environment `supervisor` exports, each variable of `[general] env`
+/// that `general` no longer sets: to the value Skarn inherited (`inherited`, [`inherited_var`]),
+/// or `""`, which unsets it. One not in the exported environment of this run is left alone. The
+/// variables `general` does set reach the export with the rest of the session environment
+/// ([`child_env`], [`crate::portal::supervisor::apply_env_config`]), and are put back at exit
+/// like every exported variable. Called with every config applied, beside [`export_cursor`].
+pub fn export_env(supervisor: &mut Supervisor, general: &GeneralConfig, inherited: &dyn Fn(&str) -> Option<String>) {
+    let names: Vec<&'static str> = ENV_NAMES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .copied()
+        .collect();
+    for name in names {
+        if general.env.keys().any(|configured| configured.as_str() == name) {
+            continue;
+        }
+        let Some(current) = supervisor.env_value(name) else {
+            continue;
+        };
+        let value = inherited(name).unwrap_or_default();
+        if current != value {
+            supervisor.update_env([(name, value.as_str())]);
+        }
+    }
+}
+
+/// The value of `name` Skarn inherited. Skarn never changes its own environment after startup
+/// (but for `WAYLAND_DISPLAY`, which `[general] env` cannot set), so this is what it found.
+pub fn inherited_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 /// Reaps the exited children of `children` with `try_wait`, keeping the running ones.
 /// Returns how many were reaped. Exit statuses are logged (debug for success, warn otherwise).
 pub fn reap_children(children: &mut Vec<Child>) -> usize {
@@ -1004,17 +1159,20 @@ impl Skarn {
     }
 
     /// The environment given to spawned clients and the portal ([`child_env`]): the desktop
-    /// variables, the cursor theme and size, `CHROME_EXTRA_FLAGS`, plus `DISPLAY` when XWayland
-    /// is running.
+    /// variables, the cursor theme and size, `CHROME_EXTRA_FLAGS`, `DISPLAY` when XWayland is
+    /// running, `[general] env`, and the IPC's `SKARN_SOCKET` (while it is on) and `SKARN_EXE`
+    /// ([`ipc_env`]).
     pub fn child_env(&self) -> Vec<(&'static str, String)> {
         let inherited_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
         let display = self.xwayland.as_ref().and_then(|state| state.display);
-        child_env(
+        let mut env = child_env(
             &self.config.general,
             inherited_desktop.as_deref(),
             inherited_chromium_flags(),
             display,
-        )
+        );
+        env.extend(ipc_env(self.ipc.path(), skarn_exe()));
+        env
     }
 
     /// Reaps exited children (called once per main-loop turn and before every spawn), the
@@ -1106,6 +1264,8 @@ impl Skarn {
         match load(&path) {
             Ok(config) => {
                 self.config = config.clone();
+                // Before the environment is applied, which carries `SKARN_SOCKET`.
+                self.ipc_apply_config(&config.ipc);
                 self.apply_config(&config);
                 self.apply_input_config(&config);
                 // `[capture] indicator` shows or hides it at once.
@@ -1501,9 +1661,117 @@ mod tests {
     }
 
     #[test]
+    fn general_env_names_are_checked_where_they_are_written() {
+        let config =
+            parse("[general]\nenv = { QT_QPA_PLATFORMTHEME = \"qt6ct\", XDG_MENU_PREFIX = \"arch-\" }\n").unwrap();
+        let env: Vec<(&str, &str)> = config
+            .general
+            .env
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(env, [("QT_QPA_PLATFORMTHEME", "qt6ct"), ("XDG_MENU_PREFIX", "arch-")]);
+        assert!(parse("[general.env]\nFOO = \"\"\n").is_ok(), "an empty value is a value");
+
+        for reserved in RESERVED_ENV {
+            let err = parse(&format!("[general]\nenv = {{ {reserved} = \"x\" }}\n")).unwrap_err();
+            assert!(err.starts_with("line 2, column 9:"), "{reserved}: {err}");
+            assert!(err.contains("set by Skarn itself"), "{err}");
+        }
+        let err = parse("[general.env]\nOK = \"1\"\n\"A=B\" = \"x\"\n").unwrap_err();
+        assert!(err.starts_with("line 3, column 1:") && err.contains("'='"), "{err}");
+        let err = parse("[general.env]\n\"\" = \"x\"\n").unwrap_err();
+        assert!(err.starts_with("line 2, column 1:") && err.contains("needs a name"), "{err}");
+        let err = parse("[general.env]\nNUL = \"a\\u0000b\"\n").unwrap_err();
+        assert!(err.starts_with("line 1, column 1:") && err.contains("NUL"), "{err}");
+        assert!(parse("[general]\nenv = { N = 1 }\n").is_err(), "values are strings");
+
+        // One interned string per name, however often it is parsed.
+        let a = EnvName::new("SKARN_TEST_INTERNED").unwrap();
+        let b = EnvName::new("SKARN_TEST_INTERNED").unwrap();
+        assert!(std::ptr::eq(a.as_str(), b.as_str()));
+    }
+
+    #[test]
+    fn children_get_general_env_last_and_the_ipc_variables() {
+        let general = parse("[general.env]\nQT_QPA_PLATFORMTHEME = \"qt6ct\"\n").unwrap().general;
+        let env = child_env(&general, None, None, Some(1));
+        assert_eq!(
+            env[env.len() - 2..],
+            [
+                ("DISPLAY", ":1".to_string()),
+                ("QT_QPA_PLATFORMTHEME", "qt6ct".to_string())
+            ]
+        );
+        assert_eq!(
+            ipc_env(Some(Path::new("/run/user/1000/skarn/wayland-1.sock")), Some("/usr/bin/skarn")),
+            [
+                ("SKARN_SOCKET", "/run/user/1000/skarn/wayland-1.sock".to_string()),
+                ("SKARN_EXE", "/usr/bin/skarn".to_string())
+            ]
+        );
+        assert!(ipc_env(None, None).is_empty(), "no socket while the IPC is off");
+    }
+
+    #[test]
+    fn skarn_exe_is_the_running_binary_without_deleted() {
+        let link = |path: &str| Ok(PathBuf::from(path));
+        let exists = |path: &Path| path == Path::new("/home/u/skarn/target/debug/skarn");
+        // A binary rebuilt in place: the kernel says "(deleted)", the new file is there.
+        assert_eq!(
+            skarn_exe_from(link("/home/u/skarn/target/debug/skarn (deleted)"), &exists).as_deref(),
+            Some("/home/u/skarn/target/debug/skarn")
+        );
+        // Deleted and not replaced: the path as the kernel gave it.
+        assert_eq!(
+            skarn_exe_from(link("/opt/skarn (deleted)"), &exists).as_deref(),
+            Some("/opt/skarn (deleted)")
+        );
+        assert_eq!(skarn_exe_from(link("/usr/bin/skarn"), &exists).as_deref(), Some("/usr/bin/skarn"));
+        assert_eq!(skarn_exe_from(Err(io::ErrorKind::NotFound.into()), &exists), None);
+        // What this process reads is this test binary.
+        let exe = skarn_exe().expect("/proc/self/exe");
+        assert_eq!(Path::new(exe), std::env::current_exe().unwrap());
+    }
+
+    #[test]
+    fn general_env_is_exported_and_put_back_when_removed() {
+        let pairs = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let with = parse("[general.env]\nSKARN_TEST_EXPORTED = \"on\"\nSKARN_TEST_KEPT = \"k\"\n")
+            .unwrap()
+            .general;
+        let without = parse("[general.env]\nSKARN_TEST_KEPT = \"k\"\n").unwrap().general;
+        let mut supervisor = Supervisor::new(&with);
+        // What `Skarn::refresh_portal_env` builds at startup: the variables are exported.
+        let env = child_env(&with, None, None, None);
+        supervisor.update_env(env.iter().map(|(name, value)| (*name, value.as_str())));
+        assert_eq!(supervisor.env_value("SKARN_TEST_EXPORTED"), Some("on"));
+        supervisor.take_env();
+
+        // Still configured: nothing to put back.
+        export_env(&mut supervisor, &with, &|_| None);
+        assert!(supervisor.take_env_changes().is_empty());
+        // Removed: back to what Skarn inherited, or unset.
+        export_env(&mut supervisor, &without, &|name| (name == "SKARN_TEST_EXPORTED").then(|| "old".into()));
+        assert_eq!(supervisor.take_env_changes(), pairs(&[("SKARN_TEST_EXPORTED", "old")]));
+        export_env(&mut supervisor, &without, &|_| None);
+        assert_eq!(supervisor.take_env_changes(), pairs(&[("SKARN_TEST_EXPORTED", "")]));
+        // A name never exported in this run is left alone.
+        let mut fresh = Supervisor::new(&without);
+        export_env(&mut fresh, &without, &|_| None);
+        assert!(fresh.take_env_changes().is_empty());
+    }
+
+    #[test]
     fn the_example_config_parses() {
         let config = parse(include_str!("../../config.example.toml")).unwrap();
         assert_eq!(config.capture, CaptureConfig::default());
+        assert_eq!(config.ipc, crate::ipc::IpcConfig::default());
         assert_eq!(config.general, GeneralConfig::default());
         assert_eq!(config.input, InputConfig::default());
         // The file chooser copies these defaults and checks them against the example.

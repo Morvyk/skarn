@@ -112,6 +112,17 @@ chromium_prefer_qt6 = true
 startup = []
 # startup = ["waybar", "kitty"]
 
+# Environment variables for every program Skarn starts (startup commands, spawn
+# bindings, the portal), and, with export_environment, for the programs D-Bus and
+# systemd start. A name may not be one Skarn sets itself: WAYLAND_DISPLAY, DISPLAY,
+# XDG_SESSION_TYPE, XDG_CURRENT_DESKTOP, XDG_SESSION_DESKTOP, SKARN_SOCKET, SKARN_EXE,
+# XCURSOR_THEME or XCURSOR_SIZE (set the cursor with cursor_theme and cursor_size). A
+# reload applies to programs started afterwards; a variable removed from here gets back
+# the value Skarn inherited in the exported environment. Besides these, every program
+# Skarn starts gets SKARN_SOCKET (the IPC socket, see [ipc]) and SKARN_EXE (the path of
+# Skarn's own executable, to run `skarn msg` with when skarn is not on PATH).
+# env = { QT_QPA_PLATFORMTHEME = "qt6ct", XDG_MENU_PREFIX = "arch-" }
+
 
 # ---------------------------------------------------------------------------
 # [input]: pointing devices (mice, touchpads, trackballs). Applied to every
@@ -388,3 +399,38 @@ focus_follows_pointer = true
 # "1" = { name = "web", output = "DP-1", persistent = true }
 # "2" = { name = "code" }
 # "special:magic" = { output = "DP-1" }
+
+
+# ---------------------------------------------------------------------------
+# [ipc]: the socket programs use to query and control Skarn (skarn msg, shells,
+# scripts). $XDG_RUNTIME_DIR/skarn/<WAYLAND_DISPLAY>.sock, exported as SKARN_SOCKET
+# to everything Skarn starts. Skarn refuses to open it when XDG_RUNTIME_DIR is not
+# yours alone (mode 0700). See docs/IPC.md.
+# ---------------------------------------------------------------------------
+[ipc]
+
+# Serve the socket. false closes it (on reload too).
+enable = true
+
+# What programs of your user may do through it. Classes:
+#   read     windows, workspaces, outputs, layers, keyboard, binds, config, events
+#   cursor   the pointer position and what is under it
+#   window   focus, move, resize, close windows; switch workspaces and layouts
+#   output   turn outputs off and on, change modes and scales at runtime
+#   input    move and click the pointer, press keys, type text
+#   capture  screenshots and the colour picker (also subject to [capture] clients)
+#   binds    key bindings a program registers for itself
+#   exec     start programs, reload this file
+#   session  exit Skarn, switch virtual terminals
+# A program running as your user can edit this file and start programs anyway;
+# a stricter set limits what a misbehaving script can do by accident:
+#   allow = ["read", "window", "cursor"]
+# A change applies to the next request of every connection.
+allow = ["read", "cursor", "window", "output", "input", "capture", "binds", "exec", "session"]
+
+# Flatpak and Snap applications are refused (never grant them xdg-run/skarn).
+# Application ids listed here may use the read class only.
+sandboxed_read = []
+
+# Log connections and privileged requests at info level (false: debug).
+audit = true
