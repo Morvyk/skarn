@@ -11,10 +11,15 @@
 //!   configured theme, then in `hicolor`, `Adwaita` and `breeze` as fallbacks.
 //! * PNGs are decoded at their native size (the GPU scales them; lookups ask for a size at
 //!   least as large as needed). SVGs are rasterised with resvg to exactly the requested size.
-//! * The desktop-file index is built lazily on the first [`IconLoader::load_for_app_id`] (or
-//!   [`IconLoader::app_name`]) by one pass over the `applications/` directories of the XDG data
+//! * The desktop-file index is one pass over the `applications/` directories of the XDG data
 //!   dirs (plus flatpak exports), reading only the `Icon`, `Name` and `StartupWMClass` keys of
-//!   each `[Desktop Entry]`.
+//!   each `[Desktop Entry]`. Skarn builds it on the icon thread (`skarn-icons`,
+//!   [`crate::ipc::icons`]) and shares it with the loader ([`IconLoader::set_index`]), so the
+//!   titlebars and the IPC's icon descriptors match windows to the same entries and the main
+//!   thread never scans. Without that thread (the previews and the tests) the loader scans on
+//!   first use.
+//! * [`chain`] is the order a window's icon sources are tried in (02 §14.1), for the titlebar
+//!   and the IPC alike.
 
 use std::{
     collections::HashMap,
@@ -25,6 +30,7 @@ use std::{
 };
 
 use resvg::{tiny_skia, usvg};
+use skarn_ipc::model::IconSourceKind;
 
 use super::image::Image;
 
@@ -37,9 +43,10 @@ const MAX_CACHE_ENTRIES: usize = 512;
 
 pub struct IconLoader {
     theme: String,
-    index: Option<DesktopIndex>,
+    index: Option<Arc<DesktopIndex>>,
+    /// The icon thread builds the index and hands it over: no scan here meanwhile.
+    awaiting_index: bool,
     named: HashMap<(String, u32), Option<Arc<Image>>>,
-    apps: HashMap<(String, u32), Option<Arc<Image>>>,
 }
 
 impl IconLoader {
@@ -55,13 +62,12 @@ impl IconLoader {
         IconLoader {
             theme,
             index: None,
+            awaiting_index: false,
             named: HashMap::new(),
-            apps: HashMap::new(),
         }
     }
 
     /// The icon theme in use.
-    #[allow(dead_code)]
     pub fn theme(&self) -> &str {
         &self.theme
     }
@@ -87,44 +93,43 @@ impl IconLoader {
         image
     }
 
-    /// Loads the icon of the application with the given xdg `app_id` through its `.desktop`
-    /// file. Cached; the desktop-file index is built on the first call.
-    pub fn load_for_app_id(&mut self, app_id: &str, size_px: u32) -> Option<Arc<Image>> {
-        let key = (app_id.to_owned(), size_px);
-        if let Some(cached) = self.apps.get(&key) {
-            return cached.clone();
-        }
-        let icon_name = self.index().icon_for(app_id).map(str::to_owned);
-        let image = match icon_name {
-            Some(icon) => self.load_named(&icon, size_px),
-            None => {
-                tracing::debug!(app_id, "no desktop file with an icon");
-                None
-            }
-        };
-        if self.apps.len() >= MAX_CACHE_ENTRIES {
-            self.apps.clear();
-        }
-        self.apps.insert(key, image.clone());
-        image
-    }
-
     /// The name of the application with the given xdg `app_id`, from its `.desktop` file (see
-    /// [`DesktopIndex::name_for`]). The desktop-file index is built on the first call.
+    /// [`DesktopIndex::name_for`]). `None` while the icon thread is still building the index.
     pub fn app_name(&mut self, app_id: &str) -> Option<String> {
-        self.index().name_for(app_id).map(str::to_owned)
+        self.index()?.name_for(app_id).map(str::to_owned)
     }
 
-    /// The desktop-file index, built on first use.
-    fn index(&mut self) -> &DesktopIndex {
-        self.index.get_or_insert_with(|| DesktopIndex::scan(&DesktopIndex::default_dirs()))
+    /// The desktop-file index: the one the icon thread built, else (when no icon thread will
+    /// hand one over) a scan on first use. `None` while the icon thread is building it.
+    pub fn index(&mut self) -> Option<Arc<DesktopIndex>> {
+        if self.index.is_none() && !self.awaiting_index {
+            self.index = Some(Arc::new(DesktopIndex::scan(&DesktopIndex::default_dirs())));
+        }
+        self.index.clone()
     }
 
-    /// Drops every cached image and the desktop-file index.
+    /// The icon thread will hand the index over ([`IconLoader::set_index`]): until then
+    /// desktop entries match nothing, and nothing is scanned on the calling thread.
+    pub fn await_index(&mut self) {
+        self.awaiting_index = true;
+    }
+
+    /// Uses `index` from now on (a fresh scan of the icon thread). Cached images are kept: the
+    /// names they were looked up by did not change, only which entry an app id finds.
+    pub fn set_index(&mut self, index: Arc<DesktopIndex>) {
+        self.index = Some(index);
+    }
+
+    /// Uses the index of `other` (and waits for the icon thread's when `other` does).
+    pub fn share_index_of(&mut self, other: &IconLoader) {
+        self.index = other.index.clone();
+        self.awaiting_index = other.awaiting_index;
+    }
+
+    /// Drops every cached image. The desktop-file index is kept: it depends on neither the
+    /// theme nor the icon size.
     pub fn clear(&mut self) {
         self.named.clear();
-        self.apps.clear();
-        self.index = None;
     }
 
     /// Finds the file for an icon name: an absolute path as is, otherwise a theme lookup.
@@ -136,18 +141,28 @@ impl IconLoader {
         if path.is_absolute() {
             return path.is_file().then(|| path.to_path_buf());
         }
-        let size = size_px.clamp(1, u16::MAX as u32) as u16;
-        std::iter::once(self.theme.as_str())
-            .chain(FALLBACK_THEMES.into_iter().filter(|theme| *theme != self.theme))
-            .find_map(|theme| {
-                freedesktop_icons::lookup(name)
-                    .with_size(size)
-                    .with_scale(1)
-                    .with_theme(theme)
-                    .with_cache()
-                    .find()
-            })
+        theme_lookup(name, size_px, &self.theme)
     }
+}
+
+/// Finds the file of the theme icon `name` for about `size_px` pixels in `theme`, then in the
+/// fallback themes. Blocks on the file system (the lookup cache of `freedesktop-icons` makes
+/// repeated lookups cheap).
+pub fn theme_lookup(name: &str, size_px: u32, theme: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let size = size_px.clamp(1, u16::MAX as u32) as u16;
+    std::iter::once(theme)
+        .chain(FALLBACK_THEMES.into_iter().filter(|fallback| *fallback != theme))
+        .find_map(|theme| {
+            freedesktop_icons::lookup(name)
+                .with_size(size)
+                .with_scale(1)
+                .with_theme(theme)
+                .with_cache()
+                .find()
+        })
 }
 
 /// The user's icon theme directory name from `gsettings` (what GTK apps use) or from the
@@ -187,8 +202,9 @@ fn detect_theme() -> Option<String> {
     None
 }
 
-/// Reads and decodes an icon file by extension.
-fn load_file(path: &Path, size_px: u32) -> Option<Image> {
+/// Reads and decodes an icon file by extension: a PNG at its own size, an SVG rendered at
+/// `size_px`.
+pub fn load_file(path: &Path, size_px: u32) -> Option<Image> {
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -311,6 +327,8 @@ pub fn render_svg(bytes: &[u8], size: u32) -> Result<Image, String> {
 struct DesktopEntry {
     /// Desktop file id without `.desktop`, subdirectories joined with `-` (`kde-org.kde.foo`).
     id: String,
+    /// The file itself (the IPC's `desktop_file`).
+    path: PathBuf,
     /// File stem (no directory, no `.desktop`).
     stem: String,
     /// `Icon=` value.
@@ -322,7 +340,8 @@ struct DesktopEntry {
 }
 
 /// An index of the `.desktop` files that carry an `Icon=` or a `Name=`, in data-dir priority
-/// order.
+/// order. Plain data (`Send + Sync`): the icon thread builds it and the main thread reads it
+/// through an `Arc`.
 #[derive(Debug, Default)]
 pub struct DesktopIndex {
     entries: Vec<DesktopEntry>,
@@ -415,8 +434,37 @@ impl DesktopIndex {
     /// last segment of a reverse-DNS id (`org.kde.dolphin` -> `dolphin.desktop`), the last
     /// segment of the desktop file's name (`dolphin` -> `org.kde.dolphin.desktop`); then the
     /// same again with a `.desktop` suffix or a trailing `-suffix` removed from the id.
+    #[cfg_attr(not(test), allow(dead_code))] // Windows resolve their entry (`resolve`).
     pub fn icon_for(&self, app_id: &str) -> Option<&str> {
         self.lookup(app_id, |entry| entry.icon.as_deref())
+    }
+
+    /// The entry of a window's application (02 §14.3): the first candidate that matches wins.
+    /// A [`Candidate::Exact`] matches only the desktop id itself (a sandbox's app id: Flatpak
+    /// exports the application's desktop file under that id, and a client cannot forge it); a
+    /// [`Candidate::Heuristic`] matches like [`DesktopIndex::icon_for`]. Entries with an icon
+    /// are preferred: only when no candidate finds one is an entry with just a name taken.
+    pub fn resolve(&self, candidates: &[Candidate<'_>]) -> Option<DesktopMatch<'_>> {
+        let find = |usable: &dyn Fn(&DesktopEntry) -> bool| {
+            candidates.iter().find_map(|candidate| match *candidate {
+                Candidate::Exact(id) => {
+                    let id = id.trim();
+                    let id = id.strip_suffix(".desktop").unwrap_or(id);
+                    self.entries
+                        .iter()
+                        .find(|entry| !id.is_empty() && entry.id == id && usable(entry))
+                }
+                Candidate::Heuristic(app_id) => self.lookup_entry(app_id, usable),
+            })
+        };
+        find(&|entry| entry.icon.is_some())
+            .or_else(|| find(&|_| true))
+            .map(|entry| DesktopMatch {
+                id: format!("{}.desktop", entry.id),
+                path: &entry.path,
+                icon: entry.icon.as_deref(),
+                name: entry.name.as_deref(),
+            })
     }
 
     /// The `Name=` of the best matching desktop file for `app_id` (`Firefox` for `firefox`),
@@ -428,6 +476,17 @@ impl DesktopIndex {
 
     /// The `field` of the best matching entry that has one (see [`DesktopIndex::icon_for`]).
     fn lookup<'a>(&'a self, app_id: &str, field: impl Fn(&'a DesktopEntry) -> Option<&'a str>) -> Option<&'a str> {
+        self.lookup_with(app_id, &field)
+    }
+
+    /// The best matching entry for which `usable` holds.
+    fn lookup_entry(&self, app_id: &str, usable: &dyn Fn(&DesktopEntry) -> bool) -> Option<&DesktopEntry> {
+        self.lookup_with(app_id, &|entry| usable(entry).then_some(entry))
+    }
+
+    /// The first `field` of an entry matching `app_id`, by the steps of
+    /// [`DesktopIndex::icon_for`].
+    fn lookup_with<'a, T>(&'a self, app_id: &str, field: &dyn Fn(&'a DesktopEntry) -> Option<T>) -> Option<T> {
         let app_id = app_id.trim();
         if app_id.is_empty() {
             return None;
@@ -441,10 +500,10 @@ impl DesktopIndex {
                 candidates.push(head);
             }
         }
-        candidates.into_iter().find_map(|candidate| self.find(candidate, &field))
+        candidates.into_iter().find_map(|candidate| self.find(candidate, field))
     }
 
-    fn find<'a>(&'a self, id: &str, field: &impl Fn(&'a DesktopEntry) -> Option<&'a str>) -> Option<&'a str> {
+    fn find<'a, T>(&'a self, id: &str, field: &dyn Fn(&'a DesktopEntry) -> Option<T>) -> Option<T> {
         let lower = id.to_ascii_lowercase();
         let last_segment = |s: &str| s.rsplit('.').next().unwrap_or(s).to_owned();
         let last = last_segment(&lower);
@@ -464,6 +523,170 @@ impl DesktopIndex {
             .iter()
             .find_map(|matches| self.entries.iter().filter(|e| matches(e)).find_map(field))
     }
+}
+
+/// What [`DesktopIndex::resolve`] looks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Candidate<'a> {
+    /// A desktop id that only matches itself (with or without `.desktop`).
+    Exact(&'a str),
+    /// An application id matched by the index's heuristics.
+    Heuristic(&'a str),
+}
+
+/// The desktop entry a window's application is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopMatch<'a> {
+    /// The desktop id with `.desktop` (`org.mozilla.firefox.desktop`).
+    pub id: String,
+    /// The `.desktop` file.
+    pub path: &'a Path,
+    /// `Icon=`: a theme name or an absolute path.
+    pub icon: Option<&'a str>,
+    /// `Name=`, untranslated.
+    pub name: Option<&'a str>,
+}
+
+/// What a window offers for its icon, for [`chain`]: the `xdg_toplevel_icon_v1` state and the
+/// application id of a Wayland window, or the class of an X11 window and whether its
+/// `_NET_WM_ICON` has pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IconFacts<'a> {
+    /// The toplevel icon's name.
+    pub toplevel_name: Option<&'a str>,
+    /// The toplevel icon has pixel buffers.
+    pub has_buffers: bool,
+    /// The xdg app id (for an X11 window, what [`crate::window::app_id`] says).
+    pub app_id: &'a str,
+    /// The app id of the sandbox the client connected through (Flatpak's security context).
+    pub sandbox_app_id: Option<&'a str>,
+    /// `WM_CLASS` class and instance of an X11 window; `None` for a Wayland window.
+    pub x11_class: Option<(&'a str, &'a str)>,
+    /// The X11 window's `_NET_WM_ICON` has usable images.
+    pub has_x11_pixels: bool,
+}
+
+/// A desktop entry's `Icon=`, told apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryIcon<'a> {
+    /// A theme icon name.
+    Name(&'a str),
+    /// An absolute path to an image file.
+    File(&'a str),
+}
+
+impl<'a> EntryIcon<'a> {
+    /// `Icon=` as a name or an absolute file; a relative path is neither (it has no meaning
+    /// outside the program that wrote it).
+    pub fn of(icon: &'a str) -> Option<EntryIcon<'a>> {
+        let icon = icon.trim();
+        if icon.is_empty() {
+            None
+        } else if Path::new(icon).is_absolute() {
+            Some(EntryIcon::File(icon))
+        } else if icon.contains('/') {
+            None
+        } else {
+            Some(EntryIcon::Name(icon))
+        }
+    }
+
+    /// The name or the path, as the loader takes either.
+    pub fn as_str(&self) -> &'a str {
+        match *self {
+            EntryIcon::Name(text) | EntryIcon::File(text) => text,
+        }
+    }
+}
+
+/// Where a window's icon comes from (02 §14.1): the sources that can give it pixels, best first,
+/// and what the descriptor names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Chain<'a> {
+    /// The sources to try, in order; empty when the window has no icon at all.
+    pub order: Vec<IconSourceKind>,
+    /// The toplevel icon's name, when it is usable (a theme name, not a path).
+    pub toplevel_name: Option<&'a str>,
+    /// The desktop entry of the application, whether or not the icon comes from it.
+    pub entry: Option<DesktopMatch<'a>>,
+    /// The entry's `Icon=`, when usable.
+    pub entry_icon: Option<EntryIcon<'a>>,
+    /// An entry was looked for and none matched: the index may be older than the application.
+    pub missed: bool,
+}
+
+impl Chain<'_> {
+    /// The source the descriptor reports: the first to try.
+    pub fn source(&self) -> IconSourceKind {
+        self.order.first().copied().unwrap_or(IconSourceKind::None)
+    }
+}
+
+/// The icon chain of a window (02 §14.1). A Wayland window: the toplevel icon's name (a name
+/// containing `/` is not followed), its buffers, then the desktop entry of the sandbox's app id
+/// (exactly) or of the app id (heuristically). An X11 window: the desktop entry of its class,
+/// then of its instance (theme icons scale and are usually better than the small bitmaps of
+/// `_NET_WM_ICON`), then its own pixels. `index` is `None` until the icon thread built it: then
+/// no entry matches, and nothing counts as a miss.
+pub fn chain<'a>(facts: &IconFacts<'a>, index: Option<&'a DesktopIndex>) -> Chain<'a> {
+    let mut candidates = Vec::new();
+    match facts.x11_class {
+        Some((class, instance)) => {
+            candidates.extend(
+                [class, instance]
+                    .into_iter()
+                    .filter(|id| !id.trim().is_empty())
+                    .map(Candidate::Heuristic),
+            );
+        }
+        None => {
+            if let Some(id) = facts.sandbox_app_id.filter(|id| !id.trim().is_empty()) {
+                candidates.push(Candidate::Exact(id));
+            }
+            if !facts.app_id.trim().is_empty() {
+                candidates.push(Candidate::Heuristic(facts.app_id));
+            }
+        }
+    }
+    let entry = index.and_then(|index| index.resolve(&candidates));
+    let missed = index.is_some() && entry.is_none() && !candidates.is_empty();
+    let entry_icon = entry.as_ref().and_then(|entry| entry.icon).and_then(EntryIcon::of);
+    let toplevel_name = facts
+        .toplevel_name
+        .filter(|name| !name.trim().is_empty() && !name.contains('/'));
+
+    let mut order = Vec::new();
+    let mut push = |kind: IconSourceKind, usable: bool| {
+        if usable {
+            order.push(kind);
+        }
+    };
+    if facts.x11_class.is_some() {
+        push(IconSourceKind::DesktopEntry, entry_icon.is_some());
+        push(IconSourceKind::X11, facts.has_x11_pixels);
+    } else {
+        push(IconSourceKind::ToplevelName, toplevel_name.is_some());
+        push(IconSourceKind::ToplevelBuffer, facts.has_buffers);
+        push(IconSourceKind::DesktopEntry, entry_icon.is_some());
+    }
+    Chain {
+        order,
+        toplevel_name,
+        entry,
+        entry_icon,
+        missed,
+    }
+}
+
+/// Premultiplies straight RGBA8 pixels (`_NET_WM_ICON`'s, once parsed) into an [`Image`].
+pub fn image_from_straight_rgba(width: u32, height: u32, rgba: &[u8]) -> Image {
+    let mut image = Image::new(width, height);
+    let premul = |c: u8, a: u8| ((c as u32 * a as u32 + 127) / 255) as u8;
+    for (s, d) in rgba.chunks_exact(4).zip(image.pixels.chunks_exact_mut(4)) {
+        let a = s[3];
+        d.copy_from_slice(&[premul(s[2], a), premul(s[1], a), premul(s[0], a), a]);
+    }
+    image
 }
 
 /// A `.desktop` string value with its escapes (`\s`, `\n`, `\t`, `\r`, `\\`) resolved. The
@@ -549,6 +772,7 @@ fn parse_desktop_file(path: &Path, prefix: &str) -> Option<DesktopEntry> {
     };
     Some(DesktopEntry {
         id,
+        path: path.to_path_buf(),
         stem: stem.to_owned(),
         icon,
         name,
@@ -675,7 +899,7 @@ mod tests {
         println!("index: {} entries in {:?} from {:?}", index.len(), start.elapsed(), DesktopIndex::default_dirs());
         for app_id in ["firefox", "org.kde.dolphin", "org.gnome.Nautilus", "Alacritty", "kitty", "code", "nothing-here"] {
             let start = Instant::now();
-            let image = loader.load_for_app_id(app_id, 32);
+            let image = index.icon_for(app_id).and_then(|icon| loader.load_named(icon, 32));
             println!(
                 "{app_id}: icon {:?} -> {:?} in {:?}",
                 index.icon_for(app_id),

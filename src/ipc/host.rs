@@ -72,7 +72,8 @@ pub(crate) type ActiveWindowState = ActiveWindow<Window>;
 
 impl Skarn {
     /// Answers the query `request` (02 §8.2); `None` for every other method. `config-get`
-    /// (S1.IPC.7) and `window-icon` (S1.IPC.13) are not answered here yet.
+    /// (S1.IPC.7) is not answered here yet; `window-icon` is asynchronous
+    /// ([`Skarn::ipc_window_icon`]).
     pub(crate) fn ipc_query(&mut self, request: &Request) -> Option<Result<Value, IpcError>> {
         Some(match request {
             Request::Windows(_) => ok(WindowsReply {
@@ -217,9 +218,11 @@ impl Skarn {
         self.ipc.active.focus_changed(focused);
     }
 
-    /// A window is gone (`on_window_closed`): it is not the active window any more.
+    /// A window is gone (`on_window_closed`): it is not the active window any more, and the
+    /// icon file it named may be collected after a grace period.
     pub(crate) fn ipc_window_closed(&mut self, window: &Window) {
         self.ipc.active.window_closed(window);
+        self.ipc_icon_window_closed(window);
     }
 
     /*

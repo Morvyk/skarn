@@ -573,13 +573,14 @@ impl Skarn {
 
     /// Whether X11 window icons can come from `_NET_WM_ICON` (the IPC's `x11-icons` feature):
     /// XWayland runs and the helper has not failed to connect.
-    #[allow(dead_code)] // Its callers come with the IPC's icons (IPC.13).
-    pub fn x11_icons_available(&mut self) -> bool {
-        self.x11_link().is_some()
+    pub fn x11_icons_available(&self) -> bool {
+        self.xwayland
+            .as_ref()
+            .and_then(|state| state.helper.as_ref())
+            .is_some_and(|link| !link.failed)
     }
 
     /// The usable `_NET_WM_ICON` images of the X11 window `xid`, empty when it has none (yet).
-    #[allow(dead_code)] // Its callers come with the IPC's icons (IPC.13).
     pub fn x11_icons(&self, xid: u32) -> &[Arc<X11Icon>] {
         self.xwayland
             .as_ref()

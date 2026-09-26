@@ -41,7 +41,7 @@ bitflags::bitflags! {
         const URGENT = 1 << 6;
         /// Its transient parent.
         const PARENT = 1 << 7;
-        /// Its icon (reserved for the IPC's icon work).
+        /// Its icon's pixels outside a commit (an X11 window's `_NET_WM_ICON`).
         const ICON = 1 << 8;
     }
 }
@@ -99,12 +99,16 @@ impl Skarn {
     /// * `PARENT`: `parent_changed`, and the end of a transient link (a portal dialog's, a parent
     ///   that closed: `clear_transients`);
     /// * `WORKSPACE`: `apply_workspace_changes` (WM.4); `URGENT`: whoever calls
-    ///   [`crate::window::set_urgent`] and changes it (WM.12, the IPC).
+    ///   [`crate::window::set_urgent`] and changes it (WM.12, the IPC);
+    /// * `ICON`: the X11 helper, when a window's `_NET_WM_ICON` changed.
     ///
     /// Consumers throttle: `GEOMETRY` comes with every commit of a resize.
-    pub fn on_window_changed(&mut self, _window: &Window, change: WindowChange) {
+    pub fn on_window_changed(&mut self, window: &Window, change: WindowChange) {
         if change.intersects(WindowChange::TITLE | WindowChange::APP_ID) {
             self.capture.toplevels_changed();
+        }
+        if change.contains(WindowChange::ICON) {
+            self.window_icon_changed(window);
         }
     }
 
