@@ -23,9 +23,13 @@ use serde_json::{json, Value};
 use skarn_ipc::{model::Peer, Action, ActionReply, Class, ClassSet, ErrorCode, LineBuffer, Request, Topic};
 use smithay::reexports::calloop::{EventLoop, LoopHandle};
 
+use crate::config::Chord;
+
 use super::{
     actions::{ActionContext, ActionOrigin, ActionStart},
     admission::tests::FakeProc,
+    binds::{self, ClientBind},
+    publisher::Update,
     server::{self, Dispatcher, Handled},
     ConnId, IpcConfig, IpcState, JobId, MAX_ASYNC, MAX_BATCH, MAX_CONNECTIONS, MAX_LINE, STALL_TIMEOUT,
 };
@@ -53,6 +57,12 @@ struct Host {
     jobs: Vec<JobId>,
     /// The size of the `windows` reply.
     windows_bytes: usize,
+    /// Chords `[binds]` or a global shortcut has, by bind id.
+    taken: Vec<(Chord, String)>,
+    /// How often the runtime binds changed.
+    binds_changed: usize,
+    /// Whether the `binds` topic is built (from the runtime binds alone).
+    publish_binds: bool,
 }
 
 impl Dispatcher for Host {
@@ -106,6 +116,26 @@ impl Dispatcher for Host {
         self.closed.push(conn);
     }
 
+    fn bind_taken(&self, chord: &Chord) -> Option<String> {
+        self.taken
+            .iter()
+            .find(|(taken, _)| taken == chord)
+            .map(|(_, id)| id.clone())
+    }
+
+    fn client_binds_changed(&mut self) {
+        self.binds_changed += 1;
+    }
+
+    fn event_update(&mut self, _now: Instant) -> Update {
+        Update {
+            binds: self
+                .publish_binds
+                .then(|| self.ipc.client_binds.iter().map(ClientBind::to_model).collect()),
+            ..Update::default()
+        }
+    }
+
     fn time_ms(&self) -> u64 {
         42
     }
@@ -141,6 +171,9 @@ impl Harness {
             closed: Vec::new(),
             jobs: Vec::new(),
             windows_bytes: 16,
+            taken: Vec::new(),
+            binds_changed: 0,
+            publish_binds: false,
         };
         let path = server::start(&mut host, Some(&runtime), "wayland-9").unwrap();
         Harness {
@@ -976,4 +1009,101 @@ fn a_reload_that_takes_a_class_away_unsubscribes() {
         json!({"event": "unsubscribed", "topics": ["cursor"], "reason": "permission"})
     );
     assert_eq!(harness.host.ipc.publisher.wanted(), Topic::Custom.into());
+}
+
+#[test]
+fn runtime_binds_are_registered_checked_and_notify_only_their_owner() {
+    let mut harness = Harness::new("binds");
+    harness.host.publish_binds = true;
+    let taken = binds::check_chord("Super+Return").unwrap().0;
+    harness.host.taken.push((taken, "config:Super+Return".into()));
+    let mut owner = harness.connect();
+    let mut other = harness.connect();
+    let owner_conn = ConnId(harness.host.ipc.next_conn - 2);
+
+    let register = |id: u64, chord: &str| json!({"id": id, "method": "register-bind", "params": {"chord": chord}});
+    let reply = harness.call(&mut owner, register(1, "a"));
+    assert_eq!(code(&reply), "unsafe-chord");
+    let reply = harness.call(&mut owner, register(2, "Shift+A"));
+    assert_eq!(code(&reply), "unsafe-chord");
+    let reply = harness.call(&mut owner, register(3, "Super+Nope"));
+    assert_eq!(code(&reply), "invalid-chord");
+    let reply = harness.call(&mut owner, register(4, "super+return"));
+    assert_eq!(code(&reply), "bind-conflict");
+    assert_eq!(reply["error"]["data"]["with"], "config:Super+Return");
+    assert_eq!(harness.host.binds_changed, 0, "nothing registered");
+
+    let reply = harness.call(
+        &mut owner,
+        json!({"id": 5, "method": "register-bind", "params": {"chord": "Alt+Tab", "description": "Switch", "on": "both"}}),
+    );
+    let bind = &reply["ok"]["bind"];
+    assert_eq!(bind["id"], "client:1", "{reply}");
+    assert_eq!(bind["chord"], "Alt+Tab");
+    assert_eq!(bind["description"], "Switch");
+    assert_eq!(bind["source"], "client");
+    assert_eq!(bind["on"], "both");
+    assert_eq!(bind["owner"]["pid"], std::process::id());
+    assert_eq!(harness.host.binds_changed, 1);
+
+    // Another connection sees the bind in the list, cannot have its chord or remove it.
+    other.send(r#"{"id":1,"method":"subscribe","params":{"topics":["binds"],"snapshot":true}}"#);
+    let lines = harness.read(&mut other, 3);
+    assert!(lines[0]["ok"].is_object(), "{lines:?}");
+    assert_eq!(lines[1]["event"], "binds-snapshot");
+    assert_eq!(lines[1]["binds"][0]["id"], "client:1");
+    let reply = harness.call(&mut other, register(2, "alt+TAB"));
+    assert_eq!(code(&reply), "bind-conflict");
+    assert_eq!(reply["error"]["data"]["with"], "client:1");
+    let reply = harness.call(
+        &mut other,
+        json!({"id": 3, "method": "unregister-bind", "params": {"id": "client:1"}}),
+    );
+    assert_eq!(code(&reply), "no-such-bind");
+
+    // A press and a release go to the owner alone.
+    for state in [skarn_ipc::action::KeyState::Press, skarn_ipc::action::KeyState::Release] {
+        let event = skarn_ipc::Event::BindTriggered {
+            id: "client:1".into(),
+            state,
+        };
+        harness.host.ipc.notify_owner(owner_conn, &event);
+    }
+    let lines = harness.read(&mut owner, 2);
+    assert_eq!(
+        lines[0],
+        json!({"event": "bind-triggered", "id": "client:1", "state": "press"})
+    );
+    assert_eq!(
+        lines[1],
+        json!({"event": "bind-triggered", "id": "client:1", "state": "release"})
+    );
+    for _ in 0..3 {
+        harness.turn();
+    }
+    assert!(
+        other.lines().is_empty(),
+        "another connection hears nothing of the presses"
+    );
+
+    // The owner goes: its bind with it, and the subscriber is told.
+    drop(owner);
+    harness.until(|host| host.closed.contains(&owner_conn));
+    assert_eq!(harness.host.ipc.client_binds.iter().count(), 0);
+    assert_eq!(harness.host.binds_changed, 2);
+    let lines = harness.read(&mut other, 2);
+    assert_eq!(lines[0], json!({"event": "bind-removed", "id": "client:1"}));
+    assert_eq!(lines[1]["event"], "done");
+
+    // Now the chord is free; the new owner unregisters it again.
+    // The reply comes before the events of its effect.
+    other.send(&register(4, "Alt+Tab").to_string());
+    let lines = harness.read(&mut other, 3);
+    assert_eq!(lines[0]["ok"]["bind"]["id"], "client:2", "{lines:?}");
+    assert_eq!(lines[1]["event"], "bind-added");
+    other.send(r#"{"id":5,"method":"unregister-bind","params":{"id":"client:2"}}"#);
+    let lines = harness.read(&mut other, 3);
+    assert_eq!(lines[0], json!({"id": 5, "ok": {}}));
+    assert_eq!(lines[1], json!({"event": "bind-removed", "id": "client:2"}));
+    assert_eq!(harness.host.binds_changed, 4);
 }

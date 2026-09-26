@@ -211,7 +211,13 @@ impl TestState {
             Some(KeyAction::ShortcutUp(keycode)) => {
                 self.portal.grabs.release(keycode, self.now);
             }
-            Some(KeyAction::Bind(_) | KeyAction::RepeatBind(_) | KeyAction::VtSwitch(_) | KeyAction::Swallowed)
+            Some(
+                KeyAction::Bind(_)
+                | KeyAction::RepeatBind(_)
+                | KeyAction::VtSwitch(_)
+                | KeyAction::Swallowed
+                | KeyAction::ClientBind { .. },
+            )
             | None => {}
         }
     }
@@ -557,6 +563,7 @@ impl Harness {
         let filter = KeyFilter {
             binds: &self.state.binds,
             modal: self.state.ui.is_modal(),
+            runtime: &crate::ipc::binds::ClientBinds::default(),
             grabs: &self.state.portal.grabs,
             locked: false,
             lock_focused: false,
@@ -577,6 +584,7 @@ impl Harness {
         let filter = KeyFilter {
             binds: &self.state.binds,
             modal: self.state.ui.is_modal(),
+            runtime: &crate::ipc::binds::ClientBinds::default(),
             grabs: &self.state.portal.grabs,
             locked: false,
             lock_focused: false,

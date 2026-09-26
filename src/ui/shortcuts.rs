@@ -196,7 +196,8 @@ pub fn taken<G: GrabObject>(
     let chords = binds
         .iter()
         .map(Keybind::chord)
-        .chain(grabs.iter().filter(|grab| grab.active).map(|grab| grab.chord));
+        .chain(grabs.iter().filter(|grab| grab.active).map(|grab| grab.chord))
+        .chain(grabs.client_chords().map(|client| client.chord));
     let mut taken: Vec<(Chord, Clash)> = Vec::new();
     for chord in chords {
         if taken.iter().any(|(known, _)| *known == chord) {
