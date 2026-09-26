@@ -787,6 +787,17 @@ Deviations accepted from package reports; later packages follow these over the t
 * **L13 (process).** Agents never connect to the user's running displays (`DISPLAY=:0`,
   `WAYLAND_DISPLAY` of the session): ignored tests that need X run only against a private Xwayland
   or Xvfb, or are left to the TTY checklist.
+* **L14 (wave 3, WM.11).** `XwmHandler::send_selection` serves Skarn's owned selection before
+  asking Wayland clients (Smithay drops a refused fd). Extra API: `Skarn::owned_selection(target)`,
+  `write_owned_selection`, and generic helpers shared with the harness. `set_owned_selection`
+  returns 0 and changes nothing above `MAX_OWNED_BYTES`; fds that cannot be non-blocking or polled
+  are closed at once.
+* **L15 (wave 3, TEST.1).** `switch_vt` lives in `src/ipc/actions.rs` and calls
+  `backend.change_vt`. `OutputSink::frame_submitted` returns `Result<Option<FrameUserData>,
+  (RenderFailure, String)>`; `RenderFailure` is `pub`. The output setup tail is split around the
+  KMS-only steps (`device::map_new_output`). Signal handlers are installed in `finish_startup`
+  (headless gets them too). `DeviceAddError::NoSession`; `init_udev` takes the session. TTY check T1
+  (no behaviour change on KMS) is the user's.
 
 ## 1. Global rules
 
