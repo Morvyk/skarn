@@ -917,6 +917,9 @@ pub fn spawn_command<'a>(
         .stderr(Stdio::null())
         .env("XDG_SESSION_TYPE", "wayland")
         .env_remove("DISPLAY")
+        // A token Skarn inherited is not this Skarn's: a child only sees one Skarn made for it.
+        .env_remove("XDG_ACTIVATION_TOKEN")
+        .env_remove("DESKTOP_STARTUP_ID")
         .envs(env)
         .process_group(0);
     process.spawn()
@@ -1288,7 +1291,7 @@ impl Skarn {
     /// bind) are logged; the compositor keeps running.
     pub fn spawn(&mut self, command: &Command) {
         self.reap_children();
-        let env = self.child_env();
+        let env = self.spawn_env();
         match spawn_command(command, env.iter().map(|(key, value)| (*key, value.as_str()))) {
             Ok(child) => {
                 info!(pid = child.id(), command = %command, "spawned");
@@ -1312,6 +1315,18 @@ impl Skarn {
             display,
         );
         env.extend(ipc_env(self.ipc.path(), skarn_exe()));
+        env
+    }
+
+    /// The environment of a program Skarn starts itself ([`Skarn::spawn`]: binds, `[general]
+    /// startup`, the IPC's `spawn`): [`Skarn::child_env`] and a fresh, granted xdg-activation
+    /// token as `XDG_ACTIVATION_TOKEN` and `DESKTOP_STARTUP_ID`
+    /// ([`crate::activation::activation_env`]), with which the program's first window is
+    /// activated (01 §12.2). The portal gets [`Skarn::child_env`] only: it activates nothing.
+    pub fn spawn_env(&mut self) -> Vec<(&'static str, String)> {
+        let mut env = self.child_env();
+        let token = self.activation.child_token();
+        env.extend(crate::activation::activation_env(&token));
         env
     }
 
