@@ -2,11 +2,15 @@
 //! and the per-output element assembly.
 //!
 //! The element list handed to `render_frame` is front-to-back. For every output it consists of
-//! the compositor pointer (or the client's cursor surface) followed by either the toplevel windows
+//! the compositor pointer (or the client's cursor surface), the drag icon and Skarn's own
+//! overlays (see [`crate::backend::overlay`]), followed by either the toplevel windows
 //! mapped in the [`Space`] (each window's surfaces and popups, then its decoration, see
 //! [`crate::decor`]) or, when a window is fullscreen on that output, only that window on an
 //! opaque black background. The latter lets the compositor put the client buffer straight onto
-//! the primary plane (direct scanout) because nothing else has to be composited.
+//! the primary plane (direct scanout) because nothing else has to be composited. Only the
+//! fullscreen window's transient children (its dialogs, see [`crate::window`]) are drawn over
+//! it, with their decorations: a file chooser opened from a fullscreen video player has to be
+//! seen. While one is up, the window is composited like any other.
 //!
 //! Colour management: every element is wrapped in a [`ColorManaged`] that carries the
 //! [`ImageDescription`] of its pixels (the surface's `wp_color_management_v1` description, sRGB
@@ -19,8 +23,14 @@
 //! cursor plane and when composited; a client's `wl_shm` cursor surface is converted the same
 //! way and keeps `Kind::Cursor`, and only a client cursor that cannot be converted on the CPU
 //! (a dma-buf) loses its `Kind::Cursor` and is composited.
+//!
+//! Screen captures are always 8-bit sRGB, whatever the output shows. They build the same list
+//! with [`output_elements_at`], at a scale of their own and in [`OutputColorState::SDR`], and
+//! take the pointer from [`capture_pointer_elements`], which draws the unconverted image: the
+//! display's converted copy holds PQ-encoded pixels on an HDR output and would come out wrong.
+//! The overlays are never part of them: they only exist in the display's `custom` list.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use smithay::{
     backend::renderer::{
@@ -28,13 +38,14 @@ use smithay::{
             memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
             solid::SolidColorRenderElement,
             surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
+            texture::TextureRenderElement,
             AsRenderElements, Element, Id, Kind, RenderElement, UnderlyingStorage,
         },
         utils::{CommitCounter, DamageSet, OpaqueRegions},
         Color32F,
     },
     desktop::{layer_map_for_output, utils::with_surfaces_surface_tree, LayerMap, Space, Window},
-    input::pointer::{CursorImageStatus, CursorImageSurfaceData},
+    input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
     output::Output,
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Buffer as BufferCoords, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
@@ -44,9 +55,9 @@ use tracing::warn;
 
 use crate::{
     color::{protocol::ColorManagementState, ImageDescription, OutputColorState},
-    cursor::CursorFrame,
+    cursor::{Cursor, CursorFrame},
     decor::Decorations,
-    render::{CornerClip, VulkanError, VulkanFrame, VulkanRenderer},
+    render::{CornerClip, VulkanError, VulkanFrame, VulkanRenderer, VulkanTexture},
 };
 
 /// Background colour behind the windows when nothing is fullscreen.
@@ -213,6 +224,8 @@ smithay::backend::renderer::element::render_elements! {
     Texture = ColorManaged<MemoryRenderBufferRenderElement<VulkanRenderer>>,
     /// Solid colour fills: titlebars, borders and button highlights (sRGB SDR).
     Solid = ColorManaged<SolidColorRenderElement>,
+    /// A live thumbnail (capture subsystem texture, sRGB SDR).
+    Thumbnail = ColorManaged<TextureRenderElement<VulkanTexture>>,
 }
 
 impl std::fmt::Debug for SkarnRenderElement {
@@ -221,6 +234,7 @@ impl std::fmt::Debug for SkarnRenderElement {
             Self::Surface(e) => f.debug_tuple("Surface").field(e).finish(),
             Self::Texture(e) => f.debug_tuple("Texture").field(e).finish(),
             Self::Solid(e) => f.debug_tuple("Solid").field(e).finish(),
+            Self::Thumbnail(e) => f.debug_tuple("Thumbnail").field(e).finish(),
             Self::_GenericCatcher(_) => f.write_str("_GenericCatcher"),
         }
     }
@@ -305,17 +319,8 @@ pub fn pointer_elements(
     match cursor_status {
         CursorImageStatus::Hidden => Vec::new(),
         CursorImageStatus::Named(_) => {
-            // The image was picked for this scale (`Cursor::icon`), so it is drawn 1:1 in
-            // physical pixels: the hotspot is in image pixels, and `src`/`size` map the whole
-            // texture to its physical size (rounded to whole logical pixels at fractional
-            // scales).
-            let position = location.to_physical(scale) - frame.hotspot.to_f64().to_physical(Scale::from(1.0));
-            let px = Size::<i32, BufferCoords>::from((frame.width as i32, frame.height as i32));
-            let logical = Size::<i32, Logical>::from((
-                (frame.width as f64 / scale.x).round().max(1.0) as i32,
-                (frame.height as f64 / scale.y).round().max(1.0) as i32,
-            ));
-            encoded_cursor_element(renderer, cursor_buffer, position.to_i32_round(), Some((px, logical)), output_color)
+            let (position, px, logical) = named_cursor_placement(frame, location, scale);
+            encoded_cursor_element(renderer, cursor_buffer, position, Some((px, logical)), output_color)
         }
         CursorImageStatus::Surface(surface) => {
             let hotspot = with_states(surface, |states| {
@@ -334,6 +339,62 @@ pub fn pointer_elements(
             }
         }
     }
+}
+
+/// Builds the render elements for the pointer in a screen capture: the pointer at `pointer`
+/// (global logical coordinates) in a capture whose top-left corner shows the global point
+/// `origin`, drawn at the capture's `scale`; `now` is the clock time that picks the frame of
+/// an animated cursor.
+///
+/// A capture is rendered in [`OutputColorState::SDR`] whatever mode the output is in, so a
+/// named cursor is drawn from the frame's own sRGB image instead of the display's converted
+/// copy, and a client cursor surface as its surface tree. The image is picked for `scale` the
+/// way the display picks it for the output scale, so an output capture shows the pointer at the
+/// size and position the screen does. A hidden pointer yields nothing; whether the pointer is
+/// over the captured area at all is up to the caller.
+// Called from the capture scene only (`src/capture/scene.rs`).
+pub fn capture_pointer_elements(
+    renderer: &mut VulkanRenderer,
+    cursor: &Cursor,
+    status: &CursorImageStatus,
+    pointer: Point<f64, Logical>,
+    origin: Point<f64, Logical>,
+    scale: Scale<f64>,
+    now: Duration,
+) -> Vec<SkarnRenderElement> {
+    let frame = cursor.icon(cursor_icon(status), scale.x, now);
+    pointer_elements(renderer, status, &frame, &frame.buffer, None, pointer - origin, scale, &OutputColorState::SDR)
+}
+
+/// The compositor image shape for `status`: the named shape, else the arrow. A hidden pointer
+/// or a client cursor surface draws no compositor image, but [`pointer_elements`] still takes
+/// a frame.
+fn cursor_icon(status: &CursorImageStatus) -> CursorIcon {
+    match status {
+        CursorImageStatus::Named(icon) => *icon,
+        _ => CursorIcon::Default,
+    }
+}
+
+/// Where the named cursor image `frame` goes for a pointer at `location` (logical, relative to
+/// the target's top-left corner) drawn at `scale`: the image's top-left corner in physical
+/// pixels, its size in pixels and the logical size to draw it at.
+///
+/// The image was picked for this scale ([`Cursor::icon`]), so it is drawn 1:1 in physical
+/// pixels: the hotspot is in image pixels, and `src`/`size` map the whole texture to its
+/// physical size (rounded to whole logical pixels at fractional scales).
+fn named_cursor_placement(
+    frame: &CursorFrame,
+    location: Point<f64, Logical>,
+    scale: Scale<f64>,
+) -> (Point<i32, Physical>, Size<i32, BufferCoords>, Size<i32, Logical>) {
+    let position = location.to_physical(scale) - frame.hotspot.to_f64().to_physical(Scale::from(1.0));
+    let px = Size::<i32, BufferCoords>::from((frame.width as i32, frame.height as i32));
+    let logical = Size::<i32, Logical>::from((
+        (frame.width as f64 / scale.x).round().max(1.0) as i32,
+        (frame.height as f64 / scale.y).round().max(1.0) as i32,
+    ));
+    (position.to_i32_round(), px, logical)
 }
 
 /// A [`Kind::Cursor`] element for a memory buffer already in the output's encoding.
@@ -407,13 +468,8 @@ fn layer_elements(
     elements
 }
 
-/// Assembles the complete element list for `output`, the clear colour to use and a summary of
-/// the content.
-///
-/// `custom` holds the elements that go on top (pointer, drag icon). If a window is fullscreen on
-/// the output only that window is rendered (see the module documentation); otherwise every
-/// window of the space that overlaps the output is rendered front to back, each followed by
-/// its decoration.
+/// Assembles the element list the display shows on `output`: [`output_elements_at`] at the
+/// output's own scale.
 pub fn output_elements(
     output: &Output,
     space: &Space<Window>,
@@ -422,12 +478,37 @@ pub fn output_elements(
     renderer: &mut VulkanRenderer,
     output_color: &OutputColorState,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
+    let scale = Scale::from(output.current_scale().fractional_scale());
+    output_elements_at(output, space, decorations, custom, renderer, output_color, scale)
+}
+
+/// Assembles the complete element list for `output` drawn at `scale` for the colour state
+/// `output_color`, the clear colour to use and a summary of the content.
+///
+/// `custom` holds the elements that go on top (pointer, drag icon, overlays). If a window is
+/// fullscreen on the output only that window is rendered (see the module documentation);
+/// otherwise every window of the space that overlaps the output is rendered front to back,
+/// each followed by its decoration.
+///
+/// Locations are physical pixels at `scale` relative to the output's top-left corner, so a scale
+/// other than the output's draws the same layout at another resolution. The display passes the
+/// output's scale and colour state ([`output_elements`]); a capture passes the scale of its
+/// buffer and [`OutputColorState::SDR`], and the renderer has to be in the same colour state
+/// when the list is drawn.
+pub fn output_elements_at(
+    output: &Output,
+    space: &Space<Window>,
+    decorations: &mut Decorations,
+    custom: Vec<SkarnRenderElement>,
+    renderer: &mut VulkanRenderer,
+    output_color: &OutputColorState,
+    scale: Scale<f64>,
+) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
     let mut content = OutputContent::default();
     let mut elements = custom;
 
     if let Some(window) = crate::shell::fullscreen_window(output) {
         content.fullscreen_window = true;
-        let scale = Scale::from(output.current_scale().fractional_scale());
         // A fullscreen window covers the panels and the wallpaper, but never the overlay
         // layer: a notification or a lock screen has to stay visible. With nothing on that
         // layer the list holds only the window, which is what lets it go straight to a plane.
@@ -439,6 +520,23 @@ pub fn output_elements(
             output_color,
             &mut content,
         ));
+        // Its dialogs, front to back, between the overlay layer and the window.
+        if let Some(output_geometry) = space.output_geometry(output) {
+            let stack: Vec<Window> = space.elements().cloned().collect();
+            let dialogs = crate::window::transient_descendants(&stack, &window, crate::window::transient_parent_window);
+            for dialog in dialogs.iter().rev() {
+                elements.extend(framed_window_elements(
+                    dialog,
+                    space,
+                    decorations,
+                    output_geometry,
+                    renderer,
+                    scale,
+                    output_color,
+                    &mut content,
+                ));
+            }
+        }
         let mut descriptions = SurfaceDescriptions::default();
         descriptions.add_window(&window);
         content.fullscreen = window
@@ -458,7 +556,6 @@ pub fn output_elements(
         warn!(output = output.name(), "cannot render: the output is not mapped in the space");
         return (elements, CLEAR_COLOR, content);
     };
-    let scale = Scale::from(output.current_scale().fractional_scale());
     let map = layer_map_for_output(output);
     elements.extend(layer_elements(&map, &crate::layer::ABOVE, renderer, scale, output_color, &mut content));
     let below = layer_elements(&map, &crate::layer::BELOW, renderer, scale, output_color, &mut content);
@@ -468,37 +565,69 @@ pub fn output_elements(
     // attributes to it: a window that just moved here must be drawn before the next
     // `Space::refresh`. Front to back, like `Space::render_elements_for_output`.
     for window in space.elements().rev() {
-        let (Some(bbox), Some(location)) = (space.element_bbox(window), space.element_location(window)) else {
-            continue;
-        };
-        let frame = decoration_frame(decorations, space, window);
-        let overlaps = output_geometry.overlaps(bbox)
-            || frame
-                .as_ref()
-                .map(|(rect, _)| output_geometry.overlaps(*rect))
-                .unwrap_or(false);
-        if !overlaps {
-            continue;
-        }
-        let mut descriptions = SurfaceDescriptions::default();
-        descriptions.add_window(window);
-        let render_location = location - window.geometry().loc - output_geometry.loc;
-        // The client area's bottom corners are rounded to match the frame. Only elements that
-        // lie inside the client rectangle are clipped: a popup or a subsurface reaching out of
-        // the window must not be cut off by it.
-        let client_clip = frame.as_ref().and_then(|(rect, layout)| {
-            let client = crate::decor::physical_rect(rect.loc - output_geometry.loc, layout.client, scale);
-            let radii = layout.client_radii().map(|radius| radius * scale.x as f32);
-            Some(CornerClip { rect: client, radii }).filter(CornerClip::rounds)
-        });
-        let window_elements: Vec<WaylandSurfaceRenderElement<VulkanRenderer>> = AsRenderElements::<VulkanRenderer>::render_elements(
+        elements.extend(framed_window_elements(
+            window,
+            space,
+            decorations,
+            output_geometry,
+            renderer,
+            scale,
+            output_color,
+            &mut content,
+        ));
+    }
+    elements.extend(below);
+    (elements, CLEAR_COLOR, content)
+}
+
+/// The elements of `window` on the output at `output_geometry`, front to back: its surfaces and
+/// popups, then its decoration. Nothing when neither the window nor its frame overlaps the
+/// output. `content` learns whether any of its surfaces is HDR.
+#[allow(clippy::too_many_arguments)]
+fn framed_window_elements(
+    window: &Window,
+    space: &Space<Window>,
+    decorations: &mut Decorations,
+    output_geometry: Rectangle<i32, Logical>,
+    renderer: &mut VulkanRenderer,
+    scale: Scale<f64>,
+    output_color: &OutputColorState,
+    content: &mut OutputContent,
+) -> Vec<SkarnRenderElement> {
+    let (Some(bbox), Some(location)) = (space.element_bbox(window), space.element_location(window)) else {
+        return Vec::new();
+    };
+    let frame = decoration_frame(decorations, space, window);
+    let overlaps = output_geometry.overlaps(bbox)
+        || frame
+            .as_ref()
+            .map(|(rect, _)| output_geometry.overlaps(*rect))
+            .unwrap_or(false);
+    if !overlaps {
+        return Vec::new();
+    }
+    let mut descriptions = SurfaceDescriptions::default();
+    descriptions.add_window(window);
+    let render_location = location - window.geometry().loc - output_geometry.loc;
+    // The client area's bottom corners are rounded to match the frame. Only elements that
+    // lie inside the client rectangle are clipped: a popup or a subsurface reaching out of
+    // the window must not be cut off by it.
+    let client_clip = frame.as_ref().and_then(|(rect, layout)| {
+        let client = crate::decor::physical_rect(rect.loc - output_geometry.loc, layout.client, scale);
+        let radii = layout.client_radii().map(|radius| radius * scale.x as f32);
+        Some(CornerClip { rect: client, radii }).filter(CornerClip::rounds)
+    });
+    let window_elements: Vec<WaylandSurfaceRenderElement<VulkanRenderer>> =
+        AsRenderElements::<VulkanRenderer>::render_elements(
             window,
             renderer,
             render_location.to_physical_precise_round(scale),
             scale,
             1.0,
         );
-        elements.extend(window_elements.into_iter().map(|element| {
+    let mut elements: Vec<SkarnRenderElement> = window_elements
+        .into_iter()
+        .map(|element| {
             let source = descriptions.get(element.id());
             content.hdr_content |= source.is_hdr();
             let corner = client_clip.filter(|clip| {
@@ -510,21 +639,20 @@ pub fn output_elements(
                 geometry.is_empty() || tolerance.contains_rect(geometry)
             });
             SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color).with_corner(corner))
-        }));
-        if let Some((rect, layout)) = frame {
-            elements.extend(decorations.window_elements(
-                renderer,
-                window,
-                &layout,
-                rect.loc,
-                output_geometry.loc,
-                scale,
-                output_color,
-            ));
-        }
+        })
+        .collect();
+    if let Some((rect, layout)) = frame {
+        elements.extend(decorations.window_elements(
+            renderer,
+            window,
+            &layout,
+            rect.loc,
+            output_geometry.loc,
+            scale,
+            output_color,
+        ));
     }
-    elements.extend(below);
-    (elements, CLEAR_COLOR, content)
+    elements
 }
 
 /// The frame rectangle (global logical) and layout of `window`'s decoration; `None` for
@@ -537,4 +665,80 @@ fn decoration_frame(
     let layout = crate::decor::frame_layout_for(decorations.config(), window)?;
     let client = space.element_geometry(window)?;
     Some((Rectangle::new(client.loc - layout.client.loc, layout.size), layout))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The built-in 24x24 arrow with its hotspot moved to `hotspot`.
+    fn arrow(hotspot: (i32, i32)) -> CursorFrame {
+        CursorFrame {
+            hotspot: hotspot.into(),
+            ..Cursor::fallback().frame(1.0, Duration::ZERO)
+        }
+    }
+
+    #[test]
+    fn named_cursors_are_drawn_one_to_one_in_physical_pixels() {
+        let frame = arrow((4, 6));
+        // Scale 1: the hotspot sits on the pointer; half pixels round away from zero.
+        let (position, px, logical) = named_cursor_placement(&frame, (10.5, 20.25).into(), Scale::from(1.0));
+        assert_eq!(position, Point::from((7, 14)));
+        assert_eq!(px, Size::from((24, 24)));
+        assert_eq!(logical, Size::from((24, 24)));
+        // The location scales, the hotspot (image pixels) does not.
+        let (position, px, logical) = named_cursor_placement(&frame, (100.0, 110.0).into(), Scale::from(1.5));
+        assert_eq!(position, Point::from((146, 159)));
+        assert_eq!(px, Size::from((24, 24)));
+        assert_eq!(logical, Size::from((16, 16)));
+        // 24 px are 19.2 logical pixels at 1.25, drawn as 19.
+        let (_, _, logical) = named_cursor_placement(&frame, Point::default(), Scale::from(1.25));
+        assert_eq!(logical, Size::from((19, 19)));
+        // A capture scale below the smallest image keeps the image's own pixel size.
+        let (_, _, logical) = named_cursor_placement(&frame, Point::default(), Scale::from(0.25));
+        assert_eq!(logical, Size::from((96, 96)));
+    }
+
+    #[test]
+    fn capture_pointers_are_placed_relative_to_the_capture_origin() {
+        let frame = arrow((4, 6));
+        let pointer = Point::<f64, Logical>::from((2020.0, 110.0));
+        // An output capture of a scale 1.5 output at x = 1920 has its origin at the output's
+        // corner: the pointer lands where the display draws it for the output-local location.
+        let origin = Point::from((1920.0, 0.0));
+        let display = named_cursor_placement(&frame, (100.0, 110.0).into(), Scale::from(1.5));
+        assert_eq!(named_cursor_placement(&frame, pointer - origin, Scale::from(1.5)), display);
+        // Left of and above the origin the image starts outside the buffer.
+        let (position, _, _) = named_cursor_placement(&frame, pointer - Point::from((2100.0, 200.0)), Scale::from(1.0));
+        assert_eq!(position, Point::from((-84, -96)));
+    }
+
+    #[test]
+    fn captures_draw_the_named_shape_or_the_arrow() {
+        assert_eq!(cursor_icon(&CursorImageStatus::Named(CursorIcon::Text)), CursorIcon::Text);
+        assert_eq!(cursor_icon(&CursorImageStatus::default_named()), CursorIcon::Default);
+        assert_eq!(cursor_icon(&CursorImageStatus::Hidden), CursorIcon::Default);
+    }
+
+    #[test]
+    fn captures_keep_srgb_exact_and_convert_hdr_content() {
+        let solid = |kind| {
+            SolidColorRenderElement::new(
+                Id::new(),
+                Rectangle::from_size((24, 24).into()),
+                CommitCounter::default(),
+                Color32F::new(1.0, 1.0, 1.0, 1.0),
+                kind,
+            )
+        };
+        // The capture pointer is tagged as the unconverted sRGB image: drawn as is.
+        let pointer = ColorManaged::passthrough(solid(Kind::Cursor), &OutputColorState::SDR);
+        assert_eq!(pointer.source(), ImageDescription::SDR_SRGB);
+        assert!(pointer.is_passthrough());
+        assert_eq!(pointer.kind(), Kind::Cursor);
+        // HDR content in an SDR capture goes through the shader.
+        let hdr = ColorManaged::new(solid(Kind::Unspecified), ImageDescription::HDR_PQ_BT2020, &OutputColorState::SDR);
+        assert!(!hdr.is_passthrough());
+    }
 }

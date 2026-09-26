@@ -1,21 +1,26 @@
-//! Frame recording: dynamic rendering into a bound dma-buf, quads per damage rectangle,
-//! queue-family ownership transfers and the final submit with an exportable fence.
+//! Frame recording: dynamic rendering into a bound dma-buf or offscreen texture, quads per
+//! damage rectangle, queue-family ownership transfers and the final submit with an exportable
+//! fence.
 //!
 //! Each frame slot owns two command buffers: `cb_acquire` collects the ownership-acquire
 //! barriers for the target and for every client dma-buf sampled during the frame (barriers
 //! cannot be recorded inside a dynamic rendering instance), `cb_render` holds the rendering
 //! itself followed by the release barriers. They are submitted together, in that order.
+//!
+//! An offscreen texture target never changes queue family: its acquire and release barriers
+//! are plain layout transitions between `SHADER_READ_ONLY_OPTIMAL` (where it rests, ready to
+//! be sampled or read back) and `COLOR_ATTACHMENT_OPTIMAL`. Every later use of the texture is
+//! a submit on the same queue, so these barriers alone order the render before it.
 
 use std::sync::atomic::Ordering;
 
 use ash::vk;
-use smithay::backend::allocator::Buffer as _;
 use smithay::backend::renderer::{sync::SyncPoint, Color32F, ContextId, DebugFlags, Frame, Texture};
 use smithay::utils::{Buffer as BufferCoord, Physical, Rectangle, Size, Transform};
 
 use super::math::{self, Mat3};
 use super::pipeline::{Pipelines, PushConstants};
-use super::texture::{TextureKind, VulkanTarget, VulkanTexture};
+use super::texture::{TargetBacking, TextureKind, VulkanTarget, VulkanTexture};
 use super::{VulkanError, VulkanRenderer};
 use crate::color::math::Conversion;
 use crate::color::ImageDescription;
@@ -102,6 +107,48 @@ pub(super) fn texture_release_barrier(image: vk::Image, queue_family: u32) -> vk
         vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::TRANSFER_READ,
         vk::PipelineStageFlags2::NONE,
         vk::AccessFlags2::NONE,
+    )
+}
+
+/// Acquire barrier for an offscreen texture about to be rendered into (ends in
+/// `COLOR_ATTACHMENT_OPTIMAL`).
+///
+/// A texture that was rendered into before rests in `SHADER_READ_ONLY_OPTIMAL`; the barrier
+/// waits for earlier sampling and readbacks of it (write after read) and keeps its content,
+/// which is what lets a damage-tracked render redraw only part of it. A texture nothing has
+/// rendered into yet starts from `UNDEFINED`: it has no content to keep.
+pub(super) fn offscreen_acquire_barrier(image: vk::Image, initialized: bool) -> vk::ImageMemoryBarrier2<'static> {
+    image_barrier(
+        image,
+        if initialized {
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        } else {
+            vk::ImageLayout::UNDEFINED
+        },
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::QUEUE_FAMILY_IGNORED,
+        vk::QUEUE_FAMILY_IGNORED,
+        vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::TRANSFER,
+        vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::TRANSFER_READ,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+    )
+}
+
+/// Release barrier for an offscreen texture after rendering (back to
+/// `SHADER_READ_ONLY_OPTIMAL`): makes the rendered pixels visible to later sampling and
+/// readbacks on our queue.
+pub(super) fn offscreen_release_barrier(image: vk::Image) -> vk::ImageMemoryBarrier2<'static> {
+    image_barrier(
+        image,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        vk::QUEUE_FAMILY_IGNORED,
+        vk::QUEUE_FAMILY_IGNORED,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::TRANSFER,
+        vk::AccessFlags2::SHADER_SAMPLED_READ | vk::AccessFlags2::TRANSFER_READ,
     )
 }
 
@@ -213,7 +260,8 @@ impl std::fmt::Debug for VulkanFrame<'_, '_> {
 }
 
 impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
-    /// Starts a frame: prepares the slot, acquires the target and begins rendering.
+    /// Starts a frame: takes a free slot (growing the ring if needed), acquires the target
+    /// and begins rendering.
     pub(super) fn begin(
         renderer: &'frame mut VulkanRenderer,
         target: &'frame mut VulkanTarget<'buffer>,
@@ -223,11 +271,9 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         renderer.housekeeping()?;
         renderer.flush_uploads()?;
 
-        let slot = renderer.next_slot;
+        let slot = renderer.acquire_slot()?;
         renderer.prepare_slot(slot)?;
-        let pipelines = renderer
-            .pipelines
-            .get(&renderer.device.device, target.image.vk_format)?;
+        let pipelines = renderer.pipelines.get(&renderer.device.device, target.vk_format())?;
 
         let device = &renderer.device;
         let dev = &device.device;
@@ -236,28 +282,23 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             (s.cb_acquire, s.cb_render)
         };
 
-        let fb_extent = vk::Extent2D {
-            width: target.dmabuf.width(),
-            height: target.dmabuf.height(),
-        };
+        let fb_extent = target.extent();
 
-        // Acquire the target from the foreign queue family. The first acquire transitions out
-        // of the initial `UNDEFINED` layout (DrmCompositor treats a never-rendered buffer as
-        // age 0 and redraws it fully anyway); afterwards the content must be preserved, so the
-        // old layout is the `GENERAL` the release barrier left it in.
-        let first_use = target.image.first_use.swap(false, Ordering::AcqRel);
-        let old_layout = if first_use {
-            vk::ImageLayout::UNDEFINED
-        } else {
-            vk::ImageLayout::GENERAL
-        };
-        // SAFETY: the slot's command buffers are in the recording state (`prepare_slot`).
-        unsafe {
-            cmd_image_barrier(
-                dev,
-                cb_acquire,
+        let acquire = match &target.backing {
+            TargetBacking::Dmabuf { image, .. } => {
+                // Acquire the target from the foreign queue family. The first acquire
+                // transitions out of the initial `UNDEFINED` layout (DrmCompositor treats a
+                // never-rendered buffer as age 0 and redraws it fully anyway); afterwards the
+                // content must be preserved, so the old layout is the `GENERAL` the release
+                // barrier left it in.
+                let first_use = image.first_use.swap(false, Ordering::AcqRel);
+                let old_layout = if first_use {
+                    vk::ImageLayout::UNDEFINED
+                } else {
+                    vk::ImageLayout::GENERAL
+                };
                 image_barrier(
-                    target.image.image,
+                    image.image,
                     old_layout,
                     vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                     vk::QUEUE_FAMILY_FOREIGN_EXT,
@@ -266,11 +307,17 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
                     vk::AccessFlags2::NONE,
                     vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
                     vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                ),
-            );
+                )
+            }
+            // The texture is marked initialised once this frame is submitted (`finish_internal`).
+            TargetBacking::Texture(texture) => offscreen_acquire_barrier(texture.0.image, texture.is_initialized()),
+        };
+        // SAFETY: the slot's command buffers are in the recording state (`prepare_slot`).
+        unsafe {
+            cmd_image_barrier(dev, cb_acquire, acquire);
 
             let attachment = vk::RenderingAttachmentInfo::default()
-                .image_view(target.image.view)
+                .image_view(target.view())
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::LOAD)
                 .store_op(vk::AttachmentStoreOp::STORE);
@@ -542,24 +589,26 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         let dev = &device.device;
         let queue_family = device.queue_family;
 
+        let release = match &self.target.backing {
+            // Hand the dma-buf back to the foreign queue family (the display engine, or whoever
+            // else reads it) in the `GENERAL` layout the next acquire expects.
+            TargetBacking::Dmabuf { image, .. } => image_barrier(
+                image.image,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::GENERAL,
+                queue_family,
+                vk::QUEUE_FAMILY_FOREIGN_EXT,
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags2::NONE,
+                vk::AccessFlags2::NONE,
+            ),
+            TargetBacking::Texture(texture) => offscreen_release_barrier(texture.0.image),
+        };
         // SAFETY: both command buffers are recording; `cb_render` is inside a rendering instance.
         unsafe {
             dev.cmd_end_rendering(cb_render);
-            cmd_image_barrier(
-                dev,
-                cb_render,
-                image_barrier(
-                    self.target.image.image,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::ImageLayout::GENERAL,
-                    queue_family,
-                    vk::QUEUE_FAMILY_FOREIGN_EXT,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                    vk::PipelineStageFlags2::NONE,
-                    vk::AccessFlags2::NONE,
-                ),
-            );
+            cmd_image_barrier(dev, cb_render, release);
             for texture in &self.foreign {
                 cmd_image_barrier(dev, cb_render, texture_release_barrier(texture.0.image, queue_family));
             }
@@ -570,6 +619,12 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         let fence = self.renderer.slots[self.slot].fence;
         let value = self.renderer.submit(&[cb_acquire, cb_render], fence)?;
         self.renderer.slots[self.slot].value = value;
+        if let Some(texture) = self.target.texture() {
+            // From this submit on the texture rests in `SHADER_READ_ONLY_OPTIMAL` with content:
+            // it may be sampled and read back, and the next frame into it keeps what it has.
+            texture.mark_initialized();
+        }
+        // The next frame looks for a free slot from here on, round the whole (maybe grown) ring.
         self.renderer.next_slot = (self.slot + 1) % self.renderer.slots.len();
 
         // The textures may be released now; their GPU objects are retired after `value`.
@@ -578,34 +633,11 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         drop(used);
         drop(foreign);
 
-        if device.fence_export_supported {
-            let info = vk::FenceGetFdInfoKHR::default()
-                .fence(fence)
-                .handle_type(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
-            // SAFETY: the fence has a pending signal operation from the submit above.
-            match unsafe { device.ext_fence_fd.get_fence_fd(&info) } {
-                Ok(raw) if raw >= 0 => {
-                    // SAFETY: `vkGetFenceFdKHR` returns a new fd owned by us.
-                    let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
-                    return Ok(SyncPoint::from(super::sync::VulkanFence::new(fd)));
-                }
-                Ok(-1) => {
-                    // The spec allows -1 for a SYNC_FD export of an already signaled fence:
-                    // the GPU work is complete, nothing to wait for.
-                    tracing::trace!("fence already signaled at export time");
-                    return Ok(SyncPoint::signaled());
-                }
-                Ok(raw) => {
-                    tracing::warn!(raw, "vkGetFenceFdKHR returned an invalid fd; waiting on the CPU instead");
-                }
-                Err(err) => {
-                    tracing::warn!(?err, "vkGetFenceFdKHR failed; waiting on the CPU instead");
-                }
-            }
-        }
-        // Never hand out a fence that is neither exportable nor waited: block instead.
-        self.renderer.wait_timeline(value)?;
-        Ok(SyncPoint::signaled())
+        // Without an exported fence the frame has been waited for: nothing left to wait on.
+        Ok(match self.renderer.export_fence(fence, value)? {
+            Some(fd) => SyncPoint::from(super::sync::VulkanFence::new(fd)),
+            None => SyncPoint::signaled(),
+        })
     }
 }
 
@@ -682,6 +714,16 @@ impl Frame for VulkanFrame<'_, '_> {
         }
         if !std::sync::Arc::ptr_eq(&texture.0.device, &self.renderer.device) {
             return Err(VulkanError::Other("texture belongs to a different Vulkan device".into()));
+        }
+        if self.target.texture().is_some_and(|target| target.same_image(texture)) {
+            // The image is a colour attachment in this frame: sampling it would be a feedback
+            // loop with undefined results.
+            return Err(VulkanError::Other("cannot sample the texture the frame renders into".into()));
+        }
+        if texture.0.kind == TextureKind::Offscreen && !texture.is_initialized() {
+            // Nothing has rendered into it yet: no content, and still in `UNDEFINED`, a
+            // layout it cannot be sampled in.
+            return Ok(());
         }
 
         let mut tex_mat = math::build_texture_mat(src, dest, tex_size, src_transform);
@@ -781,6 +823,38 @@ impl Drop for VulkanFrame<'_, '_> {
                 let _ = sync.wait();
             }
             Err(err) => tracing::warn!(?err, "failed to finish frame on drop"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offscreen_barriers_leave_the_texture_where_the_next_use_expects_it() {
+        let image = vk::Image::null();
+        let first = offscreen_acquire_barrier(image, false);
+        let release = offscreen_release_barrier(image);
+        let again = offscreen_acquire_barrier(image, true);
+        // Nothing to keep before the first frame; afterwards the texture rests in the layout
+        // it is sampled and read back in, and the next frame starts from there, keeping it.
+        assert_eq!(first.old_layout, vk::ImageLayout::UNDEFINED);
+        assert_eq!(release.old_layout, first.new_layout);
+        assert_eq!(release.new_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert_eq!(again.old_layout, release.new_layout);
+        assert_eq!(again.new_layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        // The release's second scope overlaps the next acquire's first scope: a dependency
+        // chain orders the next frame's writes after this frame's, not only after sampling.
+        assert!(release.dst_stage_mask.intersects(again.src_stage_mask));
+        // Sampling and transfers after the release see the rendered pixels.
+        assert!(release.dst_stage_mask.contains(vk::PipelineStageFlags2::FRAGMENT_SHADER));
+        assert!(release.dst_access_mask.contains(vk::AccessFlags2::SHADER_SAMPLED_READ));
+        assert!(release.dst_access_mask.contains(vk::AccessFlags2::TRANSFER_READ));
+        // The texture never leaves our queue.
+        for barrier in [first, release, again] {
+            assert_eq!(barrier.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+            assert_eq!(barrier.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
         }
     }
 }

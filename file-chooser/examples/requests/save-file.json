@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "kind": "save_file",
+  "app_id": "org.example.Editor",
+  "title": "Save Document",
+  "options": {
+    "accept_label": "_Save",
+    "filters": [
+      ["Text files", [[1, "text/plain"], [0, "*.txt"]]],
+      ["Markdown", [[0, "*.md"], [1, "text/markdown"]]]
+    ],
+    "current_filter": ["Markdown", [[0, "*.md"], [1, "text/markdown"]]],
+    "choices": [
+      ["line-endings", "Line endings", [["lf", "Unix (LF)"], ["crlf", "Windows (CR LF)"]], "lf"],
+      ["backup", "Keep a backup", [], "true"]
+    ],
+    "current_name": "Untitled Document.md",
+    "current_folder": "/tmp"
+  }
+}

@@ -7,10 +7,11 @@
 //! * [`SimpleCrtcMapper`] assigns one CRTC to every connected connector, restoring the mapping
 //!   a previous DRM master (the TTY, a display manager) left behind whenever possible.
 //! * [`DrmScanner`] combines both and yields [`DrmScanEvent`]s, disconnects first.
-//! * [`parse_edid`] extracts the manufacturer, the product code, the monitor name, the display
-//!   chromaticities and the HDR capabilities (CTA-861 HDR static metadata and colorimetry data
-//!   blocks) from an EDID blob so outputs can be given a meaningful make/model and an HDR mode
-//!   without a parser dependency.
+//! * [`parse_edid`] extracts the manufacturer, the product code, the serial number and string,
+//!   the monitor name, the display chromaticities and the HDR capabilities (CTA-861 HDR static
+//!   metadata and colorimetry data blocks) from an EDID blob so outputs can be given a
+//!   meaningful make/model, an identity that recognises the monitor again
+//!   ([`OutputIdentity`]) and an HDR mode without a parser dependency.
 
 use std::collections::HashMap;
 
@@ -366,6 +367,11 @@ pub struct EdidInfo {
     pub manufacturer: String,
     /// Manufacturer product code.
     pub product_code: u16,
+    /// The 32-bit serial number of the base block (bytes 12-15); 0 when the manufacturer left it
+    /// out, as many do.
+    pub serial_number: u32,
+    /// Serial string from the `0xFF` display descriptor.
+    pub serial: Option<String>,
     /// Monitor name from the `0xFC` display descriptor.
     pub name: Option<String>,
     /// Display chromaticities (red, green, blue and white point) from the base block, when
@@ -389,6 +395,38 @@ impl EdidInfo {
             .clone()
             .unwrap_or_else(|| format!("{:04X}", self.product_code))
     }
+
+    /// What recognises this monitor again: the raw PNP id (not [`EdidInfo::make`]), the model,
+    /// and the serial string, else the serial number when there is one.
+    pub fn identity(&self) -> OutputIdentity {
+        let serial = self
+            .serial
+            .clone()
+            .or_else(|| (self.serial_number != 0).then(|| self.serial_number.to_string()))
+            .unwrap_or_default();
+        OutputIdentity {
+            make: self.manufacturer.clone(),
+            model: self.model(),
+            serial,
+        }
+    }
+}
+
+/// The physical identity of an output, stored in its user data when it is set up and told to
+/// the portal (`skarn_portal_manager_v1.output_identity`), which restores a screencast of the
+/// same monitor across sessions and reboots with it.
+///
+/// The strings are matching keys, not labels: `make` is the raw PNP id, since a vendor name
+/// would change the key of a monitor whenever Skarn's vendor table grows. An output without a
+/// usable EDID has an empty identity.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OutputIdentity {
+    /// The three-letter PNP manufacturer id (`DEL`).
+    pub make: String,
+    /// The monitor name, else the product code as four upper-case hex digits.
+    pub model: String,
+    /// The serial string, else the serial number in decimal when it is not zero, else empty.
+    pub serial: String,
 }
 
 /// Maps a few very common PNP ids to vendor names.
@@ -436,12 +474,32 @@ pub fn parse_edid(data: &[u8]) -> Option<EdidInfo> {
         .collect();
 
     let product_code = u16::from_le_bytes([data[10], data[11]]);
+    let serial_number = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
 
-    // Four 18-byte descriptors at 54, 72, 90 and 108. A display descriptor starts with two zero
-    // bytes; tag 0xFC is the monitor name (13 bytes, terminated by 0x0A, padded with spaces).
-    let name = [54usize, 72, 90, 108].into_iter().find_map(|offset| {
+    Some(EdidInfo {
+        manufacturer,
+        product_code,
+        serial_number,
+        serial: descriptor_text(data, DESCRIPTOR_SERIAL),
+        name: descriptor_text(data, DESCRIPTOR_NAME),
+        primaries: parse_chromaticity(data),
+        hdr: parse_cta_extensions(data),
+    })
+}
+
+/// Display descriptor tag of the serial string.
+const DESCRIPTOR_SERIAL: u8 = 0xFF;
+/// Display descriptor tag of the monitor name.
+const DESCRIPTOR_NAME: u8 = 0xFC;
+
+/// The text of the first display descriptor tagged `tag` in the base block, `None` without one
+/// or when it is blank. The four 18-byte descriptors sit at 54, 72, 90 and 108; a display
+/// descriptor starts with two zero bytes and holds 13 bytes of text, terminated by 0x0A and
+/// padded with spaces.
+fn descriptor_text(data: &[u8], tag: u8) -> Option<String> {
+    [54usize, 72, 90, 108].into_iter().find_map(|offset| {
         let descriptor = &data[offset..offset + 18];
-        if descriptor[0] != 0 || descriptor[1] != 0 || descriptor[3] != 0xFC {
+        if descriptor[0] != 0 || descriptor[1] != 0 || descriptor[3] != tag {
             return None;
         }
         let raw = &descriptor[5..18];
@@ -452,14 +510,6 @@ pub fn parse_edid(data: &[u8]) -> Option<EdidInfo> {
             .collect();
         let text = text.trim().to_owned();
         (!text.is_empty()).then_some(text)
-    });
-
-    Some(EdidInfo {
-        manufacturer,
-        product_code,
-        name,
-        primaries: parse_chromaticity(data),
-        hdr: parse_cta_extensions(data),
     })
 }
 
@@ -598,20 +648,92 @@ mod tests {
             edid[offset + 1] = 0x01;
         }
         if let Some(name) = name {
-            let offset = 90;
-            edid[offset] = 0;
-            edid[offset + 1] = 0;
-            edid[offset + 2] = 0;
-            edid[offset + 3] = 0xFC;
-            edid[offset + 4] = 0;
-            let mut bytes = name.as_bytes().to_vec();
-            bytes.push(0x0A);
-            while bytes.len() < 13 {
-                bytes.push(0x20);
-            }
-            edid[offset + 5..offset + 18].copy_from_slice(&bytes[..13]);
+            with_descriptor(&mut edid, 90, 0xFC, name);
         }
         edid
+    }
+
+    /// Makes the descriptor at `offset` a display descriptor `tag` holding `text` (at most 13
+    /// bytes, terminated by 0x0A when shorter and padded with spaces).
+    fn with_descriptor(edid: &mut [u8], offset: usize, tag: u8, text: &str) {
+        edid[offset..offset + 5].copy_from_slice(&[0, 0, 0, tag, 0]);
+        let mut bytes = text.as_bytes().to_vec();
+        if bytes.len() < 13 {
+            bytes.push(0x0A);
+        }
+        bytes.resize(13, 0x20);
+        edid[offset + 5..offset + 18].copy_from_slice(&bytes[..13]);
+    }
+
+    #[test]
+    fn the_serial_string_wins_over_the_serial_number() {
+        let mut edid = edid_with(0x10AC, 0xA0F1, Some("DELL U2723QE"));
+        edid[12..16].copy_from_slice(&0x3042_4C4Cu32.to_le_bytes());
+        with_descriptor(&mut edid, 108, 0xFF, "7XK2F83");
+        let info = parse_edid(&edid).expect("valid edid");
+        assert_eq!(info.serial_number, 0x3042_4C4C);
+        assert_eq!(info.serial.as_deref(), Some("7XK2F83"));
+        assert_eq!(
+            info.identity(),
+            OutputIdentity {
+                make: "DEL".into(),
+                model: "DELL U2723QE".into(),
+                serial: "7XK2F83".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn without_a_serial_string_the_serial_number_is_decimal() {
+        // "GSM" = G(7) S(19) M(13) -> 00111 10011 01101 = 0x1E6D
+        let mut edid = edid_with(0x1E6D, 0x5B09, None);
+        edid[12..16].copy_from_slice(&[0x04, 0x03, 0x02, 0x01]);
+        let info = parse_edid(&edid).expect("valid edid");
+        assert_eq!(info.serial_number, 0x0102_0304, "little-endian");
+        assert_eq!(info.serial, None);
+        let identity = info.identity();
+        // The raw PNP id, not the vendor name `make()` shows.
+        assert_eq!(info.make(), "LG");
+        assert_eq!(identity.make, "GSM");
+        assert_eq!(identity.model, "5B09");
+        assert_eq!(identity.serial, "16909060");
+    }
+
+    #[test]
+    fn a_monitor_without_serial_has_an_empty_one() {
+        let mut edid = edid_with(0x4C2D, 0x0C7A, Some("C27F390"));
+        // A blank serial descriptor counts as none, and so does serial number 0.
+        with_descriptor(&mut edid, 54, 0xFF, "   ");
+        let info = parse_edid(&edid).expect("valid edid");
+        assert_eq!(info.serial, None);
+        assert_eq!(info.serial_number, 0);
+        assert_eq!(
+            info.identity(),
+            OutputIdentity {
+                make: "SAM".into(),
+                model: "C27F390".into(),
+                serial: String::new(),
+            }
+        );
+        // No EDID at all: the identity is empty.
+        assert_eq!(OutputIdentity::default().make, "");
+    }
+
+    #[test]
+    fn descriptor_text_is_cleaned_up() {
+        let mut edid = edid_with(0x10AC, 1, None);
+        // 13 bytes without a terminator, a control character inside, padding around.
+        with_descriptor(&mut edid, 72, 0xFF, " AB\u{7}CD1234567");
+        with_descriptor(&mut edid, 108, 0xFC, "Monitor");
+        let info = parse_edid(&edid).expect("valid edid");
+        assert_eq!(info.serial.as_deref(), Some("AB CD1234567"));
+        assert_eq!(info.name.as_deref(), Some("Monitor"));
+        // A timing descriptor (non-zero first bytes) with the tag byte set is no display
+        // descriptor.
+        let mut edid = edid_with(0x10AC, 1, None);
+        edid[54 + 3] = 0xFF;
+        edid[54 + 5..54 + 9].copy_from_slice(b"1234");
+        assert_eq!(parse_edid(&edid).expect("valid edid").serial, None);
     }
 
     #[test]

@@ -4,9 +4,11 @@
 //! `DrmCompositor` can drive it for KMS output while every buffer stays a dma-buf:
 //!
 //! * [`VulkanRenderer`] owns the Vulkan device, queue, pipelines and caches.
-//! * [`VulkanTexture`] is a sampled image (an imported client dma-buf or an uploaded shm buffer).
+//! * [`VulkanTexture`] is a sampled image (an imported client dma-buf, an uploaded shm buffer,
+//!   or an offscreen texture from `Offscreen<VulkanTexture>`).
 //! * [`VulkanTarget`] is a render target bound from a dma-buf (`Bind<Dmabuf>`), i.e. a
-//!   GBM-allocated scanout buffer imported as a colour attachment.
+//!   GBM-allocated scanout buffer imported as a colour attachment, or from an offscreen
+//!   texture (`Bind<VulkanTexture>`), which later frames can sample.
 //! * [`VulkanFrame`] records one frame into a command buffer with dynamic rendering.
 //! * [`VulkanFence`] wraps an exported `sync_file` so `DrmCompositor` can pass the render
 //!   fence to the atomic commit as `IN_FENCE_FD` without any CPU wait.
@@ -14,14 +16,25 @@
 //! Synchronisation model:
 //!
 //! * A single timeline semaphore is signalled with an increasing value by every submit.
-//!   Frame slots (a ring of three) wait for their previous value before their command
-//!   buffers are reused; GPU objects are destroyed through a deferred queue once the timeline
-//!   has passed the last submit that could have used them.
+//!   A frame records into a slot of a ring whose previous frame has completed; when every
+//!   slot is still in flight the ring grows (from three up to sixteen slots) instead of
+//!   blocking the CPU on the GPU. GPU objects are destroyed through a deferred queue once the
+//!   timeline has passed the last submit that could have used them.
 //! * Imported dma-bufs are owned by `VK_QUEUE_FAMILY_FOREIGN_EXT` between frames and
 //!   acquired/released around every use, which is what makes the results visible to the
-//!   display engine (NVIDIA has no implicit dma-buf synchronisation).
+//!   display engine (NVIDIA has no implicit dma-buf synchronisation). A readback of a dma-buf
+//!   also waits on the GPU for every earlier submit, which may have rendered into it: the
+//!   barriers of a release to the foreign queue family and a later acquire from it do not
+//!   order the two on their own.
+//! * Uploaded and offscreen textures stay on our queue and rest in `SHADER_READ_ONLY_OPTIMAL`
+//!   between uses; the layout transitions around an upload, a render into an offscreen
+//!   texture or a readback are the only synchronisation they need.
 //! * `Frame::finish` exports the frame's fence as a `SYNC_FD`; the export resets the
 //!   `VkFence`, so only the fd and the timeline value are ever waited on.
+//! * An asynchronous readback ([`VulkanRenderer::copy_texture_async`]) is submitted with a
+//!   fence of its own, exported the same way for the event loop to watch. The fence signals
+//!   from the same submit as the copy's timeline value, so mapping the copy once the fd is
+//!   readable does not wait.
 //!
 //! Colour pipeline (`docs/HDR.md`):
 //!
@@ -47,6 +60,7 @@ mod export;
 mod format;
 mod frame;
 mod math;
+mod offscreen;
 mod pipeline;
 mod sync;
 mod texture;
@@ -54,7 +68,7 @@ mod upload;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::os::fd::IntoRawFd;
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
@@ -84,13 +98,21 @@ use upload::UploadBatch;
 
 // Public API re-exports (the backend and shell modules compile against these names).
 #[allow(unused_imports)]
-pub use export::VulkanTextureMapping;
+pub use export::{PendingReadback, VulkanTextureMapping};
 pub use frame::{CornerClip, VulkanFrame};
 pub use sync::VulkanFence;
 pub use texture::{VulkanTarget, VulkanTexture};
 
-/// Number of in-flight frame slots.
-const FRAME_SLOTS: usize = 3;
+/// Frame slots created with the renderer: the ring the display path has always had. An output
+/// renders its next frame only after the previous one flipped, so with up to three outputs
+/// the display path finds a free slot every time and never grows the ring.
+const INITIAL_FRAME_SLOTS: usize = 3;
+
+/// The most frame slots the ring grows to. Renders beyond the display path (captures,
+/// thumbnails, readbacks) can put several frames in flight at once; only with this many in
+/// flight does the next frame wait on the CPU for the oldest one. The ring never shrinks: a
+/// slot is two command buffers, a fence and the descriptor pools it has needed so far.
+const MAX_FRAME_SLOTS: usize = 16;
 
 /// Errors produced by the Vulkan renderer.
 #[derive(Debug, thiserror::Error)]
@@ -157,6 +179,31 @@ pub(crate) struct FrameSlot {
     descriptors: DescriptorArena,
 }
 
+/// The first slot, going round the ring from `start`, whose last submit (`values`, in ring
+/// order) the timeline has passed; a slot that was never used (value 0) is always free.
+fn pick_free_slot(values: impl Iterator<Item = u64>, completed: u64, start: usize) -> Option<usize> {
+    let mut wrapped = None;
+    for (index, value) in values.enumerate() {
+        if value > completed {
+            continue;
+        }
+        if index >= start {
+            return Some(index);
+        }
+        wrapped.get_or_insert(index);
+    }
+    wrapped
+}
+
+/// The slot with the oldest submit, i.e. the first to complete: timeline values rise with
+/// every submit and the queue signals them in order.
+fn oldest_slot(values: impl Iterator<Item = u64>) -> usize {
+    values
+        .enumerate()
+        .min_by_key(|&(_, value)| value)
+        .map_or(0, |(index, _)| index)
+}
+
 /// The renderer: one per GPU.
 pub struct VulkanRenderer {
     device: Arc<Device>,
@@ -169,7 +216,9 @@ pub struct VulkanRenderer {
     timeline: vk::Semaphore,
     /// The highest timeline value handed to a submit so far.
     last_submitted: u64,
+    /// The frame ring: `INITIAL_FRAME_SLOTS` up to `MAX_FRAME_SLOTS` slots.
     slots: Vec<FrameSlot>,
+    /// Where the search for a free slot starts: the one after the last frame's.
     next_slot: usize,
     pipelines: PipelineCache,
     samplers: Samplers,
@@ -223,6 +272,7 @@ impl VulkanRenderer {
             dmabuf_formats = formats.dmabuf_formats.iter().count(),
             render_formats = formats.render_formats.iter().count(),
             mem_formats = ?formats.mem_formats,
+            offscreen_formats = ?formats.offscreen_formats,
             "Vulkan format support"
         );
         for f in formats.render_formats.iter() {
@@ -299,34 +349,91 @@ impl VulkanRenderer {
         // SAFETY: valid create info.
         renderer.timeline = unsafe { dev.create_semaphore(&semaphore_info, None) }?;
 
-        for _ in 0..FRAME_SLOTS {
-            let cb_acquire = renderer.allocate_command_buffer()?;
-            let cb_render = renderer.allocate_command_buffer()?;
-            let mut export_info =
-                vk::ExportFenceCreateInfo::default().handle_types(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
-            let mut fence_info = vk::FenceCreateInfo::default();
-            if device.fence_export_supported {
-                fence_info = fence_info.push_next(&mut export_info);
-            }
-            // SAFETY: valid create info.
-            let fence = match unsafe { dev.create_fence(&fence_info, None) } {
-                Ok(fence) => fence,
-                Err(err) => {
-                    // SAFETY: never submitted.
-                    unsafe { dev.free_command_buffers(renderer.command_pool, &[cb_acquire, cb_render]) };
-                    return Err(err.into());
-                }
-            };
-            renderer.slots.push(FrameSlot {
-                cb_acquire,
-                cb_render,
-                fence,
-                value: 0,
-                descriptors: DescriptorArena::new(),
-            });
+        for _ in 0..INITIAL_FRAME_SLOTS {
+            let slot = renderer.create_slot()?;
+            renderer.slots.push(slot);
         }
 
         Ok(renderer)
+    }
+
+    /// Creates an unused frame slot: two command buffers from the pool and a fence that can be
+    /// exported as a `SYNC_FD` when the device supports it.
+    fn create_slot(&self) -> Result<FrameSlot, VulkanError> {
+        let dev = &self.device.device;
+        let cb_acquire = self.allocate_command_buffer()?;
+        let cb_render = match self.allocate_command_buffer() {
+            Ok(cb) => cb,
+            Err(err) => {
+                // SAFETY: never submitted.
+                unsafe { dev.free_command_buffers(self.command_pool, &[cb_acquire]) };
+                return Err(err);
+            }
+        };
+        let fence = match self.create_fence() {
+            Ok(fence) => fence,
+            Err(err) => {
+                // SAFETY: never submitted.
+                unsafe { dev.free_command_buffers(self.command_pool, &[cb_acquire, cb_render]) };
+                return Err(err);
+            }
+        };
+        Ok(FrameSlot {
+            cb_acquire,
+            cb_render,
+            fence,
+            value: 0,
+            descriptors: DescriptorArena::new(),
+        })
+    }
+
+    /// Creates an unsignalled fence that can be exported as a `SYNC_FD` when the device
+    /// supports it (see [`Self::export_fence`]).
+    fn create_fence(&self) -> Result<vk::Fence, VulkanError> {
+        let mut export_info =
+            vk::ExportFenceCreateInfo::default().handle_types(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
+        let mut fence_info = vk::FenceCreateInfo::default();
+        if self.device.fence_export_supported {
+            fence_info = fence_info.push_next(&mut export_info);
+        }
+        // SAFETY: valid create info.
+        Ok(unsafe { self.device.device.create_fence(&fence_info, None) }?)
+    }
+
+    /// Exports `fence`, signalled by the submit that signals timeline `value`, as a
+    /// `sync_file`. The export resets the fence (copy transference), so from then on only the
+    /// fd and the timeline value may be waited on.
+    ///
+    /// `None` means nothing is left to wait for: the fence had signalled before the export,
+    /// or it could not be exported and this waited for the timeline instead. A submit is never
+    /// handed out with neither a fence nor a completed wait.
+    pub(crate) fn export_fence(&self, fence: vk::Fence, value: u64) -> Result<Option<OwnedFd>, VulkanError> {
+        if self.device.fence_export_supported {
+            let info = vk::FenceGetFdInfoKHR::default()
+                .fence(fence)
+                .handle_type(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
+            // SAFETY: the fence has a pending signal operation from the submit of `value`.
+            match unsafe { self.device.ext_fence_fd.get_fence_fd(&info) } {
+                Ok(raw) if raw >= 0 => {
+                    // SAFETY: `vkGetFenceFdKHR` returns a new fd owned by us.
+                    return Ok(Some(unsafe { OwnedFd::from_raw_fd(raw) }));
+                }
+                Ok(-1) => {
+                    // The spec allows -1 for a SYNC_FD export of an already signaled fence:
+                    // the GPU work is complete, nothing to wait for.
+                    tracing::trace!("fence already signaled at export time");
+                    return Ok(None);
+                }
+                Ok(raw) => {
+                    tracing::warn!(raw, "vkGetFenceFdKHR returned an invalid fd; waiting on the CPU instead");
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "vkGetFenceFdKHR failed; waiting on the CPU instead");
+                }
+            }
+        }
+        self.wait_timeline(value)?;
+        Ok(None)
     }
 
     /// The DRM render node of the underlying physical device, if it exposes one.
@@ -337,6 +444,17 @@ impl VulkanRenderer {
     /// Formats (fourcc + modifier) this renderer can render into (`COLOR_ATTACHMENT`).
     pub fn render_formats(&self) -> FormatSet {
         self.formats.render_formats.clone()
+    }
+
+    /// The longest side of an image this renderer renders into, offscreen texture or imported
+    /// dma-buf: the device's image and framebuffer limits (window captures stay within it).
+    pub fn max_target_side(&self) -> i32 {
+        let limits = &self.device.limits;
+        let side = limits
+            .max_image_dimension2_d
+            .min(limits.max_framebuffer_width)
+            .min(limits.max_framebuffer_height);
+        i32::try_from(side).unwrap_or(i32::MAX)
     }
 
     /// Sets how the render targets of the following frames are encoded (SDR sRGB passthrough
@@ -420,8 +538,28 @@ impl VulkanRenderer {
     /// Submits command buffers on the graphics queue, waiting on every pending imported fence
     /// and signalling the next timeline value (returned). `fence` may be null.
     pub(crate) fn submit(&mut self, command_buffers: &[vk::CommandBuffer], fence: vk::Fence) -> Result<u64, VulkanError> {
+        self.submit_after_earlier(command_buffers, fence, vk::PipelineStageFlags2::NONE)
+    }
+
+    /// [`Self::submit`], with the `after_earlier` stages of the command buffers also waiting
+    /// on the GPU until every earlier submit has completed (the timeline value of the last
+    /// one). `NONE` waits for nothing, which is [`Self::submit`].
+    ///
+    /// Barriers alone cannot order a use of a dma-buf after an earlier submit that handed it
+    /// to the foreign queue family: the release has an empty second scope, the acquire an
+    /// empty first scope, and whatever sits between them is meant to be the foreign side's
+    /// own synchronisation. When there is none, because the image never left our queue in
+    /// between, this wait takes its place. An acquire recorded into the command buffers must
+    /// name the same stages as its first scope, so the ownership transfer itself happens after
+    /// the wait.
+    pub(crate) fn submit_after_earlier(
+        &mut self,
+        command_buffers: &[vk::CommandBuffer],
+        fence: vk::Fence,
+        after_earlier: vk::PipelineStageFlags2,
+    ) -> Result<u64, VulkanError> {
         let value = self.last_submitted + 1;
-        let waits: Vec<vk::SemaphoreSubmitInfo> = self
+        let mut waits: Vec<vk::SemaphoreSubmitInfo> = self
             .pending_waits
             .iter()
             .map(|&semaphore| {
@@ -430,6 +568,16 @@ impl VulkanRenderer {
                     .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
             })
             .collect();
+        if !after_earlier.is_empty() && self.last_submitted > 0 {
+            // A timeline semaphore may be waited on and signalled by one submit as long as the
+            // signal is the higher value; the earlier submits on the queue signal this one.
+            waits.push(
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.timeline)
+                    .value(self.last_submitted)
+                    .stage_mask(after_earlier),
+            );
+        }
         let cbs: Vec<vk::CommandBufferSubmitInfo> = command_buffers
             .iter()
             .map(|&cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb))
@@ -506,8 +654,38 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    /// Waits for the slot's previous frame, resets its command buffers, fence and descriptor
-    /// pools and starts recording.
+    /// The slot the next frame records into: the first one from `next_slot` on whose previous
+    /// frame has completed, so with an idle GPU frames go round the ring as they always did.
+    /// When every slot is still in flight the ring grows by one slot rather than waiting; only
+    /// a full ring (or a slot that cannot be created) makes the frame wait for the oldest.
+    pub(crate) fn acquire_slot(&mut self) -> Result<usize, VulkanError> {
+        let completed = self.completed_value()?;
+        if let Some(index) = pick_free_slot(self.slots.iter().map(|slot| slot.value), completed, self.next_slot) {
+            return Ok(index);
+        }
+        if self.slots.len() < MAX_FRAME_SLOTS {
+            match self.create_slot() {
+                Ok(slot) => {
+                    self.slots.push(slot);
+                    tracing::debug!(slots = self.slots.len(), "every frame slot is in flight, grew the ring");
+                    return Ok(self.slots.len() - 1);
+                }
+                Err(err) => tracing::warn!(?err, "failed to grow the frame slot ring, waiting for the oldest slot"),
+            }
+        } else {
+            tracing::debug!(slots = self.slots.len(), "every frame slot is in flight, waiting for the oldest");
+        }
+        Ok(oldest_slot(self.slots.iter().map(|slot| slot.value)))
+    }
+
+    /// The number of slots in the frame ring (the self test checks that it grows).
+    fn frame_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Waits for the slot's previous frame (already complete unless [`Self::acquire_slot`]
+    /// found the ring full), resets its command buffers, fence and descriptor pools and
+    /// starts recording.
     pub(crate) fn prepare_slot(&mut self, index: usize) -> Result<(), VulkanError> {
         let value = self.slots[index].value;
         self.wait_timeline(value)?;
@@ -552,7 +730,7 @@ impl VulkanRenderer {
     }
 
     /// Imports a sync_file into a fresh binary semaphore (temporary import).
-    fn import_sync_fd(&self, fd: std::os::fd::OwnedFd) -> Result<vk::Semaphore, VulkanError> {
+    fn import_sync_fd(&self, fd: OwnedFd) -> Result<vk::Semaphore, VulkanError> {
         let dev = &self.device.device;
         // SAFETY: valid create info; the semaphore is destroyed if the import fails.
         let semaphore = unsafe { dev.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }?;
@@ -568,7 +746,7 @@ impl VulkanRenderer {
             Err(err) => {
                 // SAFETY: import failed, so the fd is still ours and the semaphore unused.
                 unsafe {
-                    drop(<std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw));
+                    drop(OwnedFd::from_raw_fd(raw));
                     dev.destroy_semaphore(semaphore, None);
                 }
                 Err(err.into())
@@ -708,7 +886,7 @@ impl Renderer for VulkanRenderer {
 impl Bind<Dmabuf> for VulkanRenderer {
     fn bind<'a>(&mut self, target: &'a mut Dmabuf) -> Result<VulkanTarget<'a>, VulkanError> {
         if let Some(image) = Self::cached(&mut self.targets, target) {
-            return Ok(VulkanTarget { dmabuf: target, image });
+            return Ok(VulkanTarget::from_dmabuf(target, image));
         }
         let format = target.format();
         if !self.formats.supports_target(format) {
@@ -735,7 +913,7 @@ impl Bind<Dmabuf> for VulkanRenderer {
             "imported dma-buf as render target"
         );
         self.targets.insert(target.weak(), image.clone());
-        Ok(VulkanTarget { dmabuf: target, image })
+        Ok(VulkanTarget::from_dmabuf(target, image))
     }
 
     fn supported_formats(&self) -> Option<FormatSet> {
@@ -810,5 +988,47 @@ mod tests {
         assert_send_sync::<VulkanTexture>();
         assert_send_sync::<VulkanFence>();
         assert_send::<VulkanRenderer>();
+    }
+
+    fn free_slot(values: &[u64], completed: u64, start: usize) -> Option<usize> {
+        pick_free_slot(values.iter().copied(), completed, start)
+    }
+
+    #[test]
+    fn pick_free_slot_goes_round_the_ring_when_idle() {
+        // A fresh ring, then one whose frames have all completed: the slot after the last
+        // frame's, so an idle GPU sees the round robin of the fixed ring.
+        assert_eq!(free_slot(&[0, 0, 0], 0, 0), Some(0));
+        for start in 0..3 {
+            assert_eq!(free_slot(&[7, 8, 9], 9, start), Some(start));
+        }
+        assert_eq!(free_slot(&[10, 8, 9, 0, 0], 10, 3), Some(3));
+    }
+
+    #[test]
+    fn pick_free_slot_skips_frames_in_flight() {
+        // Slots 0 and 1 are still in flight; slot 2 finished.
+        assert_eq!(free_slot(&[7, 8, 5], 6, 0), Some(2));
+        // Going round the ring: the search wraps to the start.
+        assert_eq!(free_slot(&[5, 8, 7], 6, 1), Some(0));
+        assert_eq!(free_slot(&[5, 4, 7], 6, 2), Some(0));
+        // A value equal to the completed one is done.
+        assert_eq!(free_slot(&[7, 6], 6, 0), Some(1));
+        // A slot added by growing the ring is free until its first frame.
+        assert_eq!(free_slot(&[7, 8, 9, 0], 6, 1), Some(3));
+    }
+
+    #[test]
+    fn pick_free_slot_finds_nothing_with_every_slot_in_flight() {
+        assert_eq!(free_slot(&[7, 8, 9], 6, 0), None);
+        assert_eq!(free_slot(&[7, 8, 9], 6, 2), None);
+        assert_eq!(free_slot(&[], 6, 0), None);
+    }
+
+    #[test]
+    fn oldest_slot_is_the_lowest_timeline_value() {
+        assert_eq!(oldest_slot([9, 7, 8].into_iter()), 1);
+        assert_eq!(oldest_slot([20, 21, 22, 23, 16, 17, 18, 19].into_iter()), 4);
+        assert_eq!(oldest_slot(std::iter::empty()), 0);
     }
 }

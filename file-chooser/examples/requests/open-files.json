@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "kind": "open_file",
+  "handle": "/org/freedesktop/portal/desktop/request/1_73/example",
+  "title": "Open Images",
+  "options": {
+    "accept_label": "_Open",
+    "modal": true,
+    "multiple": true,
+    "filters": [
+      ["Images", [[0, "*.png"], [0, "*.[jJ][pP][gG]"], [1, "image/*"]]],
+      ["Text", [[1, "text/plain"]]],
+      ["All files", [[0, "*"]]]
+    ],
+    "current_filter": ["Images", [[0, "*.png"], [0, "*.[jJ][pP][gG]"], [1, "image/*"]]],
+    "choices": [
+      ["encoding", "Encoding", [["utf8", "Unicode (UTF-8)"], ["latin15", "Western"]], "latin15"],
+      ["reencode", "Reencode", [], "false"]
+    ],
+    "current_folder": "/usr/share/pixmaps"
+  },
+  "context": { "parent_app_id": "org.example.Viewer" }
+}

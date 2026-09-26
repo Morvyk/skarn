@@ -1,21 +1,31 @@
 //! Skarn: a KMS/DRM-only Wayland compositor with a custom Vulkan renderer, built on Smithay.
 //!
 //! Usage:
-//!   skarn                      run the compositor (from a TTY)
-//!   skarn --test-renderer [N]  render + read back a test frame on render node N (no KMS needed)
+//!   skarn                         run the compositor (from a TTY)
+//!   skarn --test-renderer [N]     render + read back a test frame on render node N (no KMS needed)
+//!   skarn --check-config [path]   parse a config file (default ~/.config/skarn/config.toml) and
+//!                                 print what it sets, or the error
+//!   skarn --ui-preview [out-dir]  render Skarn's dialogs offscreen, check them and write PNGs
+//!                                 (no KMS needed)
 //!
 //! Exit the compositor with Super+Shift+E (or the `exit` binding in the config).
 
 mod backend;
+mod capture;
+mod client;
 mod color;
 mod config;
 mod cursor;
 mod decor;
+mod foreign;
+mod hooks;
 mod input;
 mod layer;
+mod portal;
 mod render;
 mod shell;
 mod state;
+mod ui;
 mod window;
 mod xwayland;
 
@@ -251,6 +261,16 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("--ui-preview") => match ui::preview::run(args.get(1).map(String::as_str)) {
+            Ok(dir) => {
+                eprintln!("ui preview: PASS (PNGs in {})", dir.display());
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("ui preview: FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Some("--check-config") => {
             let path = args
                 .get(1)
@@ -260,12 +280,23 @@ fn main() -> ExitCode {
                 Ok(cfg) => {
                     let binds = config::compile_binds(&cfg);
                     eprintln!("{}: OK ({} output entries, {} bindings)", path.display(), cfg.outputs.len(), binds.len());
-                    eprintln!("  general: xwayland={}", cfg.general.xwayland);
+                    eprintln!(
+                        "  general: xwayland={} portal={} export_environment={} chromium_prefer_qt6={}",
+                        cfg.general.xwayland,
+                        cfg.general.portal,
+                        cfg.general.export_environment,
+                        cfg.general.chromium_prefer_qt6
+                    );
                     eprintln!("  keyboard: {}", config::keyboard::settings(&cfg.general).describe());
                     eprintln!(
                         "  input: accel_profile={} accel_speed={}",
                         cfg.input.accel_profile.as_str(),
                         cfg.input.speed()
+                    );
+                    eprintln!(
+                        "  capture: clients={} indicator={}",
+                        cfg.capture.clients.as_str(),
+                        cfg.capture.indicator
                     );
                     let deco = &cfg.decorations;
                     eprintln!(
@@ -318,7 +349,9 @@ fn main() -> ExitCode {
             }
         }
         Some("--help") | Some("-h") => {
-            eprintln!("usage: skarn [--test-renderer [/dev/dri/renderD128]] [--check-config [path]]");
+            eprintln!(
+                "usage: skarn [--test-renderer [/dev/dri/renderD128]] [--check-config [path]] [--ui-preview [out-dir]]"
+            );
             ExitCode::SUCCESS
         }
         Some(other) => {

@@ -57,6 +57,14 @@ use crate::{config::cursor_env, state::Skarn, window};
 /// How often XWayland is restarted after it exits before Skarn gives up on X11.
 const MAX_XWAYLAND_RESTARTS: u32 = 8;
 
+/// The longest mime type of an X11 selection offered to Wayland clients, in bytes. Smithay takes
+/// every target atom whose name has a `/` in it as a mime type, and an X11 atom name can be
+/// 65535 bytes long. A `wl_data_offer.offer` event longer than wayland-backend's 4096-byte
+/// message buffer is not refused: it disconnects the client it was for, which would be every
+/// Wayland client that takes the keyboard focus while that selection stands. Real mime types are
+/// far shorter.
+const MAX_MIME_TYPE: usize = 1024;
+
 /// The reference DPI of an unscaled X11 screen.
 pub const BASE_DPI: f64 = 96.0;
 
@@ -164,6 +172,7 @@ impl Skarn {
             Ok(pair) => pair,
             Err(err) => {
                 warn!("xwayland not started ({err}); X11 applications will not run");
+                self.xwayland_gone();
                 return;
             }
         };
@@ -176,10 +185,12 @@ impl Skarn {
             XWaylandEvent::Error => {
                 error!("xwayland failed to start; X11 applications will not run");
                 state.xwayland = None;
+                state.xwayland_gone();
             }
         });
         if let Err(err) = inserted {
             warn!("cannot watch xwayland: {err}");
+            self.xwayland_gone();
             return;
         }
         self.xwayland = Some(XWaylandState {
@@ -213,6 +224,7 @@ impl Skarn {
             Err(err) => {
                 error!("cannot start the X11 window manager: {err}");
                 self.xwayland = None;
+                self.xwayland_gone();
                 return;
             }
         };
@@ -220,8 +232,11 @@ impl Skarn {
         state.display = Some(display_number);
         // Clients spawned from now on are given DISPLAY (see `Skarn::child_env`); the
         // compositor's own environment is never changed, which would race with the renderer's
-        // and the font loader's threads.
-        info!(display = format!(":{display_number}"), "xwayland ready");
+        // and the font loader's threads. The session environment gets it too, so D-Bus-started
+        // X11 programs find the server (again, after a restart).
+        let display_name = format!(":{display_number}");
+        info!(display = display_name, "xwayland ready");
+        self.portal.supervisor.set_env("DISPLAY", &display_name);
 
         let scale = self.xwayland_scale();
         let cursor = self.xwayland_cursor();
@@ -229,6 +244,13 @@ impl Skarn {
             state.apply_scale(scale, cursor);
         }
         self.update_xwayland_cursor();
+    }
+
+    /// XWayland is gone for good (it could not start, or exited and is not restarted): the
+    /// session environment's `DISPLAY` is unset (an empty value), so services D-Bus starts later
+    /// do not try an X server that no longer exists, or one of another session.
+    fn xwayland_gone(&mut self) {
+        self.portal.supervisor.set_env("DISPLAY", "");
     }
 
     /// Re-applies the scale (and DPI) after the output configuration changed, reconfiguring
@@ -323,11 +345,24 @@ impl Skarn {
         }
     }
 
+    /// An override-redirect window (a menu, a tooltip) was mapped, moved or unmapped. Captures
+    /// of X11 windows draw such windows of their process over them (`capture::scene::companions`),
+    /// and nothing needs to commit for that to change: they are looked at again, as after a
+    /// commit of XWayland, whose surfaces all X11 windows are.
+    fn x11_companions_changed(&mut self) {
+        if let Some(state) = &self.xwayland {
+            self.capture.client_committed(&state.client.id());
+        }
+    }
+
     /// Removes an X11 window from the compositor (unmapped or destroyed).
     fn remove_x11_window(&mut self, surface: &X11Surface) {
         let Some(window) = self.window_for_x11(surface) else {
             return;
         };
+        if surface.is_override_redirect() {
+            self.x11_companions_changed();
+        }
         let had_focus = self
             .seat
             .get_keyboard()
@@ -337,6 +372,7 @@ impl Skarn {
         self.minimized.retain(|minimized| minimized.window != window);
         self.clear_window_state(&window);
         self.space.unmap_elem(&window);
+        self.on_window_closed(&window);
         if had_focus {
             self.refocus_topmost(SERIAL_COUNTER.next_serial());
         }
@@ -394,6 +430,8 @@ impl XwmHandler for Skarn {
         self.configure_x11_from_space(&window);
         self.refresh_window_icon(&window);
         self.focus_window(&window, SERIAL_COUNTER.next_serial());
+        // Managed and mapped: the toplevel list shows it from now on.
+        self.capture.toplevels_changed();
         debug!(
             title = window::title(&window),
             class = window::app_id(&window),
@@ -416,6 +454,8 @@ impl XwmHandler for Skarn {
         let location = surface.geometry().loc;
         let window = Window::new_x11_window(surface);
         self.space.map_element(window, location, false);
+        // Its surface may have committed before it was in the space, where no capture saw it.
+        self.x11_companions_changed();
         self.schedule_repaint_all();
     }
 
@@ -473,7 +513,7 @@ impl XwmHandler for Skarn {
             return;
         }
         if let Some(window) = window.filter(|window| !self.is_minimized(window)) {
-            self.space.map_element(window, geometry.loc, false);
+            self.map_window(&window, geometry.loc, false);
             self.schedule_repaint_all();
         }
     }
@@ -495,7 +535,10 @@ impl XwmHandler for Skarn {
             return;
         }
         if self.space.element_location(&window) != Some(geometry.loc) {
-            self.space.map_element(window, geometry.loc, false);
+            if surface.is_override_redirect() {
+                self.x11_companions_changed();
+            }
+            self.map_window(&window, geometry.loc, false);
         }
         self.schedule_repaint_all();
     }
@@ -509,6 +552,7 @@ impl XwmHandler for Skarn {
             WmWindowProperty::Class => {
                 crate::decor::with_decoration(&window, |deco| deco.icon_dirty = true);
                 self.refresh_window_icon(&window);
+                self.capture.toplevels_changed();
             }
             _ => return,
         }
@@ -614,6 +658,7 @@ impl XwmHandler for Skarn {
     fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
         // An X client took the selection: offer it to the Wayland clients.
         if selection == SelectionTarget::Clipboard {
+            let mime_types = offerable_mime_types(mime_types);
             set_data_device_selection(&self.display_handle, &self.seat, mime_types, ());
         }
     }
@@ -631,14 +676,18 @@ impl XwmHandler for Skarn {
         let windows: Vec<Window> = self
             .space
             .elements()
+            .chain(self.minimized.iter().map(|minimized| &minimized.window))
             .filter(|window| window.x11_surface().is_some())
             .cloned()
             .collect();
-        for window in windows {
-            self.clear_window_state(&window);
-            self.space.unmap_elem(&window);
+        for window in &windows {
+            self.clear_window_state(window);
+            self.space.unmap_elem(window);
         }
         self.minimized.retain(|minimized| minimized.window.x11_surface().is_none());
+        for window in &windows {
+            self.on_window_closed(window);
+        }
         if let Some(mut state) = self.xwayland.take() {
             // The window manager is kept alive rather than dropped: a queued event would
             // otherwise find it gone and `xwm_state` has to return one.
@@ -650,8 +699,11 @@ impl XwmHandler for Skarn {
         if self.config.general.xwayland && self.xwayland_restarts < MAX_XWAYLAND_RESTARTS {
             self.xwayland_restarts += 1;
             self.start_xwayland();
-        } else if self.config.general.xwayland {
-            warn!("xwayland restarted too often; X11 applications will not run any more");
+        } else {
+            if self.config.general.xwayland {
+                warn!("xwayland restarted too often; X11 applications will not run any more");
+            }
+            self.xwayland_gone();
         }
     }
 }
@@ -671,6 +723,20 @@ impl XWaylandShellHandler for Skarn {
     }
 }
 smithay::delegate_xwayland_shell!(Skarn);
+
+/// The mime types of an X11 selection that can be offered to Wayland clients: those no longer
+/// than [`MAX_MIME_TYPE`]. A longer one is dropped rather than cut, which would offer a type
+/// the X client does not have.
+fn offerable_mime_types(mut mime_types: Vec<String>) -> Vec<String> {
+    mime_types.retain(|mime_type| {
+        let fits = mime_type.len() <= MAX_MIME_TYPE;
+        if !fits {
+            debug!(bytes = mime_type.len(), "an X11 selection target too long for a mime type is not offered");
+        }
+        fits
+    });
+    mime_types
+}
 
 /// Bridges a Wayland client's selection to the X clients.
 pub fn wayland_selection_changed(state: &mut Skarn, ty: SelectionTarget, source: Option<SelectionSource>) {
@@ -703,6 +769,19 @@ pub fn wayland_selection_requested(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlong_x11_mime_types_are_not_offered() {
+        let long = format!("text/{}", "x".repeat(5000));
+        let offered = offerable_mime_types(vec![
+            "text/plain;charset=utf-8".into(),
+            long,
+            format!("image/{}", "y".repeat(MAX_MIME_TYPE - 6)),
+        ]);
+        assert_eq!(offered.len(), 2);
+        assert_eq!(offered[0], "text/plain;charset=utf-8");
+        assert_eq!(offered[1].len(), MAX_MIME_TYPE, "one that fits exactly is kept");
+    }
 
     #[test]
     fn dpi_follows_the_scale() {

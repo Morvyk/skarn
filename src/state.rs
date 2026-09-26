@@ -2,19 +2,27 @@
 //!
 //! [`Skarn`] owns the Wayland display, the desktop [`Space`], the seat and every protocol
 //! state object. All Wayland protocol handlers that are not part of the xdg-shell live here
-//! (the shell handlers are in [`crate::shell`], input dispatch in [`crate::input`] and the KMS
-//! backend under [`crate::backend`]). The per-frame bookkeeping helpers (`pre_repaint`,
-//! `post_repaint`, presentation feedback) that the backend calls around every render are also
-//! implemented here because they only touch Wayland state.
+//! (the shell handlers are in [`crate::shell`], client roles and `wp_security_context_v1` in
+//! [`crate::client`], the capture protocols under [`crate::capture`], the portal's supervisor
+//! under [`crate::portal`], input dispatch in [`crate::input`] and the KMS backend under
+//! [`crate::backend`]; notifications that cross subsystems go through [`crate::hooks`]). The
+//! per-frame bookkeeping helpers (`pre_repaint`, `post_repaint`, presentation feedback) that the
+//! backend calls around every render are also implemented here because they only touch Wayland
+//! state.
 
-use std::{borrow::Cow, collections::HashMap, error::Error, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::HashMap, error::Error, time::Duration};
 
+use crate::capture::CaptureState;
+use crate::client::{client_role, may_create_security_contexts, ClientRole, ClientState, RetryingListener};
 use crate::color::{
     protocol::{ColorManagementHandler, ColorManagementState},
     OutputColorState,
 };
 use crate::config::{Config, Keybind};
 use crate::decor::Decorations;
+use crate::foreign::ForeignState;
+use crate::portal::PortalState;
+use crate::ui::Ui;
 
 use smithay::{
     backend::{
@@ -46,7 +54,7 @@ use smithay::{
         calloop::{generic::Generic, EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction},
         wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1,
         wayland_server::{
-            backend::{ClientData, ClientId, DisconnectReason},
+            backend::ClientId,
             protocol::{wl_buffer::WlBuffer, wl_data_source::WlDataSource, wl_surface::WlSurface},
             Client, Display, DisplayHandle, Resource,
         },
@@ -69,6 +77,7 @@ use smithay::{
         presentation::PresentationState,
         relative_pointer::RelativePointerManagerState,
         seat::WaylandFocus,
+        security_context::SecurityContextState,
         selection::{
             data_device::{
                 set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
@@ -92,49 +101,6 @@ use crate::backend::Backend;
 pub const KEY_REPEAT_DELAY_MS: i32 = 600;
 /// Default keyboard repeat rate in characters per second (`[general] repeat_rate`).
 pub const KEY_REPEAT_RATE: i32 = 25;
-
-/// Per-client data attached to every Wayland client.
-#[derive(Debug, Default)]
-pub struct ClientState {
-    /// Compositor (transaction/blocker) state of this client.
-    pub compositor_state: CompositorClientState,
-}
-
-/// The process id at the other end of a client socket (`SO_PEERCRED`).
-fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<i32> {
-    use std::os::fd::AsFd;
-    rustix::net::sockopt::socket_peercred(stream.as_fd())
-        .ok()
-        .map(|cred| rustix::process::Pid::as_raw(Some(cred.pid)))
-}
-
-/// The command name of `pid` (`/proc/<pid>/comm`), for the client log lines.
-fn process_name(pid: i32) -> Option<String> {
-    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-    Some(comm.trim().to_owned())
-}
-
-impl ClientData for ClientState {
-    fn initialized(&self, client_id: ClientId) {
-        debug!(?client_id, "wayland client initialised");
-    }
-
-    /// A protocol error is logged loudly: it kills the client, and the interface and message
-    /// say which request the compositor rejected.
-    fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
-        match reason {
-            DisconnectReason::ProtocolError(err) => error!(
-                ?client_id,
-                interface = err.object_interface,
-                code = err.code,
-                object = err.object_id,
-                "wayland client killed by a protocol error: {}",
-                err.message
-            ),
-            reason => debug!(?client_id, ?reason, "wayland client disconnected"),
-        }
-    }
-}
 
 /// A surface being dragged as a drag-and-drop icon.
 #[derive(Debug)]
@@ -329,13 +295,16 @@ pub struct Skarn {
     pub fifo_manager_state: FifoManagerState,
     /// `wp_commit_timing_manager_v1` state.
     pub commit_timing_manager_state: CommitTimingManagerState,
+    /// `wp_security_context_manager_v1` state (sandboxed clients, see [`crate::client`]).
+    pub security_context_state: SecurityContextState,
 
     /// The one seat.
     pub seat: Seat<Skarn>,
     /// The seat's pointer.
     pub pointer: PointerHandle<Skarn>,
-    /// What the pointer looks like right now: [`Skarn::client_cursor`] unless the pointer is
-    /// over a decoration ([`Skarn::decoration_cursor`]). Recomputed by
+    /// What the pointer looks like right now: [`Skarn::client_cursor`] unless the compositor's
+    /// UI ([`Skarn::ui_cursor`]) or a decoration under the pointer
+    /// ([`Skarn::decoration_cursor`]) overrides it, the UI first. Recomputed by
     /// [`Skarn::refresh_cursor_status`]; everything that draws the pointer reads this.
     pub cursor_status: CursorImageStatus,
     /// The image the focused client asked for (`wl_pointer.set_cursor` or
@@ -346,6 +315,9 @@ pub struct Skarn {
     /// The shape the compositor shows while the pointer is over a decoration (resize arrows
     /// on borders, the arrow on titlebars); `None` over client surfaces and the background.
     pub decoration_cursor: Option<CursorIcon>,
+    /// The shape the compositor's UI shows while one of its dialogs is up (wherever the pointer
+    /// is: the dialog holds the pointer); `None` otherwise.
+    pub ui_cursor: Option<CursorIcon>,
     /// `wp_cursor_shape_manager_v1` state.
     pub cursor_shape_manager_state: CursorShapeManagerState,
     /// `zwp_pointer_constraints_v1` state (pointer lock/confine for games).
@@ -374,6 +346,15 @@ pub struct Skarn {
     pub color_management: ColorManagementState,
     /// Window decoration resources (fonts, icons, config).
     pub decorations: Decorations,
+    /// Screen capture (see [`crate::capture`]).
+    pub capture: CaptureState,
+    /// xdg-desktop-portal-skarn: its process, the session environment, the startup gate (see
+    /// [`crate::portal`]).
+    pub portal: PortalState,
+    /// The dialogs the compositor draws itself (see [`crate::ui`]).
+    pub ui: Ui,
+    /// xdg-foreign: the windows clients exported, by handle (see [`crate::foreign`]).
+    pub foreign: ForeignState,
     /// Minimized windows: unmapped from the space with the location they return to.
     pub minimized: Vec<MinimizedWindow>,
     /// The last left click on a titlebar, for double-click detection.
@@ -431,19 +412,10 @@ impl Skarn {
 
         let socket = ListeningSocketSource::new_auto()?;
         let socket_name = socket.socket_name().to_string_lossy().into_owned();
+        // An `accept` error (Skarn out of file descriptors, …) must not end the main loop.
         handle
-            .insert_source(socket, |stream, _, state| {
-                // The program behind the socket, so a client that misbehaves can be named.
-                let peer = peer_pid(&stream);
-                let program = peer.and_then(process_name);
-                if let Err(err) = state
-                    .display_handle
-                    .insert_client(stream, Arc::new(ClientState::default()))
-                {
-                    warn!("failed to add wayland client: {err}");
-                    return;
-                }
-                info!(pid = peer, program = program.as_deref(), "wayland client connected");
+            .insert_source(RetryingListener::new(socket), |stream, _, state| {
+                state.accept_client(stream, ClientRole::Regular)
             })
             .map_err(|err| err.error)?;
         handle
@@ -482,6 +454,8 @@ impl Skarn {
         let viewporter_state = ViewporterState::new::<Self>(&dh);
         let fifo_manager_state = FifoManagerState::new::<Self>(&dh);
         let commit_timing_manager_state = CommitTimingManagerState::new::<Self>(&dh);
+        let security_context_state =
+            SecurityContextState::new::<Self, _>(&dh, |client| may_create_security_contexts(client_role(client)));
         RelativePointerManagerState::new::<Self>(&dh);
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&dh);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
@@ -515,6 +489,9 @@ impl Skarn {
         // client that frees an icon buffer early is not disconnected for it.
         dh.create_global::<Skarn, XdgToplevelIconManagerV1, _>(1, ());
         let decorations = Decorations::new(&config.decorations);
+        let capture = CaptureState::new(&dh, config.capture.clients);
+        let portal = PortalState::new(&dh, &config.general);
+        let foreign = ForeignState::new(&dh);
 
         Ok(Skarn {
             display_handle: dh,
@@ -543,11 +520,13 @@ impl Skarn {
             viewporter_state,
             fifo_manager_state,
             commit_timing_manager_state,
+            security_context_state,
             seat,
             pointer,
             cursor_status: CursorImageStatus::default_named(),
             client_cursor: CursorImageStatus::default_named(),
             decoration_cursor: None,
+            ui_cursor: None,
             cursor_shape_manager_state,
             pointer_constraints_state,
             suppressed_keys: Vec::new(),
@@ -560,6 +539,10 @@ impl Skarn {
             children: Vec::new(),
             color_management,
             decorations,
+            capture,
+            portal,
+            ui: Ui::default(),
+            foreign,
             minimized: Vec::new(),
             last_titlebar_click: None,
             decoration_hover: None,
@@ -603,10 +586,10 @@ impl Skarn {
         }
     }
 
-    /// Recomputes [`Skarn::cursor_status`] from the client's cursor and the decoration override
-    /// and repaints when it changed.
+    /// Recomputes [`Skarn::cursor_status`] from the client's cursor and the UI and decoration
+    /// overrides and repaints when it changed.
     pub fn refresh_cursor_status(&mut self) {
-        let effective = match self.decoration_cursor {
+        let effective = match self.ui_cursor.or(self.decoration_cursor) {
             Some(icon) => CursorImageStatus::Named(icon),
             None => self.client_cursor.clone(),
         };
@@ -669,23 +652,42 @@ impl Skarn {
         })
     }
 
-    /// Gives the keyboard focus to `window` and raises it.
+    /// Gives the keyboard focus to `window` and raises it with its family: its transient parents
+    /// and children come up with it, each child above its parent and `window` above its siblings
+    /// ([`crate::window::family_raise_order`]). When `window` has a modal child on screen (a
+    /// portal file chooser), the keyboard focus goes to that child instead, which comes out on
+    /// top ([`Skarn::modal_target`]): clicking the parent of a modal dialog raises both and leaves
+    /// the keys in the dialog, while the click itself still reaches the parent.
     pub fn focus_window(&mut self, window: &Window, serial: Serial) {
         // X11 menus and tooltips manage their own focus; the compositor never takes it away
         // from the window that opened them.
         if crate::window::is_override_redirect(window) {
             return;
         }
-        self.space.raise_element(window, true);
+        let target = self.modal_target(window);
+        if target != *window {
+            debug!(
+                dialog = crate::window::title(&target),
+                "the keyboard focus goes to a modal dialog"
+            );
+        }
+        let stack: Vec<Window> = self.space.elements().cloned().collect();
+        let family = crate::window::family_raise_order(&stack, &target, crate::window::transient_parent_window);
+        for member in &family {
+            self.space.raise_element(member, false);
+        }
+        self.activate_only(&target);
         if let Some(keyboard) = self.seat.get_keyboard() {
-            keyboard.set_focus(self, Some(KeyboardFocusTarget::Window(window.clone())), serial);
+            keyboard.set_focus(self, Some(KeyboardFocusTarget::Window(target)), serial);
         }
         for element in self.space.elements() {
             // A toplevel that has not committed yet gets its initial configure from the
             // commit handler, in reply to its first commit as xdg-shell requires.
             crate::window::send_configure(element, false);
         }
-        self.raise_x11_window(window);
+        for member in &family {
+            self.raise_x11_window(member);
+        }
         self.schedule_repaint_all();
     }
 
@@ -693,15 +695,23 @@ impl Skarn {
     /// Gives the keyboard back to the topmost window when whatever held it is gone (a client
     /// that crashed with the focus, a layer surface whose output was unplugged). Called once
     /// per loop turn, next to the space and layer-map cleanups.
+    ///
+    /// When a window under a modal dialog has the keyboard, the dialog gets it, as focusing the
+    /// window would give it ([`Skarn::focus_window`]): a menu's grab that ends hands the focus
+    /// straight back to the menu's window, and so does one that was up when the dialog mapped.
     pub fn refresh_focus(&mut self) {
-        let dead = self
-            .seat
-            .get_keyboard()
-            .and_then(|keyboard| keyboard.current_focus())
-            .map(|focus| !focus.alive())
-            .unwrap_or(false);
-        if dead {
-            self.refocus_topmost(smithay::utils::SERIAL_COUNTER.next_serial());
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let serial = || smithay::utils::SERIAL_COUNTER.next_serial();
+        match keyboard.current_focus() {
+            Some(focus) if !focus.alive() => self.refocus_topmost(serial()),
+            Some(KeyboardFocusTarget::Window(window))
+                if !keyboard.is_grabbed() && self.modal_dialog(&window).is_some() =>
+            {
+                self.focus_window(&window, serial())
+            }
+            _ => {}
         }
     }
 
@@ -1038,12 +1048,19 @@ impl CompositorHandler for Skarn {
         if ColorManagementState::commit_surface(surface) {
             ColorManagementHandler::surface_color_changed(self, surface);
         }
+        // Captures of the client's windows may have something new to show (a window, its popups
+        // or its subsurfaces; for XWayland, any X11 window).
+        if let Some(client) = surface.client() {
+            self.capture.client_committed(&client.id());
+        }
 
         if !is_sync_subsurface(surface) {
             let root = root_surface(surface);
             if let Some(window) = self.window_for_surface(&root) {
                 window.on_commit();
                 if &root == surface {
+                    // A first buffer lists the window, a null buffer takes it off the list.
+                    self.capture.toplevel_committed(&window);
                     let buffer_offset = with_states(surface, |states| {
                         states
                             .cached_state
@@ -1054,7 +1071,7 @@ impl CompositorHandler for Skarn {
                     });
                     if let Some(offset) = buffer_offset {
                         if let Some(location) = self.space.element_location(&window) {
-                            self.space.map_element(window.clone(), location + offset, false);
+                            self.map_window(&window, location + offset, false);
                             // An X client has to be told where it ended up.
                             self.configure_x11_from_space(&window);
                         }
@@ -1101,6 +1118,14 @@ impl CompositorHandler for Skarn {
 
         crate::shell::handle_commit(self, surface);
         self.schedule_repaint_for_surface(surface);
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        // A destroyed surface (a subsurface, a popup's, an X11 window's) disappears without a
+        // commit of its parent: captures of its client's windows are looked at again.
+        if let Some(client) = surface.client() {
+            self.capture.client_committed(&client.id());
+        }
     }
 }
 
@@ -1220,6 +1245,11 @@ impl DataDeviceHandler for Skarn {
 
 impl ClientDndGrabHandler for Skarn {
     fn started(&mut self, _source: Option<WlDataSource>, icon: Option<WlSurface>, _seat: Seat<Self>) {
+        // No client surface is drawn over Skarn's dialogs, and the dialogs cancel the drag as
+        // soon as they take the pointer back (`Skarn::ui_apply`).
+        if self.ui.is_modal() {
+            return;
+        }
         let offset = if let CursorImageStatus::Surface(ref surface) = self.client_cursor {
             with_states(surface, |states| {
                 states

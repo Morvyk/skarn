@@ -43,7 +43,7 @@ use super::{
     apply::{output_name, parse_scale, parse_transform, select_mode},
     hdr::{is_fp16, ColorChangeReason, ConnectorColorProps, OutputColor},
     render_elements::SkarnRenderElement,
-    scanner::{self, DrmScanEvent, DrmScanner},
+    scanner::{self, DrmScanEvent, DrmScanner, EdidInfo},
     surface::{log_swapchain_format, SkarnDrmOutputManager, SurfaceData, SurfaceDmabufFeedback},
 };
 use crate::{
@@ -185,6 +185,9 @@ impl Skarn {
         let renderer = VulkanRenderer::new(&node).map_err(DeviceAddError::Renderer)?;
         let render_node = renderer.render_node().unwrap_or(node);
         info!(%node, render_node = %render_node, "Vulkan renderer initialised");
+        // Screen captures render on this GPU: their sessions offer dma-bufs on its render node,
+        // in the layouts the renderer can render into.
+        self.capture.set_render_device(render_node, &renderer.render_formats());
 
         let registration_token = self
             .handle
@@ -330,7 +333,7 @@ impl Skarn {
             .map(|mode| WlMode::from(*mode))
             .unwrap_or(wl_mode);
 
-        let (make, model, edid_primaries, hdr_capabilities, connector_props, mut planes) = {
+        let (make, model, identity, edid_primaries, hdr_capabilities, connector_props, mut planes) = {
             let drm_device = device.drm_output_manager.device();
             let edid = scanner::connector_edid(drm_device, connector.handle())
                 .and_then(|blob| scanner::parse_edid(&blob));
@@ -338,6 +341,7 @@ impl Skarn {
                 .as_ref()
                 .map(|edid| (edid.make(), edid.model()))
                 .unwrap_or_else(|| ("Unknown".to_owned(), "Unknown".to_owned()));
+            let identity = edid.as_ref().map(EdidInfo::identity).unwrap_or_default();
             let primaries = edid.as_ref().and_then(|edid| edid.primaries);
             let hdr = edid.as_ref().map(|edid| edid.hdr).unwrap_or_default();
             let props = ConnectorColorProps::query(drm_device, connector.handle());
@@ -348,7 +352,7 @@ impl Skarn {
                     return;
                 }
             };
-            (make, model, primaries, hdr, props, planes)
+            (make, model, identity, primaries, hdr, props, planes)
         };
         if self.backend.options.no_overlay_planes {
             planes.overlay.clear();
@@ -413,6 +417,7 @@ impl Skarn {
         output.change_current_state(Some(wl_mode), Some(transform), Some(scale), Some(position));
         self.space.map_output(&output, position);
         output.user_data().insert_if_missing(|| OutputId { node, crtc });
+        output.user_data().insert_if_missing(move || identity);
 
         // The SDR swapchain format is only known after `initialize_output`; a placeholder
         // until then (nothing below reads it).
@@ -529,6 +534,7 @@ impl Skarn {
         // compositors and rendered empty frames on them: redraw every output of the device.
         self.backend.reset_device_buffers(Some(node));
         self.schedule_repaint_device_outputs(node);
+        self.on_output_added(&output);
     }
 
     /// Tears the output of an unplugged connector down.
@@ -558,6 +564,15 @@ impl Skarn {
     /// Drops the surface of `crtc` (timers, HDR metadata blob, output mapping and global),
     /// leaving the connector in SDR.
     fn remove_output(&mut self, node: DrmNode, crtc: crtc::Handle) {
+        let output = self
+            .backend
+            .devices
+            .get(&node)
+            .and_then(|device| device.surfaces.get(&crtc))
+            .map(|surface| surface.output.clone());
+        if let Some(output) = output {
+            self.on_output_removed(&output);
+        }
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;
         };

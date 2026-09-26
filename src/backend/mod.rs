@@ -9,13 +9,16 @@
 //! 4. the primary GPU ([`device::Device`]): DRM device, GBM, the Vulkan renderer, the
 //!    `DrmOutputManager` and one output per connected connector,
 //! 5. the dma-buf global with the renderer's formats and, when supported, the explicit sync
-//!    global.
+//!    global,
+//! 6. XWayland, the portal ([`crate::portal`]) and the `[general] startup` commands, which
+//!    wait for the portal to be ready.
 //!
-//! The loop runs until `Super+Shift+E` (or SIGINT/SIGTERM) clears [`Skarn::running`].
+//! The loop runs until `Super+Shift+E` (or SIGINT/SIGTERM/SIGHUP) clears [`Skarn::running`].
 
 pub mod apply;
 pub mod device;
 pub mod hdr;
+pub mod overlay;
 pub mod render_elements;
 pub mod scanner;
 pub mod surface;
@@ -189,7 +192,7 @@ impl Backend {
     }
 }
 
-/// Runs the compositor until it exits (Super+Shift+E, SIGINT, SIGTERM) or fails.
+/// Runs the compositor until it exits (Super+Shift+E, SIGINT, SIGTERM, SIGHUP) or fails.
 pub fn run() -> Result<(), Box<dyn Error>> {
     let mut event_loop: EventLoop<'static, Skarn> = EventLoop::try_new()?;
     let display: Display<Skarn> = Display::new()?;
@@ -246,19 +249,21 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
 
     // Outputs exist now: the idempotent apply pass (nothing changes when the outputs already
-    // match), then watch the file for changes and run the startup commands.
+    // match), then start the portal, watch the file for changes and run the startup commands.
     state.apply_config(&config);
     state.apply_input_config(&config);
     if config.general.xwayland {
         // After the outputs exist, so XWayland is told the scale of the first one.
         state.start_xwayland();
     }
+    // After XWayland, whose DISPLAY the portal exports once it is known. `apply_config` above
+    // only recorded `[general] portal`.
+    state.start_portal();
     if let Err(err) = crate::config::watch::install(&event_loop.handle()) {
         warn!("config live reload is disabled: {err}");
     }
-    for command in &config.general.startup {
-        state.spawn(&crate::config::Command::Shell(command.clone()));
-    }
+    // The startup commands wait for the portal (2 s at most), so they can use it at once.
+    state.arm_startup_gate(config.general.startup.clone());
 
     info!(socket = state.socket_name, "skarn is running; press Super+Shift+E to exit");
     while state.running {
@@ -273,6 +278,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         state.popups.cleanup();
         state.refresh_focus();
+        // After the space dropped dead windows: brings the toplevel list up to date (and runs
+        // whatever capture work is due); nothing when nothing changed.
+        state.capture_refresh();
         // Events that destroy the object they are sent on cannot be sent from the request
         // that created it (see `ColorManagementState::pending_information`).
         state.color_management.flush_information();
@@ -284,6 +292,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
 
     info!("shutting down");
+    state.stop_portal();
+    // Once the portal was told to stop, so that it exports nothing more: the environment every
+    // session of the user shares goes back to what Skarn found (bounded, half a second at most).
+    state.restore_session_env();
     let handle = event_loop.handle();
     state.backend.shutdown(&handle);
     Ok(())
@@ -360,6 +372,10 @@ fn init_udev(
             SessionEvent::PauseSession => {
                 info!("session paused");
                 libinput_context.suspend();
+                // No key reaches Skarn while another virtual terminal has the keyboard: global
+                // shortcuts held down come up now, and their keys' releases, should they come,
+                // stay away from clients.
+                state.portal.grabs.release_all(state.clock.now().into());
                 for device in state.backend.devices.values_mut() {
                     device.drm_output_manager.pause();
                 }
@@ -369,6 +385,10 @@ fn init_udev(
                 if libinput_context.resume().is_err() {
                     error!("failed to resume libinput");
                 }
+                // A dialog that came up while another virtual terminal had the screen is seen
+                // only now: it waits before it takes an answer as though it had just appeared.
+                state.ui.reshown(state.clock.now().into());
+                state.ui_apply();
                 let nodes: Vec<DrmNode> = state.backend.devices.keys().copied().collect();
                 for node in nodes {
                     if let Some(device) = state.backend.devices.get_mut(&node) {
@@ -486,14 +506,36 @@ extern "C" fn on_signal(_signal: libc::c_int) {
     }
 }
 
-/// Makes SIGINT and SIGTERM stop the loop cleanly (so the VT and DRM state are restored).
+/// The signals that end Skarn as the exit binding does. SIGHUP is among them because logind,
+/// when it stops a session, sends its processes SIGHUP right after SIGTERM (session scopes have
+/// `SendSIGHUP=yes`), as does a terminal that hangs up: left to its default, it would end Skarn
+/// before the loop saw the SIGTERM, and the environment the user's sessions share would keep
+/// Skarn's values (`crate::portal::shared_env`).
+const STOP_SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
+/// Makes the [`STOP_SIGNALS`] stop the loop cleanly, so that the VT and DRM state and the
+/// environment the user's sessions share are restored.
 fn install_signal_handler(handle: &LoopHandle<'static, Skarn>) -> std::io::Result<()> {
+    on_stop_signals(handle, |state| {
+        info!("termination signal received");
+        state.running = false;
+        state.loop_signal.stop();
+    })
+}
+
+/// Calls `stop` on the loop of `handle` when one of the [`STOP_SIGNALS`] arrives, as often as
+/// they arrive: the handler only writes to a pipe the loop reads, so a signal during the
+/// shutdown changes nothing. Once per process.
+fn on_stop_signals<D: 'static>(
+    handle: &LoopHandle<'static, D>,
+    mut stop: impl FnMut(&mut D) + 'static,
+) -> std::io::Result<()> {
     let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK)?;
     SIGNAL_PIPE_WRITE.store(write.as_raw_fd(), Ordering::Relaxed);
     // The write end must stay valid for as long as the handler can run.
     std::mem::forget(write);
 
-    for signal in [libc::SIGINT, libc::SIGTERM] {
+    for signal in STOP_SIGNALS {
         let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
         // SAFETY: installs a handler that only performs an async-signal-safe write(2).
         let previous = unsafe { libc::signal(signal, handler) };
@@ -503,14 +545,60 @@ fn install_signal_handler(handle: &LoopHandle<'static, Skarn>) -> std::io::Resul
     }
 
     handle
-        .insert_source(Generic::new(read, Interest::READ, Mode::Level), |_, read, state| {
+        .insert_source(Generic::new(read, Interest::READ, Mode::Level), move |_, read, data| {
             let mut buffer = [0u8; 16];
             let _ = rustix::io::read(&**read, &mut buffer);
-            info!("termination signal received");
-            state.running = false;
-            state.loop_signal.stop();
+            stop(data);
             Ok(PostAction::Continue)
         })
         .map_err(|err| std::io::Error::other(err.error))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// The disposition of `signal`.
+    fn disposition(signal: libc::c_int) -> libc::sigaction {
+        // SAFETY: a null new action only reads the current one into `current`.
+        unsafe {
+            let mut current: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(signal, std::ptr::null(), &mut current), 0);
+            current
+        }
+    }
+
+    /// When logind stops a session (`loginctl terminate-session`, a display manager ending it),
+    /// its processes get SIGTERM and right after it SIGHUP (session scopes have `SendSIGHUP=yes`).
+    /// Both must stop the loop, so that Skarn gets to its shutdown, which stops the portal and
+    /// puts back the environment the user's sessions share: by default SIGHUP ends the process
+    /// before the loop has seen the SIGTERM.
+    #[test]
+    fn a_session_stop_stops_the_loop() {
+        let signals = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+        let before = signals.map(disposition);
+        let mut event_loop: EventLoop<'static, usize> = EventLoop::try_new().unwrap();
+        on_stop_signals(&event_loop.handle(), |stops: &mut usize| *stops += 1).unwrap();
+        let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        for signal in signals {
+            assert_eq!(disposition(signal).sa_sigaction, handler, "signal {signal}");
+        }
+
+        for signal in [libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: sends `signal` to this thread, whose handler only writes to a pipe.
+            assert_eq!(unsafe { libc::raise(signal) }, 0);
+        }
+        let mut stops = 0;
+        event_loop.dispatch(Some(Duration::from_secs(5)), &mut stops).unwrap();
+        assert!(stops >= 1);
+
+        // The test binary goes on ending on Ctrl-C.
+        for (signal, before) in signals.into_iter().zip(before) {
+            // SAFETY: puts back the disposition read before.
+            assert_eq!(unsafe { libc::sigaction(signal, &before, std::ptr::null_mut()) }, 0);
+        }
+    }
 }

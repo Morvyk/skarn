@@ -1,13 +1,24 @@
-//! libinput event dispatch: keyboard (key bindings and VT switching), pointer motion, buttons
-//! and scrolling.
+//! libinput event dispatch: keyboard (key bindings, VT switching and applications' global
+//! shortcuts), pointer motion, buttons and scrolling.
 //!
-//! Key presses are matched against the compiled bindings ([`Skarn::binds`], from the config or
-//! the built-in `Super+Shift+E` = exit) in the order `[binds]` keys sort; the first match wins. A binding is matched on both the
-//! layout-independent latin keysym (`e`) and the lowered modified keysym (`E` with Shift) so
-//! that neither the keyboard layout nor Shift/Caps Lock can break it. The VT switch keysyms
-//! (`XF86Switch_VT_1..12`, produced by xkb for `Ctrl+Alt+F1..F12`) are always handled.
-//! Intercepted key presses remember their key code so the matching release is swallowed too
-//! and clients never see half a chord.
+//! Every key event passes the keyboard filter ([`KeyFilter`]) before a client can get it. A key
+//! press goes to the first of these that wants it:
+//!
+//! 1. virtual terminal switching: the keysyms `XF86Switch_VT_1..12`, which xkb produces for
+//!    `Ctrl+Alt+F1..F12`, always switch;
+//! 2. Skarn's dialogs ([`crate::ui`]), while one is up: every key but the `exit` and `vt`
+//!    bindings goes to the dialog and never to a client, so a dialog can never trap the user
+//!    (modifiers reach it through its keyboard grab, see [`KeyFilter::press`]);
+//! 3. the compiled bindings ([`Skarn::binds`], from the config or the built-in `Super+Shift+E`
+//!    = exit), in the order `[binds]` keys sort; the first match wins;
+//! 4. applications' global shortcuts ([`crate::portal::shortcuts`]): the grab whose chord the
+//!    press is gets `activated`, and `deactivated` when the key comes up;
+//! 5. the focused client.
+//!
+//! Bindings and global shortcuts are matched on both the layout-independent latin keysym (`e`)
+//! and the lowered modified keysym (`E` with Shift) so that neither the keyboard layout nor
+//! Shift/Caps Lock can break them. A key whose press was intercepted has its release swallowed
+//! too, so clients never see half a chord.
 //!
 //! Pointer events over window decorations never reach a client: motion updates the hovered
 //! button and the cursor shape (resize arrows over borders), a left press on the titlebar
@@ -16,6 +27,7 @@
 
 use std::time::{Duration, Instant};
 
+use skarn_protocols::portal::v1::server::skarn_shortcut_v1::SkarnShortcutV1;
 use smithay::{
     backend::{
         input::{
@@ -27,10 +39,10 @@ use smithay::{
     },
     desktop::Window,
     input::{
-        keyboard::{keysyms, FilterResult, Keysym, KeysymHandle, ModifiersState},
+        keyboard::{keysyms, FilterResult, Keycode, Keysym, ModifiersState},
         pointer::{AxisFrame, ButtonEvent, CursorIcon, GrabStartData, MotionEvent, RelativeMotionEvent},
     },
-    reexports::wayland_server::{protocol::wl_surface::WlSurface, Resource},
+    reexports::wayland_server::{backend::ObjectId, protocol::wl_surface::WlSurface, Resource},
     utils::{Logical, Point, Serial, SERIAL_COUNTER},
     wayland::compositor::CompositorHandler,
 };
@@ -39,8 +51,10 @@ use tracing::{debug, error, info, trace};
 use crate::{
     config::{Action, Keybind, NamedAction},
     decor::{with_decoration, Button, DecorationHit, PointerTarget},
+    portal::shortcuts::{GrabObject, ShortcutGrabs},
     shell::ResizeEdge,
     state::{KeyboardFocusTarget, Skarn},
+    ui::UiKey,
 };
 
 /// The Linux input code of the left mouse button.
@@ -82,15 +96,24 @@ fn resize_cursor(edges: ResizeEdge) -> CursorIcon {
     }
 }
 
-/// What a key press asks the compositor to do.
+/// What a key event the keyboard filter intercepted asks the compositor to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyAction {
     /// A configured binding fired.
     Bind(Action),
     /// Switch to the given virtual terminal (`Ctrl+Alt+F1..F12`).
     VtSwitch(i32),
-    /// The key was intercepted but nothing more happens (releases of bound keys).
-    None,
+    /// A key pressed while one of Skarn's dialogs is up: it goes to the dialog.
+    Ui(UiKey),
+    /// A key whose press was intercepted came up: nothing more happens, except that a dialog
+    /// stops repeating it.
+    Release(Keycode),
+    /// The key pressed the chord of an application's global shortcut, the grab: it gets
+    /// `activated` ([`ShortcutGrabs::press`]).
+    ShortcutDown(Keycode, ObjectId),
+    /// A key whose press went to a global shortcut came up: the grab gets `deactivated` unless
+    /// Skarn let go of it already ([`ShortcutGrabs::release`]).
+    ShortcutUp(Keycode),
 }
 
 /// Maps a pressed key to an action, if it is bound.
@@ -114,8 +137,80 @@ pub fn key_action(
         .map(|bind| KeyAction::Bind(bind.action.clone()))
 }
 
-fn key_action_for_handle(binds: &[Keybind], mods: &ModifiersState, handle: &KeysymHandle<'_>) -> Option<KeyAction> {
-    key_action(binds, mods, handle.raw_latin_sym_or_raw_current_sym(), handle.modified_sym())
+/// Whether `action` still runs while one of Skarn's dialogs is up: switching virtual terminals
+/// (the keys or a `vt` binding) and `exit`, so that a dialog can never trap the user, and
+/// `stop-sharing`, which must work whatever is on screen. Every other key goes to the dialog.
+fn passes_modal(action: &KeyAction) -> bool {
+    matches!(
+        action,
+        KeyAction::VtSwitch(_)
+            | KeyAction::Bind(
+                Action::Named(NamedAction::Exit | NamedAction::StopSharing) | Action::Vt(_)
+            )
+    )
+}
+
+/// Whether `key` is a modifier: Shift, Control, Caps Lock, Meta, Alt, Super, Hyper, the ISO
+/// level and group keys, Mode_switch or Num Lock, as the layout reads it.
+fn is_modifier(key: &UiKey) -> bool {
+    key.modified.is_modifier_key() || key.raw_latin.is_some_and(|sym| sym.is_modifier_key())
+}
+
+/// The keyboard filter: whether a key event goes to the focused client or what Skarn does with
+/// it instead (see the [module docs](self)).
+///
+/// It runs inside Smithay's keyboard handling, with the keyboard's lock held, so it only reads
+/// the compositor and writes down which releases to swallow; what an intercepted event asks
+/// for ([`KeyAction`]) is done once the keyboard handling is over.
+pub struct KeyFilter<'a, G: GrabObject<Id = ObjectId> = SkarnShortcutV1> {
+    /// Skarn's own key bindings.
+    pub binds: &'a [Keybind],
+    /// Whether one of Skarn's dialogs is up.
+    pub modal: bool,
+    /// Applications' global shortcuts.
+    pub grabs: &'a ShortcutGrabs<G>,
+}
+
+impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
+    /// A key went down: `key` is how xkb reads it (a dialog gets it as it is). `None` forwards
+    /// it to the focused client. The key code of a press that goes to Skarn itself (a binding,
+    /// a VT switch, a dialog) is added to `suppressed`, so its release is swallowed too; a
+    /// global shortcut's grab keeps its own keys.
+    ///
+    /// While a dialog is up a modifier (Shift, Ctrl, Alt, Super, the locks) is forwarded
+    /// all the same: no client has the focus, so the dialogs' keyboard grab gets it
+    /// ([`crate::ui::grab`]), but the keyboard counts it as a key a client may see. Its release,
+    /// when it comes after the dialogs closed (the Ctrl of Ctrl+Enter), then reaches the client
+    /// that got the focus back, with the modifiers that go with it; swallowed, it would leave
+    /// that client thinking the modifier is still held.
+    pub fn press(&self, key: UiKey, suppressed: &mut Vec<Keycode>) -> Option<KeyAction> {
+        let action = key_action(self.binds, &key.mods, key.raw_latin, key.modified);
+        if self.modal && !action.as_ref().is_some_and(passes_modal) {
+            if is_modifier(&key) {
+                return None;
+            }
+            suppressed.push(key.keycode);
+            return Some(KeyAction::Ui(key));
+        }
+        if let Some(action) = action {
+            suppressed.push(key.keycode);
+            return Some(action);
+        }
+        let grab = self.grabs.match_press(&key.mods, key.raw_latin, key.modified)?;
+        Some(KeyAction::ShortcutDown(key.keycode, grab))
+    }
+
+    /// The key `keycode` came up: its release goes where its press went. `None` forwards it to
+    /// the focused client.
+    pub fn release(&self, keycode: Keycode, suppressed: &mut Vec<Keycode>) -> Option<KeyAction> {
+        if let Some(index) = suppressed.iter().position(|code| *code == keycode) {
+            suppressed.remove(index);
+            return Some(KeyAction::Release(keycode));
+        }
+        // Also when Skarn let go of the grab while the key was down: the client never saw the
+        // press.
+        self.grabs.holds(keycode).then_some(KeyAction::ShortcutUp(keycode))
+    }
 }
 
 impl Skarn {
@@ -130,6 +225,10 @@ impl Skarn {
             // Touch, tablets and gestures are not supported in this milestone.
             _ => {}
         }
+        // What the dialogs' grabs left to do, now that the seat is free.
+        if self.ui.has_commands() {
+            self.ui_apply();
+        }
     }
 
     fn on_keyboard_key<B: InputBackend>(&mut self, event: B::KeyboardKeyEvent) {
@@ -141,24 +240,34 @@ impl Skarn {
             return;
         };
         trace!(?keycode, ?key_state, "key");
+        // When a global shortcut goes down or up, CLOCK_MONOTONIC as the protocol has it: the time
+        // libinput gives the event (when the key actually moved, which a push-to-talk wants),
+        // else now.
+        let now = match Event::time(&event) {
+            0 => Duration::from(self.clock.now()),
+            usec => Duration::from_micros(usec),
+        };
+        if key_state == KeyState::Pressed {
+            // A key a global shortcut still holds that goes down again lost its release: the
+            // grab lets go of it (see `ShortcutGrabs`), so the key's next release goes where
+            // this press goes.
+            self.portal.grabs.release(keycode, now);
+        }
 
         let mut suppressed = std::mem::take(&mut self.suppressed_keys);
         let action = keyboard.input::<KeyAction, _>(self, keycode, key_state, serial, time, |state, mods, handle| {
-            match key_state {
-                KeyState::Pressed => match key_action_for_handle(&state.binds, mods, &handle) {
-                    Some(action) => {
-                        suppressed.push(keycode);
-                        FilterResult::Intercept(action)
-                    }
-                    None => FilterResult::Forward,
-                },
-                KeyState::Released => match suppressed.iter().position(|code| *code == keycode) {
-                    Some(index) => {
-                        suppressed.remove(index);
-                        FilterResult::Intercept(KeyAction::None)
-                    }
-                    None => FilterResult::Forward,
-                },
+            let filter = KeyFilter {
+                binds: &state.binds,
+                modal: state.ui.is_modal(),
+                grabs: &state.portal.grabs,
+            };
+            let action = match key_state {
+                KeyState::Pressed => filter.press(UiKey::new(keycode, mods, &handle), &mut suppressed),
+                KeyState::Released => filter.release(keycode, &mut suppressed),
+            };
+            match action {
+                Some(action) => FilterResult::Intercept(action),
+                None => FilterResult::Forward,
             }
         });
         self.suppressed_keys = suppressed;
@@ -166,7 +275,13 @@ impl Skarn {
         match action {
             Some(KeyAction::Bind(action)) => self.run_action(&action),
             Some(KeyAction::VtSwitch(vt)) => self.switch_vt(vt),
-            Some(KeyAction::None) | None => {}
+            Some(KeyAction::Ui(key)) => self.ui_key(key),
+            Some(KeyAction::Release(keycode)) => self.ui_key_released(keycode),
+            Some(KeyAction::ShortcutDown(keycode, grab)) => self.portal.grabs.press(keycode, grab, now),
+            Some(KeyAction::ShortcutUp(keycode)) => {
+                self.portal.grabs.release(keycode, now);
+            }
+            None => {}
         }
     }
 
@@ -200,6 +315,15 @@ impl Skarn {
             }
             Action::Named(NamedAction::CycleWindow) => self.cycle_window(),
             Action::Named(NamedAction::RestoreWindow) => self.restore_last_minimized(),
+            Action::Named(NamedAction::StopSharing) => {
+                info!(
+                    sessions = self.capture.active_sessions(),
+                    "stop sharing requested by key binding"
+                );
+                // The applications are told their sessions stopped; the capture pass then tells
+                // the sharing indicator, which goes.
+                self.capture.stop_all();
+            }
             Action::Spawn(action) => self.spawn(&action.spawn),
             Action::Vt(action) => self.switch_vt(action.vt),
             Action::ToggleHdr(action) => {
@@ -541,18 +665,20 @@ impl Skarn {
             }
         }
 
-        // A fullscreen window on the output under the pointer takes precedence, even for
-        // clicks on its letterbox bars: no other window is visible there.
+        // A fullscreen window on the output under the pointer takes the clicks on its
+        // letterbox bars as well: nothing else is visible there. Its dialogs, which are drawn
+        // over it, are what `pointer_target` found.
         let fullscreen = self
             .space
             .output_under(location)
             .next()
             .and_then(crate::shell::fullscreen_window);
-        let window = fullscreen.or_else(|| match target {
+        let window = match target {
             Some(PointerTarget::Surface(surface, _)) => self.window_for_surface_tree(&surface),
             Some(PointerTarget::Decoration(window, _)) => Some(window),
             None => None,
-        });
+        }
+        .or(fullscreen);
 
         match window {
             Some(window) => self.focus_window(&window, serial),
@@ -649,7 +775,9 @@ impl Skarn {
 mod tests {
     use super::*;
 
-    use crate::config::{default_binds, parse_keybind, Command};
+    use skarn_protocols::portal::v1::server::skarn_shortcut_v1::RejectReason;
+
+    use crate::config::{default_binds, parse_chord, parse_keybind, Command};
 
     fn mods(logo: bool, shift: bool) -> ModifiersState {
         ModifiersState {
@@ -657,6 +785,192 @@ mod tests {
             shift,
             ..ModifiersState::default()
         }
+    }
+
+    /// A global shortcut grab for the filter, which only asks whether a press is a grab's: all
+    /// of them have the null object as their id, and what they are sent goes nowhere.
+    struct Grab;
+
+    impl GrabObject for Grab {
+        type Id = ObjectId;
+
+        fn grab_id(&self) -> ObjectId {
+            ObjectId::null()
+        }
+
+        fn send_activated(&self, _time: Duration) {}
+
+        fn send_deactivated(&self, _time: Duration) {}
+
+        fn send_rejected(&self, _reason: RejectReason) {}
+    }
+
+    /// Grabs on `triggers`, added as they are: `ShortcutGrabs::validate` would refuse those
+    /// Skarn uses itself, but a layout can still make two chords one key.
+    fn grabs(triggers: &[&str]) -> ShortcutGrabs<Grab> {
+        let mut grabs = ShortcutGrabs::default();
+        for trigger in triggers {
+            let chord = parse_chord(trigger).unwrap();
+            grabs.add(Grab, "org.example.App".into(), trigger.to_string(), chord);
+        }
+        grabs
+    }
+
+    fn filter<'a>(binds: &'a [Keybind], grabs: &'a ShortcutGrabs<Grab>, modal: bool) -> KeyFilter<'a, Grab> {
+        KeyFilter { binds, modal, grabs }
+    }
+
+    /// The key `keycode`, read as `raw` without modifiers and as `modified` with `mods` held.
+    fn key(keycode: u32, mods: ModifiersState, raw: Keysym, modified: Keysym) -> UiKey {
+        UiKey {
+            keycode: Keycode::new(keycode),
+            modified,
+            raw_latin: Some(raw),
+            mods,
+        }
+    }
+
+    fn ctrl_alt() -> ModifiersState {
+        ModifiersState {
+            ctrl: true,
+            alt: true,
+            ..ModifiersState::default()
+        }
+    }
+
+    const KEY_R: u32 = 27;
+    const KEY_E: u32 = 26;
+    const KEY_A: u32 = 38;
+    const KEY_RETURN: u32 = 36;
+    const KEY_F2: u32 = 68;
+
+    #[test]
+    fn a_press_goes_to_vt_switches_dialogs_binds_and_global_shortcuts_in_this_order() {
+        let spawn = Action::spawn(Command::Shell("kitty".into()));
+        let binds = vec![
+            parse_keybind("Super+Return", spawn.clone()).unwrap(),
+            parse_keybind("Super+Shift+E", Action::EXIT).unwrap(),
+        ];
+        let grabs = grabs(&["Ctrl+Alt+F2", "Super+Return", "Ctrl+Alt+r", "Super+Shift+e"]);
+        let vt = key(KEY_F2, ctrl_alt(), Keysym::F2, Keysym::XF86_Switch_VT_2);
+        let terminal = key(KEY_RETURN, mods(true, false), Keysym::Return, Keysym::Return);
+        let exit = key(KEY_E, mods(true, true), Keysym::e, Keysym::E);
+        let record = key(KEY_R, ctrl_alt(), Keysym::r, Keysym::r);
+        let typed = key(KEY_A, ModifiersState::default(), Keysym::a, Keysym::a);
+        let mut suppressed = Vec::new();
+
+        let normal = filter(&binds, &grabs, false);
+        assert_eq!(normal.press(vt, &mut suppressed), Some(KeyAction::VtSwitch(2)));
+        assert_eq!(normal.press(terminal, &mut suppressed), Some(KeyAction::Bind(spawn)));
+        assert_eq!(normal.press(exit, &mut suppressed), Some(KeyAction::Bind(Action::EXIT)));
+        let record_down = KeyAction::ShortcutDown(Keycode::new(KEY_R), ObjectId::null());
+        assert_eq!(normal.press(record, &mut suppressed), Some(record_down));
+        assert_eq!(normal.press(typed, &mut suppressed), None, "the client's");
+        // Ctrl+r is not the chord.
+        let ctrl = ModifiersState {
+            ctrl: true,
+            ..ModifiersState::default()
+        };
+        let other = key(KEY_R, ctrl, Keysym::r, Keysym::r);
+        assert_eq!(normal.press(other, &mut suppressed), None);
+        let codes = [KEY_F2, KEY_RETURN, KEY_E].map(Keycode::new);
+        assert_eq!(suppressed, codes, "a grab keeps its keys itself");
+
+        // A dialog takes every key but VT switches and exit, global shortcuts included.
+        let mut suppressed = Vec::new();
+        let modal = filter(&binds, &grabs, true);
+        assert_eq!(modal.press(vt, &mut suppressed), Some(KeyAction::VtSwitch(2)));
+        assert_eq!(modal.press(exit, &mut suppressed), Some(KeyAction::Bind(Action::EXIT)));
+        for key in [terminal, record, typed] {
+            assert_eq!(modal.press(key, &mut suppressed), Some(KeyAction::Ui(key)));
+        }
+        let codes = [KEY_F2, KEY_E, KEY_RETURN, KEY_R, KEY_A].map(Keycode::new);
+        assert_eq!(suppressed, codes);
+    }
+
+    #[test]
+    fn modifiers_pressed_while_a_dialog_is_up_are_left_to_the_keyboard() {
+        let binds = default_binds();
+        let grabs = grabs(&[]);
+        let modal = filter(&binds, &grabs, true);
+        let mut suppressed = Vec::new();
+        // Ctrl, then Ctrl+Enter: the dialogs' grab gets Ctrl, the filter hands them Enter.
+        let ctrl = ModifiersState {
+            ctrl: true,
+            ..ModifiersState::default()
+        };
+        let control = key(37, ctrl, Keysym::Control_L, Keysym::Control_L);
+        assert_eq!(modal.press(control, &mut suppressed), None);
+        let enter = key(KEY_RETURN, ctrl, Keysym::Return, Keysym::Return);
+        assert_eq!(modal.press(enter, &mut suppressed), Some(KeyAction::Ui(enter)));
+        assert_eq!(
+            suppressed,
+            [Keycode::new(KEY_RETURN)],
+            "only Enter's release is swallowed"
+        );
+        // Every other modifier as well, whatever is held with it; AltGr and the locks too.
+        let modifiers = [
+            (50, Keysym::Shift_L, Keysym::Shift_L),
+            (62, Keysym::Shift_R, Keysym::Shift_R),
+            (105, Keysym::Control_R, Keysym::Control_R),
+            (64, Keysym::Alt_L, Keysym::Alt_L),
+            (64, Keysym::Alt_L, Keysym::Meta_L),
+            (133, Keysym::Super_L, Keysym::Super_L),
+            (108, Keysym::ISO_Level3_Shift, Keysym::ISO_Level3_Shift),
+            (66, Keysym::Caps_Lock, Keysym::Caps_Lock),
+            (77, Keysym::Num_Lock, Keysym::Num_Lock),
+        ];
+        for (code, raw, modified) in modifiers {
+            let press = key(code, mods(true, true), raw, modified);
+            assert_eq!(modal.press(press, &mut suppressed), None, "{modified:?}");
+        }
+        assert_eq!(suppressed, [Keycode::new(KEY_RETURN)]);
+        // A modifier's release goes on too, and Enter's is the dialogs'.
+        assert_eq!(modal.release(Keycode::new(37), &mut suppressed), None);
+        let release = modal.release(Keycode::new(KEY_RETURN), &mut suppressed);
+        assert_eq!(release, Some(KeyAction::Release(Keycode::new(KEY_RETURN))));
+        // Without a dialog nothing changes: a modifier is the client's.
+        let normal = filter(&binds, &grabs, false);
+        assert_eq!(normal.press(control, &mut suppressed), None);
+        assert!(suppressed.is_empty());
+    }
+
+    #[test]
+    fn a_release_goes_where_its_press_went() {
+        let binds = default_binds();
+        let mut grabs = grabs(&["Ctrl+Alt+r"]);
+        let exit = key(KEY_E, mods(true, true), Keysym::e, Keysym::E);
+        let record = key(KEY_R, ctrl_alt(), Keysym::r, Keysym::r);
+        let (e, r, a) = (Keycode::new(KEY_E), Keycode::new(KEY_R), Keycode::new(KEY_A));
+        let mut suppressed = Vec::new();
+        let at = Duration::from_millis;
+
+        // Exit, the global shortcut (which Skarn then presses, once the filter is done), a key
+        // for the client.
+        assert!(filter(&binds, &grabs, false).press(exit, &mut suppressed).is_some());
+        let down = filter(&binds, &grabs, false).press(record, &mut suppressed);
+        assert_eq!(down, Some(KeyAction::ShortcutDown(r, ObjectId::null())));
+        grabs.press(r, ObjectId::null(), at(10));
+
+        let release = |grabs: &ShortcutGrabs<Grab>, suppressed: &mut Vec<Keycode>, keycode| {
+            filter(&binds, grabs, false).release(keycode, suppressed)
+        };
+        assert_eq!(release(&grabs, &mut suppressed, e), Some(KeyAction::Release(e)));
+        assert!(suppressed.is_empty());
+        // A second release is the client's.
+        assert_eq!(release(&grabs, &mut suppressed, e), None);
+        assert_eq!(release(&grabs, &mut suppressed, a), None);
+        assert_eq!(release(&grabs, &mut suppressed, r), Some(KeyAction::ShortcutUp(r)));
+        assert!(grabs.release(r, at(20)));
+        assert_eq!(release(&grabs, &mut suppressed, r), None);
+
+        // Skarn let go of the grab while its key was down (a VT switch, a dialog): the release
+        // still is the grab's, whatever is up by then.
+        grabs.press(r, ObjectId::null(), at(30));
+        grabs.release_all(at(40));
+        assert_eq!(release(&grabs, &mut suppressed, r), Some(KeyAction::ShortcutUp(r)));
+        let modal = filter(&binds, &grabs, true);
+        assert_eq!(modal.release(r, &mut suppressed), Some(KeyAction::ShortcutUp(r)));
     }
 
     fn is_exit_chord(mods: &ModifiersState, raw_latin_sym: Option<Keysym>, modified_sym: Keysym) -> bool {
@@ -692,6 +1006,52 @@ mod tests {
             Some(KeyAction::VtSwitch(12))
         );
         assert_eq!(key_action(&binds, &mods(false, false), Some(Keysym::e), Keysym::e), None);
+    }
+
+    #[test]
+    fn only_vt_switches_exit_and_stop_sharing_pass_a_dialog() {
+        let binds = vec![
+            parse_keybind("Super+Return", Action::spawn(Command::Shell("kitty".into()))).unwrap(),
+            parse_keybind("Super+Shift+E", Action::EXIT).unwrap(),
+            parse_keybind("Super+Shift+Escape", Action::Named(NamedAction::StopSharing)).unwrap(),
+            parse_keybind("Super+F2", Action::vt(2)).unwrap(),
+            parse_keybind("Super+Q", Action::Named(NamedAction::CloseWindow)).unwrap(),
+        ];
+        let passes = |mods: ModifiersState, raw: Keysym, modified: Keysym| {
+            key_action(&binds, &mods, Some(raw), modified).is_some_and(|action| passes_modal(&action))
+        };
+        assert!(passes(mods(false, false), Keysym::XF86_Switch_VT_3, Keysym::XF86_Switch_VT_3));
+        assert!(passes(mods(true, true), Keysym::e, Keysym::E), "exit");
+        assert!(passes(mods(true, false), Keysym::F2, Keysym::F2), "a vt binding");
+        assert!(passes(mods(true, true), Keysym::Escape, Keysym::Escape), "stop-sharing");
+        assert!(!passes(mods(true, false), Keysym::Return, Keysym::Return), "spawn");
+        assert!(!passes(mods(true, false), Keysym::q, Keysym::q), "close-window");
+        assert!(!passes(mods(false, false), Keysym::Escape, Keysym::Escape), "not bound");
+    }
+
+    #[test]
+    fn the_stop_sharing_binding_goes_to_skarn() {
+        const KEY_ESCAPE: u32 = 9;
+        let stop = Action::Named(NamedAction::StopSharing);
+        let binds = vec![
+            parse_keybind("Super+Shift+Escape", stop.clone()).unwrap(),
+            parse_keybind("Super+Shift+E", Action::EXIT).unwrap(),
+        ];
+        // An application's grab on the same chord does not get it: Skarn's binds win.
+        let grabs = grabs(&["Super+Shift+Escape"]);
+        let press = key(KEY_ESCAPE, mods(true, true), Keysym::Escape, Keysym::Escape);
+        let mut suppressed = Vec::new();
+        let action = filter(&binds, &grabs, false).press(press, &mut suppressed);
+        assert_eq!(action, Some(KeyAction::Bind(stop)));
+        assert_eq!(suppressed, [Keycode::new(KEY_ESCAPE)], "its release is swallowed too");
+        let release = filter(&binds, &grabs, false).release(Keycode::new(KEY_ESCAPE), &mut suppressed);
+        assert_eq!(release, Some(KeyAction::Release(Keycode::new(KEY_ESCAPE))));
+        // Without Super it is the client's Escape.
+        let plain = key(KEY_ESCAPE, ModifiersState::default(), Keysym::Escape, Keysym::Escape);
+        assert_eq!(filter(&binds, &grabs, false).press(plain, &mut suppressed), None);
+        // It works with a dialog up too, like VT switches and exit.
+        let modal = filter(&binds, &grabs, true).press(press, &mut suppressed);
+        assert_eq!(modal, Some(KeyAction::Bind(Action::Named(NamedAction::StopSharing))));
     }
 
     #[test]

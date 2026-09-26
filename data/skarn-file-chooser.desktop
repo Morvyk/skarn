@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=File Chooser
+Comment=File dialog of xdg-desktop-portal-skarn
+Exec=skarn-file-chooser
+Icon=system-file-manager
+NoDisplay=true
+StartupWMClass=skarn-file-chooser

@@ -21,7 +21,7 @@ smithay = { version = "0.7.0", default-features = false, features = [
 ash = "0.38"
 bitflags = "2"
 libc = "0.2"
-rustix = { version = "1", features = ["fs", "event", "pipe", "stdio", "net", "process"] }
+rustix = { version = "1", features = ["fs", "event", "pipe", "stdio", "net", "process", "rand"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
@@ -36,6 +36,32 @@ cosmic-text = "0.15"
 freedesktop-icons = "0.4"
 png = "0.18"
 resvg = { version = "0.47", default-features = false }
+# skarn_portal_v1, the private protocol spoken with xdg-desktop-portal-skarn.
+skarn-protocols = { path = "protocols", features = ["server"] }
+
+# The in-process capture and xdg-foreign harnesses (src/capture/tests.rs, src/foreign/tests.rs)
+# talk to the compositor as wayland-client clients. Same minor versions as Smithay's, so one crate
+# instance each.
+[dev-dependencies]
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+# The portal protocol's tests (src/portal/tests.rs) speak it as the portal does.
+skarn-protocols = { path = "protocols", features = ["server", "client"] }
+# examples/capture-probe.rs allocates its dma-bufs with GBM, as the portal does. The version
+# Smithay uses, so one crate instance.
+gbm = { version = "0.18", default-features = false }
+
+# A capture client for trying the capture protocols against a running Skarn. Its pure helpers
+# have unit tests, which `cargo test` runs like any other.
+[[example]]
+name = "capture-probe"
+test = true
+
+# The root package is a member implicitly. There are no default members: a plain `cargo build`
+# builds Skarn alone, `cargo build --workspace` everything side by side in target/<profile>/.
+[workspace]
+members = ["protocols", "portal", "file-chooser"]
+resolver = "2"
 
 # Release: full optimisation. `debug = 1` keeps line tables for readable backtraces (no
 # runtime cost); `target-cpu=native` lives in .cargo/config.toml.
@@ -57,6 +83,12 @@ opt-level = 3
 [profile.dev.package.tiny-skia]
 opt-level = 3
 [profile.dev.package.png]
+opt-level = 3
+# skarn-file-chooser draws with iced's CPU renderer (tiny-skia and cosmic-text are covered
+# above, for every version).
+[profile.dev.package.iced_tiny_skia]
+opt-level = 3
+[profile.dev.package.iced_graphics]
 opt-level = 3
 
 [profile.dev]

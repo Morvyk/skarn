@@ -21,6 +21,7 @@ use smithay::utils::{Buffer as BufferCoord, Rectangle, Size};
 use smithay::wayland::compositor::SurfaceData;
 use smithay::wayland::shm::{fourcc_to_shm_format, shm_format_to_fourcc, with_buffer_contents};
 
+use super::device::memory_flags;
 use super::format::{self, component_mapping, FormatEntry, UPLOAD_USAGE};
 use super::frame::{cmd_image_barrier, image_barrier, COLOR_RANGE};
 use super::texture::{Retire, TextureInner, TextureKind, VulkanTexture};
@@ -38,6 +39,26 @@ pub(super) struct UploadBatch {
 
 /// Per-surface cache of the texture backing a `wl_shm` buffer, keyed by renderer context.
 type ShmTextureCache = Mutex<HashMap<ContextId<VulkanTexture>, VulkanTexture>>;
+
+/// The memory upload staging buffers are allocated from: the first host-visible, host-coherent
+/// type, which on discrete GPUs is uncached, write-combined system memory. The CPU only writes
+/// staging buffers, front to back, which write-combining makes fast, and the GPU reads them
+/// without the snooping cached memory costs. Readbacks, which the CPU reads, want cached memory
+/// instead (`export::READBACK_MEMORY`).
+pub(super) const STAGING_MEMORY: [vk::MemoryPropertyFlags; 1] = [memory_flags(&[
+    vk::MemoryPropertyFlags::HOST_VISIBLE,
+    vk::MemoryPropertyFlags::HOST_COHERENT,
+])];
+
+/// A buffer in host-visible memory ([`VulkanRenderer::create_host_buffer`]).
+pub(super) struct HostBuffer {
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    /// The size of `memory`, which may exceed the buffer's.
+    pub allocation: vk::DeviceSize,
+    /// The properties of the memory type `memory` was allocated from.
+    pub flags: vk::MemoryPropertyFlags,
+}
 
 impl VulkanRenderer {
     /// The format table entry for an uploadable fourcc.
@@ -102,12 +123,14 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    /// Creates a host-visible, host-coherent buffer usable as a transfer source or destination.
+    /// Creates a buffer usable as a transfer source or destination in host-visible memory of the
+    /// first of `preferences` the device has (each must include `HOST_VISIBLE`).
     pub(super) fn create_host_buffer(
         &self,
         size: vk::DeviceSize,
         usage: vk::BufferUsageFlags,
-    ) -> Result<(vk::Buffer, vk::DeviceMemory), VulkanError> {
+        preferences: &[vk::MemoryPropertyFlags],
+    ) -> Result<HostBuffer, VulkanError> {
         let dev = &self.device.device;
         let info = vk::BufferCreateInfo::default()
             .size(size)
@@ -117,10 +140,10 @@ impl VulkanRenderer {
         unsafe {
             let buffer = dev.create_buffer(&info, None)?;
             let reqs = dev.get_buffer_memory_requirements(buffer);
-            let Some(memory_type) = self.device.find_memory_type(
-                reqs.memory_type_bits,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            ) else {
+            let Some((memory_type, flags)) = self
+                .device
+                .find_preferred_memory_type(reqs.memory_type_bits, preferences)
+            else {
                 dev.destroy_buffer(buffer, None);
                 return Err(VulkanError::NoMemoryType);
             };
@@ -139,7 +162,12 @@ impl VulkanRenderer {
                 dev.free_memory(memory, None);
                 return Err(err.into());
             }
-            Ok((buffer, memory))
+            Ok(HostBuffer {
+                buffer,
+                memory,
+                allocation: reqs.size,
+                flags,
+            })
         }
     }
 
@@ -247,7 +275,10 @@ impl VulkanRenderer {
         rects: &[Rectangle<i32, BufferCoord>],
     ) -> Result<(), VulkanError> {
         if texture.0.kind != TextureKind::Uploaded {
-            return Err(VulkanError::Other("cannot upload into a dma-buf backed texture".into()));
+            // Dma-buf and offscreen textures get their pixels from their buffer or a render.
+            return Err(VulkanError::Other(
+                "cannot upload into this texture: only uploaded textures accept uploads".into(),
+            ));
         }
         let size = texture.size();
         let bpp = texture.0.bpp;
@@ -276,7 +307,8 @@ impl VulkanRenderer {
         let dev = self.device.device.clone();
         let mut staging = None;
         if total > 0 {
-            let (buffer, memory) = self.create_host_buffer(total as vk::DeviceSize, vk::BufferUsageFlags::TRANSFER_SRC)?;
+            let HostBuffer { buffer, memory, .. } =
+                self.create_host_buffer(total as vk::DeviceSize, vk::BufferUsageFlags::TRANSFER_SRC, &STAGING_MEMORY)?;
             // SAFETY: host-visible memory of `total` bytes; unmapped before use by the GPU.
             let mapped = match dev.map_memory(memory, 0, total as vk::DeviceSize, vk::MemoryMapFlags::empty()) {
                 Ok(ptr) => ptr.cast::<u8>(),
@@ -430,7 +462,7 @@ impl ImportMem for VulkanRenderer {
         region: Rectangle<i32, BufferCoord>,
     ) -> Result<(), VulkanError> {
         if texture.0.kind != TextureKind::Uploaded {
-            return Err(VulkanError::Other("update_memory on a dma-buf backed texture".into()));
+            return Err(VulkanError::Other("update_memory: only uploaded textures accept uploads".into()));
         }
         let size = texture.size();
         let bpp = texture.0.bpp;

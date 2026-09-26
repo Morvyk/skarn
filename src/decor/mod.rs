@@ -502,8 +502,10 @@ pub const MAX_ICON_EDGE: u32 = 1024;
 ///
 /// Unlike `SolidColorBuffer` + `from_buffer` (which round the location and the size
 /// separately) the element geometry is built from the rounded far edge as well, so at
-/// fractional output scales the bar meets the client surface without a seam.
-struct SolidPart {
+/// fractional output scales the bar meets the client surface without a seam. The compositor's
+/// own dialogs draw their fills with it too.
+#[derive(Debug)]
+pub(crate) struct SolidPart {
     id: Id,
     commit: CommitCounter,
     size: Size<i32, Logical>,
@@ -511,7 +513,7 @@ struct SolidPart {
 }
 
 impl SolidPart {
-    fn new() -> SolidPart {
+    pub(crate) fn new() -> SolidPart {
         SolidPart {
             id: Id::new(),
             commit: CommitCounter::default(),
@@ -520,7 +522,7 @@ impl SolidPart {
         }
     }
 
-    fn update(&mut self, size: Size<i32, Logical>, color: Color32F) {
+    pub(crate) fn update(&mut self, size: Size<i32, Logical>, color: Color32F) {
         if size != self.size || color != self.color {
             self.size = size;
             self.color = color;
@@ -530,7 +532,12 @@ impl SolidPart {
 
     /// The element for the part at `rect` (frame-local logical), given the frame origin
     /// relative to the output and the output scale.
-    fn element(&self, origin: Point<i32, Logical>, rect: Rectangle<i32, Logical>, scale: Scale<f64>) -> SolidColorRenderElement {
+    pub(crate) fn element(
+        &self,
+        origin: Point<i32, Logical>,
+        rect: Rectangle<i32, Logical>,
+        scale: Scale<f64>,
+    ) -> SolidColorRenderElement {
         let geometry = physical_rect(origin, rect, scale);
         SolidColorRenderElement::new(self.id.clone(), geometry, self.commit, self.color, Kind::Unspecified)
     }
@@ -610,7 +617,8 @@ enum TextState {
 }
 
 /// Compositor-wide decoration resources: the config, the text renderer, the icon loader and
-/// the shared button glyph cache.
+/// the shared button glyph cache. The compositor's own dialogs take their fonts, text and
+/// icons from here too, so they follow `[decorations]`.
 pub struct Decorations {
     config: DecorationsConfig,
     /// Bumped on every config change; part of every cache key.
@@ -657,8 +665,17 @@ impl Decorations {
         true
     }
 
-    /// The text renderer, waiting for the loader thread the first time.
-    fn text(&mut self) -> Option<&mut TextRenderer> {
+    /// Bumped on every config change: whatever was drawn from the config (colours, fonts,
+    /// icons) is stale once it moves.
+    // Read by the compositor's dialogs, which do not exist yet.
+    #[allow(dead_code)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The text renderer, waiting for the loader thread the first time. The compositor's
+    /// dialogs share it with the titles.
+    pub(crate) fn text_renderer(&mut self) -> Option<&mut TextRenderer> {
         if let TextState::Loading(_) = self.text {
             let TextState::Loading(handle) = std::mem::replace(&mut self.text, TextState::Failed) else {
                 unreachable!()
@@ -678,7 +695,8 @@ impl Decorations {
         }
     }
 
-    fn font_spec(&self, scale: f64) -> FontSpec {
+    /// The title font at output scale `scale`: the configured family, size and weight.
+    pub(crate) fn font_spec(&self, scale: f64) -> FontSpec {
         FontSpec {
             family: (!self.config.font.trim().is_empty()).then(|| self.config.font.trim().to_owned()),
             size_px: self.config.font_size * scale as f32,
@@ -699,8 +717,14 @@ impl Decorations {
             .clone()
     }
 
+    /// The name of the application with the given xdg `app_id` from its `.desktop` file, for
+    /// labels (see [`icons::DesktopIndex::name_for`]).
+    pub(crate) fn app_name(&mut self, app_id: &str) -> Option<String> {
+        self.icons.app_name(app_id)
+    }
+
     /// The icon image for `source` at `size_px`, decoded through the loader.
-    fn icon(&mut self, source: &IconSource, size_px: u32) -> Option<Arc<Image>> {
+    pub(crate) fn icon(&mut self, source: &IconSource, size_px: u32) -> Option<Arc<Image>> {
         // The protocol name is a theme icon name; a path from a client is not followed.
         if let Some(name) = source.name.as_deref().filter(|name| !name.is_empty() && !name.contains('/')) {
             if let Some(image) = self.icons.load_named(name, size_px) {
@@ -787,7 +811,7 @@ impl Decorations {
                 if stale {
                     let spec = self.font_spec(sf);
                     let rendered = self
-                        .text()
+                        .text_renderer()
                         .and_then(|text| text.render(title, &spec, max_width_px, text_color))
                         .map(|image| {
                             let size = Size::from((image.width as i32, image.height as i32));
@@ -1001,7 +1025,8 @@ impl Skarn {
     /// front to back: for every window its surfaces (popups included) are tested first, then
     /// its frame, so a titlebar lying over a lower window's client area receives the pointer
     /// and a client surface above a frame wins over it. A fullscreen window on the output
-    /// takes everything (its letterbox bars included).
+    /// takes everything (its letterbox bars included) but its dialogs, which are drawn above
+    /// it (see `crate::backend::render_elements`).
     pub fn pointer_target(&self, pos: Point<f64, Logical>) -> Option<PointerTarget> {
         use smithay::desktop::WindowSurfaceType;
         // The overlay layer is above everything, a fullscreen window included (see
@@ -1013,6 +1038,16 @@ impl Skarn {
             if let (Some(window), Some(geometry)) =
                 (crate::shell::fullscreen_window(output), self.space.output_geometry(output))
             {
+                let stack: Vec<Window> = self.space.elements().cloned().collect();
+                let dialogs =
+                    crate::window::transient_descendants(&stack, &window, crate::window::transient_parent_window);
+                if let Some(target) = dialogs
+                    .iter()
+                    .rev()
+                    .find_map(|dialog| self.window_target(dialog, pos, Some(geometry)))
+                {
+                    return Some(target);
+                }
                 return window
                     .surface_under(pos - geometry.loc.to_f64(), WindowSurfaceType::ALL)
                     .map(|(surface, loc)| PointerTarget::Surface(surface, (loc + geometry.loc).to_f64()));
@@ -1027,31 +1062,45 @@ impl Skarn {
             .output_under(pos)
             .next()
             .and_then(|output| self.space.output_geometry(output));
-        for window in self.space.elements().rev() {
-            let (Some(bbox), Some(location)) = (self.space.element_bbox(window), self.space.element_location(window)) else {
-                continue;
-            };
-            let render_location = location - window.geometry().loc;
-            if bbox.to_f64().contains(pos) {
-                if let Some((surface, loc)) = window.surface_under(pos - render_location.to_f64(), WindowSurfaceType::ALL) {
-                    return Some(PointerTarget::Surface(surface, (loc + render_location).to_f64()));
-                }
-            }
-            if let Some((frame, layout)) = self.window_frame(window) {
-                if let Some(hit) = layout.hit_test(pos - frame.loc.to_f64()) {
-                    // The invisible band outside the frame stops at the outputs the window is
-                    // drawn on, as it does at the edge of the screen: on a neighbouring output
-                    // it would be a handle of a window that is not there, or that a fullscreen
-                    // window hides.
-                    let in_band = !frame.to_f64().contains(pos);
-                    if !in_band || pointer_output.is_some_and(|output| output.overlaps(frame)) {
-                        return Some(PointerTarget::Decoration(window.clone(), hit));
-                    }
-                }
-            }
+        if let Some(target) = self
+            .space
+            .elements()
+            .rev()
+            .find_map(|window| self.window_target(window, pos, pointer_output))
+        {
+            return Some(target);
         }
         // Docks and the wallpaper, below every window.
         self.layer_target(&crate::layer::BELOW, pos)
+    }
+
+    /// What of `window` the pointer is over at `pos`: one of its surfaces (popups included), else
+    /// a part of its frame. `pointer_output` is the geometry of the output under the pointer.
+    fn window_target(
+        &self,
+        window: &Window,
+        pos: Point<f64, Logical>,
+        pointer_output: Option<Rectangle<i32, Logical>>,
+    ) -> Option<PointerTarget> {
+        use smithay::desktop::WindowSurfaceType;
+        let (Some(bbox), Some(location)) = (self.space.element_bbox(window), self.space.element_location(window))
+        else {
+            return None;
+        };
+        let render_location = location - window.geometry().loc;
+        if bbox.to_f64().contains(pos) {
+            if let Some((surface, loc)) = window.surface_under(pos - render_location.to_f64(), WindowSurfaceType::ALL) {
+                return Some(PointerTarget::Surface(surface, (loc + render_location).to_f64()));
+            }
+        }
+        let (frame, layout) = self.window_frame(window)?;
+        let hit = layout.hit_test(pos - frame.loc.to_f64())?;
+        // The invisible band outside the frame stops at the outputs the window is drawn on, as
+        // it does at the edge of the screen: on a neighbouring output it would be a handle of a
+        // window that is not there, or that a fullscreen window hides.
+        let in_band = !frame.to_f64().contains(pos);
+        (!in_band || pointer_output.is_some_and(|output| output.overlaps(frame)))
+            .then(|| PointerTarget::Decoration(window.clone(), hit))
     }
 
     /// The decoration under `pos`, if a decoration (and not a client surface) is on top there.

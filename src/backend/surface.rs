@@ -9,7 +9,8 @@
 //!    is not empty, `queue_frame` with a [`FrameUserData`] holding the presentation feedback
 //!    and the render elements. The elements keep the client buffers alive: explicit-sync
 //!    release points fire when the last buffer reference drops, so they must not drop before
-//!    the frame reached the screen.
+//!    the frame reached the screen. Screen captures of the output are drawn next
+//!    ([`Skarn::capture_after_output_render`]), once the frame is queued, so they never delay it.
 //! 3. The page-flip completion (`DrmEvent::VBlank`) calls [`Skarn::frame_finish`], which calls
 //!    `frame_submitted`, delivers presentation feedback, drops the previous frame's elements and
 //!    schedules the next render `0.6 * frame_duration` later (leaving clients most of the frame
@@ -90,6 +91,7 @@ use tracing::{debug, error, info, trace, warn};
 use super::{
     device::OutputId,
     hdr::{ColorChangeReason, OutputColor},
+    overlay::{overlay_elements, OverlayContext},
     render_elements::{output_elements, pointer_elements, surface_tree_elements, OutputContent, SkarnRenderElement},
 };
 use crate::{
@@ -532,6 +534,10 @@ struct RenderContext<'a> {
     dnd_icon: Option<&'a DndIcon>,
     cursor_frame: &'a CursorFrame,
     decorations: &'a mut crate::decor::Decorations,
+    // For the overlays; the context is gone before the output's captures render, which need
+    // the capture state mutably.
+    ui: &'a mut crate::ui::Ui,
+    capture: &'a crate::capture::CaptureState,
 }
 
 /// Copies the render state of the pointer element in `elements` to the id of `surface` (the
@@ -616,6 +622,14 @@ fn render_frame(
             ));
         }
     }
+    // Skarn's own overlays: behind the pointer, in front of every client. Captures build their
+    // own lists and never see them.
+    let mut overlay = OverlayContext {
+        ui: context.ui,
+        capture: context.capture,
+        decorations: &mut *context.decorations,
+    };
+    custom.extend(overlay_elements(&mut overlay, &output, renderer, scale, &color_state));
 
     let (elements, clear_color, content) =
         output_elements(&output, context.space, context.decorations, custom, renderer, &color_state);
@@ -903,6 +917,8 @@ impl Skarn {
             dnd_icon: self.dnd_icon.as_ref(),
             cursor_frame: &cursor_frame,
             decorations: &mut self.decorations,
+            ui: &mut self.ui,
+            capture: &self.capture,
         };
         let result = render_frame(surface, &mut device.renderer, context);
         let frame_duration = frame_duration(&output);
@@ -917,6 +933,9 @@ impl Skarn {
                 for surface in &outcome.output_changed_surfaces {
                     crate::color::protocol::ColorManagementState::surface_output_changed(self, surface);
                 }
+                // Captures of the output draw what this frame shows, behind it on the GPU: the
+                // frame is queued already, so they never delay its flip.
+                self.capture_after_output_render(node, crtc, frame_target.into());
                 trace!(output = output.name(), elapsed = ?started.elapsed(), rendered = outcome.rendered, "rendered");
 
                 if outcome.rendered {
@@ -953,6 +972,11 @@ impl Skarn {
                 self.update_auto_hdr(node, crtc);
             }
             Err(failure) => {
+                // Captures render whether or not the display took the frame, but not while the
+                // session is paused.
+                if !matches!(failure, RenderFailure::DeviceInactive) {
+                    self.capture_after_output_render(node, crtc, frame_target.into());
+                }
                 let device = self.backend.devices.get_mut(&node);
                 let surface = device.as_ref().and_then(|d| d.surfaces.get(&crtc));
                 let errors = surface.map(|s| s.consecutive_errors).unwrap_or(0);

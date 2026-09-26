@@ -4,6 +4,7 @@
 //! The file is parsed into [`Config`] with serde; every table is optional and every key has a
 //! default, so an empty (or missing) file is a valid configuration. `[binds]` chords are parsed
 //! by [`parse_keybind`] into [`Keybind`]s that [`crate::input`] matches against key presses.
+//! Their chords are [`Chord`]s ([`parse_chord`]), as are applications' global shortcuts.
 //! [`watch`] reloads the file when it changes; [`Skarn::reload_config`] is the shared reload
 //! path for the watcher and the `reload-config` action.
 //!
@@ -11,7 +12,8 @@
 //! group, no stdio) but their [`Child`] handles are kept in [`Skarn::children`] and reaped with
 //! `try_wait` ([`Skarn::reap_children`]) once per main-loop turn and before every spawn, so
 //! exited clients never linger as zombies and a missing program is a logged error rather than
-//! a crash (ignoring `SIGCHLD` would make `std`'s exec-failure path panic).
+//! a crash (ignoring `SIGCHLD` would make `std`'s exec-failure path panic). Every child gets
+//! the same desktop variables ([`desktop_env`]) as the portal and the services D-Bus starts.
 //!
 //! See `config.example.toml` and `docs/HDR.md`.
 
@@ -23,17 +25,20 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::{Child, Stdio},
+    sync::OnceLock,
 };
 
 use serde::Deserialize;
 use smithay::{
-    input::keyboard::{xkb, Keysym, ModifiersState},
+    input::keyboard::{keysyms, xkb, Keysym, ModifiersState},
     reexports::input::{AccelProfile, Device as InputDevice},
 };
 use tracing::{debug, error, info, warn};
 
 use crate::{
+    capture::policy::CapturePolicy,
     color::{ColorMode, SdrTransfer},
+    portal::supervisor::Supervisor,
     state::Skarn,
 };
 
@@ -50,6 +55,29 @@ pub struct Config {
     pub decorations: crate::decor::DecorationsConfig,
     /// Pointer behaviour.
     pub input: InputConfig,
+    /// Screen capture and sharing.
+    pub capture: CaptureConfig,
+}
+
+/// `[capture]`: who may capture the screen directly, and whether sharing is shown.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CaptureConfig {
+    /// Which clients may use the capture protocols without the portal and its picker
+    /// (see [`crate::capture::policy`]).
+    pub clients: CapturePolicy,
+    /// Show an indicator on every output while an application captures the screen
+    /// ([`crate::ui::indicator`]).
+    pub indicator: bool,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        CaptureConfig {
+            clients: CapturePolicy::Unsandboxed,
+            indicator: true,
+        }
+    }
 }
 
 /// `[input]`: how libinput treats pointing devices.
@@ -156,10 +184,20 @@ pub struct GeneralConfig {
     pub keyboard_options: Option<String>,
     /// xkb rules file (`"evdev"`); almost never set.
     pub keyboard_rules: Option<String>,
-    /// Command run once at startup (e.g. a terminal or a bar).
+    /// Commands run once at startup (e.g. a terminal or a bar), once the portal is ready.
     pub startup: Vec<String>,
     /// Run XWayland so X11 applications work (`DISPLAY` is exported to clients).
     pub xwayland: bool,
+    /// Run xdg-desktop-portal-skarn (see [`crate::portal`]).
+    pub portal: bool,
+    /// Export the session environment to D-Bus activation and the systemd user manager, which
+    /// every graphical session of the user shares (see [`crate::portal`]). Skarn puts back what
+    /// it found there when it exits ([`crate::portal::shared_env`]).
+    pub export_environment: bool,
+    /// Add `--qt-version=6` to `CHROME_EXTRA_FLAGS` for Skarn's children ([`chromium_flags`]):
+    /// outside KDE Plasma 6, Chromium otherwise loads its Qt 5 shim first and hands it
+    /// `-platform wayland`, which aborts the browser where qt5-wayland is not installed.
+    pub chromium_prefer_qt6: bool,
 }
 
 impl Default for GeneralConfig {
@@ -176,6 +214,9 @@ impl Default for GeneralConfig {
             keyboard_rules: None,
             startup: Vec::new(),
             xwayland: true,
+            portal: true,
+            export_environment: true,
+            chromium_prefer_qt6: true,
         }
     }
 }
@@ -312,6 +353,9 @@ pub enum NamedAction {
     CycleWindow,
     /// Restore the most recently minimized window.
     RestoreWindow,
+    /// End every screen capture: screencasts, recordings, a screenshot being taken, and the
+    /// portal's cursor sessions with them (see [`crate::ui::indicator`]).
+    StopSharing,
 }
 
 /// A command line: a single string is run through `sh -c`, a list is exec'd directly.
@@ -344,19 +388,137 @@ pub struct Keybind {
 }
 
 impl Keybind {
-    /// Whether the binding matches the modifier state and keysyms of a key press.
+    /// The chord that runs the binding.
+    pub fn chord(&self) -> Chord {
+        Chord {
+            logo: self.logo,
+            ctrl: self.ctrl,
+            alt: self.alt,
+            shift: self.shift,
+            keysym: self.keysym,
+        }
+    }
+
+    /// Whether the binding matches the modifier state and keysyms of a key press (see
+    /// [`Chord::matches`]).
+    pub fn matches(&self, mods: &ModifiersState, raw_latin_sym: Option<Keysym>, modified_sym: Keysym) -> bool {
+        self.chord().matches(mods, raw_latin_sym, modified_sym)
+    }
+}
+
+/// A key chord: the four modifiers Skarn tells apart and one key. `[binds]` and applications'
+/// global shortcuts ([`crate::portal::shortcuts`]) are both chords, so both match a key press
+/// the same way and a conflict between them is plain equality.
+///
+/// Written `"Super+Shift+E"` ([`parse_chord`]). The canonical form ([`Chord::canonical`]) is
+/// what Skarn reports to the portal and the portal stores; [`Chord::describe`] is for people.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Chord {
+    pub logo: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    /// Lower-case (layout-independent) keysym.
+    pub keysym: Keysym,
+}
+
+impl Chord {
+    /// Whether the chord matches the modifier state and keysyms of a key press.
     ///
-    /// The four bound modifiers (Super, Shift, Ctrl, Alt) must match exactly; Caps Lock and
+    /// The four chord modifiers (Super, Shift, Ctrl, Alt) must match exactly; Caps Lock and
     /// Num Lock are ignored. The key matches when the layout-independent latin keysym
-    /// (`raw_latin_sym`, `e` on any layout that has a latin fallback) is the bound keysym, or
+    /// (`raw_latin_sym`, `e` on any layout that has a latin fallback) is the chord's keysym, or
     /// when the modified keysym lowered (`E` with Shift held, `e` otherwise) is. That is what
-    /// makes `Super+Shift+E` fire for both `e` and `E` and on non-latin layouts.
+    /// makes `Super+Shift+E` fire for both `e` and `E` and on non-latin layouts. A keypad key
+    /// matches both ways too: `KP_End` is its keysym without modifiers, `KP_1` the one Num Lock
+    /// gives it, so `Ctrl+KP_End` fires whatever Num Lock says and `Ctrl+KP_1` only with it on.
     pub fn matches(&self, mods: &ModifiersState, raw_latin_sym: Option<Keysym>, modified_sym: Keysym) -> bool {
         mods.logo == self.logo
             && mods.shift == self.shift
             && mods.ctrl == self.ctrl
             && mods.alt == self.alt
             && (raw_latin_sym == Some(self.keysym) || keysym_to_lower(modified_sym) == self.keysym)
+    }
+
+    /// The canonical spelling: the modifiers in the order Super, Ctrl, Alt, Shift, then the xkb
+    /// name of the (lower-case) keysym, e.g. `Super+Shift+p`, `Ctrl+Alt+Return`. It parses back
+    /// to the same chord, and two spellings of one chord have the same canonical form.
+    pub fn canonical(&self) -> String {
+        self.spell(xkb::keysym_get_name(self.keysym))
+    }
+
+    /// The chord for people: the canonical form with a single-character key in upper case, as
+    /// keyboards label their keys (`Super+Shift+P`, `Ctrl+Alt+Return`).
+    pub fn describe(&self) -> String {
+        let name = xkb::keysym_get_name(self.keysym);
+        let mut chars = name.chars();
+        match (chars.next(), chars.next()) {
+            (Some(single), None) => self.spell(single.to_uppercase().collect()),
+            _ => self.spell(name),
+        }
+    }
+
+    /// The modifiers in canonical order, then `key`.
+    fn spell(&self, key: String) -> String {
+        let modifiers = [
+            (self.logo, "Super"),
+            (self.ctrl, "Ctrl"),
+            (self.alt, "Alt"),
+            (self.shift, "Shift"),
+        ];
+        let mut spelled: Vec<&str> = modifiers
+            .into_iter()
+            .filter_map(|(held, name)| held.then_some(name))
+            .collect();
+        spelled.push(&key);
+        spelled.join("+")
+    }
+
+    /// Whether an application may have the chord as a global shortcut: it holds Super, Ctrl or
+    /// Alt, or its key types nothing (F1–F24, an `XF86` media or hardware key, Print, Pause or
+    /// Scroll Lock). An application holding a chord gets the key and the focused client does
+    /// not, so a chord that types text would make the application a keylogger. Shift alone
+    /// does not count: an application holding `Shift+a` … `Shift+z` would swallow every
+    /// capital letter the user types and learn when it was typed. `[binds]` are not restricted.
+    ///
+    /// A modifier or lock key is never the key, whatever the modifiers (`Ctrl+Control_L`,
+    /// `Alt+Shift+Shift_L`, `Ctrl+Caps_Lock`, `Ctrl+ISO_Level3_Shift`): the xkb state takes the
+    /// key in before a grab sees it, so the grab would match every press of that modifier, and
+    /// the press it swallows never tells clients that the modifiers changed. Ctrl+C would type
+    /// a plain c, and a Ctrl swallowed on its way up would stay down in the next client.
+    pub fn is_safe(&self) -> bool {
+        if self.keysym.is_modifier_key() {
+            return false;
+        }
+        let raw = self.keysym.raw();
+        self.logo
+            || self.ctrl
+            || self.alt
+            || (keysyms::KEY_F1..=keysyms::KEY_F24).contains(&raw)
+            || (0x1008_0000..=0x1008_ffff).contains(&raw)
+            || [keysyms::KEY_Print, keysyms::KEY_Pause, keysyms::KEY_Scroll_Lock].contains(&raw)
+    }
+
+    /// Whether the chord switches virtual terminals: see [`Chord::vt_switch`].
+    pub fn is_vt_switch(&self) -> bool {
+        self.vt_switch().is_some()
+    }
+
+    /// The virtual terminal the chord switches to, if it does. xkb's standard keymaps turn
+    /// `Ctrl+Alt+F1` … `Ctrl+Alt+F12` into the keysyms `XF86Switch_VT_1` … `XF86Switch_VT_12`,
+    /// which Skarn handles before any binding sees the key. Super does not change that (the
+    /// key type ignores it), Shift does (`Ctrl+Alt+Shift+F1` is `F1`). A chord naming the
+    /// switch keysym itself switches too, with any modifiers.
+    pub fn vt_switch(&self) -> Option<i32> {
+        let raw = self.keysym.raw();
+        let vt = if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw) {
+            raw - keysyms::KEY_XF86Switch_VT_1
+        } else if self.ctrl && self.alt && !self.shift && (keysyms::KEY_F1..=keysyms::KEY_F12).contains(&raw) {
+            raw - keysyms::KEY_F1
+        } else {
+            return None;
+        };
+        Some(vt as i32 + 1)
     }
 }
 
@@ -378,9 +540,13 @@ pub fn keysym_to_lower(sym: Keysym) -> Keysym {
 }
 
 /// Parses `"Super+Shift+E"` style chords. Modifier names: `Super`/`Logo`/`Mod4`/`Win`,
-/// `Shift`, `Ctrl`/`Control`, `Alt`/`Mod1`; the key is an xkb keysym name (case-insensitive,
-/// e.g. `Return`, `e`, `F2`, `XF86AudioMute`).
-pub fn parse_keybind(chord: &str, action: Action) -> Result<Keybind, String> {
+/// `Shift`, `Ctrl`/`Control`, `Alt`/`Mod1`/`Meta`, in any case and order; the key is an xkb
+/// keysym name (case-insensitive, e.g. `Return`, `e`, `F2`, `XF86AudioMute`, `KP_Add`).
+///
+/// The XDG shortcuts specification's spelling, which applications use for their global
+/// shortcuts, reads the same: `CTRL+ALT+r`, `LOGO+SHIFT+p`. Its `NUM` (Num Lock) is refused, as
+/// is Caps Lock: chords ignore both locks, so a chord naming one could never mean what it says.
+pub fn parse_chord(chord: &str) -> Result<Chord, String> {
     let trimmed = chord.trim();
     // `Super++` (or a bare `+`) binds the `+` key itself.
     let (modifiers, key_name) = match trimmed.strip_suffix("++") {
@@ -394,30 +560,54 @@ pub fn parse_keybind(chord: &str, action: Action) -> Result<Keybind, String> {
     if key_name.is_empty() {
         return Err(format!("chord {chord:?} has no key"));
     }
-    let mut bind = Keybind {
+    let mut parsed = Chord {
         logo: false,
-        shift: false,
         ctrl: false,
         alt: false,
+        shift: false,
         keysym: Keysym::NoSymbol,
-        action,
     };
     for modifier in modifiers.split('+').map(str::trim).filter(|_| !modifiers.is_empty()) {
         match modifier.to_ascii_lowercase().as_str() {
-            "super" | "logo" | "mod4" | "win" => bind.logo = true,
-            "shift" => bind.shift = true,
-            "ctrl" | "control" => bind.ctrl = true,
-            "alt" | "mod1" | "meta" => bind.alt = true,
+            "super" | "logo" | "mod4" | "win" => parsed.logo = true,
+            "shift" => parsed.shift = true,
+            "ctrl" | "control" => parsed.ctrl = true,
+            "alt" | "mod1" | "meta" => parsed.alt = true,
+            "num" | "caps" => return Err(format!("chord {chord:?}: {modifier:?} is a lock, which chords ignore")),
             "" => return Err(format!("chord {chord:?} has an empty modifier")),
             other => return Err(format!("chord {chord:?}: unknown modifier {other:?}")),
         }
     }
-    let keysym = xkb::keysym_from_name(key_name, xkb::KEYSYM_CASE_INSENSITIVE);
+    // xkbcommon's lookup takes a C string and panics on a NUL inside the name.
+    let keysym = if key_name.contains('\0') {
+        Keysym::NoSymbol
+    } else {
+        xkb::keysym_from_name(key_name, xkb::KEYSYM_CASE_INSENSITIVE)
+    };
     if keysym == Keysym::NoSymbol {
         return Err(format!("chord {chord:?}: unknown key {key_name:?} (not an xkb keysym name)"));
     }
-    bind.keysym = keysym_to_lower(keysym);
-    Ok(bind)
+    parsed.keysym = keysym_to_lower(keysym);
+    Ok(parsed)
+}
+
+/// Parses a `[binds]` entry: its chord ([`parse_chord`]) and what it does.
+pub fn parse_keybind(chord: &str, action: Action) -> Result<Keybind, String> {
+    let Chord {
+        logo,
+        ctrl,
+        alt,
+        shift,
+        keysym,
+    } = parse_chord(chord)?;
+    Ok(Keybind {
+        logo,
+        shift,
+        ctrl,
+        alt,
+        keysym,
+        action,
+    })
 }
 
 /// The name of the config file inside the config directory.
@@ -448,15 +638,34 @@ pub fn load(path: &Path) -> Result<Config, String> {
     parse(&text).map_err(|err| format!("{}: {err}", path.display()))
 }
 
-/// Parses config text; errors carry the line and column of the offending token.
+/// Parses config text; errors carry the line and column of the offending token. A key of
+/// `[decorations]` set to `""` keeps its default, so `active_background = ""` means what
+/// `font = ""` does.
 pub fn parse(text: &str) -> Result<Config, String> {
-    toml::from_str::<Config>(text).map_err(|err| match err.span() {
+    let located = |err: toml::de::Error| match err.span() {
         Some(span) => {
             let (line, column) = line_column(text, span.start);
             format!("line {line}, column {column}: {}", err.message())
         }
         None => err.message().to_string(),
-    })
+    };
+    let mut document = toml::de::DeTable::parse(text).map_err(located)?;
+    if let Some(toml::de::DeValue::Table(decorations)) =
+        document.get_mut().get_mut("decorations").map(|value| value.get_mut())
+    {
+        let empty: Vec<String> = decorations
+            .iter()
+            .filter(|(_, value)| {
+                matches!(value.get_ref(), toml::de::DeValue::String(text) if text.is_empty())
+            })
+            .map(|(key, _)| key.get_ref().to_string())
+            .collect();
+        for key in empty {
+            decorations.remove(key.as_str());
+        }
+    }
+    // The document keeps its spans, so errors still point into `text`.
+    Config::deserialize(toml::de::Deserializer::from(document)).map_err(located)
 }
 
 /// 1-based line and column of a byte offset.
@@ -509,10 +718,11 @@ pub fn compile_binds(config: &Config) -> Vec<Keybind> {
 /// Builds the [`std::process::Command`] for `command` and starts it detached from the
 /// compositor: its own process group, no stdio, the Wayland environment (`WAYLAND_DISPLAY` is
 /// exported by [`Skarn::new`], `XDG_SESSION_TYPE=wayland` is added) and the extra `env` pairs:
-/// the configured cursor theme and size ([`cursor_env`]) and `DISPLAY` when XWayland is
-/// running ([`Skarn::child_env`]). `DISPLAY` is removed first, so a client only ever sees the
-/// X server this compositor started: the process environment is never modified at runtime,
-/// which would race with the threads the renderer and the font loader run.
+/// the desktop variables ([`desktop_env`]), the configured cursor theme and size
+/// ([`cursor_env`]) and `DISPLAY` when XWayland is running ([`Skarn::child_env`]). `DISPLAY`
+/// is removed first, so a client only ever sees the X server this compositor started: the
+/// process environment is never modified at runtime, which would race with the threads the
+/// renderer and the font loader run.
 ///
 /// A missing program is an `Err` (never a panic): with `process_group` and no `pre_exec`
 /// hook `std` uses `posix_spawn` and reports exec failures as an error. The returned
@@ -549,6 +759,34 @@ pub fn spawn_command<'a>(
     process.spawn()
 }
 
+/// The desktop name in `XDG_CURRENT_DESKTOP`, which toolkits and xdg-desktop-portal match their
+/// per-desktop settings against (`skarn-portals.conf` routes the portal interfaces to Skarn's
+/// backend by it).
+pub const DESKTOP_NAME: &str = "skarn";
+
+/// `XDG_CURRENT_DESKTOP` for Skarn's children, given the value Skarn inherited: kept when one of
+/// its `:`-separated entries is Skarn's (case-insensitively), so that a user's `skarn:wlroots`
+/// still reaches the portals and settings of the desktops listed after it; else just `skarn`,
+/// replacing the desktop Skarn happened to be started from.
+pub fn current_desktop(inherited: Option<&str>) -> String {
+    match inherited {
+        Some(list) if list.split(':').any(|entry| entry.eq_ignore_ascii_case(DESKTOP_NAME)) => list.to_owned(),
+        _ => DESKTOP_NAME.to_owned(),
+    }
+}
+
+/// The desktop variables every child gets (spawned programs, the portal, and through the
+/// portal the session environment): `XDG_CURRENT_DESKTOP` ([`current_desktop`] of the inherited
+/// value), `XDG_SESSION_DESKTOP=skarn` and `XDG_SESSION_TYPE=wayland`. Programs started by a
+/// key binding and programs D-Bus starts on demand thus see the same desktop.
+pub fn desktop_env(inherited_desktop: Option<&str>) -> [(&'static str, String); 3] {
+    [
+        ("XDG_CURRENT_DESKTOP", current_desktop(inherited_desktop)),
+        ("XDG_SESSION_DESKTOP", DESKTOP_NAME.to_owned()),
+        ("XDG_SESSION_TYPE", "wayland".to_owned()),
+    ]
+}
+
 /// The `XCURSOR_THEME` / `XCURSOR_SIZE` pairs handed to spawned clients for `general`: only
 /// the configured values (unset keys leave the inherited environment alone).
 pub fn cursor_env(general: &GeneralConfig) -> Vec<(&'static str, String)> {
@@ -560,6 +798,220 @@ pub fn cursor_env(general: &GeneralConfig) -> Vec<(&'static str, String)> {
         env.push(("XCURSOR_SIZE", size.to_string()));
     }
     env
+}
+
+/// The variable Chromium-based browsers read extra command-line switches from on Linux
+/// (`AppendExtraArgumentsToCommandLine` in `chrome/app/chrome_main_linux.cc`). Its arguments go
+/// after the browser's own, so a switch in it wins over the same switch on the command line.
+/// Electron does not read it.
+pub const CHROMIUM_FLAGS_ENV: &str = "CHROME_EXTRA_FLAGS";
+
+/// The switch [`chromium_flags`] adds: Chromium tries its Qt 6 shim first, and Qt 5 only when
+/// `libqt6_shim.so` or the Qt 6 libraries cannot be loaded. There is no falling back once Qt 6
+/// has started: without its Wayland platform plugin (Qt before 6.10 without qt6-wayland) it
+/// aborts the browser just as Qt 5 does without qt5-wayland.
+pub const PREFER_QT6: &str = "--qt-version=6";
+
+/// `CHROME_EXTRA_FLAGS` for Skarn's children under `[general] chromium_prefer_qt6` (`enabled`),
+/// given the value Skarn inherited; `None` when switched off, so that children inherit Skarn's
+/// value untouched.
+///
+/// A Chromium that uses Qt (a profile with the Qt appearance, `--ui-toolkit=qt`) picks its Qt 6
+/// shim first only when told so by `--qt-version=6` or when it finds itself on KDE Plasma 6.
+/// Everywhere else it loads Qt 5 and passes it `-platform wayland`, which overrides
+/// `QT_QPA_PLATFORM`, so without qt5-wayland Qt aborts the browser.
+///
+/// A `--qt-version` already there that Chromium acts on, 5 or 6 ([`chromium_takes_qt_version`]),
+/// is the user's choice, and the value stays as it is. Chromium ignores any other, logging an
+/// error, and chooses as if there were none (`--qt-version` without a value, `--qt-version 6`
+/// with a blank instead of `=`, `--qt-version=7`), so the switch is added as usual: of switches
+/// with the same name the last one wins, which is also why only the last `--qt-version` counts.
+///
+/// The switch is appended to what Skarn inherited, one blank apart and without blanks around
+/// the whole. Where an appended switch would not be one to Chromium it goes elsewhere: in front
+/// of a `--`, after which Chromium reads no switch (the rest are URLs to open), and after a quote
+/// left open, which would take it in, once that quote is closed. Chromium trims the quotes off
+/// either end of an argument, so the closing quote changes nothing else.
+pub fn chromium_flags(inherited: Option<&str>, enabled: bool) -> Option<String> {
+    if !enabled {
+        return None;
+    }
+    let inherited = inherited.unwrap_or_default();
+    let (args, closing) = chromium_args(inherited);
+    let end = args.iter().position(|(_, arg)| *arg == "--");
+    let chosen = args[..end.unwrap_or(args.len())]
+        .iter()
+        .rev()
+        .find_map(|(_, arg)| chromium_switch(arg).filter(|(name, _)| *name == "qt-version"));
+    if chosen.is_some_and(|(_, value)| chromium_takes_qt_version(value)) {
+        return Some(inherited.to_owned());
+    }
+    let flags = format!("{inherited}{closing}");
+    let (switches, rest) = flags.split_at(end.map_or(flags.len(), |end| args[end].0));
+    // With every quote closed, the blanks at either end belong to no argument.
+    let parts = [
+        switches.trim_matches(is_chromium_blank),
+        PREFER_QT6,
+        rest.trim_end_matches(is_chromium_blank),
+    ];
+    let parts: Vec<&str> = parts.into_iter().filter(|part| !part.is_empty()).collect();
+    Some(parts.join(" "))
+}
+
+/// Chromium's ASCII blanks (`kWhitespaceASCII`), which separate the arguments of
+/// `CHROME_EXTRA_FLAGS`.
+fn is_chromium_blank(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ')
+}
+
+/// The arguments Chromium makes of `CHROME_EXTRA_FLAGS` (`AppendExtraArgsFromEnvVar`, with
+/// `base::StringTokenizer`), each with where its token starts in `flags`, and what closes a
+/// quote left open at the end (`""` when none is): its quote character, after one more when a
+/// backslash has just escaped the next character. Arguments are split at blanks, except inside
+/// `"` or `'` quotes, where a backslash keeps the next character from closing the quote. The
+/// quotes stay in the argument: only those at either end of it are trimmed, and then its blanks.
+fn chromium_args(flags: &str) -> (Vec<(usize, &str)>, &'static str) {
+    let mut args = Vec::new();
+    let mut start = None;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, c) in flags.char_indices() {
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == open {
+                quote = None;
+            }
+        } else if is_chromium_blank(c) {
+            args.extend(start.take().map(|start| (start, &flags[start..index])));
+        } else {
+            start.get_or_insert(index);
+            if c == '"' || c == '\'' {
+                quote = Some(c);
+            }
+        }
+    }
+    args.extend(start.map(|start| (start, &flags[start..])));
+    let args = args
+        .into_iter()
+        .map(|(start, arg)| (start, arg.trim_matches(['"', '\'']).trim_matches(is_chromium_blank)))
+        .collect();
+    let closing = match (quote, escaped) {
+        (None, _) => "",
+        (Some('"'), false) => "\"",
+        (Some('"'), true) => "\"\"",
+        (Some(_), false) => "'",
+        (Some(_), true) => "''",
+    };
+    (args, closing)
+}
+
+/// The name and the value (`""` when it has none) of the switch `arg` is to Chromium's command
+/// line (`base/command_line.cc`), which is case-sensitive on Linux: what follows `--` or `-` up
+/// to an `=`, and what follows that. `None` when `arg` is no switch.
+fn chromium_switch(arg: &str) -> Option<(&str, &str)> {
+    let switch = arg
+        .strip_prefix("--")
+        .or_else(|| arg.strip_prefix('-'))
+        .filter(|switch| !switch.is_empty())?;
+    Some(switch.split_once('=').unwrap_or((switch, "")))
+}
+
+/// Whether Chromium acts on `value` as the value of `--qt-version` (`PreferQt6` in
+/// `ui/qt/qt_ui.cc`): it reads it with `base::StringToUint` and takes 5 and 6. That reads
+/// decimal digits after an optional `+`, leading zeros too (`06` is 6), and nothing else: no
+/// blank, no `-`, nothing past `u32::MAX`. Rust's parser for `u32` takes exactly the same.
+fn chromium_takes_qt_version(value: &str) -> bool {
+    matches!(value.parse::<u32>(), Ok(5 | 6))
+}
+
+/// `CHROME_EXTRA_FLAGS` as Skarn inherited it, read once. [`chromium_flags`] adds to it, and
+/// switching `[general] chromium_prefer_qt6` off puts it back ([`export_chromium_flags`]). Skarn
+/// never sets the variable in its own environment, so this is never a value it has exported
+/// since. One that is not UTF-8 counts as none, as an inherited `XDG_CURRENT_DESKTOP` does.
+pub fn inherited_chromium_flags() -> Option<&'static str> {
+    static INHERITED: OnceLock<Option<String>> = OnceLock::new();
+    INHERITED
+        .get_or_init(|| std::env::var(CHROMIUM_FLAGS_ENV).ok())
+        .as_deref()
+}
+
+/// The environment every child gets ([`Skarn::child_env`]: spawned programs, the portal, and
+/// through the portal the session environment), for `general`, the values Skarn inherited and
+/// the display XWayland serves once it is up: the desktop variables ([`desktop_env`]), the
+/// configured cursor ([`cursor_env`]), `CHROME_EXTRA_FLAGS` when [`chromium_flags`] makes one,
+/// and `DISPLAY`.
+pub fn child_env(
+    general: &GeneralConfig,
+    inherited_desktop: Option<&str>,
+    inherited_chromium_flags: Option<&str>,
+    xwayland_display: Option<u32>,
+) -> Vec<(&'static str, String)> {
+    let mut env = desktop_env(inherited_desktop).to_vec();
+    env.extend(cursor_env(general));
+    if let Some(flags) = chromium_flags(inherited_chromium_flags, general.chromium_prefer_qt6) {
+        env.push((CHROMIUM_FLAGS_ENV, flags));
+    }
+    if let Some(display) = xwayland_display {
+        env.push(("DISPLAY", format!(":{display}")));
+    }
+    env
+}
+
+/// Hands `[general] chromium_prefer_qt6` (`enabled`) to the session environment `supervisor`
+/// exports: `CHROME_EXTRA_FLAGS` as [`chromium_flags`] makes it of `inherited`, or, switched off,
+/// `inherited` again (`""`, which unsets the variable, when Skarn inherited none), so that no
+/// `--qt-version=6` of Skarn's stays behind. Switched off, a variable not in the exported
+/// environment of this run is left alone: whatever the shared environment holds for it is not
+/// Skarn's. Called with every config applied, before the export is switched on
+/// ([`crate::portal::supervisor::apply_env_config`], which then hands the change on); an
+/// unchanged value is no change.
+///
+/// Programs Skarn spawns need nothing of this: each gets [`Skarn::child_env`] as it is when it
+/// starts.
+pub fn export_chromium_flags(supervisor: &mut Supervisor, inherited: Option<&str>, enabled: bool) {
+    let value = match chromium_flags(inherited, enabled) {
+        Some(flags) => flags,
+        None if supervisor.env_value(CHROMIUM_FLAGS_ENV).is_some() => inherited.unwrap_or_default().to_owned(),
+        None => return,
+    };
+    supervisor.update_env([(CHROMIUM_FLAGS_ENV, value.as_str())]);
+}
+
+/// The cursor variables [`cursor_env`] sets.
+const CURSOR_VARS: [&str; 2] = ["XCURSOR_THEME", "XCURSOR_SIZE"];
+
+/// The cursor variables Skarn inherited, which a child gets for one `[general]` does not
+/// configure. Skarn never sets them in its own environment.
+pub fn inherited_cursor_env() -> Vec<(&'static str, String)> {
+    CURSOR_VARS
+        .into_iter()
+        .filter_map(|name| Some((name, std::env::var(name).ok()?)))
+        .collect()
+}
+
+/// Hands the configured cursor to the session environment `supervisor` exports: the value of
+/// each variable `general` configures ([`cursor_env`]), and for one it no longer configures what
+/// a child started now gets, its value in `inherited` ([`inherited_cursor_env`], `""`, which
+/// unsets it, when it is not there), so that no theme or size of Skarn's stays behind. One not in
+/// the exported environment of this run is left alone, as [`export_chromium_flags`] leaves
+/// Chromium's flags. Called with every config applied, before the export is switched on
+/// ([`crate::portal::supervisor::apply_env_config`], which then hands the changes on); an
+/// unchanged value is no change.
+pub fn export_cursor(supervisor: &mut Supervisor, general: &GeneralConfig, inherited: &[(&str, String)]) {
+    let configured = cursor_env(general);
+    let value_in =
+        |env: &[(&str, String)], name: &str| env.iter().find(|(key, _)| *key == name).map(|(_, value)| value.clone());
+    for name in CURSOR_VARS {
+        let value = match value_in(&configured, name) {
+            Some(value) => value,
+            None if supervisor.env_value(name).is_some() => value_in(inherited, name).unwrap_or_default(),
+            None => continue,
+        };
+        supervisor.update_env([(name, value.as_str())]);
+    }
 }
 
 /// Reaps the exited children of `children` with `try_wait`, keeping the running ones.
@@ -612,19 +1064,25 @@ impl Skarn {
         }
     }
 
-    /// The environment given to spawned clients: the cursor theme and size, plus `DISPLAY`
-    /// when XWayland is running.
+    /// The environment given to spawned clients and the portal ([`child_env`]): the desktop
+    /// variables, the cursor theme and size, `CHROME_EXTRA_FLAGS`, plus `DISPLAY` when XWayland
+    /// is running.
     pub fn child_env(&self) -> Vec<(&'static str, String)> {
-        let mut env = cursor_env(&self.config.general);
-        if let Some(display) = self.xwayland.as_ref().and_then(|state| state.display) {
-            env.push(("DISPLAY", format!(":{display}")));
-        }
-        env
+        let inherited_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        let display = self.xwayland.as_ref().and_then(|state| state.display);
+        child_env(
+            &self.config.general,
+            inherited_desktop.as_deref(),
+            inherited_chromium_flags(),
+            display,
+        )
     }
 
-    /// Reaps exited children (called once per main-loop turn and before every spawn).
+    /// Reaps exited children (called once per main-loop turn and before every spawn), the
+    /// portal supervisor's environment exports included.
     pub fn reap_children(&mut self) {
         reap_children(&mut self.children);
+        self.portal.supervisor.reap();
     }
 
     /// Applies the input-related parts of `config`: key bindings, keyboard repeat, cursor
@@ -632,6 +1090,9 @@ impl Skarn {
     pub fn apply_input_config(&mut self, config: &Config) {
         self.binds = compile_binds(config);
         info!(binds = self.binds.len(), "key bindings applied");
+        // Skarn's own bindings win: an application's global shortcut on a chord they use now is
+        // rejected.
+        self.portal.grabs.revalidate(&self.binds, self.clock.now().into());
 
         let general = &config.general;
         if general.repeat_delay < 0 || general.repeat_rate < 0 {
@@ -685,8 +1146,9 @@ impl Skarn {
 
     /// Reloads the cursor when the configured theme or size differs from the loaded one
     /// ([`Skarn::cursor_selection`]). The process environment is never touched: the theme is
-    /// passed to [`crate::cursor::Cursor::load_theme`] directly and to clients through
-    /// [`cursor_env`].
+    /// passed to [`crate::cursor::Cursor::load_theme`] directly, to clients through
+    /// [`cursor_env`] and to the session environment by [`Skarn::apply_config`]
+    /// ([`export_cursor`]).
     fn apply_cursor_config(&mut self, general: &GeneralConfig) {
         let wanted = cursor_selection(general);
         if self.cursor_selection == wanted {
@@ -707,6 +1169,8 @@ impl Skarn {
                 self.config = config.clone();
                 self.apply_config(&config);
                 self.apply_input_config(&config);
+                // `[capture] indicator` shows or hides it at once.
+                self.ui_sharing_changed();
                 info!(path = %path.display(), "config reloaded");
             }
             Err(err) => error!("config not reloaded, keeping the previous one: {err}"),
@@ -753,6 +1217,357 @@ mod tests {
         assert_eq!(parse("[input]\naccel_profile = \"linear\"\n").unwrap().input.accel_profile, PointerAccel::Flat);
         assert!(parse("[input]\naccel_profile = \"turbo\"\n").is_err());
         assert!(parse("[input]\nspeed = 1\n").is_err(), "unknown keys are rejected");
+    }
+
+    #[test]
+    fn capture_table_parses_and_defaults_to_direct_capture_with_an_indicator() {
+        // Without [capture], unsandboxed tools capture directly and sharing is shown.
+        let default = Config::default().capture;
+        assert_eq!(default.clients, CapturePolicy::Unsandboxed);
+        assert!(default.indicator);
+        assert_eq!(parse("").unwrap().capture, default);
+        assert_eq!(parse("[capture]\n").unwrap().capture, default);
+
+        let config = parse("[capture]\nclients = \"portal\"\nindicator = false\n").unwrap();
+        assert_eq!(config.capture.clients, CapturePolicy::Portal);
+        assert!(!config.capture.indicator);
+        assert_eq!(
+            parse("[capture]\nclients = \"unsandboxed\"\n").unwrap().capture.clients,
+            CapturePolicy::Unsandboxed
+        );
+
+        assert!(parse("[capture]\nclients = \"everyone\"\n").is_err());
+        assert!(parse("[capture]\nclients = \"Portal\"\n").is_err(), "spellings are lower-case");
+        assert!(parse("[capture]\nindicator = \"yes\"\n").is_err());
+        assert!(parse("[capture]\npolicy = \"portal\"\n").is_err(), "unknown keys are rejected");
+    }
+
+    #[test]
+    fn the_portal_runs_unless_switched_off() {
+        assert!(Config::default().general.portal);
+        assert!(parse("[general]\n").unwrap().general.portal);
+        assert!(!parse("[general]\nportal = false\n").unwrap().general.portal);
+        assert!(Config::default().general.export_environment);
+        assert!(!parse("[general]\nexport_environment = false\n").unwrap().general.export_environment);
+        assert!(parse("[general]\nportal = \"no\"\n").is_err());
+    }
+
+    #[test]
+    fn children_are_told_the_desktop_is_skarn() {
+        assert_eq!(current_desktop(None), "skarn");
+        assert_eq!(current_desktop(Some("")), "skarn");
+        assert_eq!(current_desktop(Some("skarn")), "skarn");
+        // The desktop Skarn happened to be started from is replaced.
+        assert_eq!(current_desktop(Some("GNOME")), "skarn");
+        assert_eq!(current_desktop(Some("KDE:GNOME")), "skarn");
+        // A list naming Skarn in any position and case is the user's choice and stays.
+        assert_eq!(current_desktop(Some("skarn:wlroots")), "skarn:wlroots");
+        assert_eq!(current_desktop(Some("wlroots:Skarn")), "wlroots:Skarn");
+        assert_eq!(current_desktop(Some("SKARN")), "SKARN");
+        // Whole entries only.
+        assert_eq!(current_desktop(Some("skarnish:wlroots")), "skarn");
+        assert_eq!(current_desktop(Some("wlroots:skarn-dev")), "skarn");
+
+        assert_eq!(
+            desktop_env(Some("GNOME")),
+            [
+                ("XDG_CURRENT_DESKTOP", "skarn".to_string()),
+                ("XDG_SESSION_DESKTOP", "skarn".to_string()),
+                ("XDG_SESSION_TYPE", "wayland".to_string()),
+            ]
+        );
+        assert_eq!(desktop_env(Some("skarn:wlroots"))[0].1, "skarn:wlroots");
+    }
+
+    #[test]
+    fn chromium_is_told_to_prefer_qt6_unless_it_was_told_a_version() {
+        let flags = |inherited: Option<&str>| chromium_flags(inherited, true);
+        // Nothing inherited, or only blanks.
+        assert_eq!(flags(None).as_deref(), Some("--qt-version=6"));
+        assert_eq!(flags(Some("")).as_deref(), Some("--qt-version=6"));
+        assert_eq!(flags(Some(" \t\n\r\u{b}\u{c}")).as_deref(), Some("--qt-version=6"));
+        // Other flags stay, one blank before the switch and none around the whole.
+        assert_eq!(
+            flags(Some("--enable-features=TouchpadOverscrollHistoryNavigation")).as_deref(),
+            Some("--enable-features=TouchpadOverscrollHistoryNavigation --qt-version=6")
+        );
+        assert_eq!(
+            flags(Some("  --a \t --b\n")).as_deref(),
+            Some("--a \t --b --qt-version=6")
+        );
+
+        // A version the user chose and Chromium acts on, however it reads it: the last one of
+        // them wins, and one after a `--` is no switch.
+        for inherited in [
+            "--qt-version=5",
+            "--qt-version=6",
+            "--qt-version=06",
+            "--qt-version=+5",
+            "--qt-version=0000006",
+            "--foo --qt-version=5 --bar",
+            "-qt-version=5",
+            "'--qt-version=5'",
+            "\"--qt-version=5\"",
+            " \" --qt-version=5\" ",
+            "--foo\t--qt-version=5\n",
+            "--qt-version=7 --qt-version=5",
+            "--qt-version=6 -- --qt-version=7",
+            "--qt-version=6'",
+        ] {
+            assert_eq!(flags(Some(inherited)).as_deref(), Some(inherited), "{inherited:?}");
+        }
+
+        // A version Chromium ignores, logging an error, is no choice: the switch is added after
+        // it and wins. A blank instead of `=` leaves the switch without a value.
+        for inherited in [
+            "--qt-version",
+            "--qt-version=",
+            "--qt-version 6",
+            "--qt-version=7",
+            "--qt-version=4",
+            "--qt-version=0",
+            "--qt-version=abc",
+            "--qt-version=6.0",
+            "--qt-version=-6",
+            "--qt-version=0x6",
+            "\"--qt-version= 6\"",
+            "--qt-version=4294967302",
+            "--qt-version=5 --qt-version=7",
+        ] {
+            assert_eq!(
+                flags(Some(inherited)),
+                Some(format!("{inherited} --qt-version=6")),
+                "{inherited:?}"
+            );
+        }
+
+        // Only an argument that is that switch counts: not a longer name, another case (the
+        // command line is case-sensitive on Linux), text inside a quoted value (quotes keep
+        // blanks and escaped quotes), nor an argument after the `--` that ends the switches.
+        for inherited in [
+            "--qt-version-foo=1",
+            "--qt-versions=5",
+            "--QT-VERSION=5",
+            "---qt-version=5",
+            "qt-version=5",
+            "--user-agent=\"Mozilla/5.0 --qt-version=5\"",
+            "\"--user-agent=a --qt-version=5\"",
+            "--user-agent='a \\' --qt-version=5'",
+        ] {
+            assert_eq!(
+                flags(Some(inherited)),
+                Some(format!("{inherited} --qt-version=6")),
+                "{inherited:?}"
+            );
+        }
+
+        // After `--` Chromium reads no switch (the rest are URLs to open): the switch goes in
+        // front of it, and so after any other before it.
+        assert_eq!(
+            flags(Some("-- --qt-version=5")).as_deref(),
+            Some("--qt-version=6 -- --qt-version=5")
+        );
+        assert_eq!(flags(Some("  --a\t-- b  ")).as_deref(), Some("--a --qt-version=6 -- b"));
+        assert_eq!(
+            flags(Some("--qt-version=7 -- --qt-version=5")).as_deref(),
+            Some("--qt-version=7 --qt-version=6 -- --qt-version=5")
+        );
+        // A quote left open would take the switch in: it is closed first, with one more quote
+        // after a backslash, which escapes the next character. To Chromium the arguments are
+        // the same but for the switch.
+        let args = |flags: &str| {
+            let (args, closing) = chromium_args(flags);
+            let args: Vec<String> = args.into_iter().map(|(_, arg)| arg.to_owned()).collect();
+            (args, closing)
+        };
+        for (inherited, expected) in [
+            (" --user-agent=\"a b ", "--user-agent=\"a b \" --qt-version=6"),
+            ("--a 'b c", "--a 'b c' --qt-version=6"),
+            ("--user-agent='a\\", "--user-agent='a\\'' --qt-version=6"),
+            ("--user-agent=\"a ' ", "--user-agent=\"a ' \" --qt-version=6"),
+            ("--qt-version=\"7", "--qt-version=\"7\" --qt-version=6"),
+            ("-- \"a", "--qt-version=6 -- \"a\""),
+        ] {
+            let flags = flags(Some(inherited)).unwrap();
+            assert_eq!(flags, expected, "{inherited:?}");
+            let (before, _) = args(inherited);
+            let (after, closing) = args(&flags);
+            assert_eq!(closing, "", "{flags:?} leaves no quote open");
+            let before_end = before.iter().position(|arg| arg == "--").unwrap_or(before.len());
+            let after_end = after.iter().position(|arg| arg == "--").unwrap_or(after.len());
+            assert_eq!(after[..after_end].last().map(String::as_str), Some("--qt-version=6"));
+            assert_eq!(after[..after_end - 1], before[..before_end], "{inherited:?}");
+            assert_eq!(after[after_end..], before[before_end..], "{inherited:?}");
+        }
+
+        // Switched off, children inherit Skarn's value untouched.
+        assert_eq!(chromium_flags(None, false), None);
+        assert_eq!(chromium_flags(Some("--foo"), false), None);
+        assert_eq!(chromium_flags(Some("--qt-version=5"), false), None);
+    }
+
+    #[test]
+    fn chromium_arguments_are_split_as_chromium_splits_them() {
+        assert_eq!(chromium_args(""), (vec![], ""));
+        assert_eq!(chromium_args(" --a  --b=c\t"), (vec![(1, "--a"), (6, "--b=c")], ""));
+        assert_eq!(
+            chromium_args("--a=\"b c\" 'd e'"),
+            (vec![(0, "--a=\"b c"), (10, "d e")], "")
+        );
+        assert_eq!(
+            chromium_args("--a=\"b \\\" c\" d"),
+            (vec![(0, "--a=\"b \\\" c"), (13, "d")], "")
+        );
+        assert_eq!(chromium_args("--a='b\"c' d"), (vec![(0, "--a='b\"c"), (10, "d")], ""));
+        // A quote left open, and what closes it.
+        assert_eq!(chromium_args("--a=\"b c"), (vec![(0, "--a=\"b c")], "\""));
+        assert_eq!(chromium_args("x 'a"), (vec![(0, "x"), (2, "a")], "'"));
+        assert_eq!(chromium_args("--a='b \\"), (vec![(0, "--a='b \\")], "''"));
+        assert_eq!(chromium_args("\"a\\"), (vec![(0, "a\\")], "\"\""));
+        assert_eq!(chromium_args("\"a\\\\"), (vec![(0, "a\\\\")], "\""));
+
+        assert_eq!(chromium_switch("--qt-version=6"), Some(("qt-version", "6")));
+        assert_eq!(chromium_switch("-qt-version"), Some(("qt-version", "")));
+        assert_eq!(chromium_switch("--qt-version="), Some(("qt-version", "")));
+        assert_eq!(chromium_switch("--a=b=c"), Some(("a", "b=c")));
+        assert_eq!(chromium_switch("--"), None);
+        assert_eq!(chromium_switch("-"), None);
+        assert_eq!(chromium_switch("https://example.org"), None);
+
+        // `base::StringToUint`, then 5 or 6.
+        for value in ["5", "6", "06", "+6", "0000000005"] {
+            assert!(chromium_takes_qt_version(value), "{value:?}");
+        }
+        for value in [
+            "", "0", "4", "7", "56", "-6", "-0", "+", "++6", "+-6", " 6", "6 ", "6.0", "0x6", "6a", "\u{666}",
+        ] {
+            assert!(!chromium_takes_qt_version(value), "{value:?}");
+        }
+        // Past `u32::MAX`, rather than wrapped round to 5 or 6.
+        for value in [(1u64 << 32) + 5, (1u64 << 32) + 6] {
+            assert!(!chromium_takes_qt_version(&value.to_string()), "{value}");
+        }
+    }
+
+    #[test]
+    fn children_get_the_chromium_flags_unless_switched_off() {
+        assert!(Config::default().general.chromium_prefer_qt6);
+        assert!(parse("[general]\n").unwrap().general.chromium_prefer_qt6);
+        assert!(
+            !parse("[general]\nchromium_prefer_qt6 = false\n")
+                .unwrap()
+                .general
+                .chromium_prefer_qt6
+        );
+        assert!(parse("[general]\nchromium_prefer_qt6 = \"yes\"\n").is_err());
+
+        let on = GeneralConfig::default();
+        let off = GeneralConfig {
+            chromium_prefer_qt6: false,
+            ..GeneralConfig::default()
+        };
+        let flags = |env: &[(&str, String)]| {
+            env.iter()
+                .filter(|(name, _)| *name == "CHROME_EXTRA_FLAGS")
+                .map(|(_, value)| value.clone())
+                .collect::<Vec<_>>()
+        };
+        let env = child_env(&on, Some("GNOME"), None, None);
+        assert_eq!(flags(&env), ["--qt-version=6"]);
+        assert_eq!(
+            &env[..3],
+            desktop_env(Some("GNOME")),
+            "the desktop variables come first"
+        );
+        assert_eq!(
+            flags(&child_env(&on, None, Some("--foo"), Some(1))),
+            ["--foo --qt-version=6"]
+        );
+        // Switched off, the variable is not set at all: children inherit Skarn's.
+        assert!(flags(&child_env(&off, None, None, None)).is_empty());
+        assert!(flags(&child_env(&off, None, Some("--foo"), Some(1))).is_empty());
+        // Next to the cursor, which it leaves alone, and before `DISPLAY` once XWayland is up.
+        let cursor = GeneralConfig {
+            cursor_size: Some(32),
+            ..GeneralConfig::default()
+        };
+        assert_eq!(
+            child_env(&cursor, None, None, Some(1))[3..],
+            [
+                ("XCURSOR_SIZE", "32".to_string()),
+                ("CHROME_EXTRA_FLAGS", "--qt-version=6".to_string()),
+                ("DISPLAY", ":1".to_string())
+            ]
+        );
+        assert_eq!(
+            child_env(&off, None, None, Some(0))[3..],
+            [("DISPLAY", ":0".to_string())]
+        );
+    }
+
+    #[test]
+    fn switching_the_chromium_flags_off_puts_back_what_skarn_inherited() {
+        let changes = |supervisor: &mut Supervisor| supervisor.take_env_changes();
+        let pairs = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let session = |general: &GeneralConfig, inherited: Option<&str>| {
+            let mut supervisor = Supervisor::new(general);
+            // What `Skarn::refresh_portal_env` builds at startup.
+            let env = child_env(general, None, inherited, None);
+            supervisor.update_env(env.iter().map(|(name, value)| (*name, value.as_str())));
+            supervisor.take_env();
+            supervisor
+        };
+
+        // Nothing inherited: off unsets the variable, and on again sets it.
+        let mut supervisor = session(&GeneralConfig::default(), None);
+        assert_eq!(supervisor.env_value("CHROME_EXTRA_FLAGS"), Some("--qt-version=6"));
+        export_chromium_flags(&mut supervisor, None, true);
+        assert!(changes(&mut supervisor).is_empty(), "unchanged");
+        export_chromium_flags(&mut supervisor, None, false);
+        assert_eq!(changes(&mut supervisor), pairs(&[("CHROME_EXTRA_FLAGS", "")]));
+        export_chromium_flags(&mut supervisor, None, false);
+        assert!(changes(&mut supervisor).is_empty(), "still off");
+        export_chromium_flags(&mut supervisor, None, true);
+        assert_eq!(
+            changes(&mut supervisor),
+            pairs(&[("CHROME_EXTRA_FLAGS", "--qt-version=6")])
+        );
+
+        // An inherited value comes back as it was.
+        let mut supervisor = session(&GeneralConfig::default(), Some("--foo"));
+        export_chromium_flags(&mut supervisor, Some("--foo"), false);
+        assert_eq!(changes(&mut supervisor), pairs(&[("CHROME_EXTRA_FLAGS", "--foo")]));
+
+        // Off from the start: nothing of Skarn's to put back, and whatever the shared
+        // environment holds is left alone, until it is switched on.
+        let off = GeneralConfig {
+            chromium_prefer_qt6: false,
+            ..GeneralConfig::default()
+        };
+        let mut supervisor = session(&off, None);
+        export_chromium_flags(&mut supervisor, None, false);
+        assert!(changes(&mut supervisor).is_empty());
+        assert_eq!(supervisor.env_value("CHROME_EXTRA_FLAGS"), None);
+        export_chromium_flags(&mut supervisor, None, true);
+        assert_eq!(
+            changes(&mut supervisor),
+            pairs(&[("CHROME_EXTRA_FLAGS", "--qt-version=6")])
+        );
+    }
+
+    #[test]
+    fn the_example_config_parses() {
+        let config = parse(include_str!("../../config.example.toml")).unwrap();
+        assert_eq!(config.capture, CaptureConfig::default());
+        assert_eq!(config.general, GeneralConfig::default());
+        assert_eq!(config.input, InputConfig::default());
+        // The file chooser copies these defaults and checks them against the example.
+        assert_eq!(config.decorations, crate::decor::DecorationsConfig::default());
     }
 
     #[test]
@@ -810,6 +1625,211 @@ mod tests {
         assert!(bind.matches(&mods(true, false, false, false), Some(Keysym::Return), Keysym::Return));
         assert!(!bind.matches(&mods(true, true, false, false), Some(Keysym::Return), Keysym::Return));
         assert!(!bind.matches(&mods(false, false, false, false), Some(Keysym::Return), Keysym::Return));
+    }
+
+    #[test]
+    fn chords_read_skarn_and_xdg_spellings() {
+        let chord = |text: &str| parse_chord(text).unwrap();
+        let super_shift_p = Chord {
+            logo: true,
+            ctrl: false,
+            alt: false,
+            shift: true,
+            keysym: Keysym::p,
+        };
+        // Skarn's spelling, the XDG shortcuts specification's, and anything in between.
+        let spellings = [
+            "Super+Shift+P",
+            "LOGO+SHIFT+p",
+            "shift+logo+P",
+            "Mod4+Shift+p",
+            " Win + shift + p ",
+        ];
+        for text in spellings {
+            assert_eq!(chord(text), super_shift_p, "{text:?}");
+        }
+        let ctrl_alt_r = Chord {
+            logo: false,
+            ctrl: true,
+            alt: true,
+            shift: false,
+            keysym: Keysym::r,
+        };
+        for text in ["CTRL+ALT+r", "Ctrl+Alt+R", "CONTROL+META+r", "Mod1+Control+r"] {
+            assert_eq!(chord(text), ctrl_alt_r, "{text:?}");
+        }
+        // A [binds] entry's chord is the same chord.
+        let bind = parse_keybind("Super+Shift+P", exit()).unwrap();
+        assert_eq!(bind.chord(), super_shift_p);
+        // Keys by xkb name in any case: XF86 keys, the keypad, `+` itself.
+        assert_eq!(chord("xf86audiomute").keysym, Keysym::XF86_AudioMute);
+        assert_eq!(chord("CTRL+kp_add").keysym, Keysym::KP_Add);
+        assert_eq!(chord("Ctrl+KP_1").keysym, Keysym::KP_1);
+        assert_eq!(chord("LOGO+plus"), chord("Super++"));
+    }
+
+    #[test]
+    fn locks_and_nul_bytes_are_not_chords() {
+        for text in ["NUM+KP_1", "CTRL+NUM+KP_1", "Ctrl+Num+Return", "Caps+a", "LOGO+CAPS+e"] {
+            let err = parse_chord(text).unwrap_err();
+            assert!(err.contains("is a lock"), "{text:?}: {err}");
+        }
+        // xkbcommon would panic on the NUL; it is an unknown key instead, in the config too.
+        assert!(parse_chord("Super+\0").is_err());
+        assert!(parse_chord("Super+e\0").is_err());
+        let config = parse("[binds]\n\"Super+\\u0000\" = \"close-window\"\n\"Super+Q\" = \"exit\"\n").unwrap();
+        assert_eq!(compile_binds(&config).len(), 1);
+    }
+
+    #[test]
+    fn chords_are_spelled_canonically_and_described_for_people() {
+        let chord = |text: &str| parse_chord(text).unwrap();
+        let spelled = |text: &str| (chord(text).canonical(), chord(text).describe());
+        let pair = |canonical: &str, described: &str| (canonical.to_string(), described.to_string());
+        assert_eq!(spelled("LOGO+SHIFT+p"), pair("Super+Shift+p", "Super+Shift+P"));
+        assert_eq!(spelled("ctrl+alt+R"), pair("Ctrl+Alt+r", "Ctrl+Alt+R"));
+        // Modifiers in the order Super, Ctrl, Alt, Shift, whatever the order written.
+        assert_eq!(
+            spelled("Shift+Alt+Ctrl+Super+Return"),
+            pair("Super+Ctrl+Alt+Shift+Return", "Super+Ctrl+Alt+Shift+Return")
+        );
+        assert_eq!(spelled("xf86audiomute"), pair("XF86AudioMute", "XF86AudioMute"));
+        assert_eq!(spelled("print"), pair("Print", "Print"));
+        assert_eq!(spelled("Super++"), pair("Super+plus", "Super+plus"));
+        assert_eq!(spelled("Ctrl+kp_add"), pair("Ctrl+KP_Add", "Ctrl+KP_Add"));
+        assert_eq!(spelled("Alt+1"), pair("Alt+1", "Alt+1"));
+        assert_eq!(spelled("Alt+Cyrillic_A"), pair("Alt+Cyrillic_a", "Alt+Cyrillic_a"));
+        // Two names of one keysym are one chord.
+        assert_eq!(spelled("Ctrl+L1"), pair("Ctrl+F11", "Ctrl+F11"));
+
+        // Both forms parse back to the chord they came from.
+        for text in [
+            "LOGO+SHIFT+p",
+            "Shift+Alt+Ctrl+Super+Return",
+            "XF86AudioMute",
+            "Super++",
+            "Alt+1",
+        ] {
+            assert_eq!(chord(&chord(text).canonical()), chord(text), "{text:?}");
+            assert_eq!(chord(&chord(text).describe()), chord(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn keypad_keys_match_by_their_base_keysym_or_with_num_lock() {
+        let ctrl = mods(false, false, true, false);
+        let num_lock = ModifiersState { num_lock: true, ..ctrl };
+        // The keypad's 1 is KP_End without modifiers and KP_1 with Num Lock on.
+        let digit = parse_chord("Ctrl+KP_1").unwrap();
+        assert!(digit.matches(&num_lock, Some(Keysym::KP_End), Keysym::KP_1));
+        assert!(!digit.matches(&ctrl, Some(Keysym::KP_End), Keysym::KP_End));
+        let end = parse_chord("Ctrl+KP_End").unwrap();
+        assert!(end.matches(&num_lock, Some(Keysym::KP_End), Keysym::KP_1));
+        assert!(end.matches(&ctrl, Some(Keysym::KP_End), Keysym::KP_End));
+        // Num Lock is no modifier: without Ctrl, nothing.
+        let bare = ModifiersState {
+            num_lock: true,
+            ..ModifiersState::default()
+        };
+        assert!(!end.matches(&bare, Some(Keysym::KP_End), Keysym::KP_1));
+    }
+
+    #[test]
+    fn safe_chords_hold_super_ctrl_or_alt_or_a_key_that_types_nothing() {
+        let safe = |text: &str| parse_chord(text).unwrap().is_safe();
+        for text in [
+            "Super+a",
+            "Ctrl+a",
+            "Alt+a",
+            "LOGO+SHIFT+p",
+            "Ctrl+Shift+Return",
+            "Alt+space",
+        ] {
+            assert!(safe(text), "{text:?}");
+        }
+        // No modifier needed: F1–F24, XF86 keys, and Print, Pause and Scroll Lock.
+        let bare = [
+            "F1",
+            "F12",
+            "F24",
+            "Shift+F13",
+            "XF86AudioMute",
+            "XF86AudioRaiseVolume",
+            "XF86Calculator",
+            "Print",
+            "Pause",
+            "Scroll_Lock",
+            "Shift+Print",
+        ];
+        for text in bare {
+            assert!(safe(text), "{text:?}");
+        }
+        // Keys that type, bare or with Shift alone: Shift+letter is typing.
+        let typing = [
+            "a",
+            "Shift+a",
+            "SHIFT+z",
+            "1",
+            "Shift+1",
+            "space",
+            "Return",
+            "Escape",
+            "Tab",
+            "BackSpace",
+            "KP_1",
+            "Shift+KP_Enter",
+            "Cyrillic_a",
+            "F25",
+            "Sys_Req",
+        ];
+        for text in typing {
+            assert!(!safe(text), "{text:?}");
+        }
+        // A modifier or lock key as the key, whatever the modifiers: a grab would swallow every
+        // press of that modifier. xkeysym's list covers the ISO level and group keys as well.
+        let modifiers = [
+            "Ctrl+Control_L",
+            "Ctrl+Control_R",
+            "Alt+Alt_L",
+            "Alt+Alt_R",
+            "Super+Super_L",
+            "Super+Super_R",
+            "Alt+Shift+Shift_L",
+            "Ctrl+Shift_R",
+            "Ctrl+Meta_L",
+            "Super+Hyper_R",
+            "Ctrl+Caps_Lock",
+            "Ctrl+Shift_Lock",
+            "Ctrl+Num_Lock",
+            "Ctrl+Mode_switch",
+            "Ctrl+ISO_Level3_Shift",
+            "Ctrl+ISO_Level5_Lock",
+            "Ctrl+ISO_Lock",
+            "Alt+ISO_Next_Group",
+            "Alt+ISO_Last_Group_Lock",
+            "Super+Ctrl+Alt+Shift+Control_L",
+        ];
+        for text in modifiers {
+            assert!(!safe(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn virtual_terminal_switches() {
+        let vt = |text: &str| parse_chord(text).unwrap().vt_switch();
+        assert_eq!(vt("Ctrl+Alt+F1"), Some(1));
+        assert_eq!(vt("CTRL+ALT+F12"), Some(12));
+        // xkb's key type ignores Super, but not Shift: Ctrl+Alt+Shift+F2 is F2.
+        assert_eq!(vt("Super+Ctrl+Alt+F2"), Some(2));
+        assert_eq!(vt("Ctrl+Alt+Shift+F2"), None);
+        for text in ["Ctrl+Alt+F13", "Ctrl+F1", "Alt+F1", "F1", "Super+F3"] {
+            assert_eq!(vt(text), None, "{text:?}");
+        }
+        // The switch keysyms themselves, with any modifiers.
+        assert_eq!(vt("XF86Switch_VT_5"), Some(5));
+        assert_eq!(vt("Alt+XF86Switch_VT_12"), Some(12));
+        assert!(parse_chord("Ctrl+Alt+F3").unwrap().is_vt_switch());
+        assert!(!parse_chord("Super+F3").unwrap().is_vt_switch());
     }
 
     #[test]
@@ -901,6 +1921,26 @@ button_hover = "#ffffff40"
     }
 
     #[test]
+    fn an_empty_decorations_key_keeps_its_default() {
+        let config = parse(
+            "[decorations]\nborder_width = 0\nactive_background = \"\"\nclose_hover = \"\"\n\
+             font = \"\"\n",
+        )
+        .unwrap();
+        let defaults = crate::decor::DecorationsConfig::default();
+        assert_eq!(config.decorations.active_background, defaults.active_background);
+        assert_eq!(config.decorations.close_hover, defaults.close_hover);
+        assert_eq!(config.decorations.font, "");
+        assert_eq!(config.decorations.border_width, 0);
+        // Only an empty string: blanks are still no colour, and errors after a removed key
+        // still point at the right line.
+        assert!(parse("[decorations]\nactive_background = \" \"\n").is_err());
+        let err = parse("[decorations]\nactive_text = \"\"\ntitlebar_height = \"tall\"\n")
+            .unwrap_err();
+        assert!(err.starts_with("line 3, column "), "{err}");
+    }
+
+    #[test]
     fn empty_config_is_default_and_errors_carry_positions() {
         assert_eq!(parse("").unwrap(), Config::default());
         assert_eq!(compile_binds(&Config::default()), default_binds());
@@ -926,6 +1966,22 @@ button_hover = "#ffffff40"
         // The well-formed shapes still parse.
         let config = parse("[binds]\n\"Super+Return\" = { spawn = \"kitty\" }\n\"Super+F2\" = { vt = 2 }\n").unwrap();
         assert_eq!(config.binds["Super+F2"], Action::vt(2));
+    }
+
+    #[test]
+    fn stop_sharing_is_a_bindable_action() {
+        let stop = Action::Named(NamedAction::StopSharing);
+        let config = parse("[binds]\n\"Super+Shift+Escape\" = \"stop-sharing\"\n").unwrap();
+        assert_eq!(config.binds["Super+Shift+Escape"], stop);
+        let binds = compile_binds(&config);
+        assert_eq!(binds[0].action, stop);
+        assert_eq!(binds[0].keysym, Keysym::Escape);
+        assert!(binds[0].logo && binds[0].shift && !binds[0].ctrl && !binds[0].alt);
+        let underscore = parse("[binds]\n\"Super+X\" = \"stop_sharing\"\n");
+        assert!(underscore.is_err(), "spelt with a hyphen");
+        // The example config binds it.
+        let example = parse(include_str!("../../config.example.toml")).unwrap();
+        assert!(example.binds.values().any(|action| *action == stop));
     }
 
     #[test]
