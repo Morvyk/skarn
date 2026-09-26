@@ -34,7 +34,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use skarn_ipc::{action::Toggle, ActionReply, ErrorBody, ErrorCode, OutputRef};
 use smithay::{
     backend::{
@@ -119,7 +119,7 @@ impl fmt::Display for PowerCause {
 
 /// `[idle]`: what wakes outputs that are off. Only these two keys are output power's; the idle
 /// notifier's are not configuration.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct IdleConfig {
     /// A key press turns outputs that are off back on.

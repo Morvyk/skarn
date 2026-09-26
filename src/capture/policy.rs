@@ -36,13 +36,13 @@ use std::sync::{
     Arc,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use smithay::reexports::wayland_server::Client;
 
 use crate::client::{client_role, ClientRole};
 
 /// `[capture] clients`: which clients may use the capture globals without the portal.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CapturePolicy {
     /// Every client that did not connect through a security context (and the portal).

@@ -397,6 +397,7 @@ pub fn run(options: HeadlessOptions) -> Result<(), HeadlessError> {
             testctl: None,
             fatal: None,
         }),
+        output_overrides: Default::default(),
     };
 
     let mut state = Skarn::with_socket(display, &mut event_loop, backend, options.socket.as_deref())

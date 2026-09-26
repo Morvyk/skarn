@@ -28,7 +28,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use smithay::{
     input::keyboard::{keysyms, xkb, Keysym, ModifiersState},
     reexports::input::{AccelProfile, Device as InputDevice},
@@ -42,8 +42,9 @@ use crate::{
     state::Skarn,
 };
 
-/// Top-level configuration.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+/// Top-level configuration. Every table serialises in its own spellings, so the effective config
+/// reads back as the file would write it (`config-get`, contract A27).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub general: GeneralConfig,
@@ -72,7 +73,7 @@ pub struct Config {
 }
 
 /// `[capture]`: who may capture the screen directly, and whether sharing is shown.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct CaptureConfig {
     /// Which clients may use the capture protocols without the portal and its picker
@@ -97,7 +98,7 @@ impl Default for CaptureConfig {
 }
 
 /// `[input]`: how libinput treats pointing devices, and who may add virtual ones.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct InputConfig {
     /// Pointer acceleration profile.
@@ -121,7 +122,7 @@ impl Default for InputConfig {
 }
 
 /// Pointer acceleration profile (`[input] accel_profile`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub enum PointerAccel {
     /// libinput's default: the pointer travels further the faster the device is moved, so
     /// the same hand movement crosses more of the screen when made quickly.
@@ -191,7 +192,7 @@ pub fn apply_device_config(device: &mut InputDevice, config: &InputConfig) {
 }
 
 /// `[general]`.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct GeneralConfig {
     /// Xcursor theme name (`XCURSOR_THEME` when unset).
@@ -316,6 +317,12 @@ impl EnvName {
     }
 }
 
+impl Serialize for EnvName {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0)
+    }
+}
+
 impl<'de> Deserialize<'de> for EnvName {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let name = String::deserialize(deserializer)?;
@@ -337,7 +344,7 @@ fn env_vars<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMa
 }
 
 /// `[outputs."DP-1"]`.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct OutputConfig {
     /// `false` disables the output.
@@ -726,6 +733,25 @@ pub fn parse(text: &str) -> Result<Config, String> {
     }
     // The document keeps its spans, so errors still point into `text`.
     Config::deserialize(toml::de::Deserializer::from(document)).map_err(located)
+}
+
+/// The value at the dotted `key` of `root` (`"general.repeat_rate"`, `"outputs.DP-1.scale"`),
+/// for `config-get`. A table key may itself hold dots (a chord of `[binds]`, an output name):
+/// at each level the longest run of the remaining parts that names a key wins. `None` when
+/// nothing is at that path.
+pub fn value_at<'a>(root: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    let parts: Vec<&str> = key.split('.').collect();
+    let mut value = root;
+    let mut rest = &parts[..];
+    while !rest.is_empty() {
+        let table = value.as_object()?;
+        let (taken, next) = (1..=rest.len())
+            .rev()
+            .find_map(|len| table.get(&rest[..len].join(".")).map(|next| (len, next)))?;
+        value = next;
+        rest = &rest[taken..];
+    }
+    Some(value)
 }
 
 /// 1-based line and column of a byte offset.
@@ -1442,6 +1468,39 @@ impl Skarn {
         self.schedule_repaint_all();
     }
 
+    /// The effective config as JSON, for `config-get` (02 §8.2, contract A27): the file after
+    /// defaults, in its own spellings. `outputs` also holds, for every output there is now, the
+    /// configuration it runs with ([`Skarn::output_config`]: its entry, else `"*"`, else the
+    /// defaults, with its `configure-output` override), so `outputs.DP-1.scale` answers for an
+    /// output the file does not name.
+    pub fn effective_config(&self) -> Result<serde_json::Value, String> {
+        let mut value = serde_json::to_value(&self.config).map_err(|err| err.to_string())?;
+        let names: Vec<String> = self.space.outputs().map(|output| output.name()).collect();
+        if let Some(outputs) = value.get_mut("outputs").and_then(serde_json::Value::as_object_mut) {
+            for name in names {
+                let output = serde_json::to_value(self.output_config(&name)).map_err(|err| err.to_string())?;
+                outputs.insert(name, output);
+            }
+        }
+        Ok(value)
+    }
+
+    /// `config-get`: its reply (`{value}`) holding the whole effective config, or the value at
+    /// one dotted key of it (`invalid-params` naming the key when there is none).
+    pub fn config_get(&self, key: Option<&str>) -> Result<serde_json::Value, skarn_ipc::ErrorBody> {
+        use skarn_ipc::{request::ConfigGetReply, ErrorBody, ErrorCode};
+        let internal = |err: String| ErrorBody::new(ErrorCode::InternalError, format!("cannot serialise the config: {err}"));
+        let config = self.effective_config().map_err(internal)?;
+        let value = match key {
+            None => config,
+            Some(key) => value_at(&config, key).cloned().ok_or_else(|| {
+                ErrorBody::new(ErrorCode::InvalidParams, format!("the config has no key `{key}`"))
+                    .with_data(serde_json::json!({ "key": key }))
+            })?,
+        };
+        serde_json::to_value(ConfigGetReply { value }).map_err(|err| internal(err.to_string()))
+    }
+
     /// Reloads the config file and applies it (used by the file watcher and the
     /// `reload-config` action). A parse error is logged and the old config stays in effect.
     pub fn reload_config(&mut self) {
@@ -1455,6 +1514,9 @@ impl Skarn {
         let result = match load(&path) {
             Ok(config) => {
                 self.config = config.clone();
+                // A reload goes back to the file: `configure-output` overrides are forgotten
+                // (02 I31). A file that fails to load keeps them, as it keeps everything else.
+                self.backend.output_overrides.clear();
                 // Before the environment is applied, which carries `SKARN_SOCKET`.
                 self.ipc_apply_config(&config.ipc);
                 self.apply_config(&config);
@@ -2761,5 +2823,146 @@ button_hover = "#ffffff40"
         assert_eq!(line_column("abc\ndef", 4), (2, 1));
         assert_eq!(line_column("abc\ndef", 6), (2, 3));
         assert_eq!(line_column("abc", 99), (1, 4));
+    }
+
+    /// `config` through JSON and back, as `config-get` hands it out.
+    fn through_json(config: &Config) -> Config {
+        let json = serde_json::to_value(config).unwrap();
+        serde_json::from_value(json.clone()).unwrap_or_else(|err| panic!("{err} reading back {json:#}"))
+    }
+
+    #[test]
+    fn the_example_round_trips_through_json() {
+        // `parse(example) == from_json(to_json(parse(example)))` (02 §18.3).
+        let example = parse(include_str!("../../config.example.toml")).unwrap();
+        assert_eq!(through_json(&example), example);
+        assert_eq!(through_json(&Config::default()), Config::default());
+    }
+
+    #[test]
+    fn every_table_round_trips_through_json_in_its_config_spellings() {
+        let text = r##"
+[general]
+repeat_rate = 30
+keyboard_layout = "us,se"
+startup = ["qs -c skarn"]
+env = { QT_QPA_PLATFORMTHEME = "qt6ct" }
+
+[outputs."DP-1"]
+mode = "3840x2160@144"
+position = [0, 0]
+scale = 1.5
+transform = "90"
+hdr = "auto"
+sdr_white = 250
+sdr_transfer = "srgb"
+max_luminance = 1015
+vrr = "auto"
+
+[outputs."*"]
+enabled = false
+vrr = true
+
+[binds]
+"Super+Return" = { spawn = "kitty", repeat = true }
+"Super+Shift+E" = "none"
+"XF86AudioMute" = { spawn = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], when-locked = true }
+
+[decorations]
+font = "Inter"
+active_border = "#4c5a7880"
+
+[input]
+accel_profile = "flat"
+virtual_devices = false
+
+[capture]
+clients = "portal"
+indicator_previews = true
+
+[workspaces]
+on_other_output = "jump"
+
+[workspaces.rules]
+"1" = { name = "web", output = "DP-1", persistent = true }
+"special:magic" = { output = "HDMI-A-1" }
+
+[ipc]
+allow = ["read", "window"]
+sandboxed_read = ["org.example.Shell"]
+
+[screenshot]
+path = "~/Pictures/%Y/shot_%H%M%S.png"
+tone_mapping = "clip"
+tone_mapping_knee = 0.75
+png_compression = "high"
+ocr_language = "eng+swe"
+colors = ["#ff0000", "#00ff0080"]
+widths = [1.5, 3]
+text_sizes = [12, 20]
+window_snap = "client"
+
+[idle]
+wake_on_pointer = false
+
+[lock]
+color = "#102030"
+recovery = "swaylock"
+"##;
+        let config = parse(text).unwrap();
+        assert_eq!(through_json(&config), config);
+
+        let json = serde_json::to_value(&config).unwrap();
+        let at = |key: &str| value_at(&json, key).cloned().unwrap_or_else(|| panic!("no {key}"));
+        assert_eq!(at("general.repeat_rate"), 30);
+        assert_eq!(at("general.env.QT_QPA_PLATFORMTHEME"), "qt6ct");
+        assert_eq!(at("outputs.DP-1.hdr"), "auto");
+        assert_eq!(at("outputs.DP-1.vrr"), "auto");
+        assert_eq!(at("outputs.DP-1.sdr_transfer"), "srgb");
+        assert_eq!(at("outputs.DP-1.scale"), 1.5);
+        assert_eq!(at("outputs.*.vrr"), "on", "the old boolean reads back as its word");
+        assert_eq!(at("outputs.*.hdr"), "off");
+        assert_eq!(at("binds.Super+Shift+E"), "none");
+        assert_eq!(
+            at("binds.Super+Return"),
+            serde_json::json!({ "spawn": { "command": "kitty" }, "repeat": true })
+        );
+        assert_eq!(at("decorations.active_border"), "#4c5a7880");
+        assert_eq!(at("decorations.active_text"), "#ececeeff", "defaults are written out too");
+        assert_eq!(at("input.accel_profile"), "flat");
+        assert_eq!(at("capture.clients"), "portal");
+        assert_eq!(at("workspaces.on_other_output"), "jump");
+        assert_eq!(
+            at("workspaces.rules.special:magic"),
+            serde_json::json!({ "output": "HDMI-A-1", "persistent": false })
+        );
+        assert_eq!(at("ipc.allow"), serde_json::json!(["read", "window"]));
+        assert_eq!(at("screenshot.path"), "~/Pictures/%Y/shot_%H%M%S.png");
+        assert_eq!(at("screenshot.tone_mapping"), "clip");
+        assert_eq!(at("screenshot.ocr_language"), "eng+swe");
+        assert_eq!(at("screenshot.colors"), serde_json::json!(["#ff0000ff", "#00ff0080"]));
+        assert_eq!(at("idle.wake_on_pointer"), false);
+        assert_eq!(at("lock.color"), "#102030ff");
+        assert_eq!(at("lock.recovery"), "swaylock");
+        assert_eq!(value_at(&json, "outputs.HDMI-A-1"), None, "only the file's outputs");
+    }
+
+    #[test]
+    fn dotted_keys_find_keys_that_hold_dots() {
+        let root = serde_json::json!({
+            "general": { "repeat_rate": 25 },
+            "outputs": { "DP-1": { "scale": 1.25 }, "eDP.1": { "scale": 2 } },
+            "binds": { "Super+Period": "exit", "Super+.": "close-window" },
+        });
+        assert_eq!(value_at(&root, "general.repeat_rate"), Some(&serde_json::json!(25)));
+        assert_eq!(value_at(&root, "general"), Some(&serde_json::json!({ "repeat_rate": 25 })));
+        assert_eq!(value_at(&root, "outputs.DP-1.scale"), Some(&serde_json::json!(1.25)));
+        assert_eq!(value_at(&root, "outputs.eDP.1.scale"), Some(&serde_json::json!(2)));
+        assert_eq!(value_at(&root, "binds.Super+.").and_then(|v| v.as_str()), Some("close-window"));
+        assert_eq!(value_at(&root, "binds.Super+Period").and_then(|v| v.as_str()), Some("exit"));
+        assert_eq!(value_at(&root, "general.repeat_rate.x"), None, "a number has no keys");
+        assert_eq!(value_at(&root, "general.bogus"), None);
+        assert_eq!(value_at(&root, "bogus"), None);
+        assert_eq!(value_at(&root, ""), None);
     }
 }

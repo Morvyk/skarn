@@ -37,7 +37,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use smithay::{
     backend::renderer::{utils::with_renderer_surface_state, Color32F},
     delegate_session_lock,
@@ -73,7 +73,7 @@ use crate::{
 pub const LOCK_SURFACE_WAIT: Duration = Duration::from_millis(500);
 
 /// `[lock]`: what the screens show without a locker, and what runs when the locker dies.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct LockConfig {
     /// What an output shows while locked without a lock surface (the moment the lock begins, and

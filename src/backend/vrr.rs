@@ -20,7 +20,7 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use smithay::{backend::drm::VrrSupport, reexports::drm::control::connector};
 use tracing::{debug, info, warn};
 
@@ -61,6 +61,13 @@ impl VrrMode {
 impl fmt::Display for VrrMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// The config spelling ([`VrrMode::as_str`]).
+impl Serialize for VrrMode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }
 
