@@ -896,6 +896,16 @@ pub fn spawn_command<'a>(
     command: &Command,
     env: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> io::Result<Child> {
+    spawn_command_in(command, env, None)
+}
+
+/// [`spawn_command`] in the working directory `cwd` (Skarn's own when `None`), for the `spawn`
+/// action's `cwd` (02 §9.3). A directory that does not exist is an `Err`, as a missing program is.
+pub fn spawn_command_in<'a>(
+    command: &Command,
+    env: impl IntoIterator<Item = (&'a str, &'a str)>,
+    cwd: Option<&Path>,
+) -> io::Result<Child> {
     use std::os::unix::process::CommandExt;
 
     let mut process = match command {
@@ -924,6 +934,9 @@ pub fn spawn_command<'a>(
         .env_remove("DESKTOP_STARTUP_ID")
         .envs(env)
         .process_group(0);
+    if let Some(cwd) = cwd {
+        process.current_dir(cwd);
+    }
     process.spawn()
 }
 
@@ -1292,15 +1305,23 @@ impl Skarn {
     /// environment, reaping exited children first. Failures (a missing program, a typo in a
     /// bind) are logged; the compositor keeps running.
     pub fn spawn(&mut self, command: &Command) {
-        self.reap_children();
-        let env = self.spawn_env();
-        match spawn_command(command, env.iter().map(|(key, value)| (*key, value.as_str()))) {
-            Ok(child) => {
-                info!(pid = child.id(), command = %command, "spawned");
-                self.children.push(child);
-            }
-            Err(err) => error!(command = %command, "failed to spawn: {err}"),
+        if let Err(err) = self.spawn_in(command, None, &[]) {
+            error!(command = %command, "failed to spawn: {err}");
         }
+    }
+
+    /// [`Skarn::spawn`] in the working directory `cwd`, with `env` over the child environment
+    /// (the `spawn` action's `cwd` and `env`, 02 §9.3). Answers the child's pid, or why it could
+    /// not be started, which the caller reports.
+    pub fn spawn_in(&mut self, command: &Command, cwd: Option<&Path>, env: &[(&str, &str)]) -> io::Result<u32> {
+        self.reap_children();
+        let base = self.spawn_env();
+        let base = base.iter().map(|(key, value)| (*key, value.as_str()));
+        let child = spawn_command_in(command, base.chain(env.iter().copied()), cwd)?;
+        let pid = child.id();
+        info!(pid, command = %command, "spawned");
+        self.children.push(child);
+        Ok(pid)
     }
 
     /// The environment given to spawned clients and the portal ([`child_env`]): the desktop
@@ -1418,6 +1439,12 @@ impl Skarn {
     /// Reloads the config file and applies it (used by the file watcher and the
     /// `reload-config` action). A parse error is logged and the old config stays in effect.
     pub fn reload_config(&mut self) {
+        let _ = self.try_reload_config();
+    }
+
+    /// [`Skarn::reload_config`], answering whether the file loaded: the `reload-config` action
+    /// replies with it (`config-error` with the parse error when it did not).
+    pub fn try_reload_config(&mut self) -> Result<(), String> {
         let path = config_path();
         let result = match load(&path) {
             Ok(config) => {
@@ -1437,6 +1464,7 @@ impl Skarn {
             }
         };
         self.on_config_reloaded(&result);
+        result
     }
 }
 
@@ -2662,6 +2690,22 @@ button_hover = "#ffffff40"
         let err = spawn_command(&command, [("XCURSOR_THEME", "Adwaita")]).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         assert!(spawn_command(&Command::Argv(Vec::new()), []).is_err());
+    }
+
+    #[test]
+    fn a_spawn_runs_in_its_working_directory_with_its_env() {
+        let dir = std::env::temp_dir().join(format!("skarn-spawn-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let command = Command::Shell("printf '%s %s' \"$(pwd -P)\" \"$SKARN_TEST_VALUE\" > out".into());
+        let mut child = spawn_command_in(&command, [("SKARN_TEST_VALUE", "set")], Some(&dir)).unwrap();
+        assert!(child.wait().unwrap().success());
+        let out = std::fs::read_to_string(dir.join("out")).unwrap();
+        assert_eq!(out, format!("{} set", dir.canonicalize().unwrap().display()));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // A working directory that does not exist fails the spawn instead of running elsewhere.
+        let missing = Path::new("/nonexistent/skarn-no-such-directory");
+        assert!(spawn_command_in(&Command::Argv(vec!["/bin/true".into()]), [], Some(missing)).is_err());
     }
 
     #[test]

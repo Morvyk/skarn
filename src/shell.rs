@@ -967,10 +967,23 @@ impl Skarn {
         window: &Window,
         wl_output: Option<wl_output::WlOutput>,
     ) {
+        let output = wl_output.as_ref().and_then(Output::from_resource);
+        self.fullscreen_window_on(window, output, wl_output);
+    }
+
+    /// Makes `window` fullscreen on `output` (or the output it is on): the IPC names an output
+    /// the client may not have bound, which `fullscreen_window_request` cannot take. `wl_output`
+    /// is the client's own choice, told back to it when it has not bound `output`.
+    pub fn fullscreen_window_on(
+        &mut self,
+        window: &Window,
+        output: Option<Output>,
+        wl_output: Option<wl_output::WlOutput>,
+    ) {
         if win::is_override_redirect(window) {
             return;
         }
-        let Some((output, geometry)) = self.output_geometry_for_window(window, wl_output.as_ref()) else {
+        let Some((output, geometry)) = self.output_geometry_of(window, output) else {
             return;
         };
         // Fullscreen is per workspace (01 W11): another fullscreen window of the same workspace
@@ -1374,8 +1387,12 @@ impl Skarn {
     }
 
     fn output_geometry_for_window(&self, window: &Window, wl_output: Option<&wl_output::WlOutput>) -> Option<(Output, Rectangle<i32, Logical>)> {
-        let output = wl_output
-            .and_then(Output::from_resource)
+        self.output_geometry_of(window, wl_output.and_then(Output::from_resource))
+    }
+
+    /// `output` (else the output `window` is on, else where it is placed) and its area.
+    fn output_geometry_of(&self, window: &Window, output: Option<Output>) -> Option<(Output, Rectangle<i32, Logical>)> {
+        let output = output
             .or_else(|| self.space.outputs_for_element(window).first().cloned())
             .or_else(|| self.window_placement_output(window))?;
         let geometry = self.space.output_geometry(&output)?;
@@ -1393,6 +1410,160 @@ impl Skarn {
         }
     }
 
+}
+
+/// Placing and stacking a window on request: the IPC's window actions (02 §9.3), which name a
+/// window wherever it is (on screen, on a hidden workspace, minimized).
+impl Skarn {
+    /// Where `window`'s client area is (its geometry's top-left corner, global) or, parked on a
+    /// hidden workspace or minimized, where it returns to: its workspace output's origin plus its
+    /// parked offset, else the place it was minimized at. What the IPC reports as its geometry.
+    pub(crate) fn window_location(&self, window: &Window) -> Option<Point<i32, Logical>> {
+        if let Some(location) = self.space.element_location(window) {
+            return Some(location);
+        }
+        if let Some(offset) = self.workspaces.set.member(window).and_then(|member| member.parked) {
+            return Some(self.window_workspace_origin(window).unwrap_or_default() + offset);
+        }
+        self.minimized
+            .iter()
+            .find(|minimized| minimized.window == *window)
+            .map(|minimized| minimized.location)
+    }
+
+    /// The work area of the output `window` is placed on (its workspace's): what `resize-window`'s
+    /// percentages and `centre-window` measure against.
+    pub(crate) fn window_work_area(&self, window: &Window) -> Option<Rectangle<i32, Logical>> {
+        self.window_placement_output(window).and_then(|output| self.work_area(&output))
+    }
+
+    /// Centres `window`'s frame in the work area of its output (`centre-window`) at the size it
+    /// has or, maximized, the size it returns to ([`Skarn::place_window`], which unmaximizes it).
+    pub fn centre_window_on_request(&mut self, window: &Window) {
+        let saved = win::is_maximized(window)
+            .then(|| with_window_state(window, |state| state.saved_geometry.map(|saved| saved.size)))
+            .flatten();
+        let size = saved.unwrap_or_else(|| window.geometry().size);
+        let location = self.centred_location(window, size);
+        self.place_window(window, location, None);
+    }
+
+    /// Where `window`'s client area goes for its frame to be centred in the work area of its
+    /// output once its client area is `size` (the placement of [`Skarn::centre_window`], for a
+    /// size the client has not drawn yet).
+    fn centred_location(&self, window: &Window, size: Size<i32, Logical>) -> Option<Point<i32, Logical>> {
+        let area = self.window_work_area(window)?;
+        let (frame, offset) = self.frame_size_and_offset(window);
+        let current = window.geometry().size;
+        let (width, height) = (frame.w - current.w + size.w, frame.h - current.h + size.h);
+        let corner = Point::from((
+            area.loc.x + (area.size.w - width).max(0) / 2,
+            area.loc.y + (area.size.h - height).max(0) / 2,
+        ));
+        Some(corner + offset)
+    }
+
+    /// Puts `window`'s client area at `location` and asks for client size `size` (each kept when
+    /// `None`) in one configure: `move-window`, `resize-window`, `set-window-geometry` and
+    /// `centre-window`. A maximized window leaves that state where it is, with the size it had
+    /// before unless `size` says otherwise. A parked window (a hidden workspace, minimized) gets
+    /// the place it returns to ([`Skarn::map_window`]) and stays hidden. Like every placement,
+    /// moving a window on screen puts it on top of the stack (`Space::map_element`). The caller
+    /// refuses fullscreen windows and clamps `size` to the client's limits.
+    pub fn place_window(
+        &mut self,
+        window: &Window,
+        location: Option<Point<i32, Logical>>,
+        size: Option<Size<i32, Logical>>,
+    ) {
+        let Some(current) = self.window_location(window) else {
+            return;
+        };
+        let maximized = win::is_maximized(window);
+        let mut size = size;
+        if maximized {
+            let saved = self.take_saved_geometry(window);
+            size = size.or(saved.map(|saved| saved.size));
+            win::set_maximized(window, false, None);
+        }
+        let location = location.unwrap_or(current);
+        if let Some(size) = size {
+            win::set_size(window, Some(size), Some(Rectangle::new(location, size)));
+        }
+        if self.is_minimized(window) && !self.is_parked(window) {
+            // No workspace keeps its place (there was no output): the place it returns to is its
+            // own, and mapping it would show it.
+            if let Some(minimized) = self.minimized.iter_mut().find(|minimized| minimized.window == *window) {
+                minimized.location = location;
+            }
+        } else {
+            self.map_window(window, location, false);
+            self.configure_x11_from_space(window);
+        }
+        if !self.space.elements().any(|shown| shown == window) {
+            // `map_window` reports only what it mapped; where a hidden window returns to changed.
+            self.on_window_changed(window, WindowChange::GEOMETRY);
+        }
+        win::send_configure(window, false);
+        if maximized {
+            self.on_window_changed(window, WindowChange::STATE);
+        }
+        self.schedule_repaint_all();
+    }
+
+    /// Puts `window` on top of the stack with its transient family, as focusing it would, but
+    /// leaves the keyboard focus and the active window alone (`raise-window`); a special
+    /// workspace shown over its output stays on top. `false` when it is not on screen.
+    pub fn raise_window(&mut self, window: &Window) -> bool {
+        if !self.space.elements().any(|shown| shown == window) {
+            return false;
+        }
+        let stack: Vec<Window> = self.space.elements().cloned().collect();
+        let family = win::family_raise_order(&stack, window, win::transient_parent_window);
+        for member in &family {
+            self.space.raise_element(member, false);
+        }
+        self.raise_special_over(window);
+        for member in &family {
+            self.raise_x11_window(member);
+        }
+        self.schedule_repaint_all();
+        true
+    }
+
+    /// Puts `window` and its transient family at the bottom of the stack of the outputs it is on
+    /// (`lower-window`). Smithay's space cannot lower, so every other window on those outputs is
+    /// raised in its current order instead, which keeps their order (special workspaces above
+    /// regular ones, dialogs above their parents). `false` when it is not on screen.
+    pub fn lower_window(&mut self, window: &Window) -> bool {
+        if !self.space.elements().any(|shown| shown == window) {
+            return false;
+        }
+        let family = self.window_family(window);
+        let outputs = self.space.outputs_for_element(window);
+        let others: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|other| !family.contains(other) && *other != window)
+            .filter(|other| {
+                outputs.is_empty()
+                    || self
+                        .space
+                        .outputs_for_element(other)
+                        .iter()
+                        .any(|output| outputs.contains(output))
+            })
+            .cloned()
+            .collect();
+        for other in &others {
+            self.space.raise_element(other, false);
+        }
+        for other in &others {
+            self.raise_x11_window(other);
+        }
+        self.schedule_repaint_all();
+        true
+    }
 }
 
 impl XdgShellHandler for Skarn {
