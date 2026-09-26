@@ -153,6 +153,12 @@ impl Skarn {
     pub fn on_capture_sessions_changed(&mut self) {
         self.ui_sharing_changed();
     }
+
+    /// IPC connection `conn` closed (the peer went away, a limit closed it, the IPC was switched
+    /// off or Skarn exits), after its pending replies were dropped. Whatever the connection held
+    /// goes with it: its idle inhibitor (WM.15), its screenshots (SHOT.4), its held synthetic keys
+    /// and buttons (IPC.9). Called by the IPC server ([`crate::ipc::server`]) once per connection.
+    pub fn on_ipc_connection_closed(&mut self, _conn: crate::ipc::ConnId) {}
 }
 
 #[cfg(test)]

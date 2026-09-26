@@ -14,10 +14,10 @@
 use std::fmt;
 
 use serde_json::json;
-use skarn_ipc::{Action, ActionReply, ClassSet, ErrorBody, ErrorCode, OutputRef};
+use skarn_ipc::{model::Peer, Action, ActionReply, ClassSet, ErrorBody, ErrorCode, OutputRef};
 use tracing::{error, info, trace};
 
-use super::JobId;
+use super::{ConnId, JobId};
 use crate::state::{KeyboardFocusTarget, Skarn};
 
 /// An error an action answers: its code, a message for people and, for some codes,
@@ -43,19 +43,29 @@ impl ActionContext {
     }
 }
 
-/// Where an action comes from. The IPC's origins (a request, a bind an IPC key triggered) come
-/// with the server (S1.IPC.3).
+/// Where an action comes from.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ActionOrigin {
     /// A `[binds]` entry, pressed on a keyboard.
     Bind,
+    /// The IPC's `action` or `batch` method on connection `conn`, whose admitted peer is `peer`.
+    Ipc { conn: ConnId, peer: Peer },
 }
 
 impl fmt::Display for ActionOrigin {
-    /// For log lines: "exit requested by key binding".
+    /// For log lines: "exit requested by key binding", "… by IPC connection 3 (pid 4711, qs)".
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ActionOrigin::Bind => f.write_str("key binding"),
+            ActionOrigin::Ipc { conn, peer } => {
+                write!(f, "IPC connection {conn}")?;
+                match (peer.pid, peer.program.as_deref()) {
+                    (Some(pid), Some(program)) => write!(f, " (pid {pid}, {program})"),
+                    (Some(pid), None) => write!(f, " (pid {pid})"),
+                    (None, Some(program)) => write!(f, " ({program})"),
+                    (None, None) => Ok(()),
+                }
+            }
         }
     }
 }
@@ -71,7 +81,7 @@ pub enum ActionStart {
     Done(Result<ActionReply, IpcError>),
     /// It completes later through the server's state (`IpcState::complete(job, result)`); binds
     /// ignore it.
-    #[allow(dead_code)] // Constructed by the asynchronous arms (S1.IPC.3 on).
+    #[allow(dead_code)] // Constructed by the asynchronous arms (S1.IPC.6, S1.IPC.11, S1.SHOT.4).
     Pending(JobId),
 }
 

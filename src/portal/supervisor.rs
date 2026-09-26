@@ -948,6 +948,8 @@ pub fn apply_env_config(
     inherited_chromium_flags: Option<&str>,
     inherited_cursor: &[(&'static str, String)],
 ) {
+    // `[general] env` first: a CHROME_EXTRA_FLAGS it no longer sets is then Chromium's again.
+    config::export_env(supervisor, general, &config::inherited_var);
     config::export_chromium_flags(supervisor, inherited_chromium_flags, general.chromium_prefer_qt6);
     config::export_cursor(supervisor, general, inherited_cursor);
     if general.export_environment {

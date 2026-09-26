@@ -376,6 +376,8 @@ pub struct Skarn {
     pub workspaces: crate::workspace::WorkspaceState,
     /// The primary selection, data-control and Skarn's own selections (see [`crate::selection`]).
     pub selection: crate::selection::SelectionState,
+    /// The IPC socket and its connections (see [`crate::ipc`]).
+    pub ipc: crate::ipc::IpcState,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -498,6 +500,7 @@ impl Skarn {
         let foreign = ForeignState::new(&dh);
         let workspaces = crate::workspace::WorkspaceState::new(&dh, &config.workspaces);
         let selection = crate::selection::SelectionState::new::<Skarn>(&dh);
+        let ipc = crate::ipc::IpcState::new(config.ipc.clone());
 
         Ok(Skarn {
             display_handle: dh,
@@ -560,6 +563,7 @@ impl Skarn {
             focus_before_layer: None,
             workspaces,
             selection,
+            ipc,
         })
     }
 
