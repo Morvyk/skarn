@@ -342,6 +342,9 @@ pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Ska
         // After the space dropped dead windows: workspaces left empty go (nothing when no window
         // joined or left one).
         state.workspace_refresh();
+        // Before the focus is looked at: an unlock asked for, a locker that died, the keyboard
+        // back on a lock surface.
+        state.lock_refresh();
         state.refresh_focus();
         // After the space dropped dead windows: brings the toplevel list up to date (and runs
         // whatever capture work is due); nothing when nothing changed.

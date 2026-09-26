@@ -334,6 +334,7 @@ fn main() -> ExitCode {
                     eprintln!("  ipc: {}", cfg.ipc.describe());
                     eprintln!("  screenshot: {}", cfg.screenshot.describe());
                     eprintln!("  idle: {}", cfg.idle.describe());
+                    eprintln!("  lock: {}", cfg.lock.describe());
                     let deco = &cfg.decorations;
                     eprintln!(
                         "  decorations: titlebar_height={} border_width={} resize_handle_width={} corner_radius={} font={:?} font_size={} bold={} icon_theme={:?}",

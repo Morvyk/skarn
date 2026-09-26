@@ -316,7 +316,7 @@ impl Skarn {
             Some(KeyboardFocusTarget::Layer(layer)) => self
                 .layer_for_surface(layer.wl_surface())
                 .map(|(output, _)| output.name()),
-            None => None,
+            Some(KeyboardFocusTarget::Lock(_)) | None => None,
         };
         if let Some(output) = output {
             let changes = self.workspaces.set.keyboard_on(&output);
@@ -810,7 +810,8 @@ impl Skarn {
             return;
         }
         debug!(?source, raise, title = win::title(window), "window activated");
-        if !self.is_locked() {
+        // While the session is locked it is where the keyboard goes at unlock (S1.WM.13).
+        if !self.lock_keeps_keyboard(Some(KeyboardFocusTarget::Window(window.clone()))) {
             if self.is_minimized(window) {
                 // Restoring shows its workspace and focuses it.
                 self.restore_window(window);

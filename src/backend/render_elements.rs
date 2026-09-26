@@ -10,7 +10,8 @@
 //! the primary plane (direct scanout) because nothing else has to be composited. Only the
 //! fullscreen window's transient children (its dialogs, see [`crate::window`]) are drawn over
 //! it, with their decorations: a file chooser opened from a fullscreen video player has to be
-//! seen. While one is up, the window is composited like any other.
+//! seen. While one is up, the window is composited like any other. While the session is locked
+//! an output shows only its lock surface, over the lock's colour ([`crate::lock`]).
 //!
 //! Colour management: every element is wrapped in a [`ColorManaged`] that carries the
 //! [`ImageDescription`] of its pixels (the surface's `wp_color_management_v1` description, sRGB
@@ -52,7 +53,7 @@ use smithay::{
     input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
     output::Output,
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{Buffer as BufferCoords, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
+    utils::{Buffer as BufferCoords, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
     wayland::{compositor::with_states, seat::WaylandFocus},
 };
 use tracing::warn;
@@ -556,6 +557,9 @@ pub struct OutputContent {
     /// The image description of the fullscreen window's toplevel surface, if a window is
     /// fullscreen and its client set one.
     pub fullscreen: Option<ImageDescription>,
+    /// The session is locked: the generation of the lock the list shows, and whether the
+    /// output's lock surface is in it ([`crate::lock`]; the backend reports it for `locked`).
+    pub lock: Option<(u64, bool)>,
 }
 
 /// The elements of the layer surfaces of `map` that are on one of `layers`, front to back.
@@ -597,6 +601,34 @@ fn layer_elements(
         }));
     }
     elements
+}
+
+/// The elements of a lock surface's tree at the output's origin, front to back, tagged with
+/// their image descriptions like a layer surface's. `content` learns whether any is HDR.
+fn lock_surface_elements(
+    surface: &WlSurface,
+    renderer: &mut VulkanRenderer,
+    scale: Scale<f64>,
+    output_color: &OutputColorState,
+    content: &mut OutputContent,
+) -> Vec<SkarnRenderElement> {
+    let mut descriptions = SurfaceDescriptions::default();
+    descriptions.add_surface_tree(surface);
+    render_elements_from_surface_tree::<VulkanRenderer, WaylandSurfaceRenderElement<VulkanRenderer>>(
+        renderer,
+        surface,
+        Point::<i32, Physical>::default(),
+        scale,
+        1.0,
+        Kind::Unspecified,
+    )
+    .into_iter()
+    .map(|element| {
+        let source = descriptions.get(element.id());
+        content.hdr_content |= source.is_hdr();
+        SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color))
+    })
+    .collect()
 }
 
 /// Assembles the element list the display shows on `output`: [`output_elements_at`] at the
@@ -664,6 +696,24 @@ pub fn output_elements_except(
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
     let mut content = OutputContent::default();
     let mut elements = custom;
+
+    // While the session is locked the output shows its lock surface over the lock's colour, and
+    // nothing of the session: no window, no layer surface (01 W35). Captures of the output come
+    // through here too, so they show the lock screen.
+    if let Some(view) = crate::lock::lock_view(output) {
+        let surface = view.surface.as_ref().filter(|surface| surface.alive());
+        if let Some(surface) = surface {
+            elements.extend(lock_surface_elements(
+                surface,
+                renderer,
+                scale,
+                output_color,
+                &mut content,
+            ));
+        }
+        content.lock = Some((view.generation, surface.is_some()));
+        return (elements, view.color, content);
+    }
 
     if let Some(window) = crate::shell::fullscreen_window(output) {
         content.fullscreen_window = true;

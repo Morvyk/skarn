@@ -208,7 +208,7 @@ impl TestState {
             Some(KeyAction::ShortcutUp(keycode)) => {
                 self.portal.grabs.release(keycode, self.now);
             }
-            Some(KeyAction::Bind(_) | KeyAction::VtSwitch(_)) | None => {}
+            Some(KeyAction::Bind(_) | KeyAction::VtSwitch(_) | KeyAction::Swallowed) | None => {}
         }
     }
 }
@@ -553,6 +553,8 @@ impl Harness {
             binds: &self.state.binds,
             modal: self.state.ui.is_modal(),
             grabs: &self.state.portal.grabs,
+            locked: false,
+            lock_focused: false,
         };
         let action = filter.press(key, &mut self.state.suppressed);
         match &action {
@@ -570,6 +572,8 @@ impl Harness {
             binds: &self.state.binds,
             modal: self.state.ui.is_modal(),
             grabs: &self.state.portal.grabs,
+            locked: false,
+            lock_focused: false,
         };
         let keycode = Keycode::new(keycode);
         let action = filter.release(keycode, &mut self.state.suppressed);

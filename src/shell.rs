@@ -1237,8 +1237,9 @@ impl Skarn {
         if win::is_override_redirect(window) {
             return;
         }
-        // The pointer belongs to Skarn's dialogs while one is up.
-        if self.ui.is_modal() {
+        // The pointer belongs to Skarn's dialogs while one is up, and to the lock screen while
+        // the session is locked.
+        if self.ui.is_modal() || self.is_locked() {
             return;
         }
         let pointer = self.pointer.clone();
@@ -1284,8 +1285,9 @@ impl Skarn {
         if win::is_maximized(window) || win::is_fullscreen(window) || win::is_override_redirect(window) {
             return;
         }
-        // The pointer belongs to Skarn's dialogs while one is up.
-        if self.ui.is_modal() {
+        // The pointer belongs to Skarn's dialogs while one is up, and to the lock screen while
+        // the session is locked.
+        if self.ui.is_modal() || self.is_locked() {
             return;
         }
         let initial_rect = Rectangle::new(location, window.geometry().size);
@@ -1936,6 +1938,9 @@ delegate_xdg_decoration!(Skarn);
 /// Shell work to do on every `wl_surface.commit`: initial configures, first placement and
 /// focus of new windows, and finishing interactive resizes.
 pub fn handle_commit(state: &mut Skarn, surface: &WlSurface) {
+    if crate::lock::handle_commit(state, surface) {
+        return;
+    }
     if crate::layer::handle_commit(state, surface) {
         return;
     }

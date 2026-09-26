@@ -2,18 +2,23 @@
 //! shortcuts), pointer motion, buttons and scrolling.
 //!
 //! Every key event passes the keyboard filter ([`KeyFilter`]) before a client can get it. A key
-//! press goes to the first of these that wants it:
+//! press goes to the first of these that wants it (contract A28):
 //!
 //! 1. virtual terminal switching: the keysyms `XF86Switch_VT_1..12`, which xkb produces for
 //!    `Ctrl+Alt+F1..F12`, always switch;
-//! 2. Skarn's dialogs ([`crate::ui`]), while one is up: every key but the `exit` and `vt`
-//!    bindings goes to the dialog and never to a client, so a dialog can never trap the user
-//!    (modifiers reach it through its keyboard grab, see [`KeyFilter::press`]);
-//! 3. the compiled bindings ([`Skarn::binds`], from the config or the built-in `Super+Shift+E`
+//! 2. the session lock ([`crate::lock`]), while the session is locked: binds with
+//!    `when-locked = true` fire, and every other key goes to the lock surface that has the
+//!    keyboard, or nowhere when none has; nothing below is asked (a dialog is suspended while
+//!    the session is locked, global shortcuts get nothing);
+//! 3. Skarn's dialogs ([`crate::ui`]), while one is up: every key but the `exit`, `vt`,
+//!    `stop-sharing` and `screenshot` bindings goes to the dialog and never to a client, so a
+//!    dialog can never trap the user (modifiers reach it through its keyboard grab, see
+//!    [`KeyFilter::press`]);
+//! 4. the compiled bindings ([`Skarn::binds`], from the config or the built-in `Super+Shift+E`
 //!    = exit), in the order `[binds]` keys sort; the first match wins;
-//! 4. applications' global shortcuts ([`crate::portal::shortcuts`]): the grab whose chord the
+//! 5. applications' global shortcuts ([`crate::portal::shortcuts`]): the grab whose chord the
 //!    press is gets `activated`, and `deactivated` when the key comes up;
-//! 5. the focused client.
+//! 6. the focused client.
 //!
 //! Bindings and global shortcuts are matched on both the layout-independent latin keysym (`e`)
 //! and the lowered modified keysym (`E` with Shift) so that neither the keyboard layout nor
@@ -159,6 +164,9 @@ pub enum KeyAction {
     /// A key whose press went to a global shortcut came up: the grab gets `deactivated` unless
     /// Skarn let go of it already ([`ShortcutGrabs::release`]).
     ShortcutUp(Keycode),
+    /// A key pressed while the session is locked and no lock surface has the keyboard: it goes
+    /// nowhere, and its release neither.
+    Swallowed,
 }
 
 /// Maps a pressed key to an action, if it is bound.
@@ -216,6 +224,11 @@ pub struct KeyFilter<'a, G: GrabObject<Id = ObjectId> = SkarnShortcutV1> {
     pub modal: bool,
     /// Applications' global shortcuts.
     pub grabs: &'a ShortcutGrabs<G>,
+    /// Whether the session is locked ([`crate::lock`]).
+    pub locked: bool,
+    /// While the session is locked, whether a lock surface has the keyboard: a key reaches the
+    /// focused client only then.
+    pub lock_focused: bool,
 }
 
 impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
@@ -231,6 +244,9 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
     /// that got the focus back, with the modifiers that go with it; swallowed, it would leave
     /// that client thinking the modifier is still held.
     pub fn press(&self, key: UiKey, suppressed: &mut Vec<Keycode>) -> Option<KeyAction> {
+        if self.locked {
+            return self.press_locked(key, true, true, suppressed);
+        }
         let action = key_action(self.binds, &key.mods, key.raw_latin, key.modified);
         if self.modal && !action.as_ref().is_some_and(passes_modal) {
             if is_modifier(&key) {
@@ -253,6 +269,9 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
     /// acted on, not even when a binding names the keysym (02 §13.2 rule 5), and the dialogs never
     /// get a synthetic press: the seat functions drop them while one is up.
     pub fn press_synthetic(&self, key: UiKey, binds: bool, suppressed: &mut Vec<Keycode>) -> Option<KeyAction> {
+        if self.locked {
+            return self.press_locked(key, false, binds, suppressed);
+        }
         let raw = key.modified.raw();
         if !binds || (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw) {
             return None;
@@ -267,6 +286,33 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
         }
         let grab = self.grabs.match_press(&key.mods, key.raw_latin, key.modified)?;
         Some(KeyAction::ShortcutDown(key.keycode, grab))
+    }
+
+    /// A key went down while the session is locked: a VT switch key switches (`vt`: physical
+    /// input only), a bind with `when-locked = true` fires (`binds`: for a synthetic key, when its
+    /// caller asked for binds), and every other key goes to the lock surface that has the
+    /// keyboard ([`KeyFilter::lock_focused`]), or nowhere. Dialogs and global shortcuts get
+    /// nothing.
+    fn press_locked(&self, key: UiKey, vt: bool, binds: bool, suppressed: &mut Vec<Keycode>) -> Option<KeyAction> {
+        let raw = key.modified.raw();
+        if vt && (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw) {
+            suppressed.push(key.keycode);
+            return Some(KeyAction::VtSwitch((raw - keysyms::KEY_XF86Switch_VT_1 + 1) as i32));
+        }
+        let bind = self
+            .binds
+            .iter()
+            .filter(|bind| binds && bind.locked)
+            .find(|bind| bind.matches(&key.mods, key.raw_latin, key.modified));
+        if let Some(bind) = bind {
+            suppressed.push(key.keycode);
+            return Some(KeyAction::Bind(bind.action.clone()));
+        }
+        if self.lock_focused {
+            return None;
+        }
+        suppressed.push(key.keycode);
+        Some(KeyAction::Swallowed)
     }
 
     /// The key `keycode` came up: its release goes where its press went. `None` forwards it to
@@ -367,11 +413,15 @@ impl Skarn {
         }
 
         let mut suppressed = std::mem::take(&mut self.suppressed_keys);
+        // Read before the keyboard's lock is taken for the filter.
+        let lock_focused = matches!(keyboard.current_focus(), Some(KeyboardFocusTarget::Lock(_)));
         let action = keyboard.input::<KeyAction, _>(self, keycode, key_state, serial, time, |state, mods, handle| {
             let filter = KeyFilter {
                 binds: &state.binds,
                 modal: state.ui.is_modal(),
                 grabs: &state.portal.grabs,
+                locked: state.is_locked(),
+                lock_focused,
             };
             let action = match (key_state, source) {
                 (KeyState::Pressed, InputSource::Physical) => {
@@ -406,7 +456,7 @@ impl Skarn {
             Some(KeyAction::ShortcutUp(keycode)) => {
                 self.portal.grabs.release(keycode, now);
             }
-            None => {}
+            Some(KeyAction::Swallowed) | None => {}
         }
     }
 
@@ -415,7 +465,7 @@ impl Skarn {
         match self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus())? {
             KeyboardFocusTarget::Window(window) => Some(window),
             KeyboardFocusTarget::Popup(popup) => self.window_for_surface_tree(popup.wl_surface()),
-            KeyboardFocusTarget::Layer(_) => None,
+            KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_) => None,
         }
     }
 
@@ -785,6 +835,11 @@ impl Skarn {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
+        // While the session is locked a click only moves the keyboard between lock surfaces.
+        if self.is_locked() {
+            self.lock_click(location);
+            return;
+        }
         if self.pointer.is_grabbed() || keyboard.is_grabbed() {
             return;
         }
@@ -1026,7 +1081,13 @@ mod tests {
     }
 
     fn filter<'a>(binds: &'a [Keybind], grabs: &'a ShortcutGrabs<Grab>, modal: bool) -> KeyFilter<'a, Grab> {
-        KeyFilter { binds, modal, grabs }
+        KeyFilter {
+            binds,
+            modal,
+            grabs,
+            locked: false,
+            lock_focused: false,
+        }
     }
 
     /// The key `keycode`, read as `raw` without modifiers and as `modified` with `mods` held.
@@ -1096,6 +1157,83 @@ mod tests {
         }
         let codes = [KEY_F2, KEY_E, KEY_RETURN, KEY_R, KEY_A].map(Keycode::new);
         assert_eq!(suppressed, codes);
+    }
+
+    #[test]
+    fn while_locked_only_vt_switches_and_when_locked_binds_are_intercepted() {
+        let spawn = Action::spawn(Command::Shell("kitty".into()));
+        let mute = Action::spawn(Command::Shell("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle".into()));
+        let mut locked_mute = parse_keybind("Super+M", mute.clone()).unwrap();
+        locked_mute.locked = true;
+        let binds = vec![
+            parse_keybind("Super+Return", spawn).unwrap(),
+            parse_keybind("Super+Shift+E", Action::EXIT).unwrap(),
+            locked_mute,
+        ];
+        let grabs = grabs(&["Ctrl+Alt+r"]);
+        let vt = key(KEY_F2, ctrl_alt(), Keysym::F2, Keysym::XF86_Switch_VT_2);
+        let terminal = key(KEY_RETURN, mods(true, false), Keysym::Return, Keysym::Return);
+        let exit = key(KEY_E, mods(true, true), Keysym::e, Keysym::E);
+        let record = key(KEY_R, ctrl_alt(), Keysym::r, Keysym::r);
+        let typed = key(KEY_A, ModifiersState::default(), Keysym::a, Keysym::a);
+        const KEY_M: u32 = 58;
+        let muted = key(KEY_M, mods(true, false), Keysym::m, Keysym::m);
+
+        // A lock surface has the keyboard: it gets every key but VT switches and when-locked
+        // binds, a dialog's (`modal`) and global shortcuts' keys included.
+        for modal in [false, true] {
+            let locked = KeyFilter {
+                binds: &binds,
+                modal,
+                grabs: &grabs,
+                locked: true,
+                lock_focused: true,
+            };
+            let mut suppressed = Vec::new();
+            assert_eq!(locked.press(vt, &mut suppressed), Some(KeyAction::VtSwitch(2)));
+            assert_eq!(
+                locked.press(muted, &mut suppressed),
+                Some(KeyAction::Bind(mute.clone()))
+            );
+            for key in [terminal, exit, record, typed] {
+                assert_eq!(locked.press(key, &mut suppressed), None, "{:?}", key.modified);
+            }
+            assert_eq!(suppressed, [KEY_F2, KEY_M].map(Keycode::new));
+            // Releases go where their presses went.
+            assert_eq!(
+                locked.release(Keycode::new(KEY_M), &mut suppressed),
+                Some(KeyAction::Release(Keycode::new(KEY_M)))
+            );
+            assert_eq!(locked.release(Keycode::new(KEY_A), &mut suppressed), None);
+
+            // A synthetic key never switches VTs, and reaches when-locked binds only with binds.
+            let mut suppressed = Vec::new();
+            assert_eq!(locked.press_synthetic(vt, true, &mut suppressed), None);
+            assert_eq!(locked.press_synthetic(muted, false, &mut suppressed), None);
+            assert_eq!(
+                locked.press_synthetic(muted, true, &mut suppressed),
+                Some(KeyAction::Bind(mute.clone()))
+            );
+            assert_eq!(locked.press_synthetic(exit, true, &mut suppressed), None);
+        }
+
+        // No lock surface has the keyboard (none mapped yet, or the locker died): keys go
+        // nowhere, and their releases neither.
+        let nowhere = KeyFilter {
+            binds: &binds,
+            modal: false,
+            grabs: &grabs,
+            locked: true,
+            lock_focused: false,
+        };
+        let mut suppressed = Vec::new();
+        assert_eq!(nowhere.press(vt, &mut suppressed), Some(KeyAction::VtSwitch(2)));
+        assert_eq!(nowhere.press(typed, &mut suppressed), Some(KeyAction::Swallowed));
+        assert_eq!(nowhere.press(exit, &mut suppressed), Some(KeyAction::Swallowed));
+        assert_eq!(
+            nowhere.release(Keycode::new(KEY_A), &mut suppressed),
+            Some(KeyAction::Release(Keycode::new(KEY_A)))
+        );
     }
 
     #[test]

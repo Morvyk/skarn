@@ -117,6 +117,9 @@ pub enum KeyboardFocusTarget {
     Popup(PopupKind),
     /// A layer surface that asked for the keyboard (a launcher, a lock screen).
     Layer(smithay::desktop::LayerSurface),
+    /// An ext-session-lock surface: while the session is locked, the only target there is
+    /// ([`crate::lock`]).
+    Lock(WlSurface),
 }
 
 impl KeyboardFocusTarget {
@@ -127,6 +130,7 @@ impl KeyboardFocusTarget {
             KeyboardFocusTarget::Window(window) => window.wl_surface().map(|surface| surface.into_owned()),
             KeyboardFocusTarget::Popup(popup) => Some(popup.wl_surface().clone()),
             KeyboardFocusTarget::Layer(layer) => Some(layer.wl_surface().clone()),
+            KeyboardFocusTarget::Lock(surface) => Some(surface.clone()),
         }
     }
 
@@ -144,7 +148,7 @@ impl KeyboardFocusTarget {
     fn x11_surface(&self) -> Option<&X11Surface> {
         match self {
             KeyboardFocusTarget::Window(window) => window.x11_surface(),
-            KeyboardFocusTarget::Popup(_) | KeyboardFocusTarget::Layer(_) => None,
+            KeyboardFocusTarget::Popup(_) | KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_) => None,
         }
     }
 }
@@ -155,6 +159,7 @@ impl IsAlive for KeyboardFocusTarget {
             KeyboardFocusTarget::Window(window) => window.alive(),
             KeyboardFocusTarget::Popup(popup) => popup.alive(),
             KeyboardFocusTarget::Layer(layer) => layer.alive(),
+            KeyboardFocusTarget::Lock(surface) => surface.alive(),
         }
     }
 }
@@ -165,6 +170,7 @@ impl WaylandFocus for KeyboardFocusTarget {
             KeyboardFocusTarget::Window(window) => window.wl_surface(),
             KeyboardFocusTarget::Popup(popup) => Some(Cow::Borrowed(popup.wl_surface())),
             KeyboardFocusTarget::Layer(layer) => Some(Cow::Borrowed(layer.wl_surface())),
+            KeyboardFocusTarget::Lock(surface) => Some(Cow::Borrowed(surface)),
         }
     }
 }
@@ -391,6 +397,8 @@ pub struct Skarn {
     pub ftm: crate::toplevel_management::ForeignToplevelManagementState,
     /// wlr-output-power-management (see [`crate::power`]).
     pub output_power: crate::power::OutputPowerState,
+    /// ext-session-lock: the session lock (see [`crate::lock`]).
+    pub lock: crate::lock::LockState,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -536,6 +544,7 @@ impl Skarn {
         let activation = crate::activation::ActivationState::new(&dh);
         let ftm = crate::toplevel_management::new_state(&dh);
         let output_power = crate::power::OutputPowerState::new(&dh);
+        let lock = crate::lock::LockState::new(&dh);
 
         Ok(Skarn {
             display_handle: dh,
@@ -604,6 +613,7 @@ impl Skarn {
             activation,
             ftm,
             output_power,
+            lock,
         })
     }
 
@@ -716,6 +726,11 @@ impl Skarn {
         if crate::window::is_override_redirect(window) {
             return;
         }
+        // While the session is locked the lock surface keeps the keyboard; the window gets it at
+        // unlock.
+        if self.lock_keeps_keyboard(Some(KeyboardFocusTarget::Window(window.clone()))) {
+            return;
+        }
         let target = self.modal_target(window);
         if target != *window {
             debug!(
@@ -757,6 +772,10 @@ impl Skarn {
     /// window would give it ([`Skarn::focus_window`]): a menu's grab that ends hands the focus
     /// straight back to the menu's window, and so does one that was up when the dialog mapped.
     pub fn refresh_focus(&mut self) {
+        // The lock hands the keyboard to its surfaces itself (`lock_refresh`).
+        if self.is_locked() {
+            return;
+        }
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
@@ -780,6 +799,10 @@ impl Skarn {
     }
 
     pub fn refocus_topmost(&mut self, serial: Serial) {
+        // The lock surface keeps the keyboard; the topmost window at unlock gets it then.
+        if self.lock_keeps_keyboard(None) {
+            return;
+        }
         // A launcher or lock screen holding the keyboard keeps it: it is above the windows
         // and asked for exclusive interactivity.
         if let Some(layer) = self.exclusive_layer() {
@@ -849,7 +872,7 @@ impl Skarn {
     /// Releases commit-timing barriers that fall before `frame_target` for every surface shown
     /// on `output`, and returns the earliest deadline that is still pending (so the backend can
     /// schedule a repaint for it even when nothing else changes).
-    pub fn pre_repaint(&mut self, _output: &Output, frame_target: Time<Monotonic>) -> Option<Time<Monotonic>> {
+    pub fn pre_repaint(&mut self, output: &Output, frame_target: Time<Monotonic>) -> Option<Time<Monotonic>> {
         let mut clients: HashMap<ClientId, Client> = HashMap::new();
         let mut next_deadline: Option<Time<Monotonic>> = None;
         let mut visit = |surface: &WlSurface, states: &SurfaceData| {
@@ -877,10 +900,14 @@ impl Skarn {
         for window in self.space.elements() {
             window.with_surfaces(&mut visit);
         }
-        for output in self.space.outputs() {
-            for layer in smithay::desktop::layer_map_for_output(output).layers() {
+        for layered in self.space.outputs() {
+            for layer in smithay::desktop::layer_map_for_output(layered).layers() {
                 layer.with_surfaces(&mut visit);
             }
+        }
+        // The lock surface the output shows while the session is locked.
+        if let Some(surface) = crate::lock::lock_view(output).and_then(|view| view.surface) {
+            with_surfaces_surface_tree(&surface, &mut visit);
         }
         if let CursorImageStatus::Surface(ref surface) = self.cursor_status {
             with_surfaces_surface_tree(surface, &mut visit);
@@ -958,6 +985,28 @@ impl Skarn {
                 });
             }
         }
+        // The output's lock surface, while the session is locked: a lock screen that gets no
+        // frame callbacks stops drawing (its password field, its clock).
+        if let Some(surface) = crate::lock::lock_view(output).and_then(|view| view.surface) {
+            with_surfaces_surface_tree(&surface, &mut visit);
+            smithay::desktop::utils::send_frames_surface_tree(
+                &surface,
+                output,
+                time,
+                throttle,
+                surface_primary_scanout_output,
+            );
+            if let Some(feedback) = dmabuf_feedback.as_ref() {
+                smithay::desktop::utils::send_dmabuf_feedback_surface_tree(
+                    &surface,
+                    output,
+                    surface_primary_scanout_output,
+                    |surface, _| {
+                        select_dmabuf_feedback(surface, states, &feedback.render_feedback, &feedback.scanout_feedback)
+                    },
+                );
+            }
+        }
         if let CursorImageStatus::Surface(ref surface) = self.cursor_status {
             with_surfaces_surface_tree(surface, &mut visit);
             smithay::desktop::utils::send_frames_surface_tree(
@@ -1011,6 +1060,9 @@ pub fn update_primary_scanout_output(
     for layer in smithay::desktop::layer_map_for_output(output).layers() {
         layer.with_surfaces(update);
     }
+    if let Some(surface) = crate::lock::lock_view(output).and_then(|view| view.surface) {
+        with_surfaces_surface_tree(&surface, update);
+    }
     if let CursorImageStatus::Surface(surface) = cursor_status {
         with_surfaces_surface_tree(surface, update);
     }
@@ -1038,6 +1090,14 @@ pub fn take_presentation_feedback(
         layer.take_presentation_feedback(&mut feedback, surface_primary_scanout_output, |surface, _| {
             surface_presentation_feedback_flags_from_states(surface, states)
         });
+    }
+    if let Some(surface) = crate::lock::lock_view(output).and_then(|view| view.surface) {
+        smithay::desktop::utils::take_presentation_feedback_surface_tree(
+            &surface,
+            &mut feedback,
+            surface_primary_scanout_output,
+            |surface, _| surface_presentation_feedback_flags_from_states(surface, states),
+        );
     }
     if let CursorImageStatus::Surface(surface) = cursor_status {
         smithay::desktop::utils::take_presentation_feedback_surface_tree(
@@ -1313,6 +1373,8 @@ impl SeatHandler for Skarn {
         if let Some(KeyboardFocusTarget::Window(window)) = focused {
             crate::window::stamp_focus(window, self.clock.now().into());
         }
+        // While the session is locked only a lock surface may have the keyboard.
+        self.lock_focus_changed(focused);
         self.on_focus_changed(focused);
     }
 
@@ -1338,6 +1400,10 @@ impl ClientDndGrabHandler for Skarn {
         // No client surface is drawn over Skarn's dialogs, and the dialogs cancel the drag as
         // soon as they take the pointer back (`Skarn::ui_apply`).
         if self.ui.is_modal() {
+            return;
+        }
+        // Nor over the lock screen.
+        if self.is_locked() {
             return;
         }
         let offset = if let CursorImageStatus::Surface(ref surface) = self.client_cursor {

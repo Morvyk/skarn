@@ -1090,6 +1090,10 @@ impl Skarn {
     /// it (see `crate::backend::render_elements`).
     pub fn pointer_target(&self, pos: Point<f64, Logical>) -> Option<PointerTarget> {
         use smithay::desktop::WindowSurfaceType;
+        // While the session is locked only the lock surfaces are there.
+        if let Some(target) = crate::lock::lock_pointer_target(self, pos) {
+            return target;
+        }
         // The overlay layer is above everything, a fullscreen window included (see
         // `crate::layer`).
         if let Some(target) = self.layer_target(&crate::layer::ABOVE[..1], pos) {

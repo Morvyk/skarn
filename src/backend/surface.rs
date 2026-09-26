@@ -284,6 +284,12 @@ pub struct SurfaceData {
     pub vrr: crate::backend::vrr::VrrState,
     /// Whether the output is lit (DPMS, [`crate::power`]).
     pub power: PowerState,
+    /// The frame in flight showed the session lock: its generation and whether the output's
+    /// lock surface was in it ([`crate::lock`]).
+    lock_queued: Option<(u64, bool)>,
+    /// The last locked frame on screen: its generation (0: none yet) and whether the output's
+    /// lock surface was in it. What `locked` waits for ([`crate::lock::lock_ready`]).
+    lock_presented: (u64, bool),
 }
 
 impl SurfaceData {
@@ -323,6 +329,8 @@ impl SurfaceData {
             consecutive_errors: 0,
             last_scanout_stats: None,
             power: PowerState::default(),
+            lock_queued: None,
+            lock_presented: (0, false),
         }
     }
 
@@ -704,6 +712,8 @@ fn render_frame(
             elements,
         })?;
         surface.pending_frame = true;
+        // Whether the frame shows the lock, for `locked` once it is on screen.
+        surface.lock_queued = content.lock;
     }
 
     Ok(RenderOutcome {
@@ -715,6 +725,18 @@ fn render_frame(
 }
 
 impl Skarn {
+    /// The last locked frame `output` presented: its lock generation (0: none) and whether its
+    /// lock surface was in it. `None` for an output without backend state.
+    pub(crate) fn lock_presented(&self, output: &Output) -> Option<(u64, bool)> {
+        let id = output.user_data().get::<OutputId>()?;
+        self.backend
+            .devices
+            .get(&id.node)?
+            .surfaces
+            .get(&id.crtc)
+            .map(|surface| surface.lock_presented)
+    }
+
     /// Requests a repaint of every output.
     pub fn schedule_repaint_all(&mut self) {
         let targets: Vec<(DrmNode, crtc::Handle)> = self
@@ -1203,6 +1225,9 @@ impl Skarn {
                 {
                     feedback.presented(presented_at, Refresh::fixed(frame_duration), sequence as u64, flags);
                 }
+                if let Some(lock) = surface.lock_queued.take() {
+                    surface.lock_presented = lock;
+                }
                 color_change = match surface.color.pending.take() {
                     Some(pending) => Some((pending.target, pending.reason)),
                     None if surface.color.reapply => Some((surface.color.state, ColorChangeReason::Session)),
@@ -1237,6 +1262,8 @@ impl Skarn {
         if let Some((target, reason)) = color_change {
             self.apply_color_state(node, crtc, target, reason);
         }
+        // A locked frame on screen may be the last one `locked` waited for.
+        self.lock_check();
         // An output switched off while this frame was on its way goes off now that no flip is
         // in flight, and renders nothing more.
         if self.power_flip_done(node, crtc) {

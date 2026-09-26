@@ -214,7 +214,7 @@ impl Skarn {
                 Some(window) => Focused::Window(window),
                 None => Focused::Other,
             },
-            Some(KeyboardFocusTarget::Layer(_)) => Focused::Other,
+            Some(KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_)) => Focused::Other,
             None => Focused::Nothing,
         };
         // The window that loses the focus and the one that gets it; whether the active window
@@ -578,6 +578,8 @@ impl Skarn {
         match focus {
             Some(KeyboardFocusTarget::Window(_)) => Holder::Window,
             Some(KeyboardFocusTarget::Layer(layer)) => Holder::Layer(layer_id(&layer)),
+            // `Focus.keyboard` says "lock" from `is_locked` itself.
+            Some(KeyboardFocusTarget::Lock(_)) => Holder::Nothing,
             Some(KeyboardFocusTarget::Popup(popup)) => match self.layer_for_surface(popup.wl_surface()) {
                 Some((_, layer)) => Holder::Layer(layer_id(&layer)),
                 None => Holder::Window,

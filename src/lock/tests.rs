@@ -1,0 +1,1019 @@
+//! The session lock: its decisions (pure: which lock request starts, takes over or is refused,
+//! what an `unlock` means, when `locked` is sent), `[lock]`, then on a whole headless compositor
+//! (the seat harness made headless, with a render node that renders) as lockers see it: who
+//! sees the global, the configure, the blanking and `locked` after a presented frame, what an
+//! output shows and captures while locked, a second locker refused whose `unlock_and_destroy`
+//! does not unlock, a locker that dies leaving the session locked for a new one to take over.
+//! The compositor tests need a render node Skarn can render on; without one they print why and
+//! pass.
+
+use std::{
+    io::{Read, Write},
+    os::{
+        fd::AsFd,
+        unix::{fs::DirBuilderExt, net::UnixStream},
+    },
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use serde_json::{json, Value};
+use smithay::{
+    backend::renderer::element::{Element, Id},
+    reexports::wayland_server::{backend::ClientData, Client},
+    wayland::{seat::WaylandFocus, security_context::SecurityContext},
+};
+use wayland_client::{
+    protocol::{
+        wl_buffer::WlBuffer,
+        wl_callback::WlCallback,
+        wl_compositor::WlCompositor,
+        wl_output::WlOutput,
+        wl_registry::{self, WlRegistry},
+        wl_shm::{self, WlShm},
+        wl_shm_pool::WlShmPool,
+        wl_surface::WlSurface as ClientSurface,
+    },
+    Connection, EventQueue, Proxy, QueueHandle,
+};
+use wayland_protocols::ext::session_lock::v1::client::{
+    ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+    ext_session_lock_surface_v1::{self, ExtSessionLockSurfaceV1},
+    ext_session_lock_v1::{self, ExtSessionLockV1 as ClientLock},
+};
+
+use super::*;
+use crate::{
+    backend::{
+        device::OutputId,
+        headless::{headless_for_tests, HeadlessOutputSpec},
+    },
+    capture::policy::ClientClass,
+    client::{ClientRole, ClientState},
+    input::seat_tests::Harness,
+};
+
+/*
+ * The decisions
+ */
+
+#[test]
+fn a_lock_request_starts_takes_over_or_is_refused() {
+    assert_eq!(lock_request(PhaseKind::Unlocked), LockRequest::Start);
+    assert_eq!(
+        lock_request(PhaseKind::Abandoned),
+        LockRequest::TakeOver,
+        "a new locker takes over from one that died"
+    );
+    assert_eq!(lock_request(PhaseKind::Locking), LockRequest::Refuse);
+    assert_eq!(lock_request(PhaseKind::Locked), LockRequest::Refuse);
+}
+
+#[test]
+fn only_the_holders_own_unlock_unlocks() {
+    // Its lock was destroyed by `unlock_and_destroy` and its client is connected.
+    assert_eq!(unlock_verdict(false, true), UnlockVerdict::Unlock);
+    // Its lock is alive: the request came from a denied locker (Smithay calls `unlock` for it).
+    assert_eq!(unlock_verdict(true, true), UnlockVerdict::Refuse);
+    assert_eq!(unlock_verdict(true, false), UnlockVerdict::Refuse);
+    // Its client is gone (a protocol error killed it): locked, abandoned.
+    assert_eq!(unlock_verdict(false, false), UnlockVerdict::Abandon);
+}
+
+fn presented(generation: u64, with_surface: bool) -> OutputLockStatus {
+    OutputLockStatus {
+        dark: false,
+        presented: (generation, with_surface),
+    }
+}
+
+const DARK: OutputLockStatus = OutputLockStatus {
+    dark: true,
+    presented: (0, false),
+};
+
+#[test]
+fn locked_waits_for_a_presented_frame_on_every_output() {
+    // One output that presented a frame of this lock with its lock surface.
+    assert!(lock_ready(3, true, false, [presented(3, true)]));
+    // Without its surface: only once the wait is over.
+    assert!(!lock_ready(3, true, false, [presented(3, false)]));
+    assert!(lock_ready(3, true, true, [presented(3, false)]));
+    // A frame of an earlier lock never counts, waited or not.
+    assert!(!lock_ready(3, true, true, [presented(2, true)]));
+    assert!(!lock_ready(3, true, true, [presented(0, false)]));
+    // Every output: one that has not presented holds the others back.
+    assert!(!lock_ready(3, true, true, [presented(3, true), presented(2, false)]));
+    assert!(lock_ready(3, true, false, [presented(3, true), presented(3, true)]));
+}
+
+#[test]
+fn dark_outputs_and_an_inactive_session_count_as_locked() {
+    // Powered off (or without backend state): it shows nothing.
+    assert!(lock_ready(1, true, false, [DARK]));
+    assert!(lock_ready(1, true, false, [presented(1, true), DARK]));
+    assert!(!lock_ready(1, true, false, [presented(0, false), DARK]));
+    // Another VT has the display: nothing of the session is on screen.
+    assert!(lock_ready(1, false, false, [presented(0, false)]));
+    // No output at all: nothing shows the session.
+    assert!(lock_ready(1, true, false, []));
+}
+
+#[test]
+fn only_regular_clients_may_lock() {
+    let classes = [
+        ClientClass::Portal,
+        ClientClass::Regular,
+        ClientClass::Dialog,
+        ClientClass::Sandboxed,
+        ClientClass::Denied,
+    ];
+    let allowed: Vec<ClientClass> = classes.into_iter().filter(|class| may_lock(*class)).collect();
+    assert_eq!(allowed, [ClientClass::Regular]);
+}
+
+#[test]
+fn the_lock_table_parses_with_positions() {
+    let config: crate::config::Config =
+        toml::from_str("[lock]\ncolor = \"#102030\"\nrecovery = [\"swaylock\", \"-f\"]\n").unwrap();
+    assert_eq!(
+        config.lock,
+        LockConfig {
+            color: Rgba::rgb(0x10, 0x20, 0x30),
+            recovery: Some(Command::Argv(vec!["swaylock".into(), "-f".into()])),
+        }
+    );
+    assert_eq!(config.lock.describe(), "color=#102030 recovery=\"swaylock -f\"");
+    let shell: crate::config::Config = toml::from_str("[lock]\nrecovery = \"qs -c skarn\"\n").unwrap();
+    assert_eq!(shell.lock.recovery, Some(Command::Shell("qs -c skarn".into())));
+    assert_eq!(shell.lock.color, Rgba::rgb(0, 0, 0));
+
+    assert_eq!(crate::config::Config::default().lock, LockConfig::default());
+    assert_eq!(LockConfig::default().describe(), "color=#000000 recovery=unset");
+
+    let err = toml::from_str::<crate::config::Config>("[lock]\ncolour = \"#000000\"\n").unwrap_err();
+    assert!(err.to_string().contains("colour"), "{err}");
+    assert!(err.span().is_some(), "the error has a position");
+    let err = toml::from_str::<crate::config::Config>("[lock]\ncolor = \"black\"\n").unwrap_err();
+    assert!(err.span().is_some(), "{err}");
+}
+
+#[test]
+fn the_example_config_has_the_lock_defaults() {
+    let example = include_str!("../../config.example.toml");
+    let config: crate::config::Config = toml::from_str(example).unwrap();
+    assert_eq!(config.lock, LockConfig::default());
+}
+
+#[test]
+fn an_output_that_was_never_locked_has_no_view() {
+    let physical = smithay::output::PhysicalProperties {
+        size: (600, 340).into(),
+        subpixel: smithay::output::Subpixel::Unknown,
+        make: "Skarn".into(),
+        model: "Test".into(),
+    };
+    let output = Output::new("DP-1".into(), physical);
+    assert!(lock_view(&output).is_none());
+    set_lock_view(
+        &output,
+        Some(LockView {
+            surface: None,
+            color: Color32F::new(0.0, 0.0, 0.0, 1.0),
+            generation: 4,
+        }),
+    );
+    assert_eq!(lock_view(&output).map(|view| view.generation), Some(4));
+    set_lock_view(&output, None);
+    assert!(lock_view(&output).is_none());
+}
+
+/*
+ * The compositor
+ */
+
+/// The seat harness made headless, with one 320x240 output that has shown its first frame.
+fn headless() -> Option<(Harness, Output)> {
+    let mut harness = Harness::new()?;
+    if let Err(why) = headless_for_tests(&mut harness.state) {
+        eprintln!("skipped: {why}");
+        return None;
+    }
+    let spec = HeadlessOutputSpec::parse("HEADLESS-1=320x240@60").unwrap();
+    let output = harness
+        .state
+        .add_headless_output(&spec)
+        .expect("the output is added")
+        .expect("the output is enabled");
+    let before = sink_presented(&harness, &output);
+    pump_until(&mut harness, "the first frame", |state| {
+        state.backend.devices.values().any(|device| {
+            device
+                .surfaces
+                .values()
+                .any(|surface| surface.sink.headless().is_some_and(|sink| sink.presented > before))
+        })
+    });
+    Some((harness, output))
+}
+
+/// Frames presented on `output`.
+fn sink_presented(harness: &Harness, output: &Output) -> u64 {
+    let id = output.user_data().get::<OutputId>().copied().expect("a backend output");
+    harness.state.backend.devices[&id.node].surfaces[&id.crtc]
+        .sink
+        .headless()
+        .expect("a headless sink")
+        .presented
+}
+
+/// Turns the event loop, with the per-turn steps of the main loop that the lock needs, until
+/// `done` holds.
+fn pump_until(harness: &mut Harness, what: &str, mut done: impl FnMut(&mut Skarn) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done(&mut harness.state) {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        turn(harness);
+    }
+}
+
+/// One turn of the main loop (the parts the lock takes part in).
+fn turn(harness: &mut Harness) {
+    harness
+        .event_loop
+        .dispatch(Some(Duration::from_millis(5)), &mut harness.state)
+        .expect("the event loop dispatches");
+    harness.state.space.refresh();
+    harness.state.lock_refresh();
+    harness.state.refresh_focus();
+    harness
+        .state
+        .display_handle
+        .flush_clients()
+        .expect("the clients are flushed");
+}
+
+/// Turns the event loop for `time`.
+fn pump_for(harness: &mut Harness, time: Duration) {
+    let until = Instant::now() + time;
+    pump_until(harness, "time to pass", |_| Instant::now() >= until);
+}
+
+/// A private directory for the socket and the readbacks, removed when dropped.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Dir {
+        let dir = std::env::temp_dir().join(format!("sk-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        Dir(dir)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A connection to the test control socket, for readbacks.
+struct TestSocket {
+    stream: UnixStream,
+    buffer: Vec<u8>,
+    next_id: u64,
+}
+
+impl TestSocket {
+    fn connect(harness: &mut Harness, path: &Path) -> TestSocket {
+        harness.state.start_test_socket(path).expect("the test socket listens");
+        let stream = UnixStream::connect(path).expect("the test socket accepts");
+        stream.set_nonblocking(true).unwrap();
+        TestSocket {
+            stream,
+            buffer: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    fn request(&mut self, harness: &mut Harness, mut request: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        request["id"] = json!(id);
+        let mut line = request.to_string();
+        line.push('\n');
+        self.stream.write_all(line.as_bytes()).unwrap();
+        let mut reply = None;
+        pump_until(harness, "a test socket reply", |_| {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match self.stream.read(&mut chunk) {
+                    Ok(0) => panic!("the test socket closed"),
+                    Ok(n) => self.buffer.extend_from_slice(&chunk[..n]),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(err) => panic!("reading the test socket: {err}"),
+                }
+            }
+            while let Some(end) = self.buffer.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = self.buffer.drain(..=end).collect();
+                let value: Value = serde_json::from_slice(&line).unwrap();
+                if value["id"] == json!(id) {
+                    reply = Some(value);
+                }
+            }
+            reply.is_some()
+        });
+        let reply = reply.unwrap();
+        assert!(reply.get("error").is_none(), "{request}: {reply}");
+        reply["ok"].clone()
+    }
+
+    /// The pixels (RGB, 8-bit) of a readback of `output`.
+    fn readback(&mut self, harness: &mut Harness, dir: &Dir, output: &str) -> Vec<[u8; 3]> {
+        let path = dir.0.join(format!("readback-{}.png", self.next_id));
+        self.request(harness, json!({"verb": "readback", "output": output, "path": path}));
+        let bytes = std::fs::read(&path).unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let frame = reader.next_frame(&mut buf).unwrap();
+        buf.truncate(frame.buffer_size());
+        buf.chunks_exact(3).map(|rgb| [rgb[0], rgb[1], rgb[2]]).collect()
+    }
+}
+
+/// The share of `pixels` that are `colour`.
+fn share(pixels: &[[u8; 3]], colour: [u8; 3]) -> f64 {
+    pixels.iter().filter(|pixel| **pixel == colour).count() as f64 / pixels.len() as f64
+}
+
+/*
+ * A locker
+ */
+
+/// What a locker received.
+#[derive(Default)]
+struct Seen {
+    globals: Vec<(u32, String, u32)>,
+    syncs: usize,
+    locked: bool,
+    finished: bool,
+    /// The sizes its lock surfaces were configured to, in order.
+    configures: Vec<(u32, u32)>,
+    /// Draws every configured lock surface in this colour (B, G, R, A in memory), if set.
+    draw: Option<[u8; 4]>,
+    shm: Option<WlShm>,
+}
+
+impl wayland_client::Dispatch<WlRegistry, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _registry: &WlRegistry,
+        event: wl_registry::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            seen.globals.push((name, interface, version));
+        }
+    }
+}
+
+impl wayland_client::Dispatch<WlCallback, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _callback: &WlCallback,
+        _event: wayland_client::protocol::wl_callback::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        seen.syncs += 1;
+    }
+}
+
+impl wayland_client::Dispatch<ClientLock, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _lock: &ClientLock,
+        event: ext_session_lock_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_session_lock_v1::Event::Locked => seen.locked = true,
+            ext_session_lock_v1::Event::Finished => seen.finished = true,
+            _ => {}
+        }
+    }
+}
+
+impl wayland_client::Dispatch<ExtSessionLockSurfaceV1, ClientSurface> for Seen {
+    fn event(
+        seen: &mut Self,
+        lock_surface: &ExtSessionLockSurfaceV1,
+        event: ext_session_lock_surface_v1::Event,
+        surface: &ClientSurface,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let ext_session_lock_surface_v1::Event::Configure { serial, width, height } = event else {
+            return;
+        };
+        seen.configures.push((width, height));
+        lock_surface.ack_configure(serial);
+        let (Some(pixel), Some(shm)) = (seen.draw, seen.shm.as_ref()) else {
+            return;
+        };
+        fill(shm, qh, surface, width as i32, height as i32, pixel);
+    }
+}
+
+/// Attaches a `width` × `height` buffer of `pixel` (B, G, R, A in memory) to `surface` and
+/// commits it.
+fn fill(shm: &WlShm, qh: &QueueHandle<Seen>, surface: &ClientSurface, width: i32, height: i32, pixel: [u8; 4]) {
+    let fd = rustix::fs::memfd_create("skarn-lock-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+    let size = width * height * 4;
+    rustix::fs::ftruncate(&fd, size as u64).unwrap();
+    let pixels: Vec<u8> = pixel.iter().copied().cycle().take(size as usize).collect();
+    rustix::io::pwrite(&fd, &pixels, 0).unwrap();
+    let pool = shm.create_pool(fd.as_fd(), size, qh, ());
+    let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, qh, ());
+    pool.destroy();
+    surface.attach(Some(&buffer), 0, 0);
+    surface.damage_buffer(0, 0, width, height);
+    surface.commit();
+}
+
+wayland_client::delegate_noop!(Seen: ignore WlOutput);
+wayland_client::delegate_noop!(Seen: ignore WlShm);
+wayland_client::delegate_noop!(Seen: WlShmPool);
+wayland_client::delegate_noop!(Seen: ignore WlBuffer);
+wayland_client::delegate_noop!(Seen: WlCompositor);
+wayland_client::delegate_noop!(Seen: ignore ClientSurface);
+wayland_client::delegate_noop!(Seen: ExtSessionLockManagerV1);
+
+const MANAGER: &str = "ext_session_lock_manager_v1";
+
+/// A client of the compositor that may lock the session.
+struct Locker {
+    conn: Connection,
+    queue: EventQueue<Seen>,
+    qh: QueueHandle<Seen>,
+    registry: WlRegistry,
+    seen: Seen,
+    lock: Option<ClientLock>,
+    surfaces: Vec<(ExtSessionLockSurfaceV1, ClientSurface)>,
+    /// Its server side.
+    client: Client,
+}
+
+impl Locker {
+    fn connect(harness: &mut Harness, data: std::sync::Arc<dyn ClientData>) -> Locker {
+        let (server, client) = UnixStream::pair().expect("a socket pair");
+        let server = harness
+            .state
+            .display_handle
+            .insert_client(server, data)
+            .expect("the client is inserted");
+        let conn = Connection::from_socket(client).expect("client connection");
+        let queue = conn.new_event_queue();
+        let qh = queue.handle();
+        let registry = conn.display().get_registry(&qh, ());
+        let mut locker = Locker {
+            conn,
+            queue,
+            qh,
+            registry,
+            seen: Seen::default(),
+            lock: None,
+            surfaces: Vec::new(),
+            client: server,
+        };
+        assert!(locker.sync(harness));
+        locker
+    }
+
+    fn with_role(harness: &mut Harness, role: ClientRole) -> Locker {
+        Locker::connect(harness, std::sync::Arc::new(ClientState::with_role(role)))
+    }
+
+    /// A regular client that draws its lock surfaces in `pixel` (B, G, R, A), if set.
+    fn regular(harness: &mut Harness, pixel: Option<[u8; 4]>) -> Locker {
+        let mut locker = Locker::with_role(harness, ClientRole::Regular);
+        locker.seen.draw = pixel;
+        locker.seen.shm = Some(locker.bind("wl_shm", 1));
+        locker
+    }
+
+    /// Sends what is queued and returns once the compositor answered everything; `false` when
+    /// the connection died (a protocol error).
+    fn sync(&mut self, harness: &mut Harness) -> bool {
+        let syncs = self.seen.syncs;
+        let _callback = self.conn.display().sync(&self.qh, ());
+        for _ in 0..16 {
+            if self.conn.flush().is_err() {
+                return false;
+            }
+            pump_for(harness, Duration::from_millis(2));
+            if self.queue.blocking_dispatch(&mut self.seen).is_err() {
+                return false;
+            }
+            if self.seen.syncs > syncs {
+                return true;
+            }
+        }
+        panic!("the compositor never answered wl_display.sync");
+    }
+
+    fn offered(&self, interface: &str) -> Option<u32> {
+        self.seen
+            .globals
+            .iter()
+            .find(|(_, other, _)| other == interface)
+            .map(|(_, _, version)| *version)
+    }
+
+    fn bind<I: Proxy + 'static>(&self, interface: &str, version: u32) -> I
+    where
+        Seen: wayland_client::Dispatch<I, ()>,
+    {
+        let name = self
+            .seen
+            .globals
+            .iter()
+            .find(|(_, other, _)| other == interface)
+            .unwrap_or_else(|| panic!("{interface} is not listed"))
+            .0;
+        self.registry.bind(name, version, &self.qh, ())
+    }
+
+    /// Asks for the lock, with a lock surface on every output.
+    fn lock(&mut self, harness: &mut Harness) {
+        let manager: ExtSessionLockManagerV1 = self.bind(MANAGER, 1);
+        let compositor: WlCompositor = self.bind("wl_compositor", 4);
+        let output: WlOutput = self.bind("wl_output", 4);
+        let lock = manager.lock(&self.qh, ());
+        let surface = compositor.create_surface(&self.qh, ());
+        let lock_surface = lock.get_lock_surface(&surface, &output, &self.qh, surface.clone());
+        self.surfaces.push((lock_surface, surface));
+        self.lock = Some(lock);
+        assert!(self.sync(harness));
+    }
+
+    /// Waits for `locked` (or `finished`).
+    fn wait_locked(&mut self, harness: &mut Harness) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !self.seen.locked && !self.seen.finished {
+            assert!(Instant::now() < deadline, "no locked event");
+            assert!(self.sync(harness), "the locker's connection lasts");
+        }
+    }
+
+    /// `unlock_and_destroy`; whether the connection lasted.
+    fn unlock(&mut self, harness: &mut Harness) -> bool {
+        let lock = self.lock.take().expect("a lock");
+        lock.unlock_and_destroy();
+        self.sync(harness)
+    }
+}
+
+/// The keyboard's focus.
+fn keyboard_focus(harness: &Harness) -> Option<KeyboardFocusTarget> {
+    harness
+        .state
+        .seat
+        .get_keyboard()
+        .and_then(|keyboard| keyboard.current_focus())
+}
+
+const RED: [u8; 4] = [0, 0, 255, 255];
+const BLUE: [u8; 4] = [255, 0, 0, 255];
+const GREEN: [u8; 4] = [0, 255, 0, 255];
+
+/// A red window, mapped and focused, from a client of the seat harness.
+fn red_window(harness: &mut Harness) -> (crate::input::seat_tests::App, smithay::desktop::Window) {
+    let mut app = harness.connect();
+    app.window_filled(harness, 100, 80, RED);
+    pump_until(harness, "the window to map", |state| {
+        state.space.elements().next().is_some()
+    });
+    let window = harness.state.space.elements().next().cloned().unwrap();
+    assert!(keyboard_focus(harness).is_some_and(|focus| focus.same_window(&window)));
+    (app, window)
+}
+
+#[test]
+fn the_manager_is_offered_to_regular_clients_only() {
+    let Some((mut harness, _output)) = headless() else {
+        return;
+    };
+    let regular = Locker::with_role(&mut harness, ClientRole::Regular);
+    assert_eq!(regular.offered(MANAGER), Some(1));
+    let sandboxed = ClientRole::Sandboxed(SecurityContext {
+        sandbox_engine: Some("org.flatpak".into()),
+        app_id: Some("org.example.App".into()),
+        instance_id: Some("1".into()),
+        creator_client_id: regular.client.id(),
+    });
+    for (who, role) in [
+        ("sandboxed", sandboxed),
+        ("dialog", ClientRole::PortalDialog { dialog: 1 }),
+        ("portal", ClientRole::Portal),
+    ] {
+        let peer = Locker::with_role(&mut harness, role);
+        assert!(peer.offered("wl_output").is_some(), "{who} lists the globals");
+        assert_eq!(peer.offered(MANAGER), None, "{who}");
+    }
+}
+
+#[test]
+fn a_lock_blanks_at_once_and_is_confirmed_once_its_surface_is_on_screen() {
+    let Some((mut harness, output)) = headless() else {
+        return;
+    };
+    let dir = Dir::new("lock-blank");
+    let mut socket = TestSocket::connect(&mut harness, &dir.0.join("test.sock"));
+    let (_app, window) = red_window(&mut harness);
+    pump_for(&mut harness, Duration::from_millis(50));
+    let desktop = socket.readback(&mut harness, &dir, "HEADLESS-1");
+    assert!(share(&desktop, [255, 0, 0]) > 0.05, "the window shows");
+
+    // A locker that has not drawn yet: blanked at once, `locked` not before a frame shows it.
+    let mut locker = Locker::regular(&mut harness, None);
+    locker.lock(&mut harness);
+    assert!(harness.state.is_locked());
+    assert_eq!(locker.seen.configures, [(320, 240)], "the output's size");
+    assert!(
+        keyboard_focus(&harness).is_none(),
+        "nobody has the keyboard until a lock surface maps"
+    );
+    assert!(lock_view(&output).is_some());
+    let blank = socket.readback(&mut harness, &dir, "HEADLESS-1");
+    assert_eq!(share(&blank, [255, 0, 0]), 0.0, "nothing of the session shows");
+    assert!(share(&blank, [0, 0, 0]) > 0.9, "[lock] color");
+
+    // Without a surface it is confirmed after the wait, once a blank frame was on screen.
+    locker.wait_locked(&mut harness);
+    assert!(locker.seen.locked && !locker.seen.finished);
+    assert_eq!(harness.state.lock.phase(), PhaseKind::Locked);
+
+    // The surface drawn now shows, and gets the keyboard.
+    let shm = locker.seen.shm.clone().unwrap();
+    fill(&shm, &locker.qh, &locker.surfaces[0].1, 320, 240, BLUE);
+    assert!(locker.sync(&mut harness));
+    pump_until(&mut harness, "the lock surface to take the keyboard", |state| {
+        matches!(
+            state.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus()),
+            Some(KeyboardFocusTarget::Lock(_))
+        )
+    });
+    pump_for(&mut harness, Duration::from_millis(50));
+    let locked = socket.readback(&mut harness, &dir, "HEADLESS-1");
+    assert!(share(&locked, [0, 0, 255]) > 0.9, "the lock surface fills the output");
+    assert_eq!(share(&locked, [255, 0, 0]), 0.0);
+
+    // A click on the window's place does not reach it, nor move the keyboard.
+    let place = harness.state.space.element_geometry(&window).unwrap().loc.to_f64() + Point::from((10.0, 10.0));
+    harness
+        .state
+        .pointer_motion_to(place, 1, crate::input::InputSource::Physical);
+    assert!(
+        !harness
+            .state
+            .surface_under(place)
+            .is_some_and(|(surface, _)| Some(surface) == window.wl_surface().map(|surface| surface.into_owned())),
+        "only the lock surface is under the pointer"
+    );
+    harness.state.pointer_button(
+        0x110,
+        smithay::backend::input::ButtonState::Pressed,
+        2,
+        crate::input::InputSource::Physical,
+    );
+    harness.state.pointer_button(
+        0x110,
+        smithay::backend::input::ButtonState::Released,
+        3,
+        crate::input::InputSource::Physical,
+    );
+    assert!(matches!(keyboard_focus(&harness), Some(KeyboardFocusTarget::Lock(_))));
+    // A window path that asks for the keyboard is recorded for the unlock.
+    harness
+        .state
+        .focus_window(&window, smithay::utils::SERIAL_COUNTER.next_serial());
+    assert!(matches!(keyboard_focus(&harness), Some(KeyboardFocusTarget::Lock(_))));
+
+    // The unlock: the session shows again, the window has the keyboard back.
+    assert!(locker.unlock(&mut harness), "a valid unlock");
+    pump_until(&mut harness, "the unlock", |state| !state.is_locked());
+    assert!(lock_view(&output).is_none());
+    assert!(keyboard_focus(&harness).is_some_and(|focus| focus.same_window(&window)));
+    pump_for(&mut harness, Duration::from_millis(50));
+    let back = socket.readback(&mut harness, &dir, "HEADLESS-1");
+    assert!(share(&back, [255, 0, 0]) > 0.05, "the window shows again");
+}
+
+#[test]
+fn a_locked_output_shows_and_captures_only_its_lock_surface_and_the_pointer() {
+    let Some((mut harness, output)) = headless() else {
+        return;
+    };
+    let (_app, window) = red_window(&mut harness);
+    let mut locker = Locker::regular(&mut harness, Some(GREEN));
+    locker.lock(&mut harness);
+    locker.wait_locked(&mut harness);
+    pump_until(&mut harness, "the lock surface to show", |_| {
+        lock_view(&output).is_some_and(|view| view.surface.is_some())
+    });
+    let lock_surface = lock_view(&output).and_then(|view| view.surface).unwrap();
+    let window_surface = window.wl_surface().map(|surface| surface.into_owned()).unwrap();
+
+    // The list an output capture draws (`capture::scene`), from the same function the display's
+    // comes from.
+    let scale = smithay::utils::Scale::from(1.0);
+    let sdr = crate::color::OutputColorState::SDR;
+    let id = output.user_data().get::<OutputId>().copied().unwrap();
+    let state = &mut harness.state;
+    let device = state.backend.devices.get_mut(&id.node).unwrap();
+    let (elements, clear, content) = crate::backend::render_elements::output_elements_at(
+        &output,
+        &state.space,
+        &mut state.decorations,
+        Vec::new(),
+        &mut device.renderer,
+        &sdr,
+        scale,
+    );
+    let ids: Vec<Id> = elements.iter().map(|element| element.id().clone()).collect();
+    assert_eq!(
+        ids,
+        [Id::from_wayland_resource(&lock_surface)],
+        "the lock surface, no window, no decoration"
+    );
+    assert!(!ids.contains(&Id::from_wayland_resource(&window_surface)));
+    assert_eq!(clear, Rgba::rgb(0, 0, 0).to_color32f(), "[lock] color");
+    assert_eq!(content.lock, Some((state.lock.current_generation(), true)));
+
+    // The pointer (the display's `custom` elements) stays in front.
+    let pointer_like =
+        crate::backend::render_elements::SkarnRenderElement::Solid(crate::backend::render_elements::ColorManaged::new(
+            smithay::backend::renderer::element::solid::SolidColorRenderElement::new(
+                Id::new(),
+                smithay::utils::Rectangle::from_size((4, 4).into()),
+                smithay::backend::renderer::utils::CommitCounter::default(),
+                Color32F::new(1.0, 1.0, 1.0, 1.0),
+                smithay::backend::renderer::element::Kind::Cursor,
+            ),
+            crate::color::ImageDescription::SDR_SRGB,
+            &sdr,
+        ));
+    let pointer_id = pointer_like.id().clone();
+    let (elements, _, _) = crate::backend::render_elements::output_elements_at(
+        &output,
+        &state.space,
+        &mut state.decorations,
+        vec![pointer_like],
+        &mut device.renderer,
+        &sdr,
+        scale,
+    );
+    let ids: Vec<Id> = elements.iter().map(|element| element.id().clone()).collect();
+    assert_eq!(ids, [pointer_id, Id::from_wayland_resource(&lock_surface)]);
+
+    // Once unlocked, the window is back in the list.
+    assert!(locker.unlock(&mut harness));
+    pump_until(&mut harness, "the unlock", |state| !state.is_locked());
+    let state = &mut harness.state;
+    let device = state.backend.devices.get_mut(&id.node).unwrap();
+    let (elements, _, content) = crate::backend::render_elements::output_elements_at(
+        &output,
+        &state.space,
+        &mut state.decorations,
+        Vec::new(),
+        &mut device.renderer,
+        &sdr,
+        scale,
+    );
+    assert!(content.lock.is_none());
+    assert!(elements
+        .iter()
+        .any(|element| *element.id() == Id::from_wayland_resource(&window_surface)));
+}
+
+#[test]
+fn a_second_locker_is_refused_and_its_unlock_does_not_unlock() {
+    let Some((mut harness, _output)) = headless() else {
+        return;
+    };
+    let (_app, window) = red_window(&mut harness);
+    let mut first = Locker::regular(&mut harness, Some(BLUE));
+    first.lock(&mut harness);
+    first.wait_locked(&mut harness);
+    assert_eq!(harness.state.lock.phase(), PhaseKind::Locked);
+
+    // A second lock while the first holds the session: `finished` at once.
+    let mut second = Locker::regular(&mut harness, Some(GREEN));
+    second.lock(&mut harness);
+    assert!(second.seen.finished, "refused");
+    assert!(!second.seen.locked);
+    assert!(
+        second.seen.configures.iter().all(|size| *size == (0, 0)),
+        "its surfaces are never sized: {:?}",
+        second.seen.configures
+    );
+
+    // Its unlock_and_destroy is a protocol error (Smithay calls `unlock` all the same): the
+    // session stays locked.
+    assert!(!second.unlock(&mut harness), "invalid_unlock ends the connection");
+    for _ in 0..5 {
+        turn(&mut harness);
+    }
+    assert!(harness.state.is_locked(), "a denied locker cannot unlock the session");
+    assert_eq!(harness.state.lock.phase(), PhaseKind::Locked);
+
+    // The holder's own unlock does.
+    assert!(first.unlock(&mut harness));
+    pump_until(&mut harness, "the unlock", |state| !state.is_locked());
+    assert!(keyboard_focus(&harness).is_some_and(|focus| focus.same_window(&window)));
+}
+
+#[test]
+fn a_dead_locker_leaves_the_session_locked_for_a_new_one_to_take_over() {
+    let Some((mut harness, output)) = headless() else {
+        return;
+    };
+    let dir = Dir::new("lock-recovery");
+    let mut socket = TestSocket::connect(&mut harness, &dir.0.join("test.sock"));
+    let marker = dir.0.join("recovered");
+    harness.state.config.lock.recovery = Some(Command::Argv(vec![
+        "touch".into(),
+        marker.to_string_lossy().into_owned(),
+    ]));
+    harness.state.config.lock.color = Rgba::rgb(0x40, 0x00, 0x40);
+    let (_app, window) = red_window(&mut harness);
+    let mut first = Locker::regular(&mut harness, Some(BLUE));
+    first.lock(&mut harness);
+    first.wait_locked(&mut harness);
+    let generation = harness.state.lock.current_generation();
+
+    // It dies (`kill -9`): the session stays locked, on [lock] color, and the recovery runs.
+    drop(first);
+    pump_until(&mut harness, "the locker's death to be noticed", |state| {
+        state.lock.phase() == PhaseKind::Abandoned
+    });
+    assert!(harness.state.is_locked());
+    assert!(keyboard_focus(&harness).is_none(), "nobody has the keyboard");
+    pump_until(&mut harness, "the recovery command", |_| marker.exists());
+    pump_for(&mut harness, Duration::from_millis(50));
+    let abandoned = socket.readback(&mut harness, &dir, "HEADLESS-1");
+    assert!(share(&abandoned, [0x40, 0x00, 0x40]) > 0.9, "[lock] color");
+    assert_eq!(share(&abandoned, [255, 0, 0]), 0.0, "nothing of the session");
+    // Keys go nowhere (no lock surface has the keyboard) and focus requests wait for the unlock.
+    harness
+        .state
+        .focus_window(&window, smithay::utils::SERIAL_COUNTER.next_serial());
+    assert!(keyboard_focus(&harness).is_none());
+
+    // A new locker takes over: same lock, then its unlock unlocks.
+    let mut second = Locker::regular(&mut harness, Some(GREEN));
+    second.lock(&mut harness);
+    second.wait_locked(&mut harness);
+    assert!(second.seen.locked && !second.seen.finished, "it took over");
+    assert_eq!(harness.state.lock.current_generation(), generation);
+    assert_eq!(second.seen.configures, [(320, 240)]);
+    pump_until(&mut harness, "its surface to show", |_| {
+        lock_view(&output).is_some_and(|view| view.surface.is_some())
+    });
+    pump_for(&mut harness, Duration::from_millis(50));
+    let taken = socket.readback(&mut harness, &dir, "HEADLESS-1");
+    assert!(share(&taken, [0, 255, 0]) > 0.9, "the new lock screen");
+    assert!(second.unlock(&mut harness));
+    pump_until(&mut harness, "the unlock", |state| !state.is_locked());
+    assert!(keyboard_focus(&harness).is_some_and(|focus| focus.same_window(&window)));
+}
+
+#[test]
+fn keys_while_locked_reach_the_lock_surface_and_when_locked_binds_only() {
+    let Some((mut harness, _output)) = headless() else {
+        return;
+    };
+    let (_app, _window) = red_window(&mut harness);
+    // Super+Shift+E (exit) is not when-locked by default; Super+F12 as a when-locked exit is.
+    let mut locker = Locker::regular(&mut harness, Some(BLUE));
+    locker.lock(&mut harness);
+    locker.wait_locked(&mut harness);
+    pump_until(&mut harness, "the lock surface to take the keyboard", |state| {
+        matches!(
+            state.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus()),
+            Some(KeyboardFocusTarget::Lock(_))
+        )
+    });
+    harness.super_shift_e(crate::input::InputSource::Physical, true);
+    assert!(harness.state.running, "the exit bind does not fire while locked");
+    assert!(
+        harness.state.suppressed_keys.is_empty(),
+        "the keys went to the lock surface"
+    );
+
+    let config: crate::config::Config =
+        toml::from_str("[binds]\n\"Super+Shift+E\" = { exit = {}, when-locked = true }\n").unwrap();
+    harness.state.binds = crate::config::compile_binds(&config);
+    harness.super_shift_e(crate::input::InputSource::Physical, true);
+    assert!(!harness.state.running, "a when-locked bind fires");
+    assert!(locker.unlock(&mut harness));
+}
+
+/// A dialog of Skarn's own that shows an empty card and answers nothing.
+struct Card;
+
+impl crate::ui::Dialog for Card {
+    fn layout(
+        &self,
+        _theme: &crate::ui::kit::Theme,
+        _state: &crate::ui::kit::WidgetState,
+        _host: smithay::utils::Size<i32, Logical>,
+    ) -> crate::ui::kit::Frame {
+        crate::ui::kit::Frame::new((200, 100).into())
+    }
+
+    fn activate(
+        &mut self,
+        _id: crate::ui::kit::WidgetId,
+        _how: crate::ui::Activation,
+        _now: Duration,
+    ) -> crate::ui::Reaction {
+        crate::ui::Reaction::Ignored
+    }
+}
+
+#[test]
+fn dialogs_are_suspended_while_locked_and_come_back_at_unlock() {
+    let Some((mut harness, _output)) = headless() else {
+        return;
+    };
+    let (_app, window) = red_window(&mut harness);
+    let owner = crate::ui::ModalOwner::Picker(smithay::reexports::wayland_server::backend::ObjectId::null());
+    harness.state.ui_open(crate::ui::Modal::new(Card), owner.clone(), None);
+    assert!(harness.state.ui.is_modal());
+    assert!(keyboard_focus(&harness).is_none(), "the dialog holds the keyboard");
+
+    // Locked: the dialog gives the seat to the lock screen and draws nothing; keys go to the
+    // lock surface.
+    let mut locker = Locker::regular(&mut harness, Some(BLUE));
+    locker.lock(&mut harness);
+    locker.wait_locked(&mut harness);
+    assert!(!harness.state.ui.is_modal() && harness.state.ui.is_suspended());
+    let keyboard = harness.state.seat.get_keyboard().unwrap();
+    assert!(!keyboard.is_grabbed() && !harness.state.pointer.is_grabbed());
+    pump_until(&mut harness, "the lock surface to take the keyboard", |state| {
+        matches!(
+            state.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus()),
+            Some(KeyboardFocusTarget::Lock(_))
+        )
+    });
+    harness.key(
+        38,
+        smithay::backend::input::KeyState::Pressed,
+        crate::input::InputSource::Physical,
+        true,
+    );
+    harness.key(
+        38,
+        smithay::backend::input::KeyState::Released,
+        crate::input::InputSource::Physical,
+        true,
+    );
+    assert!(
+        harness.state.suppressed_keys.is_empty(),
+        "the key went to the lock surface"
+    );
+
+    // A dialog asked for meanwhile waits: nothing shows over the lock screen.
+    let second = crate::ui::ModalOwner::Shortcuts(smithay::reexports::wayland_server::backend::ObjectId::null());
+    harness.state.ui_open(crate::ui::Modal::new(Card), second.clone(), None);
+    assert!(!harness.state.ui.is_modal());
+    assert_eq!(harness.state.ui.modals().count(), 2);
+
+    // Unlocked: the dialog has the seat again.
+    assert!(locker.unlock(&mut harness));
+    pump_until(&mut harness, "the unlock", |state| !state.is_locked());
+    assert!(harness.state.ui.is_modal() && !harness.state.ui.is_suspended());
+    assert!(keyboard.is_grabbed(), "the dialogs grabbed the keyboard again");
+    assert!(keyboard_focus(&harness).is_none());
+
+    // When both close, the window the user was in gets the keyboard back.
+    harness.state.ui.cancel(owner, crate::ui::Cancel::Dismissed);
+    harness.state.ui_apply();
+    assert!(harness.state.ui.is_modal(), "the second dialog shows");
+    harness.state.ui.cancel(second, crate::ui::Cancel::Dismissed);
+    harness.state.ui_apply();
+    assert!(!harness.state.ui.is_modal());
+    assert!(keyboard_focus(&harness).is_some_and(|focus| focus.same_window(&window)));
+}

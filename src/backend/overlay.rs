@@ -77,7 +77,9 @@ pub(crate) fn overlay_elements(
     output_color: &OutputColorState,
 ) -> Vec<SkarnRenderElement> {
     let mut elements = Vec::new();
-    if debug_thumbnails() {
+    // While the session is locked only the sharing indicator: the strip shows the session, and
+    // the dialogs are suspended (they draw nothing then).
+    if debug_thumbnails() && !ctx.ui.is_suspended() {
         elements.extend(thumbnail_strip(ctx.capture, output, scale, output_color));
     }
     elements.extend(

@@ -611,3 +611,22 @@ wake_on_key = true
 
 # Moving the pointer, a button or scrolling does too.
 wake_on_pointer = true
+
+
+# ---------------------------------------------------------------------------
+# [lock]: the session lock (ext-session-lock: Quickshell's WlSessionLock,
+# swaylock). While the session is locked every output shows only its lock
+# screen; keys reach the lock screen, VT switching (Ctrl+Alt+F1..F12) and the
+# binds with when-locked = true. If the lock screen dies the session stays
+# locked; a new lock screen started against it (from another VT:
+# WAYLAND_DISPLAY=wayland-1 swaylock) takes over and unlocks it.
+# ---------------------------------------------------------------------------
+[lock]
+
+# What an output shows while locked before the lock screen has drawn, and for
+# as long as no lock screen is left ("#rrggbb").
+color = "#000000"
+
+# A command run once when the lock screen dies while the session is locked
+# (a string runs through sh -c, a list is run as it is). Unset: nothing runs.
+# recovery = "qs -c skarn"

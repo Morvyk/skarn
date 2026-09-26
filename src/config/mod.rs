@@ -67,6 +67,8 @@ pub struct Config {
     pub screenshot: crate::screenshot::ScreenshotConfig,
     /// What wakes outputs that are off.
     pub idle: crate::power::IdleConfig,
+    /// The session lock's colour and recovery command.
+    pub lock: crate::lock::LockConfig,
 }
 
 /// `[capture]`: who may capture the screen directly, and whether sharing is shown.

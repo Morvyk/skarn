@@ -503,6 +503,8 @@ impl Skarn {
         for output in outputs {
             self.arrange_layers(&output);
         }
+        // Lock surfaces are as large as their outputs.
+        self.lock_outputs_changed();
         // Windows name the outputs they are on.
         self.ipc.touch(skarn_ipc::Topic::Outputs);
         self.ipc.touch_windows();
