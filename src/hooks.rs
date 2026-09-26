@@ -46,7 +46,25 @@ bitflags::bitflags! {
     }
 }
 
+/// What kind of input a [`Skarn::on_user_activity`] was, for the rules that tell keys from the
+/// pointer (`[idle] wake_on_key`, `wake_on_pointer`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityKind {
+    /// A key went down or up.
+    Key,
+    /// The pointer moved, a button went down or up, or a wheel or touchpad scrolled.
+    Pointer,
+}
+
 impl Skarn {
+    /// A person used the keyboard or the pointer. Called by the seat functions of
+    /// [`crate::input`] for [`InputSource::Physical`](crate::input::InputSource::Physical) input
+    /// (libinput's devices, and the test control socket on a headless seat), and by the virtual
+    /// keyboard and virtual pointer (S1.IPC.10); never for the IPC's input actions or Skarn's
+    /// typist, so that a script neither keeps the session awake nor lights the screens. Comes
+    /// with every event, so its bodies stay cheap (the idle notifier throttles itself).
+    pub fn on_user_activity(&mut self, _kind: ActivityKind) {}
+
     /// A toplevel (xdg or X11) is gone for good: its client destroyed it, the X11 window was
     /// unmapped or destroyed, or XWayland exited. Called from `toplevel_destroyed`,
     /// `remove_x11_window` and the XWayland exit loop once the window has left the space and

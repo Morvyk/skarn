@@ -1,0 +1,628 @@
+//! The seat pipeline of [`crate::input`] on a whole compositor, in one process: keys through
+//! [`Skarn::keyboard_key`] reach the binds, a warp through [`Skarn::pointer_motion_to`] lands
+//! exactly where it was asked whatever the output layout, and a click through
+//! [`Skarn::pointer_button`] reaches the client under the pointer.
+//!
+//! Unlike the other protocol harnesses (`src/ui/seat_tests.rs`), which build a `TestState` of
+//! Smithay's parts, this one runs a real [`Skarn`]: the seat functions are Skarn's and need its
+//! shell, space and keyboard filter. It has no GPU, session or libinput (the backend holds no
+//! device; outputs are mapped into the space as the headless backend does), and its clients are
+//! wayland-client connections over socket pairs, run on the test thread in turns with the event
+//! loop until the answer to a `wl_display.sync` arrives.
+//!
+//! [`Skarn::new`] also listens on a socket and exports `WAYLAND_DISPLAY` into the process, so the
+//! harness points `XDG_RUNTIME_DIR` at a private directory first (once per test process, before
+//! any compositor exists; `gsettings`, which the decorations run, gets no dconf and no bus either)
+//! and builds one compositor at a time. The backend names a DRM node, the first render node
+//! found; on a machine without one the tests print why and pass.
+
+use std::{
+    os::{
+        fd::AsFd,
+        unix::fs::{DirBuilderExt, MetadataExt},
+        unix::net::UnixStream,
+    },
+    path::PathBuf,
+    sync::{Mutex, MutexGuard, OnceLock},
+    time::Duration,
+};
+
+use smithay::{
+    backend::{
+        drm::DrmNode,
+        input::{ButtonState, KeyState},
+    },
+    input::keyboard::{Keycode, XkbConfig},
+    output::{Mode, Output, PhysicalProperties, Subpixel},
+    reexports::{
+        calloop::EventLoop,
+        wayland_server::{Display, Resource},
+    },
+    utils::{Logical, Point, Transform},
+};
+use wayland_client::{
+    delegate_noop,
+    protocol::{
+        wl_buffer::WlBuffer,
+        wl_callback::WlCallback,
+        wl_compositor::WlCompositor,
+        wl_keyboard::{self, WlKeyboard},
+        wl_pointer::{self, WlPointer},
+        wl_registry::{self, WlRegistry},
+        wl_seat::WlSeat,
+        wl_shm::{self, WlShm},
+        wl_shm_pool::WlShmPool,
+        wl_surface::WlSurface,
+    },
+    Connection, EventQueue, Proxy, QueueHandle, WEnum,
+};
+use wayland_protocols::xdg::shell::client::{
+    xdg_surface::{self, XdgSurface},
+    xdg_toplevel::XdgToplevel,
+    xdg_wm_base::{self, XdgWmBase},
+};
+
+use super::InputSource;
+use crate::{
+    backend::{Backend, Options},
+    client::ClientRole,
+    config::{compile_binds, Config},
+    cursor::Cursor,
+    state::Skarn,
+};
+
+/// Key codes (evdev codes + 8, as xkb has them) of the keys the tests press.
+const KEY_SUPER_L: u32 = 133;
+const KEY_SHIFT_L: u32 = 50;
+const KEY_E: u32 = 26;
+
+/// The Linux input code of the left mouse button.
+const BTN_LEFT: u32 = 0x110;
+
+/*
+ * The compositor
+ */
+
+/// One compositor at a time: [`Skarn::new`] sets `WAYLAND_DISPLAY` for the whole process.
+static COMPOSITOR: Mutex<()> = Mutex::new(());
+
+/// The private runtime directory, made and exported once per process. One per user, so that
+/// runs leave nothing behind but it: the compositors' sockets go with them, and concurrent runs
+/// pick different socket names as any two compositors do. A directory of that name that is not
+/// the user's own, or that others may enter, is refused.
+fn private_runtime_dir() -> &'static PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let uid = rustix::process::getuid().as_raw();
+        let dir = std::env::temp_dir().join(format!("skarn-seat-tests-{uid}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&dir)
+            .expect("a private runtime directory");
+        let metadata = std::fs::symlink_metadata(&dir).expect("the runtime directory exists");
+        assert!(
+            metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o077 == 0,
+            "{} is not a private directory of this user",
+            dir.display()
+        );
+        // Set once, before the first compositor listens; later tests read the same value.
+        std::env::set_var("XDG_RUNTIME_DIR", &dir);
+        // The decorations ask `gsettings` for the icon theme: an in-memory backend and no bus
+        // keep it away from the user's dconf database and session bus.
+        std::env::set_var("GSETTINGS_BACKEND", "memory");
+        std::env::set_var(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}/no-bus", dir.display()),
+        );
+        dir
+    })
+}
+
+/// The first DRM render node of the machine, for the backend to name.
+fn render_node() -> Option<DrmNode> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("renderD"))
+        })
+        .collect();
+    paths.sort();
+    paths.into_iter().find_map(|path| DrmNode::from_path(path).ok())
+}
+
+/// A compositor without devices: its event loop and its state.
+struct Harness {
+    event_loop: EventLoop<'static, Skarn>,
+    state: Skarn,
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl Harness {
+    /// A compositor with the default bindings and a US keyboard, or `None` (and why, printed)
+    /// when the machine has no DRM node to name.
+    fn new() -> Option<Harness> {
+        let guard = COMPOSITOR.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        private_runtime_dir();
+        let Some(node) = render_node() else {
+            eprintln!("skipped: no DRM render node for the backend to name");
+            return None;
+        };
+        let backend = Backend {
+            session: None,
+            primary_gpu: node,
+            primary_node: node,
+            devices: Default::default(),
+            cursor: Cursor::fallback(),
+            keyboards: Vec::new(),
+            pointers: Vec::new(),
+            options: Options::default(),
+        };
+        let mut event_loop = EventLoop::try_new().expect("an event loop");
+        let display = Display::new().expect("a display");
+        let mut state = Skarn::new(display, &mut event_loop, backend).expect("the compositor");
+        state.binds = compile_binds(&Config::default());
+        let keyboard = state.seat.get_keyboard().expect("a keyboard");
+        let us = XkbConfig {
+            layout: "us",
+            ..XkbConfig::default()
+        };
+        keyboard.set_xkb_config(&mut state, us).expect("the us layout");
+        Some(Harness {
+            event_loop,
+            state,
+            _guard: guard,
+        })
+    }
+
+    /// Maps an output `name` of `size` at `location` in the space, as a backend does.
+    fn add_output(&mut self, name: &str, size: (i32, i32), location: (i32, i32)) -> Output {
+        let properties = PhysicalProperties {
+            size: (600, 340).into(),
+            subpixel: Subpixel::Unknown,
+            make: "Skarn".into(),
+            model: "Test".into(),
+        };
+        let output = Output::new(name.into(), properties);
+        let mode = Mode {
+            size: size.into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            Some(smithay::output::Scale::Integer(1)),
+            Some(location.into()),
+        );
+        output.set_preferred(mode);
+        self.state.space.map_output(&output, location);
+        output
+    }
+
+    /// Handles what the clients sent and sends the answers, as a turn of the main loop does.
+    fn dispatch(&mut self) {
+        self.event_loop
+            .dispatch(Some(Duration::ZERO), &mut self.state)
+            .expect("the event loop dispatches");
+        self.state.space.refresh();
+        self.state
+            .display_handle
+            .flush_clients()
+            .expect("the clients are flushed");
+    }
+
+    /// A client with a seat, xdg-shell and shm.
+    fn connect(&mut self) -> App {
+        let (server, client) = UnixStream::pair().expect("a socket pair");
+        self.state.accept_client(server, ClientRole::Regular);
+        let mut app = App::new(client);
+        app.sync(self);
+        app.bind_globals();
+        app.sync(self);
+        app
+    }
+
+    /// The pointer's position.
+    fn pointer(&self) -> Point<f64, Logical> {
+        self.state.pointer.current_location()
+    }
+
+    /// The key `keycode` goes down or up, from `source`.
+    fn key(&mut self, keycode: u32, state: KeyState, source: InputSource, binds: bool) {
+        self.state
+            .keyboard_key(Keycode::new(keycode), state, 0, None, source, binds);
+    }
+
+    /// `Super+Shift+E` goes down and comes up again, from `source`.
+    fn super_shift_e(&mut self, source: InputSource, binds: bool) {
+        for key in [KEY_SUPER_L, KEY_SHIFT_L, KEY_E] {
+            self.key(key, KeyState::Pressed, source, binds);
+        }
+        for key in [KEY_E, KEY_SHIFT_L, KEY_SUPER_L] {
+            self.key(key, KeyState::Released, source, binds);
+        }
+    }
+}
+
+/*
+ * The client
+ */
+
+/// What the client received, written out.
+#[derive(Default)]
+struct Seen {
+    globals: Vec<(u32, String, u32)>,
+    syncs: usize,
+    events: Vec<String>,
+}
+
+impl wayland_client::Dispatch<WlRegistry, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _registry: &WlRegistry,
+        event: wl_registry::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            seen.globals.push((name, interface, version));
+        }
+    }
+}
+
+impl wayland_client::Dispatch<WlCallback, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _callback: &WlCallback,
+        _event: wayland_client::protocol::wl_callback::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        seen.syncs += 1;
+    }
+}
+
+impl wayland_client::Dispatch<WlPointer, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _pointer: &WlPointer,
+        event: wl_pointer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => seen.events.push(format!(
+                "pointer.enter {} {surface_x} {surface_y}",
+                surface.id().protocol_id()
+            )),
+            wl_pointer::Event::Button { button, state, .. } => {
+                let state = match state {
+                    WEnum::Value(wl_pointer::ButtonState::Pressed) => "pressed",
+                    _ => "released",
+                };
+                seen.events.push(format!("pointer.button {button} {state}"));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl wayland_client::Dispatch<WlKeyboard, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _keyboard: &WlKeyboard,
+        event: wl_keyboard::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_keyboard::Event::Enter { surface, .. } = event {
+            seen.events
+                .push(format!("keyboard.enter {}", surface.id().protocol_id()));
+        }
+    }
+}
+
+impl wayland_client::Dispatch<XdgWmBase, ()> for Seen {
+    fn event(
+        _seen: &mut Self,
+        wm_base: &XdgWmBase,
+        event: xdg_wm_base::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl wayland_client::Dispatch<XdgSurface, ()> for Seen {
+    fn event(
+        _seen: &mut Self,
+        xdg_surface: &XdgSurface,
+        event: xdg_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg_surface.ack_configure(serial);
+        }
+    }
+}
+
+delegate_noop!(Seen: WlCompositor);
+delegate_noop!(Seen: ignore WlSurface);
+delegate_noop!(Seen: ignore WlSeat);
+delegate_noop!(Seen: ignore WlShm);
+delegate_noop!(Seen: WlShmPool);
+delegate_noop!(Seen: ignore WlBuffer);
+delegate_noop!(Seen: ignore XdgToplevel);
+
+/// What the client made of the globals.
+struct Globals {
+    compositor: WlCompositor,
+    wm_base: XdgWmBase,
+    shm: WlShm,
+    _pointer: WlPointer,
+    _keyboard: WlKeyboard,
+}
+
+/// A toplevel window of the client.
+struct Toplevel {
+    surface: WlSurface,
+    _xdg_surface: XdgSurface,
+    _toplevel: XdgToplevel,
+}
+
+/// The client: its connection and what it received.
+struct App {
+    conn: Connection,
+    queue: EventQueue<Seen>,
+    qh: QueueHandle<Seen>,
+    registry: WlRegistry,
+    seen: Seen,
+    globals: Option<Globals>,
+}
+
+impl App {
+    fn new(stream: UnixStream) -> App {
+        let conn = Connection::from_socket(stream).expect("client connection");
+        let queue = conn.new_event_queue();
+        let qh = queue.handle();
+        let registry = conn.display().get_registry(&qh, ());
+        App {
+            conn,
+            queue,
+            qh,
+            registry,
+            seen: Seen::default(),
+            globals: None,
+        }
+    }
+
+    /// Sends what is queued and returns once everything the compositor answered has been
+    /// dispatched.
+    fn sync(&mut self, harness: &mut Harness) {
+        let syncs = self.seen.syncs;
+        let _callback = self.conn.display().sync(&self.qh, ());
+        for _ in 0..16 {
+            self.conn.flush().expect("the connection lasts");
+            harness.dispatch();
+            self.queue.blocking_dispatch(&mut self.seen).expect("client dispatch");
+            if self.seen.syncs > syncs {
+                return;
+            }
+        }
+        panic!("the compositor never answered wl_display.sync");
+    }
+
+    fn bind_globals(&mut self) {
+        let name = |interface: &str| {
+            self.seen
+                .globals
+                .iter()
+                .find(|(_, other, _)| other == interface)
+                .unwrap_or_else(|| panic!("{interface} is not listed"))
+                .0
+        };
+        let (registry, qh) = (&self.registry, &self.qh);
+        let seat: WlSeat = registry.bind(name("wl_seat"), 5, qh, ());
+        self.globals = Some(Globals {
+            compositor: registry.bind(name("wl_compositor"), 4, qh, ()),
+            wm_base: registry.bind(name("xdg_wm_base"), 1, qh, ()),
+            shm: registry.bind(name("wl_shm"), 1, qh, ()),
+            _pointer: seat.get_pointer(qh, ()),
+            _keyboard: seat.get_keyboard(qh, ()),
+        });
+    }
+
+    fn globals(&self) -> &Globals {
+        self.globals.as_ref().expect("the globals are bound")
+    }
+
+    /// A toplevel of `width` × `height`, configured and drawn, so that the compositor maps it.
+    fn window(&mut self, harness: &mut Harness, width: i32, height: i32) -> Toplevel {
+        let globals = self.globals();
+        let surface = globals.compositor.create_surface(&self.qh, ());
+        let xdg_surface = globals.wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let toplevel = xdg_surface.get_toplevel(&self.qh, ());
+        toplevel.set_title("seat test".into());
+        surface.commit();
+        // The initial configure, acknowledged as it arrives.
+        self.sync(harness);
+
+        let fd = rustix::fs::memfd_create("skarn-test-shm", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let size = width * height * 4;
+        rustix::fs::ftruncate(&fd, size as u64).unwrap();
+        let pool = self.globals().shm.create_pool(fd.as_fd(), size, &self.qh, ());
+        let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, &self.qh, ());
+        pool.destroy();
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, width, height);
+        surface.commit();
+        self.sync(harness);
+        self.sync(harness);
+        Toplevel {
+            surface,
+            _xdg_surface: xdg_surface,
+            _toplevel: toplevel,
+        }
+    }
+
+    /// The events received since the last call.
+    fn events(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.seen.events)
+    }
+}
+
+/*
+ * The tests
+ */
+
+#[test]
+fn super_shift_e_through_keyboard_key_stops_the_loop() {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    assert!(harness.state.running);
+    harness.super_shift_e(InputSource::Physical, true);
+    assert!(!harness.state.running, "the default exit binding fired");
+}
+
+#[test]
+fn a_synthetic_key_fires_binds_only_when_asked() {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    harness.super_shift_e(InputSource::Synthetic(1), false);
+    assert!(
+        harness.state.running,
+        "a synthetic key without binds goes to the client"
+    );
+    assert!(harness.state.suppressed_keys.is_empty());
+
+    harness.super_shift_e(InputSource::Synthetic(1), true);
+    assert!(!harness.state.running, "with binds, the exit binding fired");
+    assert!(
+        harness.state.suppressed_keys.is_empty(),
+        "its release was swallowed too"
+    );
+}
+
+#[test]
+fn a_warp_lands_exactly_across_outputs_stacked_vertically() {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    // A 1920×1080 output above a wider 2560×1440 one.
+    harness.add_output("TOP", (1920, 1080), (0, 0));
+    harness.add_output("BOTTOM", (2560, 1440), (0, 1080));
+
+    let on_bottom = Point::from((1000.5, 1500.25));
+    harness.state.pointer_motion_to(on_bottom, 0, InputSource::Physical);
+    assert_eq!(harness.pointer(), on_bottom, "the lower output, under the upper one");
+
+    let on_top = Point::from((12.75, 7.5));
+    harness.state.pointer_motion_to(on_top, 1, InputSource::Physical);
+    assert_eq!(harness.pointer(), on_top);
+
+    // Past the upper output's right edge but on the lower output: kept.
+    let only_bottom = Point::from((2200.0, 1200.0));
+    harness.state.pointer_motion_to(only_bottom, 2, InputSource::Physical);
+    assert_eq!(harness.pointer(), only_bottom);
+
+    // Off every output: to the nearest point on one, inside its far edges.
+    harness
+        .state
+        .pointer_motion_to(Point::from((1000.0, 9000.0)), 3, InputSource::Physical);
+    assert_eq!(harness.pointer(), Point::from((1000.0, 2519.0)));
+    harness
+        .state
+        .pointer_motion_to(Point::from((2300.0, 100.0)), 4, InputSource::Physical);
+    assert_eq!(
+        harness.pointer(),
+        Point::from((1919.0, 100.0)),
+        "the upper output is nearer"
+    );
+    harness
+        .state
+        .pointer_motion_to(Point::from((-50.0, 1300.0)), 5, InputSource::Synthetic(1));
+    assert_eq!(harness.pointer(), Point::from((0.0, 1300.0)));
+}
+
+#[test]
+fn a_click_reaches_the_client_surface_under_the_pointer() {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    harness.add_output("A", (1920, 1080), (0, 0));
+    let mut app = harness.connect();
+    let window = app.window(&mut harness, 300, 200);
+
+    let mapped = harness
+        .state
+        .space
+        .elements()
+        .next()
+        .cloned()
+        .expect("the window is mapped");
+    let geometry = harness
+        .state
+        .space
+        .element_geometry(&mapped)
+        .expect("it is in the space");
+    let centre = Point::from((
+        f64::from(geometry.loc.x + geometry.size.w / 2),
+        f64::from(geometry.loc.y + geometry.size.h / 2),
+    ));
+    let (under, origin) = harness.state.surface_under(centre).expect("a surface at the centre");
+    assert_eq!(under.id().protocol_id(), window.surface.id().protocol_id());
+    app.events();
+
+    harness.state.pointer_motion_to(centre, 10, InputSource::Physical);
+    harness
+        .state
+        .pointer_button(BTN_LEFT, ButtonState::Pressed, 11, InputSource::Physical);
+    harness
+        .state
+        .pointer_button(BTN_LEFT, ButtonState::Released, 12, InputSource::Physical);
+    app.sync(&mut harness);
+
+    let id = window.surface.id().protocol_id();
+    let local = centre - origin;
+    let events = app.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.starts_with("pointer."))
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![
+            format!("pointer.enter {id} {} {}", local.x, local.y),
+            format!("pointer.button {BTN_LEFT} pressed"),
+            format!("pointer.button {BTN_LEFT} released"),
+        ]
+    );
+    assert!(
+        harness.state.focused_window().is_some_and(|focused| focused == mapped),
+        "the click focused the window"
+    );
+}
