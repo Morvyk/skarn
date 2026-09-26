@@ -378,9 +378,7 @@ impl Skarn {
             self.x11_helper_forget(surface.window_id());
         }
         let had_focus = self
-            .seat
-            .get_keyboard()
-            .and_then(|keyboard| keyboard.current_focus())
+            .keyboard_focus()
             .map(|focus| focus.same_window(&window))
             .unwrap_or(false);
         self.minimized.retain(|minimized| minimized.window != window);
@@ -675,11 +673,7 @@ impl XwmHandler for Skarn {
     fn allow_selection_access(&mut self, _xwm: XwmId, _selection: SelectionTarget) -> bool {
         // Only while an X11 window has the keyboard focus, so an X client cannot read the
         // clipboard in the background.
-        self.seat
-            .get_keyboard()
-            .and_then(|keyboard| keyboard.current_focus())
-            .map(|focus| focus.is_x11())
-            .unwrap_or(false)
+        self.keyboard_focus().map(|focus| focus.is_x11()).unwrap_or(false)
     }
 
     fn send_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_type: String, fd: OwnedFd) {

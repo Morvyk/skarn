@@ -13,7 +13,7 @@ use smithay::{
 };
 
 use crate::{
-    input::seat_tests::{App, Harness},
+    input::seat_tests::{App, Harness, Watchdog},
     ipc::actions::{ActionContext, ActionStart},
     state::Skarn,
     workspace::ActivationSource,
@@ -109,6 +109,41 @@ fn each_output_shows_a_workspace_and_new_windows_join_the_focused_one() {
         "placed on B"
     );
     assert_eq!(harness.state.focused_window(), Some(second));
+    check(&harness.state);
+}
+
+/// Focusing a window on the output that is not the focused one (a click on it without
+/// `focus_follows_pointer`, an activation) moves the focused output there from inside Smithay's
+/// report of the focus change, which holds the keyboard's lock. Settling the workspace focus
+/// asked the keyboard for its focus there, and the compositor froze.
+#[test]
+fn focusing_a_window_on_another_output_makes_that_output_the_focused_one() {
+    let Some(mut harness) = two_outputs() else {
+        return;
+    };
+    let mut app = harness.connect();
+    let first = open(&mut harness, &mut app);
+    run(
+        &mut harness,
+        r#"{"focus-output": {"output": "B", "warp_pointer": false}}"#,
+    )
+    .unwrap();
+    let second = open(&mut harness, &mut app);
+    run(
+        &mut harness,
+        r#"{"focus-output": {"output": "A", "warp_pointer": false}}"#,
+    )
+    .unwrap();
+    assert_eq!(harness.state.focused_window(), Some(first));
+    assert_eq!(harness.state.workspaces.set.focused_output(), Some("A"));
+
+    let _watchdog = Watchdog::new("focusing a window on another output");
+    harness
+        .state
+        .focus_window(&second, smithay::utils::SERIAL_COUNTER.next_serial());
+    harness.dispatch();
+    assert_eq!(harness.state.focused_window(), Some(second));
+    assert_eq!(harness.state.workspaces.set.focused_output(), Some("B"));
     check(&harness.state);
 }
 

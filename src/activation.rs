@@ -175,10 +175,7 @@ impl Skarn {
 
     /// Whether `window` holds the keyboard focus itself.
     fn has_keyboard_focus(&self, window: &Window) -> bool {
-        self.seat
-            .get_keyboard()
-            .and_then(|keyboard| keyboard.current_focus())
-            .is_some_and(|focus| focus.same_window(window))
+        self.keyboard_focus().is_some_and(|focus| focus.same_window(window))
     }
 
     /// Marks `window` urgent unless it holds the keyboard focus, reporting a change.

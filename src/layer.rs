@@ -227,7 +227,7 @@ impl Skarn {
     /// is not recorded: the focus goes back past it to what it was taken from. A popup of a
     /// window is recorded as its window, since its grab ends when the keyboard leaves it.
     pub fn remember_focus_before_layer(&mut self) {
-        let Some(focus) = self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus()) else {
+        let Some(focus) = self.keyboard_focus() else {
             self.focus_before_layer = None;
             return;
         };
@@ -272,7 +272,7 @@ impl Skarn {
             self.focus_layer(&layer, serial);
             return;
         }
-        let focus = self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus());
+        let focus = self.keyboard_focus();
         let Some(KeyboardFocusTarget::Layer(layer)) = focus else {
             return;
         };

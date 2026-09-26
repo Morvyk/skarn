@@ -442,7 +442,7 @@ impl Skarn {
 
         // Dialogs, menus, grabs, drags, global shortcuts.
         self.ui_suspend();
-        let focus = self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus());
+        let focus = self.keyboard_focus();
         let focus = match focus {
             // A menu closes: the focus comes back to its window or layer surface.
             Some(KeyboardFocusTarget::Popup(popup)) => {
@@ -687,9 +687,7 @@ impl Skarn {
             }
             // A lock surface that is still alive does not keep the keyboard.
             let lock_focused = self
-                .seat
-                .get_keyboard()
-                .and_then(|keyboard| keyboard.current_focus())
+                .keyboard_focus()
                 .is_some_and(|focus| matches!(focus, KeyboardFocusTarget::Lock(_)));
             if lock_focused {
                 if let Some(keyboard) = self.seat.get_keyboard() {

@@ -384,6 +384,11 @@ pub struct Skarn {
     /// where it goes back when the layer surface lets go of it, rather than to whichever window
     /// is topmost. Never a layer surface itself ([`Skarn::remember_focus_before_layer`]).
     pub focus_before_layer: Option<KeyboardFocusTarget>,
+    /// The keyboard focus Smithay is setting, while it reports the change
+    /// (`SeatHandler::focus_changed`); `None` the rest of the time. Smithay holds the keyboard's
+    /// lock for that report, so what runs from it reads the focus from here
+    /// ([`Skarn::keyboard_focus`]) instead of asking the keyboard, which would never answer.
+    pub keyboard_focus_in_flight: Option<Option<KeyboardFocusTarget>>,
     /// Workspaces (see [`crate::workspace`]).
     pub workspaces: crate::workspace::WorkspaceState,
     /// The primary selection, data-control and Skarn's own selections (see [`crate::selection`]).
@@ -621,6 +626,7 @@ impl Skarn {
             retired_xwm: None,
             xwayland_restarts: 0,
             focus_before_layer: None,
+            keyboard_focus_in_flight: None,
             workspaces,
             selection,
             ipc,
@@ -1384,6 +1390,10 @@ impl SeatHandler for Skarn {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&KeyboardFocusTarget>) {
+        // Smithay holds the keyboard's lock until this returns: what runs from here learns the
+        // focus from `keyboard_focus`, and whatever would move it again waits for the loop
+        // (`defer_while_keyboard_busy`). Asking the keyboard would wait for that lock forever.
+        self.keyboard_focus_in_flight = Some(focused.cloned());
         let dh = &self.display_handle;
         let client = focused
             .and_then(|target| target.surface())
@@ -1396,6 +1406,7 @@ impl SeatHandler for Skarn {
         // While the session is locked only a lock surface may have the keyboard.
         self.lock_focus_changed(focused);
         self.on_focus_changed(focused);
+        self.keyboard_focus_in_flight = None;
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {

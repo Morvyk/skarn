@@ -426,18 +426,27 @@ impl Skarn {
     /// The keyboard focus after a batch: `focus` if it came for the focused output, else, if the
     /// focus is on a window that is not in the space any more (or a menu of one), what the focused
     /// output shows.
+    ///
+    /// A batch can come from a focus change Smithay is reporting (the keyboard went to something
+    /// on another output: `workspace_focus_changed`), with the keyboard's lock held: the focus is
+    /// then read without asking the keyboard, and moved only once the report is over.
     fn settle_workspace_focus(&mut self, focus: Option<WorkspaceId>) {
         let focused_output = self.workspaces.set.focused_output().map(str::to_owned);
         let target = focus
             .filter(|id| focused_output.is_some() && self.workspaces.set.shown_on(*id) == focused_output.as_deref());
         if let Some(id) = target {
-            self.focus_workspace(id);
+            if !self.defer_while_keyboard_busy(move |state| state.settle_workspace_focus(focus)) {
+                self.focus_workspace(id);
+            }
             return;
         }
         let Some(window) = self.focused_window() else {
             return;
         };
         if self.space.elements().any(|shown| *shown == window) {
+            return;
+        }
+        if self.defer_while_keyboard_busy(move |state| state.settle_workspace_focus(focus)) {
             return;
         }
         let shown = focused_output

@@ -90,10 +90,7 @@ impl ShortcutsInhibit {
 impl Skarn {
     /// The surface holding the keyboard focus.
     fn keyboard_focus_surface(&self) -> Option<WlSurface> {
-        self.seat
-            .get_keyboard()
-            .and_then(|keyboard| keyboard.current_focus())
-            .and_then(|focus| focus.surface())
+        self.keyboard_focus().and_then(|focus| focus.surface())
     }
 
     /// Whether keyboard shortcuts are inhibited now, for the keyboard filter.

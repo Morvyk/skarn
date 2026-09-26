@@ -1056,9 +1056,7 @@ impl Skarn {
         let (modal, time) = (self.ui.is_modal(), self.clock.now().as_millis());
         end_grab_for_hidden_window(self, &pointer, modal, SERIAL_COUNTER.next_serial(), time);
         let had_focus = self
-            .seat
-            .get_keyboard()
-            .and_then(|keyboard| keyboard.current_focus())
+            .keyboard_focus()
             .map(|focus| focus.same_window(window))
             .unwrap_or(false);
         if win::is_fullscreen(window) {
@@ -1903,9 +1901,7 @@ impl XdgShellHandler for Skarn {
         }
         if let Some(window) = window {
             let had_focus = self
-                .seat
-                .get_keyboard()
-                .and_then(|keyboard| keyboard.current_focus())
+                .keyboard_focus()
                 .map(|focus| focus.surface().as_ref() == Some(surface.wl_surface()))
                 .unwrap_or(false);
             for output in self.space.outputs() {
