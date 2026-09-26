@@ -564,3 +564,39 @@ fn a_bar_menu_grabs_when_its_grab_comes_before_its_parent() {
     );
     assert!(!keyboard.is_grabbed());
 }
+
+/// A shell that quits (or crashes) takes its bar with it: Smithay reports the layer surface
+/// destroyed after the client's `wl_surface` is already gone, so it is found by its handle. The
+/// bar leaves the layer map at once, its exclusive zone goes and the output is repainted, instead
+/// of the bar staying on screen and the work area staying short until something else changed.
+#[test]
+fn a_disconnected_shell_s_bar_is_unmapped_at_once() {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    let output = harness.add_output("A", (1920, 1080), (0, 0));
+    let mut shell = Shell::connect(&mut harness);
+    let bar = shell.layer(
+        &mut harness,
+        None,
+        zwlr_layer_shell_v1::Layer::Top,
+        zwlr_layer_surface_v1::Anchor::Bottom
+            | zwlr_layer_surface_v1::Anchor::Left
+            | zwlr_layer_surface_v1::Anchor::Right,
+        (0, 34),
+        zwlr_layer_surface_v1::KeyboardInteractivity::None,
+    );
+    bar.layer.set_exclusive_zone(34);
+    bar.surface.commit();
+    assert!(shell.sync(&mut harness));
+    let zone = || smithay::desktop::layer_map_for_output(&output).non_exclusive_zone();
+    assert_eq!(zone().size.h, 1080 - 34);
+
+    drop(bar);
+    drop(shell);
+    for _ in 0..4 {
+        harness.dispatch();
+    }
+    assert_eq!(smithay::desktop::layer_map_for_output(&output).layers().count(), 0);
+    assert_eq!(zone().size.h, 1080, "the bar's exclusive zone outlived it");
+}
