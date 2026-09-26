@@ -24,6 +24,10 @@
 //! `all_outputs_source` capability it is as big as Skarn makes it, the outputs' bounding box at
 //! their largest scale; without, it is inert, as Skarn's is, and its sessions stop at once.
 //!
+//! With [`Setup::notifier`] it offers `skarn_notifier_v1` too: the test sends notifications
+//! ([`Skarn::notify`]), numbered per bound object from 1 as Skarn numbers them, and the portal's
+//! answers are logged (`sent N`, `failed N reason`).
+//!
 //! Global shortcuts are grabbed and the shortcuts dialog answered as Skarn at M4.3 does, by a
 //! stand-in for its rules: without the `shortcuts` capability every grab is
 //! `rejected(unavailable)` and every dialog `cancelled(unavailable)`; with it, a grab is
@@ -68,6 +72,7 @@ use calloop::channel::{self, Sender};
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, Mode, PostAction};
 use skarn_protocols::portal::v1::server::skarn_color_picker_v1::{self, SkarnColorPickerV1};
+use skarn_protocols::portal::v1::server::skarn_notifier_v1::{self, SkarnNotifierV1};
 use skarn_protocols::portal::v1::server::skarn_portal_dialog_v1::{self, SkarnPortalDialogV1};
 use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::{
     self, Capability, DialogFlags, SkarnPortalManagerV1,
@@ -180,6 +185,8 @@ pub struct Setup {
     pub seat: bool,
     /// Whether it offers `skarn_screenshot_manager_v1`, as Skarn with screenshots does.
     pub screenshots: bool,
+    /// Whether it offers `skarn_notifier_v1`, as Skarn that sends notifications does.
+    pub notifier: bool,
 }
 
 /// What the pointer looks like: its image, `0xAARRGGBB` premultiplied for every pixel, row
@@ -234,6 +241,7 @@ impl Default for Setup {
                 .collect(),
             seat: true,
             screenshots: false,
+            notifier: false,
         }
     }
 }
@@ -289,6 +297,8 @@ pub struct Skarn {
     pointer: HashMap<String, (i32, i32)>,
     /// What the pointer looks like.
     pointer_image: PointerImage,
+    /// The bound notifiers, each with the serial of its last notification.
+    notifiers: Vec<(SkarnNotifierV1, u32)>,
     log: Log,
 }
 
@@ -551,6 +561,9 @@ fn serve(setup: Setup, socket: UnixStream, log: Log, actions: channel::Channel<R
     if setup.screenshots {
         dh.create_global::<Skarn, SkarnScreenshotManagerV1, ()>(1, ());
     }
+    if setup.notifier {
+        dh.create_global::<Skarn, SkarnNotifierV1, ()>(1, ());
+    }
     let output_globals = setup
         .outputs
         .iter()
@@ -611,6 +624,7 @@ fn serve(setup: Setup, socket: UnixStream, log: Log, actions: channel::Channel<R
             cursor_sessions: Vec::new(),
             pointer: HashMap::new(),
             pointer_image: PointerImage::arrow((16, 16), (1, 1), 0x202020),
+            notifiers: Vec::new(),
             log,
         },
         running: true,
@@ -2637,6 +2651,106 @@ impl Dispatch<SkarnPortalDialogV1, ()> for Skarn {
         if let skarn_portal_dialog_v1::Request::Destroy = request {
             state.dialog_clients.retain(|(known, _)| known != dialog);
             state.log("skarn_portal_dialog_v1.destroy".into());
+        }
+    }
+}
+
+/*
+ * Notifications
+ */
+
+/// A notification the fake sends, as `skarn_notifier_v1.notify` carries it.
+#[derive(Clone, Debug)]
+pub struct Notification {
+    pub app_name: String,
+    pub app_icon: String,
+    pub summary: String,
+    pub body: String,
+    pub image: String,
+    pub file: String,
+    pub actions: skarn_notifier_v1::Action,
+    pub urgency: skarn_notifier_v1::Urgency,
+    pub timeout: i32,
+}
+
+impl Notification {
+    /// What Skarn sends for a screenshot saved as `file` and copied: both actions, the file as
+    /// the image, as 03 §13.1 has it.
+    pub fn saved(file: &str) -> Self {
+        let name = std::path::Path::new(file).file_name().unwrap().to_string_lossy();
+        Notification {
+            app_name: "Screenshot".into(),
+            app_icon: "applets-screenshooter".into(),
+            summary: "Screenshot copied".into(),
+            body: format!("Saved as {name}"),
+            image: file.into(),
+            file: file.into(),
+            actions: skarn_notifier_v1::Action::Open | skarn_notifier_v1::Action::ShowInFolder,
+            urgency: skarn_notifier_v1::Urgency::Normal,
+            timeout: -1,
+        }
+    }
+}
+
+impl Skarn {
+    /// Sends `notification` to the newest bound notifier, as Skarn does, and returns its serial.
+    pub fn notify(&mut self, notification: Notification) -> u32 {
+        let (notifier, serial) = self
+            .notifiers
+            .last_mut()
+            .expect("the portal bound no skarn_notifier_v1");
+        *serial += 1;
+        notifier.notify(
+            *serial,
+            notification.app_name,
+            notification.app_icon,
+            notification.summary,
+            notification.body,
+            notification.image,
+            notification.file,
+            notification.actions,
+            notification.urgency,
+            notification.timeout,
+        );
+        *serial
+    }
+}
+
+impl GlobalDispatch<SkarnNotifierV1, ()> for Skarn {
+    fn bind(
+        state: &mut Skarn,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<SkarnNotifierV1>,
+        _data: &(),
+        data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        let notifier = data_init.init(resource, ());
+        state.log(format!("bind skarn_notifier_v1 {}", notifier.version()));
+        state.notifiers.push((notifier, 0));
+    }
+}
+
+/// The portal's answers are logged: `sent N`, `failed N reason`.
+impl Dispatch<SkarnNotifierV1, ()> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        notifier: &SkarnNotifierV1,
+        request: skarn_notifier_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        use skarn_notifier_v1::Request;
+        match request {
+            Request::Sent { serial } => state.log(format!("sent {serial}")),
+            Request::Failed { serial, reason } => state.log(format!("failed {serial} {reason}")),
+            Request::Destroy => {
+                state.notifiers.retain(|(known, _)| known != notifier);
+                state.log("skarn_notifier_v1.destroy".into());
+            }
+            request => panic!("the fake Skarn does not implement {request:?}"),
         }
     }
 }
