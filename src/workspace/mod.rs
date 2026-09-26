@@ -19,7 +19,9 @@
 //! another output keeps its layout. [`Skarn::map_window`] knows this: a parked window that moves
 //! (a client placing itself, an X11 configure) moves where it is parked instead of appearing.
 //! While a window is parked, the geometry it returns to from maximized or fullscreen is kept
-//! relative to that origin as well ([`crate::shell::shift_saved_geometry`]).
+//! relative to that origin as well ([`crate::shell::shift_saved_geometry`]). A parked Wayland
+//! window is told `suspended` while nothing captures it (with `[workspaces] suspend_hidden`,
+//! [`Skarn::hidden_suspension_refresh`]); the capture draws it where it is parked (01 §3.14).
 
 // Parts of the model and of the read accessors are for the shell protocols (ext-workspace,
 // wlr-foreign-toplevel-management) and the capture of hidden windows, which come after this.
@@ -40,13 +42,14 @@ use smithay::{
     desktop::{Space, Window},
     output::Output,
     reexports::wayland_server::{protocol::wl_output::WlOutput, Client, DisplayHandle},
-    utils::{Logical, Point},
+    utils::{IsAlive, Logical, Point},
 };
 use tracing::debug;
 
 use crate::{
     capture::policy::{client_class, may_manage_windows},
     state::Skarn,
+    window as win,
 };
 use protocol::{ExtWorkspaceHandler, ExtWorkspaceState, Snapshot, WorkspaceRequest};
 
@@ -72,6 +75,10 @@ pub struct WorkspaceState {
     /// The model, an output or an urgency changed since ext-workspace's clients were told last
     /// ([`Skarn::workspace_protocol_refresh`]).
     protocol_dirty: bool,
+    /// The windows Skarn told `suspended` for being on a hidden workspace
+    /// ([`Skarn::hidden_suspension_refresh`]): only those are resumed when they are shown or
+    /// captured, so that the state a minimize set is never taken back here.
+    suspended: Vec<Window>,
 }
 
 impl WorkspaceState {
@@ -86,6 +93,7 @@ impl WorkspaceState {
             dirty: false,
             protocol,
             protocol_dirty: true,
+            suspended: Vec::new(),
         }
     }
 }
@@ -169,6 +177,15 @@ pub fn managed_windows_of<'a, W: Clone + PartialEq + 'a>(
     space.chain(parked).chain(minimized)
 }
 
+/// Whether a window on a hidden workspace is told `suspended` for being hidden (01 W4, §3.14):
+/// with `[workspaces] suspend_hidden`, while nothing captures it (a capture needs it drawing, and
+/// its first frame is then the last buffer it committed). A minimized window is not decided
+/// here: minimizing suspends it and restoring resumes it. An X11 window never is, as
+/// suspending it sets `_NET_WM_STATE_HIDDEN`, which says minimized.
+pub fn suspended_while_hidden(suspend_hidden: bool, captured: bool, minimized: bool, x11: bool) -> bool {
+    suspend_hidden && !captured && !minimized && !x11
+}
+
 /// The focused output: the model's, else (while the model knows no output, which only a
 /// compositor that was never told of one has) the output under `pointer`, else the first one.
 pub fn focused_output_in(space: &Space<Window>, model: Option<&str>, pointer: Point<f64, Logical>) -> Option<Output> {
@@ -236,6 +253,78 @@ impl Skarn {
             visible: geometry.is_some(),
             minimized,
             hidden: !minimized && set.is_hidden_member(window),
+        }
+    }
+
+    /// Whether anything captures `window` ([`crate::capture::CaptureState::is_window_captured`]):
+    /// a window that is not listed (it has no buffer yet) cannot be.
+    pub fn window_is_captured(&self, window: &Window) -> bool {
+        self.capture
+            .toplevels()
+            .find(|toplevel| toplevel.window == window)
+            .is_some_and(|toplevel| self.capture.is_window_captured(toplevel.identifier))
+    }
+
+    /// Once per main-loop turn, at the end of the capture pass (which knows what is captured
+    /// now): the parked windows of hidden workspaces are told `suspended` or resumed as
+    /// [`suspended_while_hidden`] says, and a window suspended here that was shown since (or
+    /// minimized, closed) leaves the list; a shown one is resumed. A Wayland window gets the
+    /// state in a configure; one that has not had its initial configure is left alone until it
+    /// has. Without hidden windows, and none suspended, it costs one walk over the workspaces.
+    pub(crate) fn hidden_suspension_refresh(&mut self) {
+        let set = &self.workspaces.set;
+        let hidden: Vec<Window> = set
+            .iter()
+            .filter(|ws| !set.is_visible(ws.id))
+            .flat_map(|ws| &ws.members)
+            .filter(|member| member.parked.is_some() && !member.minimized)
+            .map(|member| member.window.clone())
+            .collect();
+        if hidden.is_empty() && self.workspaces.suspended.is_empty() {
+            return;
+        }
+        let mut released = Vec::new();
+        self.workspaces.suspended.retain(|window| {
+            let kept = hidden.contains(window);
+            if !kept {
+                released.push(window.clone());
+            }
+            kept
+        });
+        for window in released {
+            let minimized = self.minimized.iter().any(|minimized| minimized.window == window);
+            if window.alive() && !minimized {
+                debug!("a window no longer hidden is resumed");
+                win::set_suspended(&window, false);
+                win::send_configure(&window, false);
+            }
+        }
+        let suspend_hidden = self.workspaces.config.suspend_hidden;
+        for window in hidden {
+            if !window.alive() {
+                continue;
+            }
+            let x11 = window.x11_surface().is_some();
+            let want = suspended_while_hidden(suspend_hidden, self.window_is_captured(&window), false, x11);
+            let suspended = self.workspaces.suspended.contains(&window);
+            if want == suspended {
+                continue;
+            }
+            if want {
+                if window
+                    .toplevel()
+                    .is_some_and(|toplevel| !toplevel.is_initial_configure_sent())
+                {
+                    continue;
+                }
+                debug!("a hidden window is suspended");
+                self.workspaces.suspended.push(window.clone());
+            } else {
+                debug!("a hidden window is resumed: it is captured");
+                self.workspaces.suspended.retain(|suspended| *suspended != window);
+            }
+            win::set_suspended(&window, want);
+            win::send_configure(&window, false);
         }
     }
 
@@ -428,5 +517,228 @@ mod accessor_tests {
         );
         assert!(!first.urgent && !first.special && first.number == Some(1));
         assert_eq!(first.output.as_deref(), Some("DP-1"));
+    }
+}
+
+/// The capture of hidden windows (01 §3.14) on a whole compositor ([`crate::input::seat_tests`]'s
+/// harness, which has no GPU: what is drawn is the GPU tests' part): where a parked window is for
+/// the capture, where it gets its frame callbacks, and when it is suspended.
+#[cfg(test)]
+mod hidden_tests {
+    use smithay::{
+        reexports::{wayland_protocols::xdg::shell::server::xdg_toplevel, wayland_server::Resource},
+        utils::Rectangle,
+        wayland::seat::WaylandFocus,
+    };
+
+    use super::*;
+    use crate::{
+        capture::{toplevels::ToplevelId, CaptureSource, ThumbnailSpec},
+        input::seat_tests::Harness,
+        ipc::actions::{ActionContext, ActionStart},
+    };
+
+    /// Every combination: only a hidden Wayland window that nothing captures is suspended, and
+    /// only while `suspend_hidden` asks for it.
+    #[test]
+    fn the_suspended_decision_table() {
+        let mut suspended = Vec::new();
+        for suspend_hidden in [false, true] {
+            for captured in [false, true] {
+                for minimized in [false, true] {
+                    for x11 in [false, true] {
+                        if suspended_while_hidden(suspend_hidden, captured, minimized, x11) {
+                            suspended.push((suspend_hidden, captured, minimized, x11));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(suspended, [(true, false, false, false)]);
+    }
+
+    fn run(harness: &mut Harness, action: &str) {
+        let action: skarn_ipc::Action = action.parse().expect("a valid action");
+        match harness.state.run_action(&action, &ActionContext::bind()) {
+            ActionStart::Done(Ok(_)) => {}
+            ActionStart::Done(Err(err)) => panic!("{action:?}: {}", err.message),
+            ActionStart::Pending(_) => panic!("workspace actions answer at once"),
+        }
+    }
+
+    /// Whether `window`'s pending state says `suspended`.
+    fn suspended(window: &Window) -> bool {
+        window
+            .toplevel()
+            .expect("a Wayland window")
+            .with_pending_state(|state| state.states.contains(xdg_toplevel::State::Suspended))
+    }
+
+    /// The identifier the toplevel list gave `window`.
+    fn identifier(state: &Skarn, window: &Window) -> ToplevelId {
+        state
+            .capture
+            .toplevels()
+            .find(|toplevel| toplevel.window == window)
+            .map(|toplevel| toplevel.identifier.clone())
+            .expect("the window is listed")
+    }
+
+    #[test]
+    fn a_hidden_window_is_captured_where_it_is_parked_and_suspended_only_while_nothing_captures_it() {
+        let Some(mut harness) = Harness::new() else {
+            return;
+        };
+        let output = harness.add_output("A", (1920, 1080), (0, 0));
+        harness.add_output("B", (1920, 1080), (1920, 0));
+        let mut app = harness.connect();
+        let toplevel = app.window(&mut harness, 300, 200);
+        let client_id = wayland_client::Proxy::id(&toplevel.surface).protocol_id();
+        let window = harness
+            .state
+            .managed_windows()
+            .find(|window| {
+                window
+                    .wl_surface()
+                    .is_some_and(|surface| surface.id().protocol_id() == client_id)
+            })
+            .cloned()
+            .expect("the window is managed");
+        harness.state.capture_refresh();
+        let id = identifier(&harness.state, &window);
+        let shown = harness.state.window_place(&id).expect("placed");
+        assert!(shown.on_screen() && !shown.hidden && !shown.minimized);
+        assert!(!suspended(&window));
+
+        // Workspace 3 on A: the window is parked, off screen but not minimized, where it was.
+        run(&mut harness, r#"{"focus-workspace": 3}"#);
+        harness.state.capture_refresh();
+        let place = harness.state.window_place(&id).expect("still placed");
+        assert!(place.hidden && !place.minimized && !place.on_screen());
+        assert_eq!(place.area, shown.area, "parked where it was on A");
+        // Its frame callbacks come from the capture, for its workspace's output.
+        assert_eq!(harness.state.hidden_window_output(&window), Some(output));
+        assert!(suspended(&window), "nothing captures it");
+        app.sync(&mut harness);
+
+        // A thumbnail of it (the picker's) captures it: it draws again, and is suspended once
+        // the thumbnail is gone.
+        let thumbnail = harness.state.capture.thumbnail_create(ThumbnailSpec {
+            source: CaptureSource::Toplevel(id.clone()),
+            max_size: (320, 180).into(),
+            max_fps: 30,
+            paint_cursor: false,
+        });
+        assert!(harness.state.window_is_captured(&window));
+        harness.state.capture_refresh();
+        assert!(!suspended(&window), "resumed while captured");
+        harness.state.capture.thumbnail_destroy(thumbnail);
+        harness.state.capture_refresh();
+        assert!(suspended(&window), "suspended once nothing captures it");
+
+        // `suspend_hidden = false` resumes it at once.
+        harness.state.workspaces.config.suspend_hidden = false;
+        harness.state.capture_refresh();
+        assert!(!suspended(&window));
+        harness.state.workspaces.config.suspend_hidden = true;
+        harness.state.capture_refresh();
+        assert!(suspended(&window));
+
+        // Shown again: resumed, and no longer Skarn's to resume.
+        run(&mut harness, r#"{"focus-workspace": "previous"}"#);
+        harness.state.capture_refresh();
+        assert!(!suspended(&window));
+        assert!(harness.state.workspaces.suspended.is_empty());
+        let back = harness.state.window_place(&id).expect("placed");
+        assert!(back.on_screen() && back.area == shown.area);
+
+        // Minimized: suspended by the minimize, which the refresh leaves alone, and it gets no
+        // callbacks from the capture, on its hidden workspace or not.
+        harness.state.minimize_window(&window);
+        harness.state.capture_refresh();
+        let place = harness.state.window_place(&id).expect("placed");
+        assert!(place.minimized && !place.hidden && !place.on_screen());
+        assert_eq!(harness.state.hidden_window_output(&window), None);
+        assert!(suspended(&window));
+        run(&mut harness, r#"{"focus-workspace": 3}"#);
+        harness.state.capture_refresh();
+        assert!(
+            harness.state.workspaces.suspended.is_empty(),
+            "a minimized window is not hidden"
+        );
+        assert_eq!(harness.state.hidden_window_output(&window), None);
+        assert!(suspended(&window));
+        app.sync(&mut harness);
+    }
+
+    /// The capture pass draws a window parked on a hidden workspace from its own buffer: its
+    /// scene, where it is parked and at the scale of its workspace's output, shows what its
+    /// client drew, with nothing of the screen around it.
+    #[test]
+    #[ignore = "needs a Vulkan device: cargo test -- --ignored"]
+    fn the_scene_of_a_parked_window_renders_its_buffer() {
+        use smithay::backend::{
+            allocator::Fourcc,
+            renderer::{ExportMem, Texture},
+        };
+
+        use crate::{
+            capture::{scene, views::SceneView},
+            color::OutputColorState,
+            render::VulkanRenderer,
+        };
+
+        // With `SKARN_VK_VALIDATION=1` the validation layer's messages are printed (`--nocapture`).
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        let Some(mut harness) = Harness::new() else {
+            return;
+        };
+        let mut renderer = VulkanRenderer::new_for_any_device().expect("a Vulkan device");
+        renderer.set_output_color(OutputColorState::SDR);
+        harness.add_output("A", (1920, 1080), (0, 0));
+        let mut app = harness.connect();
+        // Opaque red: B, G, R, A in memory.
+        let red = [0, 0, 255, 255];
+        let toplevel = app.window_filled(&mut harness, 64, 48, red);
+        let client_id = wayland_client::Proxy::id(&toplevel.surface).protocol_id();
+        let window = harness
+            .state
+            .managed_windows()
+            .find(|window| {
+                window
+                    .wl_surface()
+                    .is_some_and(|surface| surface.id().protocol_id() == client_id)
+            })
+            .cloned()
+            .expect("the window is managed");
+        harness.state.capture_refresh();
+        let id = identifier(&harness.state, &window);
+        run(&mut harness, r#"{"focus-workspace": 3}"#);
+        harness.state.capture_refresh();
+
+        let place = harness.state.window_place(&id).expect("placed");
+        assert!(place.hidden && !place.on_screen());
+        let geometry = harness
+            .state
+            .capture_geometry(&CaptureSource::Toplevel(id.clone()))
+            .expect("a geometry");
+        assert_eq!(geometry.size, (64, 48).into());
+        let built = scene::window_scene(&mut renderer, &place.window, place.area, &[], &geometry, None);
+        let mut view = SceneView::new(&mut renderer, geometry.size, geometry.content_scale()).expect("a view");
+        let drawn = view
+            .update(&mut renderer, &built.elements(false), built.clear())
+            .expect("drawn")
+            .expect("something was drawn");
+        drawn.wait().expect("the GPU is done");
+        let texture = view.texture().texture();
+        let mapping = renderer
+            .copy_texture(texture, Rectangle::from_size(texture.size()), Fourcc::Argb8888)
+            .expect("a readback");
+        let pixels = renderer.map_texture(&mapping).expect("mapped").to_vec();
+        let at = |x: usize, y: usize| -> [u8; 4] { pixels[(y * 64 + x) * 4..][..4].try_into().unwrap() };
+        for (x, y) in [(0, 0), (32, 24), (63, 47)] {
+            assert_eq!(at(x, y), red, "({x}, {y})");
+        }
+        app.sync(&mut harness);
     }
 }

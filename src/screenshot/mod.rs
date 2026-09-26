@@ -883,7 +883,7 @@ impl Skarn {
         let client = self
             .capture_geometry(&CaptureSource::Toplevel(identifier.as_str().into()))
             .ok_or_else(|| error(ErrorCode::NoSuchWindow, format!("there is no window {identifier}")))?;
-        let framed = if frame && !place.minimized {
+        let framed = if frame && place.on_screen() {
             crate::backend::render_elements::decoration_frame(&self.decorations, &self.space, &place.window)
                 .map(|(rect, _)| rect)
         } else {
@@ -913,10 +913,10 @@ impl Skarn {
             hdr_to_sdr: self.screenshot.config.hdr_to_sdr(peak),
             ..OutputColorState::SDR
         };
-        let companions = if place.minimized {
-            Vec::new()
-        } else {
+        let companions = if place.on_screen() {
             scene::companions(&self.space, &place.window, place.area)
+        } else {
+            Vec::new()
         };
         let taken = SystemTime::now();
         let pointer = scene::CapturePointer {
@@ -934,7 +934,7 @@ impl Skarn {
         let renderer = &mut device.renderer;
         let saved = renderer.output_color();
         renderer.set_output_color(still);
-        let pointer = (cursor && !place.minimized).then_some(&pointer);
+        let pointer = (cursor && place.on_screen()).then_some(&pointer);
         let built = match framed {
             Some(rect) => scene::framed_window_scene(
                 renderer,

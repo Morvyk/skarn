@@ -189,6 +189,19 @@ pub(crate) struct WindowPlace {
     pub area: Rectangle<i32, Logical>,
     /// Minimized: on no output, suspended, and never under the pointer.
     pub minimized: bool,
+    /// On a hidden workspace: parked, off screen and never under the pointer, but (unlike a
+    /// minimized window) suspended only while nothing captures it, so its captures are live
+    /// (01 §3.14).
+    pub hidden: bool,
+}
+
+impl WindowPlace {
+    /// Whether the display shows the window somewhere: only then can the pointer be over it and
+    /// override-redirect companions overlap it. Frame callbacks ask about `minimized` alone: a
+    /// hidden window that is captured draws at the capture's pace.
+    pub fn on_screen(&self) -> bool {
+        !self.minimized && !self.hidden
+    }
 }
 
 impl CaptureState {
@@ -413,6 +426,18 @@ impl CaptureState {
         })
     }
 
+    /// Whether anything captures the window `identifier`, so that it must draw although it is on
+    /// a hidden workspace (01 §3.14): a live image session of any client, silent previews
+    /// included (a hyprland-toplevel-export stream stays one until it had no frame for
+    /// [`export::IDLE_STREAM`]), or a thumbnail of it (the picker's).
+    pub fn is_window_captured(&self, identifier: &str) -> bool {
+        let of_window = |source: &CaptureSource| matches!(source, CaptureSource::Toplevel(id) if &**id == identifier);
+        self.sessions
+            .values()
+            .any(|session| session.is_live() && of_window(&session.source))
+            || self.thumbnails.sources().any(|(_, source)| of_window(source))
+    }
+
     /// Whether the IPC lists `session`.
     fn listed(session: &Session) -> bool {
         !session.stopped && session.counts_as_sharing
@@ -464,6 +489,9 @@ impl Skarn {
         self.capture_cursors();
         self.capture_thumbnails();
         protocol::report_session_changes(self);
+        // Last, once this pass started and ended captures: a window on a hidden workspace draws
+        // exactly while something captures it.
+        self.hidden_suspension_refresh();
     }
 
     /// How `source` is captured right now; `None` when it is gone (the all-outputs source is gone while
@@ -502,6 +530,7 @@ impl Skarn {
                 window: window.clone(),
                 area,
                 minimized: false,
+                hidden: false,
             });
         }
         if let Some(minimized) = self.minimized.iter().find(|minimized| minimized.window == *window) {
@@ -509,17 +538,20 @@ impl Skarn {
                 window: window.clone(),
                 area: Rectangle::new(minimized.location, window.geometry().size),
                 minimized: true,
+                hidden: false,
             });
         }
-        // A window of a hidden workspace: where it is parked on its workspace's output. It is
-        // off screen as a minimized one is (S1.WM.5 tells the two apart), so its captures go on.
+        // A window of a hidden workspace: where it is parked on its workspace's output, at its
+        // current size. It is off screen, but not frozen as a minimized one is: it draws while
+        // something captures it (01 §3.14).
         let set = &self.workspaces.set;
         let offset = set.member(window)?.parked?;
         let origin = self.window_workspace_origin(window).unwrap_or_default();
         Some(WindowPlace {
             window: window.clone(),
             area: Rectangle::new(origin + offset, window.geometry().size),
-            minimized: true,
+            minimized: false,
+            hidden: true,
         })
     }
 

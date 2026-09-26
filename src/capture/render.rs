@@ -56,8 +56,10 @@
 //! them when the pass finds nothing new for a pending frame of it: a client may commit only to
 //! ask for its next callback (Firefox does whenever it has nothing new to draw), and would never
 //! draw again without it. Those come at most once per refresh of the output they are sent for,
-//! so a client asking again at once does not keep the pass busy. A minimized window gets none:
-//! it is suspended, and its stream shows its last frame until it is restored.
+//! so a client asking again at once does not keep the pass busy. A window on a hidden workspace
+//! gets them too, for its workspace's output: it is not suspended while it is captured
+//! (01 §3.14). A minimized window gets none: it is suspended, and its stream shows its last
+//! frame until it is restored.
 //!
 //! # How
 //!
@@ -118,7 +120,7 @@ use smithay::{
             Resource,
         },
     },
-    utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size},
+    utils::{Buffer, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size},
     wayland::{
         compositor::with_states,
         seat::WaylandFocus,
@@ -577,15 +579,15 @@ impl Skarn {
                 continue;
             };
             let client = place.window.wl_surface().and_then(|surface| surface.client());
-            // The pointer only shows over the window (never over a minimized one): a change
-            // matters where it is or was over it.
+            // The pointer only shows over the window (never over one off screen, minimized or
+            // on a hidden workspace): a change matters where it is or was over it.
             let over = |pointer: &Option<(Point<f64, Logical>, CursorImageStatus)>| {
                 pointer
                     .as_ref()
                     .is_some_and(|(location, _)| place.area.to_f64().contains(*location))
             };
             let pointer_changed =
-                paint_cursors && pointer_changed && !place.minimized && (over(&pointer) || over(&last_pointer));
+                paint_cursors && pointer_changed && place.on_screen() && (over(&pointer) || over(&last_pointer));
             let changed = client.is_some_and(|client| committed.contains(&client.id())) || pointer_changed;
             let Some(frame) = self.capture.pending_frame(session) else {
                 // What changed is new to the session's next frame, which must not wait for the
@@ -613,10 +615,10 @@ impl Skarn {
                 continue;
             }
             self.capture.schedule.due.remove(&session);
-            let companions = if place.minimized {
-                Vec::new()
-            } else {
+            let companions = if place.on_screen() {
                 scene::companions(&self.space, &place.window, place.area)
+            } else {
+                Vec::new()
             };
             frames.push(WindowFrame {
                 frame,
@@ -684,7 +686,7 @@ impl Skarn {
                 .find(|(window, built, _)| *window == place.window && *built == geometry)
                 .map(|(_, _, scene)| scene.clone());
             let scene = built.unwrap_or_else(|| {
-                let pointer = (!place.minimized).then_some(&pointer);
+                let pointer = place.on_screen().then_some(&pointer);
                 let scene = scene::window_scene(renderer, &place.window, place.area, &companions, &geometry, pointer);
                 let scene = Rc::new(scene);
                 scenes.push((place.window.clone(), geometry, scene.clone()));
@@ -696,7 +698,8 @@ impl Skarn {
                 size: geometry.size,
                 scale: geometry.content_scale(),
                 presented,
-                // A minimized window is suspended: it freezes on its last frame.
+                // A minimized window is suspended: it freezes on its last frame. A hidden one is
+                // not while it is captured, and draws at the capture's pace.
                 window: (!place.minimized).then_some((identifier, place.window)),
             };
             let (session, pending) = (frame.session, frame.frame);
@@ -1080,9 +1083,18 @@ impl Skarn {
 
     /// The output a hidden `window` gets its frame callbacks from the capture for; `None` when
     /// the display shows the window (it draws at the display's pace), and for a window that is
-    /// minimized or closed.
-    pub(super) fn hidden_window_output(&self, window: &Window) -> Option<Output> {
-        self.space.element_location(window)?;
+    /// minimized or closed. A window parked on a hidden workspace gets them for its workspace's
+    /// output (the first output while that one is gone), whose refresh rate is the one it would
+    /// draw at when shown.
+    pub(crate) fn hidden_window_output(&self, window: &Window) -> Option<Output> {
+        if self.space.element_location(window).is_none() {
+            if !window.alive() || !self.workspaces.set.is_hidden_member(window) {
+                return None;
+            }
+            return self
+                .window_workspace_output(window)
+                .or_else(|| self.space.outputs().next().cloned());
+        }
         let surface = window.wl_surface()?;
         let shown = with_states(&surface, |states| surface_primary_scanout_output(&surface, states)).is_some();
         if shown {

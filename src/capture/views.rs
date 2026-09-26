@@ -1137,12 +1137,13 @@ impl Skarn {
                     )
                 }
                 ThumbnailPlace::Window(place) => {
-                    let companions = if place.minimized {
-                        Vec::new()
-                    } else {
+                    // Nothing overlaps a window off screen, and the pointer is never over it.
+                    let companions = if place.on_screen() {
                         scene::companions(&self.space, &place.window, place.area)
+                    } else {
+                        Vec::new()
                     };
-                    let painted = painted.filter(|_| !place.minimized);
+                    let painted = painted.filter(|_| place.on_screen());
                     let scene =
                         scene::window_scene(renderer, &place.window, place.area, &companions, &geometry, painted);
                     (scene, true)
@@ -1193,8 +1194,9 @@ impl Skarn {
     /// anything but live; this way the thumbnail's rate paces it. An update that drew nothing
     /// sends them too, at that rate at most ([`Thumbnails::frame_callbacks`]): its client may
     /// have committed only to ask for its next callback, and would otherwise wait for the
-    /// display's; when they come too early, the pass runs again once they may be sent. A
-    /// minimized window gets none: it is suspended.
+    /// display's; when they come too early, the pass runs again once they may be sent. A window
+    /// on a hidden workspace gets them as well (a thumbnail keeps it from being suspended,
+    /// 01 §3.14). A minimized window gets none: it is suspended.
     fn thumbnail_frame_callbacks(&mut self, id: ThumbnailId, window: &Window, drawn: bool, now: Instant) {
         let Some(output) = self.hidden_window_output(window) else {
             return;

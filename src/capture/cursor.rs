@@ -6,9 +6,9 @@
 //! its source and what it looks like:
 //!
 //! * `enter` once the pointer's image comes to intersect the source's buffer, `leave` once it no
-//!   longer does, once the pointer is hidden, and while it is over a minimized window, which is
-//!   on no output. The protocol counts the image, not the hotspot: an arrow whose tip is just
-//!   left of an output reaches into it.
+//!   longer does, once the pointer is hidden, and while it is over a window off screen (minimized
+//!   or on a hidden workspace), which is on no output. The protocol counts the image, not the
+//!   hotspot: an arrow whose tip is just left of an output reaches into it.
 //! * `position` while it is inside, at most once per capture pass: where the hotspot is in the
 //!   buffer coordinates of the source, as an image session's buffers show it
 //!   ([`SourceGeometry::map_point`]): the output's native pixels, the window letterboxed into
@@ -90,7 +90,7 @@ pub struct CursorView {
     /// Where the pointer's hotspot is, in the buffer coordinates of the source.
     pub position: Point<i32, Buffer>,
     /// The pointer's image at the source's scale; `None` while it shows nothing over the source
-    /// (hidden, or over a minimized window).
+    /// (hidden, or over a window off screen).
     pub image: Option<CursorImage>,
     /// The size of the source's buffers: the captured area.
     pub area: Size<i32, Buffer>,
@@ -516,8 +516,9 @@ impl Skarn {
                 // As its sessions' buffers show it: letterboxed while they wait for its new size.
                 let size = self.window_buffer_size(identifier)?;
                 let geometry = self.capture_geometry(source)?.letterboxed((size.w, size.h).into());
-                // A minimized window is on no output: the pointer is never over it.
-                (geometry, !place.minimized)
+                // A window off screen (minimized, or on a hidden workspace) is on no output: the
+                // pointer is never over it.
+                (geometry, place.on_screen())
             }
             source => (self.capture_geometry(source)?, true),
         };
