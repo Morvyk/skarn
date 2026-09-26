@@ -478,6 +478,45 @@ pub enum ColorPick {
     Unavailable,
 }
 
+bitflags! {
+    /// What the user may do with a notification's file (`skarn_notifier_v1.action`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct NotifyActions: u32 {
+        /// Clicking the notification opens the file with the default application.
+        const OPEN = 1;
+        /// A "Show in Folder" button shows the file in the file manager.
+        const SHOW_IN_FOLDER = 2;
+    }
+}
+
+/// How urgent a notification is, as `org.freedesktop.Notifications` spells it (the byte of the
+/// `urgency` hint).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NotifyUrgency {
+    Low = 0,
+    #[default]
+    Normal = 1,
+    Critical = 2,
+}
+
+/// A notification Skarn asks the portal to show (`skarn_notifier_v1.notify`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotifyRequest {
+    pub app_name: String,
+    pub app_icon: String,
+    pub summary: String,
+    /// Plain text: the portal escapes it for a server that reads markup.
+    pub body: String,
+    /// The absolute path of an image to show, or "".
+    pub image: String,
+    /// The absolute path `actions` act on, or "", in which case there are none.
+    pub file: String,
+    pub actions: NotifyActions,
+    pub urgency: NotifyUrgency,
+    /// Milliseconds; -1 leaves it to the server, 0 never expires.
+    pub timeout: i32,
+}
+
 /// What the D-Bus side asks of the media thread.
 #[derive(Debug)]
 pub enum MediaCommand {
@@ -563,6 +602,9 @@ pub enum MediaCommand {
     },
     /// Forget dialog client `id`'s parent (destroys its `skarn_portal_dialog_v1`).
     ReleaseDialogClient { id: OpId },
+    /// Tell Skarn how notification `serial` went: shown (`sent`), or not (`failed`, with the
+    /// reason for its log).
+    NotifyResult { serial: u32, result: Result<(), String> },
     /// The portal is exiting: drop every stream and object and leave the loop.
     Shutdown,
 }
@@ -588,6 +630,9 @@ pub enum MediaEvent {
     ShortcutRejected { key: ShortcutKey, reason: RejectReason },
     /// The parent window of dialog client `id` went away.
     DialogParentClosed { id: OpId },
+    /// Skarn asks for notification `serial` to be shown. The D-Bus side answers each with one
+    /// [`MediaCommand::NotifyResult`].
+    Notify { serial: u32, notification: NotifyRequest },
     /// One batch of variables to export to the session (an empty value unsets).
     Environment(Vec<(String, String)>),
     /// Skarn closed the Wayland connection: the portal exits normally.
@@ -727,6 +772,14 @@ mod tests {
             "AvailableCursorModes without Metadata"
         );
         assert_eq!((SourceTypes::MONITOR | SourceTypes::WINDOW).bits(), 3);
+        assert_eq!(
+            [NotifyActions::OPEN, NotifyActions::SHOW_IN_FOLDER].map(|actions| actions.bits()),
+            [1, 2]
+        );
+        assert_eq!(
+            [NotifyUrgency::Low, NotifyUrgency::Normal, NotifyUrgency::Critical].map(|urgency| urgency as u8),
+            [0, 1, 2]
+        );
         assert_eq!(
             [0, 1, 2, 3, u32::MAX].map(PersistMode::from_dbus),
             [

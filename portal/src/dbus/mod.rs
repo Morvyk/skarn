@@ -34,7 +34,8 @@ use zbus::names::{BusName, OwnedUniqueName};
 
 use crate::Exit;
 use crate::file_chooser::{self, FileChooser};
-use crate::media::api::{Capabilities, MediaCommand, MediaEvent, MediaEvents, MediaHandle};
+use crate::media::api::{Capabilities, MediaCommand, MediaEvent, MediaEvents, MediaHandle, NotifyRequest};
+use crate::notify::Notifier;
 use crate::routing::{self, Routing};
 use crate::runtime_state::SessionRecords;
 use crate::screencast::{self, ScreenCast};
@@ -113,6 +114,8 @@ pub struct PortalCore {
     screenshot_dir: Option<PathBuf>,
     /// [`Config::shortcuts_store`].
     shortcuts_store: Option<PathBuf>,
+    /// Skarn's notifications ([`crate::notify`]).
+    notifier: Arc<Notifier>,
 }
 
 impl PortalCore {
@@ -129,6 +132,7 @@ impl PortalCore {
             tracing::warn!("XDG_RUNTIME_DIR is not set: open sessions are not recorded, and a crash leaves them open");
         }
         Ok(Arc::new(PortalCore {
+            notifier: Arc::new(Notifier::new(&config.environment)),
             objects: Arc::new(ObjectTree::new(conn.clone())),
             conn,
             media,
@@ -403,7 +407,12 @@ async fn name_owner(conn: &Connection) -> Option<String> {
 async fn handle_event(core: &PortalCore, event: MediaEvent) -> Option<Exit> {
     match event {
         MediaEvent::Environment(batch) => {
+            core.notifier.export(&batch);
             session_env::apply(core.connection(), &batch).await;
+            None
+        }
+        MediaEvent::Notify { serial, notification } => {
+            notify(core, serial, notification);
             None
         }
         MediaEvent::Disconnected => {
@@ -429,6 +438,22 @@ async fn handle_event(core: &PortalCore, event: MediaEvent) -> Option<Exit> {
             None
         }
     }
+}
+
+/// Shows Skarn's notification `serial` on a task of its own, so that a slow or activating
+/// notification server holds up no other event, and answers Skarn once it is shown or failed.
+fn notify(core: &PortalCore, serial: u32, notification: NotifyRequest) {
+    let conn = core.connection().clone();
+    let media = core.media().clone();
+    let notifier = core.notifier.clone();
+    tokio::spawn(async move {
+        let result = notifier.show(&conn, &notification).await;
+        if let Err(reason) = &result {
+            tracing::warn!(serial, "cannot show a notification: {reason}");
+        }
+        // The media thread is gone when it cannot be told; Skarn went with it.
+        let _ = media.send(MediaCommand::NotifyResult { serial, result });
+    });
 }
 
 /// Closes every session: the frontend `gone`, which opened them, went away. The applications

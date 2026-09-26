@@ -19,6 +19,7 @@ pub mod dismissals;
 pub mod file_chooser;
 pub mod logging;
 pub mod media;
+pub mod notify;
 pub mod paths;
 pub mod permissions;
 pub mod pipewire;

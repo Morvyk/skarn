@@ -299,6 +299,7 @@ impl MediaState {
                 reply,
             } => self.create_dialog_client(id, socket, &parent_window, modal, reply),
             MediaCommand::ReleaseDialogClient { id } => self.release_dialog_client(id),
+            MediaCommand::NotifyResult { serial, result } => self.notify_result(serial, result),
             MediaCommand::Shutdown => {
                 tracing::debug!("the media thread shuts down");
                 self.running = false;
@@ -379,6 +380,9 @@ impl fmt::Display for MediaState {
                     f,
                     "skarn_screenshot_manager_v1: screenshot pickers and the colour picker"
                 )?;
+            }
+            if self.portal.has_notifier() {
+                writeln!(f, "skarn_notifier_v1: notifications")?;
             }
         } else {
             writeln!(

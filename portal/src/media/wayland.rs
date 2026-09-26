@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 
+use skarn_protocols::portal::v1::client::skarn_notifier_v1::SkarnNotifierV1;
 use skarn_protocols::portal::v1::client::skarn_portal_manager_v1::SkarnPortalManagerV1;
 use skarn_protocols::portal::v1::client::skarn_screenshot_manager_v1::SkarnScreenshotManagerV1;
 use wayland_client::globals::GlobalListContents;
@@ -247,6 +248,10 @@ pub(super) fn bind_global(
         wayland
             .singletons
             .insert(global, SkarnScreenshotManagerV1::interface().name);
+    } else if interface == SkarnNotifierV1::interface().name
+        && state.portal.bind_notifier(registry, qh, global, version)
+    {
+        wayland.singletons.insert(global, SkarnNotifierV1::interface().name);
     }
 }
 
