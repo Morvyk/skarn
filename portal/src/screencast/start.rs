@@ -9,8 +9,8 @@
 //! thread starts one stream per chosen source (`MediaCommand::StartCasts`) and answers once
 //! every one has its node, or with why it could not (2).
 //!
-//! The picker offers what SelectSources allowed: monitors, with "All monitors" (the workspace)
-//! beside them when Skarn's workspace sources work, and windows; several at once when the
+//! The picker offers what SelectSources allowed: monitors, with "All monitors" (all outputs)
+//! beside them when Skarn's all-outputs sources work, and windows; several at once when the
 //! application asked for several. Every source the user chose becomes one stream, numbered in
 //! the order they were chosen (the `id` of the results). The streams show the cursor as the
 //! application asked, unless the user turned the picker's switch the other way: off hides it,
@@ -111,7 +111,7 @@ pub(super) async fn start(
     parent_window: &str,
     select: &SelectOpts,
 ) -> Result<Started, Response> {
-    let types = PickerTypes::for_request(select.types, capabilities.workspace_source);
+    let types = PickerTypes::for_request(select.types, capabilities.all_outputs_source);
     let mut restored = None;
     let mut preselect = Vec::new();
     if let Some(restore) = restorable(select, app_id) {
@@ -381,7 +381,7 @@ fn offered(
             let kind = match source {
                 SourceRef::Output { .. } => PickerTypes::MONITOR,
                 SourceRef::Toplevel { .. } => PickerTypes::WINDOW,
-                SourceRef::Workspace => PickerTypes::WORKSPACE,
+                SourceRef::AllOutputs => PickerTypes::ALL_OUTPUTS,
             };
             let allowed = types.contains(kind);
             if !allowed {
@@ -635,13 +635,13 @@ mod tests {
             Some((800, 600)),
         );
         let monitor = (SourceRef::Output { name: "DP-1".into() }, None);
-        let workspace = (SourceRef::Workspace, None);
-        let chosen = vec![window.clone(), monitor.clone(), workspace.clone()];
+        let all_outputs = (SourceRef::AllOutputs, None);
+        let chosen = vec![window.clone(), monitor.clone(), all_outputs.clone()];
         assert_eq!(offered(chosen.clone(), PickerTypes::all(), true), chosen);
-        // Without Skarn's workspace sources the picker was not offered the workspace.
-        let without_workspace = PickerTypes::MONITOR | PickerTypes::WINDOW;
+        // Without Skarn's all-outputs sources the picker was not offered all outputs.
+        let without_all_outputs = PickerTypes::MONITOR | PickerTypes::WINDOW;
         assert_eq!(
-            offered(chosen.clone(), without_workspace, true),
+            offered(chosen.clone(), without_all_outputs, true),
             [window.clone(), monitor.clone()]
         );
         assert_eq!(
@@ -651,7 +651,7 @@ mod tests {
         // One source was asked for: the first the user chose.
         assert_eq!(offered(chosen.clone(), PickerTypes::all(), false), [window]);
         assert_eq!(offered(chosen, PickerTypes::MONITOR, false), [monitor]);
-        assert_eq!(offered(vec![workspace], PickerTypes::MONITOR, true), []);
+        assert_eq!(offered(vec![all_outputs], PickerTypes::MONITOR, true), []);
     }
 
     const APP: &str = "com.obsproject.Studio";

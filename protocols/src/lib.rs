@@ -2,7 +2,7 @@
 //!
 //! `skarn_portal_v1` (`protocols/skarn-portal-v1.xml`) links Skarn to xdg-desktop-portal-skarn:
 //! the Skarn-drawn screencast, screenshot and colour pickers and the global shortcuts dialog,
-//! the "whole workspace" capture source, global shortcut grabs, dialog clients, output
+//! the all-outputs capture source, global shortcut grabs, dialog clients, output
 //! identities, window sizes and the session environment. Its globals are only ever shown to the
 //! portal process Skarn spawned itself.
 //!
@@ -11,12 +11,12 @@
 //! portal). The one interface the protocol takes from elsewhere, `ext_image_capture_source_v1`,
 //! is the type of the `wayland-protocols` crate, i.e. the very type Smithay re-exports as
 //! `smithay::reexports::wayland_protocols`, so a source created through
-//! `skarn_portal_manager_v1.create_workspace_source` goes straight into the capture code.
+//! `skarn_portal_manager_v1.create_all_outputs_source` goes straight into the capture code.
 //!
 //! # Versioning
 //!
 //! Every interface is version 1 and stays version 1. A `new_id` inherits the version of the
-//! object whose request creates it, and `create_workspace_source` creates an
+//! object whose request creates it, and `create_all_outputs_source` creates an
 //! `ext_image_capture_source_v1`, which only exists in version 1: bumping the manager would hand
 //! out sources of a version that does not exist, and bumping any other interface would need the
 //! manager that creates it bumped too. New features come as new portal-only globals instead,

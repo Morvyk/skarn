@@ -23,8 +23,8 @@
 //! skips the picker and shares an output as if the user had chosen it ([`AutoPick`]).
 //!
 //! The picker names outputs and windows, which the standard source managers turn into capture
-//! sources; "All monitors", the workspace, only the manager can make
-//! (`create_workspace_source`). Skarn without the `workspace_source` capability hands out inert
+//! sources; "All monitors", all outputs, only the manager can make
+//! (`create_all_outputs_source`). Skarn without the `all_outputs_source` capability hands out inert
 //! ones, whose capture stops at once, so the portal asks for one only with the capability.
 //!
 //! Global shortcuts go through the manager too. A grab (`register_shortcut`, a
@@ -377,7 +377,7 @@ impl SkarnPortal {
     pub fn apply_capabilities(&self, capabilities: &mut Capabilities) {
         let flags = self.capability();
         capabilities.picker = flags.contains(Capability::Picker);
-        capabilities.workspace_source = flags.contains(Capability::WorkspaceSource);
+        capabilities.all_outputs_source = flags.contains(Capability::AllOutputsSource);
         capabilities.shortcuts = flags.contains(Capability::Shortcuts);
         capabilities.dialog_clients = flags.contains(Capability::DialogClients);
         capabilities.cursor_sessions = flags.contains(Capability::CursorSessions);
@@ -419,16 +419,16 @@ impl SkarnPortal {
         Ok(())
     }
 
-    /// A capture source of every output as laid out (`create_workspace_source`), made on `qh`;
-    /// `None` without the manager, or when Skarn's workspace sources are inert (no
-    /// `workspace_source` capability).
-    pub(crate) fn create_workspace_source(&self, qh: &QueueHandle<MediaState>) -> Option<ExtImageCaptureSourceV1> {
+    /// A capture source of every output as laid out (`create_all_outputs_source`), made on `qh`;
+    /// `None` without the manager, or when Skarn's all-outputs sources are inert (no
+    /// `all_outputs_source` capability).
+    pub(crate) fn create_all_outputs_source(&self, qh: &QueueHandle<MediaState>) -> Option<ExtImageCaptureSourceV1> {
         let manager = self.manager.as_ref()?;
-        if !self.capability().contains(Capability::WorkspaceSource) {
-            tracing::debug!("Skarn's workspace sources are inert (no workspace_source capability)");
+        if !self.capability().contains(Capability::AllOutputsSource) {
+            tracing::debug!("Skarn's all-outputs sources are inert (no all_outputs_source capability)");
             return None;
         }
-        Some(manager.create_workspace_source(qh, ()))
+        Some(manager.create_all_outputs_source(qh, ()))
     }
 
     /// Shows picker `id` as `req` describes it, for a screenshot when `screenshot`, and keeps
@@ -495,7 +495,7 @@ impl SkarnPortal {
                 SourceRef::Toplevel { identifier } if fits("window identifier", &[identifier]) => {
                     picker.preselect_toplevel(identifier.clone())
                 }
-                SourceRef::Workspace => picker.preselect_workspace(),
+                SourceRef::AllOutputs => picker.preselect_all_outputs(),
                 _ => {}
             }
         }
@@ -1053,8 +1053,8 @@ impl Dispatch<SkarnScreencastPickerV1, OpId> for MediaState {
                 pending.sources.push((SourceRef::Toplevel { identifier }, size));
                 return;
             }
-            Event::SelectedWorkspace => {
-                pending.sources.push((SourceRef::Workspace, None));
+            Event::SelectedAllOutputs => {
+                pending.sources.push((SourceRef::AllOutputs, None));
                 return;
             }
             Event::Done {

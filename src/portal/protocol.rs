@@ -26,7 +26,7 @@
 //! hands it to the compositor ([`PortalHandler::portal_show_picker`]): Skarn shows its picker
 //! ([`crate::ui::picker`]) as a modal dialog, now or after the dialogs before it. The dialog's
 //! answer comes back through [`answer_picker`], exactly once: the sources in the order the user
-//! chose them (`selected_output`, `selected_toplevel`, `selected_workspace`) and `done`, or
+//! chose them (`selected_output`, `selected_toplevel`, `selected_all_outputs`) and `done`, or
 //! `cancelled` with its reason. After that the object is inert. Destroying it earlier closes the
 //! picker, or drops it from the queue, without an answer ([`PortalHandler::portal_picker_gone`]).
 //!
@@ -83,7 +83,7 @@
 //!
 //! # Other requests
 //!
-//! `create_workspace_source` makes a capture source of the workspace, which the capture
+//! `create_all_outputs_source` makes a capture source of the all-outputs source, which the capture
 //! subsystem captures like any other ([`crate::capture::views`]). `query_toplevel` is answered
 //! from the toplevel list.
 //!
@@ -352,7 +352,7 @@ pub fn answer_picker(portal: &mut PortalState, picker: &ObjectId, outcome: Picke
                         let size = size.unwrap_or_default();
                         resource.selected_toplevel(identifier.clone(), size.w, size.h);
                     }
-                    SourceKey::Workspace => resource.selected_workspace(),
+                    SourceKey::AllOutputs => resource.selected_all_outputs(),
                 }
             }
             // Nothing is remembered for an application that did not ask.
@@ -636,10 +636,10 @@ impl<D: PortalHandler> Dispatch<SkarnPortalManagerV1, ManagerData, D> for Portal
                     .pickers
                     .insert(picker.id(), PickerRequest::new(picker, PickerPurpose::Screencast));
             }
-            Request::CreateWorkspaceSource { source } => {
+            Request::CreateAllOutputsSource { source } => {
                 // The capture subsystem does the rest.
-                init_source(data_init, source, CaptureSource::Workspace);
-                debug!(client = ?client.id(), "workspace capture source created");
+                init_source(data_init, source, CaptureSource::AllOutputs);
+                debug!(client = ?client.id(), "all-outputs capture source created");
             }
             Request::RegisterShortcut {
                 id,
@@ -865,7 +865,7 @@ impl<D: PortalHandler> Dispatch<SkarnScreencastPickerV1, (), D> for PortalState 
                     configured.preselect(SourceKey::Toplevel(identifier));
                 }
             }
-            Request::PreselectWorkspace => configured.preselect(SourceKey::Workspace),
+            Request::PreselectAllOutputs => configured.preselect(SourceKey::AllOutputs),
             Request::Show => {
                 configured.shown = true;
                 let spec = configured.spec.clone();
@@ -1183,7 +1183,7 @@ impl PortalHandler for Skarn {
 }
 
 /// Delegates the dispatch of `skarn_portal_manager_v1`, `skarn_screenshot_manager_v1` and the
-/// objects they create to [`PortalState`]. The state implements [`PortalHandler`]; the workspace
+/// objects they create to [`PortalState`]. The state implements [`PortalHandler`]; the all-outputs source
 /// source is the capture subsystem's (`crate::delegate_capture!`).
 #[macro_export]
 macro_rules! delegate_portal {

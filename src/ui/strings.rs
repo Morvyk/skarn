@@ -28,7 +28,7 @@ pub fn picker_body(app: Option<&str>) -> String {
 pub const SCREENS: &str = "Screens";
 /// The section of window tiles.
 pub const WINDOWS: &str = "Windows";
-/// The tile that shares every monitor at once (the workspace).
+/// The tile that shares every monitor at once (the all-outputs source).
 pub const ALL_MONITORS: &str = "All monitors";
 
 /// What the "All monitors" tile lists: the monitors' connector names.

@@ -215,13 +215,17 @@ fn table() -> Table {
         ours(OBS, vec![dell(), window("org.gnome.Nautilus", "Secret plans")]),
     );
     table.insert("t-gnome", &[OBS], Value::from(("GNOME", 1u32, Value::from(7u32))));
-    table.insert("t-shared", &[OBS, FIREFOX], ours(OBS, vec![PersistedSource::Workspace]));
+    table.insert(
+        "t-shared",
+        &[OBS, FIREFOX],
+        ours(OBS, vec![PersistedSource::AllOutputs]),
+    );
     table.insert(
         "t-firefox",
         &[FIREFOX],
         ours(FIREFOX, vec![window(FIREFOX, "Bank — Mozilla Firefox")]),
     );
-    table.insert("t-host", &[""], ours("", vec![PersistedSource::Workspace]));
+    table.insert("t-host", &[""], ours("", vec![PersistedSource::AllOutputs]));
     table
 }
 
@@ -379,8 +383,8 @@ async fn revoke_goes_on_past_a_failure_and_prints_no_token() {
     let dirs = Dirs::new();
     let table = Table::default();
     table.insert("token-a", &[OBS], ours(OBS, vec![dell()]));
-    table.insert("token-b", &[OBS], ours(OBS, vec![PersistedSource::Workspace]));
-    table.insert("token-c", &[OBS, FIREFOX], ours(OBS, vec![PersistedSource::Workspace]));
+    table.insert("token-b", &[OBS], ours(OBS, vec![PersistedSource::AllOutputs]));
+    table.insert("token-c", &[OBS, FIREFOX], ours(OBS, vec![PersistedSource::AllOutputs]));
     table.insert("token-d", &[OBS], ours(OBS, vec![window(OBS, "OBS 32")]));
     table.refused.lock().unwrap().push("token-a".into());
     table.renamed.lock().unwrap().insert("token-b".into(), "token-z".into());

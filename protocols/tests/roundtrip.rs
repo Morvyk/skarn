@@ -69,7 +69,7 @@ mod compositor {
     ///
     /// * the manager's bind: every capability, two output identities (one without an EDID) and
     ///   an export batch that unsets `DISPLAY`;
-    /// * a screencast picker: an output, [`WINDOW`] and the workspace, then `done`; a screenshot
+    /// * a screencast picker: an output, [`WINDOW`] and all outputs, then `done`; a screenshot
     ///   picker: `cancelled(parent_closed)`;
     /// * a trigger with a modifier: `registered`, then two presses, the second without an
     ///   activation token; a bare key: `rejected(unsafe)`;
@@ -111,8 +111,8 @@ mod compositor {
         }
     }
 
-    /// Stand-in for Skarn's capture source data (`CaptureSource::Workspace`).
-    pub struct WorkspaceSource;
+    /// Stand-in for Skarn's capture source data (`CaptureSource::AllOutputs`).
+    pub struct AllOutputsSource;
 
     impl GlobalDispatch<SkarnPortalManagerV1, ()> for Compositor {
         fn bind(
@@ -160,12 +160,12 @@ mod compositor {
                     data_init.init(id, Purpose::Screencast);
                     "create_screencast_picker".to_string()
                 }
-                Request::CreateWorkspaceSource { source } => {
+                Request::CreateAllOutputsSource { source } => {
                     // The one new_id of another protocol. It only compiles because the generated
                     // `New` names wayland-protocols' ExtImageCaptureSourceV1, the type Skarn's
                     // capture code initialises through Smithay's re-export.
-                    data_init.init(source, WorkspaceSource);
-                    "create_workspace_source".to_string()
+                    data_init.init(source, AllOutputsSource);
+                    "create_all_outputs_source".to_string()
                 }
                 Request::RegisterShortcut {
                     id,
@@ -299,13 +299,13 @@ mod compositor {
                 Request::SetPersist { mode, remember } => format!("set_persist {mode:?} {remember}"),
                 Request::PreselectOutput { name } => format!("preselect_output {name:?}"),
                 Request::PreselectToplevel { identifier } => format!("preselect_toplevel {identifier:?}"),
-                Request::PreselectWorkspace => "preselect_workspace".to_string(),
+                Request::PreselectAllOutputs => "preselect_all_outputs".to_string(),
                 Request::Show => {
                     match purpose {
                         Purpose::Screencast => {
                             picker.selected_output("DP-1".into());
                             picker.selected_toplevel(WINDOW.0.into(), WINDOW.1, WINDOW.2);
-                            picker.selected_workspace();
+                            picker.selected_all_outputs();
                             picker.done(1, 0);
                         }
                         Purpose::Screenshot => picker.cancelled(CancelReason::ParentClosed),
@@ -411,13 +411,13 @@ mod compositor {
         }
     }
 
-    impl Dispatch<ExtImageCaptureSourceV1, WorkspaceSource> for Compositor {
+    impl Dispatch<ExtImageCaptureSourceV1, AllOutputsSource> for Compositor {
         fn request(
             state: &mut Self,
             _client: &Client,
             _source: &ExtImageCaptureSourceV1,
             request: ext_image_capture_source_v1::Request,
-            _: &WorkspaceSource,
+            _: &AllOutputsSource,
             _dh: &DisplayHandle,
             _data_init: &mut DataInit<'_, Self>,
         ) {
@@ -580,7 +580,7 @@ mod portal {
                 } => {
                     format!("selected_toplevel {identifier:?} {width} {height}")
                 }
-                Event::SelectedWorkspace => "selected_workspace".to_string(),
+                Event::SelectedAllOutputs => "selected_all_outputs".to_string(),
                 Event::Done {
                     cursor_visible,
                     remember,
@@ -733,18 +733,18 @@ mod portal {
         dialog_socket: BorrowedFd<'_>,
     ) -> Objects {
         manager.ready();
-        let source = manager.create_workspace_source(qh, "source");
+        let source = manager.create_all_outputs_source(qh, "source");
 
         let screencast_picker = manager.create_screencast_picker(qh, "screencast");
         screencast_picker.set_app("org.mozilla.firefox".into(), String::new());
         screencast_picker.set_parent_window("wayland:Rj9sWb5cQ2zhH3X1k0aB8dLmNpQrStUv".into());
-        screencast_picker.set_source_types(SourceType::Monitor | SourceType::Window | SourceType::Workspace);
+        screencast_picker.set_source_types(SourceType::Monitor | SourceType::Window | SourceType::AllOutputs);
         screencast_picker.set_multiple(1);
         screencast_picker.set_cursor_visible(1);
         screencast_picker.set_persist(PersistMode::Persistent, 1);
         screencast_picker.preselect_output("DP-1".into());
         screencast_picker.preselect_toplevel(WINDOW.0.into());
-        screencast_picker.preselect_workspace();
+        screencast_picker.preselect_all_outputs();
         screencast_picker.show();
 
         let grab = manager.register_shortcut(
@@ -947,7 +947,7 @@ fn every_message_round_trips() {
     assert_eq!(
         portal.state.take_events(),
         [
-            "manager.capabilities Value(Capability(Picker | WorkspaceSource | Shortcuts | DialogClients | CursorSessions))",
+            "manager.capabilities Value(Capability(Picker | AllOutputsSource | Shortcuts | DialogClients | CursorSessions))",
             r#"manager.output_identity "DP-1" "DEL" "DELL U2723QE" "7XK2F83""#,
             r#"manager.output_identity "HDMI-A-1" "" "" """#,
             r#"manager.export_environment "WAYLAND_DISPLAY" "wayland-1""#,
@@ -970,17 +970,17 @@ fn every_message_round_trips() {
         server.state.take_requests(),
         [
             "manager.ready",
-            "manager.create_workspace_source",
+            "manager.create_all_outputs_source",
             "manager.create_screencast_picker",
             r#"screencast.set_app "org.mozilla.firefox" """#,
             r#"screencast.set_parent_window "wayland:Rj9sWb5cQ2zhH3X1k0aB8dLmNpQrStUv""#,
-            "screencast.set_source_types Value(SourceType(Monitor | Window | Workspace))",
+            "screencast.set_source_types Value(SourceType(Monitor | Window | AllOutputs))",
             "screencast.set_multiple 1",
             "screencast.set_cursor_visible 1",
             "screencast.set_persist Value(Persistent) 1",
             r#"screencast.preselect_output "DP-1""#,
             r#"screencast.preselect_toplevel "f3a9c0de5b7a4e1f8d2c6b9a0e4f7d13""#,
-            "screencast.preselect_workspace",
+            "screencast.preselect_all_outputs",
             "screencast.show",
             r#"manager.register_shortcut "com.obsproject.Studio" "toggle-recording" "CTRL+ALT+r""#,
             r#"manager.register_shortcut "com.example.Bad" "keylog" "p""#,
@@ -1005,7 +1005,7 @@ fn every_message_round_trips() {
         [
             r#"screencast.selected_output "DP-1""#,
             r#"screencast.selected_toplevel "f3a9c0de5b7a4e1f8d2c6b9a0e4f7d13" 1280 800"#,
-            "screencast.selected_workspace",
+            "screencast.selected_all_outputs",
             "screencast.done 1 0",
             r#"grab.registered "Ctrl+Alt+r" "Ctrl+Alt+R""#,
             r#"grab.activated 4294967298.345000000 Some("skarn-activation-1")"#,
@@ -1027,7 +1027,7 @@ fn every_message_round_trips() {
         ]
     );
 
-    // Everything created through a version-1 global is version 1, the workspace source included
+    // Everything created through a version-1 global is version 1, the all-outputs source included
     // (ext_image_capture_source_v1 has no other version).
     assert_eq!(objects.versions(), [1; 10]);
 
@@ -1088,7 +1088,7 @@ fn versions_and_manager_opcodes_are_fixed() {
             manager::REQ_DESTROY_OPCODE,
             manager::REQ_READY_OPCODE,
             manager::REQ_CREATE_SCREENCAST_PICKER_OPCODE,
-            manager::REQ_CREATE_WORKSPACE_SOURCE_OPCODE,
+            manager::REQ_CREATE_ALL_OUTPUTS_SOURCE_OPCODE,
             manager::REQ_REGISTER_SHORTCUT_OPCODE,
             manager::REQ_CREATE_SHORTCUTS_DIALOG_OPCODE,
             manager::REQ_CREATE_DIALOG_CLIENT_OPCODE,
@@ -1106,4 +1106,142 @@ fn versions_and_manager_opcodes_are_fixed() {
         ],
         [0, 1, 2, 3, 4]
     );
+}
+
+/// S1 renamed the capture source of every output composed from "workspace" to "all outputs"
+/// in the XML, since "workspace" now names a virtual desktop. A Wayland message is its
+/// interface and opcode, which is its place among its kind, and an enum entry is its value, so
+/// the rename must leave every interface, version, message, argument and value where it was: a
+/// portal built from the old XML then still works with a Skarn built from the new one, and the
+/// other way round. This compares the XML as it was before the rename (kept as a fixture) with
+/// today's, element by element, with the old names mapped through [`wire::S1_RENAMES`]; any
+/// other difference, or a rename not in the list, fails.
+#[test]
+fn the_all_outputs_rename_left_the_wire_unchanged() {
+    let before = wire::describe(include_str!("fixtures/skarn-portal-v1-pre-s1.xml"), wire::S1_RENAMES);
+    let now = wire::describe(include_str!("../protocols/skarn-portal-v1.xml"), &[]);
+    assert!(
+        before.len() > 100,
+        "the description covers the protocol: {} lines",
+        before.len()
+    );
+    for (line, (old, new)) in before.iter().zip(&now).enumerate() {
+        assert_eq!(old, new, "line {line} of the wire description");
+    }
+    assert_eq!(before.len(), now.len(), "no element was added or removed");
+    // Every rename was applied: the old names are gone from today's XML.
+    for (_, _, old, new) in wire::S1_RENAMES {
+        assert!(
+            now.iter().any(|line| line.contains(&format!(" {new} "))),
+            "{new} exists"
+        );
+        assert!(
+            !now.iter().any(|line| line.contains(&format!(" {old} "))),
+            "{old} is gone"
+        );
+    }
+}
+
+/// A description of a protocol XML as the wire sees it, for
+/// [`the_all_outputs_rename_left_the_wire_unchanged`].
+mod wire {
+    /// (interface, element kind, old name, new name) of each element S1 renamed.
+    pub const S1_RENAMES: &[(&str, &str, &str, &str)] = &[
+        (
+            "skarn_portal_manager_v1",
+            "entry",
+            "workspace_source",
+            "all_outputs_source",
+        ),
+        (
+            "skarn_portal_manager_v1",
+            "request",
+            "create_workspace_source",
+            "create_all_outputs_source",
+        ),
+        ("skarn_screencast_picker_v1", "entry", "workspace", "all_outputs"),
+        (
+            "skarn_screencast_picker_v1",
+            "request",
+            "preselect_workspace",
+            "preselect_all_outputs",
+        ),
+        (
+            "skarn_screencast_picker_v1",
+            "event",
+            "selected_workspace",
+            "selected_all_outputs",
+        ),
+    ];
+
+    /// One line per interface, message, argument, enum and entry, in document order, with a
+    /// message's opcode (its index among the interface's requests or events) and every
+    /// attribute that reaches the wire or the generated code's types; descriptions and
+    /// summaries are left out. Names are mapped through `renames` first.
+    pub fn describe(xml: &str, renames: &[(&str, &str, &str, &str)]) -> Vec<String> {
+        let document = roxmltree::Document::parse(xml).expect("the XML parses");
+        let attribute = |node: roxmltree::Node, name: &str| node.attribute(name).unwrap_or("-").to_owned();
+        let mut lines = Vec::new();
+        for interface in document
+            .root_element()
+            .children()
+            .filter(|node| node.has_tag_name("interface"))
+        {
+            let interface_name = attribute(interface, "name");
+            let name = |kind: &str, node: roxmltree::Node| {
+                let name = attribute(node, "name");
+                renames
+                    .iter()
+                    .find(|(i, k, old, _)| *i == interface_name && *k == kind && *old == name)
+                    .map_or(name, |(_, _, _, new)| (*new).to_owned())
+            };
+            lines.push(format!(
+                "interface {interface_name} version {}",
+                attribute(interface, "version")
+            ));
+            let (mut requests, mut events) = (0, 0);
+            for element in interface.children().filter(|node| node.is_element()) {
+                match element.tag_name().name() {
+                    kind @ ("request" | "event") => {
+                        let opcode = if kind == "request" { &mut requests } else { &mut events };
+                        lines.push(format!(
+                            "{interface_name} {kind} {opcode} {} type {} since {}",
+                            name(kind, element),
+                            attribute(element, "type"),
+                            attribute(element, "since"),
+                        ));
+                        *opcode += 1;
+                        for arg in element.children().filter(|node| node.has_tag_name("arg")) {
+                            lines.push(format!(
+                                "{interface_name} arg {} type {} interface {} allow-null {} enum {}",
+                                attribute(arg, "name"),
+                                attribute(arg, "type"),
+                                attribute(arg, "interface"),
+                                attribute(arg, "allow-null"),
+                                attribute(arg, "enum"),
+                            ));
+                        }
+                    }
+                    "enum" => {
+                        lines.push(format!(
+                            "{interface_name} enum {} bitfield {} since {}",
+                            attribute(element, "name"),
+                            attribute(element, "bitfield"),
+                            attribute(element, "since"),
+                        ));
+                        for entry in element.children().filter(|node| node.has_tag_name("entry")) {
+                            lines.push(format!(
+                                "{interface_name} entry {} value {} since {}",
+                                name("entry", entry),
+                                attribute(entry, "value"),
+                                attribute(entry, "since"),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        lines
+    }
 }

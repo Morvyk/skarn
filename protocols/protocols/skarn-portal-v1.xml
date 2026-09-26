@@ -37,8 +37,8 @@
 
     - the consent UI that Skarn draws itself: the screencast source picker and
       the global shortcuts dialog;
-    - the "whole workspace" (all outputs) image capture source, handed out as an
-      ordinary ext_image_capture_source_v1;
+    - the all-outputs image capture source (every output composed), handed out
+      as an ordinary ext_image_capture_source_v1;
     - global shortcut grabs, with activation and deactivation events;
     - dialog clients: portal dialog processes (the file chooser) connected
       through a socket the portal hands in, parented to the window of the
@@ -100,7 +100,7 @@
 
     <enum name="capability" bitfield="true">
       <entry name="picker" value="1" summary="create_screencast_picker shows a picker"/>
-      <entry name="workspace_source" value="2" summary="create_workspace_source gives a working source"/>
+      <entry name="all_outputs_source" value="2" summary="create_all_outputs_source gives a working source"/>
       <entry name="shortcuts" value="4" summary="register_shortcut and create_shortcuts_dialog work"/>
       <entry name="dialog_clients" value="8" summary="create_dialog_client parents dialogs"/>
       <entry name="cursor_sessions" value="16"
@@ -123,7 +123,7 @@
         Sent once, first. The value does not change while the manager is
         bound. A request whose capability bit is missing is not a protocol
         error: pickers and shortcut dialogs are cancelled with reason
-        unavailable, shortcuts are rejected with reason unavailable, workspace
+        unavailable, shortcuts are rejected with reason unavailable, all-outputs
         sources are inert (their capture sessions stop at once) and dialog
         clients are accepted without a parent.
       </description>
@@ -205,7 +205,7 @@
       <arg name="id" type="new_id" interface="skarn_screencast_picker_v1"/>
     </request>
 
-    <request name="create_workspace_source">
+    <request name="create_all_outputs_source">
       <description summary="a capture source covering every output">
         Creates an ext_image_capture_source_v1 whose images show all outputs
         composed in the compositor's global layout: the bounding box of the
@@ -213,7 +213,7 @@
         8192 pixels per side. It is used with ext_image_copy_capture_manager_v1
         like any other source. Its buffer constraints change when outputs are
         added, removed, moved, rescaled or change mode. Without the
-        workspace_source capability the source is inert.
+        all_outputs_source capability the source is inert.
       </description>
       <arg name="source" type="new_id" interface="ext_image_capture_source_v1"/>
     </request>
@@ -323,7 +323,7 @@
     <enum name="source_type" bitfield="true">
       <entry name="monitor" value="1" summary="one output"/>
       <entry name="window" value="2" summary="one toplevel window"/>
-      <entry name="workspace" value="4" summary="all outputs as laid out"/>
+      <entry name="all_outputs" value="4" summary="all outputs as laid out"/>
     </enum>
 
     <enum name="persist_mode">
@@ -366,8 +366,8 @@
     <request name="set_source_types">
       <description summary="what may be shared">
         Unknown bits are ignored; a value without any known bit is the
-        invalid_source_types error. The workspace entry is only offered when
-        at least two outputs exist. The workspace and individual outputs are
+        invalid_source_types error. The all_outputs entry is only offered when
+        at least two outputs exist. All outputs and individual outputs are
         mutually exclusive in one selection; windows combine with either when
         several sources may be selected.
       </description>
@@ -419,7 +419,7 @@
       <arg name="identifier" type="string"/>
     </request>
 
-    <request name="preselect_workspace">
+    <request name="preselect_all_outputs">
       <description summary="preselect all outputs"/>
     </request>
 
@@ -452,10 +452,10 @@
       <arg name="height" type="int"/>
     </event>
 
-    <event name="selected_workspace">
+    <event name="selected_all_outputs">
       <description summary="the user chose all outputs">
         The portal creates the source with
-        skarn_portal_manager_v1.create_workspace_source.
+        skarn_portal_manager_v1.create_all_outputs_source.
       </description>
     </event>
 
@@ -674,7 +674,7 @@
       screenshots and color picking: its presence is the capability.
 
       It is a separate global so that no interface of this protocol ever has
-      to change version: skarn_portal_manager_v1.create_workspace_source
+      to change version: skarn_portal_manager_v1.create_all_outputs_source
       creates ext_image_capture_source_v1 objects, a new_id inherits the
       version of the object whose request creates it, and
       ext_image_capture_source_v1 only exists in version 1.

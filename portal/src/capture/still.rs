@@ -9,8 +9,8 @@
 //! engine's timeout). The D-Bus side giving up (its request was closed) stops the capture, when
 //! it says so ([`MediaCommand::CancelScreenshot`]) or when the still finds its answer unwanted.
 //!
-//! "The screen" is the only output when there is one, else every output as laid out (the
-//! workspace), which only Skarn's portal manager makes: without its workspace sources, several
+//! "The screen" is the only output when there is one, else every output as laid out (all
+//! outputs), which only Skarn's portal manager makes: without its all-outputs sources, several
 //! outputs make no single screenshot.
 //!
 //! [`MediaCommand::CancelScreenshot`]: crate::media::api::MediaCommand::CancelScreenshot
@@ -143,7 +143,7 @@ impl MediaState {
             (Some(only), None) => Ok(SourceRef::Output {
                 name: only.info.name.clone(),
             }),
-            (Some(_), Some(_)) if self.capabilities().workspace_source => Ok(SourceRef::Workspace),
+            (Some(_), Some(_)) if self.capabilities().all_outputs_source => Ok(SourceRef::AllOutputs),
             (Some(_), Some(_)) => Err(CastError::Unsupported),
         }
     }

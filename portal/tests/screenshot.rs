@@ -25,7 +25,7 @@ use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use common::skarn::{ColorAnswer, NOT_A_GPU, Output, Picked, PickerAnswer, Setup, WORKSPACE, Window, pattern};
+use common::skarn::{ALL_OUTPUTS, ColorAnswer, NOT_A_GPU, Output, Picked, PickerAnswer, Setup, Window, pattern};
 use common::*;
 use skarn_protocols::portal::v1::server::skarn_color_picker_v1;
 use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::Capability;
@@ -47,13 +47,13 @@ const APP: &str = "org.example.Painter";
 
 type Reply = (u32, Results);
 
-/// Skarn with its pickers, workspace sources and screenshots.
+/// Skarn with its pickers, all-outputs sources and screenshots.
 fn skarn_capabilities() -> Capabilities {
     Capabilities {
         source_types: SourceTypes::MONITOR | SourceTypes::WINDOW,
         cursor_modes: CursorModes::HIDDEN | CursorModes::EMBEDDED,
         picker: true,
-        workspace_source: true,
+        all_outputs_source: true,
         screenshots: true,
         ..Capabilities::default()
     }
@@ -269,7 +269,7 @@ async fn an_interactive_screenshot_is_what_the_user_chose() {
             app_id: APP.into(),
             app_name: String::new(),
             parent_window: "x11:2a".into(),
-            types: PickerTypes::MONITOR | PickerTypes::WORKSPACE | PickerTypes::WINDOW,
+            types: PickerTypes::MONITOR | PickerTypes::ALL_OUTPUTS | PickerTypes::WINDOW,
             multiple: false,
             persist_mode: PersistMode::None,
             cursor_default_visible: false,
@@ -328,11 +328,11 @@ async fn only_a_checked_request_for_the_screen_is_taken_without_asking() {
     let cases = [
         (
             vec![("target", Value::from(1u32))],
-            PickerTypes::MONITOR | PickerTypes::WORKSPACE,
+            PickerTypes::MONITOR | PickerTypes::ALL_OUTPUTS,
         ),
         (
             Vec::new(),
-            PickerTypes::MONITOR | PickerTypes::WORKSPACE | PickerTypes::WINDOW,
+            PickerTypes::MONITOR | PickerTypes::ALL_OUTPUTS | PickerTypes::WINDOW,
         ),
         (vec![checked(), ("target", Value::from(2u32))], PickerTypes::WINDOW),
     ];
@@ -592,7 +592,7 @@ async fn an_application_is_not_asked_again_right_after_a_dismissal() {
  */
 
 /// Small sources, so that frames are cheap to write and compare: DP-1 64x32, HDMI-A-1 48x24
-/// right of it, one window of 40x30; screenshots and workspace sources; memfds only.
+/// right of it, one window of 40x30; screenshots and all-outputs sources; memfds only.
 fn small_setup() -> Setup {
     let output = |name: &str, x, mode| Output {
         mode,
@@ -600,7 +600,7 @@ fn small_setup() -> Setup {
         ..Output::new(name, x, None)
     };
     Setup {
-        capabilities: Capability::Picker | Capability::WorkspaceSource,
+        capabilities: Capability::Picker | Capability::AllOutputsSource,
         outputs: vec![output("DP-1", 0, (64, 32)), output("HDMI-A-1", 64, (48, 24))],
         windows: vec![Window {
             size: (40, 30),
@@ -731,7 +731,7 @@ fn screenshot_and_colour_pickers_come_from_the_screenshot_manager() {
         app_id: APP.into(),
         app_name: String::new(),
         parent_window: "x11:2a".into(),
-        types: PickerTypes::MONITOR | PickerTypes::WORKSPACE | PickerTypes::WINDOW,
+        types: PickerTypes::MONITOR | PickerTypes::ALL_OUTPUTS | PickerTypes::WINDOW,
         multiple: true,
         persist_mode: PersistMode::Persistent,
         cursor_default_visible: false,
@@ -842,11 +842,11 @@ fn screenshot_and_colour_pickers_come_from_the_screenshot_manager() {
 #[test]
 fn a_still_is_one_frame_of_the_screen_a_monitor_or_a_window() {
     let run = MediaRun::start(small_setup());
-    let workspace = run.take(ScreenshotSource::Screen, false).unwrap();
-    assert!(shows_pattern(&workspace, (112, 32)), "{workspace:?}");
-    assert!(!workspace.alpha);
-    wait_for(&run.skarn, "create_session workspace");
-    wait_for(&run.skarn, "ext_image_copy_capture_session_v1.destroy workspace");
+    let all_outputs = run.take(ScreenshotSource::Screen, false).unwrap();
+    assert!(shows_pattern(&all_outputs, (112, 32)), "{all_outputs:?}");
+    assert!(!all_outputs.alpha);
+    wait_for(&run.skarn, "create_session all-outputs");
+    wait_for(&run.skarn, "ext_image_copy_capture_session_v1.destroy all-outputs");
 
     let dp1 = ScreenshotSource::Source(SourceRef::Output { name: "DP-1".into() });
     let monitor = run.take(dp1, false).unwrap();
@@ -877,9 +877,9 @@ fn a_still_is_one_frame_of_the_screen_a_monitor_or_a_window() {
         (64, 32)
     ));
     wait_for(&run.skarn, "create_session DP-1");
-    assert_eq!(run.skarn.count("create_workspace_source"), 0);
+    assert_eq!(run.skarn.count("create_all_outputs_source"), 0);
 
-    // Two outputs without Skarn's workspace sources make no single screenshot.
+    // Two outputs without Skarn's all-outputs sources make no single screenshot.
     let without = Setup {
         capabilities: Capability::Picker,
         ..small_setup()
@@ -1060,7 +1060,7 @@ async fn the_portal_saves_the_screen_and_picks_colours() {
     assert_eq!(answered(task).await, (1, Results::new()));
     assert_eq!(skarn.count("create_screenshot_picker"), 1);
     assert_eq!(files(&screenshots).len(), 1);
-    assert_eq!(skarn.count(&format!("create_session {WORKSPACE}")), 0);
+    assert_eq!(skarn.count(&format!("create_session {ALL_OUTPUTS}")), 0);
 
     rustix::process::kill_process(rustix::process::Pid::from_child(&child), rustix::process::Signal::TERM).unwrap();
     let status = wait_exit(&mut child).await;

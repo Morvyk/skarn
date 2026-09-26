@@ -35,8 +35,9 @@ Debug tools, without D-Bus (they connect through WAYLAND_SOCKET or WAYLAND_DISPL
                       to FILE.ppm; --cursor paints the pointer into them
   stream              publish a PipeWire stream, print its node id and run until Ctrl-C;
                       --cursor metadata sends the pointer beside the frames
-  SOURCE is one of --output NAME, --workspace and --window ID, where ID is a window's
-  identifier (see debug model) or an app id only one window has.
+  SOURCE is one of --output NAME, --all-outputs and --window ID, where ID is a window's
+  identifier (see debug model) or an app id only one window has; --workspace is an
+  older name of --all-outputs.
 
 What applications may do without asking again (on the session bus; Skarn is not needed):
   permissions list    the screencasts xdg-desktop-portal remembers for this portal (the
@@ -121,7 +122,7 @@ pub struct ServeOptions {
 }
 
 /// A debug tool. From a terminal or a bind these are ordinary clients like `--dev`: outputs and
-/// windows need `[capture] clients = "unsandboxed"`, output identities and `--workspace` need
+/// windows need `[capture] clients = "unsandboxed"`, output identities and `--all-outputs` need
 /// `SKARN_ALLOW_UNPRIVILEGED_PORTAL=1`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DebugTool {
@@ -155,8 +156,9 @@ impl DebugTool {
 pub enum Source {
     /// `--output NAME`: an output by its `wl_output` name (the connector, `DP-1`).
     Output(String),
-    /// `--workspace`: all outputs together, as the "All monitors" stream.
-    Workspace,
+    /// `--all-outputs`: all outputs together, as the "All monitors" stream. `--workspace`, its
+    /// name before "workspace" came to mean a virtual desktop, is kept as an alias.
+    AllOutputs,
     /// `--window ID`: a window by its toplevel identifier, or by an app id only one window has.
     Window(String),
 }
@@ -174,7 +176,7 @@ pub enum CursorMode {
 }
 
 /// The error for a debug tool without exactly one source.
-const ONE_SOURCE: &str = "give exactly one of --output NAME, --workspace and --window ID";
+const ONE_SOURCE: &str = "give exactly one of --output NAME, --all-outputs and --window ID";
 
 /// Parses the arguments after the program name.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
@@ -329,7 +331,7 @@ fn parse_permissions(mut args: impl Iterator<Item = OsString>) -> Result<Command
 fn source_option(arg: &OsStr, args: &mut impl Iterator<Item = OsString>) -> Result<Option<Source>, String> {
     Ok(Some(match arg.to_str() {
         Some("--output") => Source::Output(string_value(args, "--output")?),
-        Some("--workspace") => Source::Workspace,
+        Some("--all-outputs" | "--workspace") => Source::AllOutputs,
         Some("--window") => Source::Window(string_value(args, "--window")?),
         _ => return Ok(None),
     }))
@@ -422,8 +424,8 @@ mod tests {
             &["debug"],
             &["debug", "screenshot"],
             &["debug", "model", "--output", "DP-1"],
-            &["debug", "capture", "--workspace", "--bogus"],
-            &["debug", "stream", "--workspace", "--frames", "3"],
+            &["debug", "capture", "--all-outputs", "--bogus"],
+            &["debug", "stream", "--all-outputs", "--frames", "3"],
         ] {
             assert!(parse_str(args).is_err(), "{args:?}");
         }
@@ -466,11 +468,16 @@ mod tests {
         );
 
         assert_eq!(
-            parse_str(&["debug", "stream", "--workspace"]),
+            parse_str(&["debug", "stream", "--all-outputs"]),
             Ok(Command::Debug(DebugTool::Stream {
-                source: Source::Workspace,
+                source: Source::AllOutputs,
                 cursor: CursorMode::Hidden,
             }))
+        );
+        assert_eq!(
+            parse_str(&["debug", "stream", "--workspace"]),
+            parse_str(&["debug", "stream", "--all-outputs"]),
+            "the old name is an alias"
         );
         for (name, mode) in [
             ("hidden", CursorMode::Hidden),
@@ -492,7 +499,7 @@ mod tests {
         for args in [
             &["debug", "capture"][..],
             &["debug", "capture", "--frames", "2"],
-            &["debug", "capture", "--workspace", "--output", "DP-1"],
+            &["debug", "capture", "--all-outputs", "--output", "DP-1"],
             &["debug", "stream"],
             &["debug", "stream", "--window", "a", "--window", "b"],
         ] {
@@ -504,18 +511,18 @@ mod tests {
     fn bad_values() {
         for args in [
             &["debug", "capture", "--output"][..],
-            &["debug", "capture", "--workspace", "--frames"],
-            &["debug", "capture", "--workspace", "--frames", "0"],
-            &["debug", "capture", "--workspace", "--frames", "-1"],
-            &["debug", "capture", "--workspace", "--frames", "many"],
-            &["debug", "capture", "--workspace", "--out"],
-            &["debug", "stream", "--workspace", "--cursor"],
-            &["debug", "stream", "--workspace", "--cursor", "visible"],
+            &["debug", "capture", "--all-outputs", "--frames"],
+            &["debug", "capture", "--all-outputs", "--frames", "0"],
+            &["debug", "capture", "--all-outputs", "--frames", "-1"],
+            &["debug", "capture", "--all-outputs", "--frames", "many"],
+            &["debug", "capture", "--all-outputs", "--out"],
+            &["debug", "stream", "--all-outputs", "--cursor"],
+            &["debug", "stream", "--all-outputs", "--cursor", "visible"],
             &["debug", "stream", "--window"],
         ] {
             assert!(parse_str(args).is_err(), "{args:?}");
         }
-        let err = parse_str(&["debug", "capture", "--workspace", "--frames", "0"]).unwrap_err();
+        let err = parse_str(&["debug", "capture", "--all-outputs", "--frames", "0"]).unwrap_err();
         assert!(err.contains("--frames 0"), "{err}");
     }
 
@@ -530,14 +537,14 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
 
         let path = OsString::from_vec(b"/tmp/\xff.ppm".to_vec());
-        let args = ["debug", "capture", "--workspace", "--out"]
+        let args = ["debug", "capture", "--all-outputs", "--out"]
             .map(OsString::from)
             .into_iter();
         let command = parse(args.chain([path.clone()])).unwrap();
         assert_eq!(
             command,
             Command::Debug(DebugTool::Capture {
-                source: Source::Workspace,
+                source: Source::AllOutputs,
                 frames: 1,
                 out: Some(PathBuf::from(path.clone())),
                 cursor: false,
@@ -590,7 +597,7 @@ mod tests {
     #[test]
     fn debug_tool_names() {
         assert_eq!(DebugTool::Model.name(), "model");
-        let source = Source::Workspace;
+        let source = Source::AllOutputs;
         let capture = DebugTool::Capture {
             source: source.clone(),
             frames: 1,

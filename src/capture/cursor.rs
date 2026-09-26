@@ -12,7 +12,7 @@
 //! * `position` while it is inside, at most once per capture pass: where the hotspot is in the
 //!   buffer coordinates of the source, as an image session's buffers show it
 //!   ([`SourceGeometry::map_point`]): the output's native pixels, the window letterboxed into
-//!   the buffers its sessions have while they wait for its new size, the workspace at its scale.
+//!   the buffers its sessions have while they wait for its new size, the all-outputs source at its scale.
 //!   It lies outside the buffer when only part of the image reaches into the source.
 //! * The pointer's image, through the capture session `get_capture_session` hands out: ARGB8888
 //!   frames, in shm buffers or dma-bufs of the renderer, as large as the image at the source's
@@ -642,13 +642,13 @@ mod tests {
         // Over a bar of the letterbox, outside the window, the image is still in the buffer.
         assert!(CursorView::new(&window, (600.0, 90.0).into(), Some(arrow())).inside());
 
-        // The workspace: 1920 × 1080 at scale 1 left of a logical 1280 × 720 at scale 2.
+        // The all-outputs source: 1920 × 1080 at scale 1 left of a logical 1280 × 720 at scale 2.
         let outputs = [
             (Rectangle::new((0, 0).into(), (1920, 1080).into()), 1.0),
             (Rectangle::new((1920, 0).into(), (1280, 720).into()), 2.0),
         ];
-        let workspace = SourceGeometry::workspace(outputs).unwrap();
-        let view = CursorView::new(&workspace, (2000.0, 100.0).into(), Some(arrow()));
+        let all_outputs = SourceGeometry::all_outputs(outputs).unwrap();
+        let view = CursorView::new(&all_outputs, (2000.0, 100.0).into(), Some(arrow()));
         assert_eq!((view.position, view.area), (Point::from((4000, 200)), Size::from((6400, 2160))));
     }
 

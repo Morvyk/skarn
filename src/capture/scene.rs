@@ -24,9 +24,9 @@
 //! never show in a capture. The pointer comes first when it is over the window, except for a
 //! minimized window, which is on no output.
 //!
-//! The workspace's scene is every output's mirror (a texture holding what the output shows,
-//! [`super::views`]) where the output is in the global layout, at the workspace's scale, with
-//! opaque black between them ([`workspace_scene`]). The pointer comes first; a dragged icon is
+//! The all-outputs source's scene is every output's mirror (a texture holding what the output shows,
+//! [`super::views`]) where the output is in the global layout, at the all-outputs scale, with
+//! opaque black between them ([`all_outputs_scene`]). The pointer comes first; a dragged icon is
 //! in the mirrors already.
 //!
 //! A cursor session's scene is the pointer's image alone, filling the buffer, on transparent
@@ -75,7 +75,7 @@ pub(crate) struct CaptureScene {
     elements: Vec<SkarnRenderElement>,
     /// How many of `elements` are the pointer's.
     pointer_len: usize,
-    /// Views drawn behind the elements: the mirrors of the outputs, for the workspace.
+    /// Views drawn behind the elements: the mirrors of the outputs, for the all-outputs source.
     textures: Vec<TextureRenderElement<VulkanTexture>>,
     /// What shows where no element does.
     clear: Color32F,
@@ -215,11 +215,11 @@ pub(crate) fn window_scene(
     }
 }
 
-/// The scene of the workspace as `geometry` draws it: each of `mirrors` (the mirror of an output,
-/// with the output's area in the global layout) where its output is, at the workspace's scale,
+/// The scene of the all-outputs source as `geometry` draws it: each of `mirrors` (the mirror of an output,
+/// with the output's area in the global layout) where its output is, at the all-outputs scale,
 /// over opaque black, which is what the gaps between outputs and an output without a mirror
 /// show. `pointer` goes in front of everything; `None` leaves it out.
-pub(crate) fn workspace_scene(
+pub(crate) fn all_outputs_scene(
     renderer: &mut VulkanRenderer,
     mirrors: &[(Rectangle<i32, Logical>, &SceneView)],
     geometry: &SourceGeometry,
@@ -240,7 +240,7 @@ pub(crate) fn workspace_scene(
     let textures = mirrors
         .iter()
         .map(|(area, mirror)| {
-            // The workspace tracker scales the logical size by the workspace's scale, so outputs
+            // The all-outputs tracker scales the logical size by the all-outputs scale, so outputs
             // that touch in the layout touch in the buffer, whatever their own scales.
             let location = (area.loc.to_f64() - geometry.origin).to_physical(geometry.scale);
             mirror.element(location, area.size)

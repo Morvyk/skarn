@@ -13,7 +13,8 @@
 //! "cursor_mode"     u       the cursor mode the application had asked for then, which set where
 //!                           the switch started
 //! "sources"         aa{sv}  1 to 16 entries, in stream order, each with
-//!     "kind"        s       "output", "window" or "workspace"
+//!     "kind"        s       "output", "window" or "workspace" (all outputs; "all-outputs" is
+//!                           read as well)
 //!     "id"          s       the stream's id, which the restored stream keeps
 //!     output:  "connector" s, "make" s, "model" s, "serial" s    (Skarn's output identity)
 //!              "unique" b    no other output had that identity then (optional)
@@ -79,6 +80,14 @@ impl CursorChoice {
     }
 }
 
+/// The kind all outputs are written with: the name they had until S1 made "workspace" mean a
+/// virtual desktop. Tokens in the permission store carry it, and an older portal reads only it,
+/// so this one keeps writing it.
+const ALL_OUTPUTS_KIND: &str = "workspace";
+
+/// The kind's name since S1, which is read as well.
+const ALL_OUTPUTS_KIND_S1: &str = "all-outputs";
+
 /// One remembered source, with the id of its stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RestoredSource {
@@ -139,7 +148,7 @@ pub fn encode(restore: &RestoreV1) -> Option<Value<'static>> {
                     "window",
                     vec![("app_id", app_id), ("title", title), ("identifier", identifier)],
                 ),
-                PersistedSource::Workspace => ("workspace", Vec::new()),
+                PersistedSource::AllOutputs => (ALL_OUTPUTS_KIND, Vec::new()),
             };
             entry.insert("kind", Value::from(kind));
             for (key, value) in fields {
@@ -231,7 +240,7 @@ fn source(entry: &Fields) -> Result<RestoredSource, String> {
             title: entry.string("title")?,
             identifier: entry.string("identifier")?,
         },
-        "workspace" => PersistedSource::Workspace,
+        ALL_OUTPUTS_KIND | ALL_OUTPUTS_KIND_S1 => PersistedSource::AllOutputs,
         _ => return Err("a source of an unknown kind".into()),
     };
     Ok(RestoredSource {
@@ -334,7 +343,7 @@ mod tests {
                 },
                 RestoredSource {
                     id: "2".into(),
-                    source: PersistedSource::Workspace,
+                    source: PersistedSource::AllOutputs,
                 },
             ],
             issued: 1_790_000_000,
@@ -467,20 +476,20 @@ mod tests {
         long_app.insert("app_id", Value::from("x".repeat(MAX_STRING + 1)));
         assert_eq!(version_1(long_app), None);
 
-        let workspaces = |count: usize| -> Value<'static> {
+        let all_outputs = |count: usize| -> Value<'static> {
             let entries: Vec<HashMap<&str, Value<'static>>> = (0..count)
                 .map(|id| HashMap::from([("kind", Value::from("workspace")), ("id", Value::from(id.to_string()))]))
                 .collect();
             Value::from(entries)
         };
         let mut most = dictionary();
-        most.insert("sources", workspaces(MAX_SOURCES));
+        most.insert("sources", all_outputs(MAX_SOURCES));
         assert_eq!(version_1(most).map(|restore| restore.sources.len()), Some(MAX_SOURCES));
         let mut too_many = dictionary();
-        too_many.insert("sources", workspaces(MAX_SOURCES + 1));
+        too_many.insert("sources", all_outputs(MAX_SOURCES + 1));
         assert_eq!(version_1(too_many), None);
         let mut none = dictionary();
-        none.insert("sources", workspaces(0));
+        none.insert("sources", all_outputs(0));
         assert_eq!(version_1(none), None);
     }
 
@@ -542,6 +551,23 @@ mod tests {
             HashMap::from([("kind", Value::from("workspace")), ("id", Value::from("0"))]);
         variants.insert("sources", Value::from(vec![Value::from(entry)]));
         assert_eq!(version_1(variants), None, "sources of the wrong type");
+    }
+
+    /// All outputs are read under their old kind and their new one, and written under the old
+    /// one, which older portals and the tokens already in the permission store use.
+    #[test]
+    fn all_outputs_are_read_under_both_kinds_and_written_under_the_old_one() {
+        for kind in ["workspace", "all-outputs"] {
+            let entry: HashMap<&str, Value<'static>> =
+                HashMap::from([("kind", Value::from(kind)), ("id", Value::from("0"))]);
+            let mut data = dictionary();
+            data.insert("sources", Value::from(vec![entry]));
+            let restore = version_1(data).unwrap_or_else(|| panic!("{kind:?} is not read"));
+            assert_eq!(restore.sources[0].source, PersistedSource::AllOutputs, "{kind:?}");
+        }
+        let written = format!("{:?}", encode(&restore()).unwrap());
+        assert!(written.contains("\"workspace\""), "{written}");
+        assert!(!written.contains("all-outputs"), "{written}");
     }
 
     #[test]
