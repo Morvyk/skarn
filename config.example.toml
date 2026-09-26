@@ -131,7 +131,7 @@ default_binds = true
 # ---------------------------------------------------------------------------
 # [input]: pointing devices (mice, touchpads, trackballs). Applied to every
 # device that has a configurable acceleration, including ones plugged in later,
-# and re-applied on reload.
+# and re-applied on reload. Also who may add virtual keyboards and pointers.
 # ---------------------------------------------------------------------------
 [input]
 
@@ -146,6 +146,11 @@ accel_profile = "adaptive"
 # Pointer speed, -1 (slowest) to 1 (fastest). 0 is the device's own rate, and is
 # the only value that leaves flat motion truly 1:1.
 accel_speed = 0.0
+
+# Let unsandboxed programs create virtual keyboards and pointers (wtype, wlrctl,
+# wayvnc, lan-mouse, fcitx5). Never offered to Flatpak apps. Their input never
+# reaches Skarn's own dialogs or the lock screen. Applied on reload.
+virtual_devices = true
 
 
 # ---------------------------------------------------------------------------

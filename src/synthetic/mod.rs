@@ -27,7 +27,7 @@
 //! * meters IPC connections with a token bucket ([`IPC_RATE`], [`IPC_BURST`]): a request that
 //!   does not fit is refused whole (`rate-limited` with `retry_ms`), so that a tap never loses its
 //!   release. Virtual devices get no bucket (wtype sends a whole string at once) but a flood guard
-//!   ([`FLOOD_LIMIT`]), whose client is disconnected (S1.IPC.10).
+//!   ([`FLOOD_LIMIT`]), whose client is disconnected.
 //!
 //! A source only ever releases what it pressed itself: a release of a key or button it does not
 //! hold is ignored, so that no script can lift a key a person is holding.
@@ -39,12 +39,27 @@
 //! which then runs with that connection's classes ([`ActionOrigin::SyntheticBind`]), never with
 //! a bind's.
 //!
+//! # Virtual devices
+//!
+//! `zwp_virtual_keyboard_v1` ([`virtual_keyboard`]) and `zwlr_virtual_pointer_v1`
+//! ([`virtual_pointer`]) let unsandboxed programs (wtype, wlrctl, wayvnc, lan-mouse, fcitx5) type
+//! and point. Each object is a source of the core, so the gate, the release of what it holds
+//! and the flood guard apply to them as to the IPC; unlike the IPC's input they are user
+//! activity (someone at a remote desktop is a user, contract A8). Their managers are offered
+//! only to regular clients, and only while `[input] virtual_devices` is on
+//! ([`Skarn::synthetic_set_virtual_devices`]): turning it off removes the globals, so clients
+//! that listed them are told they are gone.
+//!
 //! [`keymap`] finds the keys that type a keysym in the seat's keymap, for the `key` action and
 //! the headless test control socket.
 
 pub mod keymap;
 #[cfg(test)]
 mod tests;
+pub mod virtual_keyboard;
+pub mod virtual_pointer;
+#[cfg(test)]
+mod virtual_tests;
 
 use std::{
     collections::BTreeMap,
@@ -59,12 +74,17 @@ use skarn_ipc::{
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, KeyState},
     input::{keyboard::Keycode, pointer::AxisFrame},
-    reexports::wayland_server::backend::ObjectId,
-    utils::{Logical, Point},
+    reexports::wayland_server::{
+        backend::{ClientId, DisconnectReason, GlobalId, ObjectId},
+        Client,
+    },
+    utils::{Logical, Point, SERIAL_COUNTER},
+    wayland::virtual_keyboard::VirtualKeyboardManagerState,
 };
-use tracing::{debug, trace};
+use tracing::{debug, info, trace, warn};
 
 use crate::{
+    client::{client_role, ClientRole},
     config::parse_chord,
     input::InputSource,
     ipc::{
@@ -84,7 +104,6 @@ pub const IPC_RATE: f64 = 1000.0;
 pub const IPC_BURST: f64 = 200.0;
 /// A virtual keyboard or pointer that sends more events than this within one second is a flood,
 /// and its client is disconnected (02 §13.3).
-#[allow(dead_code)] // Used by the virtual devices (S1.IPC.10).
 pub const FLOOD_LIMIT: f64 = 20_000.0;
 
 /// What produces a source's input.
@@ -93,10 +112,8 @@ pub enum SourceKind {
     /// An IPC connection (`pointer-*`, `key`, `release-input`).
     Ipc(ConnId),
     /// A `zwp_virtual_keyboard_v1` object (wtype, fcitx5, wayvnc, lan-mouse).
-    #[allow(dead_code)] // Registered by the virtual keyboard (S1.IPC.10).
     VirtualKeyboard(ObjectId),
     /// A `zwlr_virtual_pointer_v1` object (wlrctl, wayvnc, lan-mouse).
-    #[allow(dead_code)] // Registered by the virtual pointer (S1.IPC.10).
     VirtualPointer(ObjectId),
     /// Skarn's own typist client (`type`, `send-keys`).
     #[allow(dead_code)] // Registered by the typist (S1.IPC.11).
@@ -203,7 +220,6 @@ impl TokenBucket {
 
 /// Counts a virtual device's events: more than [`FLOOD_LIMIT`] within one second is a flood.
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // Used by the virtual devices (S1.IPC.10).
 pub struct FloodGuard {
     bucket: Option<TokenBucket>,
 }
@@ -214,7 +230,6 @@ impl FloodGuard {
     }
 
     /// One event at `now`: `true` when it is one too many.
-    #[allow(dead_code)] // Called by the virtual devices (S1.IPC.10).
     pub fn note(&mut self, now: Instant) -> bool {
         let bucket = self
             .bucket
@@ -231,13 +246,16 @@ struct Source {
     keys: Vec<Keycode>,
     /// Pointer buttons likewise.
     buttons: Vec<u32>,
-    /// A virtual keyboard holds keys or modifiers that Smithay delivered, not the seat (S1.IPC.10).
-    #[allow(dead_code)] // Set by the virtual keyboard (S1.IPC.10).
-    vk_held: bool,
+    /// A virtual keyboard's keys that are down (its own key codes, which Smithay delivers
+    /// straight to the focused client, not through the seat).
+    vk_keys: Vec<u32>,
+    /// A virtual keyboard's modifier mask is not empty (depressed or latched modifiers).
+    vk_mods: bool,
+    /// Its input is being dropped (the gate is closed): logged once per burst.
+    dropping: bool,
     /// IPC connections only.
     bucket: Option<TokenBucket>,
-    /// Virtual devices only (S1.IPC.10).
-    #[allow(dead_code)] // Read by the virtual devices (S1.IPC.10).
+    /// Virtual devices only.
     flood: FloodGuard,
     /// When it last sent something.
     last_event: Option<Instant>,
@@ -255,9 +273,33 @@ pub struct SyntheticInput {
     /// The gate as [`Skarn::synthetic_refresh`] last saw it: a change to closed releases.
     gate: Result<(), GateReason>,
     /// A keyboard-focus bounce is due for virtual keyboards that held keys (02 §13.7): set when
-    /// the gate closes on one, performed and cleared by the virtual keyboard (S1.IPC.10).
-    #[allow(dead_code)] // Read by the virtual keyboard (S1.IPC.10).
+    /// the gate closes on one or one is destroyed holding keys; performed and cleared by
+    /// [`Skarn::synthetic_refresh`].
     bounce_pending: bool,
+    /// The virtual-device managers, while `[input] virtual_devices` is on.
+    virtual_globals: Option<VirtualGlobals>,
+}
+
+/// The globals of the virtual keyboard and pointer managers offered to regular clients.
+#[derive(Debug)]
+struct VirtualGlobals {
+    keyboard: VirtualKeyboardManagerState,
+    pointer: GlobalId,
+}
+
+impl Source {
+    /// A virtual keyboard holds keys or modifiers that Smithay delivered, not the seat.
+    fn vk_held(&self) -> bool {
+        !self.vk_keys.is_empty() || self.vk_mods
+    }
+}
+
+/// Whether `client` may see the virtual keyboard and pointer managers (while
+/// `[input] virtual_devices` is on): regular clients only. Sandboxed applications, the portal's
+/// dialogs, the portal and XWayland (whose X clients reach the seat through it) never get them;
+/// sway, niri and Hyprland hide them from sandboxed clients too.
+pub fn may_use_virtual_devices(client: &Client) -> bool {
+    matches!(client_role(client), Some(ClientRole::Regular))
 }
 
 impl Default for SyntheticInput {
@@ -268,6 +310,7 @@ impl Default for SyntheticInput {
             locked: false,
             gate: Ok(()),
             bounce_pending: false,
+            virtual_globals: None,
         }
     }
 }
@@ -275,10 +318,21 @@ impl Default for SyntheticInput {
 impl SyntheticInput {
     /// The source of IPC connection `conn`, if it sent input.
     fn ipc_source(&self, conn: ConnId) -> Option<SyntheticId> {
+        self.source_of(&SourceKind::Ipc(conn))
+    }
+
+    /// The source registered for `kind`, if there is one.
+    pub(crate) fn source_of(&self, kind: &SourceKind) -> Option<SyntheticId> {
         self.sources
             .iter()
-            .find(|(_, source)| source.kind == SourceKind::Ipc(conn))
+            .find(|(_, source)| source.kind == *kind)
             .map(|(id, _)| *id)
+    }
+
+    /// Whether the virtual-device managers are offered now.
+    #[cfg(test)]
+    pub(crate) fn virtual_devices(&self) -> bool {
+        self.virtual_globals.is_some()
     }
 
     /// What `id` holds: its keys and buttons.
@@ -310,7 +364,9 @@ impl Skarn {
                 kind,
                 keys: Vec::new(),
                 buttons: Vec::new(),
-                vk_held: false,
+                vk_keys: Vec::new(),
+                vk_mods: false,
+                dropping: false,
                 bucket,
                 flood: FloodGuard::new(),
                 last_event: None,
@@ -500,8 +556,9 @@ impl Skarn {
 
     /// Once per loop turn (from [`Skarn::ipc_refresh`]) and from the hooks of the lock and the
     /// dialogs: when the gate went from open to closed, every source's keys and buttons are
-    /// released (and a focus bounce is noted for virtual keyboards that held keys). Nothing
-    /// happens while the gate stays as it was.
+    /// released, and the keys virtual keyboards held by a focus bounce. A bounce a destroyed
+    /// virtual keyboard left due is performed here too. Nothing else happens while the gate
+    /// stays as it was.
     pub fn synthetic_refresh(&mut self) {
         let gate = self.synthetic_gate();
         let was = std::mem::replace(&mut self.synthetic.gate, gate);
@@ -513,12 +570,103 @@ impl Skarn {
             let ids: Vec<SyntheticId> = self.synthetic.sources.keys().copied().collect();
             for id in ids {
                 if let Some(source) = self.synthetic.sources.get_mut(&id) {
-                    if source.vk_held {
+                    if source.vk_held() {
+                        // The bounce below lifts them in the client; the virtual keyboard's own
+                        // releases, when they come, are of keys it no longer holds.
                         self.synthetic.bounce_pending = true;
+                        source.vk_keys.clear();
+                        source.vk_mods = false;
                     }
                 }
                 self.synthetic_release_all(id);
             }
+        }
+        if std::mem::take(&mut self.synthetic.bounce_pending) {
+            self.synthetic_bounce_focus();
+        }
+    }
+
+    /// Sends the surface with the keyboard focus `leave`, then `enter` again (02 §13.7): a client
+    /// treats every key as released on `leave`, and the `enter` carries only the keys and
+    /// modifiers the seat's own keyboard holds. This is how keys a virtual keyboard delivered
+    /// straight to the client (Smithay does not track them) are lifted. Both happen at once, so
+    /// the focus the IPC reports never changes. A keyboard grab (a dialog, a popup) is left
+    /// alone: it decides where keys go, and the client had its `leave` when it began.
+    fn synthetic_bounce_focus(&mut self) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if keyboard.is_grabbed() {
+            debug!("a virtual keyboard's keys are held under a keyboard grab: no focus bounce");
+            return;
+        }
+        let Some(focus) = keyboard.current_focus() else {
+            return;
+        };
+        debug!("lifting a virtual keyboard's keys: bouncing the keyboard focus");
+        keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+        keyboard.set_focus(self, Some(focus), SERIAL_COUNTER.next_serial());
+    }
+
+    /// Offers or withdraws the virtual keyboard and pointer managers (`[input] virtual_devices`).
+    /// Withdrawn globals are removed, so clients that listed them are told they are gone; the
+    /// devices clients made already keep working until they are destroyed.
+    pub fn synthetic_set_virtual_devices(&mut self, enabled: bool) {
+        match (&self.synthetic.virtual_globals, enabled) {
+            (None, true) => {
+                let dh = &self.display_handle;
+                let keyboard = VirtualKeyboardManagerState::new::<Skarn, _>(dh, may_use_virtual_devices);
+                let pointer = virtual_pointer::create_manager(dh);
+                self.synthetic.virtual_globals = Some(VirtualGlobals { keyboard, pointer });
+                info!("virtual keyboards and pointers are offered to unsandboxed clients");
+            }
+            (Some(_), false) => {
+                if let Some(globals) = self.synthetic.virtual_globals.take() {
+                    self.display_handle.remove_global::<Skarn>(globals.keyboard.global());
+                    self.display_handle.remove_global::<Skarn>(globals.pointer);
+                }
+                info!("virtual keyboards and pointers are no longer offered");
+            }
+            _ => {}
+        }
+    }
+
+    /// Counts one request of virtual device `id` against its flood guard. A flood (more than
+    /// [`FLOOD_LIMIT`] within one second) disconnects `client` and answers `true`: the request
+    /// is not to be handled.
+    pub(crate) fn synthetic_flood(&mut self, id: SyntheticId, client: ClientId) -> bool {
+        let Some(source) = self.synthetic.sources.get_mut(&id) else {
+            return false;
+        };
+        if !source.flood.note(Instant::now()) {
+            return false;
+        }
+        warn!(
+            ?client,
+            kind = ?source.kind,
+            "a virtual input device sent more than {FLOOD_LIMIT} events within a second: disconnecting its client"
+        );
+        self.display_handle
+            .backend_handle()
+            .kill_client(client, DisconnectReason::ConnectionClosed);
+        true
+    }
+
+    /// Input of virtual device `id` was dropped (`reason`): logged once per burst.
+    pub(crate) fn synthetic_dropped(&mut self, id: SyntheticId, reason: SynthError) {
+        let Some(source) = self.synthetic.sources.get_mut(&id) else {
+            return;
+        };
+        source.last_event = Some(Instant::now());
+        if !std::mem::replace(&mut source.dropping, true) {
+            debug!(id, kind = ?source.kind, ?reason, "dropping a virtual device's input");
+        }
+    }
+
+    /// Input of virtual device `id` was delivered: the next drop starts a new burst.
+    pub(crate) fn synthetic_delivered(&mut self, id: SyntheticId) {
+        if let Some(source) = self.synthetic.sources.get_mut(&id) {
+            source.dropping = false;
         }
     }
 
