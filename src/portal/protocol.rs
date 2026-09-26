@@ -272,6 +272,14 @@ pub struct ManagerData {
     ready: AtomicBool,
 }
 
+impl ManagerData {
+    /// Whether this manager sent `ready`: its portal owns the bus name and applies each batch
+    /// as it comes.
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Relaxed)
+    }
+}
+
 /// What Skarn keeps of a screencast picker the portal created.
 #[derive(Debug)]
 pub struct PickerRequest {

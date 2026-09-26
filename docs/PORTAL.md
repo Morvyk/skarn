@@ -292,7 +292,10 @@ Skarn exits gracefully (the `exit` binding, SIGTERM, SIGINT, SIGHUP) it puts tha
   frontend for the desktop that runs then. `SKARN_PORTAL_NO_XDP_RESTART=1` turns this off.
 
 Nothing is put back when Skarn never exported anything, after the portal found its name held by
-another Skarn session (exit 3), or after a crash or SIGKILL. By hand that is:
+another Skarn session (exit 3), or after a crash or SIGKILL. What Skarn read for a batch its portal
+held back because the name was taken is the other session's export, so exit 3 also forgets it: if
+a portal of this session gets the name later, its first export reads the environment afresh, and
+the exit puts back what was there before either Skarn. By hand that is:
 
 ```sh
 dbus-update-activation-environment --systemd WAYLAND_DISPLAY=… XDG_CURRENT_DESKTOP=…

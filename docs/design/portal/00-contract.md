@@ -237,6 +237,12 @@ dismissal with a new request would leave the user only VT switching and `exit`. 
   SIGTERM when it stops the session (session scopes have `SendSIGHUP=yes`), and its default action
   ended both before they shut down, leaving the shared environment Skarn's. Further signals during
   the shutdown change nothing.
+* A11's snapshot is never one of another Skarn session's export. The portal holds its first batch
+  back while another process owns its name, so the snapshot Skarn took for that batch read the
+  other session's values; exit code 3 now forgets it (for the variables no export of this session
+  has applied yet), and the next export takes a new one. Before, a portal of this session that got
+  the name later (the other session gone) let the exit put back the dead session's
+  `WAYLAND_DISPLAY` and `XDG_CURRENT_DESKTOP=skarn`.
 
 ---
 
