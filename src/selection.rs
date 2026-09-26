@@ -1,0 +1,556 @@
+//! Selections: the clipboard and the primary selection, whoever owns them.
+//!
+//! Three kinds of owner share one selection per target, kept by Smithay in the seat:
+//!
+//! * a **Wayland client** (`wl_data_device`, `zwp_primary_selection_device_v1`, or a
+//!   data-control device): Smithay relays reads to the client itself;
+//! * an **X client**: the XWM tells Skarn, which sets a compositor selection marked
+//!   [`SkarnSelection::X11`] and relays reads to the XWM ([`crate::xwayland`]);
+//! * **Skarn** (a screenshot, OCR text): [`Skarn::set_owned_selection`] sets a compositor selection
+//!   marked [`SkarnSelection::Owned`] and serves reads from memory.
+//!
+//! Skarn serves its own selections without ever waiting for the reader: a PNG of a 4K screenshot is
+//! several megabytes and a pipe holds 64 KiB, so each read gets a [`SelectionWriters`] entry, a
+//! non-blocking fd in the event loop that writes as the reader drains it and is removed when it is
+//! done, when the reader goes away, or after [`WRITE_TIMEOUT`].
+//!
+//! Clipboard managers (cliphist through `wl-paste --watch`, `wl-clip-persist`) use ext- and
+//! wlr-data-control, which read every selection in the background: only regular clients see
+//! those globals ([`may_control_selection`]). The primary selection is focus-bound like the
+//! clipboard, so every client gets it, and both targets are bridged to X clients.
+
+use std::{
+    cell::Cell,
+    io,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
+
+use smithay::{
+    delegate_data_control, delegate_ext_data_control, delegate_primary_selection,
+    input::{Seat, SeatHandler},
+    reexports::{
+        calloop::{
+            generic::Generic,
+            timer::{TimeoutAction, Timer},
+            Interest, LoopHandle, Mode, PostAction, RegistrationToken,
+        },
+        wayland_protocols::{
+            ext::data_control::v1::server::ext_data_control_manager_v1::ExtDataControlManagerV1,
+            wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+        },
+        wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
+        wayland_server::{Client, DisplayHandle, GlobalDispatch},
+    },
+    wayland::selection::{
+        data_device::{
+            clear_data_device_selection, current_data_device_selection_userdata, set_data_device_focus,
+            set_data_device_selection, DataDeviceHandler,
+        },
+        ext_data_control::{
+            DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
+            ExtDataControlManagerGlobalData,
+        },
+        primary_selection::{
+            clear_primary_selection, current_primary_selection_userdata, set_primary_focus, set_primary_selection,
+            PrimaryDeviceManagerGlobalData, PrimarySelectionHandler, PrimarySelectionState,
+        },
+        wlr_data_control::{
+            DataControlHandler as WlrDataControlHandler, DataControlManagerGlobalData,
+            DataControlState as WlrDataControlState,
+        },
+        SelectionHandler, SelectionSource, SelectionTarget,
+    },
+};
+use tracing::{debug, warn};
+
+use crate::{
+    capture::policy::{client_class, may_control_selection},
+    state::Skarn,
+};
+
+#[cfg(test)]
+mod tests;
+
+/// The mime types a text selection is offered as: the Wayland ones and the X11 target names
+/// Smithay's XWM passes through as they are.
+pub const TEXT_MIME_TYPES: [&str; 5] = [
+    "text/plain;charset=utf-8",
+    "text/plain",
+    "UTF8_STRING",
+    "STRING",
+    "TEXT",
+];
+
+/// The mime type of an image selection.
+pub const PNG_MIME_TYPE: &str = "image/png";
+
+/// The largest selection Skarn offers, in bytes: larger offers are refused (and logged).
+pub const MAX_OWNED_BYTES: usize = 256 << 20;
+
+/// The most reads served at once. A further read gets an empty answer (the reader sees EOF): a
+/// client asking again and again cannot make Skarn hold an unbounded number of fds.
+pub const MAX_WRITERS: usize = 32;
+
+/// How long a read may take before Skarn gives up on it. A reader that stops reading keeps its
+/// fd and its copy of the bytes alive until then.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How much a writer writes per wake-up, so one large read does not hold up the loop.
+const WRITE_CHUNK: usize = 64 << 10;
+
+/// The user data of a compositor selection: which of Skarn's owners it stands for.
+#[derive(Clone, Debug)]
+pub enum SkarnSelection {
+    /// An X client owns it; Skarn relays reads to the XWM.
+    X11,
+    /// Skarn owns it (a screenshot, OCR text).
+    Owned(Arc<OwnedSelection>),
+}
+
+/// A selection Skarn owns and serves from memory.
+#[derive(Debug)]
+pub struct OwnedSelection {
+    /// Set by [`Skarn::set_owned_selection`]; `0` until then.
+    pub id: u64,
+    /// (mime types, bytes): every mime type of an entry reads the same bytes.
+    pub entries: Vec<(Vec<String>, Arc<[u8]>)>,
+}
+
+impl OwnedSelection {
+    /// A text selection, offered as every one of [`TEXT_MIME_TYPES`] in UTF-8.
+    pub fn text(text: &str) -> Self {
+        let mime_types = TEXT_MIME_TYPES.iter().map(|mime| mime.to_string()).collect();
+        OwnedSelection {
+            id: 0,
+            entries: vec![(mime_types, Arc::from(text.as_bytes()))],
+        }
+    }
+
+    /// A PNG image, offered as `image/png`.
+    pub fn png(bytes: Arc<[u8]>) -> Self {
+        OwnedSelection {
+            id: 0,
+            entries: vec![(vec![PNG_MIME_TYPE.to_string()], bytes)],
+        }
+    }
+
+    /// Every mime type offered, in entry order.
+    pub fn mime_types(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .flat_map(|(mimes, _)| mimes.iter().cloned())
+            .collect()
+    }
+
+    /// The bytes a read of `mime_type` gets.
+    pub fn bytes(&self, mime_type: &str) -> Option<&Arc<[u8]>> {
+        self.entries
+            .iter()
+            .find(|(mimes, _)| mimes.iter().any(|mime| mime == mime_type))
+            .map(|(_, bytes)| bytes)
+    }
+
+    /// The bytes held, each entry counted once.
+    pub fn len(&self) -> usize {
+        self.entries.iter().map(|(_, bytes)| bytes.len()).sum()
+    }
+}
+
+/// What the screenshot tool puts on the clipboard (`03-screenshot.md` §11).
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // Built by the screenshot tool's clipboard (SHOT.10).
+pub enum CompositorSelection {
+    /// Offered as `image/png`.
+    Png(Arc<[u8]>),
+    /// Offered as [`TEXT_MIME_TYPES`].
+    Text(Arc<str>),
+}
+
+/// The selection globals and the reads being served.
+pub struct SelectionState {
+    primary: PrimarySelectionState,
+    ext_control: ExtDataControlState,
+    wlr_control: WlrDataControlState,
+    writers: SelectionWriters,
+    next_owned: u64,
+}
+
+impl SelectionState {
+    /// Creates the primary selection global (every client) and the two data-control globals
+    /// (regular clients only, [`may_control_selection`]); data-control serves both targets.
+    pub fn new<D>(dh: &DisplayHandle) -> Self
+    where
+        D: GlobalDispatch<ZwpPrimarySelectionDeviceManagerV1, PrimaryDeviceManagerGlobalData>
+            + GlobalDispatch<ExtDataControlManagerV1, ExtDataControlManagerGlobalData>
+            + GlobalDispatch<ZwlrDataControlManagerV1, DataControlManagerGlobalData>
+            + PrimarySelectionHandler
+            + 'static,
+    {
+        let primary = PrimarySelectionState::new::<D>(dh);
+        let ext_control = ExtDataControlState::new::<D, _>(dh, Some(&primary), may_control);
+        // Version 2 (with the primary selection), which Qt's clipboard requires.
+        let wlr_control = WlrDataControlState::new::<D, _>(dh, Some(&primary), may_control);
+        SelectionState {
+            primary,
+            ext_control,
+            wlr_control,
+            writers: SelectionWriters::new(WRITE_TIMEOUT),
+            next_owned: 1,
+        }
+    }
+
+    /// The primary selection's state, for [`PrimarySelectionHandler`].
+    pub fn primary(&self) -> &PrimarySelectionState {
+        &self.primary
+    }
+
+    /// The reads being served.
+    pub fn writers(&self) -> &SelectionWriters {
+        &self.writers
+    }
+
+    /// Gives `selection` the next id (never `0`), or refuses it (`None`, logged) when it is larger
+    /// than [`MAX_OWNED_BYTES`].
+    pub fn admit(&mut self, selection: OwnedSelection) -> Option<Arc<OwnedSelection>> {
+        self.admit_within(selection, MAX_OWNED_BYTES)
+    }
+
+    /// [`SelectionState::admit`] with a limit of `max_bytes`.
+    fn admit_within(&mut self, mut selection: OwnedSelection, max_bytes: usize) -> Option<Arc<OwnedSelection>> {
+        if selection.len() > max_bytes {
+            warn!(bytes = selection.len(), "a selection too large to offer was refused");
+            return None;
+        }
+        selection.id = self.next_owned;
+        self.next_owned += 1;
+        Some(Arc::new(selection))
+    }
+}
+
+/// The bounds of the selection helpers: a seat with both focus-bound selections, whose compositor
+/// selections carry a [`SkarnSelection`].
+pub trait SelectionSeat:
+    SeatHandler
+    + DataDeviceHandler
+    + PrimarySelectionHandler
+    + SelectionHandler<SelectionUserData = SkarnSelection>
+    + 'static
+{
+}
+
+impl<D> SelectionSeat for D where
+    D: SeatHandler
+        + DataDeviceHandler
+        + PrimarySelectionHandler
+        + SelectionHandler<SelectionUserData = SkarnSelection>
+        + 'static
+{
+}
+
+/// Makes `selection` the compositor selection of `target` on `seat`. Wayland and data-control
+/// clients are offered it; X clients are the caller's business.
+pub fn offer_owned<D: SelectionSeat>(
+    dh: &DisplayHandle,
+    seat: &Seat<D>,
+    target: SelectionTarget,
+    selection: Arc<OwnedSelection>,
+) {
+    let mime_types = selection.mime_types();
+    let data = SkarnSelection::Owned(selection);
+    match target {
+        SelectionTarget::Clipboard => set_data_device_selection(dh, seat, mime_types, data),
+        SelectionTarget::Primary => set_primary_selection(dh, seat, mime_types, data),
+    }
+}
+
+/// Skarn's own selection of `target` on `seat`, if Skarn owns it.
+pub fn current_owned<D: SelectionSeat>(seat: &Seat<D>, target: SelectionTarget) -> Option<Arc<OwnedSelection>> {
+    let owned = |data: &SkarnSelection| match data {
+        SkarnSelection::Owned(selection) => Some(selection.clone()),
+        SkarnSelection::X11 => None,
+    };
+    match target {
+        SelectionTarget::Clipboard => current_data_device_selection_userdata(seat).and_then(|data| owned(&data)),
+        SelectionTarget::Primary => current_primary_selection_userdata(seat).and_then(|data| owned(&data)),
+    }
+}
+
+/// Clears `target` on `seat` if Skarn still owns it with the selection `id`; returns whether it did.
+pub fn clear_owned<D: SelectionSeat>(dh: &DisplayHandle, seat: &Seat<D>, target: SelectionTarget, id: u64) -> bool {
+    if current_owned(seat, target).map(|selection| selection.id) != Some(id) {
+        return false;
+    }
+    match target {
+        SelectionTarget::Clipboard => clear_data_device_selection(dh, seat),
+        SelectionTarget::Primary => clear_primary_selection(dh, seat),
+    }
+    true
+}
+
+/// The data-control globals' filter.
+fn may_control(client: &Client) -> bool {
+    may_control_selection(client_class(client))
+}
+
+/// Gives both selections to `client`, the one with the keyboard focus (`None`: nobody).
+pub fn set_selection_focus<D>(dh: &DisplayHandle, seat: &Seat<D>, client: Option<Client>)
+where
+    D: SeatHandler + DataDeviceHandler + PrimarySelectionHandler + 'static,
+{
+    set_data_device_focus(dh, seat, client.clone());
+    set_primary_focus(dh, seat, client);
+}
+
+/// Answers a read of Skarn's own `selection` in `mime_type` on `fd`: the reader sees EOF when the
+/// selection has no such type.
+pub fn serve_owned<D: 'static>(
+    writers: &SelectionWriters,
+    handle: &LoopHandle<'static, D>,
+    selection: &OwnedSelection,
+    mime_type: &str,
+    fd: OwnedFd,
+) {
+    match selection.bytes(mime_type) {
+        Some(bytes) => {
+            writers.spawn(handle, fd, bytes.clone());
+        }
+        None => debug!(mime_type, "a read of a type the owned selection does not offer"),
+    }
+}
+
+/*
+ * Writers
+ */
+
+/// The reads of Skarn's own selections in progress, each a non-blocking fd in the event loop.
+#[derive(Debug)]
+pub struct SelectionWriters {
+    live: Rc<Cell<usize>>,
+    timeout: Duration,
+}
+
+impl SelectionWriters {
+    /// No writers, each given `timeout` to finish.
+    pub fn new(timeout: Duration) -> Self {
+        SelectionWriters {
+            live: Rc::new(Cell::new(0)),
+            timeout,
+        }
+    }
+
+    /// How many reads are being served.
+    pub fn live(&self) -> usize {
+        self.live.get()
+    }
+
+    /// Writes `bytes` to `fd` from the event loop, a chunk each time the reader has room.
+    /// Returns whether the write was started: with [`MAX_WRITERS`] running, or an fd the loop
+    /// cannot poll, `fd` is closed at once and the reader sees EOF.
+    pub fn spawn<D: 'static>(&self, handle: &LoopHandle<'static, D>, fd: OwnedFd, bytes: Arc<[u8]>) -> bool {
+        if self.live.get() >= MAX_WRITERS {
+            warn!("too many selection reads at once; one gets nothing");
+            return false;
+        }
+        if let Err(err) = set_nonblocking(fd.as_fd()) {
+            debug!("cannot make a selection fd non-blocking: {err}");
+            return false;
+        }
+
+        let guard = LiveWriter::new(&self.live);
+        let mut writer = Writer { bytes, written: 0 };
+        let timer: Rc<Cell<Option<RegistrationToken>>> = Rc::new(Cell::new(None));
+        let source = Generic::new(fd, Interest::WRITE, Mode::Level);
+        let inserted = handle.insert_source(source, {
+            let handle = handle.clone();
+            let timer = timer.clone();
+            move |_, fd, _| {
+                // Dropped with the source, which counts the writer out.
+                let _live = &guard;
+                match writer.write_some(fd.as_fd()) {
+                    Ok(false) => Ok(PostAction::Continue),
+                    result => {
+                        if let Err(err) = result {
+                            debug!(written = writer.written, "a selection read ended early: {err}");
+                        }
+                        if let Some(timer) = timer.take() {
+                            handle.remove(timer);
+                        }
+                        Ok(PostAction::Remove)
+                    }
+                }
+            }
+        });
+        let source = match inserted {
+            Ok(token) => token,
+            Err(err) => {
+                // A regular file, for example: epoll cannot wait on it.
+                debug!("cannot serve a selection read: {}", err.error);
+                return false;
+            }
+        };
+        let expiry = handle.insert_source(Timer::from_duration(self.timeout), {
+            let handle = handle.clone();
+            move |_, _, _| {
+                debug!("a selection read took too long and was dropped");
+                handle.remove(source);
+                TimeoutAction::Drop
+            }
+        });
+        match expiry {
+            Ok(token) => timer.set(Some(token)),
+            Err(err) => {
+                debug!("cannot time a selection read: {}", err.error);
+                handle.remove(source);
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Counts one writer as live for as long as it is held.
+#[derive(Debug)]
+struct LiveWriter(Rc<Cell<usize>>);
+
+impl LiveWriter {
+    fn new(live: &Rc<Cell<usize>>) -> Self {
+        live.set(live.get() + 1);
+        LiveWriter(live.clone())
+    }
+}
+
+impl Drop for LiveWriter {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+/// One read being served.
+struct Writer {
+    bytes: Arc<[u8]>,
+    written: usize,
+}
+
+impl Writer {
+    /// Writes up to [`WRITE_CHUNK`] bytes, stopping early when the fd is full. `Ok(true)` once
+    /// everything is written; an error (`EPIPE`: the reader went away) ends the read.
+    fn write_some(&mut self, fd: BorrowedFd<'_>) -> io::Result<bool> {
+        let end = self.bytes.len().min(self.written + WRITE_CHUNK);
+        while self.written < end {
+            match rustix::io::write(fd, &self.bytes[self.written..end]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(written) => self.written += written,
+                Err(rustix::io::Errno::AGAIN) => break,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(self.written == self.bytes.len())
+    }
+}
+
+/// Adds `O_NONBLOCK` to `fd`'s flags.
+fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
+    let flags = rustix::fs::fcntl_getfl(fd)?;
+    rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK)?;
+    Ok(())
+}
+
+/*
+ * Skarn
+ */
+
+impl Skarn {
+    /// Makes `data` the clipboard selection (not the primary selection), replacing whatever a
+    /// client or Skarn set, until a client sets another. Returns the selection's id (see
+    /// [`Skarn::clear_owned_selection`]).
+    #[allow(dead_code)] // Called by the screenshot tool's clipboard (SHOT.10).
+    pub fn set_compositor_clipboard(&mut self, data: CompositorSelection) -> u64 {
+        let selection = match data {
+            CompositorSelection::Png(bytes) => OwnedSelection::png(bytes),
+            CompositorSelection::Text(text) => OwnedSelection::text(&text),
+        };
+        self.set_owned_selection(SelectionTarget::Clipboard, selection)
+    }
+
+    /// Makes Skarn the owner of `target` (clipboard or primary) with `selection`, for Wayland,
+    /// data-control and X clients alike. Returns its id, or `0` when it is larger than
+    /// [`MAX_OWNED_BYTES`] and was refused (the selection is then left as it was).
+    pub fn set_owned_selection(&mut self, target: SelectionTarget, selection: OwnedSelection) -> u64 {
+        let Some(selection) = self.selection.admit(selection) else {
+            return 0;
+        };
+        let (id, mime_types) = (selection.id, selection.mime_types());
+        offer_owned(&self.display_handle, &self.seat, target, selection);
+        // Smithay only tells the handler about client selections, so the X clients are told here.
+        crate::xwayland::wayland_selection_changed(self, target, Some(mime_types));
+        id
+    }
+
+    /// Clears `target` if Skarn still owns it with the selection `id` (a newer selection, a
+    /// client's or Skarn's, is left alone).
+    #[allow(dead_code)] // Called by the screenshot tool's clipboard (SHOT.10).
+    pub fn clear_owned_selection(&mut self, target: SelectionTarget, id: u64) {
+        if clear_owned(&self.display_handle, &self.seat, target, id) {
+            crate::xwayland::wayland_selection_changed(self, target, None);
+        }
+    }
+
+    /// Skarn's own selection of `target`, if it owns it.
+    pub fn owned_selection(&self, target: SelectionTarget) -> Option<Arc<OwnedSelection>> {
+        current_owned(&self.seat, target)
+    }
+
+    /// Serves a read of Skarn's own `selection` without blocking the loop.
+    pub fn write_owned_selection(&mut self, selection: &OwnedSelection, mime_type: &str, fd: OwnedFd) {
+        serve_owned(&self.selection.writers, &self.handle, selection, mime_type, fd);
+    }
+}
+
+impl SelectionHandler for Skarn {
+    type SelectionUserData = SkarnSelection;
+
+    /// A Wayland client took a selection: offer it to the X clients too.
+    fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
+        crate::xwayland::wayland_selection_changed(self, ty, source.map(|source| source.mime_types()));
+    }
+
+    /// A Wayland client reads a selection that is not a client's: an X client's or Skarn's.
+    fn send_selection(
+        &mut self,
+        ty: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+        seat: Seat<Self>,
+        user_data: &SkarnSelection,
+    ) {
+        match user_data {
+            SkarnSelection::X11 => crate::xwayland::wayland_selection_requested(self, ty, mime_type, fd, seat),
+            SkarnSelection::Owned(selection) => self.write_owned_selection(selection, &mime_type, fd),
+        }
+    }
+}
+
+impl PrimarySelectionHandler for Skarn {
+    fn primary_selection_state(&self) -> &PrimarySelectionState {
+        self.selection.primary()
+    }
+}
+delegate_primary_selection!(Skarn);
+
+impl ExtDataControlHandler for Skarn {
+    fn data_control_state(&self) -> &ExtDataControlState {
+        &self.selection.ext_control
+    }
+}
+delegate_ext_data_control!(Skarn);
+
+impl WlrDataControlHandler for Skarn {
+    fn data_control_state(&self) -> &WlrDataControlState {
+        &self.selection.wlr_control
+    }
+}
+delegate_data_control!(Skarn);

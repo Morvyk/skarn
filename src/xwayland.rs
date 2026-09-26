@@ -25,9 +25,10 @@
 //!
 //! # Clipboard
 //!
-//! Selections are bridged both ways, so copy and paste works between X11 and Wayland clients:
-//! an X client taking the selection publishes its mime types to the Wayland clients, and a
-//! Wayland client's selection is offered to X clients.
+//! Both selections, the clipboard and the primary selection, are bridged both ways, so copy and
+//! paste works between X11 and Wayland clients: an X client taking a selection publishes its mime
+//! types to the Wayland clients, and a Wayland client's or Skarn's own selection is offered to X
+//! clients ([`crate::selection`]).
 
 use std::{os::fd::OwnedFd, process::Stdio};
 
@@ -41,7 +42,8 @@ use smithay::{
             data_device::{
                 clear_data_device_selection, request_data_device_client_selection, set_data_device_selection,
             },
-            SelectionSource, SelectionTarget,
+            primary_selection::{clear_primary_selection, request_primary_client_selection, set_primary_selection},
+            SelectionTarget,
         },
         xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
     },
@@ -52,7 +54,9 @@ use smithay::{
 };
 use tracing::{debug, error, info, warn};
 
-use crate::{config::cursor_env, hooks::WindowChange, state::Skarn, window, x11_helper::X11HelperLink};
+use crate::{
+    config::cursor_env, hooks::WindowChange, selection::SkarnSelection, state::Skarn, window, x11_helper::X11HelperLink,
+};
 
 /// How often XWayland is restarted after it exits before Skarn gives up on X11.
 const MAX_XWAYLAND_RESTARTS: u32 = 8;
@@ -668,23 +672,40 @@ impl XwmHandler for Skarn {
     }
 
     fn send_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_type: String, fd: OwnedFd) {
-        // An X client wants to read a selection owned by a Wayland client.
-        if let Err(err) = request_data_device_client_selection(&self.seat, mime_type, fd) {
+        // An X client wants to read a Wayland-side selection: Skarn's own, which Skarn serves, or
+        // a client's, which Smithay hands to the client. Smithay's request consumes the fd even
+        // when it refuses a compositor selection, so Skarn's own is looked for first.
+        if let Some(owned) = self.owned_selection(selection) {
+            self.write_owned_selection(&owned, &mime_type, fd);
+            return;
+        }
+        let requested = match selection {
+            SelectionTarget::Clipboard => {
+                request_data_device_client_selection(&self.seat, mime_type, fd).map_err(|err| err.to_string())
+            }
+            SelectionTarget::Primary => {
+                request_primary_client_selection(&self.seat, mime_type, fd).map_err(|err| err.to_string())
+            }
+        };
+        if let Err(err) = requested {
             debug!(?selection, "cannot hand the selection to the X client: {err}");
         }
     }
 
     fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
-        // An X client took the selection: offer it to the Wayland clients.
-        if selection == SelectionTarget::Clipboard {
-            let mime_types = offerable_mime_types(mime_types);
-            set_data_device_selection(&self.display_handle, &self.seat, mime_types, ());
+        // An X client took a selection: offer it to the Wayland clients.
+        let mime_types = offerable_mime_types(mime_types);
+        let (dh, seat) = (&self.display_handle, &self.seat);
+        match selection {
+            SelectionTarget::Clipboard => set_data_device_selection(dh, seat, mime_types, SkarnSelection::X11),
+            SelectionTarget::Primary => set_primary_selection(dh, seat, mime_types, SkarnSelection::X11),
         }
     }
 
     fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
-        if selection == SelectionTarget::Clipboard {
-            clear_data_device_selection(&self.display_handle, &self.seat);
+        match selection {
+            SelectionTarget::Clipboard => clear_data_device_selection(&self.display_handle, &self.seat),
+            SelectionTarget::Primary => clear_primary_selection(&self.display_handle, &self.seat),
         }
     }
 
@@ -760,12 +781,12 @@ fn offerable_mime_types(mut mime_types: Vec<String>) -> Vec<String> {
     mime_types
 }
 
-/// Bridges a Wayland client's selection to the X clients.
-pub fn wayland_selection_changed(state: &mut Skarn, ty: SelectionTarget, source: Option<SelectionSource>) {
+/// Offers a Wayland client's or Skarn's selection, with `mime_types`, to the X clients (`None`:
+/// the selection was cleared).
+pub fn wayland_selection_changed(state: &mut Skarn, ty: SelectionTarget, mime_types: Option<Vec<String>>) {
     let Some(wm) = state.xwayland.as_mut().and_then(|x| x.wm.as_mut()) else {
         return;
     };
-    let mime_types = source.map(|source| source.mime_types());
     if let Err(err) = wm.new_selection(ty, mime_types) {
         debug!(?ty, "cannot offer the selection to X clients: {err}");
     }

@@ -106,6 +106,13 @@ pub fn may_list_toplevels(class: ClientClass) -> bool {
     matches!(class, ClientClass::Portal | ClientClass::Regular | ClientClass::Dialog)
 }
 
+/// Whether a client of `class` may see ext- and wlr-data-control, which read and set every
+/// selection in the background: clipboard managers are unsandboxed tools of the user's session,
+/// and nothing else needs them.
+pub fn may_control_selection(class: ClientClass) -> bool {
+    class == ClientClass::Regular
+}
+
 /// The current [`CapturePolicy`], shared between [`crate::capture::CaptureState`] and the
 /// capture globals' filters. Atomic because global data must be `Send + Sync`; everything runs
 /// on the main thread, so relaxed ordering is enough.
@@ -190,6 +197,12 @@ mod tests {
     fn dialogs_list_toplevels_but_sandboxes_and_xwayland_do_not() {
         let listing: Vec<ClientClass> = CLASSES.into_iter().filter(|class| may_list_toplevels(*class)).collect();
         assert_eq!(listing, [ClientClass::Portal, ClientClass::Regular, ClientClass::Dialog]);
+    }
+
+    #[test]
+    fn only_regular_clients_control_selections() {
+        let controlling: Vec<ClientClass> = CLASSES.into_iter().filter(|class| may_control_selection(*class)).collect();
+        assert_eq!(controlling, [ClientClass::Regular]);
     }
 
     #[test]
