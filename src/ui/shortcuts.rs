@@ -947,6 +947,7 @@ mod tests {
             keycode: Keycode::new(38),
             modified: keysym,
             raw_latin: Some(keysym),
+            text: None,
             mods: ModifiersState {
                 logo,
                 ctrl,

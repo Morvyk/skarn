@@ -950,6 +950,7 @@ fn press(keysym: Keysym) -> UiKey {
         keycode: Keycode::new(0),
         modified: keysym,
         raw_latin: Some(keysym),
+        text: None,
         mods: ModifiersState::default(),
     }
 }
@@ -1525,6 +1526,7 @@ fn preview_color_picker(
         keycode: Keycode::new(36),
         modified: Keysym::Return,
         raw_latin: Some(Keysym::Return),
+        text: None,
         mods: ModifiersState::default(),
     };
     ui.key(&enter, color_picker::GUARD * 2, RepeatInfo::new(600, 25));

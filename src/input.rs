@@ -1031,6 +1031,7 @@ mod tests {
             keycode: Keycode::new(keycode),
             modified,
             raw_latin: Some(raw),
+            text: None,
             mods,
         }
     }
