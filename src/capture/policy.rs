@@ -9,13 +9,16 @@
 //! | `Dialog`    | `PortalDialog`  | never                            | yes           |
 //! | `Sandboxed` | `Sandboxed`     | never                            | no            |
 //! | `Denied`    | none (XWayland) | never                            | no            |
+//! | `Denied`    | `Typist`        | never                            | no            |
 //!
 //! The capture globals are ext-image-copy-capture-v1 and the two capture source managers;
 //! the toplevel list is ext-foreign-toplevel-list-v1, a taskbar protocol that only carries
 //! titles and app ids. Sandboxed applications always go through the portal and its picker, and
 //! a dialog client (the file chooser) has no business capturing although it may see the
 //! window list like any regular client. XWayland has no role: X11 clients can read each other's
-//! windows anyway, but they get nothing more from Skarn.
+//! windows anyway, but they get nothing more from Skarn. Skarn's own typist (02 §13.6) only
+//! types: it sees its virtual keyboard's manager ([`may_use_typist_keyboard`]) and nothing that
+//! reads the screen or the windows.
 //!
 //! `[capture] clients` ([`CapturePolicy`]) only decides about regular clients. The default,
 //! `"unsandboxed"`, lets the tools users of a wlroots-style compositor expect (grim,
@@ -81,7 +84,7 @@ impl ClientClass {
             Some(ClientRole::Regular) => ClientClass::Regular,
             Some(ClientRole::PortalDialog { .. }) => ClientClass::Dialog,
             Some(ClientRole::Sandboxed(_)) => ClientClass::Sandboxed,
-            None => ClientClass::Denied,
+            Some(ClientRole::Typist) | None => ClientClass::Denied,
         }
     }
 }
@@ -120,17 +123,17 @@ pub fn may_control_selection(class: ClientClass) -> bool {
     class == ClientClass::Regular
 }
 
-/// Whether a client of `class` may see wlr-foreign-toplevel-management, which activates, closes,
-/// minimizes and fullscreens every window: taskbars and docks are unsandboxed parts of the user's
-/// session, and neither the portal nor its dialogs need it.
-pub fn may_manage_windows(class: ClientClass) -> bool {
-    class == ClientClass::Regular
-}
-
 /// Whether a client of `class` may see wlr-output-power-management, which turns the screens
 /// off: idle daemons and `wlopm` are unsandboxed tools of the user's session.
 pub fn may_control_output_power(class: ClientClass) -> bool {
     class == ClientClass::Regular
+}
+
+/// Whether `client` may see the virtual keyboard manager Skarn offers its typist: the typist
+/// only. This global exists whatever `[input] virtual_devices` says, because `type` and
+/// `send-keys` are the IPC's, not a client's (02 §13.7).
+pub fn may_use_typist_keyboard(client: &Client) -> bool {
+    matches!(client_role(client), Some(ClientRole::Typist))
 }
 
 /// The current [`CapturePolicy`], shared between [`crate::capture::CaptureState`] and the
@@ -245,12 +248,19 @@ mod tests {
         });
         let (sandboxed, _d) = test_client(&display, ClientState::with_role(sandbox_role));
         let (xwayland, _e) = test_client(&display, ForeignClientData);
+        let (typist, _f) = test_client(&display, ClientState::with_role(ClientRole::Typist));
 
         assert_eq!(client_class(&regular), ClientClass::Regular);
         assert_eq!(client_class(&portal), ClientClass::Portal);
         assert_eq!(client_class(&dialog), ClientClass::Dialog);
         assert_eq!(client_class(&sandboxed), ClientClass::Sandboxed);
         assert_eq!(client_class(&xwayland), ClientClass::Denied);
+        assert_eq!(client_class(&typist), ClientClass::Denied, "the typist neither captures nor lists");
+
+        assert!(may_use_typist_keyboard(&typist));
+        for other in [&regular, &portal, &dialog, &sandboxed, &xwayland] {
+            assert!(!may_use_typist_keyboard(other));
+        }
     }
 
     #[test]

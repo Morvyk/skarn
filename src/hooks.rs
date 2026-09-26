@@ -56,6 +56,13 @@ pub enum ActivityKind {
     Pointer,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often [`Skarn::on_user_activity`] ran on this thread: the tests' way to tell that
+    /// input is not user activity (the typist's), whatever the hook's bodies do with it.
+    pub(crate) static USER_ACTIVITY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl Skarn {
     /// A person used the keyboard or the pointer. Called by the seat functions of
     /// [`crate::input`] for [`InputSource::Physical`](crate::input::InputSource::Physical) input
@@ -65,6 +72,8 @@ impl Skarn {
     /// with every event, so its bodies stay cheap (the idle notifier throttles itself).
     pub fn on_user_activity(&mut self, kind: ActivityKind) {
         self.power_wake(kind);
+        #[cfg(test)]
+        USER_ACTIVITY.with(|count| count.set(count.get() + 1));
     }
 
     /// A toplevel (xdg or X11) is gone for good: its client destroyed it, the X11 window was

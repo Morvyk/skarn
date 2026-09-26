@@ -399,14 +399,14 @@ impl Skarn {
             Action::SwitchKeyboardLayout { layout } => ActionStart::Done(self.switch_keyboard_layout(layout)),
             Action::ToggleShortcutsInhibit {} => unsupported("shortcuts-inhibit"),
 
-            // Synthetic input (02 §13; the typist is S1.IPC.11). IPC only: binds cannot hold them.
+            // Synthetic input (02 §13). IPC only: binds cannot hold them.
             Action::PointerMove { .. }
             | Action::PointerMoveRelative { .. }
             | Action::PointerButton { .. }
             | Action::PointerScroll { .. }
             | Action::Key { .. }
             | Action::ReleaseInput {} => self.synthetic_ipc_action(action, ctx),
-            Action::SendKeys { .. } | Action::Type { .. } => unsupported("typist"),
+            Action::SendKeys { .. } | Action::Type { .. } => self.typist_action(action, ctx),
 
             // Capture.
             Action::Screenshot(_) => unsupported("screenshot"),

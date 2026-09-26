@@ -48,6 +48,11 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 dirs = "6"
 # The icon cache's file names: the SHA-256 of each PNG (the version the lock already has).
 sha2 = "0.10"
+# The typist (src/synthetic/typist.rs) is a Wayland client of Skarn's own on a socket pair that
+# types with a keymap of its own through zwp_virtual_keyboard_v1, as wtype does. Same minor
+# versions as Smithay's, so one crate instance each.
+wayland-client = "0.31.15"
+wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 
 # The in-process capture and xdg-foreign harnesses (src/capture/tests.rs, src/foreign/tests.rs)
 # talk to the compositor as wayland-client clients. Same minor versions as Smithay's, so one crate
