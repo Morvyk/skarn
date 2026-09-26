@@ -72,6 +72,7 @@ impl Skarn {
     /// with every event, so its bodies stay cheap (the idle notifier throttles itself).
     pub fn on_user_activity(&mut self, kind: ActivityKind) {
         self.power_wake(kind);
+        self.idle_activity();
         #[cfg(test)]
         USER_ACTIVITY.with(|count| count.set(count.get() + 1));
     }
@@ -194,8 +195,8 @@ impl Skarn {
     }
 
     /// Idle inhibition started or ended (a visible idle inhibitor, or an IPC holder). Called by
-    /// `idle_refresh` (WM.15).
-    #[allow(dead_code)] // Its call sites come with idle (WM.15).
+    /// `idle_refresh` ([`crate::idle`]): once per main-loop turn, and at once when an IPC holder
+    /// came or went.
     pub fn on_idle_inhibit_changed(&mut self, _inhibited: bool) {
         self.ipc_session_changed();
     }
@@ -267,6 +268,7 @@ impl Skarn {
     pub fn on_ipc_connection_closed(&mut self, conn: crate::ipc::ConnId) {
         self.synthetic_ipc_closed(conn);
         self.screenshot_connection_closed(conn.0);
+        self.idle_ipc_closed(conn);
     }
 
     /// A screenshot was delivered (its file written, its fd written and closed, its pixels

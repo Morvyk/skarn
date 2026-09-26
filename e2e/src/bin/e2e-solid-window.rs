@@ -5,7 +5,7 @@
 //! e2e-solid-window [--app-id ID] [--title TITLE] [--size WxH] [--colour RRGGBB]
 //!                  [--icon-colour RRGGBB] [--fullscreen] [--maximized]
 //!                  [--request-activation] [--request-activation-after MS]
-//!                  [--change-colour-after MS] [--then-colour RRGGBB]
+//!                  [--change-colour-after MS] [--then-colour RRGGBB] [--inhibit-idle]
 //! ```
 //!
 //! The buffer is Xrgb8888 at scale 1, so an opaque colour passes through Skarn bit-exact. It
@@ -13,7 +13,8 @@
 //! `--icon-colour` sets an xdg_toplevel_icon_v1 of that colour (64×64); `--request-activation`
 //! asks xdg-activation to activate it with a token it asked for itself without an input serial,
 //! as a program in the background does, which a compositor answers by
-//! marking it urgent; `--change-colour-after` repaints it in `--then-colour` (blue by default).
+//! marking it urgent; `--change-colour-after` repaints it in `--then-colour` (blue by default);
+//! `--inhibit-idle` holds a zwp_idle_inhibitor_v1 on its surface, as a video player does.
 //!
 //! It reports on stdout, one JSON object a line: `configure` (size and states), `pointer-enter`,
 //! `pointer-leave`, `button`, `keyboard-enter`, `keyboard-leave`, `key`, `closed`. Lines on stdin
@@ -35,6 +36,9 @@ use wayland_client::protocol::{
     wl_shm_pool::WlShmPool, wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::wp::idle_inhibit::zv1::client::{
+    zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
+};
 use wayland_protocols::xdg::activation::v1::client::{
     xdg_activation_token_v1::{self, XdgActivationTokenV1},
     xdg_activation_v1::XdgActivationV1,
@@ -189,6 +193,14 @@ fn run(args: &[String]) -> Result<(), String> {
         None => None,
     };
     let activation: Option<XdgActivationV1> = globals.bind(&qh, 1..=1, ()).ok();
+    let _inhibitor = if has_flag(args, "--inhibit-idle") {
+        let manager: ZwpIdleInhibitManagerV1 = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|err| format!("no zwp_idle_inhibit_manager_v1: {err}"))?;
+        Some(manager.create_inhibitor(&surface, &qh, ()))
+    } else {
+        None
+    };
     surface.commit();
 
     let mut stdin = StdinLines::default();
@@ -493,3 +505,5 @@ delegate_noop!(State: ignore XdgActivationV1);
 delegate_noop!(State: ignore XdgPositioner);
 delegate_noop!(State: ignore XdgToplevelIconManagerV1);
 delegate_noop!(State: ignore XdgToplevelIconV1);
+delegate_noop!(State: ignore ZwpIdleInhibitManagerV1);
+delegate_noop!(State: ignore ZwpIdleInhibitorV1);

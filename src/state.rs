@@ -408,6 +408,8 @@ pub struct Skarn {
     pub shortcuts_inhibit: crate::shortcuts_inhibit::ShortcutsInhibit,
     /// The `repeat = true` binding held down, if any (see [`crate::input`]).
     pub bind_repeat: crate::input::BindRepeat,
+    /// ext-idle-notify, idle inhibitors and the IPC's (see [`crate::idle`]).
+    pub idle: crate::idle::IdleState,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -557,6 +559,7 @@ impl Skarn {
         let shortcuts_inhibit = crate::shortcuts_inhibit::ShortcutsInhibit::new(&dh);
         // A buffer of one colour, which the renderer draws as a solid (01 §14.2): nothing to keep.
         SinglePixelBufferState::new::<Self>(&dh);
+        let idle = crate::idle::IdleState::new(&dh, handle.clone());
 
         Ok(Skarn {
             display_handle: dh,
@@ -629,6 +632,7 @@ impl Skarn {
             lock,
             shortcuts_inhibit,
             bind_repeat: Default::default(),
+            idle,
         })
     }
 

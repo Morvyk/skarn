@@ -4,7 +4,8 @@
 //!
 //! Scenarios are written with `skarn_e2e::scenario!` and begin with `gate()?` (contract A32).
 //! The protocol clients are `e2e-probe`'s subcommands (`skarn_e2e::probes`): `wlr-toplevels`,
-//! `ext-workspaces`, `lock`, `idle`, `export-frame`.
+//! `ext-workspaces`, `lock`, `idle`, `export-frame`; `e2e-solid-window --inhibit-idle` is the
+//! video player holding an idle inhibitor.
 
 use std::time::Duration;
 
@@ -140,6 +141,96 @@ scenario! {
         assert!(session_locked(&s), "a dead locker does not unlock the session");
         let pixels = s.readback("HEADLESS-1", None);
         assert_eq!(pixels.fraction(|p| p.near(Rgb(255, 0, 0), 0)), 0.0, "the window shows");
+        Ok(())
+    }
+}
+
+/// The IPC's `SessionState`.
+fn session_state(s: &Session) -> Value {
+    s.ipc()
+        .request("session", json!({}))
+        .expect("the session request failed")["session"]
+        .clone()
+}
+
+/// How many lines `event` a probe printed.
+fn count(client: &Client, event: &str) -> usize {
+    client.json_lines().iter().filter(|line| line["event"] == event).count()
+}
+
+/// Waits for the `n`th line `event` of a probe.
+fn wait_count(client: &Client, event: &str, n: usize) {
+    wait_until(&format!("{event} #{n}"), PATIENCE, || {
+        (count(client, event) >= n).then_some(())
+    });
+}
+
+scenario! {
+    /// PR-5 (S1.WM.15): ext-idle-notify goes `idled` after its timeout; a test-socket key (a
+    /// person, on a headless seat) resumes it and moves `SessionState.last_activity_ms`, an IPC
+    /// `key` does neither (A8, A36); a visible window's idle inhibitor holds idle off, and stops
+    /// when its workspace is hidden; an `inhibit-idle` connection holds it off until it closes
+    /// (A20).
+    fn pr5_idle_notify_and_inhibit() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().start()?;
+        s.require_ipc()?;
+        const TIMEOUT_MS: u64 = 400;
+        let timeout = TIMEOUT_MS.to_string();
+
+        // Idled after the timeout.
+        let idle = probes::spawn(&s, &["idle", "--timeout-ms", &timeout]);
+        idle.wait_json(|line| line["event"] == "armed");
+        let armed = std::time::Instant::now();
+        wait_count(&idle, "idled", 1);
+        assert!(armed.elapsed() >= Duration::from_millis(TIMEOUT_MS - 20), "idled early");
+
+        // The IPC's input is not a person: nothing resumes, the activity clock stays.
+        let before = session_state(&s)["last_activity_ms"].clone();
+        s.ipc()
+            .action(json!({ "key": { "key": "a" } }))
+            .expect("key failed");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(count(&idle, "resumed"), 0, "an IPC key resumed idle");
+        assert_eq!(session_state(&s)["last_activity_ms"], before, "an IPC key moved the clock");
+
+        // The test socket's is.
+        s.ctl().tap("a");
+        wait_count(&idle, "resumed", 1);
+        let after = session_state(&s)["last_activity_ms"].clone();
+        assert!(after.as_u64().is_some() && after != before, "{before} → {after}");
+        wait_count(&idle, "idled", 2);
+
+        // A shown window's inhibitor holds idle off.
+        let _player = s.solid_window_with("player", [0, 0, 255], &["--inhibit-idle"]);
+        let window = s.wait_window(|w| w.app_id == "player" && w.visible && w.idle_inhibiting);
+        assert_eq!(session_state(&s)["idle_inhibited"], true);
+        let held = probes::spawn(&s, &["idle", "--timeout-ms", &timeout]);
+        held.wait_json(|line| line["event"] == "armed");
+        std::thread::sleep(Duration::from_millis(3 * TIMEOUT_MS));
+        assert_eq!(count(&held, "idled"), 0, "idled under a visible inhibitor");
+
+        // Its workspace hidden, it holds nothing.
+        s.ipc()
+            .action(json!({ "move-window-to-workspace": { "workspace": 2, "id": window.id, "follow": false } }))
+            .expect("move-window-to-workspace failed");
+        s.wait_window(|w| w.app_id == "player" && !w.visible && !w.idle_inhibiting);
+        wait_count(&held, "idled", 1);
+        assert_eq!(session_state(&s)["idle_inhibited"], false);
+
+        // An `inhibit-idle` connection holds it off until it closes.
+        let holder = Ipc::connect(s.ipc().path()).expect("a second IPC connection");
+        holder
+            .action(json!({ "inhibit-idle": { "state": "on", "reason": "pr5" } }))
+            .expect("inhibit-idle failed");
+        assert_eq!(session_state(&s)["idle_inhibited"], true);
+        let waiting = probes::spawn(&s, &["idle", "--timeout-ms", &timeout]);
+        waiting.wait_json(|line| line["event"] == "armed");
+        std::thread::sleep(Duration::from_millis(3 * TIMEOUT_MS));
+        assert_eq!(count(&waiting, "idled"), 0, "idled under an IPC holder");
+        drop(holder);
+        wait_count(&waiting, "idled", 1);
+        assert_eq!(session_state(&s)["idle_inhibited"], false);
         Ok(())
     }
 }

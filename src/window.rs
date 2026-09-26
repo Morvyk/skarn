@@ -530,14 +530,13 @@ pub fn last_focused(window: &Window) -> Option<Duration> {
 }
 
 /// Sets whether `window` holds the session awake (a visible idle inhibitor on one of its
-/// surfaces); `true` when that changed it. Maintained by the idle code (WM.15).
-#[allow(dead_code)] // Called by WM.15.
+/// surfaces); `true` when that changed it. Maintained by `idle_refresh` ([`crate::idle`]).
 pub fn set_inhibits_idle(window: &Window, inhibits: bool) -> bool {
     with_facts(window, |facts| facts.set_inhibits_idle(inhibits))
 }
 
-/// Whether `window` holds the session awake (the IPC's `idle_inhibiting`); `false` until WM.15.
-#[allow(dead_code)] // Read by the IPC (IPC.4).
+/// Whether `window` holds the session awake (the IPC's `idle_inhibiting`): one of its surfaces
+/// has an idle inhibitor while it is shown on a lit output and the session is not locked.
 pub fn inhibits_idle(window: &Window) -> bool {
     with_facts(window, WindowFacts::inhibits_idle)
 }
