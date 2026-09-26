@@ -351,7 +351,8 @@ pub struct Skarn {
     pub ui: Ui,
     /// xdg-foreign: the windows clients exported, by handle (see [`crate::foreign`]).
     pub foreign: ForeignState,
-    /// Minimized windows: unmapped from the space with the location they return to.
+    /// Minimized windows, unmapped from the space, least recently minimized first (they stay
+    /// members of their workspaces, which keep their places).
     pub minimized: Vec<MinimizedWindow>,
     /// The last left click on a titlebar, for double-click detection.
     pub last_titlebar_click: Option<(Window, std::time::Instant)>,
@@ -402,7 +403,10 @@ pub struct ActiveConstraint {
 #[derive(Debug)]
 pub struct MinimizedWindow {
     pub window: Window,
-    /// Where the window was mapped (its geometry's top-left corner).
+    /// Where the window was mapped (its geometry's top-left corner), in the layout of the moment
+    /// it was minimized. Where it returns to is its workspace's to say (the model keeps its place
+    /// relative to the workspace's output); this is what the capture and the IPC report, and
+    /// where a window no workspace holds returns to.
     pub location: Point<i32, Logical>,
 }
 
@@ -590,11 +594,10 @@ impl Skarn {
         })
     }
 
-    /// The window whose toplevel surface is `surface` (mapped or minimized).
+    /// The window whose toplevel surface is `surface` (mapped, on a hidden workspace or
+    /// minimized).
     pub fn window_for_surface(&self, surface: &WlSurface) -> Option<Window> {
-        self.space
-            .elements()
-            .chain(self.minimized.iter().map(|minimized| &minimized.window))
+        self.managed_windows()
             .find(|window| window.wl_surface().as_deref() == Some(surface))
             .cloned()
     }
@@ -712,6 +715,8 @@ impl Skarn {
         for member in &family {
             self.space.raise_element(member, false);
         }
+        // A special workspace shown over the window's output stays on top (01 W16).
+        self.raise_special_over(&target);
         self.activate_only(&target);
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, Some(KeyboardFocusTarget::Window(target)), serial);
@@ -770,12 +775,14 @@ impl Skarn {
         }
         // Menus and tooltips (override-redirect windows) never take the keyboard focus, so
         // they must not be picked here either: the focus would silently stay where it was.
-        let topmost = self
-            .space
-            .elements()
+        // What the focused output shows comes first: its special workspace, then its active one
+        // (01 §3.10), then anything on screen.
+        let shown = self.focused_output_workspaces();
+        let topmost = shown
+            .iter()
             .rev()
-            .find(|window| !crate::window::is_override_redirect(window))
-            .cloned();
+            .find_map(|id| self.topmost_window_of(Some(*id)))
+            .or_else(|| self.topmost_window_of(None));
         match topmost {
             Some(window) => self.focus_window(&window, serial),
             None => {
@@ -797,7 +804,6 @@ impl Skarn {
     /// hovered decoration and the cursor follow, as if the user had moved there. A grab in
     /// progress gets the motion, as it would a real one. Used where the compositor decides where
     /// the pointer goes (focusing an output, the IPC's `warp_pointer`).
-    #[allow(dead_code)] // Called by the workspaces (WM.4) and the IPC (IPC.6).
     pub fn warp_pointer(&mut self, location: Point<f64, Logical>) {
         let location = self.clamp_to_outputs(location);
         let pointer = self.pointer.clone();
@@ -816,13 +822,13 @@ impl Skarn {
         }
         self.update_decoration_hover(location, over_surface);
         self.refresh_cursor_status();
+        self.workspace_pointer_moved();
         self.schedule_repaint_all();
     }
 
     /// Delivers a synthetic motion at the pointer's current location, so that pointer focus and
     /// the hovered decoration follow a change under a pointer that did not move (windows shown
     /// or hidden with their workspace, the session locked or unlocked).
-    #[allow(dead_code)] // Called by the workspaces (WM.4) and the session lock (WM.13).
     pub fn refresh_pointer_focus(&mut self) {
         self.warp_pointer(self.pointer.current_location());
     }

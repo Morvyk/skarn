@@ -59,11 +59,11 @@ pub const BELOW: [Layer; 2] = [Layer::Bottom, Layer::Background];
 
 impl Skarn {
     /// The output a layer surface asking for `wl_output` belongs to: the one it named, else
-    /// the one under the pointer, else the first.
+    /// the focused output (01 W10), else the first.
     fn layer_output(&self, wl_output: Option<&WlOutput>) -> Option<Output> {
         wl_output
             .and_then(Output::from_resource)
-            .or_else(|| self.space.output_under(self.pointer.current_location()).next().cloned())
+            .or_else(|| self.focused_output())
             .or_else(|| self.space.outputs().next().cloned())
     }
 
@@ -112,12 +112,19 @@ impl Skarn {
         };
         let last = output.user_data().get_or_insert(LastZone::default);
         if zone_changed(&last.0, changed, zone) {
-            // Only the windows maximized on this output: the others keep their work area.
+            // Only the windows maximized on this output, those of the workspaces it shows (the
+            // hidden ones are fitted again when they are shown): the others keep their work area.
+            let set = &self.workspaces.set;
             let maximized: Vec<_> = self
                 .space
                 .elements()
                 .filter(|window| crate::window::is_maximized(window))
-                .filter(|window| self.space.outputs_for_element(window).first() == Some(output))
+                .filter(
+                    |window| match set.workspace_of(window).and_then(|id| set.shown_on(id)) {
+                        Some(shown) => shown == output.name(),
+                        None => self.space.outputs_for_element(window).first() == Some(output),
+                    },
+                )
                 .cloned()
                 .collect();
             for window in maximized {
@@ -180,21 +187,10 @@ impl Skarn {
         pick_exclusive(candidates).cloned()
     }
 
-    /// The outputs, the one the keyboard focus is on first (else the one under the pointer), then
-    /// the others in layout order.
+    /// The outputs, the focused output first (01 W10: where the keyboard focus, the pointer or
+    /// an action went last), then the others in layout order.
     fn focus_ordered_outputs(&self) -> Vec<Output> {
-        let focused = self
-            .seat
-            .get_keyboard()
-            .and_then(|keyboard| keyboard.current_focus())
-            .and_then(|focus| match focus {
-                KeyboardFocusTarget::Window(window) => self.space.outputs_for_element(&window).into_iter().next(),
-                KeyboardFocusTarget::Layer(layer) => self
-                    .layer_for_surface_type(layer.wl_surface(), WindowSurfaceType::TOPLEVEL)
-                    .map(|(output, _)| output),
-                KeyboardFocusTarget::Popup(_) => None,
-            })
-            .or_else(|| self.space.output_under(self.pointer.current_location()).next().cloned());
+        let focused = self.focused_output();
         let mut outputs: Vec<Output> = focused.iter().cloned().collect();
         outputs.extend(
             self.space

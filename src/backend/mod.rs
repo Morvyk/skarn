@@ -338,6 +338,9 @@ pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Ska
             smithay::desktop::layer_map_for_output(output).cleanup();
         }
         state.popups.cleanup();
+        // After the space dropped dead windows: workspaces left empty go (nothing when no window
+        // joined or left one).
+        state.workspace_refresh();
         state.refresh_focus();
         // After the space dropped dead windows: brings the toplevel list up to date (and runs
         // whatever capture work is due); nothing when nothing changed.

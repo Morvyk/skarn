@@ -181,7 +181,8 @@ impl Harness {
         })
     }
 
-    /// Maps an output `name` of `size` at `location` in the space, as a backend does.
+    /// Maps an output `name` of `size` at `location` in the space and announces it
+    /// (`on_output_added`: the workspaces give it one to show), as a backend does.
     pub(crate) fn add_output(&mut self, name: &str, size: (i32, i32), location: (i32, i32)) -> Output {
         let properties = PhysicalProperties {
             size: (600, 340).into(),
@@ -202,6 +203,7 @@ impl Harness {
         );
         output.set_preferred(mode);
         self.state.space.map_output(&output, location);
+        self.state.on_output_added(&output);
         output
     }
 

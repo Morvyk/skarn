@@ -75,6 +75,7 @@ impl Skarn {
         self.ui_window_closed(window);
         self.portal_window_closed(window);
         self.ipc_window_closed(window);
+        self.workspace_window_closed(window);
     }
 
     /// A managed window is listed from now on: an xdg toplevel got its first buffer and was
@@ -114,16 +115,19 @@ impl Skarn {
     /// focus stamp renewed before this runs ([`crate::window::focus_stamp`]).
     pub fn on_focus_changed(&mut self, focus: Option<&KeyboardFocusTarget>) {
         self.ipc_focus_changed(focus);
+        self.workspace_focus_changed(focus);
     }
 
     /// The workspace model changed: a workspace was created, destroyed, renamed, shown, hidden or
-    /// moved, or its urgency changed. Called by `apply_workspace_changes` (WM.4).
-    #[allow(dead_code)] // Its call sites come with the workspaces (WM.4).
+    /// moved, a window joined or left one, or the focused output changed. Called by
+    /// `apply_workspace_changes` after every batch it applied, and by `workspace_refresh` when
+    /// a window joined or left a workspace; several calls may come in one main-loop turn.
     pub fn on_workspaces_changed(&mut self) {}
 
-    /// The focused output changed (`None`: no output left). Called by the workspaces' focus rules
-    /// (WM.4).
-    #[allow(dead_code)] // Its call sites come with the workspaces (WM.4).
+    /// The focused output changed (`None`: no output left). Called by `apply_workspace_changes`
+    /// for the model's `FocusOutput` (the pointer crossed onto another output, the keyboard
+    /// focus moved there, an action showed a workspace there, `focus-output`), and when the last
+    /// output went.
     pub fn on_focused_output_changed(&mut self, _output: Option<&Output>) {}
 
     /// `output` was powered off (`on = false`) or back on. Called by `set_output_power` (WM.14).
@@ -158,11 +162,13 @@ impl Skarn {
     /// was removed again. Also reached when `enabled = true` re-enables an output.
     pub fn on_output_added(&mut self, output: &Output) {
         self.portal.output_added(output);
+        self.workspace_output_added(output);
     }
 
     /// An output is about to be removed (start of `remove_output`; also for `enabled = false`).
     pub fn on_output_removed(&mut self, output: &Output) {
         self.capture.output_removed(output);
+        self.workspace_output_removed(output);
     }
 
     /// Capture thumbnails changed: the capture pass drew at least one of them.

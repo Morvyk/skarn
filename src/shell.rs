@@ -1,14 +1,16 @@
 //! xdg-shell: toplevel and popup handling, window placement, focus, move/resize grabs,
 //! maximize/fullscreen and server-side decorations.
 //!
-//! Windows are placed centred (frame included) on the output under the pointer; a transient
-//! child (a dialog, see [`crate::window`]) is centred over its parent instead ([`centre_over`]).
-//! Decorations are always server-side (`zxdg_toplevel_decoration_v1` requests for client-side
-//! decorations are answered with `ServerSide`) and drawn by [`crate::decor`]: maximized windows
-//! are sized to the output minus the titlebar, minimized windows leave the [`Space`] and wait in
-//! [`Skarn::minimized`] with their location. A window that goes fullscreen is remembered on
-//! its output so the backend can render it alone and let the DRM compositor scan the client
-//! buffer out directly; only its transient children are drawn over it.
+//! Windows are placed centred (frame included) on the output of their workspace
+//! ([`crate::workspace`]); a transient child (a dialog, see [`crate::window`]) is centred over
+//! its parent instead ([`centre_over`]). Decorations are always server-side
+//! (`zxdg_toplevel_decoration_v1` requests for client-side decorations are answered with
+//! `ServerSide`) and drawn by [`crate::decor`]: maximized windows are sized to the output minus
+//! the titlebar, minimized windows leave the [`Space`] and wait in [`Skarn::minimized`], their
+//! place kept by their workspace. A window that goes fullscreen is remembered on its output so
+//! the backend can render it alone and let the DRM compositor scan the client buffer out
+//! directly; only its transient children are drawn over it. Fullscreen is per workspace: the
+//! output remembers the fullscreen window of the workspace it shows.
 //!
 //! `Space::map_element` puts the window it maps on top of the stack, so windows are mapped
 //! through [`Skarn::map_window`], which raises the window's transient children after it: a
@@ -97,6 +99,22 @@ pub fn fullscreen_window(output: &Output) -> Option<Window> {
     output.user_data().get::<FullscreenSurface>().and_then(FullscreenSurface::get)
 }
 
+/// Makes `window` the window that is fullscreen on `output` (`None`: none is). Returns whether
+/// that changed. The workspaces set it from the workspace the output shows.
+pub(crate) fn set_fullscreen_cache(output: &Output, window: Option<Window>) -> bool {
+    let cache = output.user_data().get_or_insert(FullscreenSurface::default);
+    if cache.get() == window {
+        return false;
+    }
+    match window {
+        Some(window) => cache.set(window),
+        None => {
+            cache.clear();
+        }
+    }
+    true
+}
+
 /// Per-window shell bookkeeping stored in the window's user data.
 #[derive(Debug, Default)]
 struct WindowState {
@@ -120,6 +138,28 @@ fn with_window_state<T>(window: &Window, f: impl FnOnce(&mut WindowState) -> T) 
         .get::<WindowStateCell>()
         .expect("window state was inserted above");
     f(&mut cell.borrow_mut())
+}
+
+/// Moves the geometry `window` returns to from maximized or fullscreen by `delta`. While a window
+/// is parked (its workspace hidden, or minimized) that geometry is relative to its workspace's
+/// output, as its parked offset is: the workspaces subtract the output's origin when they park it
+/// and add the origin of the output it comes back on, so that it returns there.
+pub(crate) fn shift_saved_geometry(window: &Window, delta: Point<i32, Logical>) {
+    with_window_state(window, |state| {
+        if let Some(saved) = state.saved_geometry.as_mut() {
+            saved.loc += delta;
+        }
+    });
+}
+
+/// Whether `window`, which has just come on screen with its workspace, was waiting for its first
+/// keyboard focus; it is not any more (what gets the keyboard is the workspace's to decide).
+/// A window without a buffer yet keeps waiting, and is focused when it maps.
+pub(crate) fn take_awaiting_focus(window: &Window) -> bool {
+    if window.geometry().size.is_empty() {
+        return false;
+    }
+    with_window_state(window, |state| std::mem::take(&mut state.awaiting_focus))
 }
 
 /// The state of an interactive resize, stored in the toplevel surface's data map.
@@ -638,11 +678,21 @@ impl Skarn {
             .cloned()
     }
 
-    /// Centres `window` (its frame included) on `area` (or the whole first output when `area`
-    /// is `None`).
+    /// The output `window` is placed on: its workspace's (01 §3.6), else the one under the
+    /// pointer, else the first one.
+    fn window_placement_output(&self, window: &Window) -> Option<Output> {
+        self.window_workspace_output(window).or_else(|| self.placement_output())
+    }
+
+    /// Centres `window` (its frame included) on `area` (or the work area of the output it is
+    /// placed on when `area` is `None`). A window of a hidden workspace is centred where it is
+    /// parked ([`Skarn::map_window`]).
     fn centre_window(&mut self, window: &Window, area: Option<Rectangle<i32, Logical>>) {
         let area = area
-            .or_else(|| self.placement_output().and_then(|output| self.work_area(&output)))
+            .or_else(|| {
+                self.window_placement_output(window)
+                    .and_then(|output| self.work_area(&output))
+            })
             .unwrap_or_else(|| Rectangle::from_size((800, 600).into()));
         let (frame_size, offset) = self.frame_size_and_offset(window);
         let frame = Point::from((
@@ -654,7 +704,7 @@ impl Skarn {
     }
 
     /// The frame size of `window` and where its client area lies in the frame.
-    fn frame_size_and_offset(&self, window: &Window) -> (Size<i32, Logical>, Point<i32, Logical>) {
+    pub(crate) fn frame_size_and_offset(&self, window: &Window) -> (Size<i32, Logical>, Point<i32, Logical>) {
         match self.frame_layout(window) {
             Some(layout) => (layout.size, layout.client.loc),
             None => (window.geometry().size, Point::default()),
@@ -714,13 +764,21 @@ impl Skarn {
     /// which also puts it on top of the stack. Its transient children are raised after it, so it
     /// never covers them (see the [module docs](self)). `activate` makes it the active window, or
     /// the modal dialog that has the keyboard in its stead ([`Skarn::modal_target`]).
+    ///
+    /// A window that is parked (its workspace hidden, or minimized) stays out of the space: the
+    /// place becomes where it is parked (01 §3.7), so a client that moves itself while hidden does
+    /// not appear.
     pub fn map_window(&mut self, window: &Window, location: Point<i32, Logical>, activate: bool) {
+        if self.park_moved_window(window, location) {
+            return;
+        }
         self.space.map_element(window.clone(), location, false);
         self.raise_transients(window);
         self.on_window_changed(window, WindowChange::GEOMETRY);
         if activate {
             let target = self.modal_target(window);
             self.activate_only(&target);
+            self.raise_special_over(window);
         }
     }
 
@@ -892,7 +950,7 @@ impl Skarn {
         if !win::is_maximized(window) {
             return;
         }
-        let saved = with_window_state(window, |state| state.saved_geometry.take());
+        let saved = self.take_saved_geometry(window);
         let geometry = saved.or_else(|| self.space.element_bbox(window));
         win::set_maximized(window, false, geometry);
         if let Some(rect) = saved {
@@ -915,14 +973,19 @@ impl Skarn {
         let Some((output, geometry)) = self.output_geometry_for_window(window, wl_output.as_ref()) else {
             return;
         };
+        // Fullscreen is per workspace (01 W11): another fullscreen window of the same workspace
+        // gives way.
+        if let Some(previous) = self.workspaces.set.set_fullscreen(window, true) {
+            self.unfullscreen_window(&previous);
+        }
         // Tell the client which of its outputs it covers.
         let client_output = win::client_output(window, &output, &self.display_handle).or(wl_output);
         self.save_geometry(window);
         win::set_fullscreen(window, true, Some(geometry), client_output);
         self.map_window(window, geometry.loc, true);
-        output.user_data().insert_if_missing(FullscreenSurface::default);
-        if let Some(fullscreen) = output.user_data().get::<FullscreenSurface>() {
-            fullscreen.set(window.clone());
+        // The output shows it alone only while its workspace is what the output shows on top.
+        if self.shows_on_top(&output, window) && !self.is_parked(window) {
+            set_fullscreen_cache(&output, Some(window.clone()));
         }
         win::send_configure(window, false);
         debug!(output = output.name(), "window went fullscreen");
@@ -935,7 +998,8 @@ impl Skarn {
         if !win::is_fullscreen(window) {
             return;
         }
-        let saved = with_window_state(window, |state| state.saved_geometry.take());
+        self.workspaces.set.set_fullscreen(window, false);
+        let saved = self.take_saved_geometry(window);
         win::set_fullscreen(window, false, saved, None);
         if let Some(rect) = saved {
             self.map_window(window, rect.loc, true);
@@ -975,6 +1039,11 @@ impl Skarn {
         if win::is_fullscreen(window) {
             self.unfullscreen_window(window);
         }
+        // Its workspace keeps its place, relative to the workspace's output (01 W12), and
+        // with it the geometry it returns to from maximized.
+        let origin = self.window_workspace_origin(window).unwrap_or_default();
+        self.workspaces.set.minimize(window, location - origin);
+        shift_saved_geometry(window, Point::default() - origin);
         win::set_suspended(window, true);
         win::send_configure(window, false);
         self.space.unmap_elem(window);
@@ -994,7 +1063,9 @@ impl Skarn {
         self.schedule_repaint_all();
     }
 
-    /// Restores a minimized `window` at its old location and focuses it.
+    /// Restores a minimized `window` where it was on its workspace's output and focuses it. A
+    /// window of a hidden workspace shows that workspace on the focused output first (01 §3.12),
+    /// which maps it with the rest of the workspace.
     pub fn restore_window(&mut self, window: &Window) {
         let Some(index) = self.minimized.iter().position(|minimized| &minimized.window == window) else {
             return;
@@ -1004,7 +1075,31 @@ impl Skarn {
             return;
         }
         win::set_suspended(window, false);
-        self.map_window(window, minimized.location, true);
+        let member = self.workspaces.set.workspace_of(window);
+        match self.workspaces.set.unminimize(window) {
+            Some(offset) => {
+                let output = member.and_then(|id| self.workspace_output(id));
+                let area = output.as_ref().and_then(|output| self.space.output_geometry(output));
+                let work_area = output.as_ref().and_then(|output| self.work_area(output));
+                match (area, work_area) {
+                    (Some(area), Some(work_area)) => self.map_parked(window, area.loc, work_area, offset),
+                    // An output being set up: where it was.
+                    _ => {
+                        let origin = self.window_workspace_origin(window).unwrap_or_default();
+                        shift_saved_geometry(window, origin);
+                        self.map_window(window, origin + offset, false);
+                    }
+                }
+            }
+            // Its workspace is hidden: showing it maps the window.
+            None if member.is_some() => self.show_workspace_of(window),
+            None => self.map_window(window, minimized.location, false),
+        }
+        if !self.space.elements().any(|shown| shown == window) {
+            // Nowhere to show it (no output): it waits, parked, for its workspace to be shown.
+            self.on_window_changed(window, WindowChange::STATE);
+            return;
+        }
         self.fixup_window_positions();
         // The titlebar height may have changed while the window was hidden.
         if win::is_maximized(window) {
@@ -1021,29 +1116,85 @@ impl Skarn {
         self.minimized.iter().any(|minimized| minimized.window == *window)
     }
 
-    /// Restores the most recently minimized window.
+    /// Restores the most recently minimized window of the workspaces the focused output shows,
+    /// else the most recently minimized one anywhere, whose workspace is then shown (01 W19).
     pub fn restore_last_minimized(&mut self) {
-        if let Some(window) = self.minimized.last().map(|minimized| minimized.window.clone()) {
-            self.restore_window(&window);
+        let shown = self.focused_output_workspaces();
+        let window = self
+            .minimized
+            .iter()
+            .rev()
+            .map(|minimized| &minimized.window)
+            .find(|window| {
+                self.workspaces
+                    .set
+                    .workspace_of(window)
+                    .is_some_and(|id| shown.contains(&id))
+            })
+            .or_else(|| self.minimized.last().map(|minimized| &minimized.window))
+            .cloned();
+        if let Some(window) = window {
+            self.activate_window(&window, crate::workspace::ActivationSource::Bind);
         }
     }
 
-    /// Focuses the least recently used window: a minimized one first (restoring it), else the
-    /// bottom of the stack. Focusing raises it, so repeated calls cycle through all windows.
+    /// Focuses the least recently used window of the workspaces the focused output shows (01
+    /// W19): a minimized one first (restoring it), else the bottom of their windows. Focusing
+    /// raises it, so repeated calls cycle through all of them. Without workspaces (no output), the
+    /// whole space.
     pub fn cycle_window(&mut self) {
-        if let Some(window) = self.minimized.first().map(|minimized| minimized.window.clone()) {
+        let shown = self.focused_output_workspaces();
+        let on_shown = |state: &Skarn, window: &Window| {
+            shown.is_empty()
+                || state
+                    .workspaces
+                    .set
+                    .workspace_of(window)
+                    .is_some_and(|id| shown.contains(&id))
+        };
+        if let Some(window) = self
+            .minimized
+            .iter()
+            .map(|minimized| &minimized.window)
+            .find(|window| on_shown(self, window))
+            .cloned()
+        {
             self.restore_window(&window);
             return;
         }
         let Some(window) = self
             .space
             .elements()
-            .find(|window| !win::is_override_redirect(window))
+            .find(|window| !win::is_override_redirect(window) && on_shown(self, window))
             .cloned()
         else {
             return;
         };
         self.focus_window(&window, SERIAL_COUNTER.next_serial());
+    }
+
+    /// Takes the geometry `window` returns to from maximized or fullscreen, in global
+    /// coordinates: a parked window keeps it relative to its workspace's output
+    /// ([`shift_saved_geometry`]).
+    fn take_saved_geometry(&self, window: &Window) -> Option<Rectangle<i32, Logical>> {
+        let mut saved = with_window_state(window, |state| state.saved_geometry.take())?;
+        if self.is_parked(window) {
+            saved.loc += self.window_workspace_origin(window).unwrap_or_default();
+        }
+        Some(saved)
+    }
+
+    /// Fits a fullscreen `window` to the output it is on now (its workspace was shown on another
+    /// output, or moved there), as `fullscreen_window_request` sized it. The outputs' fullscreen
+    /// caches are the workspaces' to set.
+    pub(crate) fn refit_fullscreen(&mut self, window: &Window) {
+        let Some((output, geometry)) = self.output_geometry_for_window(window, None) else {
+            return;
+        };
+        let client_output = win::client_output(window, &output, &self.display_handle);
+        win::set_fullscreen(window, true, Some(geometry), client_output);
+        self.map_window(window, geometry.loc, false);
+        win::send_configure(window, false);
     }
 
     /// Starts an interactive move of `window` from a titlebar drag or `xdg_toplevel.move`.
@@ -1226,7 +1377,7 @@ impl Skarn {
         let output = wl_output
             .and_then(Output::from_resource)
             .or_else(|| self.space.outputs_for_element(window).first().cloned())
-            .or_else(|| self.placement_output())?;
+            .or_else(|| self.window_placement_output(window))?;
         let geometry = self.space.output_geometry(&output)?;
         Some((output, geometry))
     }
@@ -1257,14 +1408,12 @@ impl XdgShellHandler for Skarn {
         });
         let window = Window::new_wayland_window(surface.clone());
         // A toplevel of a portal dialog client belongs to the window the application named: it
-        // goes on that window's output, and over it once it has a size (see `handle_commit`).
+        // goes on that window's output and workspace, and over it once it has a size (see
+        // `handle_commit`).
         let transient = self.dialog_transient(surface.wl_surface());
         let parent_output = transient
             .as_ref()
             .and_then(|transient| self.space.outputs_for_element(&transient.parent).into_iter().next());
-        let area = parent_output
-            .or_else(|| self.placement_output())
-            .and_then(|output| self.space.output_geometry(&output));
         if let Some(transient) = transient {
             debug!(
                 parent = win::app_id(&transient.parent),
@@ -1274,6 +1423,12 @@ impl XdgShellHandler for Skarn {
             );
             win::set_transient(&window, Some(transient));
         }
+        // Its workspace (01 §3.6): on a hidden one it is parked, and placed relative to that
+        // workspace's output.
+        self.assign_workspace(&window);
+        let area = parent_output
+            .or_else(|| self.window_placement_output(&window))
+            .and_then(|output| self.space.output_geometry(&output));
         if let Some(area) = area {
             let bounds = client_size_for_frame(self.decorations.config(), area.size, false);
             surface.with_pending_state(|state| {
@@ -1630,14 +1785,18 @@ pub fn handle_commit(state: &mut Skarn, surface: &WlSurface) {
         }
 
         // A window is considered mapped once it has a non-empty geometry (a buffer). A window
-        // minimized before its first buffer stays hidden until it is restored.
-        let mapped = !window.geometry().size.is_empty()
-            && !state.minimized.iter().any(|minimized| minimized.window == window);
+        // minimized before its first buffer stays hidden until it is restored. One on a hidden
+        // workspace is placed where it is parked, and focused only when its workspace is shown.
+        let drawn =
+            !window.geometry().size.is_empty() && !state.minimized.iter().any(|minimized| minimized.window == window);
+        let shown = drawn && state.space.elements().any(|element| *element == window);
         let (place, focus) = with_window_state(&window, |ws| {
-            let place = mapped && ws.awaiting_placement;
-            let focus = mapped && ws.awaiting_focus;
-            if mapped {
+            let place = drawn && ws.awaiting_placement;
+            let focus = shown && ws.awaiting_focus;
+            if place {
                 ws.awaiting_placement = false;
+            }
+            if focus {
                 ws.awaiting_focus = false;
             }
             (place, focus)

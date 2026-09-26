@@ -207,13 +207,11 @@ impl Skarn {
         self.clear_transients(|transient| transient.kind == TransientKind::PortalDialog(dialog));
     }
 
-    /// Makes every window whose transient marker `matches` an ordinary window, mapped or
-    /// minimized, and reports each (`PARENT`).
+    /// Makes every window whose transient marker `matches` an ordinary window (mapped, on a
+    /// hidden workspace or minimized), and reports each (`PARENT`).
     fn clear_transients(&mut self, matches: impl Fn(&Transient) -> bool) {
         let children: Vec<Window> = self
-            .space
-            .elements()
-            .chain(self.minimized.iter().map(|minimized| &minimized.window))
+            .managed_windows()
             .filter(|child| window::transient(child).is_some_and(|transient| matches(&transient)))
             .cloned()
             .collect();

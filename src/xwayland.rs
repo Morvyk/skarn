@@ -327,11 +327,9 @@ impl Skarn {
         self.xwayland.as_mut().and_then(|state| state.wm.as_mut())
     }
 
-    /// The window backed by `surface`, mapped or minimized.
+    /// The window backed by `surface`: mapped, on a hidden workspace or minimized.
     fn window_for_x11(&self, surface: &X11Surface) -> Option<Window> {
-        self.space
-            .elements()
-            .chain(self.minimized.iter().map(|minimized| &minimized.window))
+        self.managed_windows()
             .find(|window| window.x11_surface() == Some(surface))
             .cloned()
     }
@@ -430,6 +428,10 @@ impl XwmHandler for Skarn {
         }
         let requested = surface.geometry();
         let window = Window::new_x11_window(surface);
+        // Its workspace (01 §3.6): its `WM_TRANSIENT_FOR` window's, else the focused output's.
+        // On a hidden workspace it is parked where it is placed below, stays mapped on the X
+        // side and gets the focus only when the workspace is shown.
+        self.assign_workspace(&window);
         // A window that asked for a position (a dialog placing itself) keeps it; anything
         // else is centred like a Wayland toplevel, its frame included.
         if requested.loc.x != 0 || requested.loc.y != 0 {
@@ -439,7 +441,7 @@ impl XwmHandler for Skarn {
                 .frame_layout(&window)
                 .map(|layout| layout.client.loc)
                 .unwrap_or_default();
-            self.space.map_element(window.clone(), requested.loc + offset, true);
+            self.map_window(&window, requested.loc + offset, true);
         } else {
             self.place_new_window(&window);
         }
@@ -448,7 +450,9 @@ impl XwmHandler for Skarn {
             self.x11_helper_watch(surface.window_id());
         }
         self.refresh_window_icon(&window);
-        self.focus_window(&window, SERIAL_COUNTER.next_serial());
+        if !self.is_parked(&window) {
+            self.focus_window(&window, SERIAL_COUNTER.next_serial());
+        }
         // Managed and mapped: the toplevel list shows it from now on.
         self.capture.toplevels_changed();
         self.on_window_opened(&window);
@@ -714,9 +718,7 @@ impl XwmHandler for Skarn {
     fn disconnected(&mut self, _xwm: XwmId) {
         info!("xwayland exited; its windows are gone");
         let windows: Vec<Window> = self
-            .space
-            .elements()
-            .chain(self.minimized.iter().map(|minimized| &minimized.window))
+            .managed_windows()
             .filter(|window| window.x11_surface().is_some())
             .cloned()
             .collect();
