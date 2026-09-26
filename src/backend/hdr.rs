@@ -69,7 +69,7 @@ use super::{
     surface::{classify_frame_error, SkarnFrameError},
 };
 use crate::{
-    color::{ColorMode, ImageDescription, MasteringDisplay, OutputColorState, Primaries, SdrTransfer},
+    color::{ColorMode, HdrToSdr, ImageDescription, MasteringDisplay, OutputColorState, Primaries, SdrTransfer},
     config::OutputConfig,
     state::Skarn,
 };
@@ -592,6 +592,7 @@ impl OutputColor {
             description: ImageDescription::SDR_SRGB,
             sdr_white: self.sdr_white,
             sdr_transfer: self.sdr_transfer,
+            hdr_to_sdr: HdrToSdr::Clip,
         }
     }
 
