@@ -845,6 +845,30 @@ Deviations accepted from package reports; later packages follow these over the t
   `main_loop` returns `Result<(), String>`. `init_render_globals` is shared. A headless `,hdr` output
   has HDR capabilities but `hdr_capable = false` (TEST.5 switches it). A reload does not re-apply
   `[outputs.NAME]` to headless outputs. `Skarn::with_socket(.., Option<&str>)`.
+* **L24 (wave 6, WM.4).** The compositor side of workspaces is in `src/workspace/{shell,actions}.rs`.
+  `MinimizedWindow.location` stays (global position at minimize; the model holds the real restore
+  offset). `run_workspace_action(&WorkspaceAction, ActivationSource) -> Result<ActionReply,
+  ErrorBody>`; `move_window_to_workspace` takes `&WorkspaceTarget`. `move-window-to-output` with
+  follow moves without follow, then activates the window. `clamp_to_work_area` keeps only the
+  frame's top-left inside the work area. Parked windows get a capture place flagged minimized until
+  WM.5's `WindowPlace::hidden`. `layer_output` uses the focused output.
+* **L25 (wave 6, IPC.10).** `[input] virtual_devices` creates/removes both manager globals (no
+  shared filter); the predicate `may_use_virtual_devices` is in `src/synthetic/mod.rs` (IPC.11 may
+  move it to policy.rs). The focus bounce does not re-send selection focus (Smithay, L3). Existing
+  virtual devices keep working after `virtual_devices = false`.
+* **L26 (wave 6, IPC.13).** `WindowIconReply.path: Option<String>` (null for no icon; `skarn msg`
+  prints "No icon"). `IconInputs` has `toplevel_name` and `entry_icon`; `IconSource` has `x11_class`.
+  Pixel sources give only `path`. The `skarn-icons` thread starts even with `[ipc] enable = false`
+  (titlebars use its desktop index). `IconLoader::load_for_app_id` is gone (titlebars use `chain()`).
+  An icon-theme change does not bump the icon serial.
+* **L27 (wave 6, SHOT.6).** `UiCommand::Host(String)` moves a dialog to its preferred output;
+  `Ui::model_changed()` became `Ui::refreshed(changed)`; `Ui.now` times wheel answers. `TextEdit`
+  keeps a sticky column. `icon_button(IconButton { glyph, kind, selected, enabled })`. The `Copy`
+  glyph is two portrait sheets.
+* **L28 (wave 6, TEST.4).** Readback orientation follows Skarn's renderer (Smithay's
+  `Transform::transform_*_in` are the opposite for 90°/270°). `wait-idle` counts from the request.
+  Readback rects must lie inside the output. `output-add` replies `{output, enabled}`.
+* **L29 (wave 6, QS.5).** The port README's `focus_follows_mouse` line stays commented until WM.19.
 
 ## 1. Global rules
 
