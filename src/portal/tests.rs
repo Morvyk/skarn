@@ -103,7 +103,7 @@ use crate::{
         CaptureSource,
     },
     client::{test_client, ClientRole, ClientState, DialogId, ForeignClientData},
-    config::{default_binds, parse_chord, parse_keybind, Action, Command, GeneralConfig, Keybind, NamedAction},
+    config::{default_binds, parse_chord, parse_keybind, Action, Command, GeneralConfig, Keybind},
     input::{KeyAction, KeyFilter},
     state::Skarn,
     ui::{
@@ -1910,7 +1910,7 @@ fn a_reload_that_binds_a_grabs_chord_rejects_the_grab() {
 
     // The reloaded config binds the push-to-talk chord: the grab is let go of, so that the
     // application does not go on talking, then rejected. The other grab stays.
-    let cycle = Action::Named(NamedAction::CycleWindow);
+    let cycle = Action::CycleWindow {};
     let binds = vec![
         parse_keybind("Ctrl+Alt+T", cycle.clone()).unwrap(),
         parse_keybind("Super+Shift+E", Action::EXIT).unwrap(),
