@@ -2430,7 +2430,7 @@ fn preview_screenshot(
         focused_output: None,
         focused_window: None,
         max_side: 16384,
-        clipboard: false,
+        clipboard: true,
     };
     let config = ui_screenshot::UiConfig::new(&ScreenshotConfig::default(), &deco.config().font);
     let dialog =

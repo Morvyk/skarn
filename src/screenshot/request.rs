@@ -234,7 +234,6 @@ impl FinishAction {
 }
 
 /// What a screenshot put on the clipboard.
-#[allow(dead_code)] // Set once the clipboard is delivered (SHOT.10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipboardContent {
     Image,

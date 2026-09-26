@@ -358,6 +358,22 @@ mod tests {
     }
 
     #[test]
+    fn copy_can_be_clicked_once_skarn_can_set_the_clipboard() {
+        let theme = theme();
+        let toolbar = Toolbar {
+            clipboard: true,
+            ..toolbar()
+        };
+        let frame = layout(&toolbar, &theme, &WidgetState::default(), (1920, 1080).into());
+        let stops: Vec<WidgetId> = frame.stops.iter().map(|stop| stop.id).collect();
+        assert_eq!(stops.len(), 6 + 8 + 3 + 1 + 3 + 2);
+        let copy = stops.iter().position(|id| *id == COPY).expect("Copy takes the focus");
+        assert_eq!(stops[copy - 1], OCR, "between OCR and Save");
+        assert_eq!(stops[copy + 1], SAVE);
+        assert_eq!(control(&toolbar, COPY), Some(Control::Copy));
+    }
+
+    #[test]
     fn controls_are_known_by_their_widgets() {
         let toolbar = toolbar();
         assert_eq!(control(&toolbar, tool_id(3)), Some(Control::Tool(Tool::Rectangle)));

@@ -161,7 +161,6 @@ impl OwnedSelection {
 
 /// What the screenshot tool puts on the clipboard (`03-screenshot.md` §11).
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // Built by the screenshot tool's clipboard (SHOT.10).
 pub enum CompositorSelection {
     /// Offered as `image/png`.
     Png(Arc<[u8]>),
@@ -467,7 +466,6 @@ impl Skarn {
     /// Makes `data` the clipboard selection (not the primary selection), replacing whatever a
     /// client or Skarn set, until a client sets another. Returns the selection's id (see
     /// [`Skarn::clear_owned_selection`]).
-    #[allow(dead_code)] // Called by the screenshot tool's clipboard (SHOT.10).
     pub fn set_compositor_clipboard(&mut self, data: CompositorSelection) -> u64 {
         let selection = match data {
             CompositorSelection::Png(bytes) => OwnedSelection::png(bytes),
@@ -492,7 +490,7 @@ impl Skarn {
 
     /// Clears `target` if Skarn still owns it with the selection `id` (a newer selection, a
     /// client's or Skarn's, is left alone).
-    #[allow(dead_code)] // Called by the screenshot tool's clipboard (SHOT.10).
+    #[allow(dead_code)] // No caller yet: a screenshot stays on the clipboard until replaced.
     pub fn clear_owned_selection(&mut self, target: SelectionTarget, id: u64) {
         if clear_owned(&self.display_handle, &self.seat, target, id) {
             crate::xwayland::wayland_selection_changed(self, target, None);

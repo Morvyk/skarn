@@ -34,11 +34,14 @@
 //! drawn by the worker; its timeout starts there. What each way of finishing delivers is
 //! [`finish_deliveries`] (contract A19).
 //!
-//! # Not yet
+//! # The clipboard
 //!
-//! The clipboard (S1.SHOT.10) is not delivered yet: a request whose only delivery is the
-//! clipboard answers `unsupported`, and one that also saves or writes an fd is taken without it
-//! (logged); the editor's Copy button waits for it, and its Ctrl+C only saves (`copy_saves`).
+//! Skarn itself owns the clipboard selection it sets ([`Skarn::set_compositor_clipboard`], 03
+//! §11), so a screenshot on the clipboard does not depend on any client staying alive, and
+//! Wayland, data-control (`cliphist`) and X clients all read it. The worker encodes a fast PNG
+//! first and sends it before the slower file encode, so the image is on the clipboard as soon as
+//! possible; a failed save after that leaves it there (03 §3.5). OCR puts its text there instead
+//! of the image, and only when it found some.
 //!
 //! # Notifications
 //!
@@ -60,8 +63,6 @@ pub mod request;
 pub mod save;
 #[cfg(test)]
 mod tests;
-// The clipboard's fast PNG is read with the clipboard (SHOT.10).
-#[allow(dead_code)]
 pub mod worker;
 
 use std::{
@@ -105,6 +106,7 @@ use crate::{
     },
     color::OutputColorState,
     ipc::actions::{ActionOrigin, ActionStart, IpcError},
+    selection::CompositorSelection,
     state::Skarn,
     ui::{
         screenshot::{OutputInfo, Prepared, ScreenshotUi, UiConfig},
@@ -221,6 +223,8 @@ struct Job {
     taken: SystemTime,
     /// Its [`TIMEOUT`].
     timer: Option<RegistrationToken>,
+    /// What it put on the clipboard so far.
+    clipboard: Option<ClipboardContent>,
 }
 
 impl fmt::Debug for Job {
@@ -385,10 +389,8 @@ pub fn resolve_deliveries(deliveries: Option<Deliveries>, config: &ScreenshotCon
 }
 
 /// Checks what a request delivers (03 §3.5): something must come of it; an IPC path is absolute,
-/// at most [`MAX_PATH`] bytes and without NUL. The clipboard is not delivered yet (S1.SHOT.10): a
-/// request that only wants the clipboard is `unsupported`, one that wants more goes without it.
-/// `memory` delivers nothing else.
-pub fn check_deliveries(mut deliveries: Deliveries) -> Result<Deliveries, ScreenshotError> {
+/// at most [`MAX_PATH`] bytes and without NUL. `memory` delivers nothing else.
+pub fn check_deliveries(deliveries: Deliveries) -> Result<Deliveries, ScreenshotError> {
     if deliveries.memory {
         return Ok(Deliveries {
             memory: true,
@@ -396,16 +398,6 @@ pub fn check_deliveries(mut deliveries: Deliveries) -> Result<Deliveries, Screen
         });
     }
     check_path(&deliveries)?;
-    if deliveries.clipboard {
-        deliveries.clipboard = false;
-        if deliveries.is_empty() {
-            return Err(ScreenshotError::new(
-                ErrorCode::Unsupported,
-                "screenshots cannot be copied to the clipboard by this build of Skarn yet",
-            ));
-        }
-        debug!("the screenshot is not copied: the clipboard is not delivered yet");
-    }
     if deliveries.is_empty() {
         return Err(ScreenshotError::new(
             ErrorCode::InvalidParams,
@@ -438,12 +430,11 @@ fn check_path(deliveries: &Deliveries) -> Result<(), ScreenshotError> {
 /// * Done: `done` itself (by default save and copy);
 /// * Copy: the clipboard, and Done's save when `copy_saves`;
 /// * Save: the template, or `done`'s path when it names one;
-/// * OCR: the text (the clipboard's, S1.SHOT.10), and the image saved as Save would when
+/// * OCR: the text on the clipboard (not the image), and the image saved as Save would when
 ///   `ocr_save` (without annotations, which the editor leaves out);
 ///
-/// each notifying as `done` says, and Done, Copy and Save writing `done`'s fd. The clipboard is
-/// not delivered yet (S1.SHOT.10): a finish that would deliver only it is `unsupported`; one
-/// that would deliver nothing at all is `invalid-params`. OCR always delivers its text.
+/// each notifying as `done` says, and Done, Copy and Save writing `done`'s fd. A finish that
+/// would deliver nothing at all is `invalid-params`; OCR always delivers its text.
 pub fn finish_deliveries(
     action: FinishAction,
     done: Deliveries,
@@ -466,23 +457,13 @@ pub fn finish_deliveries(
         FinishAction::Save => (saved(save), false, fd),
         FinishAction::Ocr => (if config.ocr_save { saved(save) } else { SaveTarget::No }, false, None),
     };
-    let mut deliveries = Deliveries {
+    let deliveries = Deliveries {
         save,
         clipboard,
         notify,
         fd,
         memory: false,
     };
-    if deliveries.clipboard {
-        deliveries.clipboard = false;
-        if deliveries.is_empty() {
-            return Err(ScreenshotError::new(
-                ErrorCode::Unsupported,
-                "screenshots cannot be copied to the clipboard by this build of Skarn yet",
-            ));
-        }
-        debug!("the screenshot is not copied: the clipboard is not delivered yet");
-    }
     if deliveries.is_empty() && action != FinishAction::Ocr {
         return Err(ScreenshotError::new(
             ErrorCode::InvalidParams,
@@ -724,6 +705,7 @@ impl Skarn {
                 hdr_content: false,
                 taken: SystemTime::now(),
                 timer: None,
+                clipboard: None,
             },
         );
         id
@@ -967,8 +949,7 @@ impl Skarn {
             // The editor finds it: the keyboard focus is the dialogs' now.
             focused_window: None,
             max_side: self.capture_max_side().min(MAX_EXPORT_SIDE),
-            // The clipboard comes with S1.SHOT.10.
-            clipboard: false,
+            clipboard: true,
         })
     }
 
@@ -1051,10 +1032,32 @@ impl Skarn {
     /// The worker channel's callback.
     pub(crate) fn screenshot_worker_event(&mut self, event: WorkerEvent) {
         match event {
-            // The clipboard comes with S1.SHOT.10; no job asks for the fast PNG before.
-            WorkerEvent::ClipboardPng { .. } => {}
+            WorkerEvent::ClipboardPng { id, png } => {
+                if self
+                    .screenshot
+                    .jobs
+                    .get(&id)
+                    .is_some_and(|job| job.deliveries.clipboard)
+                {
+                    self.screenshot_copy(id, CompositorSelection::Png(png));
+                }
+            }
             WorkerEvent::Done { id, result } => match result {
-                Ok(output) => self.screenshot_delivered(id, output, None),
+                Ok(output) => {
+                    let ocr = self
+                        .screenshot
+                        .jobs
+                        .get(&id)
+                        .is_some_and(|job| job.action == FinishAction::Ocr);
+                    // "No text found" leaves the clipboard as it was (03 §12).
+                    match output.text.as_deref() {
+                        Some(text) if ocr && !text.trim().is_empty() => {
+                            self.screenshot_copy(id, CompositorSelection::Text(text.into()))
+                        }
+                        _ => {}
+                    }
+                    self.screenshot_delivered(id, output, None)
+                }
                 Err(err) => self.screenshot_fail(id, err),
             },
         }
@@ -1417,8 +1420,7 @@ impl Skarn {
                 scale: job.scale,
             },
             text_font,
-            // The clipboard comes with S1.SHOT.10.
-            clipboard_png: false,
+            clipboard_png: job.deliveries.clipboard,
             save,
             fd: job.deliveries.fd.take(),
             compression: config.png_compression,
@@ -1468,7 +1470,7 @@ impl Skarn {
             region: job.region,
             path: output.path,
             bytes: output.bytes,
-            clipboard: None,
+            clipboard: job.clipboard,
             text: output.text,
             hdr_content: job.hdr_content,
             pixels,
@@ -1532,6 +1534,25 @@ impl Skarn {
         }
     }
 
+    /// Makes `data` the clipboard for screenshot `id` and records it in the job. A selection
+    /// Skarn refuses to hold (larger than [`crate::selection::MAX_OWNED_BYTES`]) is logged and
+    /// leaves the clipboard as it was: the screenshot is still delivered otherwise, and its
+    /// `clipboard` says nothing was copied.
+    fn screenshot_copy(&mut self, id: ScreenshotId, data: CompositorSelection) {
+        let content = match data {
+            CompositorSelection::Png(_) => ClipboardContent::Image,
+            CompositorSelection::Text(_) => ClipboardContent::Text,
+        };
+        if self.set_compositor_clipboard(data) == 0 {
+            warn!(id = id.0, "the screenshot is too large for the clipboard; not copied");
+            return;
+        }
+        debug!(id = id.0, ?content, "screenshot copied to the clipboard");
+        if let Some(job) = self.screenshot.jobs.get_mut(&id) {
+            job.clipboard = Some(content);
+        }
+    }
+
     /// Removes screenshot `id` with its timer.
     fn screenshot_take_job(&mut self, id: ScreenshotId) -> Option<Job> {
         let job = self.screenshot.jobs.remove(&id)?;
@@ -1559,8 +1580,7 @@ mod finish_tests {
         }
     }
 
-    /// What each way of finishing the editor delivers (03 §3.4, contract A19), while the
-    /// clipboard is not delivered yet (S1.SHOT.10).
+    /// What each way of finishing the editor delivers (03 §3.4, contract A19).
     #[test]
     fn each_way_of_finishing_delivers_what_it_says() {
         let config = ScreenshotConfig::default();
@@ -1568,16 +1588,21 @@ mod finish_tests {
         // Done: the request's (a bind's: save and copy).
         let got = finish_deliveries(FinishAction::Done, bind(), &config).unwrap();
         assert_eq!(got.save, SaveTarget::Template);
-        assert!(got.notify);
-        // Copy also saves by default; without `copy_saves` it would only copy.
+        assert!(got.clipboard && got.notify);
+        // Copy also saves by default; without `copy_saves` it only copies.
         let got = finish_deliveries(FinishAction::Copy, bind(), &config).unwrap();
         assert_eq!(got.save, SaveTarget::Template);
+        assert!(got.clipboard);
         let only_copy = ScreenshotConfig {
             copy_saves: false,
             ..ScreenshotConfig::default()
         };
-        let err = finish_deliveries(FinishAction::Copy, bind(), &only_copy).unwrap_err();
-        assert_eq!(err.code, ErrorCode::Unsupported, "the clipboard alone");
+        let got = finish_deliveries(FinishAction::Copy, bind(), &only_copy).unwrap();
+        assert_eq!(got.save, SaveTarget::No);
+        assert!(got.clipboard, "the clipboard alone");
+        // Copy copies even when Done would not.
+        let got = finish_deliveries(FinishAction::Copy, done(SaveTarget::No, false), &only_copy).unwrap();
+        assert!(got.clipboard);
         // Save saves whatever Done would do, to a path the request named.
         let got = finish_deliveries(FinishAction::Save, done(SaveTarget::No, true), &config).unwrap();
         assert_eq!(got.save, SaveTarget::Template);
@@ -1589,8 +1614,10 @@ mod finish_tests {
         let got = finish_deliveries(FinishAction::Save, done(path(), false), &config).unwrap();
         assert_eq!(got.save, path());
         // OCR saves the image by default, and without `ocr_save` still reads the text.
+        // Its text goes to the clipboard in place of the image.
         let got = finish_deliveries(FinishAction::Ocr, bind(), &config).unwrap();
         assert_eq!(got.save, SaveTarget::Template);
+        assert!(!got.clipboard);
         let no_save = ScreenshotConfig {
             ocr_save: false,
             ..ScreenshotConfig::default()
