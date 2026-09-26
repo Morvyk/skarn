@@ -28,19 +28,27 @@
 pub mod actions;
 pub mod config;
 pub mod model;
+pub mod protocol;
 pub mod reference;
 #[cfg(test)]
 mod seat_tests;
 pub mod shell;
+#[cfg(test)]
+mod tests;
 
 use smithay::{
     desktop::{Space, Window},
     output::Output,
-    reexports::wayland_server::DisplayHandle,
+    reexports::wayland_server::{protocol::wl_output::WlOutput, Client, DisplayHandle},
     utils::{Logical, Point},
 };
+use tracing::debug;
 
-use crate::state::Skarn;
+use crate::{
+    capture::policy::{client_class, may_manage_windows},
+    state::Skarn,
+};
+use protocol::{ExtWorkspaceHandler, ExtWorkspaceState, Snapshot, WorkspaceRequest};
 
 pub use config::WorkspacesConfig;
 pub use model::{WorkspaceId, WorkspaceSet};
@@ -59,17 +67,25 @@ pub struct WorkspaceState {
     /// A window joined or left a workspace since the last [`Skarn::workspace_refresh`], which
     /// destroys the workspaces left empty and tells the listeners.
     dirty: bool,
+    /// ext-workspace-v1 ([`protocol`]).
+    protocol: ExtWorkspaceState,
+    /// The model, an output or an urgency changed since ext-workspace's clients were told last
+    /// ([`Skarn::workspace_protocol_refresh`]).
+    protocol_dirty: bool,
 }
 
 impl WorkspaceState {
-    /// The model with the persistent workspaces of `config`'s rules. `_dh` is where the
-    /// ext-workspace global will be created (subsystems create their own globals).
-    pub fn new(_dh: &DisplayHandle, config: &WorkspacesConfig) -> Self {
+    /// The model with the persistent workspaces of `config`'s rules, and the ext-workspace
+    /// global, which only regular clients see (01 §15).
+    pub fn new(dh: &DisplayHandle, config: &WorkspacesConfig) -> Self {
+        let protocol = ExtWorkspaceState::new::<Skarn>(dh, |client: &Client| may_manage_windows(client_class(client)));
         WorkspaceState {
             set: WorkspaceSet::new(config.behaviour(), config.rules()),
             config: config.clone(),
             pointer_output: None,
             dirty: false,
+            protocol,
+            protocol_dirty: true,
         }
     }
 }
@@ -227,10 +243,73 @@ impl Skarn {
     pub fn workspace_infos(&self) -> Vec<WorkspaceInfo> {
         workspace_infos_of(&self.workspaces.set, crate::window::is_urgent)
     }
+
+    /// What ext-workspace's clients are told of the model.
+    pub fn ext_workspace_snapshot(&self) -> Snapshot {
+        protocol::snapshot_of(&self.workspaces.set, crate::window::is_urgent)
+    }
+
+    /// ext-workspace's clients must hear of a change (the model, an output, an urgency): sent by
+    /// the next [`Skarn::workspace_protocol_refresh`], once however many changes come in a turn.
+    pub(crate) fn workspace_protocol_changed(&mut self) {
+        self.workspaces.protocol_dirty = true;
+    }
+
+    /// Once per main-loop turn, after everything that changes workspaces this turn: sends
+    /// ext-workspace's clients what changed. Nothing when nothing did.
+    pub(crate) fn workspace_protocol_refresh(&mut self) {
+        if !std::mem::take(&mut self.workspaces.protocol_dirty) {
+            return;
+        }
+        let snapshot = self.ext_workspace_snapshot();
+        ExtWorkspaceState::update(self, snapshot);
+    }
+
+    /// A client bound `wl_output` of `output` (the `on_output_bound` hook).
+    pub(crate) fn workspace_output_bound(&mut self, output: &Output, wl_output: &WlOutput) {
+        self.workspaces.protocol.output_bound(&output.name(), wl_output);
+    }
 }
 
+impl ExtWorkspaceHandler for Skarn {
+    fn ext_workspace_state(&mut self) -> &mut ExtWorkspaceState {
+        &mut self.workspaces.protocol
+    }
+
+    /// Applies each request to the model as 01 §5.4 says; what changes goes out in this turn's
+    /// refresh. A request that cannot be honoured (its output went) is ignored: the protocol has
+    /// no error reply.
+    fn ext_workspace_commit(&mut self, requests: Vec<WorkspaceRequest>) {
+        for request in requests {
+            let changes = match &request {
+                // A regular workspace is shown on its own output (it is in that output's group,
+                // so nothing is pulled); the keyboard follows only on the focused output.
+                WorkspaceRequest::Activate(id) => Ok(self.workspaces.set.show(*id)),
+                // Only special workspaces advertise it; the model ignores it for the others.
+                WorkspaceRequest::Deactivate(id) => Ok(self.workspaces.set.hide_special(*id)),
+                WorkspaceRequest::Assign(id, output) => self.workspaces.set.move_to_output(*id, output),
+                // Not advertised: workspaces are destroyed when they are empty and hidden.
+                WorkspaceRequest::Remove(_) => continue,
+            };
+            match changes {
+                Ok(changes) => self.apply_workspace_changes(changes),
+                Err(err) => debug!(?request, "ext-workspace: request ignored: {err}"),
+            }
+        }
+    }
+
+    fn ext_workspace_outputs(&self, output: &str, client: &Client) -> Vec<WlOutput> {
+        self.space
+            .outputs()
+            .find(|candidate| candidate.name() == output)
+            .map(|output| output.client_outputs(client).collect())
+            .unwrap_or_default()
+    }
+}
+crate::delegate_ext_workspace!(Skarn);
+
 #[cfg(test)]
-mod tests {
+mod accessor_tests {
     use smithay::{
         output::{PhysicalProperties, Subpixel},
         utils::Rectangle,

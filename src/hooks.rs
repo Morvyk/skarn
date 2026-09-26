@@ -110,6 +110,9 @@ impl Skarn {
         if change.contains(WindowChange::ICON) {
             self.window_icon_changed(window);
         }
+        if change.contains(WindowChange::URGENT) {
+            self.workspace_protocol_changed();
+        }
     }
 
     /// The keyboard focus moved to `focus`; `None` = nothing has it. Called from
@@ -126,7 +129,9 @@ impl Skarn {
     /// moved, a window joined or left one, or the focused output changed. Called by
     /// `apply_workspace_changes` after every batch it applied, and by `workspace_refresh` when
     /// a window joined or left a workspace; several calls may come in one main-loop turn.
-    pub fn on_workspaces_changed(&mut self) {}
+    pub fn on_workspaces_changed(&mut self) {
+        self.workspace_protocol_changed();
+    }
 
     /// The focused output changed (`None`: no output left). Called by `apply_workspace_changes`
     /// for the model's `FocusOutput` (the pointer crossed onto another output, the keyboard
@@ -159,7 +164,9 @@ impl Skarn {
 
     /// A client bound `wl_output` of `output` (`OutputHandler::output_bound`): lists that name
     /// outputs by the client's `wl_output`s (the window protocols) send it what is on it.
-    pub fn on_output_bound(&mut self, _output: &Output, _wl_output: &WlOutput) {}
+    pub fn on_output_bound(&mut self, output: &Output, wl_output: &WlOutput) {
+        self.workspace_output_bound(output, wl_output);
+    }
 
     /// A new output is up: called at the end of a successful `connector_connected` (after
     /// `initialize_output`), never for an output whose initialisation failed and whose global
@@ -167,12 +174,14 @@ impl Skarn {
     pub fn on_output_added(&mut self, output: &Output) {
         self.portal.output_added(output);
         self.workspace_output_added(output);
+        self.workspace_protocol_changed();
     }
 
     /// An output is about to be removed (start of `remove_output`; also for `enabled = false`).
     pub fn on_output_removed(&mut self, output: &Output) {
         self.capture.output_removed(output);
         self.workspace_output_removed(output);
+        self.workspace_protocol_changed();
     }
 
     /// Capture thumbnails changed: the capture pass drew at least one of them.

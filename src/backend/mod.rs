@@ -346,6 +346,9 @@ pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Ska
         // After the space dropped dead windows: brings the toplevel list up to date (and runs
         // whatever capture work is due); nothing when nothing changed.
         state.capture_refresh();
+        // After everything that changes workspaces this turn: ext-workspace's clients hear of it
+        // (one `done`).
+        state.workspace_protocol_refresh();
         // After everything that changes state this turn: `sync` replies, deadlines, and
         // connections with requests left over.
         state.ipc_refresh();
