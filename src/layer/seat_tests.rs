@@ -1,26 +1,40 @@
 //! Layer surfaces on a whole compositor ([`crate::input::seat_tests`]'s harness), driven the
 //! way Qt's Wayland platform drives them for Quickshell: an overlay closed by destroying its
-//! layer surface and then committing the bare `wl_surface` with a null buffer, and an overlay
-//! that takes the keyboard on an output that is not the focused one.
+//! layer surface and then committing the bare `wl_surface` with a null buffer, an overlay that
+//! takes the keyboard on an output that is not the focused one, and a bar's menu whose
+//! `xdg_popup.grab` comes before `zwlr_layer_surface_v1.get_popup` names its parent.
 //!
 //! On a machine without a DRM render node for the backend to name, the tests print why and pass.
 
 use std::os::{fd::AsFd, unix::net::UnixStream};
 
-use smithay::reexports::wayland_server::Resource;
+use smithay::{
+    backend::input::ButtonState,
+    reexports::wayland_server::Resource,
+    utils::{Logical, Point},
+};
 use wayland_client::{
     delegate_noop,
     protocol::{
         wl_buffer::WlBuffer,
         wl_callback::WlCallback,
         wl_compositor::WlCompositor,
+        wl_keyboard::WlKeyboard,
         wl_output::{self, WlOutput},
+        wl_pointer::{self, WlPointer},
         wl_registry::{self, WlRegistry},
+        wl_seat::WlSeat,
         wl_shm::{self, WlShm},
         wl_shm_pool::WlShmPool,
         wl_surface::WlSurface,
     },
-    Connection, EventQueue, Proxy, QueueHandle,
+    Connection, EventQueue, Proxy, QueueHandle, WEnum,
+};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup::{self, XdgPopup},
+    xdg_positioner::{self, XdgPositioner},
+    xdg_surface::{self, XdgSurface},
+    xdg_wm_base::{self, XdgWmBase},
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{self, ZwlrLayerShellV1},
@@ -29,9 +43,14 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 
 use crate::{
     client::ClientRole,
-    input::seat_tests::{Harness, Watchdog},
+    input::{
+        seat_tests::{Harness, Watchdog},
+        InputSource,
+    },
     state::KeyboardFocusTarget,
 };
+
+const BTN_LEFT: u32 = 0x110;
 
 /*
  * The client
@@ -46,6 +65,10 @@ struct Seen {
     output_names: Vec<(WlOutput, String)>,
     /// The size of the last configure of each layer surface, by protocol id.
     layer_sizes: Vec<(u32, (u32, u32))>,
+    /// The serial of the last button press.
+    press: Option<u32>,
+    /// Popups told they are dismissed, by protocol id.
+    popups_done: Vec<u32>,
     shm: Option<WlShm>,
 }
 
@@ -97,6 +120,71 @@ impl wayland_client::Dispatch<WlOutput, ()> for Seen {
     }
 }
 
+impl wayland_client::Dispatch<WlPointer, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _pointer: &WlPointer,
+        event: wl_pointer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_pointer::Event::Button {
+            serial,
+            state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+            ..
+        } = event
+        {
+            seen.press = Some(serial);
+        }
+    }
+}
+
+impl wayland_client::Dispatch<XdgWmBase, ()> for Seen {
+    fn event(
+        _seen: &mut Self,
+        wm_base: &XdgWmBase,
+        event: xdg_wm_base::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl wayland_client::Dispatch<XdgSurface, ()> for Seen {
+    fn event(
+        _seen: &mut Self,
+        xdg_surface: &XdgSurface,
+        event: xdg_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg_surface.ack_configure(serial);
+        }
+    }
+}
+
+impl wayland_client::Dispatch<XdgPopup, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        popup: &XdgPopup,
+        event: xdg_popup::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_popup::Event::PopupDone = event {
+            seen.popups_done.push(popup.id().protocol_id());
+        }
+    }
+}
+
 impl wayland_client::Dispatch<ZwlrLayerSurfaceV1, ()> for Seen {
     fn event(
         seen: &mut Self,
@@ -117,9 +205,12 @@ impl wayland_client::Dispatch<ZwlrLayerSurfaceV1, ()> for Seen {
 
 delegate_noop!(Seen: WlCompositor);
 delegate_noop!(Seen: ignore WlSurface);
+delegate_noop!(Seen: ignore WlSeat);
+delegate_noop!(Seen: ignore WlKeyboard);
 delegate_noop!(Seen: ignore WlShm);
 delegate_noop!(Seen: WlShmPool);
 delegate_noop!(Seen: ignore WlBuffer);
+delegate_noop!(Seen: XdgPositioner);
 delegate_noop!(Seen: ZwlrLayerShellV1);
 
 /// A layer surface of the client.
@@ -128,7 +219,7 @@ struct Layer {
     layer: ZwlrLayerSurfaceV1,
 }
 
-/// A shell client, as Quickshell is one: layer surfaces.
+/// A shell client, as Quickshell is one: layer surfaces and their popups.
 struct Shell {
     conn: Connection,
     queue: EventQueue<Seen>,
@@ -137,6 +228,8 @@ struct Shell {
     seen: Seen,
     compositor: Option<WlCompositor>,
     layer_shell: Option<ZwlrLayerShellV1>,
+    wm_base: Option<XdgWmBase>,
+    seat: Option<WlSeat>,
     /// What must live as long as the client.
     keep: Vec<Box<dyn std::any::Any>>,
 }
@@ -157,12 +250,19 @@ impl Shell {
             seen: Seen::default(),
             compositor: None,
             layer_shell: None,
+            wm_base: None,
+            seat: None,
             keep: Vec::new(),
         };
         assert!(shell.sync(harness));
         shell.seen.shm = Some(shell.bind("wl_shm", 1));
         shell.compositor = Some(shell.bind("wl_compositor", 4));
         shell.layer_shell = Some(shell.bind("zwlr_layer_shell_v1", 4));
+        shell.wm_base = Some(shell.bind("xdg_wm_base", 3));
+        let seat: WlSeat = shell.bind("wl_seat", 5);
+        shell.keep.push(Box::new(seat.get_pointer(&shell.qh, ())));
+        shell.keep.push(Box::new(seat.get_keyboard(&shell.qh, ())));
+        shell.seat = Some(seat);
         let outputs: Vec<u32> = shell
             .seen
             .globals
@@ -269,6 +369,40 @@ impl Shell {
             layer: layer_surface,
         }
     }
+
+    /// A menu of `parent` made in Qt's order: the popup without a parent, its grab for the
+    /// press `serial`, then `get_popup` naming the layer surface, then the first commit. Drawn
+    /// once configured.
+    fn qt_menu(&mut self, harness: &mut Harness, parent: &Layer, serial: u32) -> XdgPopup {
+        let surface = self.compositor.as_ref().unwrap().create_surface(&self.qh, ());
+        let wm_base = self.wm_base.as_ref().unwrap();
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let positioner = wm_base.create_positioner(&self.qh, ());
+        positioner.set_size(200, 150);
+        positioner.set_anchor_rect(900, 0, 100, 1);
+        positioner.set_anchor(xdg_positioner::Anchor::Top);
+        positioner.set_gravity(xdg_positioner::Gravity::Top);
+        let popup = xdg_surface.get_popup(None, &positioner, &self.qh, ());
+        popup.grab(self.seat.as_ref().unwrap(), serial);
+        parent.layer.get_popup(&popup);
+        surface.commit();
+        assert!(self.sync(harness), "the popup is configured");
+        self.draw(&surface, 200, 150);
+        assert!(self.sync(harness), "the popup maps");
+        self.keep.push(Box::new((surface, xdg_surface, positioner)));
+        popup
+    }
+}
+
+/// Moves the pointer to `at` and clicks the left button there.
+fn click(harness: &mut Harness, at: Point<f64, Logical>, time: u32) {
+    harness.state.pointer_motion_to(at, time, InputSource::Physical);
+    harness
+        .state
+        .pointer_button(BTN_LEFT, ButtonState::Pressed, time + 1, InputSource::Physical);
+    harness
+        .state
+        .pointer_button(BTN_LEFT, ButtonState::Released, time + 2, InputSource::Physical);
 }
 
 /*
@@ -382,4 +516,51 @@ fn a_keyboard_overlay_on_another_output_takes_the_keyboard_and_that_output() {
     overlay.surface.destroy();
     assert!(shell.sync(&mut harness));
     assert!(harness.state.keyboard_focus().is_none());
+}
+
+/// A bar's menu (Quickshell's `PopupWindow` with `grabFocus`) as Qt makes it: `xdg_popup.grab`
+/// comes before `zwlr_layer_surface_v1.get_popup` gives the popup its parent. The grab waits for
+/// the parent: the menu gets the keyboard, and a click elsewhere dismisses it.
+#[test]
+fn a_bar_menu_grabs_when_its_grab_comes_before_its_parent() {
+    let Some(mut harness) = Harness::new() else {
+        return;
+    };
+    harness.add_output("A", (1920, 1080), (0, 0));
+    let mut shell = Shell::connect(&mut harness);
+    let bar = shell.layer(
+        &mut harness,
+        None,
+        zwlr_layer_shell_v1::Layer::Top,
+        zwlr_layer_surface_v1::Anchor::Bottom
+            | zwlr_layer_surface_v1::Anchor::Left
+            | zwlr_layer_surface_v1::Anchor::Right,
+        (0, 34),
+        zwlr_layer_surface_v1::KeyboardInteractivity::None,
+    );
+    // The click on the clock that opens the menu.
+    click(&mut harness, Point::from((960.0, 1063.0)), 1);
+    assert!(shell.sync(&mut harness));
+    let serial = shell.seen.press.expect("the bar got the press");
+
+    let menu = shell.qt_menu(&mut harness, &bar, serial);
+    let keyboard = harness.state.seat.get_keyboard().unwrap();
+    assert!(
+        matches!(harness.state.keyboard_focus(), Some(KeyboardFocusTarget::Popup(_))),
+        "the menu has the keyboard: {:?}",
+        harness.state.keyboard_focus()
+    );
+    assert!(keyboard.is_grabbed(), "the menu's grab holds the keyboard");
+    assert!(harness.state.pointer.is_grabbed(), "and the pointer");
+    assert!(shell.seen.popups_done.is_empty());
+
+    // A click away from the shell dismisses it.
+    click(&mut harness, Point::from((300.0, 300.0)), 10);
+    assert!(shell.sync(&mut harness));
+    assert_eq!(
+        shell.seen.popups_done,
+        [menu.id().protocol_id()],
+        "the menu was dismissed"
+    );
+    assert!(!keyboard.is_grabbed());
 }

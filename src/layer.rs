@@ -402,8 +402,12 @@ impl WlrLayerShellHandler for Skarn {
 
     fn new_popup(&mut self, _parent: WlrLayerSurface, popup: smithay::wayland::shell::xdg::PopupSurface) {
         self.unconstrain_popup(&popup);
-        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(popup)) {
+        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(popup.clone())) {
             warn!("failed to track a layer popup: {err}");
+        }
+        // Qt asks for a bar menu's grab before it names the bar as the menu's parent.
+        if let Some((seat, serial)) = crate::shell::take_early_popup_grab(&popup) {
+            smithay::wayland::shell::xdg::XdgShellHandler::grab(self, popup, seat, serial);
         }
     }
 
