@@ -27,14 +27,17 @@
 //!
 //! Nothing is put back when Skarn never exported anything (`[general] export_environment =
 //! false`), nor after the portal found its bus name held by another Skarn session's (exit code 3):
-//! the shared environment is that session's then.
+//! the shared environment is that session's then. What Skarn read for the batch that portal held
+//! back is that session's export too, so the supervisor forgets it ([`SharedEnv::forget`]), and
+//! a later export (once a portal of this session owns the name) reads the environment afresh.
 //!
 //! Skarn has no D-Bus library, so it runs `systemctl --user` and
 //! `dbus-update-activation-environment` ([`SessionTools`]), each with a timeout. The snapshot
 //! holds up the main loop for as long as `systemctl` takes (milliseconds), and the restore gives
 //! up after [`EXIT_BUDGET`] rather than hold up the exit.
 //!
-//! Only a graceful exit (the exit binding, SIGTERM, SIGINT) restores anything. After a crash or a
+//! Only a graceful exit (the exit binding, SIGTERM, SIGINT, SIGHUP) restores anything; SIGHUP
+//! because logind sends it right after SIGTERM when it stops the session. After a crash or a
 //! SIGKILL the environment stays Skarn's until a session exports its own again; by hand that is
 //! `dbus-update-activation-environment --systemd WAYLAND_DISPLAY=… XDG_CURRENT_DESKTOP=…` and
 //! `systemctl --user restart xdg-desktop-portal`.
@@ -447,13 +450,14 @@ impl SharedEnv {
     /// records what the service manager holds for the variables Skarn has not exported before
     /// (one `systemctl` run, only when there are any), and the values as Skarn's. A variable
     /// first exported later (`DISPLAY` once XWayland is up, a cursor variable the config sets)
-    /// gets its snapshot then.
-    pub fn before_export(&mut self, tools: &mut dyn SessionTools, vars: &[(String, String)]) {
+    /// gets its snapshot then. Returns the variables it took a snapshot of.
+    pub fn before_export(&mut self, tools: &mut dyn SessionTools, vars: &[(String, String)]) -> Vec<String> {
         let new: BTreeSet<&str> = vars
             .iter()
             .map(|(name, _)| name.as_str())
             .filter(|name| !self.vars.contains_key(*name))
             .collect();
+        let snapshot: Vec<String> = new.iter().map(|name| name.to_string()).collect();
         if !new.is_empty() {
             let names = new.iter().copied().collect::<Vec<_>>().join(" ");
             let now = read_environment(tools, SNAPSHOT_TIMEOUT);
@@ -484,6 +488,16 @@ impl SharedEnv {
             if let Some(record) = self.vars.get_mut(name) {
                 record.ours.insert(value.clone());
             }
+        }
+        snapshot
+    }
+
+    /// Forgets what Skarn recorded for `names`, as if it had never exported them: their snapshot
+    /// holds another Skarn session's values (see [`super::supervisor::Supervisor`]'s `withheld`),
+    /// which the exit must not put back. An export after this takes a new snapshot.
+    pub fn forget<'a>(&mut self, names: impl IntoIterator<Item = &'a String>) {
+        for name in names {
+            self.vars.remove(name);
         }
     }
 

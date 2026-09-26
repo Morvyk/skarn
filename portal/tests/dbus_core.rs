@@ -824,6 +824,23 @@ async fn losing_the_session_bus_is_fatal() {
 /// stale session, owns the name, and exits 0 on SIGTERM, removing its record.
 #[tokio::test]
 async fn the_binary_serves_until_sigterm() {
+    serve_until(&[rustix::process::Signal::TERM]).await;
+}
+
+/// SIGHUP ends the binary as SIGTERM does: logind sends it right after SIGTERM when it stops the
+/// session (session scopes have `SendSIGHUP=yes`), and a portal it killed would leave its
+/// sessions unclosed and its record behind.
+#[tokio::test]
+async fn the_binary_ends_on_sighup_as_on_sigterm() {
+    use rustix::process::Signal;
+    serve_until(&[Signal::HUP]).await;
+    serve_until(&[Signal::TERM, Signal::HUP]).await;
+}
+
+/// Runs the binary as [`the_binary_serves_until_sigterm`] describes until it has closed the
+/// stale session and owns the name, then sends it the `ending` signals, one right after the
+/// other, and checks that it exits 0 without its record.
+async fn serve_until(ending: &[rustix::process::Signal]) {
     let bus = PrivateBus::start();
     let client = bus.connect().await;
     let dirs = Dirs::new();
@@ -850,13 +867,16 @@ async fn the_binary_serves_until_sigterm() {
         assert!(Instant::now() < deadline, "the portal did not claim its name");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let status = std::process::Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    for &signal in ending {
+        rustix::process::kill_process(rustix::process::Pid::from_child(&child), signal).unwrap();
+    }
     let status = wait_exit(&mut child).await;
-    assert_eq!(status.code(), Some(0), "stderr:\n{}", stderr_of(&mut child));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "{status} after {ending:?}; stderr:\n{}",
+        stderr_of(&mut child)
+    );
     assert!(!record.exists(), "the record stayed");
 }
 

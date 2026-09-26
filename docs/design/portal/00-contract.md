@@ -132,9 +132,9 @@ with and restarts none; switching it on later exports the whole map at once. Bec
 activation environment and the systemd user manager are shared by every graphical session of the
 user and outlive Skarn, Skarn records, before it first exports a variable (through the portal or
 the fallback), what the user manager holds for it (`src/portal/shared_env.rs`), and at a graceful
-exit (the `exit` binding, SIGTERM, SIGINT; at most 500 ms) puts back what still holds its own
-values (ownership by value; a variable another session changed since is left alone), sets the
-D-Bus activation environment to match (`NAME=` for an unset one) and runs
+exit (the `exit` binding, SIGTERM, SIGINT, SIGHUP (A16); at most 500 ms) puts back what still
+holds its own values (ownership by value; a variable another session changed since is left
+alone), sets the D-Bus activation environment to match (`NAME=` for an unset one) and runs
 `systemctl --user try-restart` for `xdg-desktop-portal.service` / `xdg-desktop-portal-gtk.service`
 when their process's `/proc/<pid>/environ` holds Skarn's `WAYLAND_DISPLAY` or an
 `XDG_CURRENT_DESKTOP` listing `skarn` (off with `SKARN_PORTAL_NO_XDP_RESTART`). Nothing is put back
@@ -252,6 +252,19 @@ opened on a source object whose sessions it stopped opens stopped (ended), for a
 object exists. The portal restarts a capture with a new session on the same source object, and a
 restart in flight when the user stopped sharing would otherwise take the share up again. A new
 share makes a new source object and captures as usual.
+
+**A19 — Fixes of the M6 review (A11, D41).** (M6.fix2.)
+* SIGHUP is a graceful exit like SIGTERM, for Skarn (A11's restore runs) and for the portal (exit
+  0 after closing its sessions, D41). logind sends a session's processes SIGHUP right after
+  SIGTERM when it stops the session (session scopes have `SendSIGHUP=yes`), and its default action
+  ended both before they shut down, leaving the shared environment Skarn's. Further signals during
+  the shutdown change nothing.
+* A11's snapshot is never one of another Skarn session's export. The portal holds its first batch
+  back while another process owns its name, so the snapshot Skarn took for that batch read the
+  other session's values; exit code 3 now forgets it (for the variables no export of this session
+  has applied yet), and the next export takes a new one. Before, a portal of this session that got
+  the name later (the other session gone) let the exit put back the dead session's
+  `WAYLAND_DISPLAY` and `XDG_CURRENT_DESKTOP=skarn`.
 
 ---
 

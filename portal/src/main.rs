@@ -76,15 +76,21 @@ fn connect(needs_skarn: bool) -> Result<(Connection, &'static str), String> {
     }
 }
 
-/// Resolves on SIGTERM or SIGINT. The handlers are installed when this is called, so that a
-/// signal that arrives while the portal starts is not lost. Must run on the runtime.
+/// Resolves on SIGTERM, SIGINT or SIGHUP. The handlers are installed when this is called, so
+/// that a signal that arrives while the portal starts is not lost, and stay installed, so that
+/// another one during the shutdown changes nothing. SIGHUP counts because logind, when it stops
+/// Skarn's session, sends its processes SIGHUP right after SIGTERM (session scopes have
+/// `SendSIGHUP=yes`); left to its default, it would end the portal before it closed its
+/// sessions. Must run on the runtime.
 fn terminated() -> std::io::Result<impl Future<Output = ()>> {
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut hangup = signal(SignalKind::hangup())?;
     Ok(async move {
         tokio::select! {
             _ = term.recv() => tracing::info!("SIGTERM: shutting down"),
             _ = interrupt.recv() => tracing::info!("SIGINT: shutting down"),
+            _ = hangup.recv() => tracing::info!("SIGHUP: shutting down"),
         }
     })
 }
@@ -166,7 +172,7 @@ fn serve(connection: Connection, via: &str, options: cli::ServeOptions) -> Exit 
         let stop = match terminated() {
             Ok(stop) => stop,
             Err(err) => {
-                tracing::error!("cannot handle SIGTERM and SIGINT: {err}");
+                tracing::error!("cannot handle SIGTERM, SIGINT and SIGHUP: {err}");
                 return Exit::Fatal;
             }
         };

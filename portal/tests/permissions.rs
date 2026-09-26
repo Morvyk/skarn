@@ -25,7 +25,7 @@ use xdg_desktop_portal_skarn::media::api::{
 use xdg_desktop_portal_skarn::screencast::restore::{self, CursorChoice, RestoreV1, RestoredSource};
 use xdg_desktop_portal_skarn::shortcuts::{self, store};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
-use zbus::{Connection, fdo, interface};
+use zbus::{Connection, interface};
 
 const OBS: &str = "com.obsproject.Studio";
 const FIREFOX: &str = "org.mozilla.firefox";
@@ -38,6 +38,11 @@ type Entry = (HashMap<String, Vec<String>>, OwnedValue);
 struct Table {
     entries: Arc<Mutex<BTreeMap<String, Entry>>>,
     changes: Arc<Mutex<Vec<String>>>,
+    /// Entries a change of which fails, as when the store cannot write its table.
+    refused: Arc<Mutex<Vec<String>>>,
+    /// Entries the frontend gives a new id, by old id, just before they are changed: it replaces
+    /// an entry with a new one, under a new token, each time an application restores it.
+    renamed: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Table {
@@ -68,13 +73,37 @@ impl Table {
     }
 }
 
+/// The errors xdg-permission-store answers, whose messages name the entry: `No entry for <id>`.
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.portal.Error")]
+enum StoreError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    NotFound(String),
+    Failed(String),
+}
+
 /// The permission store's methods the tools use, on [`Table`] as its `screencast` table; any
 /// other table is empty.
 struct FakePermissionStore(Table);
 
 impl FakePermissionStore {
-    fn not_found(id: &str) -> fdo::Error {
-        fdo::Error::Failed(format!("No entry for {id}"))
+    fn not_found(id: &str) -> StoreError {
+        StoreError::NotFound(format!("No entry for {id}"))
+    }
+
+    /// What the store does before it changes the entry `id`: the frontend may have given it a
+    /// new id, or the change may fail.
+    fn before_change(&self, id: &str) -> Result<(), StoreError> {
+        if let Some(new) = self.0.renamed.lock().unwrap().remove(id) {
+            let mut entries = self.0.entries.lock().unwrap();
+            let entry = entries.remove(id).unwrap();
+            entries.insert(new, entry);
+        }
+        if self.0.refused.lock().unwrap().iter().any(|refused| refused == id) {
+            return Err(StoreError::Failed(format!("Unable to write the entry {id}")));
+        }
+        Ok(())
     }
 }
 
@@ -87,7 +116,7 @@ impl FakePermissionStore {
         self.0.entries.lock().unwrap().keys().cloned().collect()
     }
 
-    fn lookup(&self, table: &str, id: &str) -> fdo::Result<(HashMap<String, Vec<String>>, OwnedValue)> {
+    fn lookup(&self, table: &str, id: &str) -> Result<(HashMap<String, Vec<String>>, OwnedValue), StoreError> {
         let entries = self.0.entries.lock().unwrap();
         let (permissions, data) = entries
             .get(id)
@@ -96,20 +125,22 @@ impl FakePermissionStore {
         Ok((permissions.clone(), data.try_clone().unwrap()))
     }
 
-    fn delete(&self, table: &str, id: &str) -> fdo::Result<()> {
+    fn delete(&self, table: &str, id: &str) -> Result<(), StoreError> {
         self.0.changes.lock().unwrap().push(format!("Delete {table} {id}"));
+        self.before_change(id)?;
         match self.0.entries.lock().unwrap().remove(id) {
             Some(_) => Ok(()),
             None => Err(Self::not_found(id)),
         }
     }
 
-    fn delete_permission(&self, table: &str, id: &str, app: &str) -> fdo::Result<()> {
+    fn delete_permission(&self, table: &str, id: &str, app: &str) -> Result<(), StoreError> {
         self.0
             .changes
             .lock()
             .unwrap()
             .push(format!("DeletePermission {table} {id} {app}"));
+        self.before_change(id)?;
         let mut entries = self.0.entries.lock().unwrap();
         let (permissions, _) = entries.get_mut(id).ok_or_else(|| Self::not_found(id))?;
         permissions.remove(app);
@@ -335,6 +366,77 @@ async fn revoke_forgets_the_applications_screencasts_and_shortcuts() {
         "\"\" (applications without an app id): forgot 1 remembered screencast and 0 global shortcuts\n"
     );
     assert!(!table.apps().contains_key("t-host"));
+}
+
+/// An entry the store fails to change does not stop `revoke`: the entries after it are revoked,
+/// and it counts only what it forgot and exits 1. One that is gone when its turn comes was given
+/// a new token by the frontend (an application restored it meanwhile), so the table is read
+/// again and the new entry is revoked too. The store's error messages hold the ids, which are
+/// the tokens applications restore with; none is printed.
+#[tokio::test]
+async fn revoke_goes_on_past_a_failure_and_prints_no_token() {
+    let bus = PrivateBus::start();
+    let dirs = Dirs::new();
+    let table = Table::default();
+    table.insert("token-a", &[OBS], ours(OBS, vec![dell()]));
+    table.insert("token-b", &[OBS], ours(OBS, vec![PersistedSource::Workspace]));
+    table.insert("token-c", &[OBS, FIREFOX], ours(OBS, vec![PersistedSource::Workspace]));
+    table.insert("token-d", &[OBS], ours(OBS, vec![window(OBS, "OBS 32")]));
+    table.refused.lock().unwrap().push("token-a".into());
+    table.renamed.lock().unwrap().insert("token-b".into(), "token-z".into());
+    let _store = serve_permission_store(&bus, table.clone()).await;
+
+    let output = permissions(&dirs, &bus, &["revoke", OBS]).await;
+    assert_eq!(output.status.code(), Some(1), "stderr:\n{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "com.obsproject.Studio: forgot 3 remembered screencasts and 0 global shortcuts\n"
+    );
+    assert_eq!(
+        table.changes(),
+        [
+            "Delete screencast token-a",
+            "Delete screencast token-b",
+            "DeletePermission screencast token-c com.obsproject.Studio",
+            "Delete screencast token-d",
+            "Delete screencast token-z",
+        ]
+    );
+    let apps = |apps: &[&str]| apps.iter().map(|app| app.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        table.apps(),
+        BTreeMap::from([
+            ("token-a".to_owned(), apps(&[OBS])),
+            ("token-c".to_owned(), apps(&[FIREFOX])),
+        ])
+    );
+    let logged = stderr(&output);
+    assert!(
+        logged.contains(
+            "cannot forget a remembered screencast in the permission store: \
+             org.freedesktop.portal.Error.Failed: Unable to write the entry (its token); it is left"
+        ),
+        "{logged}"
+    );
+    for printed in [stdout(&output), logged] {
+        assert!(!printed.contains("token-"), "a token was printed:\n{printed}");
+    }
+
+    // Nothing is left but the refused entry, which fails again: that is not "nothing to forget".
+    let output = permissions(&dirs, &bus, &["revoke", OBS]).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stdout(&output),
+        "com.obsproject.Studio: forgot 0 remembered screencasts and 0 global shortcuts\n"
+    );
+    assert!(!stderr(&output).contains("token-"), "{}", stderr(&output));
+    table.refused.lock().unwrap().clear();
+    let output = permissions(&dirs, &bus, &["revoke", OBS]).await;
+    assert_eq!(output.status.code(), Some(0), "stderr:\n{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "com.obsproject.Studio: forgot 1 remembered screencast and 0 global shortcuts\n"
+    );
 }
 
 /// Without a permission store on the bus the screencasts can be neither listed nor revoked, and

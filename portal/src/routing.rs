@@ -578,8 +578,14 @@ fn write_and_rename(temp: &Path, path: &Path, contents: &str) -> io::Result<()> 
 
 /// The texts `data/skarn.portal` has had, the current one last, so that a copy `make
 /// install-user` made of an earlier one is known for the portal's. When the file changes, its
-/// new text goes at the end (a test checks that the last one is current).
-const PORTAL_VERSIONS: [&str; 3] = [
+/// new text goes at the end, and its blob id at the end of the tests' `PORTAL_BLOBS`: one test
+/// checks that the last text is current, another that the texts are every one git has known for
+/// the file, so that none in between goes missing.
+const PORTAL_VERSIONS: [&str; 4] = [
+    // 5ca38a7 (the M2.5 merge, which M2 and M3 used): ScreenCast alone.
+    "[portal]\n\
+     DBusName=org.freedesktop.impl.portal.desktop.skarn\n\
+     Interfaces=org.freedesktop.impl.portal.ScreenCast;\n",
     // 8aed92e (M4): ScreenCast and GlobalShortcuts.
     "[portal]\n\
      DBusName=org.freedesktop.impl.portal.desktop.skarn\n\
@@ -589,23 +595,33 @@ const PORTAL_VERSIONS: [&str; 3] = [
      DBusName=org.freedesktop.impl.portal.desktop.skarn\n\
      Interfaces=org.freedesktop.impl.portal.ScreenCast;org.freedesktop.impl.portal.GlobalShortcuts;\
      org.freedesktop.impl.portal.FileChooser;\n",
-    // 598cba6 (M2.5), where Screenshot was routed before anything served it, and again since
-    // M6.3, which serves it.
+    // 598cba6 (M2.5 before its merge), where Screenshot was routed before anything served it,
+    // and again since ae638c8 (M6.3), which serves it.
     "[portal]\n\
      DBusName=org.freedesktop.impl.portal.desktop.skarn\n\
      Interfaces=org.freedesktop.impl.portal.ScreenCast;org.freedesktop.impl.portal.GlobalShortcuts;\
      org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.Screenshot;\n",
 ];
 
-/// The texts `data/skarn-portals.conf` has had, the current one last (see [`PORTAL_VERSIONS`]).
-const CONFIG_VERSIONS: [&str; 4] = [
-    // 598cba6 (M2.5).
+/// The texts `data/skarn-portals.conf` has had, the current one last (see [`PORTAL_VERSIONS`];
+/// their blob ids are the tests' `CONFIG_BLOBS`).
+const CONFIG_VERSIONS: [&str; 5] = [
+    // 598cba6 (M2.5 before its merge).
     "[preferred]\n\
      default=gtk\n\
      org.freedesktop.impl.portal.ScreenCast=skarn\n\
      org.freedesktop.impl.portal.GlobalShortcuts=skarn\n\
      org.freedesktop.impl.portal.FileChooser=skarn\n\
      org.freedesktop.impl.portal.Screenshot=skarn\n\
+     # xdg-desktop-portal-gtk implements no RemoteDesktop, and Skarn does not either.\n\
+     # A secret backend can be added, e.g. org.freedesktop.impl.portal.Secret=gnome-keyring.\n",
+    // 5ca38a7 (the M2.5 merge, which M2 and M3 used): ScreenCast alone.
+    "[preferred]\n\
+     default=gtk\n\
+     org.freedesktop.impl.portal.ScreenCast=skarn\n\
+     # The frontend routes statically: an interface routed here before the portal serves it fails\n\
+     # instead of falling back, so each one is added as it is implemented (GlobalShortcuts,\n\
+     # FileChooser, which gtk serves until then, and Screenshot).\n\
      # xdg-desktop-portal-gtk implements no RemoteDesktop, and Skarn does not either.\n\
      # A secret backend can be added, e.g. org.freedesktop.impl.portal.Secret=gnome-keyring.\n",
     // 8aed92e (M4).
@@ -629,7 +645,7 @@ const CONFIG_VERSIONS: [&str; 4] = [
      # serves until then).\n\
      # xdg-desktop-portal-gtk implements no RemoteDesktop, and Skarn does not either.\n\
      # A secret backend can be added, e.g. org.freedesktop.impl.portal.Secret=gnome-keyring.\n",
-    // M6.3: Screenshot served.
+    // ae638c8 (M6.3): Screenshot served.
     "[preferred]\n\
      default=gtk\n\
      org.freedesktop.impl.portal.ScreenCast=skarn\n\
@@ -784,7 +800,7 @@ mod tests {
     fn a_copy_beside_a_system_wide_installation_is_left_alone() {
         let tree = Tree::new();
         tree.install_system_wide("usr/share");
-        let stale = tree.put(tree.managed(File::Portal), PORTAL_VERSIONS[1]);
+        let stale = tree.put(tree.managed(File::Portal), PORTAL_VERSIONS[2]);
         let current = tree.put(tree.managed(File::Config), &File::Config.contents());
         let routing = ensure(&tree.setup());
         let Outcome::Stray(difference) = &routing.get(File::Portal).outcome else {
@@ -792,7 +808,7 @@ mod tests {
         };
         assert!(difference.contains("FileChooser"), "{difference}");
         assert_eq!(routing.get(File::Config).outcome, Outcome::Current);
-        assert_eq!(read(&stale), PORTAL_VERSIONS[1]);
+        assert_eq!(read(&stale), PORTAL_VERSIONS[2]);
         assert_eq!(read(&current), File::Config.contents());
     }
 
@@ -825,7 +841,7 @@ mod tests {
     fn an_earlier_copy_of_the_portals_is_replaced() {
         // One the portal wrote, routing fewer interfaces.
         let tree = Tree::new();
-        let older = format!("{HEADER}{}", CONFIG_VERSIONS[1]);
+        let older = format!("{HEADER}{}", CONFIG_VERSIONS[2]);
         tree.put(tree.managed(File::Config), &older);
         let routing = ensure(&tree.setup());
         let Outcome::Replaced(difference) = &routing.get(File::Config).outcome else {
@@ -838,16 +854,23 @@ mod tests {
         assert_eq!(read(&tree.managed(File::Config)), File::Config.contents());
         assert_eq!(routing.get(File::Portal).outcome, Outcome::Installed);
 
-        // One make install-user copied from an earlier data/, without the marker.
-        for earlier in &PORTAL_VERSIONS[..PORTAL_VERSIONS.len() - 1] {
-            let tree = Tree::new();
-            tree.put(tree.managed(File::Portal), earlier);
-            let routing = ensure(&tree.setup());
-            assert!(
-                matches!(routing.get(File::Portal).outcome, Outcome::Replaced(_)),
-                "{routing:?}"
-            );
-            assert_eq!(read(&tree.managed(File::Portal)), File::Portal.contents());
+        // One make install-user copied from an earlier data/, without the marker; one that routes
+        // as the current data/ does (598cba6's skarn-portals.conf) is current.
+        for file in File::ALL {
+            let versions = file.versions();
+            for earlier in &versions[..versions.len() - 1] {
+                let tree = Tree::new();
+                tree.put(tree.managed(file), earlier);
+                let routing = ensure(&tree.setup());
+                let outcome = &routing.get(file).outcome;
+                if routing_lines(earlier).eq(routing_lines(file.data())) {
+                    assert_eq!(*outcome, Outcome::Current);
+                    assert_eq!(read(&tree.managed(file)), *earlier);
+                } else {
+                    assert!(matches!(outcome, Outcome::Replaced(_)), "{earlier}: {outcome:?}");
+                    assert_eq!(read(&tree.managed(file)), file.contents());
+                }
+            }
         }
 
         // Anything below the marker is the portal's to replace.
@@ -916,7 +939,7 @@ mod tests {
     fn nothing_is_written_when_the_portal_must_not() {
         let tree = Tree::new();
         // M4's, which routes less than the current one (598cba6's routes the same).
-        let older = tree.put(tree.managed(File::Config), CONFIG_VERSIONS[1]);
+        let older = tree.put(tree.managed(File::Config), CONFIG_VERSIONS[2]);
         let setup = Setup {
             read_only: Some(NO_INSTALL_ENV),
             ..tree.setup()
@@ -936,7 +959,7 @@ mod tests {
             ]
         );
         assert!(!tree.managed(File::Portal).exists());
-        assert_eq!(read(&older), CONFIG_VERSIONS[1]);
+        assert_eq!(read(&older), CONFIG_VERSIONS[2]);
         // It still reports what the frontend finds.
         assert_eq!(routing.get(File::Portal).found, []);
         assert_eq!(routing.get(File::Config).found.len(), 1);
@@ -1152,6 +1175,89 @@ mod tests {
             }
             assert!(file.contents().starts_with(MARKER));
             assert!(HEADER.lines().all(|line| line.starts_with('#')));
+        }
+    }
+
+    /// The blob ids of every text `data/skarn.portal` has had, in the order of
+    /// [`PORTAL_VERSIONS`]: what `git log --all --full-history --diff-merges=separate --raw
+    /// --no-abbrev -- data/skarn.portal` lists, each once (a new text's is what `git hash-object`
+    /// prints for the file). Kept apart from the texts so that a copy of one missing from them,
+    /// which the portal would take for the user's own and never update, fails a test (5ca38a7's,
+    /// which routes ScreenCast alone, was missing until the M6 review).
+    const PORTAL_BLOBS: [&str; 4] = [
+        "0726ae2bca70b6fc52247d3aa802d714903e38f9", // 5ca38a7
+        "12370768711ea9a7e317d2a06b9757f0d2943b37", // 8aed92e
+        "a20fd6bd8ec47460d0ad5476bfae4b1f99df8a71", // b19e7bc
+        "f112bc9c9e6e75bd4c41c632f3a1a10086697cbf", // 598cba6, ae638c8
+    ];
+
+    /// The same for `data/skarn-portals.conf`, in the order of [`CONFIG_VERSIONS`].
+    const CONFIG_BLOBS: [&str; 5] = [
+        "5d468f389d011069126e6e07be2a851cf721ebfc", // 598cba6
+        "a46ec1645b4f49c53646687f487b9ddfb9d78f76", // 5ca38a7
+        "80e62df243c48da1285d1195d8355952c873ce17", // 8aed92e
+        "cd70e027ed32dc313e8534513d72012e6c0e4f3f", // b19e7bc
+        "9d207dae16fb966bd879db7f27cd3b15140d80f8", // ae638c8
+    ];
+
+    /// Git's id of a blob holding `text`: the SHA-1 of `blob <length>\0<text>`. Written out here
+    /// rather than taken from a crate, for one test.
+    fn blob_id(text: &str) -> String {
+        let mut message = format!("blob {}\0{text}", text.len()).into_bytes();
+        let bits = (message.len() as u64) * 8;
+        message.push(0x80);
+        while message.len() % 64 != 56 {
+            message.push(0);
+        }
+        message.extend_from_slice(&bits.to_be_bytes());
+        let mut state: [u32; 5] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
+        for block in message.chunks(64) {
+            let mut words = [0u32; 80];
+            for (word, bytes) in words.iter_mut().zip(block.chunks(4)) {
+                *word = u32::from_be_bytes(bytes.try_into().unwrap());
+            }
+            for index in 16..80 {
+                words[index] =
+                    (words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = state;
+            for (index, word) in words.into_iter().enumerate() {
+                let (f, k) = match index {
+                    0..20 => ((b & c) | (!b & d), 0x5a82_7999),
+                    20..40 => (b ^ c ^ d, 0x6ed9_eba1),
+                    40..60 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                    _ => (b ^ c ^ d, 0xca62_c1d6),
+                };
+                let next = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(word);
+                (e, d, c, b, a) = (d, c, b.rotate_left(30), a, next);
+            }
+            for (sum, value) in state.iter_mut().zip([a, b, c, d, e]) {
+                *sum = sum.wrapping_add(value);
+            }
+        }
+        state.iter().map(|word| format!("{word:08x}")).collect()
+    }
+
+    /// The versions are every text git has known for the files, not only the first and the
+    /// last: a text missing in between is a copy the portal would leave stale.
+    #[test]
+    fn the_versions_are_every_text_data_has_had() {
+        assert_eq!(blob_id(""), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+        for (file, blobs) in [(File::Portal, &PORTAL_BLOBS[..]), (File::Config, &CONFIG_BLOBS[..])] {
+            let listed: Vec<String> = file.versions().iter().map(|text| blob_id(text)).collect();
+            assert_eq!(
+                listed,
+                blobs,
+                "the versions of data/{} are not the texts git has known for it: when the file \
+                 changes, add its new text at the end of the versions and its blob id at the end of \
+                 the blobs",
+                file.name()
+            );
         }
     }
 }

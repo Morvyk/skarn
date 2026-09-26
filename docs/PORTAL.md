@@ -101,7 +101,7 @@ later.
 
 | Exit | Meaning | Skarn |
 |------|---------|-------|
-| 0 | normal shutdown: Skarn closed the connection, SIGTERM or SIGINT, the bus name was lost | restarts it |
+| 0 | normal shutdown: Skarn closed the connection, SIGTERM, SIGINT or SIGHUP, the bus name was lost | restarts it |
 | 1 | fatal: no `WAYLAND_SOCKET` without `--dev`, the Wayland connection failed, the media thread panicked, the session bus went away while running | restarts it |
 | 2 | no session bus at startup, or the bus refused the name | gives up (`Failed`) |
 | 3 | the bus name belongs to another live instance: another Skarn session of the same user | gives up, and does not export the environment itself |
@@ -114,9 +114,10 @@ connection closed, its name was lost or it was signalled, none of which is meant
 Skarn runs. `[general] portal = false` stops the portal (SIGTERM) and turns it back on at the next
 reload that sets it `true`. When Skarn exits it sends SIGTERM and does not wait.
 
-On SIGTERM, SIGINT or the end of the Wayland connection the portal closes every session with
-`Closed`, opens no new one (a `CreateSession` that comes meanwhile fails), stops its streams and
-removes its session record.
+On SIGTERM, SIGINT, SIGHUP or the end of the Wayland connection the portal closes every session
+with `Closed`, opens no new one (a `CreateSession` that comes meanwhile fails), stops its streams
+and removes its session record. SIGHUP counts because logind sends it right after SIGTERM when it
+stops a session (`loginctl terminate-session`), and Skarn handles it the same way.
 
 ### Running it by hand
 
@@ -280,7 +281,7 @@ before Skarn starts.
 ### Restore on exit
 
 Before Skarn first exports a variable it records what the systemd user manager holds for it. When
-Skarn exits gracefully (the `exit` binding, SIGTERM, SIGINT) it puts that back:
+Skarn exits gracefully (the `exit` binding, SIGTERM, SIGINT, SIGHUP) it puts that back:
 
 * a variable that still holds the value Skarn exported gets its old value back, or is unset if it
   had none; one another session changed since is left alone (ownership goes by value);
@@ -291,7 +292,10 @@ Skarn exits gracefully (the `exit` binding, SIGTERM, SIGINT) it puts that back:
   frontend for the desktop that runs then. `SKARN_PORTAL_NO_XDP_RESTART=1` turns this off.
 
 Nothing is put back when Skarn never exported anything, after the portal found its name held by
-another Skarn session (exit 3), or after a crash or SIGKILL. By hand that is:
+another Skarn session (exit 3), or after a crash or SIGKILL. What Skarn read for a batch its portal
+held back because the name was taken is the other session's export, so exit 3 also forgets it: if
+a portal of this session gets the name later, its first export reads the environment afresh, and
+the exit puts back what was there before either Skarn. By hand that is:
 
 ```sh
 dbus-update-activation-environment --systemd WAYLAND_DISPLAY=… XDG_CURRENT_DESKTOP=…
@@ -649,7 +653,11 @@ GlobalShortcuts call. Entries of other desktops' portals in the shared table are
 alone. Choices remembered with `persist_mode` 1 live in the frontend's memory and go with the
 application. The screenshot permission is the frontend's own (its Access dialog) and is not
 covered. Both commands log to stderr only and exit 1 when they could not read or change
-everything, after doing what they could.
+everything, after doing what they could: `revoke` goes on past an entry the permission store
+fails to delete, and counts only what it forgot. The frontend gives an entry a new token each
+time the application restores it, so when an entry is gone by the time `revoke` gets to it,
+`revoke` reads the table again for the new one. Tokens are never printed, not even in the
+store's error messages.
 
 ## Environment variables
 

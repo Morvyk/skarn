@@ -56,7 +56,7 @@
 //! failed ([`StartupGate`]), once per compositor lifetime.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsStr,
     fmt, io,
     os::{
@@ -618,6 +618,12 @@ pub struct Supervisor {
     /// nothing itself until a portal of this session is ready, not even once the portal is
     /// switched off.
     env_elsewhere: bool,
+    /// The variables whose snapshot was taken for a batch that only went to a portal not yet
+    /// ready. Such a portal holds the batch back while another process owns the bus name, so
+    /// when it then exits with code 3 the snapshot holds the other Skarn session's values, not
+    /// what the user's other sessions had: the exit would put a dead session's `WAYLAND_DISPLAY`
+    /// back. Exit code 3 forgets their snapshot, and an export after it takes a new one.
+    withheld: BTreeSet<String>,
     /// `[general] export_environment`: when off, nothing is exported, neither by the fallback
     /// nor by the portal, whose batches are empty (so it restarts no frontend either).
     export: bool,
@@ -648,6 +654,7 @@ impl Supervisor {
             serial: 0,
             managers: Vec::new(),
             env_elsewhere: false,
+            withheld: BTreeSet::new(),
             export: config.export_environment,
             shared: SharedEnv::default(),
             #[cfg(not(test))]
@@ -699,7 +706,7 @@ impl Supervisor {
         if changes.is_empty() {
             return;
         }
-        self.before_export(&changes);
+        self.before_export(&changes, fallback || self.portal_applies());
         for manager in &self.managers {
             protocol::send_env(manager, &changes);
         }
@@ -721,7 +728,7 @@ impl Supervisor {
         let changes = self.take_env_changes();
         let vars = self.take_env();
         // The whole map holds every change.
-        self.before_export(&vars);
+        self.before_export(&vars, self.portal_applies());
         if !changes.is_empty() {
             for bound in &self.managers {
                 protocol::send_env(bound, &changes);
@@ -746,7 +753,7 @@ impl Supervisor {
         let vars = self.take_env();
         let fallback = self.exports_env();
         if fallback || !self.managers.is_empty() {
-            self.before_export(&vars);
+            self.before_export(&vars, fallback || self.portal_applies());
         }
         for manager in &self.managers {
             protocol::send_env(manager, &vars);
@@ -758,11 +765,31 @@ impl Supervisor {
 
     /// Records what the shared environment holds for the variables of `vars` Skarn has not
     /// exported before, and `vars` as Skarn's values ([`SharedEnv::before_export`]): called
-    /// right before a batch goes to the portal or the fallback.
-    fn before_export(&mut self, vars: &[(String, String)]) {
-        if !vars.is_empty() {
-            self.shared.before_export(&mut *self.tools, vars);
+    /// right before a batch goes to the portal or the fallback. `applied` says whether the batch
+    /// is exported now (by the fallback or a ready portal), not held back by a portal that may
+    /// find its bus name taken (`withheld`).
+    fn before_export(&mut self, vars: &[(String, String)], applied: bool) {
+        if vars.is_empty() {
+            return;
         }
+        let snapshot = self.shared.before_export(&mut *self.tools, vars);
+        if applied {
+            for (name, _) in vars {
+                self.withheld.remove(name);
+            }
+        } else {
+            self.withheld.extend(snapshot);
+        }
+    }
+
+    /// Whether a bound portal said it is ready: it owns the bus name and applies each batch as it
+    /// comes.
+    fn portal_applies(&self) -> bool {
+        self.managers.iter().any(|manager| {
+            manager
+                .data::<protocol::ManagerData>()
+                .is_some_and(|data| data.is_ready())
+        })
     }
 
     /// Compositor exit, once the portal was told to stop: leaves the environment every session
@@ -800,6 +827,8 @@ impl Supervisor {
     /// session's to export again, by the fallback too, whatever an earlier exit code 3 said.
     pub fn portal_ready(&mut self) {
         self.env_elsewhere = false;
+        // It applied its first batch once it owned the name.
+        self.withheld.clear();
     }
 
     /// The whole exported environment, which counts as exported from now on: the portal's first
@@ -846,6 +875,16 @@ impl Supervisor {
         self.state = ProcState::Failed(reason);
         if !reason.exports_env() {
             self.env_elsewhere = true;
+            // The portal held its batch back: what the snapshot for it read was the other
+            // session's export.
+            let withheld = std::mem::take(&mut self.withheld);
+            if !withheld.is_empty() {
+                debug!(
+                    variables = withheld.iter().map(String::as_str).collect::<Vec<_>>().join(" "),
+                    "forgetting the snapshot taken over another skarn session's environment"
+                );
+            }
+            self.shared.forget(&withheld);
         }
         if self.exports_env() {
             self.export_all();
@@ -855,7 +894,7 @@ impl Supervisor {
     /// Runs the fallback for the whole map.
     fn export_all(&mut self) {
         let vars = self.take_env();
-        self.before_export(&vars);
+        self.before_export(&vars, true);
         self.fallback.run(&mut *self.tools, &vars);
     }
 
@@ -1989,6 +2028,58 @@ mod tests {
             ]
         );
         assert!(supervisor.session.get().systemd.is_empty());
+    }
+
+    /// Another Skarn session on `wayland-1` owns the portal's name and has exported its
+    /// environment over Plasma's when this one starts. This session's portal reads the
+    /// environment for its first batch, holds it back while the name is taken and exits with
+    /// code 3. The other session exits and puts Plasma's back; later this session's portal is
+    /// switched off and on and gets the name. Its exit must put back Plasma's environment, not
+    /// the dead session's `WAYLAND_DISPLAY=wayland-1`, which the first snapshot read.
+    #[test]
+    fn a_snapshot_of_another_skarn_sessions_environment_is_never_put_back() {
+        let mut supervisor = Supervisor::new(&GeneralConfig::default());
+        let session = supervisor.session.clone();
+        let other = [("WAYLAND_DISPLAY", "wayland-1"), ("XDG_CURRENT_DESKTOP", "skarn")];
+        let mut held = map(&PLASMA);
+        held.extend(map(&other));
+        session.get().systemd = held.clone();
+        supervisor.update_env([("WAYLAND_DISPLAY", "wayland-2"), ("XDG_CURRENT_DESKTOP", "skarn")]);
+
+        // The portal binds its manager (`manager_bound`): the whole map, read before it goes out.
+        let vars = supervisor.take_env();
+        supervisor.before_export(&vars, supervisor.portal_applies());
+        assert_eq!(session.take_log(), ["systemctl --user show-environment"]);
+        supervisor.fail(FailReason::NameTaken);
+        // Exiting now leaves the environment to the other session.
+        supervisor.restore_environment(true);
+        assert!(session.take_log().is_empty());
+        assert_eq!(session.get().systemd, held);
+
+        // The other session exits and puts Plasma's environment back.
+        session.get().systemd = map(&PLASMA);
+        // This session's portal starts again, binds, gets the name, applies its batch and is
+        // ready.
+        let vars = supervisor.take_env();
+        supervisor.before_export(&vars, supervisor.portal_applies());
+        assert_eq!(
+            session.take_log(),
+            ["systemctl --user show-environment"],
+            "a new snapshot"
+        );
+        session.get().systemd.extend(map(&[
+            ("WAYLAND_DISPLAY", "wayland-2"),
+            ("XDG_CURRENT_DESKTOP", "skarn"),
+        ]));
+        supervisor.portal_ready();
+        // A later change goes to the ready portal, which applies it: never forgotten.
+        supervisor.before_export(&pairs(&[("DISPLAY", ":2")]), true);
+        session.get().systemd.insert("DISPLAY".into(), ":2".into());
+        supervisor.fail(FailReason::NameTaken);
+        supervisor.portal_ready();
+
+        supervisor.restore_environment(false);
+        assert_eq!(session.get().systemd, map(&PLASMA));
     }
 
     // --- Chromium's extra flags ---------------------------------------------------------------
