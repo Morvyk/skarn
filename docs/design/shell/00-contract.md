@@ -903,6 +903,31 @@ Deviations accepted from package reports; later packages follow these over the t
   `SKARN_E2E=1 cargo test -p skarn-e2e` (TEST.7 adds `make e2e`). The session HOME is private; long
   `$TMPDIR`s fall back to /tmp. A finished session kills Skarn's process tree. HL-8 checks that the
   parent's activation token never reaches the session (Skarn's own tokens are expected, L30).
+* **L38 (wave 8, WM.9).** hyprland-toplevel-export is vendored in `protocols/` (with a README of
+  its source and licence); the generated frame implements `ExportFrame` (L7 stays). A dma-buf whose
+  modifier the renderer refuses fails the frame instead of raising `invalid_buffer`.
+  `[capture] indicator_previews` (default false).
+* **L39 (wave 8, WM.13).** Locking uses the real headless Skarn in its tests. `OutputContent.lock`
+  carries the lock state to the renderer. `LockState` reads `config.lock` when it locks or
+  abandons (a reload applies at the next lock). While locking, a 500 ms timer and `lock_refresh`
+  (per turn, before `refresh_focus`) check progress. Keys with no lock surface focused are
+  swallowed (`KeyAction::Swallowed`; `KeyFilter { locked, lock_focused }`). Dialogs are suspended
+  while locked (`Ui.suspended`). The port's lock scenarios are QS.4/QS.6's. TTY T11, T12 are the
+  user's.
+* **L40 (wave 8, SHOT.8).** `skarn_notifier_v1`: serials live in each object's user data; app name
+  and icon are clipped to 256 bytes; relative or non-UTF-8 paths are sent empty; an fd-only
+  delivery notifies "Screenshot taken"; OCR outcomes win over a save. Thumbnails keep the newest 8.
+  The wire test allows interfaces appended after the old ones (`S1_APPENDED`).
+* **L41 (wave 8, TEST.5).** Headless HDR needs `Abgr16161616f` among offscreen formats; no 10-bit
+  fall-back.
+* **L42 (wave 8, TEST.7).** `make e2e` exports the port's `main` to `$(CARGO_TARGET_DIR)/e2e-qs`
+  (skipped when `SKARN_E2E_QS_CONFIG` is set). Variables: `QS_PORT`, `QS_BRANCH`, `E2E_THREADS`,
+  `E2E_ARGS`.
+* **L43 (wave 8, TEST.8).** `e2e-solid-window` gains `popup` and self-requested activation tokens.
+  "Within one frame" is checked as "in the same batch". IPC-5 waits for `power: "off"` after the
+  flip in flight.
+* **L44 (wave 8, QS.3).** `shell.qml` gains `import Quickshell.WindowManager` and the debug
+  `workspaces` field (sorted as the pills are).
 
 ## 1. Global rules
 
