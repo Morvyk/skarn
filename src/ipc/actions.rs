@@ -397,7 +397,18 @@ impl Skarn {
             }
             Action::InhibitIdle { .. } => unsupported("idle-inhibit"),
             Action::SwitchKeyboardLayout { layout } => ActionStart::Done(self.switch_keyboard_layout(layout)),
-            Action::ToggleShortcutsInhibit {} => unsupported("shortcuts-inhibit"),
+            Action::ToggleShortcutsInhibit {} => match self.toggle_shortcuts_inhibit() {
+                Some(toggled) => {
+                    if !toggled {
+                        debug!("toggle-shortcuts-inhibit: the focused surface inhibits nothing");
+                    }
+                    done()
+                }
+                None => ActionStart::Done(Err(IpcError::new(
+                    ErrorCode::NoFocusedWindow,
+                    "toggle-shortcuts-inhibit: nothing has the keyboard focus",
+                ))),
+            },
 
             // Synthetic input (02 §13). IPC only: binds cannot hold them.
             Action::PointerMove { .. }

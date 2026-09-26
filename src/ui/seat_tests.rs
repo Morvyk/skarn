@@ -448,6 +448,7 @@ impl Harness {
                 grabs,
                 locked: false,
                 lock_focused: false,
+                inhibited: false,
             };
             let action = match state {
                 KeyState::Pressed => filter.press(UiKey::new(keycode, mods, &handle), suppressed),

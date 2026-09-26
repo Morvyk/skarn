@@ -35,7 +35,8 @@ use smithay::{
     },
     delegate_commit_timing, delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
     delegate_drm_syncobj, delegate_fifo, delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
-    delegate_presentation, delegate_relative_pointer, delegate_seat, delegate_shm, delegate_viewporter,
+    delegate_presentation, delegate_relative_pointer, delegate_seat, delegate_shm, delegate_single_pixel_buffer,
+    delegate_viewporter,
     desktop::{
         utils::{
             surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
@@ -83,6 +84,7 @@ use smithay::{
         selection::data_device::{ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler},
         shell::xdg::{decoration::XdgDecorationState, XdgShellState},
         shm::{ShmHandler, ShmState},
+        single_pixel_buffer::SinglePixelBufferState,
         socket::ListeningSocketSource,
         viewporter::ViewporterState,
         xwayland_shell::XWaylandShellState,
@@ -399,6 +401,10 @@ pub struct Skarn {
     pub output_power: crate::power::OutputPowerState,
     /// ext-session-lock: the session lock (see [`crate::lock`]).
     pub lock: crate::lock::LockState,
+    /// keyboard-shortcuts-inhibit (see [`crate::shortcuts_inhibit`]).
+    pub shortcuts_inhibit: crate::shortcuts_inhibit::ShortcutsInhibit,
+    /// The `repeat = true` binding held down, if any (see [`crate::input`]).
+    pub bind_repeat: crate::input::BindRepeat,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -545,6 +551,9 @@ impl Skarn {
         let ftm = crate::toplevel_management::new_state(&dh);
         let output_power = crate::power::OutputPowerState::new(&dh);
         let lock = crate::lock::LockState::new(&dh);
+        let shortcuts_inhibit = crate::shortcuts_inhibit::ShortcutsInhibit::new(&dh);
+        // A buffer of one colour, which the renderer draws as a solid (01 §14.2): nothing to keep.
+        SinglePixelBufferState::new::<Self>(&dh);
 
         Ok(Skarn {
             display_handle: dh,
@@ -614,6 +623,8 @@ impl Skarn {
             ftm,
             output_power,
             lock,
+            shortcuts_inhibit,
+            bind_repeat: Default::default(),
         })
     }
 
@@ -1307,6 +1318,7 @@ impl ShmHandler for Skarn {
 
 delegate_compositor!(Skarn);
 delegate_shm!(Skarn);
+delegate_single_pixel_buffer!(Skarn);
 
 // ---------------------------------------------------------------------------------------------
 // dma-buf / explicit sync
