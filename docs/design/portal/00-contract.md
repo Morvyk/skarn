@@ -132,7 +132,7 @@ with and restarts none; switching it on later exports the whole map at once. Bec
 activation environment and the systemd user manager are shared by every graphical session of the
 user and outlive Skarn, Skarn records, before it first exports a variable (through the portal or
 the fallback), what the user manager holds for it (`src/portal/shared_env.rs`), and at a graceful
-exit (the `exit` binding, SIGTERM, SIGINT, SIGHUP (A16); at most 500 ms) puts back what still
+exit (the `exit` binding, SIGTERM, SIGINT, SIGHUP (A19); at most 500 ms) puts back what still
 holds its own values (ownership by value; a variable another session changed since is left
 alone), sets the D-Bus activation environment to match (`NAME=` for an unset one) and runs
 `systemctl --user try-restart` for `xdg-desktop-portal.service` / `xdg-desktop-portal-gtk.service`
