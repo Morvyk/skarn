@@ -36,8 +36,8 @@ use std::process::ExitCode;
 /// Rust's 101.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
-    /// 0: a normal shutdown: Skarn closed the Wayland connection, SIGTERM or SIGINT arrived, or
-    /// the bus name was lost.
+    /// 0: a normal shutdown: Skarn closed the Wayland connection, SIGTERM, SIGINT or SIGHUP
+    /// arrived, or the bus name was lost.
     Normal = 0,
     /// 1: a fatal error: no `WAYLAND_SOCKET` (without `--dev`), a failed Wayland connection, a
     /// panic on the media thread, a bad command line, or the loss of the session bus while the

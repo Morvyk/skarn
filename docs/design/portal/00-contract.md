@@ -132,9 +132,9 @@ with and restarts none; switching it on later exports the whole map at once. Bec
 activation environment and the systemd user manager are shared by every graphical session of the
 user and outlive Skarn, Skarn records, before it first exports a variable (through the portal or
 the fallback), what the user manager holds for it (`src/portal/shared_env.rs`), and at a graceful
-exit (the `exit` binding, SIGTERM, SIGINT; at most 500 ms) puts back what still holds its own
-values (ownership by value; a variable another session changed since is left alone), sets the
-D-Bus activation environment to match (`NAME=` for an unset one) and runs
+exit (the `exit` binding, SIGTERM, SIGINT, SIGHUP (A16); at most 500 ms) puts back what still
+holds its own values (ownership by value; a variable another session changed since is left
+alone), sets the D-Bus activation environment to match (`NAME=` for an unset one) and runs
 `systemctl --user try-restart` for `xdg-desktop-portal.service` / `xdg-desktop-portal-gtk.service`
 when their process's `/proc/<pid>/environ` holds Skarn's `WAYLAND_DISPLAY` or an
 `XDG_CURRENT_DESKTOP` listing `skarn` (off with `SKARN_PORTAL_NO_XDP_RESTART`). Nothing is put back
@@ -230,6 +230,13 @@ dismissal with a new request would leave the user only VT switching and `exit`. 
   (not 300 ms), in-place merges that keep entry ids for bursts of up to 256 names, and a quiet full
   relist for more, for a queue overflow, a `.hidden` change or the folder going away; F5 restarts
   the watch.
+
+**A16 — Fixes of the M6 review (A11, D41).** (M6.fix2.)
+* SIGHUP is a graceful exit like SIGTERM, for Skarn (A11's restore runs) and for the portal (exit
+  0 after closing its sessions, D41). logind sends a session's processes SIGHUP right after
+  SIGTERM when it stops the session (session scopes have `SendSIGHUP=yes`), and its default action
+  ended both before they shut down, leaving the shared environment Skarn's. Further signals during
+  the shutdown change nothing.
 
 ---
 

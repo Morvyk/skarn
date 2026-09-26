@@ -101,7 +101,7 @@ later.
 
 | Exit | Meaning | Skarn |
 |------|---------|-------|
-| 0 | normal shutdown: Skarn closed the connection, SIGTERM or SIGINT, the bus name was lost | restarts it |
+| 0 | normal shutdown: Skarn closed the connection, SIGTERM, SIGINT or SIGHUP, the bus name was lost | restarts it |
 | 1 | fatal: no `WAYLAND_SOCKET` without `--dev`, the Wayland connection failed, the media thread panicked, the session bus went away while running | restarts it |
 | 2 | no session bus at startup, or the bus refused the name | gives up (`Failed`) |
 | 3 | the bus name belongs to another live instance: another Skarn session of the same user | gives up, and does not export the environment itself |
@@ -114,9 +114,10 @@ connection closed, its name was lost or it was signalled, none of which is meant
 Skarn runs. `[general] portal = false` stops the portal (SIGTERM) and turns it back on at the next
 reload that sets it `true`. When Skarn exits it sends SIGTERM and does not wait.
 
-On SIGTERM, SIGINT or the end of the Wayland connection the portal closes every session with
-`Closed`, opens no new one (a `CreateSession` that comes meanwhile fails), stops its streams and
-removes its session record.
+On SIGTERM, SIGINT, SIGHUP or the end of the Wayland connection the portal closes every session
+with `Closed`, opens no new one (a `CreateSession` that comes meanwhile fails), stops its streams
+and removes its session record. SIGHUP counts because logind sends it right after SIGTERM when it
+stops a session (`loginctl terminate-session`), and Skarn handles it the same way.
 
 ### Running it by hand
 
@@ -280,7 +281,7 @@ before Skarn starts.
 ### Restore on exit
 
 Before Skarn first exports a variable it records what the systemd user manager holds for it. When
-Skarn exits gracefully (the `exit` binding, SIGTERM, SIGINT) it puts that back:
+Skarn exits gracefully (the `exit` binding, SIGTERM, SIGINT, SIGHUP) it puts that back:
 
 * a variable that still holds the value Skarn exported gets its old value back, or is unset if it
   had none; one another session changed since is left alone (ownership goes by value);

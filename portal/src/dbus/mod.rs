@@ -198,7 +198,7 @@ pub async fn session_bus() -> zbus::Result<Connection> {
 
 /// The D-Bus side, from the connection to the shutdown: returns how the portal exits. It ends
 /// when the media thread reports that Skarn closed the connection or that it failed, when the
-/// name is lost, or when `stop` resolves (SIGTERM, SIGINT).
+/// name is lost, or when `stop` resolves (SIGTERM, SIGINT, SIGHUP).
 pub async fn dbus_main(
     conn: Connection,
     media: MediaHandle,

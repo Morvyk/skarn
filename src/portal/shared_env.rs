@@ -34,7 +34,8 @@
 //! holds up the main loop for as long as `systemctl` takes (milliseconds), and the restore gives
 //! up after [`EXIT_BUDGET`] rather than hold up the exit.
 //!
-//! Only a graceful exit (the exit binding, SIGTERM, SIGINT) restores anything. After a crash or a
+//! Only a graceful exit (the exit binding, SIGTERM, SIGINT, SIGHUP) restores anything; SIGHUP
+//! because logind sends it right after SIGTERM when it stops the session. After a crash or a
 //! SIGKILL the environment stays Skarn's until a session exports its own again; by hand that is
 //! `dbus-update-activation-environment --systemd WAYLAND_DISPLAY=… XDG_CURRENT_DESKTOP=…` and
 //! `systemctl --user restart xdg-desktop-portal`.

@@ -843,7 +843,7 @@ driver in its failure modes.
 
 ## Exit
 
-`Action::Quit` (or SIGTERM/SIGINT) sets `running = false`; the event loop exits. On the way
+`Action::Quit` (or SIGTERM/SIGINT/SIGHUP) sets `running = false`; the event loop exits. On the way
 out Skarn sends the portal SIGTERM without waiting (`stop_portal`) and puts back the session
 environment it found (`restore_session_env`, half a second at most). Surfaces and devices then
 drop (restoring the VT), and `main` returns 0. A crash restores nothing.
