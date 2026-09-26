@@ -1,6 +1,7 @@
 //! Screen capture: the protocols grim-style tools and xdg-desktop-portal-skarn capture outputs
 //! and windows through (ext-foreign-toplevel-list-v1, ext-image-capture-source-v1 and
-//! ext-image-copy-capture-v1).
+//! ext-image-copy-capture-v1), and the window previews of panels (hyprland-toplevel-export-v1,
+//! [`export`]).
 //!
 //! [`CaptureState`] owns all of it. Following the rule every subsystem keeps, it creates its
 //! globals in [`CaptureState::new`] and implements their dispatch in this module, so
@@ -73,6 +74,7 @@
 //! [`CaptureState::frame_ready`], [`CaptureState::frame_failed`]).
 
 pub mod cursor;
+pub mod export;
 pub mod geometry;
 pub mod pipeline;
 pub mod policy;
@@ -163,6 +165,8 @@ pub struct CaptureState {
     all_outputs: render::AllOutputsSchedule,
     /// Live thumbnails of sources, for the compositor's dialogs.
     thumbnails: views::Thumbnails,
+    /// The streams of hyprland-toplevel-export-v1.
+    export: export::ExportState,
 }
 
 /// What is kept for a window that sessions capture.
@@ -194,6 +198,7 @@ impl CaptureState {
         let toplevels = ToplevelTracker::new(dh);
         source::create_globals::<Skarn>(dh, &policy);
         protocol::create_global::<Skarn>(dh, &policy);
+        export::create_global::<Skarn>(dh, &policy);
         CaptureState {
             policy,
             toplevels,
@@ -212,6 +217,7 @@ impl CaptureState {
             mirrors: views::Mirrors::default(),
             all_outputs: render::AllOutputsSchedule::default(),
             thumbnails: views::Thumbnails::default(),
+            export: export::ExportState::default(),
         }
     }
 
@@ -444,6 +450,8 @@ impl Skarn {
         if self.capture.has_cursor_sessions() {
             cursor::refresh_cursors(self);
         }
+        // Before the renders are pruned, so an idle stream's staging texture goes in this pass.
+        export::refresh(self, Instant::now());
         if !self.capture.renders.is_empty() {
             self.capture.prune_renders();
         }

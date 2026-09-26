@@ -11,9 +11,10 @@
 //! | `Denied`    | none (XWayland) | never                            | no            |
 //! | `Denied`    | `Typist`        | never                            | no            |
 //!
-//! The capture globals are ext-image-copy-capture-v1 and the two capture source managers;
-//! the toplevel list is ext-foreign-toplevel-list-v1, a taskbar protocol that only carries
-//! titles and app ids. Sandboxed applications always go through the portal and its picker, and
+//! The capture globals are ext-image-copy-capture-v1, the two capture source managers and
+//! hyprland-toplevel-export-v1 (window previews, [`crate::capture::export`]); the toplevel list
+//! is ext-foreign-toplevel-list-v1, a taskbar protocol that only carries titles and app ids.
+//! Sandboxed applications always go through the portal and its picker, and
 //! a dialog client (the file chooser) has no business capturing although it may see the
 //! window list like any regular client. XWayland has no role: X11 clients can read each other's
 //! windows anyway, but they get nothing more from Skarn. Skarn's own typist (02 §13.6) only
@@ -94,8 +95,9 @@ pub fn client_class(client: &Client) -> ClientClass {
     ClientClass::of(client_role(client))
 }
 
-/// Whether a client of `class` may see the capture globals (ext-image-copy-capture-v1 and the
-/// capture source managers) under `policy`.
+/// Whether a client of `class` may see the capture globals (ext-image-copy-capture-v1, the
+/// capture source managers and hyprland-toplevel-export-v1) under `policy`. A panel's window
+/// previews are a capture like any other: under `clients = "portal"` a panel has none.
 pub fn may_capture(class: ClientClass, policy: CapturePolicy) -> bool {
     match class {
         ClientClass::Portal => true,

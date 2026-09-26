@@ -16,11 +16,17 @@
 //! all-outputs sessions (their source made through the portal protocol, as the portal makes it)
 //! whose constraints follow the outputs, and cursor sessions: when they report the pointer
 //! entering and leaving, where they place it in the buffers of an output, a window and all
-//! outputs, the hotspot that comes with their frames, and how they end. Export sessions (the
-//! hyprland previews) are driven through the capture state directly, with fake frame objects:
-//! whether they count as sharing, and what their frames are sent. The fake places the
+//! outputs, the hotspot that comes with their frames, and how they end. The fake places the
 //! pointer and picks its image; the mapping into the source is Skarn's own
 //! ([`CursorView::new`]).
+//!
+//! hyprland-toplevel-export (the panels' window previews) is served here as well, with frames
+//! addressed by the handles of a wlr-foreign-toplevel manager the tests fill with views of their
+//! own: the constraints of a frame, the frames that fail at once, the protocol errors, damage,
+//! concurrent frames, streams that end with their manager or when idle, resizes that never
+//! fail a frame, and, on the GPU, what export frames contain. Its session machinery is also
+//! driven directly, with fake frame objects: whether previews count as sharing, and what
+//! their frames are sent.
 
 use std::{
     cell::RefCell,
@@ -31,11 +37,15 @@ use std::{
     },
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use rustix::event::{poll, PollFd, PollFlags};
 
+use skarn_protocols::hyprland::toplevel_export::v1::client::{
+    hyprland_toplevel_export_frame_v1::{self, HyprlandToplevelExportFrameV1},
+    hyprland_toplevel_export_manager_v1::HyprlandToplevelExportManagerV1,
+};
 use skarn_protocols::portal::v1::{
     client::skarn_portal_manager_v1::SkarnPortalManagerV1,
     server::skarn_portal_manager_v1::{self as server_portal_manager, SkarnPortalManagerV1 as ServerPortalManager},
@@ -105,9 +115,14 @@ use wayland_protocols::{
         zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
     },
 };
+use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+    zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
+    zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
+};
 
 use super::{
     cursor::{refresh_cursors, CursorImage, CursorKey, CursorView},
+    export::{self, ExportHandler, IDLE_STREAM},
     geometry::SourceGeometry,
     policy::CapturePolicy,
     protocol::{self, CaptureHandler},
@@ -117,7 +132,7 @@ use super::{
         Constraints, DmabufConstraints, ExportFrame, FrameId, FrameRecord, FrameState, Session, SessionId, SessionKind,
     },
     source::{self as capture_source, CaptureSource},
-    toplevels::{Listing, ToplevelTracker, ToplevelWindow, MAX_TEXT},
+    toplevels::{Listing, ToplevelId, ToplevelTracker, ToplevelWindow, MAX_TEXT},
     CaptureState,
 };
 use crate::{
@@ -126,6 +141,7 @@ use crate::{
     color::{ImageDescription, OutputColorState},
     render::VulkanRenderer,
     state::Skarn,
+    toplevel_management::{ForeignToplevelManagementHandler, ForeignToplevelManagementState, FtmRequest, ToplevelView},
 };
 
 const MANAGER: &str = "ext_image_copy_capture_manager_v1";
@@ -163,6 +179,11 @@ struct TestState {
     pending: Vec<(SessionId, bool)>,
     /// How many image sessions captured each time `capture_sessions_changed` was called.
     changes: Vec<usize>,
+    /// wlr-foreign-toplevel management, whose handles address export frames; the tests list the
+    /// windows of [`TestState::windows`] in it ([`Harness::list_windows`]).
+    ftm: ForeignToplevelManagementState,
+    /// `[capture] indicator_previews`.
+    previews_count: bool,
 }
 
 impl CaptureHandler for TestState {
@@ -199,6 +220,22 @@ impl CaptureHandler for TestState {
     }
 }
 crate::delegate_capture!(TestState);
+
+impl ExportHandler for TestState {
+    fn export_counts_as_sharing(&self) -> bool {
+        self.previews_count
+    }
+}
+crate::delegate_hyprland_export!(TestState);
+
+impl ForeignToplevelManagementHandler for TestState {
+    fn ftm_state(&mut self) -> &mut ForeignToplevelManagementState {
+        &mut self.ftm
+    }
+
+    fn ftm_request(&mut self, _identifier: &ToplevelId, _request: FtmRequest) {}
+}
+crate::delegate_ftm!(TestState);
 
 impl TestState {
     /// How `source` is captured; `None` when it is gone.
@@ -371,6 +408,8 @@ impl Harness {
         let capture = CaptureState::new(&skarn.handle(), CapturePolicy::default());
         capture_source::create_globals::<TestState>(&dh, &capture.policy);
         protocol::create_global::<TestState>(&dh, &capture.policy);
+        export::create_global::<TestState>(&dh, &capture.policy);
+        let ftm = ForeignToplevelManagementState::new::<TestState>(&dh, |_| true);
 
         // An extra format no session offers, for buffers that do not match.
         let shm = ShmState::new::<TestState>(
@@ -428,6 +467,8 @@ impl Harness {
             render_device: DmabufConstraints::new(DEVICE, &render_formats).map(Arc::new),
             pending: Vec::new(),
             changes: Vec::new(),
+            ftm,
+            previews_count: false,
         };
         Harness {
             display,
@@ -458,6 +499,7 @@ impl Harness {
         if self.state.capture.has_cursor_sessions() {
             refresh_cursors(&mut self.state);
         }
+        export::refresh(&mut self.state, Instant::now());
         protocol::report_session_changes(&mut self.state);
         self.display.flush_clients().unwrap();
     }
@@ -521,6 +563,15 @@ enum Event {
     Leave,
     Position(i32, i32),
     Hotspot(i32, i32),
+    /// Export frames: `buffer`, `linux_dmabuf`, `buffer_done`, `flags`, `damage`, `ready`,
+    /// `failed`.
+    ExportBuffer(wl_shm::Format, u32, u32, u32),
+    ExportDmabuf(Fourcc, u32, u32),
+    BufferDone,
+    Flags(u32),
+    ExportDamage(u32, u32, u32, u32),
+    ExportReady,
+    ExportFailed,
 }
 
 /// The client's state: the globals it was told about and every capture event, with the object
@@ -532,6 +583,8 @@ struct Seen {
     toplevels: Vec<ExtForeignToplevelHandleV1>,
     /// Every title and app id the toplevel handles received.
     toplevel_texts: Vec<(ObjectId, String, String)>,
+    /// The handles the wlr-foreign-toplevel manager announced, in order.
+    wlr_toplevels: Vec<ZwlrForeignToplevelHandleV1>,
     events: Vec<(ObjectId, Event)>,
 }
 
@@ -676,6 +729,58 @@ impl wayland_client::Dispatch<ExtImageCopyCaptureCursorSessionV1, ()> for Seen {
     }
 }
 
+impl wayland_client::Dispatch<ZwlrForeignToplevelManagerV1, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _manager: &ZwlrForeignToplevelManagerV1,
+        event: zwlr_foreign_toplevel_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } = event {
+            seen.wlr_toplevels.push(toplevel);
+        }
+    }
+
+    wayland_client::event_created_child!(Seen, ZwlrForeignToplevelManagerV1, [
+        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl wayland_client::Dispatch<HyprlandToplevelExportFrameV1, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        frame: &HyprlandToplevelExportFrameV1,
+        event: hyprland_toplevel_export_frame_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        use hyprland_toplevel_export_frame_v1::Event as E;
+        let event = match event {
+            E::Buffer {
+                format,
+                width,
+                height,
+                stride,
+            } => Event::ExportBuffer(format.into_result().unwrap(), width, height, stride),
+            E::LinuxDmabuf { format, width, height } => {
+                Event::ExportDmabuf(Fourcc::try_from(format).unwrap(), width, height)
+            }
+            E::BufferDone => Event::BufferDone,
+            E::Flags { flags } => Event::Flags(flags.into_result().unwrap().bits()),
+            E::Damage { x, y, width, height } => Event::ExportDamage(x, y, width, height),
+            E::Ready { .. } => Event::ExportReady,
+            E::Failed => Event::ExportFailed,
+            event => panic!("unexpected export frame event {event:?}"),
+        };
+        seen.events.push((frame.id(), event));
+    }
+}
+
+wayland_client::delegate_noop!(Seen: ignore ZwlrForeignToplevelHandleV1);
+wayland_client::delegate_noop!(Seen: HyprlandToplevelExportManagerV1);
 wayland_client::delegate_noop!(Seen: ignore WlShm);
 wayland_client::delegate_noop!(Seen: WlShmPool);
 wayland_client::delegate_noop!(Seen: ignore WlBuffer);
@@ -2280,8 +2385,8 @@ fn long_titles_and_app_ids_disconnect_no_list_client() {
  * Export sessions
  */
 
-// hyprland-toplevel-export-v1 is not served yet, so these tests make its sessions and frames
-// the way its protocol module will, with a fake frame object that records what it is sent.
+// The session machinery first, with sessions and frames made as the protocol module makes them
+// and a fake frame object that records what it is sent; the protocol itself after that.
 
 /// An event sent to a hyprland export frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2470,4 +2575,548 @@ fn export_sessions_of_clients_that_lose_access_stop() {
     assert!(capture.sessions[&revoked].stopped);
     assert_eq!(fake.events(), [ExportEvent::Failed]);
     assert!(!capture.sessions[&kept].stopped, "the portal captures on");
+}
+
+/*
+ * hyprland-toplevel-export-v1
+ */
+
+/// The window the export tests capture, by its identifier.
+const EXPORTED: &str = "0123456789abcdefghijABCDEFGHIJ01";
+
+const EXPORT_MANAGER: &str = "hyprland_toplevel_export_manager_v1";
+const EXPORT_FRAME: &str = "hyprland_toplevel_export_frame_v1";
+
+impl Harness {
+    /// Lists the windows of [`TestState::windows`] in wlr-foreign-toplevel management: new ones
+    /// get handles, the handles of gone ones `closed`.
+    fn list_windows(&mut self) {
+        let mut identifiers: Vec<String> = self.state.windows.keys().cloned().collect();
+        identifiers.sort();
+        let views: Vec<ToplevelView> = identifiers
+            .into_iter()
+            .enumerate()
+            .map(|(serial, identifier)| ToplevelView {
+                identifier: ToplevelId::from(identifier.as_str()),
+                listing_serial: serial as u64,
+                title: identifier,
+                app_id: "org.example.App".into(),
+                maximized: false,
+                minimized: false,
+                activated: false,
+                fullscreen: false,
+                outputs: Vec::new(),
+                parent: None,
+            })
+            .collect();
+        self.state.ftm.update::<TestState>(&views, |_, _| Vec::new());
+        self.display.flush_clients().unwrap();
+    }
+}
+
+/// A client with `data` (its role), an export manager and the wlr handle of the window
+/// [`EXPORTED`], which the fake captures as `geometry`.
+fn export_client_with(
+    harness: &mut Harness,
+    data: impl ClientData + 'static,
+    geometry: SourceGeometry,
+) -> (Peer, HyprlandToplevelExportManagerV1, ZwlrForeignToplevelHandleV1) {
+    harness.state.windows.insert(EXPORTED.into(), geometry);
+    let mut peer = harness.connect(data);
+    let _wlr: ZwlrForeignToplevelManagerV1 = peer.bind(harness, 3);
+    let manager: HyprlandToplevelExportManagerV1 = peer.bind(harness, 2);
+    peer.sync(harness);
+    harness.list_windows();
+    peer.sync(harness);
+    let handle = peer.seen.wlr_toplevels.last().cloned().expect("the window has a handle");
+    (peer, manager, handle)
+}
+
+/// [`export_client_with`] for a regular client.
+fn export_client(
+    harness: &mut Harness,
+    geometry: SourceGeometry,
+) -> (Peer, HyprlandToplevelExportManagerV1, ZwlrForeignToplevelHandleV1) {
+    export_client_with(harness, ClientState::default(), geometry)
+}
+
+/// The constraints of an export frame of a `width` × `height` window: the four shm formats,
+/// then the fake renderer's dma-buf fourccs (`dmabuf`), then `buffer_done`.
+fn export_batch(width: u32, height: u32, dmabuf: bool) -> Vec<Event> {
+    let mut batch: Vec<Event> =
+        [wl_shm::Format::Xrgb8888, wl_shm::Format::Argb8888, wl_shm::Format::Xbgr8888, wl_shm::Format::Abgr8888]
+            .into_iter()
+            .map(|format| Event::ExportBuffer(format, width, height, width * 4))
+            .collect();
+    if dmabuf {
+        batch.push(Event::ExportDmabuf(Fourcc::Xrgb8888, width, height));
+        batch.push(Event::ExportDmabuf(Fourcc::Argb8888, width, height));
+    }
+    batch.push(Event::BufferDone);
+    batch
+}
+
+impl Peer {
+    /// A frame of the window `handle` names, with the pointer when `overlay_cursor` is 1.
+    fn export_frame(
+        &mut self,
+        harness: &mut Harness,
+        manager: &HyprlandToplevelExportManagerV1,
+        handle: &ZwlrForeignToplevelHandleV1,
+        overlay_cursor: i32,
+    ) -> HyprlandToplevelExportFrameV1 {
+        let frame = manager.capture_toplevel_with_wlr_toplevel_handle(overlay_cursor, handle, &self.qh, ());
+        self.sync(harness);
+        frame
+    }
+}
+
+#[test]
+fn an_export_frame_offers_the_window_in_shm_and_dmabuf() {
+    let mut harness = Harness::new();
+    let (mut peer, manager, handle) = export_client(&mut harness, window((0, 0, 64, 32), 1.0));
+    let frame = peer.export_frame(&mut harness, &manager, &handle, 1);
+    assert_eq!(peer.take(&frame), export_batch(64, 32, true));
+    let (id, session) =
+        harness.state.capture.sessions().next().map(|session| (session.id, session)).expect("a stream was opened");
+    assert!(session.is_export());
+    assert_eq!(session.kind, SessionKind::Image { paint_cursors: true });
+    assert_eq!(session.source, CaptureSource::Toplevel(EXPORTED.into()));
+    assert_eq!(harness.state.capture.active_sessions(), 0, "a preview is not sharing");
+    assert!(!harness.state.capture.is_captured(EXPORTED));
+
+    // Without a renderer: shm only.
+    harness.state.render_device = None;
+    let shm_only = peer.export_frame(&mut harness, &manager, &handle, 1);
+    assert_eq!(peer.take(&shm_only), export_batch(64, 32, false));
+    assert!(harness.state.capture.session(id).is_some());
+}
+
+#[test]
+fn export_frames_of_gone_windows_and_hyprland_addresses_fail_at_once() {
+    let mut harness = Harness::new();
+    let (mut peer, manager, handle) = export_client(&mut harness, window((0, 0, 64, 32), 1.0));
+
+    // Version 1's request names a Hyprland window address, which Skarn has none of.
+    let legacy = manager.capture_toplevel(0, 0xd161_e7b0, &peer.qh, ());
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&legacy), [Event::ExportFailed]);
+
+    // The window is no longer listed, and its handle not told yet.
+    harness.state.windows.clear();
+    let unlisted = peer.export_frame(&mut harness, &manager, &handle, 0);
+    assert_eq!(peer.take(&unlisted), [Event::ExportFailed]);
+
+    // The handle was told `closed`: it is inert.
+    harness.list_windows();
+    let closed = peer.export_frame(&mut harness, &manager, &handle, 0);
+    assert_eq!(peer.take(&closed), [Event::ExportFailed]);
+    assert!(harness.state.capture.sessions().next().is_none(), "no stream was opened");
+
+    // Copying into a failed frame does nothing.
+    let buffer = peer.shm_buffer(&mut harness, 64, 32, wl_shm::Format::Xrgb8888);
+    closed.copy(&buffer, 1);
+    peer.sync(&mut harness);
+    assert!(peer.take(&closed).is_empty());
+}
+
+#[test]
+fn a_client_that_may_not_capture_gets_failed_frames() {
+    let mut harness = Harness::new();
+    let (mut peer, manager, handle) = export_client(&mut harness, window((0, 0, 64, 32), 1.0));
+    let frame = peer.export_frame(&mut harness, &manager, &handle, 0);
+    let buffer = peer.shm_buffer(&mut harness, 64, 32, wl_shm::Format::Xrgb8888);
+    frame.copy(&buffer, 1);
+    peer.sync(&mut harness);
+    peer.take(&frame);
+
+    // A reload to `clients = "portal"`: the pending frame fails, and so does the next one.
+    harness.state.capture.set_policy(CapturePolicy::Portal);
+    harness.display.flush_clients().unwrap();
+    peer.receive();
+    assert_eq!(peer.take(&frame), [Event::ExportFailed]);
+    let next = peer.export_frame(&mut harness, &manager, &handle, 0);
+    assert_eq!(peer.take(&next), [Event::ExportFailed]);
+}
+
+#[test]
+fn the_export_manager_is_shown_per_role_and_policy() {
+    let mut harness = Harness::new();
+    let creator = harness.connect(ClientState::default());
+    for policy in [CapturePolicy::Unsandboxed, CapturePolicy::Portal] {
+        harness.state.capture.set_policy(policy);
+        let peers = [
+            ("regular", harness.connect(ClientState::default()), policy == CapturePolicy::Unsandboxed),
+            ("portal", harness.connect(ClientState::with_role(ClientRole::Portal)), true),
+            (
+                "portal dialog",
+                harness.connect(ClientState::with_role(ClientRole::PortalDialog { dialog: 1 })),
+                false,
+            ),
+            ("sandboxed", harness.connect(sandboxed(&creator.client)), false),
+            ("xwayland", harness.connect(ForeignClientData), false),
+        ];
+        for (role, mut peer, sees) in peers {
+            peer.sync(&mut harness);
+            let listed = peer.seen.globals.iter().find(|(_, name, _)| name == EXPORT_MANAGER);
+            assert_eq!(listed.is_some(), sees, "{role} under {policy:?}");
+            if let Some((_, _, version)) = listed {
+                assert_eq!(*version, 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn copies_into_buffers_the_frame_did_not_offer_are_protocol_errors() {
+    let mut harness = Harness::new();
+
+    // The wrong size.
+    let (mut peer, manager, handle) = export_client(&mut harness, window((0, 0, 64, 32), 1.0));
+    let frame = peer.export_frame(&mut harness, &manager, &handle, 0);
+    let small = peer.shm_buffer(&mut harness, 32, 32, wl_shm::Format::Xrgb8888);
+    frame.copy(&small, 0);
+    assert_error(peer.roundtrip(&mut harness), EXPORT_FRAME, 1);
+
+    // A dma-buf fourcc the frame did not offer.
+    let (mut peer, manager, handle) = export_client(&mut harness, window((0, 0, 64, 32), 1.0));
+    let frame = peer.export_frame(&mut harness, &manager, &handle, 0);
+    let flags = zwp_linux_buffer_params_v1::Flags::empty();
+    let abgr = peer.dmabuf_buffer(&mut harness, (64, 32), Fourcc::Abgr8888, Modifier::Linear, flags);
+    frame.copy(&abgr, 0);
+    assert_error(peer.roundtrip(&mut harness), EXPORT_FRAME, 1);
+
+    // An offered fourcc with a modifier the renderer does not render into: the protocol names
+    // no modifiers, so the frame fails instead.
+    let (mut peer, manager, handle) = export_client(&mut harness, window((0, 0, 64, 32), 1.0));
+    let frame = peer.export_frame(&mut harness, &manager, &handle, 0);
+    peer.take(&frame);
+    let implicit = peer.dmabuf_buffer(&mut harness, (64, 32), Fourcc::Xrgb8888, Modifier::Invalid, flags);
+    frame.copy(&implicit, 0);
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&frame), [Event::ExportFailed]);
+
+    // A second copy.
+    let again = peer.export_frame(&mut harness, &manager, &handle, 0);
+    let buffer = peer.shm_buffer(&mut harness, 64, 32, wl_shm::Format::Xrgb8888);
+    again.copy(&buffer, 1);
+    peer.sync(&mut harness);
+    again.copy(&buffer, 1);
+    assert_error(peer.roundtrip(&mut harness), EXPORT_FRAME, 0);
+}
+
+#[test]
+fn a_first_copy_is_urgent_and_damage_is_sent_only_when_asked_for() {
+    let mut harness = Harness::new();
+    let (mut peer, manager, handle) = export_client(&mut harness, window((0, 0, 64, 32), 1.0));
+    let buffer = peer.shm_buffer(&mut harness, 64, 32, wl_shm::Format::Xrgb8888);
+
+    // Quickshell's first copy ignores damage: it is drawn at once.
+    let first = peer.export_frame(&mut harness, &manager, &handle, 0);
+    peer.take(&first);
+    first.copy(&buffer, 1);
+    peer.sync(&mut harness);
+    let (stream, urgent) = harness.last_pending();
+    assert!(urgent);
+    assert!(harness.state.capture.frames.values().any(|record| record.ignore_damage));
+    harness.render(stream, &[rect(0, 0, 8, 8)], Duration::ZERO);
+    peer.receive();
+    assert_eq!(peer.take(&first), [Event::Flags(0), Event::ExportReady], "no damage");
+    first.destroy();
+
+    // Its next copies want damage: they wait for the window to change, and get it.
+    let next = peer.export_frame(&mut harness, &manager, &handle, 0);
+    assert_eq!(peer.take(&next), export_batch(64, 32, true), "each frame gets the constraints");
+    next.copy(&buffer, 0);
+    peer.sync(&mut harness);
+    assert_eq!(harness.last_pending(), (stream, false), "the same stream, waiting for a change");
+    harness.render(stream, &[rect(8, 4, 16, 8)], Duration::ZERO);
+    peer.receive();
+    assert_eq!(peer.take(&next), [Event::Flags(0), Event::ExportDamage(8, 4, 16, 8), Event::ExportReady]);
+    // Not destroyed: the stream takes the next frame all the same.
+
+    // A copy that ignores damage again (a new preview of the same window) is drawn whole at
+    // once, even if the window has not changed since the stream's last frame.
+    let render = SessionRender::new((64, 32).into(), Scale::from(1.0));
+    harness.state.capture.renders.insert(stream, render);
+    let again = peer.export_frame(&mut harness, &manager, &handle, 0);
+    again.copy(&buffer, 1);
+    peer.sync(&mut harness);
+    assert_eq!(harness.last_pending(), (stream, true));
+    assert!(!harness.state.capture.renders.contains_key(&stream), "its damage tracking starts over");
+}
+
+#[test]
+fn two_concurrent_frames_of_one_stream_both_complete() {
+    let mut harness = Harness::new();
+    let (mut peer, manager, handle) = export_client(&mut harness, window((0, 0, 64, 32), 1.0));
+    let first = peer.export_frame(&mut harness, &manager, &handle, 0);
+    peer.take(&first);
+    let buffer = peer.shm_buffer(&mut harness, 64, 32, wl_shm::Format::Xrgb8888);
+    first.copy(&buffer, 1);
+    peer.sync(&mut harness);
+    let (stream, _) = harness.last_pending();
+
+    // Asked for while the first is pending: a session of its own.
+    let second = peer.export_frame(&mut harness, &manager, &handle, 0);
+    assert_eq!(peer.take(&second), export_batch(64, 32, true));
+    let other = peer.shm_buffer(&mut harness, 64, 32, wl_shm::Format::Argb8888);
+    second.copy(&other, 1);
+    peer.sync(&mut harness);
+    let (throwaway, urgent) = harness.last_pending();
+    assert!(urgent);
+    assert_ne!(throwaway, stream);
+
+    harness.render(throwaway, &[], Duration::ZERO);
+    harness.render(stream, &[], Duration::ZERO);
+    peer.receive();
+    assert_eq!(peer.take(&second), [Event::Flags(0), Event::ExportReady]);
+    assert_eq!(peer.take(&first), [Event::Flags(0), Event::ExportReady]);
+
+    // The throw-away session goes with its frame; the stream stays.
+    second.destroy();
+    first.destroy();
+    peer.sync(&mut harness);
+    let sessions: Vec<SessionId> = harness.state.capture.sessions().map(|session| session.id).collect();
+    assert_eq!(sessions, [stream]);
+}
+
+#[test]
+fn destroying_the_manager_removes_its_streams_but_not_its_frames() {
+    let mut harness = Harness::new();
+    let (mut peer, manager, handle) = export_client(&mut harness, window((0, 0, 64, 32), 1.0));
+    let frame = peer.export_frame(&mut harness, &manager, &handle, 0);
+    let buffer = peer.shm_buffer(&mut harness, 64, 32, wl_shm::Format::Xrgb8888);
+    frame.copy(&buffer, 1);
+    peer.sync(&mut harness);
+    peer.take(&frame);
+    let (stream, _) = harness.last_pending();
+    let in_flight = harness.state.capture.pending_frame(stream).unwrap().frame;
+    harness.state.capture.frame_in_flight(in_flight);
+
+    manager.destroy();
+    peer.sync(&mut harness);
+    assert!(harness.state.capture.sessions().next().is_none(), "the stream is gone");
+    // The frame the GPU draws is still delivered.
+    harness.state.capture.frame_ready(in_flight, &[], Duration::ZERO);
+    harness.display.flush_clients().unwrap();
+    peer.receive();
+    assert_eq!(peer.take(&frame), [Event::Flags(0), Event::ExportReady]);
+}
+
+#[test]
+fn an_idle_stream_is_removed_after_five_seconds() {
+    let mut harness = Harness::new();
+    let (mut peer, manager, handle) = export_client(&mut harness, window((0, 0, 64, 32), 1.0));
+    let frame = peer.export_frame(&mut harness, &manager, &handle, 0);
+    let buffer = peer.shm_buffer(&mut harness, 64, 32, wl_shm::Format::Xrgb8888);
+    frame.copy(&buffer, 1);
+    peer.sync(&mut harness);
+    let (stream, _) = harness.last_pending();
+
+    // A frame that waits (for a minimized window to draw again, say) keeps it, however long.
+    let later = Instant::now() + IDLE_STREAM * 3;
+    export::refresh(&mut harness.state, later);
+    assert!(harness.state.capture.session(stream).is_some());
+
+    harness.render(stream, &[], Duration::ZERO);
+    frame.destroy();
+    peer.sync(&mut harness);
+    export::refresh(&mut harness.state, Instant::now());
+    assert!(harness.state.capture.session(stream).is_some(), "not idle for long yet");
+    export::refresh(&mut harness.state, later);
+    assert!(harness.state.capture.session(stream).is_none(), "idle for five seconds");
+
+    // The next frame opens a new stream.
+    let next = peer.export_frame(&mut harness, &manager, &handle, 0);
+    assert_eq!(peer.take(&next), export_batch(64, 32, true));
+    let sessions: Vec<SessionId> = harness.state.capture.sessions().map(|session| session.id).collect();
+    assert_eq!(sessions.len(), 1);
+    assert_ne!(sessions[0], stream);
+}
+
+#[test]
+fn a_resize_before_the_draw_letterboxes_the_frame_and_never_fails_it() {
+    let mut harness = Harness::new();
+    let (mut peer, manager, handle) = export_client(&mut harness, window((0, 0, 64, 32), 1.0));
+    let frame = peer.export_frame(&mut harness, &manager, &handle, 0);
+    peer.take(&frame);
+    let buffer = peer.shm_buffer(&mut harness, 64, 32, wl_shm::Format::Xrgb8888);
+    frame.copy(&buffer, 1);
+    peer.sync(&mut harness);
+    let (stream, _) = harness.last_pending();
+
+    // The window grows between `buffer_done` and the draw.
+    harness.state.windows.insert(EXPORTED.into(), window((0, 0, 80, 40), 1.0));
+    harness.capture_pass();
+    peer.receive();
+    assert!(peer.take(&frame).is_empty(), "nothing is sent, nothing fails");
+    assert_eq!(harness.state.capture.pending_frame(stream).unwrap().size, (64, 32).into());
+    harness.render(stream, &[], Duration::ZERO);
+    peer.receive();
+    assert_eq!(peer.take(&frame), [Event::Flags(0), Event::ExportReady]);
+
+    // The next frame has the new size.
+    let next = peer.export_frame(&mut harness, &manager, &handle, 0);
+    assert_eq!(peer.take(&next), export_batch(80, 40, true));
+
+    // A window that closes fails the frame waiting for it.
+    let buffer = peer.shm_buffer(&mut harness, 80, 40, wl_shm::Format::Xrgb8888);
+    next.copy(&buffer, 0);
+    peer.sync(&mut harness);
+    harness.state.windows.clear();
+    harness.capture_pass();
+    peer.receive();
+    assert_eq!(peer.take(&next), [Event::ExportFailed]);
+}
+
+#[test]
+fn previews_count_as_sharing_as_indicator_previews_says() {
+    let mut harness = Harness::new();
+    let (mut peer, manager, handle) = export_client(&mut harness, window((0, 0, 64, 32), 1.0));
+    let _frame = peer.export_frame(&mut harness, &manager, &handle, 0);
+    harness.capture_pass();
+    assert_eq!(harness.state.capture.active_sessions(), 0);
+    let changes = harness.state.changes.len();
+
+    // A reload to `indicator_previews = true` reaches the running stream in the next pass.
+    harness.state.previews_count = true;
+    harness.capture_pass();
+    assert_eq!(harness.state.capture.active_sessions(), 1);
+    assert_eq!(harness.state.changes[changes..], [1], "the indicator heard of it");
+    assert!(harness.state.capture.is_captured(EXPORTED));
+
+    // `stop-sharing` then stops it, and it never captures again.
+    harness.state.capture.stop_all();
+    harness.capture_pass();
+    let next = peer.export_frame(&mut harness, &manager, &handle, 0);
+    assert_eq!(peer.take(&next), [Event::ExportFailed]);
+
+    // Back to false.
+    harness.state.previews_count = false;
+    let (mut other, manager, handle) = export_client(&mut harness, window((0, 0, 64, 32), 1.0));
+    let _frame = other.export_frame(&mut harness, &manager, &handle, 0);
+    harness.capture_pass();
+    assert_eq!(harness.state.capture.active_sessions(), 0);
+}
+
+/// A shm buffer of `width` × `height` whose pixels the test reads back from `file`.
+fn readable_shm_buffer(peer: &mut Peer, harness: &mut Harness, width: i32, height: i32) -> (WlBuffer, OwnedFd) {
+    let shm: WlShm = peer.bind(harness, 1);
+    let fd = rustix::fs::memfd_create("skarn-test-export", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+    let size = width * height * 4;
+    rustix::fs::ftruncate(&fd, size as u64).unwrap();
+    let pool = shm.create_pool(fd.as_fd(), size, &peer.qh, ());
+    let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Xrgb8888, &peer.qh, ());
+    pool.destroy();
+    (buffer, fd)
+}
+
+/// Checks `rows` (`stride` bytes apart, B, G, R, X/A in memory) against the reference of the
+/// export GPU test: [`EXPORT_SQUARE`] red over blue, `what` for the message.
+fn check_export_pixels(rows: &[u8], stride: usize, what: &str) {
+    let (sx, sy, size) = EXPORT_SQUARE;
+    for y in 0..48 {
+        for x in 0..64 {
+            let at = y as usize * stride + x as usize * 4;
+            let inside = (sx..sx + size).contains(&x) && (sy..sy + size).contains(&y);
+            let expected: [u8; 3] = if inside { [0, 0, 255] } else { [255, 0, 0] };
+            let pixel = &rows[at..at + 3];
+            let close = pixel.iter().zip(expected).all(|(got, want)| got.abs_diff(want) <= 1);
+            assert!(close, "{what}: pixel ({x}, {y}) is {pixel:?}, expected {expected:?}");
+        }
+    }
+}
+
+/// The red square of the export GPU test's window: x, y, side.
+const EXPORT_SQUARE: (i32, i32, i32) = (20, 10, 12);
+
+/// A scripted 64 × 48 window, a red square on blue, exported through the protocol into an shm
+/// buffer and into a linear dma-buf the GPU renders into: both hold exactly the window.
+#[test]
+#[ignore = "needs a Vulkan device: cargo test -- --ignored"]
+fn export_frames_in_shm_and_dmabuf_match_the_reference_on_the_gpu() {
+    use smithay::backend::{
+        allocator::{
+            dmabuf::{AsDmabuf, DmabufMappingMode, DmabufSyncFlags},
+            gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
+            Allocator,
+        },
+        drm::DrmDeviceFd,
+    };
+    use smithay::utils::DeviceFd;
+
+    let mut renderer = VulkanRenderer::new_for_any_device().expect("a Vulkan device");
+    renderer.set_output_color(OutputColorState::SDR);
+    let node = renderer.render_node().expect("the renderer's render node");
+    let formats = renderer.render_formats();
+    let mut harness = Harness::new();
+    harness.state.render_device = DmabufConstraints::new(node.dev_id(), &formats).map(Arc::new);
+    let (mut peer, manager, handle) = export_client(&mut harness, window((0, 0, 64, 48), 1.0));
+    let (sx, sy, side) = EXPORT_SQUARE;
+    let square = solid(Rectangle::new((sx, sy).into(), (side, side).into()), Color32F::new(1.0, 0.0, 0.0, 1.0));
+    let scene = Rc::new(CaptureScene::for_test(vec![square], Color32F::new(0.0, 0.0, 1.0, 1.0)));
+    let size = (64, 48).into();
+
+    // Into shm.
+    let frame = peer.export_frame(&mut harness, &manager, &handle, 0);
+    peer.take(&frame);
+    let (buffer, file) = readable_shm_buffer(&mut peer, &mut harness, 64, 48);
+    frame.copy(&buffer, 1);
+    peer.sync(&mut harness);
+    let (stream, _) = harness.last_pending();
+    let pending = harness.state.capture.pending_frame(stream).unwrap();
+    let drawn = capture_render::draw_test_frame(&mut harness.state.capture, &mut renderer, &scene, size, pending)
+        .expect("the frame is drawn");
+    let id = drawn.0;
+    wait_for([Some(drawn)]);
+    capture_render::finish_test_frame(&mut harness.state.capture, &mut renderer, id);
+    harness.display.flush_clients().unwrap();
+    peer.receive();
+    assert_eq!(peer.take(&frame), [Event::Flags(0), Event::ExportReady]);
+    let mut pixels = vec![0u8; 64 * 48 * 4];
+    rustix::io::pread(&file, &mut pixels, 0).unwrap();
+    check_export_pixels(&pixels, 64 * 4, "shm");
+    frame.destroy();
+
+    // Into a linear dma-buf of the render node, as a client allocates one with GBM.
+    let linear = formats.iter().any(|format| format.code == Fourcc::Argb8888 && format.modifier == Modifier::Linear);
+    assert!(linear, "the renderer renders into linear ARGB8888");
+    let path = node.dev_path().expect("the render node's path");
+    let file_handle = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    let gbm = GbmDevice::new(DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file_handle)))).unwrap();
+    let mut allocator = GbmAllocator::new(gbm, GbmBufferFlags::RENDERING);
+    let bo = allocator.create_buffer(64, 48, Fourcc::Argb8888, &[Modifier::Linear]).unwrap();
+    let dmabuf = bo.export().unwrap();
+    let linux_dmabuf: ZwpLinuxDmabufV1 = peer.bind(&mut harness, 3);
+    let params = linux_dmabuf.create_params(&peer.qh, ());
+    let (fd, offset, stride) =
+        (dmabuf.handles().next().unwrap(), dmabuf.offsets().next().unwrap(), dmabuf.strides().next().unwrap());
+    let modifier = u64::from(Modifier::Linear);
+    params.add(fd, 0, offset, stride, (modifier >> 32) as u32, modifier as u32);
+    let flags = zwp_linux_buffer_params_v1::Flags::empty();
+    let wl_dmabuf = params.create_immed(64, 48, Fourcc::Argb8888 as u32, flags, &peer.qh, ());
+
+    let frame = peer.export_frame(&mut harness, &manager, &handle, 0);
+    peer.take(&frame);
+    frame.copy(&wl_dmabuf, 1);
+    peer.sync(&mut harness);
+    assert_eq!(harness.last_pending(), (stream, true));
+    let pending = harness.state.capture.pending_frame(stream).unwrap();
+    let drawn = capture_render::draw_test_frame(&mut harness.state.capture, &mut renderer, &scene, size, pending)
+        .expect("the frame is drawn");
+    let id = drawn.0;
+    wait_for([Some(drawn)]);
+    capture_render::finish_test_frame(&mut harness.state.capture, &mut renderer, id);
+    harness.display.flush_clients().unwrap();
+    peer.receive();
+    assert_eq!(peer.take(&frame), [Event::Flags(0), Event::ExportReady]);
+    let _ = dmabuf.sync_plane(0, DmabufSyncFlags::START | DmabufSyncFlags::READ);
+    let mapping = dmabuf.map_plane(0, DmabufMappingMode::READ).unwrap();
+    let length = offset as usize + stride as usize * 48;
+    assert!(mapping.length() >= length);
+    // SAFETY: the mapping covers the plane, `length` bytes of which were just checked.
+    let rows = unsafe { std::slice::from_raw_parts(mapping.ptr().cast::<u8>(), length) };
+    check_export_pixels(&rows[offset as usize..], stride as usize, "dma-buf");
+    let _ = dmabuf.sync_plane(0, DmabufSyncFlags::END | DmabufSyncFlags::READ);
 }
