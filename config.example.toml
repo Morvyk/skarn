@@ -131,7 +131,8 @@ default_binds = true
 # ---------------------------------------------------------------------------
 # [input]: pointing devices (mice, touchpads, trackballs). Applied to every
 # device that has a configurable acceleration, including ones plugged in later,
-# and re-applied on reload. Also who may add virtual keyboards and pointers.
+# and re-applied on reload. Also who may add virtual keyboards and pointers, and
+# whether the keyboard focus follows the pointer.
 # ---------------------------------------------------------------------------
 [input]
 
@@ -157,6 +158,13 @@ virtual_devices = true
 # when-inhibited = true and "toggle-shortcuts-inhibit" (Super+Escape by default),
 # which takes the keyboard back. Applied on reload.
 shortcuts_inhibit = true
+
+# The keyboard focus follows the pointer onto windows (their contents or their
+# titlebars and borders), without raising them; over the wallpaper or a panel it
+# stays where it was. Not while a button is held, a menu or drag holds the pointer,
+# a launcher or one of Skarn's dialogs has the keyboard, or the session is locked. A
+# click still raises. false: click to focus.
+focus_follows_mouse = false
 
 
 # ---------------------------------------------------------------------------
@@ -288,6 +296,16 @@ vrr = "auto"
 #   { vt = 2 }                  switch to virtual terminal 2
 #   { toggle-hdr = "DP-1" }     toggle HDR on that output ("*" = the output under the
 #                               pointer) until the next config reload
+#
+# Mouse buttons: a chord whose key is MouseLeft, MouseRight, MouseMiddle, MouseBack
+# or MouseForward (with at least one modifier) is a pointer binding, and takes one of
+# two actions, without flags:
+#   "move-window-interactive"   drag the window under the pointer, as its titlebar does
+#   "resize-window-interactive" resize it from the corner nearest the pointer
+# The window is focused and raised, and the application sees neither the press nor
+# the release. Nothing happens over a panel or the wallpaper, on a fullscreen window
+# (or a maximized one, for a resize), while the session is locked or while one of
+# Skarn's dialogs is up.
 # ---------------------------------------------------------------------------
 [binds]
 "Super+Shift+E" = "exit"
@@ -330,6 +348,8 @@ vrr = "auto"
 "Super+H" = { toggle-hdr = "*" }
 "Super+Escape" = "toggle-shortcuts-inhibit"
 "Super+Shift+Escape" = "stop-sharing"
+"Super+MouseLeft" = "move-window-interactive"
+"Super+MouseRight" = "resize-window-interactive"
 # Examples of your own:
 # "Super+D" = { spawn = ["fuzzel"] }
 # "Super+F2" = { vt = 2 }

@@ -340,6 +340,9 @@ pub struct Skarn {
     pub keyboard_settings: crate::config::keyboard::XkbSettings,
     /// Key bindings compiled from the configuration.
     pub binds: Vec<Keybind>,
+    /// Pointer bindings (`Super` + drag) compiled from the configuration: Skarn's defaults until
+    /// the config file is applied ([`crate::pointer_binds`]).
+    pub pointer_binds: Vec<crate::pointer_binds::PointerBind>,
     /// The cursor theme and size [`Backend::cursor`] was loaded with (see
     /// [`crate::config::cursor_selection`]); a reload only happens when the config differs.
     pub cursor_selection: crate::config::CursorSelection,
@@ -597,6 +600,7 @@ impl Skarn {
             config,
             keyboard_settings,
             binds: Vec::new(),
+            pointer_binds: crate::pointer_binds::compile_pointer_binds(&Config::default()),
             cursor_selection: (None, None),
             children: Vec::new(),
             color_management,

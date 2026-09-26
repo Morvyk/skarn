@@ -6,6 +6,7 @@
 //! (contract A9).
 
 use serde_json::json;
+use skarn_e2e::testctl::{BTN_LEFT, BTN_RIGHT, Press};
 use skarn_e2e::*;
 
 /// The IPC's view of one output.
@@ -252,6 +253,200 @@ scenario! {
         assert!(!has_state(ext_workspace(after, "1"), "active"), "{after}");
         s.wait_window(|w| w.app_id == "mail" && w.visible);
         assert_eq!(output(&s, "HEADLESS-1").active_workspace.as_deref(), Some("4"));
+        Ok(())
+    }
+}
+
+/// The Linux input code of the left Super key, as the test socket's `key` takes it.
+const KEY_LEFTMETA: u32 = 125;
+
+/// The window `app_id` as the IPC sees it now.
+fn window_now(s: &Session, app_id: &str) -> Window {
+    s.ipc()
+        .windows()
+        .into_iter()
+        .find(|w| w.app_id == app_id)
+        .unwrap_or_else(|| panic!("no window {app_id}"))
+}
+
+/// The `button` lines a test client printed.
+fn button_lines(client: &Client) -> Vec<Value> {
+    client
+        .json_lines()
+        .into_iter()
+        .filter(|line| line["event"] == "button")
+        .collect()
+}
+
+/// A `Super` + `button` drag from `from` by `by`, all on the test socket's seat.
+fn super_drag(s: &Session, button: u32, from: (f64, f64), by: (f64, f64)) {
+    let ctl = s.ctl();
+    ctl.pointer_move(from.0, from.1);
+    ctl.key(KEY_LEFTMETA, Press::Pressed);
+    ctl.pointer_button(button, Press::Pressed);
+    ctl.pointer_move(from.0 + by.0 / 2.0, from.1 + by.1 / 2.0);
+    ctl.pointer_move(from.0 + by.0, from.1 + by.1);
+    ctl.pointer_button(button, Press::Released);
+    ctl.key(KEY_LEFTMETA, Press::Released);
+}
+
+scenario! {
+    /// WS-6 (A34): `Super` + left drag moves a window and `Super` + right drag near its
+    /// bottom-right corner grows it from that corner, and the client sees no button event of
+    /// either; an IPC `pointer-button` with `Super` held is a plain click, and while `e2e-probe
+    /// lock` holds the session nothing moves.
+    fn ws6_pointer_binds_move_and_resize() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().start()?;
+        let ipc = s.require_ipc()?;
+        let client = s.solid_window_with("dragged", [255, 0, 0], &["--size", "400x300"]);
+        let start = s.wait_window(|w| w.app_id == "dragged" && w.visible && w.focused);
+        ipc.action(json!({ "move-window": { "id": start.id, "x": 200, "y": 200 } }))
+            .expect("move-window failed");
+        let start = s.wait_window(|w| w.app_id == "dragged" && w.geometry.x == 200 && w.geometry.y == 200);
+        let g = start.geometry;
+
+        // Super + left drag from the middle, by (150, 100).
+        let middle = (f64::from(g.x + g.width / 2), f64::from(g.y + g.height / 2));
+        super_drag(&s, BTN_LEFT, middle, (150.0, 100.0));
+        let moved = s.wait_window(|w| w.app_id == "dragged" && w.geometry.x == g.x + 150 && w.geometry.y == g.y + 100);
+        assert_eq!((moved.geometry.width, moved.geometry.height), (g.width, g.height));
+
+        // Super + right drag from near the bottom-right corner, by (60, 40).
+        let m = moved.geometry;
+        let corner = (f64::from(m.x + m.width - 10), f64::from(m.y + m.height - 10));
+        super_drag(&s, BTN_RIGHT, corner, (60.0, 40.0));
+        let grown = s.wait_window(|w| {
+            w.app_id == "dragged" && w.geometry.width == m.width + 60 && w.geometry.height == m.height + 40
+        });
+        assert_eq!((grown.geometry.x, grown.geometry.y), (m.x, m.y), "the top-left corner moved");
+
+        // The client saw the Super key come up after all that, and no button.
+        wait_until("the client to see Super released", PATIENCE, || {
+            client
+                .json_lines()
+                .iter()
+                .filter(|line| line["event"] == "key" && line["key"] == KEY_LEFTMETA && line["state"] == "released")
+                .nth(1)
+                .map(|_| ())
+        });
+        assert!(button_lines(&client).is_empty(), "the client saw: {:?}", button_lines(&client));
+
+        // An IPC press with Super held (on the test socket's keyboard): a click, which moves
+        // nothing and reaches the client.
+        let g = grown.geometry;
+        let middle = (f64::from(g.x + g.width / 2), f64::from(g.y + g.height / 2));
+        s.ctl().pointer_move(middle.0, middle.1);
+        s.ctl().key(KEY_LEFTMETA, Press::Pressed);
+        ipc.action(json!({ "pointer-button": { "button": "left", "state": "press" } }))
+            .expect("pointer-button failed");
+        s.ctl().pointer_move(middle.0 + 120.0, middle.1 + 80.0);
+        ipc.action(json!({ "pointer-button": { "button": "left", "state": "release" } }))
+            .expect("pointer-button failed");
+        s.ctl().key(KEY_LEFTMETA, Press::Released);
+        let clicked = client.wait_json(|line| line["event"] == "button" && line["state"] == "released");
+        assert_eq!(clicked["button"], BTN_LEFT, "{clicked}");
+        ipc.request("sync", Value::Null).expect("sync failed");
+        assert_eq!(window_now(&s, "dragged").geometry, g, "an IPC press moved the window");
+
+        // Locked: nothing moves.
+        let lock = probes::spawn(&s, &["lock", "--colour", "2040c0"]);
+        lock.wait_json(|line| line["event"] == "locked");
+        super_drag(&s, BTN_LEFT, middle, (150.0, 100.0));
+        ipc.request("sync", Value::Null).expect("sync failed");
+        assert_eq!(window_now(&s, "dragged").geometry, g, "a window moved while locked");
+        Ok(())
+    }
+}
+
+/// Two windows of 400×300, `lower` at (100, 100) and `upper` over its bottom-right part at
+/// (300, 250), `upper` focused.
+fn overlapping(s: &Session) -> (Client, Client, Window, Window) {
+    let ipc = s.ipc();
+    let lower_client = s.solid_window_with("lower", [255, 0, 0], &["--size", "400x300"]);
+    let lower = s.wait_window(|w| w.app_id == "lower" && w.visible);
+    ipc.action(json!({ "move-window": { "id": lower.id, "x": 100, "y": 100 } }))
+        .expect("move-window failed");
+    let upper_client = s.solid_window_with("upper", [0, 0, 255], &["--size", "400x300"]);
+    let upper = s.wait_window(|w| w.app_id == "upper" && w.visible && w.focused);
+    ipc.action(json!({ "move-window": { "id": upper.id, "x": 300, "y": 250 } }))
+        .expect("move-window failed");
+    let upper = s.wait_window(|w| w.app_id == "upper" && w.geometry.x == 300 && w.geometry.y == 250 && w.focused);
+    let lower = s.wait_window(|w| w.app_id == "lower" && w.geometry.x == 100 && w.geometry.y == 100);
+    assert!(lower.stack < upper.stack, "{lower:?} {upper:?}");
+    (lower_client, upper_client, lower, upper)
+}
+
+scenario! {
+    /// WS-7 (A34): with `focus_follows_mouse = true`, motion onto the lower of two overlapping
+    /// windows focuses it without raising it, and onto the background leaves the focus alone;
+    /// with the default (false) motion changes nothing.
+    fn ws7_focus_follows_mouse() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().config("[input]\nfocus_follows_mouse = true\n").start()?;
+        s.ipc().require_events()?;
+        s.park_pointer();
+        let (_lower_client, _upper_client, lower, _) = overlapping(&s);
+
+        let mark = s.ipc().mark();
+        s.ctl().pointer_move(150.0, 150.0);
+        s.ipc().wait_for_after(
+            mark,
+            |e| e["event"] == "focus-changed" && e["focus"]["window"] == json!(lower.id),
+            PATIENCE,
+        );
+        let (lower_now, upper_now) = (window_now(&s, "lower"), window_now(&s, "upper"));
+        assert!(lower_now.focused, "{lower_now:?}");
+        assert!(lower_now.stack < upper_now.stack, "the lower window was raised");
+
+        // The background: the focus stays.
+        s.ctl().pointer_move(1800.0, 1000.0);
+        s.ipc().request("sync", Value::Null).expect("sync failed");
+        assert_eq!(focus(&s)["window"], json!(lower.id));
+
+        // The default: click to focus.
+        let s = SessionBuilder::new().start()?;
+        s.park_pointer();
+        let (_lower_client, _upper_client, _, upper) = overlapping(&s);
+        s.ctl().pointer_move(150.0, 150.0);
+        s.ctl().pointer_move(160.0, 160.0);
+        s.ipc().request("sync", Value::Null).expect("sync failed");
+        assert_eq!(focus(&s)["window"], json!(upper.id), "motion moved the focus");
+        assert!(window_now(&s, "lower").stack < window_now(&s, "upper").stack);
+        Ok(())
+    }
+}
+
+scenario! {
+    /// WS-8 (A33): with no binds of its own (the harness adds only its per-output still binds),
+    /// Skarn's defaults work: `Super+3` shows workspace 3, `Super+Shift+2` moves the focused
+    /// window to 2 and follows it, `Alt+F4` closes it and `Super+Shift+E` exits Skarn.
+    fn ws8_default_binds() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().start()?;
+        s.require_ipc()?;
+        let _window = s.solid_window("defaults", [0, 255, 0]);
+        s.wait_window(|w| w.app_id == "defaults" && w.visible && w.focused);
+
+        s.ctl().tap("Super+3");
+        wait_until("workspace 3 on HEADLESS-1", PATIENCE, || {
+            (output(&s, "HEADLESS-1").active_workspace.as_deref() == Some("3")).then_some(())
+        });
+        s.wait_window(|w| w.app_id == "defaults" && !w.visible);
+
+        s.ctl().tap("Super+1");
+        s.wait_window(|w| w.app_id == "defaults" && w.visible && w.focused);
+        s.ctl().tap("Super+Shift+2");
+        let moved =
+            s.wait_window(|w| w.app_id == "defaults" && w.workspace.as_deref() == Some("2") && w.visible && w.focused);
+        assert_eq!(output(&s, "HEADLESS-1").active_workspace.as_deref(), Some("2"));
+        assert_eq!(focus(&s)["window"], json!(moved.id));
+
+        s.ctl().tap("Alt+F4");
+        s.ipc().wait_no_window(|w| w.app_id == "defaults", PATIENCE);
+
+        s.ctl().tap("Super+Shift+E");
+        assert!(s.wait_skarn_exit(PATIENCE).is_some(), "Skarn did not exit");
         Ok(())
     }
 }

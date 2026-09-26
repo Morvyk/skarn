@@ -28,6 +28,7 @@ mod input;
 mod ipc;
 mod layer;
 mod lock;
+mod pointer_binds;
 mod portal;
 mod power;
 mod render;
@@ -320,11 +321,12 @@ fn main() -> ExitCode {
                     );
                     eprintln!("  keyboard: {}", config::keyboard::settings(&cfg.general).describe());
                     eprintln!(
-                        "  input: accel_profile={} accel_speed={} virtual_devices={} shortcuts_inhibit={}",
+                        "  input: accel_profile={} accel_speed={} virtual_devices={} shortcuts_inhibit={} focus_follows_mouse={}",
                         cfg.input.accel_profile.as_str(),
                         cfg.input.speed(),
                         cfg.input.virtual_devices,
-                        cfg.input.shortcuts_inhibit
+                        cfg.input.shortcuts_inhibit,
+                        cfg.input.focus_follows_mouse
                     );
                     eprintln!(
                         "  capture: clients={} indicator={} indicator_previews={}",
@@ -375,6 +377,10 @@ fn main() -> ExitCode {
                         .collect::<String>();
                         let (chord, origin) = (bind.chord().describe(), bind.origin.as_str());
                         eprintln!("  bind {chord} -> {}{flags} ({origin})", bind.action);
+                    }
+                    for bind in pointer_binds::compile_pointer_binds(&cfg) {
+                        let (chord, origin) = (bind.chord.describe(), bind.origin.as_str());
+                        eprintln!("  bind {chord} -> {} ({origin})", bind.action.name());
                     }
                     ExitCode::SUCCESS
                 }

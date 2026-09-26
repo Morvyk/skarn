@@ -288,6 +288,18 @@ fn end_grab(
     }
 }
 
+/// The button whose release ends a move or resize grab started with `start_data`: the left one,
+/// which titlebars, borders and clients drag with, or the one a pointer bind names
+/// ([`crate::pointer_binds`]; `Super` + right drag resizes until the right button comes up).
+/// Skarn's own grabs carry no focus, so a client's grab keeps ending on the left button as it
+/// always has, whatever button its click started with.
+fn grab_button(start_data: &PointerGrabStartData<Skarn>) -> u32 {
+    match start_data.focus {
+        None => start_data.button,
+        Some(_) => BTN_LEFT,
+    }
+}
+
 /// Interactive move started by `xdg_toplevel.move` or a titlebar drag.
 pub struct MoveSurfaceGrab {
     start_data: PointerGrabStartData<Skarn>,
@@ -376,7 +388,7 @@ impl PointerGrab<Skarn> for MoveSurfaceGrab {
     }
 
     fn button(&mut self, data: &mut Skarn, handle: &mut PointerInnerHandle<'_, Skarn>, event: &ButtonEvent) {
-        if handle.current_pressed().contains(&BTN_LEFT) {
+        if handle.current_pressed().contains(&grab_button(&self.start_data)) {
             handle.button(data, event);
             return;
         }
@@ -557,7 +569,7 @@ impl PointerGrab<Skarn> for ResizeSurfaceGrab {
     }
 
     fn button(&mut self, data: &mut Skarn, handle: &mut PointerInnerHandle<'_, Skarn>, event: &ButtonEvent) {
-        if handle.current_pressed().contains(&BTN_LEFT) {
+        if handle.current_pressed().contains(&grab_button(&self.start_data)) {
             handle.button(data, event);
             return;
         }
@@ -1217,6 +1229,19 @@ impl Skarn {
         self.begin_move_inner(window, start_data, serial, true)
     }
 
+    /// [`Skarn::begin_move`] for a pointer bind (`Super` + left drag, [`crate::pointer_binds`]):
+    /// the grab holds `button`, pressed at `location`, and ends when it comes up. The press never
+    /// reached the client, so neither does the release (the grab has no focus, as a titlebar
+    /// drag's has not), and the drag threshold applies as it does to a titlebar.
+    pub fn begin_bind_move(&mut self, window: &Window, button: u32, location: Point<f64, Logical>, serial: Serial) {
+        let start_data = PointerGrabStartData {
+            focus: None,
+            button,
+            location,
+        };
+        self.begin_move(window, start_data, serial);
+    }
+
     /// [`Skarn::begin_move`] for a move a client asked for: it decided the drag started, so
     /// there is no threshold to wait for, and a request it repeats during the drag must not
     /// restart the grab (which would keep resetting the anchor and never move the window).
@@ -1295,6 +1320,25 @@ impl Skarn {
             pointer.set_grab(self, grab, serial, Focus::Clear);
             self.interactive = Some(Interactive::Resize(window.clone()));
         }
+    }
+
+    /// [`Skarn::begin_resize`] from `edges` for a pointer bind (`Super` + right drag,
+    /// [`crate::pointer_binds`]): the grab holds `button`, pressed at `location`, and ends when it
+    /// comes up, which the client is not sent, as it was not sent the press.
+    pub fn begin_bind_resize(
+        &mut self,
+        window: &Window,
+        button: u32,
+        location: Point<f64, Logical>,
+        edges: ResizeEdge,
+        serial: Serial,
+    ) {
+        let start_data = PointerGrabStartData {
+            focus: None,
+            button,
+            location,
+        };
+        self.begin_resize(window, start_data, edges, serial);
     }
 
     /// Copies the window's title into its decoration state. A title that changed is also a

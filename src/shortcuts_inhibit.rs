@@ -59,6 +59,12 @@ impl ShortcutsInhibit {
             .is_some_and(|inhibitor| inhibitor.is_active() && inhibitor.wl_surface().is_alive())
     }
 
+    /// Whether the active inhibitor, if any, is `surface`'s: pointer binds keep off that window
+    /// as key binds do ([`crate::pointer_binds`]).
+    pub fn inhibits(&self, surface: &WlSurface) -> bool {
+        self.inhibited() && self.active.as_ref().is_some_and(|inhibitor| inhibitor.wl_surface() == surface)
+    }
+
     /// Makes `inhibitor` the active one, or none, telling the clients what changed.
     fn set_active(&mut self, inhibitor: Option<KeyboardShortcutsInhibitor>) {
         if self.active == inhibitor {
