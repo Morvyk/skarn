@@ -384,6 +384,9 @@ pub struct Skarn {
     /// The synthetic-input core: sources, the gate, held keys and buttons (see
     /// [`crate::synthetic`]).
     pub synthetic: crate::synthetic::SyntheticInput,
+    /// wlr-foreign-toplevel-management: the taskbars' handles (see
+    /// [`crate::toplevel_management`]).
+    pub ftm: crate::toplevel_management::ForeignToplevelManagementState,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -526,6 +529,7 @@ impl Skarn {
         let selection = crate::selection::SelectionState::new::<Skarn>(&dh);
         let ipc = crate::ipc::IpcState::new(config.ipc.clone());
         let screenshot = crate::screenshot::ScreenshotState::new(&config.screenshot);
+        let ftm = crate::toplevel_management::new_state(&dh);
 
         Ok(Skarn {
             display_handle: dh,
@@ -591,6 +595,7 @@ impl Skarn {
             ipc,
             screenshot,
             synthetic: Default::default(),
+            ftm,
         })
     }
 
