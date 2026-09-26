@@ -481,6 +481,12 @@ impl App {
 
     /// A toplevel of `width` × `height`, configured and drawn, so that the compositor maps it.
     pub(crate) fn window(&mut self, harness: &mut Harness, width: i32, height: i32) -> Toplevel {
+        self.window_filled(harness, width, height, [0; 4])
+    }
+
+    /// [`App::window`] with every pixel `pixel` (`wl_shm` ARGB8888 in memory: B, G, R, A), for
+    /// tests that look at what the compositor draws of it.
+    pub(crate) fn window_filled(&mut self, harness: &mut Harness, width: i32, height: i32, pixel: [u8; 4]) -> Toplevel {
         let globals = self.globals();
         let surface = globals.compositor.create_surface(&self.qh, ());
         let xdg_surface = globals.wm_base.get_xdg_surface(&surface, &self.qh, ());
@@ -493,6 +499,10 @@ impl App {
         let fd = rustix::fs::memfd_create("skarn-test-shm", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
         let size = width * height * 4;
         rustix::fs::ftruncate(&fd, size as u64).unwrap();
+        if pixel != [0; 4] {
+            let pixels: Vec<u8> = pixel.iter().copied().cycle().take(size as usize).collect();
+            rustix::io::pwrite(&fd, &pixels, 0).unwrap();
+        }
         let pool = self.globals().shm.create_pool(fd.as_fd(), size, &self.qh, ());
         let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, &self.qh, ());
         pool.destroy();

@@ -409,7 +409,7 @@ impl Skarn {
             Action::SendKeys { .. } | Action::Type { .. } => self.typist_action(action, ctx),
 
             // Capture.
-            Action::Screenshot(_) => unsupported("screenshot"),
+            Action::Screenshot(spec) => self.screenshot_arm(spec, origin),
             Action::StopSharing {} => {
                 let stopped = self.capture.active_sessions();
                 info!(sessions = stopped, "stop sharing requested by {origin}");
