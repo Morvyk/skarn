@@ -378,6 +378,8 @@ pub struct Skarn {
     pub selection: crate::selection::SelectionState,
     /// The IPC socket and its connections (see [`crate::ipc`]).
     pub ipc: crate::ipc::IpcState,
+    /// The native screenshot tool (see [`crate::screenshot`]).
+    pub screenshot: crate::screenshot::ScreenshotState,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -501,6 +503,7 @@ impl Skarn {
         let workspaces = crate::workspace::WorkspaceState::new(&dh, &config.workspaces);
         let selection = crate::selection::SelectionState::new::<Skarn>(&dh);
         let ipc = crate::ipc::IpcState::new(config.ipc.clone());
+        let screenshot = crate::screenshot::ScreenshotState::new(&config.screenshot);
 
         Ok(Skarn {
             display_handle: dh,
@@ -564,6 +567,7 @@ impl Skarn {
             workspaces,
             selection,
             ipc,
+            screenshot,
         })
     }
 

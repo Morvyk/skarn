@@ -434,3 +434,89 @@ sandboxed_read = []
 
 # Log connections and privileged requests at info level (false: debug).
 audit = true
+
+# ---------------------------------------------------------------------------
+# [screenshot]: Skarn's own screenshot tool. It is rendered from what Skarn
+# composites, so it never contains Skarn's own overlays (pickers, the sharing
+# indicator), and saved as an 8-bit PNG. Bind it in [binds]:
+#   "Print" = "screenshot"                             select a region, annotate, copy and save
+#   "Shift+Print" = { screenshot = "focused-output" }  the focused output, at once
+#   "Alt+Print" = { screenshot = "focused-window" }    the focused window's content, at once
+#   "Ctrl+Print" = { screenshot = "all-outputs" }      every output
+#   "Super+Print" = { screenshot = { target = "focused-output", edit = true } }
+#                                                      the editor, the focused output selected
+# The table form also overrides save, clipboard, notify, cursor and freeze below
+# for that bind: { screenshot = { target = "focused-output", clipboard = false } }.
+# In the editor, Enter (or the tick) saves and copies as save and clipboard say,
+# Ctrl+C copies, Ctrl+S saves, Ctrl+T reads the text (OCR) and copies it.
+# A reload applies from the next screenshot; an open editor keeps what it started
+# with.
+# ---------------------------------------------------------------------------
+[screenshot]
+
+# Where saved screenshots go: an absolute path ending in .png, with strftime items
+# (%Y year, %m month, %d day, %H%M%S time; %D makes subdirectories). A leading ~/,
+# $HOME and $XDG_PICTURES_DIR (from user-dirs.dirs, else ~/Pictures) are expanded;
+# no other variables are. Directories are made as needed, and an existing file is
+# never overwritten: the next free name "...-2.png", "...-3.png" is used instead.
+path = "$XDG_PICTURES_DIR/Screenshots/Screenshot_%Y%m%d_%H%M%S.png"
+
+# What finishing a screenshot does (Enter in the editor, or a bind that captures
+# at once): save the PNG, copy the image, and show a notification.
+save = true
+clipboard = true
+notify = true
+
+# Copy (Ctrl+C) also saves the image, as Enter does.
+copy_saves = true
+
+# Freeze the screen while selecting, so what is selected is what was on screen
+# when the key was pressed.
+freeze = true
+
+# Include the pointer.
+cursor = false
+
+# HDR content (a PQ video, an HDR game) is brought to SDR for the PNG:
+#   "rolloff"  kept as it is up to the knee, then rolled off smoothly so its peak
+#              lands on white: highlights keep their detail;
+#   "clip"     everything brighter than SDR white is clipped, as the display and
+#              other capture tools do.
+# SDR content comes out exactly as it is either way.
+tone_mapping = "rolloff"
+
+# Where the roll-off starts, as a fraction of SDR white: 0.5 ... 0.98.
+tone_mapping_knee = 0.90
+
+# The brightest the HDR content is taken to be, in cd/m²: 0 = the peak of the
+# display the screenshot is of; otherwise 100 ... 10000.
+tone_mapping_peak = 0
+
+# The saved file's compression: "fast", "balanced" or "high" (smaller, slower).
+# The copied image is always compressed fast.
+png_compression = "balanced"
+
+# The OCR program (looked up on PATH; `skarn --check-config` says whether it is
+# found), its languages (tesseract -l: "eng", "eng+swe"), and whether reading the
+# text also saves the image (without annotations).
+ocr_command = "tesseract"
+ocr_language = "eng"
+ocr_save = true
+
+# The editor's colours ("#rrggbb" or "#rrggbbaa", 1 ... 16 of them), stroke widths
+# in logical pixels (1 ... 8 of them, each 0.5 ... 64) and the text size for each
+# width (as many as widths, each 6 ... 200).
+colors = ["#da4453", "#f67400", "#fdbc4b", "#27ae60", "#3daee9", "#9b59b6", "#fcfcfc", "#232629"]
+widths = [2.0, 4.0, 8.0]
+text_sizes = [18.0, 24.0, 36.0]
+
+# Font family of text boxes ("" = [decorations] font), and whether it is bold.
+text_font = ""
+text_bold = true
+
+# How much the screen outside the selection is darkened, 0 ... 1.
+dim = 0.45
+
+# Window snap selects a window with Skarn's titlebar and border ("frame") or its
+# content only ("client").
+window_snap = "frame"

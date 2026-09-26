@@ -62,6 +62,9 @@ pub struct Config {
     pub workspaces: crate::workspace::WorkspacesConfig,
     /// The IPC socket.
     pub ipc: crate::ipc::IpcConfig,
+    /// The native screenshot tool.
+    #[serde(deserialize_with = "crate::screenshot::config::checked")]
+    pub screenshot: crate::screenshot::ScreenshotConfig,
 }
 
 /// `[capture]`: who may capture the screen directly, and whether sharing is shown.
