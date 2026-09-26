@@ -46,6 +46,8 @@ serde_json = "1"
 # directories (user-dirs.dirs). The versions the portal already locks.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dirs = "6"
+# The icon cache's file names: the SHA-256 of each PNG (the version the lock already has).
+sha2 = "0.10"
 
 # The in-process capture and xdg-foreign harnesses (src/capture/tests.rs, src/foreign/tests.rs)
 # talk to the compositor as wayland-client clients. Same minor versions as Smithay's, so one crate

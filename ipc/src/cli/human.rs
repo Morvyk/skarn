@@ -78,7 +78,7 @@ pub fn reply(request: &Request, ok: Value) -> Result<String, String> {
             }
             text
         }
-        Request::WindowIcon(_) => parse::<WindowIconReply>(ok)?.path,
+        Request::WindowIcon(_) => parse::<WindowIconReply>(ok)?.path.unwrap_or_else(|| "No icon".into()),
         Request::Workspaces(_) => {
             let WorkspacesReply { workspaces } = parse(ok)?;
             if workspaces.is_empty() {

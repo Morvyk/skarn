@@ -14,11 +14,12 @@
 //! * [`actions`]: the one action executor, for `[binds]` and the IPC alike.
 //! * [`host`]: the queries (`windows`, `focus`, `outputs`, …), built from the compositor's
 //!   state by [`model`]; [`window_data`] is what the IPC keeps in each window.
+//! * [`icons`]: window icons, their descriptors, `window-icon` and the icon thread.
 //! * [`config`], the `[ipc]` table.
 //!
 //! The socket is opened after XWayland and before the portal and the startup commands, so that
 //! all of them see `SKARN_SOCKET` (02 §3.2), and closed on exit before the portal stops. The
-//! event stream, icons, screenshots, `config-get` and runtime binds come with the packages after
+//! event stream, screenshots, `config-get` and runtime binds come with the packages after
 //! S1.IPC.4: until then their methods answer `unsupported`.
 
 pub mod actions;
@@ -26,6 +27,7 @@ pub mod admission;
 pub mod config;
 pub mod conn;
 pub mod host;
+pub mod icons;
 pub mod model;
 pub mod server;
 pub mod socket;
@@ -170,6 +172,8 @@ pub struct IpcState {
     pub(crate) active: host::ActiveWindowState,
     /// The config file's state (the `config` query); its path is filled in when asked.
     pub(crate) config_info: ConfigInfo,
+    /// Window icons and the icon thread.
+    pub(crate) icons: icons::IconService,
 }
 
 impl IpcState {
@@ -200,6 +204,7 @@ impl IpcState {
                 ok: true,
                 ..ConfigInfo::default()
             },
+            icons: icons::IconService::default(),
         }
     }
 
@@ -314,16 +319,16 @@ impl Dispatcher for Skarn {
         Skarn::run_action(self, action, ctx)
     }
 
-    /// The queries are [`Skarn::ipc_query`]'s; the event stream, icons, screenshots,
-    /// `config-get` and runtime binds come with S1.IPC.5, S1.IPC.13, S1.IPC.15, S1.IPC.7 and
-    /// S1.IPC.14.
-    fn request(&mut self, _conn: ConnId, _peer: &Peer, request: &Request, _fd: Option<OwnedFd>) -> Handled {
+    /// The queries are [`Skarn::ipc_query`]'s, `window-icon` is [`Skarn::ipc_window_icon`]'s;
+    /// the event stream, screenshots, `config-get` and runtime binds come with S1.IPC.5,
+    /// S1.IPC.15, S1.IPC.7 and S1.IPC.14.
+    fn request(&mut self, conn: ConnId, _peer: &Peer, request: &Request, _fd: Option<OwnedFd>) -> Handled {
         if let Some(result) = self.ipc_query(request) {
             return Handled::Done(result);
         }
         let feature = match request {
+            Request::WindowIcon(params) => return self.ipc_window_icon(conn, params),
             Request::Subscribe(_) | Request::Unsubscribe(_) => "events",
-            Request::WindowIcon(_) => "icons",
             Request::ConfigGet(_) => "config-get",
             Request::Screenshot(_) => "screenshot",
             Request::PickColor(_) => "pick-color",
@@ -335,7 +340,15 @@ impl Dispatcher for Skarn {
     }
 
     fn features(&self) -> Vec<String> {
-        Vec::new()
+        let mut features = Vec::new();
+        if self.ipc.icons.running() {
+            features.push("icons".to_owned());
+            // `_NET_WM_ICON` pixels (the X11 helper connected to XWayland).
+            if self.x11_icons_available() {
+                features.push("x11-icons".to_owned());
+            }
+        }
+        features
     }
 
     fn connection_closed(&mut self, conn: ConnId) {
@@ -355,6 +368,8 @@ impl Skarn {
         self.ipc.config = self.config.ipc.clone();
         // The config was loaded just before the backend started.
         self.ipc.config_info.time_ms = self.time_ms();
+        // The titlebars take their desktop index from the icon thread, socket or not.
+        self.start_icons();
         if !self.ipc.config.enable {
             info!("[ipc] enable = false: no IPC socket");
             return;
@@ -362,15 +377,22 @@ impl Skarn {
         let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
         let display = self.socket_name.clone();
         match server::start(self, runtime_dir.as_deref(), &display) {
-            Ok(path) => info!(path = %path.display(), "IPC socket listening"),
+            Ok(path) => {
+                info!(path = %path.display(), "IPC socket listening");
+                // The icon cache lives next to the socket, in the directory it checked.
+                if let Some(dir) = path.parent() {
+                    self.ipc_icons_directory(dir);
+                }
+            }
             Err(err) => error!("the IPC is off: {err}"),
         }
     }
 
     /// Closes the socket as Skarn exits: `shutdown` to every connection, written for 100 ms at
-    /// most, then the socket is unlinked.
+    /// most, then the socket is unlinked and the icon thread told to stop.
     pub fn stop_ipc(&mut self) {
         server::stop(self, "exit");
+        self.stop_icons();
     }
 
     /// The IPC's step of the loop turn: the synthetic-input gate ([`Skarn::synthetic_refresh`]),

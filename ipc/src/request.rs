@@ -495,11 +495,12 @@ pub struct WindowAtReply {
     pub over: CursorTarget,
 }
 
-/// `window-icon`: a PNG in the icon cache.
+/// `window-icon`: a PNG in the icon cache; `path` is `null` (and the size 0) for a window
+/// without an icon (source `none`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowIconReply {
-    pub path: String,
+    pub path: Option<String>,
     pub width: u32,
     pub height: u32,
     pub serial: u64,
