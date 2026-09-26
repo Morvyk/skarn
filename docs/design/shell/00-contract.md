@@ -720,6 +720,35 @@ Later by construction:
 
 ---
 
+### 0.6 Implementation log (lead amendments made while building)
+
+Deviations accepted from package reports; later packages follow these over the text above.
+
+* **L1 (wave 1, WM.1).** The portal contract's amendment for the all-outputs rename is **A20**, not
+  A16 (A16–A19 were taken by the M6 review fixes); read A26 and the WM.1 row accordingly.
+  capture-probe writes `all-outputs-NNNN.png`; portal-probe's commands are renamed without aliases.
+* **L2 (wave 1, IPC.1).** `skarn-ipc`'s model and reply structs are **not** `#[non_exhaustive]`
+  (Skarn builds them with struct literals); compatibility rests on `#[serde(default)]` and ignoring
+  unknown fields. `Request::class()` is `None` for `batch` and the open methods: the server uses
+  `Request::classes() -> ClassSet` (a batch's is the union of its actions'; `subscribe`'s is read,
+  plus cursor when the cursor topic is asked for). The `schema` feature (schemars) is **not built**:
+  `skarn msg schema` needs it added first (IPC.8 adds it or reports it). `BindValue` refuses
+  IPC-only actions at parse time with the value's line and column.
+* **L3 (wave 1, WM.2).** Smithay 0.7 does not call `SeatHandler::focus_changed` when the keyboard
+  focus is cleared, so `on_focus_changed(None)` is also called where Skarn clears it (no windows
+  left; a click on the empty desktop). `IdleInhibitorInfo` is
+  `enum { Surface { window: Option<ToplevelId> }, Ipc { owner: IdleInhibitOwner, reason: String } }`;
+  the focus stamp is bumped by `window::stamp_focus(window, now)` (a static counter,
+  `window::next_focus_stamp()`); `GEOMETRY` is reported only when the committed size changes
+  (`WindowState::committed_size`); `on_window_changed` calls `capture.toplevels_changed()` for
+  `TITLE|APP_ID` (one path).
+* **L4 (wave 1, SHOT.1).** The roll-off's strict-monotonicity test holds in f32 for peaks up to
+  about 4000 cd/m²; at 10 000 it only requires no fall beyond last-bit rounding. The pinned D30
+  conversions live in `src/color/testdata/d30-conversions.txt`.
+* **L5 (wave 1, QS.1).** The port repository starts with an empty root commit on `main`, then a
+  verbatim-copy commit, then the port; `pragma ComponentBehavior: Bound` is used where qmllint
+  needs it.
+
 ## 1. Global rules
 
 ### 1.1 Threading: nothing blocks the compositor loop
