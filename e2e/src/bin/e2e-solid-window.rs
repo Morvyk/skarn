@@ -11,12 +11,17 @@
 //! The buffer is Xrgb8888 at scale 1, so an opaque colour passes through Skarn bit-exact. It
 //! follows the size the compositor configures (the given size while that is 0×0).
 //! `--icon-colour` sets an xdg_toplevel_icon_v1 of that colour (64×64); `--request-activation`
-//! asks xdg-activation to activate it with a token no one issued, which a compositor answers by
+//! asks xdg-activation to activate it with a token it asked for itself without an input serial,
+//! as a program in the background does, which a compositor answers by
 //! marking it urgent; `--change-colour-after` repaints it in `--then-colour` (blue by default).
 //!
 //! It reports on stdout, one JSON object a line: `configure` (size and states), `pointer-enter`,
 //! `pointer-leave`, `button`, `keyboard-enter`, `keyboard-leave`, `key`, `closed`. Lines on stdin
-//! change it: `colour RRGGBB`, `title TEXT`, `size WxH` (a new preferred size), `quit`.
+//! change it: `colour RRGGBB`, `title TEXT`, `size WxH` (a new preferred size), `quit`, and
+//! `popup X Y WxH RRGGBB`, which opens an xdg_popup of that size and colour (a context menu, no
+//! grab) below and to the right of the point (X, Y) of the window, with the default constraint
+//! adjustments (flip and slide), and reports where the compositor put it (`popup-configure`, its
+//! position relative to the window).
 
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -30,8 +35,13 @@ use wayland_client::protocol::{
     wl_shm_pool::WlShmPool, wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use wayland_protocols::xdg::activation::v1::client::{
+    xdg_activation_token_v1::{self, XdgActivationTokenV1},
+    xdg_activation_v1::XdgActivationV1,
+};
 use wayland_protocols::xdg::shell::client::{
+    xdg_popup::{self, XdgPopup},
+    xdg_positioner::{self, XdgPositioner},
     xdg_surface::{self, XdgSurface},
     xdg_toplevel::{self, XdgToplevel},
     xdg_wm_base::{self, XdgWmBase},
@@ -42,8 +52,6 @@ use wayland_protocols::xdg::toplevel_icon::v1::client::{
 
 /// The size of the icon buffer.
 const ICON_SIZE: u32 = 64;
-/// The token `--request-activation` presents: one Skarn never issued.
-const NO_TOKEN: &str = "skarn-e2e-no-token";
 
 struct State {
     shm: WlShm,
@@ -56,7 +64,22 @@ struct State {
     buffer: Option<ShmBuffer>,
     mapped: bool,
     closed: bool,
+    popup: Option<Popup>,
+    /// The activation token the compositor made for `--request-activation`, until it is used.
+    token: Option<String>,
 }
+
+/// The popup of the `popup` command.
+struct Popup {
+    surface: WlSurface,
+    colour: [u8; 3],
+    /// The last `xdg_popup.configure`: position relative to the window, and size.
+    placed: (i32, i32, u32, u32),
+    buffer: Option<ShmBuffer>,
+}
+
+/// The user data of the popup's xdg_surface, which the toplevel's (`()`) must not be mistaken for.
+struct PopupRole;
 
 impl State {
     fn size(&self) -> (u32, u32) {
@@ -144,6 +167,8 @@ fn run(args: &[String]) -> Result<(), String> {
         buffer: None,
         mapped: false,
         closed: false,
+        popup: None,
+        token: None,
     };
 
     // The icon is set before the first commit, so the window has it when it is listed.
@@ -185,6 +210,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     state.default_size = wl::parse_size(rest)?;
                     state.paint(&qh);
                 }
+                "popup" => open_popup(&mut state, &compositor, &wm_base, &xdg_surface, rest, &qh)?,
                 "quit" => state.closed = true,
                 "" => {}
                 other => eprintln!("e2e-solid-window: unknown command {other:?}"),
@@ -202,12 +228,20 @@ fn run(args: &[String]) -> Result<(), String> {
             state.paint(&qh);
             emit(json!({ "event": "colour-changed" }));
         }
+        if let (Some(token), Some(activation)) = (state.token.take(), &activation) {
+            activation.activate(token, &surface);
+            emit(json!({ "event": "activation-requested" }));
+        }
         if activate_at.is_some_and(|at| at <= now) {
             activate_at = Some(Instant::now() + Duration::from_secs(1 << 20));
             match &activation {
+                // A made-up token would be dropped unseen (a compositor only acts on tokens it
+                // made), so the window asks for one of its own: with no input serial, it grants
+                // nothing, as a background program's.
                 Some(activation) => {
-                    activation.activate(NO_TOKEN.into(), &surface);
-                    emit(json!({ "event": "activation-requested" }));
+                    let token = activation.get_activation_token(&qh, ());
+                    token.set_app_id(app_id.into());
+                    token.commit();
                 }
                 None => return Err("no xdg_activation_v1".into()),
             }
@@ -215,6 +249,47 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     emit(json!({ "event": "closed" }));
     conn.flush().ok();
+    Ok(())
+}
+
+/// `popup X Y WxH RRGGBB`: an xdg_popup of the window, anchored at the point (X, Y) of it and
+/// growing down and to the right, which the compositor may flip or slide to keep it visible.
+fn open_popup(
+    state: &mut State,
+    compositor: &WlCompositor,
+    wm_base: &XdgWmBase,
+    parent: &XdgSurface,
+    args: &str,
+    qh: &QueueHandle<State>,
+) -> Result<(), String> {
+    let usage = || format!("popup takes X Y WxH RRGGBB, not {args:?}");
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    let [x, y, size, colour] = parts[..] else {
+        return Err(usage());
+    };
+    let (x, y): (i32, i32) = (x.parse().map_err(|_| usage())?, y.parse().map_err(|_| usage())?);
+    let (width, height) = wl::parse_size(size)?;
+    let positioner = wm_base.create_positioner(qh, ());
+    positioner.set_size(width as i32, height as i32);
+    positioner.set_anchor_rect(x, y, 1, 1);
+    positioner.set_anchor(xdg_positioner::Anchor::BottomRight);
+    positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
+    positioner.set_constraint_adjustment(
+        xdg_positioner::ConstraintAdjustment::FlipY
+            | xdg_positioner::ConstraintAdjustment::SlideX
+            | xdg_positioner::ConstraintAdjustment::SlideY,
+    );
+    let surface = compositor.create_surface(qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, qh, PopupRole);
+    xdg_surface.get_popup(Some(parent), &positioner, qh, ());
+    positioner.destroy();
+    surface.commit();
+    state.popup = Some(Popup {
+        surface,
+        colour: wl::parse_colour(colour)?,
+        placed: (x, y, width, height),
+        buffer: None,
+    });
     Ok(())
 }
 
@@ -264,6 +339,66 @@ impl Dispatch<XdgSurface, ()> for State {
             } else {
                 state.surface.commit();
             }
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, PopupRole> for State {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &XdgSurface,
+        event: xdg_surface::Event,
+        _: &PopupRole,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let xdg_surface::Event::Configure { serial } = event else {
+            return;
+        };
+        xdg_surface.ack_configure(serial);
+        let shm = state.shm.clone();
+        let Some(popup) = state.popup.as_mut() else { return };
+        let (x, y, width, height) = popup.placed;
+        let (width, height) = (width.max(1), height.max(1));
+        let pixels = wl::solid(wl_shm::Format::Xrgb8888, width, height, popup.colour.map(u16::from));
+        let buffer =
+            ShmBuffer::new(&shm, qh, width, height, wl_shm::Format::Xrgb8888, &pixels).expect("cannot make a buffer");
+        popup.surface.attach(Some(&buffer.buffer), 0, 0);
+        popup.surface.damage_buffer(0, 0, width as i32, height as i32);
+        popup.surface.commit();
+        if let Some(old) = popup.buffer.replace(buffer) {
+            old.buffer.destroy();
+        }
+        emit(json!({ "event": "popup-configure", "x": x, "y": y, "width": width, "height": height }));
+    }
+}
+
+impl Dispatch<XdgPopup, ()> for State {
+    fn event(state: &mut Self, _: &XdgPopup, event: xdg_popup::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            xdg_popup::Event::Configure { x, y, width, height } => {
+                if let Some(popup) = state.popup.as_mut() {
+                    popup.placed = (x, y, width.max(0) as u32, height.max(0) as u32);
+                }
+            }
+            xdg_popup::Event::PopupDone => emit(json!({ "event": "popup-done" })),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<XdgActivationTokenV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        token: &XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token: text } = event {
+            token.destroy();
+            state.token = Some(text);
         }
     }
 }
@@ -355,5 +490,6 @@ delegate_noop!(State: ignore WlShm);
 delegate_noop!(State: ignore WlShmPool);
 delegate_noop!(State: ignore WlBuffer);
 delegate_noop!(State: ignore XdgActivationV1);
+delegate_noop!(State: ignore XdgPositioner);
 delegate_noop!(State: ignore XdgToplevelIconManagerV1);
 delegate_noop!(State: ignore XdgToplevelIconV1);
