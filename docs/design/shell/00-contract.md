@@ -583,7 +583,7 @@ Overrides 02 §15.1's and 03 §19 items 8 and 11's exclusions, and 02 §7.9's mi
 and §2.22 describe. The choices the user left open, taken here: the control centre is a bar popup
 opened by a button at the right end of the bar and by `qs -c skarn ipc call controlcentre toggle`;
 the weather location, units and the web-search URL live in the port's `settings.json` (created by
-QS.1 with `services/Settings.qml`, read through a `FileView` and `JsonAdapter`); the weather comes
+QS.1 with `services/Settings.qml`, read through a `FileView` and `JsonAdapter`); the weather place is found by IP geolocation once (the user's choice, 2026-09-26: a lookup service sees the IP; the result is cached in the state directory and a place set in `settings.json` overrides it), and the weather comes
 from Open-Meteo through `curl`, refreshed every 15 minutes while the shell runs and cached in the
 state directory; GPU and VRAM come from one long-running `nvidia-smi --query-gpu=… -lms 1000`
 process that runs only while the control centre is open (AMD's sysfs counters as a fallback, the
