@@ -32,6 +32,7 @@ mod shell;
 mod state;
 mod ui;
 mod window;
+mod workspace;
 mod xwayland;
 
 use std::{path::PathBuf, process::ExitCode};
@@ -308,6 +309,7 @@ fn main() -> ExitCode {
                         cfg.capture.clients.as_str(),
                         cfg.capture.indicator
                     );
+                    eprintln!("  workspaces: {}", cfg.workspaces.describe());
                     let deco = &cfg.decorations;
                     eprintln!(
                         "  decorations: titlebar_height={} border_width={} resize_handle_width={} corner_radius={} font={:?} font_size={} bold={} icon_theme={:?}",

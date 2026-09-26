@@ -378,6 +378,8 @@ pub struct Skarn {
     /// where it goes back when the layer surface lets go of it, rather than to whichever window
     /// is topmost. Never a layer surface itself ([`Skarn::remember_focus_before_layer`]).
     pub focus_before_layer: Option<KeyboardFocusTarget>,
+    /// Workspaces (see [`crate::workspace`]).
+    pub workspaces: crate::workspace::WorkspaceState,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -498,6 +500,7 @@ impl Skarn {
         let capture = CaptureState::new(&dh, config.capture.clients);
         let portal = PortalState::new(&dh, &config.general);
         let foreign = ForeignState::new(&dh);
+        let workspaces = crate::workspace::WorkspaceState::new(&dh, &config.workspaces);
 
         Ok(Skarn {
             display_handle: dh,
@@ -558,6 +561,7 @@ impl Skarn {
             retired_xwm: None,
             xwayland_restarts: 0,
             focus_before_layer: None,
+            workspaces,
         })
     }
 

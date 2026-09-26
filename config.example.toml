@@ -340,3 +340,51 @@ clients = "unsandboxed"
 # takes no clicks; the "stop-sharing" binding ([binds]) ends every capture. A change
 # applies at once, also while it shows.
 indicator = true
+
+
+# ---------------------------------------------------------------------------
+# [workspaces]: numbered workspaces (1 ... 9999) and special ones (scratchpads,
+# shown over an output's workspace). Every workspace is on one output, and each
+# output shows one numbered workspace and at most one special workspace; the
+# windows of the others are hidden where they were left. A workspace is made when
+# something goes to it and disappears when it is empty and hidden, unless a rule
+# below keeps it.
+# ---------------------------------------------------------------------------
+[workspaces]
+
+# Focusing a workspace another output shows:
+#   "swap"  bring it here; the other output shows what this one showed;
+#   "pull"  bring it here; the other output goes back to its previous workspace
+#           (or another hidden one, or a new empty one);
+#   "jump"  move the focus to the other output instead.
+on_other_output = "swap"
+
+# Focusing the workspace already shown (by number or name) goes back to the one
+# shown before it.
+back_and_forth = false
+
+# "+1" and "-1" (the output's next and previous workspace) wrap around at the ends.
+wrap = true
+
+# Switching an output's workspace hides the special workspace shown over it.
+hide_special_on_switch = true
+
+# Windows of hidden workspaces are told they are suspended (they may stop drawing)
+# while nothing captures them.
+suspend_hidden = true
+
+# The output the pointer moves onto becomes the focused output: where workspace
+# actions act and new windows open.
+focus_follows_pointer = true
+
+# Rules, keyed by workspace number or "special:NAME":
+#   name        a name for a numbered workspace ({ focus-workspace = "name:web" }):
+#               not only digits, no ":", not "previous", "empty" or "special"
+#   output      its home output: it is made there, and goes back there whenever
+#               that output is connected
+#   persistent  it exists even while it is empty
+# A reload renames workspaces and changes their homes, but moves none.
+# [workspaces.rules]
+# "1" = { name = "web", output = "DP-1", persistent = true }
+# "2" = { name = "code" }
+# "special:magic" = { output = "DP-1" }
