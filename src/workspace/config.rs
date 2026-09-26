@@ -9,12 +9,12 @@
 
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
-use serde::{de, Deserialize, Deserializer};
+use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
 use super::model::{validate_name, validate_special_name, Behaviour, MAX_NUMBER};
 
 /// What `focus-workspace` does with a workspace another output shows (01 W5).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OtherOutput {
     /// Bring it to the focused output; the other output shows what the focused one showed.
@@ -39,7 +39,7 @@ impl OtherOutput {
 }
 
 /// `[workspaces]`.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspacesConfig {
     /// `"swap"` (default), `"pull"` or `"jump"`.
@@ -132,6 +132,12 @@ impl WorkspacesConfig {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorkspaceRules(pub BTreeMap<WorkspaceKey, WorkspaceRule>);
 
+impl Serialize for WorkspaceRules {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
 impl<'de> Deserialize<'de> for WorkspaceRules {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let rules = BTreeMap::<WorkspaceKey, WorkspaceRule>::deserialize(deserializer)?;
@@ -187,6 +193,13 @@ impl FromStr for WorkspaceKey {
     }
 }
 
+/// As written: `"3"` or `"special:magic"`.
+impl Serialize for WorkspaceKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 impl<'de> Deserialize<'de> for WorkspaceKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let key = String::deserialize(deserializer)?;
@@ -194,17 +207,18 @@ impl<'de> Deserialize<'de> for WorkspaceKey {
     }
 }
 
-/// One rule of `[workspaces.rules]`.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+/// One rule of `[workspaces.rules]`. An unset `name` or `output` is left out when serialised, as
+/// in the file: the checks that read them take a string, never `null`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspaceRule {
     /// The name of a numbered workspace (valid as for `rename-workspace`); a runtime rename
     /// gives way to it on reload.
-    #[serde(deserialize_with = "workspace_name")]
+    #[serde(deserialize_with = "workspace_name", skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// The workspace's home output (a connector name): it is created there, and goes back there
     /// when that output is connected again.
-    #[serde(deserialize_with = "output_name")]
+    #[serde(deserialize_with = "output_name", skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
     /// The workspace exists even while it is empty and hidden.
     pub persistent: bool,

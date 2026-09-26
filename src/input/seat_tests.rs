@@ -163,6 +163,7 @@ impl Harness {
             pointers: Vec::new(),
             options: Options::default(),
             headless: None,
+            output_overrides: Default::default(),
         };
         let mut event_loop = EventLoop::try_new().expect("an event loop");
         let display = Display::new().expect("a display");

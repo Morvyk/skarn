@@ -238,7 +238,7 @@ impl fmt::Display for ImageDescription {
 /// Displays in SDR mode apply roughly a 2.2 power curve, so decoding with the same curve
 /// reproduces what the user sees in SDR mode; the piecewise sRGB curve is available for
 /// those who prefer it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SdrTransfer {
     #[default]
@@ -357,7 +357,7 @@ impl OutputColorState {
 }
 
 /// Requested HDR behaviour of an output (config `hdr = "off" | "on" | "auto"`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum ColorMode {
     /// Always SDR (`hdr = "off"`).
     #[default]

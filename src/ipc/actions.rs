@@ -382,7 +382,10 @@ impl Skarn {
                 info!(state = state.as_str(), %output, "output power requested by {origin}");
                 ActionStart::Done(self.set_output_power_action(*state, output, cause))
             }
-            Action::ConfigureOutput(_) => unsupported("configure-output"),
+            Action::ConfigureOutput(configure) => {
+                info!(output = configure.output, "output configuration requested by {origin}");
+                ActionStart::Done(self.configure_output(configure))
+            }
             Action::ToggleHdr { output } => {
                 // `"*"` keeps its old meaning, the output under the pointer (00 §1.4). The other
                 // references need the focused output (the workspaces).

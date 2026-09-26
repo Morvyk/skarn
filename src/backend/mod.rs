@@ -129,6 +129,9 @@ pub struct Backend {
     pub options: Options,
     /// The headless backend's own state; `None` on KMS.
     pub headless: Option<headless::HeadlessState>,
+    /// `configure-output` overrides by output name, merged over `[outputs]` by
+    /// [`Skarn::output_config`] until the next config reload (02 §19.7).
+    pub output_overrides: apply::OutputOverrides,
 }
 
 impl Backend {
@@ -279,6 +282,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         pointers: Vec::new(),
         options,
         headless: None,
+        output_overrides: Default::default(),
     };
 
     let mut state = Skarn::new(display, &mut event_loop, backend)?;

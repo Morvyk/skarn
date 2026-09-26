@@ -22,8 +22,8 @@
 //!
 //! The socket is opened after XWayland and before the portal and the startup commands, so that
 //! all of them see `SKARN_SOCKET` (02 §3.2), and closed on exit before the portal stops.
-//! Screenshots, `config-get` and runtime binds come with the packages after S1.IPC.5: until then
-//! their methods answer `unsupported`.
+//! Screenshots and runtime binds come with the packages after S1.IPC.5: until then their methods
+//! answer `unsupported`.
 
 pub mod actions;
 pub mod admission;
@@ -397,8 +397,9 @@ impl Dispatcher for Skarn {
         Skarn::run_action(self, action, ctx)
     }
 
-    /// The queries are [`Skarn::ipc_query`]'s, `window-icon` is [`Skarn::ipc_window_icon`]'s;
-    /// screenshots, `config-get` and runtime binds come with S1.IPC.15, S1.IPC.7 and S1.IPC.14.
+    /// The queries are [`Skarn::ipc_query`]'s, `window-icon` is [`Skarn::ipc_window_icon`]'s,
+    /// `config-get` is [`Skarn::config_get`]'s; screenshots and runtime binds come with
+    /// S1.IPC.15 and S1.IPC.14.
     /// The server answers `subscribe` and `unsubscribe` itself.
     fn request(&mut self, conn: ConnId, _peer: &Peer, request: &Request, _fd: Option<OwnedFd>) -> Handled {
         if let Some(result) = self.ipc_query(request) {
@@ -406,7 +407,7 @@ impl Dispatcher for Skarn {
         }
         let feature = match request {
             Request::WindowIcon(params) => return self.ipc_window_icon(conn, params),
-            Request::ConfigGet(_) => "config-get",
+            Request::ConfigGet(params) => return Handled::Done(self.config_get(params.key.as_deref())),
             Request::Screenshot(_) => "screenshot",
             Request::PickColor(_) => "pick-color",
             Request::PickWindow(_) => "pick-window",
@@ -424,6 +425,10 @@ impl Dispatcher for Skarn {
             if self.x11_icons_available() {
                 features.push("x11-icons".to_owned());
             }
+        }
+        // Headless outputs keep the configuration they were created with.
+        if self.backend.headless.is_none() {
+            features.push("configure-output".to_owned());
         }
         features
     }

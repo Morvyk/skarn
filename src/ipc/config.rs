@@ -6,11 +6,11 @@
 //! connection (a connection's classes are worked out from them at each request, never stored),
 //! `audit` for the next audit line.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use skarn_ipc::{Class, ClassSet};
 
 /// `[ipc]`.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct IpcConfig {
     /// Serve the socket.

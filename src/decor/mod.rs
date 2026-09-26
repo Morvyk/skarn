@@ -63,7 +63,7 @@ use std::{
     time::Instant,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use smithay::{
     backend::renderer::{
         element::{
@@ -95,7 +95,7 @@ use icons::IconLoader;
 use text::{FontSpec, TextRenderer};
 
 /// `[decorations]` in the config file.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct DecorationsConfig {
     /// Height of the titlebar in logical pixels.

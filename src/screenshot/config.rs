@@ -18,7 +18,7 @@ use std::{
 };
 
 use chrono::{format::StrftimeItems, DateTime, Local};
-use serde::{de, Deserialize, Deserializer};
+use serde::{de, Deserialize, Deserializer, Serialize};
 
 use crate::{color::HdrToSdr, decor::image::Rgba};
 
@@ -108,7 +108,7 @@ fn pieces(template: &str) -> Result<Vec<Piece<'_>>, String> {
 /// variables are known, its strftime items parse (`%Q` does not), and for a sample date it
 /// expands to an absolute path ending in `.png` (in any case). Items that produce `/` (`%D`) make
 /// subdirectories.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(try_from = "String")]
 pub struct PathTemplate(String);
 
@@ -187,7 +187,7 @@ impl fmt::Display for PathTemplate {
 
 /// `[screenshot] tone_mapping`: how HDR-tagged surfaces are brought to SDR in stills (contract
 /// A18). SDR surfaces come out bit-exact either way.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ToneMapping {
     /// Identity below the knee, a smooth roll-off above it bringing the content's peak to white.
@@ -208,7 +208,7 @@ impl ToneMapping {
 }
 
 /// `[screenshot] png_compression`: the saved file's (the clipboard's is always fast).
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum PngCompression {
     Fast,
@@ -229,7 +229,7 @@ impl PngCompression {
 }
 
 /// `[screenshot] window_snap`: whether window snap selects a window with Skarn's decoration.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum WindowSnap {
     #[default]
@@ -249,7 +249,7 @@ impl WindowSnap {
 
 /// `[screenshot] ocr_language`: tesseract's `-l`, languages of `[A-Za-z0-9_]+` joined by `+`
 /// (`eng`, `eng+swe`). Checked because it becomes an argument of a spawned program.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(try_from = "String")]
 pub struct OcrLanguage(String);
 
@@ -283,7 +283,7 @@ impl TryFrom<String> for OcrLanguage {
 }
 
 /// `[screenshot]`.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ScreenshotConfig {
     /// Where saved screenshots go ([`PathTemplate`]).

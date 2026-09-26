@@ -562,8 +562,7 @@ impl Skarn {
                 .filter(|ws| ws.output.as_deref() == Some(name.as_str()))
                 .map(|ws| ws.id.clone())
                 .collect(),
-            // `configure-output` overrides come with S1.IPC.7.
-            overridden: false,
+            overridden: self.backend.output_overrides.contains(&name),
             name,
         }
     }
