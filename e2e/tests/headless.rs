@@ -277,6 +277,14 @@ scenario! {
     }
 }
 
+/// The activation token HL-8 puts in the harness's own environment, which must never reach a
+/// session's processes.
+const PARENT_TOKEN: &str = "e2e-parent-activation-token";
+
+/// Activation variables: Skarn sets its own for what it spawns (S1.WM.12), so HL-8 only checks
+/// that the parent's never gets through.
+const ACTIVATION: &[&str] = &["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"];
+
 scenario! {
     /// HL-8: nothing of the session the tests run from reaches the session's processes, even when
     /// the harness runs in a terminal of another compositor.
@@ -295,6 +303,10 @@ scenario! {
             ("SKARN_SOCKET", "/run/user/1000/skarn/wayland-1.sock"),
             ("XDG_RUNTIME_DIR", "/run/user/1000"),
             ("XDG_SESSION_ID", "3"),
+            // A launcher's activation token: Skarn gives what it spawns tokens of its own
+            // (xdg-activation, S1.WM.12), never one it was started with.
+            ("XDG_ACTIVATION_TOKEN", PARENT_TOKEN),
+            ("DESKTOP_STARTUP_ID", PARENT_TOKEN),
         ] {
             parent.insert(name.into(), value.into());
         }
@@ -317,7 +329,16 @@ scenario! {
             let program = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
             let get = |name: &str| env.get(OsStr::new(name));
             for name in NEVER {
-                assert_eq!(get(name), None, "{name} reached {} ({pid})", program.trim());
+                if ACTIVATION.contains(name) {
+                    assert_ne!(
+                        get(name),
+                        Some(&OsString::from(PARENT_TOKEN)),
+                        "the parent's {name} reached {} ({pid})",
+                        program.trim()
+                    );
+                } else {
+                    assert_eq!(get(name), None, "{name} reached {} ({pid})", program.trim());
+                }
             }
             for name in env.keys() {
                 assert!(
