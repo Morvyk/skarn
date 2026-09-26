@@ -13,6 +13,10 @@
 //!   chooser). Unprivileged: it may list windows like a regular client but never capture, and
 //!   its windows are parented to the application that asked for the dialog.
 //! * [`ClientRole::Sandboxed`]: connected through a `wp_security_context_v1` listener.
+//! * [`ClientRole::Typist`]: Skarn's own typist ([`crate::synthetic::typist`]), a thread of this
+//!   process on a socket pair that types the IPC's `type` and `send-keys` through a virtual
+//!   keyboard. It sees that keyboard's manager and nothing privileged: no capture, no window
+//!   list.
 //!
 //! XWayland is the one client without a role: Smithay inserts it with its own
 //! `XWaylandClientData`, and every check treats a missing role as the least privileged.
@@ -72,6 +76,8 @@ pub enum ClientRole {
     PortalDialog { dialog: DialogId },
     /// Connected through a `wp_security_context_v1` listener (Flatpak, …).
     Sandboxed(SecurityContext),
+    /// Skarn's typist, inserted over a socket pair by the typist's setup (02 §13.6).
+    Typist,
 }
 
 /// The kind of role, for the log (`role=sandboxed`). The sandbox's own names are logged as
@@ -83,6 +89,7 @@ impl fmt::Display for ClientRole {
             ClientRole::Portal => "portal",
             ClientRole::PortalDialog { .. } => "portal-dialog",
             ClientRole::Sandboxed(_) => "sandboxed",
+            ClientRole::Typist => "typist",
         })
     }
 }

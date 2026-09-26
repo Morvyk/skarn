@@ -15,6 +15,11 @@
 //! * what passes is user activity (contract A8), except for Skarn's own typist, whose typing
 //!   must neither keep the session awake nor light the screens.
 //!
+//! The typist's keyboard (the one keyboard of a [`ClientRole::Typist`] client) is registered as
+//! [`SourceKind::Typist`] rather than as a virtual keyboard of its own. It has no flood guard:
+//! the typist paces itself, and at `delay_ms = 0` a few queued jobs could pass the limit, which
+//! would disconnect Skarn's own client.
+//!
 //! These keys never pass the key filter, so they never fire binds (02 §13.2 rule 6). Smithay
 //! does nothing when a virtual keyboard goes away with keys down, which would leave them down in
 //! the focused application: a keyboard destroyed holding keys (its client died, say) makes the
@@ -39,7 +44,11 @@ use smithay::{
 use tracing::trace;
 
 use super::{SourceKind, SynthError, SyntheticId};
-use crate::{hooks::ActivityKind, state::Skarn};
+use crate::{
+    client::{client_role, ClientRole},
+    hooks::ActivityKind,
+    state::Skarn,
+};
 
 delegate_global_dispatch!(Skarn: [ZwpVirtualKeyboardManagerV1: VirtualKeyboardManagerGlobalData] => VirtualKeyboardManagerState);
 delegate_dispatch!(Skarn: [ZwpVirtualKeyboardManagerV1: ()] => VirtualKeyboardManagerState);
@@ -57,8 +66,8 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Skarn>> for Skarn {
         dh: &DisplayHandle,
         init: &mut DataInit<'_, Skarn>,
     ) {
-        let id = state.virtual_keyboard_source(vk);
-        if state.synthetic_flood(id, client.id()) {
+        let (id, typist) = state.virtual_keyboard_source(client, vk);
+        if !typist && state.synthetic_flood(id, client.id()) {
             return;
         }
         if !state.virtual_keyboard_admit(id, &request) {
@@ -75,7 +84,14 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Skarn>> for Skarn {
         vk: &ZwpVirtualKeyboardV1,
         _data: &VirtualKeyboardUserData<Skarn>,
     ) {
-        let Some(id) = state.synthetic.source_of(&SourceKind::VirtualKeyboard(vk.id())) else {
+        let typist = state.synthetic.typist.keyboard.as_ref() == Some(&vk.id());
+        let kind = if typist {
+            state.synthetic.typist.keyboard = None;
+            SourceKind::Typist
+        } else {
+            SourceKind::VirtualKeyboard(vk.id())
+        };
+        let Some(id) = state.synthetic.source_of(&kind) else {
             return;
         };
         if state.synthetic.sources.get(&id).is_some_and(|source| source.vk_held()) {
@@ -86,13 +102,23 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData<Skarn>> for Skarn {
 }
 
 impl Skarn {
-    /// The source of virtual keyboard `vk`, registered at its first request.
-    fn virtual_keyboard_source(&mut self, vk: &ZwpVirtualKeyboardV1) -> SyntheticId {
-        let kind = SourceKind::VirtualKeyboard(vk.id());
-        match self.synthetic.source_of(&kind) {
+    /// The source of virtual keyboard `vk` of `client`, registered at its first request, and
+    /// whether it is the typist's.
+    fn virtual_keyboard_source(&mut self, client: &Client, vk: &ZwpVirtualKeyboardV1) -> (SyntheticId, bool) {
+        let typist = matches!(client_role(client), Some(ClientRole::Typist));
+        let kind = if typist {
+            // The typist makes one keyboard per connection; a keyboard it made before is gone
+            // with its connection, and `destroyed` forgot it.
+            self.synthetic.typist.keyboard = Some(vk.id());
+            SourceKind::Typist
+        } else {
+            SourceKind::VirtualKeyboard(vk.id())
+        };
+        let id = match self.synthetic.source_of(&kind) {
             Some(id) => id,
             None => self.synthetic_register(kind),
-        }
+        };
+        (id, typist)
     }
 
     /// Whether `request` of virtual keyboard `id` goes on to Smithay: the gate, the keys it

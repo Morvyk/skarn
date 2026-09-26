@@ -85,7 +85,6 @@ pub enum ActionStart {
     Done(Result<ActionReply, IpcError>),
     /// It completes later through the server's state (`IpcState::complete(job, result)`); binds
     /// ignore it.
-    #[allow(dead_code)] // Constructed by the asynchronous arms (S1.IPC.6, S1.IPC.11, S1.SHOT.4).
     Pending(JobId),
 }
 
@@ -260,14 +259,14 @@ impl Skarn {
             Action::SwitchKeyboardLayout { .. } => unsupported("switch-keyboard-layout"),
             Action::ToggleShortcutsInhibit {} => unsupported("shortcuts-inhibit"),
 
-            // Synthetic input (02 §13; the typist is S1.IPC.11). IPC only: binds cannot hold them.
+            // Synthetic input (02 §13). IPC only: binds cannot hold them.
             Action::PointerMove { .. }
             | Action::PointerMoveRelative { .. }
             | Action::PointerButton { .. }
             | Action::PointerScroll { .. }
             | Action::Key { .. }
             | Action::ReleaseInput {} => self.synthetic_ipc_action(action, ctx),
-            Action::SendKeys { .. } | Action::Type { .. } => unsupported("typist"),
+            Action::SendKeys { .. } | Action::Type { .. } => self.typist_action(action, ctx),
 
             // Capture.
             Action::Screenshot(_) => unsupported("screenshot"),

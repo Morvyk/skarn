@@ -50,12 +50,21 @@
 //! ([`Skarn::synthetic_set_virtual_devices`]): turning it off removes the globals, so clients
 //! that listed them are told they are gone.
 //!
+//! # The typist
+//!
+//! `type` and `send-keys` ([`typist`]) are typed by a Wayland client of Skarn's own, on a thread,
+//! through a virtual keyboard with a keymap it generates, so that any character can be typed
+//! whatever the user's layout. Its keyboard is a [`SourceKind::Typist`] source: gated and
+//! released like the others, but never user activity. A closing gate or a closing connection
+//! cancels its jobs.
+//!
 //! [`keymap`] finds the keys that type a keysym in the seat's keymap, for the `key` action and
 //! the headless test control socket.
 
 pub mod keymap;
 #[cfg(test)]
 mod tests;
+pub mod typist;
 pub mod virtual_keyboard;
 pub mod virtual_pointer;
 #[cfg(test)]
@@ -116,7 +125,6 @@ pub enum SourceKind {
     /// A `zwlr_virtual_pointer_v1` object (wlrctl, wayvnc, lan-mouse).
     VirtualPointer(ObjectId),
     /// Skarn's own typist client (`type`, `send-keys`).
-    #[allow(dead_code)] // Registered by the typist (S1.IPC.11).
     Typist,
 }
 
@@ -278,6 +286,8 @@ pub struct SyntheticInput {
     bounce_pending: bool,
     /// The virtual-device managers, while `[input] virtual_devices` is on.
     virtual_globals: Option<VirtualGlobals>,
+    /// The typist's thread, client and jobs.
+    pub(crate) typist: typist::Typist,
 }
 
 /// The globals of the virtual keyboard and pointer managers offered to regular clients.
@@ -311,6 +321,7 @@ impl Default for SyntheticInput {
             gate: Ok(()),
             bounce_pending: false,
             virtual_globals: None,
+            typist: typist::Typist::default(),
         }
     }
 }
@@ -580,6 +591,7 @@ impl Skarn {
                 }
                 self.synthetic_release_all(id);
             }
+            self.typist_gate_closed(reason);
         }
         if std::mem::take(&mut self.synthetic.bounce_pending) {
             self.synthetic_bounce_focus();
@@ -677,11 +689,13 @@ impl Skarn {
         self.synthetic_refresh();
     }
 
-    /// IPC connection `conn` closed: what it held is released and its source forgotten.
+    /// IPC connection `conn` closed: what it held is released and its source forgotten, and its
+    /// typist job is cancelled.
     pub(crate) fn synthetic_ipc_closed(&mut self, conn: ConnId) {
         if let Some(id) = self.synthetic.ipc_source(conn) {
             self.synthetic_unregister(id);
         }
+        self.typist_connection_closed(conn);
     }
 
     /// Who runs a `[binds]` entry a key of `source` fired, and what it may use: a bind pressed on
