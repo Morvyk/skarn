@@ -118,6 +118,9 @@ impl Skarn {
         if change.intersects(!(WindowChange::ICON | WindowChange::URGENT)) {
             self.ftm.mark_dirty();
         }
+        if change.contains(WindowChange::URGENT) {
+            self.workspace_protocol_changed();
+        }
     }
 
     /// The keyboard focus moved to `focus`; `None` = nothing has it. Called from
@@ -139,6 +142,7 @@ impl Skarn {
     pub fn on_workspaces_changed(&mut self) {
         self.ipc_workspaces_changed();
         self.ftm.mark_dirty();
+        self.workspace_protocol_changed();
     }
 
     /// The focused output changed (`None`: no output left). Called by `apply_workspace_changes`
@@ -184,6 +188,7 @@ impl Skarn {
     /// outputs by the client's `wl_output`s (the window protocols) send it what is on it.
     pub fn on_output_bound(&mut self, output: &Output, wl_output: &WlOutput) {
         self.ftm_output_bound(output, wl_output);
+        self.workspace_output_bound(output, wl_output);
     }
 
     /// A new output is up: called at the end of a successful `connector_connected` (after
@@ -194,6 +199,7 @@ impl Skarn {
         self.workspace_output_added(output);
         self.ipc_outputs_changed();
         self.ftm.mark_dirty();
+        self.workspace_protocol_changed();
     }
 
     /// An output is about to be removed (start of `remove_output`; also for `enabled = false`).
@@ -203,6 +209,7 @@ impl Skarn {
         self.ipc_outputs_changed();
         self.ftm.mark_dirty();
         self.output_power_removed(output);
+        self.workspace_protocol_changed();
     }
 
     /// Capture thumbnails changed: the capture pass drew at least one of them.

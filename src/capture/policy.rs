@@ -106,6 +106,13 @@ pub fn may_list_toplevels(class: ClientClass) -> bool {
     matches!(class, ClientClass::Portal | ClientClass::Regular | ClientClass::Dialog)
 }
 
+/// Whether a client of `class` may see the globals that control other clients' windows and the
+/// workspaces (ext-workspace, wlr-foreign-toplevel-management, wlr-output-power-management): a
+/// bar or a dock is an unsandboxed tool of the user's session, and nothing else needs them.
+pub fn may_manage_windows(class: ClientClass) -> bool {
+    class == ClientClass::Regular
+}
+
 /// Whether a client of `class` may see ext- and wlr-data-control, which read and set every
 /// selection in the background: clipboard managers are unsandboxed tools of the user's session,
 /// and nothing else needs them.
