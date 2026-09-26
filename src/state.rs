@@ -380,6 +380,9 @@ pub struct Skarn {
     pub ipc: crate::ipc::IpcState,
     /// The native screenshot tool (see [`crate::screenshot`]).
     pub screenshot: crate::screenshot::ScreenshotState,
+    /// The synthetic-input core: sources, the gate, held keys and buttons (see
+    /// [`crate::synthetic`]).
+    pub synthetic: crate::synthetic::SyntheticInput,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -568,6 +571,7 @@ impl Skarn {
             selection,
             ipc,
             screenshot,
+            synthetic: Default::default(),
         })
     }
 

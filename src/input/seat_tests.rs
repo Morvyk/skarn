@@ -15,6 +15,9 @@
 //! any compositor exists; `gsettings`, which the decorations run, gets no dconf and no bus either)
 //! and builds one compositor at a time. The backend names a DRM node, the first render node
 //! found; on a machine without one the tests print why and pass.
+//!
+//! The IPC's input actions are tested on this harness too (`src/synthetic/tests.rs`), which is
+//! why it is `pub(crate)`; its client writes down the keys it is sent for them.
 
 use std::{
     os::{
@@ -134,16 +137,16 @@ fn render_node() -> Option<DrmNode> {
 }
 
 /// A compositor without devices: its event loop and its state.
-struct Harness {
-    event_loop: EventLoop<'static, Skarn>,
-    state: Skarn,
+pub(crate) struct Harness {
+    pub(crate) event_loop: EventLoop<'static, Skarn>,
+    pub(crate) state: Skarn,
     _guard: MutexGuard<'static, ()>,
 }
 
 impl Harness {
     /// A compositor with the default bindings and a US keyboard, or `None` (and why, printed)
     /// when the machine has no DRM node to name.
-    fn new() -> Option<Harness> {
+    pub(crate) fn new() -> Option<Harness> {
         let guard = COMPOSITOR.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         private_runtime_dir();
         let Some(node) = render_node() else {
@@ -178,7 +181,7 @@ impl Harness {
     }
 
     /// Maps an output `name` of `size` at `location` in the space, as a backend does.
-    fn add_output(&mut self, name: &str, size: (i32, i32), location: (i32, i32)) -> Output {
+    pub(crate) fn add_output(&mut self, name: &str, size: (i32, i32), location: (i32, i32)) -> Output {
         let properties = PhysicalProperties {
             size: (600, 340).into(),
             subpixel: Subpixel::Unknown,
@@ -202,7 +205,7 @@ impl Harness {
     }
 
     /// Handles what the clients sent and sends the answers, as a turn of the main loop does.
-    fn dispatch(&mut self) {
+    pub(crate) fn dispatch(&mut self) {
         self.event_loop
             .dispatch(Some(Duration::ZERO), &mut self.state)
             .expect("the event loop dispatches");
@@ -214,7 +217,7 @@ impl Harness {
     }
 
     /// A client with a seat, xdg-shell and shm.
-    fn connect(&mut self) -> App {
+    pub(crate) fn connect(&mut self) -> App {
         let (server, client) = UnixStream::pair().expect("a socket pair");
         self.state.accept_client(server, ClientRole::Regular);
         let mut app = App::new(client);
@@ -225,18 +228,18 @@ impl Harness {
     }
 
     /// The pointer's position.
-    fn pointer(&self) -> Point<f64, Logical> {
+    pub(crate) fn pointer(&self) -> Point<f64, Logical> {
         self.state.pointer.current_location()
     }
 
     /// The key `keycode` goes down or up, from `source`.
-    fn key(&mut self, keycode: u32, state: KeyState, source: InputSource, binds: bool) {
+    pub(crate) fn key(&mut self, keycode: u32, state: KeyState, source: InputSource, binds: bool) {
         self.state
             .keyboard_key(Keycode::new(keycode), state, 0, None, source, binds);
     }
 
     /// `Super+Shift+E` goes down and comes up again, from `source`.
-    fn super_shift_e(&mut self, source: InputSource, binds: bool) {
+    pub(crate) fn super_shift_e(&mut self, source: InputSource, binds: bool) {
         for key in [KEY_SUPER_L, KEY_SHIFT_L, KEY_E] {
             self.key(key, KeyState::Pressed, source, binds);
         }
@@ -331,9 +334,24 @@ impl wayland_client::Dispatch<WlKeyboard, ()> for Seen {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let wl_keyboard::Event::Enter { surface, .. } = event {
-            seen.events
-                .push(format!("keyboard.enter {}", surface.id().protocol_id()));
+        match event {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                seen.events
+                    .push(format!("keyboard.enter {}", surface.id().protocol_id()));
+            }
+            wl_keyboard::Event::Leave { surface, .. } => {
+                seen.events
+                    .push(format!("keyboard.leave {}", surface.id().protocol_id()));
+            }
+            // As evdev codes, the protocol's: xkb's minus 8.
+            wl_keyboard::Event::Key { key, state, .. } => {
+                let state = match state {
+                    WEnum::Value(wl_keyboard::KeyState::Pressed) => "pressed",
+                    _ => "released",
+                };
+                seen.events.push(format!("keyboard.key {key} {state}"));
+            }
+            _ => {}
         }
     }
 }
@@ -386,14 +404,14 @@ struct Globals {
 }
 
 /// A toplevel window of the client.
-struct Toplevel {
-    surface: WlSurface,
+pub(crate) struct Toplevel {
+    pub(crate) surface: WlSurface,
     _xdg_surface: XdgSurface,
     _toplevel: XdgToplevel,
 }
 
 /// The client: its connection and what it received.
-struct App {
+pub(crate) struct App {
     conn: Connection,
     queue: EventQueue<Seen>,
     qh: QueueHandle<Seen>,
@@ -420,7 +438,7 @@ impl App {
 
     /// Sends what is queued and returns once everything the compositor answered has been
     /// dispatched.
-    fn sync(&mut self, harness: &mut Harness) {
+    pub(crate) fn sync(&mut self, harness: &mut Harness) {
         let syncs = self.seen.syncs;
         let _callback = self.conn.display().sync(&self.qh, ());
         for _ in 0..16 {
@@ -459,7 +477,7 @@ impl App {
     }
 
     /// A toplevel of `width` × `height`, configured and drawn, so that the compositor maps it.
-    fn window(&mut self, harness: &mut Harness, width: i32, height: i32) -> Toplevel {
+    pub(crate) fn window(&mut self, harness: &mut Harness, width: i32, height: i32) -> Toplevel {
         let globals = self.globals();
         let surface = globals.compositor.create_surface(&self.qh, ());
         let xdg_surface = globals.wm_base.get_xdg_surface(&surface, &self.qh, ());
@@ -488,7 +506,7 @@ impl App {
     }
 
     /// The events received since the last call.
-    fn events(&mut self) -> Vec<String> {
+    pub(crate) fn events(&mut self) -> Vec<String> {
         std::mem::take(&mut self.seen.events)
     }
 }

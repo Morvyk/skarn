@@ -353,9 +353,11 @@ impl Skarn {
         server::stop(self, "exit");
     }
 
-    /// The IPC's step of the loop turn: `sync` replies, deadlines, and connections with work
-    /// left over. Nothing when there are no connections.
+    /// The IPC's step of the loop turn: the synthetic-input gate ([`Skarn::synthetic_refresh`]),
+    /// `sync` replies, deadlines, and connections with work left over. Nothing when there are no
+    /// connections and the gate did not close.
     pub fn ipc_refresh(&mut self) {
+        self.synthetic_refresh();
         server::refresh(self, Instant::now());
     }
 
