@@ -120,6 +120,7 @@ impl Skarn {
     pub fn on_focus_changed(&mut self, focus: Option<&KeyboardFocusTarget>) {
         self.ipc_focus_changed(focus);
         self.workspace_focus_changed(focus);
+        self.activation_focus_changed(focus);
     }
 
     /// The workspace model changed: a workspace was created, destroyed, renamed, shown, hidden or

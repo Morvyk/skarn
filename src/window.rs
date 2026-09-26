@@ -425,6 +425,7 @@ pub struct WindowFacts {
     focus_stamp: Cell<u64>,
     last_focused: Cell<Option<Duration>>,
     inhibits_idle: Cell<bool>,
+    x11_urgency_hint: Cell<bool>,
 }
 
 impl WindowFacts {
@@ -467,6 +468,12 @@ impl WindowFacts {
     pub fn inhibits_idle(&self) -> bool {
         self.inhibits_idle.get()
     }
+
+    /// Records the urgency flag of an X11 window's `WM_HINTS` as last read; `true` when that
+    /// changed it.
+    pub fn set_x11_urgency_hint(&self, urgent: bool) -> bool {
+        self.x11_urgency_hint.replace(urgent) != urgent
+    }
 }
 
 /// The focus counter: one sequence for every window and the whole session, so stamps order the
@@ -492,7 +499,6 @@ fn with_facts<T>(window: &Window, f: impl FnOnce(&WindowFacts) -> T) -> T {
 /// a change with `on_window_changed(window, WindowChange::URGENT)`, which the workspace's urgency
 /// and the IPC follow. Sources: xdg-activation without a valid token, X11 `WM_HINTS` (WM.12), the
 /// IPC's `set-window-urgent`; the window becoming active clears it.
-#[allow(dead_code)] // Called by WM.12 and the IPC (IPC.6).
 pub fn set_urgent(window: &Window, urgent: bool) -> bool {
     with_facts(window, |facts| facts.set_urgent(urgent))
 }
@@ -534,6 +540,13 @@ pub fn set_inhibits_idle(window: &Window, inhibits: bool) -> bool {
 #[allow(dead_code)] // Read by the IPC (IPC.4).
 pub fn inhibits_idle(window: &Window) -> bool {
     with_facts(window, WindowFacts::inhibits_idle)
+}
+
+/// Records the urgency flag of the X11 window `window`'s `WM_HINTS` as last read; `true` when
+/// that changed it. Kept so that only a change of the flag changes the window's urgency, not
+/// every `WM_HINTS` update ([`Skarn::x11_hints_changed`](crate::state::Skarn)).
+pub fn set_x11_urgency_hint(window: &Window, urgent: bool) -> bool {
+    with_facts(window, |facts| facts.set_x11_urgency_hint(urgent))
 }
 
 /*
@@ -914,6 +927,15 @@ mod tests {
         assert!(!facts.set_urgent(true), "urgent already");
         assert!(facts.set_urgent(false));
         assert!(!facts.is_urgent());
+    }
+
+    #[test]
+    fn the_x11_urgency_hint_reports_only_real_changes() {
+        let facts = WindowFacts::default();
+        assert!(!facts.set_x11_urgency_hint(false), "no hint at first");
+        assert!(facts.set_x11_urgency_hint(true));
+        assert!(!facts.set_x11_urgency_hint(true), "WM_HINTS rewritten with the flag still set");
+        assert!(facts.set_x11_urgency_hint(false));
     }
 
     #[test]

@@ -453,6 +453,8 @@ impl XwmHandler for Skarn {
         if !self.is_parked(&window) {
             self.focus_window(&window, SERIAL_COUNTER.next_serial());
         }
+        // A window mapped with its urgency hint already set (none comes with `property_notify`).
+        self.x11_hints_changed(&window);
         // Managed and mapped: the toplevel list shows it from now on.
         self.capture.toplevels_changed();
         self.on_window_opened(&window);
@@ -580,6 +582,11 @@ impl XwmHandler for Skarn {
                 crate::decor::with_decoration(&window, |deco| deco.icon_dirty = true);
                 self.refresh_window_icon(&window);
                 self.on_window_changed(&window, WindowChange::APP_ID);
+            }
+            // Its urgency flag (nothing to repaint: the urgency is shown by the bar).
+            WmWindowProperty::Hints => {
+                self.x11_hints_changed(&window);
+                return;
             }
             _ => return,
         }
