@@ -1867,8 +1867,90 @@ fn a_folder_dialog_does_not_take_the_neighbour_of_a_folder_that_went() {
     s.changed(vec![change]);
     assert_eq!(s.cursor().as_deref(), Some("sub"));
     assert!(s.selected().is_empty());
+    // Enter meant the folder that went: there is nowhere to go, and nothing is answered.
+    assert!(s.press(KeyCode::Enter).is_empty());
+    assert_eq!(s.model.cwd(), Path::new(DOCS));
     s.accept();
     assert_eq!(s.uris(), [uri(DOCS)]);
+}
+
+/// The file the user chose goes just before they press Enter: Enter opens nothing, least of
+/// all the neighbour the cursor moved on to, until the user puts the cursor somewhere.
+#[test]
+fn enter_does_not_open_the_neighbour_of_a_file_that_went() {
+    let mut s = Session::start(open_docs(false, false), &docs());
+    s.scan();
+    s.click("b.txt");
+    let change = s.deleted("b.txt");
+    s.changed(vec![change]);
+    assert_eq!(s.cursor().as_deref(), Some("c.txt"));
+    assert!(s.selected().is_empty());
+    assert!(!s.model.can_accept());
+    assert!(s.press(KeyCode::Enter).is_empty());
+    // The user moves the cursor, which is theirs again.
+    s.press(KeyCode::Up);
+    assert_eq!(s.cursor().as_deref(), Some("a.txt"));
+    s.press(KeyCode::Enter);
+    assert_eq!(s.uris(), uris(&["/home/u/docs/a.txt"]));
+
+    // Nor is a folder the cursor moved on to gone into, by Enter or by the default button.
+    let fs = FakeFs::new();
+    fs.dir("/home/u/docs/sub").file("/home/u/docs/x.txt");
+    let mut s = Session::start(open_docs(false, false), &fs);
+    s.scan();
+    s.click("x.txt");
+    let change = s.deleted("x.txt");
+    s.changed(vec![change]);
+    assert_eq!(s.cursor().as_deref(), Some("sub"));
+    assert!(!s.model.can_accept());
+    assert!(s.press(KeyCode::Enter).is_empty());
+    assert!(s.accept().is_empty());
+    assert_eq!(s.model.cwd(), Path::new(DOCS));
+    // Space chooses the row the cursor is on.
+    s.press(KeyCode::Space);
+    assert!(s.model.can_accept());
+    s.press(KeyCode::Enter);
+    assert_eq!(s.model.cwd(), Path::new("/home/u/docs/sub"));
+}
+
+/// Several files chosen, and the one the cursor was on goes: Enter neither opens the neighbour
+/// nor drops what is still selected, which the default button opens.
+#[test]
+fn enter_keeps_the_rest_of_a_selection_whose_file_went() {
+    let fs = docs();
+    fs.file("/home/u/docs/d.txt");
+    let mut s = Session::start(open_docs(true, false), &fs);
+    s.scan();
+    s.click("a.txt");
+    s.model.modifiers_changed(Mods::CTRL);
+    s.click("c.txt");
+    s.model.modifiers_changed(Mods::NONE);
+    let change = s.deleted("c.txt");
+    s.changed(vec![change]);
+    assert_eq!(s.cursor().as_deref(), Some("d.txt"));
+    assert_eq!(s.selected(), ["a.txt"]);
+    assert!(s.press(KeyCode::Enter).is_empty());
+    assert_eq!(s.selected(), ["a.txt"]);
+    s.accept();
+    assert_eq!(s.uris(), uris(&["/home/u/docs/a.txt"]));
+
+    // A row the user selected is theirs, cursor or not: Ctrl+A, then Enter, opens them all.
+    fs.file("/home/u/docs/c.txt");
+    let mut s = Session::start(open_docs(true, false), &fs);
+    s.scan();
+    s.click("c.txt");
+    let change = s.deleted("c.txt");
+    s.changed(vec![change]);
+    s.key(ctrl('a'));
+    s.press(KeyCode::Enter);
+    assert_eq!(
+        s.uris(),
+        uris(&[
+            "/home/u/docs/a.txt",
+            "/home/u/docs/b.txt",
+            "/home/u/docs/d.txt"
+        ])
+    );
 }
 
 /// An entry that changed so that the filter refuses it leaves the list, as one gone does.
@@ -1969,7 +2051,8 @@ fn a_folder_that_changed_beyond_words_is_listed_again_quietly() {
 }
 
 /// The folder on show deleted: the list says so, and the folder is listed again when the
-/// watch hears of it anew.
+/// watch hears of it anew: a change to a folder that could not be listed, or the rescan the
+/// watch reports when a folder is back at the path.
 #[test]
 fn a_folder_that_went_away_says_so() {
     let mut s = Session::start(open_docs(false, false), &docs());
@@ -1990,9 +2073,15 @@ fn a_folder_that_went_away_says_so() {
         s.changed(vec![change]),
         [Effect::StartScan { .. }]
     ));
+    let effects = s.done(Err(ScanError::NotFound));
+    assert!(s.took(effects).is_empty());
+    // Under the same watch, which follows the path.
+    let effects = s.model.folder_changed(s.watch);
+    assert!(matches!(s.took(effects), [Effect::StartScan { .. }]));
     s.scan();
     assert_eq!(s.rows(), ["sub", "a.txt", "b.txt", "c.txt", "x.txt"]);
     assert_eq!(s.model.scan_state(), &ScanState::Ready);
+    assert_eq!(s.model.list_message(), None);
 }
 
 /// The rows in view stay there whatever comes and goes above them; at its very top the list
