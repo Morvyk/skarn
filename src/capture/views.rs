@@ -106,7 +106,6 @@ use smithay::{
             utils::DamageBag,
             Bind, Color32F, ContextId, Offscreen, Renderer,
         },
-        session::Session as _,
     },
     desktop::Window,
     input::pointer::CursorImageStatus,
@@ -1001,7 +1000,7 @@ impl Skarn {
         }
         // Nothing is drawn while the session is paused (another VT has the GPU); what changes
         // meanwhile is still recorded when it becomes active again, and the outputs repaint.
-        if !self.backend.session.is_active() {
+        if !self.backend.is_active() {
             return;
         }
         let now = Instant::now();

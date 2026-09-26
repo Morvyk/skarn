@@ -14,6 +14,11 @@
 //!    wait for the portal to be ready.
 //!
 //! The loop runs until `Super+Shift+E` (or SIGINT/SIGTERM/SIGHUP) clears [`Skarn::running`].
+//!
+//! Steps 1 and 3 to 5 are KMS's; the rest ([`finish_startup`], [`main_loop`], and per output
+//! [`Skarn::finish_output_setup`] behind an [`sink::OutputSink`]) does not care where frames go,
+//! so the headless backend shares it. Code outside the KMS paths asks [`Backend::is_active`] and
+//! [`Backend::change_vt`] rather than the libseat session, which headless does not have.
 
 pub mod apply;
 pub mod device;
@@ -21,6 +26,7 @@ pub mod hdr;
 pub mod overlay;
 pub mod render_elements;
 pub mod scanner;
+pub mod sink;
 pub mod surface;
 pub mod vrr;
 
@@ -38,7 +44,10 @@ use smithay::{
         input::{DeviceCapability, InputEvent},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::ImportMemWl,
-        session::{libseat::LibSeatSession, Event as SessionEvent, Session},
+        session::{
+            libseat::{self, LibSeatSession},
+            Event as SessionEvent, Session,
+        },
         udev::{all_gpus, primary_gpu, UdevBackend, UdevEvent},
     },
     input::keyboard::LedState,
@@ -56,7 +65,7 @@ use smithay::{
 };
 use tracing::{debug, error, info, warn};
 
-use crate::{cursor::Cursor, render::VulkanRenderer, state::Skarn};
+use crate::{config::Config, cursor::Cursor, render::VulkanRenderer, state::Skarn};
 use device::{Device, OutputId};
 
 /// Runtime switches read from the environment.
@@ -95,10 +104,12 @@ fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The KMS backend state owned by [`Skarn`].
+/// The backend state owned by [`Skarn`]: KMS, or offscreen outputs when headless.
 pub struct Backend {
-    /// The libseat session (device access, VT switching).
-    pub session: LibSeatSession,
+    /// The libseat session (device access, VT switching); `None` when headless, which opens no
+    /// seat, no udev and no libinput. Code outside the KMS paths asks [`Backend::is_active`] and
+    /// [`Backend::change_vt`] instead of reaching for it.
+    pub session: Option<LibSeatSession>,
     /// The GPU everything is rendered on (render node when available).
     pub primary_gpu: DrmNode,
     /// The primary (KMS) node of that GPU.
@@ -126,9 +137,34 @@ impl Backend {
             .unwrap_or(crate::color::OutputColorState::SDR)
     }
 
-    /// The libseat seat name.
+    /// The libseat seat name (`"headless"` without a session).
     pub fn seat_name(&self) -> String {
-        self.session.seat()
+        match &self.session {
+            Some(session) => session.seat(),
+            None => "headless".to_owned(),
+        }
+    }
+
+    /// Whether the session has the devices (another virtual terminal may have them while it is
+    /// paused). Always true when headless: nothing else can take an offscreen output away.
+    pub fn is_active(&self) -> bool {
+        self.session.as_ref().map_or(true, |session| session.is_active())
+    }
+
+    /// Switches to virtual terminal `vt`; a no-op when headless, which has no terminal.
+    pub fn change_vt(&mut self, vt: i32) -> Result<(), libseat::Error> {
+        match self.session.as_mut() {
+            Some(session) => session.change_vt(vt),
+            None => {
+                debug!(vt, "no virtual terminal to switch to: headless");
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether this is the headless backend (no session, no KMS).
+    pub fn is_headless(&self) -> bool {
+        self.session.is_none()
     }
 
     /// The primary GPU's device state.
@@ -160,7 +196,7 @@ impl Backend {
             .get_mut(&id.node)
             .and_then(|device| device.surfaces.get_mut(&id.crtc))
         {
-            surface.drm_output.reset_buffers();
+            surface.sink.reset_buffers();
         }
     }
 
@@ -174,7 +210,7 @@ impl Backend {
                 continue;
             }
             for surface in device.surfaces.values_mut() {
-                surface.drm_output.reset_buffers();
+                surface.sink.reset_buffers();
             }
         }
     }
@@ -186,13 +222,15 @@ impl Backend {
             device.surfaces.clear();
         }
         for (_, device) in self.devices.drain() {
-            handle.remove(device.registration_token);
+            if let Some(kms) = &device.kms {
+                handle.remove(kms.registration_token);
+            }
             drop(device);
         }
     }
 }
 
-/// Runs the compositor until it exits (Super+Shift+E, SIGINT, SIGTERM, SIGHUP) or fails.
+/// Runs the compositor on KMS until it exits (Super+Shift+E, SIGINT, SIGTERM, SIGHUP) or fails.
 pub fn run() -> Result<(), Box<dyn Error>> {
     let mut event_loop: EventLoop<'static, Skarn> = EventLoop::try_new()?;
     let display: Display<Skarn> = Display::new()?;
@@ -227,7 +265,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // The cursor theme comes straight from the config (the environment is never modified).
     let cursor_selection = crate::config::cursor_selection(&config.general);
     let backend = Backend {
-        session,
+        session: Some(session.clone()),
         primary_gpu,
         primary_node,
         devices: HashMap::new(),
@@ -243,15 +281,24 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     state.config = config.clone();
     state.binds = crate::config::compile_binds(&config);
     state.cursor_selection = cursor_selection;
-    init_udev(&mut state, &event_loop.handle(), session_notifier)?;
+    init_udev(&mut state, &event_loop.handle(), session, session_notifier)?;
+
+    finish_startup(&mut state, &event_loop, &config);
+    main_loop(state, event_loop);
+    Ok(())
+}
+
+/// Everything after the outputs exist, shared by every backend: the signal handlers, the
+/// configuration's apply pass, XWayland, the portal, the config watcher and the startup gate.
+pub(crate) fn finish_startup(state: &mut Skarn, event_loop: &EventLoop<'static, Skarn>, config: &Config) {
     if let Err(err) = install_signal_handler(&event_loop.handle()) {
         warn!("cannot install signal handlers: {err}");
     }
 
     // Outputs exist now: the idempotent apply pass (nothing changes when the outputs already
     // match), then start the portal, watch the file for changes and run the startup commands.
-    state.apply_config(&config);
-    state.apply_input_config(&config);
+    state.apply_config(config);
+    state.apply_input_config(config);
     if config.general.xwayland {
         // After the outputs exist, so XWayland is told the scale of the first one.
         state.start_xwayland();
@@ -264,7 +311,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
     // The startup commands wait for the portal (2 s at most), so they can use it at once.
     state.arm_startup_gate(config.general.startup.clone());
+}
 
+/// Dispatches the loop until [`Skarn::running`] is cleared, then shuts down: the portal, the
+/// environment the user's sessions share, the outputs and the devices. Shared by every backend.
+pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Skarn>) {
     info!(socket = state.socket_name, "skarn is running; press Super+Shift+E to exit");
     while state.running {
         if let Err(err) = event_loop.dispatch(None, &mut state) {
@@ -298,7 +349,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     state.restore_session_env();
     let handle = event_loop.handle();
     state.backend.shutdown(&handle);
-    Ok(())
 }
 
 /// Chooses the GPU to render on: `SKARN_DRM_DEVICE`, else udev's primary GPU (its render
@@ -327,14 +377,15 @@ fn select_primary_gpu(seat: &str) -> Result<DrmNode, Box<dyn Error>> {
 fn init_udev(
     state: &mut Skarn,
     handle: &LoopHandle<'static, Skarn>,
-    session_notifier: smithay::backend::session::libseat::LibSeatSessionNotifier,
+    session: LibSeatSession,
+    session_notifier: libseat::LibSeatSessionNotifier,
 ) -> Result<(), Box<dyn Error>> {
     let seat_name = state.seat_name.clone();
     let udev_backend = UdevBackend::new(&seat_name)?;
 
     // libinput
     let mut libinput_context =
-        Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(state.backend.session.clone().into());
+        Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(session.into());
     libinput_context
         .udev_assign_seat(&seat_name)
         .map_err(|()| format!("failed to assign libinput to seat {seat_name}"))?;
@@ -376,8 +427,8 @@ fn init_udev(
                 // shortcuts held down come up now, and their keys' releases, should they come,
                 // stay away from clients.
                 state.portal.grabs.release_all(state.clock.now().into());
-                for device in state.backend.devices.values_mut() {
-                    device.drm_output_manager.pause();
+                for kms in state.backend.devices.values_mut().filter_map(|device| device.kms.as_mut()) {
+                    kms.drm_output_manager.pause();
                 }
             }
             SessionEvent::ActivateSession => {
@@ -391,10 +442,10 @@ fn init_udev(
                 state.ui_apply();
                 let nodes: Vec<DrmNode> = state.backend.devices.keys().copied().collect();
                 for node in nodes {
-                    if let Some(device) = state.backend.devices.get_mut(&node) {
+                    if let Some(kms) = state.backend.devices.get_mut(&node).and_then(|device| device.kms.as_mut()) {
                         // Keep the connector state (avoids a modeset flicker); test failures
                         // caused by a foreign master are handled by resetting on demand.
-                        if let Err(err) = device.drm_output_manager.activate(false) {
+                        if let Err(err) = kms.drm_output_manager.activate(false) {
                             error!(%node, "failed to activate the drm device: {err}");
                             continue;
                         }
@@ -446,7 +497,10 @@ fn init_udev(
     let shm_formats: Vec<_> = device.renderer.shm_formats().collect();
     let dmabuf_formats = device.dmabuf_formats.clone();
     let render_node = device.render_node;
-    let drm_fd = device.drm_output_manager.device().device_fd().clone();
+    let Some(kms) = device.kms.as_ref() else {
+        return Err("the primary GPU has no KMS device".into());
+    };
+    let drm_fd = kms.drm_output_manager.device().device_fd().clone();
     state.shm_state.update_formats(shm_formats);
 
     let default_feedback = DmabufFeedbackBuilder::new(render_node.dev_id(), dmabuf_formats.iter().copied()).build()?;

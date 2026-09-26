@@ -917,11 +917,17 @@ impl Skarn {
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return false;
         };
-        let allocator = device.drm_output_manager.allocator().clone();
+        let Some(kms) = device.kms.as_ref() else {
+            return false;
+        };
+        let allocator = kms.drm_output_manager.allocator().clone();
         let render_formats = device.renderer.render_formats();
-        let device_fd = device.drm_output_manager.device().device_fd().clone();
-        let device_active = device.drm_output_manager.device().is_active();
+        let device_fd = kms.drm_output_manager.device().device_fd().clone();
+        let device_active = kms.drm_output_manager.device().is_active();
         let Some(surface) = device.surfaces.get_mut(&crtc) else {
+            return false;
+        };
+        let Some(drm_output) = surface.sink.drm() else {
             return false;
         };
         let output = surface.output.clone();
@@ -959,8 +965,7 @@ impl Skarn {
         let connector_change = connector_props.is_some();
 
         // 1. The swapchain format.
-        let previous_format = surface
-            .drm_output
+        let previous_format = drm_output
             .with_compositor(|compositor| (compositor.format(), compositor.modifiers().to_vec()));
         let mut new_format: Option<(Fourcc, Vec<Modifier>)> = None;
         if format_change {
@@ -976,8 +981,7 @@ impl Skarn {
                     debug!(output = output_name, ?code, "renderer has no explicit modifiers for this format");
                     continue;
                 }
-                let result = surface
-                    .drm_output
+                let result = drm_output
                     .with_compositor(|compositor| compositor.set_format(allocator.clone(), code, modifiers.iter().copied()));
                 match result {
                     Ok(()) => {
@@ -1055,13 +1059,13 @@ impl Skarn {
                     }
                     if new_format.is_some() {
                         let (code, modifiers) = previous_format;
-                        let reverted = surface.drm_output.with_compositor(|compositor| {
+                        let reverted = drm_output.with_compositor(|compositor| {
                             compositor.set_format(allocator.clone(), code, modifiers.iter().copied())
                         });
                         if let Err(err) = reverted {
                             error!(output = output_name, "failed to revert the swapchain format: {err}");
                         }
-                        surface.drm_output.reset_buffers();
+                        drm_output.reset_buffers();
                     }
                     if transient {
                         surface.color.pending = Some(PendingColorState { target, reason });
@@ -1080,13 +1084,13 @@ impl Skarn {
             // Kept on purpose although smithay leaks one MODE_ID blob per `reset_state` whose
             // mode is unchanged: the reset guarantees a full modeset for the first frame after
             // a swapchain pixel-format change, which NVIDIA needs to pick the new format up.
-            let reset = surface.drm_output.with_compositor(|compositor| compositor.reset_state());
+            let reset = drm_output.with_compositor(|compositor| compositor.reset_state());
             if let Err(err) = reset {
                 warn!(output = output_name, "failed to reset the compositor state: {err}");
             }
         }
         if format_change || connector_change || target != current {
-            surface.drm_output.reset_buffers();
+            drm_output.reset_buffers();
         }
         surface.color.state_applied(target);
         if !(format_change || connector_change || target != current) {
@@ -1127,7 +1131,10 @@ impl Skarn {
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;
         };
-        let device_fd = device.drm_output_manager.device().device_fd().clone();
+        let Some(kms) = device.kms.as_ref() else {
+            return;
+        };
+        let device_fd = kms.drm_output_manager.device().device_fd().clone();
         let mut requests: Vec<(crtc::Handle, String, OutputColorState, ColorChangeReason)> = Vec::new();
         for (crtc, surface) in device.surfaces.iter_mut() {
             // The kernel's VRR state may have been reset while the session was away.
@@ -1163,7 +1170,7 @@ impl Skarn {
                     }
                     surface.color.blob = new_blob;
                     surface.color.reapply = false;
-                    surface.drm_output.reset_buffers();
+                    surface.sink.reset_buffers();
                     info!(
                         output = surface.output.name(),
                         "re-applied the connector colour properties for {}",
