@@ -779,6 +779,18 @@ impl Skarn {
         self.schedule_repaint_output(output);
     }
 
+    /// Whether `surface` is a lock surface of the lock that holds the session, which is not
+    /// being unlocked: whether its commits are checked as a lock surface's (see
+    /// [`crate::dead_roles`]). Smithay does not say whether a lock surface's object is alive; one
+    /// the locker destroyed is no longer the lock's once the locker made another for its output,
+    /// the output went away or the lock ended, and after `unlock_and_destroy` the locker's
+    /// surfaces are on their way out.
+    pub(crate) fn lock_holds_surface(&self, surface: &WlSurface) -> bool {
+        matches!(self.lock.phase.kind(), PhaseKind::Locking | PhaseKind::Locked)
+            && !self.lock.unlock_pending
+            && self.lock.surfaces.values().any(|lock| lock.wl_surface() == surface)
+    }
+
     /// An output is going away (the body of [`Skarn::on_output_removed`]): its lock surface is
     /// forgotten; the next loop turn checks `locked` without it.
     pub(crate) fn lock_output_removed(&mut self, output: &Output) {

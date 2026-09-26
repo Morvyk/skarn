@@ -67,8 +67,9 @@ use smithay::{
         buffer::BufferHandler,
         commit_timing::{CommitTimerBarrierStateUserData, CommitTimingManagerState},
         compositor::{
-            add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface, with_states, BufferAssignment,
-            CompositorClientState, CompositorHandler, CompositorState, RegionAttributes, SurfaceAttributes, SurfaceData,
+            add_blocker, add_post_commit_hook, add_pre_commit_hook, get_parent, is_sync_subsurface, with_states,
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, RegionAttributes,
+            SurfaceAttributes, SurfaceData,
         },
         cursor_shape::CursorShapeManagerState,
         pointer_constraints::{with_pointer_constraint, PointerConstraint, PointerConstraintsHandler, PointerConstraintsState},
@@ -1167,6 +1168,10 @@ impl CompositorHandler for Skarn {
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
+        // First, before any role exists: a role's checks, which Smithay adds with the role, must
+        // not run for a commit after the role's object was destroyed (see `crate::dead_roles`).
+        add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| state.dead_role_pre_commit(surface));
+        add_post_commit_hook::<Self, _>(surface, |state, _dh, surface| state.dead_role_post_commit(surface));
         // Explicit sync: delay applying a commit until the buffer's acquire point signalled.
         // Buffers without an acquire point fall back to the dma-buf's implicit fences (which do
         // nothing on NVIDIA, see docs/ARCHITECTURE.md).

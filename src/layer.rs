@@ -455,6 +455,9 @@ pub fn handle_commit(state: &mut Skarn, surface: &WlSurface) -> bool {
 }
 
 #[cfg(test)]
+mod seat_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
