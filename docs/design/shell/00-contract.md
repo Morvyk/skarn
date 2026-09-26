@@ -748,6 +748,45 @@ Deviations accepted from package reports; later packages follow these over the t
 * **L5 (wave 1, QS.1).** The port repository starts with an empty root commit on `main`, then a
   verbatim-copy commit, then the port; `pragma ComponentBehavior: Bound` is used where qmllint
   needs it.
+* **L6 (wave 2, WM.3).** `Member` has `minimized: bool`; WM.4's minimize/restore call
+  `WorkspaceSet::minimize(window, offset)` / `unminimize(window) -> Option<offset>`, not `park`. A
+  removed output's slot leaves `outputs()` at once but `output_area(name)` reads it until
+  `forget_output`: the shell takes output areas from `output_area()`. `departed[N]` is also kept
+  when the last output goes. Changes are ordered as `Change::Hide`/`Change::Moved`'s doc comments
+  say (WM.4's `apply_workspace_changes` follows them). A following `move_family` focuses the
+  target without back-and-forth. `target_for_new_window(&mut self) -> (WorkspaceId, Vec<Change>)`.
+  `WorkspaceState::new(dh, config)` takes the DisplayHandle for WM.6's global. `WorkspaceInfo<W =
+  Window>` is generic.
+* **L7 (wave 2, WM.8).** Export sessions: `FrameResource::Export(Box<dyn ExportFrame>)` until WM.9
+  adds the generated type; `SessionResource::Export { manager, client }`; `Session.origin:
+  Option<ExtImageCaptureSourceV1>`. `stop_all` stops only sessions that count as sharing
+  (`is_sharing`): previews that do not light the indicator keep running on stop-sharing.
+  `PendingFrame.size` records the captured buffer size.
+* **L8 (wave 2, WM.10).** Until WM.4, "the focused output" in the layer code is the output of the
+  keyboard focus, else the one under the pointer (`focus_ordered_outputs`, which WM.4 replaces);
+  L2's re-fit covers maximized windows whose first output is the output. A window popup gets the
+  whole output while any window is fullscreen on it.
+* **L9 (wave 2, IPC.2).** `ActionOrigin::Bind` carries no chord; `JobId(pub u64)` is defined in
+  `src/ipc/mod.rs` (IPC.3 may replace it); `IpcError` is an alias of `skarn_ipc::ErrorBody`. Until
+  later packages, `id` on close/minimize/restore answers unsupported `window-ids`, spawn `cwd`/`env`
+  answers `spawn-cwd-env`, `toggle-hdr` other than a name or `"*"` answers `output-references`.
+  Window actions with nothing focused now answer `no-focused-window` (binds log it at debug). A
+  pointer-only action on a key chord is logged and skipped in `compile_binds` (WM.19 makes it an
+  error with position).
+* **L10 (wave 2, IPC.8).** `skarn msg schema` is not built (needs schemars derives and hand impls for
+  the custom-serde types): deferred to IPC.16 or a follow-up. `ClientError::Connect(PathBuf,
+  io::Error)` exists (exit 3 before `hello` is answered, 4 after); `Client::connect_with(path, name,
+  timeout)`, `hello()`; `cli::main(&[String])` and a testable `cli::run`. `--timeout 0` = none;
+  `--pretty` implies `--json`; global options come before the command; `screenshot -o - --json`
+  writes the ok object to stderr.
+* **L11 (wave 2, IPC.12).** `X11Event::Pid { pid: Option<u32> }`; X11 icons are kept per xid in
+  `XWaylandState.helper` (`X11HelperLink`) and report `WindowChange::ICON`; conversion to `Image` is
+  IPC.13's. `Skarn::x11_client_pid` and `x11_kill_client` take callbacks.
+* **L12 (wave 2, SHOT.5).** Setting a colour hold also cancels a running `hdr = "auto"` fall-back
+  timer; `display_peak` uses the output's current state (`is_hdr()`).
+* **L13 (process).** Agents never connect to the user's running displays (`DISPLAY=:0`,
+  `WAYLAND_DISPLAY` of the session): ignored tests that need X run only against a private Xwayland
+  or Xvfb, or are left to the TTY checklist.
 
 ## 1. Global rules
 
