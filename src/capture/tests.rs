@@ -2935,6 +2935,56 @@ fn an_idle_stream_is_removed_after_five_seconds() {
     assert_ne!(sessions[0], stream);
 }
 
+/// A window on a hidden workspace is drawn only while something captures it (01 §3.14): a
+/// preview stream of it, which lights no indicator, keeps it captured until it is idle, and its
+/// pending frame is drawn and delivered as any window frame; a thumbnail keeps it captured too.
+#[test]
+fn a_preview_or_a_thumbnail_keeps_a_hidden_window_captured() {
+    let mut harness = Harness::new();
+    assert!(!harness.state.capture.is_window_captured(EXPORTED));
+    let (mut peer, manager, handle) = export_client(&mut harness, window((0, 0, 64, 32), 1.0));
+    let frame = peer.export_frame(&mut harness, &manager, &handle, 0);
+    peer.take(&frame);
+    let buffer = peer.shm_buffer(&mut harness, 64, 32, wl_shm::Format::Xrgb8888);
+    frame.copy(&buffer, 0);
+    peer.sync(&mut harness);
+    let (stream, _) = harness.last_pending();
+    let capture = &harness.state.capture;
+    assert!(capture.is_window_captured(EXPORTED), "a preview captures it");
+    assert!(!capture.is_captured(EXPORTED), "though the IPC lists no sharing");
+    assert!(!capture.is_window_captured("another window"));
+
+    harness.render(stream, &[rect(0, 0, 64, 32)], Duration::ZERO);
+    peer.receive();
+    let events = peer.take(&frame);
+    assert_eq!(events.last(), Some(&Event::ExportReady), "{events:?}");
+    frame.destroy();
+    peer.sync(&mut harness);
+    export::refresh(&mut harness.state, Instant::now());
+    assert!(
+        harness.state.capture.is_window_captured(EXPORTED),
+        "not idle for long yet"
+    );
+    export::refresh(&mut harness.state, Instant::now() + IDLE_STREAM * 2);
+    assert!(
+        !harness.state.capture.is_window_captured(EXPORTED),
+        "an idle stream lets it sleep"
+    );
+
+    let thumbnail = harness.state.capture.thumbnail_create(super::ThumbnailSpec {
+        source: CaptureSource::Toplevel(EXPORTED.into()),
+        max_size: (320, 180).into(),
+        max_fps: 30,
+        paint_cursor: false,
+    });
+    assert!(
+        harness.state.capture.is_window_captured(EXPORTED),
+        "the picker's thumbnail"
+    );
+    harness.state.capture.thumbnail_destroy(thumbnail);
+    assert!(!harness.state.capture.is_window_captured(EXPORTED));
+}
+
 #[test]
 fn a_resize_before_the_draw_letterboxes_the_frame_and_never_fails_it() {
     let mut harness = Harness::new();
