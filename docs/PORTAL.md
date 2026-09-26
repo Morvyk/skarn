@@ -441,7 +441,10 @@ says what to do and for which application, the pointer is a crosshair, and lines
 under the pointer mark the pixel. A click anywhere but on the card, Enter or Space picks the pixel
 under the pointer (not in the first half second); Esc cancels. The portal then captures that output
 once, without the pointer, and returns the pixel's colour as red, green and blue from 0 to 1 (sRGB;
-an HDR output clipped at reference white).
+an HDR output clipped at reference white). Until that capture is done the picker keeps the keyboard
+and the pointer, its card and lines gone and every click and key ignored, so that the window under
+the pointer cannot change the pixel (a button lighting up, a click that went on) before the portal
+looked; Skarn gives them back after two seconds at the latest.
 
 Cancelled: 1. The window went away, no picker, the capture failed or the file could not be
 written (no free name included): 2.

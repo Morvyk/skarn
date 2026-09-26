@@ -60,7 +60,9 @@
 //! screencast picker, but for one source and never remembered, so the portal sends neither
 //! `set_multiple` nor `set_persist`. The colour picker (`skarn_color_picker_v1`) answers once:
 //! the output and the pixel of its captures the user clicked, which the portal then captures
-//! itself, or `cancelled`. Without the screenshot manager both are unavailable at once.
+//! itself, or `cancelled`. After a pick Skarn holds the seat until the picker is destroyed, so the
+//! object is kept until the D-Bus side is done with its capture (`MediaCommand::CancelPickColor`);
+//! a cancelled one goes at once. Without the screenshot manager both are unavailable at once.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -233,7 +235,8 @@ struct Grab {
 /// A colour picker Skarn shows, and where its answer goes.
 struct ColorPicker {
     picker: SkarnColorPickerV1,
-    reply: oneshot::Sender<ColorPick>,
+    /// `None` once it picked: it is kept, holding Skarn's seat, until the pixel is captured.
+    reply: Option<oneshot::Sender<ColorPick>>,
 }
 
 /// A dialog client handed to Skarn, and where the parent it found goes.
@@ -278,7 +281,8 @@ pub struct SkarnPortal {
     dialog_clients: HashMap<OpId, DialogClient>,
     /// The screenshot manager, when Skarn implements screenshots.
     screenshots: Option<SkarnScreenshotManagerV1>,
-    /// The colour pickers Skarn has not answered, by the D-Bus side's number.
+    /// The colour pickers Skarn has not answered, and those that picked and hold Skarn's seat
+    /// until the pixel is captured, by the D-Bus side's number.
     color_pickers: HashMap<OpId, ColorPicker>,
     /// `SKARN_PORTAL_AUTOPICK`.
     autopick: Option<AutoPick>,
@@ -546,14 +550,19 @@ impl SkarnPortal {
         }
         let picker = screenshots.create_color_picker(parent_window.to_owned(), qh, id);
         tracing::debug!(picker = id, parent_window, "asking Skarn for a colour picker");
+        let reply = Some(reply);
         self.color_pickers.insert(id, ColorPicker { picker, reply });
         Ok(())
     }
 
-    /// Closes colour picker `id` without an answer: its request was closed.
+    /// Closes colour picker `id`: without an answer while it is up (its request was closed), or
+    /// giving Skarn back the seat it holds after a pick (the pixel was captured, or will not be).
     fn close_color_picker(&mut self, id: OpId) {
         if let Some(picker) = self.color_pickers.remove(&id) {
-            tracing::debug!(picker = id, "closing the colour picker: its request was closed");
+            match picker.reply {
+                Some(_) => tracing::debug!(picker = id, "closing the colour picker: its request was closed"),
+                None => tracing::debug!(picker = id, "letting the colour picker go: its pixel was captured"),
+            }
             picker.picker.destroy();
         }
     }
@@ -851,7 +860,7 @@ impl MediaState {
         }
     }
 
-    /// Closes colour picker `id` without an answer (`MediaCommand::CancelPickColor`).
+    /// Closes colour picker `id`, answered or not (`MediaCommand::CancelPickColor`).
     pub fn cancel_pick_color(&mut self, id: OpId) {
         self.portal.close_color_picker(id);
     }
@@ -1116,14 +1125,24 @@ impl Dispatch<SkarnColorPickerV1, OpId> for MediaState {
         use skarn_color_picker_v1::{CancelReason, Event};
         let pickers = &mut state.portal.color_pickers;
         // A picker closed meanwhile, or replaced by a newer one of the same number, has nobody
-        // to answer.
-        if !pickers.get(id).is_some_and(|pending| pending.picker == *picker) {
+        // to answer; one that answered already has nothing more to say.
+        let Some(pending) = pickers.get_mut(id).filter(|pending| pending.picker == *picker) else {
             return;
-        }
+        };
         let outcome = match event {
             Event::Picked { output, x, y } => {
                 tracing::info!(picker = id, output, x, y, "the user picked a pixel");
-                ColorPick::Picked { output, x, y }
+                // Skarn holds the seat until the picker goes: kept until the D-Bus side has
+                // captured the pixel (`CancelPickColor`), unless nobody waits for it any more.
+                let Some(reply) = pending.reply.take() else {
+                    return;
+                };
+                if reply.send(ColorPick::Picked { output, x, y }).is_err() {
+                    tracing::debug!(picker = id, "nobody waits for the pixel: letting the colour picker go");
+                    pickers.remove(id);
+                    picker.destroy();
+                }
+                return;
             }
             Event::Cancelled { reason } => {
                 let outcome = match reason {
@@ -1146,10 +1165,12 @@ impl Dispatch<SkarnColorPickerV1, OpId> for MediaState {
         let Some(ColorPicker { reply, .. }) = pickers.remove(id) else {
             return;
         };
-        // The object is inert after its answer.
+        // The object is inert after its answer, and holds nothing after a cancellation.
         picker.destroy();
         // The D-Bus side may have given up waiting.
-        let _ = reply.send(outcome);
+        if let Some(reply) = reply {
+            let _ = reply.send(outcome);
+        }
     }
 }
 

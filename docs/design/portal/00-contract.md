@@ -231,6 +231,14 @@ dismissal with a new request would leave the user only VT switching and `exit`. 
   relist for more, for a queue overflow, a `.hidden` change or the folder going away; F5 restarts
   the watch.
 
+**A16 — The colour picker holds the seat until the portal captured the pixel (Appendix A).**
+(Added 2026-09-26 by M6.fix1.) After `picked` the `skarn_color_picker_v1` is no longer inert:
+Skarn keeps the keyboard and the pointer (the card and the crosshair gone, clicks and keys
+ignored) until the portal destroys the object, or for 2 s at the latest, and the portal destroys
+it only once its still of the output came or failed. Before, the seat went back with the answer,
+and the window under the pointer could change the pixel (hover, a click the user went on with)
+before the portal's frame was drawn. A cancelled picker holds nothing.
+
 ---
 
 **Verification done for this contract** (details in §3.3):

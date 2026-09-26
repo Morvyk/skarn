@@ -2864,6 +2864,8 @@ fn a_screenshot_picker_chooses_one_source_and_remembers_nothing() {
     assert_error(portal.roundtrip(&mut harness), "skarn_screencast_picker_v1", 0);
 }
 
+/// The picker holds the seat after the pick until the portal destroys it, having captured the
+/// pixel: the next dialog waits until then.
 #[test]
 fn a_colour_picker_answers_the_pixel_clicked() {
     let mut harness = Harness::new(false);
@@ -2871,7 +2873,7 @@ fn a_colour_picker_answers_the_pixel_clicked() {
     harness.output("HDMI-A-1", None);
     let mut portal = harness.portal();
     let screenshots = portal.bind_screenshots(&mut harness);
-    let _c = screenshots.create_color_picker("x11:2a".into(), &portal.qh, "c".into());
+    let c = screenshots.create_color_picker("x11:2a".into(), &portal.qh, "c".into());
     portal.sync(&mut harness);
     assert_eq!(harness.state.color_pickers[0].1, "x11:2a");
     assert_eq!(harness.dialogs(), ["c0"]);
@@ -2884,11 +2886,21 @@ fn a_colour_picker_answers_the_pixel_clicked() {
     harness.pointer((1920.0 + 33.9, 44.0), true, color_picker::GUARD.as_millis() as u64);
     portal.sync(&mut harness);
     assert_eq!(portal.take(), [r#"c.picked("HDMI-A-1", 33, 44)"#]);
-    assert!(!harness.state.ui.is_modal(), "the picker closed");
-
-    // Enter picks where the pointer is.
+    assert!(
+        harness.state.ui.is_modal(),
+        "the picker holds the seat for the portal's capture"
+    );
     let _d = screenshots.create_color_picker(String::new(), &portal.qh, "d".into());
     portal.sync(&mut harness);
+    assert_eq!(harness.dialogs(), ["c0", "c1"], "the next one waits");
+    harness.pointer((10.0, 10.0), true, 900);
+    portal.sync(&mut harness);
+    assert!(portal.take().is_empty(), "a held picker picks nothing");
+    c.destroy();
+    portal.sync(&mut harness);
+    assert_eq!(harness.dialogs(), ["c1"], "the seat goes to the next");
+
+    // Enter picks where the pointer is.
     harness.pointer((5.0, 6.0), false, 1000);
     harness.key(Keysym::Return, false, 1600);
     portal.sync(&mut harness);
@@ -2910,9 +2922,12 @@ fn a_colour_picker_is_cancelled_or_closed_for_every_reason() {
     harness.key(Keysym::Escape, false, 100);
     portal.sync(&mut harness);
     assert_eq!(portal.take(), ["c0.cancelled(Dismissed)"]);
+    assert!(!harness.state.ui.is_modal());
     c0.destroy();
     portal.sync(&mut harness);
-    assert!(harness.state.gone.is_empty());
+    assert!(!harness.state.ui.is_modal());
+    assert!(portal.take().is_empty());
+    harness.state.gone.clear();
 
     // Destroyed while it waits behind another, and while it is up: it leaves the queue, or
     // closes, and is never answered.

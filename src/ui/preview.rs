@@ -1518,6 +1518,44 @@ fn preview_color_picker(
     let drawn = [(&behind, (0, 0).into()), (&followed, (0, 0).into())];
     check_pixels(&other_name, output, &pixels, &drawn, &no_pictures, report);
     check_crosshair(&other_name, output, &pixels, &behind, &followed, local, report);
+
+    // Enter picks: the answer goes, and the picker holds the seat for the portal's capture with
+    // nothing of it drawn anywhere, the card and the crosshair gone from both outputs.
+    let enter = UiKey {
+        keycode: Keycode::new(36),
+        modified: Keysym::Return,
+        raw_latin: Some(Keysym::Return),
+        mods: ModifiersState::default(),
+    };
+    ui.key(&enter, color_picker::GUARD * 2, RepeatInfo::new(600, 25));
+    let answered = ui
+        .take_commands()
+        .iter()
+        .any(|command| matches!(command, UiCommand::Answer(..)));
+    let (elements, on_other) = paint(&mut ui, renderer, deco, &other_output);
+    render(renderer, &mut other_tracker, &mut other, 1, &elements)?;
+    let (elements, on_host) = paint(&mut ui, renderer, deco, &host_output);
+    render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: held after the pick"),
+        answered && ui.is_modal() && on_other == 0 && on_host == 0,
+        format!(
+            "answered {answered}, modal {}, {on_host} and {on_other} elements",
+            ui.is_modal()
+        ),
+    );
+    let desktop = [(&behind, (0, 0).into())];
+    let pixels = read(renderer, &target, output.fourcc())?;
+    check_pixels(&format!("{name} held"), output, &pixels, &desktop, &no_pictures, report);
+    let pixels = read(renderer, &other, output.fourcc())?;
+    check_pixels(
+        &format!("{other_name} held"),
+        output,
+        &pixels,
+        &desktop,
+        &no_pictures,
+        report,
+    );
     Ok(())
 }
 

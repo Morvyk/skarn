@@ -505,7 +505,8 @@ pub enum MediaCommand {
         parent_window: String,
         reply: oneshot::Sender<ColorPick>,
     },
-    /// Close colour picker `id` without an answer.
+    /// Close colour picker `id`: without an answer while it is up, or, after it picked, once the
+    /// pixel is captured (or will not be), which gives Skarn back the seat it holds meanwhile.
     CancelPickColor { id: OpId },
     /// Capture one frame of `source` into shared memory, with the pointer when
     /// `paint_cursors`, and answer with it.
@@ -647,6 +648,14 @@ impl<'a> Undo<'a> {
     /// The answer came: nothing to undo.
     pub fn disarm(mut self) {
         self.undo = None;
+    }
+
+    /// Sends the undo now: what was asked for is done with.
+    pub fn now(mut self) {
+        if let Some(undo) = self.undo.take() {
+            // The media thread is gone when it cannot be told; it took everything with it.
+            let _ = self.media.send(undo);
+        }
     }
 }
 

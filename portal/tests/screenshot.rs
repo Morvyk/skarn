@@ -423,10 +423,19 @@ async fn closing_the_request_closes_the_picker_or_stops_the_capture() {
     assert!(files(dir.path()).is_empty());
 }
 
+/// Waits for the command that closes colour picker `id`.
+async fn color_picker_closed(media: &mut FakeMedia, id: OpId) {
+    match media.command().await {
+        MediaCommand::CancelPickColor { id: closed } => assert_eq!(closed, id),
+        command => panic!("expected CancelPickColor, got {command:?}"),
+    }
+}
+
 /// PickColor shows Skarn's colour picker over the application's window, takes a frame of the
-/// output the user clicked on, without the pointer, and answers the pixel's colour. Cancelled
-/// is 1; no picker, or a pixel the frame does not have, is 2; closing the request closes the
-/// picker.
+/// output the user clicked on, without the pointer, and answers the pixel's colour. The picker,
+/// which holds Skarn's seat after the pick, is closed only once that frame came or failed.
+/// Cancelled is 1; no picker, or a pixel the frame does not have, is 2; closing the request
+/// closes the picker.
 #[tokio::test]
 async fn pick_color_answers_the_colour_of_the_pixel_clicked() {
     let bus = PrivateBus::start();
@@ -435,7 +444,7 @@ async fn pick_color_answers_the_colour_of_the_pixel_clicked() {
     let mut portal = screenshot_portal(&bus, dir.path()).await;
 
     let (_handle, task) = pick_color(&client);
-    let (_id, parent_window, reply) = color_asked(&mut portal.media).await;
+    let (picker, parent_window, reply) = color_asked(&mut portal.media).await;
     assert_eq!(parent_window, "x11:2a");
     reply
         .send(ColorPick::Picked {
@@ -444,10 +453,12 @@ async fn pick_color_answers_the_colour_of_the_pixel_clicked() {
             y: 1,
         })
         .unwrap();
+    // The still comes first, the picker's closing after its frame.
     let (_id, source, paint_cursors, reply) = still_asked(&mut portal.media).await;
     let dp1 = ScreenshotSource::Source(SourceRef::Output { name: "DP-1".into() });
     assert_eq!((source, paint_cursors), (dp1, false));
     reply.send(Ok(frame())).unwrap();
+    color_picker_closed(&mut portal.media, picker).await;
     let (response, results) = answered(task).await;
     assert_eq!(response, 0);
     // Pixel (1, 1) is 13 14 15 in memory: blue 13, green 14, red 15.
@@ -461,28 +472,28 @@ async fn pick_color_answers_the_colour_of_the_pixel_clicked() {
         assert_eq!(answered(task).await, (response, Results::new()));
     }
 
-    // The output's mode changed before its frame was taken.
-    let (_handle, task) = pick_color(&client);
-    let (_id, _parent, reply) = color_asked(&mut portal.media).await;
-    reply
-        .send(ColorPick::Picked {
-            output: "DP-1".into(),
-            x: 3,
-            y: 0,
-        })
-        .unwrap();
-    let (_id, _source, _cursor, reply) = still_asked(&mut portal.media).await;
-    reply.send(Ok(frame())).unwrap();
-    assert_eq!(answered(task).await, (2, Results::new()));
+    // The output's mode changed before its frame was taken; then the capture fails.
+    for still in [Ok(frame()), Err(CastError::SourceGone)] {
+        let (_handle, task) = pick_color(&client);
+        let (picker, _parent, reply) = color_asked(&mut portal.media).await;
+        reply
+            .send(ColorPick::Picked {
+                output: "DP-1".into(),
+                x: 3,
+                y: 0,
+            })
+            .unwrap();
+        let (_id, _source, _cursor, reply) = still_asked(&mut portal.media).await;
+        reply.send(still).unwrap();
+        color_picker_closed(&mut portal.media, picker).await;
+        assert_eq!(answered(task).await, (2, Results::new()));
+    }
 
     let (handle, task) = pick_color(&client);
     let (id, _parent, _reply) = color_asked(&mut portal.media).await;
     close(&client, &handle).await;
     assert_eq!(answered(task).await, (1, Results::new()));
-    match portal.media.command().await {
-        MediaCommand::CancelPickColor { id: cancelled } => assert_eq!(cancelled, id),
-        command => panic!("expected CancelPickColor, got {command:?}"),
-    }
+    color_picker_closed(&mut portal.media, id).await;
 }
 
 /// Skarn's pickers are system-modal, so an application that asks again right after its user
@@ -776,7 +787,29 @@ fn screenshot_and_colour_pickers_come_from_the_screenshot_manager() {
         }
     );
     wait_for(&run.skarn, "create_color_picker \"x11:2a\"");
+    // Skarn holds the seat after a pick until the picker goes: it is kept while the pixel is
+    // captured, and goes when the D-Bus side is done with it.
+    let hdmi = ScreenshotSource::Source(SourceRef::Output {
+        name: "HDMI-A-1".into(),
+    });
+    assert!(run.take(hdmi, false).is_ok());
+    assert_eq!(
+        run.skarn.count("skarn_color_picker_v1.destroy"),
+        0,
+        "kept after the pick"
+    );
+    run.media.send(MediaCommand::CancelPickColor { id: 1 }).unwrap();
     wait_for(&run.skarn, "skarn_color_picker_v1.destroy");
+    let requests = run.skarn.requests();
+    let captured = requests
+        .iter()
+        .position(|line| line == "create_session HDMI-A-1")
+        .unwrap();
+    let destroyed = requests
+        .iter()
+        .position(|line| line == "skarn_color_picker_v1.destroy")
+        .unwrap();
+    assert!(captured < destroyed, "{requests:?}");
 
     let reason = skarn_color_picker_v1::CancelReason::Dismissed;
     run.skarn
@@ -1009,6 +1042,18 @@ async fn the_portal_saves_the_screen_and_picks_colours() {
     let channel = |value: u8| f64::from(value) / 255.0;
     assert_eq!(color(&results), (channel(red), channel(green), channel(blue)));
     assert_eq!(skarn.count("create_color_picker \"x11:2a\""), 1);
+    // The picker, which holds Skarn's seat after the pick, went only after the frame was taken.
+    skarn.wait_for("skarn_color_picker_v1.destroy").unwrap();
+    let requests = skarn.requests();
+    let picker = requests
+        .iter()
+        .position(|line| line.starts_with("create_color_picker"))
+        .unwrap();
+    let captured = requests[picker..].iter().position(|line| line == "create_session DP-1");
+    let destroyed = requests[picker..]
+        .iter()
+        .position(|line| line == "skarn_color_picker_v1.destroy");
+    assert!(captured.unwrap() < destroyed.unwrap(), "{requests:?}");
 
     skarn.with(|skarn, _| skarn.picker_answer = PickerAnswer::Cancel(CancelReason::Dismissed));
     let (_handle, task) = screenshot(&client, options(vec![("interactive", Value::from(true))]));
