@@ -374,6 +374,43 @@ fn new_constraints_bring_new_buffers() {
     assert_eq!(media.state().capture().capture(id).unwrap().slots().len(), 2);
 }
 
+/// A capture with a size limit (the pointer's image has one) makes no buffers for constraints
+/// beyond it and captures nothing, without ending; constraints within it bring buffers and
+/// frames again.
+#[test]
+fn constraints_beyond_the_size_limit_bring_no_buffers() {
+    let (skarn, mut media) = connect(setup());
+    let id = media.state_mut().start_capture(&output("DP-1"), own(UNPACED)).unwrap();
+    engine(&mut media).set_max_size(id, 48);
+    media.roundtrip().unwrap();
+    let reported = events(&mut media, id);
+    assert!(
+        matches!(&reported[..], [CaptureEvent::Constraints(constraints)] if constraints.size == (64, 32)),
+        "{reported:?}"
+    );
+    media.roundtrip().unwrap();
+    let capture = media.state().capture().capture(id).unwrap();
+    assert!(capture.slots().is_empty(), "no buffer of 64x32");
+    assert!(!capture.is_ended());
+    assert_eq!(skarn.count("create_buffer 64x32 stride 256 Xrgb8888"), 0);
+    assert!(captures(&skarn).is_empty());
+
+    skarn.with(|skarn, _| skarn.resize_source("DP-1", (32, 16)));
+    let mut reported = Vec::new();
+    for _ in 0..2 {
+        media.roundtrip().unwrap();
+        reported.extend(events(&mut media, id));
+        if reported.iter().any(|event| matches!(event, CaptureEvent::Frame(_))) {
+            break;
+        }
+    }
+    let [CaptureEvent::Constraints(constraints), CaptureEvent::Frame(frame)] = &reported[..] else {
+        panic!("expected the new constraints, then a frame, got {reported:?}");
+    };
+    assert_eq!((constraints.size, frame.size), ((32, 16), (32, 16)));
+    assert_eq!(skarn.count("create_buffer 32x16 stride 128 Xrgb8888"), 2);
+}
+
 /// A buffer Skarn refuses although it fits: the capture waits for new constraints; when they
 /// come, it goes on.
 #[test]

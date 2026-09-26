@@ -409,6 +409,15 @@ pub trait Dialog {
     /// dialog shows.
     fn closed(&mut self, _skarn: &mut Skarn) {}
 
+    /// How long the seat stays held after the dialog answered `outcome`, at most: `None` (the
+    /// default) closes it with the answer. A dialog whose owner still has to look at the screen
+    /// (the colour picker's, which captures the pixel picked) is held, drawing nothing and deaf
+    /// to input, until its owner goes ([`Ui::remove_owner`]) or this time passed, so that no
+    /// client reacts to the pointer before the owner looked.
+    fn hold_after(&self, _outcome: &Outcome) -> Option<Duration> {
+        None
+    }
+
     /// Where its card of size `card` goes on a host output of logical size `host`,
     /// output-local: centred ([`card_origin`]) unless the dialog says otherwise.
     fn card_origin(&self, host: Size<i32, Logical>, card: Size<i32, Logical>) -> Point<i32, Logical> {
@@ -605,6 +614,9 @@ struct ActiveModal {
     last_click: Option<(WidgetId, Duration)>,
     /// The left button went down off the card, and is still down.
     press_outside: bool,
+    /// It answered and holds the seat until then, or until its owner goes
+    /// ([`Dialog::hold_after`]): it draws nothing and takes no input.
+    held: Option<Duration>,
 }
 
 impl ActiveModal {
@@ -808,10 +820,11 @@ impl Ui {
     }
 
     /// Cancels the owner's dialog, visible or waiting, for `reason`: the owner is answered and
-    /// the dialog closes.
+    /// the dialog closes. One that answered and holds the seat closes without a second answer.
     pub fn cancel(&mut self, owner: ModalOwner, reason: Cancel) {
-        if self.active.as_ref().is_some_and(|active| active.entry.owner == owner) {
-            self.finish(Some(owner.cancelled(reason)));
+        if let Some(active) = self.active.as_ref().filter(|active| active.entry.owner == owner) {
+            let outcome = active.held.is_none().then(|| owner.cancelled(reason));
+            self.finish(outcome);
         } else if let Some(index) = self.queue.iter().position(|entry| entry.owner == owner) {
             self.queue.remove(index);
             self.commands
@@ -822,8 +835,9 @@ impl Ui {
 
     /// Cancels every dialog for `reason`.
     pub(crate) fn cancel_all(&mut self, reason: Cancel) {
-        if let Some(outcome) = self.active.as_ref().map(|active| active.entry.owner.cancelled(reason)) {
-            self.finish(Some(outcome));
+        if let Some(active) = &self.active {
+            let outcome = active.held.is_none().then(|| active.entry.owner.cancelled(reason));
+            self.finish(outcome);
         }
         for entry in self.queue.drain(..) {
             let outcome = entry.owner.cancelled(reason);
@@ -905,6 +919,7 @@ impl Ui {
             pointer: None,
             last_click: None,
             press_outside: false,
+            held: None,
         };
         if active.ensure_layout(&theme) {
             if let (Some(layout), Some(id)) = (&active.layout, active.state.focused) {
@@ -950,7 +965,7 @@ impl Ui {
             .as_mut()
             .is_some_and(|active| active.entry.dialog.reshown(now))
         {
-            self.react(Reaction::Changed);
+            self.changed();
         }
     }
 
@@ -961,14 +976,32 @@ impl Ui {
 
     /// The visible dialog's model changed ([`Dialog::refresh`]).
     pub(crate) fn model_changed(&mut self) {
-        self.react(Reaction::Changed);
+        self.changed();
     }
 
-    /// Lets the visible dialog act on the time, `now` ([`Dialog::tick`]).
+    /// Lets the visible dialog act on the time, `now` ([`Dialog::tick`]). One that answered and
+    /// holds the seat closes once its time is up: its owner is slow, or never let go.
     pub(crate) fn tick(&mut self, now: Duration) {
-        if self.active.as_mut().is_some_and(|active| active.entry.dialog.tick(now)) {
-            self.react(Reaction::Changed);
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        match active.held {
+            Some(until) if now >= until => {
+                warn!(owner = ?active.entry.owner, "an answered dialog held the seat too long; giving it back");
+                self.finish(None);
+            }
+            Some(_) => {}
+            None => {
+                if active.entry.dialog.tick(now) {
+                    self.changed();
+                }
+            }
         }
+    }
+
+    /// Whether the visible dialog answered and holds the seat ([`Dialog::hold_after`]).
+    fn held(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| active.held.is_some())
     }
 
     /// The visible dialog is done: `outcome` goes to its owner (none when the owner is gone),
@@ -989,17 +1022,40 @@ impl Ui {
         self.commands.push(UiCommand::Next);
     }
 
-    /// Acts on what the visible dialog made of some input.
-    fn react(&mut self, reaction: Reaction) {
+    /// The visible dialog answered `outcome` at `now`: it closes, or holds the seat for a while
+    /// ([`Dialog::hold_after`]) with its card and what it draws gone.
+    fn answer(&mut self, outcome: Outcome, now: Duration) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        let Some(hold) = active.entry.dialog.hold_after(&outcome) else {
+            self.finish(Some(outcome));
+            return;
+        };
+        debug!(owner = ?active.entry.owner, ?outcome, ?hold, "dialog answered; its owner has the seat held");
+        active.held = Some(now + hold);
+        active.press_outside = false;
+        self.commands
+            .push(UiCommand::Answer(active.entry.owner.clone(), outcome));
+        self.repeat = None;
+        // Its card and what it draws besides go.
+        self.commands.push(UiCommand::RepaintAll);
+    }
+
+    /// The visible dialog's model changed: it is laid out and drawn again.
+    fn changed(&mut self) {
+        if let Some(active) = &mut self.active {
+            active.dirty = true;
+        }
+        self.commands.push(UiCommand::RepaintHost);
+    }
+
+    /// Acts on what the visible dialog made of some input at `now`.
+    fn react(&mut self, reaction: Reaction, now: Duration) {
         match reaction {
             Reaction::Ignored => {}
-            Reaction::Changed => {
-                if let Some(active) = &mut self.active {
-                    active.dirty = true;
-                }
-                self.commands.push(UiCommand::RepaintHost);
-            }
-            Reaction::Answer(outcome) => self.finish(Some(outcome)),
+            Reaction::Changed => self.changed(),
+            Reaction::Answer(outcome) => self.answer(outcome, now),
         }
     }
 
@@ -1009,7 +1065,7 @@ impl Ui {
     pub(crate) fn key(&mut self, key: &UiKey, now: Duration, repeat: RepeatInfo) {
         // Another key ends the repeat of the last.
         self.repeat = None;
-        let Some(active) = &mut self.active else {
+        let Some(active) = self.active.as_mut().filter(|active| active.held.is_none()) else {
             return;
         };
         // The dialog first: one that takes keys as they are gets them all.
@@ -1019,7 +1075,7 @@ impl Ui {
             self.commands.push(UiCommand::RepaintHost);
         }
         if !matches!(reaction, Reaction::Ignored) {
-            self.react(reaction);
+            self.react(reaction, now);
             return;
         }
         if key.modified == Keysym::Escape {
@@ -1069,9 +1125,9 @@ impl Ui {
         if self
             .active
             .as_mut()
-            .is_some_and(|active| active.entry.dialog.modifiers_changed(mods))
+            .is_some_and(|active| active.held.is_none() && active.entry.dialog.modifiers_changed(mods))
         {
-            self.react(Reaction::Changed);
+            self.changed();
         }
     }
 
@@ -1092,6 +1148,9 @@ impl Ui {
 
     /// Moves the keyboard focus as `nav` says.
     fn navigate(&mut self, nav: NavKey) {
+        if self.held() {
+            return;
+        }
         let (Some(active), Some(theme)) = (&mut self.active, &self.theme) else {
             return;
         };
@@ -1108,6 +1167,9 @@ impl Ui {
 
     /// Activates the widget with the keyboard focus, `how`.
     fn activate_focused(&mut self, how: Activation, now: Duration) {
+        if self.held() {
+            return;
+        }
         let (Some(active), Some(theme)) = (&mut self.active, &self.theme) else {
             return;
         };
@@ -1125,13 +1187,13 @@ impl Ui {
             return;
         };
         let reaction = active.entry.dialog.activate(id, how, now);
-        self.react(reaction);
+        self.react(reaction, now);
     }
 
     /// The pointer moved to `location` (global); `host_area` is the host output's area in the
     /// global space.
     pub(crate) fn pointer_motion(&mut self, location: Point<f64, Logical>, host_area: Option<Rectangle<i32, Logical>>) {
-        let Some(active) = &mut self.active else {
+        let Some(active) = self.active.as_mut().filter(|active| active.held.is_none()) else {
             return;
         };
         active.pointer = host_area.map(|area| (location, area));
@@ -1147,7 +1209,7 @@ impl Ui {
             return;
         }
         let left = std::mem::replace(&mut self.spot, spot).map(|spot| spot.output);
-        let Some(active) = &mut self.active else {
+        let Some(active) = self.active.as_mut().filter(|active| active.held.is_none()) else {
             return;
         };
         if !active.entry.dialog.pointer_moved(self.spot.as_ref()) {
@@ -1167,6 +1229,9 @@ impl Ui {
 
     /// Updates what the pointer hovers, after it or the dialog under it moved.
     fn hover(&mut self) {
+        if self.held() {
+            return;
+        }
         let (Some(active), Some(theme)) = (&mut self.active, &self.theme) else {
             return;
         };
@@ -1193,7 +1258,7 @@ impl Ui {
     /// anywhere but on its widgets does nothing, unless the dialog takes clicks off its card
     /// ([`Dialog::clicked`]): a press and a release both off the card.
     pub(crate) fn pointer_button(&mut self, button: u32, state: ButtonState, now: Duration) {
-        if button != BTN_LEFT {
+        if button != BTN_LEFT || self.held() {
             return;
         }
         let (Some(active), Some(theme)) = (&mut self.active, &self.theme) else {
@@ -1217,7 +1282,7 @@ impl Ui {
         if outside {
             if let Some(spot) = &self.spot {
                 let reaction = active.entry.dialog.clicked(spot, now);
-                self.react(reaction);
+                self.react(reaction, now);
             }
             return;
         }
@@ -1246,12 +1311,15 @@ impl Ui {
         // A third click starts over.
         active.last_click = (!double).then_some((id, now));
         let reaction = active.entry.dialog.activate(id, Activation::Click { double }, now);
-        self.react(reaction);
+        self.react(reaction, now);
     }
 
     /// The wheel or a touchpad scrolled `delta` logical pixels (positive: down): the scroll view
     /// under the pointer scrolls.
     pub(crate) fn pointer_axis(&mut self, delta: f64) {
+        if self.held() {
+            return;
+        }
         let (Some(active), Some(theme)) = (&mut self.active, &self.theme) else {
             return;
         };
@@ -1327,7 +1395,8 @@ impl Ui {
             _ => Theme::new(deco.config(), generation),
         };
         let mut elements = Vec::new();
-        if let Some(active) = self.active.as_mut() {
+        // One that answered and holds the seat draws nothing.
+        if let Some(active) = self.active.as_mut().filter(|active| active.held.is_none()) {
             if active.host == *output {
                 elements = active.paint(&theme, renderer, deco, capture, scale, output_color);
             }

@@ -28,7 +28,9 @@
 //! answers with the output and the pixel of that output's captures. The media thread takes one
 //! frame of that output, without the pointer, and the colour of the pixel there is the result:
 //! red, green and blue from 0 to 1, as the capture has them (sRGB; an HDR output clipped at its
-//! reference white).
+//! reference white). Skarn holds the seat after the pick until the picker is closed, so that
+//! no window reacts to the pointer before that frame is drawn: the picker is closed once the
+//! frame came or failed, not before.
 //!
 //! # Responses
 //!
@@ -266,8 +268,11 @@ impl Screenshot {
         }
         let picked = pick_pixel(media, parent_window).await;
         picker_ended(&self.color_pickers, requester, &picked);
-        let (output, x, y) = picked?;
-        color_at(media, output, x, y).await
+        let (output, x, y, release) = picked?;
+        let color = color_at(media, output, x, y).await;
+        // The frame came or failed: Skarn may give the seat back.
+        release.now();
+        color
     }
 }
 
@@ -499,9 +504,10 @@ async fn still(media: &MediaHandle, source: ScreenshotSource, paint_cursors: boo
 }
 
 /// Lets the user point at a pixel with Skarn's colour picker above `parent_window`: the output
-/// and the pixel of its captures. Fails with [`Response::Cancelled`] only when the user
+/// and the pixel of its captures, and what closes the picker, which holds Skarn's seat after the
+/// pick until then (on drop as well). Fails with [`Response::Cancelled`] only when the user
 /// dismissed the picker.
-async fn pick_pixel(media: &MediaHandle, parent_window: &str) -> Result<(String, i32, i32), Response> {
+async fn pick_pixel<'a>(media: &'a MediaHandle, parent_window: &str) -> Result<(String, i32, i32, Undo<'a>), Response> {
     let id: OpId = NEXT_COLOR_PICKER.fetch_add(1, Ordering::Relaxed);
     let (reply, answer) = oneshot::channel();
     let command = MediaCommand::PickColor {
@@ -511,23 +517,25 @@ async fn pick_pixel(media: &MediaHandle, parent_window: &str) -> Result<(String,
     };
     media.send(command).map_err(|MediaGone| Response::Other)?;
     let undo = Undo::new(media, MediaCommand::CancelPickColor { id });
-    let outcome = answer.await;
-    undo.disarm();
-    match outcome {
-        Ok(ColorPick::Picked { output, x, y }) => Ok((output, x, y)),
+    let failure = match answer.await {
+        // Kept until the pixel is captured.
+        Ok(ColorPick::Picked { output, x, y }) => return Ok((output, x, y, undo)),
         Ok(ColorPick::Cancelled) => {
             tracing::info!("the user cancelled the colour picker");
-            Err(Response::Cancelled)
+            Response::Cancelled
         }
         Ok(ColorPick::Unavailable) => {
             tracing::warn!("Skarn cannot show a colour picker");
-            Err(Response::Other)
+            Response::Other
         }
         Err(_) => {
             tracing::warn!("no answer from the colour picker: {MediaGone}");
-            Err(Response::Other)
+            Response::Other
         }
-    }
+    };
+    // Answered otherwise, the picker is gone already.
+    undo.disarm();
+    Err(failure)
 }
 
 /// The colour of pixel (`x`, `y`) of a frame of `output`, taken without the pointer: red, green

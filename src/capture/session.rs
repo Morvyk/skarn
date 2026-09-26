@@ -34,15 +34,25 @@
 //! `stopped`, and every later capture on it fails the same way. Sessions stop when their source
 //! goes away, when their client loses access to capturing (a stricter `[capture] clients`), or on
 //! request ([`CaptureState::stop_all`]).
+//!
+//! The request holds on: a session opened later on a source object whose sessions it stopped
+//! opens stopped, for as long as that object exists ([`CaptureState::stop_holds`]). A client can
+//! have a replacement on its way when the user stops sharing (the portal restarts a capture with
+//! a new session on the same source, a destroy and a create in one flush, and never hears the
+//! `stopped` of a session it destroyed), and that must not take sharing up again. A new share
+//! makes a new source object, and captures.
 
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use smithay::{
     backend::allocator::{dmabuf::Dmabuf, format::FormatSet, Buffer as _, Format, Fourcc, Modifier},
     reexports::{
-        wayland_protocols::ext::image_copy_capture::v1::server::{
-            ext_image_copy_capture_frame_v1::{ExtImageCopyCaptureFrameV1, FailureReason},
-            ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
+        wayland_protocols::ext::{
+            image_capture_source::v1::server::ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+            image_copy_capture::v1::server::{
+                ext_image_copy_capture_frame_v1::{ExtImageCopyCaptureFrameV1, FailureReason},
+                ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
+            },
         },
         wayland_server::{
             protocol::{wl_buffer::WlBuffer, wl_output, wl_shm},
@@ -332,6 +342,9 @@ pub struct Session {
     pub resource: ExtImageCopyCaptureSessionV1,
     /// What it captures (a copy: the source object may be gone).
     pub source: CaptureSource,
+    /// The source object it was opened on (a cursor session's, for its capture session), which
+    /// [`CaptureState::stop_all`] holds stopped.
+    pub(super) origin: ExtImageCaptureSourceV1,
     /// Images (with or without the pointer) or cursor images.
     pub kind: SessionKind,
     /// The constraints last sent; `None` once stopped.
@@ -350,17 +363,19 @@ pub struct Session {
 }
 
 impl Session {
-    /// A new, not yet announced session.
+    /// A new, not yet announced session, opened on the source object `origin`.
     pub(super) fn new(
         id: SessionId,
         resource: ExtImageCopyCaptureSessionV1,
         source: CaptureSource,
+        origin: ExtImageCaptureSourceV1,
         kind: SessionKind,
     ) -> Self {
         Session {
             id,
             resource,
             source,
+            origin,
             kind,
             constraints: None,
             stopped: false,
@@ -814,13 +829,40 @@ impl CaptureState {
     }
 
     /// Stops every image session and ends every cursor session (the user ends all screen
-    /// sharing).
+    /// sharing). The source objects they were opened on stay stopped: a session opened on one
+    /// later opens stopped ([`CaptureState::stop_holds`]).
     pub fn stop_all(&mut self) {
+        self.stop_holds.retain(Resource::is_alive);
         let live: Vec<SessionId> = self.sessions.values().filter(|s| s.is_live()).map(|s| s.id).collect();
         for session in live {
+            let origin = self.sessions[&session].origin.clone();
+            self.hold_stopped(origin);
             self.stop_session(session);
         }
+        let cursors: Vec<ExtImageCaptureSourceV1> = self
+            .cursor_sessions
+            .values()
+            .filter(|cursor| !cursor.ended)
+            .map(|cursor| cursor.origin.clone())
+            .collect();
+        for origin in cursors {
+            self.hold_stopped(origin);
+        }
         self.end_cursor_sessions();
+    }
+
+    /// Keeps the source object `origin` stopped, for as long as it exists.
+    fn hold_stopped(&mut self, origin: ExtImageCaptureSourceV1) {
+        if origin.is_alive() && !self.stop_holds.contains(&origin) {
+            self.stop_holds.push(origin);
+        }
+    }
+
+    /// Whether [`CaptureState::stop_all`] stopped the sessions of the source object `origin`: a
+    /// session or cursor session opened on it opens stopped (ended). The portal restarts a
+    /// capture with a new session on the same source object; a new share makes a new one.
+    pub(super) fn stop_holds(&self, origin: &ExtImageCaptureSourceV1) -> bool {
+        self.stop_holds.contains(origin)
     }
 
     /// How many image sessions capture right now (not the capture sessions of cursor sessions,

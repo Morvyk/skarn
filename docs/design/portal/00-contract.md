@@ -231,6 +231,28 @@ dismissal with a new request would leave the user only VT switching and `exit`. 
   relist for more, for a queue overflow, a `.hidden` change or the folder going away; F5 restarts
   the watch.
 
+**A16 — The colour picker holds the seat until the portal captured the pixel (Appendix A).**
+(Added 2026-09-26 by M6.fix1.) After `picked` the `skarn_color_picker_v1` is no longer inert:
+Skarn keeps the keyboard and the pointer (the card and the crosshair gone, clicks and keys
+ignored) until the portal destroys the object, or for 2 s at the latest, and the portal destroys
+it only once its still of the output came or failed. Before, the seat went back with the answer,
+and the window under the pointer could change the pixel (hover, a click the user went on with)
+before the portal's frame was drawn. A cancelled picker holds nothing.
+
+**A17 — The pointer's image in the Metadata cursor mode is bounded.** (Added 2026-09-26 by
+M6.fix1.) The capture session of a cursor session shows the pointer's image no larger than 256
+logical pixels a side at the source's scale (`capture::cursor::MAX_POINTER_SIZE`): a larger named
+image or client cursor surface is scaled down, its hotspot with it. The portal captures no pointer
+image larger than 1024 pixels a side (it makes no buffers for such constraints and keeps the last
+image), and scales what it sends down to the cursor metadata's 256 × 256 pixels as before.
+
+**A18 — `stop-sharing` holds (D59).** (Added 2026-09-26 by M6.fix1.) `CaptureState::stop_all`
+also stops what comes after it on the same source objects: a capture session or cursor session
+opened on a source object whose sessions it stopped opens stopped (ended), for as long as that
+object exists. The portal restarts a capture with a new session on the same source object, and a
+restart in flight when the user stopped sharing would otherwise take the share up again. A new
+share makes a new source object and captures as usual.
+
 ---
 
 **Verification done for this contract** (details in §3.3):

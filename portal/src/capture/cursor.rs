@@ -18,7 +18,10 @@
 //! ARGB8888 at the source's scale, a frame only while the pointer is inside and only when the
 //! image changed, new constraints when its size changed. The engine captures it like a source of
 //! its own, into one shm buffer ([`CURSOR_FORMATS`]), and the cast copies each frame out
-//! ([`read_image`]).
+//! ([`read_image`]). An image larger than [`MAX_IMAGE_SIZE`] a side is not captured (Skarn never
+//! sends one; another compositor might): the buffers carry the pointer's position and the last
+//! image that fitted, until the image fits again. What goes into the cursor metadata is scaled
+//! down to its room besides (`pipewire/meta.rs`).
 //!
 //! A [`Pointer`] keeps what the cursor session told and what the consumer has not heard yet.
 //! Every buffer the cast queues says where the pointer is, or that it is not over the source;
@@ -53,6 +56,11 @@ pub const CURSOR_FORMATS: &[Format] = &[Format::Argb8888];
 
 /// The buffers the pointer's image is captured into: each frame is copied out at once.
 const CURSOR_BUFFERS: usize = 1;
+
+/// The largest side of a pointer image the portal captures: Skarn's own limit, 256 logical
+/// pixels, at scale 4. A larger one would cost its size in memory twice (the buffer and the
+/// copy) for an image the cursor metadata scales down to 256 × 256 pixels anyway.
+pub const MAX_IMAGE_SIZE: u32 = 1024;
 
 /// Whether the Metadata cursor mode may be offered: [`NO_METADATA_ENV`] is not set. Read once.
 pub fn metadata_allowed() -> bool {

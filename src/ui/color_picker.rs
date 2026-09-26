@@ -21,6 +21,13 @@
 //! itself and reads the colour there, so Skarn never hands out a pixel's colour, and the card and
 //! the crosshair never show in what the portal reads: they are overlays, which no capture
 //! contains.
+//!
+//! That capture comes after the answer, so the picker holds the seat until the portal has it: a
+//! pick leaves the card and the crosshair gone and every click and key ignored, and the seat is
+//! given back once the portal destroys the picker, or after [`HOLD`] at the latest
+//! ([`Dialog::hold_after`]). Were it given back with the answer, the window under the pointer
+//! would get it at once and could change the pixel (a button lighting up under the pointer, a
+//! click the user went on with) before the portal's frame was drawn.
 
 use std::time::Duration;
 
@@ -52,6 +59,10 @@ use crate::{
 
 /// How long clicks and keys do nothing after the picker appeared: the screencast picker's.
 pub const GUARD: Duration = picker::GUARD;
+
+/// How long the seat stays held after a pick for the portal to capture the pixel, at most: a
+/// still of an output is one frame, drawn at once.
+pub const HOLD: Duration = Duration::from_secs(2);
 
 /// How far the crosshair's lines keep from the pointer's hotspot, in logical pixels.
 pub const GAP: i32 = 12;
@@ -204,6 +215,11 @@ impl Dialog for ColorPicker {
     /// A click picks the pixel under the pointer.
     fn clicked(&mut self, spot: &PointerSpot, now: Duration) -> Reaction {
         self.pick(spot, now)
+    }
+
+    /// A pick holds the seat until the portal captured the pixel (see the module documentation).
+    fn hold_after(&self, outcome: &Outcome) -> Option<Duration> {
+        matches!(outcome, Outcome::ColorPicker(ColorOutcome::Picked { .. })).then_some(HOLD)
     }
 
     /// The crosshair, on the output under the pointer.
@@ -512,7 +528,117 @@ mod tests {
         click(&mut ui, ms(800));
         let (answers, _, _) = commands(&mut ui);
         assert_eq!(answers, [picked("DP-1", 150, 1350)]);
-        assert!(ui.active.is_none(), "the picker closed");
+        assert!(held(&ui), "the picker holds the seat for the portal's capture");
+    }
+
+    /// Whether the picker answered and holds the seat.
+    fn held(ui: &Ui) -> bool {
+        ui.is_modal() && ui.active.as_ref().is_some_and(|active| active.held.is_some())
+    }
+
+    /// Whether the manager moved on to the next dialog, or to the end of the session.
+    fn moved_on(ui: &mut Ui) -> bool {
+        ui.take_commands()
+            .iter()
+            .any(|command| matches!(command, UiCommand::Next))
+    }
+
+    /// A pick is answered at once, but the picker holds the seat until the portal destroys it
+    /// (its capture of the pixel is done), drawing nothing and deaf to clicks, keys and Esc, so
+    /// that no window reacts to the pointer before the portal looked. A cancellation meanwhile
+    /// is no second answer.
+    #[test]
+    fn a_pick_holds_the_seat_until_the_portal_lets_go() {
+        let host = output("DP-1", (1920, 1080), 1.0, Transform::Normal, (0, 0));
+        let repeat = RepeatInfo::new(600, 25);
+        let key = |keysym: Keysym| UiKey {
+            keycode: Keycode::new(36),
+            modified: keysym,
+            raw_latin: Some(keysym),
+            mods: ModifiersState::default(),
+        };
+        for release in [Cancel::Dismissed, Cancel::Unavailable] {
+            let mut ui = shown(&host);
+            point(&mut ui, &host, (10.0, 20.0));
+            commands(&mut ui);
+            click(&mut ui, ms(600));
+            let commands_after_pick = ui.take_commands();
+            assert!(commands_after_pick
+                .iter()
+                .any(|command| matches!(command, UiCommand::Answer(_, outcome) if *outcome == picked("DP-1", 10, 20))));
+            assert!(
+                commands_after_pick
+                    .iter()
+                    .any(|command| matches!(command, UiCommand::RepaintAll)),
+                "the crosshair and the card go"
+            );
+            assert!(
+                !commands_after_pick
+                    .iter()
+                    .any(|command| matches!(command, UiCommand::Next)),
+                "no next dialog yet"
+            );
+            assert!(held(&ui));
+
+            // Deaf: the crosshair does not follow, clicks and keys pick nothing, Esc cancels
+            // nothing.
+            point(&mut ui, &host, (300.0, 400.0));
+            click(&mut ui, ms(900));
+            ui.key(&key(Keysym::Return), ms(900), repeat);
+            ui.key(&key(Keysym::Escape), ms(900), repeat);
+            let (answers, repaint, _) = commands(&mut ui);
+            assert!(answers.is_empty() && repaint.is_empty(), "{answers:?} {repaint:?}");
+            assert!(held(&ui));
+            ui.tick(ms(600) + HOLD - ms(1));
+            assert!(held(&ui) && !moved_on(&mut ui), "within the hold");
+
+            // Cancelled meanwhile (its output went away, all dialogs cancelled): it closes
+            // without a second answer.
+            let owner = ModalOwner::ColorPicker(ObjectId::null());
+            match release {
+                Cancel::Dismissed => ui.cancel(owner, Cancel::Dismissed),
+                _ => ui.cancel_all(release),
+            }
+            let closing = ui.take_commands();
+            assert!(!closing.iter().any(|command| matches!(command, UiCommand::Answer(..))));
+            assert!(closing.iter().any(|command| matches!(command, UiCommand::Next)));
+            assert!(ui.active.is_none());
+        }
+
+        // The portal destroys the picker once it has the pixel: the seat goes back.
+        let mut ui = shown(&host);
+        point(&mut ui, &host, (10.0, 20.0));
+        click(&mut ui, ms(600));
+        commands(&mut ui);
+        ui.remove_owner(ModalOwner::ColorPicker(ObjectId::null()));
+        assert!(moved_on(&mut ui));
+        assert!(ui.active.is_none());
+
+        // A cancellation is no reason to hold anything.
+        let mut ui = shown(&host);
+        ui.key(&key(Keysym::Escape), ms(10), repeat);
+        assert!(moved_on(&mut ui));
+        assert!(ui.active.is_none());
+    }
+
+    /// A portal that never destroys the picker (slow, or stuck) has the seat back after [`HOLD`]:
+    /// the user is never left with a picker that shows nothing and takes nothing.
+    #[test]
+    fn a_held_pick_gives_the_seat_back_after_the_hold() {
+        let host = output("DP-1", (1920, 1080), 1.0, Transform::Normal, (0, 0));
+        let mut ui = shown(&host);
+        point(&mut ui, &host, (10.0, 20.0));
+        click(&mut ui, ms(700));
+        commands(&mut ui);
+        assert!(held(&ui));
+        ui.tick(ms(700) + HOLD - ms(1));
+        assert!(held(&ui) && !moved_on(&mut ui));
+        ui.tick(ms(700) + HOLD);
+        assert!(moved_on(&mut ui), "the next dialog, or the seat back");
+        assert!(ui.active.is_none());
+        // Its owner going later changes nothing.
+        ui.remove_owner(ModalOwner::ColorPicker(ObjectId::null()));
+        assert!(!moved_on(&mut ui));
     }
 
     #[test]

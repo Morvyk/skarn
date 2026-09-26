@@ -157,8 +157,8 @@ struct TestState {
     render_device: Option<Arc<DmabufConstraints>>,
     /// Every `capture_frame_pending` call: the session and whether it was urgent.
     pending: Vec<(SessionId, bool)>,
-    /// How often `capture_sessions_changed` was called.
-    changes: usize,
+    /// How many image sessions captured each time `capture_sessions_changed` was called.
+    changes: Vec<usize>,
 }
 
 impl CaptureHandler for TestState {
@@ -190,7 +190,8 @@ impl CaptureHandler for TestState {
     }
 
     fn capture_sessions_changed(&mut self) {
-        self.changes += 1;
+        let sessions = self.capture.active_sessions();
+        self.changes.push(sessions);
     }
 }
 crate::delegate_capture!(TestState);
@@ -422,7 +423,7 @@ impl Harness {
             cursor: Some(arrow()),
             render_device: DmabufConstraints::new(DEVICE, &render_formats).map(Arc::new),
             pending: Vec::new(),
-            changes: 0,
+            changes: Vec::new(),
         };
         Harness {
             display,
@@ -445,7 +446,7 @@ impl Harness {
     }
 
     /// What Skarn's capture pass does for sessions: constraints follow the sources, and the
-    /// handler hears of the sessions that stopped.
+    /// handler hears of the sessions that were created, stopped or destroyed since.
     fn capture_pass(&mut self) {
         if self.state.capture.has_live_sessions() || self.state.capture.has_cursor_sessions() {
             protocol::refresh_constraints(&mut self.state);
@@ -1313,6 +1314,41 @@ fn stop_all_stops_every_image_session() {
     assert!(!harness.state.capture.is_capturing(&output));
 }
 
+/// Stopping all sharing holds: a replacement the client had on its way (the portal restarting a
+/// capture destroys the session and creates another on the same source object in one flush)
+/// opens stopped, and so does a cursor session on that object. A new share, on a new source
+/// object, captures.
+#[test]
+fn stop_all_holds_for_sessions_opened_on_the_same_source_later() {
+    let mut harness = Harness::new();
+    let mut peer = harness.connect(ClientState::default());
+    let manager: ExtImageCopyCaptureManagerV1 = peer.bind(&mut harness, 1);
+    let source = peer.output_source(&mut harness);
+    let session = peer.session(&manager, &source, Options::empty());
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&session).first(), Some(&Event::BufferSize(1920, 1080)));
+
+    harness.state.capture.stop_all();
+    // The restart went out before the client heard `stopped`.
+    session.destroy();
+    let replacement = peer.session(&manager, &source, Options::empty());
+    let cursor = peer.cursor_session(&mut harness, &manager, &source);
+    let cursor_capture = cursor.get_capture_session(&peer.qh, ());
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&replacement), [Event::Stopped]);
+    assert_eq!(peer.take(&cursor_capture), [Event::Stopped]);
+    harness.capture_pass();
+    assert_eq!(harness.state.capture.active_sessions(), 0);
+    assert_eq!(pointer_at(&mut harness, &mut peer, &cursor, (300.0, 300.0)), []);
+
+    // A new share makes a new source object.
+    let fresh = peer.output_source(&mut harness);
+    let shared = peer.session(&manager, &fresh, Options::empty());
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&shared).first(), Some(&Event::BufferSize(1920, 1080)));
+    assert_eq!(harness.state.capture.active_sessions(), 1);
+}
+
 /*
  * Buffers that do not match
  */
@@ -1446,7 +1482,7 @@ fn clients_that_lose_access_stop_capturing() {
     // Made while the regular client still saw the source manager.
     let late_source = regular.output_source(&mut harness);
     regular.sync(&mut harness);
-    let changes = harness.state.changes;
+    let changes = harness.state.changes.len();
 
     // A reload to `clients = "portal"`.
     harness.state.capture.set_policy(CapturePolicy::Portal);
@@ -1455,7 +1491,7 @@ fn clients_that_lose_access_stop_capturing() {
     portal.receive();
     assert_eq!(regular.take(&regular_session), [Event::Stopped]);
     assert!(portal.take(&portal_session).is_empty(), "the portal captures on");
-    assert_eq!(harness.state.changes, changes + 1, "the capture pass reported it");
+    assert_eq!(harness.state.changes.len(), changes + 1, "the capture pass reported it");
     assert_eq!(harness.state.capture.active_sessions(), 1);
 
     // The regular client still has the manager, but a new session stops at once.
@@ -1706,7 +1742,11 @@ fn cursor_image(size: (i32, i32), hotspot: (i32, i32), index: usize) -> CursorIm
     CursorImage {
         size: size.into(),
         hotspot: hotspot.into(),
-        key: CursorKey::Named { generation: 1, index },
+        key: CursorKey::Named {
+            generation: 1,
+            index,
+            size: size.into(),
+        },
     }
 }
 
@@ -1822,7 +1862,7 @@ fn a_cursor_session_reports_the_pointer_entering_and_leaving() {
     assert_eq!(at(&mut harness, &mut peer, 500.0, -18.0), [Event::Leave]);
 
     // Cursor sessions are not screen sharing.
-    assert_eq!(harness.state.changes, 0);
+    assert!(harness.state.changes.is_empty());
     assert_eq!(harness.state.capture.active_sessions(), 0);
 }
 
@@ -2113,42 +2153,73 @@ fn cursor_sessions_end_for_good() {
  * The handler hears of session changes
  */
 
+/// The capture pass tells the handler, once per turn, whatever changed since it last did:
+/// sessions created, stopped (at once, or later) and destroyed, a disconnect's all at once.
 #[test]
 fn the_handler_hears_of_created_stopped_and_destroyed_sessions() {
     let mut harness = Harness::new();
     let (mut peer, manager, session) = live_session(&mut harness, Options::empty());
-    assert_eq!(harness.state.changes, 1, "created");
+    assert!(harness.state.changes.is_empty(), "not inside the request");
+    harness.capture_pass();
+    assert_eq!(harness.state.changes, [1], "created");
 
     let id = session_id(&harness, &peer, &session);
     harness.state.capture.update_constraints(id, None);
-    assert_eq!(harness.state.changes, 1, "stops outside a request wait for the capture pass");
+    assert_eq!(harness.state.changes, [1], "stops wait for the capture pass");
     harness.capture_pass();
-    assert_eq!(harness.state.changes, 2, "stopped");
+    assert_eq!(harness.state.changes, [1, 0], "stopped");
     harness.capture_pass();
-    assert_eq!(harness.state.changes, 2, "once");
+    assert_eq!(harness.state.changes, [1, 0], "once");
 
     session.destroy();
     peer.sync(&mut harness);
-    assert_eq!(harness.state.changes, 3, "destroyed");
+    harness.capture_pass();
+    assert_eq!(harness.state.changes, [1, 0, 0], "destroyed");
 
     // A session stopped at once is created all the same.
     harness.state.shown.clear();
     let source = peer.output_source(&mut harness);
     peer.session(&manager, &source, Options::empty());
     peer.sync(&mut harness);
-    assert_eq!(harness.state.changes, 4);
+    harness.capture_pass();
+    assert_eq!(harness.state.changes, [1, 0, 0, 0]);
 
     // A disconnect destroys what the client had.
     harness.state.shown.push(harness.output.clone());
     let source = peer.output_source(&mut harness);
     peer.session(&manager, &source, Options::empty());
     peer.sync(&mut harness);
-    assert_eq!((harness.state.changes, harness.state.capture.active_sessions()), (5, 1));
+    harness.capture_pass();
+    assert_eq!(harness.state.changes, [1, 0, 0, 0, 1]);
     peer.disconnect();
     harness.dispatch();
-    assert_eq!(harness.state.capture.active_sessions(), 0);
+    harness.capture_pass();
     assert_eq!(harness.state.capture.sessions().count(), 0);
-    assert_eq!(harness.state.changes, 7, "one for each of its two sessions");
+    assert_eq!(harness.state.changes, [1, 0, 0, 0, 1, 0], "once for both");
+}
+
+/// A client that replaces a session, destroying it and creating another on the same source in
+/// one flush as the portal does when it restarts a capture (for every size a shared window
+/// takes while it is resized), shares the screen throughout: the handler never hears of a
+/// moment without a session, which would take the sharing indicator down and make it wait its
+/// delay again.
+#[test]
+fn a_session_replaced_in_one_flush_is_no_break() {
+    let mut harness = Harness::new();
+    let mut peer = harness.connect(ClientState::default());
+    let manager: ExtImageCopyCaptureManagerV1 = peer.bind(&mut harness, 1);
+    let source = peer.output_source(&mut harness);
+    let session = peer.session(&manager, &source, Options::empty());
+    peer.sync(&mut harness);
+    harness.capture_pass();
+    assert_eq!(harness.state.changes, [1]);
+
+    session.destroy();
+    let replacement = peer.session(&manager, &source, Options::empty());
+    peer.sync(&mut harness);
+    harness.capture_pass();
+    assert_eq!(peer.take(&replacement).first(), Some(&Event::BufferSize(1920, 1080)));
+    assert_eq!(harness.state.changes, [1, 1], "never none");
 }
 
 /*

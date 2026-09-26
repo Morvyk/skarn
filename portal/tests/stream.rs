@@ -1160,6 +1160,29 @@ fn a_metadata_cast_sends_the_pointer_beside_the_frames() {
     assert_eq!(bitmap.pixels, hand.pixels);
     wait_count(&run.skarn, "create_buffer 24x20 stride 96 Argb8888", 1);
 
+    // An image larger than the portal takes is not captured (no buffer of its size): the
+    // pointer goes on with its position and the image the consumer has. Once it fits again it
+    // is captured and sent again.
+    let huge = PointerImage::arrow((2048, 8), (0, 0), 0x0000c0);
+    run.skarn.with(move |skarn, _| skarn.set_pointer_image(huge));
+    run.skarn.with(|skarn, _| skarn.point("DP-1", Some((22, 8))));
+    let pointer = pointer_alone(&consumer, 0);
+    assert_eq!((pointer.id, pointer.position, pointer.hotspot), (1, (22, 8), (4, 2)));
+    assert_eq!(pointer.bitmap, None, "nothing of the large image");
+    assert_eq!(run.skarn.count("create_buffer 2048x8 stride 8192 Argb8888"), 0);
+    let set = hand.clone();
+    run.skarn.with(move |skarn, _| skarn.set_pointer_image(set));
+    run.skarn.with(|skarn, _| skarn.point("DP-1", Some((20, 7))));
+    let pointer = pointer_alone(&consumer, 0);
+    let pointer = match pointer.bitmap {
+        Some(_) => pointer,
+        // The move and the image may go in two buffers.
+        None => pointer_alone(&consumer, 0),
+    };
+    assert_eq!((pointer.position, pointer.hotspot), ((20, 7), (4, 2)));
+    assert_eq!(pointer.bitmap.expect("the image again").pixels, hand.pixels);
+    wait_count(&run.skarn, "create_buffer 24x20 stride 96 Argb8888", 2);
+
     // DP-1 changes: a frame, which says where the pointer is too.
     run.skarn.with(|skarn, _| skarn.paint("DP-1", [0, 0, 8, 8], 0xff0000));
     let frame = consumer.frame();

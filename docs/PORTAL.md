@@ -390,6 +390,12 @@ What a stream shows:
 Captures are always 8-bit sRGB: HDR content is clipped at SDR reference white, the way an SDR
 output shows it. Skarn's dialogs and the sharing indicator never appear in a stream.
 
+With the pointer as metadata, every buffer says where the pointer is, and carries its image when
+the application does not have it yet: the image as the source's scale shows it, but no larger than
+256 logical pixels a side (a larger client cursor is scaled down), and scaled down further to fit
+the metadata's room of 256 × 256 pixels. An image the portal gets larger than 1024 pixels a side
+(never from Skarn) is not taken: the application keeps the last image it had, at the new positions.
+
 A session ends when the application closes it, or when its last stream ends (the monitor was
 unplugged, the window closed, `stop-sharing`, PipeWire restarted), which the application hears as
 `Closed`. A portal that crashed has its sessions closed by the next instance.
@@ -441,7 +447,10 @@ says what to do and for which application, the pointer is a crosshair, and lines
 under the pointer mark the pixel. A click anywhere but on the card, Enter or Space picks the pixel
 under the pointer (not in the first half second); Esc cancels. The portal then captures that output
 once, without the pointer, and returns the pixel's colour as red, green and blue from 0 to 1 (sRGB;
-an HDR output clipped at reference white).
+an HDR output clipped at reference white). Until that capture is done the picker keeps the keyboard
+and the pointer, its card and lines gone and every click and key ignored, so that the window under
+the pointer cannot change the pixel (a button lighting up, a click that went on) before the portal
+looked; Skarn gives them back after two seconds at the latest.
 
 Cancelled: 1. The window went away, no picker, the capture failed or the file could not be
 written (no free name included): 2.
@@ -604,10 +613,16 @@ danger colour (`[decorations] close_hover`, red by default) in the top-right cor
 output once image capture sessions have existed for half a second without a break (so a grim
 screenshot does not flash it), and hides it the moment the last one ends. It counts every
 capture session, the portal's and direct ones alike; the pointer-only sessions of the Metadata
-cursor mode and the picker's thumbnails do not count. It never appears in a capture and takes no
-clicks. The `stop-sharing` action (`[binds]`, e.g. `"Super+Shift+Escape" = "stop-sharing"`) stops
-every capture session: portal streams end and their applications hear `Closed`, direct recorders
-see their session stop.
+cursor mode and the picker's thumbnails do not count. Skarn counts once per turn of its event
+loop, so a session that a client replaces with another in one go, as the portal does whenever a
+shared window changes size, is no break. It never appears in a capture and takes no clicks.
+
+The `stop-sharing` action (`[binds]`, e.g. `"Super+Shift+Escape" = "stop-sharing"`) stops every
+capture session: portal streams end and their applications hear `Closed`, direct recorders see
+their session stop. It holds: a session or pointer session opened afterwards on a source object
+whose sessions it stopped opens stopped, so a replacement the portal had already sent (a stream
+renegotiating as the key was pressed) cannot take sharing up again. A new share, which always
+makes a new source object, captures as usual.
 
 ## Permissions: list and revoke
 

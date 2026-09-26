@@ -720,6 +720,13 @@
       answers exactly once. Esc cancels; a click picks. After the answer the
       object is inert and the portal destroys it; destroying it earlier closes
       the picker without an answer.
+
+      After picked the picker still holds the keyboard and the pointer, showing
+      nothing and ignoring input, so that no client reacts to the pointer
+      before the portal captured the pixel. The portal keeps the object until
+      its capture of the output is complete (a frame, or a failure) and then
+      destroys it, which gives the seat back. Skarn gives it back on its own
+      after two seconds at the latest. After cancelled nothing is held.
     </description>
 
     <enum name="cancel_reason">

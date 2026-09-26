@@ -77,7 +77,9 @@
 //! exactly once: `picked` with the output and the pixel of that output's captures under the
 //! pointer, which the portal captures to read the colour, or `cancelled`. Destroying the object
 //! earlier closes the picker, or drops it from the queue, without an answer
-//! ([`PortalHandler::portal_color_picker_gone`]).
+//! ([`PortalHandler::portal_color_picker_gone`]); destroying it after `picked` gives back the seat,
+//! which the picker holds until then so that the portal's capture shows what the user picked
+//! from ([`crate::ui::color_picker::HOLD`]).
 //!
 //! # Other requests
 //!
@@ -243,8 +245,9 @@ pub trait PortalHandler:
     /// goes first ([`PortalHandler::portal_color_picker_gone`]).
     fn portal_show_color_picker(&mut self, picker: ObjectId, parent_window: &str);
 
-    /// The colour picker `picker` was destroyed before it was answered: it closes, or leaves the
-    /// queue, and is never answered.
+    /// The colour picker `picker` was destroyed: before it was answered it closes, or leaves the
+    /// queue, and is never answered; after a pick it gives back the seat it held for the
+    /// portal's capture.
     fn portal_color_picker_gone(&mut self, picker: ObjectId);
 }
 
@@ -1095,12 +1098,18 @@ impl<D: PortalHandler> Dispatch<SkarnColorPickerV1, (), D> for PortalState {
         // reaches as well.
     }
 
+    /// Before the answer the picker closes unanswered; after a pick, the portal has captured
+    /// the pixel and the picker gives the seat back ([`crate::ui::color_picker::HOLD`]).
     fn destroyed(state: &mut D, _client: ClientId, picker: &SkarnColorPickerV1, _data: &()) {
-        let request = state.portal_state().color_pickers.remove(&picker.id());
-        if request.is_some_and(|request| !request.answered) {
+        let Some(request) = state.portal_state().color_pickers.remove(&picker.id()) else {
+            return;
+        };
+        if request.answered {
+            debug!(picker = ?picker.id(), "colour picker destroyed after its answer");
+        } else {
             debug!(picker = ?picker.id(), "colour picker destroyed before it was answered");
-            state.portal_color_picker_gone(picker.id());
         }
+        state.portal_color_picker_gone(picker.id());
     }
 }
 
