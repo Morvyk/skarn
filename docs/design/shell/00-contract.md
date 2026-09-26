@@ -816,6 +816,35 @@ Deviations accepted from package reports; later packages follow these over the t
   motion to the nearest output point. `keycode_for`/`resolve_chord` simulate xkb levels and prefer
   keycodes ≤ 255. Until IPC.9, a synthetic key firing a bind runs as `ActionContext::bind()`. The
   real-Skarn seat harness is `src/input/seat_tests.rs` (needs a render node; skips without one).
+* **L19 (wave 5, WM.18).** Default binds are the `DEFAULT_BINDS` TOML constant in
+  `src/config/mod.rs`, compared with the example's `[binds]` by a test (and by
+  `ipc/tests/action_syntax.rs`); WM.19 adds its pointer defaults to both. `Keybind.origin:
+  BindOrigin`. Defaults come first in sorted chord order. `--check-config` prints chords through
+  `Chord::describe()` (xkb names, e.g. `Super+Prior`). A pointer-only action on a key chord neither
+  replaces nor removes that chord's default. Note: portal global shortcuts now conflict with more
+  Skarn chords (Super+1..9, Print, Alt+F4); users free one with `"none"`.
+* **L20 (wave 5, IPC.4).** `CaptureState::stop_listed_session(id) -> bool`. Session lists and
+  `Window.captured` count only sessions that share (not silent previews). The active window is
+  settled per turn in `ipc_refresh`. `Output.vrr.active` is the desired state (the applied one is
+  IPC.7's). The hooks call `Skarn::ipc_window_opened`, `ipc_focus_changed`, `ipc_window_closed` in
+  `src/ipc/host.rs`, where IPC.5 adds its marks. `ConfigInfo` is ok/0 until IPC.5's
+  `on_config_reloaded`. `binds` lists `[binds]` and portal shortcuts (runtime binds IPC.14). Under a
+  modal dialog, `window-at`/`cursor` answer `over = dialog`. Focus names the regular workspace, not a
+  special one shown over it.
+* **L21 (wave 5, IPC.9).** `ActionOrigin::SyntheticBind { conn }` (no chord). An unregistered
+  synthetic id runs binds as `ActionContext::bind()`. Releasing a key the source does not hold is
+  ignored. Rate charging: releases are free; a press charges only modifiers the source does not
+  already hold. Non-finite coordinates and unparsable chords are `invalid-params`.
+* **L22 (wave 5, SHOT.3).** `OcrPlan { env, cwd }` and `SavePlan::Template { env: PathEnv, .. }`
+  are filled by SHOT.4 on the main thread. `rasterise`/`text_at` take a `FontSpecTemplate`.
+  `Worker::start<D>(handle, on_event)` is generic. Saving is `Staged::write` then `commit` (drop
+  removes the temporary file). `ScreenshotError { code, message }` lives in `request.rs`.
+* **L23 (wave 5, TEST.3).** `--test-socket` is parsed but served by TEST.4. Headless targets are
+  Argb8888 in practice. The frame timer fires at the render's target time. `schedule_render_now`
+  wakes the loop when headless. `RenderFailure::DeviceLost` (headless only) stops the loop;
+  `main_loop` returns `Result<(), String>`. `init_render_globals` is shared. A headless `,hdr` output
+  has HDR capabilities but `hdr_capable = false` (TEST.5 switches it). A reload does not re-apply
+  `[outputs.NAME]` to headless outputs. `Skarn::with_socket(.., Option<&str>)`.
 
 ## 1. Global rules
 
