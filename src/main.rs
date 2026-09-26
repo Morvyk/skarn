@@ -30,6 +30,7 @@ mod shell;
 mod state;
 mod ui;
 mod window;
+mod x11_helper;
 mod xwayland;
 
 use std::{path::PathBuf, process::ExitCode};
