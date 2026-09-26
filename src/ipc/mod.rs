@@ -373,10 +373,12 @@ impl Skarn {
         server::stop(self, "exit");
     }
 
-    /// The IPC's step of the loop turn: the active window of the turn is settled (a focus that
-    /// bounced within the turn is no change), then `sync` replies, deadlines, and connections
-    /// with work left over. Nothing else when there are no connections.
+    /// The IPC's step of the loop turn: the synthetic-input gate ([`Skarn::synthetic_refresh`]),
+    /// then the active window of the turn is settled (a focus that bounced within the turn is no
+    /// change), then `sync` replies, deadlines, and connections with work left over. Nothing else
+    /// when there are no connections and the gate did not close.
     pub fn ipc_refresh(&mut self) {
+        self.synthetic_refresh();
         // The event stream (S1.IPC.5) publishes `focus-changed` when this says so.
         let _focus_changed = self.ipc.active.settle();
         server::refresh(self, Instant::now());

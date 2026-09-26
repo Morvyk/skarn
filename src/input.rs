@@ -69,7 +69,7 @@ use crate::{
     config::{Action, Keybind},
     decor::{with_decoration, Button, DecorationHit, PointerTarget},
     hooks::ActivityKind,
-    ipc::actions::{ActionContext, ActionStart},
+    ipc::actions::ActionStart,
     portal::shortcuts::{GrabObject, ShortcutGrabs},
     shell::ResizeEdge,
     state::{KeyboardFocusTarget, Skarn},
@@ -78,7 +78,7 @@ use crate::{
 };
 
 #[cfg(test)]
-mod seat_tests;
+pub(crate) mod seat_tests;
 
 /// Who produced an input event: what the seat functions do with it depends on it (see the
 /// [module docs](self)).
@@ -87,7 +87,6 @@ pub enum InputSource {
     /// A person: libinput's devices, and on a headless seat the test control socket.
     Physical,
     /// A producer of synthetic input registered with the IPC's core ([`crate::synthetic`]).
-    #[allow(dead_code)] // Constructed by the IPC's input actions (S1.IPC.9).
     Synthetic(SyntheticId),
 }
 
@@ -389,10 +388,11 @@ impl Skarn {
         match action {
             Some(KeyAction::Bind(action)) => {
                 // A bind on nothing focused is normal, so its errors are only for debugging. A
-                // synthetic key's bind runs as a key binding until the IPC's core gives it its
-                // connection's classes (`ActionOrigin::SyntheticBind`, S1.IPC.9).
-                if let ActionStart::Done(Err(err)) = self.run_action(&action, &ActionContext::bind()) {
-                    debug!(action = action.name(), "key binding: {err}");
+                // synthetic key's bind runs with its IPC connection's classes, not a bind's
+                // (`ActionOrigin::SyntheticBind`).
+                let ctx = self.bind_context(source);
+                if let ActionStart::Done(Err(err)) = self.run_action(&action, &ctx) {
+                    debug!(action = action.name(), origin = %ctx.origin, "key binding: {err}");
                 }
             }
             Some(KeyAction::VtSwitch(vt)) => self.switch_vt(vt),
@@ -555,7 +555,6 @@ impl Skarn {
     /// point on one ([`Skarn::clamp_to_layout`]); unlike [`Skarn::pointer_motion_absolute`] no
     /// device range is mapped over the outputs side by side, so a warp lands where it is asked to
     /// whatever the layout. A client's pointer lock holds the pointer here too.
-    #[allow(dead_code)] // Called by the test control socket (S1.TEST.4) and the IPC (S1.IPC.9).
     pub(crate) fn pointer_motion_to(&mut self, location: Point<f64, Logical>, time_msec: u32, source: InputSource) {
         if !self.pointer_input_allowed(source, ActivityKind::Pointer) {
             return;

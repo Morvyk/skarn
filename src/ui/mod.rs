@@ -1792,6 +1792,7 @@ impl Skarn {
         // releases stay away from the dialogs and from clients.
         self.portal.grabs.release_all(self.clock.now().into());
         debug!("dialogs hold the keyboard and the pointer");
+        self.on_modal_changed(true);
     }
 
     /// Gives the seat back: the keyboard focus goes where the session says, if that is still
@@ -1830,6 +1831,7 @@ impl Skarn {
         self.update_decoration_hover(location, over_surface);
         self.refresh_cursor_status();
         debug!("dialogs gave the keyboard and the pointer back");
+        self.on_modal_changed(false);
     }
 
     /// Takes the keyboard or the pointer back from whatever grab replaced the dialogs' (a

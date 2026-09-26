@@ -133,7 +133,16 @@ impl Skarn {
     /// The session was locked (`true`: from the moment the screens are blanked) or unlocked.
     /// Called by the session lock's state machine (WM.13).
     #[allow(dead_code)] // Its call sites come with the session lock (WM.13).
-    pub fn on_lock_changed(&mut self, _locked: bool) {}
+    pub fn on_lock_changed(&mut self, locked: bool) {
+        self.synthetic_lock_changed(locked);
+    }
+
+    /// Skarn's dialogs took the seat (`modal = true`: the first dialog is shown, the keyboard
+    /// and pointer are grabbed) or gave it back (the last one closed). Called by the modal
+    /// manager's `ui_start_session` and `ui_end_session` ([`crate::ui`]).
+    pub fn on_modal_changed(&mut self, _modal: bool) {
+        self.synthetic_refresh();
+    }
 
     /// Idle inhibition started or ended (a visible idle inhibitor, or an IPC holder). Called by
     /// `idle_refresh` (WM.15).
@@ -181,7 +190,9 @@ impl Skarn {
     /// off or Skarn exits), after its pending replies were dropped. Whatever the connection held
     /// goes with it: its idle inhibitor (WM.15), its screenshots (SHOT.4), its held synthetic keys
     /// and buttons (IPC.9). Called by the IPC server ([`crate::ipc::server`]) once per connection.
-    pub fn on_ipc_connection_closed(&mut self, _conn: crate::ipc::ConnId) {}
+    pub fn on_ipc_connection_closed(&mut self, conn: crate::ipc::ConnId) {
+        self.synthetic_ipc_closed(conn);
+    }
 }
 
 #[cfg(test)]

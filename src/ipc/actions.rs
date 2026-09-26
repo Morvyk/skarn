@@ -50,6 +50,9 @@ pub enum ActionOrigin {
     Bind,
     /// The IPC's `action` or `batch` method on connection `conn`, whose admitted peer is `peer`.
     Ipc { conn: ConnId, peer: Peer },
+    /// A `[binds]` entry fired by a `key` of IPC connection `conn` with `binds: true`: it runs
+    /// with that connection's classes, not a bind's (02 §13.2 rule 6).
+    SyntheticBind { conn: ConnId },
 }
 
 impl fmt::Display for ActionOrigin {
@@ -66,6 +69,7 @@ impl fmt::Display for ActionOrigin {
                     (None, None) => Ok(()),
                 }
             }
+            ActionOrigin::SyntheticBind { conn } => write!(f, "key binding pressed by IPC connection {conn}"),
         }
     }
 }
@@ -245,13 +249,13 @@ impl Skarn {
             Action::SwitchKeyboardLayout { .. } => unsupported("switch-keyboard-layout"),
             Action::ToggleShortcutsInhibit {} => unsupported("shortcuts-inhibit"),
 
-            // Synthetic input (S1.IPC.9, S1.IPC.11). IPC only: binds cannot hold them.
+            // Synthetic input (02 §13; the typist is S1.IPC.11). IPC only: binds cannot hold them.
             Action::PointerMove { .. }
             | Action::PointerMoveRelative { .. }
             | Action::PointerButton { .. }
             | Action::PointerScroll { .. }
             | Action::Key { .. }
-            | Action::ReleaseInput {} => unsupported("synthetic-input"),
+            | Action::ReleaseInput {} => self.synthetic_ipc_action(action, ctx),
             Action::SendKeys { .. } | Action::Type { .. } => unsupported("typist"),
 
             // Capture.
