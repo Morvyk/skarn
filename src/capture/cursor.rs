@@ -29,6 +29,8 @@
 //! Like an image session, a cursor session ends for good when its source goes away, when its
 //! client may no longer capture (`[capture] clients`) and when all screen sharing is stopped: it
 //! sends `leave` if the pointer was inside, never reports again, and its capture session stops.
+//! One opened later on a source object whose sharing was stopped is ended from the start
+//! ([`CaptureState::stop_holds`]).
 //! So does a cursor session's capture session when the client destroys the cursor session.
 //!
 //! Every capture pass brings the cursor sessions up to date ([`refresh_cursors`]); what the
@@ -43,8 +45,9 @@ use smithay::{
     desktop::utils::bbox_from_surface_tree,
     input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
     reexports::{
-        wayland_protocols::ext::image_copy_capture::v1::server::{
-            ext_image_copy_capture_cursor_session_v1::ExtImageCopyCaptureCursorSessionV1,
+        wayland_protocols::ext::{
+            image_capture_source::v1::server::ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+            image_copy_capture::v1::server::ext_image_copy_capture_cursor_session_v1::ExtImageCopyCaptureCursorSessionV1,
         },
         wayland_server::{backend::ObjectId, protocol::wl_surface::WlSurface, Resource},
     },
@@ -127,6 +130,8 @@ pub struct CursorSession {
     resource: ExtImageCopyCaptureCursorSessionV1,
     /// The source whose pointer it reports.
     pub(super) source: CaptureSource,
+    /// The source object it was opened on, which [`CaptureState::stop_all`] holds stopped.
+    pub(super) origin: ExtImageCaptureSourceV1,
     /// Its capture session, once the client asked for it (only once).
     pub(super) capture_session: Option<SessionId>,
     /// It reports nothing any more: its source went away, its client may no longer capture, or
@@ -148,11 +153,18 @@ pub struct CursorSession {
 }
 
 impl CursorSession {
-    /// A cursor session the client just created on `source`. An `ended` one never reports.
-    pub(super) fn new(resource: ExtImageCopyCaptureCursorSessionV1, source: CaptureSource, ended: bool) -> Self {
+    /// A cursor session the client just created on `source`, the source object `origin`. An
+    /// `ended` one never reports.
+    pub(super) fn new(
+        resource: ExtImageCopyCaptureCursorSessionV1,
+        source: CaptureSource,
+        origin: ExtImageCaptureSourceV1,
+        ended: bool,
+    ) -> Self {
         CursorSession {
             resource,
             source,
+            origin,
             capture_session: None,
             ended,
             inside: false,

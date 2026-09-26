@@ -1314,6 +1314,41 @@ fn stop_all_stops_every_image_session() {
     assert!(!harness.state.capture.is_capturing(&output));
 }
 
+/// Stopping all sharing holds: a replacement the client had on its way (the portal restarting a
+/// capture destroys the session and creates another on the same source object in one flush)
+/// opens stopped, and so does a cursor session on that object. A new share, on a new source
+/// object, captures.
+#[test]
+fn stop_all_holds_for_sessions_opened_on_the_same_source_later() {
+    let mut harness = Harness::new();
+    let mut peer = harness.connect(ClientState::default());
+    let manager: ExtImageCopyCaptureManagerV1 = peer.bind(&mut harness, 1);
+    let source = peer.output_source(&mut harness);
+    let session = peer.session(&manager, &source, Options::empty());
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&session).first(), Some(&Event::BufferSize(1920, 1080)));
+
+    harness.state.capture.stop_all();
+    // The restart went out before the client heard `stopped`.
+    session.destroy();
+    let replacement = peer.session(&manager, &source, Options::empty());
+    let cursor = peer.cursor_session(&mut harness, &manager, &source);
+    let cursor_capture = cursor.get_capture_session(&peer.qh, ());
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&replacement), [Event::Stopped]);
+    assert_eq!(peer.take(&cursor_capture), [Event::Stopped]);
+    harness.capture_pass();
+    assert_eq!(harness.state.capture.active_sessions(), 0);
+    assert_eq!(pointer_at(&mut harness, &mut peer, &cursor, (300.0, 300.0)), []);
+
+    // A new share makes a new source object.
+    let fresh = peer.output_source(&mut harness);
+    let shared = peer.session(&manager, &fresh, Options::empty());
+    peer.sync(&mut harness);
+    assert_eq!(peer.take(&shared).first(), Some(&Event::BufferSize(1920, 1080)));
+    assert_eq!(harness.state.capture.active_sessions(), 1);
+}
+
 /*
  * Buffers that do not match
  */

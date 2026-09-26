@@ -606,9 +606,14 @@ screenshot does not flash it), and hides it the moment the last one ends. It cou
 capture session, the portal's and direct ones alike; the pointer-only sessions of the Metadata
 cursor mode and the picker's thumbnails do not count. Skarn counts once per turn of its event
 loop, so a session that a client replaces with another in one go, as the portal does whenever a
-shared window changes size, is no break. It never appears in a capture and takes no clicks. The `stop-sharing` action (`[binds]`, e.g. `"Super+Shift+Escape" = "stop-sharing"`) stops
-every capture session: portal streams end and their applications hear `Closed`, direct recorders
-see their session stop.
+shared window changes size, is no break. It never appears in a capture and takes no clicks.
+
+The `stop-sharing` action (`[binds]`, e.g. `"Super+Shift+Escape" = "stop-sharing"`) stops every
+capture session: portal streams end and their applications hear `Closed`, direct recorders see
+their session stop. It holds: a session or pointer session opened afterwards on a source object
+whose sessions it stopped opens stopped, so a replacement the portal had already sent (a stream
+renegotiating as the key was pressed) cannot take sharing up again. A new share, which always
+makes a new source object, captures as usual.
 
 ## Permissions: list and revoke
 

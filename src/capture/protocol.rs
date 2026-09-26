@@ -180,13 +180,15 @@ pub fn report_session_changes<D: CaptureHandler>(state: &mut D) {
 }
 
 /// Opens `session`, which `client` just created: with its constraints, or stopped at once when
-/// its source is gone or the client may not capture (any more). The handler hears of it with
+/// its source is gone, the client may not capture (any more) or the user stopped sharing its
+/// source object ([`CaptureState::stop_holds`]). The handler hears of it with
 /// the capture pass.
 fn open_session<D: CaptureHandler>(state: &mut D, client: &Client, session: Session) {
     let allowed = state.capture_state().may_capture(client);
+    let held = state.capture_state().stop_holds(&session.origin);
     let constraints = match &session.source {
         CaptureSource::Invalid => None,
-        _ if !allowed => None,
+        _ if !allowed || held => None,
         source => state.capture_constraints(source, &session.kind),
     };
     debug!(
@@ -195,6 +197,7 @@ fn open_session<D: CaptureHandler>(state: &mut D, client: &Client, session: Sess
         source = %session.source,
         kind = ?session.kind,
         allowed,
+        held,
         stopped = constraints.is_none(),
         "capture session created"
     );
@@ -260,8 +263,9 @@ impl<D: CaptureHandler> Dispatch<ExtImageCopyCaptureManagerV1, (), D> for Captur
                     }
                 };
                 // An object that is not one of Skarn's sources is as good as an inert one.
-                let source = CaptureSource::from_resource(&source).unwrap_or(CaptureSource::Invalid);
-                let session = Session::new(id, resource, source, SessionKind::Image { paint_cursors });
+                let origin = source;
+                let source = CaptureSource::from_resource(&origin).unwrap_or(CaptureSource::Invalid);
+                let session = Session::new(id, resource, source, origin, SessionKind::Image { paint_cursors });
                 open_session(state, client, session);
             }
             ext_image_copy_capture_manager_v1::Request::CreatePointerCursorSession { session, source, pointer: _ } => {
@@ -269,15 +273,17 @@ impl<D: CaptureHandler> Dispatch<ExtImageCopyCaptureManagerV1, (), D> for Captur
                 let capture = state.capture_state();
                 let id = CursorSessionId(capture.next_id());
                 let resource = data_init.init(session, CursorSessionData { id });
-                let source = CaptureSource::from_resource(&source).unwrap_or(CaptureSource::Invalid);
-                // Like a session on a gone source, or of a client that may not capture: it never
-                // reports the pointer.
+                let origin = source;
+                let source = CaptureSource::from_resource(&origin).unwrap_or(CaptureSource::Invalid);
+                // Like a session on a gone source, of a client that may not capture or on a
+                // source object the user stopped sharing: it never reports the pointer.
                 let allowed = capture.may_capture(client);
-                let ended = matches!(source, CaptureSource::Invalid) || !allowed;
-                debug!(client = ?client.id(), cursor_session = id.0, %source, allowed, ended, "cursor session created");
+                let held = capture.stop_holds(&origin);
+                let ended = matches!(source, CaptureSource::Invalid) || !allowed || held;
+                debug!(client = ?client.id(), cursor_session = id.0, %source, allowed, held, ended, "cursor session created");
                 capture
                     .cursor_sessions
-                    .insert(id, CursorSession::new(resource, source, ended));
+                    .insert(id, CursorSession::new(resource, source, origin, ended));
             }
             // The sessions it made stay.
             ext_image_copy_capture_manager_v1::Request::Destroy => {}
@@ -415,7 +421,8 @@ impl<D: CaptureHandler> Dispatch<ExtImageCopyCaptureCursorSessionV1, CursorSessi
                 }
                 cursor.capture_session = Some(id);
                 let ended = cursor.ended;
-                let session = Session::new(id, resource, cursor.source.clone(), SessionKind::Cursor(data.id));
+                let (source, origin) = (cursor.source.clone(), cursor.origin.clone());
+                let session = Session::new(id, resource, source, origin, SessionKind::Cursor(data.id));
                 if ended {
                     // The cursor session reports nothing any more: neither does its capture
                     // session.

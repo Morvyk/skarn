@@ -94,7 +94,10 @@ use smithay::{
     desktop::{utils::surface_primary_scanout_output, Window},
     output::Output,
     reexports::{
-        wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason,
+        wayland_protocols::ext::{
+            image_capture_source::v1::server::ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+            image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason,
+        },
         wayland_server::{backend::ClientId, Client, DisplayHandle, Resource},
     },
     utils::{Buffer, Logical, Rectangle, Size},
@@ -135,6 +138,10 @@ pub struct CaptureState {
     last_id: u64,
     /// The set of image sessions changed since the handler was last told.
     sessions_changed: bool,
+    /// The source objects whose sessions [`CaptureState::stop_all`] stopped: a session opened on
+    /// one later opens stopped ([`CaptureState::stop_holds`]). Dead ones are dropped as they are
+    /// found.
+    stop_holds: Vec<ExtImageCaptureSourceV1>,
     /// Where captures may be dma-bufs and in which layouts: the renderer's device and render
     /// formats. `None` offers shm only.
     render_device: Option<Arc<DmabufConstraints>>,
@@ -195,6 +202,7 @@ impl CaptureState {
             cursor_sessions: HashMap::new(),
             last_id: 0,
             sessions_changed: false,
+            stop_holds: Vec::new(),
             render_device: None,
             cursor_device: None,
             renders: HashMap::new(),
