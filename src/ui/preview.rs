@@ -48,6 +48,14 @@
 //! was and is; and on the output next to it the manager draws nothing until the pointer goes
 //! there, when the crosshair follows it and the card stays.
 //!
+//! The window picker ([`PickWindow`]) is shown the same way, the pointer over the stand-in
+//! desktop's first window as the compositor reports it, and written to
+//! `<out-dir>/pick-window-<scale>x-<sdr|hdr>.png`. Its pixels are checked against the model like
+//! the colour picker's, and the ring's sides, too thin for the grid, on their own (the accent,
+//! opaque). An idle second render damages nothing; a window across both outputs is outlined on
+//! both, each drawing its part of the ring and only the picker's output the card; over the
+//! desktop the ring goes and a click picks nothing, and a click on a window picks it at once.
+//!
 //! The PNGs are 8-bit sRGB, and for HDR 16-bit PQ/BT.2020 with a `cICP` chunk, which
 //! HDR-capable viewers show as an HDR output would.
 
@@ -95,12 +103,14 @@ use super::{
         rect, widget_id, Frame, Prim, Rect, Theme, ThumbKey, WidgetId, WidgetState,
     },
     output_logical,
+    pick_window::{self, PickWindow},
     picker::{
         self, thumb_key, tile_id, AppInfo, OutputEntry, PickerPurpose, PickerSpec, ScreencastPicker, WindowEntry,
     },
     screenshot as ui_screenshot,
     shortcuts::{self, chip_id, RowSpec, ShortcutsDialog, ShortcutsSpec},
-    strings, Activation, Dialog, Modal, ModalOwner, PointerSpot, Reaction, RepeatInfo, SourceKey, Ui, UiCommand, UiKey,
+    strings, Activation, Dialog, IpcPick, Modal, ModalOwner, Outcome, PointerSpot, Reaction, RepeatInfo, SourceKey, Ui,
+    UiCommand, UiKey, WindowOutcome, WindowUnder, BTN_LEFT,
 };
 use crate::{
     backend::render_elements::SkarnRenderElement,
@@ -108,6 +118,7 @@ use crate::{
     color::{math, ImageDescription, OutputColorState, SdrTransfer},
     config::{self, parse_keybind, Action},
     decor::{physical_rect, Decorations, IconSource, Rgba},
+    ipc::{ConnId, JobId},
     portal::shortcuts::ShortcutGrabs,
     render::{VulkanRenderer, VulkanTexture},
     screenshot::{
@@ -177,6 +188,12 @@ pub fn run(out_dir: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
         for hdr in [false, true] {
             let output = PreviewOutput::new(size.into(), scale, hdr);
             preview_color_picker(&mut renderer, &mut deco, &theme, &output, &dir, &mut report)?;
+        }
+    }
+    for (size, scale) in OUTPUTS {
+        for hdr in [false, true] {
+            let output = PreviewOutput::new(size.into(), scale, hdr);
+            preview_pick_window(&mut renderer, &mut deco, &theme, &output, &dir, &mut report)?;
         }
     }
     for shot in Shot::ALL {
@@ -1576,6 +1593,216 @@ fn preview_color_picker(
         report,
     );
     Ok(())
+}
+
+// ---- the window picker --------------------------------------------------------------------
+
+/// Renders the window picker for `output` through the modal manager, over the stand-in desktop
+/// with the pointer over its first window, checks it and writes its PNG.
+fn preview_pick_window(
+    renderer: &mut VulkanRenderer,
+    deco: &mut Decorations,
+    theme: &Theme,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    let name = output.name("pick-window");
+    let host = output.logical();
+    let scale = Scale::from(output.scale);
+    // The picker's output, and another one right of it.
+    let host_output = output.output("PREVIEW-1", (0, 0).into());
+    let other_output = output.output("PREVIEW-2", (host.w, 0).into());
+    let host_area = Rectangle::from_size(host);
+    let other_area = Rectangle::new((host.w, 0).into(), host);
+    let point = |ui: &mut Ui, location: Point<f64, Logical>| {
+        ui.pointer_motion(location, Some(host_area));
+        let spot = [(&host_output, host_area), (&other_output, other_area)]
+            .into_iter()
+            .find_map(|(output, area)| PointerSpot::on(output, area, location));
+        ui.pointer_spot(spot);
+    };
+    // The stand-in desktop's first window (see `backdrop`), and a made-up one across both
+    // outputs, as the compositor would report them under the pointer.
+    let (w, h) = (host.w, host.h);
+    let first = WindowUnder {
+        id: window_key(0),
+        frame: rect(w / 12, h / 10, w / 2, h / 2),
+    };
+    let across = WindowUnder {
+        id: window_key(1),
+        frame: rect(w * 3 / 4, h / 5, w / 2, h / 3),
+    };
+
+    // `qs` asks, and the picker has been up for longer than its guard.
+    let mut ui = Ui::default();
+    let owner = ModalOwner::Ipc {
+        conn: ConnId(1),
+        job: JobId(1),
+        pick: IpcPick::Window,
+    };
+    let dialog = PickWindow::new(Some("qs".into()), theme.accent);
+    ui.enqueue(Modal::new(dialog), owner, None);
+    let entry = ui.next_entry().expect("the window picker was queued");
+    ui.begin(None);
+    ui.show(entry, &host_output, theme.clone(), Duration::ZERO);
+    ui.tick(pick_window::GUARD);
+    ui.take_commands();
+    point(&mut ui, middle(first.frame));
+    ui.window_under(Some(first.clone()));
+    let commands = ui.take_commands();
+    let cursor = commands.iter().rev().find_map(|command| match command {
+        UiCommand::Cursor(icon) => Some(*icon),
+        _ => None,
+    });
+    let repaint_all = commands.iter().any(|command| matches!(command, UiCommand::RepaintAll));
+    report.check(
+        &format!("{name}: the pointer"),
+        cursor == Some(CursorIcon::Crosshair) && repaint_all,
+        format!("{cursor:?}, every output drawn again: {repaint_all}"),
+    );
+
+    let model_picker = PickWindow::new(Some("qs".into()), theme.accent);
+    let card = model_picker.layout(theme, &WidgetState::default(), host);
+    let origin = model_picker.card_origin(host, card.size);
+    let behind = backdrop(host);
+    let ring = pick_window::ring(first.frame, host_area, theme.accent);
+    let no_pictures = Pictures(HashMap::new());
+
+    let mut backdrop_painter = Painter::new();
+    let mut paint = |ui: &mut Ui, renderer: &mut VulkanRenderer, deco: &mut Decorations, on: &Output| {
+        let mut elements = ui.output_elements(on, renderer, deco, None, scale, &output.color);
+        let picker = elements.len();
+        elements.extend(backdrop_painter.elements(
+            &behind,
+            (0, 0).into(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        (elements, picker)
+    };
+
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let (elements, picker) = paint(&mut ui, renderer, deco, &host_output);
+    let damage = render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    report.check(
+        &format!("{name}: first render"),
+        damage.is_some() && picker == ring.prims.len() + card_elements(&card) && ring.prims.len() == 4,
+        format!("{} elements, {picker} of them the picker's", elements.len()),
+    );
+    let pixels = read(renderer, &target, output.fourcc())?;
+    // Nothing dims the desktop: the ring and the card are over it as they are.
+    let drawn = [(&behind, (0, 0).into()), (&ring, (0, 0).into()), (&card, origin)];
+    check_pixels(&name, output, &pixels, &drawn, &no_pictures, report);
+    check_ring(&name, output, &pixels, &ring, theme.accent, report);
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+
+    // Drawn again, nothing changed: nothing is damaged.
+    let (elements, _) = paint(&mut ui, renderer, deco, &host_output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // The pointer goes over a window across both outputs: the ring follows it onto both, cut
+    // at the edge between them, and the card stays on the picker's output.
+    point(&mut ui, middle(across.frame));
+    ui.window_under(Some(across.clone()));
+    let followed = ui
+        .take_commands()
+        .iter()
+        .any(|command| matches!(command, UiCommand::RepaintAll));
+    let here = pick_window::ring(across.frame, host_area, theme.accent);
+    let there = pick_window::ring(across.frame, other_area, theme.accent);
+    let (elements, on_host) = paint(&mut ui, renderer, deco, &host_output);
+    render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    let mut other = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut other_tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let (other_elements, on_other) = paint(&mut ui, renderer, deco, &other_output);
+    render(renderer, &mut other_tracker, &mut other, 0, &other_elements)?;
+    report.check(
+        &format!("{name}: the ring follows the pointer"),
+        followed
+            && on_host == here.prims.len() + card_elements(&card)
+            && on_other == there.prims.len()
+            && here.prims.len() == 3
+            && there.prims.len() == 3,
+        format!("drawn again {followed}; {on_host} elements on the picker's output, {on_other} on the other"),
+    );
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let drawn = [(&behind, (0, 0).into()), (&here, (0, 0).into()), (&card, origin)];
+    check_pixels(&format!("{name} across"), output, &pixels, &drawn, &no_pictures, report);
+    check_ring(&format!("{name} across"), output, &pixels, &here, theme.accent, report);
+    let pixels = read(renderer, &other, output.fourcc())?;
+    let other_name = format!("{name} other output");
+    let drawn = [(&behind, (0, 0).into()), (&there, (0, 0).into())];
+    check_pixels(&other_name, output, &pixels, &drawn, &no_pictures, report);
+    check_ring(&other_name, output, &pixels, &there, theme.accent, report);
+
+    // Over the desktop the ring goes; a click there picks nothing, and on a window it picks it
+    // and the picker closes at once, holding nothing.
+    ui.window_under(None);
+    ui.pointer_button(BTN_LEFT, ButtonState::Pressed, pick_window::GUARD * 2);
+    ui.pointer_button(BTN_LEFT, ButtonState::Released, pick_window::GUARD * 2);
+    let ignored = !ui
+        .take_commands()
+        .iter()
+        .any(|command| matches!(command, UiCommand::Answer(..)));
+    let (elements, on_host) = paint(&mut ui, renderer, deco, &host_output);
+    render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let drawn = [(&behind, (0, 0).into()), (&card, origin)];
+    let desktop_name = format!("{name} no window");
+    check_pixels(&desktop_name, output, &pixels, &drawn, &no_pictures, report);
+    ui.window_under(Some(first.clone()));
+    ui.pointer_button(BTN_LEFT, ButtonState::Pressed, pick_window::GUARD * 2);
+    ui.pointer_button(BTN_LEFT, ButtonState::Released, pick_window::GUARD * 2);
+    let answer = ui.take_commands().into_iter().find_map(|command| match command {
+        UiCommand::Answer(_, outcome) => Some(outcome),
+        _ => None,
+    });
+    let picked = answer == Some(Outcome::PickWindow(WindowOutcome::Picked(first.id.clone())));
+    report.check(
+        &format!("{name}: a click picks the window under the pointer"),
+        ignored && on_host == card_elements(&card) && picked && ui.active.is_none(),
+        format!(
+            "desktop ignored {ignored} ({on_host} elements), answer {answer:?}, closed {}",
+            ui.active.is_none()
+        ),
+    );
+    Ok(())
+}
+
+/// Checks the ring's sides in the middle of their width, which the grid, keeping away from
+/// edges, never lands on: the accent, opaque, whatever is under it.
+fn check_ring(name: &str, output: &PreviewOutput, pixels: &[u8], ring: &Frame, accent: Rgba, report: &mut Report) {
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for prim in &ring.prims {
+        // The middle of the band, halfway along the side.
+        let p = middle(prim.rect());
+        checked += 1;
+        if let Err(err) = matches(output, pixels, p, &[accent]) {
+            failures.push(err);
+        }
+    }
+    for failure in &failures {
+        println!("      {failure}");
+    }
+    report.check(
+        &format!("{name}: the ring"),
+        failures.is_empty() && checked == ring.prims.len() && checked > 0,
+        format!("{} of {checked} sides wrong", failures.len()),
+    );
 }
 
 /// How many elements the painter makes of `card`: one for each fill and each line of text.

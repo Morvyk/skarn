@@ -233,3 +233,51 @@ scenario! {
         Ok(())
     }
 }
+
+scenario! {
+    /// SH-7: an IPC `screenshot` saved to a path replies once the file is in place (the file is
+    /// there, as large as the reply's `bytes`, and decodes to what was on screen); under
+    /// `[capture] clients = "portal"` the same request is `capture-denied` and writes nothing.
+    fn sh7_ipc_screenshot_to_a_path() -> Result<(), Skip> {
+        gate()?;
+        for portal in [false, true] {
+            let mut builder = SessionBuilder::new();
+            if portal {
+                builder = builder.config("[capture]\nclients = \"portal\"\n");
+            }
+            let s = builder.start()?;
+            let ipc = s.require_ipc()?;
+            let _red = s.solid_window_with("red", [255, 0, 0], &["--size", "400x300"]);
+            let window = s.wait_window(|w| w.app_id == "red" && w.visible);
+            s.park_pointer();
+            s.wait_idle();
+            let path = s.dirs().path().join("sh7.png");
+            let g = window.geometry;
+            let params = serde_json::json!({
+                "target": {"region": {"x": g.x + 10, "y": g.y + 10, "width": 64, "height": 32}},
+                "save": {"file": path.to_str().expect("a UTF-8 path")},
+            });
+            let result = ipc.request("screenshot", params);
+            if portal {
+                let err = result.expect_err("a screenshot under clients = \"portal\"");
+                assert_eq!(err.code(), Some(skarn_ipc::ErrorCode::CaptureDenied), "{err}");
+                assert!(!path.exists(), "a refused screenshot wrote {}", path.display());
+                continue;
+            }
+            let reply = result.expect("the screenshot");
+            let info = &reply["screenshot"];
+            assert_eq!(info["path"], path.to_str().unwrap(), "{reply}");
+            // Read right after the reply, without waiting: the file is complete already.
+            let written = std::fs::metadata(&path).expect("the file is in place when the reply comes").len();
+            assert_eq!(info["bytes"].as_u64(), Some(written), "{reply}");
+            let image = Image::load(&path).expect("a complete PNG");
+            // 64 × 32 logical pixels at the output's scale.
+            let scale = info["scale"].as_f64().expect("the scale");
+            let size = (u64::from(image.width), u64::from(image.height));
+            assert_eq!(size, ((64.0 * scale) as u64, (32.0 * scale) as u64), "{}", image.describe());
+            assert_eq!(Some(size), info["width"].as_u64().zip(info["height"].as_u64()), "{reply}");
+            assert!(image.all_near(Rgb(255, 0, 0), 1), "not the window's red: {}", image.describe());
+        }
+        Ok(())
+    }
+}
