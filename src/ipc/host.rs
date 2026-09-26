@@ -25,7 +25,7 @@ use skarn_ipc::{
         LayersReply, MaybeOutputReply, MaybeWindowReply, MaybeWorkspaceReply, OutputReply, OutputsReply, SessionReply,
         WindowAtReply, WindowReply, WindowsReply, WorkspaceReply, WorkspacesReply,
     },
-    ErrorBody, ErrorCode, Request,
+    ErrorBody, ErrorCode, Request, Topic,
 };
 use smithay::{
     desktop::{layer_map_for_output, LayerSurface, Window, WindowSurface},
@@ -192,12 +192,14 @@ impl Skarn {
     /// `_NET_WM_PID` stands in for until it answers.
     pub(crate) fn ipc_window_opened(&mut self, window: &Window) {
         IpcWindowData::of(window).set_initial(clip(win::title(window)), clip(win::app_id(window)));
+        self.ipc.touch_window(window);
         if let Some(xid) = win::x11_window_id(window) {
             let window = window.clone();
-            self.x11_client_pid(xid, move |_, pid| {
+            self.x11_client_pid(xid, move |state, pid| {
                 if let Some(pid) = pid {
                     let program = i32::try_from(pid).ok().and_then(process_name);
                     IpcWindowData::of(&window).set_x11_pid(pid, program);
+                    state.ipc.touch_window(&window);
                 }
             });
         }
@@ -215,7 +217,19 @@ impl Skarn {
             Some(KeyboardFocusTarget::Layer(_)) => Focused::Other,
             None => Focused::Nothing,
         };
+        // The window that loses the focus and the one that gets it; whether the active window
+        // really changed is settled at the end of the turn.
+        if let Some(window) = self.ipc.active.get().cloned() {
+            self.ipc.touch_window(&window);
+        }
         self.ipc.active.focus_changed(focused);
+        if let Some(window) = self.ipc.active.get().cloned() {
+            self.ipc.touch_window(&window);
+        }
+        // Who holds the keyboard, which layer has it, and each workspace's last window.
+        for topic in [Topic::Focus, Topic::Layers, Topic::Workspaces] {
+            self.ipc.touch(topic);
+        }
     }
 
     /// A window is gone (`on_window_closed`): it is not the active window any more, and the

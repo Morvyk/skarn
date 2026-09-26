@@ -110,6 +110,7 @@ impl Skarn {
         if change.contains(WindowChange::ICON) {
             self.window_icon_changed(window);
         }
+        self.ipc_window_changed(window, change);
     }
 
     /// The keyboard focus moved to `focus`; `None` = nothing has it. Called from
@@ -126,23 +127,30 @@ impl Skarn {
     /// moved, a window joined or left one, or the focused output changed. Called by
     /// `apply_workspace_changes` after every batch it applied, and by `workspace_refresh` when
     /// a window joined or left a workspace; several calls may come in one main-loop turn.
-    pub fn on_workspaces_changed(&mut self) {}
+    pub fn on_workspaces_changed(&mut self) {
+        self.ipc_workspaces_changed();
+    }
 
     /// The focused output changed (`None`: no output left). Called by `apply_workspace_changes`
     /// for the model's `FocusOutput` (the pointer crossed onto another output, the keyboard
     /// focus moved there, an action showed a workspace there, `focus-output`), and when the last
     /// output went.
-    pub fn on_focused_output_changed(&mut self, _output: Option<&Output>) {}
+    pub fn on_focused_output_changed(&mut self, _output: Option<&Output>) {
+        self.ipc_focused_output_changed();
+    }
 
     /// `output` was powered off (`on = false`) or back on. Called by `set_output_power` (WM.14).
     #[allow(dead_code)] // Its call sites come with output power (WM.14).
-    pub fn on_output_power_changed(&mut self, _output: &Output, _on: bool) {}
+    pub fn on_output_power_changed(&mut self, _output: &Output, _on: bool) {
+        self.ipc.touch(skarn_ipc::Topic::Outputs);
+    }
 
     /// The session was locked (`true`: from the moment the screens are blanked) or unlocked.
     /// Called by the session lock's state machine (WM.13).
     #[allow(dead_code)] // Its call sites come with the session lock (WM.13).
     pub fn on_lock_changed(&mut self, locked: bool) {
         self.synthetic_lock_changed(locked);
+        self.ipc_session_changed();
     }
 
     /// Skarn's dialogs took the seat (`modal = true`: the first dialog is shown, the keyboard
@@ -150,12 +158,15 @@ impl Skarn {
     /// manager's `ui_start_session` and `ui_end_session` ([`crate::ui`]).
     pub fn on_modal_changed(&mut self, _modal: bool) {
         self.synthetic_refresh();
+        self.ipc_modal_changed();
     }
 
     /// Idle inhibition started or ended (a visible idle inhibitor, or an IPC holder). Called by
     /// `idle_refresh` (WM.15).
     #[allow(dead_code)] // Its call sites come with idle (WM.15).
-    pub fn on_idle_inhibit_changed(&mut self, _inhibited: bool) {}
+    pub fn on_idle_inhibit_changed(&mut self, _inhibited: bool) {
+        self.ipc_session_changed();
+    }
 
     /// A client bound `wl_output` of `output` (`OutputHandler::output_bound`): lists that name
     /// outputs by the client's `wl_output`s (the window protocols) send it what is on it.
@@ -167,12 +178,14 @@ impl Skarn {
     pub fn on_output_added(&mut self, output: &Output) {
         self.portal.output_added(output);
         self.workspace_output_added(output);
+        self.ipc_outputs_changed();
     }
 
     /// An output is about to be removed (start of `remove_output`; also for `enabled = false`).
     pub fn on_output_removed(&mut self, output: &Output) {
         self.capture.output_removed(output);
         self.workspace_output_removed(output);
+        self.ipc_outputs_changed();
     }
 
     /// Capture thumbnails changed: the capture pass drew at least one of them.
@@ -194,6 +207,13 @@ impl Skarn {
     /// on an idle screen nothing else repaints to show or hide it.
     pub fn on_capture_sessions_changed(&mut self) {
         self.ui_sharing_changed();
+        self.ipc_capture_changed();
+    }
+
+    /// The config file was read again (`reload_config`: the file changed, `reload-config`),
+    /// with `result` saying whether it was applied or why not (the previous config then stays).
+    pub fn on_config_reloaded(&mut self, result: &Result<(), String>) {
+        self.ipc_config_reloaded(result);
     }
 
     /// IPC connection `conn` closed (the peer went away, a limit closed it, the IPC was switched

@@ -20,7 +20,7 @@ use std::{
 
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 use serde_json::{json, Value};
-use skarn_ipc::{model::Peer, Action, ActionReply, Class, ClassSet, ErrorCode, LineBuffer, Request};
+use skarn_ipc::{model::Peer, Action, ActionReply, Class, ClassSet, ErrorCode, LineBuffer, Request, Topic};
 use smithay::reexports::calloop::{EventLoop, LoopHandle};
 
 use super::{
@@ -857,4 +857,123 @@ fn audit_log_child() {
         1,
         "{log}"
     );
+}
+
+/// A `custom` notification of `bytes` bytes.
+fn custom(name: &str, bytes: usize) -> skarn_ipc::Event {
+    skarn_ipc::Event::Custom {
+        name: name.into(),
+        data: json!("x".repeat(bytes)),
+        from: None,
+    }
+}
+
+#[test]
+fn subscribing_is_answered_after_the_turn_with_its_snapshot() {
+    let mut harness = Harness::new("subscribe");
+    let mut client = harness.connect();
+    client.send(r#"{"id":1,"method":"subscribe","params":{"topics":["custom"]}}"#);
+    client.send(r#"{"id":2,"method":"version"}"#);
+    let lines = harness.read(&mut client, 3);
+    assert_eq!(lines[0], json!({"id": 1, "ok": {"topics": ["custom"], "seq": 0}}));
+    assert_eq!(
+        lines[1],
+        json!({"event": "done", "seq": 0, "snapshot": true, "time_ms": 42})
+    );
+    assert_eq!(
+        lines[2]["id"], 2,
+        "what came after the subscribe is read after its answer"
+    );
+
+    harness.host.ipc.notify(custom("hi", 1));
+    let lines = harness.read(&mut client, 2);
+    assert_eq!(lines[0]["event"], "custom");
+    assert_eq!(
+        lines[1],
+        json!({"event": "done", "seq": 1, "snapshot": false, "time_ms": 42})
+    );
+    let sync = harness.call(&mut client, json!({"id": 3, "method": "sync"}));
+    assert_eq!(sync["ok"]["seq"], 1);
+
+    let reply = harness.call(&mut client, json!({"id": 4, "method": "unsubscribe"}));
+    assert_eq!(reply, json!({"id": 4, "ok": {"topics": []}}));
+    harness.host.ipc.notify(custom("gone", 1));
+    harness.turn();
+    assert!(client.lines().is_empty(), "nothing after unsubscribing");
+    assert!(harness.host.ipc.publisher.wanted().is_empty());
+}
+
+#[test]
+fn a_subscriber_behind_gets_its_sync_after_what_it_missed_and_a_stalled_one_is_closed() {
+    let mut harness = Harness::new("behind");
+    let mut client = harness.connect();
+    let reply = harness.call(
+        &mut client,
+        json!({"id": 1, "method": "subscribe", "params": {"topics": ["custom"], "snapshot": false}}),
+    );
+    assert_eq!(reply["ok"]["topics"], json!(["custom"]));
+    let conn = *harness.host.ipc.connections.keys().next().unwrap();
+    // The client does not read: the socket fills, then the queue passes the soft limit.
+    let mut sent = 0;
+    while !harness.host.ipc.publisher.in_pending(conn) {
+        harness.host.ipc.notify(custom(&sent.to_string(), 32 << 10));
+        harness.turn();
+        sent += 1;
+        assert!(sent < 1000, "never fell behind");
+    }
+    for _ in 0..3 {
+        harness.host.ipc.notify(custom(&sent.to_string(), 32 << 10));
+        harness.turn();
+        sent += 1;
+    }
+    client.send(r#"{"id":2,"method":"sync"}"#);
+    for _ in 0..5 {
+        harness.turn();
+    }
+    assert!(harness.host.ipc.connections[&conn].sync.is_some(), "held while behind");
+
+    // Reading catches up: every notification (none was lost), `done`, then the sync.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut lines = Vec::new();
+    while !lines.last().is_some_and(|line: &Value| line.get("id").is_some()) {
+        assert!(Instant::now() < deadline, "no sync reply");
+        harness.turn();
+        lines.extend(client.lines());
+    }
+    let customs = lines.iter().filter(|line| line["event"] == "custom").count();
+    assert_eq!(customs, sent);
+    assert!(lines.iter().all(|line| line["event"] != "events-lost"));
+    let sync = lines.pop().unwrap();
+    assert_eq!(lines.pop().unwrap()["event"], "done");
+    assert_eq!(sync["ok"]["seq"], harness.host.ipc.publisher.seq());
+
+    // Behind again and never reading: closed after the stall timeout.
+    while !harness.host.ipc.publisher.in_pending(conn) {
+        harness.host.ipc.notify(custom("more", 32 << 10));
+        harness.turn();
+    }
+    server::check_deadlines(&mut harness.host, Instant::now() + STALL_TIMEOUT / 2);
+    assert!(harness.host.closed.is_empty());
+    server::check_deadlines(&mut harness.host, Instant::now() + STALL_TIMEOUT);
+    assert_eq!(harness.host.closed, [conn]);
+    assert!(harness.host.ipc.publisher.idle(), "its subscription went with it");
+}
+
+#[test]
+fn a_reload_that_takes_a_class_away_unsubscribes() {
+    let mut harness = Harness::new("revoke");
+    let mut client = harness.connect();
+    let reply = harness.call(
+        &mut client,
+        json!({"id": 1, "method": "subscribe", "params": {"topics": ["cursor", "custom"], "snapshot": false}}),
+    );
+    assert_eq!(reply["ok"]["topics"], json!(["cursor", "custom"]));
+    harness.host.ipc.config.allow = [Class::Read].into_iter().collect();
+    server::revoke_topics(&mut harness.host, Instant::now());
+    let lines = harness.read(&mut client, 1);
+    assert_eq!(
+        lines[0],
+        json!({"event": "unsubscribed", "topics": ["cursor"], "reason": "permission"})
+    );
+    assert_eq!(harness.host.ipc.publisher.wanted(), Topic::Custom.into());
 }

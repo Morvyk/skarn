@@ -262,6 +262,9 @@ impl Skarn {
         let pointer_location = self.clamp_to_outputs(self.pointer.current_location());
         self.pointer.set_location(pointer_location);
         self.schedule_repaint_all();
+        // Frames, positions and outputs may all have changed.
+        self.ipc.touch(skarn_ipc::Topic::Outputs);
+        self.ipc.touch_windows();
     }
 
     /// Toggles HDR on the named output (`"*"` = the output under the pointer): SDR becomes HDR
@@ -499,6 +502,9 @@ impl Skarn {
         for output in outputs {
             self.arrange_layers(&output);
         }
+        // Windows name the outputs they are on.
+        self.ipc.touch(skarn_ipc::Topic::Outputs);
+        self.ipc.touch_windows();
     }
 }
 

@@ -428,11 +428,13 @@ fn init_udev(
                         crate::config::apply_device_config(device, &state.config.input);
                         state.backend.pointers.push(device.clone());
                     }
+                    state.ipc.touch(skarn_ipc::Topic::Input);
                 }
                 InputEvent::DeviceRemoved { device } => {
                     info!(name = device.name(), "input device removed");
                     state.backend.keyboards.retain(|keyboard| keyboard != device);
                     state.backend.pointers.retain(|pointer| pointer != device);
+                    state.ipc.touch(skarn_ipc::Topic::Input);
                 }
                 _ => {}
             }
