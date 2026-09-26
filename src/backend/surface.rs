@@ -11,7 +11,8 @@
 //!    release points fire when the last buffer reference drops, so they must not drop before
 //!    the frame reached the screen. Screen captures of the output are drawn next
 //!    ([`Skarn::capture_after_output_render`]), once the frame is queued, so they never delay it.
-//! 3. The page-flip completion (`DrmEvent::VBlank`) calls [`Skarn::frame_finish`], which calls
+//! 3. The page-flip completion (`DrmEvent::VBlank`; for a headless output the frame timer armed
+//!    once the frame is queued, [`headless_frame_delay`]) calls [`Skarn::frame_finish`], which calls
 //!    `frame_submitted`, delivers presentation feedback, drops the previous frame's elements and
 //!    schedules the next render `0.6 * frame_duration` later (leaving clients most of the frame
 //!    period to respond to frame callbacks with a new buffer that still makes the next vblank).
@@ -254,7 +255,8 @@ pub struct SurfaceData {
     pub connector: connector::Handle,
     display_handle: DisplayHandle,
     global: Option<GlobalId>,
-    /// Where the frames go: on KMS the DRM compositor handle for this CRTC.
+    /// Where the frames go: on KMS the DRM compositor handle for this CRTC, headless an
+    /// offscreen target.
     pub sink: OutputSink,
     /// Per-surface dma-buf feedback (render + scanout tranches).
     pub dmabuf_feedback: Option<SurfaceDmabufFeedback>,
@@ -450,6 +452,7 @@ impl SurfaceData {
             .chain(self.repaint_timer.take())
             .chain(self.color.auto_timer.take())
             .chain(self.color.metadata_timer.take())
+            .chain(self.sink.headless_mut().and_then(|sink| sink.frame_timer.take()))
             .collect()
     }
 }
@@ -479,6 +482,9 @@ pub enum RenderFailure {
     TestFailed,
     /// Anything else: log and back off.
     Other(String),
+    /// The GPU is gone (Vulkan `DEVICE_LOST` on a headless output): Skarn ends, since nothing
+    /// it would render or test from here on means anything.
+    DeviceLost,
 }
 
 impl RenderFailure {
@@ -792,6 +798,12 @@ impl Skarn {
             let now = state.clock.now();
             state.render_surface(node, crtc, now);
         });
+        // Idle callbacks only run once the loop wakes up, and a pending one does not wake it.
+        // On KMS some device always has something to say soon enough; a headless Skarn with no
+        // client may have nothing at all, and would not draw its first frame until one connects.
+        if self.backend.is_headless() {
+            self.loop_signal.wakeup();
+        }
     }
 
     /// Schedules a render of `crtc` after `delay`, targeting `frame_target`.
@@ -922,6 +934,8 @@ impl Skarn {
                 trace!(output = output.name(), elapsed = ?started.elapsed(), rendered = outcome.rendered, "rendered");
 
                 if outcome.rendered {
+                    // A headless output has no vblank: a timer stands in for it.
+                    self.arm_headless_frame_timer(node, crtc, frame_target, frame_duration);
                     // The vblank handler schedules the next render (and applies a colour
                     // state the content may request now).
                     self.update_auto_hdr(node, crtc);
@@ -999,7 +1013,62 @@ impl Skarn {
                             self.fall_back_to_sdr(node, crtc, &message);
                         }
                     }
+                    RenderFailure::DeviceLost => {
+                        error!(output = output.name(), "the GPU was lost; stopping");
+                        if let Some(headless) = self.backend.headless.as_mut() {
+                            headless.fatal = Some(format!("the GPU was lost while rendering {}", output.name()));
+                        }
+                        self.running = false;
+                        self.loop_signal.stop();
+                    }
                 }
+            }
+        }
+    }
+
+    /// Stands in for the vblank of a headless output whose frame was just queued: a timer
+    /// calls [`Skarn::frame_finish`] when the frame is due ([`headless_frame_delay`]). Nothing
+    /// for a KMS output, whose page flip does it.
+    fn arm_headless_frame_timer(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        frame_target: Time<Monotonic>,
+        frame_duration: Duration,
+    ) {
+        let Some(sink) = self
+            .backend
+            .devices
+            .get_mut(&node)
+            .and_then(|device| device.surfaces.get_mut(&crtc))
+            .and_then(|surface| surface.sink.headless_mut())
+        else {
+            return;
+        };
+        if let Some(previous) = sink.frame_timer.take() {
+            self.handle.remove(previous);
+        }
+        let delay = headless_frame_delay(self.clock.now(), frame_target, frame_duration);
+        let timer = Timer::from_duration(delay);
+        let token = self.handle.insert_source(timer, move |_, _, state| {
+            if let Some(sink) = state
+                .backend
+                .devices
+                .get_mut(&node)
+                .and_then(|device| device.surfaces.get_mut(&crtc))
+                .and_then(|surface| surface.sink.headless_mut())
+            {
+                sink.frame_timer = None;
+            }
+            state.frame_finish(node, crtc, &mut None);
+            TimeoutAction::Drop
+        });
+        match token {
+            Ok(token) => sink.frame_timer = Some(token),
+            Err(err) => {
+                // Without its "vblank" the output would wait for the frame for ever.
+                error!("failed to arm the headless frame timer: {err}");
+                self.frame_finish(node, crtc, &mut None);
             }
         }
     }
@@ -1132,6 +1201,11 @@ impl Skarn {
                     error!(output = output.name(), "frame submission error: {message}");
                     true
                 }
+                // Only a headless render reports it, and its frames are retired without error.
+                RenderFailure::DeviceLost => {
+                    error!(output = output.name(), "frame submission error: {err}");
+                    true
+                }
             },
         };
 
@@ -1158,6 +1232,23 @@ fn frame_duration(output: &Output) -> Duration {
         .filter(|mode| mode.refresh > 0)
         .map(|mode| Duration::from_secs_f64(1_000f64 / mode.refresh as f64))
         .unwrap_or_else(|| Duration::from_micros(16_667))
+}
+
+/// How long after `now` the frame of a headless output that was rendered for `frame_target`
+/// counts as presented: at its target when that is still ahead (the renders [`Skarn::frame_finish`]
+/// schedules at 0.6 of a frame, so the output keeps its refresh rate), else one frame from now,
+/// as a KMS output that was idle shows a frame at the next vblank.
+pub(crate) fn headless_frame_delay(
+    now: Time<Monotonic>,
+    frame_target: Time<Monotonic>,
+    frame_duration: Duration,
+) -> Duration {
+    let ahead = Time::elapsed(&now, frame_target);
+    if ahead.is_zero() {
+        frame_duration
+    } else {
+        ahead.min(frame_duration)
+    }
 }
 
 /// Logs the swapchain format and modifiers picked for an output.
@@ -1210,6 +1301,22 @@ mod tests {
         assert!(!classify_frame_error(&FrameError::DrmError(DrmError::NoPlane)).is_transient());
         assert!(!RenderFailure::TestFailed.is_transient());
         assert!(!RenderFailure::Other("rejected".into()).is_transient());
+    }
+
+    #[test]
+    fn headless_frames_are_presented_at_their_target_or_a_frame_later() {
+        let frame = Duration::from_micros(16_667);
+        let at = |micros: u64| Time::<Monotonic>::from(Duration::from_micros(micros));
+        // Rendered at 0.6 of a frame for the next "vblank": presented at the vblank.
+        assert_eq!(
+            headless_frame_delay(at(10_000), at(16_667), frame),
+            Duration::from_micros(6_667)
+        );
+        // Rendered on demand (the target is now, or already past): one frame later.
+        assert_eq!(headless_frame_delay(at(10_000), at(10_000), frame), frame);
+        assert_eq!(headless_frame_delay(at(10_000), at(9_000), frame), frame);
+        // A target further away than a frame never holds the output up for longer.
+        assert_eq!(headless_frame_delay(at(0), at(1_000_000), frame), frame);
     }
 
     fn shm(format: wl_shm::Format, width: i32, height: i32, stride: i32, offset: i32) -> BufferData {

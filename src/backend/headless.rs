@@ -1,0 +1,975 @@
+//! The headless backend: `skarn --headless`, the shipped binary with offscreen outputs instead of
+//! KMS, for the end-to-end tests (04 §4.2).
+//!
+//! ```text
+//! skarn --headless [--output NAME=WxH[@HZ][,hdr]]... [--render-node PATH]
+//!                  [--socket NAME] [--test-socket PATH] [--ready-fd FD]
+//! ```
+//!
+//! [`run`] renders on one DRM render node and never opens libseat, udev or libinput: every
+//! output is a [`HeadlessSink`] (an offscreen target) on a [`Device`] of the render node without
+//! KMS, keyed by synthetic CRTC handles (`0xE000_0001 + n`), so the frame loop, the captures and
+//! the colour bookkeeping, which are keyed by `(node, crtc)`, run unchanged. A timer of one frame
+//! stands in for the vblank ([`crate::backend::surface`]); an idle output renders nothing, as on
+//! KMS.
+//!
+//! Tests must never reach the session they run from, so headless Skarn never exports the session
+//! environment (`[general] export_environment` is forced off, [`without_export`]), tells the
+//! portal not to restart the user's portal frontends (`SKARN_PORTAL_NO_XDP_RESTART=1`) and
+//! treats a configuration that does not parse as fatal (exit 3) rather than falling back on the
+//! defaults a test did not ask for.
+//!
+//! Once the outputs are mapped, the globals created, XWayland started (if configured) and the
+//! startup gate armed, one line of JSON goes to `--ready-fd` ([`ready_line`]), which is then
+//! closed.
+//!
+//! Exit codes: 0 on the `exit` bind, SIGTERM or SIGINT; 1 fatal initialisation (render node,
+//! Vulkan, socket, `$XDG_RUNTIME_DIR`) or a lost GPU; 2 usage; 3 configuration error.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    io::Write,
+    os::{
+        fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd},
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+use smithay::{
+    backend::{
+        allocator::{format::FormatSet, Modifier},
+        drm::{compositor::FrameFlags, DrmDeviceFd, DrmNode, NodeType, VrrSupport},
+        renderer::ImportDma,
+    },
+    output::{Mode as WlMode, Output, PhysicalProperties, Subpixel},
+    reexports::{
+        calloop::EventLoop,
+        drm::control::{self, connector, crtc},
+        rustix,
+        wayland_server::Display,
+    },
+    utils::{DeviceFd, Logical, Point, Transform},
+};
+use tracing::{debug, error, info, warn};
+
+use super::{
+    apply::{parse_scale, parse_transform},
+    device::{map_new_output, Device, OutputId},
+    finish_startup,
+    hdr::{is_fp16, OutputColor},
+    init_render_globals, main_loop,
+    scanner::{HdrCapabilities, OutputIdentity},
+    sink::{HeadlessSink, OutputSink, HEADLESS_SDR_FORMATS},
+    surface::SurfaceData,
+    vrr::{VrrMode, VrrState},
+    Backend, Options,
+};
+use crate::{
+    config::GeneralConfig,
+    cursor::Cursor,
+    render::{VulkanError, VulkanRenderer},
+    state::Skarn,
+};
+
+/// The output made when no `--output` is given.
+const DEFAULT_OUTPUT: &str = "HEADLESS-1=1920x1080@60";
+/// Bounds of an output's width and height, pixels.
+const SIZE_RANGE: std::ops::RangeInclusive<i32> = 64..=16384;
+/// Bounds of an output's refresh rate, Hz.
+const REFRESH_RANGE: std::ops::RangeInclusive<f64> = 1.0..=500.0;
+/// The longest output name.
+const MAX_NAME_LEN: usize = 32;
+/// The first synthetic CRTC handle; output `n` (from 0, never reused) gets this plus `n`.
+const CRTC_BASE: u32 = 0xE000_0001;
+/// The first synthetic connector handle, as [`CRTC_BASE`].
+const CONNECTOR_BASE: u32 = 0xE100_0001;
+/// The pixel density headless outputs claim, for their physical size.
+const DPI: f64 = 96.0;
+/// What a `,hdr` output claims to be able to show, cd/m²: peak, frame average, minimum.
+const HDR_LUMINANCE: (f32, f32, f32) = (1000.0, 400.0, 0.0005);
+
+/// The usage line, for `--help` and usage errors.
+pub const USAGE: &str = "skarn --headless [--output NAME=WxH[@HZ][,hdr]]... [--render-node PATH] [--socket NAME] \
+                         [--test-socket PATH] [--ready-fd FD]";
+
+/// One `--output NAME=WxH[@HZ][,hdr]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeadlessOutputSpec {
+    /// The output's name (`[A-Za-z0-9-]{1,32}`).
+    pub name: String,
+    /// The mode's width, pixels.
+    pub width: i32,
+    /// The mode's height, pixels.
+    pub height: i32,
+    /// The mode's refresh rate, mHz.
+    pub refresh_mhz: i32,
+    /// Whether the output claims HDR (PQ, BT.2020); switching it is S1.TEST.5's.
+    pub hdr: bool,
+}
+
+impl HeadlessOutputSpec {
+    /// Parses `NAME=WxH[@HZ][,hdr]`; the refresh rate defaults to 60 Hz.
+    pub fn parse(spec: &str) -> Result<HeadlessOutputSpec, String> {
+        let bad = |why: &str| format!("bad output {spec:?}: {why} (expected NAME=WxH[@HZ][,hdr])");
+        let (name, rest) = spec.split_once('=').ok_or_else(|| bad("no '='"))?;
+        if !valid_name(name) {
+            return Err(bad(&format!(
+                "the name must be 1 to {MAX_NAME_LEN} of A-Z, a-z, 0-9 and '-'"
+            )));
+        }
+        let (mode, hdr) = match rest.split_once(',') {
+            Some((mode, "hdr")) => (mode, true),
+            Some((_, flag)) => return Err(bad(&format!("unknown flag {flag:?}"))),
+            None => (rest, false),
+        };
+        let (size, refresh) = match mode.split_once('@') {
+            Some((size, refresh)) => (size, Some(refresh)),
+            None => (mode, None),
+        };
+        let (width, height) = size.split_once('x').ok_or_else(|| bad("no 'x' in the size"))?;
+        let dimension = |text: &str| {
+            text.parse::<i32>()
+                .ok()
+                .filter(|value| SIZE_RANGE.contains(value))
+                .ok_or_else(|| bad(&format!("sizes are {}…{} pixels", SIZE_RANGE.start(), SIZE_RANGE.end())))
+        };
+        let (width, height) = (dimension(width)?, dimension(height)?);
+        let refresh_mhz = match refresh {
+            None => 60_000,
+            Some(text) => text
+                .parse::<f64>()
+                .ok()
+                .filter(|hz| REFRESH_RANGE.contains(hz))
+                .map(|hz| (hz * 1000.0).round() as i32)
+                .ok_or_else(|| {
+                    bad(&format!(
+                        "refresh rates are {}…{} Hz",
+                        REFRESH_RANGE.start(),
+                        REFRESH_RANGE.end()
+                    ))
+                })?,
+        };
+        Ok(HeadlessOutputSpec {
+            name: name.to_owned(),
+            width,
+            height,
+            refresh_mhz,
+            hdr,
+        })
+    }
+
+    /// The output's only mode.
+    pub fn mode(&self) -> WlMode {
+        WlMode {
+            size: (self.width, self.height).into(),
+            refresh: self.refresh_mhz,
+        }
+    }
+}
+
+/// Whether `name` may name a headless output: `[A-Za-z0-9-]{1,32}`.
+fn valid_name(name: &str) -> bool {
+    (1..=MAX_NAME_LEN).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// The command line of `skarn --headless`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeadlessOptions {
+    /// The outputs, in order (laid out left to right unless the config places them).
+    pub outputs: Vec<HeadlessOutputSpec>,
+    /// `--render-node`: else `$SKARN_DRM_DEVICE`, else the first usable `/dev/dri/renderD*`.
+    pub render_node: Option<PathBuf>,
+    /// `--socket`: the Wayland socket's name in `$XDG_RUNTIME_DIR`.
+    pub socket: Option<String>,
+    /// `--test-socket`: the absolute path of the test control socket (S1.TEST.4).
+    pub test_socket: Option<PathBuf>,
+    /// `--ready-fd`: an inherited descriptor that gets the ready line.
+    pub ready_fd: Option<RawFd>,
+}
+
+impl HeadlessOptions {
+    /// Parses the arguments after `--headless`. Options take their value as the next argument
+    /// or after `=`; the error is a usage error (exit 2).
+    pub fn parse(args: &[String]) -> Result<HeadlessOptions, String> {
+        let mut options = HeadlessOptions {
+            outputs: Vec::new(),
+            render_node: None,
+            socket: None,
+            test_socket: None,
+            ready_fd: None,
+        };
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_owned())),
+                _ => (arg.as_str(), None),
+            };
+            let mut value = || {
+                inline
+                    .clone()
+                    .or_else(|| args.next().cloned())
+                    .ok_or_else(|| format!("{flag} needs a value"))
+            };
+            let once = |set: bool| {
+                if set {
+                    Err(format!("{flag} is given twice"))
+                } else {
+                    Ok(())
+                }
+            };
+            match flag {
+                "--output" => options.outputs.push(HeadlessOutputSpec::parse(&value()?)?),
+                "--render-node" => {
+                    once(options.render_node.is_some())?;
+                    options.render_node = Some(PathBuf::from(value()?));
+                }
+                "--socket" => {
+                    once(options.socket.is_some())?;
+                    let name = value()?;
+                    if name.is_empty() || name.contains('/') {
+                        return Err(format!("bad socket name {name:?}: a file name in $XDG_RUNTIME_DIR"));
+                    }
+                    options.socket = Some(name);
+                }
+                "--test-socket" => {
+                    once(options.test_socket.is_some())?;
+                    let path = PathBuf::from(value()?);
+                    if !path.is_absolute() {
+                        return Err(format!("the test socket's path must be absolute: {}", path.display()));
+                    }
+                    options.test_socket = Some(path);
+                }
+                "--ready-fd" => {
+                    once(options.ready_fd.is_some())?;
+                    let text = value()?;
+                    let fd = text
+                        .parse::<RawFd>()
+                        .ok()
+                        .filter(|fd| *fd >= 0)
+                        .ok_or_else(|| format!("bad --ready-fd {text:?}: a file descriptor number"))?;
+                    options.ready_fd = Some(fd);
+                }
+                other => return Err(format!("unknown argument: {other}")),
+            }
+        }
+        if options.outputs.is_empty() {
+            options.outputs.push(HeadlessOutputSpec::parse(DEFAULT_OUTPUT)?);
+        }
+        let mut names = HashSet::new();
+        if let Some(twice) = options.outputs.iter().find(|spec| !names.insert(spec.name.as_str())) {
+            return Err(format!("two outputs are named {}", twice.name));
+        }
+        Ok(options)
+    }
+}
+
+/// What the headless backend keeps beside the outputs ([`Backend::headless`]).
+#[derive(Debug)]
+pub struct HeadlessState {
+    /// The render node everything is rendered on; the outputs' device.
+    pub render_node: DrmNode,
+    /// The index of the next output's synthetic handles; never reused, so a late timer of a
+    /// removed output cannot reach a new one.
+    next_index: u32,
+    /// `--test-socket` (served by S1.TEST.4).
+    pub test_socket: Option<PathBuf>,
+    /// Why the loop was stopped when that is fatal (the GPU was lost): Skarn exits with 1.
+    pub fatal: Option<String>,
+}
+
+/// Why `skarn --headless` did not run or ended badly, by exit code.
+#[derive(Debug)]
+pub enum HeadlessError {
+    /// Initialisation failed or the GPU was lost (exit 1).
+    Fatal(String),
+    /// The command line is wrong (exit 2).
+    Usage(String),
+    /// The configuration does not parse (exit 3).
+    Config(String),
+}
+
+impl HeadlessError {
+    /// The process's exit code for this error.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            HeadlessError::Fatal(_) => 1,
+            HeadlessError::Usage(_) => 2,
+            HeadlessError::Config(_) => 3,
+        }
+    }
+}
+
+impl fmt::Display for HeadlessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HeadlessError::Fatal(message) | HeadlessError::Usage(message) | HeadlessError::Config(message) => {
+                f.write_str(message)
+            }
+        }
+    }
+}
+
+/// Errors of [`Skarn::add_headless_output`] and [`Skarn::remove_headless_output`].
+#[derive(Debug, thiserror::Error)]
+pub enum HeadlessOutputError {
+    /// Not running headless.
+    #[error("Skarn is not running headless")]
+    NotHeadless,
+    /// An output of that name exists.
+    #[error("an output named {0} exists already")]
+    Exists(String),
+    /// No headless output of that name exists.
+    #[error("no headless output named {0}")]
+    NoSuchOutput(String),
+    /// The offscreen target could not be created.
+    #[error("cannot create the render target of {0}: {1}")]
+    Target(String, VulkanError),
+}
+
+/// `skarn --headless ARGS…`: runs until the exit bind or a stop signal and returns the exit
+/// code (errors are logged and printed).
+pub fn main(args: &[String]) -> ExitCode {
+    let result = HeadlessOptions::parse(args).map_err(HeadlessError::Usage).and_then(run);
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            error!("skarn --headless: {err}");
+            if matches!(err, HeadlessError::Usage(_)) {
+                eprintln!("usage: {USAGE}");
+            }
+            ExitCode::from(err.exit_code())
+        }
+    }
+}
+
+/// Runs the compositor on offscreen outputs until it exits.
+pub fn run(options: HeadlessOptions) -> Result<(), HeadlessError> {
+    // First, so that nothing Skarn starts inherits it.
+    let ready = options
+        .ready_fd
+        .map(take_ready_fd)
+        .transpose()
+        .map_err(HeadlessError::Usage)?;
+    check_runtime_dir().map_err(HeadlessError::Fatal)?;
+    // Before the portal's child is started: it inherits the process environment, and Skarn's
+    // exit reads it too (`crate::portal::shared_env`).
+    std::env::set_var(crate::portal::shared_env::NO_RESTART_ENV, "1");
+
+    let config_path = crate::config::config_path();
+    let mut config = crate::config::load(&config_path).map_err(HeadlessError::Config)?;
+    info!(path = %config_path.display(), "config loaded");
+    if config.general.export_environment {
+        info!("headless: [general] export_environment is ignored, nothing is exported");
+        config.general = without_export(&config.general);
+    }
+
+    let (render_node, renderer) = select_render_node(options.render_node.as_deref()).map_err(HeadlessError::Fatal)?;
+    info!(%render_node, "headless: rendering on this node");
+
+    let mut event_loop: EventLoop<'static, Skarn> =
+        EventLoop::try_new().map_err(|err| HeadlessError::Fatal(format!("cannot create the event loop: {err}")))?;
+    let display: Display<Skarn> =
+        Display::new().map_err(|err| HeadlessError::Fatal(format!("cannot create the display: {err}")))?;
+    let options_env = Options::from_env();
+    debug!(options = ?options_env, "backend options");
+    let cursor_selection = crate::config::cursor_selection(&config.general);
+    let backend = Backend {
+        session: None,
+        primary_gpu: render_node,
+        primary_node: render_node,
+        devices: HashMap::new(),
+        cursor: Cursor::load_theme(cursor_selection.0.as_deref(), cursor_selection.1),
+        keyboards: Vec::new(),
+        pointers: Vec::new(),
+        options: options_env,
+        headless: Some(HeadlessState {
+            render_node,
+            next_index: 0,
+            test_socket: options.test_socket.clone(),
+            fatal: None,
+        }),
+    };
+    if let Some(path) = &options.test_socket {
+        warn!(path = %path.display(), "the test control socket is not served yet (S1.TEST.4)");
+    }
+
+    let mut state = Skarn::with_socket(display, &mut event_loop, backend, options.socket.as_deref())
+        .map_err(|err| HeadlessError::Fatal(format!("cannot listen on the wayland socket: {err}")))?;
+    // Before the outputs, which take their `[outputs.NAME]` from it.
+    state.config = config.clone();
+    state.binds = crate::config::compile_binds(&config);
+    state.cursor_selection = cursor_selection;
+
+    add_render_device(&mut state, render_node, renderer);
+    let syncobj_fd = open_render_node(render_node).map_err(HeadlessError::Fatal)?;
+    init_render_globals(&mut state, syncobj_fd).map_err(|err| HeadlessError::Fatal(err.to_string()))?;
+
+    let mut outputs = Vec::new();
+    for spec in &options.outputs {
+        match state.add_headless_output(spec) {
+            Ok(Some(output)) => outputs.push(output.name()),
+            Ok(None) => {}
+            Err(err) => return Err(HeadlessError::Fatal(err.to_string())),
+        }
+    }
+
+    finish_startup(&mut state, &event_loop, &config);
+
+    if let Some(ready) = ready {
+        let ipc_socket = state.ipc.path().map(Path::to_path_buf);
+        let line = ready_line(
+            &state.socket_name,
+            None,
+            ipc_socket.as_deref(),
+            &outputs,
+            std::process::id(),
+        );
+        write_ready(ready, &line);
+    }
+
+    main_loop(state, event_loop).map_err(HeadlessError::Fatal)
+}
+
+/// `general` with `export_environment` off: what headless Skarn applies instead of a config
+/// that asks for the export.
+pub fn without_export(general: &GeneralConfig) -> GeneralConfig {
+    GeneralConfig {
+        export_environment: false,
+        ..general.clone()
+    }
+}
+
+/// The ready line: `{"wayland_display":…,"test_socket":…|null,"ipc_socket":…|null,
+/// "outputs":[…],"pid":…}` and a newline.
+pub fn ready_line(
+    wayland_display: &str,
+    test_socket: Option<&Path>,
+    ipc_socket: Option<&Path>,
+    outputs: &[String],
+    pid: u32,
+) -> String {
+    let path = |path: Option<&Path>| path.map(|path| path.to_string_lossy().into_owned());
+    let mut line = serde_json::json!({
+        "wayland_display": wayland_display,
+        "test_socket": path(test_socket),
+        "ipc_socket": path(ipc_socket),
+        "outputs": outputs,
+        "pid": pid,
+    })
+    .to_string();
+    line.push('\n');
+    line
+}
+
+/// Takes the inherited `--ready-fd`, so it is closed once written, and keeps it from the
+/// processes Skarn starts before then (XWayland, the portal).
+fn take_ready_fd(fd: RawFd) -> Result<OwnedFd, String> {
+    // SAFETY: `fd` is only looked at here; it is taken over below once it is known to be open.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    let flags = rustix::io::fcntl_getfd(borrowed).map_err(|err| format!("--ready-fd {fd} is not open: {err}"))?;
+    rustix::io::fcntl_setfd(borrowed, flags | rustix::io::FdFlags::CLOEXEC)
+        .map_err(|err| format!("--ready-fd {fd}: {err}"))?;
+    // SAFETY: the descriptor is open, was handed to Skarn for this purpose and nothing else in
+    // the process owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Writes the ready line to `fd` and closes it. A reader that went away is only logged.
+fn write_ready(fd: OwnedFd, line: &str) {
+    let mut file = std::fs::File::from(fd);
+    match file.write_all(line.as_bytes()) {
+        Ok(()) => info!("headless: ready"),
+        Err(err) => warn!("cannot write the ready line: {err}"),
+    }
+}
+
+/// `$XDG_RUNTIME_DIR` must be set, a directory of this user and private (0700): the Wayland,
+/// IPC and test sockets go there.
+fn check_runtime_dir() -> Result<(), String> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .ok_or("XDG_RUNTIME_DIR is not set to an absolute path")?;
+    let metadata = std::fs::metadata(&dir).map_err(|err| format!("XDG_RUNTIME_DIR={}: {err}", dir.display()))?;
+    let uid = rustix::process::getuid().as_raw();
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        return Err(format!(
+            "XDG_RUNTIME_DIR={} must be a directory of this user with mode 0700",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The render node to use and its renderer: `path`, else `$SKARN_DRM_DEVICE` (its render node),
+/// else the first `/dev/dri/renderD*` whose Vulkan device Skarn accepts.
+fn select_render_node(path: Option<&Path>) -> Result<(DrmNode, VulkanRenderer), String> {
+    let named = match path {
+        Some(path) => Some(render_node_at(path, false)?),
+        None => match std::env::var_os("SKARN_DRM_DEVICE") {
+            Some(path) => Some(render_node_at(Path::new(&path), true)?),
+            None => None,
+        },
+    };
+    if let Some(node) = named {
+        let renderer = VulkanRenderer::new(&node).map_err(|err| format!("cannot render on {node}: {err}"))?;
+        return Ok((node, renderer));
+    }
+    let mut paths: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
+        .map_err(|err| format!("cannot list /dev/dri: {err}"))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("renderD"))
+        })
+        .collect();
+    paths.sort();
+    for path in paths {
+        let Ok(node) = DrmNode::from_path(&path) else {
+            continue;
+        };
+        match VulkanRenderer::new(&node) {
+            Ok(renderer) => return Ok((node, renderer)),
+            Err(err) => info!(path = %path.display(), "not rendering on this node: {err}"),
+        }
+    }
+    Err("no render node with a Vulkan device Skarn can use".into())
+}
+
+/// The render node at `path`; a primary node is taken to its render node when `follow` (for
+/// `SKARN_DRM_DEVICE`, which KMS reads as a primary node too).
+fn render_node_at(path: &Path, follow: bool) -> Result<DrmNode, String> {
+    let node = DrmNode::from_path(path).map_err(|err| format!("{} is not a DRM node: {err}", path.display()))?;
+    if node.ty() == NodeType::Render {
+        return Ok(node);
+    }
+    if follow {
+        if let Some(Ok(render)) = node.node_with_type(NodeType::Render) {
+            return Ok(render);
+        }
+    }
+    Err(format!("{} is not a render node", path.display()))
+}
+
+/// Opens `node` for the explicit sync global (syncobjs live on any node of the GPU).
+fn open_render_node(node: DrmNode) -> Result<DrmDeviceFd, String> {
+    let path = node.dev_path().ok_or_else(|| format!("{node} has no device path"))?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(&path)
+        .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
+    Ok(DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file))))
+}
+
+/// Records the render node's [`Device`] (no KMS): its renderer, the dma-buf formats clients may
+/// use and the capture's render device, as a KMS GPU's setup does.
+fn add_render_device(state: &mut Skarn, render_node: DrmNode, renderer: VulkanRenderer) {
+    // Explicit modifiers only, as on KMS.
+    let dmabuf_formats: FormatSet = renderer
+        .dmabuf_formats()
+        .iter()
+        .filter(|format| format.modifier != Modifier::Invalid)
+        .copied()
+        .collect();
+    state.capture.set_render_device(render_node, &renderer.render_formats());
+    state.backend.devices.insert(
+        render_node,
+        Device {
+            node: render_node,
+            render_node,
+            surfaces: HashMap::new(),
+            kms: None,
+            renderer,
+            dmabuf_formats,
+        },
+    );
+}
+
+/// The HDR capabilities a headless output claims: none, or for `,hdr` PQ and BT.2020 with
+/// [`HDR_LUMINANCE`].
+fn hdr_capabilities(hdr: bool) -> HdrCapabilities {
+    if !hdr {
+        return HdrCapabilities::default();
+    }
+    let (peak, average, minimum) = HDR_LUMINANCE;
+    HdrCapabilities {
+        pq: true,
+        hlg: false,
+        bt2020_rgb: true,
+        max_luminance: Some(peak),
+        max_fall: Some(average),
+        min_luminance: Some(minimum),
+    }
+}
+
+/// The physical size of `pixels` at [`DPI`], millimetres.
+fn millimetres(pixels: i32) -> i32 {
+    (f64::from(pixels) * 25.4 / DPI).round() as i32
+}
+
+impl Skarn {
+    /// Creates a headless output from `spec` with its `[outputs.NAME]` (`scale`, `transform`,
+    /// `position`, `hdr`, `sdr_white`, `sdr_transfer`, `enabled`; `mode` and `vrr` do not apply):
+    /// the `wl_output`, the mapping into the space right of the others unless placed, the
+    /// offscreen target, the colour state, and the announcement. `None` when the configuration
+    /// disables it.
+    pub fn add_headless_output(&mut self, spec: &HeadlessOutputSpec) -> Result<Option<Output>, HeadlessOutputError> {
+        let name = spec.name.clone();
+        let exists = self.space.outputs().any(|output| output.name() == name)
+            || self
+                .backend
+                .devices
+                .values()
+                .flat_map(|device| device.surfaces.values())
+                .any(|surface| surface.output.name() == name);
+        if exists {
+            return Err(HeadlessOutputError::Exists(name));
+        }
+        let config = self.output_config(&name);
+        if !config.enabled {
+            info!(output = name, "headless output disabled by the configuration");
+            return Ok(None);
+        }
+        if config.mode.is_some() {
+            debug!(output = name, "[outputs] mode does not apply to a headless output");
+        }
+        if config.vrr != VrrMode::Off {
+            debug!(output = name, "[outputs] vrr does not apply to a headless output");
+        }
+        let Some(headless) = self.backend.headless.as_mut() else {
+            return Err(HeadlessOutputError::NotHeadless);
+        };
+        let node = headless.render_node;
+        let index = headless.next_index;
+        headless.next_index += 1;
+        let (Some(crtc), Some(connector)) = (
+            control::from_u32::<crtc::Handle>(CRTC_BASE + index),
+            control::from_u32::<connector::Handle>(CONNECTOR_BASE + index),
+        ) else {
+            unreachable!("the synthetic handles are not zero");
+        };
+
+        let mode = spec.mode();
+        let output = Output::new(
+            name.clone(),
+            PhysicalProperties {
+                size: (millimetres(spec.width), millimetres(spec.height)).into(),
+                subpixel: Subpixel::Unknown,
+                make: "SKN".into(),
+                model: "Headless".into(),
+            },
+        );
+        let global = output.create_global::<Skarn>(&self.display_handle);
+        // The configured position, else right of the existing outputs, top-aligned.
+        let position: Point<i32, Logical> = match config.position {
+            Some([x, y]) => (x, y).into(),
+            None => {
+                let x = self
+                    .space
+                    .outputs()
+                    .filter_map(|output| self.space.output_geometry(output))
+                    .fold(0, |acc, geometry| acc.max(geometry.loc.x + geometry.size.w));
+                (x, 0).into()
+            }
+        };
+        let scale = parse_scale(config.scale, &name);
+        let transform = match config.transform.as_deref() {
+            None => Transform::Normal,
+            Some(transform) => parse_transform(transform).unwrap_or_else(|| {
+                warn!(output = name, transform, "unknown transform, using normal");
+                Transform::Normal
+            }),
+        };
+        output.set_preferred(mode);
+        output.add_mode(mode);
+        let identity = OutputIdentity {
+            make: "SKN".into(),
+            model: "Headless".into(),
+            serial: name.clone(),
+        };
+        let id = OutputId { node, crtc };
+        map_new_output(&mut self.space, &output, mode, transform, scale, position, id, identity);
+
+        let Some(device) = self.backend.devices.get_mut(&node) else {
+            self.space.unmap_output(&output);
+            self.display_handle.remove_global::<Skarn>(global);
+            return Err(HeadlessOutputError::NotHeadless);
+        };
+        let fp16_render = device
+            .renderer
+            .render_formats()
+            .iter()
+            .any(|format| is_fp16(format.code) && format.modifier != Modifier::Invalid);
+        let sink = match HeadlessSink::new(&mut device.renderer, &output, mode.size, HEADLESS_SDR_FORMATS) {
+            Ok(sink) => sink,
+            Err(err) => {
+                self.space.unmap_output(&output);
+                self.display_handle.remove_global::<Skarn>(global);
+                return Err(HeadlessOutputError::Target(name, err));
+            }
+        };
+        // No connector properties: the output cannot switch to HDR until the headless sink can
+        // (S1.TEST.5), whatever it claims.
+        let color = OutputColor::new(
+            &config,
+            hdr_capabilities(spec.hdr),
+            None,
+            None,
+            spec.hdr,
+            fp16_render,
+            sink.format,
+            self.backend.options.disable_hdr,
+        );
+        info!(
+            output = name,
+            format = ?sink.format,
+            size = ?sink.size,
+            "headless output: HDR capabilities: {}",
+            color.describe_capabilities()
+        );
+        let surface = SurfaceData::new(
+            output.clone(),
+            connector,
+            self.display_handle.clone(),
+            global,
+            OutputSink::Headless(sink),
+            None,
+            // Nothing to scan out: every element is composited.
+            true,
+            FrameFlags::empty(),
+            color,
+            VrrState::new(VrrMode::Off, VrrSupport::NotSupported),
+        );
+        self.finish_output_setup(id, surface, &config);
+        self.fixup_window_positions();
+        Ok(Some(output))
+    }
+
+    /// Removes the headless output `name`, as an unplugged monitor goes: its layer surfaces are
+    /// closed, its windows move to the remaining outputs.
+    pub fn remove_headless_output(&mut self, name: &str) -> Result<(), HeadlessOutputError> {
+        let Some(node) = self.backend.headless.as_ref().map(|headless| headless.render_node) else {
+            return Err(HeadlessOutputError::NotHeadless);
+        };
+        let crtc = self.backend.devices.get(&node).and_then(|device| {
+            device
+                .surfaces
+                .iter()
+                .find(|(_, surface)| surface.output.name() == name && surface.sink.headless().is_some())
+                .map(|(crtc, _)| *crtc)
+        });
+        let Some(crtc) = crtc else {
+            return Err(HeadlessOutputError::NoSuchOutput(name.to_owned()));
+        };
+        info!(output = name, "removing the headless output");
+        self.remove_output(node, crtc);
+        self.after_output_removed(node);
+        self.fixup_window_positions();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsFd;
+
+    use super::*;
+
+    fn args(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    fn spec(name: &str, width: i32, height: i32, refresh_mhz: i32, hdr: bool) -> HeadlessOutputSpec {
+        HeadlessOutputSpec {
+            name: name.into(),
+            width,
+            height,
+            refresh_mhz,
+            hdr,
+        }
+    }
+
+    #[test]
+    fn output_specs_parse() {
+        assert_eq!(
+            HeadlessOutputSpec::parse("A=1920x1080@60"),
+            Ok(spec("A", 1920, 1080, 60_000, false))
+        );
+        assert_eq!(
+            HeadlessOutputSpec::parse("DP-2=2560x1440"),
+            Ok(spec("DP-2", 2560, 1440, 60_000, false))
+        );
+        assert_eq!(
+            HeadlessOutputSpec::parse("HDR-1=3840x2160@59.94,hdr"),
+            Ok(spec("HDR-1", 3840, 2160, 59_940, true))
+        );
+        assert_eq!(
+            HeadlessOutputSpec::parse("B=64x16384@500"),
+            Ok(spec("B", 64, 16384, 500_000, false))
+        );
+        assert_eq!(
+            HeadlessOutputSpec::parse("C=800x600@1,hdr"),
+            Ok(spec("C", 800, 600, 1_000, true))
+        );
+        let name32 = "N".repeat(32);
+        assert!(HeadlessOutputSpec::parse(&format!("{name32}=800x600")).is_ok());
+        assert_eq!(spec("A", 1920, 1080, 60_000, false).mode().refresh, 60_000);
+    }
+
+    #[test]
+    fn bad_output_specs_are_refused() {
+        for bad in [
+            "1920x1080",
+            "=1920x1080",
+            "A B=1920x1080",
+            "A_1=1920x1080",
+            "A.1=1920x1080",
+            &format!("{}=800x600", "N".repeat(33)),
+            "A=1920",
+            "A=1920x",
+            "A=x1080",
+            "A=63x1080",
+            "A=1920x16385",
+            "A=-1920x1080",
+            "A=1920x1080@0",
+            "A=1920x1080@501",
+            "A=1920x1080@nan",
+            "A=1920x1080@",
+            "A=1920x1080,sdr",
+            "A=1920x1080@60,hdr,hdr",
+            "A=1920x1080,",
+        ] {
+            assert!(HeadlessOutputSpec::parse(bad).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn command_lines_parse() {
+        let options = HeadlessOptions::parse(&[]).unwrap();
+        assert_eq!(options.outputs, vec![spec("HEADLESS-1", 1920, 1080, 60_000, false)]);
+        assert_eq!(options.render_node, None);
+        assert_eq!(options.socket, None);
+        assert_eq!(options.test_socket, None);
+        assert_eq!(options.ready_fd, None);
+
+        let options = HeadlessOptions::parse(&args(
+            "--output A=1920x1080@60 --output=B=1280x720@30,hdr --render-node /dev/dri/renderD128 \
+             --socket wayland-test --test-socket /run/t/test.sock --ready-fd=3",
+        ))
+        .unwrap();
+        assert_eq!(
+            options.outputs,
+            vec![spec("A", 1920, 1080, 60_000, false), spec("B", 1280, 720, 30_000, true)]
+        );
+        assert_eq!(options.render_node, Some(PathBuf::from("/dev/dri/renderD128")));
+        assert_eq!(options.socket.as_deref(), Some("wayland-test"));
+        assert_eq!(options.test_socket, Some(PathBuf::from("/run/t/test.sock")));
+        assert_eq!(options.ready_fd, Some(3));
+    }
+
+    #[test]
+    fn bad_command_lines_are_usage_errors() {
+        for bad in [
+            "--output",
+            "--output A=1x1",
+            "--output A=800x600 --output A=1024x768",
+            "--socket",
+            "--socket a/b",
+            "--socket=",
+            "--socket a --socket b",
+            "--test-socket relative.sock",
+            "--ready-fd -1",
+            "--ready-fd three",
+            "--ready-fd 3 --ready-fd 4",
+            "--render-node /a --render-node /b",
+            "--frobnicate",
+            "extra",
+        ] {
+            assert!(HeadlessOptions::parse(&args(bad)).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn exit_codes_follow_the_error() {
+        assert_eq!(HeadlessError::Fatal("x".into()).exit_code(), 1);
+        assert_eq!(HeadlessError::Usage("x".into()).exit_code(), 2);
+        assert_eq!(HeadlessError::Config("x".into()).exit_code(), 3);
+    }
+
+    #[test]
+    fn the_ready_line_is_one_json_object() {
+        let line = ready_line(
+            "wayland-1",
+            None,
+            Some(Path::new("/run/user/1000/skarn-\"1\".sock")),
+            &["A".into(), "B".into()],
+            1234,
+        );
+        assert!(line.ends_with('\n'));
+        assert_eq!(line.matches('\n').count(), 1);
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "wayland_display": "wayland-1",
+                "test_socket": null,
+                "ipc_socket": "/run/user/1000/skarn-\"1\".sock",
+                "outputs": ["A", "B"],
+                "pid": 1234,
+            })
+        );
+        let with_test = ready_line("w", Some(Path::new("/t")), None, &[], 1);
+        let value: serde_json::Value = serde_json::from_str(&with_test).unwrap();
+        assert_eq!(value["test_socket"], "/t");
+        assert_eq!(value["ipc_socket"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn the_export_is_forced_off() {
+        let general = GeneralConfig::default();
+        assert!(general.export_environment);
+        let headless = without_export(&general);
+        assert!(!headless.export_environment);
+        assert_eq!(
+            GeneralConfig {
+                export_environment: true,
+                ..headless
+            },
+            general
+        );
+    }
+
+    #[test]
+    fn hdr_outputs_claim_pq_and_bt2020() {
+        let sdr = hdr_capabilities(false);
+        assert!(!sdr.supports_pq_bt2020());
+        let hdr = hdr_capabilities(true);
+        assert!(hdr.supports_pq_bt2020());
+        assert_eq!(hdr.max_luminance, Some(1000.0));
+        assert_eq!(hdr.max_fall, Some(400.0));
+        assert_eq!(hdr.min_luminance, Some(0.0005));
+        // 96 dpi.
+        assert_eq!(millimetres(1920), 508);
+        assert_eq!(millimetres(96), 25);
+    }
+
+    #[test]
+    fn a_ready_fd_that_is_not_open_is_refused() {
+        // A descriptor far above anything the test process has open.
+        assert!(take_ready_fd(1_000_000).is_err());
+        let (read, write) = rustix::pipe::pipe().unwrap();
+        let raw = std::os::fd::IntoRawFd::into_raw_fd(write);
+        let owned = take_ready_fd(raw).unwrap();
+        let flags = rustix::io::fcntl_getfd(owned.as_fd()).unwrap();
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+        write_ready(owned, "{}\n");
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::fs::File::from(read), &mut text).unwrap();
+        assert_eq!(text, "{}\n");
+    }
+}
