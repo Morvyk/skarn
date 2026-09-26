@@ -123,6 +123,10 @@ startup = []
 # Skarn's own executable, to run `skarn msg` with when skarn is not on PATH).
 # env = { QT_QPA_PLATFORMTHEME = "qt6ct", XDG_MENU_PREFIX = "arch-" }
 
+# Start the key bindings from Skarn's default set, which [binds] is merged over (see
+# [binds]). false: only the bindings [binds] lists.
+default_binds = true
+
 
 # ---------------------------------------------------------------------------
 # [input]: pointing devices (mice, touchpads, trackballs). Applied to every
@@ -213,30 +217,59 @@ vrr = "auto"
 
 
 # ---------------------------------------------------------------------------
-# [binds]: key bindings. When this table is missing or empty the only binding is
-# "Super+Shift+E" = "exit"; as soon as it has one entry, only the listed bindings exist
-# (so keep an exit binding; if none parses, the default one is added back and an error
-# is logged). Ctrl+Alt+F1..F12 (virtual terminal switching) is built in and cannot be
-# changed.
+# [binds]: key bindings. Skarn has a default set, listed below as the table it is:
+# a universal set for a floating compositor that needs nothing but Skarn and a
+# terminal ($TERMINAL, else kitty). This table is merged over it chord by chord:
+# an entry replaces the default of the same chord (however it is spelt:
+# "super+shift+e" is "Super+Shift+E"), "none" removes one ("Alt+F4" = "none"), and
+# every other entry is added. So list only what you add or change; the lines below
+# can all be deleted without changing anything. [general] default_binds = false
+# starts from no defaults instead: only this table binds keys. Something must stay
+# bound to "exit": when nothing is (after the merge, or because the exit binding
+# does not parse), "Super+Shift+E" = "exit" is put back, replacing that chord's
+# binding, and an error is logged. Ctrl+Alt+F1..F12 (virtual terminal switching) is
+# built in and cannot be changed. `skarn --check-config` lists every binding with
+# (default) or (config).
 #
 # A chord is modifiers joined with "+" and one key: modifiers are Super (also Logo,
 # Mod4, Win), Shift, Ctrl (Control), Alt (Mod1, Meta); the key is an xkb keysym name,
-# case-insensitive (Return, e, F2, space, XF86AudioMute, ...). Bindings match the
-# layout-independent latin key, so "Super+Shift+E" works with Shift producing "E" and
-# on non-latin layouts. Bindings are tried in the sorted order of their chord strings
-# (not file order); the first matching one wins. Unknown keys inside an action table
-# are errors.
+# case-insensitive (Return, e, F2, space, Page_Up, Print, XF86AudioMute, ...).
+# Bindings match the layout-independent latin key, so "Super+Shift+E" works with
+# Shift producing "E", "Super+Shift+2" works where Shift+2 types '"', and both work
+# on non-latin layouts. The defaults are tried first, then the table's other
+# chords in the sorted order of their strings (not file order); the first matching
+# one wins. Unknown keys inside an action table are errors.
 #
-# Actions:
+# A binding is an action, with optional flags next to it:
+#   "XF86AudioMute" = { spawn = "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle", when-locked = true }
+#   repeat = true          repeat while the chord is held, at the keyboard's rate
+#   when-locked = true     also fire while the session is locked
+#   when-inhibited = true  also fire while an application inhibits shortcuts
+# A string action takes flags through its table form: { exit = {}, when-locked = true }.
+#
+# Actions (see docs/IPC.md for the full list and their arguments):
 #   "exit"                      quit the compositor
 #   "close-window"              ask the focused window to close
 #   "reload-config"             reload this file now
 #   "toggle-maximize"           maximize the focused window / restore it
+#   { maximize-window = "on" }  maximize the focused window ("off" restores it)
 #   "toggle-fullscreen"         fullscreen the focused window on its output / restore it
 #   "minimize-window"           hide the focused window
 #   "restore-window"            bring back the most recently minimized window
 #   "cycle-window"              focus the least recently used window (minimized ones
 #                               first), raising it; press repeatedly to walk through all
+#   { focus-workspace = 3 }     show workspace 3 on the focused output; "+1" and "-1"
+#                               are the output's next and previous workspace
+#   { move-window-to-workspace = 3 }
+#                               move the focused window to workspace 3, and follow it
+#   { move-window-to-output = "left" }
+#                               move the focused window to the output on the left
+#                               ("right", "up", "down", or an output name), and follow it
+#   "screenshot"                the screenshot editor; { screenshot = "focused-output" }
+#                               and "focused-window" capture at once (see [screenshot])
+#   "toggle-shortcuts-inhibit"  take the keyboard back from an application that inhibits
+#                               shortcuts (a virtual machine, a remote desktop), or give
+#                               it back
 #   "stop-sharing"              end every screen capture: screencasts, recordings (the
 #                               applications see their capture stop); see [capture]
 #   { spawn = "cmd" }           run through `sh -c`
@@ -247,18 +280,50 @@ vrr = "auto"
 # ---------------------------------------------------------------------------
 [binds]
 "Super+Shift+E" = "exit"
-"Super+Return" = { spawn = "kitty" }
-"Super+Q" = "close-window"
-"Super+H" = { toggle-hdr = "*" }
 "Super+Shift+R" = "reload-config"
+"Super+Return" = { spawn = "${TERMINAL:-kitty}" }
+"Super+Q" = "close-window"
+"Alt+F4" = "close-window"
 "Super+M" = "toggle-maximize"
+"Super+Up" = { maximize-window = "on" }
+"Super+Down" = { maximize-window = "off" }
 "Super+F" = "toggle-fullscreen"
 "Super+N" = "minimize-window"
 "Super+Shift+N" = "restore-window"
 "Super+Tab" = "cycle-window"
+"Super+1" = { focus-workspace = 1 }
+"Super+2" = { focus-workspace = 2 }
+"Super+3" = { focus-workspace = 3 }
+"Super+4" = { focus-workspace = 4 }
+"Super+5" = { focus-workspace = 5 }
+"Super+6" = { focus-workspace = 6 }
+"Super+7" = { focus-workspace = 7 }
+"Super+8" = { focus-workspace = 8 }
+"Super+9" = { focus-workspace = 9 }
+"Super+Shift+1" = { move-window-to-workspace = 1 }
+"Super+Shift+2" = { move-window-to-workspace = 2 }
+"Super+Shift+3" = { move-window-to-workspace = 3 }
+"Super+Shift+4" = { move-window-to-workspace = 4 }
+"Super+Shift+5" = { move-window-to-workspace = 5 }
+"Super+Shift+6" = { move-window-to-workspace = 6 }
+"Super+Shift+7" = { move-window-to-workspace = 7 }
+"Super+Shift+8" = { move-window-to-workspace = 8 }
+"Super+Shift+9" = { move-window-to-workspace = 9 }
+"Super+Page_Up" = { focus-workspace = "-1" }
+"Super+Page_Down" = { focus-workspace = "+1" }
+"Super+Shift+Left" = { move-window-to-output = "left" }
+"Super+Shift+Right" = { move-window-to-output = "right" }
+"Print" = "screenshot"
+"Shift+Print" = { screenshot = "focused-output" }
+"Alt+Print" = { screenshot = "focused-window" }
+"Super+H" = { toggle-hdr = "*" }
+"Super+Escape" = "toggle-shortcuts-inhibit"
 "Super+Shift+Escape" = "stop-sharing"
+# Examples of your own:
 # "Super+D" = { spawn = ["fuzzel"] }
 # "Super+F2" = { vt = 2 }
+# "Super+0" = { focus-workspace = 10 }
+# "XF86AudioRaiseVolume" = { spawn = "wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+", repeat = true, when-locked = true }
 
 
 # ---------------------------------------------------------------------------

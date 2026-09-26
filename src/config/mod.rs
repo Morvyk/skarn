@@ -212,6 +212,9 @@ pub struct GeneralConfig {
     /// ([`RESERVED_ENV`]); a value may hold no NUL.
     #[serde(deserialize_with = "env_vars")]
     pub env: BTreeMap<EnvName, String>,
+    /// Start `[binds]` from Skarn's default set ([`default_binds`]), which the table is merged
+    /// over chord by chord; false leaves only the table (and the `exit` safety net).
+    pub default_binds: bool,
 }
 
 impl Default for GeneralConfig {
@@ -232,6 +235,7 @@ impl Default for GeneralConfig {
             export_environment: true,
             chromium_prefer_qt6: true,
             env: BTreeMap::new(),
+            default_binds: true,
         }
     }
 }
@@ -389,6 +393,28 @@ pub struct Keybind {
     pub inhibited: bool,
     /// `repeat`: repeats while the chord is held, at the keyboard's repeat delay and rate (WM.16).
     pub repeat: bool,
+    /// Whether the bind is one of Skarn's defaults or the config's, for `--check-config`.
+    pub origin: BindOrigin,
+}
+
+/// Where a compiled key binding comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BindOrigin {
+    /// Skarn's default set ([`default_binds`]), or the `exit` bind [`compile_binds`] puts back.
+    Default,
+    /// The config's `[binds]` table.
+    #[default]
+    Config,
+}
+
+impl BindOrigin {
+    /// The spelling `--check-config` prints.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BindOrigin::Default => "default",
+            BindOrigin::Config => "config",
+        }
+    }
 }
 
 impl Keybind {
@@ -619,6 +645,7 @@ pub fn parse_bind(chord: &str, action: Action, flags: BindFlags) -> Result<Keybi
         locked: flags.when_locked,
         inhibited: flags.when_inhibited,
         repeat: flags.repeat,
+        origin: BindOrigin::Config,
     })
 }
 
@@ -689,54 +716,151 @@ fn line_column(text: &str, offset: usize) -> (usize, usize) {
     (line, column)
 }
 
-/// The built-in bindings used when the config has no `[binds]` table: `Super+Shift+E` exits.
+/// Skarn's default key bindings (contract A33), as a `[binds]` table: one universal set for a
+/// floating compositor that needs nothing but Skarn and a terminal (`$TERMINAL`, else kitty).
+/// `config.example.toml`'s `[binds]` lists the same set (a unit test compares them). It is
+/// written in the config's own syntax, so the defaults read exactly as a user overrides them.
+/// Media keys, a launcher, a lock screen, special workspaces and `Super+0` are the user's to
+/// add: nothing here may need Quickshell, a sound server or a particular launcher.
+const DEFAULT_BINDS: &str = r#"
+[binds]
+"Super+Shift+E" = "exit"
+"Super+Shift+R" = "reload-config"
+"Super+Return" = { spawn = "${TERMINAL:-kitty}" }
+"Super+Q" = "close-window"
+"Alt+F4" = "close-window"
+"Super+M" = "toggle-maximize"
+"Super+Up" = { maximize-window = "on" }
+"Super+Down" = { maximize-window = "off" }
+"Super+F" = "toggle-fullscreen"
+"Super+N" = "minimize-window"
+"Super+Shift+N" = "restore-window"
+"Super+Tab" = "cycle-window"
+"Super+1" = { focus-workspace = 1 }
+"Super+2" = { focus-workspace = 2 }
+"Super+3" = { focus-workspace = 3 }
+"Super+4" = { focus-workspace = 4 }
+"Super+5" = { focus-workspace = 5 }
+"Super+6" = { focus-workspace = 6 }
+"Super+7" = { focus-workspace = 7 }
+"Super+8" = { focus-workspace = 8 }
+"Super+9" = { focus-workspace = 9 }
+"Super+Shift+1" = { move-window-to-workspace = 1 }
+"Super+Shift+2" = { move-window-to-workspace = 2 }
+"Super+Shift+3" = { move-window-to-workspace = 3 }
+"Super+Shift+4" = { move-window-to-workspace = 4 }
+"Super+Shift+5" = { move-window-to-workspace = 5 }
+"Super+Shift+6" = { move-window-to-workspace = 6 }
+"Super+Shift+7" = { move-window-to-workspace = 7 }
+"Super+Shift+8" = { move-window-to-workspace = 8 }
+"Super+Shift+9" = { move-window-to-workspace = 9 }
+"Super+Page_Up" = { focus-workspace = "-1" }
+"Super+Page_Down" = { focus-workspace = "+1" }
+"Super+Shift+Left" = { move-window-to-output = "left" }
+"Super+Shift+Right" = { move-window-to-output = "right" }
+"Print" = "screenshot"
+"Shift+Print" = { screenshot = "focused-output" }
+"Alt+Print" = { screenshot = "focused-window" }
+"Super+H" = { toggle-hdr = "*" }
+"Super+Escape" = "toggle-shortcuts-inhibit"
+"Super+Shift+Escape" = "stop-sharing"
+"#;
+
+/// The chord [`compile_binds`] gives `exit` back when nothing else is bound to it.
+const EXIT_CHORD: &str = "Super+Shift+E";
+
+/// Skarn's default key bindings ([`DEFAULT_BINDS`]), each with [`BindOrigin::Default`] and no
+/// flags, in the sorted order of their chord strings. [`compile_binds`] merges `[binds]` over
+/// them. Parsed once: the text is a constant, and the unit tests prove every entry parses.
 pub fn default_binds() -> Vec<Keybind> {
-    vec![Keybind {
-        logo: true,
-        shift: true,
-        ctrl: false,
-        alt: false,
-        keysym: Keysym::e,
-        action: Action::EXIT,
-        locked: false,
-        inhibited: false,
-        repeat: false,
-    }]
+    static DEFAULTS: OnceLock<Vec<Keybind>> = OnceLock::new();
+    DEFAULTS
+        .get_or_init(|| {
+            let table = parse(DEFAULT_BINDS).expect("the default binds parse");
+            table
+                .binds
+                .into_iter()
+                .map(|(chord, value)| {
+                    let BindValue::Bind { action, flags } = value else {
+                        unreachable!("no default bind is \"none\"");
+                    };
+                    let mut bind = parse_bind(&chord, action, flags).expect("a default chord parses");
+                    bind.origin = BindOrigin::Default;
+                    bind
+                })
+                .collect()
+        })
+        .clone()
 }
 
-/// Bindings compiled from a config (or the defaults). Invalid chords are logged and skipped.
-/// Bindings are matched in the order of the `[binds]` table's keys (sorted, as `BTreeMap`
-/// keeps them). A `[binds]` table without a surviving `exit` binding gets the default one
-/// appended (and an error logged) so the compositor can always be left from the keyboard.
-/// `"none"` entries bind nothing. A pointer-only action (`move-window-interactive`) on a key
-/// chord is logged and skipped: pointer binds never go through the key path (contract A34).
+/// Bindings compiled from a config: Skarn's defaults ([`default_binds`], unless `[general]
+/// default_binds = false`) with `[binds]` merged over them chord by chord (contract A33). Two
+/// spellings of one chord (`super+shift+e`, `Super+Shift+E`) are one chord
+/// ([`Chord::canonical`]): an entry replaces the default of its chord and `"none"` removes it.
+/// Chords the defaults do not have follow them in the sorted order of the table's keys (as
+/// `BTreeMap` keeps them), and binds are matched in the resulting order. Invalid chords are
+/// logged and skipped, and so is a pointer-only action (`move-window-interactive`) on a key
+/// chord: pointer binds never go through the key path (contract A34).
+///
+/// When nothing is bound to `exit` after the merge, `Super+Shift+E = "exit"` is put back
+/// (replacing whatever that chord did) and an error is logged, so the compositor can always be
+/// left from the keyboard.
 pub fn compile_binds(config: &Config) -> Vec<Keybind> {
-    if config.binds.is_empty() {
-        return default_binds();
-    }
-    let mut binds: Vec<Keybind> = config
-        .binds
-        .iter()
-        .filter_map(|(chord, value)| {
-            let BindValue::Bind { action, flags } = value else {
-                return None;
-            };
-            if action.pointer_only() {
-                error!("ignoring key binding {chord:?}: `{}` is for pointer binds only", action.name());
-                return None;
+    let mut binds: Vec<(String, Keybind)> = if config.general.default_binds {
+        default_binds()
+            .into_iter()
+            .map(|bind| (bind.chord().canonical(), bind))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // The chords the table has bound so far, to point out one chord spelt twice.
+    let mut configured = BTreeSet::new();
+    for (chord, value) in &config.binds {
+        let canonical = match parse_chord(chord) {
+            Ok(parsed) => parsed.canonical(),
+            Err(err) => {
+                error!("ignoring key binding: {err}");
+                continue;
             }
-            match parse_bind(chord, action.clone(), *flags) {
+        };
+        if !configured.insert(canonical.clone()) {
+            warn!("[binds] binds {canonical} more than once; {chord:?} is the one that counts");
+        }
+        let bind = match value {
+            BindValue::Unbind => None,
+            BindValue::Bind { action, .. } if action.pointer_only() => {
+                error!(
+                    "ignoring key binding {chord:?}: `{}` is for pointer binds only",
+                    action.name()
+                );
+                continue;
+            }
+            BindValue::Bind { action, flags } => match parse_bind(chord, action.clone(), *flags) {
                 Ok(bind) => Some(bind),
                 Err(err) => {
                     error!("ignoring key binding: {err}");
-                    None
+                    continue;
                 }
+            },
+        };
+        let existing = binds.iter().position(|(bound, _)| *bound == canonical);
+        match (existing, bind) {
+            (Some(index), Some(bind)) => binds[index].1 = bind,
+            (Some(index), None) => {
+                binds.remove(index);
             }
-        })
-        .collect();
+            (None, Some(bind)) => binds.push((canonical, bind)),
+            (None, None) => debug!("[binds] unbinds {chord:?}, which had no bind"),
+        }
+    }
+    let mut binds: Vec<Keybind> = binds.into_iter().map(|(_, bind)| bind).collect();
     if !binds.iter().any(|bind| bind.action == Action::EXIT) {
-        error!("[binds] has no usable \"exit\" binding; adding the default Super+Shift+E = exit");
-        binds.extend(default_binds());
+        error!("no key binding is \"exit\"; binding the default {EXIT_CHORD} = \"exit\" again");
+        let mut exit = parse_keybind(EXIT_CHORD, Action::EXIT).expect("the exit chord parses");
+        exit.origin = BindOrigin::Default;
+        binds.retain(|bind| bind.chord() != exit.chord());
+        binds.push(exit);
     }
     binds
 }
@@ -1888,7 +2012,7 @@ mod tests {
         // xkbcommon would panic on the NUL; it is an unknown key instead, in the config too.
         assert!(parse_chord("Super+\0").is_err());
         assert!(parse_chord("Super+e\0").is_err());
-        let config = parse("[binds]\n\"Super+\\u0000\" = \"close-window\"\n\"Super+Q\" = \"exit\"\n").unwrap();
+        let config = table_only("\"Super+\\u0000\" = \"close-window\"\n\"Super+Q\" = \"exit\"\n");
         assert_eq!(compile_binds(&config).len(), 1);
     }
 
@@ -2125,8 +2249,9 @@ button_hover = "#ffffff40"
         assert_eq!(config.binds["Super+Shift+R"], BindValue::action(Action::ReloadConfig {}));
         assert_eq!(config.binds["Super+F3"], BindValue::action(Action::vt(3)));
 
+        // Super+T and Super+F3 are added; the others replace defaults.
         let binds = compile_binds(&config);
-        assert_eq!(binds.len(), 9);
+        assert_eq!(binds.len(), default_binds().len() + 2);
         assert!(parse("[decorations]\nactive_background = \"red\"\n").is_err());
         assert!(parse("[decorations]\nnope = 1\n").is_err());
     }
@@ -2185,31 +2310,76 @@ button_hover = "#ffffff40"
         let config = parse("[binds]\n\"Super+Shift+Escape\" = \"stop-sharing\"\n").unwrap();
         assert_eq!(config.binds["Super+Shift+Escape"], BindValue::action(stop.clone()));
         let binds = compile_binds(&config);
-        assert_eq!(binds[0].action, stop);
-        assert_eq!(binds[0].keysym, Keysym::Escape);
-        assert!(binds[0].logo && binds[0].shift && !binds[0].ctrl && !binds[0].alt);
+        let bind = binds.iter().find(|bind| bind.action == stop).unwrap();
+        assert_eq!(bind.keysym, Keysym::Escape);
+        assert!(bind.logo && bind.shift && !bind.ctrl && !bind.alt);
         let underscore = parse("[binds]\n\"Super+X\" = \"stop_sharing\"\n");
         assert!(underscore.is_err(), "spelt with a hyphen");
         // The example config binds it.
         let example = parse(include_str!("../../config.example.toml")).unwrap();
-        assert!(example.binds.values().any(|value| *value == BindValue::action(stop.clone())));
+        assert!(example
+            .binds
+            .values()
+            .any(|value| *value == BindValue::action(stop.clone())));
+    }
+
+    /// A config with only `[binds]`, without Skarn's defaults.
+    fn table_only(binds: &str) -> Config {
+        parse(&format!("[general]\ndefault_binds = false\n\n[binds]\n{binds}")).unwrap()
+    }
+
+    /// The bind of `chord` in `binds`, found by its canonical form.
+    fn bound<'a>(binds: &'a [Keybind], chord: &str) -> Option<&'a Keybind> {
+        let chord = parse_chord(chord).unwrap();
+        binds.iter().find(|bind| bind.chord() == chord)
     }
 
     #[test]
     fn binds_without_exit_get_the_default_exit_bind() {
-        let config = parse("[binds]\n\"Super+Return\" = { spawn = \"kitty\" }\n").unwrap();
+        let exit = parse_keybind("Super+Shift+E", Action::EXIT).unwrap();
+        let config = table_only("\"Super+Return\" = { spawn = \"kitty\" }\n");
         let binds = compile_binds(&config);
         assert_eq!(binds.len(), 2);
         assert_eq!(binds[0].action, Action::spawn(Command::Shell("kitty".into())));
-        assert_eq!(binds[1], default_binds()[0]);
+        assert_eq!(binds[0].origin, BindOrigin::Config);
+        assert_eq!(binds[1].chord(), exit.chord());
+        assert_eq!(binds[1].action, Action::EXIT);
+        assert_eq!(binds[1].origin, BindOrigin::Default);
         // An exit bind that fails to parse does not count.
-        let config = parse("[binds]\n\"Super+Return\" = { spawn = \"kitty\" }\n\"Hyper+Q\" = \"exit\"\n").unwrap();
+        let config = table_only("\"Super+Return\" = { spawn = \"kitty\" }\n\"Hyper+Q\" = \"exit\"\n");
         assert_eq!(compile_binds(&config).len(), 2);
         // A surviving exit bind is left alone.
-        let config = parse("[binds]\n\"Super+Q\" = \"exit\"\n").unwrap();
+        let config = table_only("\"Super+Q\" = \"exit\"\n");
         let binds = compile_binds(&config);
         assert_eq!(binds.len(), 1);
         assert_eq!(binds[0].keysym, Keysym::q);
+        // No table and no defaults: the safety net alone.
+        let config = parse("[general]\ndefault_binds = false\n").unwrap();
+        let binds = compile_binds(&config);
+        assert_eq!(binds.len(), 1);
+        assert_eq!(binds[0].action, Action::EXIT);
+    }
+
+    #[test]
+    fn removing_every_exit_puts_super_shift_e_back() {
+        // Unbinding the default exit chord brings it straight back.
+        let binds = compile_binds(&parse("[binds]\n\"Super+Shift+E\" = \"none\"\n").unwrap());
+        let exit = bound(&binds, "Super+Shift+E").unwrap();
+        assert_eq!(exit.action, Action::EXIT);
+        assert_eq!(exit.origin, BindOrigin::Default);
+        assert_eq!(binds.len(), default_binds().len());
+        // Rebinding the exit chord to something else: the exit bind replaces it, as the chord
+        // cannot hold two binds.
+        let binds = compile_binds(&parse("[binds]\n\"Super+Shift+E\" = \"toggle-maximize\"\n").unwrap());
+        let exits: Vec<_> = binds.iter().filter(|bind| bind.action == Action::EXIT).collect();
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0].chord(), parse_chord("Super+Shift+E").unwrap());
+        assert_eq!(binds.iter().filter(|bind| bind.chord() == exits[0].chord()).count(), 1);
+        // Exit moved to another chord: nothing is put back, and the old chord is free.
+        let binds =
+            compile_binds(&parse("[binds]\n\"Super+Shift+E\" = \"none\"\n\"Ctrl+Alt+Delete\" = \"exit\"\n").unwrap());
+        assert!(bound(&binds, "Super+Shift+E").is_none());
+        assert_eq!(bound(&binds, "Ctrl+Alt+Delete").unwrap().action, Action::EXIT);
     }
 
     #[test]
@@ -2219,7 +2389,10 @@ button_hover = "#ffffff40"
         assert!(err.starts_with("line 2, column 18:"), "{err}");
         // Synthetic input is IPC only (contract A1), in every written form.
         let err = parse("[general]\n\n[binds]\n\"Super+A\" = { key = \"a\" }\n").unwrap_err();
-        assert!(err.starts_with("line 4, column 13:") && err.contains("IPC-only"), "{err}");
+        assert!(
+            err.starts_with("line 4, column 13:") && err.contains("IPC-only"),
+            "{err}"
+        );
         let err = parse("[binds]\n\"Super+Q\" = \"exit\"\n\"Super+R\" = \"release-input\"\n").unwrap_err();
         assert!(err.starts_with("line 3, column "), "{err}");
         let err = parse("[binds]\n\"Super+T\" = { type = { text = \"hi\" } }\n").unwrap_err();
@@ -2240,7 +2413,11 @@ button_hover = "#ffffff40"
         )
         .unwrap();
         let binds = compile_binds(&config);
-        assert_eq!(binds.len(), 3);
+        assert_eq!(
+            binds.len(),
+            default_binds().len() + 1,
+            "two defaults replaced, one added"
+        );
         let find = |keysym: Keysym| binds.iter().find(|bind| bind.keysym == keysym).unwrap();
         let volume = find(Keysym::XF86_AudioRaiseVolume);
         assert!(volume.repeat && volume.locked && !volume.inhibited);
@@ -2251,24 +2428,186 @@ button_hover = "#ffffff40"
         let close = find(Keysym::q);
         assert!(!close.repeat && !close.locked && !close.inhibited);
         // Built-in and flagless binds have every flag off.
-        let default = &default_binds()[0];
-        assert!(!default.repeat && !default.locked && !default.inhibited);
+        for bind in default_binds() {
+            assert!(!bind.repeat && !bind.locked && !bind.inhibited, "{:?}", bind.chord());
+        }
     }
 
     #[test]
     fn none_and_pointer_only_actions_bind_no_key() {
-        let config = parse(
-            "[binds]\n\"Super+Q\" = \"none\"\n\"Super+M\" = \"move-window-interactive\"\n\"Super+E\" = \"exit\"\n",
-        )
-        .unwrap();
+        let config =
+            table_only("\"Super+Q\" = \"none\"\n\"Super+M\" = \"move-window-interactive\"\n\"Super+E\" = \"exit\"\n");
         assert_eq!(config.binds["Super+Q"], BindValue::Unbind);
         let binds = compile_binds(&config);
         assert_eq!(binds.len(), 1);
         assert_eq!(binds[0].action, Action::EXIT);
-        // The new spellings of the catalogue parse too (their arms answer `unsupported` until
-        // their packages land).
-        let config = parse("[binds]\n\"Super+1\" = { focus-workspace = 1 }\n\"Super+E\" = \"exit\"\n").unwrap();
+        // A pointer-only action does not replace the default of its chord either: the entry is
+        // an error and is skipped whole.
+        let binds = compile_binds(&parse("[binds]\n\"Super+M\" = \"move-window-interactive\"\n").unwrap());
+        assert_eq!(bound(&binds, "Super+M").unwrap().action, Action::ToggleMaximize {});
+        // The new spellings of the catalogue parse too.
+        let config = table_only("\"Super+1\" = { focus-workspace = 1 }\n\"Super+E\" = \"exit\"\n");
         assert_eq!(compile_binds(&config).len(), 2);
+    }
+
+    #[test]
+    fn the_default_binds_are_the_examples() {
+        let example = parse(include_str!("../../config.example.toml")).unwrap();
+        assert!(example.general.default_binds, "the example shows the default");
+        // The example's table alone is the default set: same chords, actions and flags.
+        let example = Config {
+            general: GeneralConfig {
+                default_binds: false,
+                ..GeneralConfig::default()
+            },
+            ..example
+        };
+        let spell = |binds: Vec<Keybind>| -> Vec<(String, Action, bool, bool, bool)> {
+            let mut spelt: Vec<_> = binds
+                .into_iter()
+                .map(|bind| {
+                    (
+                        bind.chord().canonical(),
+                        bind.action,
+                        bind.locked,
+                        bind.inhibited,
+                        bind.repeat,
+                    )
+                })
+                .collect();
+            spelt.sort_by(|a, b| a.0.cmp(&b.0));
+            spelt
+        };
+        let defaults = default_binds();
+        assert!(defaults.iter().all(|bind| bind.origin == BindOrigin::Default));
+        assert_eq!(spell(compile_binds(&example)), spell(defaults.clone()));
+        // Every chord is bound once.
+        let chords: BTreeSet<String> = defaults.iter().map(|bind| bind.chord().canonical()).collect();
+        assert_eq!(chords.len(), defaults.len());
+        // The example's table over the defaults changes nothing but the origin.
+        let merged = compile_binds(&parse(include_str!("../../config.example.toml")).unwrap());
+        assert_eq!(spell(merged.clone()), spell(defaults.clone()));
+        assert!(merged.iter().all(|bind| bind.origin == BindOrigin::Config));
+        // No config at all is exactly the defaults.
+        assert_eq!(compile_binds(&Config::default()), defaults);
+    }
+
+    #[test]
+    fn the_default_set_is_a33s() {
+        let binds = default_binds();
+        let action = |chord: &str| {
+            bound(&binds, chord)
+                .unwrap_or_else(|| panic!("{chord} is bound"))
+                .action
+                .clone()
+        };
+        assert_eq!(action("Super+Shift+E"), Action::EXIT);
+        assert_eq!(action("Super+Q"), Action::CloseWindow { id: None });
+        assert_eq!(action("Alt+F4"), Action::CloseWindow { id: None });
+        for n in 1..=9 {
+            let focus = action(&format!("Super+{n}"));
+            assert_eq!(
+                focus.to_value(),
+                serde_json::json!({ "focus-workspace": { "workspace": n } })
+            );
+            let moved = action(&format!("Super+Shift+{n}"));
+            assert_eq!(moved.name(), "move-window-to-workspace");
+            assert_eq!(
+                moved.to_value()["move-window-to-workspace"]["workspace"],
+                serde_json::json!(n)
+            );
+        }
+        assert!(bound(&binds, "Super+0").is_none(), "the user's to add");
+        assert_eq!(action("Print").name(), "screenshot");
+        assert_eq!(action("Super+Escape").name(), "toggle-shortcuts-inhibit");
+        // No default needs anything but Skarn and a terminal: the only spawn is $TERMINAL, else
+        // kitty, and no default is a pointer or IPC-only action.
+        let spawns: Vec<_> = binds.iter().filter(|bind| bind.action.name() == "spawn").collect();
+        assert_eq!(spawns.len(), 1);
+        assert_eq!(
+            spawns[0].action,
+            Action::spawn(Command::Shell("${TERMINAL:-kitty}".into()))
+        );
+        assert_eq!(spawns[0].chord(), parse_chord("Super+Return").unwrap());
+        assert!(binds
+            .iter()
+            .all(|bind| bind.action.bindable() && !bind.action.pointer_only()));
+    }
+
+    #[test]
+    fn an_entry_replaces_the_default_of_its_canonical_chord() {
+        let config = parse("[binds]\n\"super+shift+e\" = \"reload-config\"\n\"Super+Shift+X\" = \"exit\"\n").unwrap();
+        let binds = compile_binds(&config);
+        let replaced = bound(&binds, "Super+Shift+E").unwrap();
+        assert_eq!(replaced.action, Action::ReloadConfig {});
+        assert_eq!(replaced.origin, BindOrigin::Config);
+        assert_eq!(binds.iter().filter(|bind| bind.chord() == replaced.chord()).count(), 1);
+        // Replaced in place, the new chord added after the defaults.
+        assert_eq!(binds.len(), default_binds().len() + 1);
+        assert_eq!(binds.last().unwrap().chord(), parse_chord("Super+Shift+X").unwrap());
+        // Every other default is untouched.
+        let others = binds.iter().filter(|bind| bind.origin == BindOrigin::Default).count();
+        assert_eq!(others, default_binds().len() - 1);
+    }
+
+    #[test]
+    fn none_removes_a_default() {
+        let config = parse("[binds]\n\"alt+f4\" = \"none\"\n\"Super+F12\" = \"none\"\n").unwrap();
+        let binds = compile_binds(&config);
+        assert!(bound(&binds, "Alt+F4").is_none());
+        assert_eq!(
+            binds.len(),
+            default_binds().len() - 1,
+            "an unbound chord that had no bind is fine"
+        );
+        assert!(bound(&binds, "Super+Q").is_some(), "the other close-window bind stays");
+    }
+
+    #[test]
+    fn default_binds_false_leaves_only_the_table() {
+        let config = table_only("\"Super+Q\" = \"close-window\"\n\"Super+Shift+E\" = \"exit\"\n");
+        let binds = compile_binds(&config);
+        assert_eq!(binds.len(), 2);
+        assert!(binds.iter().all(|bind| bind.origin == BindOrigin::Config));
+        assert!(bound(&binds, "Super+1").is_none());
+        // Unset, it is true.
+        assert!(parse("").unwrap().general.default_binds);
+    }
+
+    #[test]
+    fn super_shift_2_matches_on_a_swedish_keyboard() {
+        // Shift+2 types `"` on a Swedish layout, so the pressed key's modified keysym is
+        // `quotedbl`; the layout-independent keysym is still `2`.
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(&context, "evdev", "pc105", "se", "", None, 0)
+            .expect("xkeyboard-config compiles the se layout");
+        let mut state = xkb::State::new(&keymap);
+        const KEY_2: u32 = 11;
+        const KEY_SHIFT_L: u32 = 50;
+        state.update_key(xkb::Keycode::new(KEY_SHIFT_L), xkb::KeyDirection::Down);
+        let modified = state.key_get_one_sym(xkb::Keycode::new(KEY_2));
+        assert_eq!(modified, Keysym::quotedbl);
+        let raw = keymap.key_get_syms_by_level(xkb::Keycode::new(KEY_2), 0, 0)[0];
+        assert_eq!(raw, Keysym::_2);
+        let mods = ModifiersState {
+            logo: true,
+            shift: true,
+            ..ModifiersState::default()
+        };
+        let binds = default_binds();
+        let fired = binds
+            .iter()
+            .find(|bind| bind.matches(&mods, Some(raw), modified))
+            .unwrap();
+        assert_eq!(fired.chord(), parse_chord("Super+Shift+2").unwrap());
+        assert_eq!(fired.action.name(), "move-window-to-workspace");
+        // Without Shift it is Super+2.
+        let mods = ModifiersState {
+            logo: true,
+            ..ModifiersState::default()
+        };
+        let fired = binds.iter().find(|bind| bind.matches(&mods, Some(raw), raw)).unwrap();
+        assert_eq!(fired.chord(), parse_chord("Super+2").unwrap());
     }
 
     #[test]

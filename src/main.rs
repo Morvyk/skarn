@@ -349,20 +349,8 @@ fn main() -> ExitCode {
                             output.vrr
                         );
                     }
+                    eprintln!("  binds: default_binds={}", cfg.general.default_binds);
                     for bind in &binds {
-                        let mut chord = Vec::new();
-                        if bind.logo {
-                            chord.push("Super");
-                        }
-                        if bind.ctrl {
-                            chord.push("Ctrl");
-                        }
-                        if bind.alt {
-                            chord.push("Alt");
-                        }
-                        if bind.shift {
-                            chord.push("Shift");
-                        }
                         let flags = [
                             (bind.repeat, " repeat"),
                             (bind.locked, " when-locked"),
@@ -371,7 +359,8 @@ fn main() -> ExitCode {
                         .iter()
                         .filter_map(|(on, name)| on.then_some(*name))
                         .collect::<String>();
-                        eprintln!("  bind {}+{:?} -> {}{flags}", chord.join("+"), bind.keysym, bind.action);
+                        let (chord, origin) = (bind.chord().describe(), bind.origin.as_str());
+                        eprintln!("  bind {chord} -> {}{flags} ({origin})", bind.action);
                     }
                     ExitCode::SUCCESS
                 }
