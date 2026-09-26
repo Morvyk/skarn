@@ -109,6 +109,10 @@ pub struct InputConfig {
     /// zwp_virtual_keyboard_v1 and zwlr_virtual_pointer_v1 for unsandboxed clients (wtype,
     /// wlrctl, wayvnc, lan-mouse, fcitx5). Applied on reload: the globals appear or go.
     pub virtual_devices: bool,
+    /// Honour `zwp_keyboard_shortcuts_inhibitor_v1` (a virtual machine, a remote desktop): while
+    /// the focused surface holds one, Skarn's binds other than `when-inhibited` ones go to it
+    /// ([`crate::shortcuts_inhibit`]). Applied on reload.
+    pub shortcuts_inhibit: bool,
 }
 
 impl Default for InputConfig {
@@ -117,6 +121,7 @@ impl Default for InputConfig {
             accel_profile: PointerAccel::default(),
             accel_speed: 0.0,
             virtual_devices: true,
+            shortcuts_inhibit: true,
         }
     }
 }
@@ -1416,6 +1421,7 @@ impl Skarn {
         self.apply_cursor_config(general);
         self.apply_pointer_config(&config.input);
         self.synthetic_set_virtual_devices(config.input.virtual_devices);
+        self.shortcuts_inhibit_refresh();
     }
 
     /// Applies `[input]` to every pointing device currently attached (a device plugged in
@@ -1586,6 +1592,19 @@ mod tests {
         assert!(!off.virtual_devices);
         assert_eq!(off.accel_profile, PointerAccel::Adaptive, "the other keys keep their defaults");
         assert!(parse("[input]\nvirtual_devices = \"yes\"\n").is_err());
+    }
+
+    #[test]
+    fn shortcuts_inhibit_defaults_on_and_parses() {
+        assert!(
+            Config::default().input.shortcuts_inhibit,
+            "virtual machines get the keyboard"
+        );
+        assert!(parse("[input]\n").unwrap().input.shortcuts_inhibit);
+        let off = parse("[input]\nshortcuts_inhibit = false\n").unwrap().input;
+        assert!(!off.shortcuts_inhibit);
+        assert!(off.virtual_devices, "the other keys keep their defaults");
+        assert!(parse("[input]\nshortcuts_inhibit = 1\n").is_err());
     }
 
     #[test]

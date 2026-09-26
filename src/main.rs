@@ -34,6 +34,7 @@ mod render;
 mod screenshot;
 mod selection;
 mod shell;
+mod shortcuts_inhibit;
 mod state;
 mod synthetic;
 mod toplevel_management;
@@ -319,10 +320,11 @@ fn main() -> ExitCode {
                     );
                     eprintln!("  keyboard: {}", config::keyboard::settings(&cfg.general).describe());
                     eprintln!(
-                        "  input: accel_profile={} accel_speed={} virtual_devices={}",
+                        "  input: accel_profile={} accel_speed={} virtual_devices={} shortcuts_inhibit={}",
                         cfg.input.accel_profile.as_str(),
                         cfg.input.speed(),
-                        cfg.input.virtual_devices
+                        cfg.input.virtual_devices,
+                        cfg.input.shortcuts_inhibit
                     );
                     eprintln!(
                         "  capture: clients={} indicator={} indicator_previews={}",

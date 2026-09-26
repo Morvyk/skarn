@@ -152,6 +152,12 @@ accel_speed = 0.0
 # reaches Skarn's own dialogs or the lock screen. Applied on reload.
 virtual_devices = true
 
+# Let the focused application inhibit Skarn's shortcuts (a virtual machine, a
+# remote desktop): its keys then go to it, except VT switches, bindings marked
+# when-inhibited = true and "toggle-shortcuts-inhibit" (Super+Escape by default),
+# which takes the keyboard back. Applied on reload.
+shortcuts_inhibit = true
+
 
 # ---------------------------------------------------------------------------
 # [outputs."<name>"]: one table per output, keyed by the connector name (DP-1,

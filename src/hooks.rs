@@ -141,6 +141,7 @@ impl Skarn {
         self.ipc_focus_changed(focus);
         self.workspace_focus_changed(focus);
         self.activation_focus_changed(focus);
+        self.shortcuts_inhibit_focus_changed(focus);
         self.ftm.mark_dirty();
     }
 

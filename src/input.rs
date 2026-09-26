@@ -13,12 +13,16 @@
 //! 3. Skarn's dialogs ([`crate::ui`]), while one is up: every key but the `exit`, `vt`,
 //!    `stop-sharing` and `screenshot` bindings goes to the dialog and never to a client, so a
 //!    dialog can never trap the user (modifiers reach it through its keyboard grab, see
-//!    [`KeyFilter::press`]);
-//! 4. the compiled bindings ([`Skarn::binds`], from the config or the built-in `Super+Shift+E`
-//!    = exit), in the order `[binds]` keys sort; the first match wins;
-//! 5. applications' global shortcuts ([`crate::portal::shortcuts`]): the grab whose chord the
+//!    [`KeyFilter::press`]); inhibited shortcuts change nothing here, no client gets the keys;
+//! 4. keyboard shortcuts inhibit ([`crate::shortcuts_inhibit`]), while the focused surface's
+//!    inhibitor is active: binds with `when-inhibited = true` and `toggle-shortcuts-inhibit`
+//!    fire, and every other key, global shortcuts' included, goes to the focused client;
+//! 5. the compiled bindings ([`Skarn::binds`], Skarn's defaults and `[binds]`), in their order;
+//!    the first match wins; a binding with `repeat = true` runs again at the keyboard's repeat
+//!    delay and rate while its key is held ([`BindRepeat`]);
+//! 6. applications' global shortcuts ([`crate::portal::shortcuts`]): the grab whose chord the
 //!    press is gets `activated`, and `deactivated` when the key comes up;
-//! 6. the focused client.
+//! 7. the focused client.
 //!
 //! Bindings and global shortcuts are matched on both the layout-independent latin keysym (`e`)
 //! and the lowered modified keysym (`E` with Shift) so that neither the keyboard layout nor
@@ -64,11 +68,14 @@ use smithay::{
         keyboard::{keysyms, FilterResult, Keycode, Keysym, ModifiersState},
         pointer::{AxisFrame, ButtonEvent, CursorIcon, GrabStartData, MotionEvent, RelativeMotionEvent},
     },
-    reexports::wayland_server::{backend::ObjectId, protocol::wl_surface::WlSurface, Resource},
+    reexports::{
+        calloop::timer::{TimeoutAction, Timer},
+        wayland_server::{backend::ObjectId, protocol::wl_surface::WlSurface, Resource},
+    },
     utils::{Logical, Point, Serial, SERIAL_COUNTER},
     wayland::compositor::CompositorHandler,
 };
-use tracing::{debug, info, trace};
+use tracing::{debug, info, trace, warn};
 
 use crate::{
     config::{Action, Keybind},
@@ -79,7 +86,7 @@ use crate::{
     shell::ResizeEdge,
     state::{KeyboardFocusTarget, Skarn},
     synthetic::SyntheticId,
-    ui::UiKey,
+    ui::{RepeatInfo, UiKey},
 };
 
 #[cfg(test)]
@@ -151,6 +158,9 @@ fn resize_cursor(edges: ResizeEdge) -> CursorIcon {
 pub enum KeyAction {
     /// A configured binding fired.
     Bind(Action),
+    /// A configured binding with `repeat = true` fired: it runs now, and again while its key is
+    /// held ([`BindRepeat`]).
+    RepeatBind(Action),
     /// Switch to the given virtual terminal (`Ctrl+Alt+F1..F12`).
     VtSwitch(i32),
     /// A key pressed while one of Skarn's dialogs is up: it goes to the dialog.
@@ -187,7 +197,22 @@ pub fn key_action(
     binds
         .iter()
         .find(|bind| bind.matches(mods, raw_latin_sym, modified_sym))
-        .map(|bind| KeyAction::Bind(bind.action.clone()))
+        .map(fired)
+}
+
+/// What a matching binding asks for: its action, repeated while held if it says so.
+fn fired(bind: &Keybind) -> KeyAction {
+    match bind.repeat {
+        true => KeyAction::RepeatBind(bind.action.clone()),
+        false => KeyAction::Bind(bind.action.clone()),
+    }
+}
+
+/// Whether a binding fires while keyboard shortcuts are inhibited: it says `when-inhibited =
+/// true`, or its action is `toggle-shortcuts-inhibit`, which always does so that the user can
+/// take the keyboard back.
+fn fires_inhibited(bind: &Keybind) -> bool {
+    bind.inhibited || matches!(bind.action, Action::ToggleShortcutsInhibit {})
 }
 
 /// Whether `action` still runs while one of Skarn's dialogs is up: switching virtual terminals
@@ -196,13 +221,14 @@ pub fn key_action(
 /// the screenshot editor it opened and does nothing over another dialog (03 SH-23). Every other
 /// key goes to the dialog.
 fn passes_modal(action: &KeyAction) -> bool {
-    matches!(
-        action,
-        KeyAction::VtSwitch(_)
-            | KeyAction::Bind(
-                Action::Exit {} | Action::StopSharing {} | Action::Vt { .. } | Action::Screenshot(_)
-            )
-    )
+    match action {
+        KeyAction::VtSwitch(_) => true,
+        KeyAction::Bind(action) | KeyAction::RepeatBind(action) => matches!(
+            action,
+            Action::Exit {} | Action::StopSharing {} | Action::Vt { .. } | Action::Screenshot(_)
+        ),
+        _ => false,
+    }
 }
 
 /// Whether `key` is a modifier: Shift, Control, Caps Lock, Meta, Alt, Super, Hyper, the ISO
@@ -229,6 +255,8 @@ pub struct KeyFilter<'a, G: GrabObject<Id = ObjectId> = SkarnShortcutV1> {
     /// While the session is locked, whether a lock surface has the keyboard: a key reaches the
     /// focused client only then.
     pub lock_focused: bool,
+    /// Whether the focused surface inhibits keyboard shortcuts ([`crate::shortcuts_inhibit`]).
+    pub inhibited: bool,
 }
 
 impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
@@ -255,6 +283,9 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
             suppressed.push(key.keycode);
             return Some(KeyAction::Ui(key));
         }
+        if self.inhibited && !self.modal {
+            return self.press_inhibited(key, true, suppressed);
+        }
         if let Some(action) = action {
             suppressed.push(key.keycode);
             return Some(action);
@@ -263,11 +294,35 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
         Some(KeyAction::ShortcutDown(key.keycode, grab))
     }
 
+    /// A key went down while the focused surface inhibits keyboard shortcuts: a VT switch key
+    /// switches (`vt`: physical input only), a bind with `when-inhibited = true` or whose action
+    /// is `toggle-shortcuts-inhibit` fires, and every other key, global shortcuts' chords
+    /// included, goes to the focused client. Binds that do not fire here do not hide those that
+    /// do: a `when-inhibited` bind is found whatever comes before it.
+    fn press_inhibited(&self, key: UiKey, vt: bool, suppressed: &mut Vec<Keycode>) -> Option<KeyAction> {
+        let raw = key.modified.raw();
+        if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw) {
+            if !vt {
+                return None;
+            }
+            suppressed.push(key.keycode);
+            return Some(KeyAction::VtSwitch((raw - keysyms::KEY_XF86Switch_VT_1 + 1) as i32));
+        }
+        let bind = self
+            .binds
+            .iter()
+            .filter(|bind| fires_inhibited(bind))
+            .find(|bind| bind.matches(&key.mods, key.raw_latin, key.modified))?;
+        suppressed.push(key.keycode);
+        Some(fired(bind))
+    }
+
     /// A synthetic key went down ([`InputSource::Synthetic`]): with `binds`, the bindings and then
     /// global shortcuts may take it as they take a physical press; without, it goes to the focused
     /// client. A key that produces an `XF86Switch_VT_n` keysym is forwarded like any other, never
     /// acted on, not even when a binding names the keysym (02 §13.2 rule 5), and the dialogs never
-    /// get a synthetic press: the seat functions drop them while one is up.
+    /// get a synthetic press: the seat functions drop them while one is up. While shortcuts are
+    /// inhibited, only the binds that fire then may take it ([`KeyFilter::press_inhibited`]).
     pub fn press_synthetic(&self, key: UiKey, binds: bool, suppressed: &mut Vec<Keycode>) -> Option<KeyAction> {
         if self.locked {
             return self.press_locked(key, false, binds, suppressed);
@@ -276,13 +331,16 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
         if !binds || (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw) {
             return None;
         }
+        if self.inhibited {
+            return self.press_inhibited(key, false, suppressed);
+        }
         if let Some(bind) = self
             .binds
             .iter()
             .find(|bind| bind.matches(&key.mods, key.raw_latin, key.modified))
         {
             suppressed.push(key.keycode);
-            return Some(KeyAction::Bind(bind.action.clone()));
+            return Some(fired(bind));
         }
         let grab = self.grabs.match_press(&key.mods, key.raw_latin, key.modified)?;
         Some(KeyAction::ShortcutDown(key.keycode, grab))
@@ -306,7 +364,7 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
             .find(|bind| bind.matches(&key.mods, key.raw_latin, key.modified));
         if let Some(bind) = bind {
             suppressed.push(key.keycode);
-            return Some(KeyAction::Bind(bind.action.clone()));
+            return Some(fired(bind));
         }
         if self.lock_focused {
             return None;
@@ -325,6 +383,122 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
         // Also when Skarn let go of the grab while the key was down: the client never saw the
         // press.
         self.grabs.holds(keycode).then_some(KeyAction::ShortcutUp(keycode))
+    }
+}
+
+/// What must still hold for a held binding to repeat, besides its key staying down and no other
+/// key going down: what was true when it started. The session locking (or unlocking), one of
+/// Skarn's dialogs opening (or closing) and the session going to another VT all stop it, since a
+/// key held across them has no release Skarn can trust (contract A2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RepeatScope {
+    /// Whether the session is locked.
+    pub locked: bool,
+    /// Whether one of Skarn's dialogs is up.
+    pub modal: bool,
+    /// Whether the session has the display (not switched to another VT).
+    pub active: bool,
+}
+
+/// A binding with `repeat = true` held down.
+#[derive(Clone, Debug)]
+struct HeldBind {
+    /// Tells this repeat's timer from those of earlier ones.
+    serial: u64,
+    keycode: Keycode,
+    action: Action,
+    /// Who pressed the key: the repeated action runs with the classes the first run had.
+    source: InputSource,
+    scope: RepeatScope,
+    /// When it runs next.
+    next: Duration,
+    interval: Duration,
+}
+
+/// What a repeat's timer does when it fires ([`BindRepeat::tick`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum RepeatTick {
+    /// Run the action again, for `source`, and fire again after the duration.
+    Run(Action, InputSource, Duration),
+    /// Too early (the timer fired before the repeat was due): fire again after the duration.
+    Wait(Duration),
+    /// The repeat is over, or is not this timer's: drop the timer.
+    Stop,
+}
+
+/// Key repeat for bindings (`repeat = true`, contract A2): the one binding held down, run again
+/// at the keyboard's repeat delay and then its rate. Only one repeats at a time, as a keyboard
+/// repeats only the last key: another key going down, the key coming up, or a change of the
+/// [`RepeatScope`] ends it. Time is the compositor's monotonic clock, given by the caller.
+#[derive(Debug, Default)]
+pub struct BindRepeat {
+    held: Option<HeldBind>,
+    /// The last repeat's serial.
+    serials: u64,
+}
+
+impl BindRepeat {
+    /// The binding of `action` went down at `now` on `keycode`: it repeats after `repeat`'s
+    /// delay, then at its rate. The serial of the repeat and when its timer should fire first;
+    /// `None` when keys do not repeat (`repeat_rate = 0`).
+    pub fn start(
+        &mut self,
+        keycode: Keycode,
+        action: Action,
+        source: InputSource,
+        scope: RepeatScope,
+        now: Duration,
+        repeat: RepeatInfo,
+    ) -> Option<(u64, Duration)> {
+        self.held = None;
+        let interval = repeat.interval?;
+        self.serials += 1;
+        self.held = Some(HeldBind {
+            serial: self.serials,
+            keycode,
+            action,
+            source,
+            scope,
+            next: now + repeat.delay,
+            interval,
+        });
+        Some((self.serials, repeat.delay))
+    }
+
+    /// Another key went down: the repeat ends.
+    pub fn stop(&mut self) {
+        self.held = None;
+    }
+
+    /// The key `keycode` came up: the repeat ends if it is its key.
+    pub fn released(&mut self, keycode: Keycode) {
+        if self.held.as_ref().is_some_and(|held| held.keycode == keycode) {
+            self.held = None;
+        }
+    }
+
+    /// Whether a binding is repeating.
+    #[cfg(test)]
+    pub fn is_repeating(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Repeat `serial`'s timer fired at `now`, with the seat in `scope`.
+    pub fn tick(&mut self, serial: u64, now: Duration, scope: RepeatScope) -> RepeatTick {
+        let Some(held) = self.held.as_mut().filter(|held| held.serial == serial) else {
+            return RepeatTick::Stop;
+        };
+        if held.scope != scope {
+            self.held = None;
+            return RepeatTick::Stop;
+        }
+        if now < held.next {
+            return RepeatTick::Wait(held.next - now);
+        }
+        // From now, not from when it was due: a loop that was held up does not catch up with a
+        // burst of volume steps.
+        held.next = now + held.interval;
+        RepeatTick::Run(held.action.clone(), held.source, held.interval)
     }
 }
 
@@ -422,6 +596,7 @@ impl Skarn {
                 grabs: &state.portal.grabs,
                 locked: state.is_locked(),
                 lock_focused,
+                inhibited: state.shortcuts_inhibited(),
             };
             let action = match (key_state, source) {
                 (KeyState::Pressed, InputSource::Physical) => {
@@ -438,16 +613,19 @@ impl Skarn {
             }
         });
         self.suppressed_keys = suppressed;
+        // A repeating binding stops when another key goes down or its own comes up.
+        match key_state {
+            KeyState::Pressed => self.bind_repeat.stop(),
+            KeyState::Released => self.bind_repeat.released(keycode),
+        }
 
         match action {
-            Some(KeyAction::Bind(action)) => {
-                // A bind on nothing focused is normal, so its errors are only for debugging. A
-                // synthetic key's bind runs with its IPC connection's classes, not a bind's
-                // (`ActionOrigin::SyntheticBind`).
-                let ctx = self.bind_context(source);
-                if let ActionStart::Done(Err(err)) = self.run_action(&action, &ctx) {
-                    debug!(action = action.name(), origin = %ctx.origin, "key binding: {err}");
-                }
+            Some(KeyAction::Bind(action)) => self.run_bind(&action, source),
+            Some(KeyAction::RepeatBind(action)) => {
+                // Armed first, with the seat as it was when the key went down: an action that
+                // locks the session or opens a dialog ends its own repeat.
+                self.start_bind_repeat(keycode, action.clone(), source);
+                self.run_bind(&action, source);
             }
             Some(KeyAction::VtSwitch(vt)) => self.switch_vt(vt),
             Some(KeyAction::Ui(key)) => self.ui_key(key),
@@ -457,6 +635,61 @@ impl Skarn {
                 self.portal.grabs.release(keycode, now);
             }
             Some(KeyAction::Swallowed) | None => {}
+        }
+    }
+
+    /// Runs the action of a binding pressed from `source`. A bind on nothing focused is normal, so
+    /// its errors are only for debugging. A synthetic key's bind runs with its IPC connection's
+    /// classes, not a bind's (`ActionOrigin::SyntheticBind`).
+    fn run_bind(&mut self, action: &Action, source: InputSource) {
+        let ctx = self.bind_context(source);
+        if let ActionStart::Done(Err(err)) = self.run_action(action, &ctx) {
+            debug!(action = action.name(), origin = %ctx.origin, "key binding: {err}");
+        }
+    }
+
+    /// What a binding's repeat must keep ([`RepeatScope`]).
+    fn repeat_scope(&self) -> RepeatScope {
+        RepeatScope {
+            locked: self.is_locked(),
+            modal: self.ui.is_modal(),
+            active: self.backend.is_active(),
+        }
+    }
+
+    /// The `repeat = true` binding of `action` went down on `keycode`: a timer runs it again at
+    /// the keyboard's repeat delay (`[general] repeat_delay`), then at its rate (`repeat_rate`),
+    /// until [`BindRepeat`] says the repeat is over.
+    fn start_bind_repeat(&mut self, keycode: Keycode, action: Action, source: InputSource) {
+        let general = &self.config.general;
+        let repeat = RepeatInfo::new(general.repeat_delay, general.repeat_rate);
+        let scope = self.repeat_scope();
+        let now = self.clock.now().into();
+        let Some((serial, after)) = self.bind_repeat.start(keycode, action, source, scope, now, repeat) else {
+            return;
+        };
+        let inserted = self
+            .handle
+            .insert_source(Timer::from_duration(after), move |_, _, state| {
+                state.bind_repeat_tick(serial)
+            });
+        if let Err(err) = inserted {
+            warn!("a binding with repeat = true does not repeat: {}", err.error);
+        }
+    }
+
+    /// Repeat `serial`'s timer fired.
+    fn bind_repeat_tick(&mut self, serial: u64) -> TimeoutAction {
+        let scope = self.repeat_scope();
+        match self.bind_repeat.tick(serial, self.clock.now().into(), scope) {
+            RepeatTick::Run(action, source, next) => {
+                trace!(action = action.name(), "binding repeated");
+                self.run_bind(&action, source);
+                self.finish_seat_input();
+                TimeoutAction::ToDuration(next)
+            }
+            RepeatTick::Wait(after) => TimeoutAction::ToDuration(after),
+            RepeatTick::Stop => TimeoutAction::Drop,
         }
     }
 
@@ -1087,6 +1320,7 @@ mod tests {
             grabs,
             locked: false,
             lock_focused: false,
+            inhibited: false,
         }
     }
 
@@ -1188,6 +1422,7 @@ mod tests {
                 grabs: &grabs,
                 locked: true,
                 lock_focused: true,
+                inhibited: false,
             };
             let mut suppressed = Vec::new();
             assert_eq!(locked.press(vt, &mut suppressed), Some(KeyAction::VtSwitch(2)));
@@ -1225,6 +1460,7 @@ mod tests {
             grabs: &grabs,
             locked: true,
             lock_focused: false,
+            inhibited: false,
         };
         let mut suppressed = Vec::new();
         assert_eq!(nowhere.press(vt, &mut suppressed), Some(KeyAction::VtSwitch(2)));
@@ -1234,6 +1470,250 @@ mod tests {
             nowhere.release(Keycode::new(KEY_A), &mut suppressed),
             Some(KeyAction::Release(Keycode::new(KEY_A)))
         );
+    }
+
+    #[test]
+    fn while_shortcuts_are_inhibited_only_vt_switches_when_inhibited_binds_and_the_toggle_fire() {
+        const KEY_M: u32 = 58;
+        const KEY_ESCAPE: u32 = 9;
+        let spawn = Action::spawn(Command::Shell("kitty".into()));
+        let mute = Action::spawn(Command::Shell("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle".into()));
+        let mut inhibited_mute = parse_keybind("Super+M", mute.clone()).unwrap();
+        inhibited_mute.inhibited = true;
+        let toggle = Action::ToggleShortcutsInhibit {};
+        let binds = vec![
+            parse_keybind("Super+Return", spawn.clone()).unwrap(),
+            parse_keybind("Super+Shift+E", Action::EXIT).unwrap(),
+            // An ordinary bind on the chord comes first: it does not hide the when-inhibited one.
+            parse_keybind("Super+M", Action::ToggleMaximize {}).unwrap(),
+            inhibited_mute,
+            // Not flagged: the toggle fires all the same.
+            parse_keybind("Super+Escape", toggle.clone()).unwrap(),
+        ];
+        let grabs = grabs(&["Ctrl+Alt+r"]);
+        let vt = key(KEY_F2, ctrl_alt(), Keysym::F2, Keysym::XF86_Switch_VT_2);
+        let terminal = key(KEY_RETURN, mods(true, false), Keysym::Return, Keysym::Return);
+        let exit = key(KEY_E, mods(true, true), Keysym::e, Keysym::E);
+        let record = key(KEY_R, ctrl_alt(), Keysym::r, Keysym::r);
+        let typed = key(KEY_A, ModifiersState::default(), Keysym::a, Keysym::a);
+        let muted = key(KEY_M, mods(true, false), Keysym::m, Keysym::m);
+        let escape = key(KEY_ESCAPE, mods(true, false), Keysym::Escape, Keysym::Escape);
+
+        let inhibited = KeyFilter {
+            inhibited: true,
+            ..filter(&binds, &grabs, false)
+        };
+        let mut suppressed = Vec::new();
+        assert_eq!(inhibited.press(vt, &mut suppressed), Some(KeyAction::VtSwitch(2)));
+        assert_eq!(
+            inhibited.press(muted, &mut suppressed),
+            Some(KeyAction::Bind(mute.clone()))
+        );
+        assert_eq!(
+            inhibited.press(escape, &mut suppressed),
+            Some(KeyAction::Bind(toggle.clone()))
+        );
+        // Everything else is the client's: binds, global shortcuts, typing.
+        for key in [terminal, exit, record, typed] {
+            assert_eq!(inhibited.press(key, &mut suppressed), None, "{:?}", key.modified);
+        }
+        assert_eq!(suppressed, [KEY_F2, KEY_M, KEY_ESCAPE].map(Keycode::new));
+        // Releases go where their presses went.
+        assert_eq!(
+            inhibited.release(Keycode::new(KEY_M), &mut suppressed),
+            Some(KeyAction::Release(Keycode::new(KEY_M)))
+        );
+        assert_eq!(inhibited.release(Keycode::new(KEY_E), &mut suppressed), None);
+        assert_eq!(inhibited.release(Keycode::new(KEY_R), &mut suppressed), None);
+
+        // Not inhibited, the first bind on the chord wins as always.
+        let mut suppressed = Vec::new();
+        let normal = filter(&binds, &grabs, false);
+        assert_eq!(
+            normal.press(muted, &mut suppressed),
+            Some(KeyAction::Bind(Action::ToggleMaximize {}))
+        );
+        assert_eq!(normal.press(terminal, &mut suppressed), Some(KeyAction::Bind(spawn)));
+
+        // A synthetic key with binds: when-inhibited binds and the toggle, never a VT switch.
+        let mut suppressed = Vec::new();
+        assert_eq!(inhibited.press_synthetic(vt, true, &mut suppressed), None);
+        assert_eq!(inhibited.press_synthetic(exit, true, &mut suppressed), None);
+        assert_eq!(inhibited.press_synthetic(record, true, &mut suppressed), None);
+        assert_eq!(
+            inhibited.press_synthetic(muted, true, &mut suppressed),
+            Some(KeyAction::Bind(mute))
+        );
+        assert_eq!(inhibited.press_synthetic(escape, false, &mut suppressed), None);
+        assert_eq!(
+            inhibited.press_synthetic(escape, true, &mut suppressed),
+            Some(KeyAction::Bind(toggle))
+        );
+
+        // A dialog comes first: it takes the keys, and exit still passes it.
+        let mut suppressed = Vec::new();
+        let modal = KeyFilter {
+            inhibited: true,
+            ..filter(&binds, &grabs, true)
+        };
+        assert_eq!(modal.press(exit, &mut suppressed), Some(KeyAction::Bind(Action::EXIT)));
+        assert_eq!(modal.press(typed, &mut suppressed), Some(KeyAction::Ui(typed)));
+
+        // Locked, inhibition is irrelevant: the lock decides.
+        let locked = KeyFilter {
+            inhibited: true,
+            locked: true,
+            lock_focused: true,
+            ..filter(&binds, &grabs, false)
+        };
+        let mut suppressed = Vec::new();
+        assert_eq!(locked.press(muted, &mut suppressed), None, "not when-locked");
+        assert_eq!(locked.press(escape, &mut suppressed), None);
+    }
+
+    #[test]
+    fn a_bind_with_repeat_is_reported_as_repeating() {
+        const KEY_VOLUME_UP: u32 = 123;
+        let volume = Action::spawn(Command::Shell("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+".into()));
+        let mut repeating = parse_keybind("XF86AudioRaiseVolume", volume.clone()).unwrap();
+        repeating.repeat = true;
+        repeating.locked = true;
+        repeating.inhibited = true;
+        let binds = vec![repeating];
+        let grabs = grabs(&[]);
+        let press = key(
+            KEY_VOLUME_UP,
+            ModifiersState::default(),
+            Keysym::XF86_AudioRaiseVolume,
+            Keysym::XF86_AudioRaiseVolume,
+        );
+        let repeat = Some(KeyAction::RepeatBind(volume));
+        let mut suppressed = Vec::new();
+        assert_eq!(filter(&binds, &grabs, false).press(press, &mut suppressed), repeat);
+        let inhibited = KeyFilter {
+            inhibited: true,
+            ..filter(&binds, &grabs, false)
+        };
+        assert_eq!(inhibited.press(press, &mut suppressed), repeat);
+        assert_eq!(inhibited.press_synthetic(press, true, &mut suppressed), repeat);
+        let locked = KeyFilter {
+            locked: true,
+            lock_focused: true,
+            ..filter(&binds, &grabs, false)
+        };
+        assert_eq!(locked.press(press, &mut suppressed), repeat);
+        assert_eq!(suppressed.len(), 4, "every release is swallowed");
+    }
+
+    /// The seat as a repeat starts in: unlocked, no dialog, on the display.
+    const SCOPE: RepeatScope = RepeatScope {
+        locked: false,
+        modal: false,
+        active: true,
+    };
+
+    /// Drives repeat `serial`'s timer as the event loop would, on a fake clock from `from` to
+    /// `until` milliseconds, with the seat in `scope(now)`: when the action ran, in milliseconds,
+    /// and whether the timer was dropped.
+    fn drive(
+        repeat: &mut BindRepeat,
+        serial: u64,
+        first: Duration,
+        from: u64,
+        until: u64,
+        scope: impl Fn(u64) -> RepeatScope,
+    ) -> (Vec<u64>, bool) {
+        let mut runs = Vec::new();
+        let mut at = Duration::from_millis(from) + first;
+        while at <= Duration::from_millis(until) {
+            let now = at.as_millis() as u64;
+            match repeat.tick(serial, at, scope(now)) {
+                RepeatTick::Run(_, _, next) => {
+                    runs.push(now);
+                    at += next;
+                }
+                RepeatTick::Wait(after) => at += after,
+                RepeatTick::Stop => return (runs, true),
+            }
+        }
+        (runs, false)
+    }
+
+    #[test]
+    fn a_held_repeat_bind_runs_at_the_delay_then_at_the_rate_until_something_stops_it() {
+        const KEY_VOLUME_UP: u32 = 123;
+        let volume = Action::spawn(Command::Shell("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+".into()));
+        let code = Keycode::new(KEY_VOLUME_UP);
+        // `repeat_delay = 600`, `repeat_rate = 25`: after 600 ms, then every 40 ms.
+        let info = RepeatInfo::new(600, 25);
+        let start = |repeat: &mut BindRepeat, at: u64| {
+            let now = Duration::from_millis(at);
+            repeat
+                .start(code, volume.clone(), InputSource::Physical, SCOPE, now, info)
+                .expect("keys repeat")
+        };
+
+        // Held until 800 ms, then released.
+        let mut repeat = BindRepeat::default();
+        let (serial, first) = start(&mut repeat, 0);
+        assert_eq!(first, Duration::from_millis(600));
+        let (runs, dropped) = drive(&mut repeat, serial, first, 0, 800, |_| SCOPE);
+        assert_eq!(runs, [600, 640, 680, 720, 760, 800]);
+        assert!(!dropped);
+        match repeat.tick(serial, Duration::from_millis(810), SCOPE) {
+            RepeatTick::Wait(after) => assert_eq!(after, Duration::from_millis(30)),
+            other => panic!("a timer that fires early waits, not {other:?}"),
+        }
+        // Another key's release changes nothing; its own ends it.
+        repeat.released(Keycode::new(KEY_A));
+        assert!(repeat.is_repeating());
+        repeat.released(code);
+        assert!(!repeat.is_repeating());
+        assert_eq!(repeat.tick(serial, Duration::from_millis(840), SCOPE), RepeatTick::Stop);
+
+        // Another key goes down 700 ms after the press.
+        let (serial, first) = start(&mut repeat, 1000);
+        let (runs, _) = drive(&mut repeat, serial, first, 1000, 1700, |_| SCOPE);
+        assert_eq!(runs, [1600, 1640, 1680]);
+        repeat.stop();
+        assert_eq!(
+            repeat.tick(serial, Duration::from_millis(1720), SCOPE),
+            RepeatTick::Stop
+        );
+
+        // 650 ms after the press the session locks, a dialog opens, or the session goes to
+        // another VT.
+        for (at, change) in [
+            (2000, RepeatScope { locked: true, ..SCOPE }),
+            (3000, RepeatScope { modal: true, ..SCOPE }),
+            (4000, RepeatScope { active: false, ..SCOPE }),
+        ] {
+            let (serial, first) = start(&mut repeat, at);
+            let changed = at + 650;
+            let scope = |now: u64| if now < changed { SCOPE } else { change };
+            let (runs, dropped) = drive(&mut repeat, serial, first, at, at + 2000, scope);
+            assert_eq!(runs, [at + 600, at + 640], "{change:?}");
+            assert!(dropped, "{change:?}");
+            assert!(!repeat.is_repeating());
+        }
+
+        // A new press starts a new repeat: the old timer is no longer its.
+        let (old, _) = start(&mut repeat, 7000);
+        let (serial, _) = start(&mut repeat, 7100);
+        assert_eq!(repeat.tick(old, Duration::from_millis(7600), SCOPE), RepeatTick::Stop);
+        assert!(matches!(
+            repeat.tick(serial, Duration::from_millis(7700), SCOPE),
+            RepeatTick::Run(_, InputSource::Physical, _)
+        ));
+
+        // `repeat_rate = 0`: keys do not repeat.
+        let now = Duration::ZERO;
+        let none = RepeatInfo::new(600, 0);
+        assert_eq!(
+            repeat.start(code, volume.clone(), InputSource::Physical, SCOPE, now, none),
+            None
+        );
+        assert!(!repeat.is_repeating());
     }
 
     #[test]
