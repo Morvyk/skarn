@@ -844,6 +844,46 @@ fn a_second_locker_is_refused_and_its_unlock_does_not_unlock() {
     assert!(keyboard_focus(&harness).is_some_and(|focus| focus.same_window(&window)));
 }
 
+/// Qt's lock screen at the unlock sends, in one go, `unlock_and_destroy`, the destruction of
+/// each lock surface and a commit of its bare `wl_surface` with a null buffer. Smithay's check
+/// for lock surfaces, still on the surface, refused the null buffer with a protocol error on the
+/// dead lock surface and disconnected the whole shell. A lock surface the lock holds is still
+/// checked.
+#[test]
+fn a_lock_surface_let_go_at_the_unlock_may_drop_its_buffer() {
+    let Some((mut harness, _output)) = headless() else {
+        return;
+    };
+    let mut locker = Locker::regular(&mut harness, Some(BLUE));
+    locker.lock(&mut harness);
+    locker.wait_locked(&mut harness);
+
+    let lock = locker.lock.take().expect("a lock");
+    let (lock_surface, surface) = locker.surfaces.pop().expect("a lock surface");
+    lock.unlock_and_destroy();
+    lock_surface.destroy();
+    surface.attach(None, 0, 0);
+    surface.commit();
+    assert!(locker.sync(&mut harness), "the locker is still connected");
+    pump_until(&mut harness, "the unlock", |state| !state.is_locked());
+    // A later commit of the bare surface too.
+    surface.attach(None, 0, 0);
+    surface.commit();
+    assert!(locker.sync(&mut harness), "the locker is still connected");
+
+    // The lock surface of a lock that holds the session may not drop its buffer.
+    let mut locker = Locker::regular(&mut harness, Some(BLUE));
+    locker.lock(&mut harness);
+    locker.wait_locked(&mut harness);
+    let surface = locker.surfaces[0].1.clone();
+    surface.attach(None, 0, 0);
+    surface.commit();
+    assert!(
+        !locker.sync(&mut harness),
+        "a null buffer on a lock surface is a protocol error"
+    );
+}
+
 #[test]
 fn a_dead_locker_leaves_the_session_locked_for_a_new_one_to_take_over() {
     let Some((mut harness, output)) = headless() else {

@@ -442,7 +442,7 @@ impl Skarn {
 
         // Dialogs, menus, grabs, drags, global shortcuts.
         self.ui_suspend();
-        let focus = self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus());
+        let focus = self.keyboard_focus();
         let focus = match focus {
             // A menu closes: the focus comes back to its window or layer surface.
             Some(KeyboardFocusTarget::Popup(popup)) => {
@@ -687,9 +687,7 @@ impl Skarn {
             }
             // A lock surface that is still alive does not keep the keyboard.
             let lock_focused = self
-                .seat
-                .get_keyboard()
-                .and_then(|keyboard| keyboard.current_focus())
+                .keyboard_focus()
                 .is_some_and(|focus| matches!(focus, KeyboardFocusTarget::Lock(_)));
             if lock_focused {
                 if let Some(keyboard) = self.seat.get_keyboard() {
@@ -779,6 +777,18 @@ impl Skarn {
             }),
         );
         self.schedule_repaint_output(output);
+    }
+
+    /// Whether `surface` is a lock surface of the lock that holds the session, which is not
+    /// being unlocked: whether its commits are checked as a lock surface's (see
+    /// [`crate::dead_roles`]). Smithay does not say whether a lock surface's object is alive; one
+    /// the locker destroyed is no longer the lock's once the locker made another for its output,
+    /// the output went away or the lock ended, and after `unlock_and_destroy` the locker's
+    /// surfaces are on their way out.
+    pub(crate) fn lock_holds_surface(&self, surface: &WlSurface) -> bool {
+        matches!(self.lock.phase.kind(), PhaseKind::Locking | PhaseKind::Locked)
+            && !self.lock.unlock_pending
+            && self.lock.surfaces.values().any(|lock| lock.wl_surface() == surface)
     }
 
     /// An output is going away (the body of [`Skarn::on_output_removed`]): its lock surface is

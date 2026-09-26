@@ -573,7 +573,7 @@ impl Skarn {
 
     /// Who holds the keyboard, apart from Skarn's dialogs and the lock screen.
     fn ipc_keyboard_holder(&self) -> Holder {
-        let focus = self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus());
+        let focus = self.keyboard_focus();
         match focus {
             Some(KeyboardFocusTarget::Window(_)) => Holder::Window,
             Some(KeyboardFocusTarget::Layer(layer)) => Holder::Layer(layer_id(&layer)),
@@ -638,7 +638,7 @@ impl Skarn {
                 rect(geometry)
             })
             .unwrap_or_default();
-        let focused = match self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus()) {
+        let focused = match self.keyboard_focus() {
             Some(KeyboardFocusTarget::Layer(focus)) => focus == *layer,
             Some(KeyboardFocusTarget::Popup(popup)) => self
                 .layer_for_surface(popup.wl_surface())

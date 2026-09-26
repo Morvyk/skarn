@@ -224,6 +224,26 @@ impl From<xdg_toplevel::ResizeEdge> for ResizeEdge {
     }
 }
 
+/// An `xdg_popup.grab` that came before the popup had a parent, stored in the popup surface's
+/// data map until the parent comes ([`take_early_popup_grab`]).
+///
+/// A popup of a layer surface is made without a parent (`xdg_surface.get_popup` with a null
+/// one) and gets it from `zwlr_layer_surface_v1.get_popup`. Qt (Quickshell's `PopupWindow` with
+/// `grabFocus`, a bar's menu) asks for the grab between the two, which xdg-shell allows: both
+/// only have to come before the popup's first commit. Without its parent the popup has no root
+/// to grab for, so the grab waits for it.
+struct EarlyPopupGrab(RefCell<Option<(wl_seat::WlSeat, Serial)>>);
+
+/// The grab `popup` asked for before it had a parent ([`EarlyPopupGrab`]), if any; taken.
+pub(crate) fn take_early_popup_grab(popup: &PopupSurface) -> Option<(wl_seat::WlSeat, Serial)> {
+    with_states(popup.wl_surface(), |states| {
+        states
+            .data_map
+            .get::<EarlyPopupGrab>()
+            .and_then(|early| early.0.borrow_mut().take())
+    })
+}
+
 /// Returns the pointer grab start data if `serial` belongs to a click on a surface of the same
 /// client as `surface` (i.e. the client may start an interactive move/resize).
 fn check_grab(seat: &Seat<Skarn>, surface: &WlSurface, serial: Serial) -> Option<PointerGrabStartData<Skarn>> {
@@ -1056,9 +1076,7 @@ impl Skarn {
         let (modal, time) = (self.ui.is_modal(), self.clock.now().as_millis());
         end_grab_for_hidden_window(self, &pointer, modal, SERIAL_COUNTER.next_serial(), time);
         let had_focus = self
-            .seat
-            .get_keyboard()
-            .and_then(|keyboard| keyboard.current_focus())
+            .keyboard_focus()
             .map(|focus| focus.same_window(window))
             .unwrap_or(false);
         if win::is_fullscreen(window) {
@@ -1678,21 +1696,37 @@ impl XdgShellHandler for Skarn {
     }
 
     fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        // A layer surface's popup whose parent is still to come: the grab is made when it comes
+        // (`WlrLayerShellHandler::new_popup`), with every check below.
+        if surface.get_parent_surface().is_none() {
+            debug!(?serial, "popup grab waits for the popup's parent");
+            with_states(surface.wl_surface(), |states| {
+                states.data_map.insert_if_missing(|| EarlyPopupGrab(RefCell::new(None)));
+                if let Some(early) = states.data_map.get::<EarlyPopupGrab>() {
+                    *early.0.borrow_mut() = Some((seat, serial));
+                }
+            });
+            return;
+        }
         // No menu opens over one of Skarn's dialogs: its grab would take the seat from it.
         if self.ui.is_modal() {
+            debug!("popup grab refused: a dialog of Skarn's is up");
             surface.send_popup_done();
             return;
         }
         let Some(seat) = Seat::<Skarn>::from_resource(&seat) else {
+            debug!("popup grab refused: the seat is gone");
             return;
         };
         // Nor while the session is locked: only the lock surface may have the keyboard.
         if self.is_locked() {
+            debug!("popup grab refused: the session is locked");
             surface.send_popup_done();
             return;
         }
         let kind = PopupKind::Xdg(surface.clone());
         let Ok(root_surface) = find_popup_root_surface(&kind) else {
+            debug!("popup grab refused: the popup's parent is gone");
             return;
         };
         let root = if let Some(window) = self.window_for_surface(&root_surface) {
@@ -1717,15 +1751,21 @@ impl XdgShellHandler for Skarn {
             self.remember_focus_before_layer();
             KeyboardFocusTarget::Layer(layer)
         } else {
+            debug!("popup grab refused: its root is neither a window nor a layer surface");
             return;
         };
-        let Ok(mut grab) = self.popups.grab_popup(root, kind, &seat, serial) else {
-            return;
+        let mut grab = match self.popups.grab_popup(root, kind, &seat, serial) {
+            Ok(grab) => grab,
+            Err(err) => {
+                debug!(?err, "popup grab refused");
+                return;
+            }
         };
         if let Some(keyboard) = seat.get_keyboard() {
             if keyboard.is_grabbed()
                 && !(keyboard.has_grab(serial) || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
             {
+                debug!(?serial, "popup grab refused: another grab has the keyboard");
                 grab.ungrab(PopupUngrabStrategy::All);
                 return;
             }
@@ -1737,11 +1777,13 @@ impl XdgShellHandler for Skarn {
                 && !(pointer.has_grab(serial)
                     || pointer.has_grab(grab.previous_serial().unwrap_or_else(|| grab.serial())))
             {
+                debug!(?serial, "popup grab refused: another grab has the pointer");
                 grab.ungrab(PopupUngrabStrategy::All);
                 return;
             }
             pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
         }
+        debug!(?serial, "popup grab started");
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
@@ -1903,9 +1945,7 @@ impl XdgShellHandler for Skarn {
         }
         if let Some(window) = window {
             let had_focus = self
-                .seat
-                .get_keyboard()
-                .and_then(|keyboard| keyboard.current_focus())
+                .keyboard_focus()
                 .map(|focus| focus.surface().as_ref() == Some(surface.wl_surface()))
                 .unwrap_or(false);
             for output in self.space.outputs() {

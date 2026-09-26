@@ -67,8 +67,9 @@ use smithay::{
         buffer::BufferHandler,
         commit_timing::{CommitTimerBarrierStateUserData, CommitTimingManagerState},
         compositor::{
-            add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface, with_states, BufferAssignment,
-            CompositorClientState, CompositorHandler, CompositorState, RegionAttributes, SurfaceAttributes, SurfaceData,
+            add_blocker, add_post_commit_hook, add_pre_commit_hook, get_parent, is_sync_subsurface, with_states,
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, RegionAttributes,
+            SurfaceAttributes, SurfaceData,
         },
         cursor_shape::CursorShapeManagerState,
         pointer_constraints::{with_pointer_constraint, PointerConstraint, PointerConstraintsHandler, PointerConstraintsState},
@@ -384,6 +385,11 @@ pub struct Skarn {
     /// where it goes back when the layer surface lets go of it, rather than to whichever window
     /// is topmost. Never a layer surface itself ([`Skarn::remember_focus_before_layer`]).
     pub focus_before_layer: Option<KeyboardFocusTarget>,
+    /// The keyboard focus Smithay is setting, while it reports the change
+    /// (`SeatHandler::focus_changed`); `None` the rest of the time. Smithay holds the keyboard's
+    /// lock for that report, so what runs from it reads the focus from here
+    /// ([`Skarn::keyboard_focus`]) instead of asking the keyboard, which would never answer.
+    pub keyboard_focus_in_flight: Option<Option<KeyboardFocusTarget>>,
     /// Workspaces (see [`crate::workspace`]).
     pub workspaces: crate::workspace::WorkspaceState,
     /// The primary selection, data-control and Skarn's own selections (see [`crate::selection`]).
@@ -621,6 +627,7 @@ impl Skarn {
             retired_xwm: None,
             xwayland_restarts: 0,
             focus_before_layer: None,
+            keyboard_focus_in_flight: None,
             workspaces,
             selection,
             ipc,
@@ -1161,6 +1168,10 @@ impl CompositorHandler for Skarn {
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
+        // First, before any role exists: a role's checks, which Smithay adds with the role, must
+        // not run for a commit after the role's object was destroyed (see `crate::dead_roles`).
+        add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| state.dead_role_pre_commit(surface));
+        add_post_commit_hook::<Self, _>(surface, |state, _dh, surface| state.dead_role_post_commit(surface));
         // Explicit sync: delay applying a commit until the buffer's acquire point signalled.
         // Buffers without an acquire point fall back to the dma-buf's implicit fences (which do
         // nothing on NVIDIA, see docs/ARCHITECTURE.md).
@@ -1384,6 +1395,10 @@ impl SeatHandler for Skarn {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&KeyboardFocusTarget>) {
+        // Smithay holds the keyboard's lock until this returns: what runs from here learns the
+        // focus from `keyboard_focus`, and whatever would move it again waits for the loop
+        // (`defer_while_keyboard_busy`). Asking the keyboard would wait for that lock forever.
+        self.keyboard_focus_in_flight = Some(focused.cloned());
         let dh = &self.display_handle;
         let client = focused
             .and_then(|target| target.surface())
@@ -1396,6 +1411,7 @@ impl SeatHandler for Skarn {
         // While the session is locked only a lock surface may have the keyboard.
         self.lock_focus_changed(focused);
         self.on_focus_changed(focused);
+        self.keyboard_focus_in_flight = None;
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {

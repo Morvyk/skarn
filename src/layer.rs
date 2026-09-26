@@ -227,7 +227,7 @@ impl Skarn {
     /// is not recorded: the focus goes back past it to what it was taken from. A popup of a
     /// window is recorded as its window, since its grab ends when the keyboard leaves it.
     pub fn remember_focus_before_layer(&mut self) {
-        let Some(focus) = self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus()) else {
+        let Some(focus) = self.keyboard_focus() else {
             self.focus_before_layer = None;
             return;
         };
@@ -272,7 +272,7 @@ impl Skarn {
             self.focus_layer(&layer, serial);
             return;
         }
-        let focus = self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus());
+        let focus = self.keyboard_focus();
         let Some(KeyboardFocusTarget::Layer(layer)) = focus else {
             return;
         };
@@ -402,8 +402,12 @@ impl WlrLayerShellHandler for Skarn {
 
     fn new_popup(&mut self, _parent: WlrLayerSurface, popup: smithay::wayland::shell::xdg::PopupSurface) {
         self.unconstrain_popup(&popup);
-        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(popup)) {
+        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(popup.clone())) {
             warn!("failed to track a layer popup: {err}");
+        }
+        // Qt asks for a bar menu's grab before it names the bar as the menu's parent.
+        if let Some((seat, serial)) = crate::shell::take_early_popup_grab(&popup) {
+            smithay::wayland::shell::xdg::XdgShellHandler::grab(self, popup, seat, serial);
         }
     }
 
@@ -453,6 +457,9 @@ pub fn handle_commit(state: &mut Skarn, surface: &WlSurface) -> bool {
     }
     true
 }
+
+#[cfg(test)]
+mod seat_tests;
 
 #[cfg(test)]
 mod tests {

@@ -20,6 +20,7 @@ mod client;
 mod color;
 mod config;
 mod cursor;
+mod dead_roles;
 mod decor;
 mod foreign;
 mod hooks;

@@ -253,6 +253,29 @@ impl Harness {
     }
 }
 
+/// Fails a test that deadlocks rather than letting it hang: unless it is dropped within a
+/// minute, it prints `what` and aborts the test process. The compositor is not `Send`, so the
+/// test cannot run on a thread of its own to be timed out; and a test stuck on a lock keeps
+/// [`COMPOSITOR`] too, which would hang every harness test after it.
+pub(crate) struct Watchdog {
+    _done: std::sync::mpsc::Sender<()>,
+}
+
+impl Watchdog {
+    pub(crate) fn new(what: &'static str) -> Watchdog {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(Duration::from_secs(60)) {
+                // Past the test harness's capture, which the abort would never print.
+                let message = format!("deadlock: {what} did not finish within a minute; aborting the tests\n");
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), message.as_bytes());
+                std::process::abort();
+            }
+        });
+        Watchdog { _done: done }
+    }
+}
+
 /*
  * The client
  */

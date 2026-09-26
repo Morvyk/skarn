@@ -463,7 +463,7 @@ impl Skarn {
     /// Asks the keyboard-focused toplevel to close (`xdg_toplevel.close`); popups and an empty
     /// focus are refused.
     fn close_focused_window(&mut self) -> ActionStart {
-        let focus = self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus());
+        let focus = self.keyboard_focus();
         match focus {
             Some(KeyboardFocusTarget::Window(window)) => {
                 info!("closing the focused window");

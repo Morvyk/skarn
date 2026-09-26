@@ -138,6 +138,11 @@ impl Skarn {
     /// does not call that when the focus is cleared, where Skarn clears it (`refocus_topmost`
     /// with no window left, a click on the empty desktop). A window that gets the focus has its
     /// focus stamp renewed before this runs ([`crate::window::focus_stamp`]).
+    ///
+    /// From `focus_changed`, Smithay holds the keyboard's lock: the bodies read the focus from
+    /// `focus` or [`Skarn::keyboard_focus`], never from the keyboard, and whatever would move
+    /// the focus again waits for [`Skarn::defer_while_keyboard_busy`]. Asking the keyboard here
+    /// freezes the compositor.
     pub fn on_focus_changed(&mut self, focus: Option<&KeyboardFocusTarget>) {
         self.ipc_focus_changed(focus);
         self.workspace_focus_changed(focus);

@@ -2123,7 +2123,7 @@ impl Skarn {
         let focus = if self.ui.is_modal() {
             self.ui.restore.target(|focus| self.ui_focus_shown(focus))
         } else {
-            self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus())
+            self.keyboard_focus()
         };
         let focused = focus.and_then(|focus| self.ui_focus_area(&focus));
         let areas: Vec<_> = outputs.iter().map(|(_, area)| *area).collect();

@@ -746,9 +746,36 @@ impl Skarn {
         }
     }
 
+    /// What has the keyboard focus. Unlike asking the keyboard, safe while Smithay reports a
+    /// focus change ([`Skarn::keyboard_busy`]): it answers with the focus being set.
+    pub fn keyboard_focus(&self) -> Option<KeyboardFocusTarget> {
+        match &self.keyboard_focus_in_flight {
+            Some(focus) => focus.clone(),
+            None => self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus()),
+        }
+    }
+
+    /// Whether Smithay is reporting a keyboard focus change (`SeatHandler::focus_changed`, with
+    /// the keyboard's lock held). Whatever runs from that report must not ask the keyboard
+    /// anything, which would wait for the lock forever: it reads [`Skarn::keyboard_focus`], and
+    /// moves the focus only once the report is over ([`Skarn::defer_while_keyboard_busy`]).
+    pub fn keyboard_busy(&self) -> bool {
+        self.keyboard_focus_in_flight.is_some()
+    }
+
+    /// Runs `f` when the main loop is idle if the keyboard is busy ([`Skarn::keyboard_busy`]),
+    /// and says so; `false` (and `f` dropped) otherwise, for the caller to go on at once.
+    pub fn defer_while_keyboard_busy(&mut self, f: impl FnOnce(&mut Skarn) + 'static) -> bool {
+        if !self.keyboard_busy() {
+            return false;
+        }
+        self.handle.insert_idle(f);
+        true
+    }
+
     /// The window holding the keyboard focus (a popup counts for its parent window).
     pub fn focused_window(&self) -> Option<Window> {
-        match self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus())? {
+        match self.keyboard_focus()? {
             KeyboardFocusTarget::Window(window) => Some(window),
             KeyboardFocusTarget::Popup(popup) => self.window_for_surface_tree(popup.wl_surface()),
             KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_) => None,
