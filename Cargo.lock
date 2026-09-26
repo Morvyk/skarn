@@ -3213,6 +3213,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "skarn-e2e"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.1",
+ "png 0.18.1",
+ "rustix 1.1.4",
+ "serde",
+ "serde_json",
+ "skarn-ipc",
+ "tempfile",
+ "tokio",
+ "toml",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+ "wayland-scanner",
+ "x11rb",
+ "zbus",
+]
+
+[[package]]
 name = "skarn-file-chooser"
 version = "0.1.0"
 dependencies = [
