@@ -74,6 +74,7 @@ impl Skarn {
         self.capture.toplevels_changed();
         self.ui_window_closed(window);
         self.portal_window_closed(window);
+        self.ipc_window_closed(window);
     }
 
     /// A managed window is listed from now on: an xdg toplevel got its first buffer and was
@@ -81,7 +82,9 @@ impl Skarn {
     /// per window. [`Skarn::on_window_changed`] can come for a window before this (an xdg
     /// toplevel is placed and activated before it has drawn): consumers that list windows ignore
     /// changes of windows they have not seen opened.
-    pub fn on_window_opened(&mut self, _window: &Window) {}
+    pub fn on_window_opened(&mut self, window: &Window) {
+        self.ipc_window_opened(window);
+    }
 
     /// Something about `window` changed, as `change` says. Called from:
     ///
@@ -109,7 +112,9 @@ impl Skarn {
     /// does not call that when the focus is cleared, where Skarn clears it (`refocus_topmost`
     /// with no window left, a click on the empty desktop). A window that gets the focus has its
     /// focus stamp renewed before this runs ([`crate::window::focus_stamp`]).
-    pub fn on_focus_changed(&mut self, _focus: Option<&KeyboardFocusTarget>) {}
+    pub fn on_focus_changed(&mut self, focus: Option<&KeyboardFocusTarget>) {
+        self.ipc_focus_changed(focus);
+    }
 
     /// The workspace model changed: a workspace was created, destroyed, renamed, shown, hidden or
     /// moved, or its urgency changed. Called by `apply_workspace_changes` (WM.4).

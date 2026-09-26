@@ -72,7 +72,7 @@ use smithay::{
             Client, Resource,
         },
     },
-    utils::{Buffer, Rectangle, Size},
+    utils::{Buffer, Clock, Monotonic, Rectangle, Size},
     wayland::{
         dmabuf::get_dmabuf,
         shm::{with_buffer_contents, BufferAccessError, BufferData},
@@ -469,6 +469,13 @@ pub struct Session {
     /// Damage of frames the client destroyed while they were rendered, reported with the next
     /// `ready`.
     pub carry_damage: Vec<Rectangle<i32, Buffer>>,
+    /// When it was created, on the compositor's monotonic clock (the IPC's `since_ms`).
+    pub started: Duration,
+}
+
+/// Now on the monotonic clock Skarn's `clock` reads, which the IPC's `time_ms` is.
+fn monotonic_now() -> Duration {
+    Clock::<Monotonic>::new().now().into()
 }
 
 impl Session {
@@ -493,6 +500,7 @@ impl Session {
             delivered: 0,
             stale: false,
             carry_damage: Vec::new(),
+            started: monotonic_now(),
         }
     }
 
@@ -520,6 +528,7 @@ impl Session {
             delivered: 0,
             stale: false,
             carry_damage: Vec::new(),
+            started: monotonic_now(),
         }
     }
 
