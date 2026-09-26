@@ -17,12 +17,14 @@
 //!
 //! Steps 1 and 3 to 5 are KMS's; the rest ([`finish_startup`], [`main_loop`], and per output
 //! [`Skarn::finish_output_setup`] behind an [`sink::OutputSink`]) does not care where frames go,
-//! so the headless backend shares it. Code outside the KMS paths asks [`Backend::is_active`] and
-//! [`Backend::change_vt`] rather than the libseat session, which headless does not have.
+//! so the headless backend ([`headless`], `skarn --headless`) shares it. Code outside the KMS
+//! paths asks [`Backend::is_active`] and [`Backend::change_vt`] rather than the libseat session,
+//! which headless does not have.
 
 pub mod apply;
 pub mod device;
 pub mod hdr;
+pub mod headless;
 pub mod overlay;
 pub mod render_elements;
 pub mod scanner;
@@ -40,7 +42,7 @@ use std::{
 
 use smithay::{
     backend::{
-        drm::{DrmNode, NodeType},
+        drm::{DrmDeviceFd, DrmNode, NodeType},
         input::{DeviceCapability, InputEvent},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::ImportMemWl,
@@ -124,6 +126,8 @@ pub struct Backend {
     pub pointers: Vec<smithay::reexports::input::Device>,
     /// Environment switches.
     pub options: Options,
+    /// The headless backend's own state; `None` on KMS.
+    pub headless: Option<headless::HeadlessState>,
 }
 
 impl Backend {
@@ -273,6 +277,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         keyboards: Vec::new(),
         pointers: Vec::new(),
         options,
+        headless: None,
     };
 
     let mut state = Skarn::new(display, &mut event_loop, backend)?;
@@ -284,7 +289,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     init_udev(&mut state, &event_loop.handle(), session, session_notifier)?;
 
     finish_startup(&mut state, &event_loop, &config);
-    main_loop(state, event_loop);
+    main_loop(state, event_loop)?;
     Ok(())
 }
 
@@ -318,8 +323,9 @@ pub(crate) fn finish_startup(state: &mut Skarn, event_loop: &EventLoop<'static, 
 
 /// Dispatches the loop until [`Skarn::running`] is cleared, then shuts down: the IPC, the
 /// portal, the environment the user's sessions share, the outputs and the devices. Shared by
-/// every backend.
-pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Skarn>) {
+/// every backend. An error says why the loop was stopped when that was not an ordinary exit
+/// (headless: the GPU was lost).
+pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Skarn>) -> Result<(), String> {
     info!(socket = state.socket_name, "skarn is running; press Super+Shift+E to exit");
     while state.running {
         if let Err(err) = event_loop.dispatch(None, &mut state) {
@@ -358,6 +364,10 @@ pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Ska
     state.restore_session_env();
     let handle = event_loop.handle();
     state.backend.shutdown(&handle);
+    match state.backend.headless.as_mut().and_then(|headless| headless.fatal.take()) {
+        Some(fatal) => Err(fatal),
+        None => Ok(()),
+    }
 }
 
 /// Chooses the GPU to render on: `SKARN_DRM_DEVICE`, else udev's primary GPU (its render
@@ -503,29 +513,11 @@ fn init_udev(
     let Some(device) = state.backend.primary_device() else {
         return Err("the primary GPU did not initialise".into());
     };
-    let shm_formats: Vec<_> = device.renderer.shm_formats().collect();
-    let dmabuf_formats = device.dmabuf_formats.clone();
-    let render_node = device.render_node;
     let Some(kms) = device.kms.as_ref() else {
         return Err("the primary GPU has no KMS device".into());
     };
     let drm_fd = kms.drm_output_manager.device().device_fd().clone();
-    state.shm_state.update_formats(shm_formats);
-
-    let default_feedback = DmabufFeedbackBuilder::new(render_node.dev_id(), dmabuf_formats.iter().copied()).build()?;
-    let dmabuf_global = state
-        .dmabuf_state
-        .create_global_with_default_feedback::<Skarn>(&state.display_handle, &default_feedback);
-    state.dmabuf_global = Some(dmabuf_global);
-    state.dmabuf_default_feedback = Some(default_feedback);
-    info!(formats = dmabuf_formats.iter().count(), "dmabuf global created");
-
-    if supports_syncobj_eventfd(&drm_fd) {
-        state.drm_syncobj_state = Some(DrmSyncobjState::new::<Skarn>(&state.display_handle, drm_fd));
-        info!("explicit sync (linux-drm-syncobj-v1) enabled");
-    } else {
-        warn!("the drm device does not support syncobj eventfds; explicit sync is disabled");
-    }
+    init_render_globals(state, drm_fd)?;
 
     // Hotplug.
     handle
@@ -551,6 +543,35 @@ fn init_udev(
         })
         .map_err(|err| err.error)?;
 
+    Ok(())
+}
+
+/// Creates the globals that need the primary GPU's renderer: the shm formats it can import, the
+/// dma-buf global with default feedback on its render node and, when `drm_fd` supports syncobj
+/// eventfds, explicit sync. Shared by every backend (headless passes its render node).
+pub(crate) fn init_render_globals(state: &mut Skarn, drm_fd: DrmDeviceFd) -> Result<(), Box<dyn Error>> {
+    let Some(device) = state.backend.primary_device() else {
+        return Err("the primary GPU did not initialise".into());
+    };
+    let shm_formats: Vec<_> = device.renderer.shm_formats().collect();
+    let dmabuf_formats = device.dmabuf_formats.clone();
+    let render_node = device.render_node;
+    state.shm_state.update_formats(shm_formats);
+
+    let default_feedback = DmabufFeedbackBuilder::new(render_node.dev_id(), dmabuf_formats.iter().copied()).build()?;
+    let dmabuf_global = state
+        .dmabuf_state
+        .create_global_with_default_feedback::<Skarn>(&state.display_handle, &default_feedback);
+    state.dmabuf_global = Some(dmabuf_global);
+    state.dmabuf_default_feedback = Some(default_feedback);
+    info!(formats = dmabuf_formats.iter().count(), "dmabuf global created");
+
+    if supports_syncobj_eventfd(&drm_fd) {
+        state.drm_syncobj_state = Some(DrmSyncobjState::new::<Skarn>(&state.display_handle, drm_fd));
+        info!("explicit sync (linux-drm-syncobj-v1) enabled");
+    } else {
+        warn!("the drm device does not support syncobj eventfds; explicit sync is disabled");
+    }
     Ok(())
 }
 

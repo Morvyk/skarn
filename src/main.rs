@@ -7,6 +7,8 @@
 //!                                 print what it sets, or the error
 //!   skarn --ui-preview [out-dir]  render Skarn's dialogs offscreen, check them and write PNGs
 //!                                 (no KMS needed)
+//!   skarn --headless [options]    run the compositor on offscreen outputs, for tests (no KMS, no
+//!                                 seat; see `backend::headless`)
 //!   skarn msg [options] <command> talk to a running Skarn over its IPC socket (see skarn msg --help)
 //!
 //! Exit the compositor with Super+Shift+E (or the `exit` binding in the config).
@@ -286,6 +288,10 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("--headless") => {
+            tracing::info!("skarn {} starting headless", env!("CARGO_PKG_VERSION"));
+            backend::headless::main(&args[1..])
+        }
         Some("--check-config") => {
             let path = args
                 .get(1)
@@ -385,6 +391,7 @@ fn main() -> ExitCode {
             eprintln!(
                 "usage: skarn [--test-renderer [/dev/dri/renderD128]] [--check-config [path]] [--ui-preview [out-dir]]"
             );
+            eprintln!("       {}", backend::headless::USAGE);
             eprintln!("       skarn msg [options] <command> [args]    talk to a running Skarn (see skarn msg --help)");
             ExitCode::SUCCESS
         }

@@ -412,13 +412,28 @@ impl Skarn {
         event_loop: &mut EventLoop<'static, Skarn>,
         backend: Backend,
     ) -> Result<Skarn, Box<dyn Error>> {
+        Self::with_socket(display, event_loop, backend, None)
+    }
+
+    /// [`Skarn::new`], listening on the socket `socket_name` in `$XDG_RUNTIME_DIR` (the first
+    /// free `wayland-N` when `None`); a name that is taken is an error (`skarn --headless
+    /// --socket`).
+    pub fn with_socket(
+        display: Display<Skarn>,
+        event_loop: &mut EventLoop<'static, Skarn>,
+        backend: Backend,
+        socket_name: Option<&str>,
+    ) -> Result<Skarn, Box<dyn Error>> {
         let dh = display.handle();
         let handle = event_loop.handle();
         let loop_signal = event_loop.get_signal();
         let clock = Clock::<Monotonic>::new();
         let seat_name = backend.seat_name();
 
-        let socket = ListeningSocketSource::new_auto()?;
+        let socket = match socket_name {
+            Some(name) => ListeningSocketSource::with_name(name)?,
+            None => ListeningSocketSource::new_auto()?,
+        };
         let socket_name = socket.socket_name().to_string_lossy().into_owned();
         // An `accept` error (Skarn out of file descriptors, …) must not end the main loop.
         handle

@@ -2,29 +2,45 @@
 //!
 //! The frame loop in [`crate::backend::surface`] renders, queues and retires frames the same way
 //! whatever shows them; only these few operations differ between a CRTC driven through the DRM
-//! compositor and an offscreen target (the headless backend adds its arm). Everything that is
-//! specific to KMS (modes, planes, connector properties, variable refresh rate) reaches the DRM
-//! output through [`OutputSink::drm`] and does nothing for other sinks.
+//! compositor and an offscreen target of the headless backend ([`HeadlessSink`]). Everything
+//! that is specific to KMS (modes, planes, connector properties, variable refresh rate) reaches
+//! the DRM output through [`OutputSink::drm`] and does nothing for other sinks.
 
 use std::sync::Once;
 
-use smithay::backend::{
-    allocator::Fourcc,
-    drm::compositor::{FrameFlags, PrimaryPlaneElement},
-    renderer::{element::RenderElementStates, Color32F},
+use ash::vk;
+use smithay::{
+    backend::{
+        allocator::Fourcc,
+        drm::compositor::{FrameFlags, PrimaryPlaneElement},
+        renderer::{
+            damage::{Error as DamageError, OutputDamageTracker},
+            element::RenderElementStates,
+            sync::SyncPoint,
+            Bind, Color32F, Offscreen,
+        },
+    },
+    output::Output,
+    reexports::calloop::RegistrationToken,
+    utils::{Physical, Size},
 };
-use tracing::warn;
+use tracing::{trace, warn};
 
 use super::{
     render_elements::SkarnRenderElement,
     surface::{classify_frame_error, classify_render_error, FrameUserData, RenderFailure, SkarnDrmOutput},
 };
-use crate::render::VulkanRenderer;
+use crate::render::{VulkanError, VulkanRenderer, VulkanTexture};
 
 /// The destination of one output's frames.
+// One per output, created once and never moved about: boxing the DRM output would only add an
+// indirection to every KMS frame.
+#[allow(clippy::large_enum_variant)]
 pub enum OutputSink {
     /// A CRTC, through smithay's DRM compositor (planes, page flips).
     Drm(SkarnDrmOutput),
+    /// An offscreen target of the headless backend, "flipped" by a timer.
+    Headless(HeadlessSink),
 }
 
 /// What a render produced, independent of the sink.
@@ -66,6 +82,7 @@ impl OutputSink {
                     states: result.states,
                 })
             }
+            OutputSink::Headless(sink) => sink.render_frame(renderer, elements, clear),
         }
     }
 
@@ -74,6 +91,10 @@ impl OutputSink {
     pub fn queue_frame(&mut self, data: FrameUserData) -> Result<(), RenderFailure> {
         match self {
             OutputSink::Drm(drm_output) => drm_output.queue_frame(data).map_err(|err| classify_frame_error(&err)),
+            OutputSink::Headless(sink) => {
+                sink.queue_frame(data);
+                Ok(())
+            }
         }
     }
 
@@ -84,6 +105,7 @@ impl OutputSink {
             OutputSink::Drm(drm_output) => drm_output
                 .frame_submitted()
                 .map_err(|err| (classify_frame_error(&err), err.to_string())),
+            OutputSink::Headless(sink) => Ok(sink.frame_submitted()),
         }
     }
 
@@ -91,6 +113,7 @@ impl OutputSink {
     pub fn reset_buffers(&mut self) {
         match self {
             OutputSink::Drm(drm_output) => drm_output.reset_buffers(),
+            OutputSink::Headless(sink) => sink.reset_buffers(),
         }
     }
 
@@ -98,6 +121,7 @@ impl OutputSink {
     pub fn format(&self) -> Fourcc {
         match self {
             OutputSink::Drm(drm_output) => drm_output.format(),
+            OutputSink::Headless(sink) => sink.format,
         }
     }
 
@@ -105,6 +129,7 @@ impl OutputSink {
     pub fn drm(&self) -> Option<&SkarnDrmOutput> {
         match self {
             OutputSink::Drm(drm_output) => Some(drm_output),
+            OutputSink::Headless(_) => None,
         }
     }
 
@@ -112,6 +137,153 @@ impl OutputSink {
     pub fn drm_mut(&mut self) -> Option<&mut SkarnDrmOutput> {
         match self {
             OutputSink::Drm(drm_output) => Some(drm_output),
+            OutputSink::Headless(_) => None,
         }
+    }
+
+    /// The offscreen target behind a headless sink.
+    pub fn headless(&self) -> Option<&HeadlessSink> {
+        match self {
+            OutputSink::Headless(sink) => Some(sink),
+            OutputSink::Drm(_) => None,
+        }
+    }
+
+    /// The offscreen target behind a headless sink, mutably.
+    pub fn headless_mut(&mut self) -> Option<&mut HeadlessSink> {
+        match self {
+            OutputSink::Headless(sink) => Some(sink),
+            OutputSink::Drm(_) => None,
+        }
+    }
+}
+
+/// The formats a headless output renders SDR frames in, in order of preference: 8-bit, as a KMS
+/// output without 10-bit support would. The renderer offers only formats with alpha as offscreen
+/// targets, so `Xrgb8888` normally gives way to `Argb8888`, whose alpha nothing reads.
+pub const HEADLESS_SDR_FORMATS: &[Fourcc] = &[Fourcc::Xrgb8888, Fourcc::Argb8888, Fourcc::Abgr8888];
+
+/// The "swapchain" of a headless output: one offscreen target every frame is drawn into, and
+/// the frame between [`OutputSink::queue_frame`] and the frame timer that stands in for the
+/// vblank (armed by [`crate::backend::surface`] once the frame is queued).
+///
+/// Every element is composited, as with `SKARN_DISABLE_DIRECT_SCANOUT`: there are no planes.
+pub struct HeadlessSink {
+    /// The target frames are drawn into. It keeps the last frame, so a frame only redraws what
+    /// its damage covers, and it is what the screen shows (readbacks copy it).
+    pub(crate) target: VulkanTexture,
+    /// The target's format (8-bit in SDR).
+    pub(crate) format: Fourcc,
+    /// The target's size: the output mode's, before the output's transform.
+    pub(crate) size: Size<i32, Physical>,
+    /// Follows the output's mode, scale and transform, as the DRM compositor's tracker does.
+    damage: OutputDamageTracker,
+    /// The target does not hold a complete frame (it is new, or its content was given up by
+    /// [`OutputSink::reset_buffers`]): the next frame is drawn completely.
+    full_redraw: bool,
+    /// The frame between `queue_frame` and its timer, as a KMS output keeps it until the flip.
+    queued: Option<FrameUserData>,
+    /// The fence of the last render; readbacks wait on it.
+    pub(crate) last_sync: Option<SyncPoint>,
+    /// The frame timer while it is armed (removed with the output's other timers).
+    pub(crate) frame_timer: Option<RegistrationToken>,
+    /// Frames that drew something.
+    pub rendered: u64,
+    /// Frames retired by their timer ("presented").
+    pub presented: u64,
+}
+
+impl HeadlessSink {
+    /// A sink for `output` whose target is `size` (the mode's) in the first of `formats` the
+    /// renderer can render into offscreen.
+    pub fn new(
+        renderer: &mut VulkanRenderer,
+        output: &Output,
+        size: Size<i32, Physical>,
+        formats: &[Fourcc],
+    ) -> Result<HeadlessSink, VulkanError> {
+        let format = formats
+            .iter()
+            .copied()
+            .find(|format| renderer.offscreen_formats().contains(format))
+            .ok_or_else(|| VulkanError::Other(format!("the renderer offers none of {formats:?} as a render target")))?;
+        let target = renderer.create_buffer(format, (size.w, size.h).into())?;
+        Ok(HeadlessSink {
+            target,
+            format,
+            size,
+            damage: OutputDamageTracker::from_output(output),
+            full_redraw: true,
+            queued: None,
+            last_sync: None,
+            frame_timer: None,
+            rendered: 0,
+            presented: 0,
+        })
+    }
+
+    /// Draws the damaged part of `elements` into the target. A render that draws nothing
+    /// queues no frame, as on KMS.
+    fn render_frame(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        elements: &[SkarnRenderElement],
+        clear: Color32F,
+    ) -> Result<SinkFrame, RenderFailure> {
+        // Age 1: the target holds the previous frame. Age 0: it holds nothing to build on.
+        let age = if self.full_redraw { 0 } else { 1 };
+        let mut framebuffer = renderer.bind(&mut self.target).map_err(|err| headless_failure(&err))?;
+        let result = self
+            .damage
+            .render_output(renderer, &mut framebuffer, age, elements, clear)
+            .map_err(|err| match err {
+                DamageError::Rendering(err) => headless_failure(&err),
+                DamageError::OutputNoMode(_) => RenderFailure::Other("output has no mode".into()),
+            })?;
+        let rendered = result.damage.is_some();
+        if rendered {
+            self.full_redraw = false;
+            self.last_sync = Some(result.sync);
+            self.rendered += 1;
+            trace!(rendered = self.rendered, "headless frame drawn");
+        }
+        Ok(SinkFrame {
+            rendered,
+            states: result.states,
+        })
+    }
+
+    /// Keeps the frame until its timer retires it. A frame still queued (its timer went with
+    /// the output's scheduling state) is dropped, which tells its clients it was discarded.
+    fn queue_frame(&mut self, data: FrameUserData) {
+        self.queued = Some(data);
+    }
+
+    /// Retires the queued frame. The render must be done before its elements, and with them the
+    /// client buffers, are let go (on KMS the flip implies it); a frame duration after the
+    /// render it always is, so the wait costs nothing.
+    fn frame_submitted(&mut self) -> Option<FrameUserData> {
+        let data = self.queued.take()?;
+        if let Some(sync) = self.last_sync.as_ref().filter(|sync| !sync.is_reached()) {
+            if sync.wait().is_err() {
+                warn!("interrupted while waiting for a headless frame's render");
+            }
+        }
+        self.presented += 1;
+        Some(data)
+    }
+
+    /// Gives up the target's content, so the next frame is drawn completely.
+    fn reset_buffers(&mut self) {
+        self.full_redraw = true;
+    }
+}
+
+/// How a failed headless render is handled: a lost device ends Skarn (tests must not go on
+/// with a dead GPU), anything else is retried like a failed KMS render.
+fn headless_failure(err: &VulkanError) -> RenderFailure {
+    match err {
+        VulkanError::Vk(vk::Result::ERROR_DEVICE_LOST) => RenderFailure::DeviceLost,
+        other => RenderFailure::Other(format!("renderer error: {other}")),
     }
 }

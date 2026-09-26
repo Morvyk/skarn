@@ -618,7 +618,7 @@ impl Skarn {
 
     /// Drops the surface of `crtc` (timers, HDR metadata blob, output mapping and global),
     /// leaving the connector in SDR.
-    fn remove_output(&mut self, node: DrmNode, crtc: crtc::Handle) {
+    pub(crate) fn remove_output(&mut self, node: DrmNode, crtc: crtc::Handle) {
         let output = self
             .backend
             .devices
@@ -677,7 +677,7 @@ impl Skarn {
 
     /// Bookkeeping after an output went away: explicit modifiers for the remaining outputs,
     /// the pointer position and a repaint.
-    fn after_output_removed(&mut self, node: DrmNode) {
+    pub(crate) fn after_output_removed(&mut self, node: DrmNode) {
         if let Some(device) = self.backend.devices.get_mut(&node) {
             // Other outputs may have fallen back to implicit modifiers to satisfy bandwidth limits.
             if let Some(kms) = device.kms.as_mut() {
