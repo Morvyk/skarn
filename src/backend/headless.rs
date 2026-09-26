@@ -77,9 +77,11 @@ use crate::{
 /// The output made when no `--output` is given.
 const DEFAULT_OUTPUT: &str = "HEADLESS-1=1920x1080@60";
 /// Bounds of an output's width and height, pixels.
-const SIZE_RANGE: std::ops::RangeInclusive<i32> = 64..=16384;
+pub(crate) const SIZE_RANGE: std::ops::RangeInclusive<i32> = 64..=16384;
 /// Bounds of an output's refresh rate, Hz.
 const REFRESH_RANGE: std::ops::RangeInclusive<f64> = 1.0..=500.0;
+/// [`REFRESH_RANGE`] in mHz, for the test socket's `output-add`.
+pub(crate) const REFRESH_MHZ_RANGE: std::ops::RangeInclusive<i32> = 1_000..=500_000;
 /// The longest output name.
 const MAX_NAME_LEN: usize = 32;
 /// The first synthetic CRTC handle; output `n` (from 0, never reused) gets this plus `n`.
@@ -171,7 +173,7 @@ impl HeadlessOutputSpec {
 }
 
 /// Whether `name` may name a headless output: `[A-Za-z0-9-]{1,32}`.
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     (1..=MAX_NAME_LEN).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
@@ -274,8 +276,10 @@ pub struct HeadlessState {
     /// The index of the next output's synthetic handles; never reused, so a late timer of a
     /// removed output cannot reach a new one.
     next_index: u32,
-    /// `--test-socket` (served by S1.TEST.4).
+    /// `--test-socket`.
     pub test_socket: Option<PathBuf>,
+    /// The test control socket while it is served ([`super::testctl`]).
+    pub testctl: Option<super::testctl::TestCtl>,
     /// Why the loop was stopped when that is fatal (the GPU was lost): Skarn exits with 1.
     pub fatal: Option<String>,
 }
@@ -389,12 +393,10 @@ pub fn run(options: HeadlessOptions) -> Result<(), HeadlessError> {
             render_node,
             next_index: 0,
             test_socket: options.test_socket.clone(),
+            testctl: None,
             fatal: None,
         }),
     };
-    if let Some(path) = &options.test_socket {
-        warn!(path = %path.display(), "the test control socket is not served yet (S1.TEST.4)");
-    }
 
     let mut state = Skarn::with_socket(display, &mut event_loop, backend, options.socket.as_deref())
         .map_err(|err| HeadlessError::Fatal(format!("cannot listen on the wayland socket: {err}")))?;
@@ -402,6 +404,11 @@ pub fn run(options: HeadlessOptions) -> Result<(), HeadlessError> {
     state.config = config.clone();
     state.binds = crate::config::compile_binds(&config);
     state.cursor_selection = cursor_selection;
+    // Before anything is started that would outlive a failure here; the loop serves it only
+    // once it runs, after the ready line.
+    if let Some(path) = &options.test_socket {
+        state.start_test_socket(path).map_err(HeadlessError::Fatal)?;
+    }
 
     add_render_device(&mut state, render_node, renderer);
     let syncobj_fd = open_render_node(render_node).map_err(HeadlessError::Fatal)?;
@@ -422,7 +429,7 @@ pub fn run(options: HeadlessOptions) -> Result<(), HeadlessError> {
         let ipc_socket = state.ipc.path().map(Path::to_path_buf);
         let line = ready_line(
             &state.socket_name,
-            None,
+            options.test_socket.as_deref(),
             ipc_socket.as_deref(),
             &outputs,
             std::process::id(),
