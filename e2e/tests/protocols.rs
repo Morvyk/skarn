@@ -455,3 +455,121 @@ scenario! {
         Ok(())
     }
 }
+
+/*
+ * PR-1 and PR-3: layer-shell with the port (S1.QS.6)
+ */
+
+/// The port's bar on `output`.
+fn port_bar(s: &Session, output: &str) -> Layer {
+    s.ipc().wait_for_layer(
+        |layer| layer.namespace == "quickshell-bar" && layer.output.as_deref() == Some(output),
+        PATIENCE,
+    )
+}
+
+/// Waits until the port's open bar popup (`Popups.active`) is `name` ("" for none).
+fn port_popup(s: &Session, name: &str) {
+    wait_until(&format!("the popup {name:?}"), PATIENCE, || {
+        (s.qs_state()["popup"] == name).then_some(())
+    });
+}
+
+scenario! {
+    /// PR-1: a bar popup is an xdg_popup of the layer surface with a grab (01 §8): the clock's
+    /// calendar opens above the bar, centred on the clock; Esc closes it; a click on the
+    /// desktop's wallpaper closes it; a click on another button of the bar switches to that
+    /// button's popup.
+    fn pr1_layer_popup_grab() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().quickshell().start()?;
+        s.require_ipc()?;
+        // A white wallpaper, so the popups' dark panels show against it.
+        let white = Rgb(255, 255, 255);
+        let png = s.dirs().path().join("white.png");
+        Image::from_rgb8(8, 8, &[255; 8 * 8 * 3]).save(&png).unwrap();
+        s.qs_call("wallpaper", "set", &[&png.to_string_lossy()]);
+        wait_until("the white wallpaper", PATIENCE, || {
+            s.wait_idle();
+            s.readback("HEADLESS-1", Some(LogicalRect::new(20, 20, 40, 40))).all_near(white, 2).then_some(())
+        });
+        let bar = port_bar(&s, "HEADLESS-1");
+        let y = f64::from(bar.geometry.y + bar.geometry.height / 2);
+        let dark = |p: Rgb| p.0 < 100 && p.1 < 100 && p.2 < 100;
+        // Just above the bar: centred on the clock, and at the right end over the mixer button.
+        let over_clock = LogicalRect::new(1280 - 40, bar.geometry.y - 40, 80, 25);
+        let over_mixer = LogicalRect::new(2560 - 60, bar.geometry.y - 40, 40, 25);
+        let shows = |rect: LogicalRect, panel: bool| {
+            wait_until("the popup's panel", PATIENCE, || {
+                s.park_pointer();
+                s.wait_idle();
+                let patch = s.readback("HEADLESS-1", Some(rect));
+                let ok = if panel { patch.fraction(dark) > 0.95 } else { patch.all_near(white, 2) };
+                ok.then_some(())
+            })
+        };
+
+        s.ctl().click(1280.0, y);
+        port_popup(&s, "calendar");
+        shows(over_clock, true);
+        s.ctl().tap("Escape");
+        port_popup(&s, "");
+        shows(over_clock, false);
+
+        s.ctl().click(1280.0, y);
+        port_popup(&s, "calendar");
+        shows(over_clock, true);
+        s.ctl().click(300.0, 300.0);
+        port_popup(&s, "");
+        shows(over_clock, false);
+
+        s.ctl().click(1280.0, y);
+        port_popup(&s, "calendar");
+        shows(over_clock, true);
+        s.ctl().click(2550.0, y);
+        port_popup(&s, "mixer");
+        shows(over_mixer, true);
+        shows(over_clock, false);
+        s.ctl().tap("Escape");
+        port_popup(&s, "");
+        Ok(())
+    }
+}
+
+scenario! {
+    /// PR-3: a maximized window ends above the port's bar; when `qs` is killed the bar's
+    /// exclusive zone goes with it and the window grows back to the output's full height.
+    fn pr3_maximized_window_grows_back_when_the_bar_dies() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().quickshell().start()?;
+        s.require_ipc()?;
+        let bar = port_bar(&s, "HEADLESS-1");
+        let _tall = s.solid_window_with("tall", [255, 0, 0], &["--maximized"]);
+        let tall = s.wait_window(|w| w.app_id == "tall" && w.maximized && w.frame.y + w.frame.height == bar.geometry.y);
+        assert_eq!(tall.frame.y, 0, "{tall:?}");
+
+        let run = s.dirs().run.clone().into_os_string();
+        let qs: Vec<u32> = std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|&pid| {
+                let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                cmdline.split(|&b| b == 0).next().is_some_and(|program| program.ends_with(b"qs"))
+                    && session::environ(pid)
+                        .is_some_and(|env| env.get(std::ffi::OsStr::new("XDG_RUNTIME_DIR")) == Some(&run))
+            })
+            .collect();
+        assert_eq!(qs.len(), 1, "the session's qs: {qs:?}");
+        let pid = rustix::process::Pid::from_raw(qs[0] as i32).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
+
+        let grown = s.wait_window(|w| w.id == tall.id && w.frame.y + w.frame.height == 1440);
+        assert!(grown.maximized && grown.frame.y == 0, "{grown:?}");
+        assert!(!s.ipc().layers().iter().any(|l| l.namespace == "quickshell-bar"));
+        s.park_pointer();
+        s.wait_idle();
+        let bottom = s.readback("HEADLESS-1", Some(LogicalRect::new(1500, 1440 - 20, 200, 6)));
+        assert!(bottom.all_near(Rgb(255, 0, 0), 1), "the window's bottom: {}", bottom.describe());
+        Ok(())
+    }
+}

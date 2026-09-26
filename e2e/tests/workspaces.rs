@@ -450,3 +450,92 @@ scenario! {
         Ok(())
     }
 }
+
+/*
+ * WS-4 and WS-5: the port with workspaces (S1.QS.6)
+ */
+
+/// The bar over the port's plain background: `Theme.bar` (#202326 at 0.94) over #1b1e20.
+const PORT_BAR_COLOUR: Rgb = Rgb(32, 35, 38);
+
+/// The app ids of the windows the port's taskbar lists (`qs_state().apps`).
+fn port_apps(s: &Session) -> Vec<String> {
+    let state = s.qs_state();
+    state["apps"]
+        .as_array()
+        .map(|apps| {
+            apps.iter()
+                .flat_map(|a| a["windows"].as_array().cloned().unwrap_or_default())
+                .filter_map(|w| s.ipc().windows().into_iter().find(|win| json!(win.id) == w["id"]))
+                .map(|w| w.app_id)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+scenario! {
+    /// WS-4: `Super+S` (bound to `toggle-special-workspace`, as the user's config does, here
+    /// for the scratchpad `magic`) shows the special workspace over the output and hides it
+    /// again; the windows on it are never in the port's taskbar, while the others are.
+    fn ws4_special_workspace_toggle_with_the_port() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new()
+            .bind("Super+S", r#"{ toggle-special-workspace = "magic" }"#)
+            .quickshell()
+            .start()?;
+        s.require_ipc()?;
+        let _regular = s.solid_window_with("regular", [0, 0, 255], &["--size", "400x300"]);
+        s.wait_window(|w| w.app_id == "regular" && w.visible);
+        let _scratch = s.solid_window_with("scratch", [255, 0, 0], &["--size", "400x300"]);
+        let scratch = s.wait_window(|w| w.app_id == "scratch" && w.visible);
+        s.ipc()
+            .action(json!({ "move-window-to-workspace": { "workspace": "special:magic", "id": scratch.id, "follow": false } }))
+            .expect("move-window-to-workspace");
+        s.wait_window(|w| w.app_id == "scratch" && w.workspace.as_deref() == Some("special:magic") && !w.visible);
+        wait_until("the taskbar without the scratchpad", PATIENCE, || {
+            (port_apps(&s) == ["regular"]).then_some(())
+        });
+
+        s.ctl().tap("Super+S");
+        s.wait_window(|w| w.app_id == "scratch" && w.visible);
+        assert_eq!(output(&s, "HEADLESS-1").special_workspace.as_deref(), Some("special:magic"));
+        s.wait_idle();
+        assert_eq!(port_apps(&s), ["regular"], "a special workspace's window is in the taskbar");
+
+        s.ctl().tap("Super+S");
+        s.wait_window(|w| w.app_id == "scratch" && !w.visible);
+        assert_eq!(output(&s, "HEADLESS-1").special_workspace, None);
+        assert_eq!(port_apps(&s), ["regular"]);
+        Ok(())
+    }
+}
+
+scenario! {
+    /// WS-5: a fullscreen window covers the bar on its workspace, but once another workspace is
+    /// shown the bar is back (readback): the hidden fullscreen window does not keep it away.
+    fn ws5_fullscreen_on_a_hidden_workspace_leaves_the_bar() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new().quickshell().start()?;
+        s.require_ipc()?;
+        let bar = s.ipc().wait_for_layer(|l| l.namespace == "quickshell-bar", PATIENCE);
+        let strip = LogicalRect::new(1500, bar.geometry.y + 14, 200, 6);
+        let _anchor = s.solid_window_with("on-one", [0, 0, 255], &["--size", "400x300"]);
+        s.wait_window(|w| w.app_id == "on-one" && w.visible);
+
+        s.ctl().tap("Super+2");
+        let _full = s.solid_window_with("full", [255, 0, 0], &["--fullscreen"]);
+        s.wait_window(|w| w.app_id == "full" && w.fullscreen && w.visible && w.workspace.as_deref() == Some("2"));
+        s.park_pointer();
+        s.wait_idle();
+        let covered = s.readback("HEADLESS-1", Some(strip));
+        assert!(covered.all_near(Rgb(255, 0, 0), 1), "the fullscreen window: {}", covered.describe());
+
+        s.ctl().tap("Super+1");
+        s.wait_window(|w| w.app_id == "full" && !w.visible);
+        s.park_pointer();
+        s.wait_idle();
+        let shown = s.readback("HEADLESS-1", Some(strip));
+        assert!(shown.fraction(|p| p.near(PORT_BAR_COLOUR, 4)) > 0.9, "the bar: {}", shown.describe());
+        Ok(())
+    }
+}
