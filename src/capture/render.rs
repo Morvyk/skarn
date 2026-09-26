@@ -633,10 +633,16 @@ impl Skarn {
 
     /// How the pending frame of `session`, a session on the window `identifier`, is drawn: the
     /// window as it is now, letterboxed into the session's buffers while its sessions do not
-    /// have its size yet.
+    /// have its size yet. An export frame has the buffer size it was given when it was made,
+    /// which new constraints do not change (they fail no export frame).
     fn window_frame_geometry(&self, session: SessionId, identifier: &ToplevelId) -> Option<SourceGeometry> {
         let geometry = self.capture_geometry(&CaptureSource::Toplevel(identifier.clone()))?;
-        let size = self.capture.session(session)?.constraints.as_ref()?.size;
+        let entry = self.capture.session(session)?;
+        let size = if entry.is_export() {
+            self.capture.pending_frame(session)?.size
+        } else {
+            entry.constraints.as_ref()?.size
+        };
         Some(geometry.letterboxed((size.w, size.h).into()))
     }
 
