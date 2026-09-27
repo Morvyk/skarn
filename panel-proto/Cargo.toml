@@ -39,9 +39,10 @@ tokio = { version = "1", optional = true, features = ["net", "rt", "sync"] }
 sha2 = "0.10"
 
 [dev-dependencies]
-# The crate itself with `tokio`, so that `cargo test --workspace` runs AsyncLink's tests although
-# nothing in the workspace enables the feature yet.
-skarn-panel-proto = { path = ".", features = ["tokio"] }
+# The crate itself with `tokio`, `panel` and `auth`, so that `cargo test --workspace` runs the tests
+# of AsyncLink and of both links' catalogues although nothing in the workspace enables those
+# features yet.
+skarn-panel-proto = { path = ".", features = ["tokio", "panel", "auth"] }
 # The build script's hash is unit-tested on a temporary tree (build/build_id.rs).
 sha2 = "0.10"
 tempfile = "3"
