@@ -9,8 +9,9 @@
 //! button damages those two only, and a minute passing with no tooltip damages only the clock.
 //!
 //! Scenes (04 §2.5's names): `panel-bar` (the bar alone, nothing hovered) and `panel-bar-hover`
-//! (the pointer over the launcher; 04 names the mixer's button, which is CMP.10's). Each later
-//! component appends its own (A).
+//! (the pointer over the launcher; 04 names the mixer's button, which is CMP.10's). `panel-bar`
+//! also switches the shown workspace and checks that the pills' tween damages the pills only.
+//! Each later component appends its own (A).
 
 use std::{error::Error, path::Path, time::Duration};
 
@@ -27,6 +28,7 @@ use super::{
     host::{OutputView, ShellHost, ShellId, SurfaceSpec},
     stats::PanelStats,
     theme::PanelTheme,
+    workspaces::pill_widget,
 };
 use crate::{
     decor::{physical_rect, Decorations, DecorationsConfig},
@@ -116,6 +118,30 @@ impl BarScene {
 
     fn origin(&self) -> Point<i32, Logical> {
         self.host.rect(self.bar).expect("the bar is placed").loc
+    }
+
+    /// Workspace `active` of the fixture's output becomes the shown one, as the desk reports it.
+    fn show_workspace(&mut self, active: &str) {
+        for workspace in &mut self.ui.world.desk.workspaces {
+            if !workspace.special {
+                workspace.active = workspace.id == active;
+            }
+        }
+        let mut changed = false;
+        for component in &mut self.ui.components {
+            changed |= component.desk_changed(&self.ui.world);
+        }
+        if changed {
+            self.ui.bump(&mut self.host, self.bar);
+        }
+    }
+
+    /// Lays the bar out `by` later (a frame of a running tween).
+    fn step(&mut self, deco: &mut Decorations, by: Duration) {
+        self.now += by;
+        self.host.invalidate(self.bar);
+        self.host
+            .ensure_layouts(&self.ui, deco, &self.theme, self.now, &mut self.stats);
     }
 
     /// Where `widget` is on the output.
@@ -295,6 +321,40 @@ pub(crate) fn preview_bar(
         &format!("{name}: a minute damages the clock only"),
         !damage.is_empty() && damage.iter().all(|r| within.contains_rect(*r)),
         format!("damage {damage:?} within {within:?}"),
+    );
+
+    // Workspace 3 becomes the shown one (03 §6.3): the pills' widths move over 150 ms within
+    // their own room, so each frame of the tween damages the pills only.
+    let first = scene.widget(pill_widget("1"));
+    let last = scene.widget(pill_widget("4"));
+    let pills = Rectangle::new(first.loc, (last.loc.x + last.size.w - first.loc.x, first.size.h).into());
+    let within = physical_rect(Point::default(), grow(pills, 1), scale);
+    scene.show_workspace("3");
+    let mut frames = Vec::new();
+    let frame_step = Duration::from_millis(50);
+    for by in [Duration::ZERO, frame_step, frame_step, SETTLE] {
+        scene.step(&mut deco, by);
+        let (elements, _) = paint(renderer, &mut deco, &mut painter, &scene);
+        let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+        frames.push(damage);
+    }
+    let widths = |id| scene.widget(pill_widget(id)).size.w;
+    report.check(
+        &format!("{name}: a workspace switch moves the pills only"),
+        frames.iter().all(|damage| damage.iter().all(|r| within.contains_rect(*r)))
+            // The tween's frames move pixels; out-cubic reaches its last pixel before 150 ms.
+            && frames[1..3].iter().all(|damage| !damage.is_empty())
+            && (widths("2"), widths("3")) == (24 + 4, 34 + 4),
+        format!("damage {frames:?} within {within:?}"),
+    );
+    let pixels = read(renderer, &target, output.fourcc())?;
+    check_pixels(
+        &name,
+        output,
+        &pixels,
+        &[(&behind, (0, 0).into()), (scene.frame(), scene.origin())],
+        &no_pictures,
+        report,
     );
     Ok(())
 }
