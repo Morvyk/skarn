@@ -556,6 +556,7 @@ mod tests {
             env: PathEnv {
                 home: dir.to_owned(),
                 pictures: dir.to_owned(),
+                ..PathEnv::sample()
             },
         }
     }

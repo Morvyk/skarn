@@ -55,6 +55,16 @@ xwayland = true
 # environment overrides the binary. See docs/PORTAL.md.
 portal = true
 
+# Draw Skarn's own panel: a bar along the bottom of each output with the launcher,
+# workspaces, open applications, system tray, notifications, volume, the control centre
+# and the clock, plus the lock screen (Super+L, [idle] lock_after), the polkit password
+# dialog, the clipboard history (Super+C) and the wallpaper picker. Two helper programs
+# Skarn starts itself do the talking to D-Bus, PipeWire and the network
+# (skarn-panel-helper) and check passwords (skarn-auth). false: none of it exists, as with
+# a bar of your own (Quickshell, waybar). Switching it on while another panel runs: see
+# docs/PANEL.md. Its settings are [panel] below, its colours are in [decorations].
+panel = false
+
 # Export WAYLAND_DISPLAY, DISPLAY and the desktop variables (XDG_CURRENT_DESKTOP=skarn) to
 # D-Bus-activated services and the systemd user manager, and let the portal restart an
 # xdg-desktop-portal that was started for another desktop. Both are shared by every
@@ -390,7 +400,8 @@ vrr = "auto"
 # windows have neither. Applied live like everything else. Skarn's own dialogs (the
 # screen sharing picker, the shortcuts dialog, the screenshot editor, the colour and
 # window pickers), the sharing indicator and the portal's file dialog take their
-# colours and font from here too.
+# colours and font from here too, and the panel ([general] panel) its colours (the
+# panel_* keys and accent; its font is [panel] font).
 # ---------------------------------------------------------------------------
 [decorations]
 
@@ -427,19 +438,54 @@ bold = false
 # (their .desktop file's Icon= is used). "" = the GNOME/GTK setting, then hicolor.
 icon_theme = ""
 
-# Colours of the focused window's bar and title, and of the other windows'.
-active_background = "#2b2b31"
-active_text = "#ececee"
-inactive_background = "#1e1e22"
-inactive_text = "#8c8c94"
+# The colours' defaults are KDE's Breeze Dark
+# (/usr/share/color-schemes/BreezeDark.colors), its names in brackets.
 
-# Highlight behind the hovered minimize/maximize button, and behind the close button.
+# Colours of the focused window's bar and title, and of the other windows'
+# ([WM] activeBackground, activeForeground, inactiveBackground, inactiveForeground).
+active_background = "#272c31"
+active_text = "#fcfcfc"
+inactive_background = "#202428"
+inactive_text = "#a1a9b1"
+
+# Highlight behind the hovered minimize/maximize button, and behind the close button
+# (ForegroundNegative).
 button_hover = "#ffffff28"
-close_hover = "#e0443e"
+close_hover = "#da4453"
 
-# Border colour of the focused window and of the others.
-active_border = "#4c5a78"
-inactive_border = "#26262c"
+# Border colour of the focused window (DecorationFocus) and of the others (the inactive
+# titlebar's). Only borders: the accent below is what Skarn's dialogs and the panel use.
+active_border = "#3daee9"
+inactive_border = "#202428"
+
+# The accent of Skarn's dialogs and of the panel: selections, focus rings, primary
+# buttons, switches, progress (DecorationFocus).
+accent = "#3daee9"
+
+# The panel's colours ([general] panel). Each keeps its alpha, except that popups stay
+# at least 90 % opaque and the desktop colour fully opaque.
+# The bar ([Colors:Window] BackgroundNormal at 94 %), and popups, toasts and menus (96 %).
+panel_background = "#202326f0"
+panel_popup_background = "#202326f5"
+# Cards, tiles and fields (white at 5 %), hovered (10 %) and selected or open (the accent
+# at 25 %).
+panel_card = "#ffffff0d"
+panel_card_hover = "#ffffff1a"
+panel_card_active = "#3daee940"
+# The bar's top line and card edges (white at 8 %), dividers and slider tracks (10 %).
+panel_border = "#ffffff14"
+panel_divider = "#ffffff1a"
+# Text (ForegroundNormal), secondary text (ForegroundInactive), text on the accent.
+panel_text = "#fcfcfc"
+panel_subtext = "#a1a9b1"
+panel_on_accent = "#1b1e20"
+# Errors and critical notifications, warnings, success (ForegroundNegative,
+# ForegroundNeutral, ForegroundPositive).
+panel_negative = "#da4453"
+panel_neutral = "#f67400"
+panel_positive = "#27ae60"
+# Behind the wallpaper, and the lock screen without one.
+panel_desktop = "#1b1e20"
 
 
 # ---------------------------------------------------------------------------
@@ -676,3 +722,209 @@ color = "#000000"
 # A command run once when the lock screen dies while the session is locked
 # (a string runs through sh -c, a list is run as it is). Unset: nothing runs.
 # recovery = "qs -c skarn"
+
+
+# ---------------------------------------------------------------------------
+# [panel]: Skarn's own panel, which [general] panel = true switches on (see
+# docs/PANEL.md). Nothing here does anything while it is false; `skarn
+# --check-config` still checks it all, so a config can be checked before it is
+# switched on. The panel's colours are the panel_* keys and accent of
+# [decorations]. Applied live, except sandbox and polkit_agent, which apply when
+# the helpers next start.
+# ---------------------------------------------------------------------------
+[panel]
+
+# Which edge the bar is on: only "bottom" for now.
+position = "bottom"
+
+# The bar's height in logical pixels, 32 ... 96. Maximized windows fit above it.
+height = 46
+
+# The panel's font: a family name as fc-list shows it ("" = fontconfig's monospace
+# font), and its size in logical pixels, 8 ... 32 (13 is 10 pt). The panel's icons are
+# Nerd Font glyphs: without a Nerd Font they show as boxes. A family that is not
+# installed is not an error: the panel uses the monospace font (--check-config says so).
+font = "JetBrainsMono Nerd Font"
+font_size = 13.0
+
+# The outputs that get a bar: "all", or a list of output names (1 ... 16 of them,
+# as `skarn msg outputs` shows them): outputs = ["DP-1"].
+outputs = "all"
+
+# The workspace pills next to the launcher.
+workspace_pills = true
+
+# The clock on the bar, its tooltip, and the date in the control centre: strftime
+# formats (%H hours, %M minutes, %S seconds, %a weekday, %d/%m/%Y the date; see
+# `man strftime`), at most 64 bytes, on one line. The panel only wakes every second
+# while something it shows has seconds.
+clock_format = "%H:%M"
+clock_tooltip_format = "%H:%M:%S"
+date_format = "%d/%m/%Y"
+
+# The calendar's first column: "monday" ... "sunday". Week numbers are ISO 8601's.
+first_weekday = "monday"
+
+# Answer polkit's password requests (an application asking for administrator rights)
+# with the panel's own dialog. false leaves them to another polkit agent.
+polkit_agent = true
+
+# Run skarn-panel-helper, which parses what other programs send (notifications, tray
+# menus, images, the network), in a Landlock sandbox that lets it write only its own
+# state and cache directories.
+sandbox = true
+
+
+# ---------------------------------------------------------------------------
+# [panel.launcher]: the application launcher (Super+Space).
+# ---------------------------------------------------------------------------
+[panel.launcher]
+
+# The web search offered for what the launcher does not find: an http:// or https://
+# URL with %s once, where the query goes (percent-encoded). Opened with xdg-open.
+search_url = "https://duckduckgo.com/?q=%s"
+
+# Where the favourites are kept. "" = $XDG_STATE_HOME/skarn/panel/favourites.json.
+# Paths here may start with ~/, $HOME, $XDG_PICTURES_DIR, $XDG_STATE_HOME,
+# $XDG_DATA_HOME or $XDG_CACHE_HOME and must be absolute.
+favourites_file = ""
+
+# What runs applications that need a terminal (Terminal=true in their .desktop
+# file), as shell words the command follows ("kitty", "foot -e"). "" =
+# xdg-terminal-exec, which finds your preferred terminal.
+terminal = ""
+
+# The calculator for what looks like maths or a unit or currency conversion:
+#   "auto"     qalc when it is installed, else the built-in one;
+#   "qalc"     qalc only (libqalculate);
+#   "builtin"  the built-in one only;
+#   "off"      no calculator.
+calculator = "auto"
+
+# Fetch the European Central Bank's exchange rates once a day for currency
+# conversions.
+currency_rates = true
+
+
+# ---------------------------------------------------------------------------
+# [panel.weather]: the control centre's weather card (Open-Meteo, no account).
+# ---------------------------------------------------------------------------
+[panel.weather]
+
+# false: nothing is fetched and the card says the weather is off.
+enable = true
+
+# Where: coordinates (both or neither; they win), else a place name looked up once
+# ("Stockholm", at most 128 bytes), else, with ip_location, the place is looked up
+# once from your IP address (ipinfo.io).
+place = ""
+# latitude = 59.33
+# longitude = 18.07
+ip_location = true
+
+# "celsius" or "fahrenheit", and how often the forecast is fetched, 5 ... 180 minutes.
+units = "celsius"
+refresh_minutes = 15
+
+
+# ---------------------------------------------------------------------------
+# [panel.notifications]: the notification server, its toasts and its history.
+# ---------------------------------------------------------------------------
+[panel.notifications]
+
+# Be the session's notification server (org.freedesktop.Notifications). false
+# leaves that to another one (mako, dunst); the bell then shows nothing.
+enable = true
+
+# The history: how many notifications are kept (0 ... 1000; 0 keeps none, toasts
+# only), and for how many days (0 ... 365; 0 = until the count pushes them out).
+history_size = 200
+history_days = 7
+
+# How long a toast stays: long enough to read it, clamped to these seconds (the
+# minimum 1 ... 60, the maximum from it to 300). Critical notifications stay until
+# dismissed.
+toast_min_seconds = 4.0
+toast_max_seconds = 20.0
+
+# Let a sender's own timeout lengthen its toast (never shorten it). false ignores it.
+honour_app_timeout = false
+
+# Critical notifications still show while Do Not Disturb is on.
+critical_in_dnd = true
+
+
+# ---------------------------------------------------------------------------
+# [panel.clipboard]: the clipboard history (Super+C).
+# ---------------------------------------------------------------------------
+[panel.clipboard]
+
+# Record what is copied. false records nothing (the history kept on disk stays).
+enable = true
+
+# Keep the history on disk, in $XDG_STATE_HOME/skarn/panel/clipboard/ (not
+# encrypted). false keeps it in memory only.
+persist = true
+
+# How many entries are kept (1 ... 1000), and the largest copy recorded (1 ... 256
+# MiB).
+history_size = 500
+max_item_mib = 32
+
+# Applications (app ids) whose copies are never recorded. What a password manager
+# marks as secret never is, whatever this says.
+ignore_apps = ["org.keepassxc.KeePassXC"]
+
+# Record what sandboxed (Flatpak) applications copy.
+record_sandboxed = true
+
+
+# ---------------------------------------------------------------------------
+# [panel.wallpaper]: the wallpaper, which Skarn draws below every layer-shell
+# surface (a wallpaper program such as swaybg covers it), and its picker (Super+W).
+# ---------------------------------------------------------------------------
+[panel.wallpaper]
+
+# Draw the wallpaper. false leaves the desktop the panel_desktop colour.
+enable = true
+
+# The folder the picker shows, with its subfolders.
+folder = "$XDG_PICTURES_DIR/Wallpapers"
+
+# How a picture fills an output of another shape: "cover" (cut to fill it),
+# "contain" (all of it, panel_desktop around it) or "stretch".
+fill = "cover"
+
+# The cross-fade to a new wallpaper, 0 ... 2000 milliseconds.
+transition_ms = 400
+
+
+# ---------------------------------------------------------------------------
+# [panel.mixer]: the volume sliders.
+# ---------------------------------------------------------------------------
+[panel.mixer]
+
+# The top of the volume sliders in percent (100 ... 150; above 100 amplifies), and
+# the step of a wheel notch or a volume key (1 ... 25 percentage points).
+max_volume = 100
+step = 5
+
+
+# ---------------------------------------------------------------------------
+# [panel.tray]: the system tray (StatusNotifierItem).
+# ---------------------------------------------------------------------------
+[panel.tray]
+
+# Be the session's tray (org.kde.StatusNotifierWatcher) and show it. false shows no
+# tray and leaves the name to another program.
+enable = true
+
+
+# ---------------------------------------------------------------------------
+# [panel.system_monitor]: the control centre's system readings.
+# ---------------------------------------------------------------------------
+[panel.system_monitor]
+
+# Where the GPU's load and memory come from: "auto" (NVIDIA's NVML, then AMD's
+# driver), "nvidia", "amd" or "none".
+gpu = "auto"

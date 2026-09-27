@@ -29,6 +29,7 @@ mod input;
 mod ipc;
 mod layer;
 mod lock;
+mod panel;
 mod pointer_binds;
 mod portal;
 mod power;
@@ -313,9 +314,10 @@ fn main() -> ExitCode {
                         .map(|(name, value)| format!("{}={value:?}", name.as_str()))
                         .collect();
                     eprintln!(
-                        "  general: xwayland={} portal={} export_environment={} chromium_prefer_qt6={} env=[{}]",
+                        "  general: xwayland={} portal={} panel={} export_environment={} chromium_prefer_qt6={} env=[{}]",
                         cfg.general.xwayland,
                         cfg.general.portal,
+                        cfg.general.panel,
                         cfg.general.export_environment,
                         cfg.general.chromium_prefer_qt6,
                         env.join(", ")
@@ -338,6 +340,10 @@ fn main() -> ExitCode {
                     eprintln!("  workspaces: {}", cfg.workspaces.describe());
                     eprintln!("  ipc: {}", cfg.ipc.describe());
                     eprintln!("  screenshot: {}", cfg.screenshot.describe());
+                    let path_env = screenshot::config::PathEnv::current();
+                    for line in cfg.panel.describe(cfg.general.panel, &path_env) {
+                        eprintln!("  {line}");
+                    }
                     eprintln!("  idle: {}", cfg.idle.describe());
                     eprintln!("  lock: {}", cfg.lock.describe());
                     let deco = &cfg.decorations;
@@ -352,6 +358,7 @@ fn main() -> ExitCode {
                         deco.bold,
                         deco.icon_theme
                     );
+                    eprintln!("  decorations colours: {}", deco.describe_colours());
                     for (name, output) in &cfg.outputs {
                         eprintln!(
                             "  output {name}: enabled={} mode={:?} position={:?} scale={:?} transform={:?} hdr={:?} sdr_white={} sdr_transfer={:?} vrr={}",

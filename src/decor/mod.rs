@@ -127,10 +127,45 @@ pub struct DecorationsConfig {
     pub button_hover: Rgba,
     /// Highlight behind a hovered close button.
     pub close_hover: Rgba,
-    /// Border colour of the focused window.
+    /// Border colour of the focused window. Only a border: the dialogs' and the panel's accent is
+    /// [`DecorationsConfig::accent`] (contract A4).
     pub active_border: Rgba,
     /// Border colour of unfocused windows.
     pub inactive_border: Rgba,
+    /// The accent of Skarn's dialogs and of the panel: selections, focus rings, primary buttons,
+    /// switched-on switches, progress (Breeze's `DecorationFocus`).
+    pub accent: Rgba,
+    // The panel's colours (contract A4, 03 §1.4), with Breeze Dark's values. The panel keeps each
+    // colour's alpha; its theme (KIT.1) holds `panel_popup_background` at 90 % or more and
+    // `panel_desktop` opaque.
+    /// The bar.
+    pub panel_background: Rgba,
+    /// Popups, toasts, menus and the panel's dialogs.
+    pub panel_popup_background: Rgba,
+    /// Cards, tiles and fields.
+    pub panel_card: Rgba,
+    /// A hovered card or button.
+    pub panel_card_hover: Rgba,
+    /// A selected card, an open button, the current tab.
+    pub panel_card_active: Rgba,
+    /// The bar's top line and card edges.
+    pub panel_border: Rgba,
+    /// Dividers, slider and ring tracks.
+    pub panel_divider: Rgba,
+    /// Text.
+    pub panel_text: Rgba,
+    /// Secondary text.
+    pub panel_subtext: Rgba,
+    /// Text and glyphs on the accent.
+    pub panel_on_accent: Rgba,
+    /// Danger, errors, critical notifications, high readings.
+    pub panel_negative: Rgba,
+    /// Warnings, stale data, middling readings.
+    pub panel_neutral: Rgba,
+    /// Success.
+    pub panel_positive: Rgba,
+    /// Behind the wallpaper, and behind the lock screen without one.
+    pub panel_desktop: Rgba,
 }
 
 impl Default for DecorationsConfig {
@@ -144,19 +179,79 @@ impl Default for DecorationsConfig {
             font_size: 13.0,
             bold: false,
             icon_theme: String::new(),
-            active_background: Rgba::rgb(0x2b, 0x2b, 0x31),
-            inactive_background: Rgba::rgb(0x1e, 0x1e, 0x22),
-            active_text: Rgba::rgb(0xec, 0xec, 0xee),
-            inactive_text: Rgba::rgb(0x8c, 0x8c, 0x94),
+            // Breeze Dark (`/usr/share/color-schemes/BreezeDark.colors`, contract A4): `[WM]`
+            // activeBackground, inactiveBackground, activeForeground, inactiveForeground.
+            active_background: Rgba::rgb(0x27, 0x2c, 0x31),
+            inactive_background: Rgba::rgb(0x20, 0x24, 0x28),
+            active_text: Rgba::rgb(0xfc, 0xfc, 0xfc),
+            inactive_text: Rgba::rgb(0xa1, 0xa9, 0xb1),
             button_hover: Rgba::rgba(0xff, 0xff, 0xff, 0x28),
-            close_hover: Rgba::rgb(0xe0, 0x44, 0x3e),
-            active_border: Rgba::rgb(0x4c, 0x5a, 0x78),
-            inactive_border: Rgba::rgb(0x26, 0x26, 0x2c),
+            // ForegroundNegative.
+            close_hover: Rgba::rgb(0xda, 0x44, 0x53),
+            // DecorationFocus, and the inactive titlebar's colour.
+            active_border: Rgba::rgb(0x3d, 0xae, 0xe9),
+            inactive_border: Rgba::rgb(0x20, 0x24, 0x28),
+            accent: Rgba::rgb(0x3d, 0xae, 0xe9),
+            // `[Colors:Window] BackgroundNormal` at 94 % and 96 %; white at 5, 10, 25 (the accent),
+            // 8 and 10 %; ForegroundNormal and ForegroundInactive; the port's text on the accent
+            // (UX §14); ForegroundNegative, ForegroundNeutral, ForegroundPositive.
+            panel_background: Rgba::rgba(0x20, 0x23, 0x26, 0xf0),
+            panel_popup_background: Rgba::rgba(0x20, 0x23, 0x26, 0xf5),
+            panel_card: Rgba::rgba(0xff, 0xff, 0xff, 0x0d),
+            panel_card_hover: Rgba::rgba(0xff, 0xff, 0xff, 0x1a),
+            panel_card_active: Rgba::rgba(0x3d, 0xae, 0xe9, 0x40),
+            panel_border: Rgba::rgba(0xff, 0xff, 0xff, 0x14),
+            panel_divider: Rgba::rgba(0xff, 0xff, 0xff, 0x1a),
+            panel_text: Rgba::rgb(0xfc, 0xfc, 0xfc),
+            panel_subtext: Rgba::rgb(0xa1, 0xa9, 0xb1),
+            panel_on_accent: Rgba::rgb(0x1b, 0x1e, 0x20),
+            panel_negative: Rgba::rgb(0xda, 0x44, 0x53),
+            panel_neutral: Rgba::rgb(0xf6, 0x74, 0x00),
+            panel_positive: Rgba::rgb(0x27, 0xae, 0x60),
+            panel_desktop: Rgba::rgb(0x1b, 0x1e, 0x20),
         }
     }
 }
 
 impl DecorationsConfig {
+    /// Every colour key with its value, for `skarn --check-config` (`#rrggbb`, or `#rrggbbaa`
+    /// when not opaque), in the file's order.
+    pub fn describe_colours(&self) -> String {
+        let colours = [
+            ("active_background", self.active_background),
+            ("active_text", self.active_text),
+            ("inactive_background", self.inactive_background),
+            ("inactive_text", self.inactive_text),
+            ("button_hover", self.button_hover),
+            ("close_hover", self.close_hover),
+            ("active_border", self.active_border),
+            ("inactive_border", self.inactive_border),
+            ("accent", self.accent),
+            ("panel_background", self.panel_background),
+            ("panel_popup_background", self.panel_popup_background),
+            ("panel_card", self.panel_card),
+            ("panel_card_hover", self.panel_card_hover),
+            ("panel_card_active", self.panel_card_active),
+            ("panel_border", self.panel_border),
+            ("panel_divider", self.panel_divider),
+            ("panel_text", self.panel_text),
+            ("panel_subtext", self.panel_subtext),
+            ("panel_on_accent", self.panel_on_accent),
+            ("panel_negative", self.panel_negative),
+            ("panel_neutral", self.panel_neutral),
+            ("panel_positive", self.panel_positive),
+            ("panel_desktop", self.panel_desktop),
+        ];
+        let hex = |Rgba { r, g, b, a }: Rgba| match a {
+            255 => format!("#{r:02x}{g:02x}{b:02x}"),
+            _ => format!("#{r:02x}{g:02x}{b:02x}{a:02x}"),
+        };
+        colours
+            .iter()
+            .map(|(key, colour)| format!("{key}={}", hex(*colour)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
     /// The config with sane bounds applied (a negative or absurd value in the file must not
     /// break layout maths).
     fn sanitised(&self) -> DecorationsConfig {
@@ -1529,5 +1624,57 @@ mod tests {
         assert!(layout.radius <= layout.size.w.min(layout.size.h) / 2);
         let tiny = FrameLayout::new(&cfg(), (0, 0).into(), false, true);
         assert_eq!(tiny.client.size, Size::from((1, 1)));
+    }
+
+    /// Contract A4: the titlebars' and the panel's defaults are Breeze Dark's.
+    const BREEZE_DARK: [(&str, &str); 23] = [
+        ("active_background", "#272c31"),
+        ("active_text", "#fcfcfc"),
+        ("inactive_background", "#202428"),
+        ("inactive_text", "#a1a9b1"),
+        ("button_hover", "#ffffff28"),
+        ("close_hover", "#da4453"),
+        ("active_border", "#3daee9"),
+        ("inactive_border", "#202428"),
+        ("accent", "#3daee9"),
+        ("panel_background", "#202326f0"),
+        ("panel_popup_background", "#202326f5"),
+        ("panel_card", "#ffffff0d"),
+        ("panel_card_hover", "#ffffff1a"),
+        ("panel_card_active", "#3daee940"),
+        ("panel_border", "#ffffff14"),
+        ("panel_divider", "#ffffff1a"),
+        ("panel_text", "#fcfcfc"),
+        ("panel_subtext", "#a1a9b1"),
+        ("panel_on_accent", "#1b1e20"),
+        ("panel_negative", "#da4453"),
+        ("panel_neutral", "#f67400"),
+        ("panel_positive", "#27ae60"),
+        ("panel_desktop", "#1b1e20"),
+    ];
+
+    #[test]
+    fn the_default_colours_are_breeze_dark() {
+        let json = serde_json::to_value(DecorationsConfig::default()).unwrap();
+        for (key, colour) in BREEZE_DARK {
+            let written = Rgba::parse(json[key].as_str().unwrap()).unwrap();
+            assert_eq!(written, Rgba::parse(colour).unwrap(), "{key}");
+        }
+        let described = DecorationsConfig::default().describe_colours();
+        let expected: Vec<String> = BREEZE_DARK.iter().map(|(key, colour)| format!("{key}={colour}")).collect();
+        assert_eq!(described, expected.join(" "));
+    }
+
+    #[test]
+    fn an_empty_colour_keeps_its_default_and_a_set_one_is_kept_with_its_alpha() {
+        for (key, _) in BREEZE_DARK {
+            let config = crate::config::parse(&format!("[decorations]\n{key} = \"\"\n")).unwrap();
+            assert_eq!(config.decorations, DecorationsConfig::default(), "{key}");
+            let config = crate::config::parse(&format!("[decorations]\n{key} = \"#12345678\"\n")).unwrap();
+            let json = serde_json::to_value(&config.decorations).unwrap();
+            assert_eq!(json[key], "#12345678", "{key}");
+        }
+        let err = crate::config::parse("[decorations]\npanel_text = \"white\"\n").unwrap_err();
+        assert!(err.starts_with("line 2, column 14"), "{err}");
     }
 }
