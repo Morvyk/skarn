@@ -23,6 +23,7 @@ mod cursor;
 mod dead_roles;
 mod decor;
 mod foreign;
+mod helpers;
 mod hooks;
 mod idle;
 mod input;

@@ -12,12 +12,14 @@
 //!
 //! # Keeping it running
 //!
-//! A pidfd in the event loop reports the process's exit, a ping in its client state the end of
-//! its Wayland connection. A portal whose connection is gone but which lingers (Skarn killed the
-//! client for a protocol error, and the D-Bus side still holds the bus name) gets SIGTERM, and
-//! SIGKILL 2 s later. Every exit goes through the [`RestartPolicy`]: the portal is restarted with
-//! a growing delay unless it said it cannot run in this session (exit codes 2 and 3) or keeps
-//! dying, and the supervisor is then `Failed`. `[general] portal = false` stops it (`Disabled`).
+//! The process part is every helper's ([`crate::helpers`]): the portal's [`Supervisor`] holds a
+//! [`HelperSupervisor`] for it. A pidfd in the event loop reports the process's exit, a ping in
+//! its client state the end of its Wayland connection. A portal whose connection is gone but
+//! which lingers (Skarn killed the client for a protocol error, and the D-Bus side still holds
+//! the bus name) gets SIGTERM, and SIGKILL 2 s later. Every exit goes through the helpers'
+//! restart policy: the portal is restarted with a growing delay unless it said it cannot run in
+//! this session (exit codes 2 and 3, [`PORTAL`]) or keeps dying, and the supervisor is then
+//! `Failed`. `[general] portal = false` stops it (`Disabled`).
 //!
 //! The supervisor starts `Idle`. The configuration is applied before the portal is started, and
 //! a `[general] portal` applied then is only recorded: acting on it would start the portal a
@@ -51,36 +53,33 @@
 //! # The startup gate
 //!
 //! Programs started at login often use the portal straight away (a browser restoring its
-//! windows, a screenshot tool binding its shortcut). `[general] startup` therefore runs once the
-//! portal is ready, 2 s after startup at the latest, or as soon as the portal is disabled or has
-//! failed ([`StartupGate`]), once per compositor lifetime.
+//! windows, a screenshot tool binding its shortcut), or the names the panel's helpers own (a
+//! notification sent before `org.freedesktop.Notifications` has its owner would have the bus
+//! activate another daemon). `[general] startup` therefore runs once every waiter of the
+//! [`StartupGate`] has reported ([`GateWaiter`]: the portal ready, the panel helper's names
+//! claimed, the polkit agent registered), a waiter that is disabled or has failed counting as
+//! reported, and 2 s after startup at the latest; once per compositor lifetime.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    ffi::OsStr,
-    fmt, io,
+    collections::{BTreeMap, BTreeSet},
+    io,
+    ops::{Deref, DerefMut},
     os::{
         fd::{AsRawFd, OwnedFd},
-        unix::{
-            fs::PermissionsExt,
-            net::UnixStream,
-            process::{CommandExt, ExitStatusExt},
-        },
+        unix::{net::UnixStream, process::CommandExt},
     },
     path::{Path, PathBuf},
-    process::{Child, ExitStatus, Stdio},
+    process::{Child, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
 use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::SkarnPortalManagerV1;
 use smithay::reexports::{
     calloop::{
-        generic::Generic,
         ping::{make_ping, PingSource},
         timer::{TimeoutAction, Timer},
-        Interest, LoopHandle, Mode, PostAction, RegistrationToken,
+        RegistrationToken,
     },
     wayland_server::{
         backend::{ClientId, DisconnectReason, ObjectId},
@@ -88,6 +87,19 @@ use smithay::reexports::{
     },
 };
 use tracing::{debug, error, info, warn};
+
+// What the tests below take from here, from before the process part moved to `crate::helpers`.
+#[cfg(test)]
+use {
+    crate::helpers::process::resolve_override,
+    rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal},
+    smithay::reexports::calloop::{generic::Generic, Interest, Mode, PostAction},
+    std::{
+        ffi::OsStr,
+        os::unix::{fs::PermissionsExt, process::ExitStatusExt},
+        process::ExitStatus,
+    },
+};
 
 #[cfg(test)]
 use super::shared_env::FakeSession;
@@ -98,6 +110,7 @@ use super::{
 use crate::{
     client::{ClientRole, ClientState},
     config::{self, GeneralConfig},
+    helpers::{self, AfterExit, Failure, HelperExit, HelperProcess, HelperSpec, HelperSupervisor, ProcState},
     state::Skarn,
 };
 
@@ -108,18 +121,20 @@ pub const PORTAL_BINARY: &str = "xdg-desktop-portal-skarn";
 /// The variable overriding where the portal is (development).
 pub const PORTAL_ENV: &str = "SKARN_PORTAL";
 
-/// The directory of Skarn's private helpers, baked in at build time: the Makefile builds with
-/// `SKARN_LIBEXECDIR=$(LIBEXECDIR)/skarn`, a plain `cargo build` gets the Arch layout. Cargo
-/// tracks `option_env!`, so changing the variable rebuilds without a build script.
-pub const LIBEXECDIR: &str = match option_env!("SKARN_LIBEXECDIR") {
-    Some(dir) => dir,
-    None => "/usr/lib/skarn",
+/// The directory of Skarn's private helpers ([`helpers::LIBEXECDIR`]), named here too for the
+/// code that has always found it here.
+pub use crate::helpers::LIBEXECDIR;
+
+/// The portal as a helper: exit codes 2 (no session bus) and 3 (another session owns the bus
+/// name) say that it cannot run in this session.
+pub const PORTAL: HelperSpec = HelperSpec {
+    binary: PORTAL_BINARY,
+    env_override: PORTAL_ENV,
+    fatal_codes: &[2, 3],
+    what: "the portal",
 };
 
-/// How long a portal told to stop has between SIGTERM and SIGKILL.
-const KILL_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// How long `[general] startup` waits for the portal at most.
+/// How long `[general] startup` waits for its waiters at most.
 const STARTUP_GATE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What exports the session environment while the portal cannot, and puts it back at exit; the
@@ -134,40 +149,10 @@ const FALLBACK_WAIT: Duration = Duration::from_millis(150);
 // Restart policy
 // ---------------------------------------------------------------------------------------------
 
-/// How a portal process ended, or that it never started.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PortalExit {
-    /// It exited with this code: 0 after a normal shutdown (end of its Wayland connection,
-    /// SIGTERM, the loss of its bus name), 1 on a fatal error, 2 without a session bus, 3 when a
-    /// live instance owns its bus name, 101 after a panic.
-    Code(i32),
-    /// A signal killed it.
-    Signal(i32),
-    /// It could not be started: its socket, its client, `exec` or its pidfd failed.
-    NotStarted,
-}
-
-impl From<ExitStatus> for PortalExit {
-    fn from(status: ExitStatus) -> Self {
-        match (status.code(), status.signal()) {
-            (Some(code), _) => PortalExit::Code(code),
-            (None, Some(signal)) => PortalExit::Signal(signal),
-            // Neither is only possible for a stopped or continued child, which `wait` never
-            // reports; count it as a crash.
-            (None, None) => PortalExit::Code(1),
-        }
-    }
-}
-
-impl fmt::Display for PortalExit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PortalExit::Code(code) => write!(f, "exit code {code}"),
-            PortalExit::Signal(signal) => write!(f, "signal {signal}"),
-            PortalExit::NotStarted => f.write_str("not started"),
-        }
-    }
-}
+/// How a portal process ended, or that it never started: 0 after a normal shutdown (end of its
+/// Wayland connection, SIGTERM, the loss of its bus name), 1 on a fatal error, 2 without a
+/// session bus, 3 when a live instance owns its bus name, 101 after a panic.
+pub type PortalExit = HelperExit;
 
 /// Why the supervisor gave up on the portal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,8 +165,8 @@ pub enum FailReason {
     /// Exit code 3: a live instance owns the bus name, which means another Skarn session of this
     /// user. Restarting cannot help either.
     NameTaken,
-    /// It ended [`RestartPolicy::MAX_RESTARTS`] times within [`RestartPolicy::WINDOW`] after
-    /// being restarted.
+    /// It ended [`helpers::RestartPolicy::MAX_RESTARTS`] times within
+    /// [`helpers::RestartPolicy::WINDOW`] after being restarted.
     TooManyRestarts,
 }
 
@@ -194,7 +179,31 @@ impl FailReason {
     }
 }
 
-/// What the supervisor does after the portal ended.
+impl From<Failure> for FailReason {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::NotInstalled => FailReason::NotInstalled,
+            Failure::FatalExit(3) => FailReason::NameTaken,
+            // The portal's only other fatal code is 2 ([`PORTAL`]).
+            Failure::FatalExit(_) => FailReason::NoSessionBus,
+            Failure::TooManyRestarts => FailReason::TooManyRestarts,
+        }
+    }
+}
+
+impl From<FailReason> for Failure {
+    fn from(reason: FailReason) -> Self {
+        match reason {
+            FailReason::NotInstalled => Failure::NotInstalled,
+            FailReason::NoSessionBus => Failure::FatalExit(2),
+            FailReason::NameTaken => Failure::FatalExit(3),
+            FailReason::TooManyRestarts => Failure::TooManyRestarts,
+        }
+    }
+}
+
+/// What the supervisor does after the portal ended, in the portal's terms.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// Start it again after this delay.
@@ -203,68 +212,31 @@ pub enum Verdict {
     Fail(FailReason),
 }
 
-/// When an ended portal is started again.
-///
-/// Every end is restarted but exit codes 2 and 3, which say that the portal cannot run in this
-/// session. That includes code 0: the portal only exits 0 when its Wayland connection closed,
-/// its bus name was lost or it was signalled, none of which is meant to happen while Skarn runs
-/// (after a protocol error, say), and a bounded restart recovers from all of them. A portal
-/// that cannot even be started counts as an end too. Restarts wait `1 s · 2ⁿ` (at most 30 s),
-/// where `n` counts the restarts of the last 60 s, so a portal that crashes once in a long
-/// while comes back at once and one that crashes in a loop slows down; the sixth end within
-/// 60 s is given up on.
-///
-/// Time is passed in, so the policy runs on any clock.
+/// The helpers' [`helpers::RestartPolicy`] with the portal's fatal codes and its verdict in the
+/// portal's terms, as the tests below have driven the portal's policy since before it was every
+/// helper's. The supervisor goes through [`HelperSupervisor::after_exit`], with the same codes
+/// ([`PORTAL`]) and the same mapping ([`FailReason::from`]).
+#[cfg(test)]
 #[derive(Debug, Default)]
-pub struct RestartPolicy {
-    /// When the restarts of the last [`Self::WINDOW`] were decided, oldest first.
-    restarts: VecDeque<Instant>,
-}
+pub struct RestartPolicy(helpers::RestartPolicy);
 
+#[cfg(test)]
 impl RestartPolicy {
-    /// How long a restart counts against the portal.
-    pub const WINDOW: Duration = Duration::from_secs(60);
-    /// How many restarts [`Self::WINDOW`] holds before the supervisor gives up.
-    pub const MAX_RESTARTS: usize = 5;
-    /// The delay before a restart with no other in [`Self::WINDOW`].
-    pub const FIRST_DELAY: Duration = Duration::from_secs(1);
-    /// The longest delay.
-    pub const MAX_DELAY: Duration = Duration::from_secs(30);
+    pub const MAX_RESTARTS: usize = helpers::RestartPolicy::MAX_RESTARTS;
 
-    /// Decides what follows `exit`, which happened at `now`. A restart is counted from here on.
     pub fn after_exit(&mut self, exit: PortalExit, now: Instant) -> Verdict {
-        match exit {
-            PortalExit::Code(2) => return Verdict::Fail(FailReason::NoSessionBus),
-            PortalExit::Code(3) => return Verdict::Fail(FailReason::NameTaken),
-            _ => {}
+        match self.0.after_exit(exit, now, PORTAL.fatal_codes) {
+            helpers::policy::Verdict::Restart(delay) => Verdict::Restart(delay),
+            helpers::policy::Verdict::Fail(failure) => Verdict::Fail(failure.into()),
         }
-        while self
-            .restarts
-            .front()
-            .is_some_and(|restart| now.saturating_duration_since(*restart) >= Self::WINDOW)
-        {
-            self.restarts.pop_front();
-        }
-        if self.restarts.len() >= Self::MAX_RESTARTS {
-            return Verdict::Fail(FailReason::TooManyRestarts);
-        }
-        let delay = Self::delay(self.restarts.len());
-        self.restarts.push_back(now);
-        Verdict::Restart(delay)
     }
 
-    /// The delay before a restart that follows `recent` others within [`Self::WINDOW`].
     pub fn delay(recent: usize) -> Duration {
-        let factor = u32::try_from(recent)
-            .ok()
-            .and_then(|recent| 1u32.checked_shl(recent))
-            .unwrap_or(u32::MAX);
-        Self::FIRST_DELAY.saturating_mul(factor).min(Self::MAX_DELAY)
+        helpers::RestartPolicy::delay(recent)
     }
 
-    /// Forgets every restart (the portal was switched off and on again).
     pub fn reset(&mut self) {
-        self.restarts.clear();
+        self.0.reset();
     }
 }
 
@@ -274,50 +246,17 @@ impl RestartPolicy {
 
 /// The portal to start: `$SKARN_PORTAL`, `xdg-desktop-portal-skarn` next to Skarn's own
 /// executable (a dev tree's `target/<profile>/`, where `cargo build --workspace` puts both), or
-/// the one in [`LIBEXECDIR`], whichever is an executable file first. `None` when there is none.
-///
-/// `PATH` is never searched: a program named like the portal earlier in `PATH` would get the
-/// privileged connection. A relative `$SKARN_PORTAL` is taken relative to the directory Skarn
-/// was started in, never looked up in `PATH`.
+/// the one in [`LIBEXECDIR`], whichever is an executable file first ([`helpers::find_binary`],
+/// never `PATH`). `None` when there is none.
 pub fn portal_binary() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    let cwd = std::env::current_dir().ok();
-    let override_path = resolve_override(std::env::var_os(PORTAL_ENV).as_deref(), cwd.as_deref());
-    let found = find_portal_binary(override_path.clone(), exe_dir.as_deref(), Path::new(LIBEXECDIR));
-    if let Some(path) = override_path.filter(|path| found.as_ref() != Some(path)) {
-        warn!(
-            "{PORTAL_ENV}={} is not an executable file; looking for {PORTAL_BINARY} elsewhere",
-            path.display()
-        );
-    }
-    found
-}
-
-/// The path `$SKARN_PORTAL` names: relative to `cwd` unless absolute, `None` when unset or empty.
-fn resolve_override(value: Option<&OsStr>, cwd: Option<&Path>) -> Option<PathBuf> {
-    let path = Path::new(value.filter(|value| !value.is_empty())?);
-    if path.is_absolute() {
-        Some(path.to_path_buf())
-    } else {
-        cwd.map(|cwd| cwd.join(path))
-    }
+    helpers::find_binary(PORTAL_BINARY, PORTAL_ENV)
 }
 
 /// The first executable of `override_path`, `exe_dir/xdg-desktop-portal-skarn` and
 /// `libexecdir/xdg-desktop-portal-skarn`.
+#[cfg(test)]
 fn find_portal_binary(override_path: Option<PathBuf>, exe_dir: Option<&Path>, libexecdir: &Path) -> Option<PathBuf> {
-    override_path
-        .into_iter()
-        .chain(exe_dir.map(|dir| dir.join(PORTAL_BINARY)))
-        .chain([libexecdir.join(PORTAL_BINARY)])
-        .find(|path| is_executable(path))
-}
-
-/// Whether `path` is a regular file (after symlinks) that someone may execute.
-fn is_executable(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    helpers::process::search(PORTAL_BINARY, override_path, exe_dir, libexecdir)
 }
 
 /// Starts `binary` as the portal with `socket` as its Wayland connection: Skarn's environment
@@ -518,12 +457,32 @@ pub fn session_env(
 // The startup gate
 // ---------------------------------------------------------------------------------------------
 
-/// `[general] startup`, held back until the portal is ready.
+/// What the startup gate waits for (00 A16). Each reports once, through
+/// [`Skarn::startup_gate_ready`]: when it is ready, and also when it is disabled, has failed or
+/// is missing, since a waiter that will never be ready must not hold the gate for 2 s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GateWaiter {
+    /// The portal is ready: it owns its bus name and has applied the session environment.
+    Portal,
+    /// The panel helper has claimed `org.freedesktop.Notifications` and
+    /// `org.kde.StatusNotifierWatcher` or found them taken (its final `Status` for both).
+    #[cfg_attr(not(test), allow(dead_code))] // Registered and reported by the panel core (CORE.2).
+    PanelNames,
+    /// skarn-auth has registered its polkit agent or given up on it (its final `Status` of
+    /// `Polkit`).
+    #[cfg_attr(not(test), allow(dead_code))] // Registered and reported by the auth link (CORE.5).
+    AuthAgent,
+}
+
+/// `[general] startup`, held back until every waiter has reported.
 ///
-/// It opens once and stays open: the commands run once per compositor lifetime, whatever
-/// opened the gate, and a gate opened before it was armed (the portal failed at once) lets the
-/// commands through as they arrive.
-#[derive(Debug, Default)]
+/// The portal is a waiter from the start: Skarn always either starts it or reports it disabled
+/// or failed. The panel's waiters are registered when their helper is started, before the gate
+/// is armed ([`StartupGate::wait_for`]). The gate opens once and stays open: the commands run
+/// once per compositor lifetime, whatever opened the gate, and waiters registered or reporting
+/// after that are ignored. Arming a gate whose waiters have all reported already (the portal
+/// failed at once), or that was opened already, lets the commands through as they arrive.
+#[derive(Debug)]
 pub struct StartupGate {
     /// The commands behind the gate once it is armed.
     waiting: Option<Vec<String>>,
@@ -531,22 +490,65 @@ pub struct StartupGate {
     timer: Option<RegistrationToken>,
     /// Whether the gate has opened.
     open: bool,
+    /// The waiters that have not reported yet.
+    pending: BTreeSet<GateWaiter>,
+}
+
+impl Default for StartupGate {
+    fn default() -> Self {
+        StartupGate {
+            waiting: None,
+            timer: None,
+            open: false,
+            pending: BTreeSet::from([GateWaiter::Portal]),
+        }
+    }
 }
 
 impl StartupGate {
-    /// Puts `commands` behind the gate; they come straight back when it is open already.
+    /// Puts `commands` behind the gate; they come straight back when it is open already, or when
+    /// no waiter is left to wait for (the gate is then open).
     pub fn arm(&mut self, commands: Vec<String>) -> Option<Vec<String>> {
         if self.open {
+            return Some(commands);
+        }
+        if self.pending.is_empty() {
+            self.open = true;
             return Some(commands);
         }
         self.waiting = Some(commands);
         None
     }
 
+    /// Makes the gate wait for `waiter` too, unless it is open already.
+    #[cfg_attr(not(test), allow(dead_code))] // The panel core (CORE.2) and the auth link (CORE.5).
+    pub fn wait_for(&mut self, waiter: GateWaiter) {
+        if !self.open {
+            self.pending.insert(waiter);
+        }
+    }
+
+    /// `waiter` reported: whether that was the last one the gate waited for, so that an armed
+    /// gate opens now. Never true for an open gate, nor for a waiter it was not waiting for.
+    pub fn ready(&mut self, waiter: GateWaiter) -> bool {
+        !self.open && self.pending.remove(&waiter) && self.pending.is_empty()
+    }
+
+    /// Whether the commands are behind the gate, waiting.
+    pub fn is_armed(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    /// The waiters that have not reported yet.
+    pub fn pending(&self) -> impl Iterator<Item = GateWaiter> + '_ {
+        self.pending.iter().copied()
+    }
+
     /// Opens the gate: the commands to run now, empty when the gate was open already or has
     /// not been armed yet.
     pub fn open(&mut self) -> Vec<String> {
         self.open = true;
+        self.pending.clear();
         self.waiting.take().unwrap_or_default()
     }
 
@@ -560,57 +562,28 @@ impl StartupGate {
 // The supervisor
 // ---------------------------------------------------------------------------------------------
 
-/// What the portal process is doing.
+/// What Skarn keeps for a running portal besides its process: its Wayland client and the source
+/// waiting for the client's disconnect ping.
 #[derive(Debug)]
-enum ProcState {
-    /// `Skarn::start_portal` has not run yet; `[general] portal` is only recorded.
-    Idle,
-    /// `[general] portal = false`.
-    Disabled,
-    /// It runs.
-    Running(PortalProcess),
-    /// It ended and waits for the restart timer.
-    Backoff {
-        /// The restart timer.
-        timer: RegistrationToken,
-    },
-    /// Given up on until `[general] portal` is switched off and on again.
-    Failed(FailReason),
+pub struct PortalLink {
+    client: ClientId,
+    ping: RegistrationToken,
 }
 
 /// A portal process Skarn started and has not reaped yet.
-#[derive(Debug)]
-struct PortalProcess {
-    /// Tells this process's callbacks from those of the one before or after it.
-    serial: u64,
-    child: Child,
-    /// The process's pidfd: the event loop watches it for the exit, and signals go through it,
-    /// so a pid the kernel has reused never gets one.
-    pidfd: Arc<OwnedFd>,
-    /// Its Wayland client.
-    client: ClientId,
-    /// The source waiting for the client's disconnect ping.
-    ping: RegistrationToken,
-    /// When it was started, for the log.
-    started: Instant,
-    /// The timer following SIGTERM up with SIGKILL, once it was told to stop.
-    kill_timer: Option<RegistrationToken>,
-}
+type PortalProcess = HelperProcess<PortalLink>;
 
 /// Starts the portal, watches it, restarts it and keeps the session environment it exports
 /// (see the [module documentation](self)).
+///
+/// The process part is a [`HelperSupervisor`] (its `state`, `enabled` being `[general] portal`,
+/// the restart policy, the processes told to stop by `[general] portal = false` and not reaped
+/// yet), which the supervisor dereferences to.
 #[derive(Debug)]
 pub struct Supervisor {
-    state: ProcState,
-    /// `[general] portal`.
-    enabled: bool,
-    policy: RestartPolicy,
+    process: HelperSupervisor<PortalLink>,
     env: ExportedEnv,
     fallback: EnvFallback,
-    /// Processes told to stop by `[general] portal = false`, kept until they are reaped.
-    stopping: Vec<PortalProcess>,
-    /// The serial of the last process started.
-    serial: u64,
     /// The bound `skarn_portal_manager_v1`s: the portal's, and with the development switch
     /// those of other clients. The environment goes to each of them.
     managers: Vec<SkarnPortalManagerV1>,
@@ -645,13 +618,9 @@ impl Supervisor {
         #[cfg(test)]
         let session = FakeSession::default();
         Supervisor {
-            state: ProcState::Idle,
-            enabled: config.portal,
-            policy: RestartPolicy::default(),
+            process: HelperSupervisor::new(PORTAL, config.portal),
             env: ExportedEnv::default(),
             fallback: EnvFallback::default(),
-            stopping: Vec::new(),
-            serial: 0,
             managers: Vec::new(),
             env_elsewhere: false,
             withheld: BTreeSet::new(),
@@ -854,7 +823,7 @@ impl Supervisor {
     fn exports_env(&self) -> bool {
         let exports = match self.state {
             ProcState::Disabled => true,
-            ProcState::Failed(reason) => reason.exports_env(),
+            ProcState::Failed(failure) => FailReason::from(failure).exports_env(),
             ProcState::Idle | ProcState::Running(_) | ProcState::Backoff { .. } => false,
         };
         exports && !self.env_elsewhere && self.export
@@ -872,7 +841,7 @@ impl Supervisor {
     /// Enters `Failed`, exporting the whole environment through the fallback unless `reason`
     /// (or an earlier one) says that it is another session's.
     fn fail(&mut self, reason: FailReason) {
-        self.state = ProcState::Failed(reason);
+        self.state = ProcState::Failed(reason.into());
         if !reason.exports_env() {
             self.env_elsewhere = true;
             // The portal held its batch back: what the snapshot for it read was the other
@@ -902,29 +871,25 @@ impl Supervisor {
     pub fn reap(&mut self) {
         self.fallback.reap();
     }
+}
 
-    /// Takes the running process out if it is the one with `serial`.
-    fn take_running(&mut self, serial: u64) -> Option<PortalProcess> {
-        match std::mem::replace(&mut self.state, ProcState::Idle) {
-            ProcState::Running(process) if process.serial == serial => Some(process),
-            state => {
-                self.state = state;
-                None
-            }
-        }
-    }
+impl Deref for Supervisor {
+    type Target = HelperSupervisor<PortalLink>;
 
-    /// The running or stopping process with `serial`.
-    fn process_mut(&mut self, serial: u64) -> Option<&mut PortalProcess> {
-        let running = match &mut self.state {
-            ProcState::Running(process) => Some(process),
-            _ => None,
-        };
-        running
-            .into_iter()
-            .chain(self.stopping.iter_mut())
-            .find(|process| process.serial == serial)
+    fn deref(&self) -> &Self::Target {
+        &self.process
     }
+}
+
+impl DerefMut for Supervisor {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.process
+    }
+}
+
+/// The portal's process supervisor in the event loop's data, for its timers.
+fn portal_process(state: &mut Skarn) -> &mut HelperSupervisor<PortalLink> {
+    &mut state.portal.supervisor.process
 }
 
 /// Applies the session-environment part of `general` to `supervisor`, with every config
@@ -959,30 +924,12 @@ pub fn apply_env_config(
     supervisor.send_env_changes();
 }
 
-/// Asks `process` to stop: SIGTERM now, SIGKILL after [`KILL_TIMEOUT`] if it is still there.
-fn terminate_portal(handle: &LoopHandle<'static, Skarn>, process: &mut PortalProcess) {
-    if process.kill_timer.is_some() {
-        return;
-    }
-    if let Err(err) = pidfd_send_signal(&*process.pidfd, Signal::TERM) {
-        debug!(pid = process.child.id(), "cannot send SIGTERM to the portal: {err}");
-    }
-    let serial = process.serial;
-    match handle.insert_source(Timer::from_duration(KILL_TIMEOUT), move |_, _, state| {
-        state.kill_portal(serial);
-        TimeoutAction::Drop
-    }) {
-        Ok(timer) => process.kill_timer = Some(timer),
-        Err(err) => warn!("cannot arm the portal's SIGKILL timer: {}", err.error),
-    }
-}
-
 impl Skarn {
     /// Starts the portal, unless `[general] portal = false`, and leaves `Idle`: from here on
     /// config changes start and stop it ([`Skarn::set_portal_enabled`]). Called once, by the
     /// backend's startup after the outputs and XWayland.
     pub fn start_portal(&mut self) {
-        if !matches!(self.portal.supervisor.state, ProcState::Idle) {
+        if !self.portal.supervisor.is_idle() {
             return;
         }
         if self.portal.supervisor.enabled {
@@ -1032,14 +979,7 @@ impl Skarn {
             return;
         }
         info!("[general] portal = false: stopping the portal");
-        match std::mem::replace(&mut supervisor.state, ProcState::Disabled) {
-            ProcState::Running(mut process) => {
-                terminate_portal(&self.handle, &mut process);
-                self.portal.supervisor.stopping.push(process);
-            }
-            ProcState::Backoff { timer } => self.handle.remove(timer),
-            ProcState::Idle | ProcState::Disabled | ProcState::Failed(_) => {}
-        }
+        supervisor.stop(&self.handle, portal_process);
         self.portal_disabled();
     }
 
@@ -1061,11 +1001,13 @@ impl Skarn {
             .update_env(env.iter().map(|(name, value)| (*name, value.as_str())));
     }
 
-    /// Puts `commands` (`[general] startup`) behind the startup gate: they run once the portal
-    /// is ready, after 2 s at the latest, or at once when the portal was disabled or has failed
-    /// already (which opened the gate). Called once, by the backend's startup.
+    /// Puts `commands` (`[general] startup`) behind the startup gate: they run once every waiter
+    /// has reported ([`Skarn::startup_gate_ready`]), after 2 s at the latest, or at once when
+    /// every waiter has reported already (the portal was disabled or has failed, and nothing else
+    /// waits). Called once, by the backend's startup, after every waiter was registered.
     pub fn arm_startup_gate(&mut self, commands: Vec<String>) {
         if let Some(commands) = self.portal.gate.arm(commands) {
+            debug!("startup gate open: nothing to wait for");
             self.run_startup_commands(commands);
             return;
         }
@@ -1074,20 +1016,38 @@ impl Skarn {
             .insert_source(Timer::from_duration(STARTUP_GATE_TIMEOUT), |_, _, state| {
                 // This timer is the one firing: it goes away on its own.
                 state.portal.gate.timer = None;
-                state.release_startup_gate("the portal was not ready within 2 s");
+                let pending: Vec<GateWaiter> = state.portal.gate.pending().collect();
+                debug!(?pending, "still waiting for the startup gate's waiters after 2 s");
+                state.release_startup_gate("not every waiter was ready within 2 s");
                 TimeoutAction::Drop
             }) {
             Ok(timer) => self.portal.gate.timer = Some(timer),
             Err(err) => {
-                warn!("cannot wait for the portal before the startup commands: {}", err.error);
+                warn!(
+                    "cannot wait for the startup gate's waiters before the startup commands: {}",
+                    err.error
+                );
                 self.release_startup_gate("no timer to wait with");
             }
         }
     }
 
+    /// `waiter` reported: it is ready, disabled, has failed or is missing. The gate opens when it
+    /// was the last waiter and the commands are armed; before they are, [`Skarn::arm_startup_gate`]
+    /// finds nothing left to wait for and runs them at once. A report after the gate opened is
+    /// ignored.
+    pub fn startup_gate_ready(&mut self, waiter: GateWaiter) {
+        if !self.portal.gate.ready(waiter) {
+            return;
+        }
+        debug!(?waiter, "the startup gate's last waiter reported");
+        if self.portal.gate.is_armed() {
+            self.release_startup_gate("every waiter reported");
+        }
+    }
+
     /// Opens the startup gate, running `[general] startup` once per compositor lifetime:
-    /// when the portal is ready, when it is disabled or has failed, and 2 s after startup.
-    /// `why` says which, for the log.
+    /// when every waiter has reported, and 2 s after startup. `why` says which, for the log.
     pub fn release_startup_gate(&mut self, why: &str) {
         if self.portal.gate.is_open() {
             return;
@@ -1110,16 +1070,7 @@ impl Skarn {
     /// Compositor exit: SIGTERM to every portal process, without waiting. Its Wayland connection
     /// closes with the display anyway.
     pub fn stop_portal(&self) {
-        let supervisor = &self.portal.supervisor;
-        let running = match &supervisor.state {
-            ProcState::Running(process) => Some(process),
-            _ => None,
-        };
-        for process in running.into_iter().chain(&supervisor.stopping) {
-            if let Err(err) = pidfd_send_signal(&*process.pidfd, Signal::TERM) {
-                debug!(pid = process.child.id(), "cannot send SIGTERM to the portal: {err}");
-            }
-        }
+        self.portal.supervisor.terminate_all();
     }
 
     /// Compositor exit, after [`Skarn::stop_portal`]: puts back the session environment Skarn
@@ -1147,8 +1098,7 @@ impl Skarn {
             return;
         };
         self.refresh_portal_env();
-        self.portal.supervisor.serial += 1;
-        let serial = self.portal.supervisor.serial;
+        let serial = self.portal.supervisor.next_serial();
         match self.launch_portal(&binary, serial) {
             Ok(process) => {
                 info!(pid = process.child.id(), binary = %binary.display(), "portal started");
@@ -1191,15 +1141,13 @@ impl Skarn {
                     role = %data.role,
                     "wayland client connected"
                 );
-                Ok(PortalProcess {
+                Ok(HelperProcess::new(
+                    &PORTAL,
                     serial,
                     child,
                     pidfd,
-                    client,
-                    ping,
-                    started: Instant::now(),
-                    kill_timer: None,
-                })
+                    PortalLink { client, ping },
+                ))
             }
             Err(err) => {
                 let _ = child.kill();
@@ -1217,21 +1165,19 @@ impl Skarn {
         child: &Child,
         ping: PingSource,
     ) -> io::Result<(Arc<OwnedFd>, RegistrationToken)> {
-        let pidfd = Arc::new(pidfd_open(Pid::from_child(child), PidfdFlags::empty())?);
         let ping = self
             .handle
             .insert_source(ping, move |(), _, state| state.portal_disconnected(serial))
             .map_err(|err| io::Error::other(err.error))?;
-        let exit = Generic::new(pidfd.clone(), Interest::READ, Mode::Level);
-        let watched = self.handle.insert_source(exit, move |_, _, state| {
-            state.portal_exited(serial);
-            Ok(PostAction::Remove)
-        });
-        if let Err(err) = watched {
-            self.handle.remove(ping);
-            return Err(io::Error::other(err.error));
+        match helpers::watch_exit(&self.handle, child, move |state: &mut Skarn| {
+            state.portal_exited(serial)
+        }) {
+            Ok(pidfd) => Ok((pidfd, ping)),
+            Err(err) => {
+                self.handle.remove(ping);
+                Err(err)
+            }
         }
-        Ok((pidfd, ping))
     }
 
     /// Closes the portal's client, if it is still connected.
@@ -1244,8 +1190,7 @@ impl Skarn {
     /// The pidfd reports that the process with `serial` exited.
     fn portal_exited(&mut self, serial: u64) {
         let supervisor = &mut self.portal.supervisor;
-        if let Some(index) = supervisor.stopping.iter().position(|process| process.serial == serial) {
-            let process = supervisor.stopping.swap_remove(index);
+        if let Some(process) = supervisor.take_stopping(serial) {
             let exit = self.reap_portal(process);
             info!(%exit, "portal stopped");
             return;
@@ -1261,51 +1206,33 @@ impl Skarn {
     }
 
     /// Stops watching `process` and reaps it (its pidfd is readable, so it has exited).
-    fn reap_portal(&mut self, mut process: PortalProcess) -> PortalExit {
-        self.handle.remove(process.ping);
-        if let Some(timer) = process.kill_timer.take() {
-            self.handle.remove(timer);
-        }
+    fn reap_portal(&mut self, process: PortalProcess) -> PortalExit {
+        let (exit, link) = process.reap(&self.handle);
+        self.handle.remove(link.ping);
         // The connection normally closed with the process; a copy of the socket it passed on
         // must not keep the privileged client alive.
-        self.kill_portal_client(&process.client);
-        match process.child.wait() {
-            Ok(status) => PortalExit::from(status),
-            Err(err) => {
-                warn!(pid = process.child.id(), "cannot reap the portal: {err}");
-                PortalExit::Code(1)
-            }
-        }
+        self.kill_portal_client(&link.client);
+        exit
     }
 
     /// The portal ended (or never started): restart it after the policy's delay, or give up.
     fn portal_ended(&mut self, exit: PortalExit) {
-        match self.portal.supervisor.policy.after_exit(exit, Instant::now()) {
-            Verdict::Restart(delay) => {
-                let timer = self.handle.insert_source(Timer::from_duration(delay), |_, _, state| {
-                    state.portal_backoff_over();
-                    TimeoutAction::Drop
-                });
-                match timer {
-                    Ok(timer) => {
-                        info!("restarting the portal in {delay:?}");
-                        self.portal.supervisor.state = ProcState::Backoff { timer };
-                    }
-                    Err(err) => {
-                        // The policy still bounds the restarts.
-                        warn!("cannot delay the portal's restart, restarting it now: {}", err.error);
-                        self.spawn_portal();
-                    }
-                }
-            }
-            Verdict::Fail(reason) => self.portal_failed(reason),
+        let after = self
+            .portal
+            .supervisor
+            .after_exit(&self.handle, exit, |state: &mut Skarn| state.portal_backoff_over());
+        match after {
+            AfterExit::Backoff(delay) => info!("restarting the portal in {delay:?}"),
+            // The policy still bounds the restarts.
+            AfterExit::RestartNow => self.spawn_portal(),
+            AfterExit::Failed(failure) => self.portal_failed(failure.into()),
         }
     }
 
     /// The restart delay is over.
     fn portal_backoff_over(&mut self) {
         // The timer firing is the one in the state; it goes away on its own.
-        if matches!(self.portal.supervisor.state, ProcState::Backoff { .. }) {
+        if self.portal.supervisor.is_backing_off() {
             self.spawn_portal();
         }
     }
@@ -1327,33 +1254,16 @@ impl Skarn {
             pid = process.child.id(),
             "the portal's wayland connection closed; stopping it"
         );
-        terminate_portal(&self.handle, process);
-    }
-
-    /// The process with `serial` did not stop within [`KILL_TIMEOUT`] of SIGTERM.
-    fn kill_portal(&mut self, serial: u64) {
-        let Some(process) = self.portal.supervisor.process_mut(serial) else {
-            return;
-        };
-        // This timer is the one firing: it goes away on its own.
-        process.kill_timer = None;
-        warn!(
-            pid = process.child.id(),
-            "the portal did not stop within {} s; killing it",
-            KILL_TIMEOUT.as_secs()
-        );
-        if let Err(err) = pidfd_send_signal(&*process.pidfd, Signal::KILL) {
-            debug!(pid = process.child.id(), "cannot kill the portal: {err}");
-        }
+        process.terminate(&self.handle, portal_process);
     }
 
     /// `[general] portal = false`: Skarn exports the environment itself from now on, and the
-    /// startup commands need not wait.
+    /// startup commands need not wait for the portal.
     fn portal_disabled(&mut self) {
         info!("the portal is disabled");
         self.refresh_portal_env();
         self.portal.supervisor.disable();
-        self.release_startup_gate("the portal is disabled");
+        self.startup_gate_ready(GateWaiter::Portal);
     }
 
     /// Gives up on the portal for `reason`.
@@ -1368,13 +1278,13 @@ impl Skarn {
             FailReason::TooManyRestarts => error!(
                 "the portal ended again after {} restarts within {} s; giving up on it until [general] portal \
                  is switched off and on",
-                RestartPolicy::MAX_RESTARTS,
-                RestartPolicy::WINDOW.as_secs()
+                helpers::RestartPolicy::MAX_RESTARTS,
+                helpers::RestartPolicy::WINDOW.as_secs()
             ),
         }
         self.refresh_portal_env();
         self.portal.supervisor.fail(reason);
-        self.release_startup_gate("the portal failed");
+        self.startup_gate_ready(GateWaiter::Portal);
     }
 }
 
@@ -2376,5 +2286,138 @@ mod tests {
         });
         assert!(!disabled.enabled);
         assert!(matches!(disabled.state, ProcState::Idle), "recorded, not acted on");
+    }
+
+    // --- The startup gate's waiters (00 A16) ----------------------------------------------------
+
+    #[test]
+    fn the_gate_waits_for_every_registered_waiter_and_ignores_them_once_open() {
+        // The portal is a waiter from the start; the panel core registers its names.
+        let mut gate = StartupGate::default();
+        gate.wait_for(GateWaiter::PanelNames);
+        assert_eq!(gate.arm(vec!["waybar".into()]), None, "held back");
+        assert!(!gate.ready(GateWaiter::AuthAgent), "not waited for");
+        assert!(!gate.ready(GateWaiter::Portal), "the panel's names are still pending");
+        assert!(!gate.ready(GateWaiter::Portal), "a second report changes nothing");
+        assert_eq!(gate.pending().collect::<Vec<_>>(), [GateWaiter::PanelNames]);
+        assert!(gate.ready(GateWaiter::PanelNames), "the last waiter");
+        assert!(!gate.is_open(), "Skarn opens it, which runs the commands");
+        assert_eq!(gate.open(), ["waybar"]);
+
+        // Once open, waiters are ignored and the commands do not come back.
+        gate.wait_for(GateWaiter::AuthAgent);
+        assert_eq!(gate.pending().count(), 0);
+        assert!(!gate.ready(GateWaiter::AuthAgent));
+        assert!(gate.open().is_empty(), "once per compositor lifetime");
+
+        // Every waiter reported before the commands were armed (the portal failed at once, the
+        // helper was missing): they go straight through.
+        let mut gate = StartupGate::default();
+        gate.wait_for(GateWaiter::PanelNames);
+        gate.wait_for(GateWaiter::AuthAgent);
+        assert!(!gate.ready(GateWaiter::Portal));
+        assert!(!gate.ready(GateWaiter::AuthAgent));
+        assert!(gate.ready(GateWaiter::PanelNames));
+        assert_eq!(gate.arm(vec!["kitty".into()]), Some(vec!["kitty".into()]));
+        assert!(gate.is_open());
+    }
+
+    /// A compositor without devices (the seat harness), or `None` when the machine has no DRM
+    /// node for it, and a file for startup commands to append to.
+    fn gate_harness(name: &str) -> Option<(crate::input::seat_tests::Harness, PathBuf)> {
+        let harness = crate::input::seat_tests::Harness::new()?;
+        let dir = temp_dir(name);
+        Some((harness, dir.join("ran")))
+    }
+
+    /// A startup command appending `line` to `out`.
+    fn append(out: &Path, line: &str) -> String {
+        format!("echo {line} >> '{}'", out.display())
+    }
+
+    /// What the startup commands wrote to `out`, once `lines` are there or after `within`.
+    fn ran(out: &Path, lines: usize, within: Duration) -> Vec<String> {
+        let deadline = Instant::now() + within;
+        loop {
+            let seen: Vec<String> = std::fs::read_to_string(out)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            if seen.len() >= lines || Instant::now() >= deadline {
+                return seen;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_disabled_portal_and_a_failed_helper_count_as_reported_and_the_commands_run_once() {
+        let Some((mut harness, out)) = gate_harness("gate-reported") else {
+            return;
+        };
+        let state = &mut harness.state;
+        state.portal.gate.wait_for(GateWaiter::PanelNames);
+        // `[general] portal = false`: the portal reports at once, before the gate is armed.
+        state.portal.supervisor.enabled = false;
+        state.start_portal();
+        assert!(matches!(state.portal.supervisor.state, ProcState::Disabled));
+        state.arm_startup_gate(vec![append(&out, "startup")]);
+        assert!(!state.portal.gate.is_open(), "the panel's names are pending");
+
+        // The panel helper failed (or was missing): the last waiter reported.
+        state.startup_gate_ready(GateWaiter::PanelNames);
+        assert!(state.portal.gate.is_open());
+        assert_eq!(ran(&out, 1, secs(10)), ["startup"]);
+
+        // Reports after the gate opened change nothing, and the 2 s timer is gone.
+        state.startup_gate_ready(GateWaiter::PanelNames);
+        state.startup_gate_ready(GateWaiter::Portal);
+        state.release_startup_gate("again");
+        harness
+            .event_loop
+            .dispatch(
+                Some(STARTUP_GATE_TIMEOUT + Duration::from_millis(300)),
+                &mut harness.state,
+            )
+            .unwrap();
+        assert_eq!(
+            ran(&out, 2, Duration::from_millis(500)),
+            ["startup"],
+            "once per compositor lifetime"
+        );
+        let _ = std::fs::remove_dir_all(out.parent().unwrap());
+    }
+
+    #[test]
+    fn the_gate_opens_after_2_s_whatever_is_still_pending() {
+        let Some((mut harness, out)) = gate_harness("gate-timeout") else {
+            return;
+        };
+        let state = &mut harness.state;
+        state.portal.gate.wait_for(GateWaiter::PanelNames);
+        state.portal.gate.wait_for(GateWaiter::AuthAgent);
+        // The portal is ready; the panel's helpers never report.
+        state.startup_gate_ready(GateWaiter::Portal);
+        let armed = Instant::now();
+        state.arm_startup_gate(vec![append(&out, "startup")]);
+        assert!(!state.portal.gate.is_open());
+
+        let deadline = armed + secs(10);
+        while !harness.state.portal.gate.is_open() && Instant::now() < deadline {
+            harness
+                .event_loop
+                .dispatch(Some(Duration::from_millis(100)), &mut harness.state)
+                .unwrap();
+        }
+        assert!(harness.state.portal.gate.is_open(), "the timer opened it");
+        assert!(armed.elapsed() >= STARTUP_GATE_TIMEOUT, "not before 2 s");
+        assert_eq!(ran(&out, 1, secs(10)), ["startup"]);
+
+        // A waiter reporting late runs nothing more.
+        harness.state.startup_gate_ready(GateWaiter::PanelNames);
+        harness.state.startup_gate_ready(GateWaiter::AuthAgent);
+        assert_eq!(ran(&out, 2, Duration::from_millis(500)), ["startup"]);
+        let _ = std::fs::remove_dir_all(out.parent().unwrap());
     }
 }
