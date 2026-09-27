@@ -145,6 +145,48 @@ pub fn task_close(windows: usize) -> &'static str {
     }
 }
 
+// ---- the launcher (CMP.7) ------------------------------------------------------------------
+
+/// The search field's placeholder (the port's `modules/Launcher.qml:167`).
+pub const LAUNCHER_PLACEHOLDER: &str = "Search apps, calculate, convert, or search the web…";
+/// The left pane's first two rows.
+pub const LAUNCHER_FAVOURITES: &str = "Favourites";
+pub const LAUNCHER_ALL_APPS: &str = "All Apps";
+/// The calculator row's hint.
+pub const LAUNCHER_ENTER_COPIES: &str = "Enter copies";
+/// The grid's empty states (03 §6.2).
+pub const LAUNCHER_FAVOURITES_EMPTY: &str = "Right-click an app to add it here";
+pub const LAUNCHER_NO_MATCH: &str = "No apps match";
+pub const LAUNCHER_LOADING: &str = "Loading applications…";
+pub const LAUNCHER_UNAVAILABLE: &str = "Applications unavailable";
+/// The context menu's favourite toggle.
+pub const LAUNCHER_ADD_FAVOURITE: &str = "Add to Favourites";
+pub const LAUNCHER_REMOVE_FAVOURITE: &str = "Remove from Favourites";
+
+/// The web row: `Search the web for “q”`.
+pub fn launcher_web_search(query: &str) -> String {
+    format!("Search the web for “{query}”")
+}
+
+/// A category's row in the left pane (the port's `services/Apps.qml:14-29`).
+pub fn launcher_category(category: crate::panel::launcher::search::Category) -> &'static str {
+    use crate::panel::launcher::search::Category;
+    match category {
+        Category::AudioVideo => "Audio & Video",
+        Category::Development => "Development",
+        Category::Education => "Education",
+        Category::Games => "Games",
+        Category::Graphics => "Graphics",
+        Category::Internet => "Internet",
+        Category::Office => "Office",
+        Category::Science => "Science",
+        Category::Settings => "Settings",
+        Category::System => "System",
+        Category::Utilities => "Utilities",
+        Category::Other => "Other",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

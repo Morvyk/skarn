@@ -30,13 +30,15 @@ use super::{
     component::{Intent, OpenMenu, OpenPopup, PanelActivation, PopupId, UiSurface},
     config::PanelConfigDiff,
     core::PanelEvent,
-    host::{Band, CrossAlign, Edge, Place, ShadowStyle, ShellId, SurfaceSpec},
+    host::{Band, CrossAlign, Edge, KeyboardMode, Place, ShadowStyle, ShellId, SurfaceSpec},
 };
 use crate::{
     ipc::actions::{ActionContext, ActionStart},
+    selection::{PASTE_LIMIT, PASTE_TIMEOUT},
     state::Skarn,
     ui::{
         kit::{
+            text_edit::{FieldKey, TextEdit},
             time::Transition,
             widgets::menu::{MenuInput, MenuStack},
             WidgetId,
@@ -107,6 +109,10 @@ impl Skarn {
         let ui = &mut self.panel.ui;
         for component in &mut ui.components {
             intents.extend(component.helper_events(&events, &ui.world));
+        }
+        // What the open popup wants done of the events (the launcher's answers, CMP.7).
+        if let Some(open) = ui.popup.as_mut() {
+            intents.extend(open.popup.take_intents());
         }
         self.panel_apply_intents(intents, None);
         self.panel_toasts_model_changed();
@@ -270,6 +276,7 @@ impl Skarn {
                 let cx = ui.world.cx(&open.output, None);
                 let intents = open.popup.activate(&cx, widget, how);
                 ui.bump(&mut self.panel.host, id);
+                let intents = self.panel_popup_menus(id, intents);
                 self.panel_apply_intents(intents, None);
             }
             Some(UiSurface::Menu) => self.panel_menu_input(MenuInput::Activation(id, widget, how)),
@@ -283,12 +290,22 @@ impl Skarn {
         let ui = &mut self.panel.ui;
         match ui.surfaces.get(&id) {
             Some(UiSurface::Popup) => {
+                if !ui.popup.as_ref().is_some_and(|open| open.id == id) {
+                    return;
+                }
+                // A paste into its field: the clipboard is read without waiting, and the text
+                // comes back through `take_pastes` (CMP.7).
+                if TextEdit::field_key(&key) == Some(FieldKey::Paste) && self.panel_text_focused(id) {
+                    self.read_selection_text(PASTE_LIMIT, PASTE_TIMEOUT, id);
+                }
+                let ui = &mut self.panel.ui;
                 let Some(open) = ui.popup.as_mut().filter(|open| open.id == id) else {
                     return;
                 };
                 let cx = ui.world.cx(&open.output, None);
                 let (used, intents) = open.popup.key(&cx, &key);
                 ui.bump(&mut self.panel.host, id);
+                let intents = self.panel_popup_menus(id, intents);
                 self.panel_apply_intents(intents, None);
                 if !used && key.modified == Keysym::Escape {
                     self.panel_close_popup();
@@ -307,7 +324,9 @@ impl Skarn {
         };
         let cx = ui.world.cx(&open.output, None);
         if open.popup.paste(&cx, text) {
+            let intents = open.popup.take_intents();
             ui.bump(&mut self.panel.host, id);
+            self.panel_apply_intents(intents, None);
         }
     }
 
@@ -363,6 +382,11 @@ impl Skarn {
         }
         let cx = ui.world.cx(&output, None);
         let intents = ui.components[owner].menu_outcome(&popup, outcome, &cx);
+        // A popup's own menu may change what it shows (the launcher's favourites, CMP.7).
+        if let Some(open) = ui.popup.as_ref().filter(|open| open.popup.id() == popup) {
+            let id = open.id;
+            ui.bump(&mut panel.host, id);
+        }
         self.panel_apply_intents(intents, None);
     }
 
@@ -429,6 +453,12 @@ impl Skarn {
                 }
                 Intent::MenuModel { owner, model } => self.panel_menu_model(owner, model.clone()),
                 Intent::CloseMenu { owner } => self.panel_close_menu(owner),
+                Intent::CopyText(text) => {
+                    self.panel_copy_text(text);
+                }
+                Intent::WebSearch(query) => {
+                    self.panel_web_search(query);
+                }
             }
             #[cfg(test)]
             self.panel.ui.applied.push(intent);
@@ -520,6 +550,7 @@ impl Skarn {
         let surface = host.open(spec, now);
         let ui = &mut self.panel.ui;
         ui.surfaces.insert(surface, UiSurface::Popup);
+        let keyboard = popup.keyboard();
         ui.popup = Some(OpenPopup {
             id: surface,
             output: output.to_owned(),
@@ -528,6 +559,9 @@ impl Skarn {
         });
         if let Some(bar) = bar {
             ui.bump(&mut self.panel.host, bar);
+        }
+        if keyboard == KeyboardMode::OnOpen {
+            self.panel_focus_first_field(surface);
         }
         true
     }
@@ -632,6 +666,59 @@ impl Skarn {
         for level in levels {
             ui.forget(level);
         }
+    }
+
+    // ---- popups with fields and their own menus (CMP.7) ----------------------------------
+
+    /// A popup that takes the keyboard as it opens starts with the focus on its first text
+    /// field (the launcher's search), so typing, the arrows and Enter reach it from the first
+    /// key. It is laid out for that at once.
+    fn panel_focus_first_field(&mut self, id: ShellId) {
+        self.panel_ensure_layouts();
+        let host = &mut self.panel.host;
+        let Some(field) = host
+            .frame(id)
+            .and_then(|frame| frame.stops.iter().find(|stop| stop.text).map(|stop| stop.id))
+        else {
+            return;
+        };
+        if let Some(state) = host.state_mut(id) {
+            state.focused = Some(field);
+        }
+    }
+
+    /// Whether surface `id`'s focused widget is a text field.
+    fn panel_text_focused(&self, id: ShellId) -> bool {
+        let host = &self.panel.host;
+        let focused = host.state(id).and_then(|state| state.focused);
+        match (focused, host.frame(id)) {
+            (Some(focused), Some(frame)) => frame.stop_of(focused).is_some_and(|stop| stop.text),
+            _ => false,
+        }
+    }
+
+    /// The menus popup `id` opens as its own (owner: the popup's id) are anchored in its card's
+    /// coordinates, which only the host knows: moved onto the output here. Other menus (a task
+    /// menu from the overflow) already name an output-local anchor.
+    fn panel_popup_menus(&self, id: ShellId, mut intents: Vec<Intent>) -> Vec<Intent> {
+        let own = self
+            .panel
+            .ui
+            .popup
+            .as_ref()
+            .filter(|open| open.id == id)
+            .map(|open| open.popup.id());
+        let at = self.panel.host.rect(id).map(|card| card.loc);
+        if let (Some(own), Some(at)) = (own, at) {
+            for intent in &mut intents {
+                if let Intent::Menu { owner, anchor, .. } = intent {
+                    if *owner == own {
+                        anchor.loc += at;
+                    }
+                }
+            }
+        }
+        intents
     }
 
     /// The body of `on_panel_config_changed` for the components: the config they read, and the
@@ -746,10 +833,10 @@ mod tests {
                 output: OUT.into()
             }]
         );
-        // The launcher is CMP.7's: nothing opens yet, and nothing is left pressed.
-        assert!(!h.state.panel.host.is_open(Band::Popup, None));
+        // The launcher opens above it (CMP.7), which shows it open and not left pressed.
+        assert!(h.state.panel.host.is_open(Band::Popup, None));
         let (_, launcher) = h.anchor("launcher");
-        assert!(!launcher.state.pressed && !launcher.state.open);
+        assert!(!launcher.state.pressed && launcher.state.open);
     }
 
     #[test]
@@ -830,76 +917,6 @@ mod tests {
         assert!(pill.state.selected);
     }
 
-    /// The launcher's popup and nothing else, standing in for S2 CMP.7's launcher.
-    struct StubLauncher;
-
-    impl crate::panel::component::Component for StubLauncher {
-        fn slot(&self) -> crate::panel::bar::Slot {
-            crate::panel::bar::Slot::Launcher
-        }
-
-        fn bar_item(
-            &self,
-            _cx: &crate::panel::component::Cx<'_>,
-            _measure: &mut crate::ui::kit::measure::TextMeasure<'_>,
-        ) -> Option<crate::panel::bar::BarItem> {
-            None
-        }
-
-        fn draw_bar(
-            &self,
-            _cx: &crate::panel::component::Cx<'_>,
-            _place: &crate::panel::bar::SlotPlace,
-            _paint: &mut crate::panel::component::BarPaint<'_>,
-        ) {
-        }
-
-        fn bar_anchors(&self, _cx: &crate::panel::component::Cx<'_>) -> Vec<crate::panel::host::AnchorSpec> {
-            Vec::new()
-        }
-
-        fn owns(&self, _widget: WidgetId) -> bool {
-            false
-        }
-
-        fn popup(
-            &mut self,
-            id: &PopupId,
-            _cx: &crate::panel::component::Cx<'_>,
-        ) -> Option<Box<dyn crate::panel::component::PanelPopup>> {
-            (*id == PopupId::Launcher).then(|| Box::new(StubPopup) as Box<dyn crate::panel::component::PanelPopup>)
-        }
-    }
-
-    struct StubPopup;
-
-    impl crate::panel::component::PanelPopup for StubPopup {
-        fn id(&self) -> PopupId {
-            PopupId::Launcher
-        }
-
-        fn size(
-            &self,
-            _cx: &crate::panel::component::Cx<'_>,
-            _lcx: &mut crate::ui::kit::layout::LayoutCx<'_, '_>,
-        ) -> smithay::utils::Size<i32, smithay::utils::Logical> {
-            (200, 100).into()
-        }
-
-        fn layout(
-            &self,
-            _cx: &crate::panel::component::Cx<'_>,
-            size: smithay::utils::Size<i32, smithay::utils::Logical>,
-            _lcx: &mut crate::ui::kit::layout::LayoutCx<'_, '_>,
-        ) -> crate::ui::kit::Frame {
-            crate::ui::kit::Frame::new(size)
-        }
-
-        fn anchors(&self, _cx: &crate::panel::component::Cx<'_>) -> Vec<crate::panel::host::AnchorSpec> {
-            vec![crate::panel::host::AnchorSpec::surface("stub-launcher")]
-        }
-    }
-
     fn toggle(popup: PanelPopupName, output: OutputRef) -> Action {
         Action::PanelToggle { popup, output }
     }
@@ -918,12 +935,9 @@ mod tests {
             return;
         };
         let _watchdog = Watchdog::new("panel-toggle");
-        // Without a component that has it (the launcher is CMP.7's), the action says so.
         let launcher = toggle(PanelPopupName::Launcher, OutputRef::Focused);
-        let err = run(&mut h, &launcher).unwrap_err();
-        assert_eq!(err.code, skarn_ipc::ErrorCode::Unsupported);
-        assert_eq!(err.data, Some(serde_json::json!({ "feature": "panel-launcher" })));
-        // So are the dialogs until their packages open them.
+        // Without a component that has it, the action says so: the dialogs until their packages
+        // open them.
         for popup in [
             PanelPopupName::Clipboard,
             PanelPopupName::Wallpaper,
@@ -936,7 +950,6 @@ mod tests {
             );
         }
 
-        h.state.panel.ui.components.push(Box::new(StubLauncher));
         let reply = run(&mut h, &launcher).unwrap();
         assert_eq!(reply.output.as_deref(), Some(OUT));
         h.turn();
@@ -945,7 +958,7 @@ mod tests {
             h.state.panel.ui.popup.as_ref().map(|open| open.output.as_str()),
             Some(OUT)
         );
-        assert!(keys(&mut h).iter().any(|key| key == "stub-launcher"));
+        assert!(keys(&mut h).iter().any(|key| key == "launcher:search"));
         // Again: the open one closes.
         run(&mut h, &launcher).unwrap();
         h.turn();
@@ -976,10 +989,9 @@ mod tests {
             return;
         };
         let _watchdog = Watchdog::new("Super+Space");
-        h.state.panel.ui.components.push(Box::new(StubLauncher));
         h.key("Super+Space");
         assert!(h.state.panel.ui.popup.is_some(), "the panel's default layer bound it");
-        assert!(keys(&mut h).iter().any(|key| key == "stub-launcher"));
+        assert!(keys(&mut h).iter().any(|key| key == "launcher:search"));
     }
 
     #[test]
@@ -988,7 +1000,6 @@ mod tests {
             return;
         };
         let _watchdog = Watchdog::new("panel-toggle while locked");
-        h.state.panel.ui.components.push(Box::new(StubLauncher));
         h.state.lock_abandoned_for_test();
         let err = run(&mut h, &toggle(PanelPopupName::Launcher, OutputRef::Focused)).unwrap_err();
         assert_eq!(err.code, skarn_ipc::ErrorCode::InputBlocked);

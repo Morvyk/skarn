@@ -370,6 +370,8 @@ pub use super::clock::{Clock, CLOCK};
 pub(crate) fn components() -> Vec<Box<dyn Component>> {
     vec![
         Box::new(LauncherButton),
+        // The launcher's popup and its state (CMP.7); the button above is the bar's.
+        Box::new(super::launcher::Launcher::default()),
         Box::new(Pills::default()),
         Box::new(super::notifications::Notifications::default()),
         Box::new(super::tray::Tray::default()),

@@ -199,6 +199,12 @@ pub enum Intent {
     MenuModel { owner: PopupId, model: MenuModel },
     /// Closes `owner`'s open menu; its owner hears nothing more of it.
     CloseMenu { owner: PopupId },
+    /// Makes this text the clipboard, owned by Skarn (the launcher's calculator result, CMP.7,
+    /// [`Skarn::panel_copy_text`]).
+    CopyText(String),
+    /// Searches the web for this query with `[panel.launcher] search_url` (the launcher's web
+    /// row, CMP.7, [`Skarn::panel_web_search`]).
+    WebSearch(String),
 }
 
 /// Where a component's bar item draws: the frame, the kit's theme, the bar's widget state, the
@@ -363,6 +369,12 @@ pub trait PanelPopup {
 
     /// It closed (Escape, an outside click, its button, the lock): what should happen then.
     fn closed(&mut self, _cx: &Cx<'_>) -> Vec<Intent> {
+        Vec::new()
+    }
+
+    /// What it wants done that came of neither a click nor a key: a paste, a helper's answer
+    /// ([`PanelPopup::panel_event`]). Taken after those (CMP.7).
+    fn take_intents(&mut self) -> Vec<Intent> {
         Vec::new()
     }
 }
