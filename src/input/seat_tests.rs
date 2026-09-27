@@ -187,6 +187,18 @@ impl Harness {
     /// Maps an output `name` of `size` at `location` in the space and announces it
     /// (`on_output_added`: the workspaces give it one to show), as a backend does.
     pub(crate) fn add_output(&mut self, name: &str, size: (i32, i32), location: (i32, i32)) -> Output {
+        self.add_output_scaled(name, size, location, 1.0)
+    }
+
+    /// [`Harness::add_output`] at `scale`: `size` is the mode's (physical pixels), `location`
+    /// logical, as a backend maps them.
+    pub(crate) fn add_output_scaled(
+        &mut self,
+        name: &str,
+        size: (i32, i32),
+        location: (i32, i32),
+        scale: f64,
+    ) -> Output {
         let properties = PhysicalProperties {
             size: (600, 340).into(),
             subpixel: Subpixel::Unknown,
@@ -201,7 +213,11 @@ impl Harness {
         output.change_current_state(
             Some(mode),
             Some(Transform::Normal),
-            Some(smithay::output::Scale::Integer(1)),
+            Some(if scale == 1.0 {
+                smithay::output::Scale::Integer(1)
+            } else {
+                smithay::output::Scale::Fractional(scale)
+            }),
             Some(location.into()),
         );
         output.set_preferred(mode);

@@ -12,6 +12,8 @@ pub mod config;
 pub mod core;
 pub mod host;
 pub mod stats;
+#[cfg(test)]
+pub(crate) mod testkit;
 pub mod theme;
 pub mod zone;
 
