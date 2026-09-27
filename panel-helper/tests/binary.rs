@@ -171,6 +171,8 @@ fn statuses(peer: &mut Peer) -> Vec<(Service, ServiceState)> {
         match peer.recv::<ToSkarn>().expect("the startup batch").0 {
             ToSkarn::Status { service, state } => statuses.push((service, state)),
             ToSkarn::Done { .. } => return statuses,
+            // A service switched off in the configuration empties its domain (the weather).
+            ToSkarn::Snapshot { .. } => {}
             other => panic!("unexpected {other:?} in the startup batch"),
         }
     }
