@@ -27,7 +27,7 @@ use std::{cell::RefCell, collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
 use skarn_panel_proto::{
     common::DomainSet,
-    panel::{AppId, ItemId, NotifId, Req, Service, ServiceState, WatchSet},
+    panel::{ActivateKind, AppId, ItemId, MenuEventKind, NotifId, Req, Service, ServiceState, WatchSet},
 };
 use smithay::utils::{Logical, Size};
 
@@ -163,20 +163,42 @@ pub enum Intent {
     TogglePopup { id: PopupId, output: String },
     /// Closes the open popup.
     ClosePopup,
-    /// Opens `model` as a menu of `owner` on `output`, above `anchor` (output-local).
+    /// Opens `model` as a menu of `owner` on `output`, above `anchor` (output-local); an empty
+    /// `anchor` from a bar widget: above that widget.
     Menu {
         owner: PopupId,
         model: MenuModel,
         output: String,
         anchor: Rect,
     },
-    /// What the panel shows that the helper keeps fresh.
+    /// What the panel shows that the helper keeps fresh, joined with every component's
+    /// [`Component::watch`].
     Watch(WatchSet),
     /// Invokes notification `id`'s action `key` (`"default"`: the notification itself) with a
     /// token minted for the click (CORE.6, CMP.9).
     NotifInvoke { id: NotifId, key: String },
     /// Opens a link of the panel (`http`, `https` and `mailto` only) with the opener (CORE.6).
     OpenUrl(String),
+    /// A click on tray item `item` (`kind`): the helper calls the item with a token minted for
+    /// the click, at the pointer's position ([`Skarn::panel_tray_activate`], ARC-9).
+    TrayActivate {
+        item: ItemId,
+        generation: u32,
+        kind: ActivateKind,
+    },
+    /// `event` on node `node` of tray item `item`'s open menu; a click carries a token minted
+    /// for it ([`Skarn::panel_tray_menu_event`]).
+    TrayMenuEvent {
+        item: ItemId,
+        generation: u32,
+        node: i32,
+        event: MenuEventKind,
+    },
+    /// Replaces the model of `owner`'s open menu, keeping open the submenus still in it (a
+    /// D-Bus menu's answer or change).
+    MenuModel { owner: PopupId, model: MenuModel },
+    /// Closes `owner`'s open menu; its owner hears nothing more of it.
+    CloseMenu { owner: PopupId },
 }
 
 /// Where a component's bar item draws: the frame, the kit's theme, the bar's widget state, the
@@ -266,6 +288,20 @@ pub trait Component {
     /// What became of a menu it opened as `owner`.
     fn menu_outcome(&mut self, _owner: &PopupId, _outcome: MenuOutcome, _cx: &Cx<'_>) -> Vec<Intent> {
         Vec::new()
+    }
+
+    /// The helper's transient events the components take (answers to their requests, a tray
+    /// menu's changes), after [`Component::model_changed`]: what should happen now. Called at
+    /// every turn the helper had news, with no events too, so a component can act on what
+    /// `model_changed` found (a menu whose item went away closes).
+    fn helper_events(&mut self, _events: &[PanelEvent], _world: &World) -> Vec<Intent> {
+        Vec::new()
+    }
+
+    /// What it shows that the helper keeps fresh only while shown (A6's `Watch`): the panel
+    /// tells the helper the union of the components' sets.
+    fn watch(&self) -> WatchSet {
+        WatchSet::empty()
     }
 }
 
@@ -386,6 +422,8 @@ pub struct PanelUi {
     pub(crate) desk_dirty: bool,
     /// `panel_apply` is running (an effect it applies may flush the host again).
     pub(crate) applying: bool,
+    /// What [`Intent::Watch`] last asked for, joined with the components' [`Component::watch`].
+    pub(crate) watch: WatchSet,
     /// The intents applied, in order, for the tests.
     #[cfg(test)]
     pub(crate) applied: Vec<Intent>,
@@ -408,6 +446,7 @@ impl Default for PanelUi {
             toasts: Toasts::default(),
             desk_dirty: true,
             applying: false,
+            watch: WatchSet::empty(),
             #[cfg(test)]
             applied: Vec::new(),
             #[cfg(test)]
@@ -640,6 +679,7 @@ impl ShellSource for PanelUi {
                 .map(|open| open.popup.anchors(&self.world.cx(&open.output, None)))
                 .unwrap_or_default(),
             Some(UiSurface::Toast) => self.toasts.anchors(id, &self.world),
+            Some(UiSurface::Menu) => self.menu_of(id).map(|menu| menu.stack.anchors(id)).unwrap_or_default(),
             _ => Vec::new(),
         }
     }

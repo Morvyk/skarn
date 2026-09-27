@@ -52,7 +52,10 @@ use smithay::{
 use super::Ctx;
 use crate::{
     decor::{buttons::Glyph, IconSource},
-    panel::host::{place::SUBMENU_OVERLAP, CrossAlign, Edge, Place, ShellActivation, ShellHost, ShellId, SurfaceSpec},
+    panel::host::{
+        place::SUBMENU_OVERLAP, AnchorSpec, AnchorState, CrossAlign, Edge, Place, ShellActivation, ShellHost, ShellId,
+        SurfaceSpec,
+    },
     ui::{
         kit::{
             faded, layout::LayoutCx, measure::TextMeasure, rect, widget_id, Align, Axis, Frame, HitOpts, ImageKey,
@@ -144,6 +147,16 @@ impl MenuModel {
             MenuKind::Submenu(Some(model)) => model.at(rest),
             _ => None,
         }
+    }
+
+    /// Whether `path` leads to a submenu, there or pending.
+    fn leads_to_submenu(&self, path: &[u32]) -> bool {
+        let Some((last, before)) = path.split_last() else {
+            return false;
+        };
+        self.at(before)
+            .and_then(|level| level.item(*last))
+            .is_some_and(|item| matches!(item.kind, MenuKind::Submenu(_)))
     }
 
     /// The submenu of the item `path` leads to, for setting it.
@@ -905,6 +918,53 @@ impl MenuStack {
         host.invalidate(self.levels[0].id);
     }
 
+    /// Replaces the whole model and keeps open the levels whose paths still lead to a submenu (a
+    /// D-Bus menu sends its whole tree again when a submenu it was asked for arrives, and while
+    /// it changes under the pointer): each kept level is drawn again; from the first level whose
+    /// path went away, the levels close.
+    pub fn replace_model(&mut self, host: &mut ShellHost, model: MenuModel) {
+        self.model = model;
+        if self.levels.is_empty() {
+            return;
+        }
+        let keep = (1..self.levels.len())
+            .find(|&index| !self.model.leads_to_submenu(&self.levels[index].path))
+            .unwrap_or(self.levels.len());
+        self.truncate(host, keep);
+        for level in &mut self.levels {
+            self.revisions += 1;
+            level.revision = self.revisions;
+            host.invalidate(level.id);
+        }
+    }
+
+    /// The anchors of level `id` (04 §2.2): the level as `menu`, then each row but separators as
+    /// `menu:item:<id>` with its label, `disabled` when it cannot be chosen, `selected` when its
+    /// check or radio mark is on, and `open` when its submenu is.
+    pub fn anchors(&self, id: ShellId) -> Vec<AnchorSpec> {
+        let Some(index) = self.index(id) else {
+            return Vec::new();
+        };
+        let open = self.levels[index].open;
+        let mut anchors = vec![AnchorSpec::surface("menu")];
+        self.with_level(index, |model| {
+            for item in model.items.iter().filter(|item| item.kind != MenuKind::Separator) {
+                let state = AnchorState {
+                    disabled: !item.enabled,
+                    selected: matches!(item.kind, MenuKind::Check(true) | MenuKind::Radio(true)),
+                    open: open == Some(item.id),
+                    ..AnchorState::default()
+                };
+                anchors.push(
+                    AnchorSpec::widget(format!("menu:item:{}", item.id), row_id(item.id))
+                        .label(item.label.clone())
+                        .state(state),
+                );
+            }
+        });
+        anchors
+    }
+
     /// Closes the menu (its owner did: nothing is returned).
     pub fn close(&mut self, host: &mut ShellHost) {
         if let Some(root) = self.levels.first() {
@@ -1326,6 +1386,51 @@ mod tests {
         fx.host.dismiss_chains(None);
         assert_eq!(fx.feed(ms(30)), [MenuOutcome::Closed]);
         assert!(!fx.stack.is_open());
+    }
+
+    #[test]
+    fn a_replaced_model_keeps_the_submenus_still_there_open_and_levels_have_anchors() {
+        let mut fx = Fixture::new(above(rect(400, 680, 40, 40)));
+        fx.click(fx.row(0, 2), ms(10));
+        assert_eq!(fx.feed(ms(10)), [MenuOutcome::Opened(vec![2])]);
+        fx.click(fx.row(1, 23), ms(20));
+        assert_eq!(fx.feed(ms(20)), [MenuOutcome::Opened(vec![2, 23])]);
+        let levels: Vec<ShellId> = fx.stack.levels().collect();
+
+        // The whole tree again, with "Later" read: every level stays, the pending one filled.
+        let mut filled = model();
+        *filled.submenu_mut(&[2, 23]).unwrap() = Some(MenuModel::new(vec![MenuItem::new(31, "Now")], 0));
+        let before: Vec<u64> = levels.iter().map(|id| fx.stack.revision(*id).unwrap()).collect();
+        fx.stack.replace_model(&mut fx.host, filled.clone());
+        fx.layout();
+        assert_eq!(fx.stack.levels().collect::<Vec<_>>(), levels);
+        let after: Vec<u64> = levels.iter().map(|id| fx.stack.revision(*id).unwrap()).collect();
+        assert!(
+            before.iter().zip(&after).all(|(b, a)| a > b),
+            "each level is drawn again"
+        );
+        assert_eq!(fx.host.frame(levels[2]).unwrap().stops.len(), 1);
+
+        // The anchors: the level, then its rows by id with their labels and states.
+        let anchors = fx.stack.anchors(levels[1]);
+        let keys: Vec<&str> = anchors.iter().map(|anchor| anchor.key.as_str()).collect();
+        assert_eq!(keys, ["menu", "menu:item:21", "menu:item:22", "menu:item:23"]);
+        assert_eq!(anchors[2].label.as_deref(), Some("Beta"));
+        assert!(anchors[2].state.selected && anchors[3].state.open);
+        let root = fx.stack.anchors(levels[0]);
+        let disabled = root.iter().find(|anchor| anchor.key == "menu:item:5").unwrap();
+        assert!(disabled.state.disabled);
+        assert!(root.iter().all(|anchor| anchor.key != "menu:item:3"), "no separator");
+        assert!(fx.stack.anchors(ShellId(u64::MAX)).is_empty());
+
+        // "More" is no longer a submenu: its level and the one above it close.
+        let mut flat = filled;
+        flat.items[1].kind = MenuKind::Normal;
+        fx.stack.replace_model(&mut fx.host, flat);
+        fx.layout();
+        assert_eq!(fx.stack.levels().collect::<Vec<_>>(), [levels[0]]);
+        assert!(fx.host.spec(levels[1]).is_none() && fx.host.spec(levels[2]).is_none());
+        assert!(!fx.stack.anchors(levels[0]).iter().any(|anchor| anchor.state.open));
     }
 
     #[test]

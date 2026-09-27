@@ -61,8 +61,10 @@ impl Skarn {
     /// the helper's replicas changed or a transient event arrived. The components copy what they
     /// draw from the replicas ([`Component::model_changed`](super::component::Component)), told
     /// which domains changed ([`World::changed`](super::component::World)); then the UI takes the
-    /// core's transient events ([`Skarn::panel_take_changes`], L32) and gives each to every
-    /// component and the open popup, and a notification that arrived to the toasts (CMP.9).
+    /// core's transient events ([`Skarn::panel_take_changes`], L32), gives each to every component
+    /// and the open popup, lets the components act on them
+    /// ([`Component::helper_events`](super::component::Component): the tray's menus), and gives a
+    /// notification that arrived to the toasts (CMP.9).
     pub fn panel_ui_refresh(&mut self) {
         if self.panel.stand_in.is_some() {
             return;
@@ -100,6 +102,13 @@ impl Skarn {
         if let Some(id) = ui.popup.as_ref().map(|open| open.id).filter(|_| popup) {
             ui.bump(&mut panel.host, id);
         }
+        // What the components do about the events (the tray's menus answer and change).
+        let mut intents = Vec::new();
+        let ui = &mut self.panel.ui;
+        for component in &mut ui.components {
+            intents.extend(component.helper_events(&events, &ui.world));
+        }
+        self.panel_apply_intents(intents, None);
         self.panel_toasts_model_changed();
         for event in events {
             if let PanelEvent::NotificationArrived { id, replaced } = event {
@@ -140,6 +149,12 @@ impl Skarn {
         }
         self.panel_toasts_sync();
         self.panel_tooltip_refresh();
+        let ui = &self.panel.ui;
+        let watch = ui
+            .components
+            .iter()
+            .fold(ui.watch, |watch, component| watch | component.watch());
+        self.panel_set_watch(watch);
         self.panel.ui.applying = false;
     }
 
@@ -379,7 +394,15 @@ impl Skarn {
                     output,
                     anchor,
                 } => self.panel_open_menu(owner, model.clone(), output, *anchor, origin),
-                Intent::Watch(watch) => self.panel_set_watch(*watch),
+                Intent::Watch(watch) => {
+                    self.panel.ui.watch = *watch;
+                    let ui = &self.panel.ui;
+                    let all = ui
+                        .components
+                        .iter()
+                        .fold(*watch, |all, component| all | component.watch());
+                    self.panel_set_watch(all);
+                }
                 Intent::NotifInvoke { id, key } => {
                     if self.panel_notification_invoke(*id, key).is_err() {
                         debug!("the panel helper is not connected; a notification's action is dropped");
@@ -388,6 +411,24 @@ impl Skarn {
                 Intent::OpenUrl(url) => {
                     self.panel_open_url(url);
                 }
+                Intent::TrayActivate { item, generation, kind } => {
+                    let at = self.pointer.current_location().to_i32_round();
+                    if self.panel_tray_activate(*item, *generation, *kind, at).is_err() {
+                        debug!("the panel helper is not connected; a tray click is dropped");
+                    }
+                }
+                Intent::TrayMenuEvent {
+                    item,
+                    generation,
+                    node,
+                    event,
+                } => {
+                    if self.panel_tray_menu_event(*item, *generation, *node, *event).is_err() {
+                        debug!("the panel helper is not connected; a tray menu's event is dropped");
+                    }
+                }
+                Intent::MenuModel { owner, model } => self.panel_menu_model(owner, model.clone()),
+                Intent::CloseMenu { owner } => self.panel_close_menu(owner),
             }
             #[cfg(test)]
             self.panel.ui.applied.push(intent);
@@ -534,6 +575,13 @@ impl Skarn {
             debug!(?owner, "a menu without a component to answer it is not opened");
             return;
         };
+        // No anchor given: above the bar widget it came from.
+        let anchor = match origin {
+            Some((surface, widget)) if anchor.is_empty() => {
+                self.panel.host.widget_rect(surface, widget).unwrap_or(anchor)
+            }
+            _ => anchor,
+        };
         let place = Place::Anchored {
             anchor,
             edge: Edge::Above,
@@ -553,6 +601,37 @@ impl Skarn {
             output: output.to_owned(),
             stack,
         });
+    }
+
+    /// Replaces the model of `owner`'s open menu (a D-Bus menu's answer or change): the levels
+    /// that closed with it are forgotten.
+    fn panel_menu_model(&mut self, owner: &PopupId, model: crate::ui::kit::widgets::menu::MenuModel) {
+        let panel = &mut self.panel;
+        let ui = &mut panel.ui;
+        let Some(menu) = ui.menus.iter_mut().find(|menu| menu.popup == *owner) else {
+            return;
+        };
+        let before: Vec<ShellId> = menu.stack.levels().collect();
+        menu.stack.replace_model(&mut panel.host, model);
+        let after: Vec<ShellId> = menu.stack.levels().collect();
+        for level in before.into_iter().filter(|level| !after.contains(level)) {
+            ui.forget(level);
+        }
+    }
+
+    /// Closes `owner`'s open menu, without telling its owner.
+    fn panel_close_menu(&mut self, owner: &PopupId) {
+        let panel = &mut self.panel;
+        let ui = &mut panel.ui;
+        let Some(index) = ui.menus.iter().position(|menu| menu.popup == *owner) else {
+            return;
+        };
+        let mut menu = ui.menus.remove(index);
+        let levels: Vec<ShellId> = menu.stack.levels().collect();
+        menu.stack.close(&mut panel.host);
+        for level in levels {
+            ui.forget(level);
+        }
     }
 
     /// The body of `on_panel_config_changed` for the components: the config they read, and the

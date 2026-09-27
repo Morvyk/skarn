@@ -24,6 +24,7 @@ pub mod preview;
 pub mod strings;
 pub mod tooltip;
 pub mod notifications;
+pub mod tray;
 
 /// The panel's state (contract A2).
 #[derive(Debug, Default)]
