@@ -911,6 +911,32 @@ packages must do.`
   delegating at 1.0. `FakeHelper`: `remove(ObjectRef)`, `image(id, usage, w, h, rgba)`,
   `expect_hello()` / `hello(services)`, `ready(statuses)` sends `Status`es and a `Done` (L10). The
   module is `#![allow(dead_code)]` until the CMP tests use it.
+* **L31 (wave 8, TEST.2).** `ErrorCode::NoPanel` (`no-panel`) for `panel-layout` and `panel-stats` with
+  the panel off (`set-wall-clock` still answers `{}`). `panel-layout` also lists `toasts: [{kind,
+  rect}]`; `bar` is null whenever the bar band does not show; popups, toasts and anchors only for
+  bands that show; a popup's `kind` is the key of its first surface anchor (so every popup and toast
+  must list one). `PanelHelperStats` gains `version` and `domains: BTreeMap<String, DomainStats
+  {synced, stale, objects}>`, `AuthHelperStats` gains `version`. Service names: `pipewire`,
+  `logind`, `status-notifier-watcher`, `polkit-agent`, `calculator`, `sleep-lock`, the rest
+  kebab-case; values add `starting`, `taken:<pid>`/`taken:unknown`. e2e client:
+  `TestCtl::{panel_layout, panel_stats}`, `PanelLayout::{anchor, popup}`, `Anchor::{is, centre}`
+  (output-local), `PanelStats::frames_of`. Without a GPU `layouts` moves only via `panel-layout` or input.
+* **L32 (wave 8, CMP.1).** `PanelUi` (src/panel/component.rs) is the one `ShellSource`; `Component`,
+  `PanelPopup`, `PopupId`, `Cx { world, config, open }` (no `model`: components copy what they need in
+  `Component::model_changed(&PanelModel, &World)`), `World`, `Intent { Helper, Action, Launch,
+  TogglePopup, ClosePopup, Menu, Watch }` (no `Auth`/`Spawn`; CMP.14/15 add arms), `BarPaint`.
+  Popups register via `Component::popup(&PopupId, &Cx)` and `button_of`; `PanelPopup::key` returns
+  `(used, intents)` and an unused Esc closes. Menus: `Intent::Menu { owner, model, output, anchor }`,
+  answered by `Component::menu_outcome`; menu levels have no anchors yet. `panel_apply` runs at every
+  `panel_host_flush` (a no-op under a stand-in); `panel_ui_tick` from `panel_wall_tick` and
+  `panel_set_wall_clock`; `pub fn ShellHost::wake()`. `panel_ui_refresh` does **not** take the core's
+  transient events: the first consumer (CMP.9 or CMP.14) takes them and fixes the tests that read
+  `panel_take_changes`. `DeskView` uses skarn_ipc's `Window`/`Workspace` (no caps_lock yet);
+  `panel_desk_dirty` only flags and wakes. The workspace pills and clock are stand-ins in a marked
+  section of bar.rs, for CMP.4 and CMP.3 to replace (keep the `clock` key and its `wall_wants`).
+  `World::handled_elsewhere(Service)` feeds "Handled by another program". `PanelHarness::{anchors,
+  anchor, anchor_point, click, hover}`. Preview scenes `panel-bar`, `panel-bar-hover` (hovers the
+  launcher); src/ui/preview.rs's helpers are `pub(crate)`.
 
 ---
 
