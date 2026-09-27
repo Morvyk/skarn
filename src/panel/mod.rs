@@ -17,6 +17,8 @@ pub(crate) mod testkit;
 pub mod theme;
 pub mod zone;
 pub mod bar;
+pub mod calendar;
+pub mod clock;
 pub mod component;
 pub mod desk;
 pub mod fixtures;

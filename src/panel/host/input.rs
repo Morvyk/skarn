@@ -44,10 +44,12 @@
 //! kit's navigation (Tab, the arrows, Home, End, Page Up and Down) moves its focus, Enter and
 //! Space activate the focused widget, and everything else, the text a field types, Escape,
 //! Delete, chords, an arrow with nowhere to go (a menu's Left and Right), is queued for the owner
-//! ([`ShellHost::take_keys`]). A submenu open over the surface gets its keys. In a text field the keys
-//! that edit text (Left, Right, Home, End, Space) are the owner's too. Arrows, Backspace and
-//! Delete repeat at the keyboard's rate while held. Synthetic input never reaches the secure
-//! band: its presses and scrolls are dropped here, and the key filter refuses its keys.
+//! ([`ShellHost::take_keys`]), and so is Home, End, Page Up or Down that moves no focus (within a
+//! virtual grid, or with nothing to page: the calendar turns its months with them). A submenu
+//! open over the surface gets its keys. In a text field the keys that edit text (Left, Right,
+//! Home, End, Space) are the owner's too. Arrows, Backspace and Delete repeat at the keyboard's
+//! rate while held. Synthetic input never reaches the secure band: its presses and scrolls are
+//! dropped here, and the key filter refuses its keys.
 
 use std::time::Duration;
 
@@ -610,8 +612,9 @@ impl ShellHost {
                         state.focused != before
                     })
                     .unwrap_or(false);
-                if !moved && matches!(nav, NavKey::Arrow(_)) {
-                    // Nowhere to go that way: the owner's (a menu opens or closes a submenu).
+                if !moved && !matches!(nav, NavKey::Next | NavKey::Previous) {
+                    // Nowhere to go that way: the owner's (a menu opens or closes a submenu, the
+                    // calendar turns its month).
                     self.keys.push((id, *key));
                     self.ping();
                 }
