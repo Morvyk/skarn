@@ -7,7 +7,9 @@
 //! keeps lives in the one [`Panel`] at [`crate::state::Skarn::panel`] (contract A2): each package
 //! that builds a part of it appends its field here.
 
+pub mod apply;
 pub mod config;
+pub mod core;
 pub mod stats;
 pub mod theme;
 
@@ -22,4 +24,6 @@ pub struct Panel {
     pub stats: stats::PanelStats,
     /// The panel's palette, font and bar height (KIT.1), from `[decorations]` and `[panel]`.
     pub theme: theme::PanelTheme,
+    /// The helper, its link and the replicas of its domains (CORE.2): 01's `PanelState`.
+    pub core: core::PanelCore,
 }
