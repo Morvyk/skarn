@@ -1,0 +1,58 @@
+[package]
+name = "skarn-panel-helper"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT"
+publish = false
+description = "The unprivileged helper of Skarn's panel: D-Bus, PipeWire, network, files and untrusted decoding"
+
+# Skarn starts this helper with one end of a SOCK_SEQPACKET socketpair and talks to it in
+# skarn-panel-proto's messages (docs/design/panel/01-architecture-helpers.md §3, §7). The library
+# holds everything but the entry point, so that the tests can run the helper's core against a fake
+# Skarn (`skarn_panel_proto::testing::Peer`) in process, with a fake clock.
+[lib]
+name = "skarn_panel_helper"
+path = "src/lib.rs"
+
+[[bin]]
+name = "skarn-panel-helper"
+path = "src/main.rs"
+
+# Landlock and `no_new_privs` apply to the calling thread and what it starts afterwards, so their
+# test needs a process whose main thread is its own: no libtest harness and its threads.
+[[test]]
+name = "sandbox"
+path = "tests/sandbox.rs"
+harness = false
+
+[dependencies]
+skarn-panel-proto = { path = "../panel-proto", features = ["panel", "tokio"] }
+# The runtime: one thread for the link, the publisher and the services, plus a blocking pool of 4
+# (01 §7.2). The portal's version.
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal", "io-util"] }
+# The session and system buses (01 §7.3.1), the names claimed first (contract A16). The portal's
+# version.
+zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+# The filesystem sandbox (01 §9.3, contract A28), best effort on older kernels.
+landlock = "0.4"
+# The entry checks (the death signal, the link's type and peer), `no_new_privs`, `poll` for Skarn's
+# `Hello`. The version Skarn uses.
+rustix = { version = "1", features = ["process", "net", "fs", "event", "thread"] }
+# `close_range`, which rustix does not wrap (as the portal's file chooser does).
+libc = "0.2"
+# The state files (01 §7.4).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Logging as the portal does it: journald, a daily file next to Skarn's, stderr when watched.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-journald = "0.3"
+tracing-appender = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+# The fake clock of the publisher's and the services' tests.
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "test-util"] }
+# A private session bus for the names' tests.
+skarn-testkit = { path = "../testkit" }

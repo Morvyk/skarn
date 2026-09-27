@@ -80,7 +80,7 @@ test = true
 # The root package is a member implicitly. There are no default members: a plain `cargo build`
 # builds Skarn alone, `cargo build --workspace` everything side by side in target/<profile>/.
 [workspace]
-members = ["protocols", "portal", "file-chooser", "ipc", "e2e", "panel-proto", "testkit"]
+members = ["protocols", "portal", "file-chooser", "ipc", "e2e", "panel-proto", "testkit", "panel-helper"]
 resolver = "2"
 
 # Release: full optimisation. `debug = 1` keeps line tables for readable backtraces (no
