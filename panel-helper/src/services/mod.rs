@@ -17,6 +17,7 @@
 
 pub mod apps;
 pub mod desktop;
+pub mod audio;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -57,7 +58,12 @@ pub const BUS_PATIENCE: Duration = Duration::from_secs(1);
 
 /// The services compiled in, in start order. Each service package appends its line.
 pub fn registry() -> Vec<ServiceSpec> {
-    vec![apps::spec(), ServiceSpec::new(Service::Weather, Some(Domain::Weather), weather::run)]
+    vec![
+        apps::spec(),
+        ServiceSpec::new(Service::Weather,
+        Some(Domain::Weather), weather::run),
+        audio::spec(),
+    ]
 }
 
 // ---------------------------------------------------------------------------------------------

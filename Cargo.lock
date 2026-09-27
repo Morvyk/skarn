@@ -3352,6 +3352,7 @@ dependencies = [
  "inotify",
  "landlock",
  "libc",
+ "pipewire",
  "resvg 0.47.0",
  "rustix 1.1.4",
  "serde",
