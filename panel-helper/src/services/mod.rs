@@ -18,6 +18,7 @@
 pub mod apps;
 pub mod desktop;
 pub mod audio;
+pub mod mpris;
 pub mod power;
 pub mod stats;
 
@@ -75,6 +76,7 @@ pub fn registry() -> Vec<ServiceSpec> {
         stats::spec(),
         notifications::spec(),
         tray::spec(),
+        mpris::spec(),
     ]
 }
 
