@@ -25,7 +25,6 @@
 // The later components fill the slots and cells this lays out (CMP.3–CMP.11).
 #![cfg_attr(not(test), allow(dead_code))]
 
-use chrono::NaiveDate;
 use skarn_ipc::action::{Action, OutputRef, WorkspaceRef};
 use smithay::{
     input::pointer::CursorIcon,
@@ -34,15 +33,13 @@ use smithay::{
 
 use super::{
     component::{BarPaint, Component, Cx, Intent, PanelActivation, PopupId, World},
-    host::{AnchorSpec, AnchorState, MouseButton, WallWants},
+    host::{AnchorSpec, AnchorState, MouseButton},
     strings,
     theme::PanelText,
 };
 use crate::ui::kit::{
     measure::TextMeasure,
-    rect,
-    time::{Resolution, WallTime},
-    widget_id,
+    rect, widget_id,
     widgets::{
         row::{panel_button, panel_button_anim, ButtonContent, Label, PanelButton},
         Ctx,
@@ -294,7 +291,14 @@ pub(crate) fn draw(
 const DIVIDERS: WidgetId = widget_id("bar/dividers");
 
 /// A bar button of `id` in `r` showing `content`, its highlight tweened (L26).
-fn button(paint: &mut BarPaint<'_>, id: WidgetId, r: Rect, content: &ButtonContent<'_>, open: bool, tooltip: bool) {
+pub(super) fn button(
+    paint: &mut BarPaint<'_>,
+    id: WidgetId,
+    r: Rect,
+    content: &ButtonContent<'_>,
+    open: bool,
+    tooltip: bool,
+) {
     let mut button = PanelButton {
         open,
         opts: HitOpts {
@@ -573,123 +577,8 @@ impl Component for Pills {
     }
 }
 
-/// The clock's widget.
-pub const CLOCK: WidgetId = widget_id("bar/clock");
-
-/// An instant whose formatted digits are as wide as any (the template is its digits as `0`).
-fn reference_time() -> chrono::NaiveDateTime {
-    NaiveDate::from_ymd_opt(2000, 12, 28)
-        .and_then(|day| day.and_hms_opt(23, 59, 59))
-        .unwrap_or_default()
-}
-
-/// `time` in `format` (checked when the config was read); nothing while the local offset is not
-/// known yet (02 §10.4: nothing rather than a wrong time).
-fn format_time(time: &WallTime, format: &super::config::ClockFormat) -> String {
-    if time.provisional {
-        return String::new();
-    }
-    time.local().format_with_items(format.items()).to_string()
-}
-
-/// The clock (a stand-in for CMP.3, see above): `clock_format` in bold body text at the far
-/// right, its width that of the format's widest output; its tooltip `clock_tooltip_format`; a
-/// click asks for the calendar.
-#[derive(Debug, Default)]
-pub struct Clock {
-    /// What it showed at the last tick, and what its tooltip did.
-    shown: (String, String),
-}
-
-impl Clock {
-    fn texts(world: &World) -> (String, String) {
-        (
-            format_time(&world.wall, &world.config.clock_format),
-            format_time(&world.wall, &world.config.clock_tooltip_format),
-        )
-    }
-}
-
-impl Component for Clock {
-    fn slot(&self) -> Slot {
-        Slot::Clock
-    }
-
-    fn bar_item(&self, cx: &Cx<'_>, measure: &mut TextMeasure<'_>) -> Option<BarItem> {
-        let sample = reference_time()
-            .format_with_items(cx.config.clock_format.items())
-            .to_string();
-        let font = cx.theme.font(PanelText::Strong);
-        Some(BarItem::Fixed(text_button_width(
-            measure,
-            &digits_template(&sample),
-            font,
-        )))
-    }
-
-    fn draw_bar(&self, cx: &Cx<'_>, place: &SlotPlace, paint: &mut BarPaint<'_>) {
-        let text = format_time(&cx.now, &cx.config.clock_format);
-        let label = Label::new(&text, cx.theme.font(PanelText::Strong));
-        let open = cx.open == Some(CLOCK);
-        button(paint, CLOCK, place.rect, &ButtonContent::Text(label), open, true);
-    }
-
-    fn bar_anchors(&self, cx: &Cx<'_>) -> Vec<AnchorSpec> {
-        let text = format_time(&cx.now, &cx.config.clock_format);
-        let anchor = AnchorSpec::widget("clock", CLOCK).state(AnchorState {
-            open: cx.open == Some(CLOCK),
-            ..AnchorState::default()
-        });
-        // Nothing is drawn before the local offset is known: no label either.
-        vec![if text.is_empty() { anchor } else { anchor.label(text) }]
-    }
-
-    fn owns(&self, widget: WidgetId) -> bool {
-        widget == CLOCK
-    }
-
-    fn activate(&mut self, cx: &Cx<'_>, _widget: WidgetId, how: PanelActivation) -> Vec<Intent> {
-        match how {
-            PanelActivation::Click {
-                button: MouseButton::Left,
-                ..
-            } => vec![Intent::TogglePopup {
-                id: PopupId::Calendar,
-                output: cx.output.to_owned(),
-            }],
-            _ => Vec::new(),
-        }
-    }
-
-    fn tooltip(&self, cx: &Cx<'_>, _widget: WidgetId) -> Option<String> {
-        Some(format_time(&cx.now, &cx.config.clock_tooltip_format)).filter(|text| !text.is_empty())
-    }
-
-    fn tooltip_wants(&self, cx: &Cx<'_>, _widget: WidgetId) -> WallWants {
-        WallWants {
-            seconds: cx.config.clock_tooltip_format.resolution() == Resolution::Second,
-            at_unix_ms: None,
-        }
-    }
-
-    fn wall_wants(&self, cx: &Cx<'_>) -> WallWants {
-        WallWants {
-            seconds: cx.config.clock_format.resolution() == Resolution::Second,
-            at_unix_ms: None,
-        }
-    }
-
-    fn wall_changed(&mut self, world: &World) -> bool {
-        let now = Clock::texts(world);
-        let changed = now.0 != self.shown.0;
-        self.shown = now;
-        changed
-    }
-
-    fn config_changed(&mut self, world: &World) {
-        self.shown = Clock::texts(world);
-    }
-}
+// The clock is CMP.3's (`clock.rs`), with its calendar; its name here keeps the bar's list.
+pub use super::clock::{Clock, CLOCK};
 
 /// The framework's bar items, in the bar's order.
 pub(crate) fn components() -> Vec<Box<dyn Component>> {
