@@ -19,23 +19,18 @@
 //!
 //! The host draws the strip under the items (the bar colour and its 1 px top line); the bar
 //! draws the dividers and each component its item. The launcher button is the framework's own;
-//! the workspace pills and the clock here are stand-ins until their components (CMP.4 in
-//! `workspaces.rs`, CMP.3 in `clock.rs`) replace them.
+//! the workspace pills are [`super::workspaces`]'s and the clock [`super::clock`]'s.
 
 // The later components fill the slots and cells this lays out (CMP.3–CMP.11).
 #![cfg_attr(not(test), allow(dead_code))]
 
-use skarn_ipc::action::{Action, OutputRef, WorkspaceRef};
-use smithay::{
-    input::pointer::CursorIcon,
-    utils::{Logical, Size},
-};
+use smithay::utils::{Logical, Size};
 
 use super::{
-    component::{BarPaint, Component, Cx, Intent, PanelActivation, PopupId, World},
+    component::{BarPaint, Component, Cx, Intent, PanelActivation, PopupId},
     host::{AnchorSpec, AnchorState, MouseButton},
-    strings,
     theme::PanelText,
+    workspaces::Pills,
 };
 use crate::ui::kit::{
     measure::TextMeasure,
@@ -44,7 +39,7 @@ use crate::ui::kit::{
         row::{panel_button, panel_button_anim, ButtonContent, Label, PanelButton},
         Ctx,
     },
-    Align, HitOpts, Rect, WidgetId,
+    HitOpts, Rect, WidgetId,
 };
 
 /// The room at the bar's ends.
@@ -368,215 +363,6 @@ impl Component for LauncherButton {
     }
 }
 
-// ---- stand-ins until CMP.4 and CMP.3 ------------------------------------------------------
-//
-// The workspace pills (03 §6.3) and the clock (03 §6.9) without their animation, calendar and
-// the rest of their packages, so the first bar shows the user's layout (U3). CMP.4 moves the
-// pills into `workspaces.rs` and CMP.3 the clock into `clock.rs`, replacing these.
-
-/// A pill's height and radius, the gap between pills, and a pill's width (the active one wider).
-const PILL_HEIGHT: i32 = 22;
-const PILL_GAP: i32 = 4;
-const PILL_WIDTH: i32 = 24;
-const PILL_ACTIVE_WIDTH: i32 = 34;
-
-/// A pill as the bar of one output shows it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Pill {
-    /// The workspace's id (`"3"`), its anchor's key after `pill:`.
-    pub id: String,
-    pub number: Option<u32>,
-    pub name: Option<String>,
-    pub label: String,
-    pub active: bool,
-    pub urgent: bool,
-    pub windows: u32,
-}
-
-impl Pill {
-    /// The pill's widget.
-    pub fn widget(&self) -> WidgetId {
-        widget_id(&format!("bar/pill/{}", self.id))
-    }
-
-    fn width(&self) -> i32 {
-        if self.active {
-            PILL_ACTIVE_WIDTH
-        } else {
-            PILL_WIDTH
-        }
-    }
-}
-
-/// The pills of `output` (03 §6.3): its regular workspaces, numbered ones first by number, then
-/// named ones in the order they were made; special workspaces never.
-pub fn pills(world: &World, output: &str) -> Vec<Pill> {
-    let mut pills: Vec<Pill> = world
-        .desk
-        .workspaces
-        .iter()
-        .filter(|workspace| !workspace.special && workspace.output.as_deref() == Some(output))
-        .map(|workspace| Pill {
-            id: workspace.id.clone(),
-            number: workspace.number,
-            name: workspace.name.clone(),
-            label: workspace.label.clone(),
-            active: workspace.active,
-            urgent: workspace.urgent,
-            windows: workspace.windows,
-        })
-        .collect();
-    // Stable: named workspaces keep their order.
-    pills.sort_by_key(|pill| (pill.number.is_none(), pill.number));
-    pills
-}
-
-/// The workspace pills (a stand-in for CMP.4, see above).
-#[derive(Debug, Default)]
-pub struct Pills {
-    /// What every output's pills showed at the last look, to tell whether the desk's change
-    /// changed the bar.
-    shown: Vec<(String, Vec<Pill>)>,
-}
-
-impl Pills {
-    fn all(world: &World) -> Vec<(String, Vec<Pill>)> {
-        world
-            .desk
-            .outputs
-            .iter()
-            .map(|output| (output.name.clone(), pills(world, &output.name)))
-            .collect()
-    }
-}
-
-impl Component for Pills {
-    fn slot(&self) -> Slot {
-        Slot::Pills
-    }
-
-    fn bar_item(&self, cx: &Cx<'_>, _measure: &mut TextMeasure<'_>) -> Option<BarItem> {
-        if !cx.config.workspace_pills {
-            return None;
-        }
-        let pills = pills(cx.world, cx.output);
-        if pills.is_empty() {
-            return None;
-        }
-        let width: i32 = pills.iter().map(Pill::width).sum::<i32>() + PILL_GAP * (pills.len() as i32 - 1);
-        Some(BarItem::Fixed(width))
-    }
-
-    fn draw_bar(&self, cx: &Cx<'_>, place: &SlotPlace, paint: &mut BarPaint<'_>) {
-        let kit = paint.kit;
-        let mut x = place.rect.loc.x;
-        let y = place.rect.loc.y + (place.rect.size.h - PILL_HEIGHT) / 2;
-        for pill in pills(cx.world, cx.output) {
-            let id = pill.widget();
-            let r = rect(x, y, pill.width(), PILL_HEIGHT);
-            let (fill, text) = if pill.active {
-                (kit.accent, kit.on_accent)
-            } else if pill.urgent {
-                (kit.danger, kit.text)
-            } else if paint.state.hover == Some(id) {
-                (kit.hover, kit.text)
-            } else {
-                (kit.tile, kit.text)
-            };
-            paint.frame.fill((id, 0), r, fill, [4.0; 4]);
-            let mut font = cx.theme.font(PanelText::Caption);
-            font.bold = pill.active;
-            paint.frame.text((id, 1), r, &pill.label, font, text, Align::Centre);
-            // The whole bar's height is the target, the screen edge included (03 §1.5).
-            let hit = rect(x, place.rect.loc.y, pill.width(), place.rect.size.h);
-            paint.frame.hit_with(
-                id,
-                hit,
-                CursorIcon::Pointer,
-                HitOpts {
-                    tooltip: true,
-                    ..HitOpts::default()
-                },
-            );
-            x += pill.width() + PILL_GAP;
-        }
-    }
-
-    fn bar_anchors(&self, cx: &Cx<'_>) -> Vec<AnchorSpec> {
-        pills(cx.world, cx.output)
-            .into_iter()
-            .map(|pill| {
-                AnchorSpec::widget(format!("pill:{}", pill.id), pill.widget())
-                    .label(pill.label.clone())
-                    .state(AnchorState {
-                        selected: pill.active,
-                        ..AnchorState::default()
-                    })
-            })
-            .collect()
-    }
-
-    fn owns(&self, widget: WidgetId) -> bool {
-        self.shown
-            .iter()
-            .flat_map(|(_, pills)| pills)
-            .any(|pill| pill.widget() == widget)
-    }
-
-    fn activate(&mut self, cx: &Cx<'_>, widget: WidgetId, how: PanelActivation) -> Vec<Intent> {
-        let pills = pills(cx.world, cx.output);
-        let Some(index) = pills.iter().position(|pill| pill.widget() == widget) else {
-            return Vec::new();
-        };
-        let target = match how {
-            PanelActivation::Click {
-                button: MouseButton::Left,
-                ..
-            } => Some(index),
-            // Up is the previous one, down the next, without wrapping; sideways does nothing.
-            PanelActivation::Wheel { dy, .. } if dy > 0.0 => {
-                let active = pills.iter().position(|pill| pill.active).unwrap_or(index);
-                (active + 1 < pills.len()).then_some(active + 1)
-            }
-            PanelActivation::Wheel { dy, .. } if dy < 0.0 => {
-                let active = pills.iter().position(|pill| pill.active).unwrap_or(index);
-                active.checked_sub(1)
-            }
-            _ => None,
-        };
-        let Some(pill) = target.and_then(|target| pills.get(target)) else {
-            return Vec::new();
-        };
-        let workspace = match (pill.number, &pill.name) {
-            (Some(number), _) => WorkspaceRef::Number(number),
-            (None, Some(name)) => WorkspaceRef::Name(name.clone()),
-            (None, None) => return Vec::new(),
-        };
-        vec![Intent::Action(Action::FocusWorkspace {
-            workspace,
-            output: Some(OutputRef::Name(cx.output.to_owned())),
-        })]
-    }
-
-    fn tooltip(&self, cx: &Cx<'_>, widget: WidgetId) -> Option<String> {
-        let pill = pills(cx.world, cx.output)
-            .into_iter()
-            .find(|pill| pill.widget() == widget)?;
-        Some(strings::pill_tooltip(pill.number, pill.name.as_deref(), pill.windows))
-    }
-
-    fn desk_changed(&mut self, world: &World) -> bool {
-        let now = Pills::all(world);
-        let changed = now != self.shown;
-        self.shown = now;
-        changed
-    }
-
-    fn config_changed(&mut self, world: &World) {
-        self.shown = Pills::all(world);
-    }
-}
-
 // The clock is CMP.3's (`clock.rs`), with its calendar; its name here keeps the bar's list.
 pub use super::clock::{Clock, CLOCK};
 
@@ -597,7 +383,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        panel::{fixtures, theme::PanelTheme},
+        panel::{component::World, fixtures, theme::PanelTheme},
         ui::kit::{measure::MeasureCache, time::WallTime},
     };
 
@@ -746,46 +532,5 @@ mod tests {
         assert_eq!(digits_template("23:59"), "00:00");
         let caption = world.theme.font(PanelText::Caption);
         assert!(text_button_width(&mut measure, "5%", caption) <= text_button_width(&mut measure, "100%", caption));
-    }
-
-    #[test]
-    fn pills_for_the_fixture_output_skip_the_special_workspace() {
-        let mut world = World::new(PanelTheme::default(), Default::default());
-        world.desk = fixtures::desk();
-        let shown = pills(&world, fixtures::OUTPUT);
-        let ids: Vec<&str> = shown.iter().map(|pill| pill.id.as_str()).collect();
-        assert_eq!(ids, ["1", "2", "3", "4"]);
-        assert!(shown[1].active && shown[2].urgent);
-        assert!(pills(&world, "ELSEWHERE").is_empty());
-    }
-
-    #[test]
-    fn a_pill_click_and_the_wheel_focus_workspaces_on_their_output() {
-        let mut world = World::new(PanelTheme::default(), Default::default());
-        world.desk = fixtures::desk();
-        let mut pills_item = Pills::default();
-        pills_item.desk_changed(&world);
-        let cx = world.cx(fixtures::OUTPUT, None);
-        let third = pills(&world, fixtures::OUTPUT)[2].widget();
-        let click = PanelActivation::Click {
-            button: MouseButton::Left,
-            double: false,
-        };
-        let focus = |n| {
-            vec![Intent::Action(Action::FocusWorkspace {
-                workspace: WorkspaceRef::Number(n),
-                output: Some(OutputRef::Name(fixtures::OUTPUT.into())),
-            })]
-        };
-        assert_eq!(pills_item.activate(&cx, third, click), focus(3));
-        let wheel = |dy| PanelActivation::Wheel {
-            dx: 0.0,
-            dy,
-            v120: None,
-        };
-        // From the active 2: down is 3, up is 1; sideways nothing.
-        assert_eq!(pills_item.activate(&cx, third, wheel(10.0)), focus(3));
-        assert_eq!(pills_item.activate(&cx, third, wheel(-10.0)), focus(1));
-        assert!(pills_item.activate(&cx, third, wheel(0.0)).is_empty());
     }
 }
