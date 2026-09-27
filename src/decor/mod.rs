@@ -790,6 +790,9 @@ pub struct Decorations {
     fonts_loaded: Option<PingSource>,
     /// `[panel] font`, trimmed (`""`: fontconfig's monospace), for [`FontFamily::Panel`].
     panel_font: String,
+    /// The family of [`FontFamily::Glyphs`] for `panel_font`, once the fonts are there to look
+    /// for it ([`TextRenderer::glyphs_family`]); `None` until then (the panel font meanwhile).
+    glyphs_font: Option<String>,
     /// The `skarn-ui-raster` thread (02 §5.3): icons, SVGs, downscales and local time offsets
     /// off the main thread, once Skarn enabled it ([`Skarn::enable_ui_raster`]).
     raster: Raster,
@@ -834,6 +837,7 @@ impl Decorations {
             glyphs: HashMap::new(),
             fonts_loaded,
             panel_font: crate::panel::config::PanelConfig::default().font,
+            glyphs_font: None,
             raster: Raster::default(),
             icon_epoch: 0,
             images: ImageStore::default(),
@@ -883,14 +887,37 @@ impl Decorations {
     /// thread pings [`Decorations::take_fonts_loaded`]'s source when it finishes, so whoever
     /// registered it knows when to lay out again.
     pub(crate) fn text_ready(&mut self) -> bool {
-        match &self.text {
+        let ready = match &self.text {
             TextState::Loading(handle) if handle.is_finished() => {
                 // Finished: joining returns at once.
                 self.text_renderer().is_some()
             }
             TextState::Loading(_) | TextState::Failed => false,
             TextState::Ready(_) => true,
+        };
+        if ready && self.glyphs_font.is_none() {
+            self.resolve_glyphs_font();
         }
+        ready
+    }
+
+    /// Looks for the family of [`FontFamily::Glyphs`] (02 §4.4), once per panel font: without
+    /// one the icons are drawn with the panel font, tofu where it has none, and a warning says so.
+    fn resolve_glyphs_font(&mut self) {
+        let panel = self.family_name(FontFamily::Panel).unwrap_or_default();
+        let TextState::Ready(renderer) = &self.text else {
+            return;
+        };
+        let family = renderer.glyphs_family(&panel).unwrap_or_else(|| {
+            warn!(
+                font = panel,
+                "the panel font is no Nerd Font and no Nerd symbol font is installed; \
+                 the panel's icons may not be drawn"
+            );
+            panel
+        });
+        debug!(family, "the panel's icon glyphs");
+        self.glyphs_font = Some(family);
     }
 
     /// The source the font loader thread pings when it is done, once: the panel's host
@@ -912,6 +939,8 @@ impl Decorations {
             return false;
         }
         self.panel_font = font.to_owned();
+        // Looked for again for the new font, the next time the text is asked for.
+        self.glyphs_font = None;
         self.generation += 1;
         true
     }
@@ -920,7 +949,8 @@ impl Decorations {
     pub fn family_name(&self, family: FontFamily) -> Option<String> {
         match family {
             FontFamily::Ui => (!self.config.font.trim().is_empty()).then(|| self.config.font.trim().to_owned()),
-            // The glyphs are the panel font's until KIT.2 looks for a Nerd family (02 §4.4).
+            // The glyphs are the panel font's until the fonts are there to look for a Nerd family.
+            FontFamily::Glyphs if self.glyphs_font.is_some() => self.glyphs_font.clone(),
             FontFamily::Panel | FontFamily::Glyphs => Some(if self.panel_font.is_empty() {
                 "monospace".to_owned()
             } else {

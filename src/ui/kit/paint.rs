@@ -90,6 +90,7 @@ use tracing::warn;
 
 use super::{
     image::{Fit, ImageKey, TextureLookup},
+    text::{self, RichText},
     Align, Font, FontFamily, Frame, Prim, PrimKey, Rect, ThumbKey,
 };
 use crate::{
@@ -161,6 +162,32 @@ struct CachedIcon {
 /// size with a fit, or a helper picture scaled down to a size (no fit).
 type PictureKey = (ImageKey, (u32, u32), Option<Fit>);
 
+/// What a paragraph's texture depends on: a hash of the text (the entry keeps the text itself, to
+/// compare), the font size (physical, in 1/64 px), weight and family, the colours, the width
+/// (physical pixels), the most lines, the alignment, the output scale (in 1/1000) and the
+/// decorations' generation.
+type ParagraphKey = (u64, u32, bool, FontFamily, Rgba, Rgba, u32, u16, Align, u32, u64);
+
+/// A paragraph's texture and the text it was drawn from.
+struct CachedParagraph {
+    text: Arc<RichText>,
+    texture: Option<Texture>,
+}
+
+/// How a paragraph is drawn: [`Prim::Paragraph`]'s fields but the text and the place.
+#[derive(Clone, Copy, Debug)]
+struct ParagraphLook {
+    font: Font,
+    color: Rgba,
+    link_color: Rgba,
+    max_lines: u16,
+    align: Align,
+}
+
+/// What a secret's dot depends on: the font size (physical, in 1/64 px), weight and family, the
+/// colour, the output scale (in 1/1000) and the decorations' generation; never the secret.
+type DotKey = (u32, bool, FontFamily, Rgba, u32, u64);
+
 /// Turns frames into render elements, keeping every element's identity from one paint to the
 /// next (see the module documentation). One painter paints one frame at a time: what a paint
 /// does not use is dropped.
@@ -175,6 +202,11 @@ pub struct Painter {
     glyphs: HashMap<(Glyph, u32, Rgba), Texture>,
     /// Rasterised SVGs and downscaled pictures.
     pictures: HashMap<PictureKey, Texture>,
+    /// Paragraph textures (`None`: nothing could be drawn, cached too).
+    paragraphs: HashMap<ParagraphKey, CachedParagraph>,
+    /// Rows of a secret's dots by their look, how many and the width they fit in (`None`: the font draws none, cached
+    /// too).
+    dots: HashMap<(DotKey, u16, i32), Option<Texture>>,
     /// The last paint left text out because the fonts were loading.
     provisional: bool,
     /// The last paint left an icon or a picture out that is on its way.
@@ -207,6 +239,8 @@ impl std::fmt::Debug for Painter {
             .field("icons", &self.icons.len())
             .field("glyphs", &self.glyphs.len())
             .field("pictures", &self.pictures.len())
+            .field("paragraphs", &self.paragraphs.len())
+            .field("dots", &self.dots.len())
             .field("provisional", &self.provisional)
             .field("pending", &self.pending)
             .finish()
@@ -221,6 +255,8 @@ struct Used {
     icons: HashSet<(u64, u32, u64)>,
     glyphs: HashSet<(Glyph, u32, Rgba)>,
     pictures: HashSet<PictureKey>,
+    paragraphs: HashSet<ParagraphKey>,
+    dots: HashSet<(DotKey, u16, i32)>,
 }
 
 impl Painter {
@@ -245,7 +281,11 @@ impl Painter {
         thumbs: &dyn ThumbSource,
         output_color: &OutputColorState,
     ) -> Vec<SkarnRenderElement> {
-        if frame.prims.iter().any(|prim| matches!(prim, Prim::Text { .. })) {
+        if frame
+            .prims
+            .iter()
+            .any(|prim| matches!(prim, Prim::Text { .. } | Prim::Paragraph { .. } | Prim::Dots { .. }))
+        {
             // Loads the fonts if they are not yet: `paint` itself never waits.
             deco.text_renderer();
         }
@@ -553,6 +593,58 @@ impl Painter {
                         ));
                     }
                 }
+                Prim::Paragraph {
+                    rect,
+                    text,
+                    font,
+                    color,
+                    link_color,
+                    max_lines,
+                    align,
+                    ..
+                } => {
+                    let area = physical(*rect);
+                    let look = ParagraphLook {
+                        font: *font,
+                        color: *color,
+                        link_color: *link_color,
+                        max_lines: *max_lines,
+                        align: *align,
+                    };
+                    let Some(rendered) = self.paragraph(cx.deco, text, look, area.size, sf, &mut used) else {
+                        continue;
+                    };
+                    // Top-aligned; the texture is the rectangle's width (the lines are aligned in it).
+                    let (logical, size) = fit_up(rendered.size, sf);
+                    if let Some(placement) = place(Rectangle::new(area.loc, size), logical, rendered.size, clip, sf) {
+                        match placement.memory_element(cx.renderer, &rendered.buffer, alpha) {
+                            Ok(element) => elements.push(texture(element)),
+                            Err(err) => warn!("cannot draw a paragraph: {err}"),
+                        }
+                    }
+                }
+                Prim::Dots {
+                    rect,
+                    len,
+                    font,
+                    color,
+                    align,
+                    ..
+                } => {
+                    let area = physical(*rect);
+                    let count = (*len).min(text::MAX_DOTS);
+                    let Some(row) = self.dots(cx.deco, *font, *color, count, area.size.w, sf, &mut used) else {
+                        continue;
+                    };
+                    let (logical, size) = fit_up(row.size, sf);
+                    let dest = align_in(area, size, *align);
+                    if let Some(placement) = place(dest, logical, row.size, clip, sf) {
+                        match placement.memory_element(cx.renderer, &row.buffer, alpha) {
+                            Ok(element) => elements.push(texture(element)),
+                            Err(err) => warn!("cannot draw a secret's dots: {err}"),
+                        }
+                    }
+                }
             }
         }
         self.sweep(&used);
@@ -623,6 +715,149 @@ impl Painter {
         rendered
     }
 
+    /// The texture of the paragraph `text` drawn as `look` says in a rectangle of `area` pixels at
+    /// output scale `sf`: as wide as the rectangle, as many lines as `look` and the rectangle
+    /// allow (at least one).
+    fn paragraph(
+        &mut self,
+        deco: &mut Decorations,
+        text: &Arc<RichText>,
+        look: ParagraphLook,
+        area: Size<i32, Physical>,
+        sf: f64,
+        used: &mut Used,
+    ) -> Option<Texture> {
+        if area.w <= 0 || area.h <= 0 {
+            return None;
+        }
+        let size_px = look.font.size * sf as f32;
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        let key: ParagraphKey = (
+            hasher.finish(),
+            (size_px * 64.0).round() as u32,
+            look.font.bold,
+            look.font.family,
+            look.color,
+            look.link_color,
+            area.w as u32,
+            look.max_lines,
+            look.align,
+            (sf * 1000.0).round() as u32,
+            deco.generation(),
+        );
+        if let Some(cached) = self.paragraphs.get(&key) {
+            if Arc::ptr_eq(&cached.text, text) || cached.text == *text {
+                used.paragraphs.insert(key);
+                return cached.texture.clone();
+            }
+        }
+        if !deco.text_ready() {
+            // Loading (never waited for here): drawn when the fonts are there, nothing cached.
+            self.provisional = true;
+            return None;
+        }
+        let spec = FontSpec {
+            family: deco.family_name(look.font.family),
+            size_px,
+            bold: look.font.bold,
+        };
+        let rendered = deco.text_renderer().and_then(|renderer| {
+            // No more lines than the rectangle holds: the layout reserved its lines at scale 1.
+            let fit = (area.h as u32 / renderer.line_height(&spec)).clamp(1, u32::from(u16::MAX)) as u16;
+            let paragraph = renderer.render_paragraph(
+                text,
+                &spec,
+                area.w as u32,
+                look.max_lines.min(fit),
+                look.color,
+                look.link_color,
+                look.align,
+            )?;
+            let image = paragraph.image?;
+            // Padded to a size an element can have at this scale, so it is drawn 1:1.
+            let (_, size) = fit_up(Size::from((image.width as i32, image.height as i32)), sf);
+            Some(Texture::new(&pad(&image, size)))
+        });
+        self.paragraphs.insert(
+            key,
+            CachedParagraph {
+                text: Arc::clone(text),
+                texture: rendered.clone(),
+            },
+        );
+        used.paragraphs.insert(key);
+        rendered
+    }
+
+    /// The texture of a row of `count` dots in `font` and `color` at output scale `sf`, as many
+    /// of them as fit in `max_width` pixels: made from the count only, never from the secret.
+    /// One element for the row: a dot an element would move every element after it in the list
+    /// whenever one is typed, and the damage tracker damages an element whose place moves.
+    #[allow(clippy::too_many_arguments)]
+    fn dots(
+        &mut self,
+        deco: &mut Decorations,
+        font: Font,
+        color: Rgba,
+        count: u16,
+        max_width: i32,
+        sf: f64,
+        used: &mut Used,
+    ) -> Option<Texture> {
+        if count == 0 || max_width <= 0 {
+            return None;
+        }
+        let size_px = font.size * sf as f32;
+        let look: DotKey = (
+            (size_px * 64.0).round() as u32,
+            font.bold,
+            font.family,
+            color,
+            (sf * 1000.0).round() as u32,
+            deco.generation(),
+        );
+        // Keyed by the width too: a narrower field shows fewer.
+        let key = (look, count, max_width);
+        if let Some(cached) = self.dots.get(&key) {
+            let cached = cached.clone();
+            used.dots.insert(key);
+            return cached;
+        }
+        if !deco.text_ready() {
+            // Loading (never waited for here): drawn when the fonts are there, nothing cached.
+            self.provisional = true;
+            return None;
+        }
+        let spec = FontSpec {
+            family: deco.family_name(font.family),
+            size_px,
+            bold: font.bold,
+        };
+        let renderer = deco.text_renderer()?;
+        let mut count = count;
+        let row = loop {
+            let row = renderer.render(&text::DOT.repeat(usize::from(count)), &spec, u32::MAX, color);
+            match row {
+                Some(image) if image.width as i32 > max_width && count > 1 => {
+                    // As many as fit, found from the dots' advance.
+                    let fit = (i64::from(count) * i64::from(max_width) / i64::from(image.width)) as u16;
+                    count = fit.clamp(1, count - 1);
+                }
+                Some(image) if image.width as i32 > max_width => break None,
+                row => break row,
+            }
+        };
+        let row = row.map(|image| {
+            // Padded to a size an element can have at this scale, so it is drawn 1:1.
+            let (_, size) = fit_up(Size::from((image.width as i32, image.height as i32)), sf);
+            Texture::new(&pad(&image, size))
+        });
+        self.dots.insert(key, row.clone());
+        used.dots.insert(key);
+        row
+    }
+
     /// The texture of the icon `source` for a slot of `size_px` pixels.
     fn icon(&mut self, deco: &mut Decorations, source: &IconSource, size_px: u32, used: &mut Used) -> Option<Texture> {
         let key = (icon_hash(source), size_px, deco.generation());
@@ -684,6 +919,8 @@ impl Painter {
         self.icons.retain(|key, _| used.icons.contains(key));
         self.glyphs.retain(|key, _| used.glyphs.contains(key));
         self.pictures.retain(|key, _| used.pictures.contains(key));
+        self.paragraphs.retain(|key, _| used.paragraphs.contains(key));
+        self.dots.retain(|key, _| used.dots.contains(key));
     }
 }
 
@@ -1344,6 +1581,87 @@ mod tests {
         assert_eq!(p.location, (10, 70).into());
         assert_eq!(p.src, Rectangle::new((0.0, 200.0).into(), (400.0, 100.0).into()));
         assert_eq!(p.size, Size::from((200, 50)));
+    }
+
+    /// 02 §17.1's secret row: a secret typed into a field is drawn as dots, and neither the frame
+    /// nor the painter's caches ever hold it.
+    #[test]
+    fn a_secret_never_reaches_the_frame_or_the_caches() {
+        use crate::decor::DecorationsConfig;
+
+        const SENTINEL: &str = "hunter2-SENTINEL-åäö";
+        let font = Font {
+            size: 13.0,
+            bold: false,
+            family: FontFamily::Panel,
+        };
+        let white = Rgba::rgb(255, 255, 255);
+        let id = super::super::widget_id("secret");
+        let mut frame = Frame::new((300, 40).into());
+        let field = super::super::rect(10, 5, 280, 30);
+        frame.dots((id, 0), field, SENTINEL.chars().count(), font, white, Align::Start);
+        let Prim::Dots { len, .. } = frame.prims[0].clone() else {
+            panic!("dots: {:?}", frame.prims);
+        };
+        assert_eq!(usize::from(len), SENTINEL.chars().count());
+        assert!(!format!("{frame:?}").contains("hunter2"), "{frame:?}");
+        // A longer secret shows the most dots there are; none, nothing.
+        frame.dots((id, 1), field, 1000, font, white, Align::Start);
+        assert!(matches!(frame.prims[1], Prim::Dots { len: text::MAX_DOTS, .. }));
+        frame.dots((id, 2), field, 0, font, white, Align::Start);
+        assert_eq!(frame.prims.len(), 2);
+
+        // The painter's dots: a row made from the count, keyed by the font, the colour and the
+        // count only.
+        // A theme is named, so nothing asks gsettings for one.
+        let mut deco = Decorations::new(&DecorationsConfig {
+            icon_theme: "hicolor".into(),
+            ..DecorationsConfig::default()
+        });
+        deco.text_renderer();
+        let mut painter = Painter::new();
+        let mut used = Used::default();
+        let Some(row) = painter.dots(&mut deco, font, white, len, 1000, 1.5, &mut used) else {
+            return; // No fonts on this machine.
+        };
+        assert_eq!(painter.dots.len(), 1);
+        assert!(painter.texts.is_empty() && painter.paragraphs.is_empty());
+        let debug = format!("{painter:?} {:?}", painter.dots.keys().collect::<Vec<_>>());
+        assert!(!debug.contains("hunter2"), "{debug}");
+        // A field too narrow for all of them shows as many as fit.
+        let narrow = painter.dots(&mut deco, font, white, len, row.size.w / 2, 1.5, &mut used).unwrap();
+        let half = row.size.w / 2;
+        assert!(narrow.size.w <= half + 2 && narrow.size.w > half / 2, "{} of {}", narrow.size.w, row.size.w);
+        // Swept like everything else once a paint stops drawing them.
+        painter.sweep(&used);
+        assert!(!painter.dots.is_empty());
+        painter.sweep(&Used::default());
+        assert!(painter.dots.is_empty());
+    }
+
+    #[test]
+    fn paragraphs_are_shared_and_blank_ones_add_nothing() {
+        let font = Font {
+            size: 13.0,
+            bold: false,
+            family: FontFamily::Panel,
+        };
+        let (white, blue) = (Rgba::rgb(255, 255, 255), Rgba::rgb(0x3d, 0xae, 0xe9));
+        let id = super::super::widget_id("body");
+        let text = Arc::new(RichText::plain("Hello there"));
+        let mut frame = Frame::new((300, 100).into());
+        let r = super::super::rect(10, 10, 200, 60);
+        frame.paragraph((id, 0), r, &text, font, white, blue, 3, Align::Start);
+        frame.paragraph((id, 1), r, &Arc::new(RichText::plain("  ")), font, white, blue, 3, Align::Start);
+        frame.paragraph((id, 2), r, &text, font, white, blue, 0, Align::Start);
+        frame.paragraph((id, 3), super::super::rect(0, 0, 0, 10), &text, font, white, blue, 3, Align::Start);
+        assert_eq!(frame.prims.len(), 1);
+        let prim = &frame.prims[0];
+        assert_eq!((prim.key(), prim.rect(), prim.clip()), ((id, 0), r, None));
+        let Prim::Paragraph { text: shared, .. } = prim else {
+            panic!("a paragraph: {prim:?}");
+        };
+        assert!(Arc::ptr_eq(shared, &text), "not copied");
     }
 
     #[test]

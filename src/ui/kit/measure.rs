@@ -23,9 +23,16 @@
 // The panel's surfaces lay out with it (KIT.7, CMP.*).
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
-use super::{Font, FontFamily};
+use super::{
+    rect,
+    text::{estimate_paragraph, line_height, LinkHit, ParagraphMetrics, RichText},
+    Font, FontFamily,
+};
 use crate::decor::{
     text::{FontSpec, TextRenderer},
     Decorations,
@@ -38,14 +45,22 @@ const MAX_ENTRIES: usize = 4096;
 /// A character's width while the fonts load, relative to the size: a monospace advance.
 const ESTIMATE: f32 = 0.6;
 
+/// How many paragraphs a [`MeasureCache`] keeps before it starts again: a popup shows a few.
+const MAX_PARAGRAPHS: usize = 256;
+
 /// What a width depends on: the text, the size (in 1/64 px), the weight and the family.
 type WidthKey = (String, u32, bool, FontFamily);
+
+/// What a paragraph's metrics depend on: a hash of the text (the entry keeps the text itself, to
+/// compare), the size (in 1/64 px), the weight, the family, the width and the most lines.
+type ParagraphKey = (u64, u32, bool, FontFamily, i32, u16);
 
 /// The widths measured so far, kept by the owner of the layouts between them, and forgotten when
 /// the decorations' generation (fonts and families) moves.
 #[derive(Debug, Default)]
 pub struct MeasureCache {
     widths: HashMap<WidthKey, f32>,
+    paragraphs: HashMap<ParagraphKey, (RichText, ParagraphMetrics)>,
     generation: u64,
 }
 
@@ -69,6 +84,7 @@ impl MeasureCache {
     fn follow(&mut self, generation: u64) {
         if generation != self.generation {
             self.widths.clear();
+            self.paragraphs.clear();
             self.generation = generation;
         }
     }
@@ -98,8 +114,10 @@ impl<'a> TextMeasure<'a> {
     /// Measures with the fonts of `deco`, never waiting for them, keeping widths in `cache`.
     pub fn new(deco: &'a mut Decorations, cache: &'a mut MeasureCache) -> TextMeasure<'a> {
         cache.follow(deco.generation());
+        // Asked first: once the fonts are there it also resolves the glyphs' family.
+        let ready = deco.text_ready();
         let families = [FontFamily::Ui, FontFamily::Panel, FontFamily::Glyphs].map(|family| deco.family_name(family));
-        let renderer = if deco.text_ready() { deco.text_renderer() } else { None };
+        let renderer = if ready { deco.text_renderer() } else { None };
         TextMeasure {
             renderer,
             cache,
@@ -139,6 +157,68 @@ impl<'a> TextMeasure<'a> {
         guarded(self.advance(text, font))
     }
 
+    /// How `text` in `font` wraps at `width` logical pixels, at most `max_lines` lines (02 §4.2):
+    /// its lines, their height, the widest and the links' boxes. It is measured a pixel narrower
+    /// (the guard, see the module documentation), so the painter, which wraps at the rectangle's
+    /// physical width, never needs more lines at any scale. While the fonts load it is an
+    /// estimate without link boxes, and the layout is provisional.
+    pub fn paragraph(&mut self, text: &RichText, font: Font, width: i32, max_lines: u16) -> ParagraphMetrics {
+        if width <= 0 || max_lines == 0 || text.is_blank() {
+            return ParagraphMetrics::default();
+        }
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        let key: ParagraphKey = (
+            hasher.finish(),
+            (font.size * 64.0).round() as u32,
+            font.bold,
+            font.family,
+            width,
+            max_lines,
+        );
+        if let Some((cached, metrics)) = self.cache.paragraphs.get(&key) {
+            if cached == text {
+                return metrics.clone();
+            }
+        }
+        let Some(renderer) = self.renderer.as_deref_mut() else {
+            self.provisional = true;
+            return estimate_paragraph(text, font, width, max_lines);
+        };
+        let spec = FontSpec {
+            family: self.families[family_index(font.family)].clone(),
+            size_px: font.size,
+            bold: font.bold,
+        };
+        let narrower = (width - 1).max(1) as u32;
+        let metrics = match renderer.measure_paragraph(text, &spec, narrower, max_lines) {
+            Some(paragraph) => ParagraphMetrics {
+                lines: paragraph.lines as u16,
+                height: paragraph.lines as i32 * line_height(font),
+                width: guarded(paragraph.width).min(width),
+                links: paragraph
+                    .links
+                    .iter()
+                    .map(|link| {
+                        let (x, y) = (link.x.floor() as i32, link.y.floor() as i32);
+                        let (right, bottom) = ((link.x + link.w).ceil() as i32, (link.y + link.h).ceil() as i32);
+                        LinkHit {
+                            link: link.link,
+                            rect: rect(x, y, right - x, bottom - y),
+                        }
+                    })
+                    .collect(),
+                truncated: paragraph.truncated,
+            },
+            None => ParagraphMetrics::default(),
+        };
+        if self.cache.paragraphs.len() >= MAX_PARAGRAPHS {
+            self.cache.paragraphs.clear();
+        }
+        self.cache.paragraphs.insert(key, (text.clone(), metrics.clone()));
+        metrics
+    }
+
     /// The advance of `text` in `font`, in logical pixels, measured or estimated.
     fn advance(&mut self, text: &str, font: Font) -> f32 {
         let key: WidthKey = (
@@ -154,13 +234,8 @@ impl<'a> TextMeasure<'a> {
             self.provisional = true;
             return estimate(text, font);
         };
-        let family = match font.family {
-            FontFamily::Ui => 0,
-            FontFamily::Panel => 1,
-            FontFamily::Glyphs => 2,
-        };
         let spec = FontSpec {
-            family: self.families[family].clone(),
+            family: self.families[family_index(font.family)].clone(),
             size_px: font.size,
             bold: font.bold,
         };
@@ -170,6 +245,15 @@ impl<'a> TextMeasure<'a> {
         }
         self.cache.widths.insert(key, width);
         width
+    }
+}
+
+/// Where the name of `family` is in a [`TextMeasure`]'s families.
+fn family_index(family: FontFamily) -> usize {
+    match family {
+        FontFamily::Ui => 0,
+        FontFamily::Panel => 1,
+        FontFamily::Glyphs => 2,
     }
 }
 
@@ -262,6 +346,67 @@ mod tests {
         assert_eq!(cache.len(), 3);
         cache.follow(2);
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn paragraphs_are_measured_a_pixel_narrower_in_logical_pixels() {
+        use crate::ui::kit::text::Span;
+
+        let text = RichText {
+            spans: vec![
+                Span {
+                    text: "Your download is ready: ".into(),
+                    ..Span::default()
+                },
+                Span {
+                    text: "open the folder".into(),
+                    link: Some(0),
+                    underline: true,
+                    ..Span::default()
+                },
+                Span {
+                    text: " or dismiss this notification to keep going with whatever you were doing.".into(),
+                    ..Span::default()
+                },
+            ],
+        };
+        let font = font(13.0, FontFamily::Panel);
+        // Estimated while the fonts load, never cached.
+        let mut cache = MeasureCache::new();
+        let mut measure = TextMeasure::estimating(&mut cache);
+        let estimate = measure.paragraph(&text, font, 200, 3);
+        assert!(measure.provisional() && estimate.lines == 3 && estimate.links.is_empty());
+        assert_eq!(measure.paragraph(&RichText::plain(" "), font, 200, 3), ParagraphMetrics::default());
+        drop(measure);
+        assert!(cache.paragraphs.is_empty());
+
+        let mut r = renderer().lock().unwrap();
+        let mut measure = TextMeasure {
+            renderer: Some(&mut r),
+            cache: &mut cache,
+            families: [None, Some("monospace".into()), None],
+            provisional: false,
+        };
+        let metrics = measure.paragraph(&text, font, 200, 3);
+        if metrics.lines == 0 {
+            return; // No fonts on this machine.
+        }
+        assert!(!measure.provisional());
+        assert_eq!(metrics.height, i32::from(metrics.lines) * 17);
+        assert!(metrics.width <= 200);
+        assert!(!metrics.links.is_empty() && metrics.links.iter().all(|hit| hit.link == 0));
+        for hit in &metrics.links {
+            assert_eq!(hit.rect.size.h, 17);
+            assert!(hit.rect.loc.x >= 0 && hit.rect.loc.x + hit.rect.size.w <= 200, "{hit:?}");
+        }
+        // Cached, and the same answer again; another width is another entry.
+        assert_eq!(measure.paragraph(&text, font, 200, 3), metrics);
+        let wide = measure.paragraph(&text, font, 2000, 3);
+        assert_eq!(wide.lines, 1);
+        drop(measure);
+        assert_eq!(cache.paragraphs.len(), 2);
+        cache.follow(cache.generation + 1);
+        assert!(cache.paragraphs.is_empty());
     }
 
     /// 02 §4.3: a width measured at layout time is never too narrow for the raster, at any of the
