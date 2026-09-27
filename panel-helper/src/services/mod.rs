@@ -22,6 +22,7 @@ pub mod audio;
 pub mod mpris;
 pub mod power;
 pub mod stats;
+pub mod clipboard;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -79,6 +80,7 @@ pub fn registry() -> Vec<ServiceSpec> {
         tray::spec(),
         mpris::spec(),
         calc::spec(),
+        clipboard::spec(),
     ]
 }
 
