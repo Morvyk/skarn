@@ -474,8 +474,8 @@ impl Skarn {
                 trace!("close-window ignored: a popup has the focus");
                 no_focused_window("close-window")
             }
-            Some(KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_)) => {
-                trace!("close-window ignored: a layer surface has the focus");
+            Some(KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_) | KeyboardFocusTarget::Shell(_)) => {
+                trace!("close-window ignored: a layer surface or the panel has the focus");
                 no_focused_window("close-window")
             }
             None => no_focused_window("close-window"),

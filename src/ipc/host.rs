@@ -214,7 +214,9 @@ impl Skarn {
                 Some(window) => Focused::Window(window),
                 None => Focused::Other,
             },
-            Some(KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_)) => Focused::Other,
+            Some(KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_) | KeyboardFocusTarget::Shell(_)) => {
+                Focused::Other
+            }
             None => Focused::Nothing,
         };
         // The window that loses the focus and the one that gets it; whether the active window
@@ -432,7 +434,8 @@ impl Skarn {
                     None => WindowAtReply::default(),
                 }
             }
-            None => WindowAtReply::default(),
+            // The panel's surfaces are no window's or layer's.
+            Some(PointerTarget::Shell(_)) | None => WindowAtReply::default(),
         }
     }
 
@@ -579,6 +582,8 @@ impl Skarn {
             Some(KeyboardFocusTarget::Layer(layer)) => Holder::Layer(layer_id(&layer)),
             // `Focus.keyboard` says "lock" from `is_locked` itself.
             Some(KeyboardFocusTarget::Lock(_)) => Holder::Nothing,
+            // The panel is Skarn's own, as its dialogs are.
+            Some(KeyboardFocusTarget::Shell(_)) => Holder::Nothing,
             Some(KeyboardFocusTarget::Popup(popup)) => match self.layer_for_surface(popup.wl_surface()) {
                 Some((_, layer)) => Holder::Layer(layer_id(&layer)),
                 None => Holder::Window,

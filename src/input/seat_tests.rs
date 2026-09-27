@@ -60,6 +60,8 @@ use wayland_client::{
     Connection, EventQueue, Proxy, QueueHandle, WEnum,
 };
 use wayland_protocols::xdg::shell::client::{
+    xdg_popup::{self, XdgPopup},
+    xdg_positioner::XdgPositioner,
     xdg_surface::{self, XdgSurface},
     xdg_toplevel::XdgToplevel,
     xdg_wm_base::{self, XdgWmBase},
@@ -286,6 +288,8 @@ struct Seen {
     globals: Vec<(u32, String, u32)>,
     syncs: usize,
     events: Vec<String>,
+    /// The serial of the last button event, for a menu's grab.
+    serial: u32,
 }
 
 impl wayland_client::Dispatch<WlRegistry, ()> for Seen {
@@ -340,13 +344,21 @@ impl wayland_client::Dispatch<WlPointer, ()> for Seen {
                 "pointer.enter {} {surface_x} {surface_y}",
                 surface.id().protocol_id()
             )),
-            wl_pointer::Event::Button { button, state, .. } => {
+            wl_pointer::Event::Button {
+                button, state, serial, ..
+            } => {
                 let state = match state {
                     WEnum::Value(wl_pointer::ButtonState::Pressed) => "pressed",
                     _ => "released",
                 };
+                seen.serial = serial;
                 seen.events.push(format!("pointer.button {button} {state}"));
             }
+            wl_pointer::Event::Leave { surface, .. } => {
+                seen.events
+                    .push(format!("pointer.leave {}", surface.id().protocol_id()));
+            }
+            wl_pointer::Event::Axis { axis, .. } => seen.events.push(format!("pointer.axis {axis:?}")),
             _ => {}
         }
     }
@@ -369,6 +381,9 @@ impl wayland_client::Dispatch<WlKeyboard, ()> for Seen {
             wl_keyboard::Event::Leave { surface, .. } => {
                 seen.events
                     .push(format!("keyboard.leave {}", surface.id().protocol_id()));
+            }
+            wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
+                seen.events.push(format!("keyboard.modifiers {mods_depressed}"));
             }
             // As evdev codes, the protocol's: xkb's minus 8.
             wl_keyboard::Event::Key { key, state, .. } => {
@@ -420,12 +435,29 @@ delegate_noop!(Seen: ignore WlShm);
 delegate_noop!(Seen: WlShmPool);
 delegate_noop!(Seen: ignore WlBuffer);
 delegate_noop!(Seen: ignore XdgToplevel);
+delegate_noop!(Seen: XdgPositioner);
+
+impl wayland_client::Dispatch<XdgPopup, ()> for Seen {
+    fn event(
+        seen: &mut Self,
+        _popup: &XdgPopup,
+        event: xdg_popup::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_popup::Event::PopupDone = event {
+            seen.events.push("popup.done".into());
+        }
+    }
+}
 
 /// What the client made of the globals.
 struct Globals {
     compositor: WlCompositor,
     wm_base: XdgWmBase,
     shm: WlShm,
+    seat: WlSeat,
     _pointer: WlPointer,
     _keyboard: WlKeyboard,
 }
@@ -433,8 +465,15 @@ struct Globals {
 /// A toplevel window of the client.
 pub(crate) struct Toplevel {
     pub(crate) surface: WlSurface,
-    _xdg_surface: XdgSurface,
+    xdg_surface: XdgSurface,
     _toplevel: XdgToplevel,
+}
+
+/// A menu of a toplevel (an `xdg_popup`), which may hold a grab.
+pub(crate) struct Menu {
+    pub(crate) surface: WlSurface,
+    _xdg_surface: XdgSurface,
+    _popup: XdgPopup,
 }
 
 /// The client: its connection and what it received.
@@ -496,6 +535,7 @@ impl App {
             shm: registry.bind(name("wl_shm"), 1, qh, ()),
             _pointer: seat.get_pointer(qh, ()),
             _keyboard: seat.get_keyboard(qh, ()),
+            seat,
         });
     }
 
@@ -537,8 +577,30 @@ impl App {
         self.sync(harness);
         Toplevel {
             surface,
-            _xdg_surface: xdg_surface,
+            xdg_surface,
             _toplevel: toplevel,
+        }
+    }
+
+    /// A 100 × 60 menu of `parent` at its top-left corner that asks for a grab (`xdg_popup.grab`
+    /// with the serial of the last button event the client got), configured but not drawn: the
+    /// grab gives it the keyboard all the same.
+    pub(crate) fn menu(&mut self, harness: &mut Harness, parent: &Toplevel) -> Menu {
+        let globals = self.globals();
+        let surface = globals.compositor.create_surface(&self.qh, ());
+        let xdg_surface = globals.wm_base.get_xdg_surface(&surface, &self.qh, ());
+        let positioner = globals.wm_base.create_positioner(&self.qh, ());
+        positioner.set_size(100, 60);
+        positioner.set_anchor_rect(0, 0, 1, 1);
+        let popup = xdg_surface.get_popup(Some(&parent.xdg_surface), &positioner, &self.qh, ());
+        popup.grab(&self.globals().seat, self.seen.serial);
+        positioner.destroy();
+        surface.commit();
+        self.sync(harness);
+        Menu {
+            surface,
+            _xdg_surface: xdg_surface,
+            _popup: popup,
         }
     }
 

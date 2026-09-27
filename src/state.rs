@@ -123,6 +123,10 @@ pub enum KeyboardFocusTarget {
     /// An ext-session-lock surface: while the session is locked, the only target there is
     /// ([`crate::lock`]).
     Lock(WlSurface),
+    /// One of the panel's surfaces (the launcher, the clipboard manager, a popup clicked into):
+    /// no client has the keyboard, and the key filter hands every key to the panel's host
+    /// ([`crate::panel::host::focus`]).
+    Shell(crate::panel::host::focus::ShellFocus),
 }
 
 impl KeyboardFocusTarget {
@@ -134,6 +138,7 @@ impl KeyboardFocusTarget {
             KeyboardFocusTarget::Popup(popup) => Some(popup.wl_surface().clone()),
             KeyboardFocusTarget::Layer(layer) => Some(layer.wl_surface().clone()),
             KeyboardFocusTarget::Lock(surface) => Some(surface.clone()),
+            KeyboardFocusTarget::Shell(_) => None,
         }
     }
 
@@ -151,7 +156,10 @@ impl KeyboardFocusTarget {
     fn x11_surface(&self) -> Option<&X11Surface> {
         match self {
             KeyboardFocusTarget::Window(window) => window.x11_surface(),
-            KeyboardFocusTarget::Popup(_) | KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_) => None,
+            KeyboardFocusTarget::Popup(_)
+            | KeyboardFocusTarget::Layer(_)
+            | KeyboardFocusTarget::Lock(_)
+            | KeyboardFocusTarget::Shell(_) => None,
         }
     }
 }
@@ -163,6 +171,7 @@ impl IsAlive for KeyboardFocusTarget {
             KeyboardFocusTarget::Popup(popup) => popup.alive(),
             KeyboardFocusTarget::Layer(layer) => layer.alive(),
             KeyboardFocusTarget::Lock(surface) => surface.alive(),
+            KeyboardFocusTarget::Shell(shell) => shell.alive(),
         }
     }
 }
@@ -174,6 +183,7 @@ impl WaylandFocus for KeyboardFocusTarget {
             KeyboardFocusTarget::Popup(popup) => Some(Cow::Borrowed(popup.wl_surface())),
             KeyboardFocusTarget::Layer(layer) => Some(Cow::Borrowed(layer.wl_surface())),
             KeyboardFocusTarget::Lock(surface) => Some(Cow::Borrowed(surface)),
+            KeyboardFocusTarget::Shell(_) => None,
         }
     }
 }
@@ -191,7 +201,8 @@ impl From<PopupKind> for KeyboardFocusTarget {
 }
 
 /// Only used by Smithay's popup grabs, whose root is an xdg-shell window or a layer surface (a
-/// bar's menu); an X11 window can never be the root of an `xdg_popup`.
+/// bar's menu); an X11 window can never be the root of an `xdg_popup`, nor can one of the
+/// panel's surfaces, which are not Wayland surfaces.
 impl From<KeyboardFocusTarget> for WlSurface {
     fn from(target: KeyboardFocusTarget) -> Self {
         target
@@ -201,7 +212,8 @@ impl From<KeyboardFocusTarget> for WlSurface {
 }
 
 /// Keyboard events go to the X11 window itself for X clients (XWayland needs the focus
-/// change, not just the surface) and to the Wayland surface otherwise.
+/// change, not just the surface) and to the Wayland surface otherwise. A panel surface has
+/// neither and hears nothing here: the key filter hands its keys over before Smithay would.
 impl KeyboardTarget<Skarn> for KeyboardFocusTarget {
     fn enter(&self, seat: &Seat<Skarn>, data: &mut Skarn, keys: Vec<KeysymHandle<'_>>, serial: Serial) {
         match (self.x11_surface(), self.surface()) {
@@ -308,8 +320,8 @@ pub struct Skarn {
     /// The seat's pointer.
     pub pointer: PointerHandle<Skarn>,
     /// What the pointer looks like right now: [`Skarn::client_cursor`] unless the compositor's
-    /// UI ([`Skarn::ui_cursor`]) or a decoration under the pointer
-    /// ([`Skarn::decoration_cursor`]) overrides it, the UI first. Recomputed by
+    /// UI ([`Skarn::ui_cursor`]), a panel surface ([`Skarn::shell_cursor`]) or a decoration under
+    /// the pointer ([`Skarn::decoration_cursor`]) overrides it, in that order. Recomputed by
     /// [`Skarn::refresh_cursor_status`]; everything that draws the pointer reads this.
     pub cursor_status: CursorImageStatus,
     /// The image the focused client asked for (`wl_pointer.set_cursor` or
@@ -323,6 +335,9 @@ pub struct Skarn {
     /// The shape the compositor's UI shows while one of its dialogs is up (wherever the pointer
     /// is: the dialog holds the pointer); `None` otherwise.
     pub ui_cursor: Option<CursorIcon>,
+    /// The shape the panel shows while the pointer is over one of its surfaces (or drags on
+    /// one); `None` otherwise. Below the dialogs', above the decorations' (02 §9.2).
+    pub shell_cursor: Option<CursorIcon>,
     /// `wp_cursor_shape_manager_v1` state.
     pub cursor_shape_manager_state: CursorShapeManagerState,
     /// `zwp_pointer_constraints_v1` state (pointer lock/confine for games).
@@ -604,6 +619,7 @@ impl Skarn {
             client_cursor: CursorImageStatus::default_named(),
             decoration_cursor: None,
             ui_cursor: None,
+            shell_cursor: None,
             cursor_shape_manager_state,
             pointer_constraints_state,
             suppressed_keys: Vec::new(),
@@ -674,14 +690,15 @@ impl Skarn {
         match self.pointer_target(pos) {
             Some(crate::decor::PointerTarget::Surface(surface, origin)) => Some((surface, origin)),
             // A decoration on top of a lower window's surface: the compositor takes the pointer.
-            Some(crate::decor::PointerTarget::Decoration(..)) | None => None,
+            // The panel's surfaces are Skarn's: no client under them has the pointer.
+            Some(crate::decor::PointerTarget::Decoration(..) | crate::decor::PointerTarget::Shell(_)) | None => None,
         }
     }
 
-    /// Recomputes [`Skarn::cursor_status`] from the client's cursor and the UI and decoration
-    /// overrides and repaints when it changed.
+    /// Recomputes [`Skarn::cursor_status`] from the client's cursor and the UI, panel and
+    /// decoration overrides and repaints when it changed.
     pub fn refresh_cursor_status(&mut self) {
-        let effective = match self.ui_cursor.or(self.decoration_cursor) {
+        let effective = match self.ui_cursor.or(self.shell_cursor).or(self.decoration_cursor) {
             Some(icon) => CursorImageStatus::Named(icon),
             None => self.client_cursor.clone(),
         };

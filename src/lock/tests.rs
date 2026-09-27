@@ -1380,3 +1380,55 @@ fn a_locked_output_shows_the_panels_secure_band_and_its_capture_only_the_lock() 
     assert_eq!(ids, [Id::from_wayland_resource(&lock_surface)]);
     assert_eq!(clear, Rgba::rgb(0, 0, 0).to_color32f(), "[lock] color");
 }
+
+/// The panel's keyboard (S2 KIT.8, 02 §9.7): a lock closes the panel's popups before it takes
+/// the keyboard, and at the unlock the keyboard goes back to the window the popup took it from,
+/// not to the popup.
+#[test]
+fn a_lock_closes_the_panels_popups_and_the_unlock_gives_the_keyboard_to_their_window() {
+    use crate::panel::{
+        host::{
+            tests::{Shared, TestSource, TestSurface},
+            Band, KeyboardMode, Place, SurfaceSpec,
+        },
+        StandIn,
+    };
+
+    let Some((mut harness, _output)) = headless() else {
+        return;
+    };
+    let (_app, window) = red_window(&mut harness);
+    let source = std::rc::Rc::new(TestSource::default());
+    harness.state.panel.stand_in = Some(StandIn(Box::new(Shared(source.clone()))));
+    let mut on = crate::config::Config::default();
+    on.general.panel = true;
+    harness.state.apply_panel_config(&crate::config::Config::default(), &on);
+    let now: Duration = harness.state.clock.now().into();
+    let spec = SurfaceSpec {
+        keyboard: KeyboardMode::OnOpen,
+        ..SurfaceSpec::new(Band::Popup, "HEADLESS-1", Place::Fixed((8, 8).into()))
+    };
+    let popup = harness.state.panel.host.open(spec, now);
+    source.set(popup, TestSurface::Popup);
+    pump_until(
+        &mut harness,
+        "the popup to take the keyboard",
+        |state| matches!(state.keyboard_focus(), Some(KeyboardFocusTarget::Shell(focus)) if focus.id == popup),
+    );
+    harness.state.panel.host.dismissed();
+
+    let mut locker = Locker::regular(&mut harness, Some(BLUE));
+    locker.lock(&mut harness);
+    locker.wait_locked(&mut harness);
+    assert_eq!(harness.state.panel.host.dismissed(), [popup]);
+    pump_until(&mut harness, "the lock surface to take the keyboard", |state| {
+        matches!(
+            state.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus()),
+            Some(KeyboardFocusTarget::Lock(_))
+        )
+    });
+
+    assert!(locker.unlock(&mut harness));
+    pump_until(&mut harness, "the unlock", |state| !state.is_locked());
+    assert!(keyboard_focus(&harness).is_some_and(|focus| focus.same_window(&window)));
+}
