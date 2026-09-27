@@ -306,95 +306,12 @@ fn main() -> ExitCode {
                 .unwrap_or_else(config::config_path);
             match config::load(&path) {
                 Ok(cfg) => {
-                    let binds = config::compile_binds(&cfg);
-                    eprintln!("{}: OK ({} output entries, {} bindings)", path.display(), cfg.outputs.len(), binds.len());
-                    let env: Vec<String> = cfg
-                        .general
-                        .env
-                        .iter()
-                        .map(|(name, value)| format!("{}={value:?}", name.as_str()))
-                        .collect();
-                    eprintln!(
-                        "  general: xwayland={} portal={} panel={} export_environment={} chromium_prefer_qt6={} env=[{}]",
-                        cfg.general.xwayland,
-                        cfg.general.portal,
-                        cfg.general.panel,
-                        cfg.general.export_environment,
-                        cfg.general.chromium_prefer_qt6,
-                        env.join(", ")
-                    );
-                    eprintln!("  keyboard: {}", config::keyboard::settings(&cfg.general).describe());
-                    eprintln!(
-                        "  input: accel_profile={} accel_speed={} virtual_devices={} shortcuts_inhibit={} focus_follows_mouse={}",
-                        cfg.input.accel_profile.as_str(),
-                        cfg.input.speed(),
-                        cfg.input.virtual_devices,
-                        cfg.input.shortcuts_inhibit,
-                        cfg.input.focus_follows_mouse
-                    );
-                    eprintln!(
-                        "  capture: clients={} indicator={} indicator_previews={}",
-                        cfg.capture.clients.as_str(),
-                        cfg.capture.indicator,
-                        cfg.capture.indicator_previews
-                    );
-                    eprintln!("  workspaces: {}", cfg.workspaces.describe());
-                    eprintln!("  ipc: {}", cfg.ipc.describe());
-                    eprintln!("  screenshot: {}", cfg.screenshot.describe());
+                    // What the system has of what the config names (the font, the helpers, the
+                    // PAM file) blocks on the file system; the CLI may.
                     let path_env = screenshot::config::PathEnv::current();
-                    for line in cfg.panel.describe(cfg.general.panel, &path_env) {
-                        eprintln!("  {line}");
-                    }
-                    eprintln!("  idle: {}", cfg.idle.describe());
-                    eprintln!("  lock: {}", cfg.lock.describe());
-                    // What skarn-auth would refuse is a note, not an error: the directory is the
-                    // system's state, which can change before the lock is ever used.
-                    if let Some(problem) = cfg.lock.pam_config_dir_problem() {
-                        eprintln!("  note: [lock] pam_config_dir: {problem}");
-                    }
-                    let deco = &cfg.decorations;
-                    eprintln!(
-                        "  decorations: titlebar_height={} border_width={} resize_handle_width={} corner_radius={} font={:?} font_size={} bold={} icon_theme={:?}",
-                        deco.titlebar_height,
-                        deco.border_width,
-                        deco.resize_handle_width,
-                        deco.corner_radius,
-                        deco.font,
-                        deco.font_size,
-                        deco.bold,
-                        deco.icon_theme
-                    );
-                    eprintln!("  decorations colours: {}", deco.describe_colours());
-                    for (name, output) in &cfg.outputs {
-                        eprintln!(
-                            "  output {name}: enabled={} mode={:?} position={:?} scale={:?} transform={:?} hdr={:?} sdr_white={} sdr_transfer={:?} vrr={}",
-                            output.enabled,
-                            output.mode,
-                            output.position,
-                            output.scale,
-                            output.transform,
-                            output.hdr,
-                            output.sdr_white,
-                            output.sdr_transfer,
-                            output.vrr
-                        );
-                    }
-                    eprintln!("  binds: default_binds={}", cfg.general.default_binds);
-                    for bind in &binds {
-                        let flags = [
-                            (bind.repeat, " repeat"),
-                            (bind.locked, " when-locked"),
-                            (bind.inhibited, " when-inhibited"),
-                        ]
-                        .iter()
-                        .filter_map(|(on, name)| on.then_some(*name))
-                        .collect::<String>();
-                        let (chord, origin) = (bind.chord().describe(), bind.origin.as_str());
-                        eprintln!("  bind {chord} -> {}{flags} ({origin})", bind.action);
-                    }
-                    for bind in pointer_binds::compile_pointer_binds(&cfg) {
-                        let (chord, origin) = (bind.chord.describe(), bind.origin.as_str());
-                        eprintln!("  bind {chord} -> {} ({origin})", bind.action.name());
+                    let facts = config::lint::Facts::gather(&cfg, &path_env);
+                    for line in config::lint::report(&path, &cfg, &path_env, &facts) {
+                        eprintln!("{line}");
                     }
                     ExitCode::SUCCESS
                 }

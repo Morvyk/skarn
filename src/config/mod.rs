@@ -18,6 +18,7 @@
 //! See `config.example.toml` and `docs/HDR.md`.
 
 pub mod keyboard;
+pub mod lint;
 pub mod watch;
 
 use std::{
