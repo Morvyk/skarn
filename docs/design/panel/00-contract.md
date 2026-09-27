@@ -937,6 +937,58 @@ packages must do.`
   `World::handled_elsewhere(Service)` feeds "Handled by another program". `PanelHarness::{anchors,
   anchor, anchor_point, click, hover}`. Preview scenes `panel-bar`, `panel-bar-hover` (hovers the
   launcher); src/ui/preview.rs's helpers are `pub(crate)`.
+* **L33 (wave 9, TEST.1).** Panel sessions set `VK_DRIVER_FILES` (the machine's ICD manifests) and
+  `XCURSOR_PATH`, since the private `XDG_DATA_DIRS` hides them; implicit Vulkan layers are not
+  loaded there. One password for the lock and polkit: testkit's `TEST_PASSWORD`
+  (`skarn_e2e::dirs::PANEL_PASSWORD`). No e2e/src/pipewire.rs (testkit's `PrivatePipeWire`).
+  `SKARN_PANEL_PROC` and the fixture dirs are set only when TEST.3's fixtures exist. Overrides
+  `SKARN_E2E_PANEL_HELPER`, `SKARN_E2E_AUTH`. Extras: `Session::{stop_skarn, leftover_processes}` and
+  accessors for the fakes (`logind`, `polkit`, `agent_helper`, `pipewire`); `logs_contain` prefixes
+  their records (`logind: `, `polkit: `, `agent-helper: <user> <cookie> <Verdict>`). skarn-auth is
+  undumpable, so its environ cannot be read. `cargo test -p skarn-auth` rebuilds it without
+  test-seams, so panel sessions need `make e2e-build` first. Fixed in skarn-auth: the runtime lacked
+  `enable_time()`, so the polkit agent panicked at start while skarn-auth still showed as running.
+* **L34 (wave 9, CMP.2).** `panel-toggle` for a popup no component provides answers `unsupported`
+  (`feature = "panel-<popup>"`), `{output}` on success, `no-such-output` without a bar. Stand-in arms:
+  `lock` → "lock" (CMP.14), `volume`/`toggle-mute` → "audio" (CMP.10), `media` → "media" (CMP.11,
+  via `mpris_command`, stop → Pause); dialogs replace `Clipboard | Wallpaper | Power =>
+  PanelToggle::NotYet` in `panel_toggle_action`. `volume`'s `change` is a string only. The panel
+  layer's binds are `BindOrigin::Default`; `panel_default_bind_table()` feeds binds and lint.
+  Super+Space is covered by a seat-harness test with a stub launcher (`StubLauncher`) until CMP.7.
+* **L35 (wave 9, CMP.3).** Host change: `ShellHost::key` also queues Home, End, Page Up, Page Down when
+  they move no focus. `bar::button` is `pub(super)`. The calendar popup keeps its highlighted date
+  itself (a popup cannot write `WidgetState`). The grid's weekday headings stay the kit's English
+  constants; `[panel] first_weekday` is not honoured (the kit grid is Monday-first). Extra anchors
+  `calendar:{header, month, previous, next, today}`. A popup opened by a click takes the keyboard at
+  the next host flush (tests: one `h.turn()`). `BarScene::{open_popup, open_tooltip, layer}` and a
+  `Layers` painter in the preview; `clock::{iso_week, local_date}` for CMP.11.
+* **L36 (wave 9, CMP.4).** A pill's hit and its `pill:<n>` anchor cover the 4 px gap after it (not
+  the last). The slot is the settled total width; `draw_bar` shares it out by the tweens (the slot
+  never resizes mid-switch). A gone pill's tween stays in the surface's `AnimState`.
+* **L37 (wave 9, CMP.5).** `DeskView::icons: BTreeMap<String, IconSource>` (the titlebar's chain);
+  no `application-x-executable` fallback (an empty cell); minimised-only apps get a 40 % veil of the
+  bar colour. `capture_refresh` calls `panel_desk_dirty`. The component converts its bar-local rects to
+  output coordinates for menus (a RefCell); CMP.8 also made `Intent::Menu` with an empty anchor open
+  above the originating widget. The overflow popup snapshots its groups (no `desk_changed` on
+  popups). Anchors `task:<key>`, `task-overflow`, `task-overflow-popup`. The fixture apps have
+  desktop actions; `panel-bar` counts 1 + 4 + 4 + 1 + 1 hits (launcher, pills, apps, bell, clock).
+* **L38 (wave 9, CMP.8).** `Intent::{TrayActivate, TrayMenuEvent, MenuModel, CloseMenu}`;
+  `MenuStack::replace_model` (keeps levels whose paths survive; `set_model` closes all) and
+  `MenuStack::anchors(id)` (`menu`, `menu:item:<node>`), which `PanelUi::anchors` returns for menu
+  levels. `Component::helper_events(&[PanelEvent], &World) -> Vec<Intent>` runs every refresh; the
+  tray filters with `tray::takes`. `Component::watch() -> WatchSet`, joined with the last
+  `Intent::Watch` (`PanelUi.watch`) in `panel_apply`: prefer it. Menus open at once with the pending
+  row; stale cells are drawn by the tray (50 % via a veil for theme icons); no access keys; Clicked
+  then MenuClosed are separate requests. Not done: the "helper outdated" `!` cell, `card_active` on
+  a cell whose menu is open, re-requesting evicted images.
+* **L39 (wave 9, CMP.9; merge).** The UI takes **every** transient event in `panel_ui_refresh` and
+  gives each to `Component::panel_event` / `PanelPopup::panel_event`, then to `helper_events`;
+  tests read `Skarn::panel_take_heard` (cfg(test)). CMP.8's `Skarn::panel_take_events(filter)`
+  stays in the core, unused. `World.changed: DomainSet`; `Intent::{NotifInvoke, OpenUrl}`;
+  `UiSurface::Toast`. The toast line repaints per logical pixel; suppression hides toasts; restacks
+  do not animate; the history has no Delete key; toasts are placed from `theme.bar_height`. Anchors
+  `toast:<id>[:close|:action:<key>|:age]`, `notifications[:dnd|:clear]`,
+  `notification:<id>[:age|:close|:action:<key>]`.
 
 ---
 
