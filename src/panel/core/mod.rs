@@ -23,6 +23,7 @@
 
 pub mod images;
 pub mod auth;
+pub mod launch;
 pub mod link;
 pub mod model;
 pub mod requests;
@@ -299,6 +300,8 @@ pub struct PanelCore {
     restarts: u32,
     /// The tray menus the UI opened, which the helper's end closes.
     open_menus: BTreeSet<ItemId>,
+    /// The D-Bus activations waiting for the helper (CORE.6).
+    launches: launch::Launches,
     /// `panel_ui_refresh` calls, for the tests.
     pub(crate) ui_refreshes: u64,
     /// The helper's images: what Skarn holds, the sizes, the wallpapers (CORE.3).
@@ -335,6 +338,7 @@ impl Default for PanelCore {
             gate_pending: false,
             restarts: 0,
             open_menus: BTreeSet::new(),
+            launches: launch::Launches::default(),
             ui_refreshes: 0,
             images: images::PanelImages::default(),
             auth: AuthState::default(),
@@ -1123,6 +1127,10 @@ impl Skarn {
             core.changed |= control_domain(key);
             core.news = true;
         }
+
+        // The D-Bus activations answered or failed are Skarn's, not the UI's: a failed one
+        // starts its entry's argv.
+        self.panel_launch_replies();
 
         // 3. The UI hears of the turn once, whatever the number of messages.
         if std::mem::take(&mut self.panel.core.news) {
