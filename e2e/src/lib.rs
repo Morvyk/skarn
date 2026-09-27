@@ -44,8 +44,15 @@
 //! **Skips (04 TD10).** A missing tool makes a test print `SKIP: <tool> not installed` and pass;
 //! `SKARN_E2E_STRICT=1` turns every skip into a failure ([`tools`]).
 //!
-//! The environment variables: `SKARN_E2E` (the gate), `SKARN_E2E_SKARN`, `SKARN_E2E_PORTAL`
-//! (binaries), `SKARN_E2E_QS_CONFIG` (the port under test, default
+//! **Panel sessions (S2).** [`SessionBuilder::panel`] adds Skarn's panel with both helpers, a
+//! private system bus with the fakes of logind and polkit, and the helpers' test seams
+//! ([`session`]'s docs); the private buses, PipeWire and fakes are `skarn-testkit`'s (S2 contract
+//! A12). Panel scenarios live in `e2e/tests/panel.rs` and find the panel's places by their
+//! anchors (`panel-layout`), never by pixel positions.
+//!
+//! The environment variables: `SKARN_E2E` (the gate), `SKARN_E2E_SKARN`, `SKARN_E2E_PORTAL`,
+//! `SKARN_E2E_PANEL_HELPER`, `SKARN_E2E_AUTH` (binaries; the last one built with its test
+//! seams), `SKARN_E2E_QS_CONFIG` (the port under test, default
 //! `~/.config/quickshell/skarn`), `SKARN_E2E_RENDER_NODE`, `SKARN_E2E_STRICT`, `SKARN_E2E_KEEP`
 //! (keep every session's directory), `SKARN_E2E_QT_SOFTWARE` (Qt's software renderer for `qs`)
 //! and `SKARN_E2E_VALIDATION` (Skarn under the Vulkan validation layer, 00 §1.7).
@@ -68,9 +75,9 @@ use std::time::Duration;
 pub use image::{Image, Rgb};
 pub use ipc::Ipc;
 pub use serde_json::Value;
-pub use session::{Client, Session, SessionBuilder};
+pub use session::{Client, HelperKind, Session, SessionBuilder};
 pub use skarn_ipc::model::{Layer, Output, Window};
-pub use testctl::{LogicalRect, TestCtl};
+pub use testctl::{LogicalRect, TestCtl, WallClockSet};
 
 /// How long a test waits for anything before it fails.
 pub const PATIENCE: Duration = Duration::from_secs(10);

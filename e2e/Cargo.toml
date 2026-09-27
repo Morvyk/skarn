@@ -43,6 +43,9 @@ x11rb = { version = "0.13", default-features = false }
 # tokio runtime of their own).
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
+# The panel sessions' private system bus, PipeWire and fakes (logind, polkit, its agent helper),
+# shared with the helpers' crate tests (S2 contract A12).
+skarn-testkit = { path = "../testkit", default-features = false }
 
 # The test clients: tests find them through `env!("CARGO_BIN_EXE_<name>")`.
 [[bin]]
