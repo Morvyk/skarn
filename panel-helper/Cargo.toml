@@ -27,50 +27,52 @@ path = "tests/sandbox.rs"
 harness = false
 
 [dependencies]
-skarn-panel-proto = { path = "../panel-proto", features = ["panel", "tokio"] }
+skarn-panel-proto = { path = "../panel-proto", default-features = false, features = ["panel", "tokio"] }
 # The runtime: one thread for the link, the publisher and the services, plus a blocking pool of 4
 # (01 §7.2); `process` for curl (01 §7.3.7). The portal's version.
 # (01 §7.2). The portal's version. `net` for the clipboard's pipes, read without holding a thread
 # of the blocking pool (01 §7.3.9).
-tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal", "io-util", "process", "net"] }
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync", "time", "signal", "io-util", "process", "net"] }
 # The session and system buses (01 §7.3.1), the names claimed first (contract A16). The portal's
 # version.
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 # The filesystem sandbox (01 §9.3, contract A28), best effort on older kernels.
-landlock = "0.4"
+landlock = { version = "0.4", default-features = false }
 # The entry checks (the death signal, the link's type and peer), `no_new_privs`, `poll` for Skarn's
 # `Hello`. The version Skarn uses.
-rustix = { version = "1", features = ["process", "net", "fs", "event", "thread", "time"] }
+rustix = { version = "1", default-features = false, features = ["std", "process", "net", "fs", "event", "thread", "time"] }
 # `close_range`, which rustix does not wrap (as the portal's file chooser does).
-libc = "0.2"
+libc = { version = "0.2", default-features = false }
 # The image pipeline (01 §5.6, §7.1, contract A8): every foreign picture is decoded here, never in
 # Skarn. Only the four raster formats the panel meets (PNG, JPEG, WebP, BMP), each decoder under
 # `image::Limits`; SVG through Skarn's resvg with no text and no external files. Scaling with
 # fast_image_resize (wallpapers are up to 8192 px a side); the content id is SHA-256.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 resvg = { version = "0.47", default-features = false }
-fast_image_resize = "6"
-sha2 = "0.10"
+fast_image_resize = { version = "6", default-features = false, features = ["std"] }
+sha2 = { version = "0.10", default-features = false }
 # The mixer (01 §7.3.6): the PipeWire loop on the `panel-pw` thread, its pods. The portal's version
 # and feature (`object.serial` needs 0.3.41).
-pipewire = { version = "0.10.1", features = ["v0_3_49"] }
+pipewire = { version = "0.10.1", default-features = false, features = ["v0_3_49"] }
 # NVIDIA's load and memory (01 §7.3.11). The library is opened at run time (dlopen), so the helper
 # needs no NVIDIA driver to link or run; without one the GPU is simply not read.
-nvml-wrapper = "0.13"
+nvml-wrapper = { version = "0.13", default-features = false }
 # The built-in calculator (01 §7.3.8): in process, on the blocking pool, when `qalc` is missing,
 # failing or not wanted; currencies from the ECB's daily rates.
-fend-core = "1.5"
+fend-core = { version = "1.5", default-features = false }
 # The state files (01 §7.4).
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
 # Logging as the portal does it: journald, a daily file next to Skarn's, stderr when watched.
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tracing-journald = "0.3"
-tracing-appender = "0.2"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+# Colour on a terminal (`ansi`), and `tracing-log`, through which dependencies that log with `log`
+# reach the subscriber.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "ansi", "smallvec", "tracing-log", "env-filter"] }
+tracing-journald = { version = "0.3", default-features = false }
+tracing-appender = { version = "0.2", default-features = false }
 # The applications directories' watch (01 §7.3.2), as an async stream on the runtime. Skarn's
 # version.
-inotify = "0.11"
+inotify = { version = "0.11", default-features = false, features = ["stream"] }
 # `StreamExt` for zbus's signal streams (logind's `PrepareForSleep`, the session's `Lock`). The
 # portal's version.
 futures-util = { version = "0.3", default-features = false }
@@ -78,12 +80,12 @@ futures-util = { version = "0.3", default-features = false }
 # as an unstable, unkeyed hasher; the thumbnails are PNGs with the specification's `Thumb::URI`
 # and `Thumb::MTime` text chunks, which `image` neither writes nor reads. The versions the tree
 # already builds.
-siphasher = "1"
-png = "0.18"
+siphasher = { version = "1", default-features = false }
+png = { version = "0.18", default-features = false }
 
 [dev-dependencies]
-tempfile = "3"
+tempfile = { version = "3", default-features = false }
 # The fake clock of the publisher's and the services' tests.
-tokio = { version = "1", features = ["rt", "macros", "sync", "time", "test-util"] }
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync", "time", "test-util"] }
 # A private session bus for the names' tests.
-skarn-testkit = { path = "../testkit" }
+skarn-testkit = { path = "../testkit", default-features = false }

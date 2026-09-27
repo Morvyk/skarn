@@ -18,10 +18,10 @@ client = ["dep:rustix"]
 cli = ["client"]
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-rustix = { version = "1", optional = true, features = ["net", "fs", "termios", "process"] }
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
+rustix = { version = "1", optional = true, default-features = false, features = ["std", "net", "fs", "termios", "process"] }
 
 [dev-dependencies]
 # The bind-syntax tests parse TOML as Skarn's config does.
-toml = "1"
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse", "display"] }

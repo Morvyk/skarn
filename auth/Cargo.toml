@@ -33,23 +33,25 @@ test-seams = []
 
 [dependencies]
 # The auth link's messages only, and `AsyncLink`.
-skarn-panel-proto = { path = "../panel-proto", features = ["auth", "tokio"] }
+skarn-panel-proto = { path = "../panel-proto", default-features = false, features = ["auth", "tokio"] }
 # The link and the polkit agent on one current-thread runtime; PAM runs on a thread of its own.
 # The agent needs timers (its retry), line I/O and processes (the helper binary of spawn mode).
-tokio = { version = "1", features = ["rt", "macros", "sync", "net", "signal", "time", "io-util", "process"] }
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync", "net", "signal", "time", "io-util", "process"] }
 # The polkit agent (AUTH.2): the system bus, with the portal's version and features.
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 # The link's checks (socket type, peer credentials), the death signal, dumpability and the core
 # limit. The version Skarn uses.
-rustix = { version = "1", features = ["net", "process", "fs"] }
+rustix = { version = "1", default-features = false, features = ["std", "net", "process", "fs"] }
 # libpam's types, getpwuid_r, close_range and malloc/free for the conversation's answers.
-libc = "0.2"
+libc = { version = "0.2", default-features = false }
 # Zeroes the answers handed back when a conversation fails half-way.
-zeroize = "1"
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
 # Logging to stderr, which is Skarn's log.
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+# Colour on a terminal (`ansi`), and `tracing-log`, through which dependencies that log with `log`
+# reach the subscriber.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "ansi", "smallvec", "tracing-log", "env-filter"] }
 
 [dev-dependencies]
 # Private PAM directories for the tests.
-tempfile = "3"
+tempfile = { version = "3", default-features = false }

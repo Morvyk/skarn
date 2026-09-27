@@ -3542,7 +3542,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "740cea6927892bc182d5bf70c8f79806c8bc9f68f2fb96e55a30be171b63af98"
 dependencies = [
  "appendlist",
- "ash",
  "atomic_float",
  "bitflags 2.13.1",
  "calloop 0.14.4",
