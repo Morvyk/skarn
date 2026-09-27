@@ -9,7 +9,9 @@
 //!   prompt going to Skarn's field ([`pam`] is the FFI). Which PAM file is used is [`service`]'s
 //!   choice: `[lock] pam_config_dir`, else the system's, else, for a build run from its cargo
 //!   tree, the tree's `data/pam/` (A10).
-//! * **The polkit agent** (AUTH.2).
+//! * **The polkit agent** ([`polkit`]): registered on the system bus for the user's logind
+//!   session, it turns polkitd's requests into Skarn's dialog and runs polkit's agent helper with
+//!   the answers typed there.
 //!
 //! Its hardening ([`harden`]) keeps secrets out of core dumps and other processes' reach; the
 //! secrets themselves live in locked, undumpable pages (`SecretPage`, A27), never in the whole
@@ -20,6 +22,7 @@ pub mod entry;
 pub mod harden;
 pub mod logging;
 pub mod pam;
+pub mod polkit;
 pub mod seams;
 pub mod service;
 pub mod unlock;
@@ -34,6 +37,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
+use crate::polkit::{AgentOptions, Command, Polkit};
 use crate::unlock::{Job, PamThread};
 
 /// How skarn-auth ends (01 §3.2): the supervisor restarts everything but [`Exit::CannotRun`].
@@ -53,8 +57,8 @@ impl From<Exit> for ExitCode {
     }
 }
 
-/// The services this build has (the polkit agent comes with AUTH.2).
-pub const SERVICES: &[Service] = &[Service::Pam];
+/// The services this build has.
+pub const SERVICES: &[Service] = &[Service::Pam, Service::Polkit];
 
 /// `--build-info`'s line (contract A6): `skarn-auth <version> build=<hex> test-seams=<yes|no>`.
 /// `make install` refuses a binary that says `yes`, the e2e harness one that says `no`.
@@ -137,13 +141,17 @@ async fn serve(link: OwnedFd, skarn_pid: u32) -> Exit {
     );
 
     let (events_tx, mut events) = mpsc::unbounded_channel();
-    let pam = match PamThread::start(user_name(), events_tx) {
+    let pam = match PamThread::start(user_name(), events_tx.clone()) {
         Ok(pam) => pam,
         Err(err) => {
             error!("cannot start the PAM thread: {err}");
             return Exit::Fatal;
         }
     };
+    // `polkit_agent` is read from the first config only: a reload's takes effect at the next
+    // start of skarn-auth (contract §1.3), since polkitd would see a new agent anyway.
+    let polkit = Polkit::spawn(hello.config.polkit_agent, AgentOptions::from_env(), events_tx);
+    let polkit_agent = hello.config.polkit_agent;
     pam.send(Job::Configure(hello.config));
     let mut locked = hello.locked;
     debug!(locked, "hello");
@@ -157,7 +165,12 @@ async fn serve(link: OwnedFd, skarn_pid: u32) -> Exit {
                 };
                 match msg {
                     ToAuth::Hello(_) => return protocol_error("a second hello"),
-                    ToAuth::Config(config) => pam.send(Job::Configure(config)),
+                    ToAuth::Config(config) => {
+                        if config.polkit_agent != polkit_agent {
+                            info!("[panel] polkit_agent changes when skarn-auth next starts");
+                        }
+                        pam.send(Job::Configure(config));
+                    }
                     ToAuth::LockState { locked: now } => {
                         locked = now;
                         debug!(locked, "lock state");
@@ -165,10 +178,9 @@ async fn serve(link: OwnedFd, skarn_pid: u32) -> Exit {
                     ToAuth::UnlockTry { attempt, secret } => pam.send(Job::Try { attempt, secret }),
                     ToAuth::UnlockRespond { attempt, secret } => pam.send(Job::Respond { attempt, secret }),
                     ToAuth::UnlockCancel { attempt } => pam.send(Job::Cancel { attempt }),
-                    // The polkit agent is AUTH.2's; until then no request exists to act on.
-                    ToAuth::PolkitStart { .. } | ToAuth::PolkitRespond { .. } | ToAuth::PolkitCancel { .. } => {
-                        debug!(kind = msg.kind(), "no polkit agent in this build");
-                    }
+                    ToAuth::PolkitStart { req, identity } => polkit.send(Command::Start { req, identity }),
+                    ToAuth::PolkitRespond { req, secret } => polkit.send(Command::Respond { req, secret }),
+                    ToAuth::PolkitCancel { req } => polkit.send(Command::Cancel { req }),
                     ToAuth::Shutdown => return Exit::Normal,
                 }
             }

@@ -28,3 +28,8 @@ pipewire = "0.10.1"
 [dev-dependencies]
 # The tests' in-process agent talks to the fake agent-helper socket asynchronously.
 tokio = { version = "1", features = ["net", "io-util"] }
+# skarn-auth's polkit agent is tested here, against the fakes (tests/auth_polkit.rs), and not in
+# skarn-auth: a dev-dependency on this crate would put PipeWire in `cargo tree -p skarn-auth`,
+# which skarn-auth's own check forbids (contract §2 AUTH.1).
+skarn-auth = { path = "../auth" }
+skarn-panel-proto = { path = "../panel-proto", features = ["auth"] }

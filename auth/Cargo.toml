@@ -35,7 +35,8 @@ test-seams = []
 # The auth link's messages only, and `AsyncLink`.
 skarn-panel-proto = { path = "../panel-proto", features = ["auth", "tokio"] }
 # The link and the polkit agent on one current-thread runtime; PAM runs on a thread of its own.
-tokio = { version = "1", features = ["rt", "macros", "sync", "net", "signal"] }
+# The agent needs timers (its retry), line I/O and processes (the helper binary of spawn mode).
+tokio = { version = "1", features = ["rt", "macros", "sync", "net", "signal", "time", "io-util", "process"] }
 # The polkit agent (AUTH.2): the system bus, with the portal's version and features.
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 # The link's checks (socket type, peer credentials), the death signal, dumpability and the core
