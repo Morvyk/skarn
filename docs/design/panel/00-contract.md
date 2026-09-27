@@ -721,7 +721,30 @@ appends one entry per accepted deviation, in the form of S1's log (`docs/design/
 §0.6): `**Ln (wave w, PKG.n).** what changed, the names and signatures that differ, and what later
 packages must do.`
 
-*(No entries yet.)*
+* **L1 (wave 1, CFG.1).** `ClockFormat::resolution()` returns `Resolution { Minute, Second }` defined
+  in `src/panel/config.rs` until KIT.6 (which moves or re-exports it). The path expander's `pieces`
+  takes a `Variables` switch: the screenshot path keeps `$HOME`/`$XDG_PICTURES_DIR` only, panel
+  `ConfigPath`s also accept `$XDG_STATE_HOME/DATA/CACHE`. Cross-key checks report the table's
+  position. `Panel.enabled`/`config` are defaults until CFG.3/CORE.2 copy the loaded config. The
+  dialogs' accent (window picker, IPC pick-window) now reads `[decorations] accent`; the file
+  chooser's titlebar defaults moved to Breeze Dark with Skarn's. Panel default binds are not CFG.1's
+  (A5/CMP.2).
+* **L2 (wave 1, PROTO.1).** `postcard`/`zeroize` are the proto crate's dependencies only (the root
+  crate adds the proto dependency in CFG.3). Until PROTO.2, `decode_to_skarn` decodes a stand-in
+  envelope (`fuzzing::StandIn`). `WireMessage` (`fds()`, `kind()`) and `FdCount` live in `wire`;
+  `Secret` lives in `secret.rs` (re-exported). Link buffers are zeroed after use; a `Secret` decodes
+  into its own `SecretPage`; up to 4 dropped pages are pooled per thread (zeroed, unlocked,
+  `MADV_DONTDUMP`). Features `panel` and `auth` exist (empty) for PROTO.2.
+* **L3 (wave 1, CORE.1).** `HelperSpec { .., what }` names the helper in logs; `HelperSupervisor<X>`
+  and `HelperProcess<X>` are generic over the owner's per-process data; `Verdict::Fail(Failure {
+  NotInstalled, FatalExit(code), TooManyRestarts })`. The portal's `Supervisor` derefs to its
+  `HelperSupervisor`. `StartupGate::wait_for(GateWaiter)`; `GateWaiter` and `StartupGate` stay in
+  `src/portal/supervisor.rs` (import them from there). `spawn_helper` exists already for CORE.2.
+* **L4 (wave 1, TKIT.1).** `FakeSniItem` is plain zbus (not ksni). The private PipeWire's sinks and
+  test stream use `adapter.auto-port-config` (no session manager gives them ports); `TestStream` puts
+  `application.name` and `application.process.id` on its client as well as its node (A29).
+  `FakePolkit::reject_registration(bool)` is sticky. `PrivatePipeWire::start()` returns
+  `Result<_, Skip>`; `start_in(dir, name)` exists for e2e sessions.
 
 ---
 
