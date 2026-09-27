@@ -1,8 +1,8 @@
-//! Per-GPU state: the DRM device, its GBM device and allocator, the Vulkan renderer, the
-//! connector scanner and the outputs (one [`SurfaceData`] per CRTC).
+//! Per-GPU state: the Vulkan renderer and the outputs (one [`SurfaceData`] per CRTC) and, on KMS,
+//! the DRM device, its GBM device and allocator and the connector scanner ([`KmsDevice`]).
 //!
 //! Connector setup honours the configuration ([`Skarn::output_config`]): disabled outputs are
-//! remembered in [`Device::disabled_outputs`] instead of being initialised, the mode, position,
+//! remembered in [`KmsDevice::disabled_outputs`] instead of being initialised, the mode, position,
 //! scale and transform come from the config, and the HDR capabilities (EDID, connector
 //! properties, FP16 plane and render support) are probed so `hdr = "on" | "auto"` can be applied.
 
@@ -27,7 +27,8 @@ use smithay::{
         renderer::ImportDma,
         session::{libseat, Session},
     },
-    output::{Mode as WlMode, Output, PhysicalProperties},
+    desktop::{Space, Window},
+    output::{Mode as WlMode, Output, PhysicalProperties, Scale},
     reexports::{
         calloop::RegistrationToken,
         drm::control::{connector, crtc, Device as ControlDevice, ModeTypeFlags},
@@ -43,10 +44,12 @@ use super::{
     apply::{output_name, parse_scale, parse_transform, select_mode},
     hdr::{is_fp16, ColorChangeReason, ConnectorColorProps, OutputColor},
     render_elements::SkarnRenderElement,
-    scanner::{self, DrmScanEvent, DrmScanner, EdidInfo},
+    scanner::{self, DrmScanEvent, DrmScanner, EdidInfo, OutputIdentity},
+    sink::OutputSink,
     surface::{log_swapchain_format, SkarnDrmOutputManager, SurfaceData, SurfaceDmabufFeedback},
 };
 use crate::{
+    config::OutputConfig,
     render::{VulkanError, VulkanRenderer},
     state::Skarn,
 };
@@ -77,16 +80,25 @@ pub struct Device {
     pub render_node: DrmNode,
     /// Outputs by CRTC. Declared first so they drop before the output manager.
     pub surfaces: HashMap<crtc::Handle, SurfaceData>,
-    /// The DRM device, allocator and framebuffer exporter.
-    pub drm_output_manager: SkarnDrmOutputManager,
+    /// The KMS side of the GPU; `None` for the headless backend's render node, which has no
+    /// connectors. Declared before the renderer so the output manager drops first, as it did
+    /// when its fields were the device's own.
+    pub kms: Option<KmsDevice>,
     /// The Vulkan renderer for this GPU.
     pub renderer: VulkanRenderer,
+    /// Formats clients may use for dma-bufs (explicit modifiers only).
+    pub dmabuf_formats: FormatSet,
+}
+
+/// What a GPU driven through KMS has beyond a renderer: the DRM device and its outputs'
+/// compositors, GBM, connector tracking and the DRM event source.
+pub struct KmsDevice {
+    /// The DRM device, allocator and framebuffer exporter.
+    pub drm_output_manager: SkarnDrmOutputManager,
     /// The GBM device (also owned by the allocator/exporter/output manager).
     pub gbm: GbmDevice<DrmDeviceFd>,
     /// Connector hotplug tracking.
     pub scanner: DrmScanner,
-    /// Formats clients may use for dma-bufs (explicit modifiers only).
-    pub dmabuf_formats: FormatSet,
     /// Token of the DRM event source in the event loop.
     pub registration_token: RegistrationToken,
     /// Connected connectors whose output is disabled by the configuration (`enabled = false`).
@@ -98,6 +110,8 @@ pub struct Device {
 pub enum DeviceAddError {
     #[error("failed to open the device through libseat: {0}")]
     DeviceOpen(libseat::Error),
+    #[error("there is no libseat session to open the device with (headless)")]
+    NoSession,
     #[error("failed to initialise the drm device: {0}")]
     DrmDevice(DrmError),
     #[error("failed to initialise the gbm device: {0}")]
@@ -108,6 +122,26 @@ pub enum DeviceAddError {
     EventLoop(smithay::reexports::calloop::Error),
     #[error("invalid drm node: {0}")]
     DrmNode(#[from] CreateDrmNodeError),
+}
+
+/// Gives a new output its current mode, transform, scale and position, maps it into `space` and
+/// records its [`OutputId`] and identity. Shared by every backend, before the output's sink exists
+/// (a free function: the caller still holds its device).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn map_new_output(
+    space: &mut Space<Window>,
+    output: &Output,
+    mode: WlMode,
+    transform: Transform,
+    scale: Scale,
+    position: Point<i32, Logical>,
+    id: OutputId,
+    identity: OutputIdentity,
+) {
+    output.change_current_state(Some(mode), Some(transform), Some(scale), Some(position));
+    space.map_output(output, position);
+    output.user_data().insert_if_missing(|| id);
+    output.user_data().insert_if_missing(move || identity);
 }
 
 /// Builds the render and scanout dma-buf feedback for one CRTC.
@@ -172,6 +206,8 @@ impl Skarn {
         let fd = self
             .backend
             .session
+            .as_mut()
+            .ok_or(DeviceAddError::NoSession)?
             .open(
                 path,
                 OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
@@ -239,13 +275,15 @@ impl Skarn {
                 node,
                 render_node,
                 surfaces: HashMap::new(),
-                drm_output_manager,
+                kms: Some(KmsDevice {
+                    drm_output_manager,
+                    gbm,
+                    scanner: DrmScanner::new(),
+                    registration_token,
+                    disabled_outputs: HashSet::new(),
+                }),
                 renderer,
-                gbm,
-                scanner: DrmScanner::new(),
                 dmabuf_formats,
-                registration_token,
-                disabled_outputs: HashSet::new(),
             },
         );
 
@@ -255,10 +293,10 @@ impl Skarn {
 
     /// Rescans the connectors of `node` after a udev change event.
     pub(crate) fn device_changed(&mut self, node: DrmNode) {
-        let Some(device) = self.backend.devices.get_mut(&node) else {
+        let Some(kms) = self.backend.devices.get_mut(&node).and_then(|device| device.kms.as_mut()) else {
             return;
         };
-        let scan = match device.scanner.scan_connectors(device.drm_output_manager.device()) {
+        let scan = match kms.scanner.scan_connectors(kms.drm_output_manager.device()) {
             Ok(scan) => scan,
             Err(err) => {
                 warn!(%node, "failed to scan connectors: {err}");
@@ -288,8 +326,9 @@ impl Skarn {
     pub(crate) fn device_removed(&mut self, node: DrmNode) {
         let crtcs: Vec<(connector::Info, crtc::Handle)> = match self.backend.devices.get(&node) {
             Some(device) => device
-                .scanner
-                .crtcs()
+                .kms
+                .iter()
+                .flat_map(|kms| kms.scanner.crtcs())
                 .map(|(info, crtc)| (info.clone(), crtc))
                 .collect(),
             None => return,
@@ -298,7 +337,9 @@ impl Skarn {
             self.connector_disconnected(node, connector, crtc);
         }
         if let Some(device) = self.backend.devices.remove(&node) {
-            self.handle.remove(device.registration_token);
+            if let Some(kms) = &device.kms {
+                self.handle.remove(kms.registration_token);
+            }
             info!(%node, "removed drm device");
         }
         self.fixup_window_positions();
@@ -313,12 +354,15 @@ impl Skarn {
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;
         };
+        let Some(kms) = device.kms.as_mut() else {
+            return;
+        };
         if !config.enabled {
             info!(?crtc, "connector {output_name} is disabled by the configuration");
-            device.disabled_outputs.insert(connector.handle());
+            kms.disabled_outputs.insert(connector.handle());
             return;
         }
-        device.disabled_outputs.remove(&connector.handle());
+        kms.disabled_outputs.remove(&connector.handle());
         info!(?crtc, "setting up connector {output_name}");
 
         let Some(drm_mode) = select_mode(connector.modes(), config.mode.as_deref(), &output_name) else {
@@ -334,7 +378,7 @@ impl Skarn {
             .unwrap_or(wl_mode);
 
         let (make, model, identity, edid_primaries, hdr_capabilities, connector_props, mut planes) = {
-            let drm_device = device.drm_output_manager.device();
+            let drm_device = kms.drm_output_manager.device();
             let edid = scanner::connector_edid(drm_device, connector.handle())
                 .and_then(|blob| scanner::parse_edid(&blob));
             let (make, model) = edid
@@ -414,10 +458,8 @@ impl Skarn {
                 known_modes.push(mode);
             }
         }
-        output.change_current_state(Some(wl_mode), Some(transform), Some(scale), Some(position));
-        self.space.map_output(&output, position);
-        output.user_data().insert_if_missing(|| OutputId { node, crtc });
-        output.user_data().insert_if_missing(move || identity);
+        let id = OutputId { node, crtc };
+        map_new_output(&mut self.space, &output, wl_mode, transform, scale, position, id, identity);
 
         // The SDR swapchain format is only known after `initialize_output`; a placeholder
         // until then (nothing below reads it).
@@ -440,7 +482,7 @@ impl Skarn {
         // `initialize_output` and before its first frame.
         color.reapply = color.props.is_some();
         {
-            let drm_device = device.drm_output_manager.device();
+            let drm_device = kms.drm_output_manager.device();
             let desired = color.desired_state();
             if let Some(props) = color.props.filter(|_| !desired.is_hdr() && drm_device.is_active()) {
                 let device_fd = drm_device.device_fd().clone();
@@ -456,7 +498,7 @@ impl Skarn {
             }
         }
 
-        let drm_output = match device
+        let drm_output = match kms
             .drm_output_manager
             .initialize_output::<VulkanRenderer, SkarnRenderElement>(
                 crtc,
@@ -472,6 +514,8 @@ impl Skarn {
                 warn!(output = output_name, "failed to initialise the drm output: {err}");
                 self.space.unmap_output(&output);
                 self.display_handle.remove_global::<Skarn>(global);
+                // Its bandwidth fallback may have committed frames on the other outputs.
+                self.reclear_powered_off(node);
                 return;
             }
         };
@@ -501,22 +545,35 @@ impl Skarn {
             connector.handle(),
             self.display_handle.clone(),
             global,
-            drm_output,
+            OutputSink::Drm(drm_output),
             dmabuf_feedback,
             self.backend.options.disable_direct_scanout,
             extra_frame_flags,
             color,
             vrr,
         );
+        self.finish_output_setup(OutputId { node, crtc }, surface, &config);
+    }
+
+    /// The generic tail of an output's setup, once its sink exists: records the surface, puts
+    /// the output in the colour state its configuration wants, redraws every output of the device
+    /// and announces the new one. Shared by every backend.
+    pub(crate) fn finish_output_setup(&mut self, id: OutputId, surface: SurfaceData, config: &OutputConfig) {
+        let OutputId { node, crtc } = id;
+        let output = surface.output.clone();
+        let Some(device) = self.backend.devices.get_mut(&node) else {
+            return;
+        };
         device.surfaces.insert(crtc, surface);
+        let mode = output.current_mode();
         info!(
-            output = output_name,
-            width = wl_mode.size.w,
-            height = wl_mode.size.h,
-            refresh_mhz = wl_mode.refresh,
-            scale = scale.fractional_scale(),
-            ?transform,
-            ?position,
+            output = output.name(),
+            width = mode.map(|mode| mode.size.w),
+            height = mode.map(|mode| mode.size.h),
+            refresh_mhz = mode.map(|mode| mode.refresh),
+            scale = output.current_scale().fractional_scale(),
+            transform = ?output.current_transform(),
+            position = ?output.current_location(),
             hdr = ?config.hdr,
             "output enabled"
         );
@@ -531,8 +588,10 @@ impl Skarn {
             }
         }
         // `initialize_output`'s bandwidth fallback may have re-created the sibling outputs'
-        // compositors and rendered empty frames on them: redraw every output of the device.
+        // compositors and rendered empty frames on them: redraw every output of the device, and
+        // keep those that are off dark (the fallback's commit re-enabled them).
         self.backend.reset_device_buffers(Some(node));
+        self.reclear_powered_off(node);
         self.schedule_repaint_device_outputs(node);
         self.on_output_added(&output);
     }
@@ -541,8 +600,8 @@ impl Skarn {
     pub(crate) fn connector_disconnected(&mut self, node: DrmNode, connector: connector::Info, crtc: crtc::Handle) {
         let output_name = output_name(&connector);
         info!(?crtc, "connector {output_name} disconnected");
-        if let Some(device) = self.backend.devices.get_mut(&node) {
-            device.disabled_outputs.remove(&connector.handle());
+        if let Some(kms) = self.backend.devices.get_mut(&node).and_then(|device| device.kms.as_mut()) {
+            kms.disabled_outputs.remove(&connector.handle());
         }
         self.remove_output(node, crtc);
         self.after_output_removed(node);
@@ -554,8 +613,8 @@ impl Skarn {
     pub(crate) fn disable_output(&mut self, node: DrmNode, connector: &connector::Info, crtc: crtc::Handle) {
         let output_name = output_name(connector);
         info!(?crtc, "output {output_name} disabled by the configuration");
-        if let Some(device) = self.backend.devices.get_mut(&node) {
-            device.disabled_outputs.insert(connector.handle());
+        if let Some(kms) = self.backend.devices.get_mut(&node).and_then(|device| device.kms.as_mut()) {
+            kms.disabled_outputs.insert(connector.handle());
         }
         self.remove_output(node, crtc);
         self.after_output_removed(node);
@@ -563,7 +622,7 @@ impl Skarn {
 
     /// Drops the surface of `crtc` (timers, HDR metadata blob, output mapping and global),
     /// leaving the connector in SDR.
-    fn remove_output(&mut self, node: DrmNode, crtc: crtc::Handle) {
+    pub(crate) fn remove_output(&mut self, node: DrmNode, crtc: crtc::Handle) {
         let output = self
             .backend
             .devices
@@ -576,20 +635,25 @@ impl Skarn {
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;
         };
-        let device_active = device.drm_output_manager.device().is_active();
-        let device_fd = device.drm_output_manager.device().device_fd().clone();
+        // Without KMS there are no connector properties to put back.
+        let drm = device.kms.as_ref().map(|kms| {
+            let drm_device = kms.drm_output_manager.device();
+            (drm_device.is_active(), drm_device.device_fd().clone())
+        });
         if let Some(mut surface) = device.surfaces.remove(&crtc) {
-            let timers = surface.take_timers();
+            let mut timers = surface.take_timers();
+            // An output that is off goes with its frame-callback pacer.
+            timers.extend(surface.power.take_pacer());
             let output = surface.output.clone();
             // smithay's surface drop only detaches the CRTC and the planes: Colorspace and
             // HDR_OUTPUT_METADATA would stay on the connector and drive whatever is plugged in
             // next (or this output once re-enabled) with HDR signalling until the check after
             // its first frame. Reset them while the CRTC is still ours.
-            if let Some(props) = surface.color.props {
+            if let (Some(props), Some((device_active, device_fd))) = (surface.color.props, &drm) {
                 if !device_active {
                     debug!(output = output.name(), "device inactive, leaving the connector colour properties as they are");
-                } else if !props.matches(&device_fd, surface.connector, None) {
-                    match props.commit(&device_fd, surface.connector, None) {
+                } else if !props.matches(device_fd, surface.connector, None) {
+                    match props.commit(device_fd, surface.connector, None) {
                         Ok(_) => info!(output = output.name(), "connector colour properties reset to SDR"),
                         Err(err) => warn!(
                             output = output.name(),
@@ -598,7 +662,7 @@ impl Skarn {
                     }
                 }
             }
-            if let Some(blob) = surface.color.blob.take() {
+            if let (Some(blob), Some((_, device_fd))) = (surface.color.blob.take(), &drm) {
                 if let Err(err) = device_fd.destroy_property_blob(blob) {
                     debug!(output = output.name(), "failed to destroy the HDR metadata blob: {err}");
                 }
@@ -619,24 +683,28 @@ impl Skarn {
 
     /// Bookkeeping after an output went away: explicit modifiers for the remaining outputs,
     /// the pointer position and a repaint.
-    fn after_output_removed(&mut self, node: DrmNode) {
+    pub(crate) fn after_output_removed(&mut self, node: DrmNode) {
         if let Some(device) = self.backend.devices.get_mut(&node) {
             // Other outputs may have fallen back to implicit modifiers to satisfy bandwidth limits.
-            if let Err(err) = device
-                .drm_output_manager
-                .try_to_restore_modifiers::<VulkanRenderer, SkarnRenderElement>(
-                    &mut device.renderer,
-                    &DrmOutputRenderElements::default(),
-                )
-            {
-                debug!("failed to restore explicit modifiers: {err}");
+            if let Some(kms) = device.kms.as_mut() {
+                if let Err(err) = kms
+                    .drm_output_manager
+                    .try_to_restore_modifiers::<VulkanRenderer, SkarnRenderElement>(
+                        &mut device.renderer,
+                        &DrmOutputRenderElements::default(),
+                    )
+                {
+                    debug!("failed to restore explicit modifiers: {err}");
+                }
             }
             // Whether it succeeded or not, the attempt rendered frames with an empty element
             // list on the remaining outputs: redraw them completely.
             for surface in device.surfaces.values_mut() {
-                surface.drm_output.reset_buffers();
+                surface.sink.reset_buffers();
             }
         }
+        // The attempt's commits re-enabled the outputs that are off, too.
+        self.reclear_powered_off(node);
 
         let pointer_location = self.clamp_to_outputs(self.pointer.current_location());
         self.pointer.set_location(pointer_location);

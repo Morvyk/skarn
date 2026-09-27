@@ -948,6 +948,8 @@ pub fn apply_env_config(
     inherited_chromium_flags: Option<&str>,
     inherited_cursor: &[(&'static str, String)],
 ) {
+    // `[general] env` first: a CHROME_EXTRA_FLAGS it no longer sets is then Chromium's again.
+    config::export_env(supervisor, general, &config::inherited_var);
     config::export_chromium_flags(supervisor, inherited_chromium_flags, general.chromium_prefer_qt6);
     config::export_cursor(supervisor, general, inherited_cursor);
     if general.export_environment {
@@ -993,6 +995,14 @@ impl Skarn {
     /// Applies `[general] chromium_prefer_qt6`, the cursor and `export_environment` to the
     /// session environment ([`apply_env_config`]).
     pub fn apply_env_config(&mut self, general: &GeneralConfig) {
+        // Headless Skarn never exports its environment, whatever the config says (04 TD4).
+        let headless;
+        let general = if self.backend.is_headless() && general.export_environment {
+            headless = crate::backend::headless::without_export(general);
+            &headless
+        } else {
+            general
+        };
         let env = self.session_env();
         apply_env_config(
             &mut self.portal.supervisor,

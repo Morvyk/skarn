@@ -1,8 +1,8 @@
 //! The capture engine against a fake Skarn in the test process (`common/skarn.rs`): sessions on
 //! outputs and windows, constraints, the engine's own shm buffers and buffers its owner brings,
 //! per-buffer damage checked against the pixels the fake wrote, pacing, restarts, and every way
-//! a capture fails or ends. Then `debug capture` as a user runs it, on an output, a window and the
-//! workspace.
+//! a capture fails or ends. Then `debug capture` as a user runs it, on an output, a window and all
+//! outputs.
 //!
 //! The media side runs on the test's thread without a loop: each roundtrip sends what the
 //! engine asked for and handles what the fake answered, and the tests pass the time to
@@ -662,13 +662,17 @@ fn sources_that_do_not_exist_are_refused() {
     };
     assert_eq!(state.start_capture(&window, own(UNPACED)), Err(CastError::SourceGone));
     assert_eq!(
-        state.start_capture(&SourceRef::Workspace, own(UNPACED)),
+        state.start_capture(&SourceRef::AllOutputs, own(UNPACED)),
         Err(CastError::Unsupported),
-        "Skarn's workspace sources are inert without the workspace_source capability"
+        "Skarn's all-outputs sources are inert without the all_outputs_source capability"
     );
     media.roundtrip().unwrap();
     assert!(!skarn.requests().iter().any(|request| request.starts_with("create_s")));
-    assert_eq!(skarn.count("create_workspace_source"), 0, "inert sources are not asked for");
+    assert_eq!(
+        skarn.count("create_all_outputs_source"),
+        0,
+        "inert sources are not asked for"
+    );
 }
 
 /// Buffers the owner brings (a PipeWire stream's): nothing is allocated by the engine, frames
@@ -865,17 +869,17 @@ fn debug_capture_of_a_window_and_of_nothing() {
     );
 }
 
-/// `--workspace`: every output at once, a source Skarn's portal manager makes, at the fastest
-/// output's rate; a Skarn whose workspace sources are inert is refused with a reason.
+/// `--all-outputs`: every output at once, a source Skarn's portal manager makes, at the fastest
+/// output's rate; a Skarn whose all-outputs sources are inert is refused with a reason.
 #[test]
-fn debug_capture_of_the_workspace() {
+fn debug_capture_of_all_outputs() {
     let dirs = Dirs::new();
     let out = dirs.run.join("all.ppm");
     let setup = Setup {
-        capabilities: Capability::WorkspaceSource,
+        capabilities: Capability::AllOutputsSource,
         ..setup()
     };
-    let (skarn, child) = debug_capture_with(setup, &dirs, &["--workspace", "--out", out.to_str().unwrap()]);
+    let (skarn, child) = debug_capture_with(setup, &dirs, &["--all-outputs", "--out", out.to_str().unwrap()]);
     let output = child.wait_with_output().unwrap();
     assert_eq!(
         output.status.code(),
@@ -885,17 +889,17 @@ fn debug_capture_of_the_workspace() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("capturing the workspace (all monitors), at most 144 frames a second"),
+        stdout.contains("capturing all outputs (all monitors), at most 144 frames a second"),
         "{stdout}"
     );
-    assert_eq!(skarn.count("create_workspace_source"), 1);
+    assert_eq!(skarn.count("create_all_outputs_source"), 1);
     // DP-1 64x32 and HDMI-A-1 48x24 beside it, both at scale 1.
     assert_eq!(std::fs::read(&out).unwrap(), ppm((112, 32), &pattern((112, 32))));
 
-    let (skarn, child) = debug_capture(&dirs, &["--workspace"]);
+    let (skarn, child) = debug_capture(&dirs, &["--all-outputs"]);
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("this Skarn has no workspace sources"), "{stderr}");
-    assert_eq!(skarn.count("create_workspace_source"), 0);
+    assert!(stderr.contains("this Skarn has no all-outputs sources"), "{stderr}");
+    assert_eq!(skarn.count("create_all_outputs_source"), 0);
 }

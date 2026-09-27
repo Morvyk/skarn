@@ -9,7 +9,9 @@
 //! [`crate::color::math`], the bit-exact passthrough of PQ sources and PQ content on an SDR
 //! target. The offscreen section renders into textures (`Offscreen`/`Bind<VulkanTexture>`),
 //! samples them into a dma-buf without waiting in between, redraws part of one and reads
-//! texture targets back. The asynchronous readback section reads a texture back right behind
+//! texture targets back. The roll-off section draws PQ content into 8-bit sRGB through the
+//! screenshot's "white stays white" curve and through the clip, against the CPU reference.
+//! The asynchronous readback section reads a texture back right behind
 //! a slow frame into it and watches the returned `sync_file`, checks the byte order of every
 //! shm fourcc, checks that readbacks go to memory the CPU caches and times reading a whole 4K
 //! frame back. The last section renders 32 frames back to back behind a slow one, so
@@ -38,8 +40,10 @@ use smithay::backend::renderer::{
 };
 use smithay::utils::{Buffer as BufferCoord, DeviceFd, Physical, Rectangle, Size, Transform};
 
-use super::{CornerClip, PendingReadback, VulkanError, VulkanRenderer, VulkanTarget, VulkanTexture, MAX_FRAME_SLOTS};
-use crate::color::{math, ImageDescription, Luminance, OutputColorState, SdrTransfer, TransferFunction};
+use super::{
+    CornerClip, PendingReadback, VulkanError, VulkanFrame, VulkanRenderer, VulkanTarget, VulkanTexture, MAX_FRAME_SLOTS,
+};
+use crate::color::{math, HdrToSdr, ImageDescription, Luminance, OutputColorState, SdrTransfer, TransferFunction};
 
 const WIDTH: i32 = 256;
 const HEIGHT: i32 = 128;
@@ -668,6 +672,9 @@ pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
     // ---- (11) offscreen textures: render, sample into a dma-buf, redraw part, read back ---
     offscreen_checks(&mut renderer, &mut report, &checker_tex, &mut scanout, size)?;
 
+    // ---- (11b) the screenshot's roll-off: PQ into 8-bit sRGB against the CPU reference -----
+    rolloff_checks(&mut renderer, &mut report)?;
+
     // ---- (12) asynchronous readback: sync_file behind a slow frame, shm byte orders, and the
     // memory readbacks go to, with a 4K readback timed ---------------------------------------
     async_readback_checks(&mut renderer, &mut report)?;
@@ -1112,6 +1119,237 @@ fn hdr_checks(
         bgra(0.1, 0.2, 0.3, 1.0),
         2,
     );
+    Ok(())
+}
+
+/// Width of the roll-off checks' PQ texture: a 1024-step ramp in 16 rows, then a row of 64
+/// saturated colours.
+const ROLLOFF_W: i32 = 64;
+/// Height of the roll-off checks' PQ texture.
+const ROLLOFF_H: i32 = 17;
+/// The screenshot's tone mapping at its defaults with the user's display peak (03 §6).
+const ROLLOFF: HdrToSdr = HdrToSdr::Rolloff {
+    knee: math::ROLLOFF_KNEE,
+    peak_cap: 1015.0,
+};
+
+/// Draws `draw` into a fresh `w`x`h` Abgr8888 texture with the renderer in `state`, and reads
+/// it back as R, G, B, A bytes.
+fn render_abgr(
+    renderer: &mut VulkanRenderer,
+    report: &mut Report,
+    name: &str,
+    state: OutputColorState,
+    (w, h): (i32, i32),
+    draw: impl FnOnce(&mut VulkanFrame<'_, '_>) -> Result<(), VulkanError>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    renderer.set_output_color(state);
+    let mut texture = renderer.create_buffer(Fourcc::Abgr8888, Size::from((w, h)))?;
+    let sync = {
+        let mut target = renderer.bind(&mut texture)?;
+        let mut frame = renderer.render(&mut target, Size::from((w, h)), Transform::Normal)?;
+        frame.clear(Color32F::new(0.0, 0.0, 0.0, 1.0), &[rect(0, 0, w, h)])?;
+        draw(&mut frame)?;
+        frame.finish()?
+    };
+    report.check(&format!("{name} sync point wait"), sync.wait().is_ok(), "");
+    let mapping = renderer.copy_texture(&texture, Rectangle::from_size((w, h).into()), Fourcc::Abgr8888)?;
+    Ok(renderer.map_texture(&mapping)?.to_vec())
+}
+
+/// The CPU reference for one pixel, quantised to 8 bits as the UNORM target stores it.
+fn quantised(conversion: &math::Conversion, rgba: [f32; 4]) -> [u8; 4] {
+    math::convert_pixel(conversion, rgba).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// "White stays white" (S1 contract A18) on the GPU: a PQ ramp and saturated PQ colours drawn
+/// into 8-bit sRGB through the roll-off and through the clip, each against
+/// `convert_pixel`, the roll-off leaving everything below its knee exactly as the clip draws
+/// it; PQ solids through the roll-off; sRGB content untouched by it.
+fn rolloff_checks(renderer: &mut VulkanRenderer, report: &mut Report) -> Result<(), Box<dyn Error>> {
+    let previous = renderer.output_color();
+    let mut source = ImageDescription::HDR_PQ_BT2020;
+    source.max_cll = Some(1000.0);
+    let clip_state = OutputColorState::SDR;
+    let tone_state = OutputColorState {
+        hdr_to_sdr: ROLLOFF,
+        ..OutputColorState::SDR
+    };
+    let clip_conv = math::conversion(&source, &clip_state);
+    let tone_conv = math::conversion(&source, &tone_state);
+    report.check(
+        "roll-off: a PQ source with max_cll 1000 gets the curve on an SDR target, not with the clip",
+        tone_conv.tone.is_some() && clip_conv.tone.is_none(),
+        format!("{:?}", tone_conv.tone),
+    );
+
+    // The texels: PQ codes 0..=1023 over the grey ramp, then saturated BT.2020 colours at
+    // luminances from below the knee to far above the peak.
+    let mut texels: Vec<[f32; 4]> = (0..1024).map(|i| i as f32 / 1023.0).map(|v| [v, v, v, 1.0]).collect();
+    let patterns = [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 0.5, 0.0],
+        [0.3, 0.6, 1.0],
+    ];
+    for i in 0..64 {
+        // PQ 0.40 (about 20 cd/m²) to 0.89 (about 3200 cd/m²) on the strongest channel.
+        let level = 0.40 + 0.07 * (i / 8) as f32;
+        let [r, g, b] = patterns[i % 8];
+        texels.push([level * r, level * g, level * b, 1.0]);
+    }
+    let (bytes, bits) = encode_f16(&texels);
+    // What the GPU samples: the half-precision values.
+    let sampled: Vec<[f32; 4]> = bits.iter().map(|b| b.map(f16_to_f32)).collect();
+    let texture = renderer.import_memory(&bytes, Fourcc::Abgr16161616f, Size::from((ROLLOFF_W, ROLLOFF_H)), false)?;
+    let size = (ROLLOFF_W, ROLLOFF_H);
+    let draw_ramp = |frame: &mut VulkanFrame<'_, '_>| {
+        frame.set_source_color(source);
+        frame.render_texture_from_to(
+            &texture,
+            buffer_rect(f64::from(ROLLOFF_W), f64::from(ROLLOFF_H)),
+            rect(0, 0, ROLLOFF_W, ROLLOFF_H),
+            &[rect(0, 0, ROLLOFF_W, ROLLOFF_H)],
+            &[],
+            Transform::Normal,
+            1.0,
+        )
+    };
+    let toned = render_abgr(renderer, report, "roll-off ramp frame", tone_state, size, draw_ramp)?;
+    let clipped = render_abgr(renderer, report, "clip ramp frame", clip_state, size, draw_ramp)?;
+    let texel = |data: &[u8], i: usize| pixel_in(data, ROLLOFF_W, i as i32 % ROLLOFF_W, i as i32 / ROLLOFF_W);
+
+    for (name, data, conv) in [("roll-off", &toned, &tone_conv), ("clip", &clipped, &clip_conv)] {
+        for (range, what) in [(0..1024, "1024-step PQ ramp"), (1024..1088, "64 saturated PQ colours")] {
+            let mut worst = (0u8, 0usize);
+            for i in range {
+                let diff = texel(data, i)
+                    .iter()
+                    .zip(quantised(conv, sampled[i]))
+                    .map(|(a, e)| a.abs_diff(e))
+                    .max()
+                    .unwrap_or(0);
+                if diff > worst.0 {
+                    worst = (diff, i);
+                }
+            }
+            let (diff, i) = worst;
+            report.check(
+                &format!("{name}: {what} into 8-bit sRGB matches convert_pixel within 1 LSB"),
+                diff <= 1,
+                format!(
+                    "worst {diff} LSB at texel {i}: got {:?}, expected {:?}",
+                    texel(data, i),
+                    quantised(conv, sampled[i])
+                ),
+            );
+        }
+    }
+    // Below the knee (with a margin for the GPU's own decode) the roll-off is the clip, byte
+    // for byte.
+    let tone = tone_conv.tone.expect("checked above");
+    let below_knee = |px: &[f32; 4]| {
+        let rgb = math::decode_rgb(tone_conv.src_tf, tone_conv.src_power, [px[0], px[1], px[2]]);
+        rgb.iter().fold(0.0f32, |m, v| m.max(*v)) * tone_conv.src_scale < 0.99 * tone.knee * tone.lref
+    };
+    let below: Vec<usize> = (0..sampled.len()).filter(|i| below_knee(&sampled[*i])).collect();
+    let differing: Vec<usize> = below
+        .iter()
+        .copied()
+        .filter(|i| texel(&toned, *i) != texel(&clipped, *i))
+        .collect();
+    report.check(
+        "roll-off: texels below the knee equal the clip's exactly",
+        !below.is_empty() && differing.is_empty(),
+        format!("{} texels below the knee, differing: {differing:?}", below.len()),
+    );
+    // PQ at paper white lands on 249 (0.950 linear, gamma 2.2), not 255.
+    let paper = math::inverse_eotf(TransferFunction::Pq, 203.0 / 10000.0);
+    let paper_px = quantised(&tone_conv, [paper, paper, paper, 1.0]);
+    report.check(
+        "roll-off: HDR paper white is 249 of 255 on the CPU reference",
+        paper_px == [249, 249, 249, 255],
+        format!("{paper_px:?}"),
+    );
+
+    // Solids: PQ-tagged single-pixel colours go through the same curve in solid.frag; an sRGB
+    // solid is not touched by it at all.
+    let pq = |nits: f32| math::inverse_eotf(TransferFunction::Pq, nits / 10000.0);
+    let solids = [
+        [pq(100.0), pq(100.0), pq(100.0), 1.0],
+        [paper, paper, paper, 1.0],
+        [pq(400.0), pq(400.0), pq(400.0), 1.0],
+        [pq(1000.0), pq(1000.0), pq(1000.0), 1.0],
+        [pq(600.0), pq(50.0), pq(5.0), 1.0],
+        [pq(300.0) * 0.5, pq(250.0) * 0.5, pq(20.0) * 0.5, 0.5],
+    ];
+    let srgb = Color32F::new(0.8, 0.4, 0.2, 1.0);
+    let solid_size = (8 * solids.len() as i32, 16);
+    let draw_solids = |frame: &mut VulkanFrame<'_, '_>| {
+        for (i, c) in solids.iter().enumerate() {
+            frame.set_source_color(source);
+            let at = rect(8 * i as i32, 0, 8, 8);
+            frame.draw_solid(at, &[rect(0, 0, 8, 8)], Color32F::new(c[0], c[1], c[2], c[3]))?;
+            frame.draw_solid(rect(8 * i as i32, 8, 8, 8), &[rect(0, 0, 8, 8)], srgb)?;
+        }
+        Ok(())
+    };
+    let tone_solids = render_abgr(
+        renderer,
+        report,
+        "roll-off solid frame",
+        tone_state,
+        solid_size,
+        draw_solids,
+    )?;
+    let clip_solids = render_abgr(
+        renderer,
+        report,
+        "clip solid frame",
+        clip_state,
+        solid_size,
+        draw_solids,
+    )?;
+    let at = |data: &[u8], x: i32, y: i32| pixel_in(data, solid_size.0, x, y);
+    for (i, c) in solids.iter().enumerate() {
+        // The half-translucent solid lands on opaque black: premultiplied over black is itself.
+        let expected = {
+            let [r, g, b, a] = math::convert_pixel(&tone_conv, *c);
+            let over = blend_over([r, g, b, a], [0.0, 0.0, 0.0, 1.0]);
+            over.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+        };
+        report.pixel(
+            &format!("roll-off: PQ solid {i} through solid.frag matches convert_pixel"),
+            at(&tone_solids, 8 * i as i32 + 4, 4),
+            expected,
+            1,
+        );
+    }
+    let srgb_bytes = [204, 102, 51, 255];
+    report.check(
+        "roll-off: an sRGB solid is untouched (the passthrough, as with the clip)",
+        (0..solids.len() as i32).all(|i| at(&tone_solids, 8 * i + 4, 12) == srgb_bytes)
+            && (0..solids.len() as i32).all(|i| at(&clip_solids, 8 * i + 4, 12) == srgb_bytes),
+        format!(
+            "roll-off {:?}, clip {:?}",
+            at(&tone_solids, 4, 12),
+            at(&clip_solids, 4, 12)
+        ),
+    );
+    report.check(
+        "roll-off: PQ paper white as a solid is 249, 255 with the clip",
+        at(&tone_solids, 12, 4)[..3] == [249, 249, 249] && at(&clip_solids, 12, 4)[..3] == [255, 255, 255],
+        format!(
+            "roll-off {:?}, clip {:?}",
+            at(&tone_solids, 12, 4),
+            at(&clip_solids, 12, 4)
+        ),
+    );
+    renderer.set_output_color(previous);
     Ok(())
 }
 

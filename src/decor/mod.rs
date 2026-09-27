@@ -15,7 +15,9 @@
 //!   title, the available width, the colour, the font or the output scale changes, and cached
 //!   per window ([`WindowDecoration::title`]);
 //! * the icon is decoded once per (source, size) by [`icons::IconLoader`] and cached per
-//!   window; the GPU scales it to the icon slot;
+//!   window; the GPU scales it to the icon slot. Its source is picked by [`icons::chain`], the
+//!   order the IPC's icon descriptors follow too (02 §14.6), so a titlebar and a panel show the
+//!   same icon; X11 windows get their `_NET_WM_ICON` when no desktop entry has an icon;
 //! * the button glyphs are drawn once per (button, size, colour) with [`buttons::render_button`]
 //!   and shared by all windows.
 //!
@@ -61,7 +63,7 @@ use std::{
     time::Instant,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use smithay::{
     backend::renderer::{
         element::{
@@ -93,7 +95,7 @@ use icons::IconLoader;
 use text::{FontSpec, TextRenderer};
 
 /// `[decorations]` in the config file.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct DecorationsConfig {
     /// Height of the titlebar in logical pixels.
@@ -469,7 +471,7 @@ pub enum PointerTarget {
     Decoration(Window, DecorationHit),
 }
 
-/// Where a window's icon comes from, in order of preference.
+/// What a window's icon can come from; [`icons::chain`] orders it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IconSource {
     /// Icon name set through `xdg_toplevel_icon_v1`.
@@ -478,6 +480,41 @@ pub struct IconSource {
     pub buffers: Vec<(u32, Arc<Image>)>,
     /// The toplevel's app id (looked up through its `.desktop` file).
     pub app_id: String,
+    /// The images of an X11 window's `_NET_WM_ICON` (largest side in pixels, image).
+    pub x11: Vec<(u32, Arc<Image>)>,
+    /// The app id of the sandbox the client connected through, which names its desktop entry
+    /// exactly.
+    pub sandbox_app_id: Option<String>,
+    /// `WM_CLASS` class and instance of an X11 window; `None` for a Wayland window.
+    pub x11_class: Option<(String, String)>,
+}
+
+impl IconSource {
+    /// The facts [`icons::chain`] orders.
+    pub fn facts(&self) -> icons::IconFacts<'_> {
+        icons::IconFacts {
+            toplevel_name: self.name.as_deref(),
+            has_buffers: !self.buffers.is_empty(),
+            app_id: &self.app_id,
+            sandbox_app_id: self.sandbox_app_id.as_deref(),
+            x11_class: self
+                .x11_class
+                .as_ref()
+                .map(|(class, instance)| (class.as_str(), instance.as_str())),
+            has_x11_pixels: !self.x11.is_empty(),
+        }
+    }
+}
+
+/// The image of `images` (edge size, image) to show at `size_px`: the smallest at least that
+/// large, else the largest.
+pub fn best_image(images: &[(u32, Arc<Image>)], size_px: u32) -> Option<&Arc<Image>> {
+    images
+        .iter()
+        .filter(|(size, _)| *size >= size_px)
+        .min_by_key(|(size, _)| *size)
+        .or_else(|| images.iter().max_by_key(|(size, _)| *size))
+        .map(|(_, image)| image)
 }
 
 /// A rasterised title kept until its inputs change (`None`: nothing could be rendered, also
@@ -655,7 +692,10 @@ impl Decorations {
             return false;
         }
         if theme_option(&config) != theme_option(&self.config) {
-            self.icons = IconLoader::new(theme_option(&config));
+            let mut icons = IconLoader::new(theme_option(&config));
+            // The desktop entries do not depend on the theme.
+            icons.share_index_of(&self.icons);
+            self.icons = icons;
         } else {
             self.icons.clear();
         }
@@ -723,27 +763,48 @@ impl Decorations {
         self.icons.app_name(app_id)
     }
 
-    /// The icon image for `source` at `size_px`, decoded through the loader.
+    /// The icon theme the titlebars use (`[decorations] icon_theme`, or the detected one).
+    pub(crate) fn icon_theme(&self) -> &str {
+        self.icons.theme()
+    }
+
+    /// The icon thread builds the desktop index ([`Decorations::set_icon_index`]): the loader
+    /// does not scan on the main thread meanwhile.
+    pub(crate) fn await_icon_index(&mut self) {
+        self.icons.await_index();
+    }
+
+    /// A new desktop index from the icon thread. Every titlebar icon is looked up again: an app
+    /// id may now find an entry it did not before.
+    pub(crate) fn set_icon_index(&mut self, index: Arc<icons::DesktopIndex>) {
+        self.icons.set_index(index);
+        self.generation += 1;
+    }
+
+    /// The icon image for `source` at `size_px`, from the first source of its [`icons::chain`]
+    /// that yields one.
     pub(crate) fn icon(&mut self, source: &IconSource, size_px: u32) -> Option<Arc<Image>> {
-        // The protocol name is a theme icon name; a path from a client is not followed.
-        if let Some(name) = source.name.as_deref().filter(|name| !name.is_empty() && !name.contains('/')) {
-            if let Some(image) = self.icons.load_named(name, size_px) {
-                return Some(image);
+        use skarn_ipc::model::IconSourceKind;
+
+        let index = self.icons.index();
+        let chain = icons::chain(&source.facts(), index.as_deref());
+        for kind in &chain.order {
+            let image = match kind {
+                // A theme icon name: a path from a client is never followed (`chain` drops it).
+                IconSourceKind::ToplevelName => chain
+                    .toplevel_name
+                    .and_then(|name| self.icons.load_named(name, size_px)),
+                IconSourceKind::ToplevelBuffer => best_image(&source.buffers, size_px).cloned(),
+                // The desktop file's `Icon=` may be an absolute path: the entry is the user's.
+                IconSourceKind::DesktopEntry => chain
+                    .entry_icon
+                    .and_then(|icon| self.icons.load_named(icon.as_str(), size_px)),
+                IconSourceKind::X11 => best_image(&source.x11, size_px).cloned(),
+                _ => None,
+            };
+            if image.is_some() {
+                return image;
             }
-        }
-        if !source.buffers.is_empty() {
-            let best = source
-                .buffers
-                .iter()
-                .filter(|(size, _)| *size >= size_px)
-                .min_by_key(|(size, _)| *size)
-                .or_else(|| source.buffers.iter().max_by_key(|(size, _)| *size));
-            if let Some((_, image)) = best {
-                return Some(image.clone());
-            }
-        }
-        if !source.app_id.is_empty() {
-            return self.icons.load_for_app_id(&source.app_id, size_px);
         }
         None
     }
@@ -1029,6 +1090,10 @@ impl Skarn {
     /// it (see `crate::backend::render_elements`).
     pub fn pointer_target(&self, pos: Point<f64, Logical>) -> Option<PointerTarget> {
         use smithay::desktop::WindowSurfaceType;
+        // While the session is locked only the lock surfaces are there.
+        if let Some(target) = crate::lock::lock_pointer_target(self, pos) {
+            return target;
+        }
         // The overlay layer is above everything, a fullscreen window included (see
         // `crate::layer`).
         if let Some(target) = self.layer_target(&crate::layer::ABOVE[..1], pos) {
@@ -1112,8 +1177,9 @@ impl Skarn {
     }
 
     /// Re-reads the icon of `window` after a commit if it changed: the `xdg_toplevel_icon_v1`
-    /// state for a Wayland window, and the application id (the class for an X11 window) in
-    /// every case.
+    /// state and the sandbox for a Wayland window, the class and `_NET_WM_ICON` for an X11
+    /// window, and the application id in every case. The IPC's descriptor follows
+    /// ([`Skarn::ipc_icon_inputs_changed`]).
     pub fn refresh_window_icon(&mut self, window: &Window) {
         let dirty = with_decoration(window, |deco| std::mem::take(&mut deco.icon_dirty));
         if !dirty {
@@ -1129,13 +1195,71 @@ impl Skarn {
             None => (None, Vec::new()),
         };
         let app_id = crate::window::app_id(window);
+        let sandbox_app_id = window
+            .toplevel()
+            .and_then(|toplevel| smithay::reexports::wayland_server::Resource::client(toplevel.wl_surface()))
+            .and_then(|client| match &client.get_data::<crate::client::ClientState>()?.role {
+                crate::client::ClientRole::Sandboxed(context) => context.app_id.clone(),
+                _ => None,
+            });
+        let x11_class = window
+            .x11_surface()
+            .map(|surface| (surface.class(), surface.instance()));
+        // `_NET_WM_ICON` is parsed on the X11 helper's thread; premultiplied here, once per
+        // change of the property.
+        let x11 = match crate::window::x11_window_id(window) {
+            Some(xid) => self
+                .x11_icons(xid)
+                .iter()
+                .map(|icon| {
+                    let image = icons::image_from_straight_rgba(icon.width, icon.height, &icon.rgba);
+                    (icon.width.max(icon.height), Arc::new(image))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         with_decoration(window, |deco| {
-            deco.set_icon_source(IconSource { name, buffers, app_id });
+            // The same X11 pixels convert to new images: keep the old ones so that the cache
+            // key (and the texture) stays.
+            let x11 = if deco.icon_source.x11 == x11 {
+                deco.icon_source.x11.clone()
+            } else {
+                x11
+            };
+            deco.set_icon_source(IconSource {
+                name,
+                buffers,
+                app_id,
+                x11,
+                sandbox_app_id,
+                x11_class,
+            });
         });
+        self.ipc_icon_inputs_changed(window);
     }
 
-    /// Applies `[decorations]` from a (re)loaded config.
+    /// Something behind the icon of `window` changed outside a commit (its `_NET_WM_ICON`, from
+    /// the hook [`Skarn::on_window_changed`] with `ICON`): the titlebar and the IPC read it again.
+    pub fn window_icon_changed(&mut self, window: &Window) {
+        with_decoration(window, |deco| deco.icon_dirty = true);
+        self.refresh_window_icon(window);
+        self.schedule_repaint_all();
+    }
+
+    /// Every window's icon is read again (a new desktop index).
+    pub fn refresh_all_window_icons(&mut self) {
+        let windows: Vec<Window> = self.managed_windows().cloned().collect();
+        for window in &windows {
+            with_decoration(window, |deco| deco.icon_dirty = true);
+            self.refresh_window_icon(window);
+        }
+        self.schedule_repaint_all();
+    }
+
+    /// Applies `[decorations]` from a (re)loaded config. A reload also has the icon thread
+    /// scan the desktop entries again (02 §14.3).
     pub fn apply_decorations_config(&mut self, config: &DecorationsConfig) {
+        self.ipc_icons_rescan();
         if !self.decorations.set_config(config) {
             return;
         }

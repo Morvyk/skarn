@@ -28,8 +28,15 @@
 //! * Absolute HDR content (PQ, HLG) on an SDR output is scaled so that the *source's*
 //!   reference white lands on SDR white and then *clipped* to the SDR range: a plain clip,
 //!   not a tone mapper. Out-of-gamut colours are clipped per channel the same way.
+//! * The one exception is an SDR target whose state asks for [`HdrToSdr::Rolloff`] (only the
+//!   native screenshot's stills do): HDR-tagged sources then go through [`Rolloff`] right
+//!   after decoding, which leaves everything up to a knee below reference white untouched
+//!   and brings the source's peak down to reference white. SDR sources are converted exactly
+//!   as with the clip, so they stay bit-exact ("white stays white").
 
-use super::{Chromaticity, ImageDescription, Luminance, OutputColorState, Primaries, SdrTransfer, TransferFunction};
+use super::{
+    Chromaticity, HdrToSdr, ImageDescription, Luminance, OutputColorState, Primaries, SdrTransfer, TransferFunction,
+};
 
 /// Transfer function identifiers shared with the shaders (`shaders/color.glsl`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +160,10 @@ pub struct Conversion {
     pub dst_scale: f32,
     /// Whether the conversion is a bit-exact passthrough.
     pub identity: bool,
+    /// The roll-off applied to the decoded cd/m², before the primaries matrix. `None`
+    /// everywhere but [`HdrToSdr::Rolloff`] conversions of HDR-tagged sources whose peak
+    /// exceeds reference white.
+    pub tone: Option<Rolloff>,
 }
 
 impl Conversion {
@@ -166,11 +177,115 @@ impl Conversion {
         dst_tf: TfId::Identity,
         dst_scale: 1.0,
         identity: true,
+        tone: None,
     };
 
     /// Whether the conversion is a bit-exact passthrough.
     pub fn is_identity(&self) -> bool {
         self.identity
+    }
+}
+
+/// The default knee of the roll-off, relative to reference white (`[screenshot]
+/// tone_mapping_knee`).
+pub const ROLLOFF_KNEE: f32 = 0.9;
+
+/// Peaks at most this far above reference white are clipped rather than rolled off: the clip
+/// is then all but exact, and the curve's slope would explode.
+const ROLLOFF_MIN_RATIO: f32 = 1.01;
+
+/// "White stays white": the tone curve for HDR content on an SDR target (S1 contract A18).
+///
+/// With x = m / `lref` for the brightest channel m, k = `knee` and S = `s_peak`:
+///
+/// ```text
+/// x <= k:  y = x
+/// x >  k:  s = (x - k) / (1 - k),  y = k + (1 - k) * min(1, s * (1 + s / S²) / (1 + s))
+/// ```
+///
+/// and the RGB triple is scaled by y / x, which keeps hue and saturation in linear light.
+/// Everything up to the knee is left alone (an HDR image's shadows and midtones are exactly
+/// what the clip gives), the curve is C¹ at the knee and strictly increasing above it, and the
+/// peak (x = w, S = (w - k) / (1 - k)) lands exactly on reference white. HDR paper white
+/// (x = 1) comes out at (1 + k) / 2 + (1 - k) / (2 S²): 0.950 for k = 0.9 and any peak from
+/// 400 to 10000 cd/m², 249 of 255 after gamma 2.2. `shaders/color.glsl` `rolloff_maxrgb` is the
+/// GPU copy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rolloff {
+    /// Reference white, cd/m² (x = m / lref).
+    pub lref: f32,
+    /// The knee, relative to reference white.
+    pub knee: f32,
+    /// S = (w - knee) / (1 - knee), w = peak / lref.
+    pub s_peak: f32,
+}
+
+impl Rolloff {
+    /// The curve for content peaking at `peak` cd/m² against reference white `lref`, with
+    /// knee `knee`. `None` when `peak <= 1.01 * lref`, when a value is not finite or not
+    /// positive, or when `knee` is not in (0, 1): the clip is then exact (or all there is).
+    pub fn new(lref: f32, peak: f32, knee: f32) -> Option<Rolloff> {
+        let sane = |v: f32| v.is_finite() && v > 0.0;
+        if !sane(lref) || !sane(peak) || !(knee > 0.0 && knee < 1.0) {
+            return None;
+        }
+        let w = peak / lref;
+        if w <= ROLLOFF_MIN_RATIO {
+            return None;
+        }
+        Some(Rolloff {
+            lref,
+            knee,
+            s_peak: (w - knee) / (1.0 - knee),
+        })
+    }
+
+    /// The curve's factor for a brightest channel of `m` cd/m²: y / x, or `None` at or below
+    /// the knee, where the value is returned untouched.
+    fn factor(&self, m: f32) -> Option<f32> {
+        let x = m / self.lref;
+        if x <= self.knee {
+            return None;
+        }
+        let s = (x - self.knee) / (1.0 - self.knee);
+        let h = (s * (1.0 + s / (self.s_peak * self.s_peak)) / (1.0 + s)).min(1.0);
+        Some((self.knee + (1.0 - self.knee) * h) / x)
+    }
+
+    /// The curve on one luminance in cd/m² (the tests' view of it; pixels go through
+    /// [`Rolloff::map_rgb`]).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn map(&self, nits: f32) -> f32 {
+        match self.factor(nits) {
+            Some(f) => nits * f,
+            None => nits,
+        }
+    }
+
+    /// The curve on an RGB triple in cd/m², through its brightest channel: all three are
+    /// scaled by the same factor.
+    pub fn map_rgb(&self, rgb: [f32; 3]) -> [f32; 3] {
+        match self.factor(rgb[0].max(rgb[1]).max(rgb[2])) {
+            Some(f) => [rgb[0] * f, rgb[1] * f, rgb[2] * f],
+            None => rgb,
+        }
+    }
+}
+
+/// The content peak of `source` in the cd/m² of a conversion with SDR white `sdr_white`
+/// (03 SH-15 (a)): PQ: `max_cll`, else the mastering display's `max_luminance`, else 10000;
+/// HLG: `luminance.max`; SDR-relative curves: `sdr_white` times [`sdr_range_scale`]. Metadata
+/// that is not finite or not positive is skipped.
+pub fn source_peak(source: &ImageDescription, sdr_white: f32) -> f32 {
+    let sane = |v: f32| v.is_finite() && v > 0.0;
+    match source.transfer {
+        TransferFunction::Pq => source
+            .max_cll
+            .filter(|v| sane(*v))
+            .or_else(|| source.mastering.map(|m| m.max_luminance).filter(|v| sane(*v)))
+            .unwrap_or(PQ_PEAK),
+        TransferFunction::Hlg => sane_hlg_peak(source.luminance.max),
+        _ => sane_sdr_white(sdr_white) * sdr_range_scale(&source.luminance),
     }
 }
 
@@ -260,7 +375,9 @@ fn source_curve(source: &ImageDescription, sdr_tf: TfId, sdr_white: f32) -> (TfI
 /// output's curve: PQ, or the SDR curve scaled so that white becomes 1.0 and everything
 /// brighter clips. On an SDR output "white" is the output's SDR white for SDR-relative
 /// sources and the *source's* reference white for absolute (PQ, HLG) sources; the output's
-/// `sdr_white` is an HDR-mode knob and does not move HDR content around in SDR mode.
+/// `sdr_white` is an HDR-mode knob and does not move HDR content around in SDR mode. With
+/// [`HdrToSdr::Rolloff`] an HDR-tagged source on an SDR output rolls off towards that white
+/// instead of clipping at it ([`Conversion::tone`]); nothing else changes.
 pub fn conversion(source: &ImageDescription, output: &OutputColorState) -> Conversion {
     if output.is_passthrough(source) {
         return Conversion::IDENTITY;
@@ -281,6 +398,18 @@ pub fn conversion(source: &ImageDescription, output: &OutputColorState) -> Conve
         TransferFunction::Srgb | TransferFunction::ExtSrgb => (sdr_tf, 1.0 / sdr_peak),
         other => (TfId::from_transfer(other).0, 1.0 / sdr_peak),
     };
+    // The roll-off, only for HDR-tagged sources on an SDR target that asks for it: every SDR
+    // source converts exactly as with the clip, and HDR targets have the room to show it all.
+    let sdr_target = !matches!(
+        output.description.transfer,
+        TransferFunction::Pq | TransferFunction::Hlg
+    );
+    let tone = match output.hdr_to_sdr {
+        HdrToSdr::Rolloff { knee, peak_cap } if sdr_target && source.is_hdr() => {
+            Rolloff::new(sdr_peak, source_peak(source, sdr_white).min(peak_cap), knee)
+        }
+        _ => None,
+    };
     Conversion {
         src_tf,
         src_power,
@@ -290,6 +419,7 @@ pub fn conversion(source: &ImageDescription, output: &OutputColorState) -> Conve
         dst_tf,
         dst_scale,
         identity: false,
+        tone,
     }
 }
 
@@ -298,8 +428,8 @@ pub fn conversion(source: &ImageDescription, output: &OutputColorState) -> Conve
 /// `rgba` is in the source encoding with premultiplied alpha; the result is in the output
 /// encoding with premultiplied alpha, unclamped. This is exactly what `shaders/color.glsl`
 /// computes: unpremultiply (pixels with zero alpha are converted as they are), clamp to
-/// `[0, 1]` for bounded curves, decode, scale to cd/m², matrix, scale for the output, encode,
-/// re-premultiply.
+/// `[0, 1]` for bounded curves, decode, scale to cd/m², roll off (when `tone` is set), matrix,
+/// scale for the output, encode, re-premultiply.
 pub fn convert_pixel(conversion: &Conversion, rgba: [f32; 4]) -> [f32; 4] {
     if conversion.identity {
         return rgba;
@@ -319,6 +449,9 @@ pub fn convert_pixel(conversion: &Conversion, rgba: [f32; 4]) -> [f32; 4] {
     rgb = decode_rgb(conversion.src_tf, conversion.src_power, rgb);
     for v in &mut rgb {
         *v *= conversion.src_scale;
+    }
+    if let Some(tone) = conversion.tone {
+        rgb = tone.map_rgb(rgb);
     }
     rgb = mul_vec(&conversion.matrix, &rgb);
     for v in &mut rgb {
@@ -1176,5 +1309,395 @@ mod tests {
         // SDR outputs are a bit-exact passthrough, trailing bytes included.
         let pixels = [1u8, 2, 3, 4, 5, 6, 7, 8, 9];
         assert_eq!(convert_argb8888(&pixels, &OutputColorState::SDR), pixels);
+    }
+
+    /// The twelve sources of the D30 snapshot: every curve, a luminance-scaled SDR range,
+    /// other primaries, PQ with and without metadata and HLG.
+    fn snapshot_sources() -> [ImageDescription; 12] {
+        let sdr = ImageDescription::SDR_SRGB;
+        let with_tf = |transfer| ImageDescription { transfer, ..sdr };
+        let mut bright = with_tf(TransferFunction::Gamma22);
+        bright.luminance.max = 400.0;
+        let mut p3 = sdr;
+        p3.primaries = Primaries::DISPLAY_P3;
+        let mut pq_tagged = ImageDescription::HDR_PQ_BT2020;
+        pq_tagged.luminance.reference_white = 100.0;
+        pq_tagged.max_cll = Some(1000.0);
+        let mut hlg = ImageDescription::HDR_PQ_BT2020;
+        hlg.transfer = TransferFunction::Hlg;
+        hlg.luminance = Luminance::HLG;
+        [
+            sdr,
+            with_tf(TransferFunction::Gamma22),
+            with_tf(TransferFunction::Gamma28),
+            ImageDescription {
+                luminance: Luminance::BT1886,
+                ..with_tf(TransferFunction::Bt1886)
+            },
+            with_tf(TransferFunction::Power(2.4)),
+            with_tf(TransferFunction::ExtLinear),
+            with_tf(TransferFunction::ExtSrgb),
+            bright,
+            p3,
+            ImageDescription::HDR_PQ_BT2020,
+            pq_tagged,
+            hlg,
+        ]
+    }
+
+    /// The three output states of the D30 snapshot.
+    fn snapshot_states() -> [OutputColorState; 3] {
+        [
+            OutputColorState::SDR,
+            OutputColorState {
+                sdr_transfer: SdrTransfer::Srgb,
+                ..OutputColorState::SDR
+            },
+            hdr_output(),
+        ]
+    }
+
+    /// One conversion as a snapshot line; `{:?}` prints every `f32` exactly.
+    fn snapshot_line(c: &Conversion) -> String {
+        format!(
+            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            c.src_tf, c.src_power, c.src_clamp, c.src_scale, c.matrix, c.dst_tf, c.dst_scale, c.identity
+        )
+    }
+
+    /// The screenshot's tone mapping at its defaults with the user's display peak.
+    const ROLLOFF: HdrToSdr = HdrToSdr::Rolloff {
+        knee: ROLLOFF_KNEE,
+        peak_cap: 1015.0,
+    };
+
+    #[test]
+    fn clip_conversions_equal_the_d30_snapshot() {
+        // Taken before the roll-off existed: the clip (portal contract D30) must not move.
+        let expected: Vec<&str> = include_str!("testdata/d30-conversions.txt").lines().collect();
+        let mut actual = Vec::new();
+        for state in snapshot_states() {
+            assert_eq!(state.hdr_to_sdr, HdrToSdr::Clip);
+            for source in snapshot_sources() {
+                let conv = conversion(&source, &state);
+                assert_eq!(conv.tone, None, "{source} on {}", state.description);
+                actual.push(snapshot_line(&conv));
+            }
+        }
+        assert_eq!(actual.len(), 36);
+        for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(a, e, "snapshot line {}", i + 1);
+        }
+        assert_eq!(actual.len(), expected.len());
+    }
+
+    #[test]
+    fn rolloff_touches_only_hdr_sources_on_sdr_targets() {
+        let sources = snapshot_sources();
+        for clip in snapshot_states() {
+            let tone_mapped = OutputColorState {
+                hdr_to_sdr: ROLLOFF,
+                ..clip
+            };
+            for source in &sources {
+                let plain = conversion(source, &clip);
+                let conv = conversion(source, &tone_mapped);
+                let name = format!("{source} on {}", clip.description);
+                if clip.is_hdr() || !source.is_hdr() {
+                    // HDR targets and every SDR source: exactly the clip's conversion.
+                    assert_eq!(conv, plain, "{name}");
+                } else {
+                    // Everything but `tone` is the clip's.
+                    assert_eq!(Conversion { tone: None, ..conv }, plain, "{name}");
+                }
+            }
+            // White stays white: SDR sources convert identically, pixel for pixel.
+            for source in sources.iter().filter(|s| !s.is_hdr()) {
+                let plain = conversion(source, &clip);
+                let conv = conversion(source, &tone_mapped);
+                for i in 0..=64 {
+                    let v = i as f32 / 64.0;
+                    for px in [[v, v, v, 1.0], [v, 0.3, 1.0 - v, 1.0], [v * 0.5, v * 0.25, 0.0, 0.5]] {
+                        let (a, b) = (convert_pixel(&plain, px), convert_pixel(&conv, px));
+                        assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "{source}: {px:?}");
+                    }
+                }
+            }
+        }
+        // Which sources get the roll-off on the SDR target: the ones whose peak exceeds
+        // reference white. Extended linear with a plain range peaks at white: plain clip.
+        let sdr = OutputColorState {
+            hdr_to_sdr: ROLLOFF,
+            ..OutputColorState::SDR
+        };
+        let toned: Vec<bool> = sources.iter().map(|s| conversion(s, &sdr).tone.is_some()).collect();
+        let expected = [
+            false, false, false, false, false, false, false, true, false, true, true, true,
+        ];
+        assert_eq!(toned, expected);
+        // PQ with max_cll 1000 against its reference white of 100: w = 10, S = 91.
+        let tone = conversion(&sources[10], &sdr).tone.unwrap();
+        assert_eq!(tone.lref, 100.0);
+        assert_eq!(tone.knee, ROLLOFF_KNEE);
+        assert!(close(tone.s_peak, 91.0, 1e-3), "{tone:?}");
+        // Untagged PQ peaks at 10000, capped at the display's 1015: w = 5, S = 41.
+        let tone = conversion(&ImageDescription::HDR_PQ_BT2020, &sdr).tone.unwrap();
+        assert!(close(tone.s_peak, 41.0, 1e-3), "{tone:?}");
+        // A cap at or below reference white leaves the clip.
+        let low_cap = OutputColorState {
+            hdr_to_sdr: HdrToSdr::Rolloff {
+                knee: ROLLOFF_KNEE,
+                peak_cap: 203.0,
+            },
+            ..OutputColorState::SDR
+        };
+        assert_eq!(conversion(&ImageDescription::HDR_PQ_BT2020, &low_cap).tone, None);
+    }
+
+    #[test]
+    fn rolloff_is_the_identity_up_to_the_knee() {
+        for peak in [400.0, 1015.0, 4000.0, 10000.0] {
+            let r = Rolloff::new(203.0, peak, ROLLOFF_KNEE).unwrap();
+            for i in 0..=1000 {
+                let nits = 0.9 * 203.0 * i as f32 / 1000.0;
+                assert_eq!(r.map(nits).to_bits(), nits.to_bits(), "{nits} at peak {peak}");
+                let rgb = [nits, nits * 0.5, 0.0];
+                assert_eq!(r.map_rgb(rgb), rgb);
+            }
+        }
+        // And so is a conversion's CPU path: a PQ pixel below the knee converts as with the clip.
+        let plain = conversion(&ImageDescription::HDR_PQ_BT2020, &OutputColorState::SDR);
+        let sdr = OutputColorState {
+            hdr_to_sdr: ROLLOFF,
+            ..OutputColorState::SDR
+        };
+        let toned = conversion(&ImageDescription::HDR_PQ_BT2020, &sdr);
+        for nits in [0.0, 1.0, 50.0, 100.0, 180.0] {
+            let v = inverse_eotf(TransferFunction::Pq, nits / PQ_PEAK);
+            let px = [v, v * 0.9, v * 0.3, 1.0];
+            assert_eq!(convert_pixel(&plain, px), convert_pixel(&toned, px), "{nits}");
+        }
+    }
+
+    #[test]
+    fn rolloff_brings_the_peak_to_reference_white() {
+        for peak in [210.0, 300.0, 400.0, 1015.0, 4000.0, 10000.0] {
+            let r = Rolloff::new(203.0, peak, ROLLOFF_KNEE).unwrap();
+            assert!(close(r.map(peak) / 203.0, 1.0, 1e-4), "{peak}: {}", r.map(peak));
+            // Anything brighter than the stated peak clips at reference white.
+            for above in [peak * 1.001, peak * 2.0, 1e6] {
+                assert!(
+                    close(r.map(above), 203.0, 1e-4 * 203.0),
+                    "{above} at {peak}: {}",
+                    r.map(above)
+                );
+            }
+        }
+        // The same through the CPU conversion: PQ at the display's peak is white, twice that too.
+        let sdr = OutputColorState {
+            hdr_to_sdr: ROLLOFF,
+            ..OutputColorState::SDR
+        };
+        let conv = conversion(&ImageDescription::HDR_PQ_BT2020, &sdr);
+        for nits in [1015.0, 2030.0] {
+            let v = inverse_eotf(TransferFunction::Pq, nits / PQ_PEAK);
+            let out = convert_pixel(&conv, [v, v, v, 1.0]);
+            for c in &out[..3] {
+                assert!(close(*c, 1.0, 1e-3), "{nits}: {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rolloff_increases_strictly_from_the_knee_to_the_peak() {
+        for peak in [210.0, 400.0, 1015.0] {
+            let r = Rolloff::new(203.0, peak, ROLLOFF_KNEE).unwrap();
+            let start = 0.9 * 203.0;
+            let mut last = r.map(start);
+            for i in 1..=10_000 {
+                let nits = start + (peak - start) * i as f32 / 10_000.0;
+                let y = r.map(nits);
+                assert!(y > last, "{nits} at peak {peak}: {y} after {last}");
+                last = y;
+            }
+        }
+        // At 10000 cd/m² the curve is flatter near the peak than f32 can resolve in 10000
+        // steps: it may only wobble by the rounding of its last bit (15 µcd/m² at 203).
+        let r = Rolloff::new(203.0, 10000.0, ROLLOFF_KNEE).unwrap();
+        let start = 0.9 * 203.0;
+        let mut last = r.map(start);
+        for i in 1..=10_000 {
+            let nits = start + (10000.0 - start) * i as f32 / 10_000.0;
+            let y = r.map(nits);
+            assert!(y >= last - 3e-5, "{nits}: {y} after {last}");
+            last = last.max(y);
+        }
+    }
+
+    #[test]
+    fn rolloff_value_and_slope_are_continuous_at_the_knee() {
+        // Knees up to 0.95: above that the curve bends so fast that differences f32 can
+        // resolve no longer see the slope at the knee itself.
+        for knee in [0.5, 0.8, 0.9, 0.95] {
+            for peak in [2.0, 5.0, 49.26] {
+                // Reference white 1.0 keeps the arithmetic in x units.
+                let r = Rolloff::new(1.0, peak, knee).unwrap();
+                assert_eq!(r.map(knee), knee);
+                // The slope just above the knee (Richardson extrapolation of two one-sided
+                // differences cancels the curvature term) is the identity's 1.
+                let slope = |h: f32| (r.map(knee + h) - r.map(knee)) / h;
+                let right = 2.0 * slope(5e-4) - slope(1e-3);
+                assert!(close(right, 1.0, 1e-3), "knee {knee}, peak {peak}: slope {right}");
+                assert!(close(r.map(knee + 1e-4), knee + 1e-4, 1e-3), "knee {knee}, peak {peak}");
+            }
+        }
+    }
+
+    #[test]
+    fn rolloff_keeps_paper_white_at_0_95() {
+        for peak in [400.0, 1015.0, 4000.0, 10000.0] {
+            let r = Rolloff::new(203.0, peak, ROLLOFF_KNEE).unwrap();
+            let paper = r.map(203.0) / 203.0;
+            assert!(close(paper, 0.950, 1e-3), "{peak}: {paper}");
+        }
+        // The closed form (1 + k) / 2 + (1 - k) / (2 S²) for every peak from 210 to 10000.
+        let k = ROLLOFF_KNEE;
+        for peak in (210..=10_000).step_by(7).map(|p| p as f32) {
+            let r = Rolloff::new(203.0, peak, k).unwrap();
+            let s = (peak / 203.0 - k) / (1.0 - k);
+            let closed = (1.0 + k) / 2.0 + (1.0 - k) / (2.0 * s * s);
+            let paper = r.map(203.0) / 203.0;
+            assert!(close(paper, closed, 1e-5), "{peak}: {paper} vs {closed}");
+        }
+        let r = Rolloff::new(203.0, 300.0, k).unwrap();
+        assert!(close(r.map(203.0) / 203.0, 0.9515, 1e-4), "{}", r.map(203.0) / 203.0);
+    }
+
+    #[test]
+    fn rolloff_keeps_channel_ratios() {
+        let r = Rolloff::new(203.0, 1015.0, ROLLOFF_KNEE).unwrap();
+        for rgb in [
+            [800.0, 400.0, 100.0],
+            [203.0, 20.0, 190.0],
+            [5.0, 3000.0, 1.0],
+            [250.0, 250.0, 0.0],
+        ] {
+            let out = r.map_rgb(rgb);
+            let m = rgb[0].max(rgb[1]).max(rgb[2]);
+            // The brightest channel follows `map`.
+            assert!(
+                close(out[0].max(out[1]).max(out[2]), r.map(m), 1e-3),
+                "{rgb:?}: {out:?}"
+            );
+            for c in 0..3 {
+                let ratio = out[c] / out[0].max(out[1]).max(out[2]);
+                assert!(close(ratio, rgb[c] / m, 1e-5), "{rgb:?}: {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rolloff_new_refuses_what_needs_no_roll_off() {
+        assert!(Rolloff::new(203.0, 203.0, 0.9).is_none());
+        assert!(Rolloff::new(203.0, 203.0 * 1.01, 0.9).is_none());
+        assert!(Rolloff::new(203.0, 203.0 * 1.02, 0.9).is_some());
+        assert!(Rolloff::new(203.0, 100.0, 0.9).is_none());
+        for bad in [f32::NAN, 0.0, -1.0, f32::INFINITY] {
+            assert!(Rolloff::new(bad, 1000.0, 0.9).is_none(), "lref {bad}");
+            assert!(Rolloff::new(203.0, bad, 0.9).is_none(), "peak {bad}");
+        }
+        for knee in [0.0, 1.0, -0.5, 1.5, f32::NAN] {
+            assert!(Rolloff::new(203.0, 1000.0, knee).is_none(), "knee {knee}");
+        }
+        let r = Rolloff::new(203.0, 1015.0, 0.9).unwrap();
+        assert_eq!(r.lref, 203.0);
+        assert_eq!(r.knee, 0.9);
+        assert!(close(r.s_peak, 41.0, 1e-3), "{r:?}");
+    }
+
+    #[test]
+    fn rolloff_matches_the_design_tables() {
+        // 03 §6.5 (reference white 203 cd/m², knee 0.90): SDR linear per input cd/m².
+        let inputs = [100.0, 180.0, 203.0, 250.0, 300.0, 400.0, 600.0, 1000.0];
+        let rows: [(f32, [f32; 8]); 3] = [
+            (1015.0, [0.493, 0.887, 0.950, 0.977, 0.986, 0.992, 0.997, 1.000]),
+            (400.0, [0.493, 0.887, 0.950, 0.979, 0.990, 1.0, 1.0, 1.0]),
+            (10000.0, [0.493, 0.887, 0.950, 0.977, 0.985, 0.992, 0.995, 0.998]),
+        ];
+        for (peak, expected) in rows {
+            let r = Rolloff::new(203.0, peak, ROLLOFF_KNEE).unwrap();
+            for (nits, want) in inputs.iter().zip(expected) {
+                let got = r.map(*nits) / 203.0;
+                assert!(close(got, want, 1e-3), "peak {peak}, {nits} cd/m²: {got}, table {want}");
+            }
+            assert!(close(r.map(peak) / 203.0, 1.0, 1e-3));
+        }
+        // The knee table (peak 1015): paper white and twice paper white.
+        for (knee, paper, double) in [
+            (0.80, 0.900, 0.974),
+            (0.85, 0.925, 0.984),
+            (0.90, 0.950, 0.992),
+            (0.95, 0.975, 0.998),
+        ] {
+            let r = Rolloff::new(203.0, 1015.0, knee).unwrap();
+            assert!(close(r.map(203.0) / 203.0, paper, 1e-3), "knee {knee}");
+            assert!(close(r.map(406.0) / 203.0, double, 1e-3), "knee {knee}");
+        }
+    }
+
+    #[test]
+    fn source_peak_follows_the_metadata() {
+        let pq = ImageDescription::HDR_PQ_BT2020;
+        assert_eq!(source_peak(&pq, 203.0), 10000.0);
+        let mastering = MasteringDisplay {
+            primaries: Primaries::BT2020,
+            min_luminance: 0.005,
+            max_luminance: 4000.0,
+        };
+        let mastered = ImageDescription {
+            mastering: Some(mastering),
+            ..pq
+        };
+        assert_eq!(source_peak(&mastered, 203.0), 4000.0);
+        let with_cll = ImageDescription {
+            max_cll: Some(1000.0),
+            ..mastered
+        };
+        assert_eq!(source_peak(&with_cll, 203.0), 1000.0);
+        // Invalid metadata is skipped, in order.
+        let bad_cll = ImageDescription {
+            max_cll: Some(f32::NAN),
+            ..mastered
+        };
+        assert_eq!(source_peak(&bad_cll, 203.0), 4000.0);
+        let bad_both = ImageDescription {
+            max_cll: Some(0.0),
+            mastering: Some(MasteringDisplay {
+                max_luminance: -1.0,
+                ..mastering
+            }),
+            ..pq
+        };
+        assert_eq!(source_peak(&bad_both, 203.0), 10000.0);
+        // HLG: its description's peak (the protocol's 1000 by default, sane when nonsense).
+        let mut hlg = pq;
+        hlg.transfer = TransferFunction::Hlg;
+        hlg.luminance = Luminance::HLG;
+        assert_eq!(source_peak(&hlg, 203.0), 1000.0);
+        hlg.luminance.max = 4000.0;
+        assert_eq!(source_peak(&hlg, 203.0), 4000.0);
+        hlg.luminance.max = f32::NAN;
+        assert_eq!(source_peak(&hlg, 203.0), 1000.0);
+        // SDR-relative curves: SDR white times the range above reference white.
+        let mut ext = ImageDescription::SDR_SRGB;
+        ext.transfer = TransferFunction::ExtSrgb;
+        assert_eq!(source_peak(&ext, 203.0), 203.0);
+        ext.luminance.max = 400.0;
+        assert!(close(source_peak(&ext, 203.0), 1015.0, 1e-3));
+        assert!(close(source_peak(&ext, 250.0), 1250.0, 1e-3));
+        // A nonsensical SDR white falls back to the default.
+        assert!(close(source_peak(&ext, f32::NAN), 1015.0, 1e-3));
+        ext.luminance.reference_white = 0.0;
+        assert_eq!(source_peak(&ext, 203.0), 203.0);
     }
 }

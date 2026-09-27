@@ -23,8 +23,8 @@
 //! skips the picker and shares an output as if the user had chosen it ([`AutoPick`]).
 //!
 //! The picker names outputs and windows, which the standard source managers turn into capture
-//! sources; "All monitors", the workspace, only the manager can make
-//! (`create_workspace_source`). Skarn without the `workspace_source` capability hands out inert
+//! sources; "All monitors", all outputs, only the manager can make
+//! (`create_all_outputs_source`). Skarn without the `all_outputs_source` capability hands out inert
 //! ones, whose capture stops at once, so the portal asks for one only with the capability.
 //!
 //! Global shortcuts go through the manager too. A grab (`register_shortcut`, a
@@ -63,12 +63,19 @@
 //! itself, or `cancelled`. After a pick Skarn holds the seat until the picker is destroyed, so the
 //! object is kept until the D-Bus side is done with its capture (`MediaCommand::CancelPickColor`);
 //! a cancelled one goes at once. Without the screenshot manager both are unavailable at once.
+//!
+//! Notifications come through the third global, `skarn_notifier_v1`, which a Skarn that sends
+//! them offers: Skarn has no D-Bus connection of its own. Each `notify` goes to the D-Bus side
+//! as an event, which shows it and answers with a command that becomes exactly one `sent` or
+//! `failed` for its serial ([`crate::notify`]). The actions the user invokes are the portal's
+//! to carry out; Skarn hears nothing of them.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::os::fd::{AsFd, OwnedFd};
 
 use skarn_protocols::portal::v1::client::skarn_color_picker_v1::{self, SkarnColorPickerV1};
+use skarn_protocols::portal::v1::client::skarn_notifier_v1::{self, SkarnNotifierV1};
 use skarn_protocols::portal::v1::client::skarn_portal_dialog_v1::{self, SkarnPortalDialogV1};
 use skarn_protocols::portal::v1::client::skarn_portal_manager_v1::{
     self, Capability, DialogFlags, SkarnPortalManagerV1,
@@ -86,9 +93,9 @@ use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_
 
 use super::MediaState;
 use super::api::{
-    Assignment, Capabilities, ColorPick, DialogMode, DialogParent, MediaEvent, OpId, PersistMode, PickOutcome,
-    PickRequest, PickerCancel, PickerTypes, Registration, RejectReason, ShortcutKey, ShortcutsDialogOutcome,
-    ShortcutsDialogRequest, SourceRef,
+    Assignment, Capabilities, ColorPick, DialogMode, DialogParent, MediaEvent, NotifyActions, NotifyRequest,
+    NotifyUrgency, OpId, PersistMode, PickOutcome, PickRequest, PickerCancel, PickerTypes, Registration, RejectReason,
+    ShortcutKey, ShortcutsDialogOutcome, ShortcutsDialogRequest, SourceRef,
 };
 use super::model::{Model, OutputIdentity};
 
@@ -109,6 +116,10 @@ const MAX_MESSAGE: usize = 4096;
 /// included. It stays within [`MAX_MESSAGE`], and as it is no more than [`MAX_STRING`], no string
 /// in such a request can be longer than Skarn accepts either.
 pub const MAX_REQUEST: usize = MAX_STRING;
+
+/// The most bytes of a notification's failure reason that go to Skarn, which only logs it: a
+/// D-Bus error message can be any length.
+pub const MAX_REASON: usize = 1024;
 
 /// Skarn refuses a shortcuts dialog with more rows.
 const MAX_DIALOG_ROWS: usize = 128;
@@ -284,6 +295,8 @@ pub struct SkarnPortal {
     /// The colour pickers Skarn has not answered, and those that picked and hold Skarn's seat
     /// until the pixel is captured, by the D-Bus side's number.
     color_pickers: HashMap<OpId, ColorPicker>,
+    /// The notifier, when Skarn sends notifications.
+    notifier: Option<SkarnNotifierV1>,
     /// `SKARN_PORTAL_AUTOPICK`.
     autopick: Option<AutoPick>,
 }
@@ -311,6 +324,7 @@ impl fmt::Debug for SkarnPortal {
             .field("dialog_clients", &dialog_clients)
             .field("screenshots", &self.screenshots)
             .field("color_pickers", &color_pickers)
+            .field("notifier", &self.notifier)
             .field("autopick", &self.autopick)
             .finish()
     }
@@ -352,6 +366,51 @@ impl SkarnPortal {
         true
     }
 
+    /// Binds the notifier global `global`. Returns whether it did: there is only ever one, and
+    /// Skarn numbers the serials of each bound object on its own, so a second would bring serials
+    /// that clash with the first's.
+    pub(super) fn bind_notifier(
+        &mut self,
+        registry: &WlRegistry,
+        qh: &QueueHandle<MediaState>,
+        global: u32,
+        version: u32,
+    ) -> bool {
+        if self.notifier.is_some() {
+            tracing::warn!("ignoring a second skarn_notifier_v1 global ({global})");
+            return false;
+        }
+        self.notifier = Some(registry.bind::<SkarnNotifierV1, (), MediaState>(global, version.min(VERSION), qh, ()));
+        true
+    }
+
+    /// Whether Skarn sends notifications through the portal.
+    pub fn has_notifier(&self) -> bool {
+        self.notifier.is_some()
+    }
+
+    /// Tells Skarn how notification `serial` went: `sent`, or `failed` with `reason` cut to
+    /// [`MAX_REASON`] bytes, so that the request always fits a message.
+    fn notify_result(&self, serial: u32, result: Result<(), String>) {
+        let Some(notifier) = &self.notifier else {
+            tracing::debug!(serial, "no skarn_notifier_v1 to answer");
+            return;
+        };
+        match result {
+            Ok(()) => notifier.sent(serial),
+            Err(mut reason) => {
+                if reason.len() > MAX_REASON {
+                    let mut end = MAX_REASON;
+                    while !reason.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    reason.truncate(end);
+                }
+                notifier.failed(serial, reason);
+            }
+        }
+    }
+
     /// Whether Skarn shows the portal its manager: only to the portal it spawned, and to
     /// ordinary clients with `SKARN_ALLOW_UNPRIVILEGED_PORTAL=1`.
     pub fn is_bound(&self) -> bool {
@@ -377,7 +436,7 @@ impl SkarnPortal {
     pub fn apply_capabilities(&self, capabilities: &mut Capabilities) {
         let flags = self.capability();
         capabilities.picker = flags.contains(Capability::Picker);
-        capabilities.workspace_source = flags.contains(Capability::WorkspaceSource);
+        capabilities.all_outputs_source = flags.contains(Capability::AllOutputsSource);
         capabilities.shortcuts = flags.contains(Capability::Shortcuts);
         capabilities.dialog_clients = flags.contains(Capability::DialogClients);
         capabilities.cursor_sessions = flags.contains(Capability::CursorSessions);
@@ -419,16 +478,16 @@ impl SkarnPortal {
         Ok(())
     }
 
-    /// A capture source of every output as laid out (`create_workspace_source`), made on `qh`;
-    /// `None` without the manager, or when Skarn's workspace sources are inert (no
-    /// `workspace_source` capability).
-    pub(crate) fn create_workspace_source(&self, qh: &QueueHandle<MediaState>) -> Option<ExtImageCaptureSourceV1> {
+    /// A capture source of every output as laid out (`create_all_outputs_source`), made on `qh`;
+    /// `None` without the manager, or when Skarn's all-outputs sources are inert (no
+    /// `all_outputs_source` capability).
+    pub(crate) fn create_all_outputs_source(&self, qh: &QueueHandle<MediaState>) -> Option<ExtImageCaptureSourceV1> {
         let manager = self.manager.as_ref()?;
-        if !self.capability().contains(Capability::WorkspaceSource) {
-            tracing::debug!("Skarn's workspace sources are inert (no workspace_source capability)");
+        if !self.capability().contains(Capability::AllOutputsSource) {
+            tracing::debug!("Skarn's all-outputs sources are inert (no all_outputs_source capability)");
             return None;
         }
-        Some(manager.create_workspace_source(qh, ()))
+        Some(manager.create_all_outputs_source(qh, ()))
     }
 
     /// Shows picker `id` as `req` describes it, for a screenshot when `screenshot`, and keeps
@@ -495,7 +554,7 @@ impl SkarnPortal {
                 SourceRef::Toplevel { identifier } if fits("window identifier", &[identifier]) => {
                     picker.preselect_toplevel(identifier.clone())
                 }
-                SourceRef::Workspace => picker.preselect_workspace(),
+                SourceRef::AllOutputs => picker.preselect_all_outputs(),
                 _ => {}
             }
         }
@@ -957,6 +1016,68 @@ impl MediaState {
     pub fn release_dialog_client(&mut self, id: OpId) {
         self.portal.release_dialog_client(id);
     }
+
+    /// Tells Skarn how notification `serial` went (`MediaCommand::NotifyResult`).
+    pub fn notify_result(&mut self, serial: u32, result: Result<(), String>) {
+        self.portal.notify_result(serial, result);
+    }
+}
+
+/// Skarn's notifications go to the D-Bus side, which answers each.
+impl Dispatch<SkarnNotifierV1, ()> for MediaState {
+    fn event(
+        state: &mut MediaState,
+        _notifier: &SkarnNotifierV1,
+        event: skarn_notifier_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<MediaState>,
+    ) {
+        let skarn_notifier_v1::Event::Notify {
+            serial,
+            app_name,
+            app_icon,
+            summary,
+            body,
+            image,
+            file,
+            actions,
+            urgency,
+            timeout,
+        } = event
+        else {
+            return;
+        };
+        // Unknown bits of `actions` are ignored, as the protocol says; an unknown urgency is
+        // the default one.
+        let actions = match actions {
+            WEnum::Value(actions) => NotifyActions::from_bits_truncate(actions.bits()),
+            WEnum::Unknown(raw) => NotifyActions::from_bits_truncate(raw),
+        };
+        let urgency = match urgency {
+            WEnum::Value(skarn_notifier_v1::Urgency::Low) => NotifyUrgency::Low,
+            WEnum::Value(skarn_notifier_v1::Urgency::Critical) => NotifyUrgency::Critical,
+            _ => NotifyUrgency::Normal,
+        };
+        tracing::debug!(serial, summary, "Skarn asks for a notification");
+        let notification = NotifyRequest {
+            app_name,
+            app_icon,
+            summary,
+            body,
+            image,
+            file,
+            actions,
+            urgency,
+            timeout,
+        };
+        if state.events.send(MediaEvent::Notify { serial, notification }).is_err() {
+            // Nobody will show it: Skarn still hears of it once.
+            state
+                .portal
+                .notify_result(serial, Err("the portal is shutting down".into()));
+        }
+    }
 }
 
 impl Dispatch<SkarnPortalManagerV1, ()> for MediaState {
@@ -1053,8 +1174,8 @@ impl Dispatch<SkarnScreencastPickerV1, OpId> for MediaState {
                 pending.sources.push((SourceRef::Toplevel { identifier }, size));
                 return;
             }
-            Event::SelectedWorkspace => {
-                pending.sources.push((SourceRef::Workspace, None));
+            Event::SelectedAllOutputs => {
+                pending.sources.push((SourceRef::AllOutputs, None));
                 return;
             }
             Event::Done {

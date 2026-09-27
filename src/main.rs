@@ -7,26 +7,43 @@
 //!                                 print what it sets, or the error
 //!   skarn --ui-preview [out-dir]  render Skarn's dialogs offscreen, check them and write PNGs
 //!                                 (no KMS needed)
+//!   skarn --headless [options]    run the compositor on offscreen outputs, for tests (no KMS, no
+//!                                 seat; see `backend::headless`)
+//!   skarn msg [options] <command> talk to a running Skarn over its IPC socket (see skarn msg --help)
 //!
 //! Exit the compositor with Super+Shift+E (or the `exit` binding in the config).
 
+mod activation;
 mod backend;
 mod capture;
 mod client;
 mod color;
 mod config;
 mod cursor;
+mod dead_roles;
 mod decor;
 mod foreign;
 mod hooks;
+mod idle;
 mod input;
+mod ipc;
 mod layer;
+mod lock;
+mod pointer_binds;
 mod portal;
+mod power;
 mod render;
+mod screenshot;
+mod selection;
 mod shell;
+mod shortcuts_inhibit;
 mod state;
+mod synthetic;
+mod toplevel_management;
 mod ui;
 mod window;
+mod workspace;
+mod x11_helper;
 mod xwayland;
 
 use std::{path::PathBuf, process::ExitCode};
@@ -243,6 +260,11 @@ fn open_log_file(dir: &std::path::Path) -> Result<(tracing_appender::non_blockin
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `skarn msg` is a client of a running Skarn: no tracing subscriber, no log file, no panic
+    // hook. It prints its own errors, and its stdout may be a PNG or a stream of JSON lines.
+    if args.first().map(String::as_str) == Some("msg") {
+        return skarn_ipc::cli::main(&args[1..]);
+    }
     let quiet = !args.is_empty();
     let logging = init_logging(quiet);
     install_panic_hook();
@@ -271,6 +293,10 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("--headless") => {
+            tracing::info!("skarn {} starting headless", env!("CARGO_PKG_VERSION"));
+            backend::headless::main(&args[1..])
+        }
         Some("--check-config") => {
             let path = args
                 .get(1)
@@ -280,24 +306,40 @@ fn main() -> ExitCode {
                 Ok(cfg) => {
                     let binds = config::compile_binds(&cfg);
                     eprintln!("{}: OK ({} output entries, {} bindings)", path.display(), cfg.outputs.len(), binds.len());
+                    let env: Vec<String> = cfg
+                        .general
+                        .env
+                        .iter()
+                        .map(|(name, value)| format!("{}={value:?}", name.as_str()))
+                        .collect();
                     eprintln!(
-                        "  general: xwayland={} portal={} export_environment={} chromium_prefer_qt6={}",
+                        "  general: xwayland={} portal={} export_environment={} chromium_prefer_qt6={} env=[{}]",
                         cfg.general.xwayland,
                         cfg.general.portal,
                         cfg.general.export_environment,
-                        cfg.general.chromium_prefer_qt6
+                        cfg.general.chromium_prefer_qt6,
+                        env.join(", ")
                     );
                     eprintln!("  keyboard: {}", config::keyboard::settings(&cfg.general).describe());
                     eprintln!(
-                        "  input: accel_profile={} accel_speed={}",
+                        "  input: accel_profile={} accel_speed={} virtual_devices={} shortcuts_inhibit={} focus_follows_mouse={}",
                         cfg.input.accel_profile.as_str(),
-                        cfg.input.speed()
+                        cfg.input.speed(),
+                        cfg.input.virtual_devices,
+                        cfg.input.shortcuts_inhibit,
+                        cfg.input.focus_follows_mouse
                     );
                     eprintln!(
-                        "  capture: clients={} indicator={}",
+                        "  capture: clients={} indicator={} indicator_previews={}",
                         cfg.capture.clients.as_str(),
-                        cfg.capture.indicator
+                        cfg.capture.indicator,
+                        cfg.capture.indicator_previews
                     );
+                    eprintln!("  workspaces: {}", cfg.workspaces.describe());
+                    eprintln!("  ipc: {}", cfg.ipc.describe());
+                    eprintln!("  screenshot: {}", cfg.screenshot.describe());
+                    eprintln!("  idle: {}", cfg.idle.describe());
+                    eprintln!("  lock: {}", cfg.lock.describe());
                     let deco = &cfg.decorations;
                     eprintln!(
                         "  decorations: titlebar_height={} border_width={} resize_handle_width={} corner_radius={} font={:?} font_size={} bold={} icon_theme={:?}",
@@ -324,21 +366,22 @@ fn main() -> ExitCode {
                             output.vrr
                         );
                     }
+                    eprintln!("  binds: default_binds={}", cfg.general.default_binds);
                     for bind in &binds {
-                        let mut chord = Vec::new();
-                        if bind.logo {
-                            chord.push("Super");
-                        }
-                        if bind.ctrl {
-                            chord.push("Ctrl");
-                        }
-                        if bind.alt {
-                            chord.push("Alt");
-                        }
-                        if bind.shift {
-                            chord.push("Shift");
-                        }
-                        eprintln!("  bind {}+{:?} -> {:?}", chord.join("+"), bind.keysym, bind.action);
+                        let flags = [
+                            (bind.repeat, " repeat"),
+                            (bind.locked, " when-locked"),
+                            (bind.inhibited, " when-inhibited"),
+                        ]
+                        .iter()
+                        .filter_map(|(on, name)| on.then_some(*name))
+                        .collect::<String>();
+                        let (chord, origin) = (bind.chord().describe(), bind.origin.as_str());
+                        eprintln!("  bind {chord} -> {}{flags} ({origin})", bind.action);
+                    }
+                    for bind in pointer_binds::compile_pointer_binds(&cfg) {
+                        let (chord, origin) = (bind.chord.describe(), bind.origin.as_str());
+                        eprintln!("  bind {chord} -> {} ({origin})", bind.action.name());
                     }
                     ExitCode::SUCCESS
                 }
@@ -352,6 +395,8 @@ fn main() -> ExitCode {
             eprintln!(
                 "usage: skarn [--test-renderer [/dev/dri/renderD128]] [--check-config [path]] [--ui-preview [out-dir]]"
             );
+            eprintln!("       {}", backend::headless::USAGE);
+            eprintln!("       skarn msg [options] <command> [args]    talk to a running Skarn (see skarn msg --help)");
             ExitCode::SUCCESS
         }
         Some(other) => {

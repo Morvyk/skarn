@@ -21,14 +21,14 @@ pub mod keyboard;
 pub mod watch;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
     process::{Child, Stdio},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use smithay::{
     input::keyboard::{keysyms, xkb, Keysym, ModifiersState},
     reexports::input::{AccelProfile, Device as InputDevice},
@@ -42,25 +42,38 @@ use crate::{
     state::Skarn,
 };
 
-/// Top-level configuration.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+/// Top-level configuration. Every table serialises in its own spellings, so the effective config
+/// reads back as the file would write it (`config-get`, contract A27).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub general: GeneralConfig,
     /// Keyed by output name (`DP-1`, `HDMI-A-1`, ...) or `"*"` for defaults.
     pub outputs: BTreeMap<String, OutputConfig>,
-    /// Key bindings: `"Super+Return" = { spawn = "kitty" }`, `"Super+Shift+E" = "exit"`.
-    pub binds: BTreeMap<String, Action>,
+    /// Key bindings: `"Super+Return" = { spawn = "kitty" }`, `"Super+Shift+E" = "exit"`. A value
+    /// holding an IPC-only action is refused here, with its line and column ([`BindValue`]).
+    pub binds: BTreeMap<String, BindValue>,
     /// Titlebar and border appearance.
     pub decorations: crate::decor::DecorationsConfig,
     /// Pointer behaviour.
     pub input: InputConfig,
     /// Screen capture and sharing.
     pub capture: CaptureConfig,
+    /// Workspace behaviour and rules.
+    pub workspaces: crate::workspace::WorkspacesConfig,
+    /// The IPC socket.
+    pub ipc: crate::ipc::IpcConfig,
+    /// The native screenshot tool.
+    #[serde(deserialize_with = "crate::screenshot::config::checked")]
+    pub screenshot: crate::screenshot::ScreenshotConfig,
+    /// What wakes outputs that are off.
+    pub idle: crate::power::IdleConfig,
+    /// The session lock's colour and recovery command.
+    pub lock: crate::lock::LockConfig,
 }
 
 /// `[capture]`: who may capture the screen directly, and whether sharing is shown.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct CaptureConfig {
     /// Which clients may use the capture protocols without the portal and its picker
@@ -69,6 +82,9 @@ pub struct CaptureConfig {
     /// Show an indicator on every output while an application captures the screen
     /// ([`crate::ui::indicator`]).
     pub indicator: bool,
+    /// Whether window previews (hyprland-toplevel-export streams, [`crate::capture::export`])
+    /// count as sharing: they light the indicator, are listed and are ended by `stop-sharing`.
+    pub indicator_previews: bool,
 }
 
 impl Default for CaptureConfig {
@@ -76,12 +92,14 @@ impl Default for CaptureConfig {
         CaptureConfig {
             clients: CapturePolicy::Unsandboxed,
             indicator: true,
+            indicator_previews: false,
         }
     }
 }
 
-/// `[input]`: how libinput treats pointing devices.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+/// `[input]`: how libinput treats pointing devices, who may add virtual ones, and whether the
+/// keyboard focus follows the pointer.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct InputConfig {
     /// Pointer acceleration profile.
@@ -89,10 +107,32 @@ pub struct InputConfig {
     /// Pointer speed from -1 (slowest) to 1 (fastest); 0 is the device's own rate, which
     /// with the flat profile means one device unit gives one pixel of motion.
     pub accel_speed: f64,
+    /// zwp_virtual_keyboard_v1 and zwlr_virtual_pointer_v1 for unsandboxed clients (wtype,
+    /// wlrctl, wayvnc, lan-mouse, fcitx5). Applied on reload: the globals appear or go.
+    pub virtual_devices: bool,
+    /// Honour `zwp_keyboard_shortcuts_inhibitor_v1` (a virtual machine, a remote desktop): while
+    /// the focused surface holds one, Skarn's binds other than `when-inhibited` ones go to it
+    /// ([`crate::shortcuts_inhibit`]). Applied on reload.
+    pub shortcuts_inhibit: bool,
+    /// The keyboard focus follows the pointer onto windows, without raising them
+    /// ([`crate::pointer_binds`]). Off by default: a click focuses (and raises).
+    pub focus_follows_mouse: bool,
+}
+
+impl Default for InputConfig {
+    fn default() -> Self {
+        InputConfig {
+            accel_profile: PointerAccel::default(),
+            accel_speed: 0.0,
+            virtual_devices: true,
+            shortcuts_inhibit: true,
+            focus_follows_mouse: false,
+        }
+    }
 }
 
 /// Pointer acceleration profile (`[input] accel_profile`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub enum PointerAccel {
     /// libinput's default: the pointer travels further the faster the device is moved, so
     /// the same hand movement crosses more of the screen when made quickly.
@@ -162,7 +202,7 @@ pub fn apply_device_config(device: &mut InputDevice, config: &InputConfig) {
 }
 
 /// `[general]`.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct GeneralConfig {
     /// Xcursor theme name (`XCURSOR_THEME` when unset).
@@ -198,6 +238,15 @@ pub struct GeneralConfig {
     /// outside KDE Plasma 6, Chromium otherwise loads its Qt 5 shim first and hands it
     /// `-platform wayland`, which aborts the browser where qt5-wayland is not installed.
     pub chromium_prefer_qt6: bool,
+    /// Variables for every program Skarn starts, and for the session environment with
+    /// `export_environment` ([`child_env`], [`export_env`]): `{ QT_QPA_PLATFORMTHEME = "qt6ct" }`.
+    /// A name must be non-empty and hold no `=` or NUL, and may not be one Skarn sets itself
+    /// ([`RESERVED_ENV`]); a value may hold no NUL.
+    #[serde(deserialize_with = "env_vars")]
+    pub env: BTreeMap<EnvName, String>,
+    /// Start `[binds]` from Skarn's default set ([`default_binds`]), which the table is merged
+    /// over chord by chord; false leaves only the table (and the `exit` safety net).
+    pub default_binds: bool,
 }
 
 impl Default for GeneralConfig {
@@ -217,12 +266,95 @@ impl Default for GeneralConfig {
             portal: true,
             export_environment: true,
             chromium_prefer_qt6: true,
+            env: BTreeMap::new(),
+            default_binds: true,
         }
     }
 }
 
+/// The variables Skarn sets for its children itself, which `[general] env` may not set:
+/// `WAYLAND_DISPLAY` and `DISPLAY` name Skarn's servers, the desktop variables route portals and
+/// settings to Skarn ([`desktop_env`]), `SKARN_SOCKET` and `SKARN_EXE` reach Skarn's IPC
+/// ([`ipc_env`]), and the cursor has its own keys ([`cursor_env`]).
+pub const RESERVED_ENV: [&str; 9] = [
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "XDG_SESSION_TYPE",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_DESKTOP",
+    "SKARN_SOCKET",
+    "SKARN_EXE",
+    "XCURSOR_THEME",
+    "XCURSOR_SIZE",
+];
+
+/// The name of a variable of `[general] env`, validated.
+///
+/// Every variable Skarn hands its children is named by a `&'static str` (the environment is
+/// built from constant names, and the portal's export keeps them). A configured name is
+/// interned once for the life of the process ([`EnvName::new`]): there are a handful of them,
+/// and a name set again on reload is the same string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EnvName(&'static str);
+
+/// Every name [`EnvName::new`] interned, which [`export_env`] looks through for the ones a
+/// reload dropped.
+static ENV_NAMES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+
+impl EnvName {
+    /// Validates `name`: non-empty, no `=` or NUL, not one of [`RESERVED_ENV`].
+    pub fn new(name: &str) -> Result<EnvName, String> {
+        if name.is_empty() {
+            return Err("an environment variable needs a name".into());
+        }
+        if name.contains(['=', '\0']) {
+            return Err(format!("the environment variable name {name:?} holds '=' or NUL"));
+        }
+        if RESERVED_ENV.contains(&name) {
+            return Err(format!("{name} is set by Skarn itself and cannot be set in [general] env"));
+        }
+        let mut names = ENV_NAMES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(interned) = names.get(name) {
+            return Ok(EnvName(interned));
+        }
+        let interned: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        names.insert(interned);
+        Ok(EnvName(interned))
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+impl Serialize for EnvName {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for EnvName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        EnvName::new(&name).map_err(serde::de::Error::custom)
+    }
+}
+
+/// `[general] env`: the names validate themselves ([`EnvName`]); a value may hold no NUL, which
+/// no environment can carry.
+fn env_vars<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<EnvName, String>, D::Error> {
+    let vars = BTreeMap::<EnvName, String>::deserialize(deserializer)?;
+    if let Some((name, _)) = vars.iter().find(|(_, value)| value.contains('\0')) {
+        return Err(serde::de::Error::custom(format!(
+            "the value of {} holds a NUL character",
+            name.as_str()
+        )));
+    }
+    Ok(vars)
+}
+
 /// `[outputs."DP-1"]`.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct OutputConfig {
     /// `false` disables the output.
@@ -274,106 +406,14 @@ impl Default for OutputConfig {
     }
 }
 
-/// What a key binding does.
-///
-/// The inline-table forms are newtype structs with `deny_unknown_fields`, so a typo next to
-/// the action key (`{ spawn = "kitty", bogus = 1 }`) is a parse error instead of being
-/// silently ignored.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
-pub enum Action {
-    /// A bare string: `"exit"`, `"close-window"`, `"reload-config"`.
-    Named(NamedAction),
-    /// `{ spawn = "kitty" }` or `{ spawn = ["kitty", "--single-instance"] }`.
-    Spawn(SpawnAction),
-    /// `{ vt = 2 }`.
-    Vt(VtAction),
-    /// `{ toggle-hdr = "DP-1" }` (or `"*"` for the output under the pointer).
-    ToggleHdr(ToggleHdrAction),
-}
-
-impl Action {
-    /// The `exit` action.
-    pub const EXIT: Action = Action::Named(NamedAction::Exit);
-
-    /// `{ spawn = ... }`.
-    pub fn spawn(command: Command) -> Action {
-        Action::Spawn(SpawnAction { spawn: command })
-    }
-
-    /// `{ vt = ... }`.
-    pub fn vt(vt: i32) -> Action {
-        Action::Vt(VtAction { vt })
-    }
-
-    /// `{ toggle-hdr = ... }`.
-    pub fn toggle_hdr(output: impl Into<String>) -> Action {
-        Action::ToggleHdr(ToggleHdrAction {
-            toggle_hdr: output.into(),
-        })
-    }
-}
-
-/// `{ spawn = "kitty" }`.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct SpawnAction {
-    pub spawn: Command,
-}
-
-/// `{ vt = 2 }`.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct VtAction {
-    pub vt: i32,
-}
-
-/// `{ toggle-hdr = "DP-1" }`.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct ToggleHdrAction {
-    #[serde(rename = "toggle-hdr")]
-    pub toggle_hdr: String,
-}
-
-/// Bare-string actions.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum NamedAction {
-    Exit,
-    CloseWindow,
-    ReloadConfig,
-    /// Maximize the focused window, or restore it when it is maximized.
-    ToggleMaximize,
-    /// Make the focused window fullscreen on its output, or restore it.
-    ToggleFullscreen,
-    /// Hide the focused window (restore it with `cycle-window` or `restore-window`).
-    MinimizeWindow,
-    /// Focus the least recently used window (minimized ones first), raising it.
-    CycleWindow,
-    /// Restore the most recently minimized window.
-    RestoreWindow,
-    /// End every screen capture: screencasts, recordings, a screenshot being taken, and the
-    /// portal's cursor sessions with them (see [`crate::ui::indicator`]).
-    StopSharing,
-}
-
-/// A command line: a single string is run through `sh -c`, a list is exec'd directly.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(untagged)]
-pub enum Command {
-    Shell(String),
-    Argv(Vec<String>),
-}
-
-impl std::fmt::Display for Command {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Command::Shell(line) => f.write_str(line),
-            Command::Argv(argv) => f.write_str(&argv.join(" ")),
-        }
-    }
-}
+/// What a key binding does: the IPC's action type, one vocabulary for `[binds]`, the IPC's
+/// `action` method and `skarn msg` (contract A1). Its three written forms and their rules are
+/// `skarn_ipc::action`'s; an unknown key next to the action (`{ spawn = "kitty", bogus = 1 }`) is
+/// still a parse error rather than being silently ignored.
+pub use skarn_ipc::action::{Action, Command};
+/// A `[binds]` value: an action with its bind flags (`repeat`, `when-locked`, `when-inhibited`),
+/// or `"none"` (contract A2).
+pub use skarn_ipc::bind::{BindFlags, BindValue};
 
 /// A parsed key binding.
 #[derive(Clone, Debug, PartialEq)]
@@ -385,6 +425,34 @@ pub struct Keybind {
     /// Lower-case (layout-independent) keysym.
     pub keysym: Keysym,
     pub action: Action,
+    /// `when-locked`: fires while the session is locked (the key filter applies it, WM.13).
+    pub locked: bool,
+    /// `when-inhibited`: fires while keyboard shortcuts are inhibited (WM.16).
+    pub inhibited: bool,
+    /// `repeat`: repeats while the chord is held, at the keyboard's repeat delay and rate (WM.16).
+    pub repeat: bool,
+    /// Whether the bind is one of Skarn's defaults or the config's, for `--check-config`.
+    pub origin: BindOrigin,
+}
+
+/// Where a compiled key binding comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BindOrigin {
+    /// Skarn's default set ([`default_binds`]), or the `exit` bind [`compile_binds`] puts back.
+    Default,
+    /// The config's `[binds]` table.
+    #[default]
+    Config,
+}
+
+impl BindOrigin {
+    /// The spelling `--check-config` prints.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BindOrigin::Default => "default",
+            BindOrigin::Config => "config",
+        }
+    }
 }
 
 impl Keybind {
@@ -567,17 +635,7 @@ pub fn parse_chord(chord: &str) -> Result<Chord, String> {
         shift: false,
         keysym: Keysym::NoSymbol,
     };
-    for modifier in modifiers.split('+').map(str::trim).filter(|_| !modifiers.is_empty()) {
-        match modifier.to_ascii_lowercase().as_str() {
-            "super" | "logo" | "mod4" | "win" => parsed.logo = true,
-            "shift" => parsed.shift = true,
-            "ctrl" | "control" => parsed.ctrl = true,
-            "alt" | "mod1" | "meta" => parsed.alt = true,
-            "num" | "caps" => return Err(format!("chord {chord:?}: {modifier:?} is a lock, which chords ignore")),
-            "" => return Err(format!("chord {chord:?} has an empty modifier")),
-            other => return Err(format!("chord {chord:?}: unknown modifier {other:?}")),
-        }
-    }
+    parse_modifiers(chord, modifiers, &mut parsed)?;
     // xkbcommon's lookup takes a C string and panics on a NUL inside the name.
     let keysym = if key_name.contains('\0') {
         Keysym::NoSymbol
@@ -591,8 +649,31 @@ pub fn parse_chord(chord: &str) -> Result<Chord, String> {
     Ok(parsed)
 }
 
-/// Parses a `[binds]` entry: its chord ([`parse_chord`]) and what it does.
+/// Sets the modifiers `modifiers` (the part of `chord` before its key, `"Super+Shift"`) names on
+/// `parsed`. Shared with pointer chords ([`crate::pointer_binds::parse_pointer_chord`]), so both
+/// kinds of chord spell their modifiers alike.
+pub(crate) fn parse_modifiers(chord: &str, modifiers: &str, parsed: &mut Chord) -> Result<(), String> {
+    for modifier in modifiers.split('+').map(str::trim).filter(|_| !modifiers.is_empty()) {
+        match modifier.to_ascii_lowercase().as_str() {
+            "super" | "logo" | "mod4" | "win" => parsed.logo = true,
+            "shift" => parsed.shift = true,
+            "ctrl" | "control" => parsed.ctrl = true,
+            "alt" | "mod1" | "meta" => parsed.alt = true,
+            "num" | "caps" => return Err(format!("chord {chord:?}: {modifier:?} is a lock, which chords ignore")),
+            "" => return Err(format!("chord {chord:?} has an empty modifier")),
+            other => return Err(format!("chord {chord:?}: unknown modifier {other:?}")),
+        }
+    }
+    Ok(())
+}
+
+/// Parses a `[binds]` entry: its chord ([`parse_chord`]) and what it does, without bind flags.
 pub fn parse_keybind(chord: &str, action: Action) -> Result<Keybind, String> {
+    parse_bind(chord, action, BindFlags::default())
+}
+
+/// Parses a `[binds]` entry with its bind flags (contract A2).
+pub fn parse_bind(chord: &str, action: Action, flags: BindFlags) -> Result<Keybind, String> {
     let Chord {
         logo,
         ctrl,
@@ -607,6 +688,10 @@ pub fn parse_keybind(chord: &str, action: Action) -> Result<Keybind, String> {
         alt,
         keysym,
         action,
+        locked: flags.when_locked,
+        inhibited: flags.when_inhibited,
+        repeat: flags.repeat,
+        origin: BindOrigin::Config,
     })
 }
 
@@ -664,8 +749,51 @@ pub fn parse(text: &str) -> Result<Config, String> {
             decorations.remove(key.as_str());
         }
     }
+    // Where each `[binds]` entry is, for the checks serde cannot make: a pointer chord takes a
+    // pointer action only, and a pointer action a pointer chord only (contract A34).
+    let bind_spans: Vec<(String, std::ops::Range<usize>, std::ops::Range<usize>)> =
+        match document.get_ref().get("binds").map(|binds| binds.get_ref()) {
+            Some(toml::de::DeValue::Table(binds)) => binds
+                .iter()
+                .map(|(chord, value)| (chord.get_ref().to_string(), chord.span(), value.span()))
+                .collect(),
+            _ => Vec::new(),
+        };
     // The document keeps its spans, so errors still point into `text`.
-    Config::deserialize(toml::de::Deserializer::from(document)).map_err(located)
+    let config = Config::deserialize(toml::de::Deserializer::from(document)).map_err(located)?;
+    for (chord, chord_span, value_span) in &bind_spans {
+        let Some(value) = config.binds.get(chord) else {
+            continue;
+        };
+        if let Err(problem) = crate::pointer_binds::check_bind(chord, value) {
+            let (span, message) = match problem {
+                crate::pointer_binds::BindProblem::Chord(message) => (chord_span, message),
+                crate::pointer_binds::BindProblem::Value(message) => (value_span, message),
+            };
+            let (line, column) = line_column(text, span.start);
+            return Err(format!("line {line}, column {column}: {message}"));
+        }
+    }
+    Ok(config)
+}
+
+/// The value at the dotted `key` of `root` (`"general.repeat_rate"`, `"outputs.DP-1.scale"`),
+/// for `config-get`. A table key may itself hold dots (a chord of `[binds]`, an output name):
+/// at each level the longest run of the remaining parts that names a key wins. `None` when
+/// nothing is at that path.
+pub fn value_at<'a>(root: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    let parts: Vec<&str> = key.split('.').collect();
+    let mut value = root;
+    let mut rest = &parts[..];
+    while !rest.is_empty() {
+        let table = value.as_object()?;
+        let (taken, next) = (1..=rest.len())
+            .rev()
+            .find_map(|len| table.get(&rest[..len].join(".")).map(|next| (len, next)))?;
+        value = next;
+        rest = &rest[taken..];
+    }
+    Some(value)
 }
 
 /// 1-based line and column of a byte offset.
@@ -677,40 +805,168 @@ fn line_column(text: &str, offset: usize) -> (usize, usize) {
     (line, column)
 }
 
-/// The built-in bindings used when the config has no `[binds]` table: `Super+Shift+E` exits.
-pub fn default_binds() -> Vec<Keybind> {
-    vec![Keybind {
-        logo: true,
-        shift: true,
-        ctrl: false,
-        alt: false,
-        keysym: Keysym::e,
-        action: Action::Named(NamedAction::Exit),
-    }]
+/// Skarn's default key bindings (contract A33), and its two pointer bindings (`Super` + left drag
+/// moves, `Super` + right drag resizes, A34, [`crate::pointer_binds`]), as a `[binds]` table: one
+/// universal set for a floating compositor that needs nothing but Skarn and a terminal
+/// (`$TERMINAL`, else kitty).
+/// `config.example.toml`'s `[binds]` lists the same set (a unit test compares them). It is
+/// written in the config's own syntax, so the defaults read exactly as a user overrides them.
+/// Media keys, a launcher, a lock screen, special workspaces and `Super+0` are the user's to
+/// add: nothing here may need Quickshell, a sound server or a particular launcher.
+const DEFAULT_BINDS: &str = r#"
+[binds]
+"Super+Shift+E" = "exit"
+"Super+Shift+R" = "reload-config"
+"Super+Return" = { spawn = "${TERMINAL:-kitty}" }
+"Super+Q" = "close-window"
+"Alt+F4" = "close-window"
+"Super+M" = "toggle-maximize"
+"Super+Up" = { maximize-window = "on" }
+"Super+Down" = { maximize-window = "off" }
+"Super+F" = "toggle-fullscreen"
+"Super+N" = "minimize-window"
+"Super+Shift+N" = "restore-window"
+"Super+Tab" = "cycle-window"
+"Super+1" = { focus-workspace = 1 }
+"Super+2" = { focus-workspace = 2 }
+"Super+3" = { focus-workspace = 3 }
+"Super+4" = { focus-workspace = 4 }
+"Super+5" = { focus-workspace = 5 }
+"Super+6" = { focus-workspace = 6 }
+"Super+7" = { focus-workspace = 7 }
+"Super+8" = { focus-workspace = 8 }
+"Super+9" = { focus-workspace = 9 }
+"Super+Shift+1" = { move-window-to-workspace = 1 }
+"Super+Shift+2" = { move-window-to-workspace = 2 }
+"Super+Shift+3" = { move-window-to-workspace = 3 }
+"Super+Shift+4" = { move-window-to-workspace = 4 }
+"Super+Shift+5" = { move-window-to-workspace = 5 }
+"Super+Shift+6" = { move-window-to-workspace = 6 }
+"Super+Shift+7" = { move-window-to-workspace = 7 }
+"Super+Shift+8" = { move-window-to-workspace = 8 }
+"Super+Shift+9" = { move-window-to-workspace = 9 }
+"Super+Page_Up" = { focus-workspace = "-1" }
+"Super+Page_Down" = { focus-workspace = "+1" }
+"Super+Shift+Left" = { move-window-to-output = "left" }
+"Super+Shift+Right" = { move-window-to-output = "right" }
+"Print" = "screenshot"
+"Shift+Print" = { screenshot = "focused-output" }
+"Alt+Print" = { screenshot = "focused-window" }
+"Super+H" = { toggle-hdr = "*" }
+"Super+Escape" = "toggle-shortcuts-inhibit"
+"Super+Shift+Escape" = "stop-sharing"
+"Super+MouseLeft" = "move-window-interactive"
+"Super+MouseRight" = "resize-window-interactive"
+"#;
+
+/// The chord [`compile_binds`] gives `exit` back when nothing else is bound to it.
+const EXIT_CHORD: &str = "Super+Shift+E";
+
+/// The table [`DEFAULT_BINDS`] holds, key and pointer chords together. Parsed once: the text is
+/// a constant, and the unit tests prove every entry parses.
+pub(crate) fn default_bind_table() -> &'static BTreeMap<String, BindValue> {
+    static TABLE: OnceLock<BTreeMap<String, BindValue>> = OnceLock::new();
+    TABLE.get_or_init(|| parse(DEFAULT_BINDS).expect("the default binds parse").binds)
 }
 
-/// Bindings compiled from a config (or the defaults). Invalid chords are logged and skipped.
-/// Bindings are matched in the order of the `[binds]` table's keys (sorted, as `BTreeMap`
-/// keeps them). A `[binds]` table without a surviving `exit` binding gets the default one
-/// appended (and an error logged) so the compositor can always be left from the keyboard.
+/// Skarn's default key bindings ([`DEFAULT_BINDS`] without its pointer chords, which
+/// [`crate::pointer_binds::compile_pointer_binds`] takes), each with [`BindOrigin::Default`] and
+/// no flags, in the sorted order of their chord strings. [`compile_binds`] merges `[binds]` over
+/// them.
+pub fn default_binds() -> Vec<Keybind> {
+    static DEFAULTS: OnceLock<Vec<Keybind>> = OnceLock::new();
+    DEFAULTS
+        .get_or_init(|| {
+            default_bind_table()
+                .iter()
+                .filter(|(chord, _)| !crate::pointer_binds::is_pointer_chord(chord))
+                .map(|(chord, value)| {
+                    let BindValue::Bind { action, flags } = value else {
+                        unreachable!("no default bind is \"none\"");
+                    };
+                    let mut bind = parse_bind(chord, action.clone(), *flags).expect("a default chord parses");
+                    bind.origin = BindOrigin::Default;
+                    bind
+                })
+                .collect()
+        })
+        .clone()
+}
+
+/// Bindings compiled from a config: Skarn's defaults ([`default_binds`], unless `[general]
+/// default_binds = false`) with `[binds]` merged over them chord by chord (contract A33). Two
+/// spellings of one chord (`super+shift+e`, `Super+Shift+E`) are one chord
+/// ([`Chord::canonical`]): an entry replaces the default of its chord and `"none"` removes it.
+/// Chords the defaults do not have follow them in the sorted order of the table's keys (as
+/// `BTreeMap` keeps them), and binds are matched in the resulting order. Invalid chords are
+/// logged and skipped. Pointer chords (`Super+MouseLeft`) are left to
+/// [`crate::pointer_binds::compile_pointer_binds`]; a pointer-only action
+/// (`move-window-interactive`) on a key chord is a config error ([`parse`]), and is skipped here
+/// should a config built in code hold one: pointer binds never go through the key path (contract
+/// A34).
+///
+/// When nothing is bound to `exit` after the merge, `Super+Shift+E = "exit"` is put back
+/// (replacing whatever that chord did) and an error is logged, so the compositor can always be
+/// left from the keyboard.
 pub fn compile_binds(config: &Config) -> Vec<Keybind> {
-    if config.binds.is_empty() {
-        return default_binds();
-    }
-    let mut binds: Vec<Keybind> = config
-        .binds
-        .iter()
-        .filter_map(|(chord, action)| match parse_keybind(chord, action.clone()) {
-            Ok(bind) => Some(bind),
+    let mut binds: Vec<(String, Keybind)> = if config.general.default_binds {
+        default_binds()
+            .into_iter()
+            .map(|bind| (bind.chord().canonical(), bind))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // The chords the table has bound so far, to point out one chord spelt twice.
+    let mut configured = BTreeSet::new();
+    for (chord, value) in &config.binds {
+        if crate::pointer_binds::is_pointer_chord(chord) {
+            continue;
+        }
+        let canonical = match parse_chord(chord) {
+            Ok(parsed) => parsed.canonical(),
             Err(err) => {
                 error!("ignoring key binding: {err}");
-                None
+                continue;
             }
-        })
-        .collect();
+        };
+        if !configured.insert(canonical.clone()) {
+            warn!("[binds] binds {canonical} more than once; {chord:?} is the one that counts");
+        }
+        let bind = match value {
+            BindValue::Unbind => None,
+            BindValue::Bind { action, .. } if action.pointer_only() => {
+                error!(
+                    "ignoring key binding {chord:?}: `{}` is for pointer binds only",
+                    action.name()
+                );
+                continue;
+            }
+            BindValue::Bind { action, flags } => match parse_bind(chord, action.clone(), *flags) {
+                Ok(bind) => Some(bind),
+                Err(err) => {
+                    error!("ignoring key binding: {err}");
+                    continue;
+                }
+            },
+        };
+        let existing = binds.iter().position(|(bound, _)| *bound == canonical);
+        match (existing, bind) {
+            (Some(index), Some(bind)) => binds[index].1 = bind,
+            (Some(index), None) => {
+                binds.remove(index);
+            }
+            (None, Some(bind)) => binds.push((canonical, bind)),
+            (None, None) => debug!("[binds] unbinds {chord:?}, which had no bind"),
+        }
+    }
+    let mut binds: Vec<Keybind> = binds.into_iter().map(|(_, bind)| bind).collect();
     if !binds.iter().any(|bind| bind.action == Action::EXIT) {
-        error!("[binds] has no usable \"exit\" binding; adding the default Super+Shift+E = exit");
-        binds.extend(default_binds());
+        error!("no key binding is \"exit\"; binding the default {EXIT_CHORD} = \"exit\" again");
+        let mut exit = parse_keybind(EXIT_CHORD, Action::EXIT).expect("the exit chord parses");
+        exit.origin = BindOrigin::Default;
+        binds.retain(|bind| bind.chord() != exit.chord());
+        binds.push(exit);
     }
     binds
 }
@@ -730,6 +986,16 @@ pub fn compile_binds(config: &Config) -> Vec<Keybind> {
 pub fn spawn_command<'a>(
     command: &Command,
     env: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> io::Result<Child> {
+    spawn_command_in(command, env, None)
+}
+
+/// [`spawn_command`] in the working directory `cwd` (Skarn's own when `None`), for the `spawn`
+/// action's `cwd` (02 §9.3). A directory that does not exist is an `Err`, as a missing program is.
+pub fn spawn_command_in<'a>(
+    command: &Command,
+    env: impl IntoIterator<Item = (&'a str, &'a str)>,
+    cwd: Option<&Path>,
 ) -> io::Result<Child> {
     use std::os::unix::process::CommandExt;
 
@@ -754,8 +1020,14 @@ pub fn spawn_command<'a>(
         .stderr(Stdio::null())
         .env("XDG_SESSION_TYPE", "wayland")
         .env_remove("DISPLAY")
+        // A token Skarn inherited is not this Skarn's: a child only sees one Skarn made for it.
+        .env_remove("XDG_ACTIVATION_TOKEN")
+        .env_remove("DESKTOP_STARTUP_ID")
         .envs(env)
         .process_group(0);
+    if let Some(cwd) = cwd {
+        process.current_dir(cwd);
+    }
     process.spawn()
 }
 
@@ -942,7 +1214,8 @@ pub fn inherited_chromium_flags() -> Option<&'static str> {
 /// through the portal the session environment), for `general`, the values Skarn inherited and
 /// the display XWayland serves once it is up: the desktop variables ([`desktop_env`]), the
 /// configured cursor ([`cursor_env`]), `CHROME_EXTRA_FLAGS` when [`chromium_flags`] makes one,
-/// and `DISPLAY`.
+/// `DISPLAY`, and last `[general] env` (so a `CHROME_EXTRA_FLAGS` of its own wins).
+/// [`Skarn::child_env`] adds the IPC's variables ([`ipc_env`]).
 pub fn child_env(
     general: &GeneralConfig,
     inherited_desktop: Option<&str>,
@@ -957,7 +1230,44 @@ pub fn child_env(
     if let Some(display) = xwayland_display {
         env.push(("DISPLAY", format!(":{display}")));
     }
+    env.extend(general.env.iter().map(|(name, value)| (name.as_str(), value.clone())));
     env
+}
+
+/// The IPC's variables for Skarn's children (02 §3.3, contract A16): `SKARN_SOCKET`, the socket's
+/// path while the IPC is on, and `SKARN_EXE`, Skarn's executable ([`skarn_exe`]), with which a
+/// program Skarn started runs `skarn msg` when Skarn is not on `PATH` (run from a development
+/// tree, say). An inherited `SKARN_SOCKET` is never passed on: a child finds this Skarn or none.
+pub fn ipc_env(socket: Option<&Path>, exe: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut env = Vec::new();
+    if let Some(socket) = socket {
+        env.push(("SKARN_SOCKET", socket.to_string_lossy().into_owned()));
+    }
+    if let Some(exe) = exe {
+        env.push(("SKARN_EXE", exe.to_owned()));
+    }
+    env
+}
+
+/// The absolute path of Skarn's executable, read from `/proc/self/exe` once, on first use (the
+/// first environment built at startup).
+pub fn skarn_exe() -> Option<&'static str> {
+    static EXE: OnceLock<Option<String>> = OnceLock::new();
+    EXE.get_or_init(|| skarn_exe_from(std::fs::read_link("/proc/self/exe"), &|path| path.exists()))
+        .as_deref()
+}
+
+/// [`skarn_exe`] from what `/proc/self/exe` read (`link`): the path, without the `" (deleted)"`
+/// the kernel appends once the file was replaced when a file exists at the stripped path (a
+/// rebuilt binary, which is what a child should run). `None` when the link cannot be read or is
+/// not UTF-8.
+pub fn skarn_exe_from(link: io::Result<PathBuf>, exists: &dyn Fn(&Path) -> bool) -> Option<String> {
+    let path = link.ok()?;
+    let path = path.to_str()?;
+    match path.strip_suffix(" (deleted)") {
+        Some(stripped) if exists(Path::new(stripped)) => Some(stripped.to_owned()),
+        _ => Some(path.to_owned()),
+    }
 }
 
 /// Hands `[general] chromium_prefer_qt6` (`enabled`) to the session environment `supervisor`
@@ -1014,6 +1324,39 @@ pub fn export_cursor(supervisor: &mut Supervisor, general: &GeneralConfig, inher
     }
 }
 
+/// Puts back, in the session environment `supervisor` exports, each variable of `[general] env`
+/// that `general` no longer sets: to the value Skarn inherited (`inherited`, [`inherited_var`]),
+/// or `""`, which unsets it. One not in the exported environment of this run is left alone. The
+/// variables `general` does set reach the export with the rest of the session environment
+/// ([`child_env`], [`crate::portal::supervisor::apply_env_config`]), and are put back at exit
+/// like every exported variable. Called with every config applied, beside [`export_cursor`].
+pub fn export_env(supervisor: &mut Supervisor, general: &GeneralConfig, inherited: &dyn Fn(&str) -> Option<String>) {
+    let names: Vec<&'static str> = ENV_NAMES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .copied()
+        .collect();
+    for name in names {
+        if general.env.keys().any(|configured| configured.as_str() == name) {
+            continue;
+        }
+        let Some(current) = supervisor.env_value(name) else {
+            continue;
+        };
+        let value = inherited(name).unwrap_or_default();
+        if current != value {
+            supervisor.update_env([(name, value.as_str())]);
+        }
+    }
+}
+
+/// The value of `name` Skarn inherited. Skarn never changes its own environment after startup
+/// (but for `WAYLAND_DISPLAY`, which `[general] env` cannot set), so this is what it found.
+pub fn inherited_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 /// Reaps the exited children of `children` with `try_wait`, keeping the running ones.
 /// Returns how many were reaped. Exit statuses are logged (debug for success, warn otherwise).
 pub fn reap_children(children: &mut Vec<Child>) -> usize {
@@ -1053,29 +1396,52 @@ impl Skarn {
     /// environment, reaping exited children first. Failures (a missing program, a typo in a
     /// bind) are logged; the compositor keeps running.
     pub fn spawn(&mut self, command: &Command) {
-        self.reap_children();
-        let env = self.child_env();
-        match spawn_command(command, env.iter().map(|(key, value)| (*key, value.as_str()))) {
-            Ok(child) => {
-                info!(pid = child.id(), command = %command, "spawned");
-                self.children.push(child);
-            }
-            Err(err) => error!(command = %command, "failed to spawn: {err}"),
+        if let Err(err) = self.spawn_in(command, None, &[]) {
+            error!(command = %command, "failed to spawn: {err}");
         }
     }
 
+    /// [`Skarn::spawn`] in the working directory `cwd`, with `env` over the child environment
+    /// (the `spawn` action's `cwd` and `env`, 02 §9.3). Answers the child's pid, or why it could
+    /// not be started, which the caller reports.
+    pub fn spawn_in(&mut self, command: &Command, cwd: Option<&Path>, env: &[(&str, &str)]) -> io::Result<u32> {
+        self.reap_children();
+        let base = self.spawn_env();
+        let base = base.iter().map(|(key, value)| (*key, value.as_str()));
+        let child = spawn_command_in(command, base.chain(env.iter().copied()), cwd)?;
+        let pid = child.id();
+        info!(pid, command = %command, "spawned");
+        self.children.push(child);
+        Ok(pid)
+    }
+
     /// The environment given to spawned clients and the portal ([`child_env`]): the desktop
-    /// variables, the cursor theme and size, `CHROME_EXTRA_FLAGS`, plus `DISPLAY` when XWayland
-    /// is running.
+    /// variables, the cursor theme and size, `CHROME_EXTRA_FLAGS`, `DISPLAY` when XWayland is
+    /// running, `[general] env`, and the IPC's `SKARN_SOCKET` (while it is on) and `SKARN_EXE`
+    /// ([`ipc_env`]).
     pub fn child_env(&self) -> Vec<(&'static str, String)> {
         let inherited_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
         let display = self.xwayland.as_ref().and_then(|state| state.display);
-        child_env(
+        let mut env = child_env(
             &self.config.general,
             inherited_desktop.as_deref(),
             inherited_chromium_flags(),
             display,
-        )
+        );
+        env.extend(ipc_env(self.ipc.path(), skarn_exe()));
+        env
+    }
+
+    /// The environment of a program Skarn starts itself ([`Skarn::spawn`]: binds, `[general]
+    /// startup`, the IPC's `spawn`): [`Skarn::child_env`] and a fresh, granted xdg-activation
+    /// token as `XDG_ACTIVATION_TOKEN` and `DESKTOP_STARTUP_ID`
+    /// ([`crate::activation::activation_env`]), with which the program's first window is
+    /// activated (01 §12.2). The portal gets [`Skarn::child_env`] only: it activates nothing.
+    pub fn spawn_env(&mut self) -> Vec<(&'static str, String)> {
+        let mut env = self.child_env();
+        let token = self.activation.child_token();
+        env.extend(crate::activation::activation_env(&token));
+        env
     }
 
     /// Reaps exited children (called once per main-loop turn and before every spawn), the
@@ -1089,10 +1455,17 @@ impl Skarn {
     /// theme/size. Output settings are applied by [`crate::state::Skarn::apply_config`].
     pub fn apply_input_config(&mut self, config: &Config) {
         self.binds = compile_binds(config);
-        info!(binds = self.binds.len(), "key bindings applied");
+        self.pointer_binds = crate::pointer_binds::compile_pointer_binds(config);
+        info!(
+            binds = self.binds.len(),
+            pointer_binds = self.pointer_binds.len(),
+            "key bindings applied"
+        );
         // Skarn's own bindings win: an application's global shortcut on a chord they use now is
         // rejected.
         self.portal.grabs.revalidate(&self.binds, self.clock.now().into());
+        // And over the IPC's runtime binds (02 §16).
+        self.ipc_revalidate_client_binds();
 
         let general = &config.general;
         if general.repeat_delay < 0 || general.repeat_rate < 0 {
@@ -1108,6 +1481,8 @@ impl Skarn {
 
         self.apply_cursor_config(general);
         self.apply_pointer_config(&config.input);
+        self.synthetic_set_virtual_devices(config.input.virtual_devices);
+        self.shortcuts_inhibit_refresh();
     }
 
     /// Applies `[input]` to every pointing device currently attached (a device plugged in
@@ -1160,27 +1535,78 @@ impl Skarn {
         self.schedule_repaint_all();
     }
 
+    /// The effective config as JSON, for `config-get` (02 §8.2, contract A27): the file after
+    /// defaults, in its own spellings. `outputs` also holds, for every output there is now, the
+    /// configuration it runs with ([`Skarn::output_config`]: its entry, else `"*"`, else the
+    /// defaults, with its `configure-output` override), so `outputs.DP-1.scale` answers for an
+    /// output the file does not name.
+    pub fn effective_config(&self) -> Result<serde_json::Value, String> {
+        let mut value = serde_json::to_value(&self.config).map_err(|err| err.to_string())?;
+        let names: Vec<String> = self.space.outputs().map(|output| output.name()).collect();
+        if let Some(outputs) = value.get_mut("outputs").and_then(serde_json::Value::as_object_mut) {
+            for name in names {
+                let output = serde_json::to_value(self.output_config(&name)).map_err(|err| err.to_string())?;
+                outputs.insert(name, output);
+            }
+        }
+        Ok(value)
+    }
+
+    /// `config-get`: its reply (`{value}`) holding the whole effective config, or the value at
+    /// one dotted key of it (`invalid-params` naming the key when there is none).
+    pub fn config_get(&self, key: Option<&str>) -> Result<serde_json::Value, skarn_ipc::ErrorBody> {
+        use skarn_ipc::{request::ConfigGetReply, ErrorBody, ErrorCode};
+        let internal = |err: String| ErrorBody::new(ErrorCode::InternalError, format!("cannot serialise the config: {err}"));
+        let config = self.effective_config().map_err(internal)?;
+        let value = match key {
+            None => config,
+            Some(key) => value_at(&config, key).cloned().ok_or_else(|| {
+                ErrorBody::new(ErrorCode::InvalidParams, format!("the config has no key `{key}`"))
+                    .with_data(serde_json::json!({ "key": key }))
+            })?,
+        };
+        serde_json::to_value(ConfigGetReply { value }).map_err(|err| internal(err.to_string()))
+    }
+
     /// Reloads the config file and applies it (used by the file watcher and the
     /// `reload-config` action). A parse error is logged and the old config stays in effect.
     pub fn reload_config(&mut self) {
+        let _ = self.try_reload_config();
+    }
+
+    /// [`Skarn::reload_config`], answering whether the file loaded: the `reload-config` action
+    /// replies with it (`config-error` with the parse error when it did not).
+    pub fn try_reload_config(&mut self) -> Result<(), String> {
         let path = config_path();
-        match load(&path) {
+        let result = match load(&path) {
             Ok(config) => {
                 self.config = config.clone();
+                // A reload goes back to the file: `configure-output` overrides are forgotten
+                // (02 I31). A file that fails to load keeps them, as it keeps everything else.
+                self.backend.output_overrides.clear();
+                // Before the environment is applied, which carries `SKARN_SOCKET`.
+                self.ipc_apply_config(&config.ipc);
                 self.apply_config(&config);
                 self.apply_input_config(&config);
                 // `[capture] indicator` shows or hides it at once.
                 self.ui_sharing_changed();
                 info!(path = %path.display(), "config reloaded");
+                Ok(())
             }
-            Err(err) => error!("config not reloaded, keeping the previous one: {err}"),
-        }
+            Err(err) => {
+                error!("config not reloaded, keeping the previous one: {err}");
+                Err(err)
+            }
+        };
+        self.on_config_reloaded(&result);
+        result
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skarn_ipc::OutputRef;
 
     fn mods(logo: bool, shift: bool, ctrl: bool, alt: bool) -> ModifiersState {
         ModifiersState {
@@ -1193,7 +1619,7 @@ mod tests {
     }
 
     fn exit() -> Action {
-        Action::Named(NamedAction::Exit)
+        Action::Exit {}
     }
 
     #[test]
@@ -1220,6 +1646,29 @@ mod tests {
     }
 
     #[test]
+    fn virtual_devices_default_on_and_parse() {
+        assert!(Config::default().input.virtual_devices, "wtype and wlrctl work out of the box");
+        assert!(parse("[input]\n").unwrap().input.virtual_devices);
+        let off = parse("[input]\nvirtual_devices = false\n").unwrap().input;
+        assert!(!off.virtual_devices);
+        assert_eq!(off.accel_profile, PointerAccel::Adaptive, "the other keys keep their defaults");
+        assert!(parse("[input]\nvirtual_devices = \"yes\"\n").is_err());
+    }
+
+    #[test]
+    fn shortcuts_inhibit_defaults_on_and_parses() {
+        assert!(
+            Config::default().input.shortcuts_inhibit,
+            "virtual machines get the keyboard"
+        );
+        assert!(parse("[input]\n").unwrap().input.shortcuts_inhibit);
+        let off = parse("[input]\nshortcuts_inhibit = false\n").unwrap().input;
+        assert!(!off.shortcuts_inhibit);
+        assert!(off.virtual_devices, "the other keys keep their defaults");
+        assert!(parse("[input]\nshortcuts_inhibit = 1\n").is_err());
+    }
+
+    #[test]
     fn capture_table_parses_and_defaults_to_direct_capture_with_an_indicator() {
         // Without [capture], unsandboxed tools capture directly and sharing is shown.
         let default = Config::default().capture;
@@ -1240,6 +1689,13 @@ mod tests {
         assert!(parse("[capture]\nclients = \"Portal\"\n").is_err(), "spellings are lower-case");
         assert!(parse("[capture]\nindicator = \"yes\"\n").is_err());
         assert!(parse("[capture]\npolicy = \"portal\"\n").is_err(), "unknown keys are rejected");
+    }
+
+    #[test]
+    fn window_previews_are_not_sharing_unless_asked() {
+        assert!(!Config::default().capture.indicator_previews);
+        assert!(parse("[capture]\nindicator_previews = true\n").unwrap().capture.indicator_previews);
+        assert!(parse("[capture]\nindicator_previews = 1\n").is_err());
     }
 
     #[test]
@@ -1561,9 +2017,117 @@ mod tests {
     }
 
     #[test]
+    fn general_env_names_are_checked_where_they_are_written() {
+        let config =
+            parse("[general]\nenv = { QT_QPA_PLATFORMTHEME = \"qt6ct\", XDG_MENU_PREFIX = \"arch-\" }\n").unwrap();
+        let env: Vec<(&str, &str)> = config
+            .general
+            .env
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(env, [("QT_QPA_PLATFORMTHEME", "qt6ct"), ("XDG_MENU_PREFIX", "arch-")]);
+        assert!(parse("[general.env]\nFOO = \"\"\n").is_ok(), "an empty value is a value");
+
+        for reserved in RESERVED_ENV {
+            let err = parse(&format!("[general]\nenv = {{ {reserved} = \"x\" }}\n")).unwrap_err();
+            assert!(err.starts_with("line 2, column 9:"), "{reserved}: {err}");
+            assert!(err.contains("set by Skarn itself"), "{err}");
+        }
+        let err = parse("[general.env]\nOK = \"1\"\n\"A=B\" = \"x\"\n").unwrap_err();
+        assert!(err.starts_with("line 3, column 1:") && err.contains("'='"), "{err}");
+        let err = parse("[general.env]\n\"\" = \"x\"\n").unwrap_err();
+        assert!(err.starts_with("line 2, column 1:") && err.contains("needs a name"), "{err}");
+        let err = parse("[general.env]\nNUL = \"a\\u0000b\"\n").unwrap_err();
+        assert!(err.starts_with("line 1, column 1:") && err.contains("NUL"), "{err}");
+        assert!(parse("[general]\nenv = { N = 1 }\n").is_err(), "values are strings");
+
+        // One interned string per name, however often it is parsed.
+        let a = EnvName::new("SKARN_TEST_INTERNED").unwrap();
+        let b = EnvName::new("SKARN_TEST_INTERNED").unwrap();
+        assert!(std::ptr::eq(a.as_str(), b.as_str()));
+    }
+
+    #[test]
+    fn children_get_general_env_last_and_the_ipc_variables() {
+        let general = parse("[general.env]\nQT_QPA_PLATFORMTHEME = \"qt6ct\"\n").unwrap().general;
+        let env = child_env(&general, None, None, Some(1));
+        assert_eq!(
+            env[env.len() - 2..],
+            [
+                ("DISPLAY", ":1".to_string()),
+                ("QT_QPA_PLATFORMTHEME", "qt6ct".to_string())
+            ]
+        );
+        assert_eq!(
+            ipc_env(Some(Path::new("/run/user/1000/skarn/wayland-1.sock")), Some("/usr/bin/skarn")),
+            [
+                ("SKARN_SOCKET", "/run/user/1000/skarn/wayland-1.sock".to_string()),
+                ("SKARN_EXE", "/usr/bin/skarn".to_string())
+            ]
+        );
+        assert!(ipc_env(None, None).is_empty(), "no socket while the IPC is off");
+    }
+
+    #[test]
+    fn skarn_exe_is_the_running_binary_without_deleted() {
+        let link = |path: &str| Ok(PathBuf::from(path));
+        let exists = |path: &Path| path == Path::new("/home/u/skarn/target/debug/skarn");
+        // A binary rebuilt in place: the kernel says "(deleted)", the new file is there.
+        assert_eq!(
+            skarn_exe_from(link("/home/u/skarn/target/debug/skarn (deleted)"), &exists).as_deref(),
+            Some("/home/u/skarn/target/debug/skarn")
+        );
+        // Deleted and not replaced: the path as the kernel gave it.
+        assert_eq!(
+            skarn_exe_from(link("/opt/skarn (deleted)"), &exists).as_deref(),
+            Some("/opt/skarn (deleted)")
+        );
+        assert_eq!(skarn_exe_from(link("/usr/bin/skarn"), &exists).as_deref(), Some("/usr/bin/skarn"));
+        assert_eq!(skarn_exe_from(Err(io::ErrorKind::NotFound.into()), &exists), None);
+        // What this process reads is this test binary.
+        let exe = skarn_exe().expect("/proc/self/exe");
+        assert_eq!(Path::new(exe), std::env::current_exe().unwrap());
+    }
+
+    #[test]
+    fn general_env_is_exported_and_put_back_when_removed() {
+        let pairs = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let with = parse("[general.env]\nSKARN_TEST_EXPORTED = \"on\"\nSKARN_TEST_KEPT = \"k\"\n")
+            .unwrap()
+            .general;
+        let without = parse("[general.env]\nSKARN_TEST_KEPT = \"k\"\n").unwrap().general;
+        let mut supervisor = Supervisor::new(&with);
+        // What `Skarn::refresh_portal_env` builds at startup: the variables are exported.
+        let env = child_env(&with, None, None, None);
+        supervisor.update_env(env.iter().map(|(name, value)| (*name, value.as_str())));
+        assert_eq!(supervisor.env_value("SKARN_TEST_EXPORTED"), Some("on"));
+        supervisor.take_env();
+
+        // Still configured: nothing to put back.
+        export_env(&mut supervisor, &with, &|_| None);
+        assert!(supervisor.take_env_changes().is_empty());
+        // Removed: back to what Skarn inherited, or unset.
+        export_env(&mut supervisor, &without, &|name| (name == "SKARN_TEST_EXPORTED").then(|| "old".into()));
+        assert_eq!(supervisor.take_env_changes(), pairs(&[("SKARN_TEST_EXPORTED", "old")]));
+        export_env(&mut supervisor, &without, &|_| None);
+        assert_eq!(supervisor.take_env_changes(), pairs(&[("SKARN_TEST_EXPORTED", "")]));
+        // A name never exported in this run is left alone.
+        let mut fresh = Supervisor::new(&without);
+        export_env(&mut fresh, &without, &|_| None);
+        assert!(fresh.take_env_changes().is_empty());
+    }
+
+    #[test]
     fn the_example_config_parses() {
         let config = parse(include_str!("../../config.example.toml")).unwrap();
         assert_eq!(config.capture, CaptureConfig::default());
+        assert_eq!(config.ipc, crate::ipc::IpcConfig::default());
         assert_eq!(config.general, GeneralConfig::default());
         assert_eq!(config.input, InputConfig::default());
         // The file chooser copies these defaults and checks them against the example.
@@ -1677,7 +2241,7 @@ mod tests {
         // xkbcommon would panic on the NUL; it is an unknown key instead, in the config too.
         assert!(parse_chord("Super+\0").is_err());
         assert!(parse_chord("Super+e\0").is_err());
-        let config = parse("[binds]\n\"Super+\\u0000\" = \"close-window\"\n\"Super+Q\" = \"exit\"\n").unwrap();
+        let config = table_only("\"Super+\\u0000\" = \"close-window\"\n\"Super+Q\" = \"exit\"\n");
         assert_eq!(compile_binds(&config).len(), 1);
     }
 
@@ -1881,8 +2445,8 @@ button_hover = "#ffffff40"
 "##,
         )
         .unwrap();
-        assert_eq!(config.binds["Super+M"], Action::Named(NamedAction::ToggleMaximize));
-        assert_eq!(config.binds["Super+Tab"], Action::Named(NamedAction::CycleWindow));
+        assert_eq!(config.binds["Super+M"], BindValue::action(Action::ToggleMaximize {}));
+        assert_eq!(config.binds["Super+Tab"], BindValue::action(Action::CycleWindow {}));
         assert_eq!(config.decorations.titlebar_height, 28);
         assert_eq!(config.decorations.active_background, crate::decor::Rgba::rgb(0x12, 0x34, 0x56));
         assert_eq!(config.decorations.button_hover, crate::decor::Rgba::rgba(255, 255, 255, 0x40));
@@ -1903,19 +2467,20 @@ button_hover = "#ffffff40"
         assert_eq!(output.scale, Some(1.5));
         assert_eq!(output.vrr, crate::backend::vrr::VrrMode::Auto);
         assert_eq!(parse("[outputs.\"*\"]\nscale = 2\n").unwrap().outputs["*"].scale, Some(2.0));
-        assert_eq!(config.binds["Super+Shift+E"], Action::Named(NamedAction::Exit));
-        assert_eq!(config.binds["Super+Return"], Action::spawn(Command::Shell("kitty".into())));
+        assert_eq!(config.binds["Super+Shift+E"], BindValue::action(Action::Exit {}));
+        assert_eq!(config.binds["Super+Return"], BindValue::action(Action::spawn(Command::Shell("kitty".into()))));
         assert_eq!(
             config.binds["Super+T"],
-            Action::spawn(Command::Argv(vec!["kitty".into(), "--single-instance".into()]))
+            BindValue::action(Action::spawn(Command::Argv(vec!["kitty".into(), "--single-instance".into()])))
         );
-        assert_eq!(config.binds["Super+Q"], Action::Named(NamedAction::CloseWindow));
-        assert_eq!(config.binds["Super+H"], Action::toggle_hdr("*"));
-        assert_eq!(config.binds["Super+Shift+R"], Action::Named(NamedAction::ReloadConfig));
-        assert_eq!(config.binds["Super+F3"], Action::vt(3));
+        assert_eq!(config.binds["Super+Q"], BindValue::action(Action::CloseWindow { id: None }));
+        assert_eq!(config.binds["Super+H"], BindValue::action(Action::toggle_hdr(OutputRef::All)));
+        assert_eq!(config.binds["Super+Shift+R"], BindValue::action(Action::ReloadConfig {}));
+        assert_eq!(config.binds["Super+F3"], BindValue::action(Action::vt(3)));
 
+        // Super+T and Super+F3 are added; the others replace defaults.
         let binds = compile_binds(&config);
-        assert_eq!(binds.len(), 9);
+        assert_eq!(binds.len(), default_binds().len() + 2);
         assert!(parse("[decorations]\nactive_background = \"red\"\n").is_err());
         assert!(parse("[decorations]\nnope = 1\n").is_err());
     }
@@ -1965,40 +2530,346 @@ button_hover = "#ffffff40"
         assert!(parse("[binds]\n\"Super+H\" = \"no-such-action\"\n").is_err());
         // The well-formed shapes still parse.
         let config = parse("[binds]\n\"Super+Return\" = { spawn = \"kitty\" }\n\"Super+F2\" = { vt = 2 }\n").unwrap();
-        assert_eq!(config.binds["Super+F2"], Action::vt(2));
+        assert_eq!(config.binds["Super+F2"], BindValue::action(Action::vt(2)));
     }
 
     #[test]
     fn stop_sharing_is_a_bindable_action() {
-        let stop = Action::Named(NamedAction::StopSharing);
+        let stop = Action::StopSharing {};
         let config = parse("[binds]\n\"Super+Shift+Escape\" = \"stop-sharing\"\n").unwrap();
-        assert_eq!(config.binds["Super+Shift+Escape"], stop);
+        assert_eq!(config.binds["Super+Shift+Escape"], BindValue::action(stop.clone()));
         let binds = compile_binds(&config);
-        assert_eq!(binds[0].action, stop);
-        assert_eq!(binds[0].keysym, Keysym::Escape);
-        assert!(binds[0].logo && binds[0].shift && !binds[0].ctrl && !binds[0].alt);
+        let bind = binds.iter().find(|bind| bind.action == stop).unwrap();
+        assert_eq!(bind.keysym, Keysym::Escape);
+        assert!(bind.logo && bind.shift && !bind.ctrl && !bind.alt);
         let underscore = parse("[binds]\n\"Super+X\" = \"stop_sharing\"\n");
         assert!(underscore.is_err(), "spelt with a hyphen");
         // The example config binds it.
         let example = parse(include_str!("../../config.example.toml")).unwrap();
-        assert!(example.binds.values().any(|action| *action == stop));
+        assert!(example
+            .binds
+            .values()
+            .any(|value| *value == BindValue::action(stop.clone())));
+    }
+
+    /// A config with only `[binds]`, without Skarn's defaults.
+    fn table_only(binds: &str) -> Config {
+        parse(&format!("[general]\ndefault_binds = false\n\n[binds]\n{binds}")).unwrap()
+    }
+
+    /// The bind of `chord` in `binds`, found by its canonical form.
+    fn bound<'a>(binds: &'a [Keybind], chord: &str) -> Option<&'a Keybind> {
+        let chord = parse_chord(chord).unwrap();
+        binds.iter().find(|bind| bind.chord() == chord)
     }
 
     #[test]
     fn binds_without_exit_get_the_default_exit_bind() {
-        let config = parse("[binds]\n\"Super+Return\" = { spawn = \"kitty\" }\n").unwrap();
+        let exit = parse_keybind("Super+Shift+E", Action::EXIT).unwrap();
+        let config = table_only("\"Super+Return\" = { spawn = \"kitty\" }\n");
         let binds = compile_binds(&config);
         assert_eq!(binds.len(), 2);
         assert_eq!(binds[0].action, Action::spawn(Command::Shell("kitty".into())));
-        assert_eq!(binds[1], default_binds()[0]);
+        assert_eq!(binds[0].origin, BindOrigin::Config);
+        assert_eq!(binds[1].chord(), exit.chord());
+        assert_eq!(binds[1].action, Action::EXIT);
+        assert_eq!(binds[1].origin, BindOrigin::Default);
         // An exit bind that fails to parse does not count.
-        let config = parse("[binds]\n\"Super+Return\" = { spawn = \"kitty\" }\n\"Hyper+Q\" = \"exit\"\n").unwrap();
+        let config = table_only("\"Super+Return\" = { spawn = \"kitty\" }\n\"Hyper+Q\" = \"exit\"\n");
         assert_eq!(compile_binds(&config).len(), 2);
         // A surviving exit bind is left alone.
-        let config = parse("[binds]\n\"Super+Q\" = \"exit\"\n").unwrap();
+        let config = table_only("\"Super+Q\" = \"exit\"\n");
         let binds = compile_binds(&config);
         assert_eq!(binds.len(), 1);
         assert_eq!(binds[0].keysym, Keysym::q);
+        // No table and no defaults: the safety net alone.
+        let config = parse("[general]\ndefault_binds = false\n").unwrap();
+        let binds = compile_binds(&config);
+        assert_eq!(binds.len(), 1);
+        assert_eq!(binds[0].action, Action::EXIT);
+    }
+
+    #[test]
+    fn removing_every_exit_puts_super_shift_e_back() {
+        // Unbinding the default exit chord brings it straight back.
+        let binds = compile_binds(&parse("[binds]\n\"Super+Shift+E\" = \"none\"\n").unwrap());
+        let exit = bound(&binds, "Super+Shift+E").unwrap();
+        assert_eq!(exit.action, Action::EXIT);
+        assert_eq!(exit.origin, BindOrigin::Default);
+        assert_eq!(binds.len(), default_binds().len());
+        // Rebinding the exit chord to something else: the exit bind replaces it, as the chord
+        // cannot hold two binds.
+        let binds = compile_binds(&parse("[binds]\n\"Super+Shift+E\" = \"toggle-maximize\"\n").unwrap());
+        let exits: Vec<_> = binds.iter().filter(|bind| bind.action == Action::EXIT).collect();
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0].chord(), parse_chord("Super+Shift+E").unwrap());
+        assert_eq!(binds.iter().filter(|bind| bind.chord() == exits[0].chord()).count(), 1);
+        // Exit moved to another chord: nothing is put back, and the old chord is free.
+        let binds =
+            compile_binds(&parse("[binds]\n\"Super+Shift+E\" = \"none\"\n\"Ctrl+Alt+Delete\" = \"exit\"\n").unwrap());
+        assert!(bound(&binds, "Super+Shift+E").is_none());
+        assert_eq!(bound(&binds, "Ctrl+Alt+Delete").unwrap().action, Action::EXIT);
+    }
+
+    #[test]
+    fn bind_errors_name_the_line_and_column_of_the_value() {
+        // A typo next to the action, as before the action type moved to skarn-ipc.
+        let err = parse("[binds]\n\"Super+Return\" = { spawn = \"kitty\", bogus = 1 }\n").unwrap_err();
+        assert!(err.starts_with("line 2, column 18:"), "{err}");
+        // Synthetic input is IPC only (contract A1), in every written form.
+        let err = parse("[general]\n\n[binds]\n\"Super+A\" = { key = \"a\" }\n").unwrap_err();
+        assert!(
+            err.starts_with("line 4, column 13:") && err.contains("IPC-only"),
+            "{err}"
+        );
+        let err = parse("[binds]\n\"Super+Q\" = \"exit\"\n\"Super+R\" = \"release-input\"\n").unwrap_err();
+        assert!(err.starts_with("line 3, column "), "{err}");
+        let err = parse("[binds]\n\"Super+T\" = { type = { text = \"hi\" } }\n").unwrap_err();
+        assert!(err.starts_with("line 2, column "), "{err}");
+        // So is a bad bind flag, and 01's wrapper form.
+        let err = parse("[binds]\n\"Super+Q\" = { exit = {}, repeat = \"yes\" }\n").unwrap_err();
+        assert!(err.starts_with("line 2, column "), "{err}");
+        assert!(parse("[binds]\n\"Super+Q\" = { action = \"exit\", locked = true }\n").is_err());
+    }
+
+    #[test]
+    fn bind_flags_compile_into_the_keybind() {
+        let config = parse(
+            "[binds]\n\
+             \"XF86AudioRaiseVolume\" = { spawn = \"wpctl\", repeat = true, when-locked = true }\n\
+             \"Super+Shift+E\" = { exit = {}, when-locked = true, when-inhibited = true }\n\
+             \"Super+Q\" = \"close-window\"\n",
+        )
+        .unwrap();
+        let binds = compile_binds(&config);
+        assert_eq!(
+            binds.len(),
+            default_binds().len() + 1,
+            "two defaults replaced, one added"
+        );
+        let find = |keysym: Keysym| binds.iter().find(|bind| bind.keysym == keysym).unwrap();
+        let volume = find(Keysym::XF86_AudioRaiseVolume);
+        assert!(volume.repeat && volume.locked && !volume.inhibited);
+        assert_eq!(volume.action.name(), "spawn");
+        let exit = find(Keysym::e);
+        assert!(!exit.repeat && exit.locked && exit.inhibited);
+        assert_eq!(exit.action, Action::EXIT);
+        let close = find(Keysym::q);
+        assert!(!close.repeat && !close.locked && !close.inhibited);
+        // Built-in and flagless binds have every flag off.
+        for bind in default_binds() {
+            assert!(!bind.repeat && !bind.locked && !bind.inhibited, "{:?}", bind.chord());
+        }
+    }
+
+    #[test]
+    fn none_and_pointer_chords_bind_no_key() {
+        let config = table_only(
+            "\"Super+Q\" = \"none\"\n\"Super+MouseLeft\" = \"move-window-interactive\"\n\"Super+E\" = \"exit\"\n",
+        );
+        assert_eq!(config.binds["Super+Q"], BindValue::Unbind);
+        let binds = compile_binds(&config);
+        assert_eq!(binds.len(), 1);
+        assert_eq!(binds[0].action, Action::EXIT);
+        // A pointer-only action on a key chord is a config error (contract A34); one a config
+        // built in code holds does not replace the default of its chord either: it is skipped
+        // whole.
+        assert!(parse("[binds]\n\"Super+M\" = \"move-window-interactive\"\n").is_err());
+        let mut config = Config::default();
+        config
+            .binds
+            .insert("Super+M".into(), BindValue::action(Action::MoveWindowInteractive {}));
+        let binds = compile_binds(&config);
+        assert_eq!(bound(&binds, "Super+M").unwrap().action, Action::ToggleMaximize {});
+        // The new spellings of the catalogue parse too.
+        let config = table_only("\"Super+1\" = { focus-workspace = 1 }\n\"Super+E\" = \"exit\"\n");
+        assert_eq!(compile_binds(&config).len(), 2);
+    }
+
+    #[test]
+    fn the_default_binds_are_the_examples() {
+        let example = parse(include_str!("../../config.example.toml")).unwrap();
+        assert!(example.general.default_binds, "the example shows the default");
+        // The example's table alone is the default set: same chords, actions and flags.
+        let example = Config {
+            general: GeneralConfig {
+                default_binds: false,
+                ..GeneralConfig::default()
+            },
+            ..example
+        };
+        let spell = |binds: Vec<Keybind>| -> Vec<(String, Action, bool, bool, bool)> {
+            let mut spelt: Vec<_> = binds
+                .into_iter()
+                .map(|bind| {
+                    (
+                        bind.chord().canonical(),
+                        bind.action,
+                        bind.locked,
+                        bind.inhibited,
+                        bind.repeat,
+                    )
+                })
+                .collect();
+            spelt.sort_by(|a, b| a.0.cmp(&b.0));
+            spelt
+        };
+        let defaults = default_binds();
+        assert!(defaults.iter().all(|bind| bind.origin == BindOrigin::Default));
+        assert_eq!(spell(compile_binds(&example)), spell(defaults.clone()));
+        // Every chord is bound once.
+        let chords: BTreeSet<String> = defaults.iter().map(|bind| bind.chord().canonical()).collect();
+        assert_eq!(chords.len(), defaults.len());
+        // The example's table over the defaults changes nothing but the origin.
+        let merged = compile_binds(&parse(include_str!("../../config.example.toml")).unwrap());
+        assert_eq!(spell(merged.clone()), spell(defaults.clone()));
+        assert!(merged.iter().all(|bind| bind.origin == BindOrigin::Config));
+        // No config at all is exactly the defaults.
+        assert_eq!(compile_binds(&Config::default()), defaults);
+
+        // The pointer binds too (contract A34): the example lists Skarn's two.
+        let pointer = |binds: Vec<crate::pointer_binds::PointerBind>| -> Vec<(String, &'static str)> {
+            let mut spelt: Vec<_> = binds
+                .into_iter()
+                .map(|bind| (bind.chord.describe(), bind.action.name()))
+                .collect();
+            spelt.sort();
+            spelt
+        };
+        let pointer_defaults = crate::pointer_binds::compile_pointer_binds(&Config::default());
+        let expected = vec![
+            ("Super+MouseLeft".to_owned(), "move-window-interactive"),
+            ("Super+MouseRight".to_owned(), "resize-window-interactive"),
+        ];
+        assert_eq!(pointer(pointer_defaults.clone()), expected);
+        assert!(pointer_defaults.iter().all(|bind| bind.origin == BindOrigin::Default));
+        assert_eq!(
+            pointer(crate::pointer_binds::compile_pointer_binds(&example)),
+            expected,
+            "the example's table alone"
+        );
+        let merged =
+            crate::pointer_binds::compile_pointer_binds(&parse(include_str!("../../config.example.toml")).unwrap());
+        assert_eq!(pointer(merged.clone()), expected);
+        assert!(merged.iter().all(|bind| bind.origin == BindOrigin::Config));
+    }
+
+    #[test]
+    fn the_default_set_is_a33s() {
+        let binds = default_binds();
+        let action = |chord: &str| {
+            bound(&binds, chord)
+                .unwrap_or_else(|| panic!("{chord} is bound"))
+                .action
+                .clone()
+        };
+        assert_eq!(action("Super+Shift+E"), Action::EXIT);
+        assert_eq!(action("Super+Q"), Action::CloseWindow { id: None });
+        assert_eq!(action("Alt+F4"), Action::CloseWindow { id: None });
+        for n in 1..=9 {
+            let focus = action(&format!("Super+{n}"));
+            assert_eq!(
+                focus.to_value(),
+                serde_json::json!({ "focus-workspace": { "workspace": n } })
+            );
+            let moved = action(&format!("Super+Shift+{n}"));
+            assert_eq!(moved.name(), "move-window-to-workspace");
+            assert_eq!(
+                moved.to_value()["move-window-to-workspace"]["workspace"],
+                serde_json::json!(n)
+            );
+        }
+        assert!(bound(&binds, "Super+0").is_none(), "the user's to add");
+        assert_eq!(action("Print").name(), "screenshot");
+        assert_eq!(action("Super+Escape").name(), "toggle-shortcuts-inhibit");
+        // No default needs anything but Skarn and a terminal: the only spawn is $TERMINAL, else
+        // kitty, and no default is a pointer or IPC-only action.
+        let spawns: Vec<_> = binds.iter().filter(|bind| bind.action.name() == "spawn").collect();
+        assert_eq!(spawns.len(), 1);
+        assert_eq!(
+            spawns[0].action,
+            Action::spawn(Command::Shell("${TERMINAL:-kitty}".into()))
+        );
+        assert_eq!(spawns[0].chord(), parse_chord("Super+Return").unwrap());
+        assert!(binds
+            .iter()
+            .all(|bind| bind.action.bindable() && !bind.action.pointer_only()));
+    }
+
+    #[test]
+    fn an_entry_replaces_the_default_of_its_canonical_chord() {
+        let config = parse("[binds]\n\"super+shift+e\" = \"reload-config\"\n\"Super+Shift+X\" = \"exit\"\n").unwrap();
+        let binds = compile_binds(&config);
+        let replaced = bound(&binds, "Super+Shift+E").unwrap();
+        assert_eq!(replaced.action, Action::ReloadConfig {});
+        assert_eq!(replaced.origin, BindOrigin::Config);
+        assert_eq!(binds.iter().filter(|bind| bind.chord() == replaced.chord()).count(), 1);
+        // Replaced in place, the new chord added after the defaults.
+        assert_eq!(binds.len(), default_binds().len() + 1);
+        assert_eq!(binds.last().unwrap().chord(), parse_chord("Super+Shift+X").unwrap());
+        // Every other default is untouched.
+        let others = binds.iter().filter(|bind| bind.origin == BindOrigin::Default).count();
+        assert_eq!(others, default_binds().len() - 1);
+    }
+
+    #[test]
+    fn none_removes_a_default() {
+        let config = parse("[binds]\n\"alt+f4\" = \"none\"\n\"Super+F12\" = \"none\"\n").unwrap();
+        let binds = compile_binds(&config);
+        assert!(bound(&binds, "Alt+F4").is_none());
+        assert_eq!(
+            binds.len(),
+            default_binds().len() - 1,
+            "an unbound chord that had no bind is fine"
+        );
+        assert!(bound(&binds, "Super+Q").is_some(), "the other close-window bind stays");
+    }
+
+    #[test]
+    fn default_binds_false_leaves_only_the_table() {
+        let config = table_only("\"Super+Q\" = \"close-window\"\n\"Super+Shift+E\" = \"exit\"\n");
+        let binds = compile_binds(&config);
+        assert_eq!(binds.len(), 2);
+        assert!(binds.iter().all(|bind| bind.origin == BindOrigin::Config));
+        assert!(bound(&binds, "Super+1").is_none());
+        // Unset, it is true.
+        assert!(parse("").unwrap().general.default_binds);
+    }
+
+    #[test]
+    fn super_shift_2_matches_on_a_swedish_keyboard() {
+        // Shift+2 types `"` on a Swedish layout, so the pressed key's modified keysym is
+        // `quotedbl`; the layout-independent keysym is still `2`.
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(&context, "evdev", "pc105", "se", "", None, 0)
+            .expect("xkeyboard-config compiles the se layout");
+        let mut state = xkb::State::new(&keymap);
+        const KEY_2: u32 = 11;
+        const KEY_SHIFT_L: u32 = 50;
+        state.update_key(xkb::Keycode::new(KEY_SHIFT_L), xkb::KeyDirection::Down);
+        let modified = state.key_get_one_sym(xkb::Keycode::new(KEY_2));
+        assert_eq!(modified, Keysym::quotedbl);
+        let raw = keymap.key_get_syms_by_level(xkb::Keycode::new(KEY_2), 0, 0)[0];
+        assert_eq!(raw, Keysym::_2);
+        let mods = ModifiersState {
+            logo: true,
+            shift: true,
+            ..ModifiersState::default()
+        };
+        let binds = default_binds();
+        let fired = binds
+            .iter()
+            .find(|bind| bind.matches(&mods, Some(raw), modified))
+            .unwrap();
+        assert_eq!(fired.chord(), parse_chord("Super+Shift+2").unwrap());
+        assert_eq!(fired.action.name(), "move-window-to-workspace");
+        // Without Shift it is Super+2.
+        let mods = ModifiersState {
+            logo: true,
+            ..ModifiersState::default()
+        };
+        let fired = binds.iter().find(|bind| bind.matches(&mods, Some(raw), raw)).unwrap();
+        assert_eq!(fired.chord(), parse_chord("Super+2").unwrap());
     }
 
     #[test]
@@ -2007,6 +2878,22 @@ button_hover = "#ffffff40"
         let err = spawn_command(&command, [("XCURSOR_THEME", "Adwaita")]).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         assert!(spawn_command(&Command::Argv(Vec::new()), []).is_err());
+    }
+
+    #[test]
+    fn a_spawn_runs_in_its_working_directory_with_its_env() {
+        let dir = std::env::temp_dir().join(format!("skarn-spawn-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let command = Command::Shell("printf '%s %s' \"$(pwd -P)\" \"$SKARN_TEST_VALUE\" > out".into());
+        let mut child = spawn_command_in(&command, [("SKARN_TEST_VALUE", "set")], Some(&dir)).unwrap();
+        assert!(child.wait().unwrap().success());
+        let out = std::fs::read_to_string(dir.join("out")).unwrap();
+        assert_eq!(out, format!("{} set", dir.canonicalize().unwrap().display()));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // A working directory that does not exist fails the spawn instead of running elsewhere.
+        let missing = Path::new("/nonexistent/skarn-no-such-directory");
+        assert!(spawn_command_in(&Command::Argv(vec!["/bin/true".into()]), [], Some(missing)).is_err());
     }
 
     #[test]
@@ -2049,5 +2936,146 @@ button_hover = "#ffffff40"
         assert_eq!(line_column("abc\ndef", 4), (2, 1));
         assert_eq!(line_column("abc\ndef", 6), (2, 3));
         assert_eq!(line_column("abc", 99), (1, 4));
+    }
+
+    /// `config` through JSON and back, as `config-get` hands it out.
+    fn through_json(config: &Config) -> Config {
+        let json = serde_json::to_value(config).unwrap();
+        serde_json::from_value(json.clone()).unwrap_or_else(|err| panic!("{err} reading back {json:#}"))
+    }
+
+    #[test]
+    fn the_example_round_trips_through_json() {
+        // `parse(example) == from_json(to_json(parse(example)))` (02 §18.3).
+        let example = parse(include_str!("../../config.example.toml")).unwrap();
+        assert_eq!(through_json(&example), example);
+        assert_eq!(through_json(&Config::default()), Config::default());
+    }
+
+    #[test]
+    fn every_table_round_trips_through_json_in_its_config_spellings() {
+        let text = r##"
+[general]
+repeat_rate = 30
+keyboard_layout = "us,se"
+startup = ["qs -c skarn"]
+env = { QT_QPA_PLATFORMTHEME = "qt6ct" }
+
+[outputs."DP-1"]
+mode = "3840x2160@144"
+position = [0, 0]
+scale = 1.5
+transform = "90"
+hdr = "auto"
+sdr_white = 250
+sdr_transfer = "srgb"
+max_luminance = 1015
+vrr = "auto"
+
+[outputs."*"]
+enabled = false
+vrr = true
+
+[binds]
+"Super+Return" = { spawn = "kitty", repeat = true }
+"Super+Shift+E" = "none"
+"XF86AudioMute" = { spawn = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], when-locked = true }
+
+[decorations]
+font = "Inter"
+active_border = "#4c5a7880"
+
+[input]
+accel_profile = "flat"
+virtual_devices = false
+
+[capture]
+clients = "portal"
+indicator_previews = true
+
+[workspaces]
+on_other_output = "jump"
+
+[workspaces.rules]
+"1" = { name = "web", output = "DP-1", persistent = true }
+"special:magic" = { output = "HDMI-A-1" }
+
+[ipc]
+allow = ["read", "window"]
+sandboxed_read = ["org.example.Shell"]
+
+[screenshot]
+path = "~/Pictures/%Y/shot_%H%M%S.png"
+tone_mapping = "clip"
+tone_mapping_knee = 0.75
+png_compression = "high"
+ocr_language = "eng+swe"
+colors = ["#ff0000", "#00ff0080"]
+widths = [1.5, 3]
+text_sizes = [12, 20]
+window_snap = "client"
+
+[idle]
+wake_on_pointer = false
+
+[lock]
+color = "#102030"
+recovery = "swaylock"
+"##;
+        let config = parse(text).unwrap();
+        assert_eq!(through_json(&config), config);
+
+        let json = serde_json::to_value(&config).unwrap();
+        let at = |key: &str| value_at(&json, key).cloned().unwrap_or_else(|| panic!("no {key}"));
+        assert_eq!(at("general.repeat_rate"), 30);
+        assert_eq!(at("general.env.QT_QPA_PLATFORMTHEME"), "qt6ct");
+        assert_eq!(at("outputs.DP-1.hdr"), "auto");
+        assert_eq!(at("outputs.DP-1.vrr"), "auto");
+        assert_eq!(at("outputs.DP-1.sdr_transfer"), "srgb");
+        assert_eq!(at("outputs.DP-1.scale"), 1.5);
+        assert_eq!(at("outputs.*.vrr"), "on", "the old boolean reads back as its word");
+        assert_eq!(at("outputs.*.hdr"), "off");
+        assert_eq!(at("binds.Super+Shift+E"), "none");
+        assert_eq!(
+            at("binds.Super+Return"),
+            serde_json::json!({ "spawn": { "command": "kitty" }, "repeat": true })
+        );
+        assert_eq!(at("decorations.active_border"), "#4c5a7880");
+        assert_eq!(at("decorations.active_text"), "#ececeeff", "defaults are written out too");
+        assert_eq!(at("input.accel_profile"), "flat");
+        assert_eq!(at("capture.clients"), "portal");
+        assert_eq!(at("workspaces.on_other_output"), "jump");
+        assert_eq!(
+            at("workspaces.rules.special:magic"),
+            serde_json::json!({ "output": "HDMI-A-1", "persistent": false })
+        );
+        assert_eq!(at("ipc.allow"), serde_json::json!(["read", "window"]));
+        assert_eq!(at("screenshot.path"), "~/Pictures/%Y/shot_%H%M%S.png");
+        assert_eq!(at("screenshot.tone_mapping"), "clip");
+        assert_eq!(at("screenshot.ocr_language"), "eng+swe");
+        assert_eq!(at("screenshot.colors"), serde_json::json!(["#ff0000ff", "#00ff0080"]));
+        assert_eq!(at("idle.wake_on_pointer"), false);
+        assert_eq!(at("lock.color"), "#102030ff");
+        assert_eq!(at("lock.recovery"), "swaylock");
+        assert_eq!(value_at(&json, "outputs.HDMI-A-1"), None, "only the file's outputs");
+    }
+
+    #[test]
+    fn dotted_keys_find_keys_that_hold_dots() {
+        let root = serde_json::json!({
+            "general": { "repeat_rate": 25 },
+            "outputs": { "DP-1": { "scale": 1.25 }, "eDP.1": { "scale": 2 } },
+            "binds": { "Super+Period": "exit", "Super+.": "close-window" },
+        });
+        assert_eq!(value_at(&root, "general.repeat_rate"), Some(&serde_json::json!(25)));
+        assert_eq!(value_at(&root, "general"), Some(&serde_json::json!({ "repeat_rate": 25 })));
+        assert_eq!(value_at(&root, "outputs.DP-1.scale"), Some(&serde_json::json!(1.25)));
+        assert_eq!(value_at(&root, "outputs.eDP.1.scale"), Some(&serde_json::json!(2)));
+        assert_eq!(value_at(&root, "binds.Super+.").and_then(|v| v.as_str()), Some("close-window"));
+        assert_eq!(value_at(&root, "binds.Super+Period").and_then(|v| v.as_str()), Some("exit"));
+        assert_eq!(value_at(&root, "general.repeat_rate.x"), None, "a number has no keys");
+        assert_eq!(value_at(&root, "general.bogus"), None);
+        assert_eq!(value_at(&root, "bogus"), None);
+        assert_eq!(value_at(&root, ""), None);
     }
 }

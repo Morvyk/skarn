@@ -1,5 +1,5 @@
-//! Per-CRTC state: the [`Output`], its [`DrmOutput`] (the DRM compositor), dma-buf feedback
-//! and the frame scheduling loop.
+//! Per-CRTC state: the [`Output`], its [`OutputSink`] (on KMS a [`DrmOutput`], the DRM
+//! compositor), dma-buf feedback and the frame scheduling loop.
 //!
 //! Frame loop for one output:
 //!
@@ -11,7 +11,8 @@
 //!    release points fire when the last buffer reference drops, so they must not drop before
 //!    the frame reached the screen. Screen captures of the output are drawn next
 //!    ([`Skarn::capture_after_output_render`]), once the frame is queued, so they never delay it.
-//! 3. The page-flip completion (`DrmEvent::VBlank`) calls [`Skarn::frame_finish`], which calls
+//! 3. The page-flip completion (`DrmEvent::VBlank`; for a headless output the frame timer armed
+//!    once the frame is queued, [`headless_frame_delay`]) calls [`Skarn::frame_finish`], which calls
 //!    `frame_submitted`, delivers presentation feedback, drops the previous frame's elements and
 //!    schedules the next render `0.6 * frame_duration` later (leaving clients most of the frame
 //!    period to respond to frame callbacks with a new buffer that still makes the next vblank).
@@ -46,7 +47,7 @@ use smithay::{
             Fourcc,
         },
         drm::{
-            compositor::{FrameError, FrameFlags, PrimaryPlaneElement, RenderFrameError},
+            compositor::{FrameError, FrameFlags, RenderFrameError},
             exporter::gbm::{Error as GbmExportError, GbmFramebufferExporter},
             output::{DrmOutput, DrmOutputManager},
             DrmAccessError, DrmDeviceFd, DrmError, DrmEventMetadata, DrmEventTime, DrmNode,
@@ -93,11 +94,13 @@ use super::{
     hdr::{ColorChangeReason, OutputColor},
     overlay::{overlay_elements, OverlayContext},
     render_elements::{output_elements, pointer_elements, surface_tree_elements, OutputContent, SkarnRenderElement},
+    sink::{OutputSink, SinkFrame},
 };
 use crate::{
     color::{math::convert_argb8888, protocol::ColorManagementState, ImageDescription, OutputColorState},
     cursor::CursorFrame,
     render::VulkanRenderer,
+    power::PowerState,
     state::{take_presentation_feedback, update_primary_scanout_output, DndIcon, Skarn},
 };
 
@@ -253,8 +256,9 @@ pub struct SurfaceData {
     pub connector: connector::Handle,
     display_handle: DisplayHandle,
     global: Option<GlobalId>,
-    /// The DRM compositor handle for this CRTC.
-    pub drm_output: SkarnDrmOutput,
+    /// Where the frames go: on KMS the DRM compositor handle for this CRTC, headless an
+    /// offscreen target.
+    pub sink: OutputSink,
     /// Per-surface dma-buf feedback (render + scanout tranches).
     pub dmabuf_feedback: Option<SurfaceDmabufFeedback>,
     /// `SKARN_DISABLE_DIRECT_SCANOUT`: never put client buffers on planes.
@@ -278,6 +282,14 @@ pub struct SurfaceData {
     last_scanout_stats: Option<ScanoutStats>,
     /// Variable refresh rate mode and state.
     pub vrr: crate::backend::vrr::VrrState,
+    /// Whether the output is lit (DPMS, [`crate::power`]).
+    pub power: PowerState,
+    /// The frame in flight showed the session lock: its generation and whether the output's
+    /// lock surface was in it ([`crate::lock`]).
+    lock_queued: Option<(u64, bool)>,
+    /// The last locked frame on screen: its generation (0: none yet) and whether the output's
+    /// lock surface was in it. What `locked` waits for ([`crate::lock::lock_ready`]).
+    lock_presented: (u64, bool),
 }
 
 impl SurfaceData {
@@ -288,7 +300,7 @@ impl SurfaceData {
         connector: connector::Handle,
         display_handle: DisplayHandle,
         global: GlobalId,
-        drm_output: SkarnDrmOutput,
+        sink: OutputSink,
         dmabuf_feedback: Option<SurfaceDmabufFeedback>,
         disable_direct_scanout: bool,
         extra_frame_flags: FrameFlags,
@@ -300,7 +312,7 @@ impl SurfaceData {
             connector,
             display_handle,
             global: Some(global),
-            drm_output,
+            sink,
             dmabuf_feedback,
             disable_direct_scanout,
             extra_frame_flags,
@@ -316,6 +328,9 @@ impl SurfaceData {
             needs_repaint: false,
             consecutive_errors: 0,
             last_scanout_stats: None,
+            power: PowerState::default(),
+            lock_queued: None,
+            lock_presented: (0, false),
         }
     }
 
@@ -421,7 +436,11 @@ impl SurfaceData {
     }
 
     /// Marks the output as needing a repaint; returns `true` if a render must be scheduled now.
+    /// Never for an output that is off: it renders nothing until it is switched on.
     pub fn request_repaint(&mut self) -> bool {
+        if self.power.is_off() {
+            return false;
+        }
         self.needs_repaint = true;
         if self.is_busy() {
             return false;
@@ -439,6 +458,18 @@ impl SurfaceData {
         self.consecutive_errors = 0;
     }
 
+    /// Forgets the scheduled render of an output that was switched off, and returns the repaint
+    /// and vblank-throttle timers to remove: nothing renders for it until it is back on.
+    pub(crate) fn stop_repainting(&mut self) -> Vec<RegistrationToken> {
+        self.repaint_scheduled = false;
+        self.needs_repaint = false;
+        self.vblank_throttle_timer
+            .take()
+            .into_iter()
+            .chain(self.repaint_timer.take())
+            .collect()
+    }
+
     /// The timer tokens that still reference this surface. They must be removed from the event
     /// loop before the surface is dropped, or a stale vblank/repaint callback could fire into a
     /// new surface created for the same CRTC.
@@ -449,6 +480,7 @@ impl SurfaceData {
             .chain(self.repaint_timer.take())
             .chain(self.color.auto_timer.take())
             .chain(self.color.metadata_timer.take())
+            .chain(self.sink.headless_mut().and_then(|sink| sink.frame_timer.take()))
             .collect()
     }
 }
@@ -469,7 +501,7 @@ impl Drop for SurfaceData {
 }
 
 /// Why a render or page flip did not succeed.
-pub(super) enum RenderFailure {
+pub enum RenderFailure {
     /// The session is paused; rendering resumes on activation.
     DeviceInactive,
     /// Transient (`EACCES` while another master is active, swapchain exhausted): retry later.
@@ -478,6 +510,9 @@ pub(super) enum RenderFailure {
     TestFailed,
     /// Anything else: log and back off.
     Other(String),
+    /// The GPU is gone (Vulkan `DEVICE_LOST` on a headless output): Skarn ends, since nothing
+    /// it would render or test from here on means anything.
+    DeviceLost,
 }
 
 impl RenderFailure {
@@ -502,7 +537,7 @@ pub(super) fn classify_frame_error(err: &SkarnFrameError) -> RenderFailure {
     }
 }
 
-fn classify_render_error(err: &SkarnRenderFrameError) -> RenderFailure {
+pub(super) fn classify_render_error(err: &SkarnRenderFrameError) -> RenderFailure {
     match err {
         RenderFrameError::PrepareFrame(err) => classify_frame_error(err),
         RenderFrameError::RenderFrame(OutputDamageTrackerError::Rendering(err)) => {
@@ -584,7 +619,9 @@ fn render_frame(
     };
     // Before composing: the frame this produces is committed with the new refresh rate mode.
     let fullscreen = crate::shell::fullscreen_window(&output).is_some();
-    crate::backend::vrr::apply(&mut surface.vrr, &surface.drm_output, &output.name(), fullscreen);
+    if let Some(drm_output) = surface.sink.drm() {
+        crate::backend::vrr::apply(&mut surface.vrr, drm_output, &output.name(), fullscreen);
+    }
     let scale = Scale::from(output.current_scale().fractional_scale());
     let color_state = surface.color.state;
     renderer.set_output_color(color_state);
@@ -636,25 +673,8 @@ fn render_frame(
 
     let flags = frame_flags(surface.disable_direct_scanout, surface.extra_frame_flags, color_state.is_hdr());
 
-    let (rendered, states) = {
-        let result = surface
-            .drm_output
-            .render_frame(renderer, &elements, clear_color, flags)
-            .map_err(|err| classify_render_error(&err))?;
-        if result.needs_sync() {
-            static WARN_ONCE: Once = Once::new();
-            WARN_ONCE.call_once(|| {
-                warn!("the render fence cannot be exported to KMS; waiting on the CPU instead")
-            });
-            if let PrimaryPlaneElement::Swapchain(ref element) = result.primary_element {
-                if element.sync.wait().is_err() {
-                    warn!("interrupted while waiting for the render fence");
-                }
-            }
-        }
-        (!result.is_empty, result.states)
-    };
-    // `result` is gone: `elements` may be moved into the frame user data now.
+    let SinkFrame { rendered, states } = surface.sink.render_frame(renderer, &elements, clear_color, flags)?;
+    // The sink's result is gone: `elements` may be moved into the frame user data now.
 
     // A converted client cursor is drawn from a memory buffer with its own element id: mirror
     // its state under the surface's id so the surface keeps its primary scanout output (frame
@@ -687,14 +707,13 @@ fn render_frame(
     if rendered {
         let presentation_feedback =
             take_presentation_feedback(context.space, &output, context.cursor_status, &states);
-        surface
-            .drm_output
-            .queue_frame(FrameUserData {
-                presentation_feedback: Some(presentation_feedback),
-                elements,
-            })
-            .map_err(|err| classify_frame_error(&err))?;
+        surface.sink.queue_frame(FrameUserData {
+            presentation_feedback: Some(presentation_feedback),
+            elements,
+        })?;
         surface.pending_frame = true;
+        // Whether the frame shows the lock, for `locked` once it is on screen.
+        surface.lock_queued = content.lock;
     }
 
     Ok(RenderOutcome {
@@ -706,6 +725,18 @@ fn render_frame(
 }
 
 impl Skarn {
+    /// The last locked frame `output` presented: its lock generation (0: none) and whether its
+    /// lock surface was in it. `None` for an output without backend state.
+    pub(crate) fn lock_presented(&self, output: &Output) -> Option<(u64, bool)> {
+        let id = output.user_data().get::<OutputId>()?;
+        self.backend
+            .devices
+            .get(&id.node)?
+            .surfaces
+            .get(&id.crtc)
+            .map(|surface| surface.lock_presented)
+    }
+
     /// Requests a repaint of every output.
     pub fn schedule_repaint_all(&mut self) {
         let targets: Vec<(DrmNode, crtc::Handle)> = self
@@ -804,11 +835,17 @@ impl Skarn {
         }
     }
 
-    fn schedule_render_now(&mut self, node: DrmNode, crtc: crtc::Handle) {
+    pub(crate) fn schedule_render_now(&mut self, node: DrmNode, crtc: crtc::Handle) {
         self.handle.insert_idle(move |state| {
             let now = state.clock.now();
             state.render_surface(node, crtc, now);
         });
+        // Idle callbacks only run once the loop wakes up, and a pending one does not wake it.
+        // On KMS some device always has something to say soon enough; a headless Skarn with no
+        // client may have nothing at all, and would not draw its first frame until one connects.
+        if self.backend.is_headless() {
+            self.loop_signal.wakeup();
+        }
     }
 
     /// Schedules a render of `crtc` after `delay`, targeting `frame_target`.
@@ -861,11 +898,13 @@ impl Skarn {
             .devices
             .get_mut(&node)
             .and_then(|device| device.surfaces.get_mut(&crtc))
-            .map(|surface| {
+            .and_then(|surface| {
                 surface.repaint_scheduled = false;
                 surface.repaint_timer = None;
                 surface.needs_repaint = false;
-                surface.output.clone()
+                // An output that is off shows nothing: no render, no capture (its pacer runs the
+                // clients' frame callbacks).
+                (!surface.power.is_off()).then(|| surface.output.clone())
             })
         else {
             return;
@@ -939,6 +978,8 @@ impl Skarn {
                 trace!(output = output.name(), elapsed = ?started.elapsed(), rendered = outcome.rendered, "rendered");
 
                 if outcome.rendered {
+                    // A headless output has no vblank: a timer stands in for it.
+                    self.arm_headless_frame_timer(node, crtc, frame_target, frame_duration);
                     // The vblank handler schedules the next render (and applies a colour
                     // state the content may request now).
                     self.update_auto_hdr(node, crtc);
@@ -991,8 +1032,8 @@ impl Skarn {
                     }
                     RenderFailure::TestFailed => {
                         warn!(output = output.name(), "atomic test failed, resetting the drm device");
-                        if let Some(device) = self.backend.devices.get_mut(&node) {
-                            if let Err(err) = device.drm_output_manager.device_mut().reset_state() {
+                        if let Some(kms) = self.backend.devices.get_mut(&node).and_then(|device| device.kms.as_mut()) {
+                            if let Err(err) = kms.drm_output_manager.device_mut().reset_state() {
                                 error!("failed to reset the drm device: {err}");
                             }
                         }
@@ -1016,7 +1057,62 @@ impl Skarn {
                             self.fall_back_to_sdr(node, crtc, &message);
                         }
                     }
+                    RenderFailure::DeviceLost => {
+                        error!(output = output.name(), "the GPU was lost; stopping");
+                        if let Some(headless) = self.backend.headless.as_mut() {
+                            headless.fatal = Some(format!("the GPU was lost while rendering {}", output.name()));
+                        }
+                        self.running = false;
+                        self.loop_signal.stop();
+                    }
                 }
+            }
+        }
+    }
+
+    /// Stands in for the vblank of a headless output whose frame was just queued: a timer
+    /// calls [`Skarn::frame_finish`] when the frame is due ([`headless_frame_delay`]). Nothing
+    /// for a KMS output, whose page flip does it.
+    fn arm_headless_frame_timer(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        frame_target: Time<Monotonic>,
+        frame_duration: Duration,
+    ) {
+        let Some(sink) = self
+            .backend
+            .devices
+            .get_mut(&node)
+            .and_then(|device| device.surfaces.get_mut(&crtc))
+            .and_then(|surface| surface.sink.headless_mut())
+        else {
+            return;
+        };
+        if let Some(previous) = sink.frame_timer.take() {
+            self.handle.remove(previous);
+        }
+        let delay = headless_frame_delay(self.clock.now(), frame_target, frame_duration);
+        let timer = Timer::from_duration(delay);
+        let token = self.handle.insert_source(timer, move |_, _, state| {
+            if let Some(sink) = state
+                .backend
+                .devices
+                .get_mut(&node)
+                .and_then(|device| device.surfaces.get_mut(&crtc))
+                .and_then(|surface| surface.sink.headless_mut())
+            {
+                sink.frame_timer = None;
+            }
+            state.frame_finish(node, crtc, &mut None);
+            TimeoutAction::Drop
+        });
+        match token {
+            Ok(token) => sink.frame_timer = Some(token),
+            Err(err) => {
+                // Without its "vblank" the output would wait for the frame for ever.
+                error!("failed to arm the headless frame timer: {err}");
+                self.frame_finish(node, crtc, &mut None);
             }
         }
     }
@@ -1119,7 +1215,7 @@ impl Skarn {
         // A colour state change requested while the flip was in flight (or a connector
         // property check after a reset) is applied now that no frame is pending.
         let mut color_change: Option<(OutputColorState, ColorChangeReason)> = None;
-        let schedule = match surface.drm_output.frame_submitted() {
+        let schedule = match surface.sink.frame_submitted() {
             Ok(user_data) => {
                 // Dropping `user_data` releases the previous frame's elements and buffers.
                 if let Some(FrameUserData {
@@ -1129,6 +1225,9 @@ impl Skarn {
                 {
                     feedback.presented(presented_at, Refresh::fixed(frame_duration), sequence as u64, flags);
                 }
+                if let Some(lock) = surface.lock_queued.take() {
+                    surface.lock_presented = lock;
+                }
                 color_change = match surface.color.pending.take() {
                     Some(pending) => Some((pending.target, pending.reason)),
                     None if surface.color.reapply => Some((surface.color.state, ColorChangeReason::Session)),
@@ -1136,7 +1235,7 @@ impl Skarn {
                 };
                 true
             }
-            Err(err) => match classify_frame_error(&err) {
+            Err((failure, err)) => match failure {
                 RenderFailure::DeviceInactive => {
                     debug!(output = output.name(), "page flip finished on an inactive device");
                     false
@@ -1149,6 +1248,11 @@ impl Skarn {
                     error!(output = output.name(), "frame submission error: {message}");
                     true
                 }
+                // Only a headless render reports it, and its frames are retired without error.
+                RenderFailure::DeviceLost => {
+                    error!(output = output.name(), "frame submission error: {err}");
+                    true
+                }
             },
         };
 
@@ -1157,6 +1261,13 @@ impl Skarn {
         }
         if let Some((target, reason)) = color_change {
             self.apply_color_state(node, crtc, target, reason);
+        }
+        // A locked frame on screen may be the last one `locked` waited for.
+        self.lock_check();
+        // An output switched off while this frame was on its way goes off now that no flip is
+        // in flight, and renders nothing more.
+        if self.power_flip_done(node, crtc) {
+            return;
         }
 
         // Render the next frame a bit before the next vblank so clients that react to the
@@ -1175,6 +1286,23 @@ fn frame_duration(output: &Output) -> Duration {
         .filter(|mode| mode.refresh > 0)
         .map(|mode| Duration::from_secs_f64(1_000f64 / mode.refresh as f64))
         .unwrap_or_else(|| Duration::from_micros(16_667))
+}
+
+/// How long after `now` the frame of a headless output that was rendered for `frame_target`
+/// counts as presented: at its target when that is still ahead (the renders [`Skarn::frame_finish`]
+/// schedules at 0.6 of a frame, so the output keeps its refresh rate), else one frame from now,
+/// as a KMS output that was idle shows a frame at the next vblank.
+pub(crate) fn headless_frame_delay(
+    now: Time<Monotonic>,
+    frame_target: Time<Monotonic>,
+    frame_duration: Duration,
+) -> Duration {
+    let ahead = Time::elapsed(&now, frame_target);
+    if ahead.is_zero() {
+        frame_duration
+    } else {
+        ahead.min(frame_duration)
+    }
 }
 
 /// Logs the swapchain format and modifiers picked for an output.
@@ -1227,6 +1355,22 @@ mod tests {
         assert!(!classify_frame_error(&FrameError::DrmError(DrmError::NoPlane)).is_transient());
         assert!(!RenderFailure::TestFailed.is_transient());
         assert!(!RenderFailure::Other("rejected".into()).is_transient());
+    }
+
+    #[test]
+    fn headless_frames_are_presented_at_their_target_or_a_frame_later() {
+        let frame = Duration::from_micros(16_667);
+        let at = |micros: u64| Time::<Monotonic>::from(Duration::from_micros(micros));
+        // Rendered at 0.6 of a frame for the next "vblank": presented at the vblank.
+        assert_eq!(
+            headless_frame_delay(at(10_000), at(16_667), frame),
+            Duration::from_micros(6_667)
+        );
+        // Rendered on demand (the target is now, or already past): one frame later.
+        assert_eq!(headless_frame_delay(at(10_000), at(10_000), frame), frame);
+        assert_eq!(headless_frame_delay(at(10_000), at(9_000), frame), frame);
+        // A target further away than a frame never holds the output up for longer.
+        assert_eq!(headless_frame_delay(at(0), at(1_000_000), frame), frame);
     }
 
     fn shm(format: wl_shm::Format, width: i32, height: i32, stride: i32, offset: i32) -> BufferData {

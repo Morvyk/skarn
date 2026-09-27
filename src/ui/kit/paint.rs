@@ -405,7 +405,9 @@ fn icon_hash(source: &IconSource) -> u64 {
     let mut hasher = DefaultHasher::new();
     source.name.hash(&mut hasher);
     source.app_id.hash(&mut hasher);
-    for (size, image) in &source.buffers {
+    source.sandbox_app_id.hash(&mut hasher);
+    source.x11_class.hash(&mut hasher);
+    for (size, image) in source.buffers.iter().chain(&source.x11) {
         size.hash(&mut hasher);
         (Arc::as_ptr(image) as usize).hash(&mut hasher);
     }
@@ -829,6 +831,7 @@ mod tests {
             name: None,
             buffers: vec![(1, image.clone())],
             app_id: "foot".into(),
+            ..IconSource::default()
         };
         let same = a.clone();
         let other = IconSource {

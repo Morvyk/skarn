@@ -25,9 +25,10 @@
 //!
 //! # Clipboard
 //!
-//! Selections are bridged both ways, so copy and paste works between X11 and Wayland clients:
-//! an X client taking the selection publishes its mime types to the Wayland clients, and a
-//! Wayland client's selection is offered to X clients.
+//! Both selections, the clipboard and the primary selection, are bridged both ways, so copy and
+//! paste works between X11 and Wayland clients: an X client taking a selection publishes its mime
+//! types to the Wayland clients, and a Wayland client's or Skarn's own selection is offered to X
+//! clients ([`crate::selection`]).
 
 use std::{os::fd::OwnedFd, process::Stdio};
 
@@ -41,7 +42,8 @@ use smithay::{
             data_device::{
                 clear_data_device_selection, request_data_device_client_selection, set_data_device_selection,
             },
-            SelectionSource, SelectionTarget,
+            primary_selection::{clear_primary_selection, request_primary_client_selection, set_primary_selection},
+            SelectionTarget,
         },
         xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
     },
@@ -52,7 +54,9 @@ use smithay::{
 };
 use tracing::{debug, error, info, warn};
 
-use crate::{config::cursor_env, state::Skarn, window};
+use crate::{
+    config::cursor_env, hooks::WindowChange, selection::SkarnSelection, state::Skarn, window, x11_helper::X11HelperLink,
+};
 
 /// How often XWayland is restarted after it exits before Skarn gives up on X11.
 const MAX_XWAYLAND_RESTARTS: u32 = 8;
@@ -96,6 +100,8 @@ pub struct XWaylandState {
     pub display: Option<u32>,
     /// The scale X clients are rendering at.
     pub scale: f64,
+    /// The X11 helper's connection to this instance ([`crate::x11_helper`]), once it is up.
+    pub helper: Option<X11HelperLink>,
 }
 
 impl XWaylandState {
@@ -198,6 +204,7 @@ impl Skarn {
             wm: None,
             display: None,
             scale: 1.0,
+            helper: None,
         });
         // The scale has to be on the client before XWayland connects. Every output sends its
         // logical size when the client binds `zxdg_output_v1`, converted with whatever scale
@@ -244,6 +251,13 @@ impl Skarn {
             state.apply_scale(scale, cursor);
         }
         self.update_xwayland_cursor();
+
+        // The helper reads what Smithay's window manager does not (`_NET_WM_ICON`, the
+        // X-Resource pid), on a connection and a thread of its own.
+        let helper = self.start_x11_helper(display_number);
+        if let Some(state) = self.xwayland.as_mut() {
+            state.helper = helper;
+        }
     }
 
     /// XWayland is gone for good (it could not start, or exited and is not restarted): the
@@ -313,11 +327,9 @@ impl Skarn {
         self.xwayland.as_mut().and_then(|state| state.wm.as_mut())
     }
 
-    /// The window backed by `surface`, mapped or minimized.
+    /// The window backed by `surface`: mapped, on a hidden workspace or minimized.
     fn window_for_x11(&self, surface: &X11Surface) -> Option<Window> {
-        self.space
-            .elements()
-            .chain(self.minimized.iter().map(|minimized| &minimized.window))
+        self.managed_windows()
             .find(|window| window.x11_surface() == Some(surface))
             .cloned()
     }
@@ -362,11 +374,11 @@ impl Skarn {
         };
         if surface.is_override_redirect() {
             self.x11_companions_changed();
+        } else {
+            self.x11_helper_forget(surface.window_id());
         }
         let had_focus = self
-            .seat
-            .get_keyboard()
-            .and_then(|keyboard| keyboard.current_focus())
+            .keyboard_focus()
             .map(|focus| focus.same_window(&window))
             .unwrap_or(false);
         self.minimized.retain(|minimized| minimized.window != window);
@@ -414,6 +426,10 @@ impl XwmHandler for Skarn {
         }
         let requested = surface.geometry();
         let window = Window::new_x11_window(surface);
+        // Its workspace (01 §3.6): its `WM_TRANSIENT_FOR` window's, else the focused output's.
+        // On a hidden workspace it is parked where it is placed below, stays mapped on the X
+        // side and gets the focus only when the workspace is shown.
+        self.assign_workspace(&window);
         // A window that asked for a position (a dialog placing itself) keeps it; anything
         // else is centred like a Wayland toplevel, its frame included.
         if requested.loc.x != 0 || requested.loc.y != 0 {
@@ -423,15 +439,23 @@ impl XwmHandler for Skarn {
                 .frame_layout(&window)
                 .map(|layout| layout.client.loc)
                 .unwrap_or_default();
-            self.space.map_element(window.clone(), requested.loc + offset, true);
+            self.map_window(&window, requested.loc + offset, true);
         } else {
             self.place_new_window(&window);
         }
         self.configure_x11_from_space(&window);
+        if let Some(surface) = window.x11_surface() {
+            self.x11_helper_watch(surface.window_id());
+        }
         self.refresh_window_icon(&window);
-        self.focus_window(&window, SERIAL_COUNTER.next_serial());
+        if !self.is_parked(&window) {
+            self.focus_window(&window, SERIAL_COUNTER.next_serial());
+        }
+        // A window mapped with its urgency hint already set (none comes with `property_notify`).
+        self.x11_hints_changed(&window);
         // Managed and mapped: the toplevel list shows it from now on.
         self.capture.toplevels_changed();
+        self.on_window_opened(&window);
         debug!(
             title = window::title(&window),
             class = window::app_id(&window),
@@ -548,11 +572,19 @@ impl XwmHandler for Skarn {
             return;
         };
         match property {
-            WmWindowProperty::Title => self.refresh_window_title(&window),
+            WmWindowProperty::Title => {
+                self.refresh_window_title(&window);
+                self.on_window_changed(&window, WindowChange::TITLE);
+            }
             WmWindowProperty::Class => {
                 crate::decor::with_decoration(&window, |deco| deco.icon_dirty = true);
                 self.refresh_window_icon(&window);
-                self.capture.toplevels_changed();
+                self.on_window_changed(&window, WindowChange::APP_ID);
+            }
+            // Its urgency flag (nothing to repaint: the urgency is shown by the bar).
+            WmWindowProperty::Hints => {
+                self.x11_hints_changed(&window);
+                return;
             }
             _ => return,
         }
@@ -641,31 +673,44 @@ impl XwmHandler for Skarn {
     fn allow_selection_access(&mut self, _xwm: XwmId, _selection: SelectionTarget) -> bool {
         // Only while an X11 window has the keyboard focus, so an X client cannot read the
         // clipboard in the background.
-        self.seat
-            .get_keyboard()
-            .and_then(|keyboard| keyboard.current_focus())
-            .map(|focus| focus.is_x11())
-            .unwrap_or(false)
+        self.keyboard_focus().map(|focus| focus.is_x11()).unwrap_or(false)
     }
 
     fn send_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_type: String, fd: OwnedFd) {
-        // An X client wants to read a selection owned by a Wayland client.
-        if let Err(err) = request_data_device_client_selection(&self.seat, mime_type, fd) {
+        // An X client wants to read a Wayland-side selection: Skarn's own, which Skarn serves, or
+        // a client's, which Smithay hands to the client. Smithay's request consumes the fd even
+        // when it refuses a compositor selection, so Skarn's own is looked for first.
+        if let Some(owned) = self.owned_selection(selection) {
+            self.write_owned_selection(&owned, &mime_type, fd);
+            return;
+        }
+        let requested = match selection {
+            SelectionTarget::Clipboard => {
+                request_data_device_client_selection(&self.seat, mime_type, fd).map_err(|err| err.to_string())
+            }
+            SelectionTarget::Primary => {
+                request_primary_client_selection(&self.seat, mime_type, fd).map_err(|err| err.to_string())
+            }
+        };
+        if let Err(err) = requested {
             debug!(?selection, "cannot hand the selection to the X client: {err}");
         }
     }
 
     fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
-        // An X client took the selection: offer it to the Wayland clients.
-        if selection == SelectionTarget::Clipboard {
-            let mime_types = offerable_mime_types(mime_types);
-            set_data_device_selection(&self.display_handle, &self.seat, mime_types, ());
+        // An X client took a selection: offer it to the Wayland clients.
+        let mime_types = offerable_mime_types(mime_types);
+        let (dh, seat) = (&self.display_handle, &self.seat);
+        match selection {
+            SelectionTarget::Clipboard => set_data_device_selection(dh, seat, mime_types, SkarnSelection::X11),
+            SelectionTarget::Primary => set_primary_selection(dh, seat, mime_types, SkarnSelection::X11),
         }
     }
 
     fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
-        if selection == SelectionTarget::Clipboard {
-            clear_data_device_selection(&self.display_handle, &self.seat);
+        match selection {
+            SelectionTarget::Clipboard => clear_data_device_selection(&self.display_handle, &self.seat),
+            SelectionTarget::Primary => clear_primary_selection(&self.display_handle, &self.seat),
         }
     }
 
@@ -674,9 +719,7 @@ impl XwmHandler for Skarn {
     fn disconnected(&mut self, _xwm: XwmId) {
         info!("xwayland exited; its windows are gone");
         let windows: Vec<Window> = self
-            .space
-            .elements()
-            .chain(self.minimized.iter().map(|minimized| &minimized.window))
+            .managed_windows()
             .filter(|window| window.x11_surface().is_some())
             .cloned()
             .collect();
@@ -687,6 +730,9 @@ impl XwmHandler for Skarn {
         self.minimized.retain(|minimized| minimized.window.x11_surface().is_none());
         for window in &windows {
             self.on_window_closed(window);
+        }
+        if let Some(link) = self.xwayland.as_mut().and_then(|state| state.helper.take()) {
+            self.stop_x11_helper(link);
         }
         if let Some(mut state) = self.xwayland.take() {
             // The window manager is kept alive rather than dropped: a queued event would
@@ -738,12 +784,12 @@ fn offerable_mime_types(mut mime_types: Vec<String>) -> Vec<String> {
     mime_types
 }
 
-/// Bridges a Wayland client's selection to the X clients.
-pub fn wayland_selection_changed(state: &mut Skarn, ty: SelectionTarget, source: Option<SelectionSource>) {
+/// Offers a Wayland client's or Skarn's selection, with `mime_types`, to the X clients (`None`:
+/// the selection was cleared).
+pub fn wayland_selection_changed(state: &mut Skarn, ty: SelectionTarget, mime_types: Option<Vec<String>>) {
     let Some(wm) = state.xwayland.as_mut().and_then(|x| x.wm.as_mut()) else {
         return;
     };
-    let mime_types = source.map(|source| source.mime_types());
     if let Err(err) = wm.new_selection(ty, mime_types) {
         debug!(?ty, "cannot offer the selection to X clients: {err}");
     }

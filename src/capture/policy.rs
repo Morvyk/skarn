@@ -9,13 +9,17 @@
 //! | `Dialog`    | `PortalDialog`  | never                            | yes           |
 //! | `Sandboxed` | `Sandboxed`     | never                            | no            |
 //! | `Denied`    | none (XWayland) | never                            | no            |
+//! | `Denied`    | `Typist`        | never                            | no            |
 //!
-//! The capture globals are ext-image-copy-capture-v1 and the two capture source managers;
-//! the toplevel list is ext-foreign-toplevel-list-v1, a taskbar protocol that only carries
-//! titles and app ids. Sandboxed applications always go through the portal and its picker, and
+//! The capture globals are ext-image-copy-capture-v1, the two capture source managers and
+//! hyprland-toplevel-export-v1 (window previews, [`crate::capture::export`]); the toplevel list
+//! is ext-foreign-toplevel-list-v1, a taskbar protocol that only carries titles and app ids.
+//! Sandboxed applications always go through the portal and its picker, and
 //! a dialog client (the file chooser) has no business capturing although it may see the
 //! window list like any regular client. XWayland has no role: X11 clients can read each other's
-//! windows anyway, but they get nothing more from Skarn.
+//! windows anyway, but they get nothing more from Skarn. Skarn's own typist (02 §13.6) only
+//! types: it sees its virtual keyboard's manager ([`may_use_typist_keyboard`]) and nothing that
+//! reads the screen or the windows.
 //!
 //! `[capture] clients` ([`CapturePolicy`]) only decides about regular clients. The default,
 //! `"unsandboxed"`, lets the tools users of a wlroots-style compositor expect (grim,
@@ -32,13 +36,13 @@ use std::sync::{
     Arc,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use smithay::reexports::wayland_server::Client;
 
 use crate::client::{client_role, ClientRole};
 
 /// `[capture] clients`: which clients may use the capture globals without the portal.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CapturePolicy {
     /// Every client that did not connect through a security context (and the portal).
@@ -81,7 +85,7 @@ impl ClientClass {
             Some(ClientRole::Regular) => ClientClass::Regular,
             Some(ClientRole::PortalDialog { .. }) => ClientClass::Dialog,
             Some(ClientRole::Sandboxed(_)) => ClientClass::Sandboxed,
-            None => ClientClass::Denied,
+            Some(ClientRole::Typist) | None => ClientClass::Denied,
         }
     }
 }
@@ -91,8 +95,9 @@ pub fn client_class(client: &Client) -> ClientClass {
     ClientClass::of(client_role(client))
 }
 
-/// Whether a client of `class` may see the capture globals (ext-image-copy-capture-v1 and the
-/// capture source managers) under `policy`.
+/// Whether a client of `class` may see the capture globals (ext-image-copy-capture-v1, the
+/// capture source managers and hyprland-toplevel-export-v1) under `policy`. A panel's window
+/// previews are a capture like any other: under `clients = "portal"` a panel has none.
 pub fn may_capture(class: ClientClass, policy: CapturePolicy) -> bool {
     match class {
         ClientClass::Portal => true,
@@ -104,6 +109,40 @@ pub fn may_capture(class: ClientClass, policy: CapturePolicy) -> bool {
 /// Whether a client of `class` may see ext-foreign-toplevel-list-v1.
 pub fn may_list_toplevels(class: ClientClass) -> bool {
     matches!(class, ClientClass::Portal | ClientClass::Regular | ClientClass::Dialog)
+}
+
+/// Whether a client of `class` may see the globals that control other clients' windows and the
+/// workspaces (ext-workspace, wlr-foreign-toplevel-management, wlr-output-power-management): a
+/// bar or a dock is an unsandboxed tool of the user's session, and nothing else needs them.
+pub fn may_manage_windows(class: ClientClass) -> bool {
+    class == ClientClass::Regular
+}
+
+/// Whether a client of `class` may see ext- and wlr-data-control, which read and set every
+/// selection in the background: clipboard managers are unsandboxed tools of the user's session,
+/// and nothing else needs them.
+pub fn may_control_selection(class: ClientClass) -> bool {
+    class == ClientClass::Regular
+}
+
+/// Whether a client of `class` may see wlr-output-power-management, which turns the screens
+/// off: idle daemons and `wlopm` are unsandboxed tools of the user's session.
+pub fn may_control_output_power(class: ClientClass) -> bool {
+    class == ClientClass::Regular
+}
+
+/// Whether a client of `class` may see ext-session-lock, which takes the screens and the input
+/// from every other client: a locker is an unsandboxed tool of the user's session, and nothing
+/// else needs it.
+pub fn may_lock(class: ClientClass) -> bool {
+    class == ClientClass::Regular
+}
+
+/// Whether `client` may see the virtual keyboard manager Skarn offers its typist: the typist
+/// only. This global exists whatever `[input] virtual_devices` says, because `type` and
+/// `send-keys` are the IPC's, not a client's (02 §13.7).
+pub fn may_use_typist_keyboard(client: &Client) -> bool {
+    matches!(client_role(client), Some(ClientRole::Typist))
 }
 
 /// The current [`CapturePolicy`], shared between [`crate::capture::CaptureState`] and the
@@ -193,6 +232,18 @@ mod tests {
     }
 
     #[test]
+    fn only_regular_clients_control_selections() {
+        let controlling: Vec<ClientClass> = CLASSES.into_iter().filter(|class| may_control_selection(*class)).collect();
+        assert_eq!(controlling, [ClientClass::Regular]);
+    }
+
+    #[test]
+    fn only_regular_clients_manage_windows() {
+        let managing: Vec<ClientClass> = CLASSES.into_iter().filter(|class| may_manage_windows(*class)).collect();
+        assert_eq!(managing, [ClientClass::Regular]);
+    }
+
+    #[test]
     fn roles_map_to_classes() {
         let display = Display::<()>::new().unwrap();
         let (regular, _a) = test_client(&display, ClientState::default());
@@ -206,12 +257,19 @@ mod tests {
         });
         let (sandboxed, _d) = test_client(&display, ClientState::with_role(sandbox_role));
         let (xwayland, _e) = test_client(&display, ForeignClientData);
+        let (typist, _f) = test_client(&display, ClientState::with_role(ClientRole::Typist));
 
         assert_eq!(client_class(&regular), ClientClass::Regular);
         assert_eq!(client_class(&portal), ClientClass::Portal);
         assert_eq!(client_class(&dialog), ClientClass::Dialog);
         assert_eq!(client_class(&sandboxed), ClientClass::Sandboxed);
         assert_eq!(client_class(&xwayland), ClientClass::Denied);
+        assert_eq!(client_class(&typist), ClientClass::Denied, "the typist neither captures nor lists");
+
+        assert!(may_use_typist_keyboard(&typist));
+        for other in [&regular, &portal, &dialog, &sandboxed, &xwayland] {
+            assert!(!may_use_typist_keyboard(other));
+        }
     }
 
     #[test]

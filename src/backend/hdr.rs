@@ -28,9 +28,18 @@
 //!    output goes back to SDR and the HDR state is remembered as failed until a config reload,
 //!    `toggle-hdr` or the next session activation retries it explicitly.
 //!
+//! A headless output (`skarn --headless --output NAME=WxH,hdr`, 04 §4.2) switches the same way
+//! without the KMS parts: step 2 replaces its offscreen target by one in the new format
+//! ([`HEADLESS_HDR_FORMATS`] or the SDR format again), and there are no connector properties to
+//! commit, re-apply or fall back from.
+//!
 //! `hdr = "auto"` is driven by [`Skarn::update_auto_hdr`], called after every render with the
 //! knowledge whether an HDR surface was visible: HDR is requested as soon as one is, SDR is
 //! requested by a timer [`OutputConfig::auto_hdr_timeout`] seconds after the last one went away.
+//! The decision itself is [`content_decision`]. While the screenshot tool shows a frozen picture
+//! of an output, [`OutputColor::hold`] suspends every content-driven change (the switch, its
+//! timer, adopted metadata) until [`Skarn::set_color_hold`] releases it; explicit changes
+//! (`toggle-hdr`, a config reload, hotplug) are not held.
 //!
 //! Content metadata: the mastering display / light levels of fullscreen HDR content are
 //! adopted into [`OutputColor::content_metadata`] and kept for as long as the output stays in
@@ -66,10 +75,11 @@ use tracing::{debug, error, info, warn};
 
 use super::{
     scanner::HdrCapabilities,
+    sink::HEADLESS_HDR_FORMATS,
     surface::{classify_frame_error, SkarnFrameError},
 };
 use crate::{
-    color::{ColorMode, ImageDescription, MasteringDisplay, OutputColorState, Primaries, SdrTransfer},
+    color::{ColorMode, HdrToSdr, ImageDescription, MasteringDisplay, OutputColorState, Primaries, SdrTransfer},
     config::OutputConfig,
     state::Skarn,
 };
@@ -453,6 +463,8 @@ pub struct OutputColor {
     pub state: OutputColorState,
     /// Whether HDR can be enabled: PQ and BT.2020 RGB in the EDID, the connector properties,
     /// FP16 on the primary plane and as a render target (and not disabled by `SKARN_DISABLE_HDR`).
+    /// A headless output has neither connector nor planes: `,hdr` and FP16 as an offscreen
+    /// target are enough ([`OutputColor::headless`]).
     pub hdr_capable: bool,
     /// The display's EDID capabilities.
     pub capabilities: HdrCapabilities,
@@ -502,6 +514,11 @@ pub struct OutputColor {
     pub fp16_plane: bool,
     /// FP16 is a render target format of the renderer (logged).
     pub fp16_render: bool,
+    /// The screenshot tool shows a frozen picture of this output: no content-driven colour change
+    /// (the `hdr = "auto"` switch and its timer, adopted fullscreen metadata) until it is released.
+    /// What the frozen picture covers must not switch the output under it, or the picture the user
+    /// is selecting from would change brightness while they look at it.
+    pub hold: bool,
 }
 
 impl OutputColor {
@@ -546,9 +563,36 @@ impl OutputColor {
             failed: None,
             fp16_plane,
             fp16_render,
+            hold: false,
         };
         color.apply_config(config);
         color.state = color.sdr_state();
+        color
+    }
+
+    /// Creates the state for a headless output (04 §4.2 "HDR"): what `capabilities` claims
+    /// (`,hdr`) is taken as the display's, and HDR only needs the renderer to render FP16
+    /// offscreen (`fp16_render`), since the switch is a new target rather than connector
+    /// properties and a primary plane's format.
+    pub fn headless(
+        config: &OutputConfig,
+        capabilities: HdrCapabilities,
+        fp16_render: bool,
+        sdr_format: Fourcc,
+        disable_hdr: bool,
+    ) -> Self {
+        let hdr_capable = !disable_hdr && capabilities.supports_pq_bt2020() && fp16_render;
+        let mut color = OutputColor::new(
+            config,
+            capabilities,
+            None,
+            None,
+            false,
+            fp16_render,
+            sdr_format,
+            disable_hdr,
+        );
+        color.hdr_capable = hdr_capable;
         color
     }
 
@@ -592,6 +636,7 @@ impl OutputColor {
             description: ImageDescription::SDR_SRGB,
             sdr_white: self.sdr_white,
             sdr_transfer: self.sdr_transfer,
+            hdr_to_sdr: HdrToSdr::Clip,
         }
     }
 
@@ -677,6 +722,18 @@ impl OutputColor {
         }
     }
 
+    /// The peak the display can show, cd/m², for tone-mapping screenshots: the configured or EDID
+    /// maximum luminance while the output is in HDR mode, else [`DEFAULT_MAX_LUMINANCE`]. In SDR
+    /// mode the user saw HDR content clipped at reference white whatever the panel can do, so the
+    /// display is no bound on it and a common mastering peak stands in.
+    pub fn display_peak(&self) -> f32 {
+        if self.state.is_hdr() {
+            self.display_metadata().1
+        } else {
+            DEFAULT_MAX_LUMINANCE
+        }
+    }
+
     /// Whether HDR is in use or requested.
     pub fn wants_hdr(&self) -> bool {
         self.current_target().is_hdr()
@@ -709,6 +766,66 @@ impl OutputColor {
             self.hdr_capable
         )
     }
+}
+
+/// What a render of an output makes the content-driven paths do (see [`content_decision`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ContentDecision {
+    /// Cancel the `hdr = "auto"` fall-back timer (HDR content is back, or the mode is no longer
+    /// `auto`).
+    pub cancel_timer: bool,
+    /// Arm the `hdr = "auto"` fall-back timer (no HDR content is visible on an HDR output).
+    pub arm_timer: bool,
+    /// The colour state to request, if any.
+    pub change: Option<ContentChange>,
+}
+
+/// A colour state change decided by [`content_decision`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ContentChange {
+    /// Switch between SDR and HDR, requested at once.
+    Switch(OutputColorState, ColorChangeReason),
+    /// New HDR metadata on an HDR output: a modeset, so rate-limited by [`METADATA_COALESCE`].
+    Metadata(OutputColorState),
+    /// Same mode, same blob: only the SDR mapping differs (the configuration).
+    Mapping(OutputColorState),
+}
+
+/// The content-driven decisions after a render of the output `color` belongs to: `hdr = "auto"`
+/// switching (with its fall-back timer) and metadata updates for fullscreen HDR content. Nothing at
+/// all while [`OutputColor::hold`] is set, so a frozen screen neither switches nor arms or cancels
+/// the timer; the content keeps being recorded, so the first decision after the release sees what
+/// is shown then.
+pub fn content_decision(color: &OutputColor) -> ContentDecision {
+    if color.hold || !color.hdr_capable {
+        return ContentDecision::default();
+    }
+    let mode = color.effective_mode();
+    let current = color.current_target();
+    let target = color.desired_state();
+    let hdr_content = color.hdr_content;
+
+    let mut decision = ContentDecision {
+        arm_timer: mode == ColorMode::Auto && !hdr_content && current.is_hdr() && color.auto_timer.is_none(),
+        cancel_timer: color.auto_timer.is_some() && (mode != ColorMode::Auto || hdr_content),
+        change: None,
+    };
+    if target == current || color.is_failed(&target) {
+        return decision;
+    }
+    decision.change = Some(if target.is_hdr() != current.is_hdr() {
+        let reason = if mode == ColorMode::Auto {
+            ColorChangeReason::Auto
+        } else {
+            ColorChangeReason::Config
+        };
+        ContentChange::Switch(target, reason)
+    } else if target.is_hdr() && metadata_differs(&target, &current) {
+        ContentChange::Metadata(target)
+    } else {
+        ContentChange::Mapping(target)
+    });
+    decision
 }
 
 fn describe_luminance(value: Option<f32>) -> String {
@@ -782,8 +899,9 @@ fn format_error_is_transient(err: &SkarnFrameError) -> bool {
 
 impl Skarn {
     /// Requests `target` for the output on `crtc`. Applied immediately when no page flip is in
-    /// flight, otherwise right after the flip completes. HDR requests on outputs that cannot do
-    /// HDR are refused with a warning.
+    /// flight, otherwise right after the flip completes; on an output that is off, when it is
+    /// switched back on (no connector-property commit on a disabled CRTC). HDR requests on
+    /// outputs that cannot do HDR are refused with a warning.
     pub fn request_color_state(
         &mut self,
         node: DrmNode,
@@ -805,6 +923,11 @@ impl Skarn {
         }
         if surface.color.state == target {
             surface.color.pending = None;
+            return;
+        }
+        if surface.power.hold_color() {
+            debug!(output = surface.output.name(), %reason, "the output is off: holding the colour state change until it is on");
+            surface.color.pending = Some(PendingColorState { target, reason });
             return;
         }
         if surface.frame_pending() {
@@ -834,11 +957,17 @@ impl Skarn {
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return false;
         };
-        let allocator = device.drm_output_manager.allocator().clone();
+        let Some(kms) = device.kms.as_ref() else {
+            return self.apply_headless_color_state(node, crtc, target, reason);
+        };
+        let allocator = kms.drm_output_manager.allocator().clone();
         let render_formats = device.renderer.render_formats();
-        let device_fd = device.drm_output_manager.device().device_fd().clone();
-        let device_active = device.drm_output_manager.device().is_active();
+        let device_fd = kms.drm_output_manager.device().device_fd().clone();
+        let device_active = kms.drm_output_manager.device().is_active();
         let Some(surface) = device.surfaces.get_mut(&crtc) else {
+            return false;
+        };
+        let Some(drm_output) = surface.sink.drm() else {
             return false;
         };
         let output = surface.output.clone();
@@ -876,8 +1005,7 @@ impl Skarn {
         let connector_change = connector_props.is_some();
 
         // 1. The swapchain format.
-        let previous_format = surface
-            .drm_output
+        let previous_format = drm_output
             .with_compositor(|compositor| (compositor.format(), compositor.modifiers().to_vec()));
         let mut new_format: Option<(Fourcc, Vec<Modifier>)> = None;
         if format_change {
@@ -893,8 +1021,7 @@ impl Skarn {
                     debug!(output = output_name, ?code, "renderer has no explicit modifiers for this format");
                     continue;
                 }
-                let result = surface
-                    .drm_output
+                let result = drm_output
                     .with_compositor(|compositor| compositor.set_format(allocator.clone(), code, modifiers.iter().copied()));
                 match result {
                     Ok(()) => {
@@ -972,13 +1099,13 @@ impl Skarn {
                     }
                     if new_format.is_some() {
                         let (code, modifiers) = previous_format;
-                        let reverted = surface.drm_output.with_compositor(|compositor| {
+                        let reverted = drm_output.with_compositor(|compositor| {
                             compositor.set_format(allocator.clone(), code, modifiers.iter().copied())
                         });
                         if let Err(err) = reverted {
                             error!(output = output_name, "failed to revert the swapchain format: {err}");
                         }
-                        surface.drm_output.reset_buffers();
+                        drm_output.reset_buffers();
                     }
                     if transient {
                         surface.color.pending = Some(PendingColorState { target, reason });
@@ -997,13 +1124,13 @@ impl Skarn {
             // Kept on purpose although smithay leaks one MODE_ID blob per `reset_state` whose
             // mode is unchanged: the reset guarantees a full modeset for the first frame after
             // a swapchain pixel-format change, which NVIDIA needs to pick the new format up.
-            let reset = surface.drm_output.with_compositor(|compositor| compositor.reset_state());
+            let reset = drm_output.with_compositor(|compositor| compositor.reset_state());
             if let Err(err) = reset {
                 warn!(output = output_name, "failed to reset the compositor state: {err}");
             }
         }
         if format_change || connector_change || target != current {
-            surface.drm_output.reset_buffers();
+            drm_output.reset_buffers();
         }
         surface.color.state_applied(target);
         if !(format_change || connector_change || target != current) {
@@ -1031,6 +1158,79 @@ impl Skarn {
         true
     }
 
+    /// [`Skarn::apply_color_state`] for a headless output (04 §4.2 "HDR"): the target's format
+    /// follows the state (FP16 for HDR, the SDR format again for SDR), then the frame is redrawn
+    /// completely and the clients are told, as on KMS. There are no connector properties, and
+    /// the device is never inactive. A target that cannot be created is remembered as failed,
+    /// like a swapchain format KMS rejects.
+    fn apply_headless_color_state(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        target: OutputColorState,
+        reason: ColorChangeReason,
+    ) -> bool {
+        let Some(device) = self.backend.devices.get_mut(&node) else {
+            return false;
+        };
+        let Some(surface) = device.surfaces.get_mut(&crtc) else {
+            return false;
+        };
+        let output = surface.output.clone();
+        let output_name = output.name();
+        let Some(sink) = surface.sink.headless_mut() else {
+            return false;
+        };
+        surface.color.pending = None;
+        // Consumed as on KMS; nothing is committed that could need checking.
+        surface.color.reapply = false;
+        let current = surface.color.state;
+        let want_hdr = target.is_hdr();
+        if want_hdr && !surface.color.hdr_capable {
+            warn!(output = output_name, %reason, "HDR requested but the output does not support it");
+            return false;
+        }
+        if target == current {
+            surface.color.state_applied(target);
+            return true;
+        }
+        if current.is_hdr() != want_hdr {
+            let sdr_format = [surface.color.sdr_format];
+            let formats = if want_hdr {
+                HEADLESS_HDR_FORMATS
+            } else {
+                &sdr_format[..]
+            };
+            if let Err(err) = sink.set_format(&mut device.renderer, &output, formats) {
+                error!(
+                    output = output_name,
+                    %reason,
+                    "cannot switch the headless target for {}: {err}; staying in {}",
+                    describe_state(&target),
+                    describe_state(&current)
+                );
+                surface.color.failed = Some(target);
+                return false;
+            }
+        }
+        // The SDR mapping alone may have changed: what is on the target was drawn with the old
+        // conversion, and nothing damages it.
+        surface.sink.reset_buffers();
+        let format = surface.sink.format();
+        surface.color.state_applied(target);
+        info!(
+            output = output_name,
+            %reason,
+            ?format,
+            "colour state: {} -> {}",
+            describe_state(&current),
+            describe_state(&target)
+        );
+        crate::color::protocol::ColorManagementState::output_changed(self, &output, &target);
+        self.schedule_repaint_output(&output);
+        true
+    }
+
     /// Brings the colour state of every output of `node` back in order after the session was
     /// re-activated: the failure memory is dropped (a resume retries once), a request parked
     /// while the device was inactive (or, without one, whatever the mode wants now) is applied,
@@ -1044,12 +1244,27 @@ impl Skarn {
         let Some(device) = self.backend.devices.get_mut(&node) else {
             return;
         };
-        let device_fd = device.drm_output_manager.device().device_fd().clone();
+        let Some(kms) = device.kms.as_ref() else {
+            return;
+        };
+        let device_fd = kms.drm_output_manager.device().device_fd().clone();
         let mut requests: Vec<(crtc::Handle, String, OutputColorState, ColorChangeReason)> = Vec::new();
         for (crtc, surface) in device.surfaces.iter_mut() {
             // The kernel's VRR state may have been reset while the session was away.
             surface.vrr.reset();
             surface.color.failed = None;
+            // An output that is off stays dark: what it should show is applied when it is
+            // switched on, and its connector checked after its first frame (`power_on`).
+            if surface.power.is_off() {
+                if surface.color.pending.is_none() && surface.color.desired_state() != surface.color.state {
+                    surface.color.pending = Some(PendingColorState {
+                        target: surface.color.desired_state(),
+                        reason: ColorChangeReason::Session,
+                    });
+                }
+                surface.power.held_color |= surface.color.pending.is_some();
+                continue;
+            }
             let (target, reason) = match surface.color.pending.take() {
                 Some(pending) => (pending.target, pending.reason),
                 None => (surface.color.desired_state(), ColorChangeReason::Session),
@@ -1080,7 +1295,7 @@ impl Skarn {
                     }
                     surface.color.blob = new_blob;
                     surface.color.reapply = false;
-                    surface.drm_output.reset_buffers();
+                    surface.sink.reset_buffers();
                     info!(
                         output = surface.output.name(),
                         "re-applied the connector colour properties for {}",
@@ -1161,8 +1376,8 @@ impl Skarn {
         }
     }
 
-    /// Content-driven decisions after a render of `crtc`: `hdr = "auto"` switching (with the
-    /// fall-back timer) and metadata updates for fullscreen HDR content.
+    /// Content-driven decisions after a render of `crtc` ([`content_decision`]): `hdr = "auto"`
+    /// switching (with the fall-back timer) and metadata updates for fullscreen HDR content.
     pub(crate) fn update_auto_hdr(&mut self, node: DrmNode, crtc: crtc::Handle) {
         let Some(surface) = self
             .backend
@@ -1172,22 +1387,13 @@ impl Skarn {
         else {
             return;
         };
-        if !surface.color.hdr_capable {
-            return;
-        }
-        let mode = surface.color.effective_mode();
-        let current = surface.color.current_target();
-        let target = surface.color.desired_state();
-        let hdr_content = surface.color.hdr_content;
-
-        let arm_timer = mode == ColorMode::Auto && !hdr_content && current.is_hdr() && surface.color.auto_timer.is_none();
-        let cancel_timer = surface.color.auto_timer.is_some() && (mode != ColorMode::Auto || hdr_content);
-        if cancel_timer {
+        let decision = content_decision(&surface.color);
+        if decision.cancel_timer {
             if let Some(token) = surface.color.auto_timer.take() {
                 self.handle.remove(token);
             }
         }
-        if arm_timer {
+        if decision.arm_timer {
             self.arm_auto_hdr_timer(node, crtc);
         }
 
@@ -1199,33 +1405,67 @@ impl Skarn {
         else {
             return;
         };
-        if target == current || surface.color.is_failed(&target) {
-            return;
-        }
-        if target.is_hdr() != current.is_hdr() {
-            let reason = if mode == ColorMode::Auto {
-                ColorChangeReason::Auto
-            } else {
-                ColorChangeReason::Config
-            };
-            self.request_color_state(node, crtc, target, reason);
-        } else if target.is_hdr() && metadata_differs(&target, &current) {
-            // A new HDR_OUTPUT_METADATA blob is a modeset: rate-limit content-driven ones.
-            let now = Instant::now();
-            match surface.color.content_change_delay(now) {
-                Some(delay) => {
-                    if surface.color.metadata_timer.is_none() {
-                        self.arm_metadata_timer(node, crtc, delay);
+        match decision.change {
+            None => {}
+            Some(ContentChange::Switch(target, reason)) => self.request_color_state(node, crtc, target, reason),
+            Some(ContentChange::Metadata(target)) => {
+                // A new HDR_OUTPUT_METADATA blob is a modeset: rate-limit content-driven ones.
+                let now = Instant::now();
+                match surface.color.content_change_delay(now) {
+                    Some(delay) => {
+                        if surface.color.metadata_timer.is_none() {
+                            self.arm_metadata_timer(node, crtc, delay);
+                        }
+                    }
+                    None => {
+                        surface.color.last_content_change = Some(now);
+                        self.request_color_state(node, crtc, target, ColorChangeReason::Content);
                     }
                 }
-                None => {
-                    surface.color.last_content_change = Some(now);
-                    self.request_color_state(node, crtc, target, ColorChangeReason::Content);
+            }
+            Some(ContentChange::Mapping(target)) => {
+                self.request_color_state(node, crtc, target, ColorChangeReason::Config)
+            }
+        }
+    }
+
+    /// Sets or clears [`OutputColor::hold`] on the outputs named (every output of the primary
+    /// device if `outputs` is empty); names that match no output are ignored.
+    ///
+    /// Setting it also cancels a running `hdr = "auto"` fall-back timer: the timeout counts from
+    /// the moment the content went away as seen by the user, so after the release the next render
+    /// starts it afresh instead of switching the output a moment after the frozen picture is gone.
+    /// A release schedules a repaint, after which [`Skarn::update_auto_hdr`] decides as usual.
+    #[allow(dead_code)] // Called by the screenshot tool's freeze (SHOT.4, SHOT.7).
+    pub(crate) fn set_color_hold(&mut self, outputs: &[String], hold: bool) {
+        let primary = self.backend.primary_node;
+        let mut released = Vec::new();
+        let mut cancelled = Vec::new();
+        for (node, device) in &mut self.backend.devices {
+            for surface in device.surfaces.values_mut() {
+                let name = surface.output.name();
+                let chosen = if outputs.is_empty() {
+                    *node == primary
+                } else {
+                    outputs.contains(&name)
+                };
+                if !chosen || surface.color.hold == hold {
+                    continue;
+                }
+                surface.color.hold = hold;
+                debug!(output = name, hold, "colour hold changed");
+                if hold {
+                    cancelled.extend(surface.color.auto_timer.take());
+                } else {
+                    released.push(surface.output.clone());
                 }
             }
-        } else {
-            // Same mode, same blob: only the SDR mapping differs (configuration).
-            self.request_color_state(node, crtc, target, ColorChangeReason::Config);
+        }
+        for token in cancelled {
+            self.handle.remove(token);
+        }
+        for output in released {
+            self.schedule_repaint_output(&output);
         }
     }
 
@@ -1301,7 +1541,8 @@ impl Skarn {
         }
     }
 
-    /// The `hdr = "auto"` timer fired: back to SDR unless HDR content came back meanwhile.
+    /// The `hdr = "auto"` timer fired: back to SDR unless HDR content came back meanwhile or the
+    /// output is held ([`OutputColor::hold`]).
     fn auto_hdr_expired(&mut self, node: DrmNode, crtc: crtc::Handle) {
         let Some(surface) = self
             .backend
@@ -1311,8 +1552,10 @@ impl Skarn {
         else {
             return;
         };
+        // Cleared before the hold check: the next decision after the release must be free to arm
+        // a new timer.
         surface.color.auto_timer = None;
-        if surface.color.effective_mode() != ColorMode::Auto || surface.color.hdr_content {
+        if surface.color.hold || surface.color.effective_mode() != ColorMode::Auto || surface.color.hdr_content {
             return;
         }
         if surface.color.current_target().is_hdr() {
@@ -1559,6 +1802,136 @@ mod tests {
         color.apply_config(&config(ColorMode::Sdr));
         assert_eq!(color.override_mode, None);
         assert!(!color.desired_state().is_hdr());
+    }
+
+    /// A real calloop token for `auto_timer` (the decision only looks at whether there is one).
+    fn timer_token(event_loop: &smithay::reexports::calloop::EventLoop<'static, ()>) -> RegistrationToken {
+        event_loop
+            .handle()
+            .insert_source(Timer::from_duration(Duration::from_secs(60)), |_, _, _| TimeoutAction::Drop)
+            .expect("timer")
+    }
+
+    /// Every situation `content_decision` acts on, first without the hold (today's decisions),
+    /// then with it (nothing at all).
+    #[test]
+    fn hold_suspends_content_decisions() {
+        let event_loop = smithay::reexports::calloop::EventLoop::<()>::try_new().expect("event loop");
+        let check = |color: &mut OutputColor, expected: ContentDecision| {
+            color.hold = false;
+            assert_eq!(content_decision(color), expected);
+            color.hold = true;
+            assert_eq!(content_decision(color), ContentDecision::default());
+        };
+
+        // auto: HDR content appears on an SDR output.
+        let mut color = capable(ColorMode::Auto);
+        color.hdr_content = true;
+        let hdr = color.hdr_state();
+        check(
+            &mut color,
+            ContentDecision {
+                change: Some(ContentChange::Switch(hdr, ColorChangeReason::Auto)),
+                ..ContentDecision::default()
+            },
+        );
+
+        // auto: the HDR content went away, the fall-back timer is armed.
+        let mut color = capable(ColorMode::Auto);
+        color.state = color.hdr_state();
+        check(
+            &mut color,
+            ContentDecision {
+                arm_timer: true,
+                ..ContentDecision::default()
+            },
+        );
+        // Armed already: nothing more.
+        color.auto_timer = Some(timer_token(&event_loop));
+        check(&mut color, ContentDecision::default());
+        // The HDR content came back: the timer is cancelled.
+        color.hdr_content = true;
+        check(
+            &mut color,
+            ContentDecision {
+                cancel_timer: true,
+                ..ContentDecision::default()
+            },
+        );
+
+        // on: an SDR output (after a failure was forgotten, say) is switched to HDR.
+        let mut color = capable(ColorMode::Hdr);
+        let hdr = color.hdr_state();
+        check(
+            &mut color,
+            ContentDecision {
+                change: Some(ContentChange::Switch(hdr, ColorChangeReason::Config)),
+                ..ContentDecision::default()
+            },
+        );
+        // A failed HDR state is not retried.
+        color.failed = Some(hdr);
+        check(&mut color, ContentDecision::default());
+
+        // Metadata change: fullscreen content with its own mastering metadata on an HDR output.
+        let mut color = capable(ColorMode::Hdr);
+        color.state = color.hdr_state();
+        check(&mut color, ContentDecision::default());
+        color.set_fullscreen_content(Some(ImageDescription {
+            mastering: Some(MasteringDisplay {
+                primaries: Primaries::BT2020,
+                min_luminance: 0.001,
+                max_luminance: 4000.0,
+            }),
+            max_cll: Some(3000.0),
+            ..ImageDescription::HDR_PQ_BT2020
+        }));
+        let target = color.hdr_state();
+        check(
+            &mut color,
+            ContentDecision {
+                change: Some(ContentChange::Metadata(target)),
+                ..ContentDecision::default()
+            },
+        );
+
+        // Same blob, another SDR mapping.
+        let mut color = capable(ColorMode::Hdr);
+        color.state = color.hdr_state();
+        color.sdr_white = 250.0;
+        let target = color.hdr_state();
+        check(
+            &mut color,
+            ContentDecision {
+                change: Some(ContentChange::Mapping(target)),
+                ..ContentDecision::default()
+            },
+        );
+
+        // An output that cannot do HDR decides nothing, held or not.
+        let mut color = OutputColor::new(&config(ColorMode::Auto), capable_caps(), None, None, true, true, Fourcc::Argb8888, false);
+        color.hdr_content = true;
+        check(&mut color, ContentDecision::default());
+    }
+
+    #[test]
+    fn display_peak_follows_the_mode() {
+        let mut color = capable(ColorMode::Hdr);
+        // SDR: the user saw HDR clipped, whatever the display can do.
+        assert_eq!(color.display_peak(), DEFAULT_MAX_LUMINANCE);
+        color.state = color.hdr_state();
+        assert_eq!(color.display_peak(), 1015.0);
+        // The configured maximum overrides the EDID one.
+        let mut cfg = config(ColorMode::Hdr);
+        cfg.max_luminance = Some(600.0);
+        color.apply_config(&cfg);
+        assert_eq!(color.display_peak(), 600.0);
+        // Neither: the default.
+        let mut caps = capable_caps();
+        caps.max_luminance = None;
+        let mut color = OutputColor::new(&config(ColorMode::Hdr), caps, None, Some(ConnectorColorProps::fake()), true, true, Fourcc::Argb8888, false);
+        color.state = color.hdr_state();
+        assert_eq!(color.display_peak(), DEFAULT_MAX_LUMINANCE);
     }
 
     #[test]

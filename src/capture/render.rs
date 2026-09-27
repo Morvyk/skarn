@@ -28,16 +28,16 @@
 //! urgent, as a repaint does for an output. A session is drawn at most every
 //! [`MIN_WINDOW_FRAME_INTERVAL`]; the pass runs again when one it held back is due.
 //!
-//! The workspace is composed in the capture pass too ([`Skarn::capture_workspace`]), from the
-//! mirrors of the outputs ([`super::views`]). While a session captures the workspace, every
+//! The all-outputs source is composed in the capture pass too ([`Skarn::capture_all_outputs`]), from the
+//! mirrors of the outputs ([`super::views`]). While a session captures the all-outputs source, every
 //! repaint of an output brings its mirror up to date in the output hook, frame pending or not,
-//! and the pass draws the pending workspace frames when a mirror changed (or the pointer moved,
+//! and the pass draws the pending all-outputs frames when a mirror changed (or the pointer moved,
 //! for a session that paints it) and the probe finds something new. A mirror that changed while
 //! a session had no frame waiting makes its next frame urgent. A session is drawn at most every
-//! [`MIN_WORKSPACE_FRAME_INTERVAL`]. While an output has no mirror yet, frames wait for it, at
+//! [`MIN_ALL_OUTPUTS_FRAME_INTERVAL`]. While an output has no mirror yet, frames wait for it, at
 //! most [`MIRROR_WAIT`](super::views::MIRROR_WAIT), and the output is asked to repaint.
 //!
-//! Thumbnails of outputs and of the workspace are drawn from the same mirrors, so while one
+//! Thumbnails of outputs and of the all-outputs source are drawn from the same mirrors, so while one
 //! exists the outputs it shows keep their mirrors up to date in every repaint as well; the
 //! thumbnails themselves are drawn in the capture pass ([`super::views`]).
 //!
@@ -56,8 +56,10 @@
 //! them when the pass finds nothing new for a pending frame of it: a client may commit only to
 //! ask for its next callback (Firefox does whenever it has nothing new to draw), and would never
 //! draw again without it. Those come at most once per refresh of the output they are sent for,
-//! so a client asking again at once does not keep the pass busy. A minimized window gets none:
-//! it is suspended, and its stream shows its last frame until it is restored.
+//! so a client asking again at once does not keep the pass busy. A window on a hidden workspace
+//! gets them too, for its workspace's output: it is not suspended while it is captured
+//! (01 §3.14). A minimized window gets none: it is suspended, and its stream shows its last
+//! frame until it is restored.
 //!
 //! # How
 //!
@@ -100,7 +102,6 @@ use smithay::{
         allocator::{dmabuf::Dmabuf, Fourcc},
         drm::DrmNode,
         renderer::{sync::SyncPoint, Bind, Color32F, ExportMem, Offscreen, Texture},
-        session::Session as _,
     },
     desktop::{utils::surface_primary_scanout_output, Window},
     input::pointer::CursorImageStatus,
@@ -119,7 +120,7 @@ use smithay::{
             Resource,
         },
     },
-    utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size},
+    utils::{Buffer, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size},
     wayland::{
         compositor::with_states,
         seat::WaylandFocus,
@@ -151,10 +152,10 @@ use crate::{
 /// busy loop costs.
 pub const MIN_WINDOW_FRAME_INTERVAL: Duration = Duration::from_millis(4);
 
-/// How often a session on the workspace is drawn at most. The mirrors change at most once per
+/// How often a session on the all-outputs source is drawn at most. The mirrors change at most once per
 /// refresh of their outputs, but the pointer a session paints moves with every input event, and
-/// a workspace frame is the largest capture there is.
-pub const MIN_WORKSPACE_FRAME_INTERVAL: Duration = Duration::from_millis(4);
+/// an all-outputs frame is the largest capture there is.
+pub const MIN_ALL_OUTPUTS_FRAME_INTERVAL: Duration = Duration::from_millis(4);
 
 /// Identifies a capture the GPU is drawing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -166,8 +167,8 @@ pub struct SessionRender {
     pipeline: ScenePipeline,
     /// Where frames for shm buffers are drawn before they are read back.
     staging: Option<Staging>,
-    /// When a frame was last submitted (window and workspace sessions, for
-    /// [`MIN_WINDOW_FRAME_INTERVAL`] and [`MIN_WORKSPACE_FRAME_INTERVAL`]).
+    /// When a frame was last submitted (window and all-outputs sessions, for
+    /// [`MIN_WINDOW_FRAME_INTERVAL`] and [`MIN_ALL_OUTPUTS_FRAME_INTERVAL`]).
     drawn: Option<Instant>,
     /// The pointer image the session's last drawn frame showed, or that its probe found the
     /// session had already (the capture sessions of cursor sessions).
@@ -239,7 +240,7 @@ enum Failure {
 }
 
 /// What the pending frames of one source are drawn from: an output repaint's scene, or a
-/// window's or the workspace's in the capture pass.
+/// window's or the all-outputs source's in the capture pass.
 struct CapturePass {
     node: DrmNode,
     scene: Rc<CaptureScene>,
@@ -289,14 +290,14 @@ impl WindowSchedule {
     }
 }
 
-/// When the frames of workspace captures are drawn ([`Skarn::capture_workspace`]).
+/// When the frames of all-outputs captures are drawn ([`Skarn::capture_all_outputs`]).
 #[derive(Debug, Default)]
-pub struct WorkspaceSchedule {
-    /// Workspace sessions whose pending frame the next pass draws if it shows something new, even
+pub struct AllOutputsSchedule {
+    /// All-outputs sessions whose pending frame the next pass draws if it shows something new, even
     /// though no mirror changed: urgent frames, and frames the rate limit or the wait for the
     /// mirrors held back.
     due: HashSet<SessionId>,
-    /// Where the pointer was and what it showed at the last pass, while a workspace session
+    /// Where the pointer was and what it showed at the last pass, while an all-outputs session
     /// paints it.
     pointer: Option<(Point<f64, Logical>, CursorImageStatus)>,
     /// Until when frames wait for the mirrors of outputs that have none yet; kept once passed
@@ -304,8 +305,8 @@ pub struct WorkspaceSchedule {
     mirror_wait: Option<Instant>,
 }
 
-impl WorkspaceSchedule {
-    /// A frame of the workspace session `session` became pending: an urgent one is drawn by the
+impl AllOutputsSchedule {
+    /// A frame of the all-outputs session `session` became pending: an urgent one is drawn by the
     /// next pass, the others wait until a mirror changes.
     pub fn frame_pending(&mut self, session: SessionId, urgent: bool) {
         if urgent {
@@ -318,8 +319,8 @@ impl Skarn {
     /// The output hook: `render_surface` calls it for the output of `node`/`crtc` once the
     /// output's frame is queued (or failed to be, unless the session is inactive). Draws the
     /// pending frames of the sessions capturing that output that have something new to show;
-    /// their content is the frame shown at `frame_target`. While a session captures the
-    /// workspace or a thumbnail is drawn from the output's mirror, it also brings the mirror up
+    /// their content is the frame shown at `frame_target`. While a session captures all
+    /// outputs or a thumbnail is drawn from the output's mirror, it also brings the mirror up
     /// to date, whether a frame is pending or not: an output that goes idle afterwards would
     /// otherwise leave its mirror stale.
     pub fn capture_after_output_render(&mut self, node: DrmNode, crtc: crtc::Handle, frame_target: Duration) {
@@ -332,10 +333,10 @@ impl Skarn {
         else {
             return;
         };
-        // The workspace and the thumbnails are drawn on the primary GPU, the one it renders every
+        // The all-outputs source and the thumbnails are drawn on the primary GPU, the one it renders every
         // output on.
         let mirror = node == self.backend.primary_node
-            && (self.capture.is_capturing(&CaptureSource::Workspace)
+            && (self.capture.is_capturing(&CaptureSource::AllOutputs)
                 || self.capture.thumbnails.needs_mirror(&output.downgrade()));
         let mut frames: Vec<PendingFrame> = Vec::new();
         for session in self.capture.output_sessions(&output) {
@@ -393,6 +394,7 @@ impl Skarn {
             &mut self.decorations,
             &pointer,
             geometry.scale,
+            None,
         );
         let pass = CapturePass {
             node,
@@ -406,7 +408,7 @@ impl Skarn {
             .into_iter()
             .filter_map(|frame| draw_frame(&mut self.capture, renderer, &pass, frame))
             .collect();
-        // The mirror is what the output shows, without the pointer: the workspace and the
+        // The mirror is what the output shows, without the pointer: the all-outputs source and the
         // thumbnails draw that themselves, over every output.
         let mut mirrored = None;
         if mirror {
@@ -435,7 +437,7 @@ impl Skarn {
     /// client buffers the scene's elements hold, whose explicit-sync release points must not
     /// fire before the GPU is done with them. The event loop holds the scene: the source that
     /// watches the fence owns it and drops it once the fence is readable, which wakes the loop.
-    pub(super) fn capture_keep(&mut self, fence: Option<OwnedFd>, scene: &Rc<CaptureScene>) {
+    pub(crate) fn capture_keep(&mut self, fence: Option<OwnedFd>, scene: &Rc<CaptureScene>) {
         let Some(fence) = fence else {
             return;
         };
@@ -558,7 +560,7 @@ impl Skarn {
         }
         // Nothing is drawn while the session is paused (another VT has the GPU); what changed
         // meanwhile is still recorded when it becomes active again.
-        if !self.backend.session.is_active() {
+        if !self.backend.is_active() {
             return;
         }
         schedule.due.retain(|due| sessions.iter().any(|(session, ..)| session == due));
@@ -577,15 +579,15 @@ impl Skarn {
                 continue;
             };
             let client = place.window.wl_surface().and_then(|surface| surface.client());
-            // The pointer only shows over the window (never over a minimized one): a change
-            // matters where it is or was over it.
+            // The pointer only shows over the window (never over one off screen, minimized or
+            // on a hidden workspace): a change matters where it is or was over it.
             let over = |pointer: &Option<(Point<f64, Logical>, CursorImageStatus)>| {
                 pointer
                     .as_ref()
                     .is_some_and(|(location, _)| place.area.to_f64().contains(*location))
             };
             let pointer_changed =
-                paint_cursors && pointer_changed && !place.minimized && (over(&pointer) || over(&last_pointer));
+                paint_cursors && pointer_changed && place.on_screen() && (over(&pointer) || over(&last_pointer));
             let changed = client.is_some_and(|client| committed.contains(&client.id())) || pointer_changed;
             let Some(frame) = self.capture.pending_frame(session) else {
                 // What changed is new to the session's next frame, which must not wait for the
@@ -613,10 +615,10 @@ impl Skarn {
                 continue;
             }
             self.capture.schedule.due.remove(&session);
-            let companions = if place.minimized {
-                Vec::new()
-            } else {
+            let companions = if place.on_screen() {
                 scene::companions(&self.space, &place.window, place.area)
+            } else {
+                Vec::new()
             };
             frames.push(WindowFrame {
                 frame,
@@ -633,10 +635,16 @@ impl Skarn {
 
     /// How the pending frame of `session`, a session on the window `identifier`, is drawn: the
     /// window as it is now, letterboxed into the session's buffers while its sessions do not
-    /// have its size yet.
+    /// have its size yet. An export frame has the buffer size it was given when it was made,
+    /// which new constraints do not change (they fail no export frame).
     fn window_frame_geometry(&self, session: SessionId, identifier: &ToplevelId) -> Option<SourceGeometry> {
         let geometry = self.capture_geometry(&CaptureSource::Toplevel(identifier.clone()))?;
-        let size = self.capture.session(session)?.constraints.as_ref()?.size;
+        let entry = self.capture.session(session)?;
+        let size = if entry.is_export() {
+            self.capture.pending_frame(session)?.size
+        } else {
+            entry.constraints.as_ref()?.size
+        };
         Some(geometry.letterboxed((size.w, size.h).into()))
     }
 
@@ -678,7 +686,7 @@ impl Skarn {
                 .find(|(window, built, _)| *window == place.window && *built == geometry)
                 .map(|(_, _, scene)| scene.clone());
             let scene = built.unwrap_or_else(|| {
-                let pointer = (!place.minimized).then_some(&pointer);
+                let pointer = place.on_screen().then_some(&pointer);
                 let scene = scene::window_scene(renderer, &place.window, place.area, &companions, &geometry, pointer);
                 let scene = Rc::new(scene);
                 scenes.push((place.window.clone(), geometry, scene.clone()));
@@ -690,7 +698,8 @@ impl Skarn {
                 size: geometry.size,
                 scale: geometry.content_scale(),
                 presented,
-                // A minimized window is suspended: it freezes on its last frame.
+                // A minimized window is suspended: it freezes on its last frame. A hidden one is
+                // not while it is captured, and draws at the capture's pace.
                 window: (!place.minimized).then_some((identifier, place.window)),
             };
             let (session, pending) = (frame.session, frame.frame);
@@ -719,19 +728,19 @@ impl Skarn {
         }
     }
 
-    /// The workspace half of the capture pass (see the module documentation): draws the pending
-    /// frames of workspace sessions when a mirror changed, the pointer moved or changed for a
+    /// The all-outputs source half of the capture pass (see the module documentation): draws the pending
+    /// frames of all-outputs sessions when a mirror changed, the pointer moved or changed for a
     /// session that paints it, the frame is urgent or was held back, or the session's damage
-    /// tracking does not fit the workspace any more; the probe then decides whether there is
-    /// anything to draw. Drops the mirrors with the last workspace session, but for those
+    /// tracking does not fit the all-outputs source any more; the probe then decides whether there is
+    /// anything to draw. Drops the mirrors with the last all-outputs session, but for those
     /// thumbnails are drawn from.
-    pub(super) fn capture_workspace(&mut self) {
+    pub(super) fn capture_all_outputs(&mut self) {
         let sessions: Vec<(SessionId, bool)> = self
             .capture
             .sessions()
             .filter(|session| session.is_live())
             .filter_map(|session| match (&session.source, session.kind) {
-                (CaptureSource::Workspace, SessionKind::Image { paint_cursors }) => Some((session.id, paint_cursors)),
+                (CaptureSource::AllOutputs, SessionKind::Image { paint_cursors }) => Some((session.id, paint_cursors)),
                 _ => None,
             })
             .collect();
@@ -742,18 +751,18 @@ impl Skarn {
                     .mirrors
                     .retain_where(|output| thumbnails.needs_mirror(output));
             }
-            self.capture.workspace = WorkspaceSchedule::default();
+            self.capture.all_outputs = AllOutputsSchedule::default();
             return;
         }
         // Nothing is drawn while the session is paused (another VT has the GPU); the outputs
         // repaint, and so bring their mirrors up to date, when it becomes active again.
-        if !self.backend.session.is_active() {
+        if !self.backend.is_active() {
             return;
         }
         let outputs: Vec<Output> = self.space.outputs().cloned().collect();
         self.capture.mirrors.retain(&outputs);
         let mirrors_changed = self.capture.mirrors.take_changed();
-        let schedule = &mut self.capture.workspace;
+        let schedule = &mut self.capture.all_outputs;
         schedule.due.retain(|due| sessions.iter().any(|(session, _)| session == due));
         let paints = sessions.iter().any(|(_, paint_cursors)| *paint_cursors);
         let pointer = paints.then(|| (self.pointer.current_location(), self.cursor_status.clone()));
@@ -761,7 +770,7 @@ impl Skarn {
 
         let now = Instant::now();
         let waiting = self.wait_for_mirrors(&outputs, now);
-        let Some(geometry) = self.capture_geometry(&CaptureSource::Workspace) else {
+        let Some(geometry) = self.capture_geometry(&CaptureSource::AllOutputs) else {
             return;
         };
         let mut frames: Vec<PendingFrame> = Vec::new();
@@ -769,7 +778,7 @@ impl Skarn {
             let changed = mirrors_changed || (paint_cursors && pointer_changed);
             let Some(frame) = self.capture.pending_frame(session) else {
                 // What changed is new to the session's next frame, which must not wait for the
-                // workspace to change once more.
+                // all-outputs source to change once more.
                 if changed {
                     self.capture.mark_stale(session);
                 }
@@ -783,32 +792,32 @@ impl Skarn {
             }
             let render = self.capture.renders.get(&session);
             let fits = render.is_some_and(|render| render.pipeline.fits(geometry.size, geometry.scale));
-            if !changed && fits && !self.capture.workspace.due.contains(&session) {
+            if !changed && fits && !self.capture.all_outputs.due.contains(&session) {
                 continue;
             }
             if waiting {
                 // The pass runs again when the mirrors come or the wait is over.
-                self.capture.workspace.due.insert(session);
+                self.capture.all_outputs.due.insert(session);
                 continue;
             }
             let next = render
                 .and_then(|render| render.drawn)
-                .map(|drawn| drawn + MIN_WORKSPACE_FRAME_INTERVAL)
+                .map(|drawn| drawn + MIN_ALL_OUTPUTS_FRAME_INTERVAL)
                 .filter(|next| *next > now);
             if let Some(next) = next {
-                self.capture.workspace.due.insert(session);
+                self.capture.all_outputs.due.insert(session);
                 self.capture_wake_at(next);
                 continue;
             }
-            self.capture.workspace.due.remove(&session);
+            self.capture.all_outputs.due.remove(&session);
             frames.push(frame);
         }
         if !frames.is_empty() {
-            self.draw_workspace_frames(frames, &outputs, geometry, now);
+            self.draw_all_outputs_frames(frames, &outputs, geometry, now);
         }
     }
 
-    /// Whether workspace frames wait for the mirrors of `outputs` at `now`: while an output has
+    /// Whether all-outputs frames wait for the mirrors of `outputs` at `now`: while an output has
     /// no mirror yet, for [`MIRROR_WAIT`] at most since this found it missing. The outputs
     /// without one are asked to repaint then, which makes their mirrors, and the pass runs again
     /// when the wait is over; an output still without a mirror by then is black in the frames.
@@ -818,14 +827,14 @@ impl Skarn {
             .filter(|output| self.capture.mirrors.get(output).is_none())
             .collect();
         if missing.is_empty() {
-            self.capture.workspace.mirror_wait = None;
+            self.capture.all_outputs.mirror_wait = None;
             return false;
         }
-        if let Some(deadline) = self.capture.workspace.mirror_wait {
+        if let Some(deadline) = self.capture.all_outputs.mirror_wait {
             return now < deadline;
         }
         let deadline = now + MIRROR_WAIT;
-        self.capture.workspace.mirror_wait = Some(deadline);
+        self.capture.all_outputs.mirror_wait = Some(deadline);
         for output in missing {
             self.schedule_repaint_output(output);
         }
@@ -833,9 +842,9 @@ impl Skarn {
         true
     }
 
-    /// Draws `frames` (pending frames of workspace sessions) on the primary GPU from one scene
+    /// Draws `frames` (pending frames of all-outputs sessions) on the primary GPU from one scene
     /// of the mirrors of `outputs`, as `geometry` places them, at `now`.
-    fn draw_workspace_frames(
+    fn draw_all_outputs_frames(
         &mut self,
         frames: Vec<PendingFrame>,
         outputs: &[Output],
@@ -864,7 +873,7 @@ impl Skarn {
         // state again, but nothing else should find the renderer changed behind its back.
         let display_color = renderer.output_color();
         renderer.set_output_color(OutputColorState::SDR);
-        let scene = scene::workspace_scene(renderer, &mirrors, &geometry, Some(&pointer));
+        let scene = scene::all_outputs_scene(renderer, &mirrors, &geometry, Some(&pointer));
         let pass = CapturePass {
             node,
             scene: Rc::new(scene),
@@ -912,7 +921,7 @@ impl Skarn {
         }
         // Nothing is drawn while the session is paused (another VT has the GPU); the frames wait,
         // and the next pass after it becomes active draws them.
-        if !self.backend.session.is_active() {
+        if !self.backend.is_active() {
             return;
         }
         let mut frames: Vec<(PendingFrame, PointerImage)> = Vec::new();
@@ -1074,9 +1083,18 @@ impl Skarn {
 
     /// The output a hidden `window` gets its frame callbacks from the capture for; `None` when
     /// the display shows the window (it draws at the display's pace), and for a window that is
-    /// minimized or closed.
-    pub(super) fn hidden_window_output(&self, window: &Window) -> Option<Output> {
-        self.space.element_location(window)?;
+    /// minimized or closed. A window parked on a hidden workspace gets them for its workspace's
+    /// output (the first output while that one is gone), whose refresh rate is the one it would
+    /// draw at when shown.
+    pub(crate) fn hidden_window_output(&self, window: &Window) -> Option<Output> {
+        if self.space.element_location(window).is_none() {
+            if !window.alive() || !self.workspaces.set.is_hidden_member(window) {
+                return None;
+            }
+            return self
+                .window_workspace_output(window)
+                .or_else(|| self.space.outputs().next().cloned());
+        }
         let surface = window.wl_surface()?;
         let shown = with_states(&surface, |states| surface_primary_scanout_output(&surface, states)).is_some();
         if shown {
@@ -1223,6 +1241,23 @@ pub(super) fn draw_test_frame(
     draw_frame(capture, renderer, &pass, frame)
 }
 
+/// Finishes capture `id` of [`draw_test_frame`] once the GPU is done with it, as
+/// [`Skarn::capture_gpu_done`] does: an shm frame is copied into its buffer, and the frame is
+/// `ready`.
+#[cfg(test)]
+pub(super) fn finish_test_frame(capture: &mut CaptureState, renderer: &mut VulkanRenderer, id: InFlightId) {
+    let entry = capture.in_flight.remove(&id).expect("a capture in flight");
+    if let Target::Shm {
+        buffer,
+        region,
+        readback,
+    } = &entry.target
+    {
+        copy_into_shm(renderer, readback, buffer, *region).expect("the copy into the shm buffer");
+    }
+    capture.frame_ready(entry.frame, &entry.damage, entry.presented);
+}
+
 /// Renders into the client's `dmabuf`, redrawing `stale` besides what changed since the
 /// session's last frame. Returns the target to keep and the fence to wait for.
 fn draw_dmabuf(
@@ -1319,7 +1354,7 @@ fn shm_fourccs(format: wl_shm::Format) -> Option<(Fourcc, Fourcc)> {
 
 /// The fd that becomes readable when `sync` is reached; `None` when it is already, or when it
 /// cannot be exported (then it has been waited for here).
-pub(super) fn fence_fd(sync: &SyncPoint) -> Option<OwnedFd> {
+pub(crate) fn fence_fd(sync: &SyncPoint) -> Option<OwnedFd> {
     if sync.is_reached() {
         return None;
     }

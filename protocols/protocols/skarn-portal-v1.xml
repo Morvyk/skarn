@@ -31,14 +31,16 @@
     reaches the compositor over a socket Skarn created and handed down in
     WAYLAND_SOCKET. Every other client, XWayland, sandboxed clients and the
     portal's own dialog clients included, never sees the global; binding it
-    anyway is the usual wl_registry error.
+    anyway is the usual wl_registry error. A third global, skarn_notifier_v1,
+    is advertised to the same client by a Skarn that sends desktop
+    notifications through the portal.
 
     The protocol carries what the standard protocols cannot express:
 
     - the consent UI that Skarn draws itself: the screencast source picker and
       the global shortcuts dialog;
-    - the "whole workspace" (all outputs) image capture source, handed out as an
-      ordinary ext_image_capture_source_v1;
+    - the all-outputs image capture source (every output composed), handed out
+      as an ordinary ext_image_capture_source_v1;
     - global shortcut grabs, with activation and deactivation events;
     - dialog clients: portal dialog processes (the file chooser) connected
       through a socket the portal hands in, parented to the window of the
@@ -100,7 +102,7 @@
 
     <enum name="capability" bitfield="true">
       <entry name="picker" value="1" summary="create_screencast_picker shows a picker"/>
-      <entry name="workspace_source" value="2" summary="create_workspace_source gives a working source"/>
+      <entry name="all_outputs_source" value="2" summary="create_all_outputs_source gives a working source"/>
       <entry name="shortcuts" value="4" summary="register_shortcut and create_shortcuts_dialog work"/>
       <entry name="dialog_clients" value="8" summary="create_dialog_client parents dialogs"/>
       <entry name="cursor_sessions" value="16"
@@ -123,7 +125,7 @@
         Sent once, first. The value does not change while the manager is
         bound. A request whose capability bit is missing is not a protocol
         error: pickers and shortcut dialogs are cancelled with reason
-        unavailable, shortcuts are rejected with reason unavailable, workspace
+        unavailable, shortcuts are rejected with reason unavailable, all-outputs
         sources are inert (their capture sessions stop at once) and dialog
         clients are accepted without a parent.
       </description>
@@ -205,7 +207,7 @@
       <arg name="id" type="new_id" interface="skarn_screencast_picker_v1"/>
     </request>
 
-    <request name="create_workspace_source">
+    <request name="create_all_outputs_source">
       <description summary="a capture source covering every output">
         Creates an ext_image_capture_source_v1 whose images show all outputs
         composed in the compositor's global layout: the bounding box of the
@@ -213,7 +215,7 @@
         8192 pixels per side. It is used with ext_image_copy_capture_manager_v1
         like any other source. Its buffer constraints change when outputs are
         added, removed, moved, rescaled or change mode. Without the
-        workspace_source capability the source is inert.
+        all_outputs_source capability the source is inert.
       </description>
       <arg name="source" type="new_id" interface="ext_image_capture_source_v1"/>
     </request>
@@ -323,7 +325,7 @@
     <enum name="source_type" bitfield="true">
       <entry name="monitor" value="1" summary="one output"/>
       <entry name="window" value="2" summary="one toplevel window"/>
-      <entry name="workspace" value="4" summary="all outputs as laid out"/>
+      <entry name="all_outputs" value="4" summary="all outputs as laid out"/>
     </enum>
 
     <enum name="persist_mode">
@@ -366,8 +368,8 @@
     <request name="set_source_types">
       <description summary="what may be shared">
         Unknown bits are ignored; a value without any known bit is the
-        invalid_source_types error. The workspace entry is only offered when
-        at least two outputs exist. The workspace and individual outputs are
+        invalid_source_types error. The all_outputs entry is only offered when
+        at least two outputs exist. All outputs and individual outputs are
         mutually exclusive in one selection; windows combine with either when
         several sources may be selected.
       </description>
@@ -419,7 +421,7 @@
       <arg name="identifier" type="string"/>
     </request>
 
-    <request name="preselect_workspace">
+    <request name="preselect_all_outputs">
       <description summary="preselect all outputs"/>
     </request>
 
@@ -452,10 +454,10 @@
       <arg name="height" type="int"/>
     </event>
 
-    <event name="selected_workspace">
+    <event name="selected_all_outputs">
       <description summary="the user chose all outputs">
         The portal creates the source with
-        skarn_portal_manager_v1.create_workspace_source.
+        skarn_portal_manager_v1.create_all_outputs_source.
       </description>
     </event>
 
@@ -674,7 +676,7 @@
       screenshots and color picking: its presence is the capability.
 
       It is a separate global so that no interface of this protocol ever has
-      to change version: skarn_portal_manager_v1.create_workspace_source
+      to change version: skarn_portal_manager_v1.create_all_outputs_source
       creates ext_image_capture_source_v1 objects, a new_id inherits the
       version of the object whose request creates it, and
       ext_image_capture_source_v1 only exists in version 1.
@@ -754,5 +756,77 @@
       <description summary="no pixel was chosen"/>
       <arg name="reason" type="uint" enum="cancel_reason"/>
     </event>
+  </interface>
+
+  <interface name="skarn_notifier_v1" version="1">
+    <description summary="desktop notifications on Skarn's behalf">
+      A third global of this protocol, advertised to exactly the same client as
+      skarn_portal_manager_v1, by a Skarn that sends notifications: its
+      presence is the capability. Skarn has no D-Bus connection of its own;
+      it asks the portal to show notifications through the session bus's
+      org.freedesktop.Notifications service.
+
+      Skarn sends notify events. The portal answers each with exactly one
+      sent or failed request naming its serial, and carries out the actions
+      the user invokes itself. Serials start at 1 for each bound object, grow
+      by one per notify, and are never 0. Skarn keeps every notify within the
+      4096-byte message limit (summary at most 256 bytes, body at most 1024,
+      paths at most 1024; a longer path is sent as the empty string with no
+      actions).
+    </description>
+
+    <enum name="error">
+      <entry name="invalid_string" value="0" summary="a string argument is too long or not UTF-8"/>
+      <entry name="invalid_serial" value="1" summary="sent or failed for a serial never notified, or answered twice"/>
+    </enum>
+
+    <enum name="action" bitfield="true">
+      <entry name="open" value="1" summary="clicking the notification opens file with the default application"/>
+      <entry name="show_in_folder" value="2" summary="a 'Show in Folder' button shows file in the file manager"/>
+    </enum>
+
+    <enum name="urgency">
+      <entry name="low" value="0"/>
+      <entry name="normal" value="1"/>
+      <entry name="critical" value="2"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="stop receiving notifications">
+        Notifications already shown are not affected.
+      </description>
+    </request>
+
+    <event name="notify">
+      <description summary="show a notification">
+        image is the absolute path of an image to show (the image-path
+        hint), or empty. file is the absolute path the actions act on, or
+        empty, in which case actions is 0. timeout is in milliseconds; -1
+        leaves it to the server, 0 never expires.
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="app_name" type="string"/>
+      <arg name="app_icon" type="string"/>
+      <arg name="summary" type="string"/>
+      <arg name="body" type="string"/>
+      <arg name="image" type="string"/>
+      <arg name="file" type="string"/>
+      <arg name="actions" type="uint" enum="action"/>
+      <arg name="urgency" type="uint" enum="urgency"/>
+      <arg name="timeout" type="int"/>
+    </event>
+
+    <request name="sent">
+      <description summary="the notification server took the notification"/>
+      <arg name="serial" type="uint"/>
+    </request>
+
+    <request name="failed">
+      <description summary="the notification could not be shown">
+        reason is for Skarn's log (no notification server, a D-Bus error).
+      </description>
+      <arg name="serial" type="uint"/>
+      <arg name="reason" type="string"/>
+    </request>
   </interface>
 </protocol>

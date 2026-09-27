@@ -13,6 +13,10 @@
 //!   chooser). Unprivileged: it may list windows like a regular client but never capture, and
 //!   its windows are parented to the application that asked for the dialog.
 //! * [`ClientRole::Sandboxed`]: connected through a `wp_security_context_v1` listener.
+//! * [`ClientRole::Typist`]: Skarn's own typist ([`crate::synthetic::typist`]), a thread of this
+//!   process on a socket pair that types the IPC's `type` and `send-keys` through a virtual
+//!   keyboard. It sees that keyboard's manager and nothing privileged: no capture, no window
+//!   list.
 //!
 //! XWayland is the one client without a role: Smithay inserts it with its own
 //! `XWaylandClientData`, and every check treats a missing role as the least privileged.
@@ -34,7 +38,12 @@
 //! than allowed to take the compositor's event loop down with it. The display socket cannot be
 //! closed like that: it rests after a failed `accept` and listens again ([`RetryingListener`]).
 
-use std::{fmt, io, os::unix::net::UnixStream, sync::Arc, time::Duration};
+use std::{
+    fmt, io,
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    sync::Arc,
+    time::Duration,
+};
 
 use smithay::reexports::calloop::{
     self,
@@ -67,6 +76,8 @@ pub enum ClientRole {
     PortalDialog { dialog: DialogId },
     /// Connected through a `wp_security_context_v1` listener (Flatpak, …).
     Sandboxed(SecurityContext),
+    /// Skarn's typist, inserted over a socket pair by the typist's setup (02 §13.6).
+    Typist,
 }
 
 /// The kind of role, for the log (`role=sandboxed`). The sandbox's own names are logged as
@@ -78,6 +89,7 @@ impl fmt::Display for ClientRole {
             ClientRole::Portal => "portal",
             ClientRole::PortalDialog { .. } => "portal-dialog",
             ClientRole::Sandboxed(_) => "sandboxed",
+            ClientRole::Typist => "typist",
         })
     }
 }
@@ -97,6 +109,14 @@ pub struct ClientState {
     /// display socket or a security-context listener), `"xdg-desktop-portal-skarn"` for the
     /// portal, `None` for dialog clients (SO_PEERCRED of the portal's socketpair names the portal).
     pub program: Option<String>,
+    /// The peer's process (`SO_PEERCRED`) for clients that connected to a listening socket, which
+    /// the IPC reports as a window's `pid` (02 §12.6). `None` for the portal and its dialogs.
+    #[allow(dead_code)] // Read by the IPC's window model (S1.IPC.4).
+    pub pid: Option<u32>,
+    /// A pidfd of that process (`SO_PEERPIDFD`, kernels from 6.5): `kill-window` signals through
+    /// it, so a pid reused after the client exited is never hit.
+    #[allow(dead_code)] // Read by `kill-window` (S1.IPC.6).
+    pub pidfd: Option<OwnedFd>,
 }
 
 impl ClientState {
@@ -174,6 +194,8 @@ impl Skarn {
         let pid = peer_pid(&stream);
         let data = Arc::new(ClientState {
             program: pid.and_then(process_name),
+            pid: pid.and_then(|pid| u32::try_from(pid).ok()),
+            pidfd: crate::ipc::admission::peer_pidfd(&stream),
             ..ClientState::with_role(role)
         });
         let client = match self.display_handle.insert_client(stream, data.clone()) {
@@ -511,6 +533,7 @@ mod tests {
         assert!(matches!(state.role, ClientRole::Regular));
         assert!(state.disconnect.is_none());
         assert!(state.program.is_none());
+        assert!(state.pid.is_none() && state.pidfd.is_none());
     }
 
     /// Puts `listener` into `event_loop` the way a security context's listener goes into

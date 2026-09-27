@@ -1,0 +1,13 @@
+Wayland protocol XML files of skarn-protocols.
+
+skarn-portal-v1.xml
+    Skarn's own protocol between the compositor and xdg-desktop-portal-skarn (MIT, as the
+    rest of Skarn).
+
+hyprland-toplevel-export-v1.xml
+    Vendored unchanged from Quickshell 0.3.1
+    (src/wayland/screencopy/hyprland_screencopy/hyprland-toplevel-export-v1.xml), which took
+    it from Hyprland's hyprland-protocols. Copyright (c) 2022 Vaxry, BSD-3-Clause; the licence
+    text is the <copyright> element at the top of the file and must stay there. Skarn serves
+    version 2 (frames addressed by zwlr_foreign_toplevel_handle_v1) for Quickshell's live
+    window previews. Do not edit it: fixes belong upstream.

@@ -6,7 +6,7 @@
 //! title, an icon, a button glyph) and the result is cached as a texture; the per-frame work
 //! is GPU only.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use smithay::{
     backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
     utils::Transform,
@@ -83,6 +83,14 @@ impl Rgba {
     /// `self` with its alpha replaced.
     pub fn with_alpha(self, a: u8) -> Rgba {
         Rgba { a, ..self }
+    }
+}
+
+/// Always `"#rrggbbaa"`, which [`Rgba::parse`] reads back exactly.
+impl Serialize for Rgba {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Rgba { r, g, b, a } = *self;
+        serializer.collect_str(&format_args!("#{r:02x}{g:02x}{b:02x}{a:02x}"))
     }
 }
 

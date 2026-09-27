@@ -238,12 +238,32 @@ impl fmt::Display for ImageDescription {
 /// Displays in SDR mode apply roughly a 2.2 power curve, so decoding with the same curve
 /// reproduces what the user sees in SDR mode; the piecewise sRGB curve is available for
 /// those who prefer it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SdrTransfer {
     #[default]
     Gamma22,
     Srgb,
+}
+
+/// How HDR content is brought into an SDR target (`docs/HDR.md`, "HDR content on SDR
+/// targets").
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum HdrToSdr {
+    /// Reference white to 1.0, everything brighter clipped (portal contract D30): the display
+    /// and every capture but the native screenshot's stills.
+    #[default]
+    Clip,
+    /// [`math::Rolloff`]: HDR-tagged sources ([`ImageDescription::is_hdr`]) keep everything up
+    /// to `knee` times reference white and roll off above it, their peak (at most `peak_cap`
+    /// cd/m²) landing on reference white. SDR sources convert exactly as with `Clip`, so they
+    /// stay bit-exact ("white stays white").
+    Rolloff {
+        /// Where the roll-off starts, relative to reference white.
+        knee: f32,
+        /// The most the source's peak is taken to be, cd/m² (the display's peak).
+        peak_cap: f32,
+    },
 }
 
 /// How an output's framebuffer is encoded and how SDR content is mapped into it.
@@ -255,6 +275,11 @@ pub struct OutputColorState {
     pub sdr_white: f32,
     /// Curve used to decode SDR content in HDR mode.
     pub sdr_transfer: SdrTransfer,
+    /// How HDR sources are brought into the SDR range. Only read when the target is SDR
+    /// (description not PQ or HLG); [`OutputColorState::is_passthrough`] ignores it, so it
+    /// never changes which sources pass through. `Clip` everywhere but the native
+    /// screenshot's stills.
+    pub hdr_to_sdr: HdrToSdr,
 }
 
 impl OutputColorState {
@@ -266,6 +291,7 @@ impl OutputColorState {
         description: ImageDescription::SDR_SRGB,
         sdr_white: Self::DEFAULT_SDR_WHITE,
         sdr_transfer: SdrTransfer::Gamma22,
+        hdr_to_sdr: HdrToSdr::Clip,
     };
 
     /// An HDR (PQ / BT.2020) state with the given mastering metadata and SDR mapping.
@@ -290,6 +316,7 @@ impl OutputColorState {
             description,
             sdr_white,
             sdr_transfer,
+            hdr_to_sdr: HdrToSdr::Clip,
         }
     }
 
@@ -330,7 +357,7 @@ impl OutputColorState {
 }
 
 /// Requested HDR behaviour of an output (config `hdr = "off" | "on" | "auto"`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum ColorMode {
     /// Always SDR (`hdr = "off"`).
     #[default]
@@ -471,5 +498,44 @@ mod tests {
             ..ImageDescription::HDR_PQ_BT2020
         };
         assert!(!hdr.is_passthrough(&p3));
+    }
+
+    #[test]
+    fn existing_states_clip_and_passthrough_ignores_the_tone_mapping() {
+        assert_eq!(OutputColorState::SDR.hdr_to_sdr, HdrToSdr::Clip);
+        assert_eq!(hdr_output().hdr_to_sdr, HdrToSdr::Clip);
+        assert_eq!(HdrToSdr::default(), HdrToSdr::Clip);
+        let rolloff = HdrToSdr::Rolloff {
+            knee: 0.9,
+            peak_cap: 1015.0,
+        };
+        let mut hlg = ImageDescription::HDR_PQ_BT2020;
+        hlg.transfer = TransferFunction::Hlg;
+        let mut bright = ImageDescription::SDR_SRGB;
+        bright.luminance.max = 400.0;
+        let gamma22 = ImageDescription {
+            transfer: TransferFunction::Gamma22,
+            ..ImageDescription::SDR_SRGB
+        };
+        let sources = [
+            ImageDescription::SDR_SRGB,
+            gamma22,
+            bright,
+            ImageDescription::HDR_PQ_BT2020,
+            hlg,
+        ];
+        for clip in [OutputColorState::SDR, hdr_output()] {
+            let tone_mapped = OutputColorState {
+                hdr_to_sdr: rolloff,
+                ..clip
+            };
+            for source in &sources {
+                assert_eq!(
+                    clip.is_passthrough(source),
+                    tone_mapped.is_passthrough(source),
+                    "{source}"
+                );
+            }
+        }
     }
 }

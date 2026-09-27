@@ -196,7 +196,8 @@ pub fn taken<G: GrabObject>(
     let chords = binds
         .iter()
         .map(Keybind::chord)
-        .chain(grabs.iter().filter(|grab| grab.active).map(|grab| grab.chord));
+        .chain(grabs.iter().filter(|grab| grab.active).map(|grab| grab.chord))
+        .chain(grabs.client_chords().map(|client| client.chord));
     let mut taken: Vec<(Chord, Clash)> = Vec::new();
     for chord in chords {
         if taken.iter().any(|(known, _)| *known == chord) {
@@ -838,7 +839,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::{parse_keybind, Action, Command, NamedAction},
+        config::{parse_keybind, Action, Command},
         decor::{DecorationsConfig, IconSource},
         ui::kit::{grow, widgets::RING_REACH, Prim},
     };
@@ -883,7 +884,7 @@ mod tests {
     /// dialog for `app_id` with the shortcuts `rows` reads them.
     fn taken_for(app_id: &str, rows: &[&str]) -> Taken {
         let binds = vec![
-            parse_keybind("Super+Shift+R", Action::Named(NamedAction::ReloadConfig)).unwrap(),
+            parse_keybind("Super+Shift+R", Action::ReloadConfig {}).unwrap(),
             parse_keybind("Super+Return", Action::spawn(Command::Shell("kitty".into()))).unwrap(),
         ];
         let mut grabs = ShortcutGrabs::default();
@@ -947,6 +948,7 @@ mod tests {
             keycode: Keycode::new(38),
             modified: keysym,
             raw_latin: Some(keysym),
+            text: None,
             mods: ModifiersState {
                 logo,
                 ctrl,

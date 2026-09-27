@@ -18,6 +18,7 @@
 //! | a modifier or lock key as the key, whatever the modifiers        | `rejected(unsafe)`                      |
 //! | a virtual terminal switch or the chord of a `[binds]` entry      | `rejected(reserved)`                    |
 //! | the chord of another active grab, of any application            | `rejected(taken)`                       |
+//! | the chord of an IPC connection's runtime bind                    | `rejected(taken)`                       |
 //! | anything else                                                    | `registered(canonical, description)`    |
 //!
 //! Skarn always wins: its own bindings and the virtual terminal switches come first, and a
@@ -65,7 +66,7 @@ use smithay::{
 };
 use tracing::info;
 
-use crate::config::{parse_chord, Action, Chord, Keybind, NamedAction};
+use crate::config::{parse_chord, Action, Chord, Keybind};
 
 /// Where a grab's events go: its `skarn_shortcut_v1`, or a recorder in the tests.
 pub trait GrabObject {
@@ -156,12 +157,25 @@ pub enum Conflict {
     App { app_id: String, shortcut_id: String },
 }
 
+/// A chord an IPC connection holds as a runtime bind ([`crate::ipc::binds`]): no grab may have
+/// it, as no runtime bind may have a grab's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientChord {
+    pub chord: Chord,
+    /// The program holding it, for the shortcuts dialog's warning.
+    pub owner: String,
+    /// The bind's description.
+    pub description: String,
+}
+
 /// Every global shortcut grab and the keys holding them down (see the [module docs](self)).
 #[derive(Debug)]
 pub struct ShortcutGrabs<G: GrabObject = SkarnShortcutV1> {
     /// In the order they were registered.
     grabs: Vec<Grab<G>>,
     held: Vec<Held<G::Id>>,
+    /// The runtime binds' chords, which the IPC keeps up to date.
+    client_chords: Vec<ClientChord>,
 }
 
 impl<G: GrabObject> Default for ShortcutGrabs<G> {
@@ -169,6 +183,7 @@ impl<G: GrabObject> Default for ShortcutGrabs<G> {
         ShortcutGrabs {
             grabs: Vec::new(),
             held: Vec::new(),
+            client_chords: Vec::new(),
         }
     }
 }
@@ -203,6 +218,13 @@ impl<G: GrabObject> ShortcutGrabs<G> {
         if let Some(conflict) = reserved(chord, binds) {
             return Some(conflict);
         }
+        // A runtime bind reads to the application as another application's shortcut.
+        if let Some(client) = self.client_chords.iter().find(|client| client.chord == *chord) {
+            return Some(Conflict::App {
+                app_id: client.owner.clone(),
+                shortcut_id: client.description.clone(),
+            });
+        }
         let replaced = |grab: &Grab<G>| {
             replaced.is_some_and(|(app_id, rows)| grab.app_id == app_id && rows.contains(&grab.shortcut_id.as_str()))
         };
@@ -234,6 +256,18 @@ impl<G: GrabObject> ShortcutGrabs<G> {
         for held in self.held.iter_mut().filter(|held| held.grab == *id) {
             held.down = false;
         }
+    }
+
+    /// The IPC's runtime binds are on `chords` now: grabs are refused them from here on
+    /// (`rejected(taken)`). A runtime bind is never registered on an active grab's chord, so no
+    /// grab has to go.
+    pub fn set_client_chords(&mut self, chords: Vec<ClientChord>) {
+        self.client_chords = chords;
+    }
+
+    /// The runtime binds' chords, for the shortcuts dialog.
+    pub fn client_chords(&self) -> impl Iterator<Item = &ClientChord> {
+        self.client_chords.iter()
     }
 
     /// Every grab, in the order they were registered.
@@ -353,22 +387,18 @@ fn reserved(chord: &Chord, binds: &[Keybind]) -> Option<Conflict> {
 /// A `[binds]` action in the config's words, for the shortcuts dialog's warning ("Used by
 /// Skarn: reload-config"), so the user finds the entry in their config.
 fn describe_action(action: &Action) -> String {
-    match action {
-        Action::Named(named) => match named {
-            NamedAction::Exit => "exit",
-            NamedAction::CloseWindow => "close-window",
-            NamedAction::ReloadConfig => "reload-config",
-            NamedAction::ToggleMaximize => "toggle-maximize",
-            NamedAction::ToggleFullscreen => "toggle-fullscreen",
-            NamedAction::MinimizeWindow => "minimize-window",
-            NamedAction::CycleWindow => "cycle-window",
-            NamedAction::RestoreWindow => "restore-window",
-            NamedAction::StopSharing => "stop-sharing",
-        }
-        .to_string(),
-        Action::Spawn(spawn) => format!("spawn {}", spawn.spawn),
-        Action::Vt(vt) => format!("vt {}", vt.vt),
-        Action::ToggleHdr(hdr) => format!("toggle-hdr {}", hdr.toggle_hdr),
+    let name = action.name();
+    if let Action::Spawn { command, .. } = action {
+        return format!("{name} {command}");
+    }
+    // The action and its primary field's value, as the short form writes it: `vt 2`,
+    // `toggle-hdr DP-1`, `focus-workspace 3`.
+    let value = action.to_value();
+    let primary = Action::primary_field(name).and_then(|field| value.get(name)?.get(field));
+    match primary {
+        Some(serde_json::Value::String(text)) => format!("{name} {text}"),
+        Some(other) => format!("{name} {other}"),
+        None => name.to_string(),
     }
 }
 
@@ -485,7 +515,7 @@ mod tests {
     fn triggers_are_checked_in_order() {
         let mut h = Harness::new(&[
             ("Super+Return", Action::spawn(Command::Shell("kitty".into()))),
-            ("Super+Shift+R", Action::Named(NamedAction::ReloadConfig)),
+            ("Super+Shift+R", Action::ReloadConfig {}),
         ]);
         let invalid = ["", "Ctrl+", "Hyper+r", "Ctrl+NoSuchKey", "CTRL+NUM+KP_1", "Ctrl+Alt+\0"];
         for trigger in invalid {
@@ -586,7 +616,7 @@ mod tests {
                 "Super+Return",
                 Action::spawn(Command::Argv(vec!["kitty".into(), "-1".into()])),
             ),
-            ("Super+Shift+R", Action::Named(NamedAction::ReloadConfig)),
+            ("Super+Shift+R", Action::ReloadConfig {}),
             ("Super+F3", Action::vt(3)),
         ]);
         let chord = |trigger: &str| parse_chord(trigger).unwrap();
@@ -800,7 +830,7 @@ mod tests {
 
         // The reloaded config binds two of the chords, in its own spelling.
         h.binds = vec![
-            parse_keybind("Ctrl+Alt+R", Action::Named(NamedAction::CycleWindow)).unwrap(),
+            parse_keybind("Ctrl+Alt+R", Action::CycleWindow {}).unwrap(),
             parse_keybind("Super+T", Action::spawn(Command::Shell("kitty".into()))).unwrap(),
             parse_keybind("Super+Shift+E", Action::EXIT).unwrap(),
         ];
@@ -838,15 +868,15 @@ mod tests {
     fn actions_are_described_in_the_configs_words() {
         assert_eq!(describe_action(&Action::EXIT), "exit");
         assert_eq!(
-            describe_action(&Action::Named(NamedAction::ToggleFullscreen)),
+            describe_action(&Action::ToggleFullscreen {}),
             "toggle-fullscreen"
         );
         assert_eq!(
-            describe_action(&Action::Named(NamedAction::RestoreWindow)),
+            describe_action(&Action::RestoreWindow { id: None }),
             "restore-window"
         );
         assert_eq!(
-            describe_action(&Action::Named(NamedAction::StopSharing)),
+            describe_action(&Action::StopSharing {}),
             "stop-sharing"
         );
         assert_eq!(
@@ -854,6 +884,6 @@ mod tests {
             "spawn kitty -1"
         );
         assert_eq!(describe_action(&Action::vt(2)), "vt 2");
-        assert_eq!(describe_action(&Action::toggle_hdr("DP-1")), "toggle-hdr DP-1");
+        assert_eq!(describe_action(&Action::toggle_hdr(skarn_ipc::OutputRef::Name("DP-1".into()))), "toggle-hdr DP-1");
     }
 }

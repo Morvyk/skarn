@@ -35,7 +35,8 @@ use smithay::{
     },
     delegate_commit_timing, delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
     delegate_drm_syncobj, delegate_fifo, delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
-    delegate_presentation, delegate_relative_pointer, delegate_seat, delegate_shm, delegate_viewporter,
+    delegate_presentation, delegate_relative_pointer, delegate_seat, delegate_shm, delegate_single_pixel_buffer,
+    delegate_viewporter,
     desktop::{
         utils::{
             surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
@@ -55,7 +56,9 @@ use smithay::{
         wayland_protocols::xdg::toplevel_icon::v1::server::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1,
         wayland_server::{
             backend::ClientId,
-            protocol::{wl_buffer::WlBuffer, wl_data_source::WlDataSource, wl_surface::WlSurface},
+            protocol::{
+                wl_buffer::WlBuffer, wl_data_source::WlDataSource, wl_output::WlOutput, wl_surface::WlSurface,
+            },
             Client, Display, DisplayHandle, Resource,
         },
     },
@@ -64,8 +67,9 @@ use smithay::{
         buffer::BufferHandler,
         commit_timing::{CommitTimerBarrierStateUserData, CommitTimingManagerState},
         compositor::{
-            add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface, with_states, BufferAssignment,
-            CompositorClientState, CompositorHandler, CompositorState, RegionAttributes, SurfaceAttributes, SurfaceData,
+            add_blocker, add_post_commit_hook, add_pre_commit_hook, get_parent, is_sync_subsurface, with_states,
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, RegionAttributes,
+            SurfaceAttributes, SurfaceData,
         },
         cursor_shape::CursorShapeManagerState,
         pointer_constraints::{with_pointer_constraint, PointerConstraint, PointerConstraintsHandler, PointerConstraintsState},
@@ -78,15 +82,10 @@ use smithay::{
         relative_pointer::RelativePointerManagerState,
         seat::WaylandFocus,
         security_context::SecurityContextState,
-        selection::{
-            data_device::{
-                set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
-                ServerDndGrabHandler,
-            },
-            SelectionHandler, SelectionSource, SelectionTarget,
-        },
+        selection::data_device::{ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler},
         shell::xdg::{decoration::XdgDecorationState, XdgShellState},
         shm::{ShmHandler, ShmState},
+        single_pixel_buffer::SinglePixelBufferState,
         socket::ListeningSocketSource,
         viewporter::ViewporterState,
         xwayland_shell::XWaylandShellState,
@@ -121,6 +120,9 @@ pub enum KeyboardFocusTarget {
     Popup(PopupKind),
     /// A layer surface that asked for the keyboard (a launcher, a lock screen).
     Layer(smithay::desktop::LayerSurface),
+    /// An ext-session-lock surface: while the session is locked, the only target there is
+    /// ([`crate::lock`]).
+    Lock(WlSurface),
 }
 
 impl KeyboardFocusTarget {
@@ -131,6 +133,7 @@ impl KeyboardFocusTarget {
             KeyboardFocusTarget::Window(window) => window.wl_surface().map(|surface| surface.into_owned()),
             KeyboardFocusTarget::Popup(popup) => Some(popup.wl_surface().clone()),
             KeyboardFocusTarget::Layer(layer) => Some(layer.wl_surface().clone()),
+            KeyboardFocusTarget::Lock(surface) => Some(surface.clone()),
         }
     }
 
@@ -148,7 +151,7 @@ impl KeyboardFocusTarget {
     fn x11_surface(&self) -> Option<&X11Surface> {
         match self {
             KeyboardFocusTarget::Window(window) => window.x11_surface(),
-            KeyboardFocusTarget::Popup(_) | KeyboardFocusTarget::Layer(_) => None,
+            KeyboardFocusTarget::Popup(_) | KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_) => None,
         }
     }
 }
@@ -159,6 +162,7 @@ impl IsAlive for KeyboardFocusTarget {
             KeyboardFocusTarget::Window(window) => window.alive(),
             KeyboardFocusTarget::Popup(popup) => popup.alive(),
             KeyboardFocusTarget::Layer(layer) => layer.alive(),
+            KeyboardFocusTarget::Lock(surface) => surface.alive(),
         }
     }
 }
@@ -169,6 +173,7 @@ impl WaylandFocus for KeyboardFocusTarget {
             KeyboardFocusTarget::Window(window) => window.wl_surface(),
             KeyboardFocusTarget::Popup(popup) => Some(Cow::Borrowed(popup.wl_surface())),
             KeyboardFocusTarget::Layer(layer) => Some(Cow::Borrowed(layer.wl_surface())),
+            KeyboardFocusTarget::Lock(surface) => Some(Cow::Borrowed(surface)),
         }
     }
 }
@@ -185,8 +190,8 @@ impl From<PopupKind> for KeyboardFocusTarget {
     }
 }
 
-/// Only used by Smithay's popup grabs, whose root is always an xdg-shell window (an X11
-/// window can never be the root of an `xdg_popup`).
+/// Only used by Smithay's popup grabs, whose root is an xdg-shell window or a layer surface (a
+/// bar's menu); an X11 window can never be the root of an `xdg_popup`.
 impl From<KeyboardFocusTarget> for WlSurface {
     fn from(target: KeyboardFocusTarget) -> Self {
         target
@@ -336,6 +341,9 @@ pub struct Skarn {
     pub keyboard_settings: crate::config::keyboard::XkbSettings,
     /// Key bindings compiled from the configuration.
     pub binds: Vec<Keybind>,
+    /// Pointer bindings (`Super` + drag) compiled from the configuration: Skarn's defaults until
+    /// the config file is applied ([`crate::pointer_binds`]).
+    pub pointer_binds: Vec<crate::pointer_binds::PointerBind>,
     /// The cursor theme and size [`Backend::cursor`] was loaded with (see
     /// [`crate::config::cursor_selection`]); a reload only happens when the config differs.
     pub cursor_selection: crate::config::CursorSelection,
@@ -355,7 +363,8 @@ pub struct Skarn {
     pub ui: Ui,
     /// xdg-foreign: the windows clients exported, by handle (see [`crate::foreign`]).
     pub foreign: ForeignState,
-    /// Minimized windows: unmapped from the space with the location they return to.
+    /// Minimized windows, unmapped from the space, least recently minimized first (they stay
+    /// members of their workspaces, which keep their places).
     pub minimized: Vec<MinimizedWindow>,
     /// The last left click on a titlebar, for double-click detection.
     pub last_titlebar_click: Option<(Window, std::time::Instant)>,
@@ -372,6 +381,41 @@ pub struct Skarn {
     pub retired_xwm: Option<smithay::xwayland::X11Wm>,
     /// How often XWayland has been restarted.
     pub xwayland_restarts: u32,
+    /// The keyboard focus a layer surface took the keyboard from (a launcher, a bar's popup):
+    /// where it goes back when the layer surface lets go of it, rather than to whichever window
+    /// is topmost. Never a layer surface itself ([`Skarn::remember_focus_before_layer`]).
+    pub focus_before_layer: Option<KeyboardFocusTarget>,
+    /// The keyboard focus Smithay is setting, while it reports the change
+    /// (`SeatHandler::focus_changed`); `None` the rest of the time. Smithay holds the keyboard's
+    /// lock for that report, so what runs from it reads the focus from here
+    /// ([`Skarn::keyboard_focus`]) instead of asking the keyboard, which would never answer.
+    pub keyboard_focus_in_flight: Option<Option<KeyboardFocusTarget>>,
+    /// Workspaces (see [`crate::workspace`]).
+    pub workspaces: crate::workspace::WorkspaceState,
+    /// The primary selection, data-control and Skarn's own selections (see [`crate::selection`]).
+    pub selection: crate::selection::SelectionState,
+    /// The IPC socket and its connections (see [`crate::ipc`]).
+    pub ipc: crate::ipc::IpcState,
+    /// The native screenshot tool (see [`crate::screenshot`]).
+    pub screenshot: crate::screenshot::ScreenshotState,
+    /// The synthetic-input core: sources, the gate, held keys and buttons (see
+    /// [`crate::synthetic`]).
+    pub synthetic: crate::synthetic::SyntheticInput,
+    /// xdg-activation's global and tokens (see [`crate::activation`]).
+    pub activation: crate::activation::ActivationState,
+    /// wlr-foreign-toplevel-management: the taskbars' handles (see
+    /// [`crate::toplevel_management`]).
+    pub ftm: crate::toplevel_management::ForeignToplevelManagementState,
+    /// wlr-output-power-management (see [`crate::power`]).
+    pub output_power: crate::power::OutputPowerState,
+    /// ext-session-lock: the session lock (see [`crate::lock`]).
+    pub lock: crate::lock::LockState,
+    /// keyboard-shortcuts-inhibit (see [`crate::shortcuts_inhibit`]).
+    pub shortcuts_inhibit: crate::shortcuts_inhibit::ShortcutsInhibit,
+    /// The `repeat = true` binding held down, if any (see [`crate::input`]).
+    pub bind_repeat: crate::input::BindRepeat,
+    /// ext-idle-notify, idle inhibitors and the IPC's (see [`crate::idle`]).
+    pub idle: crate::idle::IdleState,
 }
 
 /// An active pointer constraint on the surface under the pointer.
@@ -391,7 +435,10 @@ pub struct ActiveConstraint {
 #[derive(Debug)]
 pub struct MinimizedWindow {
     pub window: Window,
-    /// Where the window was mapped (its geometry's top-left corner).
+    /// Where the window was mapped (its geometry's top-left corner), in the layout of the moment
+    /// it was minimized. Where it returns to is its workspace's to say (the model keeps its place
+    /// relative to the workspace's output); this is what the capture and the IPC report, and
+    /// where a window no workspace holds returns to.
     pub location: Point<i32, Logical>,
 }
 
@@ -404,13 +451,28 @@ impl Skarn {
         event_loop: &mut EventLoop<'static, Skarn>,
         backend: Backend,
     ) -> Result<Skarn, Box<dyn Error>> {
+        Self::with_socket(display, event_loop, backend, None)
+    }
+
+    /// [`Skarn::new`], listening on the socket `socket_name` in `$XDG_RUNTIME_DIR` (the first
+    /// free `wayland-N` when `None`); a name that is taken is an error (`skarn --headless
+    /// --socket`).
+    pub fn with_socket(
+        display: Display<Skarn>,
+        event_loop: &mut EventLoop<'static, Skarn>,
+        backend: Backend,
+        socket_name: Option<&str>,
+    ) -> Result<Skarn, Box<dyn Error>> {
         let dh = display.handle();
         let handle = event_loop.handle();
         let loop_signal = event_loop.get_signal();
         let clock = Clock::<Monotonic>::new();
         let seat_name = backend.seat_name();
 
-        let socket = ListeningSocketSource::new_auto()?;
+        let socket = match socket_name {
+            Some(name) => ListeningSocketSource::with_name(name)?,
+            None => ListeningSocketSource::new_auto()?,
+        };
         let socket_name = socket.socket_name().to_string_lossy().into_owned();
         // An `accept` error (Skarn out of file descriptors, …) must not end the main loop.
         handle
@@ -492,6 +554,18 @@ impl Skarn {
         let capture = CaptureState::new(&dh, config.capture.clients);
         let portal = PortalState::new(&dh, &config.general);
         let foreign = ForeignState::new(&dh);
+        let workspaces = crate::workspace::WorkspaceState::new(&dh, &config.workspaces);
+        let selection = crate::selection::SelectionState::new::<Skarn>(&dh);
+        let ipc = crate::ipc::IpcState::new(config.ipc.clone());
+        let screenshot = crate::screenshot::ScreenshotState::new(&config.screenshot);
+        let activation = crate::activation::ActivationState::new(&dh);
+        let ftm = crate::toplevel_management::new_state(&dh);
+        let output_power = crate::power::OutputPowerState::new(&dh);
+        let lock = crate::lock::LockState::new(&dh);
+        let shortcuts_inhibit = crate::shortcuts_inhibit::ShortcutsInhibit::new(&dh);
+        // A buffer of one colour, which the renderer draws as a solid (01 §14.2): nothing to keep.
+        SinglePixelBufferState::new::<Self>(&dh);
+        let idle = crate::idle::IdleState::new(&dh, handle.clone());
 
         Ok(Skarn {
             display_handle: dh,
@@ -535,6 +609,7 @@ impl Skarn {
             config,
             keyboard_settings,
             binds: Vec::new(),
+            pointer_binds: crate::pointer_binds::compile_pointer_binds(&Config::default()),
             cursor_selection: (None, None),
             children: Vec::new(),
             color_management,
@@ -551,14 +626,27 @@ impl Skarn {
             xwayland_shell_state,
             retired_xwm: None,
             xwayland_restarts: 0,
+            focus_before_layer: None,
+            keyboard_focus_in_flight: None,
+            workspaces,
+            selection,
+            ipc,
+            screenshot,
+            synthetic: Default::default(),
+            activation,
+            ftm,
+            output_power,
+            lock,
+            shortcuts_inhibit,
+            bind_repeat: Default::default(),
+            idle,
         })
     }
 
-    /// The window whose toplevel surface is `surface` (mapped or minimized).
+    /// The window whose toplevel surface is `surface` (mapped, on a hidden workspace or
+    /// minimized).
     pub fn window_for_surface(&self, surface: &WlSurface) -> Option<Window> {
-        self.space
-            .elements()
-            .chain(self.minimized.iter().map(|minimized| &minimized.window))
+        self.managed_windows()
             .find(|window| window.wl_surface().as_deref() == Some(surface))
             .cloned()
     }
@@ -664,6 +752,11 @@ impl Skarn {
         if crate::window::is_override_redirect(window) {
             return;
         }
+        // While the session is locked the lock surface keeps the keyboard; the window gets it at
+        // unlock.
+        if self.lock_keeps_keyboard(Some(KeyboardFocusTarget::Window(window.clone()))) {
+            return;
+        }
         let target = self.modal_target(window);
         if target != *window {
             debug!(
@@ -676,6 +769,8 @@ impl Skarn {
         for member in &family {
             self.space.raise_element(member, false);
         }
+        // A special workspace shown over the window's output stays on top (01 W16).
+        self.raise_special_over(&target);
         self.activate_only(&target);
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, Some(KeyboardFocusTarget::Window(target)), serial);
@@ -696,10 +791,17 @@ impl Skarn {
     /// that crashed with the focus, a layer surface whose output was unplugged). Called once
     /// per loop turn, next to the space and layer-map cleanups.
     ///
+    /// A layer surface that cannot take the keyboard but has it (a popup grab rooted on a bar
+    /// ended) gives it back to what it was taken from ([`Skarn::focus_back_from_layer`]).
+    ///
     /// When a window under a modal dialog has the keyboard, the dialog gets it, as focusing the
     /// window would give it ([`Skarn::focus_window`]): a menu's grab that ends hands the focus
     /// straight back to the menu's window, and so does one that was up when the dialog mapped.
     pub fn refresh_focus(&mut self) {
+        // The lock hands the keyboard to its surfaces itself (`lock_refresh`).
+        if self.is_locked() {
+            return;
+        }
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
@@ -711,11 +813,22 @@ impl Skarn {
             {
                 self.focus_window(&window, serial())
             }
+            // A menu of a bar that does not take the keyboard (`none`) was closed: Smithay handed
+            // the keyboard back to the bar, the root of the grab, which must not have it.
+            Some(KeyboardFocusTarget::Layer(layer))
+                if !keyboard.is_grabbed() && !layer.can_receive_keyboard_focus() =>
+            {
+                self.focus_back_from_layer(serial())
+            }
             _ => {}
         }
     }
 
     pub fn refocus_topmost(&mut self, serial: Serial) {
+        // The lock surface keeps the keyboard; the topmost window at unlock gets it then.
+        if self.lock_keeps_keyboard(None) {
+            return;
+        }
         // A launcher or lock screen holding the keyboard keeps it: it is above the windows
         // and asked for exclusive interactivity.
         if let Some(layer) = self.exclusive_layer() {
@@ -724,26 +837,68 @@ impl Skarn {
         }
         // Menus and tooltips (override-redirect windows) never take the keyboard focus, so
         // they must not be picked here either: the focus would silently stay where it was.
-        let topmost = self
-            .space
-            .elements()
+        // What the focused output shows comes first: its special workspace, then its active one
+        // (01 §3.10), then anything on screen.
+        let shown = self.focused_output_workspaces();
+        let topmost = shown
+            .iter()
             .rev()
-            .find(|window| !crate::window::is_override_redirect(window))
-            .cloned();
+            .find_map(|id| self.topmost_window_of(Some(*id)))
+            .or_else(|| self.topmost_window_of(None));
         match topmost {
             Some(window) => self.focus_window(&window, serial),
             None => {
                 if let Some(keyboard) = self.seat.get_keyboard() {
+                    let had_focus = keyboard.current_focus().is_some();
                     keyboard.set_focus(self, None, serial);
+                    // Smithay reports a new focus through `SeatHandler::focus_changed`, but not
+                    // a cleared one.
+                    if had_focus {
+                        self.on_focus_changed(None);
+                    }
                 }
             }
         }
     }
 
+    /// Moves the pointer to `location` (global logical coordinates, kept on the outputs as
+    /// input keeps it, [`Skarn::clamp_to_outputs`]) with a synthetic motion: pointer focus, the
+    /// hovered decoration and the cursor follow, as if the user had moved there. A grab in
+    /// progress gets the motion, as it would a real one. Used where the compositor decides where
+    /// the pointer goes (focusing an output, the IPC's `warp_pointer`).
+    pub fn warp_pointer(&mut self, location: Point<f64, Logical>) {
+        let location = self.clamp_to_outputs(location);
+        let pointer = self.pointer.clone();
+        let under = self.surface_under(location);
+        let over_surface = under.is_some();
+        let focus_surface = under.as_ref().map(|(surface, _)| surface.clone());
+        let motion = smithay::input::pointer::MotionEvent {
+            location,
+            serial: smithay::utils::SERIAL_COUNTER.next_serial(),
+            time: self.clock.now().as_millis(),
+        };
+        pointer.motion(self, under, &motion);
+        pointer.frame(self);
+        if let Some(surface) = focus_surface {
+            self.activate_pointer_constraint(&surface, location);
+        }
+        self.update_decoration_hover(location, over_surface);
+        self.refresh_cursor_status();
+        self.workspace_pointer_moved();
+        self.schedule_repaint_all();
+    }
+
+    /// Delivers a synthetic motion at the pointer's current location, so that pointer focus and
+    /// the hovered decoration follow a change under a pointer that did not move (windows shown
+    /// or hidden with their workspace, the session locked or unlocked).
+    pub fn refresh_pointer_focus(&mut self) {
+        self.warp_pointer(self.pointer.current_location());
+    }
+
     /// Releases commit-timing barriers that fall before `frame_target` for every surface shown
     /// on `output`, and returns the earliest deadline that is still pending (so the backend can
     /// schedule a repaint for it even when nothing else changes).
-    pub fn pre_repaint(&mut self, _output: &Output, frame_target: Time<Monotonic>) -> Option<Time<Monotonic>> {
+    pub fn pre_repaint(&mut self, output: &Output, frame_target: Time<Monotonic>) -> Option<Time<Monotonic>> {
         let mut clients: HashMap<ClientId, Client> = HashMap::new();
         let mut next_deadline: Option<Time<Monotonic>> = None;
         let mut visit = |surface: &WlSurface, states: &SurfaceData| {
@@ -771,10 +926,14 @@ impl Skarn {
         for window in self.space.elements() {
             window.with_surfaces(&mut visit);
         }
-        for output in self.space.outputs() {
-            for layer in smithay::desktop::layer_map_for_output(output).layers() {
+        for layered in self.space.outputs() {
+            for layer in smithay::desktop::layer_map_for_output(layered).layers() {
                 layer.with_surfaces(&mut visit);
             }
+        }
+        // The lock surface the output shows while the session is locked.
+        if let Some(surface) = crate::lock::lock_view(output).and_then(|view| view.surface) {
+            with_surfaces_surface_tree(&surface, &mut visit);
         }
         if let CursorImageStatus::Surface(ref surface) = self.cursor_status {
             with_surfaces_surface_tree(surface, &mut visit);
@@ -852,6 +1011,28 @@ impl Skarn {
                 });
             }
         }
+        // The output's lock surface, while the session is locked: a lock screen that gets no
+        // frame callbacks stops drawing (its password field, its clock).
+        if let Some(surface) = crate::lock::lock_view(output).and_then(|view| view.surface) {
+            with_surfaces_surface_tree(&surface, &mut visit);
+            smithay::desktop::utils::send_frames_surface_tree(
+                &surface,
+                output,
+                time,
+                throttle,
+                surface_primary_scanout_output,
+            );
+            if let Some(feedback) = dmabuf_feedback.as_ref() {
+                smithay::desktop::utils::send_dmabuf_feedback_surface_tree(
+                    &surface,
+                    output,
+                    surface_primary_scanout_output,
+                    |surface, _| {
+                        select_dmabuf_feedback(surface, states, &feedback.render_feedback, &feedback.scanout_feedback)
+                    },
+                );
+            }
+        }
         if let CursorImageStatus::Surface(ref surface) = self.cursor_status {
             with_surfaces_surface_tree(surface, &mut visit);
             smithay::desktop::utils::send_frames_surface_tree(
@@ -905,6 +1086,9 @@ pub fn update_primary_scanout_output(
     for layer in smithay::desktop::layer_map_for_output(output).layers() {
         layer.with_surfaces(update);
     }
+    if let Some(surface) = crate::lock::lock_view(output).and_then(|view| view.surface) {
+        with_surfaces_surface_tree(&surface, update);
+    }
     if let CursorImageStatus::Surface(surface) = cursor_status {
         with_surfaces_surface_tree(surface, update);
     }
@@ -932,6 +1116,14 @@ pub fn take_presentation_feedback(
         layer.take_presentation_feedback(&mut feedback, surface_primary_scanout_output, |surface, _| {
             surface_presentation_feedback_flags_from_states(surface, states)
         });
+    }
+    if let Some(surface) = crate::lock::lock_view(output).and_then(|view| view.surface) {
+        smithay::desktop::utils::take_presentation_feedback_surface_tree(
+            &surface,
+            &mut feedback,
+            surface_primary_scanout_output,
+            |surface, _| surface_presentation_feedback_flags_from_states(surface, states),
+        );
     }
     if let CursorImageStatus::Surface(surface) = cursor_status {
         smithay::desktop::utils::take_presentation_feedback_surface_tree(
@@ -976,6 +1168,10 @@ impl CompositorHandler for Skarn {
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
+        // First, before any role exists: a role's checks, which Smithay adds with the role, must
+        // not run for a commit after the role's object was destroyed (see `crate::dead_roles`).
+        add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| state.dead_role_pre_commit(surface));
+        add_post_commit_hook::<Self, _>(surface, |state, _dh, surface| state.dead_role_post_commit(surface));
         // Explicit sync: delay applying a commit until the buffer's acquire point signalled.
         // Buffers without an acquire point fall back to the dma-buf's implicit fences (which do
         // nothing on NVIDIA, see docs/ARCHITECTURE.md).
@@ -1141,6 +1337,7 @@ impl ShmHandler for Skarn {
 
 delegate_compositor!(Skarn);
 delegate_shm!(Skarn);
+delegate_single_pixel_buffer!(Skarn);
 
 // ---------------------------------------------------------------------------------------------
 // dma-buf / explicit sync
@@ -1198,11 +1395,23 @@ impl SeatHandler for Skarn {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&KeyboardFocusTarget>) {
+        // Smithay holds the keyboard's lock until this returns: what runs from here learns the
+        // focus from `keyboard_focus`, and whatever would move it again waits for the loop
+        // (`defer_while_keyboard_busy`). Asking the keyboard would wait for that lock forever.
+        self.keyboard_focus_in_flight = Some(focused.cloned());
         let dh = &self.display_handle;
         let client = focused
             .and_then(|target| target.surface())
             .and_then(|surface| dh.get_client(surface.id()).ok());
-        set_data_device_focus(dh, seat, client);
+        crate::selection::set_selection_focus(dh, seat, client);
+        // A window with the keyboard is the active window: its focus stamp orders it first.
+        if let Some(KeyboardFocusTarget::Window(window)) = focused {
+            crate::window::stamp_focus(window, self.clock.now().into());
+        }
+        // While the session is locked only a lock surface may have the keyboard.
+        self.lock_focus_changed(focused);
+        self.on_focus_changed(focused);
+        self.keyboard_focus_in_flight = None;
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
@@ -1216,27 +1425,6 @@ impl SeatHandler for Skarn {
 }
 delegate_seat!(Skarn);
 
-impl SelectionHandler for Skarn {
-    type SelectionUserData = ();
-
-    /// A Wayland client took the selection: offer it to the X clients too.
-    fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
-        crate::xwayland::wayland_selection_changed(self, ty, source);
-    }
-
-    /// A Wayland client wants to read a selection owned by an X client.
-    fn send_selection(
-        &mut self,
-        ty: SelectionTarget,
-        mime_type: String,
-        fd: std::os::fd::OwnedFd,
-        seat: Seat<Self>,
-        _user_data: &(),
-    ) {
-        crate::xwayland::wayland_selection_requested(self, ty, mime_type, fd, seat);
-    }
-}
-
 impl DataDeviceHandler for Skarn {
     fn data_device_state(&self) -> &DataDeviceState {
         &self.data_device_state
@@ -1248,6 +1436,10 @@ impl ClientDndGrabHandler for Skarn {
         // No client surface is drawn over Skarn's dialogs, and the dialogs cancel the drag as
         // soon as they take the pointer back (`Skarn::ui_apply`).
         if self.ui.is_modal() {
+            return;
+        }
+        // Nor over the lock screen.
+        if self.is_locked() {
             return;
         }
         let offset = if let CursorImageStatus::Surface(ref surface) = self.client_cursor {
@@ -1333,7 +1525,11 @@ delegate_pointer_constraints!(Skarn);
 // outputs / presentation / scaling / viewporter / fifo / commit timing
 // ---------------------------------------------------------------------------------------------
 
-impl OutputHandler for Skarn {}
+impl OutputHandler for Skarn {
+    fn output_bound(&mut self, output: Output, wl_output: WlOutput) {
+        self.on_output_bound(&output, &wl_output);
+    }
+}
 delegate_output!(Skarn);
 delegate_presentation!(Skarn);
 delegate_viewporter!(Skarn);

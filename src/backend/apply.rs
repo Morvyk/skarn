@@ -6,7 +6,7 @@
 //! and looks its output configuration up by name, then `"*"`, then the defaults:
 //!
 //! * `enabled = false` tears the output down (the connector stays known, see
-//!   [`crate::backend::device::Device::disabled_outputs`]); `enabled = true` brings a disabled
+//!   [`crate::backend::device::KmsDevice::disabled_outputs`]); `enabled = true` brings a disabled
 //!   output back through [`Skarn::connector_connected`], which applies everything else itself.
 //! * `mode` picks the connector mode with the requested size and the nearest refresh rate
 //!   (the preferred mode when unset; the current mode stays when nothing matches).
@@ -17,7 +17,19 @@
 //!   resulting colour state.
 //!
 //! The application is idempotent: nothing is touched when the value already matches.
+//!
+//! `configure-output` (02 §19.7, I31) keeps a runtime override per output name
+//! ([`OutputOverrides`]): the keys it sets are merged over the configured entry by
+//! [`Skarn::output_config`], so every path that reads an output's configuration (a reload, a
+//! connector plugged in again) sees them, until the next successful config reload forgets them
+//! all. The action applies its output alone ([`Skarn::configure_output`]): the other outputs keep
+//! their state, a `toggle-hdr` override included.
 
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use skarn_ipc::{action::ConfigureOutput, ActionReply, ErrorBody, ErrorCode};
 use smithay::{
     backend::drm::{output::DrmOutputRenderElements, DrmNode},
     output::{Mode as WlMode, Output, Scale},
@@ -26,7 +38,7 @@ use smithay::{
 };
 use tracing::{debug, info, warn};
 
-use super::{device::OutputId, hdr::ColorChangeReason, render_elements::SkarnRenderElement};
+use super::{device::OutputId, hdr::ColorChangeReason, render_elements::SkarnRenderElement, vrr::VrrMode};
 use crate::{
     color::ColorMode,
     config::{Config, OutputConfig},
@@ -160,21 +172,21 @@ pub fn pick_mode(candidates: &[ModeCandidate], spec: Option<&ModeSpec>) -> Optio
     }
 }
 
+/// What [`pick_mode`] knows of a connector mode.
+fn mode_candidate(mode: &DrmMode) -> ModeCandidate {
+    let (width, height) = mode.size();
+    ModeCandidate {
+        width,
+        height,
+        refresh_mhz: WlMode::from(*mode).refresh,
+        preferred: mode.mode_type().contains(ModeTypeFlags::PREFERRED),
+    }
+}
+
 /// Selects the connector mode for `spec` (see [`pick_mode`]); a spec that matches nothing is
 /// logged and the preferred mode is used. `None` only when the connector has no modes.
 pub fn select_mode(modes: &[DrmMode], spec: Option<&str>, output_name: &str) -> Option<DrmMode> {
-    let candidates: Vec<ModeCandidate> = modes
-        .iter()
-        .map(|mode| {
-            let (width, height) = mode.size();
-            ModeCandidate {
-                width,
-                height,
-                refresh_mhz: WlMode::from(*mode).refresh,
-                preferred: mode.mode_type().contains(ModeTypeFlags::PREFERRED),
-            }
-        })
-        .collect();
+    let candidates: Vec<ModeCandidate> = modes.iter().map(mode_candidate).collect();
     let parsed = match spec {
         Some(spec) => match parse_mode_spec(spec) {
             Some(parsed) => Some(parsed),
@@ -216,6 +228,189 @@ pub fn parse_transform(name: &str) -> Option<Transform> {
     })
 }
 
+/// A `configure-output` override of one output: the keys of `[outputs.NAME]` the action set,
+/// each checked as the action arrived; an unset key falls through to the configured entry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OutputConfigPatch {
+    pub enabled: Option<bool>,
+    pub mode: Option<String>,
+    pub position: Option<[i32; 2]>,
+    pub scale: Option<f64>,
+    pub transform: Option<String>,
+    pub hdr: Option<ColorMode>,
+    pub sdr_white: Option<f32>,
+    pub vrr: Option<VrrMode>,
+}
+
+impl OutputConfigPatch {
+    /// The override `action` asks for, in the config's own spellings. Unlike the file, whose bad
+    /// output values are logged and skipped when applied, a bad value here is refused outright:
+    /// the caller is there to be told.
+    pub fn from_action(action: &ConfigureOutput) -> Result<OutputConfigPatch, String> {
+        if let Some(mode) = &action.mode {
+            if parse_mode_spec(mode).is_none() {
+                return Err(format!(r#"mode {mode:?}: expected "max", "WxH" or "WxH@Hz""#));
+            }
+        }
+        if let Some(scale) = action.scale {
+            if !(scale.is_finite() && (0.5..=8.0).contains(&scale)) {
+                return Err(format!("scale {scale} is outside 0.5 ..= 8"));
+            }
+        }
+        if let Some(transform) = &action.transform {
+            if parse_transform(transform).is_none() {
+                return Err(format!(
+                    r#"transform {transform:?}: expected "normal", "90", "180", "270", "flipped" or "flipped-90/180/270""#
+                ));
+            }
+        }
+        if let Some(sdr_white) = action.sdr_white {
+            if !(sdr_white.is_finite() && sdr_white > 0.0) {
+                return Err(format!("sdr_white {sdr_white} must be a positive number of cd/m²"));
+            }
+        }
+        // The file's own deserialisers, so the spellings (and their aliases) agree.
+        let hdr = match &action.hdr {
+            Some(hdr) => Some(
+                ColorMode::deserialize(Value::String(hdr.clone()))
+                    .map_err(|_| format!(r#"hdr {hdr:?}: expected "off", "on" or "auto""#))?,
+            ),
+            None => None,
+        };
+        let vrr = match &action.vrr {
+            Some(vrr) => Some(VrrMode::deserialize(Value::String(vrr.clone())).map_err(|err| format!("vrr: {err}"))?),
+            None => None,
+        };
+        Ok(OutputConfigPatch {
+            enabled: action.enabled,
+            mode: action.mode.clone(),
+            position: action.position,
+            scale: action.scale,
+            transform: action.transform.clone(),
+            hdr,
+            sdr_white: action.sdr_white,
+            vrr,
+        })
+    }
+
+    /// Whether the patch sets nothing.
+    pub fn is_empty(&self) -> bool {
+        *self == OutputConfigPatch::default()
+    }
+
+    /// Takes every key `newer` sets; the others keep their earlier override.
+    pub fn merge(&mut self, newer: OutputConfigPatch) {
+        fn take<T>(slot: &mut Option<T>, value: Option<T>) {
+            if value.is_some() {
+                *slot = value;
+            }
+        }
+        take(&mut self.enabled, newer.enabled);
+        take(&mut self.mode, newer.mode);
+        take(&mut self.position, newer.position);
+        take(&mut self.scale, newer.scale);
+        take(&mut self.transform, newer.transform);
+        take(&mut self.hdr, newer.hdr);
+        take(&mut self.sdr_white, newer.sdr_white);
+        take(&mut self.vrr, newer.vrr);
+    }
+
+    /// Writes the keys the patch sets into `config`.
+    pub fn apply_to(&self, config: &mut OutputConfig) {
+        if let Some(enabled) = self.enabled {
+            config.enabled = enabled;
+        }
+        if let Some(mode) = &self.mode {
+            config.mode = Some(mode.clone());
+        }
+        if let Some(position) = self.position {
+            config.position = Some(position);
+        }
+        if let Some(scale) = self.scale {
+            config.scale = Some(scale);
+        }
+        if let Some(transform) = &self.transform {
+            config.transform = Some(transform.clone());
+        }
+        if let Some(hdr) = self.hdr {
+            config.hdr = hdr;
+        }
+        if let Some(sdr_white) = self.sdr_white {
+            config.sdr_white = sdr_white;
+        }
+        if let Some(vrr) = self.vrr {
+            config.vrr = vrr;
+        }
+    }
+}
+
+/// Every `configure-output` override, by output name
+/// ([`crate::backend::Backend::output_overrides`]).
+#[derive(Debug, Default)]
+pub struct OutputOverrides(BTreeMap<String, OutputConfigPatch>);
+
+impl OutputOverrides {
+    /// The override of `name`, if any.
+    pub fn get(&self, name: &str) -> Option<&OutputConfigPatch> {
+        self.0.get(name)
+    }
+
+    /// Whether `name` has an override (`Output.overridden`).
+    pub fn contains(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    /// The override that `action` leaves on `name`: its keys merged over the current one, or
+    /// alone with `reset` (so `reset` and nothing else drops the override).
+    pub fn next(&self, name: &str, action: &ConfigureOutput) -> Result<OutputConfigPatch, String> {
+        let patch = OutputConfigPatch::from_action(action)?;
+        if action.reset {
+            return Ok(patch);
+        }
+        let mut next = self.get(name).cloned().unwrap_or_default();
+        next.merge(patch);
+        Ok(next)
+    }
+
+    /// Makes `patch` the override of `name` (none when it is empty), answering the one it
+    /// replaced, which [`OutputOverrides::restore`] puts back.
+    pub fn set(&mut self, name: &str, patch: OutputConfigPatch) -> Option<OutputConfigPatch> {
+        if patch.is_empty() {
+            self.0.remove(name)
+        } else {
+            self.0.insert(name.to_owned(), patch)
+        }
+    }
+
+    /// Puts back what [`OutputOverrides::set`] replaced.
+    pub fn restore(&mut self, name: &str, previous: Option<OutputConfigPatch>) {
+        match previous {
+            Some(patch) => self.0.insert(name.to_owned(), patch),
+            None => self.0.remove(name),
+        };
+    }
+
+    /// Forgets every override (a config reload).
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The configuration of the output called `name`: the exact entry of `config`, else `"*"`,
+    /// else the defaults, with the output's override over it.
+    pub fn effective(&self, config: &Config, name: &str) -> OutputConfig {
+        let mut output = config
+            .outputs
+            .get(name)
+            .or_else(|| config.outputs.get("*"))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(patch) = self.get(name) {
+            patch.apply_to(&mut output);
+        }
+        output
+    }
+}
+
 /// The output name of a connector (`DP-1`, `HDMI-A-2`, ...).
 pub fn output_name(connector: &connector::Info) -> String {
     format!("{}-{}", connector.interface().as_str(), connector.interface_id())
@@ -223,14 +418,9 @@ pub fn output_name(connector: &connector::Info) -> String {
 
 impl Skarn {
     /// The configuration of the output called `name`: the exact entry, else `"*"`, else the
-    /// defaults.
+    /// defaults, with its `configure-output` override over it ([`OutputOverrides::effective`]).
     pub fn output_config(&self, name: &str) -> OutputConfig {
-        self.config
-            .outputs
-            .get(name)
-            .or_else(|| self.config.outputs.get("*"))
-            .cloned()
-            .unwrap_or_default()
+        self.backend.output_overrides.effective(&self.config, name)
     }
 
     /// Applies `config` to every output and device. Called at startup and on every successful
@@ -241,20 +431,101 @@ impl Skarn {
         }
         self.apply_decorations_config(&config.decorations);
         self.capture.set_policy(config.capture.clients);
+        self.screenshot.apply_config(&config.screenshot);
         self.apply_env_config(&config.general);
         self.set_portal_enabled(config.general.portal);
+        // `[workspaces]` before the outputs change, so that an output enabled below already
+        // knows the rules.
+        self.sync_workspaces_config();
         let mut nodes: Vec<DrmNode> = self.backend.devices.keys().copied().collect();
         nodes.sort_by_key(|node| node.dev_id());
         for node in nodes {
             self.apply_output_config(node);
         }
+        self.outputs_reconfigured();
+    }
+
+    /// What follows a change of the outputs' configuration: the layout, what the outputs show,
+    /// the windows, XWayland's scale and the pointer.
+    fn outputs_reconfigured(&mut self) {
         self.layout_outputs();
+        // What an output that moved shows moves with it; only windows really left on no output
+        // are placed again below.
+        self.workspace_outputs_moved();
         self.fixup_window_positions();
         // X11 clients render at the output scale as a DPI (see `crate::xwayland`).
         self.update_xwayland_scale();
         let pointer_location = self.clamp_to_outputs(self.pointer.current_location());
         self.pointer.set_location(pointer_location);
         self.schedule_repaint_all();
+        // Frames, positions and outputs may all have changed.
+        self.ipc.touch(skarn_ipc::Topic::Outputs);
+        self.ipc.touch_windows();
+    }
+
+    /// `configure-output` (02 §19.7): checks the values, stores the output's override (or
+    /// drops it with `reset`) and applies that output alone, then the layout. A mode the
+    /// connector does not have is refused before anything changes; a modeset the driver refuses
+    /// puts the previous override back and answers `io-error`. Disabling the last output that is
+    /// on is refused, as nothing would be left to show the session. Headless outputs keep the
+    /// configuration they were created with (a reload does not re-apply it either), so the
+    /// action is unsupported there.
+    pub fn configure_output(&mut self, action: &ConfigureOutput) -> Result<ActionReply, ErrorBody> {
+        let name = action.output.as_str();
+        if self.backend.headless.is_some() {
+            return Err(ErrorBody::new(
+                ErrorCode::Unsupported,
+                "configure-output: headless outputs keep the configuration they were created with",
+            )
+            .with_data(json!({ "feature": "configure-output-headless" })));
+        }
+        let mut nodes: Vec<DrmNode> = self.backend.devices.keys().copied().collect();
+        nodes.sort_by_key(|node| node.dev_id());
+        let found = nodes.into_iter().find_map(|node| {
+            self.connectors_in_order(node)
+                .into_iter()
+                .find(|(connector, _)| output_name(connector) == name)
+                .map(|(connector, crtc)| (node, connector, crtc))
+        });
+        let Some((node, connector, crtc)) = found else {
+            return Err(ErrorBody::new(ErrorCode::NoSuchOutput, format!("no output `{name}`"))
+                .with_data(json!({ "output": name })));
+        };
+        let invalid =
+            |message: String| ErrorBody::new(ErrorCode::InvalidParams, format!("configure-output: {message}"));
+        let next = self.backend.output_overrides.next(name, action).map_err(invalid)?;
+        if let Some(spec) = next.mode.as_deref().and_then(parse_mode_spec) {
+            let candidates: Vec<ModeCandidate> = connector.modes().iter().map(mode_candidate).collect();
+            if pick_mode(&candidates, Some(&spec)).is_none() {
+                let mode = next.mode.as_deref().unwrap_or_default();
+                return Err(invalid(format!("{name} has no mode {mode}")));
+            }
+        }
+        let mut wanted = OutputOverrides::default().effective(&self.config, name);
+        next.apply_to(&mut wanted);
+        if !wanted.enabled && !self.space.outputs().any(|output| output.name() != name) {
+            return Err(invalid(format!("{name} is the only output on; it cannot be disabled")));
+        }
+
+        info!(output = name, patch = ?next, "configure-output");
+        let previous = self.backend.output_overrides.set(name, next);
+        let applied = self.apply_connector_config(node, &connector, crtc);
+        if let Err(err) = &applied {
+            warn!(output = name, "configure-output: {err}; the previous override is back");
+            self.backend.output_overrides.restore(name, previous);
+            let _ = self.apply_connector_config(node, &connector, crtc);
+        }
+        self.outputs_reconfigured();
+        match applied {
+            Ok(()) => Ok(ActionReply {
+                output: Some(name.to_owned()),
+                ..ActionReply::default()
+            }),
+            Err(err) => Err(ErrorBody::new(
+                ErrorCode::IoError,
+                format!("configure-output: {name}: {err}"),
+            )),
+        }
     }
 
     /// Toggles HDR on the named output (`"*"` = the output under the pointer): SDR becomes HDR
@@ -307,10 +578,10 @@ impl Skarn {
 
     /// The connected connectors of `node` in connector order, with their CRTCs.
     fn connectors_in_order(&self, node: DrmNode) -> Vec<(connector::Info, crtc::Handle)> {
-        let Some(device) = self.backend.devices.get(&node) else {
+        let Some(kms) = self.backend.devices.get(&node).and_then(|device| device.kms.as_ref()) else {
             return Vec::new();
         };
-        let mut connectors: Vec<(connector::Info, crtc::Handle)> = device
+        let mut connectors: Vec<(connector::Info, crtc::Handle)> = kms
             .scanner
             .crtcs()
             .filter(|(info, _)| info.state() == connector::State::Connected)
@@ -320,55 +591,81 @@ impl Skarn {
         connectors
     }
 
-    /// Applies the output configuration to every connector of `node`.
+    /// Applies the output configuration to every connector of `node`. A mode the driver refuses
+    /// is logged, and the output keeps its mode.
     fn apply_output_config(&mut self, node: DrmNode) {
         for (connector, crtc) in self.connectors_in_order(node) {
-            let name = output_name(&connector);
-            let config = self.output_config(&name);
-            let Some(device) = self.backend.devices.get_mut(&node) else {
-                return;
-            };
-            let has_surface = device.surfaces.contains_key(&crtc);
-            let was_disabled = device.disabled_outputs.contains(&connector.handle());
-
-            if !config.enabled {
-                if has_surface {
-                    self.disable_output(node, &connector, crtc);
-                } else {
-                    device.disabled_outputs.insert(connector.handle());
-                }
-                continue;
-            }
-            if !has_surface {
-                if was_disabled {
-                    info!(output = name, "output enabled by the configuration");
-                    self.connector_connected(node, connector, crtc);
-                } else {
-                    debug!(output = name, "connector has no output (initialisation failed earlier), skipping");
-                }
-                continue;
-            }
-            self.apply_surface_config(node, crtc, &connector, &config);
+            let _ = self.apply_connector_config(node, &connector, crtc);
         }
     }
 
-    /// Applies mode, scale, transform and colour settings to an existing output.
-    fn apply_surface_config(&mut self, node: DrmNode, crtc: crtc::Handle, connector: &connector::Info, config: &OutputConfig) {
+    /// Applies the output configuration to one connector of `node`: disables, enables or
+    /// updates its output. `Err` describes a mode the driver refused (already logged).
+    fn apply_connector_config(
+        &mut self,
+        node: DrmNode,
+        connector: &connector::Info,
+        crtc: crtc::Handle,
+    ) -> Result<(), String> {
+        let name = output_name(connector);
+        let config = self.output_config(&name);
         let Some(device) = self.backend.devices.get_mut(&node) else {
-            return;
+            return Ok(());
+        };
+        let has_surface = device.surfaces.contains_key(&crtc);
+        let Some(kms) = device.kms.as_mut() else {
+            return Ok(());
+        };
+        let was_disabled = kms.disabled_outputs.contains(&connector.handle());
+
+        if !config.enabled {
+            if has_surface {
+                self.disable_output(node, connector, crtc);
+            } else {
+                kms.disabled_outputs.insert(connector.handle());
+            }
+            return Ok(());
+        }
+        if !has_surface {
+            if was_disabled {
+                info!(output = name, "output enabled by the configuration");
+                self.connector_connected(node, connector.clone(), crtc);
+            } else {
+                debug!(
+                    output = name,
+                    "connector has no output (initialisation failed earlier), skipping"
+                );
+            }
+            return Ok(());
+        }
+        self.apply_surface_config(node, crtc, connector, &config)
+    }
+
+    /// Applies mode, scale, transform and colour settings to an existing output. `Err`
+    /// describes a mode the driver refused; everything else is applied all the same.
+    fn apply_surface_config(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        connector: &connector::Info,
+        config: &OutputConfig,
+    ) -> Result<(), String> {
+        let Some(device) = self.backend.devices.get_mut(&node) else {
+            return Ok(());
         };
         let Some(surface) = device.surfaces.get_mut(&crtc) else {
-            return;
+            return Ok(());
         };
         let output = surface.output.clone();
         let name = output.name();
 
         // Mode.
         let mut mode_changed = false;
+        let mut refused = Ok(());
         if let Some(wanted) = select_mode(connector.modes(), config.mode.as_deref(), &name) {
             let wanted_wl = WlMode::from(wanted);
-            if output.current_mode() != Some(wanted_wl) {
-                let result = surface.drm_output.use_mode(
+            if let Some(drm_output) = surface.sink.drm_mut().filter(|_| output.current_mode() != Some(wanted_wl)) {
+                let result = drm_output.use_mode(
                     wanted,
                     &mut device.renderer,
                     &DrmOutputRenderElements::<VulkanRenderer, SkarnRenderElement>::default(),
@@ -385,7 +682,11 @@ impl Skarn {
                             "mode changed (config)"
                         );
                     }
-                    Err(err) => warn!(output = name, "cannot switch to the configured mode: {err}"),
+                    Err(err) => {
+                        warn!(output = name, "cannot switch to the configured mode: {err}");
+                        let (width, height) = (wanted_wl.size.w, wanted_wl.size.h);
+                        refused = Err(format!("cannot switch to {width}x{height}: {err}"));
+                    }
                 }
             }
         }
@@ -429,7 +730,9 @@ impl Skarn {
             // outputs with whatever colour state the shared renderer had: redraw them all.
             self.backend.reset_device_buffers(Some(node));
             self.schedule_repaint_device_outputs(node);
+            self.reclear_powered_off(node);
         }
+        refused
     }
 
     /// Requests a repaint of every output of `node` (through the normal scheduling, unlike
@@ -489,6 +792,11 @@ impl Skarn {
         for output in outputs {
             self.arrange_layers(&output);
         }
+        // Lock surfaces are as large as their outputs.
+        self.lock_outputs_changed();
+        // Windows name the outputs they are on.
+        self.ipc.touch(skarn_ipc::Topic::Outputs);
+        self.ipc.touch_windows();
     }
 }
 
@@ -582,6 +890,167 @@ mod tests {
         assert_eq!(view(parse_scale(Some(0.0), "x")), (1, 1.0));
         assert_eq!(view(parse_scale(Some(f64::NAN), "x")), (1, 1.0));
         assert_eq!(view(parse_scale(Some(9.0), "x")), (1, 1.0));
+    }
+
+    fn configure(output: &str) -> ConfigureOutput {
+        ConfigureOutput {
+            output: output.into(),
+            ..ConfigureOutput::default()
+        }
+    }
+
+    #[test]
+    fn overrides_merge_over_the_configured_entry() {
+        let config = crate::config::parse(
+            "[outputs.\"DP-1\"]\nscale = 1.5\nmode = \"3840x2160@144\"\nhdr = \"on\"\n\
+             [outputs.\"*\"]\nvrr = \"on\"\n",
+        )
+        .unwrap();
+        let mut overrides = OutputOverrides::default();
+        assert_eq!(overrides.effective(&config, "DP-1"), config.outputs["DP-1"]);
+        assert_eq!(overrides.effective(&config, "HDMI-A-1"), config.outputs["*"]);
+        assert_eq!(
+            overrides.effective(&config, "DP-1").vrr,
+            VrrMode::Off,
+            "an entry replaces \"*\""
+        );
+
+        // One key: the others stay as configured.
+        let action = ConfigureOutput {
+            scale: Some(1.25),
+            ..configure("DP-1")
+        };
+        let next = overrides.next("DP-1", &action).unwrap();
+        assert_eq!(overrides.set("DP-1", next), None);
+        assert!(overrides.contains("DP-1") && !overrides.contains("HDMI-A-1"));
+        let effective = overrides.effective(&config, "DP-1");
+        assert_eq!(effective.scale, Some(1.25));
+        assert_eq!(effective.mode.as_deref(), Some("3840x2160@144"));
+        assert_eq!(effective.hdr, ColorMode::Hdr);
+
+        // A second action merges over the first, in the config's spellings.
+        let action = ConfigureOutput {
+            transform: Some("flipped-90".into()),
+            position: Some([-1920, 0]),
+            vrr: Some("auto".into()),
+            hdr: Some("off".into()),
+            sdr_white: Some(250.0),
+            enabled: Some(true),
+            ..configure("DP-1")
+        };
+        let next = overrides.next("DP-1", &action).unwrap();
+        let previous = overrides.set("DP-1", next);
+        assert_eq!(previous.as_ref().and_then(|patch| patch.scale), Some(1.25));
+        let effective = overrides.effective(&config, "DP-1");
+        assert_eq!(effective.scale, Some(1.25), "kept from the first override");
+        assert_eq!(effective.transform.as_deref(), Some("flipped-90"));
+        assert_eq!(effective.position, Some([-1920, 0]));
+        assert_eq!(effective.vrr, VrrMode::Auto);
+        assert_eq!(effective.hdr, ColorMode::Sdr);
+        assert_eq!(effective.sdr_white, 250.0);
+        // Other outputs are untouched.
+        assert_eq!(overrides.effective(&config, "HDMI-A-1"), config.outputs["*"]);
+
+        // A refused modeset puts the previous override back.
+        overrides.restore("DP-1", previous);
+        assert_eq!(overrides.effective(&config, "DP-1").transform, None);
+        assert_eq!(overrides.effective(&config, "DP-1").scale, Some(1.25));
+    }
+
+    #[test]
+    fn reset_and_a_reload_go_back_to_the_file() {
+        let config = crate::config::parse("[outputs.\"DP-1\"]\nscale = 1.5\n").unwrap();
+        let mut overrides = OutputOverrides::default();
+        let action = ConfigureOutput {
+            scale: Some(1.25),
+            transform: Some("90".into()),
+            ..configure("DP-1")
+        };
+        overrides.set("DP-1", overrides.next("DP-1", &action).unwrap());
+
+        // `reset` with keys: those keys alone, the earlier ones dropped.
+        let action = ConfigureOutput {
+            transform: Some("180".into()),
+            reset: true,
+            ..configure("DP-1")
+        };
+        overrides.set("DP-1", overrides.next("DP-1", &action).unwrap());
+        let effective = overrides.effective(&config, "DP-1");
+        assert_eq!(effective.scale, Some(1.5));
+        assert_eq!(effective.transform.as_deref(), Some("180"));
+
+        // `reset` alone drops the override.
+        let action = ConfigureOutput {
+            reset: true,
+            ..configure("DP-1")
+        };
+        overrides.set("DP-1", overrides.next("DP-1", &action).unwrap());
+        assert!(!overrides.contains("DP-1"));
+        assert_eq!(overrides.effective(&config, "DP-1"), config.outputs["DP-1"]);
+
+        // A reload forgets every override (`try_reload_config` clears them).
+        let action = ConfigureOutput {
+            scale: Some(2.0),
+            ..configure("DP-1")
+        };
+        overrides.set("DP-1", overrides.next("DP-1", &action).unwrap());
+        overrides.set("HDMI-A-1", overrides.next("HDMI-A-1", &action).unwrap());
+        overrides.clear();
+        assert!(!overrides.contains("DP-1") && !overrides.contains("HDMI-A-1"));
+        assert_eq!(overrides.effective(&config, "DP-1").scale, Some(1.5));
+        assert_eq!(overrides.effective(&config, "HDMI-A-1").scale, None);
+    }
+
+    #[test]
+    fn bad_override_values_are_refused() {
+        let refused = |action: ConfigureOutput| OutputConfigPatch::from_action(&action).unwrap_err();
+        assert!(refused(ConfigureOutput {
+            mode: Some("big".into()),
+            ..configure("DP-1")
+        })
+        .contains("mode"));
+        for scale in [0.0, 0.25, 9.0, f64::NAN, f64::INFINITY] {
+            assert!(refused(ConfigureOutput {
+                scale: Some(scale),
+                ..configure("DP-1")
+            })
+            .contains("scale"));
+        }
+        assert!(refused(ConfigureOutput {
+            transform: Some("45".into()),
+            ..configure("DP-1")
+        })
+        .contains("transform"));
+        assert!(refused(ConfigureOutput {
+            hdr: Some("bright".into()),
+            ..configure("DP-1")
+        })
+        .contains("hdr"));
+        assert!(refused(ConfigureOutput {
+            vrr: Some("sometimes".into()),
+            ..configure("DP-1")
+        })
+        .contains("vrr"));
+        for sdr_white in [0.0, -10.0, f32::NAN] {
+            assert!(refused(ConfigureOutput {
+                sdr_white: Some(sdr_white),
+                ..configure("DP-1")
+            })
+            .contains("sdr_white"));
+        }
+        // The file's aliases are accepted.
+        let patch = OutputConfigPatch::from_action(&ConfigureOutput {
+            mode: Some("max".into()),
+            hdr: Some("hdr".into()),
+            vrr: Some("true".into()),
+            scale: Some(2.0),
+            ..configure("DP-1")
+        })
+        .unwrap();
+        assert_eq!(patch.hdr, Some(ColorMode::Hdr));
+        assert_eq!(patch.vrr, Some(VrrMode::On));
+        // Nothing set is no override.
+        assert!(OutputConfigPatch::from_action(&configure("DP-1")).unwrap().is_empty());
     }
 
     #[test]

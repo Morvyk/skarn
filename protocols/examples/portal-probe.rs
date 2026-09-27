@@ -17,6 +17,11 @@
 //! is what the portal does. An empty `SKARN_PORTAL_PROBE` runs none, so Skarn's startup commands
 //! wait for their timeout instead.
 //!
+//! When Skarn advertises `skarn_notifier_v1`, the probe binds it as the portal does: every
+//! notification Skarn sends (a screenshot's, with `notify` on) is printed as a `notify` line and
+//! answered with `sent` at once, unless the `notifier` command says otherwise. Nothing is shown
+//! on the desktop: the probe has no D-Bus connection.
+//!
 //! # Commands
 //!
 //! Commands are read line by line from stdin and from the control socket
@@ -43,6 +48,7 @@ use std::{
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use skarn_protocols::portal::v1::client::{
+    skarn_notifier_v1::{self, SkarnNotifierV1},
     skarn_portal_dialog_v1::{self, SkarnPortalDialogV1},
     skarn_portal_manager_v1::{self, DialogFlags, SkarnPortalManagerV1},
     skarn_screencast_picker_v1::{self, PersistMode, SkarnScreencastPickerV1, SourceType},
@@ -69,11 +75,11 @@ use wayland_protocols::ext::{
 /// The commands, as `help` prints them.
 const HELP: &str = "\
 ready                               skarn_portal_manager_v1.ready (a second one is an error)
-pick [monitor] [window] [workspace] [types=N] [multiple] [cursor]
+pick [monitor] [window] [all-outputs] [types=N] [multiple] [cursor]
      [persist=none|transient|persistent] [remember] [app=ID] [name=NAME] [parent=WINDOW]
-     [preselect-output=NAME]... [preselect-toplevel=ID]... [preselect-workspace]
+     [preselect-output=NAME]... [preselect-toplevel=ID]... [preselect-all-outputs]
                                     a screencast picker pN: the setters given, then show
-workspace                           a workspace capture source wN and a capture session on it
+all-outputs                         an all-outputs capture source wN and a capture session on it
 shortcut APP ID TRIGGER             register_shortcut: a grab gN
 shortcuts-dialog bind|configure APP [name=NAME] [parent=WINDOW]
      [row ID DESCRIPTION [preferred=TRIGGER] [current=TRIGGER] [new] [flags=N]]...
@@ -84,7 +90,12 @@ dialog [flags=N] PARENT COMMAND [ARG]...
                                     answered with parent
 query IDENTIFIER                    query_toplevel
 toplevels                           the windows of ext_foreign_toplevel_list_v1
-destroy NAME                        destroys pN, gN, dN, cN or wN, or `manager`
+notifier sent|failed [REASON]|manual
+                                    how notify events of skarn_notifier_v1 are answered: at
+                                    once with sent (the default) or failed, or by hand
+sent SERIAL                         skarn_notifier_v1.sent
+failed SERIAL [REASON]              skarn_notifier_v1.failed
+destroy NAME                        destroys pN, gN, dN, cN or wN, or `manager` or `notifier`
 help                                this
 quit                                exits";
 
@@ -357,7 +368,7 @@ enum Object {
     /// `cN`
     Dialog(SkarnPortalDialogV1),
     /// `wN`: the source and the capture session on it.
-    Workspace(ExtImageCaptureSourceV1, Option<ExtImageCopyCaptureSessionV1>),
+    AllOutputs(ExtImageCaptureSourceV1, Option<ExtImageCopyCaptureSessionV1>),
 }
 
 /// A row of a shortcuts dialog, as `add_shortcut` takes it.
@@ -373,12 +384,26 @@ struct Row {
 enum Preselect {
     Output(String),
     Toplevel(String),
-    Workspace,
+    AllOutputs,
+}
+
+/// How the probe answers a `notify` event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NotifyAnswer {
+    /// `sent` at once, as the portal does when the notification server takes it.
+    Sent,
+    /// `failed` at once, with this reason.
+    Failed(String),
+    /// Not at all: the `sent` and `failed` commands answer.
+    Manual,
 }
 
 /// Everything the probe knows and holds.
 struct Probe {
     manager: Option<SkarnPortalManagerV1>,
+    /// `skarn_notifier_v1`, when Skarn advertises it, and how its notifications are answered.
+    notifier: Option<SkarnNotifierV1>,
+    notify_answer: NotifyAnswer,
     capture: Option<ExtImageCopyCaptureManagerV1>,
     toplevel_list: Option<ExtForeignToplevelListV1>,
     windows: Vec<Window>,
@@ -406,6 +431,8 @@ impl Probe {
     fn new(startup: Vec<String>) -> Self {
         Probe {
             manager: None,
+            notifier: None,
+            notify_answer: NotifyAnswer::Sent,
             capture: None,
             toplevel_list: None,
             windows: Vec::new(),
@@ -504,6 +531,7 @@ impl Probe {
                 Ok(())
             }
             "destroy" => self.destroy(args),
+            "notifier" | "sent" | "failed" => self.notifier_command(verb, args),
             verb => match self.manager.clone() {
                 Some(manager) => self.manager_command(&manager, verb, args, qh),
                 None => Err("the manager was destroyed".into()),
@@ -525,7 +553,7 @@ impl Probe {
         match (verb, args) {
             ("ready", []) => manager.ready(),
             ("pick", args) => self.pick(manager, args, qh)?,
-            ("workspace", []) => self.workspace(manager, qh),
+            ("all-outputs", []) => self.all_outputs(manager, qh),
             ("shortcut", [app_id, shortcut_id, trigger]) => {
                 let name = self.name('g');
                 let grab =
@@ -563,11 +591,11 @@ impl Probe {
                 None => match arg.as_str() {
                     "monitor" => *types.get_or_insert(SourceType::empty()) |= SourceType::Monitor,
                     "window" => *types.get_or_insert(SourceType::empty()) |= SourceType::Window,
-                    "workspace" => *types.get_or_insert(SourceType::empty()) |= SourceType::Workspace,
+                    "all-outputs" => *types.get_or_insert(SourceType::empty()) |= SourceType::AllOutputs,
                     "multiple" => multiple = true,
                     "cursor" => cursor = true,
                     "remember" => remember = true,
-                    "preselect-workspace" => preselects.push(Preselect::Workspace),
+                    "preselect-all-outputs" => preselects.push(Preselect::AllOutputs),
                     _ => return Err(format!("pick: unknown argument {arg:?}")),
                 },
                 Some(_) => return Err(format!("pick: unknown argument {arg:?}")),
@@ -597,7 +625,7 @@ impl Probe {
             match preselect {
                 Preselect::Output(output) => picker.preselect_output(output),
                 Preselect::Toplevel(identifier) => picker.preselect_toplevel(identifier),
-                Preselect::Workspace => picker.preselect_workspace(),
+                Preselect::AllOutputs => picker.preselect_all_outputs(),
             }
         }
         picker.show();
@@ -606,11 +634,11 @@ impl Probe {
         Ok(())
     }
 
-    /// `workspace`: a workspace source, and a capture session on it when Skarn shows this client
+    /// `all-outputs`: an all-outputs source, and a capture session on it when Skarn shows this client
     /// the capture manager.
-    fn workspace(&mut self, manager: &SkarnPortalManagerV1, qh: &QueueHandle<Probe>) {
+    fn all_outputs(&mut self, manager: &SkarnPortalManagerV1, qh: &QueueHandle<Probe>) {
         let name = self.name('w');
-        let source = manager.create_workspace_source(qh, name.clone());
+        let source = manager.create_all_outputs_source(qh, name.clone());
         let session = self
             .capture
             .as_ref()
@@ -620,7 +648,7 @@ impl Probe {
                 "{name}: source created; no ext_image_copy_capture_manager_v1 for a session"
             ));
         }
-        self.objects.push((name, Object::Workspace(source, session)));
+        self.objects.push((name, Object::AllOutputs(source, session)));
     }
 
     /// `shortcuts-dialog`: a shortcuts dialog, its rows, then `show`.
@@ -730,6 +758,28 @@ impl Probe {
         }
     }
 
+    /// `notifier`, `sent` and `failed`: how notifications are answered, and answers by hand.
+    fn notifier_command(&mut self, verb: &str, args: &[String]) -> Result<(), String> {
+        let notifier = self.notifier.clone().ok_or("no skarn_notifier_v1")?;
+        match (verb, args) {
+            ("notifier", [mode]) if mode == "sent" => self.notify_answer = NotifyAnswer::Sent,
+            ("notifier", [mode, reason @ ..]) if mode == "failed" => {
+                let reason = match reason {
+                    [] => "portal-probe: failed on purpose".to_string(),
+                    [reason] => expand(reason),
+                    _ => return Err("notifier failed [REASON]".into()),
+                };
+                self.notify_answer = NotifyAnswer::Failed(reason);
+            }
+            ("notifier", [mode]) if mode == "manual" => self.notify_answer = NotifyAnswer::Manual,
+            ("sent", [serial]) => notifier.sent(number(serial)?),
+            ("failed", [serial]) => notifier.failed(number(serial)?, String::new()),
+            ("failed", [serial, reason]) => notifier.failed(number(serial)?, expand(reason)),
+            _ => return Err(format!("{verb}: wrong arguments (help lists them)")),
+        }
+        Ok(())
+    }
+
     /// `destroy`: destroys an object by its name.
     fn destroy(&mut self, args: &[String]) -> Result<(), String> {
         let [name] = args else {
@@ -738,6 +788,11 @@ impl Probe {
         if name == "manager" {
             let manager = self.manager.take().ok_or("the manager was destroyed already")?;
             manager.destroy();
+            return Ok(());
+        }
+        if name == "notifier" {
+            let notifier = self.notifier.take().ok_or("there is no notifier (any more)")?;
+            notifier.destroy();
             return Ok(());
         }
         let index = self
@@ -753,7 +808,7 @@ impl Probe {
                 self.dialogs.remove(name);
                 dialog.destroy();
             }
-            Object::Workspace(source, session) => {
+            Object::AllOutputs(source, session) => {
                 if let Some(session) = session {
                     session.destroy();
                 }
@@ -872,6 +927,10 @@ impl Dispatch<WlRegistry, ()> for Probe {
             "skarn_portal_manager_v1" if probe.manager.is_none() => {
                 probe.manager = Some(registry.bind(name, 1, qh, ()));
             }
+            "skarn_notifier_v1" if probe.notifier.is_none() => {
+                probe.notifier = Some(registry.bind(name, 1, qh, ()));
+                probe.say("skarn_notifier_v1 bound: notifications are answered with sent");
+            }
             "ext_image_copy_capture_manager_v1" if probe.capture.is_none() => {
                 probe.capture = Some(registry.bind(name, 1, qh, ()));
             }
@@ -941,6 +1000,53 @@ impl Dispatch<SkarnPortalManagerV1, ()> for Probe {
     }
 }
 
+impl Dispatch<SkarnNotifierV1, ()> for Probe {
+    fn event(
+        probe: &mut Self,
+        notifier: &SkarnNotifierV1,
+        event: skarn_notifier_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let skarn_notifier_v1::Event::Notify {
+            serial,
+            app_name,
+            app_icon,
+            summary,
+            body,
+            image,
+            file,
+            actions,
+            urgency,
+            timeout,
+        } = event
+        else {
+            probe.say(format!("notifier: unexpected event {event:?}"));
+            return;
+        };
+        let actions = match actions {
+            WEnum::Value(actions) if actions.is_empty() => "none".to_string(),
+            WEnum::Value(actions) => actions
+                .iter_names()
+                .map(|(name, _)| snake(name))
+                .collect::<Vec<_>>()
+                .join(" "),
+            WEnum::Unknown(bits) => format!("{bits:#x} (with bits unknown to this probe)"),
+        };
+        probe.say(format!(
+            "notify {serial}: app_name={app_name:?} app_icon={app_icon:?} summary={summary:?} body={body:?} \
+             image={image:?} file={file:?} actions={actions} urgency={} timeout={timeout}",
+            value(urgency)
+        ));
+        match probe.notify_answer.clone() {
+            NotifyAnswer::Sent => notifier.sent(serial),
+            NotifyAnswer::Failed(reason) => notifier.failed(serial, reason),
+            NotifyAnswer::Manual => {}
+        }
+    }
+}
+
 impl Dispatch<SkarnScreencastPickerV1, String> for Probe {
     fn event(
         probe: &mut Self,
@@ -958,7 +1064,7 @@ impl Dispatch<SkarnScreencastPickerV1, String> for Probe {
                 width,
                 height,
             } => format!("selected_toplevel {identifier} ({width}x{height})"),
-            Event::SelectedWorkspace => "selected_workspace".into(),
+            Event::SelectedAllOutputs => "selected_all_outputs".into(),
             Event::Done {
                 cursor_visible,
                 remember,
@@ -1192,7 +1298,7 @@ mod tests {
         assert_eq!(number("8"), Ok(8));
         assert_eq!(number("0x18"), Ok(0x18));
         assert!(number("eight").is_err());
-        assert_eq!(snake("WorkspaceSource"), "workspace_source");
+        assert_eq!(snake("AllOutputsSource"), "all_outputs_source");
         assert_eq!(
             value(WEnum::Value(skarn_screencast_picker_v1::CancelReason::ParentClosed)),
             "parent_closed"

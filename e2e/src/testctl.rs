@@ -1,0 +1,376 @@
+//! The client of Skarn's test control socket (04 §4.3): JSON lines with an `id` each, replies
+//! matched by id (a readback's reply may overtake an earlier request's).
+//!
+//! The verbs' methods panic on an error reply, because in a test an unexpected error is a
+//! failure; [`TestCtl::request`] returns the error for tests that expect one.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// How long a reply may take. Skarn answers a readback within 10 s (or says `timeout`), and
+/// `wait-idle` within the timeout it was given.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The Linux input codes of the mouse buttons.
+pub const BTN_LEFT: u32 = 272;
+pub const BTN_RIGHT: u32 = 273;
+pub const BTN_MIDDLE: u32 = 274;
+
+/// A rectangle in logical coordinates of an output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogicalRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl LogicalRect {
+    pub const fn new(x: i32, y: i32, width: i32, height: i32) -> LogicalRect {
+        LogicalRect { x, y, width, height }
+    }
+}
+
+/// What a key or button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Press {
+    Pressed,
+    Released,
+    /// Press, then release.
+    Tap,
+}
+
+impl Press {
+    fn as_str(self) -> &'static str {
+        match self {
+            Press::Pressed => "pressed",
+            Press::Released => "released",
+            Press::Tap => "tap",
+        }
+    }
+}
+
+/// An error reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CtlError {
+    pub code: String,
+    pub message: String,
+}
+
+impl fmt::Display for CtlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+/// `readback`'s answer: the PNG's size and encoding (`srgb8` or `pq16`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ReadbackInfo {
+    pub width: u32,
+    pub height: u32,
+    pub encoding: String,
+}
+
+/// `frame-counters`' answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct FrameCounters {
+    pub rendered: u64,
+    pub presented: u64,
+}
+
+struct Inner {
+    writer: UnixStream,
+    reader: BufReader<UnixStream>,
+    next_id: u64,
+    /// Replies that came while another was awaited.
+    early: HashMap<u64, Value>,
+}
+
+/// A connection to the test socket. Calls take `&self` and are serialised.
+pub struct TestCtl {
+    inner: Mutex<Inner>,
+    path: PathBuf,
+}
+
+impl TestCtl {
+    /// Connects to the socket at `path`.
+    pub fn connect(path: &Path) -> io::Result<TestCtl> {
+        let stream = UnixStream::connect(path)?;
+        stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
+        let reader = BufReader::new(stream.try_clone()?);
+        Ok(TestCtl {
+            inner: Mutex::new(Inner {
+                writer: stream,
+                reader,
+                next_id: 1,
+                early: HashMap::new(),
+            }),
+            path: path.to_owned(),
+        })
+    }
+
+    /// The socket's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Sends `verb` with the fields of `fields` (an object) and returns the `ok` object, or the
+    /// error Skarn answered. Panics when the connection fails or no reply comes.
+    pub fn request(&self, verb: &str, fields: Value) -> Result<Value, CtlError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = inner.next_id;
+        inner.next_id += 1;
+        let mut line = match fields {
+            Value::Object(map) => map,
+            Value::Null => serde_json::Map::new(),
+            other => panic!("test socket fields must be an object, not {other}"),
+        };
+        line.insert("id".into(), id.into());
+        line.insert("verb".into(), verb.into());
+        let mut text = Value::Object(line).to_string();
+        text.push('\n');
+        inner
+            .writer
+            .write_all(text.as_bytes())
+            .unwrap_or_else(|err| panic!("test socket: cannot send {verb}: {err}"));
+        let reply = loop {
+            if let Some(reply) = inner.early.remove(&id) {
+                break reply;
+            }
+            let mut line = String::new();
+            match inner.reader.read_line(&mut line) {
+                Ok(0) => panic!("test socket: Skarn closed the connection while {verb} waited"),
+                Ok(_) => {}
+                Err(err) => panic!("test socket: no reply to {verb}: {err}"),
+            }
+            let reply: Value = serde_json::from_str(&line)
+                .unwrap_or_else(|err| panic!("test socket: a reply is not JSON ({err}): {line}"));
+            match reply.get("id").and_then(Value::as_u64) {
+                Some(reply_id) if reply_id == id => break reply,
+                Some(reply_id) => {
+                    inner.early.insert(reply_id, reply);
+                }
+                None => panic!("test socket: a reply without an id: {line}"),
+            }
+        };
+        parse_reply(reply)
+    }
+
+    /// [`TestCtl::request`], panicking on an error reply.
+    pub fn call(&self, verb: &str, fields: Value) -> Value {
+        self.request(verb, fields)
+            .unwrap_or_else(|err| panic!("test socket: {verb} failed: {err}"))
+    }
+
+    /// `ping`: `{"version","headless":true}`.
+    pub fn ping(&self) -> Value {
+        self.call("ping", Value::Null)
+    }
+
+    /// Plugs in an output; `{"output","enabled"}`.
+    pub fn output_add(&self, name: &str, width: i32, height: i32, hz: u32, hdr: bool) -> Value {
+        self.call(
+            "output-add",
+            json!({ "name": name, "width": width, "height": height, "refresh_mhz": hz * 1000, "hdr": hdr }),
+        )
+    }
+
+    /// Unplugs an output.
+    pub fn output_remove(&self, output: &str) {
+        self.call("output-remove", json!({ "output": output }));
+    }
+
+    /// Writes a PNG of what `output` shows (the pointer and Skarn's overlays included) to
+    /// `path`, of `rect` (logical, output-local) or the whole output.
+    pub fn readback(&self, output: &str, path: &Path, rect: Option<LogicalRect>) -> ReadbackInfo {
+        let mut fields = json!({ "output": output, "path": path });
+        if let Some(rect) = rect {
+            fields["rect"] = serde_json::to_value(rect).unwrap();
+        }
+        serde_json::from_value(self.call("readback", fields)).expect("a malformed readback reply")
+    }
+
+    /// The output's frame counters.
+    pub fn frame_counters(&self, output: &str) -> FrameCounters {
+        serde_json::from_value(self.call("frame-counters", json!({ "output": output })))
+            .expect("a malformed frame-counters reply")
+    }
+
+    /// Waits until every output went three frames without a render (at most 5 s).
+    pub fn wait_idle(&self) {
+        self.wait_idle_for(3, Duration::from_secs(5));
+    }
+
+    /// Waits until every output went `quiet_frames` frames without a render.
+    pub fn wait_idle_for(&self, quiet_frames: u32, timeout: Duration) {
+        self.call(
+            "wait-idle",
+            json!({ "quiet_frames": quiet_frames, "timeout_ms": timeout.as_millis() as u64 }),
+        );
+    }
+
+    /// Puts the pointer at a global logical position.
+    pub fn pointer_move(&self, x: f64, y: f64) {
+        self.call("pointer-move", json!({ "x": x, "y": y }));
+    }
+
+    /// A mouse button (`BTN_LEFT`, …).
+    pub fn pointer_button(&self, button: u32, press: Press) {
+        self.call("pointer-button", json!({ "button": button, "state": press.as_str() }));
+    }
+
+    /// Moves the pointer to `(x, y)` and clicks the left button there.
+    pub fn click(&self, x: f64, y: f64) {
+        self.pointer_move(x, y);
+        self.pointer_button(BTN_LEFT, Press::Tap);
+    }
+
+    /// A scroll of logical pixels; with `v120`, a wheel's.
+    pub fn axis(&self, vertical: f64, horizontal: f64, v120: Option<i32>) {
+        self.call(
+            "axis",
+            json!({ "vertical": vertical, "horizontal": horizontal, "v120": v120 }),
+        );
+    }
+
+    /// A key by its Linux input code.
+    pub fn key(&self, keycode: u32, press: Press) {
+        self.call("key", json!({ "keycode": keycode, "state": press.as_str() }));
+    }
+
+    /// A chord such as `"Super+Shift+E"` or `"Escape"`, as `[binds]` writes it.
+    pub fn chord(&self, chord: &str, press: Press) {
+        let (name, mods) = split_chord(chord);
+        self.call("keysym", json!({ "name": name, "mods": mods, "state": press.as_str() }));
+    }
+
+    /// Taps a chord.
+    pub fn tap(&self, chord: &str) {
+        self.chord(chord, Press::Tap);
+    }
+
+    /// Types `text` on the headless keyboard.
+    pub fn type_text(&self, text: &str) {
+        self.call("type", json!({ "text": text }));
+    }
+}
+
+/// A reply's `ok` object or its error.
+fn parse_reply(reply: Value) -> Result<Value, CtlError> {
+    if let Some(ok) = reply.get("ok") {
+        return Ok(ok.clone());
+    }
+    let error = reply
+        .get("error")
+        .unwrap_or_else(|| panic!("test socket: neither ok nor error: {reply}"));
+    let text = |key: &str| error.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+    Err(CtlError {
+        code: text("code"),
+        message: text("message"),
+    })
+}
+
+/// Splits `"Super+Shift+E"` into the keysym's name (`"e"`: a letter by its unshifted keysym,
+/// as the chord's Shift is a modifier of its own) and the socket's modifier names.
+fn split_chord(chord: &str) -> (String, Vec<&'static str>) {
+    let mut parts: Vec<&str> = chord.split('+').collect();
+    // `"Super+plus"` is written with the keysym's name; a trailing `+` means the key itself.
+    let key = if chord.ends_with("++") {
+        parts.truncate(parts.len() - 2);
+        "plus"
+    } else {
+        parts.pop().unwrap_or_default()
+    };
+    let mods = parts
+        .iter()
+        .map(|part| match part.to_ascii_lowercase().as_str() {
+            "super" | "logo" | "mod4" | "win" => "super",
+            "ctrl" | "control" => "ctrl",
+            "alt" | "mod1" => "alt",
+            "shift" => "shift",
+            other => panic!("unknown modifier {other:?} in {chord:?}"),
+        })
+        .collect();
+    let key = if key.len() == 1 && key.chars().all(|c| c.is_ascii_alphabetic()) {
+        key.to_ascii_lowercase()
+    } else {
+        key.to_owned()
+    };
+    (key, mods)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chords_split_into_a_keysym_and_modifiers() {
+        assert_eq!(split_chord("Super+Shift+E"), ("e".into(), vec!["super", "shift"]));
+        assert_eq!(split_chord("Escape"), ("Escape".into(), vec![]));
+        assert_eq!(split_chord("Ctrl+Alt+F2"), ("F2".into(), vec!["ctrl", "alt"]));
+        assert_eq!(
+            split_chord("Super+Ctrl+Alt+Shift+1"),
+            ("1".into(), vec!["super", "ctrl", "alt", "shift"])
+        );
+        assert_eq!(split_chord("Alt+F4"), ("F4".into(), vec!["alt"]));
+    }
+
+    #[test]
+    fn replies_are_ok_or_errors() {
+        assert_eq!(parse_reply(json!({"id": 1, "ok": {"a": 1}})), Ok(json!({"a": 1})));
+        assert_eq!(
+            parse_reply(json!({"id": 1, "error": {"code": "busy", "message": "two in flight"}})),
+            Err(CtlError {
+                code: "busy".into(),
+                message: "two in flight".into()
+            })
+        );
+    }
+
+    /// A fake socket that answers the second request before the first: replies are matched by
+    /// id, not by order.
+    #[test]
+    fn replies_are_matched_by_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let first: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(first["verb"], "readback");
+            writer
+                .write_all(b"{\"id\":2,\"ok\":{\"rendered\":5,\"presented\":4}}\n")
+                .unwrap();
+            writer
+                .write_all(b"{\"id\":1,\"ok\":{\"width\":8,\"height\":4,\"encoding\":\"srgb8\"}}\n")
+                .unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let second: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(second["verb"], "frame-counters");
+        });
+        let ctl = TestCtl::connect(&path).unwrap();
+        let info = ctl.readback("A", Path::new("/tmp/a.png"), Some(LogicalRect::new(0, 0, 8, 4)));
+        assert_eq!(info.width, 8);
+        assert_eq!(
+            ctl.frame_counters("A"),
+            FrameCounters {
+                rendered: 5,
+                presented: 4
+            }
+        );
+        server.join().unwrap();
+    }
+}

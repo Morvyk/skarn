@@ -28,7 +28,7 @@ pub fn picker_body(app: Option<&str>) -> String {
 pub const SCREENS: &str = "Screens";
 /// The section of window tiles.
 pub const WINDOWS: &str = "Windows";
-/// The tile that shares every monitor at once (the workspace).
+/// The tile that shares every monitor at once (the all-outputs source).
 pub const ALL_MONITORS: &str = "All monitors";
 
 /// What the "All monitors" tile lists: the monitors' connector names.
@@ -94,6 +94,35 @@ pub fn color_picker_body(app: Option<&str>) -> String {
         Some(app) => format!("Click anywhere to give {app} the colour under the pointer. Esc cancels."),
         None => "Click anywhere to pick the colour under the pointer. Esc cancels.".to_owned(),
     }
+}
+
+// ---- window picker ------------------------------------------------------------------------
+
+/// The window picker's heading (the IPC's `pick-window`).
+pub const PICK_WINDOW_HEADING: &str = "Pick a window";
+
+/// The line under the window picker's heading; `app` is the program asking, when known.
+pub fn pick_window_body(app: Option<&str>) -> String {
+    match app.map(str::trim).filter(|app| !app.is_empty()) {
+        Some(app) => format!("Click a window to show it to {app}. Esc cancels."),
+        None => "Click a window to pick it. Esc cancels.".to_owned(),
+    }
+}
+
+// ---- screenshot editor -------------------------------------------------------------------
+
+/// The screenshot editor's caption when a program asked for the screenshot over the IPC: the
+/// user's confirmation in the editor is the consent (03 §15), so the editor names who asks.
+pub fn screenshot_for(program: &str) -> String {
+    match program.trim() {
+        "" => "Screenshot for another program".to_owned(),
+        program => format!("Screenshot for {program}"),
+    }
+}
+
+/// The size label next to the selection: the exported image's size in pixels.
+pub fn screenshot_size(width: i32, height: i32) -> String {
+    format!("{width} × {height}")
 }
 
 // ---- global shortcuts dialog --------------------------------------------------------------
@@ -213,6 +242,11 @@ mod tests {
             "Click anywhere to pick the colour under the pointer. Esc cancels."
         );
         assert_eq!(
+            pick_window_body(Some("qs")),
+            "Click a window to show it to qs. Esc cancels."
+        );
+        assert_eq!(pick_window_body(None), "Click a window to pick it. Esc cancels.");
+        assert_eq!(
             shortcuts_heading(Some("OBS Studio"), false),
             "OBS Studio wants to use global shortcuts"
         );
@@ -231,5 +265,8 @@ mod tests {
         assert_eq!(used_by_app(None, "mute"), "Used by another application: mute");
         assert_eq!(also_used_for("Toggle stream"), "Also used for Toggle stream");
         assert_eq!(also_used_for(" "), "Also used for another shortcut");
+        assert_eq!(screenshot_for("skarn"), "Screenshot for skarn");
+        assert_eq!(screenshot_for(" "), "Screenshot for another program");
+        assert_eq!(screenshot_size(1202, 902), "1202 × 902");
     }
 }

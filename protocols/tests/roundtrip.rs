@@ -1,5 +1,5 @@
 //! Both sides of `skarn_portal_v1` in one process, the way Skarn and xdg-desktop-portal-skarn use
-//! them: a wayland-server display carrying the two portal-only globals, and wayland-client
+//! them: a wayland-server display carrying the three portal-only globals, and wayland-client
 //! connections over socket pairs, one of them standing in for the `WAYLAND_SOCKET` Skarn hands
 //! to the portal.
 //!
@@ -15,7 +15,8 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use skarn_protocols::portal::v1::client::{
-    skarn_portal_manager_v1::SkarnPortalManagerV1, skarn_screenshot_manager_v1::SkarnScreenshotManagerV1,
+    skarn_notifier_v1::SkarnNotifierV1, skarn_portal_manager_v1::SkarnPortalManagerV1,
+    skarn_screenshot_manager_v1::SkarnScreenshotManagerV1,
 };
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::{Connection, EventQueue};
@@ -31,6 +32,7 @@ mod compositor {
 
     use skarn_protocols::portal::v1::server::{
         skarn_color_picker_v1::{self, SkarnColorPickerV1},
+        skarn_notifier_v1::{self, SkarnNotifierV1},
         skarn_portal_dialog_v1::{self, SkarnPortalDialogV1},
         skarn_portal_manager_v1::{self, Capability, SkarnPortalManagerV1},
         skarn_screencast_picker_v1::{self, SkarnScreencastPickerV1},
@@ -42,7 +44,7 @@ mod compositor {
         self, ExtImageCaptureSourceV1,
     };
     use wayland_server::backend::ClientData;
-    use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, WEnum};
+    use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum};
 
     /// The role Skarn gives a client when it inserts it; only the portal sees the globals.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +71,7 @@ mod compositor {
     ///
     /// * the manager's bind: every capability, two output identities (one without an EDID) and
     ///   an export batch that unsets `DISPLAY`;
-    /// * a screencast picker: an output, [`WINDOW`] and the workspace, then `done`; a screenshot
+    /// * a screencast picker: an output, [`WINDOW`] and all outputs, then `done`; a screenshot
     ///   picker: `cancelled(parent_closed)`;
     /// * a trigger with a modifier: `registered`, then two presses, the second without an
     ///   activation token; a bare key: `rejected(unsafe)`;
@@ -77,7 +79,10 @@ mod compositor {
     ///   `cancelled(unavailable)`;
     /// * a dialog client: `parent`, then at once `parent_closed`; its socket is kept;
     /// * `query_toplevel`: the size of [`WINDOW`], 0 × 0 for any other identifier;
-    /// * a colour picker with a parent: `picked`; without one: `cancelled(unavailable)`.
+    /// * a colour picker with a parent: `picked`; without one: `cancelled(unavailable)`;
+    /// * the notifier's bind: two `notify` events, serials 1 and 2, the second with every
+    ///   optional string empty; `sent` or `failed` for a serial other than those two is
+    ///   `invalid_serial`.
     #[derive(Default)]
     pub struct Compositor {
         pub requests: Vec<String>,
@@ -88,6 +93,7 @@ mod compositor {
         pub fn create_globals(dh: &DisplayHandle) {
             dh.create_global::<Self, SkarnPortalManagerV1, ()>(1, ());
             dh.create_global::<Self, SkarnScreenshotManagerV1, ()>(1, ());
+            dh.create_global::<Self, SkarnNotifierV1, ()>(1, ());
         }
 
         pub fn take_requests(&mut self) -> Vec<String> {
@@ -111,8 +117,8 @@ mod compositor {
         }
     }
 
-    /// Stand-in for Skarn's capture source data (`CaptureSource::Workspace`).
-    pub struct WorkspaceSource;
+    /// Stand-in for Skarn's capture source data (`CaptureSource::AllOutputs`).
+    pub struct AllOutputsSource;
 
     impl GlobalDispatch<SkarnPortalManagerV1, ()> for Compositor {
         fn bind(
@@ -160,12 +166,12 @@ mod compositor {
                     data_init.init(id, Purpose::Screencast);
                     "create_screencast_picker".to_string()
                 }
-                Request::CreateWorkspaceSource { source } => {
+                Request::CreateAllOutputsSource { source } => {
                     // The one new_id of another protocol. It only compiles because the generated
                     // `New` names wayland-protocols' ExtImageCaptureSourceV1, the type Skarn's
                     // capture code initialises through Smithay's re-export.
-                    data_init.init(source, WorkspaceSource);
-                    "create_workspace_source".to_string()
+                    data_init.init(source, AllOutputsSource);
+                    "create_all_outputs_source".to_string()
                 }
                 Request::RegisterShortcut {
                     id,
@@ -278,6 +284,75 @@ mod compositor {
         }
     }
 
+    impl GlobalDispatch<SkarnNotifierV1, ()> for Compositor {
+        fn bind(
+            _state: &mut Self,
+            _dh: &DisplayHandle,
+            _client: &Client,
+            resource: New<SkarnNotifierV1>,
+            _: &(),
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            use skarn_notifier_v1::{Action, Urgency};
+            let notifier = data_init.init(resource, ());
+            notifier.notify(
+                1,
+                "Screenshot".into(),
+                "applets-screenshooter".into(),
+                "Screenshot saved".into(),
+                "Saved as Screenshot_20260925_141503.png".into(),
+                "/run/user/1000/skarn/screenshots/7.png".into(),
+                "/mnt/HDD/Pictures/Screenshots/Screenshot_20260925_141503.png".into(),
+                Action::Open | Action::ShowInFolder,
+                Urgency::Normal,
+                -1,
+            );
+            notifier.notify(
+                2,
+                "Screenshot".into(),
+                String::new(),
+                "Screenshot failed".into(),
+                String::new(),
+                String::new(),
+                String::new(),
+                Action::empty(),
+                Urgency::Critical,
+                0,
+            );
+        }
+
+        fn can_view(client: Client, _: &()) -> bool {
+            is_portal(&client)
+        }
+    }
+
+    impl Dispatch<SkarnNotifierV1, ()> for Compositor {
+        fn request(
+            state: &mut Self,
+            _client: &Client,
+            notifier: &SkarnNotifierV1,
+            request: skarn_notifier_v1::Request,
+            _: &(),
+            _dh: &DisplayHandle,
+            _data_init: &mut DataInit<'_, Self>,
+        ) {
+            use skarn_notifier_v1::Request;
+            let (serial, line) = match request {
+                Request::Destroy => (None, "destroy".to_string()),
+                Request::Sent { serial } => (Some(serial), format!("sent {serial}")),
+                Request::Failed { serial, reason } => (Some(serial), format!("failed {serial} {reason:?}")),
+                other => panic!("unexpected request {other:?}"),
+            };
+            if let Some(serial @ (0 | 3..)) = serial {
+                notifier.post_error(
+                    skarn_notifier_v1::Error::InvalidSerial,
+                    format!("serial {serial} was never notified"),
+                );
+            }
+            state.requests.push(format!("notifier.{line}"));
+        }
+    }
+
     impl Dispatch<SkarnScreencastPickerV1, Purpose> for Compositor {
         fn request(
             state: &mut Self,
@@ -299,13 +374,13 @@ mod compositor {
                 Request::SetPersist { mode, remember } => format!("set_persist {mode:?} {remember}"),
                 Request::PreselectOutput { name } => format!("preselect_output {name:?}"),
                 Request::PreselectToplevel { identifier } => format!("preselect_toplevel {identifier:?}"),
-                Request::PreselectWorkspace => "preselect_workspace".to_string(),
+                Request::PreselectAllOutputs => "preselect_all_outputs".to_string(),
                 Request::Show => {
                     match purpose {
                         Purpose::Screencast => {
                             picker.selected_output("DP-1".into());
                             picker.selected_toplevel(WINDOW.0.into(), WINDOW.1, WINDOW.2);
-                            picker.selected_workspace();
+                            picker.selected_all_outputs();
                             picker.done(1, 0);
                         }
                         Purpose::Screenshot => picker.cancelled(CancelReason::ParentClosed),
@@ -411,13 +486,13 @@ mod compositor {
         }
     }
 
-    impl Dispatch<ExtImageCaptureSourceV1, WorkspaceSource> for Compositor {
+    impl Dispatch<ExtImageCaptureSourceV1, AllOutputsSource> for Compositor {
         fn request(
             state: &mut Self,
             _client: &Client,
             _source: &ExtImageCaptureSourceV1,
             request: ext_image_capture_source_v1::Request,
-            _: &WorkspaceSource,
+            _: &AllOutputsSource,
             _dh: &DisplayHandle,
             _data_init: &mut DataInit<'_, Self>,
         ) {
@@ -436,6 +511,7 @@ mod portal {
 
     use skarn_protocols::portal::v1::client::{
         skarn_color_picker_v1::{self, SkarnColorPickerV1},
+        skarn_notifier_v1::{self, SkarnNotifierV1},
         skarn_portal_dialog_v1::{self, SkarnPortalDialogV1},
         skarn_portal_manager_v1::{self, DialogFlags, SkarnPortalManagerV1},
         skarn_screencast_picker_v1::{self, PersistMode, SkarnScreencastPickerV1, SourceType},
@@ -561,6 +637,38 @@ mod portal {
         }
     }
 
+    impl Dispatch<SkarnNotifierV1, &'static str> for Portal {
+        fn event(
+            state: &mut Self,
+            _: &SkarnNotifierV1,
+            event: skarn_notifier_v1::Event,
+            label: &&'static str,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            use skarn_notifier_v1::Event;
+            let line = match event {
+                Event::Notify {
+                    serial,
+                    app_name,
+                    app_icon,
+                    summary,
+                    body,
+                    image,
+                    file,
+                    actions,
+                    urgency,
+                    timeout,
+                } => format!(
+                    "notify {serial} {app_name:?} {app_icon:?} {summary:?} {body:?} {image:?} {file:?} {actions:?} \
+                     {urgency:?} {timeout}"
+                ),
+                other => panic!("unexpected event {other:?}"),
+            };
+            state.log(label, line);
+        }
+    }
+
     impl Dispatch<SkarnScreencastPickerV1, &'static str> for Portal {
         fn event(
             state: &mut Self,
@@ -580,7 +688,7 @@ mod portal {
                 } => {
                     format!("selected_toplevel {identifier:?} {width} {height}")
                 }
-                Event::SelectedWorkspace => "selected_workspace".to_string(),
+                Event::SelectedAllOutputs => "selected_all_outputs".to_string(),
                 Event::Done {
                     cursor_visible,
                     remember,
@@ -722,29 +830,30 @@ mod portal {
         unparented_color_picker: SkarnColorPickerV1,
     }
 
-    /// Sends every request of both managers and of the objects they create, except the
+    /// Sends every request of the three globals and of the objects they create, except the
     /// destructors: a picker configured for a restore that failed in part, two grabs, a bind and
-    /// a configure dialog, a dialog client, two window queries, a screenshot picker and two
-    /// colour pickers.
+    /// a configure dialog, a dialog client, two window queries, a screenshot picker, two colour
+    /// pickers, and the answers to both notifications the notifier's bind sent.
     pub fn exercise(
         manager: &SkarnPortalManagerV1,
         screenshots: &SkarnScreenshotManagerV1,
+        notifier: &SkarnNotifierV1,
         qh: &QueueHandle<Portal>,
         dialog_socket: BorrowedFd<'_>,
     ) -> Objects {
         manager.ready();
-        let source = manager.create_workspace_source(qh, "source");
+        let source = manager.create_all_outputs_source(qh, "source");
 
         let screencast_picker = manager.create_screencast_picker(qh, "screencast");
         screencast_picker.set_app("org.mozilla.firefox".into(), String::new());
         screencast_picker.set_parent_window("wayland:Rj9sWb5cQ2zhH3X1k0aB8dLmNpQrStUv".into());
-        screencast_picker.set_source_types(SourceType::Monitor | SourceType::Window | SourceType::Workspace);
+        screencast_picker.set_source_types(SourceType::Monitor | SourceType::Window | SourceType::AllOutputs);
         screencast_picker.set_multiple(1);
         screencast_picker.set_cursor_visible(1);
         screencast_picker.set_persist(PersistMode::Persistent, 1);
         screencast_picker.preselect_output("DP-1".into());
         screencast_picker.preselect_toplevel(WINDOW.0.into());
-        screencast_picker.preselect_workspace();
+        screencast_picker.preselect_all_outputs();
         screencast_picker.show();
 
         let grab = manager.register_shortcut(
@@ -804,6 +913,9 @@ mod portal {
         let color_picker = screenshots.create_color_picker("x11:4600003".into(), qh, "color_picker");
         let unparented_color_picker = screenshots.create_color_picker(String::new(), qh, "unparented_color_picker");
 
+        notifier.sent(1);
+        notifier.failed(2, "no org.freedesktop.Notifications".into());
+
         Objects {
             source,
             screencast_picker,
@@ -835,8 +947,13 @@ mod portal {
             ]
         }
 
-        /// Every destructor, then the managers'.
-        pub fn destroy(self, manager: SkarnPortalManagerV1, screenshots: SkarnScreenshotManagerV1) {
+        /// Every destructor, then the globals'.
+        pub fn destroy(
+            self,
+            manager: SkarnPortalManagerV1,
+            screenshots: SkarnScreenshotManagerV1,
+            notifier: SkarnNotifierV1,
+        ) {
             self.source.destroy();
             self.screencast_picker.destroy();
             self.grab.destroy();
@@ -848,6 +965,7 @@ mod portal {
             self.color_picker.destroy();
             self.unparented_color_picker.destroy();
             screenshots.destroy();
+            notifier.destroy();
             manager.destroy();
         }
     }
@@ -929,8 +1047,9 @@ fn every_message_round_trips() {
     regular.roundtrip(&mut server);
     assert_eq!(regular.state.global("skarn_portal_manager_v1"), None);
     assert_eq!(regular.state.global("skarn_screenshot_manager_v1"), None);
+    assert_eq!(regular.state.global("skarn_notifier_v1"), None);
 
-    // ... the portal sees both, at version 1.
+    // ... the portal sees all three, at version 1.
     let mut portal = server.connect(Role::Portal);
     portal.roundtrip(&mut server);
     let (manager_name, manager_version) = portal.state.global("skarn_portal_manager_v1").expect("manager global");
@@ -938,16 +1057,18 @@ fn every_message_round_trips() {
         .state
         .global("skarn_screenshot_manager_v1")
         .expect("screenshot manager global");
-    assert_eq!((manager_version, screenshots_version), (1, 1));
+    let (notifier_name, notifier_version) = portal.state.global("skarn_notifier_v1").expect("notifier global");
+    assert_eq!((manager_version, screenshots_version, notifier_version), (1, 1, 1));
 
     let qh = portal.queue.handle();
     let manager: SkarnPortalManagerV1 = portal.registry.bind(manager_name, 1, &qh, "manager");
     let screenshots: SkarnScreenshotManagerV1 = portal.registry.bind(screenshots_name, 1, &qh, "screenshots");
+    let notifier: SkarnNotifierV1 = portal.registry.bind(notifier_name, 1, &qh, "notifier");
     portal.roundtrip(&mut server);
     assert_eq!(
         portal.state.take_events(),
         [
-            "manager.capabilities Value(Capability(Picker | WorkspaceSource | Shortcuts | DialogClients | CursorSessions))",
+            "manager.capabilities Value(Capability(Picker | AllOutputsSource | Shortcuts | DialogClients | CursorSessions))",
             r#"manager.output_identity "DP-1" "DEL" "DELL U2723QE" "7XK2F83""#,
             r#"manager.output_identity "HDMI-A-1" "" "" """#,
             r#"manager.export_environment "WAYLAND_DISPLAY" "wayland-1""#,
@@ -956,13 +1077,20 @@ fn every_message_round_trips() {
             r#"manager.export_environment "XDG_SESSION_TYPE" "wayland""#,
             r#"manager.export_environment "DISPLAY" """#,
             "manager.export_environment_done",
+            concat!(
+                r#"notifier.notify 1 "Screenshot" "applets-screenshooter" "Screenshot saved" "#,
+                r#""Saved as Screenshot_20260925_141503.png" "/run/user/1000/skarn/screenshots/7.png" "#,
+                r#""/mnt/HDD/Pictures/Screenshots/Screenshot_20260925_141503.png" "#,
+                "Value(Action(Open | ShowInFolder)) Value(Normal) -1",
+            ),
+            r#"notifier.notify 2 "Screenshot" "" "Screenshot failed" "" "" "" Value(Action(0x0)) Value(Critical) 0"#,
         ]
     );
 
     // Every request once. The dialog socket is one end of a pair, as the portal creates it; the
     // other end is what the file chooser would get as fd 3.
     let (skarn_end, mut chooser_end) = UnixStream::pair().expect("socket pair");
-    let objects = portal::exercise(&manager, &screenshots, &qh, skarn_end.as_fd());
+    let objects = portal::exercise(&manager, &screenshots, &notifier, &qh, skarn_end.as_fd());
     portal.roundtrip(&mut server);
     // The portal closes its copy once the request is sent.
     drop(skarn_end);
@@ -970,17 +1098,17 @@ fn every_message_round_trips() {
         server.state.take_requests(),
         [
             "manager.ready",
-            "manager.create_workspace_source",
+            "manager.create_all_outputs_source",
             "manager.create_screencast_picker",
             r#"screencast.set_app "org.mozilla.firefox" """#,
             r#"screencast.set_parent_window "wayland:Rj9sWb5cQ2zhH3X1k0aB8dLmNpQrStUv""#,
-            "screencast.set_source_types Value(SourceType(Monitor | Window | Workspace))",
+            "screencast.set_source_types Value(SourceType(Monitor | Window | AllOutputs))",
             "screencast.set_multiple 1",
             "screencast.set_cursor_visible 1",
             "screencast.set_persist Value(Persistent) 1",
             r#"screencast.preselect_output "DP-1""#,
             r#"screencast.preselect_toplevel "f3a9c0de5b7a4e1f8d2c6b9a0e4f7d13""#,
-            "screencast.preselect_workspace",
+            "screencast.preselect_all_outputs",
             "screencast.show",
             r#"manager.register_shortcut "com.obsproject.Studio" "toggle-recording" "CTRL+ALT+r""#,
             r#"manager.register_shortcut "com.example.Bad" "keylog" "p""#,
@@ -998,6 +1126,8 @@ fn every_message_round_trips() {
             "screenshot.show",
             r#"screenshots.create_color_picker "x11:4600003""#,
             r#"screenshots.create_color_picker """#,
+            "notifier.sent 1",
+            r#"notifier.failed 2 "no org.freedesktop.Notifications""#,
         ]
     );
     assert_eq!(
@@ -1005,7 +1135,7 @@ fn every_message_round_trips() {
         [
             r#"screencast.selected_output "DP-1""#,
             r#"screencast.selected_toplevel "f3a9c0de5b7a4e1f8d2c6b9a0e4f7d13" 1280 800"#,
-            "screencast.selected_workspace",
+            "screencast.selected_all_outputs",
             "screencast.done 1 0",
             r#"grab.registered "Ctrl+Alt+r" "Ctrl+Alt+R""#,
             r#"grab.activated 4294967298.345000000 Some("skarn-activation-1")"#,
@@ -1027,7 +1157,7 @@ fn every_message_round_trips() {
         ]
     );
 
-    // Everything created through a version-1 global is version 1, the workspace source included
+    // Everything created through a version-1 global is version 1, the all-outputs source included
     // (ext_image_capture_source_v1 has no other version).
     assert_eq!(objects.versions(), [1; 10]);
 
@@ -1038,7 +1168,7 @@ fn every_message_round_trips() {
     received.read_exact(&mut buf).expect("read from Skarn's end");
     assert_eq!(&buf, b"hello");
 
-    objects.destroy(manager, screenshots);
+    objects.destroy(manager, screenshots, notifier);
     portal.roundtrip(&mut server);
     assert_eq!(
         server.state.take_requests(),
@@ -1054,9 +1184,46 @@ fn every_message_round_trips() {
             "color_picker.destroy",
             "color_picker.destroy",
             "screenshots.destroy",
+            "notifier.destroy",
             "manager.destroy",
         ]
     );
+}
+
+/// `invalid_serial` crosses the wire as the notifier's protocol error: the stub posts it for a
+/// serial it never notified, and the portal's connection ends with that code on that interface.
+#[test]
+fn invalid_serial_ends_the_portal_with_the_notifiers_error() {
+    use skarn_protocols::portal::v1::client::skarn_notifier_v1::Error;
+
+    let mut server = Server::new();
+    let mut portal = server.connect(Role::Portal);
+    portal.roundtrip(&mut server);
+    let (name, _) = portal.state.global("skarn_notifier_v1").expect("notifier global");
+    let qh = portal.queue.handle();
+    let notifier: SkarnNotifierV1 = portal.registry.bind(name, 1, &qh, "notifier");
+    portal.roundtrip(&mut server);
+    assert_eq!(portal.state.take_events().len(), 2, "both notifications arrived");
+
+    notifier.sent(3);
+    portal.conn.flush().expect("client flush");
+    server
+        .display
+        .dispatch_clients(&mut server.state)
+        .expect("server dispatch");
+    server.display.flush_clients().expect("server flush");
+    assert!(
+        portal.queue.blocking_dispatch(&mut portal.state).is_err(),
+        "the connection ended"
+    );
+    let error = portal.conn.protocol_error().expect("a protocol error");
+    assert_eq!(
+        (error.object_interface.as_str(), error.code),
+        ("skarn_notifier_v1", Error::InvalidSerial as u32),
+        "{}",
+        error.message
+    );
+    assert_eq!(server.state.take_requests(), ["notifier.sent 3"]);
 }
 
 /// Every interface stays version 1 (see the crate docs), and `query_toplevel`/`toplevel_info`
@@ -1064,10 +1231,10 @@ fn every_message_round_trips() {
 #[test]
 fn versions_and_manager_opcodes_are_fixed() {
     use skarn_protocols::portal::v1::server::{
-        skarn_color_picker_v1::SkarnColorPickerV1, skarn_portal_dialog_v1::SkarnPortalDialogV1,
-        skarn_portal_manager_v1 as manager, skarn_screencast_picker_v1::SkarnScreencastPickerV1,
-        skarn_screenshot_manager_v1::SkarnScreenshotManagerV1, skarn_shortcut_v1::SkarnShortcutV1,
-        skarn_shortcuts_dialog_v1::SkarnShortcutsDialogV1,
+        skarn_color_picker_v1::SkarnColorPickerV1, skarn_notifier_v1::SkarnNotifierV1,
+        skarn_portal_dialog_v1::SkarnPortalDialogV1, skarn_portal_manager_v1 as manager,
+        skarn_screencast_picker_v1::SkarnScreencastPickerV1, skarn_screenshot_manager_v1::SkarnScreenshotManagerV1,
+        skarn_shortcut_v1::SkarnShortcutV1, skarn_shortcuts_dialog_v1::SkarnShortcutsDialogV1,
     };
     use wayland_server::Resource;
 
@@ -1079,6 +1246,7 @@ fn versions_and_manager_opcodes_are_fixed() {
         SkarnPortalDialogV1::interface(),
         SkarnScreenshotManagerV1::interface(),
         SkarnColorPickerV1::interface(),
+        SkarnNotifierV1::interface(),
     ] {
         assert_eq!(interface.version, 1, "{}", interface.name);
     }
@@ -1088,7 +1256,7 @@ fn versions_and_manager_opcodes_are_fixed() {
             manager::REQ_DESTROY_OPCODE,
             manager::REQ_READY_OPCODE,
             manager::REQ_CREATE_SCREENCAST_PICKER_OPCODE,
-            manager::REQ_CREATE_WORKSPACE_SOURCE_OPCODE,
+            manager::REQ_CREATE_ALL_OUTPUTS_SOURCE_OPCODE,
             manager::REQ_REGISTER_SHORTCUT_OPCODE,
             manager::REQ_CREATE_SHORTCUTS_DIALOG_OPCODE,
             manager::REQ_CREATE_DIALOG_CLIENT_OPCODE,
@@ -1106,4 +1274,156 @@ fn versions_and_manager_opcodes_are_fixed() {
         ],
         [0, 1, 2, 3, 4]
     );
+}
+
+/// S1 renamed the capture source of every output composed from "workspace" to "all outputs"
+/// in the XML, since "workspace" now names a virtual desktop. A Wayland message is its
+/// interface and opcode, which is its place among its kind, and an enum entry is its value, so
+/// the rename must leave every interface, version, message, argument and value where it was: a
+/// portal built from the old XML then still works with a Skarn built from the new one, and the
+/// other way round. This compares the XML as it was before the rename (kept as a fixture) with
+/// today's, element by element, with the old names mapped through [`wire::S1_RENAMES`]; any
+/// other difference, or a rename not in the list, fails. The only additions allowed are whole
+/// interfaces appended after the old ones ([`wire::S1_APPENDED`]), which is how the protocol
+/// grows (a new portal-only global).
+#[test]
+fn the_all_outputs_rename_left_the_wire_unchanged() {
+    let before = wire::describe(include_str!("fixtures/skarn-portal-v1-pre-s1.xml"), wire::S1_RENAMES);
+    let now = wire::describe(include_str!("../protocols/skarn-portal-v1.xml"), &[]);
+    assert!(
+        before.len() > 100,
+        "the description covers the protocol: {} lines",
+        before.len()
+    );
+    for (line, (old, new)) in before.iter().zip(&now).enumerate() {
+        assert_eq!(old, new, "line {line} of the wire description");
+    }
+    let appended: Vec<&str> = now[before.len().min(now.len())..]
+        .iter()
+        .filter_map(|line| line.strip_prefix("interface "))
+        .filter_map(|line| line.split(' ').next())
+        .collect();
+    assert_eq!(appended, wire::S1_APPENDED, "only whole interfaces were appended");
+    assert!(
+        now.get(before.len()).is_none_or(|line| line.starts_with("interface ")),
+        "no element was added to or removed from an old interface"
+    );
+    // Every rename was applied: the old names are gone from today's XML.
+    for (_, _, old, new) in wire::S1_RENAMES {
+        assert!(
+            now.iter().any(|line| line.contains(&format!(" {new} "))),
+            "{new} exists"
+        );
+        assert!(
+            !now.iter().any(|line| line.contains(&format!(" {old} "))),
+            "{old} is gone"
+        );
+    }
+}
+
+/// A description of a protocol XML as the wire sees it, for
+/// [`the_all_outputs_rename_left_the_wire_unchanged`].
+mod wire {
+    /// (interface, element kind, old name, new name) of each element S1 renamed.
+    pub const S1_RENAMES: &[(&str, &str, &str, &str)] = &[
+        (
+            "skarn_portal_manager_v1",
+            "entry",
+            "workspace_source",
+            "all_outputs_source",
+        ),
+        (
+            "skarn_portal_manager_v1",
+            "request",
+            "create_workspace_source",
+            "create_all_outputs_source",
+        ),
+        ("skarn_screencast_picker_v1", "entry", "workspace", "all_outputs"),
+        (
+            "skarn_screencast_picker_v1",
+            "request",
+            "preselect_workspace",
+            "preselect_all_outputs",
+        ),
+        (
+            "skarn_screencast_picker_v1",
+            "event",
+            "selected_workspace",
+            "selected_all_outputs",
+        ),
+    ];
+
+    /// The interfaces S1 appended to the protocol, in order.
+    pub const S1_APPENDED: &[&str] = &["skarn_notifier_v1"];
+
+    /// One line per interface, message, argument, enum and entry, in document order, with a
+    /// message's opcode (its index among the interface's requests or events) and every
+    /// attribute that reaches the wire or the generated code's types; descriptions and
+    /// summaries are left out. Names are mapped through `renames` first.
+    pub fn describe(xml: &str, renames: &[(&str, &str, &str, &str)]) -> Vec<String> {
+        let document = roxmltree::Document::parse(xml).expect("the XML parses");
+        let attribute = |node: roxmltree::Node, name: &str| node.attribute(name).unwrap_or("-").to_owned();
+        let mut lines = Vec::new();
+        for interface in document
+            .root_element()
+            .children()
+            .filter(|node| node.has_tag_name("interface"))
+        {
+            let interface_name = attribute(interface, "name");
+            let name = |kind: &str, node: roxmltree::Node| {
+                let name = attribute(node, "name");
+                renames
+                    .iter()
+                    .find(|(i, k, old, _)| *i == interface_name && *k == kind && *old == name)
+                    .map_or(name, |(_, _, _, new)| (*new).to_owned())
+            };
+            lines.push(format!(
+                "interface {interface_name} version {}",
+                attribute(interface, "version")
+            ));
+            let (mut requests, mut events) = (0, 0);
+            for element in interface.children().filter(|node| node.is_element()) {
+                match element.tag_name().name() {
+                    kind @ ("request" | "event") => {
+                        let opcode = if kind == "request" { &mut requests } else { &mut events };
+                        lines.push(format!(
+                            "{interface_name} {kind} {opcode} {} type {} since {}",
+                            name(kind, element),
+                            attribute(element, "type"),
+                            attribute(element, "since"),
+                        ));
+                        *opcode += 1;
+                        for arg in element.children().filter(|node| node.has_tag_name("arg")) {
+                            lines.push(format!(
+                                "{interface_name} arg {} type {} interface {} allow-null {} enum {}",
+                                attribute(arg, "name"),
+                                attribute(arg, "type"),
+                                attribute(arg, "interface"),
+                                attribute(arg, "allow-null"),
+                                attribute(arg, "enum"),
+                            ));
+                        }
+                    }
+                    "enum" => {
+                        lines.push(format!(
+                            "{interface_name} enum {} bitfield {} since {}",
+                            attribute(element, "name"),
+                            attribute(element, "bitfield"),
+                            attribute(element, "since"),
+                        ));
+                        for entry in element.children().filter(|node| node.has_tag_name("entry")) {
+                            lines.push(format!(
+                                "{interface_name} entry {} value {} since {}",
+                                name("entry", entry),
+                                attribute(entry, "value"),
+                                attribute(entry, "since"),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        lines
+    }
 }

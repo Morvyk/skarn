@@ -20,20 +20,26 @@
 //!
 //! Keyboard focus follows the protocol's `keyboard_interactivity`: a surface asking for
 //! `exclusive` (a launcher, a lock screen) is given the keyboard as soon as it is mapped and
-//! the focus returns to the windows when it goes away; `on_demand` (a panel with an input
-//! field) gets it when clicked; `none` never does.
+//! the focus returns to what had it before when it goes away; `on_demand` (a panel with an
+//! input field) gets it when clicked and keeps it until a click elsewhere; `none` never does,
+//! except through a popup grab (a bar's menu must see Esc). The focus is only looked at again
+//! when a layer surface's commit changes what it says about focus ([`FocusMemo`]), so a clock
+//! ticking in a bar does not take the keyboard from a text field in another panel.
 //!
 //! A fullscreen window covers the top, bottom and background layers — that is what fullscreen
 //! means — but not the overlay: a notification or a lock screen must still be visible. The
 //! fullscreen render path only leaves its direct-scanout fast path when an overlay surface is
 //! actually there.
 
+use std::cell::Cell;
+
 use smithay::{
+    backend::renderer::utils::with_renderer_surface_state,
     delegate_layer_shell,
-    desktop::{layer_map_for_output, LayerSurface, PopupKind, WindowSurfaceType},
+    desktop::{find_popup_root_surface, layer_map_for_output, LayerSurface, PopupKind, WindowSurfaceType},
     output::Output,
     reexports::wayland_server::protocol::{wl_output::WlOutput, wl_surface::WlSurface},
-    utils::{Logical, Point, Rectangle, Serial},
+    utils::{IsAlive, Logical, Point, Rectangle, Serial},
     wayland::shell::wlr_layer::{
         KeyboardInteractivity, Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData, WlrLayerShellHandler,
         WlrLayerShellState,
@@ -53,11 +59,11 @@ pub const BELOW: [Layer; 2] = [Layer::Bottom, Layer::Background];
 
 impl Skarn {
     /// The output a layer surface asking for `wl_output` belongs to: the one it named, else
-    /// the one under the pointer, else the first.
+    /// the focused output (01 W10), else the first.
     fn layer_output(&self, wl_output: Option<&WlOutput>) -> Option<Output> {
         wl_output
             .and_then(Output::from_resource)
-            .or_else(|| self.space.output_under(self.pointer.current_location()).next().cloned())
+            .or_else(|| self.focused_output())
             .or_else(|| self.space.outputs().next().cloned())
     }
 
@@ -92,14 +98,35 @@ impl Skarn {
     }
 
     /// Recomputes the layout of `output`'s layer surfaces and, if their exclusive zones moved,
-    /// re-fits the windows that follow the work area.
+    /// re-fits the maximized windows on the output.
+    ///
+    /// `LayerMap::arrange` only reports a change when a surface's own geometry changed, so the
+    /// zone left to the windows is also compared with the one of the last call ([`LastZone`]):
+    /// a bar that only shrinks its exclusive zone, or one that went away (unmapping arranges the
+    /// map already, so the arrange here reports nothing), still gives the space back.
     pub fn arrange_layers(&mut self, output: &Output) {
-        let changed = layer_map_for_output(output).arrange();
-        if changed {
+        // Every new, committed or destroyed layer surface comes through here.
+        self.ipc.touch(skarn_ipc::Topic::Layers);
+        let (changed, zone) = {
+            let mut map = layer_map_for_output(output);
+            let changed = map.arrange();
+            (changed, map.non_exclusive_zone())
+        };
+        let last = output.user_data().get_or_insert(LastZone::default);
+        if zone_changed(&last.0, changed, zone) {
+            // Only the windows maximized on this output, those of the workspaces it shows (the
+            // hidden ones are fitted again when they are shown): the others keep their work area.
+            let set = &self.workspaces.set;
             let maximized: Vec<_> = self
                 .space
                 .elements()
                 .filter(|window| crate::window::is_maximized(window))
+                .filter(
+                    |window| match set.workspace_of(window).and_then(|id| set.shown_on(id)) {
+                        Some(shown) => shown == output.name(),
+                        None => self.space.outputs_for_element(window).first() == Some(output),
+                    },
+                )
                 .cloned()
                 .collect();
             for window in maximized {
@@ -133,54 +160,201 @@ impl Skarn {
         None
     }
 
-    /// The topmost layer surface demanding the keyboard, if any. `exclusive` surfaces on the
-    /// overlay layer win over those on the top layer, as the protocol describes.
+    /// The topmost layer surface demanding the keyboard, if any.
+    ///
+    /// The protocol gives exclusive focus to the topmost such surface above the windows, so an
+    /// `overlay` surface on any output wins over a `top` one on any other; between outputs, the
+    /// one with the keyboard focus (else the pointer) comes first. A `top` surface under a
+    /// fullscreen window is not shown and so does not count, nor does one with no buffer yet.
+    /// None does while the session is locked: the lock surface has the keyboard.
     pub fn exclusive_layer(&self) -> Option<LayerSurface> {
-        self.space.outputs().find_map(|output| {
-            let map = layer_map_for_output(output);
-            ABOVE.iter().find_map(|layer| {
-                map.layers_on(*layer)
-                    .rev()
-                    .find(|surface| {
-                        surface.cached_state().keyboard_interactivity == KeyboardInteractivity::Exclusive
-                    })
-                    .cloned()
+        if self.is_locked() {
+            return None;
+        }
+        let outputs = self.focus_ordered_outputs();
+        let maps: Vec<_> = outputs.iter().map(layer_map_for_output).collect();
+        let candidates = outputs.iter().zip(&maps).enumerate().flat_map(|(rank, (output, map))| {
+            let fullscreen = crate::shell::fullscreen_window(output).is_some();
+            ABOVE.iter().flat_map(move |layer| {
+                map.layers_on(*layer).map(move |surface| ExclusiveCandidate {
+                    output: rank,
+                    layer: *layer,
+                    fullscreen,
+                    exclusive: surface.cached_state().keyboard_interactivity == KeyboardInteractivity::Exclusive
+                        && has_buffer(surface.wl_surface()),
+                    item: surface,
+                })
             })
-        })
+        });
+        pick_exclusive(candidates).cloned()
     }
 
-    /// Gives the keyboard to a layer surface.
+    /// The outputs, the focused output first (01 W10: where the keyboard focus, the pointer or
+    /// an action went last), then the others in layout order.
+    fn focus_ordered_outputs(&self) -> Vec<Output> {
+        let focused = self.focused_output();
+        let mut outputs: Vec<Output> = focused.iter().cloned().collect();
+        outputs.extend(
+            self.space
+                .outputs()
+                .filter(|output| Some(*output) != focused.as_ref())
+                .cloned(),
+        );
+        outputs
+    }
+
+    /// Gives the keyboard to a layer surface, remembering what had it.
     pub fn focus_layer(&mut self, layer: &LayerSurface, serial: Serial) {
+        let target = KeyboardFocusTarget::Layer(layer.clone());
+        // While the session is locked the lock surface keeps the keyboard; the layer surface
+        // gets it at unlock.
+        if self.lock_keeps_keyboard(Some(target.clone())) {
+            return;
+        }
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
-        let target = KeyboardFocusTarget::Layer(layer.clone());
         if keyboard.current_focus().as_ref() == Some(&target) {
             return;
         }
+        self.remember_focus_before_layer();
         debug!(namespace = layer.namespace(), "layer surface took the keyboard");
         keyboard.set_focus(self, Some(target), serial);
     }
 
-    /// Keeps the keyboard focus in step with the layer surfaces: a newly mapped `exclusive`
-    /// surface takes it, and when the surface holding it goes away (or stops wanting it) the
-    /// focus falls back to the topmost window.
-    pub fn refocus_layers(&mut self, serial: Serial) {
-        match self.exclusive_layer() {
-            Some(layer) => self.focus_layer(&layer, serial),
-            None => {
-                let holds_focus = self
-                    .seat
-                    .get_keyboard()
-                    .and_then(|keyboard| keyboard.current_focus())
-                    .map(|focus| matches!(focus, KeyboardFocusTarget::Layer(_)))
-                    .unwrap_or(false);
-                if holds_focus {
-                    self.refocus_topmost(serial);
+    /// Records the current keyboard focus as the one to go back to when a layer surface lets go
+    /// of the keyboard ([`Skarn::focus_back_from_layer`]). A layer surface, or a popup of one,
+    /// is not recorded: the focus goes back past it to what it was taken from. A popup of a
+    /// window is recorded as its window, since its grab ends when the keyboard leaves it.
+    pub fn remember_focus_before_layer(&mut self) {
+        let Some(focus) = self.keyboard_focus() else {
+            self.focus_before_layer = None;
+            return;
+        };
+        match focus {
+            KeyboardFocusTarget::Window(_) => self.focus_before_layer = Some(focus),
+            KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_) => {}
+            KeyboardFocusTarget::Popup(popup) => {
+                let window = find_popup_root_surface(&popup)
+                    .ok()
+                    .and_then(|root| self.window_for_surface(&root));
+                if let Some(window) = window {
+                    self.focus_before_layer = Some(KeyboardFocusTarget::Window(window));
                 }
             }
         }
     }
+
+    /// Takes the keyboard from a layer surface that may no longer have it: back to what it was
+    /// taken from if that is still on screen, else to the topmost window.
+    pub fn focus_back_from_layer(&mut self, serial: Serial) {
+        match self.focus_before_layer.take() {
+            Some(KeyboardFocusTarget::Window(window))
+                if window.alive() && self.space.elements().any(|shown| *shown == window) =>
+            {
+                debug!("the keyboard goes back to the window a layer surface took it from");
+                self.focus_window(&window, serial);
+            }
+            _ => self.refocus_topmost(serial),
+        }
+    }
+
+    /// Keeps the keyboard focus in step with the layer surfaces: a newly mapped `exclusive`
+    /// surface takes it, and when the surface holding it goes away, unmaps or stops wanting it,
+    /// the focus goes back ([`Skarn::focus_back_from_layer`]). An `on_demand` surface holding the
+    /// keyboard keeps it: only a click elsewhere takes it away (`update_keyboard_focus`).
+    pub fn refocus_layers(&mut self, serial: Serial) {
+        // The lock surface has the keyboard; what the layers want is looked at again at unlock.
+        if self.is_locked() {
+            return;
+        }
+        if let Some(layer) = self.exclusive_layer() {
+            self.focus_layer(&layer, serial);
+            return;
+        }
+        let focus = self.keyboard_focus();
+        let Some(KeyboardFocusTarget::Layer(layer)) = focus else {
+            return;
+        };
+        let shown = layer.alive()
+            && self
+                .layer_for_surface_type(layer.wl_surface(), WindowSurfaceType::TOPLEVEL)
+                .is_some()
+            && has_buffer(layer.wl_surface());
+        if !shown || !layer.can_receive_keyboard_focus() {
+            self.focus_back_from_layer(serial);
+        }
+    }
+}
+
+/// Stored in an [`Output`]'s user data: the zone its layer map left to the windows when the
+/// layers were last arranged ([`Skarn::arrange_layers`]).
+#[derive(Debug, Default)]
+struct LastZone(Cell<Option<Rectangle<i32, Logical>>>);
+
+/// Whether the maximized windows must be re-fitted after an arrange that reported `changed` and
+/// left `zone`; records `zone` in `last`.
+fn zone_changed(last: &Cell<Option<Rectangle<i32, Logical>>>, changed: bool, zone: Rectangle<i32, Logical>) -> bool {
+    let moved = last.replace(Some(zone)) != Some(zone);
+    changed || moved
+}
+
+/// What the last commit of a layer surface said about focus, kept in the [`LayerSurface`]'s
+/// user data. Only a commit that changes it makes Skarn look at the keyboard focus again:
+/// another frame of a bar's clock must not take the keyboard from a panel's text field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FocusMemo {
+    interactivity: KeyboardInteractivity,
+    layer: Layer,
+    /// The surface has a buffer.
+    mapped: bool,
+}
+
+/// The user data holding a layer surface's [`FocusMemo`].
+#[derive(Debug, Default)]
+struct FocusMemoCell(Cell<Option<FocusMemo>>);
+
+/// Stores `now` in `cell` and says whether it differs from what was there (the first memo
+/// always does).
+fn focus_memo_changed(cell: &Cell<Option<FocusMemo>>, now: FocusMemo) -> bool {
+    cell.replace(Some(now)) != Some(now)
+}
+
+/// One layer surface as [`pick_exclusive`] sees it.
+#[derive(Debug)]
+struct ExclusiveCandidate<T> {
+    /// The rank of its output: 0 for the focused one, then layout order.
+    output: usize,
+    layer: Layer,
+    /// A fullscreen window covers the output's `top` layer.
+    fullscreen: bool,
+    /// It asks for `exclusive` interactivity and has a buffer.
+    exclusive: bool,
+    item: T,
+}
+
+/// The layer surface that gets exclusive keyboard focus among `candidates`, which come in
+/// stacking order (bottom to top) within each output and layer: the topmost exclusive `overlay`
+/// surface of the first output that has one, else the topmost exclusive `top` surface of the
+/// first output that has one and shows no fullscreen window.
+fn pick_exclusive<T>(candidates: impl IntoIterator<Item = ExclusiveCandidate<T>>) -> Option<T> {
+    let rank = |candidate: &ExclusiveCandidate<T>| (candidate.layer != Layer::Overlay, candidate.output);
+    let mut best: Option<ExclusiveCandidate<T>> = None;
+    for candidate in candidates {
+        let eligible = candidate.exclusive
+            && ABOVE.contains(&candidate.layer)
+            && !(candidate.layer == Layer::Top && candidate.fullscreen);
+        // A later candidate of the same output and layer is above the earlier ones.
+        if eligible && best.as_ref().map(|best| rank(&candidate) <= rank(best)).unwrap_or(true) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|best| best.item)
+}
+
+/// Whether `surface` has a buffer attached (as of its last commit).
+fn has_buffer(surface: &WlSurface) -> bool {
+    with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false)
 }
 
 /// The work area of an output whose geometry is `output` (global) and whose layer map leaves
@@ -228,25 +402,42 @@ impl WlrLayerShellHandler for Skarn {
 
     fn new_popup(&mut self, _parent: WlrLayerSurface, popup: smithay::wayland::shell::xdg::PopupSurface) {
         self.unconstrain_popup(&popup);
-        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(popup)) {
+        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(popup.clone())) {
             warn!("failed to track a layer popup: {err}");
+        }
+        // Qt asks for a bar menu's grab before it names the bar as the menu's parent.
+        if let Some((seat, serial)) = crate::shell::take_early_popup_grab(&popup) {
+            smithay::wayland::shell::xdg::XdgShellHandler::grab(self, popup, seat, serial);
         }
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
-        let Some((output, layer)) = self.layer_for_surface(surface.wl_surface()) else {
+        // When the client disconnects, its `wl_surface` may be gone before the layer surface:
+        // the surface-tree lookup then finds nothing, so the layer is also matched by handle.
+        let found = self.layer_for_surface(surface.wl_surface()).or_else(|| {
+            self.space.outputs().find_map(|output| {
+                let map = layer_map_for_output(output);
+                let layer = map.layers().find(|layer| *layer.layer_surface() == surface)?.clone();
+                Some((output.clone(), layer))
+            })
+        });
+        let Some((output, layer)) = found else {
             return;
         };
         debug!(namespace = layer.namespace(), "layer surface unmapped");
         layer_map_for_output(&output).unmap_layer(&layer);
         self.arrange_layers(&output);
         self.refocus_layers(smithay::utils::SERIAL_COUNTER.next_serial());
+        // Nothing else repaints the output: a shell that quits would leave its wallpaper and
+        // bar on screen until something else changed there.
+        self.schedule_repaint_output(&output);
     }
 }
 delegate_layer_shell!(Skarn);
 
 /// Handles a commit on a layer surface: sends the initial configure, re-runs the layout and
-/// hands over the keyboard when the surface asks for it. Returns whether `surface` was one.
+/// hands over the keyboard when the surface asks for it. The keyboard focus is looked at again
+/// only when the commit changed the surface's [`FocusMemo`]. Returns whether `surface` was one.
 pub fn handle_commit(state: &mut Skarn, surface: &WlSurface) -> bool {
     // Popups of a layer surface are left to the xdg-shell path: they need their own initial
     // configure, and swallowing their commit here would leave them waiting for it forever.
@@ -266,9 +457,21 @@ pub fn handle_commit(state: &mut Skarn, surface: &WlSurface) -> bool {
     if !initial_configure_sent {
         layer.layer_surface().send_configure();
     }
-    state.refocus_layers(smithay::utils::SERIAL_COUNTER.next_serial());
+    let cached = layer.cached_state();
+    let memo = FocusMemo {
+        interactivity: cached.keyboard_interactivity,
+        layer: cached.layer,
+        mapped: has_buffer(surface),
+    };
+    let cell = layer.user_data().get_or_insert(FocusMemoCell::default);
+    if focus_memo_changed(&cell.0, memo) {
+        state.refocus_layers(smithay::utils::SERIAL_COUNTER.next_serial());
+    }
     true
 }
+
+#[cfg(test)]
+mod seat_tests;
 
 #[cfg(test)]
 mod tests {
@@ -288,5 +491,132 @@ mod tests {
         assert_eq!(work_area(output, whole), output);
         // A panel claiming everything leaves the output rather than nothing.
         assert_eq!(work_area(output, Rectangle::default()), output);
+    }
+
+    fn memo(interactivity: KeyboardInteractivity, layer: Layer, mapped: bool) -> FocusMemo {
+        FocusMemo {
+            interactivity,
+            layer,
+            mapped,
+        }
+    }
+
+    #[test]
+    fn only_a_commit_that_changes_the_focus_memo_counts() {
+        let cell = Cell::new(None);
+        let bar = memo(KeyboardInteractivity::None, Layer::Top, false);
+        // The first commit always counts.
+        assert!(focus_memo_changed(&cell, bar));
+        // The clock ticking: nothing changed.
+        assert!(!focus_memo_changed(&cell, bar));
+        // The first buffer, then each field on its own.
+        let mapped = memo(KeyboardInteractivity::None, Layer::Top, true);
+        assert!(focus_memo_changed(&cell, mapped));
+        assert!(!focus_memo_changed(&cell, mapped));
+        let on_demand = memo(KeyboardInteractivity::OnDemand, Layer::Top, true);
+        assert!(focus_memo_changed(&cell, on_demand));
+        let overlay = memo(KeyboardInteractivity::OnDemand, Layer::Overlay, true);
+        assert!(focus_memo_changed(&cell, overlay));
+        let unmapped = memo(KeyboardInteractivity::OnDemand, Layer::Overlay, false);
+        assert!(focus_memo_changed(&cell, unmapped));
+        assert!(!focus_memo_changed(&cell, unmapped));
+        assert_eq!(cell.get(), Some(unmapped));
+    }
+
+    /// A candidate named `name` for [`pick_exclusive`].
+    fn candidate(
+        name: &'static str,
+        output: usize,
+        layer: Layer,
+        fullscreen: bool,
+        exclusive: bool,
+    ) -> ExclusiveCandidate<&'static str> {
+        ExclusiveCandidate {
+            output,
+            layer,
+            fullscreen,
+            exclusive,
+            item: name,
+        }
+    }
+
+    #[test]
+    fn exclusive_focus_goes_to_the_topmost_surface_above_the_windows() {
+        use Layer::*;
+        // Nothing asks for it.
+        assert_eq!(pick_exclusive([candidate("bar", 0, Top, false, false)]), None);
+        // The topmost of one layer: later candidates are above earlier ones.
+        assert_eq!(
+            pick_exclusive([
+                candidate("launcher", 0, Top, false, true),
+                candidate("bar", 0, Top, false, false),
+                candidate("menu", 0, Top, false, true),
+            ]),
+            Some("menu")
+        );
+        // An overlay surface on another output wins over a top one on the focused output.
+        assert_eq!(
+            pick_exclusive([
+                candidate("launcher", 0, Top, false, true),
+                candidate("lock", 1, Overlay, false, true),
+            ]),
+            Some("lock")
+        );
+        // Between outputs, the focused one (rank 0) first, whatever order they come in.
+        assert_eq!(
+            pick_exclusive([
+                candidate("far", 1, Overlay, false, true),
+                candidate("near", 0, Overlay, false, true),
+            ]),
+            Some("near")
+        );
+        assert_eq!(
+            pick_exclusive([
+                candidate("near", 0, Top, false, true),
+                candidate("far", 1, Top, false, true),
+            ]),
+            Some("near")
+        );
+    }
+
+    #[test]
+    fn a_fullscreen_window_hides_the_top_layer_from_exclusive_focus() {
+        use Layer::*;
+        // The top surface under the fullscreen window does not count; the other output's does.
+        assert_eq!(
+            pick_exclusive([
+                candidate("hidden", 0, Top, true, true),
+                candidate("shown", 1, Top, false, true),
+            ]),
+            Some("shown")
+        );
+        assert_eq!(pick_exclusive([candidate("hidden", 0, Top, true, true)]), None);
+        // The overlay stays above a fullscreen window.
+        assert_eq!(pick_exclusive([candidate("osd", 0, Overlay, true, true)]), Some("osd"));
+        // The layers below the windows never take exclusive focus.
+        assert_eq!(
+            pick_exclusive([
+                candidate("dock", 0, Bottom, false, true),
+                candidate("wallpaper", 0, Background, false, true),
+            ]),
+            None
+        );
+    }
+
+    #[test]
+    fn the_windows_are_refitted_when_the_zone_moves_or_the_map_changed() {
+        let last = Cell::new(None);
+        let zone = Rectangle::new((0, 0).into(), (1920, 1040).into());
+        // The first arrange always re-fits.
+        assert!(zone_changed(&last, false, zone));
+        // A clock tick: nothing moved.
+        assert!(!zone_changed(&last, false, zone));
+        // A surface moved without changing the zone.
+        assert!(zone_changed(&last, true, zone));
+        // The bar shrank its exclusive zone, or went away: the zone grew.
+        let whole = Rectangle::new((0, 0).into(), (1920, 1080).into());
+        assert!(zone_changed(&last, false, whole));
+        assert!(!zone_changed(&last, false, whole));
+        assert_eq!(last.get(), Some(whole));
     }
 }

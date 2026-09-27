@@ -15,9 +15,12 @@
 //! shortcuts are grabs Skarn keeps in [`shortcuts`]. The portal's file dialogs connect through
 //! Skarn as dialog clients, whose windows go over the application's window ([`dialog`]). For
 //! screenshots and colours the portal has a second global, `skarn_screenshot_manager_v1`, which
-//! shows the picker for a screenshot and Skarn's colour picker ([`protocol`]).
+//! shows the picker for a screenshot and Skarn's colour picker ([`protocol`]), and a third,
+//! `skarn_notifier_v1`, through which Skarn has the portal show desktop notifications
+//! ([`notify`]).
 
 pub mod dialog;
+pub mod notify;
 pub mod parent;
 pub mod protocol;
 pub mod shared_env;
@@ -38,6 +41,7 @@ use tracing::warn;
 
 use crate::{client::DialogId, config::GeneralConfig, state::Skarn};
 use dialog::DialogLink;
+use notify::Notifier;
 use protocol::{ColorPickerRequest, PickerRequest, ShortcutsDialogRequest};
 use shortcuts::ShortcutGrabs;
 use supervisor::{StartupGate, Supervisor};
@@ -64,11 +68,13 @@ pub struct PortalState {
     dialogs: HashMap<DialogId, DialogLink>,
     /// The last id given to a dialog client.
     last_dialog: DialogId,
+    /// The portal's notifiers, which Skarn's notifications go to.
+    notifier: Notifier,
 }
 
 impl PortalState {
-    /// The portal's state before anything runs, and the `skarn_portal_manager_v1` and
-    /// `skarn_screenshot_manager_v1` globals. The process is started by
+    /// The portal's state before anything runs, and the `skarn_portal_manager_v1`,
+    /// `skarn_screenshot_manager_v1` and `skarn_notifier_v1` globals. The process is started by
     /// [`Skarn::start_portal`](crate::state::Skarn::start_portal), once the outputs and XWayland
     /// are up.
     pub fn new(dh: &DisplayHandle, config: &GeneralConfig) -> Self {
@@ -82,6 +88,8 @@ impl PortalState {
         protocol::create_global::<Skarn>(dh, allow_unprivileged);
         // Skarn draws the screenshot picker and the colour picker (crate::ui::color_picker).
         protocol::create_screenshot_global::<Skarn>(dh, allow_unprivileged);
+        // The portal shows Skarn's notifications (the screenshot tool's, 03 §13).
+        notify::create_notifier_global::<Skarn>(dh, allow_unprivileged);
         PortalState {
             supervisor: Supervisor::new(config),
             gate: StartupGate::default(),
@@ -91,18 +99,19 @@ impl PortalState {
             color_pickers: HashMap::new(),
             dialogs: HashMap::new(),
             last_dialog: 0,
+            notifier: Notifier::default(),
         }
     }
 
     /// What this Skarn implements of the portal protocol, the `capabilities` every manager gets
     /// first. It is the same for every bind while Skarn runs. A missing bit is never an error
     /// for the portal: pickers and shortcuts dialogs are cancelled and grabs rejected as
-    /// `unavailable`, workspace sources capture nothing and dialog clients are accepted without
+    /// `unavailable`, all-outputs sources capture nothing and dialog clients are accepted without
     /// a parent. Each feature sets its bit here once it exists.
     pub fn capabilities(&self) -> Capability {
         Capability::empty()
-            // Workspace sources capture every output (crate::capture::views).
-            | Capability::WorkspaceSource
+            // All-outputs sources capture every output (crate::capture::views).
+            | Capability::AllOutputsSource
             // Skarn draws the screencast picker (crate::ui::picker).
             | Capability::Picker
             // Skarn grabs global shortcuts (shortcuts) and asks for their triggers in its own

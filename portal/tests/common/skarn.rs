@@ -19,10 +19,14 @@
 //! without a picker answers them, `cancelled(unavailable)`; the requests that described them are
 //! logged. With [`Setup::screenshots`] the fake offers `skarn_screenshot_manager_v1` as well: its
 //! screenshot pickers are answered like screencast pickers, and its colour pickers as
-//! [`Skarn::color_answer`] says, by default `cancelled(unavailable)`. The workspace source of
-//! `skarn_portal_manager_v1.create_workspace_source` is the source [`WORKSPACE`]: with the
-//! `workspace_source` capability it is as big as Skarn makes it, the outputs' bounding box at
+//! [`Skarn::color_answer`] says, by default `cancelled(unavailable)`. The all-outputs source of
+//! `skarn_portal_manager_v1.create_all_outputs_source` is the source [`ALL_OUTPUTS`]: with the
+//! `all_outputs_source` capability it is as big as Skarn makes it, the outputs' bounding box at
 //! their largest scale; without, it is inert, as Skarn's is, and its sessions stop at once.
+//!
+//! With [`Setup::notifier`] it offers `skarn_notifier_v1` too: the test sends notifications
+//! ([`Skarn::notify`]), numbered per bound object from 1 as Skarn numbers them, and the portal's
+//! answers are logged (`sent N`, `failed N reason`).
 //!
 //! Global shortcuts are grabbed and the shortcuts dialog answered as Skarn at M4.3 does, by a
 //! stand-in for its rules: without the `shortcuts` capability every grab is
@@ -68,6 +72,7 @@ use calloop::channel::{self, Sender};
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, Mode, PostAction};
 use skarn_protocols::portal::v1::server::skarn_color_picker_v1::{self, SkarnColorPickerV1};
+use skarn_protocols::portal::v1::server::skarn_notifier_v1::{self, SkarnNotifierV1};
 use skarn_protocols::portal::v1::server::skarn_portal_dialog_v1::{self, SkarnPortalDialogV1};
 use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::{
     self, Capability, DialogFlags, SkarnPortalManagerV1,
@@ -180,6 +185,8 @@ pub struct Setup {
     pub seat: bool,
     /// Whether it offers `skarn_screenshot_manager_v1`, as Skarn with screenshots does.
     pub screenshots: bool,
+    /// Whether it offers `skarn_notifier_v1`, as Skarn that sends notifications does.
+    pub notifier: bool,
 }
 
 /// What the pointer looks like: its image, `0xAARRGGBB` premultiplied for every pixel, row
@@ -234,6 +241,7 @@ impl Default for Setup {
                 .collect(),
             seat: true,
             screenshots: false,
+            notifier: false,
         }
     }
 }
@@ -289,6 +297,8 @@ pub struct Skarn {
     pointer: HashMap<String, (i32, i32)>,
     /// What the pointer looks like.
     pointer_image: PointerImage,
+    /// The bound notifiers, each with the serial of its last notification.
+    notifiers: Vec<(SkarnNotifierV1, u32)>,
     log: Log,
 }
 
@@ -551,6 +561,9 @@ fn serve(setup: Setup, socket: UnixStream, log: Log, actions: channel::Channel<R
     if setup.screenshots {
         dh.create_global::<Skarn, SkarnScreenshotManagerV1, ()>(1, ());
     }
+    if setup.notifier {
+        dh.create_global::<Skarn, SkarnNotifierV1, ()>(1, ());
+    }
     let output_globals = setup
         .outputs
         .iter()
@@ -611,6 +624,7 @@ fn serve(setup: Setup, socket: UnixStream, log: Log, actions: channel::Channel<R
             cursor_sessions: Vec::new(),
             pointer: HashMap::new(),
             pointer_image: PointerImage::arrow((16, 16), (1, 1), 0x202020),
+            notifiers: Vec::new(),
             log,
         },
         running: true,
@@ -692,9 +706,9 @@ impl Dispatch<WlShm, ()> for Skarn {
  * Captures
  */
 
-/// The source name of the workspace, all outputs as laid out, in the log and for
+/// The source name of all outputs as laid out, in the log and for
 /// [`Skarn::paint`] and the like.
-pub const WORKSPACE: &str = "workspace";
+pub const ALL_OUTPUTS: &str = "all-outputs";
 
 /// `/dev/dri/renderD128`, the `dmabuf_device` of every session unless the setup says otherwise.
 pub const RENDER_NODE: u64 = (226 << 8) | 128;
@@ -947,11 +961,11 @@ impl CaptureSession {
 }
 
 impl Skarn {
-    /// The size of source `name`: an output's mode, a window's size at its scale, the
-    /// workspace's. `None` for a source that is gone or inert.
+    /// The size of source `name`: an output's mode, a window's size at its scale, that of
+    /// all outputs. `None` for a source that is gone or inert.
     fn source_size(&self, name: &str) -> Option<(i32, i32)> {
-        if name == WORKSPACE {
-            return self.workspace_size();
+        if name == ALL_OUTPUTS {
+            return self.all_outputs_size();
         }
         let output = self.output(name).map(|output| output.mode);
         output.or_else(|| {
@@ -963,11 +977,11 @@ impl Skarn {
         })
     }
 
-    /// The workspace's size as Skarn makes it: the logical bounding box of the outputs at their
+    /// The size of all outputs as Skarn makes it: the logical bounding box of the outputs at their
     /// largest scale, lowered so that no side exceeds 8192 pixels. `None` without outputs, or
-    /// without the `workspace_source` capability, which makes workspace sources inert.
-    fn workspace_size(&self) -> Option<(i32, i32)> {
-        if !self.setup.capabilities.contains(Capability::WorkspaceSource) {
+    /// without the `all_outputs_source` capability, which makes all-outputs sources inert.
+    fn all_outputs_size(&self) -> Option<(i32, i32)> {
+        if !self.setup.capabilities.contains(Capability::AllOutputsSource) {
             return None;
         }
         let outputs = &self.setup.outputs;
@@ -1968,9 +1982,9 @@ impl Dispatch<SkarnPortalManagerV1, ()> for Skarn {
                 data_init.init(id, ());
                 state.log("create_screencast_picker".into());
             }
-            Request::CreateWorkspaceSource { source } => {
-                data_init.init(source, WORKSPACE.to_owned());
-                state.log("create_workspace_source".into());
+            Request::CreateAllOutputsSource { source } => {
+                data_init.init(source, ALL_OUTPUTS.to_owned());
+                state.log("create_all_outputs_source".into());
             }
             Request::QueryToplevel { identifier } => {
                 let size = state
@@ -2063,7 +2077,8 @@ pub enum Picked {
     Output(String),
     /// A window, by identifier, with its logical size.
     Toplevel(String, (i32, i32)),
-    Workspace,
+    /// All outputs.
+    AllOutputs,
 }
 
 /// How the fake answers a screencast picker once it is shown.
@@ -2111,7 +2126,7 @@ impl PickerAnswer {
                         Picked::Toplevel(identifier, (width, height)) => {
                             picker.selected_toplevel(identifier.clone(), *width, *height)
                         }
-                        Picked::Workspace => picker.selected_workspace(),
+                        Picked::AllOutputs => picker.selected_all_outputs(),
                     }
                 }
                 picker.done((*cursor_visible).into(), (*remember).into());
@@ -2171,7 +2186,7 @@ impl Dispatch<SkarnScreencastPickerV1, ()> for Skarn {
             Request::SetPersist { mode, remember } => format!("set_persist {} {remember}", enum_name(mode)),
             Request::PreselectOutput { name } => format!("preselect_output {name}"),
             Request::PreselectToplevel { identifier } => format!("preselect_toplevel {identifier}"),
-            Request::PreselectWorkspace => "preselect_workspace".into(),
+            Request::PreselectAllOutputs => "preselect_all_outputs".into(),
             Request::Show => {
                 if !state.picker_answer.send(picker) {
                     state.pickers.push(picker.clone());
@@ -2636,6 +2651,106 @@ impl Dispatch<SkarnPortalDialogV1, ()> for Skarn {
         if let skarn_portal_dialog_v1::Request::Destroy = request {
             state.dialog_clients.retain(|(known, _)| known != dialog);
             state.log("skarn_portal_dialog_v1.destroy".into());
+        }
+    }
+}
+
+/*
+ * Notifications
+ */
+
+/// A notification the fake sends, as `skarn_notifier_v1.notify` carries it.
+#[derive(Clone, Debug)]
+pub struct Notification {
+    pub app_name: String,
+    pub app_icon: String,
+    pub summary: String,
+    pub body: String,
+    pub image: String,
+    pub file: String,
+    pub actions: skarn_notifier_v1::Action,
+    pub urgency: skarn_notifier_v1::Urgency,
+    pub timeout: i32,
+}
+
+impl Notification {
+    /// What Skarn sends for a screenshot saved as `file` and copied: both actions, the file as
+    /// the image, as 03 §13.1 has it.
+    pub fn saved(file: &str) -> Self {
+        let name = std::path::Path::new(file).file_name().unwrap().to_string_lossy();
+        Notification {
+            app_name: "Screenshot".into(),
+            app_icon: "applets-screenshooter".into(),
+            summary: "Screenshot copied".into(),
+            body: format!("Saved as {name}"),
+            image: file.into(),
+            file: file.into(),
+            actions: skarn_notifier_v1::Action::Open | skarn_notifier_v1::Action::ShowInFolder,
+            urgency: skarn_notifier_v1::Urgency::Normal,
+            timeout: -1,
+        }
+    }
+}
+
+impl Skarn {
+    /// Sends `notification` to the newest bound notifier, as Skarn does, and returns its serial.
+    pub fn notify(&mut self, notification: Notification) -> u32 {
+        let (notifier, serial) = self
+            .notifiers
+            .last_mut()
+            .expect("the portal bound no skarn_notifier_v1");
+        *serial += 1;
+        notifier.notify(
+            *serial,
+            notification.app_name,
+            notification.app_icon,
+            notification.summary,
+            notification.body,
+            notification.image,
+            notification.file,
+            notification.actions,
+            notification.urgency,
+            notification.timeout,
+        );
+        *serial
+    }
+}
+
+impl GlobalDispatch<SkarnNotifierV1, ()> for Skarn {
+    fn bind(
+        state: &mut Skarn,
+        _dh: &DisplayHandle,
+        _client: &Client,
+        resource: New<SkarnNotifierV1>,
+        _data: &(),
+        data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        let notifier = data_init.init(resource, ());
+        state.log(format!("bind skarn_notifier_v1 {}", notifier.version()));
+        state.notifiers.push((notifier, 0));
+    }
+}
+
+/// The portal's answers are logged: `sent N`, `failed N reason`.
+impl Dispatch<SkarnNotifierV1, ()> for Skarn {
+    fn request(
+        state: &mut Skarn,
+        _client: &Client,
+        notifier: &SkarnNotifierV1,
+        request: skarn_notifier_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Skarn>,
+    ) {
+        use skarn_notifier_v1::Request;
+        match request {
+            Request::Sent { serial } => state.log(format!("sent {serial}")),
+            Request::Failed { serial, reason } => state.log(format!("failed {serial} {reason}")),
+            Request::Destroy => {
+                state.notifiers.retain(|(known, _)| known != notifier);
+                state.log("skarn_notifier_v1.destroy".into());
+            }
+            request => panic!("the fake Skarn does not implement {request:?}"),
         }
     }
 }

@@ -70,7 +70,7 @@ fn environment(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
 #[test]
 fn startup_binds_the_globals_and_reports_the_capabilities() {
     let (skarn, _media, mut events, thread) = start(Setup {
-        capabilities: Capability::Picker | Capability::WorkspaceSource | Capability::DialogClients,
+        capabilities: Capability::Picker | Capability::AllOutputsSource | Capability::DialogClients,
         ..Setup::default()
     });
     assert_eq!(
@@ -79,7 +79,7 @@ fn startup_binds_the_globals_and_reports_the_capabilities() {
             source_types: SourceTypes::MONITOR | SourceTypes::WINDOW,
             cursor_modes: CursorModes::HIDDEN | CursorModes::EMBEDDED,
             picker: true,
-            workspace_source: true,
+            all_outputs_source: true,
             shortcuts: false,
             dialog_clients: true,
             cursor_sessions: false,
@@ -270,7 +270,7 @@ fn later_features_are_answered_unavailable() {
     let (reply, answer) = oneshot::channel();
     media
         .send(MediaCommand::ResolveRestore {
-            sources: vec![api::PersistedSource::Workspace; 2],
+            sources: vec![api::PersistedSource::AllOutputs; 2],
             types: SourceTypes::MONITOR,
             reply,
         })

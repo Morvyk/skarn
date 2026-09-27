@@ -291,7 +291,7 @@ fn end_reason(reason: EndReason) -> &'static str {
 }
 
 /// The source `source` names, how to call it, and the most frames a second to ask for: the
-/// output's refresh, or the fastest output's for a window or the workspace.
+/// output's refresh, or the fastest output's for a window or all outputs.
 fn resolve(state: &MediaState, source: &cli::Source) -> Result<(SourceRef, String, u32), String> {
     let model = state.model();
     let capabilities = state.capabilities();
@@ -335,22 +335,22 @@ fn resolve(state: &MediaState, source: &cli::Source) -> Result<(SourceRef, Strin
             };
             Ok((source, label, fastest()))
         }
-        cli::Source::Workspace => {
+        cli::Source::AllOutputs => {
             if !types.contains(SourceTypes::MONITOR) {
                 return Err(hidden.into());
             }
-            let unbound = "--workspace needs skarn_portal_manager_v1, which Skarn shows a client it did not \
+            let unbound = "--all-outputs needs skarn_portal_manager_v1, which Skarn shows a client it did not \
                            start only with SKARN_ALLOW_UNPRIVILEGED_PORTAL=1";
             if !state.portal().is_bound() {
                 return Err(unbound.into());
             }
-            if !capabilities.workspace_source {
-                return Err("this Skarn has no workspace sources (no workspace_source capability)".into());
+            if !capabilities.all_outputs_source {
+                return Err("this Skarn has no all-outputs sources (no all_outputs_source capability)".into());
             }
             if model.outputs().next().is_none() {
                 return Err("there is no output".into());
             }
-            Ok((SourceRef::Workspace, "the workspace (all monitors)".into(), fastest()))
+            Ok((SourceRef::AllOutputs, "all outputs (all monitors)".into(), fastest()))
         }
     }
 }

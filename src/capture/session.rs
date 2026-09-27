@@ -41,6 +41,18 @@
 //! a new session on the same source, a destroy and a create in one flush, and never hears the
 //! `stopped` of a session it destroyed), and that must not take sharing up again. A new share
 //! makes a new source object, and captures.
+//!
+//! # Export sessions
+//!
+//! hyprland-toplevel-export-v1 streams frames of a window without session objects: each frame
+//! carries its own buffer constraints, and there is no `stopped`. Its frames reuse this machinery
+//! through a second kind of session ([`SessionResource::Export`]) and of frame
+//! ([`FrameResource::Export`]): such a session sends nothing itself, keeps the constraints only
+//! so the next frame can be given them, and fails its frames where an ext session would send
+//! `stopped`. A pending export frame is drawn letterboxed into the buffer it was given however
+//! the window changes afterwards, so new constraints never fail it. Export sessions are panel
+//! previews: they light the sharing indicator only when [`Session::counts_as_sharing`] says so
+//! (`[capture] indicator_previews`).
 
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
@@ -56,10 +68,11 @@ use smithay::{
         },
         wayland_server::{
             protocol::{wl_buffer::WlBuffer, wl_output, wl_shm},
-            Resource,
+            backend::ObjectId,
+            Client, Resource,
         },
     },
-    utils::{Buffer, Rectangle, Size},
+    utils::{Buffer, Clock, Monotonic, Rectangle, Size},
     wayland::{
         dmabuf::get_dmabuf,
         shm::{with_buffer_contents, BufferAccessError, BufferData},
@@ -332,19 +345,115 @@ fn check_shm(len: usize, data: BufferData, constraints: &Constraints) -> Result<
     Ok(data.format)
 }
 
-/// An `ext_image_copy_capture_session_v1` (image sessions and the capture sessions of cursor
-/// sessions alike).
+/// The protocol object behind a session.
+#[derive(Debug)]
+pub enum SessionResource {
+    /// An `ext_image_copy_capture_session_v1`, which is sent the constraints and `stopped`.
+    Ext(ExtImageCopyCaptureSessionV1),
+    /// A stream of hyprland export frames: `manager` is the export manager object that asks, of
+    /// `client`. It has no object of its own, so nothing is sent to it: its frames carry the
+    /// constraints.
+    Export { manager: ObjectId, client: Client },
+}
+
+impl SessionResource {
+    /// The client whose session it is (for `[capture] clients`); `None` once it is gone.
+    pub fn client(&self) -> Option<Client> {
+        match self {
+            SessionResource::Ext(session) => session.client(),
+            SessionResource::Export { client, .. } => Some(client.clone()),
+        }
+    }
+}
+
+/// The events a hyprland export frame is sent when it ends, as that protocol's frame object
+/// implements them. A trait rather than the generated type, so the session machinery does not
+/// depend on the protocol module that creates such frames, and its tests can watch a fake one.
+pub trait ExportFrame: fmt::Debug {
+    /// Whether the client still has the object.
+    fn is_alive(&self) -> bool;
+    /// `flags`.
+    fn flags(&self, flags: u32);
+    /// `damage`, in buffer coordinates.
+    fn damage(&self, x: u32, y: u32, width: u32, height: u32);
+    /// `ready`, with the presentation time (`CLOCK_MONOTONIC`).
+    fn ready(&self, tv_sec_hi: u32, tv_sec_lo: u32, tv_nsec: u32);
+    /// `failed` (the protocol gives no reason).
+    fn failed(&self);
+}
+
+/// The protocol object behind a frame.
+#[derive(Debug)]
+pub enum FrameResource {
+    Ext(ExtImageCopyCaptureFrameV1),
+    Export(Box<dyn ExportFrame>),
+}
+
+impl FrameResource {
+    /// Whether the client still has the object.
+    pub fn is_alive(&self) -> bool {
+        match self {
+            FrameResource::Ext(frame) => frame.is_alive(),
+            FrameResource::Export(frame) => frame.is_alive(),
+        }
+    }
+
+    /// Delivers the frame: `damage` changed since the session's last frame, and the content is
+    /// what is shown at `presented`. An ext frame is sent `transform`, the damage,
+    /// `presentation_time` and `ready`; an export frame `flags` (none), the damage unless
+    /// `send_damage` is false (the client asked to `ignore_damage`) and `ready`.
+    fn ready(&self, damage: &[Rectangle<i32, Buffer>], presented: Duration, send_damage: bool) {
+        let secs = presented.as_secs();
+        let (hi, lo, nsec) = ((secs >> 32) as u32, secs as u32, presented.subsec_nanos());
+        match self {
+            FrameResource::Ext(frame) => {
+                frame.transform(wl_output::Transform::Normal);
+                for rect in damage {
+                    frame.damage(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h);
+                }
+                frame.presentation_time(hi, lo, nsec);
+                frame.ready();
+            }
+            FrameResource::Export(frame) => {
+                frame.flags(0);
+                if send_damage {
+                    // Merged damage lies within the buffer, so it is never negative.
+                    for rect in damage {
+                        let (x, y) = (rect.loc.x.max(0) as u32, rect.loc.y.max(0) as u32);
+                        frame.damage(x, y, rect.size.w.max(0) as u32, rect.size.h.max(0) as u32);
+                    }
+                }
+                frame.ready(hi, lo, nsec);
+            }
+        }
+    }
+
+    /// Fails the frame: `failed(reason)` for an ext frame, `failed` for an export frame.
+    fn failed(&self, reason: FailureReason) {
+        match self {
+            FrameResource::Ext(frame) => frame.failed(reason),
+            FrameResource::Export(frame) => frame.failed(),
+        }
+    }
+}
+
+/// A capture session: an `ext_image_copy_capture_session_v1` (image sessions and the capture
+/// sessions of cursor sessions alike) or a stream of hyprland export frames.
 #[derive(Debug)]
 pub struct Session {
     /// Its id.
     pub id: SessionId,
     /// The protocol object.
-    pub resource: ExtImageCopyCaptureSessionV1,
+    pub resource: SessionResource,
     /// What it captures (a copy: the source object may be gone).
     pub source: CaptureSource,
     /// The source object it was opened on (a cursor session's, for its capture session), which
-    /// [`CaptureState::stop_all`] holds stopped.
-    pub(super) origin: ExtImageCaptureSourceV1,
+    /// [`CaptureState::stop_all`] holds stopped; export sessions have none.
+    pub(super) origin: Option<ExtImageCaptureSourceV1>,
+    /// Whether it lights the sharing indicator ([`CaptureState::active_sessions`]) and is
+    /// ended by [`CaptureState::stop_all`]: always for ext sessions, as `[capture]
+    /// indicator_previews` says for export sessions (panel previews).
+    pub counts_as_sharing: bool,
     /// Images (with or without the pointer) or cursor images.
     pub kind: SessionKind,
     /// The constraints last sent; `None` once stopped.
@@ -360,6 +469,13 @@ pub struct Session {
     /// Damage of frames the client destroyed while they were rendered, reported with the next
     /// `ready`.
     pub carry_damage: Vec<Rectangle<i32, Buffer>>,
+    /// When it was created, on the compositor's monotonic clock (the IPC's `since_ms`).
+    pub started: Duration,
+}
+
+/// Now on the monotonic clock Skarn's `clock` reads, which the IPC's `time_ms` is.
+fn monotonic_now() -> Duration {
+    Clock::<Monotonic>::new().now().into()
 }
 
 impl Session {
@@ -373,9 +489,10 @@ impl Session {
     ) -> Self {
         Session {
             id,
-            resource,
+            resource: SessionResource::Ext(resource),
             source,
-            origin,
+            origin: Some(origin),
+            counts_as_sharing: true,
             kind,
             constraints: None,
             stopped: false,
@@ -383,7 +500,40 @@ impl Session {
             delivered: 0,
             stale: false,
             carry_damage: Vec::new(),
+            started: monotonic_now(),
         }
+    }
+
+    /// A new, not yet announced export session of the export manager `manager` of `client`,
+    /// lighting the sharing indicator when `counts_as_sharing`.
+    pub(super) fn export(
+        id: SessionId,
+        manager: ObjectId,
+        client: Client,
+        source: CaptureSource,
+        kind: SessionKind,
+        counts_as_sharing: bool,
+    ) -> Self {
+        Session {
+            id,
+            resource: SessionResource::Export { manager, client },
+            source,
+            origin: None,
+            counts_as_sharing,
+            kind,
+            constraints: None,
+            stopped: false,
+            frame: None,
+            delivered: 0,
+            stale: false,
+            carry_damage: Vec::new(),
+            started: monotonic_now(),
+        }
+    }
+
+    /// A session of hyprland export frames.
+    pub fn is_export(&self) -> bool {
+        matches!(self.resource, SessionResource::Export { .. })
     }
 
     /// An image session (not the capture session of a cursor session).
@@ -394,6 +544,18 @@ impl Session {
     /// Whether the session still captures: an image session that has not stopped.
     pub fn is_live(&self) -> bool {
         self.is_image() && !self.stopped
+    }
+
+    /// Whether it counts for the sharing indicator: a live session that
+    /// [`counts_as_sharing`](Session::counts_as_sharing).
+    pub fn is_sharing(&self) -> bool {
+        self.is_live() && self.counts_as_sharing
+    }
+
+    /// Whether adding, stopping or removing it changes what the handler is told of
+    /// ([`CaptureHandler::capture_sessions_changed`](super::protocol::CaptureHandler)).
+    fn reported(&self) -> bool {
+        self.is_image() && self.counts_as_sharing
     }
 }
 
@@ -410,11 +572,11 @@ pub enum FrameState {
     Finished,
 }
 
-/// An `ext_image_copy_capture_frame_v1`.
+/// An `ext_image_copy_capture_frame_v1` or a hyprland export frame.
 #[derive(Debug)]
 pub struct FrameRecord {
     /// The protocol object.
-    pub resource: ExtImageCopyCaptureFrameV1,
+    pub resource: FrameResource,
     /// The session that created it (which may be gone: frames outlive their session).
     pub session: SessionId,
     /// The buffer attached last.
@@ -427,11 +589,25 @@ pub struct FrameRecord {
     pub damage: Vec<Rectangle<i32, Buffer>>,
     /// Where it is in its life.
     pub state: FrameState,
+    /// An export frame whose client asked not to be told the damage (`copy`'s `ignore_damage`).
+    pub ignore_damage: bool,
+    /// An export frame's own constraints, sent in its `buffer` events: its buffer is checked
+    /// against them rather than its session's, which may change before it is captured.
+    pub constraints: Option<Constraints>,
 }
 
 impl FrameRecord {
     /// A frame the client just created on `session`.
     pub(super) fn new(resource: ExtImageCopyCaptureFrameV1, session: SessionId) -> Self {
+        FrameRecord::with(FrameResource::Ext(resource), session, None)
+    }
+
+    /// An export frame just created on `session`, which was sent `constraints`.
+    pub(super) fn export(resource: Box<dyn ExportFrame>, session: SessionId, constraints: Constraints) -> Self {
+        FrameRecord::with(FrameResource::Export(resource), session, Some(constraints))
+    }
+
+    fn with(resource: FrameResource, session: SessionId, constraints: Option<Constraints>) -> Self {
         FrameRecord {
             resource,
             session,
@@ -440,6 +616,8 @@ impl FrameRecord {
             size: Size::default(),
             damage: Vec::new(),
             state: FrameState::Building,
+            ignore_damage: false,
+            constraints,
         }
     }
 
@@ -466,6 +644,8 @@ pub struct PendingFrame {
     pub damage: Vec<Rectangle<i32, Buffer>>,
     /// Draw the pointer when it is over the source.
     pub paint_cursors: bool,
+    /// The size of its buffer: its session's at the time it was captured.
+    pub size: Size<i32, Buffer>,
 }
 
 /// How `capture` went for a frame.
@@ -503,15 +683,19 @@ impl CaptureState {
     pub(super) fn add_session(&mut self, mut session: Session, constraints: Option<Constraints>) {
         match constraints {
             Some(constraints) => {
-                constraints.send(&session.resource);
+                if let SessionResource::Ext(resource) = &session.resource {
+                    constraints.send(resource);
+                }
                 session.constraints = Some(constraints);
             }
             None => {
-                session.resource.stopped();
+                if let SessionResource::Ext(resource) = &session.resource {
+                    resource.stopped();
+                }
                 session.stopped = true;
             }
         }
-        if session.is_image() {
+        if session.reported() {
             self.sessions_changed = true;
         }
         self.sessions.insert(session.id, session);
@@ -522,7 +706,7 @@ impl CaptureState {
     /// now (nothing would ever find it again), and one being rendered is delivered.
     pub(super) fn remove_session(&mut self, session: SessionId) {
         if let Some(removed) = self.sessions.remove(&session) {
-            if removed.is_image() {
+            if removed.reported() {
                 self.sessions_changed = true;
             }
         }
@@ -570,8 +754,8 @@ impl CaptureState {
             record.fail(FailureReason::Stopped);
             return Ok(Captured::Failed);
         };
-        // A live session always has constraints.
-        let Some(constraints) = &session.constraints else {
+        // A live session always has constraints; an export frame has its own.
+        let Some(constraints) = record.constraints.as_ref().or(session.constraints.as_ref()) else {
             record.fail(FailureReason::Stopped);
             return Ok(Captured::Failed);
         };
@@ -670,6 +854,7 @@ impl CaptureState {
             target: record.capture.clone()?,
             damage: record.damage.clone(),
             paint_cursors: matches!(session.kind, SessionKind::Image { paint_cursors: true }),
+            size: record.size,
         })
     }
 
@@ -700,7 +885,8 @@ impl CaptureState {
     /// The renderer finished `frame`: `damage` changed since the session's last delivered frame
     /// (full damage for its first frame), and the content is what is shown at `presented`
     /// (`CLOCK_MONOTONIC`). Sends `transform`, the damage (with what cancelled frames left
-    /// over), `presentation_time` and `ready`; for a cursor session's capture session, the
+    /// over), `presentation_time` and `ready` (an export frame: `flags`, the damage unless it
+    /// ignores it, and `ready`); for a cursor session's capture session, the
     /// cursor session's `hotspot` comes first when its client does not know the image's. A frame
     /// the client destroyed meanwhile leaves its damage to the session's next frame.
     pub fn frame_ready(&mut self, frame: FrameId, damage: &[Rectangle<i32, Buffer>], presented: Duration) {
@@ -740,14 +926,7 @@ impl CaptureState {
             }
         }
 
-        let resource = &record.resource;
-        resource.transform(wl_output::Transform::Normal);
-        for rect in damage {
-            resource.damage(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h);
-        }
-        let secs = presented.as_secs();
-        resource.presentation_time((secs >> 32) as u32, secs as u32, presented.subsec_nanos());
-        resource.ready();
+        record.resource.ready(&damage, presented, !record.ignore_damage);
         record.state = FrameState::Finished;
     }
 
@@ -778,7 +957,8 @@ impl CaptureState {
     /// The constraints of `session` are `constraints` now; `None` stops the session (its source
     /// is gone). New constraints are sent as a batch, and a pending frame whose buffer does not
     /// match them fails with `buffer_constraints`. A frame being rendered is still delivered: its
-    /// buffer matched when it was drawn.
+    /// buffer matched when it was drawn. An export session only keeps them for its next frame:
+    /// its pending frame is drawn letterboxed into the buffer it has.
     pub fn update_constraints(&mut self, session: SessionId, constraints: Option<Constraints>) {
         let Some(constraints) = constraints else {
             self.stop_session(session);
@@ -792,7 +972,11 @@ impl CaptureState {
         }
         let size = constraints.size;
         debug!(session = session.0, source = %entry.source, width = size.w, height = size.h, "capture constraints changed");
-        constraints.send(&entry.resource);
+        let SessionResource::Ext(resource) = &entry.resource else {
+            entry.constraints = Some(constraints);
+            return;
+        };
+        constraints.send(resource);
         let pending = entry.frame.and_then(|frame| self.frames.get_mut(&frame));
         if let Some(record) = pending.filter(|record| record.state == FrameState::Pending) {
             let still_fits = record
@@ -806,7 +990,8 @@ impl CaptureState {
         entry.constraints = Some(constraints);
     }
 
-    /// Stops `session`: sends `stopped`, and its captured frames fail with `stopped`.
+    /// Stops `session`: sends `stopped` (an export session has no such event), and its captured
+    /// frames fail with `stopped`.
     pub fn stop_session(&mut self, session: SessionId) {
         let Some(entry) = self.sessions.get_mut(&session) else {
             return;
@@ -815,10 +1000,12 @@ impl CaptureState {
             return;
         }
         debug!(session = session.0, source = %entry.source, "capture session stopped");
-        entry.resource.stopped();
+        if let SessionResource::Ext(resource) = &entry.resource {
+            resource.stopped();
+        }
         entry.stopped = true;
         entry.constraints = None;
-        if entry.is_image() {
+        if entry.reported() {
             self.sessions_changed = true;
         }
         for record in self.frames.values_mut() {
@@ -828,15 +1015,17 @@ impl CaptureState {
         }
     }
 
-    /// Stops every image session and ends every cursor session (the user ends all screen
-    /// sharing). The source objects they were opened on stay stopped: a session opened on one
-    /// later opens stopped ([`CaptureState::stop_holds`]).
+    /// Stops every image session that counts as sharing and ends every cursor session (the user
+    /// ends all screen sharing); previews the indicator does not show go on. The source objects
+    /// they were opened on stay stopped: a session opened on one later opens stopped
+    /// ([`CaptureState::stop_holds`]).
     pub fn stop_all(&mut self) {
         self.stop_holds.retain(Resource::is_alive);
-        let live: Vec<SessionId> = self.sessions.values().filter(|s| s.is_live()).map(|s| s.id).collect();
+        let live: Vec<SessionId> = self.sessions.values().filter(|s| s.is_sharing()).map(|s| s.id).collect();
         for session in live {
-            let origin = self.sessions[&session].origin.clone();
-            self.hold_stopped(origin);
+            if let Some(origin) = self.sessions[&session].origin.clone() {
+                self.hold_stopped(origin);
+            }
             self.stop_session(session);
         }
         let cursors: Vec<ExtImageCaptureSourceV1> = self
@@ -866,9 +1055,10 @@ impl CaptureState {
     }
 
     /// How many image sessions capture right now (not the capture sessions of cursor sessions,
-    /// not thumbnails): what a "screen is being shared" indicator shows.
+    /// not thumbnails, not previews unless `[capture] indicator_previews`): what a "screen is
+    /// being shared" indicator shows.
     pub fn active_sessions(&self) -> usize {
-        self.sessions.values().filter(|session| session.is_live()).count()
+        self.sessions.values().filter(|session| session.is_sharing()).count()
     }
 
     /// Whether an image session captures `source`.

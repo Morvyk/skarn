@@ -40,7 +40,8 @@ SDR white level and the transfer curve used to decode SDR content.
   scaled so that the *source's* reference white (`reference_lum`, 203 cd/m² by
   default) lands on SDR white, clipped and re-encoded (a plain clip, not a tone
   mapper; documented limitation). The output's `sdr_white` is an HDR-mode setting and
-  plays no part here.
+  plays no part here. Only the native screenshot rolls HDR content off instead (see
+  "HDR content on SDR targets" below).
 * **HDR mode**: framebuffer `ABGR16161616F`, description PQ (ST 2084) with BT.2020
   primaries, connector `Colorspace = BT2020_RGB` and an `HDR_OUTPUT_METADATA` blob
   (EOTF PQ, mastering primaries/luminance and CLL from the EDID unless overridden by
@@ -81,6 +82,73 @@ All constants and matrices live in `src/color/math.rs` with a CPU reference
 implementation that the GLSL mirrors; unit tests pin PQ/sRGB round trips and the
 BT.709 to BT.2020 matrix against published values.
 
+## HDR content on SDR targets
+
+An SDR target has room for reference white and nothing above it. Every output
+colour state says how HDR sources get there (`OutputColorState::hdr_to_sdr`):
+
+* **`HdrToSdr::Clip`** (every state but one): the source's reference white becomes
+  1.0 and everything brighter clips, per channel. The display, ext-image-copy-capture
+  sessions (and so the portal's Screenshot and PickColor), thumbnails and mirrors all
+  clip (portal contract D30: protocol captures are "8-bit sRGB SDR by clipping at
+  reference white", which is all the protocol can say).
+* **`HdrToSdr::Rolloff { knee, peak_cap }`**: "white stays white", used only for the
+  native screenshot's stills. Only sources whose description is HDR
+  (`ImageDescription::is_hdr`: PQ, HLG, extended linear or sRGB, or an SDR curve tagged
+  with a range above its reference white) are touched; every other source converts
+  exactly as with the clip, so SDR windows come out bit-exact, 255 where they are
+  white. The state is ignored on HDR targets and by `is_passthrough`.
+
+The curve (`color::math::Rolloff`, mirrored by `rolloff_maxrgb` in
+`shaders/color.glsl`) runs per surface in the shader, right after the source is
+decoded to cd/m² and before the primaries matrix, on m = max(R, G, B). With L_ref the
+luminance that becomes 1.0 (the source's reference white for PQ and HLG, the SDR white
+for SDR-relative sources), x = m / L_ref, the knee k (`[screenshot]
+tone_mapping_knee`, 0.90 by default), w = L_w / L_ref and S = (w − k) / (1 − k):
+
+```
+x <= k:  y = x                                        (untouched)
+x >  k:  s = (x − k) / (1 − k)
+         y = k + (1 − k) · min(1, s · (1 + s / S²) / (1 + s))
+         RGB ← RGB · y / x                            (hue and saturation kept)
+```
+
+and the result is converted and clipped per channel as before. The curve is the
+identity up to the knee (an HDR image's shadows and midtones are exactly the clip's),
+C¹ there, strictly increasing above it, and lands the peak exactly on 1.0. HDR paper
+white comes out at (1 + k)/2 + (1 − k)/(2S²): 0.950 linear, 249 of 255 after gamma
+2.2, for k = 0.9 and any peak from 400 to 10000 cd/m²; highlights share the six code
+values above it. A lower knee keeps more highlight detail at the cost of paper white
+(0.80: 243); `tone_mapping = "clip"` gives the clip for the screenshot too.
+
+The peak L_w is `min(source peak, peak_cap)` (`color::math::source_peak`): PQ uses
+`max_cll`, else the mastering display's maximum, else 10000; HLG its description's
+peak; SDR-relative sources the SDR white times their range above reference white.
+`peak_cap` is `[screenshot] tone_mapping_peak` when set, else the peak of the display
+the still is of (the configured or EDID maximum in HDR mode, about 1015 cd/m² here;
+1000 in SDR mode), since that is the most the user could have seen. A peak within 1 %
+of reference white leaves the plain clip.
+
+The parameters reach the shader in push constant slots that were spare:
+`color_params2.w` = 1 turns the curve on and the `w` of the three matrix rows carry
+L_ref, k and S. The block stays 240 bytes (256 is the device's limit), and no spare
+slot is left. `skarn --test-renderer` checks a 1024-step PQ ramp, 64 saturated PQ
+colours and PQ solids drawn through the curve into 8-bit sRGB against the CPU
+reference (within 1 LSB), and that everything below the knee, and every sRGB pixel,
+is byte for byte what the clip draws.
+
+Each still takes the peak of its own output: a region spanning outputs uses each
+output's display peak for its part, and a window the peak of the output it is shown
+on. The screenshot's reply and the IPC's `screenshot-taken` event say whether any
+pixel came from an HDR surface (`hdr_content`).
+
+The screenshot editor's frozen screen is not a still: each output shows a copy of
+what it was showing, drawn from the same scene in the output's own colour state into
+a lossless offscreen format (FP16 on an HDR output), so the picture does not change
+when it freezes, highlights included. Only the saved image is rolled off. While the
+editor is up, `hdr = "auto"` is held (below). `docs/SCREENSHOT.md` describes the tool
+itself.
+
 ## Output modes
 
 `hdr = "off"` (default): SDR. `hdr = "on"`: HDR whenever the output supports it
@@ -97,6 +165,11 @@ full frame is rendered. While an output is in HDR mode every frame is rendered w
 PQ buffers, and the primary plane accepts both), so a fullscreen PQ/BT.2020 window is
 still scanned out directly; `SKARN_PRIMARY_SCANOUT_ANY=1` forces the flag in SDR too.
 The connector state is re-applied after session activation.
+While the screenshot editor has frozen an output (`OutputColor::hold`), content-driven
+changes wait: `hdr = "auto"` neither switches nor arms or cancels its timer, and
+fullscreen metadata is not adopted; the first decision after the editor closes sees
+the content then on screen. Explicit changes (`toggle-hdr`, a reload, hotplug) are not
+held.
 Clients with a colour-management surface feedback object get `preferred_changed`.
 
 ## wp_color_management_v1

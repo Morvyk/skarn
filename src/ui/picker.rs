@@ -8,8 +8,8 @@
 //!
 //! # What it offers
 //!
-//! The portal says what may be shared ([`PickerSpec`]): monitors, "All monitors" (the
-//! workspace: every output as laid out) and windows, one source or several. The picker shows a
+//! The portal says what may be shared ([`PickerSpec`]): monitors, "All monitors" (all
+//! outputs: every output as laid out) and windows, one source or several. The picker shows a
 //! tile for each. The monitors come left to right as they are laid out, each named as its EDID
 //! names it (the monitor name, else the vendor and product code) with its connector, mode and
 //! scale under the name. "All monitors" follows them, only with two outputs or more. The
@@ -246,7 +246,7 @@ pub fn tile_id(key: &SourceKey) -> WidgetId {
     match key {
         SourceKey::Output(name) => widget_id(&format!("tile/output/{name}")),
         SourceKey::Toplevel(identifier) => widget_id(&format!("tile/window/{identifier}")),
-        SourceKey::Workspace => widget_id("tile/workspace"),
+        SourceKey::AllOutputs => widget_id("tile/all-outputs"),
     }
 }
 
@@ -260,7 +260,7 @@ pub fn thumb_key(key: &SourceKey) -> ThumbKey {
 fn exclusive(a: &SourceKey, b: &SourceKey) -> bool {
     matches!(
         (a, b),
-        (SourceKey::Workspace, SourceKey::Output(_)) | (SourceKey::Output(_), SourceKey::Workspace)
+        (SourceKey::AllOutputs, SourceKey::Output(_)) | (SourceKey::Output(_), SourceKey::AllOutputs)
     )
 }
 
@@ -367,15 +367,15 @@ impl ScreencastPicker {
     }
 
     /// Whether "All monitors" is offered: allowed, and there are two outputs or more.
-    fn offers_workspace(&self) -> bool {
-        self.spec.types.contains(SourceType::Workspace) && self.outputs.len() >= 2
+    fn offers_all_outputs(&self) -> bool {
+        self.spec.types.contains(SourceType::AllOutputs) && self.outputs.len() >= 2
     }
 
     /// Whether `key` has a tile.
     fn offers(&self, key: &SourceKey) -> bool {
         match key {
             SourceKey::Output(name) => self.monitors() && self.outputs.iter().any(|output| output.name == *name),
-            SourceKey::Workspace => self.offers_workspace(),
+            SourceKey::AllOutputs => self.offers_all_outputs(),
             SourceKey::Toplevel(identifier) => self.windows.iter().any(|window| window.identifier == *identifier),
         }
     }
@@ -385,7 +385,7 @@ impl ScreencastPicker {
         let monitors = self.monitors().then_some(&self.outputs).into_iter().flatten();
         monitors
             .map(|output| SourceKey::Output(output.name.clone()))
-            .chain(self.offers_workspace().then_some(SourceKey::Workspace))
+            .chain(self.offers_all_outputs().then_some(SourceKey::AllOutputs))
             .collect()
     }
 
@@ -428,7 +428,7 @@ impl ScreencastPicker {
                 .iter()
                 .find(|output| output.name == *name)
                 .map(|output| output.label.as_str()),
-            SourceKey::Workspace => Some(strings::ALL_MONITORS),
+            SourceKey::AllOutputs => Some(strings::ALL_MONITORS),
             SourceKey::Toplevel(identifier) => self
                 .windows
                 .iter()
@@ -947,7 +947,7 @@ fn header(frame: &mut Frame, ctx: &Ctx<'_>, picker: &ScreencastPicker, content_w
     let (heading, body) = match picker.spec.purpose {
         PickerPurpose::Screencast => {
             let heading = strings::picker_heading(
-                types.intersects(SourceType::Monitor | SourceType::Workspace),
+                types.intersects(SourceType::Monitor | SourceType::AllOutputs),
                 types.contains(SourceType::Window),
             );
             (heading, strings::picker_body(app))
@@ -979,7 +979,7 @@ fn screen_tile(frame: &mut Frame, ctx: &Ctx<'_>, picker: &ScreencastPicker, key:
             Some(output) => (output.label.as_str(), output.detail.clone()),
             None => return,
         },
-        SourceKey::Workspace => (strings::ALL_MONITORS, strings::all_monitors_detail(names())),
+        SourceKey::AllOutputs => (strings::ALL_MONITORS, strings::all_monitors_detail(names())),
         SourceKey::Toplevel(_) => return,
     };
     let content = TileContent {
@@ -1089,7 +1089,7 @@ impl Skarn {
                 .capture
                 .toplevel(identifier)
                 .map(|toplevel| CaptureSource::Toplevel(toplevel.identifier.clone())),
-            SourceKey::Workspace => Some(CaptureSource::Workspace),
+            SourceKey::AllOutputs => Some(CaptureSource::AllOutputs),
         }
     }
 
@@ -1105,15 +1105,12 @@ impl Skarn {
     }
 
     /// The windows the picker offers: the listed toplevels (the windows that can be captured,
-    /// minimized ones included) but the portal's dialogs, the topmost first and minimized
-    /// windows last.
+    /// those of hidden workspaces and minimized ones included) but the portal's dialogs, the
+    /// topmost first, then those of hidden workspaces, minimized windows last.
     pub(crate) fn picker_windows(&mut self) -> Vec<WindowEntry> {
-        let stacking: Vec<&Window> = self
-            .space
-            .elements()
-            .rev()
-            .chain(self.minimized.iter().map(|minimized| &minimized.window))
-            .collect();
+        let mut stacking: Vec<&Window> = self.managed_windows().collect();
+        let mapped = self.space.elements().count().min(stacking.len());
+        stacking[..mapped].reverse();
         let mut listed: Vec<_> = self
             .capture
             .toplevels()
@@ -1272,6 +1269,7 @@ mod tests {
             keycode: Keycode::new(36),
             modified: Keysym::Return,
             raw_latin: Some(Keysym::Return),
+            text: None,
             mods: ModifiersState {
                 ctrl: true,
                 ..ModifiersState::default()
@@ -1345,9 +1343,9 @@ mod tests {
         assert!(matches!(click(&mut picker, &toplevel("a"), ms(200)), Reaction::Changed));
         assert_eq!(picker.selected, [toplevel("a")], "a click replaces the selection");
         // Space selects without sharing; Enter and a double click share, once the guard is over.
-        let space = picker.activate(tile_id(&SourceKey::Workspace), Activation::Space, ms(600));
+        let space = picker.activate(tile_id(&SourceKey::AllOutputs), Activation::Space, ms(600));
         assert!(matches!(space, Reaction::Changed));
-        assert_eq!(picker.selected, [SourceKey::Workspace]);
+        assert_eq!(picker.selected, [SourceKey::AllOutputs]);
         let early = picker.activate(tile_id(&output("HDMI-A-1")), Activation::Enter, ms(499));
         assert!(
             matches!(early, Reaction::Changed),
@@ -1382,8 +1380,8 @@ mod tests {
         assert_eq!(picker.selected, [toplevel("b"), output("DP-1")]);
         // "All monitors" drops the single monitors, a single monitor drops "All monitors";
         // windows stay with either.
-        click(&mut picker, &SourceKey::Workspace, ms(30));
-        assert_eq!(picker.selected, [toplevel("b"), SourceKey::Workspace]);
+        click(&mut picker, &SourceKey::AllOutputs, ms(30));
+        assert_eq!(picker.selected, [toplevel("b"), SourceKey::AllOutputs]);
         click(&mut picker, &toplevel("a"), ms(40));
         click(&mut picker, &output("HDMI-A-1"), ms(50));
         assert_eq!(picker.selected, [toplevel("b"), toplevel("a"), output("HDMI-A-1")]);
@@ -1412,27 +1410,27 @@ mod tests {
     }
 
     #[test]
-    fn all_monitors_needs_two_outputs_and_the_workspace_type() {
+    fn all_monitors_needs_two_outputs_and_the_all_outputs_type() {
         let offered = |types, outputs| picker(types, true, monitors(outputs), Vec::new()).offered();
         assert_eq!(offered(ALL, 1), [output("DP-1")]);
         assert_eq!(
             offered(ALL, 2),
-            [output("DP-1"), output("HDMI-A-1"), SourceKey::Workspace]
+            [output("DP-1"), output("HDMI-A-1"), SourceKey::AllOutputs]
         );
         assert_eq!(
             offered(SourceType::Monitor, 3),
             [output("DP-1"), output("HDMI-A-1"), output("DP-2")]
         );
-        assert_eq!(offered(SourceType::Workspace, 2), [SourceKey::Workspace]);
-        assert!(offered(SourceType::Workspace, 1).is_empty());
+        assert_eq!(offered(SourceType::AllOutputs, 2), [SourceKey::AllOutputs]);
+        assert!(offered(SourceType::AllOutputs, 1).is_empty());
         assert!(offered(SourceType::Window, 2).is_empty(), "no windows open");
 
         // Unplugging down to one output takes "All monitors" out of the selection.
         let mut picker = picker(ALL, true, monitors(2), Vec::new());
-        click(&mut picker, &SourceKey::Workspace, ms(10));
+        click(&mut picker, &SourceKey::AllOutputs, ms(10));
         assert!(picker.update(monitors(1), Vec::new()));
         assert!(picker.selected.is_empty());
-        assert!(!picker.offered().contains(&SourceKey::Workspace));
+        assert!(!picker.offered().contains(&SourceKey::AllOutputs));
     }
 
     #[test]
@@ -1563,7 +1561,7 @@ mod tests {
         assert_eq!(summary(&picker, (1920, 1080)), "Selected: Window b");
         click(&mut picker, &output("HDMI-A-1"), ms(20));
         assert_eq!(summary(&picker, (1920, 1080)), "2 selected: Window b, Monitor HDMI-A-1");
-        click(&mut picker, &SourceKey::Workspace, ms(30));
+        click(&mut picker, &SourceKey::AllOutputs, ms(30));
         assert_eq!(summary(&picker, (640, 360)), "2 selected: Window b, All monitors");
         // A window without a title goes by its application's name, as on its tile.
         let mut untitled = window("c");
@@ -1587,7 +1585,7 @@ mod tests {
             toplevel("gone"),
             output("DP-9"),
             output("HDMI-A-1"),
-            SourceKey::Workspace,
+            SourceKey::AllOutputs,
             toplevel("a"),
             output("DP-1"),
         ];
@@ -1608,10 +1606,10 @@ mod tests {
         // Types that are not allowed are ignored, and so is "All monitors" with one output.
         let (picker, _) = shown(spec(SourceType::Window, true), monitors(2), vec![window("a")]);
         assert_eq!(picker.selected, [toplevel("a")]);
-        let (picker, _) = shown(spec(SourceType::Workspace, true), monitors(1), Vec::new());
+        let (picker, _) = shown(spec(SourceType::AllOutputs, true), monitors(1), Vec::new());
         assert!(picker.selected.is_empty());
-        let (picker, _) = shown(spec(SourceType::Workspace, true), monitors(2), Vec::new());
-        assert_eq!(picker.selected, [SourceKey::Workspace]);
+        let (picker, _) = shown(spec(SourceType::AllOutputs, true), monitors(2), Vec::new());
+        assert_eq!(picker.selected, [SourceKey::AllOutputs]);
         // Preselects apply to the first model only: deselecting sticks.
         let (mut picker, _) = shown(spec(ALL, true), monitors(2), vec![window("a")]);
         click(&mut picker, &toplevel("a"), ms(10));
@@ -1937,7 +1935,7 @@ mod tests {
             ["Monitor DP-1", "DP-1 · 2560×1440 · 100%"]
         );
         assert_eq!(
-            texts(&frame, tile_id(&SourceKey::Workspace)),
+            texts(&frame, tile_id(&SourceKey::AllOutputs)),
             [strings::ALL_MONITORS, "DP-1 + HDMI-A-1"]
         );
         // Windows: the title beside the icon, the application under it.
@@ -2033,7 +2031,7 @@ mod tests {
         // At the top: the monitors and the first windows, not the last.
         let top = slots_at(0);
         assert_eq!(top[0], thumb_key(&output("DP-1")));
-        assert!(top.contains(&thumb_key(&SourceKey::Workspace)));
+        assert!(top.contains(&thumb_key(&SourceKey::AllOutputs)));
         assert!(!top.contains(&thumb_key(&toplevel("w23"))));
         assert!(top.len() < picker.offered().len());
         // At the end: the last windows, not the monitors.
@@ -2059,12 +2057,12 @@ mod tests {
         // From "All monitors", the end of the first row, Right goes to the first window, not to
         // the buttons; from the last window it stays.
         assert_eq!(
-            go(&SourceKey::Workspace, nav::Direction::Right),
+            go(&SourceKey::AllOutputs, nav::Direction::Right),
             Some(tile_id(&toplevel("w0")))
         );
         assert_eq!(
             go(&toplevel("w0"), nav::Direction::Left),
-            Some(tile_id(&SourceKey::Workspace))
+            Some(tile_id(&SourceKey::AllOutputs))
         );
         assert_eq!(go(&toplevel("w5"), nav::Direction::Right), None);
         // Down from the last row reaches the footer.

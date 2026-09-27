@@ -6,7 +6,7 @@
 //!
 //! The user chooses what a screenshot shows in Skarn's picker, as it is drawn for a screenshot
 //! (`MediaCommand::PickScreenshot`): one monitor, all of them ("All monitors", with Skarn's
-//! workspace sources) or one window, as `target` asks (1: the screen, 2: a window, none: either),
+//! all-outputs sources) or one window, as `target` asks (1: the screen, 2: a window, none: either),
 //! with the "Show cursor" switch, off at first. Only a request that is not `interactive`, for
 //! the screen, and that the frontend checked against the permission store
 //! (`permission_store_checked`) is taken without asking: the whole screen, every monitor as laid
@@ -159,7 +159,7 @@ pub enum Plan {
 /// How a screenshot with `opts` is taken where the compositor offers `capabilities` (see the
 /// module documentation).
 pub fn plan(opts: &ScreenshotOpts, capabilities: &Capabilities) -> Plan {
-    let screens = PickerTypes::for_request(SourceTypes::MONITOR, capabilities.workspace_source);
+    let screens = PickerTypes::for_request(SourceTypes::MONITOR, capabilities.all_outputs_source);
     let types = match opts.target {
         Some(Targets::WINDOW) => PickerTypes::WINDOW,
         Some(_) => screens,
@@ -433,7 +433,7 @@ async fn ask(
                 let kind = match source {
                     SourceRef::Output { .. } => PickerTypes::MONITOR,
                     SourceRef::Toplevel { .. } => PickerTypes::WINDOW,
-                    SourceRef::Workspace => PickerTypes::WORKSPACE,
+                    SourceRef::AllOutputs => PickerTypes::ALL_OUTPUTS,
                 };
                 types.contains(kind)
             });
@@ -583,10 +583,10 @@ mod tests {
             .collect::<HashMap<_, _>>()
     }
 
-    fn skarn(workspace_source: bool) -> Capabilities {
+    fn skarn(all_outputs_source: bool) -> Capabilities {
         Capabilities {
             source_types: SourceTypes::MONITOR | SourceTypes::WINDOW,
-            workspace_source,
+            all_outputs_source,
             screenshots: true,
             ..Capabilities::default()
         }
@@ -623,7 +623,7 @@ mod tests {
 
     #[test]
     fn only_a_checked_request_for_the_screen_is_taken_without_asking() {
-        let screens = PickerTypes::MONITOR | PickerTypes::WORKSPACE;
+        let screens = PickerTypes::MONITOR | PickerTypes::ALL_OUTPUTS;
         let opts = |interactive, target, permission_checked| ScreenshotOpts {
             interactive,
             target,
@@ -649,7 +649,7 @@ mod tests {
             plan(&opts(true, None, true), &skarn),
             Plan::Ask(screens | PickerTypes::WINDOW)
         );
-        // Without workspace sources the picker offers no "All monitors".
+        // Without all-outputs sources the picker offers no "All monitors".
         assert_eq!(
             plan(&opts(false, Some(Targets::SCREEN), false), &self::skarn(false)),
             Plan::Ask(PickerTypes::MONITOR)

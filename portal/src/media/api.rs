@@ -70,20 +70,20 @@ bitflags! {
     pub struct PickerTypes: u32 {
         const MONITOR = 1;
         const WINDOW = 2;
-        const WORKSPACE = 4;
+        const ALL_OUTPUTS = 4;
     }
 }
 
 impl PickerTypes {
-    /// What the picker offers for the D-Bus source `types`. MONITOR brings "All monitors" (the
-    /// workspace) along, but only when Skarn has working workspace sources: without them the
+    /// What the picker offers for the D-Bus source `types`. MONITOR brings "All monitors" (all
+    /// outputs) along, but only when Skarn has working all-outputs sources: without them the
     /// tile would lead to an inert source and a failed Start.
-    pub fn for_request(types: SourceTypes, workspace_source: bool) -> Self {
+    pub fn for_request(types: SourceTypes, all_outputs_source: bool) -> Self {
         let mut picker = PickerTypes::empty();
         if types.contains(SourceTypes::MONITOR) {
             picker |= PickerTypes::MONITOR;
-            if workspace_source {
-                picker |= PickerTypes::WORKSPACE;
+            if all_outputs_source {
+                picker |= PickerTypes::ALL_OUTPUTS;
             }
         }
         if types.contains(SourceTypes::WINDOW) {
@@ -117,8 +117,8 @@ pub struct Capabilities {
     pub cursor_modes: CursorModes,
     /// Skarn shows screencast pickers.
     pub picker: bool,
-    /// Skarn's workspace sources work.
-    pub workspace_source: bool,
+    /// Skarn's all-outputs sources work.
+    pub all_outputs_source: bool,
     /// Skarn grabs global shortcuts and shows the shortcuts dialog.
     pub shortcuts: bool,
     /// Skarn parents dialog clients to the requesting window.
@@ -137,7 +137,7 @@ pub enum SourceRef {
     /// A window, by its toplevel identifier.
     Toplevel { identifier: String },
     /// All outputs as laid out ("All monitors").
-    Workspace,
+    AllOutputs,
 }
 
 /// What restore data stores for one source, and what a started cast reports for the next
@@ -161,7 +161,7 @@ pub enum PersistedSource {
         identifier: String,
     },
     /// All outputs.
-    Workspace,
+    AllOutputs,
 }
 
 /// Whether and how long the application wants its choice remembered (ScreenCast
@@ -257,13 +257,14 @@ pub struct StreamInfo {
     pub node_id: u32,
     /// The node's `object.serial` (`pipewire-serial`).
     pub serial: Option<u64>,
-    /// 1 for monitors and the workspace, 2 for windows.
+    /// 1 for monitors and all outputs, 2 for windows.
     pub source_type: SourceTypes,
     /// The logical position of a monitor stream; none for windows.
     pub position: Option<(i32, i32)>,
     /// The logical size.
     pub size: (i32, i32),
-    /// `mapping_id`: the connector, `skarn-workspace` or `window:<identifier>`.
+    /// `mapping_id`: the connector, `skarn-workspace` (all outputs, under their name from before
+    /// S1, which applications may have stored) or `window:<identifier>`.
     pub mapping_id: String,
     pub stream_id: String,
     pub persisted: PersistedSource,
@@ -406,7 +407,7 @@ pub struct DialogParent {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ScreenshotSource {
     /// The whole screen: the only output when there is one, else every output as laid out
-    /// (the workspace).
+    /// (all outputs).
     Screen,
     /// A source the user chose.
     Source(SourceRef),
@@ -475,6 +476,45 @@ pub enum ColorPick {
     /// Skarn cannot show a colour picker: no screenshot manager, no output, or too many dialogs
     /// queued (response 2).
     Unavailable,
+}
+
+bitflags! {
+    /// What the user may do with a notification's file (`skarn_notifier_v1.action`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct NotifyActions: u32 {
+        /// Clicking the notification opens the file with the default application.
+        const OPEN = 1;
+        /// A "Show in Folder" button shows the file in the file manager.
+        const SHOW_IN_FOLDER = 2;
+    }
+}
+
+/// How urgent a notification is, as `org.freedesktop.Notifications` spells it (the byte of the
+/// `urgency` hint).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NotifyUrgency {
+    Low = 0,
+    #[default]
+    Normal = 1,
+    Critical = 2,
+}
+
+/// A notification Skarn asks the portal to show (`skarn_notifier_v1.notify`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotifyRequest {
+    pub app_name: String,
+    pub app_icon: String,
+    pub summary: String,
+    /// Plain text: the portal escapes it for a server that reads markup.
+    pub body: String,
+    /// The absolute path of an image to show, or "".
+    pub image: String,
+    /// The absolute path `actions` act on, or "", in which case there are none.
+    pub file: String,
+    pub actions: NotifyActions,
+    pub urgency: NotifyUrgency,
+    /// Milliseconds; -1 leaves it to the server, 0 never expires.
+    pub timeout: i32,
 }
 
 /// What the D-Bus side asks of the media thread.
@@ -562,6 +602,9 @@ pub enum MediaCommand {
     },
     /// Forget dialog client `id`'s parent (destroys its `skarn_portal_dialog_v1`).
     ReleaseDialogClient { id: OpId },
+    /// Tell Skarn how notification `serial` went: shown (`sent`), or not (`failed`, with the
+    /// reason for its log).
+    NotifyResult { serial: u32, result: Result<(), String> },
     /// The portal is exiting: drop every stream and object and leave the loop.
     Shutdown,
 }
@@ -587,6 +630,9 @@ pub enum MediaEvent {
     ShortcutRejected { key: ShortcutKey, reason: RejectReason },
     /// The parent window of dialog client `id` went away.
     DialogParentClosed { id: OpId },
+    /// Skarn asks for notification `serial` to be shown. The D-Bus side answers each with one
+    /// [`MediaCommand::NotifyResult`].
+    Notify { serial: u32, notification: NotifyRequest },
     /// One batch of variables to export to the session (an empty value unsets).
     Environment(Vec<(String, String)>),
     /// Skarn closed the Wayland connection: the portal exits normally.
@@ -700,9 +746,9 @@ mod tests {
         let both = SourceTypes::MONITOR | SourceTypes::WINDOW;
         assert_eq!(
             PickerTypes::for_request(both, true),
-            PickerTypes::MONITOR | PickerTypes::WORKSPACE | PickerTypes::WINDOW
+            PickerTypes::MONITOR | PickerTypes::ALL_OUTPUTS | PickerTypes::WINDOW
         );
-        // Without working workspace sources the workspace tile is not offered.
+        // Without working all-outputs sources the "All monitors" tile is not offered.
         assert_eq!(
             PickerTypes::for_request(both, false),
             PickerTypes::MONITOR | PickerTypes::WINDOW
@@ -727,6 +773,14 @@ mod tests {
         );
         assert_eq!((SourceTypes::MONITOR | SourceTypes::WINDOW).bits(), 3);
         assert_eq!(
+            [NotifyActions::OPEN, NotifyActions::SHOW_IN_FOLDER].map(|actions| actions.bits()),
+            [1, 2]
+        );
+        assert_eq!(
+            [NotifyUrgency::Low, NotifyUrgency::Normal, NotifyUrgency::Critical].map(|urgency| urgency as u8),
+            [0, 1, 2]
+        );
+        assert_eq!(
             [0, 1, 2, 3, u32::MAX].map(PersistMode::from_dbus),
             [
                 PersistMode::None,
@@ -745,7 +799,7 @@ mod tests {
         let thread = std::thread::spawn(move || {
             // Answer the first command, drop the second's reply.
             match end.commands.recv().unwrap() {
-                MediaCommand::ResolveRestore { reply, .. } => reply.send(vec![Some(SourceRef::Workspace)]).unwrap(),
+                MediaCommand::ResolveRestore { reply, .. } => reply.send(vec![Some(SourceRef::AllOutputs)]).unwrap(),
                 command => panic!("unexpected {command:?}"),
             }
             drop(end.commands.recv().unwrap());
@@ -753,7 +807,7 @@ mod tests {
         let ask = |media: MediaHandle| async move {
             media
                 .ask(|reply| MediaCommand::ResolveRestore {
-                    sources: vec![PersistedSource::Workspace],
+                    sources: vec![PersistedSource::AllOutputs],
                     types: SourceTypes::MONITOR,
                     reply,
                 })
@@ -761,7 +815,7 @@ mod tests {
         };
         assert_eq!(
             runtime.block_on(ask(media.clone())),
-            Ok(vec![Some(SourceRef::Workspace)])
+            Ok(vec![Some(SourceRef::AllOutputs)])
         );
         assert_eq!(runtime.block_on(ask(media.clone())), Err(MediaGone));
         thread.join().unwrap();

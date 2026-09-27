@@ -133,14 +133,31 @@ vec3 encode(int tf, vec3 v) {
     return vec3(encode1(tf, v.r), encode1(tf, v.g), encode1(tf, v.b));
 }
 
+// "White stays white" (color::math::Rolloff): HDR content keeps everything up to `knee` times
+// reference white and rolls off above it, its peak landing on reference white. rgb is in cd/m²,
+// source primaries; all three channels are scaled by the factor of the brightest, which keeps
+// hue and saturation in linear light.
+vec3 rolloff_maxrgb(vec3 rgb, float lref, float knee, float s_peak) {
+    float m = max(max(rgb.r, rgb.g), rgb.b);
+    float x = m / lref;
+    if (x <= knee) {
+        return rgb;
+    }
+    float s = (x - knee) / (1.0 - knee);
+    float h = min(s * (1.0 + s / (s_peak * s_peak)) / (1.0 + s), 1.0);
+    return rgb * ((knee + (1.0 - knee) * h) / x);
+}
+
 // Converts a premultiplied source pixel to the output encoding (color::math::convert_pixel).
 //   params  = (src_tf, dst_tf, src_scale, dst_scale)
-//   params2 = (src_power, identity flag, clamp flag, 0)
-//   m0..m2  = rows of the row-major source-to-output primaries matrix (w unused)
+//   params2 = (src_power, identity flag, clamp flag, roll-off flag)
+//   m0..m2  = rows of the row-major source-to-output primaries matrix; their w carry the
+//             roll-off's (lref, knee, s_peak) and are only read with the roll-off flag set
 // With the identity flag set the pixel is returned untouched: no arithmetic at all. With the
 // clamp flag set the (unpremultiplied) source values are clamped to [0, 1] before decoding:
 // the bounded curves are only defined there, and this keeps an FP16 buffer with values above
-// 1.0 looking the same as it does on an 8-bit SDR framebuffer.
+// 1.0 looking the same as it does on an 8-bit SDR framebuffer. With the roll-off flag set (only
+// the native screenshot's stills of HDR sources) the decoded cd/m² go through rolloff_maxrgb.
 vec4 color_convert(vec4 c, vec4 params, vec4 params2, vec4 m0, vec4 m1, vec4 m2) {
     if (params2.y > 0.5) {
         return c;
@@ -154,6 +171,9 @@ vec4 color_convert(vec4 c, vec4 params, vec4 params2, vec4 m0, vec4 m1, vec4 m2)
         rgb = clamp(rgb, 0.0, 1.0);
     }
     rgb = decode(src_tf, rgb, params2.x) * params.z;
+    if (params2.w > 0.5) {
+        rgb = rolloff_maxrgb(rgb, m0.w, m1.w, m2.w);
+    }
     rgb = vec3(dot(m0.xyz, rgb), dot(m1.xyz, rgb), dot(m2.xyz, rgb));
     rgb = encode(dst_tf, rgb * params.w);
     return vec4(has_alpha ? rgb * a : rgb, a);

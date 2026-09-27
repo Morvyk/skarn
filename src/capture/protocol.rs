@@ -185,7 +185,7 @@ pub fn report_session_changes<D: CaptureHandler>(state: &mut D) {
 /// the capture pass.
 fn open_session<D: CaptureHandler>(state: &mut D, client: &Client, session: Session) {
     let allowed = state.capture_state().may_capture(client);
-    let held = state.capture_state().stop_holds(&session.origin);
+    let held = session.origin.as_ref().is_some_and(|origin| state.capture_state().stop_holds(origin));
     let constraints = match &session.source {
         CaptureSource::Invalid => None,
         _ if !allowed || held => None,

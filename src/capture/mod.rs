@@ -1,6 +1,7 @@
 //! Screen capture: the protocols grim-style tools and xdg-desktop-portal-skarn capture outputs
 //! and windows through (ext-foreign-toplevel-list-v1, ext-image-capture-source-v1 and
-//! ext-image-copy-capture-v1).
+//! ext-image-copy-capture-v1), and the window previews of panels (hyprland-toplevel-export-v1,
+//! [`export`]).
 //!
 //! [`CaptureState`] owns all of it. Following the rule every subsystem keeps, it creates its
 //! globals in [`CaptureState::new`] and implements their dispatch in this module, so
@@ -21,7 +22,7 @@
 //! keeping the constraints of every capturing session in step with its source (which stops the
 //! sessions of a source that went away, a closed window's for instance), telling cursor sessions
 //! where the pointer is, dropping what the renderer kept for sessions that ended, drawing the
-//! frames of window, workspace and cursor captures, drawing the thumbnails whose source changed,
+//! frames of window, all-outputs and cursor captures, drawing the thumbnails whose source changed,
 //! and telling [`Skarn::on_capture_sessions_changed`] when the set of sessions changed. Event
 //! sites only mark what changed, so a burst of events costs one pass, and a pass with nothing to
 //! do (a clean list, no session capturing, no thumbnail due) returns at once.
@@ -34,11 +35,11 @@
 //! ([`geometry::ResizeDebounce`]), and until then the window is letterboxed into the buffers
 //! they have. Every window with a session keeps that state here, keyed by its identifier.
 //!
-//! # The workspace
+//! # The all-outputs source
 //!
-//! The portal's "All monitors" is the workspace source: every output in the global layout, in
+//! The portal's "All monitors" is the all-outputs source: every output in the global layout, in
 //! their bounding box, at the largest output scale (lowered so that no side exceeds 8192 pixels,
-//! [`geometry::WORKSPACE_MAX_SIDE`]), with opaque black where no output is. It is composed of a
+//! [`geometry::ALL_OUTPUTS_MAX_SIDE`]), with opaque black where no output is. It is composed of a
 //! mirror of each output ([`views`]), so that every part of it shows exactly what one screen
 //! shows. Its sessions get new constraints whenever an output is added, removed, moved,
 //! rescaled or changes mode, and stop once there is no output at all.
@@ -46,7 +47,7 @@
 //! # Thumbnails
 //!
 //! The compositor's own dialogs show sources as live thumbnails: small, aspect-fitted images of
-//! an output, a window or the workspace, drawn at most [`views::MAX_THUMBNAIL_FPS`] times a
+//! an output, a window or the all-outputs source, drawn at most [`views::MAX_THUMBNAIL_FPS`] times a
 //! second and only when their source changed, never showing Skarn's overlays
 //! ([`CaptureState::thumbnail_create`], [`views`]). They are no sessions: nothing about them is
 //! visible to clients, and the sharing indicator does not count them.
@@ -64,8 +65,8 @@
 //! Captures are drawn, never copied from what the display scanned out, and are always 8-bit
 //! sRGB, upright, at the source's native resolution ([`scene`]). An output is captured in its
 //! own repaint, right after its frame was queued ([`Skarn::capture_after_output_render`]), a
-//! window in the capture pass when its client committed ([`Skarn::capture_windows`]), the
-//! workspace in the capture pass when an output's mirror changed ([`Skarn::capture_workspace`]):
+//! window in the capture pass when its client committed ([`Skarn::capture_windows`]), all
+//! outputs in the capture pass when an output's mirror changed ([`Skarn::capture_all_outputs`]):
 //! a pending frame is drawn when the source shows something the session has not delivered yet
 //! ([`pipeline`]), straight into the client's dma-buf or through a staging texture read back
 //! into its shm buffer, and is `ready` once the GPU is done with it ([`render`]). The renderer
@@ -73,6 +74,7 @@
 //! [`CaptureState::frame_ready`], [`CaptureState::frame_failed`]).
 
 pub mod cursor;
+pub mod export;
 pub mod geometry;
 pub mod pipeline;
 pub mod policy;
@@ -98,7 +100,7 @@ use smithay::{
             image_capture_source::v1::server::ext_image_capture_source_v1::ExtImageCaptureSourceV1,
             image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason,
         },
-        wayland_server::{backend::ClientId, Client, DisplayHandle, Resource},
+        wayland_server::{backend::ClientId, Client, DisplayHandle},
     },
     utils::{Buffer, Logical, Rectangle, Size},
     wayland::{compositor::with_states, seat::WaylandFocus},
@@ -113,7 +115,7 @@ use protocol::CaptureHandler;
 use session::{Constraints, CursorSessionId, DmabufConstraints, FrameId, FrameRecord, Session, SessionId, SessionKind};
 use toplevels::{ToplevelId, ToplevelInfo, ToplevelTracker, ToplevelWindow};
 
-// What `skarn_portal_manager_v1.create_workspace_source` calls.
+// What `skarn_portal_manager_v1.create_all_outputs_source` calls.
 pub use source::{init_source, CaptureSource};
 // What the compositor's dialogs show sources with.
 pub use views::{ThumbnailId, ThumbnailSpec, ThumbnailView};
@@ -156,13 +158,15 @@ pub struct CaptureState {
     windows: HashMap<ToplevelId, CapturedWindow>,
     /// When the frames of window captures are drawn.
     schedule: render::WindowSchedule,
-    /// The mirrors of the outputs, while a session captures the workspace or a thumbnail of an
-    /// output or of the workspace is drawn from them.
+    /// The mirrors of the outputs, while a session captures the all-outputs source or a thumbnail of an
+    /// output or of the all-outputs source is drawn from them.
     mirrors: views::Mirrors,
-    /// When the frames of workspace captures are drawn.
-    workspace: render::WorkspaceSchedule,
+    /// When the frames of all-outputs captures are drawn.
+    all_outputs: render::AllOutputsSchedule,
     /// Live thumbnails of sources, for the compositor's dialogs.
     thumbnails: views::Thumbnails,
+    /// The streams of hyprland-toplevel-export-v1.
+    export: export::ExportState,
 }
 
 /// What is kept for a window that sessions capture.
@@ -185,6 +189,19 @@ pub(crate) struct WindowPlace {
     pub area: Rectangle<i32, Logical>,
     /// Minimized: on no output, suspended, and never under the pointer.
     pub minimized: bool,
+    /// On a hidden workspace: parked, off screen and never under the pointer, but (unlike a
+    /// minimized window) suspended only while nothing captures it, so its captures are live
+    /// (01 §3.14).
+    pub hidden: bool,
+}
+
+impl WindowPlace {
+    /// Whether the display shows the window somewhere: only then can the pointer be over it and
+    /// override-redirect companions overlap it. Frame callbacks ask about `minimized` alone: a
+    /// hidden window that is captured draws at the capture's pace.
+    pub fn on_screen(&self) -> bool {
+        !self.minimized && !self.hidden
+    }
 }
 
 impl CaptureState {
@@ -194,6 +211,7 @@ impl CaptureState {
         let toplevels = ToplevelTracker::new(dh);
         source::create_globals::<Skarn>(dh, &policy);
         protocol::create_global::<Skarn>(dh, &policy);
+        export::create_global::<Skarn>(dh, &policy);
         CaptureState {
             policy,
             toplevels,
@@ -210,8 +228,9 @@ impl CaptureState {
             windows: HashMap::new(),
             schedule: render::WindowSchedule::default(),
             mirrors: views::Mirrors::default(),
-            workspace: render::WorkspaceSchedule::default(),
+            all_outputs: render::AllOutputsSchedule::default(),
             thumbnails: views::Thumbnails::default(),
+            export: export::ExportState::default(),
         }
     }
 
@@ -264,7 +283,7 @@ impl CaptureState {
     /// `output` is about to go away: the sessions capturing it stop (their pending frames fail
     /// with `stopped`) and what the renderer kept for them goes. A frame the GPU is still
     /// drawing for one of them finishes without being delivered. Its mirror goes too; the
-    /// workspace's sessions get the constraints of the outputs that remain in the next capture
+    /// all-outputs sessions get the constraints of the outputs that remain in the next capture
     /// pass. Its thumbnails keep their last image, and say from the next pass on that their
     /// source is gone.
     pub fn output_removed(&mut self, output: &Output) {
@@ -334,7 +353,7 @@ impl CaptureState {
     }
 
     /// Makes a live thumbnail of `spec.source` ([`views`]). Its first image is drawn by the
-    /// next capture pass, or, for an output or the workspace, by the first pass after the
+    /// next capture pass, or, for an output or the all-outputs source, by the first pass after the
     /// outputs repainted; [`Skarn::on_capture_thumbnails_updated`] says when.
     pub fn thumbnail_create(&mut self, spec: ThumbnailSpec) -> ThumbnailId {
         self.thumbnails.create(spec)
@@ -363,6 +382,81 @@ impl CaptureState {
             self.toplevels.mark_dirty();
         }
     }
+
+    /// The capture sessions the IPC lists (`capture-sessions`, 02 §19.5), by id: every session
+    /// that still captures and counts as sharing, the capture sessions of cursor sessions
+    /// included. Previews the sharing indicator leaves out (`[capture] indicator_previews =
+    /// false`) are left out here too, so the list is what the indicator counts plus the pointer
+    /// images of the screencasts it shows.
+    pub fn session_summaries(&self) -> Vec<CaptureSessionSummary> {
+        let mut summaries: Vec<CaptureSessionSummary> = self
+            .sessions
+            .values()
+            .filter(|session| Self::listed(session))
+            .map(|session| CaptureSessionSummary {
+                id: session.id.0,
+                cursor: !session.is_image(),
+                source: session.source.clone(),
+                client: session.resource.client(),
+                started: session.started,
+            })
+            .collect();
+        summaries.sort_by_key(|summary| summary.id);
+        summaries
+    }
+
+    /// Stops the listed session `id` (the IPC's `stop-capture`); `false` when no listed session
+    /// has that id.
+    #[allow(dead_code)] // Called by `stop-capture` (S1.IPC.6).
+    pub fn stop_listed_session(&mut self, id: u64) -> bool {
+        let session = SessionId(id);
+        if !self.sessions.get(&session).is_some_and(Self::listed) {
+            return false;
+        }
+        self.stop_session(session);
+        true
+    }
+
+    /// Whether a listed session captures the window `identifier` (the IPC's `Window.captured`).
+    pub fn is_captured(&self, identifier: &str) -> bool {
+        self.sessions.values().any(|session| {
+            Self::listed(session)
+                && session.is_image()
+                && matches!(&session.source, CaptureSource::Toplevel(id) if &**id == identifier)
+        })
+    }
+
+    /// Whether anything captures the window `identifier`, so that it must draw although it is on
+    /// a hidden workspace (01 §3.14): a live image session of any client, silent previews
+    /// included (a hyprland-toplevel-export stream stays one until it had no frame for
+    /// [`export::IDLE_STREAM`]), or a thumbnail of it (the picker's).
+    pub fn is_window_captured(&self, identifier: &str) -> bool {
+        let of_window = |source: &CaptureSource| matches!(source, CaptureSource::Toplevel(id) if &**id == identifier);
+        self.sessions
+            .values()
+            .any(|session| session.is_live() && of_window(&session.source))
+            || self.thumbnails.sources().any(|(_, source)| of_window(source))
+    }
+
+    /// Whether the IPC lists `session`.
+    fn listed(session: &Session) -> bool {
+        !session.stopped && session.counts_as_sharing
+    }
+}
+
+/// A capture session as the IPC describes it (02 §19.5).
+#[derive(Clone, Debug)]
+pub struct CaptureSessionSummary {
+    /// Its id, unique for the session and never reused (the counter frames and cursor sessions
+    /// share, so ids are increasing but not consecutive).
+    pub id: u64,
+    /// The capture session of a cursor session: it delivers the pointer's image.
+    pub cursor: bool,
+    pub source: CaptureSource,
+    /// The client that captures; `None` once it is gone.
+    pub client: Option<Client>,
+    /// When it was created, on the compositor's monotonic clock.
+    pub started: std::time::Duration,
 }
 
 impl Skarn {
@@ -370,11 +464,9 @@ impl Skarn {
     /// documentation). Returns at once when nothing changed and no session captures.
     pub fn capture_refresh(&mut self) {
         if self.capture.toplevels.is_dirty() {
-            let windows = self
-                .space
-                .elements()
-                .chain(self.minimized.iter().map(|minimized| &minimized.window));
-            self.capture.toplevels.sync(windows);
+            // Every managed window: those of hidden workspaces stay listed.
+            let windows: Vec<Window> = self.managed_windows().cloned().collect();
+            self.capture.toplevels.sync(&windows);
         }
         if self.capture.has_live_sessions() || self.capture.has_cursor_sessions() {
             // After the list was synced, so a window that closed stops its sessions in this pass.
@@ -383,6 +475,8 @@ impl Skarn {
         if self.capture.has_cursor_sessions() {
             cursor::refresh_cursors(self);
         }
+        // Before the renders are pruned, so an idle stream's staging texture goes in this pass.
+        export::refresh(self, Instant::now());
         if !self.capture.renders.is_empty() {
             self.capture.prune_renders();
         }
@@ -391,16 +485,19 @@ impl Skarn {
         }
         // After the constraints: a frame is drawn at the size its session has now.
         self.capture_windows();
-        self.capture_workspace();
+        self.capture_all_outputs();
         self.capture_cursors();
         self.capture_thumbnails();
         protocol::report_session_changes(self);
+        // Last, once this pass started and ended captures: a window on a hidden workspace draws
+        // exactly while something captures it.
+        self.hidden_suspension_refresh();
     }
 
-    /// How `source` is captured right now; `None` when it is gone (the workspace is gone while
+    /// How `source` is captured right now; `None` when it is gone (the all-outputs source is gone while
     /// there is no output). A window's geometry is the one it has now, which its sessions'
     /// buffers may not have yet ([`Skarn::window_buffer_size`]).
-    fn capture_geometry(&self, source: &CaptureSource) -> Option<SourceGeometry> {
+    pub(crate) fn capture_geometry(&self, source: &CaptureSource) -> Option<SourceGeometry> {
         match source {
             CaptureSource::Output(output) => {
                 // A source holds its output weakly, but something else may keep an unplugged
@@ -417,7 +514,7 @@ impl Skarn {
                 let scale = self.window_scale(&place, last);
                 Some(SourceGeometry::toplevel(place.area, scale, self.capture_max_side()))
             }
-            CaptureSource::Workspace => SourceGeometry::workspace(self.space.outputs().filter_map(|output| {
+            CaptureSource::AllOutputs => SourceGeometry::all_outputs(self.space.outputs().filter_map(|output| {
                 let area = self.space.output_geometry(output)?;
                 Some((area, output.current_scale().fractional_scale()))
             })),
@@ -426,26 +523,41 @@ impl Skarn {
     }
 
     /// Where the listed window `identifier` is; `None` when the list has no such window.
-    fn window_place(&self, identifier: &str) -> Option<WindowPlace> {
+    pub(crate) fn window_place(&self, identifier: &str) -> Option<WindowPlace> {
         let window = self.capture.toplevel(identifier)?.window;
         if let Some(area) = self.space.element_geometry(window) {
             return Some(WindowPlace {
                 window: window.clone(),
                 area,
                 minimized: false,
+                hidden: false,
             });
         }
-        let minimized = self.minimized.iter().find(|minimized| minimized.window == *window)?;
+        if let Some(minimized) = self.minimized.iter().find(|minimized| minimized.window == *window) {
+            return Some(WindowPlace {
+                window: window.clone(),
+                area: Rectangle::new(minimized.location, window.geometry().size),
+                minimized: true,
+                hidden: false,
+            });
+        }
+        // A window of a hidden workspace: where it is parked on its workspace's output, at its
+        // current size. It is off screen, but not frozen as a minimized one is: it draws while
+        // something captures it (01 §3.14).
+        let set = &self.workspaces.set;
+        let offset = set.member(window)?.parked?;
+        let origin = self.window_workspace_origin(window).unwrap_or_default();
         Some(WindowPlace {
             window: window.clone(),
-            area: Rectangle::new(minimized.location, window.geometry().size),
-            minimized: true,
+            area: Rectangle::new(origin + offset, window.geometry().size),
+            minimized: false,
+            hidden: true,
         })
     }
 
     /// The scale the window at `place` is captured at ([`geometry::toplevel_scale`]); `last` is
     /// the scale it was captured at so far.
-    fn window_scale(&self, place: &WindowPlace, last: Option<f64>) -> f64 {
+    pub(crate) fn window_scale(&self, place: &WindowPlace, last: Option<f64>) -> f64 {
         // The output the display last showed most of the window on, as long as it is still one.
         let primary = place.window.wl_surface().and_then(|surface| {
             with_states(&surface, |states| surface_primary_scanout_output(&surface, states))
@@ -463,7 +575,7 @@ impl Skarn {
 
     /// The longest side of a window capture: the longest image the renderer draws, or
     /// [`geometry::MAX_SIDE`] before there is one.
-    fn capture_max_side(&self) -> i32 {
+    pub(crate) fn capture_max_side(&self) -> i32 {
         self.backend
             .primary_device()
             .map_or(geometry::MAX_SIDE, |device| device.renderer.max_target_side())
@@ -544,7 +656,7 @@ impl CaptureHandler for Skarn {
             CaptureSource::Toplevel(_) => self.capture.schedule.frame_pending(session, urgent),
             // Drawn by the capture pass that ends this loop turn when urgent (once every output
             // has a mirror, or the wait for them is over), else once a mirror changes.
-            CaptureSource::Workspace => self.capture.workspace.frame_pending(session, urgent),
+            CaptureSource::AllOutputs => self.capture.all_outputs.frame_pending(session, urgent),
             // A session on an invalid source stopped at once and never captures; nothing should
             // arrive here, but a frame that did would never end: a runtime error.
             CaptureSource::Invalid => {
@@ -591,6 +703,66 @@ mod state_tests {
         assert!(!capture.toplevels.is_dirty());
         assert!(capture.toplevels().next().is_none());
         assert!(capture.toplevel("0123456789abcdefghijABCDEFGHIJ01").is_none());
+    }
+
+    #[test]
+    fn capture_sessions_are_listed_by_id() {
+        use smithay::reexports::wayland_server::backend::ObjectId;
+
+        use crate::client::{test_client, ClientState};
+
+        let display = Display::<Skarn>::new().unwrap();
+        let mut capture = CaptureState::new(&display.handle(), CapturePolicy::default());
+        assert!(capture.session_summaries().is_empty());
+        let (client, _stream) = test_client(&display, ClientState::default());
+        let window: ToplevelId = "0123456789abcdefghijABCDEFGHIJ01".into();
+        let size: Size<i32, Buffer> = (64, 64).into();
+        // Export sessions need no protocol object of their own.
+        let add = |capture: &mut CaptureState, source: CaptureSource, kind: SessionKind, sharing: bool| {
+            let id = SessionId(capture.next_id());
+            let session = Session::export(id, ObjectId::null(), client.clone(), source, kind, sharing);
+            capture.add_session(session, Some(Constraints::image(size, None)));
+            id.0
+        };
+        let image = SessionKind::Image { paint_cursors: false };
+        let screencast = add(&mut capture, CaptureSource::AllOutputs, image, true);
+        // A panel's hover preview that does not light the indicator is not listed.
+        let preview = add(&mut capture, CaptureSource::Toplevel(window.clone()), image, false);
+        let shared_window = add(&mut capture, CaptureSource::Toplevel(window.clone()), image, true);
+        let pointer = add(
+            &mut capture,
+            CaptureSource::AllOutputs,
+            SessionKind::Cursor(session::CursorSessionId(99)),
+            true,
+        );
+
+        let summaries = capture.session_summaries();
+        let ids: Vec<u64> = summaries.iter().map(|summary| summary.id).collect();
+        assert_eq!(ids, [screencast, shared_window, pointer]);
+        assert!(
+            ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "ids increase and never repeat"
+        );
+        assert!(!ids.contains(&preview));
+        assert_eq!(
+            summaries.iter().map(|summary| summary.cursor).collect::<Vec<_>>(),
+            [false, false, true]
+        );
+        assert!(summaries.iter().all(|summary| summary.client.as_ref() == Some(&client)));
+        assert!(capture.is_captured(&window));
+        assert!(!capture.is_captured("another-window"));
+
+        // Stopping by id: a listed session stops and leaves the list; others are unknown.
+        assert!(!capture.stop_listed_session(preview), "not listed");
+        assert!(!capture.stop_listed_session(12345));
+        assert!(capture.stop_listed_session(shared_window));
+        assert!(!capture.stop_listed_session(shared_window), "already stopped");
+        let ids: Vec<u64> = capture.session_summaries().iter().map(|summary| summary.id).collect();
+        assert_eq!(ids, [screencast, pointer]);
+        assert!(!capture.is_captured(&window), "the preview does not count");
+        // Ids are never reused.
+        let next = add(&mut capture, CaptureSource::AllOutputs, image, true);
+        assert!(next > pointer);
     }
 
     #[test]

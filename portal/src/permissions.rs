@@ -333,7 +333,7 @@ fn describe(restore: &RestoreV1) -> String {
             PersistedSource::Output { connector, .. } => format!("monitor {}", printable(connector)),
             PersistedSource::Window { app_id, .. } if app_id.is_empty() => "a window".into(),
             PersistedSource::Window { app_id, .. } => format!("a window of {}", printable(app_id)),
-            PersistedSource::Workspace => "all monitors".into(),
+            PersistedSource::AllOutputs => "all monitors".into(),
         })
         .collect();
     let mut described = sources.join(", ");
@@ -575,7 +575,7 @@ mod tests {
             Entry {
                 id: "b".into(),
                 apps: vec!["com.obsproject.Studio".into(), "org.mozilla.firefox".into()],
-                remembered: Remembered::Screencast(restore(vec![PersistedSource::Workspace])),
+                remembered: Remembered::Screencast(restore(vec![PersistedSource::AllOutputs])),
             },
             Entry {
                 id: "c".into(),

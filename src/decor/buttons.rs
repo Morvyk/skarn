@@ -1,7 +1,7 @@
 //! The line glyphs Skarn draws itself: the titlebar buttons (minimize, maximize/restore,
 //! close) and the symbols of the compositor's own dialogs (check mark, monitor, window,
-//! warning), drawn once per size and colour on the CPU with an analytic anti-aliased stroke
-//! rasteriser and cached as textures.
+//! warning, and the screenshot tool's tools and actions), drawn once per size and colour on
+//! the CPU with an analytic anti-aliased stroke rasteriser and cached as textures.
 //!
 //! Each glyph is a handful of line segments. Coverage of a pixel is derived from the distance
 //! of the pixel centre to the nearest segment: `clamp(0.5 + half_width - distance, 0, 1)`,
@@ -44,6 +44,40 @@ pub enum Glyph {
     // For the shortcuts dialog, which does not exist yet.
     #[cfg_attr(not(test), allow(dead_code))]
     Warning,
+    // The screenshot tool's toolbar (SHOT.7).
+    /// A pointer arrow (the selection tool).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Select,
+    /// A pencil (the pen).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Pen,
+    /// A diagonal arrow.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Arrow,
+    /// A rectangle, wider than high.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Rectangle,
+    /// An ellipse, as wide and high as [`Glyph::Rectangle`].
+    #[cfg_attr(not(test), allow(dead_code))]
+    Ellipse,
+    /// A "T" (the text tool).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Text,
+    /// An arrow turning back anticlockwise.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Undo,
+    /// [`Glyph::Undo`] mirrored.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Redo,
+    /// Two overlapping sheets.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Copy,
+    /// An arrow down into a tray.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Save,
+    /// A "T" in the corners of a frame (text recognition).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Ocr,
 }
 
 impl Glyph {
@@ -102,6 +136,37 @@ fn rectangle(x0: f32, y0: f32, x1: f32, y1: f32) -> [Segment; 4] {
     ]
 }
 
+/// The segments joining `points` in turn.
+fn polyline(points: &[(f32, f32)]) -> Vec<Segment> {
+    points.windows(2).map(|pair| Segment::new(pair[0], pair[1])).collect()
+}
+
+/// `count` segments along the ellipse centred at `centre` with radii `radii`, from angle `from`
+/// to angle `to` (radians; y grows downwards, so a growing angle turns clockwise on screen).
+fn arc(centre: (f32, f32), radii: (f32, f32), from: f32, to: f32, count: usize) -> Vec<Segment> {
+    let points: Vec<(f32, f32)> = (0..=count)
+        .map(|i| {
+            let angle = from + (to - from) * i as f32 / count as f32;
+            (centre.0 + radii.0 * angle.cos(), centre.1 + radii.1 * angle.sin())
+        })
+        .collect();
+    polyline(&points)
+}
+
+/// The undo arrow: three quarters of a circle from the bottom, anticlockwise over the right
+/// and the top to the left, and a V head there pointing on down. Redo mirrors it.
+fn undo() -> Vec<Segment> {
+    use std::f32::consts::{FRAC_1_SQRT_2, PI};
+    let (centre, radius) = ((0.58, 0.5), 0.4);
+    let mut segments = arc(centre, (radius, radius), PI / 2.0, -PI, 12);
+    // The head's tip is the arc's end; its arms reach back up at 45 degrees either side.
+    let tip = (centre.0 - radius, centre.1);
+    let arm = 0.25 * FRAC_1_SQRT_2;
+    segments.push(Segment::new(tip, (tip.0 - arm, tip.1 - arm)));
+    segments.push(Segment::new(tip, (tip.0 + arm, tip.1 - arm)));
+    segments
+}
+
 /// The segments of a glyph. Each spans the whole box at least one way and is centred the
 /// other way, so glyphs drawn into boxes of one size look the same size.
 fn segments(glyph: Glyph) -> Vec<Segment> {
@@ -149,6 +214,72 @@ fn segments(glyph: Glyph) -> Vec<Segment> {
             Segment::new((0.5, 0.34), (0.5, 0.56)),
             Segment::dot((0.5, 0.77)),
         ],
+        // The outline of a pointer: the tip at the top left, the left edge down, in to the
+        // tail, round it, and back out to the right-hand corner.
+        Glyph::Select => polyline(&[
+            (0.2, LO),
+            (0.2, 0.8),
+            (0.38, 0.64),
+            (0.52, HI),
+            (0.66, 0.94),
+            (0.54, 0.6),
+            (0.8, 0.6),
+            (0.2, LO),
+        ]),
+        Glyph::Pen => {
+            // A pencil at 45 degrees, its tip at the bottom left: the cone, the line where the
+            // wood meets the paint, the body's two sides and its end at the top right.
+            let tip = (LO, HI);
+            let (left, right) = ((0.113, 0.689), (0.311, 0.887));
+            vec![
+                Segment::new(tip, left),
+                Segment::new(tip, right),
+                Segment::new(left, right),
+                Segment::new(left, (0.802, LO)),
+                Segment::new(right, (HI, 0.198)),
+                Segment::new((0.802, LO), (HI, 0.198)),
+            ]
+        }
+        Glyph::Arrow => vec![
+            Segment::new((LO, HI), (HI, LO)),
+            Segment::new((HI, LO), (0.45, LO)),
+            Segment::new((HI, LO), (HI, 0.55)),
+        ],
+        Glyph::Rectangle => rectangle(LO, 0.15, HI, 0.85).to_vec(),
+        Glyph::Ellipse => arc((0.5, 0.5), (0.5, 0.35), 0.0, 2.0 * std::f32::consts::PI, 24),
+        Glyph::Text => vec![Segment::new((0.15, LO), (0.85, LO)), Segment::new((0.5, LO), (0.5, HI))],
+        Glyph::Undo => undo(),
+        Glyph::Redo => undo()
+            .into_iter()
+            .map(|segment| Segment::new((HI - segment.a.0, segment.a.1), (HI - segment.b.0, segment.b.1)))
+            .collect(),
+        Glyph::Copy => {
+            // Sheets of paper, taller than wide (unlike Restore's squares): the front one at the
+            // bottom left, and the part of the back one that shows.
+            let mut segments = rectangle(0.1, 0.3, 0.65, HI).to_vec();
+            segments.extend(polyline(&[(0.35, 0.3), (0.35, LO), (0.9, LO), (0.9, 0.7), (0.65, 0.7)]));
+            segments
+        }
+        Glyph::Save => {
+            let mut segments = vec![Segment::new((0.5, LO), (0.5, 0.65))];
+            segments.extend(polyline(&[(0.25, 0.4), (0.5, 0.65), (0.75, 0.4)]));
+            segments.extend(polyline(&[(LO, 0.6), (LO, HI), (HI, HI), (HI, 0.6)]));
+            segments
+        }
+        Glyph::Ocr => {
+            let mut segments = Vec::new();
+            for corner in [
+                [(LO, 0.25), (LO, LO), (0.25, LO)],
+                [(0.75, LO), (HI, LO), (HI, 0.25)],
+                [(HI, 0.75), (HI, HI), (0.75, HI)],
+                [(0.25, HI), (LO, HI), (LO, 0.75)],
+            ] {
+                segments.extend(polyline(&corner));
+            }
+            segments.push(Segment::new((0.3, 0.3), (0.7, 0.3)));
+            segments.push(Segment::new((0.5, 0.3), (0.5, 0.72)));
+            segments
+        }
     }
 }
 
@@ -203,7 +334,7 @@ mod tests {
         image.pixels[image.offset(x, y) + 3]
     }
 
-    const ALL_GLYPHS: [Glyph; 8] = [
+    const ALL_GLYPHS: [Glyph; 19] = [
         Glyph::Minimize,
         Glyph::Maximize,
         Glyph::Restore,
@@ -212,6 +343,17 @@ mod tests {
         Glyph::Monitor,
         Glyph::Window,
         Glyph::Warning,
+        Glyph::Select,
+        Glyph::Pen,
+        Glyph::Arrow,
+        Glyph::Rectangle,
+        Glyph::Ellipse,
+        Glyph::Text,
+        Glyph::Undo,
+        Glyph::Redo,
+        Glyph::Copy,
+        Glyph::Save,
+        Glyph::Ocr,
     ];
 
     /// `glyph` in white, 20 px in a 24 px image (the box starts at pixel 2), 1.8 px strokes.
@@ -246,6 +388,63 @@ mod tests {
         }
         assert!(render_glyph(Glyph::Warning, 0, 0, 1.0, Rgba::rgb(0, 0, 0)).is_empty());
         assert!(render_glyph(Glyph::Check, 16, 0, 1.0, Rgba::rgb(0, 0, 0)).pixels.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn every_glyph_stays_in_its_box() {
+        // Rounding a hair past the edge lands on the same pixels.
+        let inside = |p: (f32, f32)| {
+            let range = -1e-3..=1.0 + 1e-3;
+            range.contains(&p.0) && range.contains(&p.1)
+        };
+        for glyph in ALL_GLYPHS {
+            for segment in segments(glyph) {
+                assert!(inside(segment.a) && inside(segment.b), "{glyph:?} leaves its box");
+            }
+        }
+    }
+
+    #[test]
+    fn the_toolbar_glyphs_look_like_their_tools() {
+        let (rectangle, ellipse) = (white(Glyph::Rectangle), white(Glyph::Ellipse));
+        // Both are wider than high: the top edge 0.15 of the box down, the middle empty.
+        assert!(alpha_at(&rectangle, 12, 5) > 200);
+        assert_eq!(alpha_at(&rectangle, 12, 1), 0);
+        assert_eq!(alpha_at(&rectangle, 12, 12), 0);
+        assert!(alpha_at(&ellipse, 12, 5) > 200);
+        assert_eq!(alpha_at(&ellipse, 12, 12), 0);
+        // The rectangle has corners, the ellipse does not.
+        assert!(alpha_at(&rectangle, 2, 5) > 200);
+        assert_eq!(alpha_at(&ellipse, 2, 5), 0);
+
+        // Undo and redo mirror each other.
+        let (undo, redo) = (white(Glyph::Undo), white(Glyph::Redo));
+        for y in 0..24 {
+            for x in 0..24 {
+                // Up to a rounding of the coverage.
+                let (a, b) = (alpha_at(&undo, x, y), alpha_at(&redo, 23 - x, y));
+                assert!(a.abs_diff(b) <= 1, "at {x},{y}: {a} and {b}");
+            }
+        }
+        // The undo arrow's head is on the left, where the arc ends; the arc is open below it.
+        assert!(alpha_at(&undo, 5, 12) > 200);
+        assert_eq!(alpha_at(&undo, 5, 17), 0);
+
+        // The text tool's T has its bar at the top and its stem down the middle.
+        let text = white(Glyph::Text);
+        assert!(alpha_at(&text, 6, 2) > 200 && alpha_at(&text, 12, 20) > 200);
+        assert_eq!(alpha_at(&text, 6, 12), 0);
+        // OCR's is inside four corner brackets, which the plain one has not.
+        let ocr = white(Glyph::Ocr);
+        assert!(alpha_at(&ocr, 2, 2) > 200 && alpha_at(&ocr, 21, 21) > 200);
+        assert_eq!(alpha_at(&ocr, 12, 2), 0);
+        assert_eq!(alpha_at(&text, 2, 21), 0);
+
+        // The arrow runs from the bottom left to its head at the top right.
+        let arrow = white(Glyph::Arrow);
+        assert!(alpha_at(&arrow, 2, 21) > 100 && alpha_at(&arrow, 21, 2) > 100);
+        assert!(alpha_at(&arrow, 15, 2) > 200 && alpha_at(&arrow, 21, 9) > 200);
+        assert_eq!(alpha_at(&arrow, 2, 2), 0);
     }
 
     #[test]

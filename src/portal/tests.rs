@@ -13,7 +13,7 @@
 //! batches, `ready` and the startup gate, screencast pickers from their configuration to every
 //! answer and every reason to cancel, global shortcut grabs from their registration to every
 //! key and every way to let go of them, shortcuts dialogs in both modes from their rows to every
-//! answer and every reason to cancel, with their checks and errors, the workspace source, dialog
+//! answer and every reason to cancel, with their checks and errors, the all-outputs source, dialog
 //! clients (the sockets they come from, what they see, the parent they get, `parent_closed` and
 //! the end of the link), window sizes, screenshot pickers (one source, nothing remembered),
 //! colour pickers from a click to its answer and every reason to cancel, and what becomes of a
@@ -44,6 +44,7 @@ use std::{
 
 use skarn_protocols::portal::v1::client::{
     skarn_color_picker_v1::{self, SkarnColorPickerV1},
+    skarn_notifier_v1::{self, SkarnNotifierV1},
     skarn_portal_dialog_v1::{self, SkarnPortalDialogV1},
     skarn_portal_manager_v1::{self, DialogFlags, SkarnPortalManagerV1},
     skarn_screencast_picker_v1::{self, PersistMode, SkarnScreencastPickerV1, SourceType},
@@ -91,6 +92,7 @@ use wayland_protocols::{
 };
 
 use super::{
+    notify::{self, Notification, NotifyActions, NotifyUnavailable, Urgency},
     protocol::{self, PortalHandler, MAX_GRABS, MAX_ROWS, MAX_STRING},
     supervisor::apply_env_config,
     PortalState,
@@ -103,7 +105,7 @@ use crate::{
         CaptureSource,
     },
     client::{test_client, ClientRole, ClientState, DialogId, ForeignClientData},
-    config::{default_binds, parse_chord, parse_keybind, Action, Command, GeneralConfig, Keybind, NamedAction},
+    config::{default_binds, parse_chord, parse_keybind, Action, Command, GeneralConfig, Keybind},
     input::{KeyAction, KeyFilter},
     state::Skarn,
     ui::{
@@ -119,6 +121,7 @@ use crate::{
 
 const MANAGER: &str = "skarn_portal_manager_v1";
 const SCREENSHOTS: &str = "skarn_screenshot_manager_v1";
+const NOTIFIER: &str = "skarn_notifier_v1";
 /// A window the compositor lists: identifier, client area width and height.
 const WINDOW: (&str, i32, i32) = ("f3a9c0de5b7a4e1f8d2c6b9a0e4f7d13", 1280, 800);
 
@@ -208,7 +211,14 @@ impl TestState {
             Some(KeyAction::ShortcutUp(keycode)) => {
                 self.portal.grabs.release(keycode, self.now);
             }
-            Some(KeyAction::Bind(_) | KeyAction::VtSwitch(_)) | None => {}
+            Some(
+                KeyAction::Bind(_)
+                | KeyAction::RepeatBind(_)
+                | KeyAction::VtSwitch(_)
+                | KeyAction::Swallowed
+                | KeyAction::ClientBind { .. },
+            )
+            | None => {}
         }
     }
 }
@@ -404,6 +414,7 @@ impl Harness {
         let portal = PortalState::new(&skarn.handle(), &GeneralConfig::default());
         protocol::create_global::<TestState>(&display.handle(), allow_unprivileged);
         protocol::create_screenshot_global::<TestState>(&display.handle(), allow_unprivileged);
+        notify::create_notifier_global::<TestState>(&display.handle(), allow_unprivileged);
         let compositor = CompositorState::new::<TestState>(&display.handle());
         let xdg_shell = XdgShellState::new::<TestState>(&display.handle());
         let state = TestState {
@@ -506,6 +517,7 @@ impl Harness {
             keycode: Keycode::new(9),
             modified: keysym,
             raw_latin: Some(keysym),
+            text: None,
             mods: ModifiersState {
                 ctrl,
                 ..ModifiersState::default()
@@ -545,12 +557,17 @@ impl Harness {
             keycode,
             modified: keysym,
             raw_latin: Some(keysym),
+            text: None,
             mods,
         };
         let filter = KeyFilter {
             binds: &self.state.binds,
             modal: self.state.ui.is_modal(),
+            runtime: &crate::ipc::binds::ClientBinds::default(),
             grabs: &self.state.portal.grabs,
+            locked: false,
+            lock_focused: false,
+            inhibited: false,
         };
         let action = filter.press(key, &mut self.state.suppressed);
         match &action {
@@ -567,7 +584,11 @@ impl Harness {
         let filter = KeyFilter {
             binds: &self.state.binds,
             modal: self.state.ui.is_modal(),
+            runtime: &crate::ipc::binds::ClientBinds::default(),
             grabs: &self.state.portal.grabs,
+            locked: false,
+            lock_focused: false,
+            inhibited: false,
         };
         let keycode = Keycode::new(keycode);
         let action = filter.release(keycode, &mut self.state.suppressed);
@@ -625,7 +646,10 @@ impl Harness {
     fn modals(&self) -> Vec<usize> {
         let index = |owner: &ModalOwner| match owner {
             ModalOwner::Picker(id) => self.state.pickers.iter().position(|(picker, _)| picker == id),
-            ModalOwner::Shortcuts(_) | ModalOwner::ColorPicker(_) => None,
+            ModalOwner::Shortcuts(_)
+            | ModalOwner::ColorPicker(_)
+            | ModalOwner::Screenshot(_)
+            | ModalOwner::Ipc { .. } => None,
         };
         self.state.ui.modals().filter_map(|(owner, _)| index(owner)).collect()
     }
@@ -646,6 +670,8 @@ impl Harness {
                 let index = self.state.color_pickers.iter().position(|(picker, _)| picker == id);
                 format!("c{}", index.unwrap())
             }
+            ModalOwner::Screenshot(id) => format!("s{id}"),
+            ModalOwner::Ipc { job, .. } => format!("i{}", job.0),
         };
         self.state.ui.modals().map(|(owner, _)| label(owner)).collect()
     }
@@ -817,7 +843,7 @@ impl wayland_client::Dispatch<SkarnScreencastPickerV1, String> for Seen {
                 width,
                 height,
             } => format!("selected_toplevel({identifier:?}, {width}, {height})"),
-            Event::SelectedWorkspace => "selected_workspace".into(),
+            Event::SelectedAllOutputs => "selected_all_outputs".into(),
             Event::Done {
                 cursor_visible,
                 remember,
@@ -924,6 +950,45 @@ impl wayland_client::Dispatch<SkarnPortalDialogV1, String> for Seen {
     }
 }
 
+impl wayland_client::Dispatch<SkarnNotifierV1, String> for Seen {
+    fn event(
+        seen: &mut Self,
+        _notifier: &SkarnNotifierV1,
+        event: skarn_notifier_v1::Event,
+        label: &String,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        use skarn_notifier_v1::Event;
+        let event = match event {
+            Event::Notify {
+                serial,
+                app_name,
+                app_icon,
+                summary,
+                body,
+                image,
+                file,
+                actions,
+                urgency,
+                timeout,
+            } => {
+                let actions = match actions {
+                    WEnum::Value(actions) => actions.bits(),
+                    WEnum::Unknown(bits) => bits,
+                };
+                format!(
+                    "notify({serial}, {app_name:?}, {app_icon:?}, {summary:?}, {body:?}, {image:?}, {file:?}, \
+                     {actions:#x}, {}, {timeout})",
+                    value(urgency)
+                )
+            }
+            event => format!("{event:?}"),
+        };
+        seen.log(label, event);
+    }
+}
+
 wayland_client::delegate_noop!(Seen: ExtImageCaptureSourceV1);
 // Its presence is the capability: it has no events.
 wayland_client::delegate_noop!(Seen: SkarnScreenshotManagerV1);
@@ -941,10 +1006,13 @@ struct Peer {
     qh: QueueHandle<Seen>,
     registry: WlRegistry,
     seen: Seen,
+    /// The connection's socket, for [`Peer::disconnect`].
+    socket: UnixStream,
 }
 
 impl Peer {
     fn new(stream: UnixStream) -> Self {
+        let socket = stream.try_clone().expect("a second handle on the socket");
         let conn = Connection::from_socket(stream).expect("client connection");
         let queue = conn.new_event_queue();
         let qh = queue.handle();
@@ -955,7 +1023,15 @@ impl Peer {
             qh,
             registry,
             seen: Seen::default(),
+            socket,
         }
+    }
+
+    /// Ends the connection, as a client that exits does. Shut down, not only dropped: a child
+    /// another test forks holds a copy of the socket until it executes its program, and until
+    /// then a dropped end is still open to the display, which sees no disconnect.
+    fn disconnect(self) {
+        self.socket.shutdown(std::net::Shutdown::Both).unwrap();
     }
 
     /// Sends what is queued and returns once everything the compositor answered has been
@@ -1015,6 +1091,17 @@ impl Peer {
         }
         let name = self.global(SCREENSHOTS);
         self.registry.bind(name, 1, &self.qh, ())
+    }
+
+    /// Binds the notifier as `label`; a bind sends nothing.
+    fn bind_notifier(&mut self, harness: &mut Harness, label: &str) -> SkarnNotifierV1 {
+        if self.seen.globals.is_empty() {
+            self.sync(harness);
+        }
+        let name = self.global(NOTIFIER);
+        let notifier = self.registry.bind(name, 1, &self.qh, label.into());
+        self.sync(harness);
+        notifier
     }
 
     /// Binds the manager as `label` and takes what the bind sent.
@@ -1176,12 +1263,12 @@ fn a_bind_gets_capabilities_then_identities_then_the_environment() {
     use skarn_protocols::portal::v1::server::skarn_portal_manager_v1::Capability;
     assert_eq!(
         harness.state.portal.capabilities(),
-        Capability::WorkspaceSource
+        Capability::AllOutputsSource
             | Capability::Picker
             | Capability::Shortcuts
             | Capability::CursorSessions
             | Capability::DialogClients,
-        "workspace sources capture, Skarn draws the picker, grabs global shortcuts and draws their dialog, \
+        "all-outputs sources capture, Skarn draws the picker, grabs global shortcuts and draws their dialog, \
          cursor sessions report the pointer and dialog clients' windows go over their parents"
     );
 }
@@ -1480,7 +1567,7 @@ fn a_single_selection_takes_the_first_preselect_and_enter_shares_it() {
     // Remember asked for, but nothing to remember.
     picker.set_persist(PersistMode::None, 1);
     // All monitors is not allowed; of the rest a single selection keeps the first.
-    picker.preselect_workspace();
+    picker.preselect_all_outputs();
     picker.preselect_toplevel(WINDOW.0.into());
     picker.preselect_output("HDMI-A-1".into());
     picker.show();
@@ -1504,18 +1591,18 @@ fn a_single_selection_takes_the_first_preselect_and_enter_shares_it() {
 }
 
 #[test]
-fn all_monitors_is_answered_as_the_workspace() {
+fn all_monitors_is_answered_as_all_outputs() {
     let mut harness = Harness::new(false);
     harness.output("DP-1", None);
     harness.output("HDMI-A-1", None);
     let mut portal = harness.portal();
     let (manager, _) = portal.bind_manager(&mut harness, "m");
     let picker = manager.create_screencast_picker(&portal.qh, "p".into());
-    picker.set_source_types(SourceType::Monitor | SourceType::Workspace);
+    picker.set_source_types(SourceType::Monitor | SourceType::AllOutputs);
     picker.set_multiple(1);
     // All monitors and a single monitor exclude each other: the first preselect wins.
     picker.preselect_output("DP-1".into());
-    picker.preselect_workspace();
+    picker.preselect_all_outputs();
     picker.show();
     portal.sync(&mut harness);
 
@@ -1524,7 +1611,7 @@ fn all_monitors_is_answered_as_the_workspace() {
     harness.tick(500);
     harness.keys(&[Keysym::End, Keysym::Return], 600);
     portal.sync(&mut harness);
-    assert_eq!(portal.take(), ["p.selected_workspace", "p.done(0, 0)"]);
+    assert_eq!(portal.take(), ["p.selected_all_outputs", "p.done(0, 0)"]);
 }
 
 #[test]
@@ -1910,7 +1997,7 @@ fn a_reload_that_binds_a_grabs_chord_rejects_the_grab() {
 
     // The reloaded config binds the push-to-talk chord: the grab is let go of, so that the
     // application does not go on talking, then rejected. The other grab stays.
-    let cycle = Action::Named(NamedAction::CycleWindow);
+    let cycle = Action::CycleWindow {};
     let binds = vec![
         parse_keybind("Ctrl+Alt+T", cycle.clone()).unwrap(),
         parse_keybind("Super+Shift+E", Action::EXIT).unwrap(),
@@ -2503,21 +2590,21 @@ fn an_application_has_one_shortcuts_dialog_up_or_waiting_at_a_time() {
 }
 
 /*
- * Workspace sources and window sizes
+ * All-outputs sources and window sizes
  */
 
 #[test]
-fn the_workspace_source_is_a_capture_source_of_the_workspace() {
+fn the_all_outputs_source_is_a_capture_source_of_all_outputs() {
     let mut harness = Harness::new(false);
     let (client, mut portal) = harness.connect(ClientState::with_role(ClientRole::Portal));
     let (manager, _) = portal.bind_manager(&mut harness, "m");
-    let source = manager.create_workspace_source(&portal.qh, ());
+    let source = manager.create_all_outputs_source(&portal.qh, ());
     portal.sync(&mut harness);
     let resource = client
         .object_from_protocol_id::<ServerSource>(&harness.display.handle(), source.id().protocol_id())
         .expect("the source exists");
     // What the capture protocol reads back; capturing it is the capture subsystem's business.
-    assert_eq!(CaptureSource::from_resource(&resource), Some(CaptureSource::Workspace));
+    assert_eq!(CaptureSource::from_resource(&resource), Some(CaptureSource::AllOutputs));
 }
 
 #[test]
@@ -2831,7 +2918,7 @@ fn a_screenshot_picker_chooses_one_source_and_remembers_nothing() {
     picker.set_persist(PersistMode::Persistent, 1);
     picker.set_cursor_visible(1);
     picker.preselect_output("HDMI-A-1".into());
-    picker.preselect_workspace();
+    picker.preselect_all_outputs();
     picker.show();
     portal.sync(&mut harness);
     let expected = PickerSpec {
@@ -2841,7 +2928,7 @@ fn a_screenshot_picker_chooses_one_source_and_remembers_nothing() {
         parent_window: "x11:4600003".into(),
         types: ServerSourceType::all(),
         cursor_visible: true,
-        preselect: vec![SourceKey::Output("HDMI-A-1".into()), SourceKey::Workspace],
+        preselect: vec![SourceKey::Output("HDMI-A-1".into()), SourceKey::AllOutputs],
         ..PickerSpec::default()
     };
     assert_eq!(harness.state.pickers[0].1, expected);
@@ -3047,4 +3134,211 @@ fn a_shortcut_id_too_long_to_come_back_with_its_trigger_comes_back_unassigned() 
             "d.done".into(),
         ]
     );
+}
+
+/*
+ * Notifications (skarn_notifier_v1)
+ */
+
+/// A notification with every string and path set.
+fn saved_notification() -> Notification {
+    Notification {
+        app_name: "Screenshot".into(),
+        app_icon: "applets-screenshooter".into(),
+        summary: "Screenshot saved".into(),
+        body: "Saved as a.png".into(),
+        image: Some("/p/a.png".into()),
+        file: Some("/p/a.png".into()),
+        actions: NotifyActions::Open | NotifyActions::ShowInFolder,
+        urgency: Urgency::Normal,
+        timeout_ms: -1,
+    }
+}
+
+/// `n` as the notifier labelled `label` receives it with `serial`.
+fn notified(label: &str, serial: u32, n: &Notification) -> String {
+    let path = |path: &Option<std::path::PathBuf>| path.as_ref().map_or(String::new(), |p| p.display().to_string());
+    format!(
+        "{label}.notify({serial}, {:?}, {:?}, {:?}, {:?}, {:?}, {:?}, {:#x}, {:?}, {})",
+        n.app_name,
+        n.app_icon,
+        n.summary,
+        n.body,
+        path(&n.image),
+        path(&n.file),
+        n.actions.bits(),
+        n.urgency,
+        n.timeout_ms
+    )
+}
+
+#[test]
+fn only_the_portal_sees_the_notifier_and_regular_clients_with_the_switch() {
+    for allow_unprivileged in [false, true] {
+        let mut harness = Harness::new(allow_unprivileged);
+        let (regular, mut regular_peer) = harness.connect(ClientState::default());
+        let mut portal = harness.portal();
+        let mut sandboxed_peer = harness.connect(sandboxed(&regular)).1;
+        let mut dialog = harness
+            .connect(ClientState::with_role(ClientRole::PortalDialog { dialog: 1 }))
+            .1;
+        let mut xwayland = harness.connect(ForeignClientData).1;
+
+        assert!(portal.sees(&mut harness, NOTIFIER));
+        assert_eq!(regular_peer.sees(&mut harness, NOTIFIER), allow_unprivileged);
+        assert!(!sandboxed_peer.sees(&mut harness, NOTIFIER));
+        assert!(!dialog.sees(&mut harness, NOTIFIER));
+        assert!(!xwayland.sees(&mut harness, NOTIFIER));
+    }
+}
+
+#[test]
+fn notify_goes_to_the_newest_bind_with_serials_from_one() {
+    let mut harness = Harness::new(false);
+    // Nobody to tell yet.
+    assert_eq!(
+        notify::send(&mut harness.state.portal, saved_notification()),
+        Err(NotifyUnavailable)
+    );
+
+    let mut portal = harness.portal();
+    let first = portal.bind_notifier(&mut harness, "n1");
+    assert!(portal.take().is_empty(), "a bind sends nothing");
+    let n = saved_notification();
+    assert_eq!(notify::send(&mut harness.state.portal, n.clone()), Ok(1));
+    assert_eq!(notify::send(&mut harness.state.portal, n.clone()), Ok(2));
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), [notified("n1", 1, &n), notified("n1", 2, &n)]);
+
+    // A second bind (a restarted portal) gets the next ones, counting from 1 on its own.
+    let second = portal.bind_notifier(&mut harness, "n2");
+    assert_eq!(notify::send(&mut harness.state.portal, n.clone()), Ok(1));
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), [notified("n2", 1, &n)]);
+
+    // When it goes, the older one takes over where it was.
+    second.destroy();
+    portal.sync(&mut harness);
+    assert_eq!(notify::send(&mut harness.state.portal, n.clone()), Ok(3));
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), [notified("n1", 3, &n)]);
+
+    first.destroy();
+    portal.sync(&mut harness);
+    assert_eq!(notify::send(&mut harness.state.portal, n), Err(NotifyUnavailable));
+}
+
+#[test]
+fn a_disconnected_portal_leaves_nobody_to_notify() {
+    let mut harness = Harness::new(false);
+    let mut portal = harness.portal();
+    let _notifier = portal.bind_notifier(&mut harness, "n");
+    // A copy of the socket, as a child another test forks holds until it executes its program:
+    // the portal's end closing must still reach the display.
+    let _forked = portal.socket.try_clone().unwrap();
+    portal.disconnect();
+    harness.dispatch();
+    assert_eq!(
+        notify::send(&mut harness.state.portal, saved_notification()),
+        Err(NotifyUnavailable)
+    );
+}
+
+#[test]
+fn notifications_are_clipped_to_the_protocols_limits() {
+    let mut harness = Harness::new(false);
+    let mut portal = harness.portal();
+    let _notifier = portal.bind_notifier(&mut harness, "n");
+
+    // Two-byte characters: every cut lands on a character boundary.
+    let long = |bytes: usize| "é".repeat(bytes / 2 + 1);
+    let long_path = format!("/{}", "p".repeat(notify::MAX_PATH));
+    let sent = Notification {
+        app_name: long(notify::MAX_NAME),
+        app_icon: "i".repeat(notify::MAX_NAME + 10),
+        summary: format!("x{}", long(notify::MAX_SUMMARY)),
+        body: long(notify::MAX_BODY),
+        image: Some(long_path.clone().into()),
+        file: Some(long_path.into()),
+        actions: NotifyActions::Open | NotifyActions::ShowInFolder,
+        urgency: Urgency::Critical,
+        timeout_ms: 0,
+    };
+    assert_eq!(notify::send(&mut harness.state.portal, sent), Ok(1));
+    portal.sync(&mut harness);
+    let expected = Notification {
+        app_name: "é".repeat(notify::MAX_NAME / 2),
+        app_icon: "i".repeat(notify::MAX_NAME),
+        // One ASCII byte first: the limit falls inside a character, which is left out whole.
+        summary: format!("x{}", "é".repeat((notify::MAX_SUMMARY - 1) / 2)),
+        body: "é".repeat(notify::MAX_BODY / 2),
+        // A path is never cut: it goes as the empty string, and the actions with it.
+        image: None,
+        file: None,
+        actions: NotifyActions::empty(),
+        urgency: Urgency::Critical,
+        timeout_ms: 0,
+    };
+    assert_eq!(portal.take(), [notified("n", 1, &expected)]);
+    assert_eq!(expected.summary.len(), notify::MAX_SUMMARY - 1);
+
+    // The longest path that fits goes as it is; a relative one does not go.
+    let longest = format!("/{}", "p".repeat(notify::MAX_PATH - 1));
+    let sent = Notification {
+        image: Some("relative/a.png".into()),
+        file: Some(longest.into()),
+        ..saved_notification()
+    };
+    assert_eq!(notify::send(&mut harness.state.portal, sent.clone()), Ok(2));
+    portal.sync(&mut harness);
+    let expected = Notification { image: None, ..sent };
+    assert_eq!(portal.take(), [notified("n", 2, &expected)]);
+    // A file without actions stays without them.
+    let sent = Notification {
+        actions: NotifyActions::empty(),
+        ..saved_notification()
+    };
+    assert_eq!(notify::send(&mut harness.state.portal, sent.clone()), Ok(3));
+    portal.sync(&mut harness);
+    assert_eq!(portal.take(), [notified("n", 3, &sent)]);
+}
+
+#[test]
+fn a_serial_is_answered_once_and_unknown_serials_are_errors() {
+    let invalid_serial = skarn_notifier_v1::Error::InvalidSerial as u32;
+    let invalid_string = skarn_notifier_v1::Error::InvalidString as u32;
+
+    let mut harness = Harness::new(false);
+    let mut portal = harness.portal();
+    let notifier = portal.bind_notifier(&mut harness, "n");
+    for _ in 0..3 {
+        notify::send(&mut harness.state.portal, saved_notification()).unwrap();
+    }
+    portal.sync(&mut harness);
+    portal.take();
+    // Each once, in any order.
+    notifier.failed(2, "no org.freedesktop.Notifications".into());
+    notifier.sent(1);
+    portal.sync(&mut harness);
+    // Answered twice.
+    notifier.sent(1);
+    assert_error(portal.roundtrip(&mut harness), NOTIFIER, invalid_serial);
+
+    // Never sent: 0, and one past the last.
+    for serial in [0, 2] {
+        let mut portal = harness.portal();
+        let notifier = portal.bind_notifier(&mut harness, "n");
+        notify::send(&mut harness.state.portal, saved_notification()).unwrap();
+        portal.sync(&mut harness);
+        notifier.failed(serial, String::new());
+        assert_error(portal.roundtrip(&mut harness), NOTIFIER, invalid_serial);
+    }
+
+    // A reason over MAX_STRING bytes.
+    let mut portal = harness.portal();
+    let notifier = portal.bind_notifier(&mut harness, "n");
+    notify::send(&mut harness.state.portal, saved_notification()).unwrap();
+    portal.sync(&mut harness);
+    notifier.failed(1, "x".repeat(MAX_STRING + 1));
+    assert_error(portal.roundtrip(&mut harness), NOTIFIER, invalid_string);
 }

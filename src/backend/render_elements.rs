@@ -10,7 +10,8 @@
 //! the primary plane (direct scanout) because nothing else has to be composited. Only the
 //! fullscreen window's transient children (its dialogs, see [`crate::window`]) are drawn over
 //! it, with their decorations: a file chooser opened from a fullscreen video player has to be
-//! seen. While one is up, the window is composited like any other.
+//! seen. While one is up, the window is composited like any other. While the session is locked
+//! an output shows only its lock surface, over the lock's colour ([`crate::lock`]).
 //!
 //! Colour management: every element is wrapped in a [`ColorManaged`] that carries the
 //! [`ImageDescription`] of its pixels (the surface's `wp_color_management_v1` description, sRGB
@@ -29,6 +30,10 @@
 //! take the pointer from [`capture_pointer_elements`], which draws the unconverted image: the
 //! display's converted copy holds PQ-encoded pixels on an HDR output and would come out wrong.
 //! The overlays are never part of them: they only exist in the display's `custom` list.
+//!
+//! [`PhysicalTexture`] draws a texture onto exact physical pixels, whatever the target's scale:
+//! the screenshot tool's frozen pictures and export compositions must land on exactly the pixels
+//! they were made for, which a logical size cannot always say at fractional scales.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -41,14 +46,14 @@ use smithay::{
             texture::TextureRenderElement,
             AsRenderElements, Element, Id, Kind, RenderElement, UnderlyingStorage,
         },
-        utils::{CommitCounter, DamageSet, OpaqueRegions},
-        Color32F,
+        utils::{CommitCounter, DamageSet, DamageSnapshot, OpaqueRegions},
+        Color32F, ContextId, Frame, Texture,
     },
     desktop::{layer_map_for_output, utils::with_surfaces_surface_tree, LayerMap, Space, Window},
     input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
     output::Output,
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{Buffer as BufferCoords, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
+    utils::{Buffer as BufferCoords, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
     wayland::{compositor::with_states, seat::WaylandFocus},
 };
 use tracing::warn;
@@ -226,6 +231,8 @@ smithay::backend::renderer::element::render_elements! {
     Solid = ColorManaged<SolidColorRenderElement>,
     /// A live thumbnail (capture subsystem texture, sRGB SDR).
     Thumbnail = ColorManaged<TextureRenderElement<VulkanTexture>>,
+    /// A texture on exact physical pixels (the screenshot tool, [`PhysicalTexture`]).
+    Physical = ColorManaged<PhysicalTexture>,
 }
 
 impl std::fmt::Debug for SkarnRenderElement {
@@ -235,8 +242,128 @@ impl std::fmt::Debug for SkarnRenderElement {
             Self::Texture(e) => f.debug_tuple("Texture").field(e).finish(),
             Self::Solid(e) => f.debug_tuple("Solid").field(e).finish(),
             Self::Thumbnail(e) => f.debug_tuple("Thumbnail").field(e).finish(),
+            Self::Physical(e) => f.debug_tuple("Physical").field(e).finish(),
             Self::_GenericCatcher(_) => f.write_str("_GenericCatcher"),
         }
+    }
+}
+
+/// A texture drawn onto a rectangle of physical pixels, whatever the target's scale. It is 1:1
+/// when the rectangle has the texture's size: the screenshot tool's frozen pictures, annotation
+/// layers and export compositions, which must land on exactly the pixels they were made for. A
+/// [`TextureRenderElement`] gets its size in whole logical pixels, and at 1.5 not every pixel
+/// width can be written that way (2560 px are 1706.67 logical pixels).
+///
+/// No capture scene ever holds one: only the screenshot tool makes them (03 §8.6; the second
+/// element variant after `Thumbnail`, and its owner is the screenshot area).
+#[derive(Debug)]
+pub struct PhysicalTexture {
+    id: Id,
+    context_id: ContextId<VulkanTexture>,
+    texture: VulkanTexture,
+    rect: Rectangle<i32, Physical>,
+    opaque: bool,
+    /// The texture's changes, in texture pixels, mapped into `rect` by its scale factor.
+    damage: DamageSnapshot<i32, BufferCoords>,
+}
+
+impl PhysicalTexture {
+    /// `texture` drawn onto `rect`, declared fully opaque with `opaque`. It damages nothing after
+    /// the first draw, unless [`PhysicalTexture::with_damage`] says otherwise.
+    pub fn new(
+        id: Id,
+        context_id: ContextId<VulkanTexture>,
+        texture: VulkanTexture,
+        rect: Rectangle<i32, Physical>,
+        opaque: bool,
+    ) -> Self {
+        PhysicalTexture {
+            id,
+            context_id,
+            texture,
+            rect,
+            opaque,
+            damage: DamageSnapshot::empty(),
+        }
+    }
+
+    /// The texture's changes (texture pixels) with the commit that counts them: a texture drawn
+    /// into again (a live annotation layer) damages only what changed since a tracker last drew
+    /// it.
+    #[allow(dead_code)] // The editor's annotation layer (S1.SHOT.7).
+    pub fn with_damage(mut self, damage: DamageSnapshot<i32, BufferCoords>) -> Self {
+        self.damage = damage;
+        self
+    }
+}
+
+impl Element for PhysicalTexture {
+    fn id(&self) -> &Id {
+        &self.id
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        self.damage.current_commit()
+    }
+
+    fn src(&self) -> Rectangle<f64, BufferCoords> {
+        Rectangle::from_size(self.texture.size().to_f64())
+    }
+
+    fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.rect
+    }
+
+    fn damage_since(&self, _scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
+        let whole = Rectangle::from_size(self.rect.size);
+        let Some(damage) = self.damage.damage_since(commit) else {
+            return DamageSet::from_slice(&[whole]);
+        };
+        let size = self.texture.size();
+        let fx = f64::from(self.rect.size.w) / f64::from(size.w.max(1));
+        let fy = f64::from(self.rect.size.h) / f64::from(size.h.max(1));
+        damage
+            .iter()
+            .filter_map(|rect| {
+                // Outwards to whole pixels, so a scaled texture never loses the edge of a change.
+                let x0 = (f64::from(rect.loc.x) * fx).floor() as i32;
+                let y0 = (f64::from(rect.loc.y) * fy).floor() as i32;
+                let x1 = (f64::from(rect.loc.x + rect.size.w) * fx).ceil() as i32;
+                let y1 = (f64::from(rect.loc.y + rect.size.h) * fy).ceil() as i32;
+                Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into()).intersection(whole)
+            })
+            .collect()
+    }
+
+    fn opaque_regions(&self, _scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        if self.opaque {
+            OpaqueRegions::from_slice(&[Rectangle::from_size(self.rect.size)])
+        } else {
+            OpaqueRegions::default()
+        }
+    }
+}
+
+impl RenderElement<VulkanRenderer> for PhysicalTexture {
+    fn draw(
+        &self,
+        frame: &mut VulkanFrame<'_, '_>,
+        src: Rectangle<f64, BufferCoords>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), VulkanError> {
+        if frame.context_id() != self.context_id {
+            warn!("cannot draw a physical texture of another renderer");
+            return Ok(());
+        }
+        frame.render_texture_from_to(&self.texture, src, dst, damage, opaque_regions, Transform::Normal, 1.0)
+    }
+
+    fn underlying_storage(&self, _renderer: &mut VulkanRenderer) -> Option<UnderlyingStorage<'_>> {
+        // Always composited: a frozen picture is never scanned out in place of the client
+        // buffers under it (03 SH-8).
+        None
     }
 }
 
@@ -430,6 +557,9 @@ pub struct OutputContent {
     /// The image description of the fullscreen window's toplevel surface, if a window is
     /// fullscreen and its client set one.
     pub fullscreen: Option<ImageDescription>,
+    /// The session is locked: the generation of the lock the list shows, and whether the
+    /// output's lock surface is in it ([`crate::lock`]; the backend reports it for `locked`).
+    pub lock: Option<(u64, bool)>,
 }
 
 /// The elements of the layer surfaces of `map` that are on one of `layers`, front to back.
@@ -443,9 +573,14 @@ fn layer_elements(
     scale: Scale<f64>,
     output_color: &OutputColorState,
     content: &mut OutputContent,
+    hidden: Hidden<'_>,
 ) -> Vec<SkarnRenderElement> {
     let mut elements = Vec::new();
-    for surface in map.layers().rev().filter(|surface| layers.contains(&surface.layer())) {
+    for surface in map
+        .layers()
+        .rev()
+        .filter(|surface| layers.contains(&surface.layer()) && !hidden(surface.wl_surface()))
+    {
         let Some(geometry) = map.layer_geometry(surface) else {
             continue;
         };
@@ -466,6 +601,34 @@ fn layer_elements(
         }));
     }
     elements
+}
+
+/// The elements of a lock surface's tree at the output's origin, front to back, tagged with
+/// their image descriptions like a layer surface's. `content` learns whether any is HDR.
+fn lock_surface_elements(
+    surface: &WlSurface,
+    renderer: &mut VulkanRenderer,
+    scale: Scale<f64>,
+    output_color: &OutputColorState,
+    content: &mut OutputContent,
+) -> Vec<SkarnRenderElement> {
+    let mut descriptions = SurfaceDescriptions::default();
+    descriptions.add_surface_tree(surface);
+    render_elements_from_surface_tree::<VulkanRenderer, WaylandSurfaceRenderElement<VulkanRenderer>>(
+        renderer,
+        surface,
+        Point::<i32, Physical>::default(),
+        scale,
+        1.0,
+        Kind::Unspecified,
+    )
+    .into_iter()
+    .map(|element| {
+        let source = descriptions.get(element.id());
+        content.hdr_content |= source.is_hdr();
+        SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color))
+    })
+    .collect()
 }
 
 /// Assembles the element list the display shows on `output`: [`output_elements_at`] at the
@@ -504,8 +667,53 @@ pub fn output_elements_at(
     output_color: &OutputColorState,
     scale: Scale<f64>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
+    output_elements_except(output, space, decorations, custom, renderer, output_color, scale, &|_| false)
+}
+
+/// Which client surfaces a list leaves out: the screenshot tool's `hide_pid` (contract A36).
+pub type Hidden<'a> = &'a dyn Fn(&WlSurface) -> bool;
+
+/// Whether `window` is left out by `hidden`: a Wayland window whose toplevel surface it names,
+/// with its popups and its decoration. X11 windows are never left out (their surfaces belong to
+/// XWayland, not to their application).
+fn is_hidden(window: &Window, hidden: Hidden<'_>) -> bool {
+    window.toplevel().is_some_and(|toplevel| hidden(toplevel.wl_surface()))
+}
+
+/// [`output_elements_at`] without the windows and layer surfaces `hidden` names (a window goes
+/// with its popups and its decoration). What they covered shows through, as if they were not
+/// mapped; a hidden fullscreen window leaves its black background.
+#[allow(clippy::too_many_arguments)]
+pub fn output_elements_except(
+    output: &Output,
+    space: &Space<Window>,
+    decorations: &mut Decorations,
+    custom: Vec<SkarnRenderElement>,
+    renderer: &mut VulkanRenderer,
+    output_color: &OutputColorState,
+    scale: Scale<f64>,
+    hidden: Hidden<'_>,
+) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
     let mut content = OutputContent::default();
     let mut elements = custom;
+
+    // While the session is locked the output shows its lock surface over the lock's colour, and
+    // nothing of the session: no window, no layer surface (01 W35). Captures of the output come
+    // through here too, so they show the lock screen.
+    if let Some(view) = crate::lock::lock_view(output) {
+        let surface = view.surface.as_ref().filter(|surface| surface.alive());
+        if let Some(surface) = surface {
+            elements.extend(lock_surface_elements(
+                surface,
+                renderer,
+                scale,
+                output_color,
+                &mut content,
+            ));
+        }
+        content.lock = Some((view.generation, surface.is_some()));
+        return (elements, view.color, content);
+    }
 
     if let Some(window) = crate::shell::fullscreen_window(output) {
         content.fullscreen_window = true;
@@ -519,12 +727,13 @@ pub fn output_elements_at(
             scale,
             output_color,
             &mut content,
+            hidden,
         ));
         // Its dialogs, front to back, between the overlay layer and the window.
         if let Some(output_geometry) = space.output_geometry(output) {
             let stack: Vec<Window> = space.elements().cloned().collect();
             let dialogs = crate::window::transient_descendants(&stack, &window, crate::window::transient_parent_window);
-            for dialog in dialogs.iter().rev() {
+            for dialog in dialogs.iter().rev().filter(|dialog| !is_hidden(dialog, hidden)) {
                 elements.extend(framed_window_elements(
                     dialog,
                     space,
@@ -536,6 +745,9 @@ pub fn output_elements_at(
                     &mut content,
                 ));
             }
+        }
+        if is_hidden(&window, hidden) {
+            return (elements, CLEAR_COLOR_FULLSCREEN, content);
         }
         let mut descriptions = SurfaceDescriptions::default();
         descriptions.add_window(&window);
@@ -557,14 +769,14 @@ pub fn output_elements_at(
         return (elements, CLEAR_COLOR, content);
     };
     let map = layer_map_for_output(output);
-    elements.extend(layer_elements(&map, &crate::layer::ABOVE, renderer, scale, output_color, &mut content));
-    let below = layer_elements(&map, &crate::layer::BELOW, renderer, scale, output_color, &mut content);
+    elements.extend(layer_elements(&map, &crate::layer::ABOVE, renderer, scale, output_color, &mut content, hidden));
+    let below = layer_elements(&map, &crate::layer::BELOW, renderer, scale, output_color, &mut content, hidden);
     drop(map);
 
     // All windows overlapping the output by geometry, not only those the space already
     // attributes to it: a window that just moved here must be drawn before the next
     // `Space::refresh`. Front to back, like `Space::render_elements_for_output`.
-    for window in space.elements().rev() {
+    for window in space.elements().rev().filter(|window| !is_hidden(window, hidden)) {
         elements.extend(framed_window_elements(
             window,
             space,
@@ -584,7 +796,7 @@ pub fn output_elements_at(
 /// popups, then its decoration. Nothing when neither the window nor its frame overlaps the
 /// output. `content` learns whether any of its surfaces is HDR.
 #[allow(clippy::too_many_arguments)]
-fn framed_window_elements(
+pub(crate) fn framed_window_elements(
     window: &Window,
     space: &Space<Window>,
     decorations: &mut Decorations,
@@ -657,7 +869,7 @@ fn framed_window_elements(
 
 /// The frame rectangle (global logical) and layout of `window`'s decoration; `None` for
 /// fullscreen windows.
-fn decoration_frame(
+pub(crate) fn decoration_frame(
     decorations: &Decorations,
     space: &Space<Window>,
     window: &Window,

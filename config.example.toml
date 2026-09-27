@@ -36,6 +36,8 @@ repeat_rate = 25
 # keyboard_variant = "nodeadkeys"
 # keyboard_model = "pc105"
 # keyboard_options = "caps:escape"
+# The xkb rules file; almost never set ("evdev" is what every session uses).
+# keyboard_rules = "evdev"
 
 # Run XWayland so X11 applications work. They are ordinary windows: same titlebar,
 # same key bindings, same rounded corners. X clients are told the output scale as a
@@ -112,11 +114,27 @@ chromium_prefer_qt6 = true
 startup = []
 # startup = ["waybar", "kitty"]
 
+# Environment variables for every program Skarn starts (startup commands, spawn
+# bindings, the portal), and, with export_environment, for the programs D-Bus and
+# systemd start. A name may not be one Skarn sets itself: WAYLAND_DISPLAY, DISPLAY,
+# XDG_SESSION_TYPE, XDG_CURRENT_DESKTOP, XDG_SESSION_DESKTOP, SKARN_SOCKET, SKARN_EXE,
+# XCURSOR_THEME or XCURSOR_SIZE (set the cursor with cursor_theme and cursor_size). A
+# reload applies to programs started afterwards; a variable removed from here gets back
+# the value Skarn inherited in the exported environment. Besides these, every program
+# Skarn starts gets SKARN_SOCKET (the IPC socket, see [ipc]) and SKARN_EXE (the path of
+# Skarn's own executable, to run `skarn msg` with when skarn is not on PATH).
+# env = { QT_QPA_PLATFORMTHEME = "qt6ct", XDG_MENU_PREFIX = "arch-" }
+
+# Start the key bindings from Skarn's default set, which [binds] is merged over (see
+# [binds]). false: only the bindings [binds] lists.
+default_binds = true
+
 
 # ---------------------------------------------------------------------------
 # [input]: pointing devices (mice, touchpads, trackballs). Applied to every
 # device that has a configurable acceleration, including ones plugged in later,
-# and re-applied on reload.
+# and re-applied on reload. Also who may add virtual keyboards and pointers, and
+# whether the keyboard focus follows the pointer.
 # ---------------------------------------------------------------------------
 [input]
 
@@ -131,6 +149,24 @@ accel_profile = "adaptive"
 # Pointer speed, -1 (slowest) to 1 (fastest). 0 is the device's own rate, and is
 # the only value that leaves flat motion truly 1:1.
 accel_speed = 0.0
+
+# Let unsandboxed programs create virtual keyboards and pointers (wtype, wlrctl,
+# wayvnc, lan-mouse, fcitx5). Never offered to Flatpak apps. Their input never
+# reaches Skarn's own dialogs or the lock screen. Applied on reload.
+virtual_devices = true
+
+# Let the focused application inhibit Skarn's shortcuts (a virtual machine, a
+# remote desktop): its keys then go to it, except VT switches, bindings marked
+# when-inhibited = true and "toggle-shortcuts-inhibit" (Super+Escape by default),
+# which takes the keyboard back. Applied on reload.
+shortcuts_inhibit = true
+
+# The keyboard focus follows the pointer onto windows (their contents or their
+# titlebars and borders), without raising them; over the wallpaper or a panel it
+# stays where it was. Not while a button is held, a menu or drag holds the pointer,
+# a launcher or one of Skarn's dialogs has the keyboard, or the session is locked. A
+# click still raises. false: click to focus.
+focus_follows_mouse = false
 
 
 # ---------------------------------------------------------------------------
@@ -202,30 +238,74 @@ vrr = "auto"
 
 
 # ---------------------------------------------------------------------------
-# [binds]: key bindings. When this table is missing or empty the only binding is
-# "Super+Shift+E" = "exit"; as soon as it has one entry, only the listed bindings exist
-# (so keep an exit binding; if none parses, the default one is added back and an error
-# is logged). Ctrl+Alt+F1..F12 (virtual terminal switching) is built in and cannot be
-# changed.
+# [binds]: key bindings. Skarn has a default set, listed below as the table it is:
+# a universal set for a floating compositor that needs nothing but Skarn and a
+# terminal ($TERMINAL, else kitty). This table is merged over it chord by chord:
+# an entry replaces the default of the same chord (however it is spelt:
+# "super+shift+e" is "Super+Shift+E"), "none" removes one ("Alt+F4" = "none"), and
+# every other entry is added. So list only what you add or change; the lines below
+# can all be deleted without changing anything. [general] default_binds = false
+# starts from no defaults instead: only this table binds keys. Something must stay
+# bound to "exit": when nothing is (after the merge, or because the exit binding
+# does not parse), "Super+Shift+E" = "exit" is put back, replacing that chord's
+# binding, and an error is logged. Ctrl+Alt+F1..F12 (virtual terminal switching) is
+# built in and cannot be changed. `skarn --check-config` lists every binding with
+# (default) or (config).
 #
 # A chord is modifiers joined with "+" and one key: modifiers are Super (also Logo,
 # Mod4, Win), Shift, Ctrl (Control), Alt (Mod1, Meta); the key is an xkb keysym name,
-# case-insensitive (Return, e, F2, space, XF86AudioMute, ...). Bindings match the
-# layout-independent latin key, so "Super+Shift+E" works with Shift producing "E" and
-# on non-latin layouts. Bindings are tried in the sorted order of their chord strings
-# (not file order); the first matching one wins. Unknown keys inside an action table
-# are errors.
+# case-insensitive (Return, e, F2, space, Page_Up, Print, XF86AudioMute, ...).
+# Bindings match the layout-independent latin key, so "Super+Shift+E" works with
+# Shift producing "E", "Super+Shift+2" works where Shift+2 types '"', and both work
+# on non-latin layouts. The defaults are tried first, then the table's other
+# chords in the sorted order of their strings (not file order); the first matching
+# one wins. Unknown keys inside an action table are errors.
 #
-# Actions:
+# A binding is an action, with optional flags next to it:
+#   "XF86AudioMute" = { spawn = "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle", when-locked = true }
+#   repeat = true          repeat while the chord is held, at the keyboard's rate
+#   when-locked = true     also fire while the session is locked
+#   when-inhibited = true  also fire while an application inhibits shortcuts
+# A string action takes flags through its table form: { exit = {}, when-locked = true }.
+#
+# Actions (see docs/IPC.md for the full list and their arguments):
 #   "exit"                      quit the compositor
 #   "close-window"              ask the focused window to close
 #   "reload-config"             reload this file now
 #   "toggle-maximize"           maximize the focused window / restore it
+#   { maximize-window = "on" }  maximize the focused window ("off" restores it)
 #   "toggle-fullscreen"         fullscreen the focused window on its output / restore it
 #   "minimize-window"           hide the focused window
 #   "restore-window"            bring back the most recently minimized window
 #   "cycle-window"              focus the least recently used window (minimized ones
 #                               first), raising it; press repeatedly to walk through all
+#   { focus-workspace = 3 }     show workspace 3 on the focused output; "+1" and "-1"
+#                               are the output's next and previous workspace
+#   { move-window-to-workspace = 3 }
+#                               move the focused window to workspace 3, and follow it
+#   { move-window-to-output = "left" }
+#                               move the focused window to the output on the left
+#                               ("right", "up", "down", or an output name), and follow it
+#   { toggle-special-workspace = "magic" }
+#                               show or hide the scratchpad special:magic over the
+#                               focused output (move windows there with
+#                               { move-window-to-workspace = "special:magic" })
+#   { focus-output = "right" }  make another output the focused one
+#   { focus-window-direction = "left" }
+#                               focus the nearest window that way
+#   "focus-window-previous"     focus the window focused before this one
+#   { set-output-power = "off" }
+#                               switch every output off ("on", "toggle"); a key or the
+#                               pointer turns them back on (see [idle])
+#   "inhibit-idle"              keep the session from going idle, or stop (a caffeine
+#                               toggle)
+#   { switch-keyboard-layout = "next" }
+#                               switch between the layouts of keyboard_layout
+#   "screenshot"                the screenshot editor; { screenshot = "focused-output" }
+#                               and "focused-window" capture at once (see [screenshot])
+#   "toggle-shortcuts-inhibit"  take the keyboard back from an application that inhibits
+#                               shortcuts (a virtual machine, a remote desktop), or give
+#                               it back
 #   "stop-sharing"              end every screen capture: screencasts, recordings (the
 #                               applications see their capture stop); see [capture]
 #   { spawn = "cmd" }           run through `sh -c`
@@ -233,21 +313,65 @@ vrr = "auto"
 #   { vt = 2 }                  switch to virtual terminal 2
 #   { toggle-hdr = "DP-1" }     toggle HDR on that output ("*" = the output under the
 #                               pointer) until the next config reload
+#
+# Mouse buttons: a chord whose key is MouseLeft, MouseRight, MouseMiddle, MouseBack
+# or MouseForward (with at least one modifier) is a pointer binding, and takes one of
+# two actions, without flags:
+#   "move-window-interactive"   drag the window under the pointer, as its titlebar does
+#   "resize-window-interactive" resize it from the corner nearest the pointer
+# The window is focused and raised, and the application sees neither the press nor
+# the release. Nothing happens over a panel or the wallpaper, on a fullscreen window
+# (or a maximized one, for a resize), while the session is locked or while one of
+# Skarn's dialogs is up.
 # ---------------------------------------------------------------------------
 [binds]
 "Super+Shift+E" = "exit"
-"Super+Return" = { spawn = "kitty" }
-"Super+Q" = "close-window"
-"Super+H" = { toggle-hdr = "*" }
 "Super+Shift+R" = "reload-config"
+"Super+Return" = { spawn = "${TERMINAL:-kitty}" }
+"Super+Q" = "close-window"
+"Alt+F4" = "close-window"
 "Super+M" = "toggle-maximize"
+"Super+Up" = { maximize-window = "on" }
+"Super+Down" = { maximize-window = "off" }
 "Super+F" = "toggle-fullscreen"
 "Super+N" = "minimize-window"
 "Super+Shift+N" = "restore-window"
 "Super+Tab" = "cycle-window"
+"Super+1" = { focus-workspace = 1 }
+"Super+2" = { focus-workspace = 2 }
+"Super+3" = { focus-workspace = 3 }
+"Super+4" = { focus-workspace = 4 }
+"Super+5" = { focus-workspace = 5 }
+"Super+6" = { focus-workspace = 6 }
+"Super+7" = { focus-workspace = 7 }
+"Super+8" = { focus-workspace = 8 }
+"Super+9" = { focus-workspace = 9 }
+"Super+Shift+1" = { move-window-to-workspace = 1 }
+"Super+Shift+2" = { move-window-to-workspace = 2 }
+"Super+Shift+3" = { move-window-to-workspace = 3 }
+"Super+Shift+4" = { move-window-to-workspace = 4 }
+"Super+Shift+5" = { move-window-to-workspace = 5 }
+"Super+Shift+6" = { move-window-to-workspace = 6 }
+"Super+Shift+7" = { move-window-to-workspace = 7 }
+"Super+Shift+8" = { move-window-to-workspace = 8 }
+"Super+Shift+9" = { move-window-to-workspace = 9 }
+"Super+Page_Up" = { focus-workspace = "-1" }
+"Super+Page_Down" = { focus-workspace = "+1" }
+"Super+Shift+Left" = { move-window-to-output = "left" }
+"Super+Shift+Right" = { move-window-to-output = "right" }
+"Print" = "screenshot"
+"Shift+Print" = { screenshot = "focused-output" }
+"Alt+Print" = { screenshot = "focused-window" }
+"Super+H" = { toggle-hdr = "*" }
+"Super+Escape" = "toggle-shortcuts-inhibit"
 "Super+Shift+Escape" = "stop-sharing"
+"Super+MouseLeft" = "move-window-interactive"
+"Super+MouseRight" = "resize-window-interactive"
+# Examples of your own:
 # "Super+D" = { spawn = ["fuzzel"] }
 # "Super+F2" = { vt = 2 }
+# "Super+0" = { focus-workspace = 10 }
+# "XF86AudioRaiseVolume" = { spawn = "wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+", repeat = true, when-locked = true }
 
 
 # ---------------------------------------------------------------------------
@@ -264,8 +388,9 @@ vrr = "auto"
 # The titlebar is dragged to move the window (double click maximizes), the edges to
 # resize it. Maximized windows keep the titlebar and lose the border; fullscreen
 # windows have neither. Applied live like everything else. Skarn's own dialogs (the
-# screen sharing picker, the shortcuts dialog), the sharing indicator and the portal's
-# file dialog take their colours and font from here too.
+# screen sharing picker, the shortcuts dialog, the screenshot editor, the colour and
+# window pickers), the sharing indicator and the portal's file dialog take their
+# colours and font from here too.
 # ---------------------------------------------------------------------------
 [decorations]
 
@@ -340,3 +465,214 @@ clients = "unsandboxed"
 # takes no clicks; the "stop-sharing" binding ([binds]) ends every capture. A change
 # applies at once, also while it shows.
 indicator = true
+
+# Whether live window previews count as sharing the screen: the hover previews of
+# panels such as Quickshell's (hyprland-toplevel-export). By default they do not:
+# they do not show the pill, and "stop-sharing" leaves them be. With true they are
+# treated like any other capture. A change applies to running previews at once.
+indicator_previews = false
+
+
+# ---------------------------------------------------------------------------
+# [workspaces]: numbered workspaces (1 ... 9999) and special ones (scratchpads,
+# shown over an output's workspace). Every workspace is on one output, and each
+# output shows one numbered workspace and at most one special workspace; the
+# windows of the others are hidden where they were left. A workspace is made when
+# something goes to it and disappears when it is empty and hidden, unless a rule
+# below keeps it.
+# ---------------------------------------------------------------------------
+[workspaces]
+
+# Focusing a workspace another output shows:
+#   "swap"  bring it here; the other output shows what this one showed;
+#   "pull"  bring it here; the other output goes back to its previous workspace
+#           (or another hidden one, or a new empty one);
+#   "jump"  move the focus to the other output instead.
+on_other_output = "swap"
+
+# Focusing the workspace already shown (by number or name) goes back to the one
+# shown before it.
+back_and_forth = false
+
+# "+1" and "-1" (the output's next and previous workspace) wrap around at the ends.
+wrap = true
+
+# Switching an output's workspace hides the special workspace shown over it.
+hide_special_on_switch = true
+
+# Windows of hidden workspaces are told they are suspended (they may stop drawing)
+# while nothing captures them.
+suspend_hidden = true
+
+# The output the pointer moves onto becomes the focused output: where workspace
+# actions act and new windows open.
+focus_follows_pointer = true
+
+# Rules, keyed by workspace number or "special:NAME":
+#   name        a name for a numbered workspace ({ focus-workspace = "name:web" }):
+#               not only digits, no ":", not "previous", "empty" or "special"
+#   output      its home output: it is made there, and goes back there whenever
+#               that output is connected
+#   persistent  it exists even while it is empty
+# A reload renames workspaces and changes their homes, but moves none.
+# [workspaces.rules]
+# "1" = { name = "web", output = "DP-1", persistent = true }
+# "2" = { name = "code" }
+# "special:magic" = { output = "DP-1" }
+
+
+# ---------------------------------------------------------------------------
+# [ipc]: the socket programs use to query and control Skarn (skarn msg, shells,
+# scripts). $XDG_RUNTIME_DIR/skarn/<WAYLAND_DISPLAY>.sock, exported as SKARN_SOCKET
+# to everything Skarn starts. Skarn refuses to open it when XDG_RUNTIME_DIR is not
+# yours alone (mode 0700). See docs/IPC.md.
+# ---------------------------------------------------------------------------
+[ipc]
+
+# Serve the socket. false closes it (on reload too).
+enable = true
+
+# What programs of your user may do through it. Classes:
+#   read     windows, workspaces, outputs, layers, keyboard, binds, config, events
+#   cursor   the pointer position and what is under it
+#   window   focus, move, resize, close windows; switch workspaces and layouts
+#   output   turn outputs off and on, change modes and scales at runtime
+#   input    move and click the pointer, press keys, type text
+#   capture  screenshots and the colour picker (also subject to [capture] clients)
+#   binds    key bindings a program registers for itself
+#   exec     start programs, reload this file
+#   session  exit Skarn, switch virtual terminals
+# A program running as your user can edit this file and start programs anyway;
+# a stricter set limits what a misbehaving script can do by accident:
+#   allow = ["read", "window", "cursor"]
+# A change applies to the next request of every connection.
+allow = ["read", "cursor", "window", "output", "input", "capture", "binds", "exec", "session"]
+
+# Flatpak and Snap applications are refused (never grant them xdg-run/skarn).
+# Application ids listed here may use the read class only.
+sandboxed_read = []
+
+# Log connections and privileged requests at info level (false: debug).
+audit = true
+
+# ---------------------------------------------------------------------------
+# [screenshot]: Skarn's own screenshot tool. It is rendered from what Skarn
+# composites, so it never contains Skarn's own overlays (pickers, the sharing
+# indicator), and saved as an 8-bit PNG. The default binds ([binds]) are:
+#   "Print" = "screenshot"                             select a region, annotate, copy and save
+#   "Shift+Print" = { screenshot = "focused-output" }  the focused output, at once
+#   "Alt+Print" = { screenshot = "focused-window" }    the focused window's content, at once
+# and more can be added:
+#   "Ctrl+Print" = { screenshot = "all-outputs" }      every output
+#   "Super+Print" = { screenshot = { target = "focused-output", edit = true } }
+#                                                      the editor, the focused output selected
+# Programs take screenshots with `skarn msg screenshot` (docs/SCREENSHOT.md).
+# The table form also overrides save, clipboard, notify, cursor and freeze below
+# for that bind: { screenshot = { target = "focused-output", clipboard = false } }.
+# In the editor, Enter (or the tick) saves and copies as save and clipboard say,
+# Ctrl+C copies, Ctrl+S saves, Ctrl+T reads the text (OCR) and copies it.
+# A reload applies from the next screenshot; an open editor keeps what it started
+# with.
+# ---------------------------------------------------------------------------
+[screenshot]
+
+# Where saved screenshots go: an absolute path ending in .png, with strftime items
+# (%Y year, %m month, %d day, %H%M%S time; %D makes subdirectories). A leading ~/,
+# $HOME and $XDG_PICTURES_DIR (from user-dirs.dirs, else ~/Pictures) are expanded;
+# no other variables are. Directories are made as needed, and an existing file is
+# never overwritten: the next free name "...-2.png", "...-3.png" is used instead.
+path = "$XDG_PICTURES_DIR/Screenshots/Screenshot_%Y%m%d_%H%M%S.png"
+
+# What finishing a screenshot does (Enter in the editor, or a bind that captures
+# at once): save the PNG, copy the image, and show a notification.
+save = true
+clipboard = true
+notify = true
+
+# Copy (Ctrl+C) also saves the image, as Enter does.
+copy_saves = true
+
+# Freeze the screen while selecting, so what is selected is what was on screen
+# when the key was pressed.
+freeze = true
+
+# Include the pointer.
+cursor = false
+
+# HDR content (a PQ video, an HDR game) is brought to SDR for the PNG:
+#   "rolloff"  kept as it is up to the knee, then rolled off smoothly so its peak
+#              lands on white: highlights keep their detail;
+#   "clip"     everything brighter than SDR white is clipped, as the display and
+#              other capture tools do.
+# SDR content comes out exactly as it is either way.
+tone_mapping = "rolloff"
+
+# Where the roll-off starts, as a fraction of SDR white: 0.5 ... 0.98.
+tone_mapping_knee = 0.90
+
+# The brightest the HDR content is taken to be, in cd/m²: 0 = the peak of the
+# display the screenshot is of; otherwise 100 ... 10000.
+tone_mapping_peak = 0
+
+# The saved file's compression: "fast", "balanced" or "high" (smaller, slower).
+# The copied image is always compressed fast.
+png_compression = "balanced"
+
+# The OCR program (looked up on PATH; `skarn --check-config` says whether it is
+# found), its languages (tesseract -l: "eng", "eng+swe"), and whether reading the
+# text also saves the image (without annotations).
+ocr_command = "tesseract"
+ocr_language = "eng"
+ocr_save = true
+
+# The editor's colours ("#rrggbb" or "#rrggbbaa", 1 ... 16 of them), stroke widths
+# in logical pixels (1 ... 8 of them, each 0.5 ... 64) and the text size for each
+# width (as many as widths, each 6 ... 200).
+colors = ["#da4453", "#f67400", "#fdbc4b", "#27ae60", "#3daee9", "#9b59b6", "#fcfcfc", "#232629"]
+widths = [2.0, 4.0, 8.0]
+text_sizes = [18.0, 24.0, 36.0]
+
+# Font family of text boxes ("" = [decorations] font), and whether it is bold.
+text_font = ""
+text_bold = true
+
+# How much the screen outside the selection is darkened, 0 ... 1.
+dim = 0.45
+
+# Window snap selects a window with Skarn's titlebar and border ("frame") or its
+# content only ("client").
+window_snap = "frame"
+
+
+# ---------------------------------------------------------------------------
+# [idle]: what turns outputs that are off back on. Outputs go off with the
+# set-output-power action ({ set-output-power = "off" }, "on", "toggle"; skarn msg
+# set-output-power off) or an idle daemon's wlr-output-power request (wlopm,
+# swayidle). Input from scripts (skarn msg key, type) never wakes them.
+# ---------------------------------------------------------------------------
+[idle]
+
+# A key press turns every output that is off back on.
+wake_on_key = true
+
+# Moving the pointer, a button or scrolling does too.
+wake_on_pointer = true
+
+
+# ---------------------------------------------------------------------------
+# [lock]: the session lock (ext-session-lock: Quickshell's WlSessionLock,
+# swaylock). While the session is locked every output shows only its lock
+# screen; keys reach the lock screen, VT switching (Ctrl+Alt+F1..F12) and the
+# binds with when-locked = true. If the lock screen dies the session stays
+# locked; a new lock screen started against it (from another VT:
+# WAYLAND_DISPLAY=wayland-1 swaylock) takes over and unlocks it.
+# ---------------------------------------------------------------------------
+[lock]
+
+# What an output shows while locked before the lock screen has drawn, and for
+# as long as no lock screen is left ("#rrggbb").
+color = "#000000"
+
+# A command run once when the lock screen dies while the session is locked
+# (a string runs through sh -c, a list is run as it is). Unset: nothing runs.
+# recovery = "qs -c skarn"

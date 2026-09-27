@@ -1,4 +1,4 @@
-//! Views: offscreen images that keep showing a scene, the mirrors the workspace is composed of,
+//! Views: offscreen images that keep showing a scene, the mirrors the all-outputs source is composed of,
 //! and the live thumbnails the compositor's own dialogs show.
 //!
 //! A [`SceneView`] is a texture a damage tracker keeps up to date with an element list: each
@@ -7,34 +7,34 @@
 //! exactly the part of it that changed, the way it sees a client surface's damage: a damage
 //! tracker drawing the view redraws, and reports, no more than that. The view keeps the damage of
 //! its last [`DAMAGE_HISTORY`] updates ([`ViewTexture`]), so this holds for trackers that draw it
-//! less often than it is updated too: a 30 fps capture of the workspace while an output repaints
+//! less often than it is updated too: a 30 fps capture of the all-outputs source while an output repaints
 //! at 144 Hz, a 15 fps thumbnail of a 240 Hz output.
 //!
 //! # Mirrors
 //!
-//! The workspace, the portal's "All monitors", is every output at once in the global layout.
+//! The all-outputs source, the portal's "All monitors", is every output at once in the global layout.
 //! It is composed of one mirror per output ([`Mirrors`]): a view of the output's scene at the
 //! output's own resolution and scale, upright and in sRGB like every capture, without the
-//! pointer. The workspace capture draws each mirror where its output is in the layout, at the
-//! workspace's scale, over opaque black, and the pointer in front ([`workspace_scene`]).
+//! pointer. The all-outputs capture draws each mirror where its output is in the layout, at the
+//! all-outputs scale, over opaque black, and the pointer in front ([`all_outputs_scene`]).
 //!
-//! Drawing the outputs' element lists straight into the workspace instead would go wrong where
+//! Drawing the outputs' element lists straight into the all-outputs source instead would go wrong where
 //! the outputs do not simply tile the layout. A window spanning two outputs is in both lists:
 //! drawn from both, a translucent window would be blended twice where the outputs meet or
 //! overlap. And a window hanging into the gap between differently sized outputs would show there,
 //! although no screen shows it. A mirror is exactly what one screen shows, cut at that screen's
 //! edges, for one extra damage-only draw per repaint of the output.
 //!
-//! A mirror is brought up to date whenever its output repaints while a session captures the
-//! workspace ([`Skarn::capture_after_output_render`]), whether a workspace frame is pending or
+//! A mirror is brought up to date whenever its output repaints while a session captures all
+//! outputs ([`Skarn::capture_after_output_render`]), whether an all-outputs frame is pending or
 //! not: an output that goes idle afterwards would otherwise keep a stale mirror, and the
-//! workspace would show the stale content for as long as nothing changes on that output. The
-//! workspace frames themselves are drawn in the capture pass ([`Skarn::capture_workspace`]),
+//! all-outputs source would show the stale content for as long as nothing changes on that output. The
+//! all-outputs frames themselves are drawn in the capture pass ([`Skarn::capture_all_outputs`]),
 //! when a mirror changed or the pointer moved. A frame drawn while an output has no mirror yet
-//! (the workspace capture just began, or the output was just plugged in) waits for it for
+//! (the all-outputs capture just began, or the output was just plugged in) waits for it for
 //! [`MIRROR_WAIT`] at most, and the output is asked to repaint; an output that still has none
 //! by then is black in the frame. Mirrors go with their output, and all of them once neither a
-//! workspace session nor a thumbnail needs them: each holds a whole output's worth of video
+//! all-outputs session nor a thumbnail needs them: each holds a whole output's worth of video
 //! memory.
 //!
 //! # Thumbnails
@@ -59,12 +59,12 @@
 //!   the output's scene at the view's scale instead would draw its windows' decorations at that
 //!   scale too, and the decorations keep each window's title at one scale only: the display and
 //!   the thumbnail would take turns rendering it again.
-//! * The **workspace** is composed of the mirrors of every output, as its captures are.
+//! * **All outputs** are composed of the mirrors of every output, as its captures are.
 //!
-//! Mirrors exist while a thumbnail of an output or of the workspace does, and are brought up to
-//! date whenever their output repaints, as for workspace sessions; the thumbnails themselves are
+//! Mirrors exist while a thumbnail of an output or of the all-outputs source does, and are brought up to
+//! date whenever their output repaints, as for all-outputs sessions; the thumbnails themselves are
 //! drawn in the capture pass ([`Skarn::capture_thumbnails`]). A thumbnail is looked at only when
-//! its source may have changed: its output's mirror (any mirror, for the workspace) drew
+//! its source may have changed: its output's mirror (any mirror, for the all-outputs source) drew
 //! something, its window's client committed, its source moved or changed size, or the pointer
 //! moved for one that paints it. It is then drawn at most [`MAX_THUMBNAIL_FPS`] times a second
 //! (its [`ThumbnailSpec::max_fps`] may ask for fewer); the capture pass runs again when one it
@@ -75,13 +75,13 @@
 //! ([`Skarn::thumbnail_frame_callbacks`]).
 //!
 //! `SKARN_DEBUG_THUMBNAILS=1` ([`debug_thumbnails`]) gives every output, every listed window and
-//! the workspace a thumbnail, and shows every thumbnail in a strip at the top-left corner of
+//! the all-outputs source a thumbnail, and shows every thumbnail in a strip at the top-left corner of
 //! every output ([`overlay_elements`]), to check thumbnails without the picker.
 //!
-//! [`workspace_scene`]: super::scene::workspace_scene
+//! [`all_outputs_scene`]: super::scene::all_outputs_scene
 //! [`window_scene`]: super::scene::window_scene
 //! [`Skarn::capture_after_output_render`]: crate::state::Skarn::capture_after_output_render
-//! [`Skarn::capture_workspace`]: crate::state::Skarn::capture_workspace
+//! [`Skarn::capture_all_outputs`]: crate::state::Skarn::capture_all_outputs
 //! [`Skarn::capture_thumbnails`]: crate::state::Skarn::capture_thumbnails
 //! [`Skarn::on_capture_thumbnails_updated`]: crate::state::Skarn::on_capture_thumbnails_updated
 //! [`Skarn::thumbnail_frame_callbacks`]: crate::state::Skarn::thumbnail_frame_callbacks
@@ -106,7 +106,6 @@ use smithay::{
             utils::DamageBag,
             Bind, Color32F, ContextId, Offscreen, Renderer,
         },
-        session::Session as _,
     },
     desktop::Window,
     input::pointer::CursorImageStatus,
@@ -131,14 +130,14 @@ use crate::{
     state::Skarn,
 };
 
-/// How long a workspace frame waits for the mirrors of outputs that have none yet: long enough
+/// How long an all-outputs frame waits for the mirrors of outputs that have none yet: long enough
 /// for every output to repaint once, short enough to go unnoticed when one cannot.
 pub const MIRROR_WAIT: Duration = Duration::from_millis(100);
 
 /// How many updates of a view its damage history holds (see the module documentation). An
 /// element made from the view before more updates than this is drawn whole again, and reported
 /// whole as damage. Smithay's `TextureRenderBuffer` keeps 4, fewer than a mirror is updated
-/// between two frames of a 30 fps workspace capture while its output repaints at 144 Hz: every
+/// between two frames of a 30 fps all-outputs capture while its output repaints at 144 Hz: every
 /// such frame would redraw the whole output, and a capture into shared memory read it back
 /// whole. 32 covers a 240 Hz output drawn 7.5 times a second, while the history stays a few
 /// rectangles per update.
@@ -319,7 +318,7 @@ impl SceneView {
     }
 }
 
-/// The mirrors of the outputs, while a session captures the workspace (see the module
+/// The mirrors of the outputs, while a session captures the all-outputs source (see the module
 /// documentation).
 #[derive(Debug, Default)]
 pub struct Mirrors {
@@ -348,7 +347,7 @@ impl Mirrors {
         let view = match self.views.entry(key.clone()) {
             Entry::Occupied(entry) if entry.get().fits(size, scale) => entry.into_mut(),
             Entry::Occupied(mut entry) => {
-                // A new mode, scale or transform: the workspace draws the new mirror whole.
+                // A new mode, scale or transform: the all-outputs source draws the new mirror whole.
                 entry.insert(SceneView::new(renderer, size, scale)?);
                 entry.into_mut()
             }
@@ -387,8 +386,8 @@ impl Mirrors {
             .retain(|mirrored, _| outputs.iter().any(|output| output == mirrored));
     }
 
-    /// Drops the mirrors of the outputs `keep` refuses (no session captures the workspace any
-    /// more; thumbnails may still need some), and forgets whether a mirror changed: a workspace
+    /// Drops the mirrors of the outputs `keep` refuses (no session captures the all-outputs source any
+    /// more; thumbnails may still need some), and forgets whether a mirror changed: an all-outputs
     /// session that begins later draws its first frame whole anyway.
     pub fn retain_where(&mut self, keep: impl Fn(&WeakOutput) -> bool) {
         self.views.retain(|mirrored, _| keep(mirrored));
@@ -413,7 +412,7 @@ pub const MAX_THUMBNAIL_FPS: u32 = 15;
 const DEBUG_THUMBNAIL_SIZE: (i32, i32) = (256, 160);
 
 /// Whether `SKARN_DEBUG_THUMBNAILS=1` was set when Skarn started: every output, every listed
-/// window and the workspace then have a thumbnail, and every thumbnail is shown in a strip on
+/// window and the all-outputs source then have a thumbnail, and every thumbnail is shown in a strip on
 /// every output (see the module documentation). Read once.
 pub fn debug_thumbnails() -> bool {
     static DEBUG: OnceLock<bool> = OnceLock::new();
@@ -433,7 +432,7 @@ pub struct ThumbnailId(u64);
 /// What a thumbnail shows, how large and how often.
 #[derive(Clone, Debug)]
 pub struct ThumbnailSpec {
-    /// An output, a window of the toplevel list or the workspace. An invalid source never shows
+    /// An output, a window of the toplevel list or the all-outputs source. An invalid source never shows
     /// anything.
     pub source: CaptureSource,
     /// The box the thumbnail fits into, in pixels of the output that shows it. The source keeps
@@ -812,12 +811,12 @@ impl Thumbnails {
         self.callbacks.clear();
     }
 
-    /// Whether a thumbnail is drawn from the mirror of `output`: one of that output, or of the
-    /// workspace.
+    /// Whether a thumbnail is drawn from the mirror of `output`: one of that output, or of all
+    /// outputs.
     pub fn needs_mirror(&self, output: &WeakOutput) -> bool {
         self.thumbnails.values().any(|thumbnail| match &thumbnail.spec.source {
             CaptureSource::Output(source) => source == output,
-            CaptureSource::Workspace => true,
+            CaptureSource::AllOutputs => true,
             CaptureSource::Toplevel(_) | CaptureSource::Invalid => false,
         })
     }
@@ -829,7 +828,7 @@ impl Thumbnails {
         for thumbnail in self.thumbnails.values_mut() {
             let shows = match &thumbnail.spec.source {
                 CaptureSource::Output(source) => source == output,
-                CaptureSource::Workspace => true,
+                CaptureSource::AllOutputs => true,
                 CaptureSource::Toplevel(_) | CaptureSource::Invalid => false,
             };
             if shows {
@@ -983,8 +982,8 @@ enum ThumbnailPlace {
     Output(Output),
     /// A window, from its scene.
     Window(WindowPlace),
-    /// The workspace, from the mirrors of every output.
-    Workspace,
+    /// All outputs, from the mirrors of every output.
+    AllOutputs,
 }
 
 impl Skarn {
@@ -1001,7 +1000,7 @@ impl Skarn {
         }
         // Nothing is drawn while the session is paused (another VT has the GPU); what changes
         // meanwhile is still recorded when it becomes active again, and the outputs repaint.
-        if !self.backend.session.is_active() {
+        if !self.backend.is_active() {
             return;
         }
         let now = Instant::now();
@@ -1052,7 +1051,7 @@ impl Skarn {
                     place: ThumbnailPlace::Window(place),
                 })
             }
-            CaptureSource::Workspace => Some(SourceState {
+            CaptureSource::AllOutputs => Some(SourceState {
                 area: self
                     .space
                     .outputs()
@@ -1060,7 +1059,7 @@ impl Skarn {
                     .reduce(Rectangle::merge)?,
                 native,
                 client: None,
-                place: ThumbnailPlace::Workspace,
+                place: ThumbnailPlace::AllOutputs,
             }),
             CaptureSource::Invalid => None,
         }
@@ -1115,11 +1114,11 @@ impl Skarn {
                         continue;
                     };
                     (
-                        scene::workspace_scene(renderer, &[(area, mirror)], &geometry, painted),
+                        scene::all_outputs_scene(renderer, &[(area, mirror)], &geometry, painted),
                         true,
                     )
                 }
-                ThumbnailPlace::Workspace => {
+                ThumbnailPlace::AllOutputs => {
                     let mut mirrors = Vec::with_capacity(outputs.len());
                     for (output, area) in &outputs {
                         match self.capture.mirrors.get(output) {
@@ -1132,15 +1131,19 @@ impl Skarn {
                     }
                     // An output without a mirror is black until it has one.
                     let complete = mirrors.len() == outputs.len();
-                    (scene::workspace_scene(renderer, &mirrors, &geometry, painted), complete)
+                    (
+                        scene::all_outputs_scene(renderer, &mirrors, &geometry, painted),
+                        complete,
+                    )
                 }
                 ThumbnailPlace::Window(place) => {
-                    let companions = if place.minimized {
-                        Vec::new()
-                    } else {
+                    // Nothing overlaps a window off screen, and the pointer is never over it.
+                    let companions = if place.on_screen() {
                         scene::companions(&self.space, &place.window, place.area)
+                    } else {
+                        Vec::new()
                     };
-                    let painted = painted.filter(|_| !place.minimized);
+                    let painted = painted.filter(|_| place.on_screen());
                     let scene =
                         scene::window_scene(renderer, &place.window, place.area, &companions, &geometry, painted);
                     (scene, true)
@@ -1191,8 +1194,9 @@ impl Skarn {
     /// anything but live; this way the thumbnail's rate paces it. An update that drew nothing
     /// sends them too, at that rate at most ([`Thumbnails::frame_callbacks`]): its client may
     /// have committed only to ask for its next callback, and would otherwise wait for the
-    /// display's; when they come too early, the pass runs again once they may be sent. A
-    /// minimized window gets none: it is suspended.
+    /// display's; when they come too early, the pass runs again once they may be sent. A window
+    /// on a hidden workspace gets them as well (a thumbnail keeps it from being suspended,
+    /// 01 §3.14). A minimized window gets none: it is suspended.
     fn thumbnail_frame_callbacks(&mut self, id: ThumbnailId, window: &Window, drawn: bool, now: Instant) {
         let Some(output) = self.hidden_window_output(window) else {
             return;
@@ -1204,10 +1208,10 @@ impl Skarn {
         window.send_frame(&output, self.clock.now(), None, |_, _| Some(output.clone()));
     }
 
-    /// Gives every output, every listed window and the workspace a thumbnail for the debug strip
+    /// Gives every output, every listed window and the all-outputs source a thumbnail for the debug strip
     /// (`SKARN_DEBUG_THUMBNAILS`), and drops those of sources that are gone.
     fn sync_debug_thumbnails(&mut self) {
-        let mut wanted = vec![CaptureSource::Workspace];
+        let mut wanted = vec![CaptureSource::AllOutputs];
         wanted.extend(
             self.space
                 .outputs()
@@ -1253,7 +1257,7 @@ mod tests {
         capture::{
             geometry::SourceGeometry,
             pipeline::{PaintElement, ScenePipeline},
-            scene::workspace_scene,
+            scene::all_outputs_scene,
         },
         color::{ImageDescription, OutputColorState},
     };
@@ -1379,18 +1383,18 @@ mod tests {
     }
 
     /// Two outputs, A (64 × 48 at scale 1, at the origin) and B (logical 32 × 24 at scale 2,
-    /// right of A and 16 lower), composed into the workspace at scale 2 (192 × 96 pixels) from
+    /// right of A and 16 lower), composed into the all-outputs source at scale 2 (192 × 96 pixels) from
     /// their mirrors: each output shows once, what its mirror shows (a translucent window
     /// spanning both is blended once on either side of their edge), and the gaps above and below
     /// B are black, also where a window hangs into them.
     #[test]
     #[ignore = "needs a Vulkan device: cargo test -- --ignored"]
-    fn the_workspace_shows_every_output_once_and_black_gaps() {
+    fn the_all_outputs_shows_every_output_once_and_black_gaps() {
         let mut renderer = renderer();
         let (a, b) = (output("A"), output("B"));
         let area_a = Rectangle::<i32, Logical>::new((0, 0).into(), (64, 48).into());
         let area_b = Rectangle::<i32, Logical>::new((64, 16).into(), (32, 24).into());
-        let geometry = SourceGeometry::workspace([(area_a, 1.0), (area_b, 2.0)]).unwrap();
+        let geometry = SourceGeometry::all_outputs([(area_a, 1.0), (area_b, 2.0)]).unwrap();
         assert_eq!(geometry.size, (192, 96).into());
 
         // A translucent red window over global logical (48, 24) 32 × 8, and a white one over
@@ -1416,9 +1420,9 @@ mod tests {
         assert!(drawn.unwrap().is_some());
         assert!(mirrors.take_changed());
 
-        // The workspace frame, drawn as a session's first frame into a texture of its size.
+        // The all-outputs frame, drawn as a session's first frame into a texture of its size.
         let placed = [(area_a, mirrors.get(&a).unwrap()), (area_b, mirrors.get(&b).unwrap())];
-        let scene = workspace_scene(&mut renderer, &placed, &geometry, None);
+        let scene = all_outputs_scene(&mut renderer, &placed, &geometry, None);
         let mut pipeline = ScenePipeline::new(geometry.size, geometry.scale);
         let elements = scene.elements(false);
         let whole = vec![Rectangle::from_size(geometry.size)];
@@ -1430,10 +1434,10 @@ mod tests {
                 .paint(&mut renderer, &mut target, &elements, scene.clear(), whole)
                 .unwrap();
         }
-        let workspace = read(&mut renderer, &frame);
+        let all_outputs = read(&mut renderer, &frame);
         let mirror_a = read(&mut renderer, mirrors.get(&a).unwrap().texture().texture());
         let mirror_b = read(&mut renderer, mirrors.get(&b).unwrap().texture().texture());
-        let at = |x, y| pixel(&workspace, 192, x, y);
+        let at = |x, y| pixel(&all_outputs, 192, x, y);
 
         // A at twice its size, B at its own: exactly what the mirrors hold.
         for (x, y, mirror, mx, my) in [
@@ -1461,7 +1465,7 @@ mod tests {
         }
         assert_eq!(at(160, 40), WHITE, "the hanging window's lower half, on B");
 
-        // A small change on A reaches the workspace as damage on A's place only.
+        // A small change on A reaches the all-outputs source as damage on A's place only.
         let square = Id::new();
         let mut changed_a = vec![solid(&square, rect(8, 8, 4, 4), Color32F::new(0.0, 0.0, 1.0, 1.0))];
         changed_a.extend(scene_a);
@@ -1470,7 +1474,7 @@ mod tests {
         let drawn = mirrors.update(&mut renderer, &b, size, scale_b, &paint_list(&scene_b), clear);
         assert!(drawn.unwrap().is_none(), "nothing changed on B");
         let placed = [(area_a, mirrors.get(&a).unwrap()), (area_b, mirrors.get(&b).unwrap())];
-        let scene = workspace_scene(&mut renderer, &placed, &geometry, None);
+        let scene = all_outputs_scene(&mut renderer, &placed, &geometry, None);
         let damage = pipeline
             .probe(&scene.elements(false), scene.clear())
             .expect("A changed");
@@ -1490,8 +1494,8 @@ mod tests {
         );
     }
 
-    /// A mirror updated many times between two frames of the workspace (a 144 Hz output under a
-    /// 30 fps capture, a 240 Hz one under a 15 fps thumbnail) hands the workspace what those
+    /// A mirror updated many times between two frames of the all-outputs source (a 144 Hz output under a
+    /// 30 fps capture, a 240 Hz one under a 15 fps thumbnail) hands the all-outputs source what those
     /// updates changed, not the whole output, as far back as its damage history reaches; beyond
     /// that, the whole mirror.
     #[test]
@@ -1501,7 +1505,7 @@ mod tests {
         let a = output("A");
         let screen = Rectangle::<i32, Logical>::from_size((256, 128).into());
         let (size, clear) = (Size::from((256, 128)), Color32F::BLACK);
-        let geometry = SourceGeometry::workspace([(screen, 1.0)]).unwrap();
+        let geometry = SourceGeometry::all_outputs([(screen, 1.0)]).unwrap();
         // A white 4 × 4 square over grey, moved a pixel to the right by every update.
         let (square, background) = (Id::new(), Id::new());
         let scene = |x| {
@@ -1518,7 +1522,7 @@ mod tests {
         };
         let mut pipeline = ScenePipeline::new(geometry.size, geometry.scale);
         let mut frame = |renderer: &mut VulkanRenderer, mirrors: &Mirrors| {
-            let scene = workspace_scene(renderer, &[(screen, mirrors.get(&a).unwrap())], &geometry, None);
+            let scene = all_outputs_scene(renderer, &[(screen, mirrors.get(&a).unwrap())], &geometry, None);
             pipeline
                 .probe(&scene.elements(false), scene.clear())
                 .expect("the mirror changed")
@@ -1734,13 +1738,13 @@ mod tests {
         let a = output("A");
         let mut thumbnails = Thumbnails::default();
         let of_a = thumbnails.create(spec(CaptureSource::Output(a.downgrade())));
-        let workspace = thumbnails.create(spec(CaptureSource::Workspace));
+        let all_outputs = thumbnails.create(spec(CaptureSource::AllOutputs));
         let screen = area(0, 0, 1920, 1080);
-        let sources = || vec![(of_a, state(screen, None)), (workspace, state(screen, None))];
+        let sources = || vec![(of_a, state(screen, None)), (all_outputs, state(screen, None))];
         let start = Instant::now();
         assert_eq!(
             pass(&mut thumbnails, start, None, sources()),
-            (vec![of_a, workspace], None)
+            (vec![of_a, all_outputs], None)
         );
         // Pass after pass, nothing changes: nothing is drawn, and no pass is asked for.
         for step in 1..50 {
@@ -1755,11 +1759,11 @@ mod tests {
         let mut thumbnails = Thumbnails::default();
         let of_a = thumbnails.create(spec(CaptureSource::Output(a.downgrade())));
         let of_b = thumbnails.create(spec(CaptureSource::Output(b.downgrade())));
-        let workspace = thumbnails.create(spec(CaptureSource::Workspace));
+        let all_outputs = thumbnails.create(spec(CaptureSource::AllOutputs));
         let window = thumbnails.create(spec(CaptureSource::Toplevel("window".into())));
         let screen = area(0, 0, 1920, 1080);
         let sources = || {
-            [of_a, of_b, workspace, window]
+            [of_a, of_b, all_outputs, window]
                 .into_iter()
                 .map(|id| (id, state(screen, None)))
                 .collect::<Vec<_>>()
@@ -1768,20 +1772,20 @@ mod tests {
         let (drawn, _) = pass(&mut thumbnails, start, None, sources());
         assert_eq!(drawn.len(), 4);
 
-        // A's mirror drew, shortly after: A's thumbnail and the workspace's wait for their rate.
+        // A's mirror drew, shortly after: A's thumbnail and the all-outputs source's wait for their rate.
         thumbnails.mirror_changed(&a);
         let due = start + Duration::from_secs(1) / MAX_THUMBNAIL_FPS;
         let soon = start + Duration::from_millis(10);
         assert_eq!(pass(&mut thumbnails, soon, None, sources()), (Vec::new(), Some(due)));
         assert_eq!(
             pass(&mut thumbnails, due, None, sources()),
-            (vec![of_a, workspace], None)
+            (vec![of_a, all_outputs], None)
         );
 
         // Who needs which mirror.
         assert!(thumbnails.needs_mirror(&a.downgrade()));
         assert!(thumbnails.needs_mirror(&b.downgrade()));
-        thumbnails.destroy(workspace);
+        thumbnails.destroy(all_outputs);
         thumbnails.destroy(of_b);
         assert!(thumbnails.needs_mirror(&a.downgrade()));
         assert!(!thumbnails.needs_mirror(&b.downgrade()), "only a window and A are left");
@@ -1985,10 +1989,10 @@ mod tests {
     #[test]
     fn the_pointer_reaches_only_the_thumbnails_that_paint_it() {
         let mut thumbnails = Thumbnails::default();
-        let plain = thumbnails.create(spec(CaptureSource::Workspace));
+        let plain = thumbnails.create(spec(CaptureSource::AllOutputs));
         let painted = thumbnails.create(ThumbnailSpec {
             paint_cursor: true,
-            ..spec(CaptureSource::Workspace)
+            ..spec(CaptureSource::AllOutputs)
         });
         assert!(thumbnails.paints_cursor());
         let screen = area(0, 0, 1920, 1080);
@@ -2034,9 +2038,9 @@ mod tests {
     #[test]
     fn thumbnail_ids_are_never_reused() {
         let mut thumbnails = Thumbnails::default();
-        let first = thumbnails.create(spec(CaptureSource::Workspace));
+        let first = thumbnails.create(spec(CaptureSource::AllOutputs));
         thumbnails.destroy(first);
-        let second = thumbnails.create(spec(CaptureSource::Workspace));
+        let second = thumbnails.create(spec(CaptureSource::AllOutputs));
         let third = thumbnails.create(spec(CaptureSource::Invalid));
         assert!(first < second && second < third);
         assert_eq!(thumbnails.ids().collect::<Vec<_>>(), vec![second, third]);
@@ -2047,7 +2051,7 @@ mod tests {
     fn the_debug_thumbnails_follow_the_sources() {
         let (a, b) = (output("A"), output("B"));
         let mut thumbnails = Thumbnails::default();
-        let wanted = vec![CaptureSource::Workspace, CaptureSource::Output(a.downgrade())];
+        let wanted = vec![CaptureSource::AllOutputs, CaptureSource::Output(a.downgrade())];
         let (create, destroy) = thumbnails.debug_changes(&wanted);
         assert_eq!(create, wanted);
         assert!(destroy.is_empty());
@@ -2058,7 +2062,7 @@ mod tests {
         let of_a = thumbnails.debug[1].1;
 
         // A was unplugged and B plugged in: B gets one, A's goes.
-        let wanted = vec![CaptureSource::Workspace, CaptureSource::Output(b.downgrade())];
+        let wanted = vec![CaptureSource::AllOutputs, CaptureSource::Output(b.downgrade())];
         let (create, destroy) = thumbnails.debug_changes(&wanted);
         assert_eq!(create, vec![CaptureSource::Output(b.downgrade())]);
         assert_eq!(destroy, vec![of_a]);
@@ -2091,7 +2095,7 @@ mod tests {
         }
         scene.push(solid(&ids[16], rect(4, 0, 4, 4), Color32F::new(0.0, 1.0, 0.0, 1.0)));
 
-        let mut thumbnail = Thumbnail::new(spec(CaptureSource::Workspace));
+        let mut thumbnail = Thumbnail::new(spec(CaptureSource::AllOutputs));
         let drawn = thumbnail.update(
             &mut renderer,
             sizes,
@@ -2158,7 +2162,7 @@ mod tests {
         assert_eq!((sizes.image, sizes.view), (physical(16, 12), physical(32, 24)));
         let geometry = view_geometry(screen, sizes.view);
         let draw = |renderer: &mut VulkanRenderer, mirrors: &Mirrors, thumbnails: &mut Thumbnails| {
-            let scene = workspace_scene(renderer, &[(screen, mirrors.get(&a).unwrap())], &geometry, None);
+            let scene = all_outputs_scene(renderer, &[(screen, mirrors.get(&a).unwrap())], &geometry, None);
             let thumbnail = thumbnails.get_mut(id).unwrap();
             thumbnail
                 .update(renderer, sizes, &geometry, &scene.elements(false), scene.clear())

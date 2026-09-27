@@ -3183,7 +3183,9 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "bitflags 2.13.1",
+ "chrono",
  "cosmic-text",
+ "dirs 6.0.0",
  "freedesktop-icons",
  "gbm",
  "inotify",
@@ -3192,6 +3194,9 @@ dependencies = [
  "resvg 0.47.0",
  "rustix 1.1.4",
  "serde",
+ "serde_json",
+ "sha2",
+ "skarn-ipc",
  "skarn-protocols",
  "smithay",
  "thiserror 2.0.20",
@@ -3202,7 +3207,31 @@ dependencies = [
  "tracing-subscriber",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
  "xcursor",
+]
+
+[[package]]
+name = "skarn-e2e"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.1",
+ "png 0.18.1",
+ "rustix 1.1.4",
+ "serde",
+ "serde_json",
+ "skarn-ipc",
+ "tempfile",
+ "tokio",
+ "toml",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+ "wayland-scanner",
+ "x11rb",
+ "zbus",
 ]
 
 [[package]]
@@ -3228,14 +3257,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "skarn-ipc"
+version = "0.1.0"
+dependencies = [
+ "rustix 1.1.4",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "skarn-protocols"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.1",
+ "roxmltree 0.21.1",
  "rustix 1.1.4",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-wlr",
  "wayland-scanner",
  "wayland-server",
 ]

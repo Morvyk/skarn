@@ -5,15 +5,78 @@
 //! subsystem adds one line to the hook's body. Event sites never reach into another
 //! subsystem's state, and a subsystem never has to know every place an event comes from.
 //!
-//! Changes only one subsystem cares about stay direct calls at their sites: a title change or a
-//! first buffer only concerns the toplevel list, so those sites call
-//! [`CaptureState::toplevels_changed`](crate::capture::CaptureState::toplevels_changed) themselves.
+//! Changes only one subsystem cares about stay direct calls at their sites: a first buffer only
+//! concerns the toplevel list, so the commit handler calls
+//! [`CaptureState::toplevel_committed`](crate::capture::CaptureState::toplevel_committed) itself.
+//! A title or app id change is a [`Skarn::on_window_changed`]: the toplevel lists, the IPC and the
+//! window protocols all follow it.
+//!
+//! Some hooks have no caller yet: they are the interface between the shell's packages (the
+//! workspaces, the lock, output power, idle) and the areas that follow their events (the IPC, the
+//! window protocols), created first so that neither side waits for the other. Each says who
+//! calls it.
 
-use smithay::{desktop::Window, output::Output};
+use smithay::{desktop::Window, output::Output, reexports::wayland_server::protocol::wl_output::WlOutput};
 
-use crate::state::Skarn;
+use crate::state::{KeyboardFocusTarget, Skarn};
+
+bitflags::bitflags! {
+    /// What changed about a window, for [`Skarn::on_window_changed`]. Several bits may come at
+    /// once; consumers that only care about some of them test for those.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct WindowChange: u32 {
+        /// Its title.
+        const TITLE = 1 << 0;
+        /// Its application id (the class of an X11 window).
+        const APP_ID = 1 << 1;
+        /// Maximized, fullscreen, minimized or activated.
+        const STATE = 1 << 2;
+        /// Moved or resized.
+        const GEOMETRY = 1 << 3;
+        /// Joined another workspace, or was shown or hidden with its workspace.
+        const WORKSPACE = 1 << 4;
+        /// The outputs it is on.
+        const OUTPUTS = 1 << 5;
+        /// Its urgency ([`crate::window::set_urgent`]).
+        const URGENT = 1 << 6;
+        /// Its transient parent.
+        const PARENT = 1 << 7;
+        /// Its icon's pixels outside a commit (an X11 window's `_NET_WM_ICON`).
+        const ICON = 1 << 8;
+    }
+}
+
+/// What kind of input a [`Skarn::on_user_activity`] was, for the rules that tell keys from the
+/// pointer (`[idle] wake_on_key`, `wake_on_pointer`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityKind {
+    /// A key went down or up.
+    Key,
+    /// The pointer moved, a button went down or up, or a wheel or touchpad scrolled.
+    Pointer,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often [`Skarn::on_user_activity`] ran on this thread: the tests' way to tell that
+    /// input is not user activity (the typist's), whatever the hook's bodies do with it.
+    pub(crate) static USER_ACTIVITY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 impl Skarn {
+    /// A person used the keyboard or the pointer. Called by the seat functions of
+    /// [`crate::input`] for [`InputSource::Physical`](crate::input::InputSource::Physical) input
+    /// (libinput's devices, and the test control socket on a headless seat), and by the virtual
+    /// keyboard and virtual pointer (S1.IPC.10); never for the IPC's input actions or Skarn's
+    /// typist, so that a script neither keeps the session awake nor lights the screens. Comes
+    /// with every event, so its bodies stay cheap (the idle notifier throttles itself).
+    pub fn on_user_activity(&mut self, kind: ActivityKind) {
+        self.power_wake(kind);
+        self.idle_activity();
+        #[cfg(test)]
+        USER_ACTIVITY.with(|count| count.set(count.get() + 1));
+    }
+
     /// A toplevel (xdg or X11) is gone for good: its client destroyed it, the X11 window was
     /// unmapped or destroyed, or XWayland exited. Called from `toplevel_destroyed`,
     /// `remove_x11_window` and the XWayland exit loop once the window has left the space and
@@ -23,6 +86,131 @@ impl Skarn {
         self.capture.toplevels_changed();
         self.ui_window_closed(window);
         self.portal_window_closed(window);
+        self.ipc_window_closed(window);
+        self.workspace_window_closed(window);
+        self.ftm.mark_dirty();
+    }
+
+    /// A managed window is listed from now on: an xdg toplevel got its first buffer and was
+    /// placed (`handle_commit`), or an X11 window was mapped (`map_window_request`). Called once
+    /// per window. [`Skarn::on_window_changed`] can come for a window before this (an xdg
+    /// toplevel is placed and activated before it has drawn): consumers that list windows ignore
+    /// changes of windows they have not seen opened.
+    pub fn on_window_opened(&mut self, window: &Window) {
+        self.ipc_window_opened(window);
+        self.ftm.mark_dirty();
+    }
+
+    /// Something about `window` changed, as `change` says. Called from:
+    ///
+    /// * `TITLE`: `title_changed`, and the X11 `property_notify` of the title;
+    /// * `APP_ID`: `app_id_changed`, and the X11 `property_notify` of the class;
+    /// * `STATE`: `maximize_window`, `unmaximize_window`, `fullscreen_window_request`,
+    ///   `unfullscreen_window`, `minimize_window`, `restore_window`, and `activate_only` for every
+    ///   window whose activation it changed (X11 requests go through the same functions);
+    /// * `GEOMETRY`: `map_window` (every move, placement and remaximize), and the commit that
+    ///   resizes a window (`finish_resize`);
+    /// * `PARENT`: `parent_changed`, and the end of a transient link (a portal dialog's, a parent
+    ///   that closed: `clear_transients`);
+    /// * `WORKSPACE`: `apply_workspace_changes` (WM.4); `URGENT`: whoever calls
+    ///   [`crate::window::set_urgent`] and changes it (WM.12, the IPC);
+    /// * `ICON`: the X11 helper, when a window's `_NET_WM_ICON` changed.
+    ///
+    /// Consumers throttle: `GEOMETRY` comes with every commit of a resize.
+    pub fn on_window_changed(&mut self, window: &Window, change: WindowChange) {
+        if change.intersects(WindowChange::TITLE | WindowChange::APP_ID) {
+            self.capture.toplevels_changed();
+        }
+        if change.contains(WindowChange::ICON) {
+            self.window_icon_changed(window);
+        }
+        self.ipc_window_changed(window, change);
+        if change.intersects(!(WindowChange::ICON | WindowChange::URGENT)) {
+            self.ftm.mark_dirty();
+        }
+        if change.contains(WindowChange::URGENT) {
+            self.workspace_protocol_changed();
+        }
+    }
+
+    /// The keyboard focus moved to `focus`; `None` = nothing has it. Called from
+    /// `SeatHandler::focus_changed`, which Smithay calls for every new focus, and, because Smithay
+    /// does not call that when the focus is cleared, where Skarn clears it (`refocus_topmost`
+    /// with no window left, a click on the empty desktop). A window that gets the focus has its
+    /// focus stamp renewed before this runs ([`crate::window::focus_stamp`]).
+    ///
+    /// From `focus_changed`, Smithay holds the keyboard's lock: the bodies read the focus from
+    /// `focus` or [`Skarn::keyboard_focus`], never from the keyboard, and whatever would move
+    /// the focus again waits for [`Skarn::defer_while_keyboard_busy`]. Asking the keyboard here
+    /// freezes the compositor.
+    pub fn on_focus_changed(&mut self, focus: Option<&KeyboardFocusTarget>) {
+        self.ipc_focus_changed(focus);
+        self.workspace_focus_changed(focus);
+        self.activation_focus_changed(focus);
+        self.shortcuts_inhibit_focus_changed(focus);
+        self.ftm.mark_dirty();
+    }
+
+    /// The workspace model changed: a workspace was created, destroyed, renamed, shown, hidden or
+    /// moved, a window joined or left one, or the focused output changed. Called by
+    /// `apply_workspace_changes` after every batch it applied, and by `workspace_refresh` when
+    /// a window joined or left a workspace; several calls may come in one main-loop turn.
+    pub fn on_workspaces_changed(&mut self) {
+        self.ipc_workspaces_changed();
+        self.ftm.mark_dirty();
+        self.workspace_protocol_changed();
+    }
+
+    /// The focused output changed (`None`: no output left). Called by `apply_workspace_changes`
+    /// for the model's `FocusOutput` (the pointer crossed onto another output, the keyboard
+    /// focus moved there, an action showed a workspace there, `focus-output`), and when the last
+    /// output went.
+    pub fn on_focused_output_changed(&mut self, _output: Option<&Output>) {
+        self.ipc_focused_output_changed();
+    }
+
+    /// `output` was powered off (`on = false`) or back on, once the change took effect. Called
+    /// by output power ([`crate::power`]): when its CRTC was cleared (right away, or after the
+    /// flip that was in flight) and when it was switched back on.
+    pub fn on_output_power_changed(&mut self, output: &Output, on: bool) {
+        self.output_power_changed(output, on);
+        self.ipc.touch(skarn_ipc::Topic::Outputs);
+        // An output that went dark counts as locked.
+        self.lock_check();
+    }
+
+    /// The session was locked (`true`: from the moment the screens are blanked) or unlocked.
+    /// Called by the session lock ([`crate::lock`]): `start_lock` when a locker's request
+    /// blanks the screens, `finish_unlock` when the locker unlocked. A new locker taking over
+    /// an abandoned lock is no change.
+    pub fn on_lock_changed(&mut self, locked: bool) {
+        self.synthetic_lock_changed(locked);
+        self.ipc_session_changed();
+        if locked {
+            self.screenshot_session_locked();
+        }
+    }
+
+    /// Skarn's dialogs took the seat (`modal = true`: the first dialog is shown, the keyboard
+    /// and pointer are grabbed) or gave it back (the last one closed). Called by the modal
+    /// manager's `ui_start_session` and `ui_end_session` ([`crate::ui`]).
+    pub fn on_modal_changed(&mut self, _modal: bool) {
+        self.synthetic_refresh();
+        self.ipc_modal_changed();
+    }
+
+    /// Idle inhibition started or ended (a visible idle inhibitor, or an IPC holder). Called by
+    /// `idle_refresh` ([`crate::idle`]): once per main-loop turn, and at once when an IPC holder
+    /// came or went.
+    pub fn on_idle_inhibit_changed(&mut self, _inhibited: bool) {
+        self.ipc_session_changed();
+    }
+
+    /// A client bound `wl_output` of `output` (`OutputHandler::output_bound`): lists that name
+    /// outputs by the client's `wl_output`s (the window protocols) send it what is on it.
+    pub fn on_output_bound(&mut self, output: &Output, wl_output: &WlOutput) {
+        self.ftm_output_bound(output, wl_output);
+        self.workspace_output_bound(output, wl_output);
     }
 
     /// A new output is up: called at the end of a successful `connector_connected` (after
@@ -30,11 +218,24 @@ impl Skarn {
     /// was removed again. Also reached when `enabled = true` re-enables an output.
     pub fn on_output_added(&mut self, output: &Output) {
         self.portal.output_added(output);
+        self.workspace_output_added(output);
+        self.ipc_outputs_changed();
+        self.ftm.mark_dirty();
+        self.workspace_protocol_changed();
+        self.screenshot_outputs_changed();
+        self.lock_output_added(output);
     }
 
     /// An output is about to be removed (start of `remove_output`; also for `enabled = false`).
     pub fn on_output_removed(&mut self, output: &Output) {
         self.capture.output_removed(output);
+        self.workspace_output_removed(output);
+        self.ipc_outputs_changed();
+        self.ftm.mark_dirty();
+        self.output_power_removed(output);
+        self.workspace_protocol_changed();
+        self.screenshot_outputs_changed();
+        self.lock_output_removed(output);
     }
 
     /// Capture thumbnails changed: the capture pass drew at least one of them.
@@ -56,5 +257,50 @@ impl Skarn {
     /// on an idle screen nothing else repaints to show or hide it.
     pub fn on_capture_sessions_changed(&mut self) {
         self.ui_sharing_changed();
+        self.ipc_capture_changed();
+    }
+
+    /// The config file was read again (`reload_config`: the file changed, `reload-config`),
+    /// with `result` saying whether it was applied or why not (the previous config then stays).
+    pub fn on_config_reloaded(&mut self, result: &Result<(), String>) {
+        self.ipc_config_reloaded(result);
+    }
+
+    /// IPC connection `conn` closed (the peer went away, a limit closed it, the IPC was switched
+    /// off or Skarn exits), after its pending replies were dropped. Whatever the connection held
+    /// goes with it: its idle inhibitor (WM.15), its screenshots (SHOT.4), its held synthetic keys
+    /// and buttons (IPC.9), its colour or window picker (IPC.15). Called by the IPC server
+    /// ([`crate::ipc::server`]) once per connection.
+    pub fn on_ipc_connection_closed(&mut self, conn: crate::ipc::ConnId) {
+        self.synthetic_ipc_closed(conn);
+        self.screenshot_connection_closed(conn.0);
+        self.idle_ipc_closed(conn);
+        self.ipc_pick_connection_closed(conn);
+    }
+
+    /// A screenshot was delivered (its file written, its fd written and closed, its pixels
+    /// ready), whoever asked for it: a bind, the IPC's `screenshot` action or method. Called once
+    /// per finished screenshot by the screenshot tool ([`crate::screenshot`]) before the one who
+    /// asked gets the reply; never for a cancelled or failed one. `taken` has no OCR text and no
+    /// pixels: the IPC turns it into the `screenshot-taken` event (S1.IPC.15).
+    pub fn on_screenshot_taken(&mut self, taken: &crate::screenshot::ScreenshotTaken) {
+        self.ipc_screenshot_taken(taken);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WindowChange;
+
+    #[test]
+    fn window_change_bits_are_distinct() {
+        let all: Vec<WindowChange> = WindowChange::all().iter().collect();
+        assert_eq!(all.len(), 9);
+        for (index, change) in all.iter().enumerate() {
+            assert_eq!(change.bits().count_ones(), 1, "{change:?} is one bit");
+            for other in &all[index + 1..] {
+                assert!(!change.intersects(*other), "{change:?} and {other:?} share a bit");
+            }
+        }
     }
 }

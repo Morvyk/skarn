@@ -9,7 +9,7 @@
 //! changed), and one slower than the frame interval still gets the last image of a burst of
 //! changes. In the Metadata cursor mode a consumer that asks for the pointer gets it beside the
 //! frames, and alone when only the pointer moved. Then `debug stream` as a user runs it, on an
-//! output, a window and the workspace, with the pointer beside the frames too.
+//! output, a window and all outputs, with the pointer beside the frames too.
 //!
 //! Nothing reaches the desktop's compositor, PipeWire or GPU: the fake serves one end of a
 //! socket pair, the daemon's socket lives in a temporary directory, and dma-bufs are the
@@ -30,7 +30,7 @@ use ::pipewire::spa::sys;
 use common::gpu::{self, FakeGpu};
 use common::pipewire::{Consumer, Format, Pointer, PrivatePipeWire, Seen, Wants};
 use common::skarn::{
-    self, BLOCK_LINEAR, FakeSkarn, NOT_A_GPU, Output, PointerImage, RENDER_NODE, Setup, WORKSPACE, Window, XR24,
+    self, ALL_OUTPUTS, BLOCK_LINEAR, FakeSkarn, NOT_A_GPU, Output, PointerImage, RENDER_NODE, Setup, Window, XR24,
     frame_time, pattern,
 };
 use common::{Dirs, PATIENCE, portal};
@@ -499,7 +499,7 @@ fn a_window_nobody_tells_the_size_of_has_its_buffer_size() {
 }
 
 /// A Start that cannot finish takes down what it started: a source that does not exist, the
-/// workspace of a Skarn without working workspace sources, or no PipeWire.
+/// all outputs of a Skarn without working all-outputs sources, or no PipeWire.
 #[test]
 fn a_failed_start_takes_its_casts_down() {
     let Some(run) = Run::start(setup()) else {
@@ -511,7 +511,7 @@ fn a_failed_start_takes_its_casts_down() {
     );
     wait_count(&run.skarn, "ext_image_copy_capture_session_v1.destroy DP-1", 1);
     assert_eq!(
-        run.start_casts("/session/2", &[(SourceRef::Workspace, None)], CursorMode::Hidden),
+        run.start_casts("/session/2", &[(SourceRef::AllOutputs, None)], CursorMode::Hidden),
         Err(CastError::Unsupported)
     );
     // Skarn stops a session before it sent constraints: the Start fails with the source gone.
@@ -1526,29 +1526,29 @@ fn debug_stream_with_the_pointer_beside_the_frames() {
     assert_eq!(skarn.count("create_pointer_cursor_session DP-1"), 0);
 }
 
-/// `debug stream --workspace`: every output at once, from Skarn's portal manager, reported as
+/// `debug stream --all-outputs`: every output at once, from Skarn's portal manager, reported as
 /// their logical bounding box and offered at the fastest output's rate; the node is called
 /// "All monitors".
 #[test]
-fn debug_stream_of_the_workspace() {
+fn debug_stream_of_all_outputs() {
     let Some(pipewire) = PrivatePipeWire::start() else {
         return;
     };
     let dirs = Dirs::new();
     let setup = Setup {
-        capabilities: Capability::WorkspaceSource,
+        capabilities: Capability::AllOutputsSource,
         ..setup()
     };
-    let (skarn, mut child) = debug_stream_with(setup, &dirs, &pipewire, &["--workspace"], &[]);
+    let (skarn, mut child) = debug_stream_with(setup, &dirs, &pipewire, &["--all-outputs"], &[]);
     let (node, lines) = printed_node(&mut child);
     assert!(
         lines
             .last()
             .unwrap()
-            .starts_with("streaming the workspace (all monitors) (112x32 logical) as PipeWire node"),
+            .starts_with("streaming all outputs (all monitors) (112x32 logical) as PipeWire node"),
         "{lines:?}"
     );
-    assert_eq!(skarn.count("create_workspace_source"), 1);
+    assert_eq!(skarn.count("create_all_outputs_source"), 1);
 
     let consumer = Consumer::start(&pipewire, node, 1000);
     assert_eq!(consumer.format(), bgrx((112, 32), 144), "HDMI-A-1's rate");
@@ -1558,7 +1558,7 @@ fn debug_stream_of_the_workspace() {
     assert_eq!(exit_code(&mut child), Some(0));
     wait_count(
         &skarn,
-        &format!("ext_image_copy_capture_session_v1.destroy {WORKSPACE}"),
+        &format!("ext_image_copy_capture_session_v1.destroy {ALL_OUTPUTS}"),
         1,
     );
 }

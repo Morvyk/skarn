@@ -31,6 +31,7 @@
 
 pub mod nav;
 pub mod paint;
+pub mod text_edit;
 pub mod widgets;
 
 use std::collections::HashMap;
