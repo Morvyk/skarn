@@ -145,9 +145,53 @@ pub fn task_close(windows: usize) -> &'static str {
     }
 }
 
+// ---- the wallpaper picker (CMP.13) --------------------------------------------------------
+
+/// The picker's search field while it is empty.
+pub const WALLPAPER_SEARCH: &str = "Search wallpapers";
+/// The picker while the helper's first scan of the folder runs.
+pub const WALLPAPER_SCANNING: &str = "Scanning…";
+/// The picker when the query matches no picture.
+pub const WALLPAPER_NO_MATCH: &str = "No wallpaper matches";
+
+/// The picker's count: "386 images", "1 image".
+pub fn wallpaper_count(count: usize) -> String {
+    match count {
+        1 => "1 image".to_owned(),
+        n => format!("{n} images"),
+    }
+}
+
+/// The picker's count while a query filters: "12 of 386 images".
+pub fn wallpaper_matches(shown: usize, all: usize) -> String {
+    match all {
+        1 => format!("{shown} of 1 image"),
+        n => format!("{shown} of {n} images"),
+    }
+}
+
+/// The picker when the folder holds no picture.
+pub fn wallpaper_folder_empty(folder: &str) -> String {
+    format!("No images in {folder}")
+}
+
+/// The picker when the folder is not there.
+pub fn wallpaper_folder_missing(folder: &str) -> String {
+    format!("{folder} does not exist")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wallpaper_picker_counts_in_words() {
+        assert_eq!(wallpaper_count(386), "386 images");
+        assert_eq!(wallpaper_count(1), "1 image");
+        assert_eq!(wallpaper_count(0), "0 images");
+        assert_eq!(wallpaper_matches(12, 386), "12 of 386 images");
+        assert_eq!(wallpaper_matches(1, 1), "1 of 1 image");
+    }
 
     #[test]
     fn a_pill_says_what_it_is_and_how_full() {

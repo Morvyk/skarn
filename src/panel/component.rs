@@ -37,7 +37,7 @@ use super::{
     config::PanelConfig,
     core::{model::PanelModel, PanelEvent, ReplyTarget},
     desk::DeskView,
-    host::{AnchorSpec, KeyboardMode, ShellHost, ShellId, ShellSource, WallWants},
+    host::{AnchorSpec, KeyboardMode, Place, ShellHost, ShellId, ShellSource, WallWants},
     notifications::toasts::Toasts,
     strings,
     theme::PanelTheme,
@@ -78,6 +78,8 @@ pub enum PopupId {
     },
     /// The opened apps that did not fit on the bar (03 §6.1).
     TaskOverflow,
+    /// The wallpaper picker (CMP.13, 03 §6.13.2), over the whole output.
+    WallpaperPicker,
 }
 
 /// What the components draw from besides their own state (see the module documentation).
@@ -365,6 +367,19 @@ pub trait PanelPopup {
     fn closed(&mut self, _cx: &Cx<'_>) -> Vec<Intent> {
         Vec::new()
     }
+
+    // ---- CMP.13: a popup placed on its own, and told it opened ----
+
+    /// Where it goes, when not above its button (`None`, the default): a popup that places itself
+    /// (the wallpaper picker covers the output) opens without the popups' shadow and slide.
+    fn place(&self) -> Option<Place> {
+        None
+    }
+
+    /// It opened on `cx.output`: what should happen then (the picker asks for its thumbnails).
+    fn opened(&mut self, _cx: &Cx<'_>) -> Vec<Intent> {
+        Vec::new()
+    }
 }
 
 /// What a surface of the host is to the panel.
@@ -418,6 +433,8 @@ pub struct PanelUi {
     pub(crate) tooltip: Option<OpenTooltip>,
     /// The notifications' toasts (CMP.9).
     pub(crate) toasts: Toasts,
+    /// What each output's wallpaper band shows, and its cross-fade (CMP.13).
+    pub(crate) wallpapers: super::wallpaper::Wallpapers,
     /// A hook reported a change the [`DeskView`] reflects.
     pub(crate) desk_dirty: bool,
     /// `panel_apply` is running (an effect it applies may flush the host again).
@@ -444,6 +461,7 @@ impl Default for PanelUi {
             menus: Vec::new(),
             tooltip: None,
             toasts: Toasts::default(),
+            wallpapers: Default::default(),
             desk_dirty: true,
             applying: false,
             watch: WatchSet::empty(),
@@ -613,9 +631,10 @@ impl ShellSource for PanelUi {
                 .and_then(|menu| menu.stack.layout(id, size, lcx))
                 .unwrap_or_else(|| Frame::new(size)),
             Some(UiSurface::Toast) => self.toasts.layout(id, &self.world, size, lcx),
-            // The wallpaper's picture is CMP.13's; until then the host's backdrop shows. A
-            // surface not known yet is laid out again once it is (its revision moves).
-            Some(UiSurface::Wallpaper(_)) | None => Frame::new(size),
+            // The wallpaper's picture over the host's backdrop (CMP.13).
+            Some(UiSurface::Wallpaper(output)) => self.wallpapers.layout(output, size, lcx.now),
+            // A surface not known yet is laid out again once it is (its revision moves).
+            None => Frame::new(size),
         }
     }
 
@@ -629,8 +648,11 @@ impl ShellSource for PanelUi {
     }
 
     fn next_change(&self, id: ShellId, now: Duration, _scale: f64) -> Option<Duration> {
-        if self.surfaces.get(&id) == Some(&UiSurface::Toast) {
-            return self.toasts.next_change(id, now);
+        match self.surfaces.get(&id) {
+            Some(UiSurface::Toast) => return self.toasts.next_change(id, now),
+            // A cross-fade runs at the display's frames (CMP.13).
+            Some(UiSurface::Wallpaper(output)) => return self.wallpapers.next_change(output, now),
+            _ => {}
         }
         let running = self.anim.borrow().get(&id).is_some_and(|anim| anim.running(now));
         running.then_some(now + ANIMATION_STEP)

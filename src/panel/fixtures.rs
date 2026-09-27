@@ -18,13 +18,15 @@ use skarn_panel_proto::panel::{
     NotifAction, NotifId, Notification, Object, Prefs, RichText, Span, Toggle, Tooltip, TrayCategory, TrayItem,
     TrayStatus, Urgency,
 };
+// The wallpapers (CMP.13).
+use skarn_panel_proto::panel::{FolderState, WallpaperFolder, WallpaperId, WallpaperItem};
 
 use super::{
     core::model::{PanelModel, Staged},
     desk::{DeskView, OutputFacts},
 };
 use crate::{
-    decor::IconSource,
+    decor::{IconSource, Rgba},
     ui::kit::{rect, time::WallTime},
 };
 
@@ -330,8 +332,61 @@ pub fn model() -> PanelModel {
     for item in tray_items() {
         stage(Staged::Upsert(Object::TrayItem(item)));
     }
+    // The wallpapers (CMP.13): the folder, its pictures, and the chosen one in the prefs.
+    stage(Staged::Snapshot(Domain::Wallpapers));
+    stage(Staged::Upsert(Object::WallpaperFolder(WallpaperFolder {
+        path: WALLPAPER_FOLDER.into(),
+        state: FolderState::Ready,
+        count: WALLPAPERS.len() as u32,
+    })));
+    for item in wallpapers() {
+        stage(Staged::Upsert(Object::Wallpaper(item)));
+    }
+    stage(Staged::Upsert(Object::Prefs(Prefs {
+        wallpaper: Some(format!("{WALLPAPER_FOLDER}/{}", WALLPAPERS[CURRENT_WALLPAPER].0)),
+        ..Prefs::default()
+    })));
     model.apply_done().expect("the fixture applies");
     model
+}
+
+// ---- the wallpapers (CMP.13) --------------------------------------------------------------
+
+/// The fixture's wallpaper folder.
+pub const WALLPAPER_FOLDER: &str = "/home/user/Pictures/Wallpapers";
+
+/// The fixture's pictures: relative path and the colour of their stand-in thumbnail (and
+/// picture).
+pub const WALLPAPERS: [(&str, Rgba); 6] = [
+    ("Nature/Fjord at dawn.jpg", Rgba::rgb(0x2e, 0x86, 0xab)),
+    ("Nature/Forest.png", Rgba::rgb(0x3a, 0x8f, 0x4f)),
+    ("Nature/Dunes.webp", Rgba::rgb(0xd8, 0xa4, 0x5a)),
+    ("City/Night.png", Rgba::rgb(0x3b, 0x2f, 0x6e)),
+    ("Space/Nebula.png", Rgba::rgb(0x9b, 0x3f, 0x8e)),
+    ("Abstract.png", Rgba::rgb(0xc9, 0x4b, 0x3c)),
+];
+
+/// The chosen one of [`WALLPAPERS`].
+pub const CURRENT_WALLPAPER: usize = 1;
+
+/// The thumbnail of picture `n` of [`WALLPAPERS`].
+pub fn wallpaper_thumb(n: usize) -> ImageId {
+    ImageId([0xa0 + n as u8; 16])
+}
+
+/// The fixture's pictures, each with its thumbnail.
+pub fn wallpapers() -> Vec<WallpaperItem> {
+    WALLPAPERS
+        .iter()
+        .enumerate()
+        .map(|(n, (rel_path, _))| WallpaperItem {
+            id: WallpaperId(0x100 + n as u64),
+            path: format!("{WALLPAPER_FOLDER}/{rel_path}"),
+            rel_path: (*rel_path).into(),
+            mtime_unix_s: 1_790_000_000,
+            thumb: Some(wallpaper_thumb(n)),
+        })
+        .collect()
 }
 
 // ---- the tray (CMP.8) ---------------------------------------------------------------------
@@ -491,6 +546,15 @@ mod tests {
         assert!(tree.validate().is_ok());
         let wifi = &tree.root.children[1];
         assert!(wifi.children[3].submenu && !wifi.children[3].children.is_empty());
+    }
+
+    #[test]
+    fn the_fixture_wallpapers_are_listed_with_the_current_one() {
+        let model = model();
+        assert_eq!(model.wallpapers().count(), WALLPAPERS.len());
+        let current = model.prefs().and_then(|prefs| prefs.wallpaper.clone());
+        assert_eq!(current, Some(format!("{WALLPAPER_FOLDER}/Nature/Forest.png")));
+        assert_eq!(model.wallpaper_folder().map(|folder| folder.count), Some(6));
     }
 
     #[test]

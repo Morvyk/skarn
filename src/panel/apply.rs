@@ -445,9 +445,11 @@ impl Skarn {
             PanelPopupName::Notifications => PopupId::Notifications,
             PanelPopupName::Mixer => PopupId::Mixer,
             PanelPopupName::ControlCentre => PopupId::ControlCentre,
-            // Dialogs rather than popups (03 §6.8.6, §6.10.2, §6.13.2): their packages (CMP.11,
-            // CMP.12, CMP.13) open them here.
-            PanelPopupName::Clipboard | PanelPopupName::Wallpaper | PanelPopupName::Power => {
+            // The wallpaper picker is a popup over the whole output (CMP.13).
+            PanelPopupName::Wallpaper => PopupId::WallpaperPicker,
+            // Dialogs rather than popups (03 §6.8.6, §6.10.2): their packages (CMP.11, CMP.12)
+            // open them here.
+            PanelPopupName::Clipboard | PanelPopupName::Power => {
                 return PanelToggle::NotYet;
             }
         };
@@ -510,12 +512,22 @@ impl Skarn {
             },
             None => Place::Centred,
         };
-        let spec = SurfaceSpec {
+        let mut spec = SurfaceSpec {
             keyboard: popup.keyboard(),
             shadow: Some(ShadowStyle::POPUP),
             animation: Some(Transition::POPUP),
             ..SurfaceSpec::new(Band::Popup, output, place)
         };
+        // CMP.13: a popup that places itself (the wallpaper picker) fades in where it says,
+        // without the shadow and the slide of a popup above its button.
+        if let Some(place) = popup.place() {
+            spec.place = place;
+            spec.shadow = None;
+            spec.animation = Some(Transition {
+                slide: (0, 0),
+                ..Transition::POPUP
+            });
+        }
         let now: Duration = self.clock.now().into();
         let surface = host.open(spec, now);
         let ui = &mut self.panel.ui;
@@ -529,6 +541,15 @@ impl Skarn {
         if let Some(bar) = bar {
             ui.bump(&mut self.panel.host, bar);
         }
+        // CMP.13: what it wants done as it opens.
+        let intents = match ui.popup.as_mut() {
+            Some(open) => {
+                let cx = ui.world.cx(output, None);
+                open.popup.opened(&cx)
+            }
+            None => Vec::new(),
+        };
+        self.panel_apply_intents(intents, None);
         true
     }
 
@@ -924,11 +945,7 @@ mod tests {
         assert_eq!(err.code, skarn_ipc::ErrorCode::Unsupported);
         assert_eq!(err.data, Some(serde_json::json!({ "feature": "panel-launcher" })));
         // So are the dialogs until their packages open them.
-        for popup in [
-            PanelPopupName::Clipboard,
-            PanelPopupName::Wallpaper,
-            PanelPopupName::Power,
-        ] {
+        for popup in [PanelPopupName::Clipboard, PanelPopupName::Power] {
             let err = run(&mut h, &toggle(popup, OutputRef::Focused)).unwrap_err();
             assert_eq!(
                 err.data,

@@ -29,6 +29,7 @@ pub mod notifications;
 pub mod tray;
 pub mod workspaces;
 pub mod tasks;
+pub mod wallpaper;
 
 /// The panel's state (contract A2).
 #[derive(Debug, Default)]
