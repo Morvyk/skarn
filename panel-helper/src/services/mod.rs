@@ -44,6 +44,9 @@ use crate::{BusAddresses, Dirs, Environment, Seams};
 pub mod http;
 pub mod weather;
 
+pub mod dbusmenu;
+pub mod tray;
+
 /// How long a service that panicked waits before it starts again.
 pub const RESTART_DELAY: Duration = Duration::from_secs(1);
 
@@ -67,6 +70,7 @@ pub fn registry() -> Vec<ServiceSpec> {
         power::spec(),
         power::sleep_lock_spec(),
         stats::spec(),
+        tray::spec(),
     ]
 }
 
@@ -506,7 +510,7 @@ impl Buses {
                     reason: Unavailable::NoSessionBus,
                     detail: buses.session_error.clone().unwrap_or_default(),
                 },
-                (Some(bus), true) => tokio::time::timeout(BUS_PATIENCE, claim(bus, name))
+                (Some(bus), true) => tokio::time::timeout(BUS_PATIENCE, claim_served(bus, service, name))
                     .await
                     .unwrap_or_else(|_| NameClaim::Unavailable {
                         reason: Unavailable::Failed,
@@ -553,6 +557,17 @@ impl Buses {
     }
 }
 
+/// Claims `name` for `service`, serving the watcher first when the name is the tray's: an item
+/// registers the moment the name changes hands, and must find the watcher there (01 §7.5).
+async fn claim_served(bus: &zbus::Connection, service: Service, name: &'static str) -> NameClaim {
+    if service == Service::TrayWatcher
+        && let Err(err) = tray::serve_watcher(bus).await
+    {
+        tracing::warn!("cannot serve the tray watcher: {err}");
+    }
+    claim(bus, name).await
+}
+
 /// A connection to the bus at `address`, within [`BUS_PATIENCE`].
 async fn connect(address: Option<&str>) -> Result<zbus::Connection, String> {
     let address = address.ok_or("no address")?;
@@ -569,7 +584,7 @@ async fn connect(address: Option<&str>) -> Result<zbus::Connection, String> {
 }
 
 /// Claims `name` with `DoNotQueue`; when another program owns it, says who.
-async fn claim(bus: &zbus::Connection, name: &'static str) -> NameClaim {
+pub(crate) async fn claim(bus: &zbus::Connection, name: &'static str) -> NameClaim {
     use zbus::fdo::{RequestNameFlags, RequestNameReply};
     // The object server exists before the name, so a call that arrives before the service has
     // registered its interfaces is answered `UnknownObject` at once instead of never.
