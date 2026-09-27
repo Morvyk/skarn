@@ -31,6 +31,7 @@ pub mod workspaces;
 pub mod tasks;
 pub mod idle;
 pub mod lock_screen;
+pub mod mixer;
 
 /// The panel's state (contract A2).
 #[derive(Debug, Default)]

@@ -9,10 +9,14 @@
 //! button damages those two only, and a minute passing with no tooltip damages only the clock.
 //!
 //! Scenes (04 §2.5's names): `panel-bar` (the bar alone, nothing hovered) and `panel-bar-hover`
-//! (the pointer over the launcher; 04 names the mixer's button, which is CMP.10's). `panel-bar`
+//! (the pointer over the mixer's button). `panel-bar`
 //! also switches the shown workspace and checks that the pills' tween damages the pills only.
 //! Each later component appends its own (A): `panel-tray-menu` (CMP.8, the tray with a menu
 //! three levels deep) and `panel-task-menu` (CMP.5, the focused app's task menu above its cell).
+//!
+//! The mixer's (CMP.10): `panel-mixer` (the Mixer tab above the volume button, with the output,
+//! the input and three streams; setting the output's volume damages its level and slider and the
+//! button only) and `panel-mixer-devices` (the Devices tab, one card switched off).
 //!
 //! The clock's (CMP.3): `panel-tooltip` (its tooltip open: a second passing damages only the
 //! tooltip's text) and `panel-calendar` (the calendar open above it, September 2026: a second
@@ -36,6 +40,7 @@ use super::{
     config::PanelConfig,
     fixtures,
     host::{Band, CrossAlign, Edge, OutputView, Place, ShadowStyle, ShellHost, ShellId, SurfaceSpec},
+    mixer::{self, MIXER},
     notifications::{history, toast_duration, toasts::TOAST_LINE, Card, BELL},
     stats::PanelStats,
     tasks::{self, menu::TaskApp},
@@ -276,6 +281,7 @@ pub(crate) fn run(
             preview_clock(renderer, decorations, &output, dir, report)?;
             preview_task_menu(renderer, decorations, &output, dir, report)?;
             preview_lock(renderer, decorations, &output, dir, report)?;
+            preview_mixer(renderer, decorations, &output, dir, report)?;
         }
     }
     Ok(())
@@ -346,8 +352,8 @@ pub(crate) fn preview_bar(
         own <= prims && own + icons >= prims && !painter.provisional(),
         format!("{own} elements for {prims} primitives, {icons} of them icons"),
     );
-    // The launcher, four pills, the divider, the four apps, the bell and the clock, in the user's
-    // order (U3).
+    // The launcher, four pills, the divider, the four apps, the bell, the mixer and the clock, in
+    // the user's order (U3).
     let launcher = scene.widget(LAUNCHER);
     let clock = scene.widget(CLOCK);
     let bar = Rectangle::new(scene.origin(), scene.frame().size);
@@ -357,7 +363,7 @@ pub(crate) fn preview_bar(
             && bar.loc.y + bar.size.h == host_size.h
             && launcher.loc.x == 4
             && clock.loc.x + clock.size.w == host_size.w - 4
-            && scene.frame().hits.len() == 1 + 4 + 4 + 1 + 1,
+            && scene.frame().hits.len() == 1 + 4 + 4 + 1 + 1 + 1,
         format!(
             "bar {bar:?}, launcher {launcher:?}, clock {clock:?}, {} hits",
             scene.frame().hits.len()
@@ -386,12 +392,13 @@ pub(crate) fn preview_bar(
         format!("damage {damage:?}"),
     );
 
-    // The pointer comes onto the launcher: its highlight fades in, nothing else changes.
-    scene.hover(Some(LAUNCHER));
+    // The pointer comes onto the mixer's button: its highlight fades in, nothing else changes.
+    let mixer = scene.widget(MIXER);
+    scene.hover(Some(MIXER));
     scene.settle(&mut deco);
     let (elements, _) = paint(renderer, &mut deco, &mut painter, &scene);
     let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
-    let within = physical_rect(Point::default(), grow(launcher, 1), scale);
+    let within = physical_rect(Point::default(), grow(mixer, 1), scale);
     report.check(
         &format!("{hover_name}: the hovered button damages itself only"),
         !damage.is_empty() && damage.iter().all(|r| within.contains_rect(*r)),
@@ -417,8 +424,8 @@ pub(crate) fn preview_bar(
     let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
     report.check(
         &format!("{hover_name}: moving to the next button damages those two only"),
-        damaged_exactly(&damage, &[launcher, clock], scale),
-        format!("damage {damage:?} within {launcher:?} and {clock:?}"),
+        damaged_exactly(&damage, &[mixer, clock], scale),
+        format!("damage {damage:?} within {mixer:?} and {clock:?}"),
     );
 
     // The pointer leaves; a minute passes: only the clock's text changes.
@@ -1274,6 +1281,197 @@ pub(crate) fn preview_tray_menu(
         &format!("{name}: a hovered row damages its level only"),
         !damage.is_empty() && damage.iter().all(|r| within.contains_rect(*r)),
         format!("damage {damage:?} within {within:?}"),
+    );
+    Ok(())
+}
+
+// ---- the mixer (CMP.10) -------------------------------------------------------------------
+
+/// The mixer's scenes at `output` (04 §2.5): `panel-mixer`, the popup's Mixer tab above the volume
+/// button with the fixture's audio (its output at 45 %, its input, three streams; the headset's
+/// card is off, so its sink is left out), and `panel-mixer-devices`, its Devices tab. Each is
+/// checked against the CPU model, its anchors and an idle second render; setting the output to
+/// 65 % (as a drag shows it) damages the output's toggle, percentage and slider and the button
+/// only. The popup's shadow is the host's (KIT.14's scenes check it), not drawn here.
+pub(crate) fn preview_mixer(
+    renderer: &mut VulkanRenderer,
+    decorations: &DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    use super::{
+        component::PanelActivation,
+        core::{ControlKey, ControlValue},
+        host::MouseButton,
+    };
+
+    let host_size = output.logical();
+    let scale = Scale::from(output.scale);
+    let mut deco = Decorations::new(decorations);
+    // The preview may wait for the fonts; the panel never does.
+    deco.text_renderer();
+    renderer.set_output_color(output.color);
+    let no_pictures = Pictures::none();
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+
+    let name = output.name("panel-mixer");
+    let mut scene = BarScene::new(decorations, output);
+    let model = fixtures::model();
+    for component in &mut scene.ui.components {
+        component.model_changed(&model, &scene.ui.world);
+    }
+    scene.ui.bump(&mut scene.host, scene.bar);
+    scene.settle(&mut deco);
+    let popup = scene.open_popup(PopupId::Mixer);
+    scene.settle(&mut deco);
+    let surfaces = [scene.bar, popup];
+    let mut layers = Layers::new(host_size);
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let started = std::time::Instant::now();
+    let (elements, whole) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    println!("  {name}: paint {:?}", started.elapsed());
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    report.check(
+        &format!("{name}: elements"),
+        whole,
+        "one element per primitive but missing icons",
+    );
+    let card = scene.host.rect(popup).unwrap_or_default();
+    let button = scene.widget(MIXER);
+    let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
+    let anchor = |key: &str| anchors.iter().find(|anchor| anchor.key == key);
+    let label = |key: &str| anchor(key).and_then(|anchor| anchor.label.clone());
+    let streams: Vec<&str> = anchors
+        .iter()
+        .filter(|anchor| anchor.key.starts_with("mixer:stream:") && anchor.key.matches(':').count() == 2)
+        .map(|anchor| anchor.key.as_str())
+        .collect();
+    let popup_anchor = anchors
+        .iter()
+        .find(|anchor| anchor.key == "mixer" && anchor.rect == card);
+    let button_anchor = anchors
+        .iter()
+        .find(|anchor| anchor.key == "mixer" && anchor.rect == button);
+    report.check(
+        &format!("{name}: the mixer"),
+        popup_anchor.is_some()
+            && button_anchor.is_some_and(|anchor| anchor.state.open && anchor.label.as_deref() == Some("45%"))
+            && anchor("mixer:tab:mixer").is_some_and(|anchor| anchor.state.selected)
+            && label("mixer:output").as_deref() == Some("Built-in Audio Analog Stereo")
+            && label("mixer:output:slider").as_deref() == Some("45%")
+            && label("mixer:input:slider").as_deref() == Some("30%")
+            && label("mixer:stream:50").as_deref() == Some("Firefox · Built-in Audio Analog Stereo")
+            && anchor("mixer:stream:51:mute").is_some_and(|anchor| anchor.state.selected)
+            && streams == ["mixer:stream:50", "mixer:stream:51", "mixer:stream:52"]
+            && card.size.w == mixer::MIXER_WIDTH
+            && card.loc.y + card.size.h + 5 == button.loc.y
+            && card.loc.x + card.size.w <= host_size.w,
+        format!(
+            "card {card:?} above the button {button:?}, streams {streams:?}, {} anchors",
+            anchors.len()
+        ),
+    );
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    let frames = layers.frames(&scene, &surfaces);
+    check_pixels(&name, output, &pixels, &frames, &no_pictures, report);
+
+    // Drawn again, nothing changed: nothing is damaged.
+    scene.settle(&mut deco);
+    let (elements, _) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // The output at 65 %, as its control shows it while dragged: its toggle (past 50 %), its
+    // percentage and its slider change, and the button's glyph and caption; nothing else. Not
+    // 60 %: the painter shares one texture between equal texts, and a stream already shows 60 %,
+    // whose element would then be damaged too.
+    let widgets: Vec<Rect> = mixer::node_widgets(fixtures::SPEAKERS)
+        .iter()
+        .filter_map(|widget| scene.host.widget_rect(popup, *widget))
+        .chain([button])
+        .collect();
+    scene
+        .ui
+        .world
+        .controls
+        .insert(ControlKey::Volume(fixtures::SPEAKERS), ControlValue::Volume(0.65));
+    scene.ui.bump(&mut scene.host, scene.bar);
+    scene.ui.bump(&mut scene.host, popup);
+    scene.settle(&mut deco);
+    let (elements, _) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
+    let level = anchors
+        .iter()
+        .find(|anchor| anchor.key == "mixer:output:slider")
+        .and_then(|anchor| anchor.label.clone());
+    report.check(
+        &format!("{name}: a volume damages its level and the button only"),
+        widgets.len() == 4 && level.as_deref() == Some("65%") && damaged_exactly(&damage, &widgets, scale),
+        format!("{level:?}, damage {damage:?} within {widgets:?}"),
+    );
+
+    // The Devices tab: a block per card, the headset's Off.
+    let name = output.name("panel-mixer-devices");
+    scene.ui.world.controls.clear();
+    let ui = &mut scene.ui;
+    let open = ui.popup.as_mut().expect("the mixer is open");
+    let cx = ui.world.cx(fixtures::OUTPUT, None);
+    let click = PanelActivation::Click {
+        button: MouseButton::Left,
+        double: false,
+    };
+    open.popup.activate(&cx, mixer::tab_widget(true), click);
+    scene.ui.bump(&mut scene.host, scene.bar);
+    scene.ui.bump(&mut scene.host, popup);
+    scene.settle(&mut deco);
+    let mut layers = Layers::new(host_size);
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let (elements, whole) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    report.check(
+        &format!("{name}: elements"),
+        whole,
+        "one element per primitive but missing icons",
+    );
+    let card = scene.host.rect(popup).unwrap_or_default();
+    let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
+    let anchor = |key: &str| anchors.iter().find(|anchor| anchor.key == key);
+    let label = |key: &str| anchor(key).and_then(|anchor| anchor.label.clone());
+    report.check(
+        &format!("{name}: the devices"),
+        anchor("mixer:tab:devices").is_some_and(|anchor| anchor.state.selected)
+            && label("mixer:device:30").as_deref() == Some("Built-in Audio · Analog Stereo Duplex")
+            && label("mixer:device:31").as_deref() == Some("HDMI / DisplayPort · Digital Stereo (HDMI) Output")
+            && anchor("mixer:device:32")
+                .is_some_and(|anchor| anchor.state.disabled && anchor.label.as_deref() == Some("USB Headset · Off"))
+            && anchor("mixer:output").is_none()
+            && card.loc.y + card.size.h + 5 == button.loc.y,
+        format!("card {card:?}, {} anchors", anchors.len()),
+    );
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    let frames = layers.frames(&scene, &surfaces);
+    check_pixels(&name, output, &pixels, &frames, &no_pictures, report);
+
+    // Drawn again, nothing changed: nothing is damaged.
+    scene.settle(&mut deco);
+    let (elements, _) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
     );
     Ok(())
 }

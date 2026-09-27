@@ -374,6 +374,7 @@ pub(crate) fn components() -> Vec<Box<dyn Component>> {
         Box::new(super::notifications::Notifications::default()),
         Box::new(super::tray::Tray::default()),
         Box::new(super::tasks::Tasks::default()),
+        Box::new(super::mixer::Mixer::default()),
         Box::new(Clock::default()),
     ]
 }

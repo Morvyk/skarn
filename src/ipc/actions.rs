@@ -497,8 +497,16 @@ impl Skarn {
                 }
                 crate::lock::LockStart::Refused => unsupported("auth"),
             },
-            // The mixer's (S2 CMP.10); without the helper's audio they will answer this too.
-            Action::Volume { .. } | Action::ToggleMute { .. } => unsupported("audio"),
+            // The mixer's (S2 CMP.10): the default sink's or source's, through the latest-wins
+            // controls; without the helper's audio (no PipeWire, no default) `unsupported`.
+            Action::Volume { change, target } => match self.panel_volume_action(*change, *target) {
+                Ok(()) => done(),
+                Err(_) => unsupported("audio"),
+            },
+            Action::ToggleMute { target } => match self.panel_mute_action(*target) {
+                Ok(()) => done(),
+                Err(_) => unsupported("audio"),
+            },
             // The control centre's media card (S2 CMP.11), through [`mpris_command`].
             Action::Media { .. } => unsupported("media"),
         }
