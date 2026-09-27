@@ -356,7 +356,7 @@ impl SessionBuilder {
             skarn_env.insert("SKARN_PORTAL".into(), portal.into());
         }
         if let Some(panel) = &panel {
-            for (name, value) in panel_seams(&panel.helpers, &dirs.run) {
+            for (name, value) in panel_seams(&panel.helpers, &dirs.run, panel.dirs.proc.as_deref()) {
                 skarn_env.insert(name.into(), value);
             }
         }
@@ -677,9 +677,9 @@ pub struct PanelHelpers {
 }
 
 /// The variables Skarn gets in a panel session, which its helpers inherit (04 §2.2, 00 §1.7):
-/// this build's helpers, no network, the fixture forecast, fixed GPU readings, the fixture
-/// `/proc` when there is one, and the fake polkit agent-helper socket.
-fn panel_seams(helpers: &PanelHelpers, run: &Path) -> Vec<(&'static str, OsString)> {
+/// this build's helpers, no network, the fixture forecast, fixed GPU readings, the session's fake
+/// `/proc` when there is one ([`PanelDirs::proc`]), and the fake polkit agent-helper socket.
+fn panel_seams(helpers: &PanelHelpers, run: &Path, proc: Option<&Path>) -> Vec<(&'static str, OsString)> {
     let mut weather = OsString::from("file://");
     weather.push(quickshell::weather_fixture());
     let mut seams = vec![
@@ -690,9 +690,8 @@ fn panel_seams(helpers: &PanelHelpers, run: &Path) -> Vec<(&'static str, OsStrin
         ("SKARN_PANEL_GPU_STATS", dirs::PANEL_GPU_STATS.into()),
         ("SKARN_AUTH_POLKIT_SOCKET", run.join(AGENT_HELPER_SOCKET).into()),
     ];
-    // TEST.3's fixture: until it exists the helper reads the machine's `/proc` (read only).
-    let proc = dirs::fixtures().join("proc");
-    if proc.is_dir() {
+    // Without the fixture the helper reads the machine's `/proc` (read only).
+    if let Some(proc) = proc {
         seams.push(("SKARN_PANEL_PROC", proc.into()));
     }
     seams
@@ -1953,7 +1952,7 @@ mod tests {
             panel: "/b/skarn-panel-helper".into(),
             auth: "/b/skarn-auth".into(),
         };
-        let seams = panel_seams(&helpers, Path::new("/tmp/s/run"));
+        let seams = panel_seams(&helpers, Path::new("/tmp/s/run"), Some(Path::new("/tmp/s/proc")));
         let get = |name: &str| {
             seams
                 .iter()
@@ -1971,6 +1970,9 @@ mod tests {
             get("SKARN_AUTH_POLKIT_SOCKET").as_deref(),
             Some("/tmp/s/run/polkit-agent-helper.socket")
         );
+        assert_eq!(get("SKARN_PANEL_PROC").as_deref(), Some("/tmp/s/proc"));
+        let seams = panel_seams(&helpers, Path::new("/tmp/s/run"), None);
+        assert!(!seams.iter().any(|(key, _)| *key == "SKARN_PANEL_PROC"));
     }
 
     #[test]

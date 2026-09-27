@@ -1,0 +1,8 @@
+cpu  1200 0 550 8700 550 0 0 0 0 0
+cpu0 1200 0 550 8700 550 0 0 0 0 0
+intr 2
+ctxt 2
+btime 1790000000
+processes 2
+procs_running 1
+procs_blocked 0

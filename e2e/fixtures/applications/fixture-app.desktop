@@ -1,0 +1,21 @@
+# skarn-e2e: the launcher's plain entry (PN-9: "fix" finds it, Enter starts its window). Its two
+# actions are the task menu's (PN-12). The programs are the harness's, linked first in PATH.
+[Desktop Entry]
+Type=Application
+Name=Fixture App
+GenericName=Test Window
+Comment=A solid window of the end-to-end tests
+Keywords=fixture;test;
+Icon=fixture-app
+Exec=e2e-solid-window --app-id fixture-app
+StartupWMClass=fixture-app
+Categories=Utility;
+Actions=new-window;green-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=e2e-solid-window --app-id fixture-app --colour 3050c0
+
+[Desktop Action green-window]
+Name=New Green Window
+Exec=e2e-solid-window --app-id fixture-app --colour 30c050
