@@ -25,8 +25,8 @@ default = ["ui"]
 ui = ["dep:iced", "dep:glob", "dep:tracing", "dep:tracing-subscriber", "dep:chrono", "dep:dirs", "dep:roxmltree", "dep:toml", "dep:rustix", "dep:unicode-segmentation", "dep:freedesktop-icons", "dep:image"]
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
 # The CPU renderer only (tiny-skia; no wgpu, no x11): it starts about five times faster and
 # is 4 MB smaller than with wgpu, and a file dialog has no GPU workload worth a Vulkan driver
 # in its failure modes (04 §3).
@@ -40,29 +40,29 @@ iced = { version = "0.14", optional = true, default-features = false, features =
     "crisp",
 ] }
 # Glob patterns: the MIME database's complex globs and the applications' file filters.
-glob = { version = "0.3", optional = true }
+glob = { version = "0.3", optional = true, default-features = false }
 # The sidebar's places: the home and user directories (user-dirs.dirs) and KDE's
 # user-places.xbel.
-dirs = { version = "6", optional = true }
-roxmltree = { version = "0.21", optional = true }
-tracing = { version = "0.1", optional = true }
-tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter"] }
+dirs = { version = "6", optional = true, default-features = false }
+roxmltree = { version = "0.21", optional = true, default-features = false, features = ["std"] }
+tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["std", "fmt", "ansi", "smallvec", "tracing-log", "env-filter"] }
 # The list's dates, in local time (the system's time zone database, as every other program).
 chrono = { version = "0.4", optional = true, default-features = false, features = ["clock", "std"] }
 # The theme: Skarn's config.toml, of which the dialog reads [decorations].
-toml = { version = "1", optional = true }
+toml = { version = "1", optional = true, default-features = false, features = ["std", "serde", "parse"] }
 # flock, for the remembered state that dialogs ending at the same time write in turn; inotify and
 # poll, for following the folder on show (iced's Wayland stack links both already).
-rustix = { version = "1", optional = true, features = ["fs", "event"] }
+rustix = { version = "1", optional = true, default-features = false, features = ["std", "fs", "event"] }
 # Positions in text inputs, which iced counts in graphemes: the model selects a name's stem.
-unicode-segmentation = { version = "1", optional = true }
+unicode-segmentation = { version = "1", optional = true, default-features = false }
 # Icons: the lookup in the icon themes, and the PNG decoder for icons a theme has only as PNGs
 # (iced's `image-without-codecs` decodes nothing by itself).
-freedesktop-icons = { version = "0.4", optional = true }
+freedesktop-icons = { version = "0.4", optional = true, default-features = false }
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 
 [dev-dependencies]
 # Folders to scan in the scanner's tests.
-tempfile = "3"
+tempfile = { version = "3", default-features = false }
 # The view's tests: iced's headless simulator, on the same tiny-skia renderer.
-iced_test = "0.14"
+iced_test = { version = "0.14", default-features = false }

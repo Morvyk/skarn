@@ -17,28 +17,28 @@ client = ["dep:wayland-client", "wayland-protocols/client", "wayland-protocols-w
 # server code names the very types `smithay::reexports` does: the `ext_image_capture_source_v1`
 # that `create_all_outputs_source` creates must be Smithay's. Never pin a different minor.
 [dependencies]
-bitflags = "2"
-wayland-backend = "0.3.17"
-wayland-scanner = "0.31.11"
-wayland-server = { version = "0.31.14", optional = true }
-wayland-client = { version = "0.31.15", optional = true }
-wayland-protocols = { version = "0.32.13", features = ["staging"] }
+bitflags = { version = "2", default-features = false }
+wayland-backend = { version = "0.3.17", default-features = false }
+wayland-scanner = { version = "0.31.11", default-features = false }
+wayland-server = { version = "0.31.14", optional = true, default-features = false }
+wayland-client = { version = "0.31.15", optional = true, default-features = false }
+wayland-protocols = { version = "0.32.13", default-features = false, features = ["staging"] }
 # The version Smithay resolves to (Cargo.lock): hyprland_toplevel_export_v1 takes a
 # `zwlr_foreign_toplevel_handle_v1`, which must be the very type Skarn's wlr-foreign-toplevel
 # handles are (`smithay::reexports::wayland_protocols_wlr`). Never pin a different minor.
-wayland-protocols-wlr = "0.3.12"
+wayland-protocols-wlr = { version = "0.3.12", default-features = false }
 
 [dev-dependencies]
-wayland-server = "0.31.14"
-wayland-client = "0.31.15"
-wayland-protocols = { version = "0.32.13", features = ["staging", "server", "client"] }
-wayland-protocols-wlr = { version = "0.3.12", features = ["server", "client"] }
+wayland-server = { version = "0.31.14", default-features = false }
+wayland-client = { version = "0.31.15", default-features = false }
+wayland-protocols = { version = "0.32.13", default-features = false, features = ["staging", "server", "client"] }
+wayland-protocols-wlr = { version = "0.3.12", default-features = false, features = ["server", "client"] }
 # portal-probe waits on its connection and its command sources at once, and hands dialog
 # processes their socket.
-rustix = { version = "1", features = ["event"] }
+rustix = { version = "1", default-features = false, features = ["std", "event"] }
 # The wire test compares the XML with the one before S1's rename (tests/fixtures), as the file
 # chooser's version reads it.
-roxmltree = "0.21"
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }
 
 [[test]]
 name = "roundtrip"

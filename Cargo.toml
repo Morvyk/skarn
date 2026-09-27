@@ -7,73 +7,79 @@ description = "Skarn: a KMS/DRM-only Wayland compositor with a custom Vulkan ren
 license = "MIT"
 
 [dependencies]
+# No `backend_vulkan`: the renderer has its own ash instance and device (src/render/device.rs).
 smithay = { version = "0.7.0", default-features = false, features = [
     "backend_drm",
     "backend_gbm",
     "backend_libinput",
     "backend_udev",
     "backend_session_libseat",
-    "backend_vulkan",
     "desktop",
     "wayland_frontend",
     "xwayland",
 ] }
-ash = "0.38"
-bitflags = "2"
-libc = "0.2"
+# `loaded`: the Vulkan loader is opened at run time (`Entry::load`); `debug`: the logs print vk
+# types.
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug"] }
+bitflags = { version = "2", default-features = false }
+libc = { version = "0.2", default-features = false }
 # `mm`: the kit maps the helpers' sealed image memfds read-only instead of copying them (contract A8).
-rustix = { version = "1", features = ["fs", "event", "pipe", "stdio", "net", "process", "rand", "mm", "time"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-thiserror = "2"
-xcursor = "0.3"
-serde = { version = "1", features = ["derive"] }
-toml = "1"
-inotify = "0.11"
-tracing-journald = "0.3"
-tracing-appender = "0.2"
+rustix = { version = "1", default-features = false, features = ["std", "fs", "event", "pipe", "stdio", "net", "process", "rand", "mm", "time"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+# Colour on a terminal (`ansi`), and `tracing-log`, through which dependencies that log with `log`
+# reach the subscriber.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "ansi", "smallvec", "tracing-log", "env-filter"] }
+thiserror = { version = "2", default-features = false, features = ["std"] }
+xcursor = { version = "0.3", default-features = false }
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
+# The blocking API only (the default `stream` would pull in tokio).
+inotify = { version = "0.11", default-features = false }
+tracing-journald = { version = "0.3", default-features = false }
+tracing-appender = { version = "0.2", default-features = false }
 # Window decorations: text shaping/rasterisation, icon theme lookup, PNG and SVG decoding.
-cosmic-text = "0.15"
-freedesktop-icons = "0.4"
-png = "0.18"
+# cosmic-text: swash rasterises, and `fontconfig` finds the system's fonts as fontconfig does.
+cosmic-text = { version = "0.15", default-features = false, features = ["std", "swash", "fontconfig"] }
+freedesktop-icons = { version = "0.4", default-features = false }
+png = { version = "0.18", default-features = false }
 resvg = { version = "0.47", default-features = false }
 # The kit's secret text is zeroed when it is dropped (02 §4.5, contract A27; used from KIT.12). The
 # version the proto crate already locks.
-zeroize = "1"
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
 # skarn_portal_v1, the private protocol spoken with xdg-desktop-portal-skarn.
-skarn-protocols = { path = "protocols", features = ["server"] }
+skarn-protocols = { path = "protocols", default-features = false, features = ["server"] }
 # The IPC's types; `cli` is `skarn msg`, which Skarn's binary runs before anything else.
-skarn-ipc = { path = "ipc", features = ["cli"] }
+skarn-ipc = { path = "ipc", default-features = false, features = ["cli"] }
 # The `data` of IPC errors (`{"feature": …}`), which skarn-ipc types as JSON.
-serde_json = "1"
+serde_json = { version = "1", default-features = false, features = ["std"] }
 # Screenshot file names: strftime items in the local time zone, and the home and pictures
 # directories (user-dirs.dirs). The versions the portal already locks.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-dirs = "6"
+dirs = { version = "6", default-features = false }
 # The icon cache's file names: the SHA-256 of each PNG (the version the lock already has).
-sha2 = "0.10"
+sha2 = { version = "0.10", default-features = false }
 # The typist (src/synthetic/typist.rs) is a Wayland client of Skarn's own on a socket pair that
 # types with a keymap of its own through zwp_virtual_keyboard_v1, as wtype does. Same minor
 # versions as Smithay's, so one crate instance each.
-wayland-client = "0.31.15"
-wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
+wayland-client = { version = "0.31.15", default-features = false }
+wayland-protocols-misc = { version = "0.3.12", default-features = false, features = ["client"] }
 # The private protocol with the panel's helpers (docs/design/panel/01-architecture-helpers.md
 # §4-§6): both links' messages, and the config structs Skarn builds from `[panel]` and sends them.
-skarn-panel-proto = { path = "panel-proto", features = ["panel", "auth"] }
+skarn-panel-proto = { path = "panel-proto", default-features = false, features = ["panel", "auth"] }
 
 # The in-process capture and xdg-foreign harnesses (src/capture/tests.rs, src/foreign/tests.rs)
 # talk to the compositor as wayland-client clients. Same minor versions as Smithay's, so one crate
 # instance each.
 [dev-dependencies]
-wayland-client = "0.31.15"
-wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+wayland-client = { version = "0.31.15", default-features = false }
+wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "staging", "unstable"] }
 # The selection harness (src/selection/tests.rs) speaks wlr-data-control as clipboard managers do.
-wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3.12", default-features = false, features = ["client"] }
 # The virtual-device harness (src/synthetic/virtual_tests.rs) speaks zwp_virtual_keyboard_v1 as
 # wtype does.
-wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
+wayland-protocols-misc = { version = "0.3.12", default-features = false, features = ["client"] }
 # The portal protocol's tests (src/portal/tests.rs) speak it as the portal does.
-skarn-protocols = { path = "protocols", features = ["server", "client"] }
+skarn-protocols = { path = "protocols", default-features = false, features = ["server", "client"] }
 # examples/capture-probe.rs allocates its dma-bufs with GBM, as the portal does. The version
 # Smithay uses, so one crate instance.
 gbm = { version = "0.18", default-features = false }
@@ -118,5 +124,23 @@ opt-level = 3
 [profile.dev.package.iced_graphics]
 opt-level = 3
 
+# Dev builds: line tables only, so backtraces and panics keep file:line while the objects stay a
+# fraction of full debug info's size (quicker to write, link and load).
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
+
+# No debug info at all for dependencies ("*" matches every package outside the workspace). Cargo
+# merges package overrides field by field, a named package's over "*", so the opt-level = 3
+# overrides above still apply and those crates get debug = false from here.
+[profile.dev.package."*"]
+debug = false
+
+# The release profile with thin LTO, 16 codegen units and incremental compilation: close to
+# release's speed at a fraction of its build time, for trying a change at full speed
+# (`cargo run --profile release-dev`, target/release-dev/). Installs use `release`.
+[profile.release-dev]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = true
