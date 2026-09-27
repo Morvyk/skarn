@@ -22,7 +22,7 @@ ash = "0.38"
 bitflags = "2"
 libc = "0.2"
 # `mm`: the kit maps the helpers' sealed image memfds read-only instead of copying them (contract A8).
-rustix = { version = "1", features = ["fs", "event", "pipe", "stdio", "net", "process", "rand", "mm"] }
+rustix = { version = "1", features = ["fs", "event", "pipe", "stdio", "net", "process", "rand", "mm", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"

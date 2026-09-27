@@ -221,6 +221,69 @@ fn bad_lines_are_bad_requests_with_their_id_when_they_have_one() {
         .contains("frobnicate"));
 }
 
+/// A13: `unix_ms` or `offset_ms` (both refused together, neither is the system's clock), with
+/// `utc_offset_s` and `frozen`.
+#[test]
+fn set_wall_clock_parses_into_an_override() {
+    let clock = |line: &str| match request(line) {
+        TestRequest::SetWallClock(WallClockSet(set)) => set,
+        other => panic!("{line} parsed as {other:?}"),
+    };
+    assert_eq!(clock(r#"{"id":1,"verb":"set-wall-clock"}"#), None, "the system's clock");
+    assert_eq!(
+        clock(r#"{"id":2,"verb":"set-wall-clock","unix_ms":1790517910000}"#),
+        Some(WallClockOverride {
+            base: OverrideBase::Absolute {
+                unix_ms: 1_790_517_910_000
+            },
+            utc_offset_s: 0,
+            frozen: false,
+        })
+    );
+    assert_eq!(
+        clock(r#"{"id":3,"verb":"set-wall-clock","offset_ms":-65000,"utc_offset_s":-18000,"frozen":true}"#),
+        Some(WallClockOverride {
+            base: OverrideBase::Offset { ms: -65_000 },
+            utc_offset_s: -18_000,
+            frozen: true,
+        })
+    );
+    assert_eq!(
+        clock(r#"{"id":4,"verb":"set-wall-clock","unix_ms":0,"utc_offset_s":3600,"extra":1}"#),
+        Some(WallClockOverride {
+            base: OverrideBase::Absolute { unix_ms: 0 },
+            utc_offset_s: 3600,
+            frozen: false,
+        })
+    );
+    for (line, what) in [
+        (
+            r#"{"id":5,"verb":"set-wall-clock","unix_ms":1,"offset_ms":2}"#,
+            "not both",
+        ),
+        (r#"{"id":5,"verb":"set-wall-clock","frozen":true}"#, "need"),
+        (r#"{"id":5,"verb":"set-wall-clock","utc_offset_s":0}"#, "need"),
+        (
+            r#"{"id":5,"verb":"set-wall-clock","unix_ms":9223372036854775807}"#,
+            "out of range",
+        ),
+        (
+            r#"{"id":5,"verb":"set-wall-clock","offset_ms":0,"utc_offset_s":86400}"#,
+            "out of range",
+        ),
+        (r#"{"id":5,"verb":"set-wall-clock","unix_ms":1.5}"#, "i64"),
+        (
+            r#"{"id":5,"verb":"set-wall-clock","offset_ms":0,"frozen":"yes"}"#,
+            "bool",
+        ),
+    ] {
+        let (id, err) = refused(line);
+        assert_eq!(id, Some(5), "{line}");
+        assert_eq!(err.code, ErrorCode::BadRequest, "{line}: {err}");
+        assert!(err.message.contains(what), "{line}: {err}");
+    }
+}
+
 #[test]
 fn replies_are_one_json_line() {
     let ok = reply_line(Some(1), Ok(json!({"version": "0.1.0", "headless": true})));
@@ -254,6 +317,7 @@ fn replies_are_one_json_line() {
         (ErrorCode::Busy, "busy"),
         (ErrorCode::Timeout, "timeout"),
         (ErrorCode::NoKeysym, "no-keysym"),
+        (ErrorCode::Unsupported, "unsupported"),
     ];
     for (code, name) in codes {
         assert_eq!(code.as_str(), name);

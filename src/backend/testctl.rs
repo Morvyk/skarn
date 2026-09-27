@@ -85,6 +85,7 @@ use crate::{
     render::VulkanTextureMapping,
     state::Skarn,
     synthetic::keymap::{keycode_for, resolve_chord, KeyStroke},
+    ui::kit::time::{OverrideBase, WallClockOverride},
 };
 
 /// The longest request line, bytes (without its newline). A longer one closes the connection.
@@ -182,6 +183,47 @@ pub enum TestRequest {
     },
     /// Taps the keys of each character (with Shift or AltGr for the levels they are on).
     Type { text: String },
+    /// Sets the panel's wall clock (contract A13): `unix_ms` or `offset_ms` (from the system's
+    /// time), neither for the system's clock again; `utc_offset_s` (default 0) and `frozen`
+    /// (default false) go with either. Monotonic timers are untouched.
+    SetWallClock(WallClockSet),
+}
+
+/// `set-wall-clock`'s fields, parsed into the clock's override (`None`: the system's clock).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "WallClockFields")]
+pub struct WallClockSet(pub Option<WallClockOverride>);
+
+/// `set-wall-clock` as written.
+#[derive(Deserialize)]
+struct WallClockFields {
+    unix_ms: Option<i64>,
+    offset_ms: Option<i64>,
+    utc_offset_s: Option<i32>,
+    frozen: Option<bool>,
+}
+
+impl TryFrom<WallClockFields> for WallClockSet {
+    type Error = String;
+
+    fn try_from(fields: WallClockFields) -> Result<WallClockSet, String> {
+        let base = match (fields.unix_ms, fields.offset_ms) {
+            (Some(_), Some(_)) => return Err("set-wall-clock takes `unix_ms` or `offset_ms`, not both".into()),
+            (Some(unix_ms), None) => OverrideBase::Absolute { unix_ms },
+            (None, Some(ms)) => OverrideBase::Offset { ms },
+            (None, None) if fields.utc_offset_s.is_some() || fields.frozen.is_some() => {
+                return Err("`utc_offset_s` and `frozen` need `unix_ms` or `offset_ms`".into());
+            }
+            (None, None) => return Ok(WallClockSet(None)),
+        };
+        let set = WallClockOverride {
+            base,
+            utc_offset_s: fields.utc_offset_s.unwrap_or(0),
+            frozen: fields.frozen.unwrap_or(false),
+        };
+        set.check()?;
+        Ok(WallClockSet(Some(set)))
+    }
 }
 
 fn default_refresh_mhz() -> i32 {
@@ -253,6 +295,8 @@ pub enum ErrorCode {
     Timeout,
     /// A keysym or character the current keymap cannot produce.
     NoKeysym,
+    /// A verb whose effect is not built yet.
+    Unsupported,
 }
 
 impl ErrorCode {
@@ -268,6 +312,7 @@ impl ErrorCode {
             ErrorCode::Busy => "busy",
             ErrorCode::Timeout => "timeout",
             ErrorCode::NoKeysym => "no-keysym",
+            ErrorCode::Unsupported => "unsupported",
         }
     }
 }
@@ -1136,6 +1181,11 @@ impl Skarn {
             })),
             TestRequest::Keysym { name, mods, state } => done(self.testctl_keysym(&name, &mods, state)),
             TestRequest::Type { text } => done(self.testctl_type(&text)),
+            // The panel's clock and its effect are KIT.7's (A13).
+            TestRequest::SetWallClock(_) => done(Err(TestError::new(
+                ErrorCode::Unsupported,
+                "set-wall-clock: the panel has no clock yet",
+            ))),
         }
     }
 

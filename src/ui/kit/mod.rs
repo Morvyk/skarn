@@ -37,6 +37,7 @@ pub mod nav;
 pub mod paint;
 pub mod raster;
 pub mod text_edit;
+pub mod time;
 pub mod widgets;
 
 pub use image::{Fit, ImageKey, RoundClip};
