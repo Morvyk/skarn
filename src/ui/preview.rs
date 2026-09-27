@@ -2012,7 +2012,11 @@ const CARD_AT: (i32, i32) = (40, 40);
 
 /// A sealed memfd of `w` x `h` premultiplied pixels (rows of exactly `w` pixels) coloured by
 /// `pixel`, as the panel helper makes them (01 §5.6).
-fn sealed_image(w: u32, h: u32, pixel: impl Fn(u32, u32) -> Rgba) -> Result<std::os::fd::OwnedFd, Box<dyn Error>> {
+pub(crate) fn sealed_image(
+    w: u32,
+    h: u32,
+    pixel: impl Fn(u32, u32) -> Rgba,
+) -> Result<std::os::fd::OwnedFd, Box<dyn Error>> {
     use std::io::Write;
 
     use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
@@ -4359,7 +4363,12 @@ fn pixel_at(output: &PreviewOutput, p: Point<f64, Logical>) -> (i32, i32) {
 }
 
 /// Whether the rendered pixel at `p` matches the model for `layers`; the difference if not.
-fn matches(output: &PreviewOutput, pixels: &[u8], p: Point<f64, Logical>, layers: &[Rgba]) -> Result<(), String> {
+pub(crate) fn matches(
+    output: &PreviewOutput,
+    pixels: &[u8],
+    p: Point<f64, Logical>,
+    layers: &[Rgba],
+) -> Result<(), String> {
     matches_pixel(output, pixels, pixel_at(output, p), layers)
 }
 

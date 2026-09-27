@@ -18,6 +18,9 @@
 //! the input and three streams; setting the output's volume damages its level and slider and the
 //! button only) and `panel-mixer-devices` (the Devices tab, one card switched off).
 //!
+//! The wallpaper's (CMP.13): `panel-wallpaper`, the band's picture under the picker with six
+//! stand-in thumbnails, then the band's cross-fade to another picture.
+//!
 //! The clock's (CMP.3): `panel-tooltip` (its tooltip open: a second passing damages only the
 //! tooltip's text) and `panel-calendar` (the calendar open above it, September 2026: a second
 //! render damages nothing, and a minute passing only the clock). They open their surfaces as the
@@ -288,6 +291,7 @@ pub(crate) fn run(
             preview_launcher(renderer, decorations, &output, dir, report)?;
             preview_lock(renderer, decorations, &output, dir, report)?;
             preview_mixer(renderer, decorations, &output, dir, report)?;
+            preview_wallpaper(renderer, decorations, &output, dir, report)?;
         }
     }
     Ok(())
@@ -2029,6 +2033,344 @@ pub(crate) fn preview_launcher(
         &format!("{name}: idle second render"),
         damage.is_none(),
         format!("damage {damage:?}"),
+    );
+    Ok(())
+}
+
+// ---- the wallpaper (CMP.13) ---------------------------------------------------------------
+
+/// The `panel-wallpaper` scene at `output` (04 §2.5, 03 §6.13): the wallpaper band of the
+/// fixture's output drawing a picture defined from a sealed memfd as the helper sends it (at the
+/// output's physical size, uploaded in bands before it shows), under the picker with the
+/// fixture's six stand-in thumbnails, the current one selected. Checked: one element per
+/// primitive, the anchors (the picker over the whole output, a cell per picture, the current
+/// one selected and focused), the pixels of the scrim over the wallpaper and of two thumbnails,
+/// the rest against the CPU model, an idle second render that damages nothing, and the pointer
+/// on a cell damaging that cell only. Then the picker closes and the band cross-fades to another
+/// picture: halfway through, the output shows both at half.
+pub(crate) fn preview_wallpaper(
+    renderer: &mut VulkanRenderer,
+    decorations: &DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    use skarn_panel_proto::panel::ImageId;
+
+    use super::{
+        core::images,
+        wallpaper::picker::{cell_widget, Geometry},
+    };
+    use crate::ui::{
+        kit::{image::ImageLimit, widget_id},
+        preview::{matches, sealed_image},
+    };
+
+    /// The band's picture, and the one it fades to.
+    const PICTURE: ImageId = ImageId([0xe1; 16]);
+    const NEXT: ImageId = ImageId([0xe2; 16]);
+    /// The picker's scrim: black at 35 %.
+    const SCRIM: crate::decor::Rgba = crate::decor::Rgba::rgba(0, 0, 0, 89);
+    const FADE: Duration = Duration::from_millis(400);
+
+    let name = output.name("panel-wallpaper");
+    let scale = Scale::from(output.scale);
+    let host_size = output.logical();
+    let mut deco = Decorations::new(decorations);
+    deco.text_renderer();
+
+    // The pictures as the helper sends them: the wallpapers at the output's physical size, the
+    // thumbnails at 320 × 180, each a colour of the fixture.
+    let (w, h) = (output.size.w as u32, output.size.h as u32);
+    let colour = |n: usize| fixtures::WALLPAPERS[n].1;
+    let (picture_colour, next_colour) = (colour(fixtures::CURRENT_WALLPAPER), colour(4));
+    let mut defined = vec![
+        deco.images_mut().define(
+            images::key(PICTURE),
+            sealed_image(w, h, |_, _| picture_colour)?,
+            w,
+            h,
+            w * 4,
+            ImageLimit::Wallpaper,
+        ),
+        deco.images_mut().define(
+            images::key(NEXT),
+            sealed_image(w, h, |_, _| next_colour)?,
+            w,
+            h,
+            w * 4,
+            ImageLimit::Wallpaper,
+        ),
+    ];
+    for n in 0..fixtures::WALLPAPERS.len() {
+        let thumb = sealed_image(320, 180, |_, _| colour(n))?;
+        let key = images::key(fixtures::wallpaper_thumb(n));
+        defined.push(
+            deco.images_mut()
+                .define(key, thumb, 320, 180, 320 * 4, ImageLimit::Picture),
+        );
+    }
+    report.check(
+        &format!("{name}: defined"),
+        defined.iter().all(Result::is_ok),
+        format!("{defined:?}"),
+    );
+
+    // The band, as the host opens it on the output.
+    let theme = PanelTheme::from_config(decorations, &PanelConfig::default(), 1);
+    let mut now = Duration::from_secs(10);
+    let mut host = ShellHost::new();
+    host.set_output(fixtures::OUTPUT, host_size, output.scale, OutputView::default());
+    let band = host.open(SurfaceSpec::wallpaper(fixtures::OUTPUT), now);
+    let mut ui = PanelUi::default();
+    let mut world = World::new(theme.clone(), PanelConfig::default());
+    world.desk = fixtures::desk();
+    world.wall = fixtures::wall(now);
+    ui.world = world;
+    ui.surfaces
+        .insert(band, UiSurface::Wallpaper(fixtures::OUTPUT.to_owned()));
+    let model = fixtures::model();
+    for component in &mut ui.components {
+        component.model_changed(&model, &ui.world);
+    }
+    let mut stats = PanelStats::default();
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    renderer.set_output_color(output.color);
+
+    // The picture is uploaded ahead, as the core prefetches it, then shown.
+    let upload = |renderer: &mut VulkanRenderer, deco: &mut Decorations, key| -> Result<usize, Box<dyn Error>> {
+        deco.images_mut().prefetch(key);
+        let mut frames = 0;
+        loop {
+            deco.images_mut().begin_frame(renderer);
+            let pending = deco.images_mut().upload_wanted(renderer);
+            renderer.submit_uploads()?;
+            frames += 1;
+            if !pending || frames >= 64 {
+                return Ok(frames);
+            }
+        }
+    };
+    let stored = |deco: &Decorations, key| deco.images().get(key).map(|info| info.uploaded);
+    let frames = upload(renderer, &mut deco, images::key(PICTURE))?;
+    let waiting = ui
+        .wallpapers
+        .step(fixtures::OUTPUT, Some(images::key(PICTURE)), now, FADE, |key| {
+            stored(&deco, key)
+        });
+    now += FADE;
+    ui.wallpapers
+        .step(fixtures::OUTPUT, Some(images::key(PICTURE)), now, FADE, |key| {
+            stored(&deco, key)
+        });
+    let shown = ui.wallpapers.band(fixtures::OUTPUT).and_then(|band| band.shown);
+    report.check(
+        &format!("{name}: the picture uploaded, then shown"),
+        waiting && shown == Some(images::key(PICTURE)),
+        format!("{frames} frames, {shown:?}"),
+    );
+
+    // The picker over it, as `panel-toggle wallpaper` opens it.
+    let (world, components) = (&ui.world, &mut ui.components);
+    let cx = world.cx(fixtures::OUTPUT, None);
+    let popup = components
+        .iter_mut()
+        .find_map(|component| component.popup(&PopupId::WallpaperPicker, &cx))
+        .ok_or("a component has the picker")?;
+    let spec = SurfaceSpec {
+        keyboard: popup.keyboard(),
+        ..SurfaceSpec::new(Band::Popup, fixtures::OUTPUT, popup.place().unwrap_or(Place::Cover))
+    };
+    let picker = host.open(spec, now);
+    ui.surfaces.insert(picker, UiSurface::Popup);
+    ui.popup = Some(OpenPopup {
+        id: picker,
+        output: fixtures::OUTPUT.to_owned(),
+        button: None,
+        popup,
+    });
+    host.ensure_layouts(&ui, &mut deco, &theme, now, &mut stats);
+
+    let surfaces = [band, picker];
+    let mut painters = [Painter::new(), Painter::new()];
+    let no_pictures = Pictures::none();
+    // Front to back, whether every primitive became one element, and whether a picture is still
+    // on its way.
+    let mut paint = |renderer: &mut VulkanRenderer, deco: &mut Decorations, host: &ShellHost, surfaces: &[ShellId]| {
+        let mut elements = Vec::new();
+        let mut whole = true;
+        let mut pending = false;
+        for (id, painter) in surfaces.iter().zip(painters.iter_mut()).rev() {
+            let (Some(frame), Some(at)) = (host.frame(*id), host.rect(*id)) else {
+                whole = false;
+                continue;
+            };
+            let own = painter.elements(frame, at.loc, scale, renderer, deco, &no_pictures, &output.color);
+            whole &= own.len() == frame.prims.len() && !painter.provisional();
+            pending |= painter.pending();
+            elements.extend(own);
+        }
+        (elements, whole, pending)
+    };
+    let mut age = 0;
+    let mut whole = false;
+    for _ in 0..64 {
+        deco.images_mut().begin_frame(renderer);
+        let (elements, all, pending) = paint(renderer, &mut deco, &host, &surfaces);
+        render(renderer, &mut tracker, &mut target, age, &elements)?;
+        (age, whole) = (1, all);
+        if !pending {
+            break;
+        }
+    }
+    report.check(&format!("{name}: elements"), whole, "one element per primitive");
+
+    let anchors = host.anchors(fixtures::OUTPUT, &ui);
+    let anchor = |key: &str| anchors.iter().find(|anchor| anchor.key == key);
+    let cells = anchors
+        .iter()
+        .filter(|anchor| anchor.key.starts_with("wallpaper:"))
+        .count();
+    let current = anchor("wallpaper:Nature/Forest.png");
+    report.check(
+        &format!("{name}: the picker"),
+        anchor("wallpaper-picker").is_some_and(|anchor| anchor.rect == Rectangle::from_size(host_size))
+            && cells == fixtures::WALLPAPERS.len()
+            && current.is_some_and(|anchor| anchor.state.selected && anchor.state.focused)
+            && anchor("wallpaper-picker:count").and_then(|anchor| anchor.label.as_deref()) == Some("6 images"),
+        format!("{cells} cells, current {current:?}"),
+    );
+
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    // Sorted by relative path: Abstract first, the current Forest fifth, neither hovered.
+    let g = Geometry::new(host_size);
+    let centre = |index: usize| {
+        let cell = g.cell_rect(index, 0);
+        Point::from((
+            f64::from(cell.loc.x + cell.size.w / 2) + 0.5,
+            f64::from(cell.loc.y + cell.size.h / 3) + 0.5,
+        ))
+    };
+    let checks = [
+        (
+            "the scrim over the wallpaper",
+            Point::from((8.5, 8.5)),
+            vec![theme.desktop, picture_colour, SCRIM],
+        ),
+        ("the first thumbnail", centre(0), vec![colour(5)]),
+        ("the current one's thumbnail", centre(4), vec![colour(1)]),
+    ];
+    for (what, p, layers) in checks {
+        let result = matches(output, &pixels, p, &layers);
+        report.check(&format!("{name}: {what}"), result.is_ok(), format!("{result:?}"));
+    }
+    // The rest against the model, the wallpaper standing in as a fill of its colour.
+    let mut wallpaper = Frame::new(host_size);
+    wallpaper.fill(
+        (widget_id("preview/wallpaper"), 0),
+        wallpaper.bounds(),
+        picture_colour,
+        [0.0; 4],
+    );
+    let picker_frame = host.frame(picker).ok_or("the picker is laid out")?;
+    check_pixels(
+        &name,
+        output,
+        &pixels,
+        &[(&wallpaper, (0, 0).into()), (picker_frame, (0, 0).into())],
+        &no_pictures,
+        report,
+    );
+
+    // Drawn again, nothing changed: nothing is damaged.
+    host.ensure_layouts(&ui, &mut deco, &theme, now, &mut stats);
+    let (elements, ..) = paint(renderer, &mut deco, &host, &surfaces);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // The pointer on the first cell: its border and its name show, nothing else changes.
+    let first = fixtures::wallpapers()
+        .into_iter()
+        .find(|item| item.rel_path == "Abstract.png")
+        .ok_or("the fixture has Abstract.png")?;
+    if let Some(state) = host.state_mut(picker) {
+        state.hover = Some(cell_widget(first.id));
+    }
+    host.invalidate(picker);
+    host.ensure_layouts(&ui, &mut deco, &theme, now, &mut stats);
+    let (elements, ..) = paint(renderer, &mut deco, &host, &surfaces);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    let cell = g.cell_rect(0, 0);
+    report.check(
+        &format!("{name}: a hovered cell damages that cell only"),
+        damaged_exactly(&damage, &[cell], scale),
+        format!("damage {damage:?} within {cell:?}"),
+    );
+
+    // The picker closes; the band fades to the next picture once it is uploaded.
+    host.close(picker);
+    ui.popup = None;
+    ui.surfaces.remove(&picker);
+    upload(renderer, &mut deco, images::key(NEXT))?;
+    let started = ui
+        .wallpapers
+        .step(fixtures::OUTPUT, Some(images::key(NEXT)), now, FADE, |key| {
+            stored(&deco, key)
+        });
+    now += FADE / 2;
+    let next_change = ui.wallpapers.next_change(fixtures::OUTPUT, now);
+    host.invalidate(band);
+    host.ensure_layouts(&ui, &mut deco, &theme, now, &mut stats);
+    let (elements, ..) = paint(renderer, &mut deco, &host, &[band]);
+    render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let middle = Point::from((f64::from(host_size.w / 2) + 0.5, f64::from(host_size.h / 2) + 0.5));
+    let half = matches(
+        output,
+        &pixels,
+        middle,
+        &[
+            theme.desktop,
+            picture_colour.with_alpha(127),
+            next_colour.with_alpha(128),
+        ],
+    );
+    report.check(
+        &format!("{name}: halfway through the cross-fade"),
+        started && next_change == Some(now + Duration::from_millis(1)) && half.is_ok(),
+        format!("started {started}, next change {next_change:?}, {half:?}"),
+    );
+    // Over: the next picture alone.
+    now += FADE / 2;
+    ui.wallpapers
+        .step(fixtures::OUTPUT, Some(images::key(NEXT)), now, FADE, |key| {
+            stored(&deco, key)
+        });
+    host.invalidate(band);
+    host.ensure_layouts(&ui, &mut deco, &theme, now, &mut stats);
+    let (elements, ..) = paint(renderer, &mut deco, &host, &[band]);
+    render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let over = matches(output, &pixels, middle, &[next_colour]);
+    let pictures = host.frame(band).map(|frame| {
+        frame
+            .prims
+            .iter()
+            .filter(|prim| matches!(prim, Prim::Image { .. }))
+            .count()
+    });
+    report.check(
+        &format!("{name}: the cross-fade over"),
+        over.is_ok() && pictures == Some(1) && ui.wallpapers.next_change(fixtures::OUTPUT, now).is_none(),
+        format!("{over:?}, {pictures:?} pictures"),
     );
     Ok(())
 }

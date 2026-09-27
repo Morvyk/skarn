@@ -33,6 +33,7 @@ pub mod idle;
 pub mod lock_screen;
 pub mod mixer;
 pub mod launcher;
+pub mod wallpaper;
 
 /// The panel's state (contract A2).
 #[derive(Debug, Default)]

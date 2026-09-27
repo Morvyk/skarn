@@ -1093,6 +1093,8 @@ impl Skarn {
         // What drawing evicted and what the outputs became need a look every turn (CORE.3).
         if self.panel.enabled {
             self.panel_images_poll();
+            // The wallpaper bands follow the pictures and their uploads (CMP.13).
+            self.panel_wallpaper_poll();
         }
         if !self.panel.core.dirty {
             return;
