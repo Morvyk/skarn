@@ -62,6 +62,7 @@ pub mod anchors;
 pub mod focus;
 pub mod input;
 pub mod place;
+pub mod preview;
 pub mod scene;
 pub mod timers;
 

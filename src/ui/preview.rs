@@ -78,6 +78,11 @@
 //! stand-in desktop; an idle render damages nothing, and hovering a bar button, moving the
 //! slider, stepping the line a pixel and choosing the other tab each damage only that widget.
 //!
+//! The panel's host (02 §7, §17.3) is rendered for the same outputs by its own scenes
+//! (`src/panel/host/preview.rs`): the bar, its damage, a popup with its shadow, a stack of toasts
+//! and a fullscreen window, painted by the display's scene code from a stand-in source, written to
+//! `<out-dir>/host-<scene>-<scale>x-<sdr|hdr>.png`.
+//!
 //! The PNGs are 8-bit sRGB, and for HDR 16-bit PQ/BT.2020 with a `cICP` chunk, which
 //! HDR-capable viewers show as an HDR output would.
 
@@ -263,6 +268,7 @@ pub fn run(out_dir: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
             let output = PreviewOutput::new(size.into(), scale, hdr);
             preview_widgets(&mut renderer, &decorations, &output, &dir, &mut report)?;
             preview_menus(&mut renderer, &decorations, &output, &dir, &mut report)?;
+            crate::panel::host::preview::run(&mut renderer, &decorations, &output, &dir, &mut report)?;
         }
     }
     // The panel's scenes (CMP.1 and each component after it): a 1280 × 720 output.
@@ -332,7 +338,7 @@ impl PreviewOutput {
 
     /// The output as the compositor would have it, named `name`, at `location` in the global
     /// space.
-    fn output(&self, name: &str, location: Point<i32, Logical>) -> Output {
+    pub(crate) fn output(&self, name: &str, location: Point<i32, Logical>) -> Output {
         let properties = PhysicalProperties {
             size: (0, 0).into(),
             subpixel: Subpixel::Unknown,
@@ -4256,7 +4262,7 @@ fn side(r: Rectangle<f64, Logical>, radii: [f32; 4], p: Point<f64, Logical>, mar
 
 /// The colours `frame`, drawn with its card at `origin`, puts at `point` (output-local),
 /// appended back to front to `layers`; `None` where the model cannot tell (see [`EDGE`]).
-fn model(
+pub(crate) fn model(
     frame: &Frame,
     origin: Point<i32, Logical>,
     point: Point<f64, Logical>,
@@ -4354,7 +4360,17 @@ fn pixel_at(output: &PreviewOutput, p: Point<f64, Logical>) -> (i32, i32) {
 
 /// Whether the rendered pixel at `p` matches the model for `layers`; the difference if not.
 fn matches(output: &PreviewOutput, pixels: &[u8], p: Point<f64, Logical>, layers: &[Rgba]) -> Result<(), String> {
-    let (x, y) = pixel_at(output, p);
+    matches_pixel(output, pixels, pixel_at(output, p), layers)
+}
+
+/// Whether the rendered physical pixel (`x`, `y`) matches the model for `layers`; the difference
+/// if not.
+pub(crate) fn matches_pixel(
+    output: &PreviewOutput,
+    pixels: &[u8],
+    (x, y): (i32, i32),
+    layers: &[Rgba],
+) -> Result<(), String> {
     let got = output.pixel(pixels, x, y);
     let want = expected(output, layers);
     let ok = got.iter().zip(want).all(|(g, w)| (g - w).abs() <= output.tolerance());
