@@ -71,6 +71,13 @@
 //! them against the model. An idle render and an easing step too small to see (under 1/64°)
 //! damage nothing; a visible step damages the dial and nothing else.
 //!
+//! The panel's widgets (02 §12.1–§12.4) are drawn on a card of their own in the panel's
+//! translucent theme: a strip of the bar with three buttons (one of them open), a segmented
+//! control, a slider, a progress line, two list rows (one selected) and a count badge, written to
+//! `<out-dir>/widgets-<scale>x-<sdr|hdr>.png`. The card is checked against the model over the
+//! stand-in desktop; an idle render damages nothing, and hovering a bar button, moving the
+//! slider, stepping the line a pixel and choosing the other tab each damage only that widget.
+//!
 //! The PNGs are 8-bit sRGB, and for HDR 16-bit PQ/BT.2020 with a `cICP` chunk, which
 //! HDR-capable viewers show as an HDR output would.
 
@@ -242,6 +249,12 @@ pub fn run(out_dir: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
         for hdr in [false, true] {
             let output = PreviewOutput::new(size.into(), scale, hdr);
             preview_shapes(&mut renderer, &mut deco, &output, &dir, &mut report)?;
+        }
+    }
+    for (size, scale) in OUTPUTS {
+        for hdr in [false, true] {
+            let output = PreviewOutput::new(size.into(), scale, hdr);
+            preview_widgets(&mut renderer, &decorations, &output, &dir, &mut report)?;
         }
     }
     for shot in Shot::ALL {
@@ -2554,6 +2567,259 @@ fn preview_paragraphs(
         !damage.is_empty() && damage.iter().all(|r| field.contains_rect(*r)),
         format!("damage {damage:?} within {field:?}"),
     );
+    Ok(())
+}
+
+// ---- the panel's widgets ------------------------------------------------------------------
+
+/// Where the widget card is on the output, and its size.
+const WIDGETS_AT: (i32, i32) = (60, 60);
+const WIDGETS_CARD: (i32, i32) = (440, 290);
+
+/// What the widget card shows: the slider's value, the progress line's fraction, the current
+/// tab and the widget under the pointer.
+#[derive(Clone, Copy)]
+struct WidgetSample {
+    slider: f32,
+    line: f32,
+    tab: usize,
+    hover: Option<WidgetId>,
+}
+
+/// The rectangles of the widget card's parts: the bell button, the tabs, the slider and the line.
+struct WidgetRects {
+    bell: Rect,
+    tabs: Rect,
+    slider: Rect,
+    line: Rect,
+}
+
+/// The widget card (02 §12.1–§12.4) in the panel's theme: a strip of the bar with three buttons
+/// (a glyph, a glyph with a count, the clock with its popup open), a segmented control, a slider,
+/// a progress line, a row with a subtitle and a percentage, a selected row and a count badge.
+fn widget_card(panel: &crate::panel::theme::PanelTheme, sample: WidgetSample) -> (Frame, WidgetRects) {
+    use super::kit::widgets::{
+        progress::progress,
+        row::{
+            badge_count, badge_count_size, list_row, panel_button, ButtonContent, Label, PanelButton, RowContent,
+            RowIcon,
+        },
+        slider::{slider, SliderSpec},
+        tabs::{tabs, TAB_HEIGHT},
+        Ctx,
+    };
+    use crate::panel::theme::PanelText;
+
+    let theme = panel.kit();
+    let state = WidgetState {
+        hover: sample.hover,
+        ..WidgetState::default()
+    };
+    let ctx = Ctx {
+        theme: &theme,
+        state: &state,
+    };
+    let id = widget_id("widgets");
+    let (w, h) = WIDGETS_CARD;
+    let bar_h = panel.bar_height;
+    let mut frame = Frame::new((w, h).into());
+    frame.fill((id, 0), rect(0, 0, w, bar_h), panel.bar, [6.0, 6.0, 0.0, 0.0]);
+    frame.fill((id, 1), rect(0, bar_h, w, h - bar_h), panel.popup, [0.0, 0.0, 6.0, 6.0]);
+
+    let glyph = panel.font(PanelText::Glyph);
+    let plain = PanelButton::default();
+    let launcher = rect(4, 0, bar_h, bar_h);
+    let content = ButtonContent::Glyph(Label::new("\u{f303}", glyph));
+    panel_button(
+        &mut frame,
+        &ctx,
+        widget_id("widgets/launcher"),
+        launcher,
+        &content,
+        &plain,
+    );
+    let bell = rect(58, 0, 12 + 16 + 4 + 10 + 12, bar_h);
+    let content = ButtonContent::GlyphCaption {
+        glyph: Label::new("\u{f0f3}", glyph),
+        caption: Label::new("3", panel.font(PanelText::Caption)),
+    };
+    panel_button(&mut frame, &ctx, widget_id("widgets/bell"), bell, &content, &plain);
+    let clock = rect(120, 0, 70, bar_h);
+    let content = ButtonContent::Text(Label::new("12:34", panel.font(PanelText::Strong)));
+    let open = PanelButton { open: true, ..plain };
+    panel_button(&mut frame, &ctx, widget_id("widgets/clock"), clock, &content, &open);
+
+    let tabs_rect = rect(16, bar_h + 16, w - 32, TAB_HEIGHT);
+    let labels = ["Mixer", "Devices"];
+    tabs(
+        &mut frame,
+        &ctx,
+        widget_id("widgets/tabs"),
+        tabs_rect,
+        &labels,
+        sample.tab,
+    );
+    let slider_rect = rect(16, tabs_rect.loc.y + TAB_HEIGHT + 16, w - 32, 20);
+    let spec = SliderSpec::new(sample.slider);
+    slider(&mut frame, &ctx, widget_id("widgets/slider"), slider_rect, &spec);
+    let line = rect(16, slider_rect.loc.y + 20 + 16, w - 32, 2);
+    progress(
+        &mut frame,
+        &ctx,
+        widget_id("widgets/line"),
+        line,
+        sample.line,
+        theme.accent,
+    );
+
+    let row = rect(16, line.loc.y + 2 + 14, w - 32, 44);
+    let content = RowContent {
+        icon: Some(RowIcon::Glyph(Label::new(
+            "\u{f028}",
+            panel.font(PanelText::GlyphSmall),
+        ))),
+        icon_size: 28,
+        title: "Firefox",
+        subtitle: Some("Speakers"),
+        trailing: Some("45%"),
+        trailing_width: 36,
+        ..RowContent::default()
+    };
+    list_row(&mut frame, &ctx, widget_id("widgets/row"), row, &content);
+    let selected = rect(16, row.loc.y + 44 + 4, w - 32, 30);
+    let content = RowContent {
+        title: "Headphones",
+        selected: true,
+        ..RowContent::default()
+    };
+    list_row(&mut frame, &ctx, widget_id("widgets/selected"), selected, &content);
+    let (bw, bh) = badge_count_size(&theme, 3);
+    let badge = rect(16, selected.loc.y + 30 + 10, bw, bh);
+    badge_count(&mut frame, &ctx, widget_id("widgets/badge"), badge, 3, theme.accent);
+    let rects = WidgetRects {
+        bell,
+        tabs: tabs_rect,
+        slider: slider_rect,
+        line,
+    };
+    (frame, rects)
+}
+
+/// The widget scene (02 §12.1–§12.4, §17.3): the panel's buttons, tabs, slider, progress line,
+/// rows and badge on the real renderer in the panel's translucent theme. Checks the card against
+/// the model (the translucent fills blended over the stand-in desktop), that every primitive is
+/// one element, that an idle render damages nothing, and that hovering a bar button, moving the
+/// slider, stepping the line a pixel and choosing the other tab each damage only that widget.
+/// Written to `<out-dir>/widgets-<scale>x-<sdr|hdr>.png`.
+fn preview_widgets(
+    renderer: &mut VulkanRenderer,
+    decorations: &crate::decor::DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    let name = output.name("widgets");
+    let host = output.logical();
+    let scale = Scale::from(output.scale);
+    let mut deco = Decorations::new(decorations);
+    // The preview may wait for the fonts; the panel never does.
+    deco.text_renderer();
+    let panel = crate::panel::theme::PanelTheme::from_config(decorations, &Default::default(), 1);
+    let sample = WidgetSample {
+        slider: 0.4,
+        line: 0.5,
+        tab: 0,
+        hover: None,
+    };
+    let started = std::time::Instant::now();
+    let (card, rects) = widget_card(&panel, sample);
+    let layout_time = started.elapsed();
+
+    let behind = backdrop(host);
+    let origin = Point::from(WIDGETS_AT);
+    let no_pictures = Pictures(HashMap::new());
+    let mut backdrop_painter = Painter::new();
+    let mut painter = Painter::new();
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let mut paint = |renderer: &mut VulkanRenderer, deco: &mut Decorations, painter: &mut Painter, card: &Frame| {
+        let mut elements = painter.elements(card, origin, scale, renderer, deco, &no_pictures, &output.color);
+        let own = elements.len();
+        elements.extend(backdrop_painter.elements(
+            &behind,
+            (0, 0).into(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        (elements, own)
+    };
+
+    let started = std::time::Instant::now();
+    let (elements, own) = paint(renderer, &mut deco, &mut painter, &card);
+    let paint_time = started.elapsed();
+    println!("  {name}: layout {layout_time:?}, paint {paint_time:?}");
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    report.check(
+        &format!("{name}: elements"),
+        own == card.prims.len() && !painter.provisional(),
+        format!("{own} elements for {} primitives", card.prims.len()),
+    );
+
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    check_pixels(
+        &name,
+        output,
+        &pixels,
+        &[(&behind, (0, 0).into()), (&card, origin)],
+        &no_pictures,
+        report,
+    );
+
+    // Drawn again, nothing changed: nothing is damaged.
+    let (elements, _) = paint(renderer, &mut deco, &mut painter, &card);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // One change at a time, each on top of the ones before, each damaging its widget only.
+    let hovered = WidgetSample {
+        hover: Some(widget_id("widgets/bell")),
+        ..sample
+    };
+    let moved = WidgetSample { slider: 0.6, ..hovered };
+    let stepped = WidgetSample {
+        line: 0.5 + 1.0 / rects.line.size.w as f32,
+        ..moved
+    };
+    let other_tab = WidgetSample { tab: 1, ..stepped };
+    let changes = [
+        ("hovering a bar button", hovered, rects.bell),
+        ("moving the slider", moved, rects.slider),
+        ("stepping the line a pixel", stepped, rects.line),
+        ("choosing the other tab", other_tab, rects.tabs),
+    ];
+    for (what, sample, within) in changes {
+        let (card, _) = widget_card(&panel, sample);
+        let (elements, _) = paint(renderer, &mut deco, &mut painter, &card);
+        let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+        // No focus ring shows, so nothing reaches outside the widget; a pixel for the rounding.
+        let within = physical_rect(origin, grow(within, 1), scale);
+        report.check(
+            &format!("{name}: {what} damages it only"),
+            !damage.is_empty() && damage.iter().all(|r| within.contains_rect(*r)),
+            format!("damage {damage:?} within {within:?}"),
+        );
+    }
     Ok(())
 }
 

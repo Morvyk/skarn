@@ -30,6 +30,11 @@ use super::{
 };
 use crate::decor::{buttons::Glyph, IconSource, Rgba};
 
+pub mod progress;
+pub mod row;
+pub mod slider;
+pub mod tabs;
+
 /// The outer ring: keyboard focus.
 const PART_FOCUS: u8 = 0;
 /// The ring inside it: selection, or the gap between the focus ring and the widget.
