@@ -261,6 +261,84 @@ impl TestCtl {
     pub fn type_text(&self, text: &str) {
         self.call("type", json!({ "text": text }));
     }
+
+    /// `set-wall-clock` (contract A13): runs the panel's wall clock from `set`, or on the
+    /// system's clock again with [`WallClockSet::system`]. Monotonic timers are untouched.
+    pub fn set_wall_clock(&self, set: WallClockSet) {
+        self.call("set-wall-clock", set.fields());
+    }
+}
+
+/// Where `set-wall-clock` puts the panel's wall clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WallClockSet {
+    /// `None`: the system's clock (the other fields are then not sent).
+    pub base: Option<WallClockBase>,
+    /// The zone, seconds east of UTC (panel sessions run with `TZ=UTC`).
+    pub utc_offset_s: i32,
+    /// The time stands still instead of running on.
+    pub frozen: bool,
+}
+
+/// Where the overridden time starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WallClockBase {
+    /// At this Unix time, milliseconds.
+    UnixMs(i64),
+    /// At the system's time plus this, milliseconds.
+    OffsetMs(i64),
+}
+
+impl WallClockSet {
+    /// Back to the system's clock.
+    pub const fn system() -> WallClockSet {
+        WallClockSet {
+            base: None,
+            utc_offset_s: 0,
+            frozen: false,
+        }
+    }
+
+    /// From Unix time `unix_ms` on, in UTC.
+    pub const fn at(unix_ms: i64) -> WallClockSet {
+        WallClockSet {
+            base: Some(WallClockBase::UnixMs(unix_ms)),
+            utc_offset_s: 0,
+            frozen: false,
+        }
+    }
+
+    /// The system's time plus `ms`, in UTC.
+    pub const fn offset(ms: i64) -> WallClockSet {
+        WallClockSet {
+            base: Some(WallClockBase::OffsetMs(ms)),
+            utc_offset_s: 0,
+            frozen: false,
+        }
+    }
+
+    /// In the zone `utc_offset_s` seconds east of UTC.
+    pub const fn utc_offset(self, utc_offset_s: i32) -> WallClockSet {
+        WallClockSet { utc_offset_s, ..self }
+    }
+
+    /// Standing still.
+    pub const fn frozen(self) -> WallClockSet {
+        WallClockSet { frozen: true, ..self }
+    }
+
+    /// The verb's fields.
+    fn fields(&self) -> Value {
+        match self.base {
+            None => json!({}),
+            Some(WallClockBase::UnixMs(unix_ms)) => {
+                json!({ "unix_ms": unix_ms, "utc_offset_s": self.utc_offset_s, "frozen": self.frozen })
+            }
+            Some(WallClockBase::OffsetMs(ms)) => {
+                json!({ "offset_ms": ms, "utc_offset_s": self.utc_offset_s, "frozen": self.frozen })
+            }
+        }
+    }
 }
 
 /// A reply's `ok` object or its error.
@@ -321,6 +399,19 @@ mod tests {
             ("1".into(), vec!["super", "ctrl", "alt", "shift"])
         );
         assert_eq!(split_chord("Alt+F4"), ("F4".into(), vec!["alt"]));
+    }
+
+    #[test]
+    fn wall_clock_sets_are_the_verbs_fields() {
+        assert_eq!(WallClockSet::system().fields(), json!({}));
+        assert_eq!(
+            WallClockSet::at(1_790_517_910_000).fields(),
+            json!({ "unix_ms": 1_790_517_910_000_i64, "utc_offset_s": 0, "frozen": false })
+        );
+        assert_eq!(
+            WallClockSet::offset(65_000).utc_offset(-18_000).frozen().fields(),
+            json!({ "offset_ms": 65_000, "utc_offset_s": -18_000, "frozen": true })
+        );
     }
 
     #[test]
