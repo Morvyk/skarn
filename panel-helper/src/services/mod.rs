@@ -16,6 +16,7 @@
 //! below.
 
 pub mod apps;
+pub mod calc;
 pub mod desktop;
 pub mod audio;
 pub mod power;
@@ -67,6 +68,7 @@ pub fn registry() -> Vec<ServiceSpec> {
         power::spec(),
         power::sleep_lock_spec(),
         stats::spec(),
+        calc::spec(),
     ]
 }
 
