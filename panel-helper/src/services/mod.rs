@@ -60,8 +60,7 @@ pub const BUS_PATIENCE: Duration = Duration::from_secs(1);
 pub fn registry() -> Vec<ServiceSpec> {
     vec![
         apps::spec(),
-        ServiceSpec::new(Service::Weather,
-        Some(Domain::Weather), weather::run),
+        ServiceSpec::new(Service::Weather, Some(Domain::Weather), weather::run),
         audio::spec(),
     ]
 }
