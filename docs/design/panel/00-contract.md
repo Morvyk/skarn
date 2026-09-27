@@ -792,6 +792,37 @@ packages must do.`
   peer's pid (else exit 2). Logging to stderr filtered by `SKARN_AUTH_LOG`. `HelperHello.services` is
   `[Pam]` until AUTH.2 adds Polkit; `ToAuth::Polkit*` is ignored until then. Result mapping: auth
   errors → Wrong; other failures → Error(pam_strerror). Makefile install lines are DEL.1's.
+* **L12 (wave 4, CFG.4).** The whole `--check-config` report is `config::lint::report(path, cfg, env,
+  facts)` (main.rs only gathers `Facts` and prints); CMP.2 appends its chord rule to `lint::notes()`.
+  Helper names and their override variables are constants in lint.rs (CORE.* may centralise them);
+  lint's PAM lookup copies skarn-auth's order (a third copy: keep them in step).
+* **L13 (wave 4, CORE.2).** skarn-auth is spawned, linked and tracked by CORE.5 (not CORE.2).
+  `attach_for_test` is `#[cfg(test)]`. `PanelEvent` already carries `LockRequested` and
+  `SleepImminent { cookie }`; CORE.5 adds the 4 s `SleepLockReady` logic. Image, ImageGone,
+  ClipboardWant and clipboard memfds are validated and closed until CORE.3/CORE.4 handle them.
+* **L14 (wave 4, helper services).** The helper registry (`panel-helper/src/services/mod.rs`
+  `registry()`) holds apps, weather, audio, power, sleep lock, stats; each later service appends its
+  spec. HLP.2: absolute `Icon=` paths are sent as `IconRef::None` until HLP.13's pipeline decodes them;
+  DBusActivate patience 9 s. HLP.13: image cache 64 MiB, entries > 16 MiB not cached, a fuzz crate at
+  `panel-helper/fuzz/`. HLP.8: offline blocks everything but `file://`; a fixture URL is the whole
+  answer; `WeatherRefresh` answers Ok at once (the result comes as the Weather object). HLP.6:
+  reconnect every 2 s, `CONNECT_PATIENCE` 5 s; card node volume from the active Route. HLP.7: an
+  unreadable NVIDIA card is `GpuStats::Unsupported`; the first sample of each watch has
+  `cpu_percent: None`. HLP.12: Power and SleepLock are two ServiceSpecs; caps are asked at start and
+  on changes (no refresh-before-grid message); a Challenge/No/Na cap refuses with `Failure::Denied`.
+* **L15 (wave 4, AUTH.2).** Polkit tests live in `testkit/tests/auth_polkit.rs`. Retries follow 01 (a
+  new PolkitStart, up to 3 tries). Group identities and out-of-range indexes answer an Error without
+  counting a try. Spawn fallback only on ENOENT/ECONNREFUSED. `polkit_agent` is read from the first
+  Hello only (a change applies at the next start).
+* **L16 (wave 4, KIT.2/KIT.6).** `Prim::Paragraph { .., link_color }`; `Prim::Dots` is one element;
+  `TextMeasure::paragraph -> ParagraphMetrics { lines, height, width, links, truncated }`. The Nerd
+  glyph font is the panel font only when installed and named "Nerd". `AnimState::value(key, target,
+  motion, now)`; `WallTime.provisional`; `WallClock::{tick, attach, detach, attach_timer, armed}`;
+  `Resolution` is re-exported from `src/ui/kit/time.rs`. Test socket `ErrorCode::Unsupported`.
+* **L17 (wave 4, DEL.1/DEL.3).** The Makefile checks `test-seams=no` on `$(RELEASE)/skarn-auth` before
+  installing; the PAM file is A10's two `pam_unix` lines. The Quickshell import is a module of the
+  helper binary, runs before `serve()`, and is skipped when any Skarn target file already exists (A17
+  layout: DND, wallpaper and the `imported` marker under the panel state dir).
 
 ---
 
