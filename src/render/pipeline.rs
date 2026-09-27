@@ -198,6 +198,40 @@ mod tests {
             [0.0; 3]
         );
     }
+
+    /// `build.rs` watches every `shaders/*.glsl`, but a mistyped `#include` would only fail when
+    /// `glslc` runs, and a build that falls back to the prebuilt SPIR-V never runs it. So every
+    /// `#include "x"` in `shaders/` must name an existing `.glsl` file there (a `.glsl` so the
+    /// build script's glob watches it).
+    #[test]
+    fn every_shader_include_names_an_existing_glsl_file() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
+        let mut includes = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.is_file() {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            for (n, line) in source.lines().enumerate() {
+                let Some(rest) = line.trim_start().strip_prefix("#include") else {
+                    continue;
+                };
+                let at = format!("{}:{}", path.display(), n + 1);
+                let name = rest
+                    .trim()
+                    .strip_prefix('"')
+                    .and_then(|r| r.split_once('"'))
+                    .map(|(name, _)| name)
+                    .unwrap_or_else(|| panic!("{at}: expected #include \"file\", got {line:?}"));
+                assert!(name.ends_with(".glsl"), "{at}: {name:?} is not a .glsl file, so build.rs does not watch it");
+                assert!(dir.join(name).is_file(), "{at}: {name:?} does not exist in shaders/");
+                includes += 1;
+            }
+        }
+        // The shaders do include files; finding none means the scan itself is broken.
+        assert!(includes > 0, "found no #include in {}", dir.display());
+    }
 }
 
 /// The four pipelines for one colour attachment format.
