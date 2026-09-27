@@ -26,8 +26,9 @@
 //! once that much real time has passed; the tests look at the outcome right after the call that
 //! should cause it.
 //!
-//! The anchor-based helpers (`anchors()`, `click(anchor)`, `hover(anchor, for)`) are CMP.1's,
-//! which appends them here once the components have anchors (A12).
+//! The anchor-based helpers ([`PanelHarness::anchors`], [`PanelHarness::click`],
+//! [`PanelHarness::hover`]) are CMP.1's (A12): a test names what it clicks by its anchor's key
+//! (`launcher`, `pill:2`, `clock`), wherever the layout put it, the way the e2e scenarios do.
 
 // The kit serves every area's in-process tests (A12): not all of it has a user before theirs.
 #![allow(dead_code)]
@@ -53,7 +54,7 @@ use smithay::{
 };
 
 use super::{
-    host::{MouseButton, ShellSource},
+    host::{Anchor, MouseButton, ShellSource},
     StandIn,
 };
 use crate::{
@@ -826,6 +827,63 @@ impl PanelHarness {
             self.harness.key(*key, KeyState::Released, InputSource::Physical, true);
         }
         self.turn();
+    }
+}
+
+/*
+ * Anchors (CMP.1)
+ */
+
+impl PanelHarness {
+    /// The anchors of every output, left to right, each with its output's name, as the next
+    /// paint shows them (the `panel-layout` verb's data; rectangles output-local).
+    pub(crate) fn anchors(&mut self) -> Vec<(String, Anchor)> {
+        let outputs: Vec<String> = self.harness.state.space.outputs().map(|output| output.name()).collect();
+        outputs
+            .into_iter()
+            .flat_map(|output| {
+                let anchors = self.harness.state.panel_anchors(&output);
+                anchors.into_iter().map(move |anchor| (output.clone(), anchor))
+            })
+            .collect()
+    }
+
+    /// The anchor `key` and its output; fails the test when no output shows it.
+    pub(crate) fn anchor(&mut self, key: &str) -> (String, Anchor) {
+        let anchors = self.anchors();
+        let keys: Vec<&str> = anchors.iter().map(|(_, anchor)| anchor.key.as_str()).collect();
+        let found = anchors.iter().find(|(_, anchor)| anchor.key == key).cloned();
+        found.unwrap_or_else(|| panic!("no anchor {key:?} among {keys:?}"))
+    }
+
+    /// The middle of anchor `key`, in global logical coordinates.
+    pub(crate) fn anchor_point(&mut self, key: &str) -> Point<f64, Logical> {
+        let (output, anchor) = self.anchor(key);
+        let state = &self.harness.state;
+        let origin = state
+            .space
+            .outputs()
+            .find(|candidate| candidate.name() == output)
+            .and_then(|found| state.space.output_geometry(found))
+            .map_or(Point::default(), |geometry| geometry.loc);
+        let rect = anchor.rect;
+        Point::from((
+            f64::from(origin.x + rect.loc.x) + f64::from(rect.size.w) / 2.0,
+            f64::from(origin.y + rect.loc.y) + f64::from(rect.size.h) / 2.0,
+        ))
+    }
+
+    /// Left-clicks the middle of anchor `key`.
+    pub(crate) fn click(&mut self, key: &str) {
+        let point = self.anchor_point(key);
+        self.click_at(point, MouseButton::Left);
+    }
+
+    /// Moves the pointer onto the middle of anchor `key` and rests there for `rest` on the fake
+    /// clock.
+    pub(crate) fn hover(&mut self, key: &str, rest: Duration) {
+        let point = self.anchor_point(key);
+        self.hover_at(point, rest);
     }
 }
 

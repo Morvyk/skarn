@@ -334,7 +334,9 @@ pub trait ShellSource {
 }
 
 /// The source while no component fills the surfaces: every card empty, so the host draws only
-/// its own parts (the bar's strip, the wallpaper's backdrop).
+/// its own parts (the bar's strip, the wallpaper's backdrop). The components fill them since
+/// CMP.1; a test or preview may still stand it in.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoContent;
 
@@ -750,6 +752,12 @@ impl ShellHost {
         std::mem::take(&mut self.dismissed)
     }
 
+    /// Asks the event loop to flush the host soon (a hook saw a change the panel's components
+    /// draw from, CMP.1): the flush lets them catch up.
+    pub fn wake(&self) {
+        self.ping();
+    }
+
     /// Whether a surface of `band` is open (on `output`, or anywhere).
     pub fn is_open(&self, band: Band, output: Option<&str>) -> bool {
         self.surfaces
@@ -1047,7 +1055,7 @@ impl Skarn {
         }
         let now: Duration = self.clock.now().into();
         let panel = &mut self.panel;
-        let source = super::source(&panel.stand_in);
+        let source = super::source(&panel.stand_in, &panel.ui);
         panel
             .host
             .ensure_layouts(source, &mut self.decorations, &panel.theme, now, &mut panel.stats);
@@ -1091,6 +1099,8 @@ impl Skarn {
             let (host, source) = self.panel.host_and_source();
             host.wall_tick(source, true);
         }
+        // The components hear what input and the hooks queued for them (CMP.1).
+        self.panel_apply();
         let wall = self.panel.clock.now(now);
         let (host, source) = self.panel.host_and_source();
         let wants = host.wall_wants(source, &wall);

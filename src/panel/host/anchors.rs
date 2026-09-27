@@ -201,7 +201,7 @@ impl Panel {
     /// The anchors of `output` (04 [KIT-anchors]) as the surfaces were last laid out; the
     /// compositor's [`Skarn::panel_anchors`] lays out what is stale first.
     pub fn anchors(&self, output: &str) -> Vec<Anchor> {
-        self.host.anchors(output, super::super::source(&self.stand_in))
+        self.host.anchors(output, super::super::source(&self.stand_in, &self.ui))
     }
 }
 

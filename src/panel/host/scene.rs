@@ -101,7 +101,7 @@ impl Panel {
         if self.host.is_empty() {
             return None;
         }
-        let source = super::super::source(&self.stand_in);
+        let source = super::super::source(&self.stand_in, &self.ui);
         Some(ShellScene {
             host: &mut self.host,
             source,

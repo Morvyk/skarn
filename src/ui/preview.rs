@@ -265,6 +265,8 @@ pub fn run(out_dir: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
             preview_menus(&mut renderer, &decorations, &output, &dir, &mut report)?;
         }
     }
+    // The panel's scenes (CMP.1 and each component after it): a 1280 × 720 output.
+    crate::panel::preview::run(&mut renderer, &decorations, &dir, &mut report)?;
     for shot in Shot::ALL {
         for (size, scale) in OUTPUTS {
             for hdr in [false, true] {
@@ -283,13 +285,13 @@ pub fn run(out_dir: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
 
 /// Collects PASS/FAIL results.
 #[derive(Default)]
-struct Report {
+pub(crate) struct Report {
     passed: usize,
     failed: usize,
 }
 
 impl Report {
-    fn check(&mut self, name: &str, ok: bool, detail: impl Display) {
+    pub(crate) fn check(&mut self, name: &str, ok: bool, detail: impl Display) {
         if ok {
             self.passed += 1;
             println!("PASS  {name}: {detail}");
@@ -301,14 +303,14 @@ impl Report {
 }
 
 /// An output a dialog is rendered for.
-struct PreviewOutput {
-    size: Size<i32, Physical>,
-    scale: f64,
-    color: OutputColorState,
+pub(crate) struct PreviewOutput {
+    pub(crate) size: Size<i32, Physical>,
+    pub(crate) scale: f64,
+    pub(crate) color: OutputColorState,
 }
 
 impl PreviewOutput {
-    fn new(size: Size<i32, Physical>, scale: f64, hdr: bool) -> PreviewOutput {
+    pub(crate) fn new(size: Size<i32, Physical>, scale: f64, hdr: bool) -> PreviewOutput {
         let color = if hdr {
             OutputColorState::hdr(
                 None,
@@ -324,7 +326,7 @@ impl PreviewOutput {
     }
 
     /// The output's size in logical pixels, as the space lays it out.
-    fn logical(&self) -> Size<i32, Logical> {
+    pub(crate) fn logical(&self) -> Size<i32, Logical> {
         self.size.to_f64().to_logical(self.scale).to_i32_ceil()
     }
 
@@ -351,7 +353,7 @@ impl PreviewOutput {
         output
     }
 
-    fn fourcc(&self) -> Fourcc {
+    pub(crate) fn fourcc(&self) -> Fourcc {
         if self.color.is_hdr() {
             Fourcc::Abgr16161616f
         } else {
@@ -360,7 +362,7 @@ impl PreviewOutput {
     }
 
     /// The name of the render of `what` (a sample dialog, the indicator) for this output.
-    fn name(&self, what: &str) -> String {
+    pub(crate) fn name(&self, what: &str) -> String {
         let mode = if self.color.is_hdr() { "hdr" } else { "sdr" };
         format!("{what}-{}x-{mode}", self.scale)
     }
@@ -968,7 +970,7 @@ fn point_at(frame: &Frame, state: &mut WidgetState, id: WidgetId) {
 }
 
 /// The stand-in desktop under the dialog: a background and two windows.
-fn backdrop(host: Size<i32, Logical>) -> Frame {
+pub(crate) fn backdrop(host: Size<i32, Logical>) -> Frame {
     let mut frame = Frame::new(host);
     let id = widget_id("backdrop");
     let (w, h) = (host.w, host.h);
@@ -1098,9 +1100,14 @@ struct Picture {
 }
 
 /// The stand-in pictures of a dialog, by key.
-struct Pictures(HashMap<ThumbKey, Picture>);
+pub(crate) struct Pictures(HashMap<ThumbKey, Picture>);
 
 impl Pictures {
+    /// No pictures: for scenes without thumbnails (the panel's).
+    pub(crate) fn none() -> Pictures {
+        Pictures(HashMap::new())
+    }
+
     /// Renders one texture per picture, in sRGB like the capture subsystem's thumbnails.
     fn new(
         renderer: &mut VulkanRenderer,
@@ -1936,11 +1943,11 @@ fn check_crosshair(
 }
 
 /// What a render damaged.
-type Damage = Vec<Rectangle<i32, Physical>>;
+pub(crate) type Damage = Vec<Rectangle<i32, Physical>>;
 
 /// Renders `elements` into `texture` with `tracker` for a texture holding the frame from
 /// `age` renders ago (0: unknown). Returns the damage, `None` when nothing was drawn.
-fn render(
+pub(crate) fn render(
     renderer: &mut VulkanRenderer,
     tracker: &mut OutputDamageTracker,
     texture: &mut VulkanTexture,
@@ -1962,7 +1969,11 @@ fn render(
 }
 
 /// The whole texture's pixels in `fourcc`, rows top to bottom.
-fn read(renderer: &mut VulkanRenderer, texture: &VulkanTexture, fourcc: Fourcc) -> Result<Vec<u8>, Box<dyn Error>> {
+pub(crate) fn read(
+    renderer: &mut VulkanRenderer,
+    texture: &VulkanTexture,
+    fourcc: Fourcc,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let mapping = renderer.copy_texture(texture, Rectangle::from_size(texture.size()), fourcc)?;
     Ok(renderer.map_texture(&mapping)?.to_vec())
 }
@@ -4357,7 +4368,7 @@ fn matches(output: &PreviewOutput, pixels: &[u8], p: Point<f64, Logical>, layers
 }
 
 /// Compares the render with the model on a grid over the whole output.
-fn check_pixels(
+pub(crate) fn check_pixels(
     name: &str,
     output: &PreviewOutput,
     pixels: &[u8],
@@ -4480,7 +4491,7 @@ fn check_cuts(
 // ---- PNG ----------------------------------------------------------------------------------
 
 /// Writes a readback as a PNG: 8-bit sRGB, or 16-bit PQ/BT.2020 tagged with `cICP`.
-fn write_png(path: &Path, output: &PreviewOutput, pixels: &[u8]) -> Result<(), Box<dyn Error>> {
+pub(crate) fn write_png(path: &Path, output: &PreviewOutput, pixels: &[u8]) -> Result<(), Box<dyn Error>> {
     let file = fs::File::create(path).map_err(|err| format!("cannot create {}: {err}", path.display()))?;
     let mut encoder = png::Encoder::new(BufWriter::new(file), output.size.w as u32, output.size.h as u32);
     encoder.set_color(png::ColorType::Rgba);
