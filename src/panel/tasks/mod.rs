@@ -32,15 +32,27 @@
 //! The component copies the helper's app catalogue (for the menu's desktop actions and **New
 //! window**) when the model changes, and remembers where it drew its cells on each bar: the
 //! popup and the menu open above them, and the popup holds what did not fit there.
+//!
+//! # The hover preview (CMP.6)
+//!
+//! Resting on a cell for 300 ms opens the app's preview above it ([`preview`]): its windows'
+//! live pictures, the streams it plays and its players, matched to it by [`matching`]. The
+//! cells' hits carry the timing ([`preview::cell_opts`]); the cells and the preview share where
+//! the pointer is, so either closes the preview when the pointer has left both.
 
+pub mod matching;
 pub mod menu;
+pub mod preview;
 
 use std::{cell::RefCell, collections::BTreeMap, time::Duration};
 
 use skarn_ipc::action::Action;
 use smithay::utils::{Logical, Size};
 
-use self::menu::TaskApp;
+use self::{
+    menu::TaskApp,
+    preview::{Media, SharedHover, TaskPreview},
+};
 use super::{
     bar::{BarItem, Slot, SlotPlace, TASK_GAP, TASK_WIDTH},
     component::{BarPaint, Component, Cx, Intent, PanelActivation, PanelPopup, PopupId, World},
@@ -63,7 +75,7 @@ use crate::{
             row::{panel_button, panel_button_anim, ButtonContent, Label, PanelButton},
             Ctx,
         },
-        Frame, Rect, WidgetId,
+        Frame, HitOpts, Rect, WidgetId,
     },
 };
 
@@ -315,10 +327,12 @@ fn draw_cell(
     group: &TaskGroup,
     r: Rect,
     open: bool,
+    opts: HitOpts,
 ) {
     let id = group.widget();
     let mut button = PanelButton {
         open,
+        opts,
         ..PanelButton::default()
     };
     let focused = group.active(desk).is_some();
@@ -397,6 +411,12 @@ pub struct Tasks {
     apps: Vec<TaskApp>,
     /// Where the cells were drawn on each output's bar at its last layout.
     placed: RefCell<BTreeMap<String, Placed>>,
+    /// Where the pointer is, shared with the open preview (CMP.6).
+    hover: SharedHover,
+    /// The helper's streams and players, for the previews (CMP.6).
+    media: Media,
+    /// The group whose task menu is open: no preview opens meanwhile (CMP.6).
+    menu_open: Option<String>,
 }
 
 impl Tasks {
@@ -435,6 +455,50 @@ impl Tasks {
     }
 }
 
+impl Tasks {
+    /// Whether the open popup on `cx.output`'s bar is a cell's preview.
+    fn preview_shown(&self, cx: &Cx<'_>) -> bool {
+        cx.open
+            .is_some_and(|open| open != OVERFLOW && self.order.iter().any(|key| task_widget(key) == open))
+    }
+
+    /// The pointer came onto cell `widget` (after [`preview::PREVIEW_DELAY`], or at once while a
+    /// preview shows) or left it ([`preview::PREVIEW_GRACE`] ago): its preview opens, replacing
+    /// another cell's, unless another popup or the task menu is open; it closes once the pointer
+    /// is on neither the cell nor the card (see the module documentation).
+    fn cell_hovered(&mut self, cx: &Cx<'_>, widget: WidgetId, how: &PanelActivation) -> Vec<Intent> {
+        let Some(key) = self.order.iter().find(|key| task_widget(key) == widget).cloned() else {
+            return Vec::new();
+        };
+        let mut hover = self.hover.borrow_mut();
+        match how {
+            PanelActivation::HoverEnter => {
+                hover.cell = Some(key.clone());
+                let free = cx.open.is_none() || self.preview_shown(cx);
+                if !free || self.menu_open.is_some() || cx.open == Some(widget) {
+                    return Vec::new();
+                }
+                vec![Intent::TogglePopup {
+                    id: PopupId::TaskPreview(key),
+                    output: cx.output.to_owned(),
+                }]
+            }
+            PanelActivation::HoverLeave => {
+                if hover.cell.as_deref() == Some(key.as_str()) {
+                    hover.cell = None;
+                }
+                let shown = cx.open == Some(widget);
+                if shown && hover.card.is_empty() && hover.cell.is_none() {
+                    vec![Intent::ClosePopup]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
 impl Component for Tasks {
     fn slot(&self) -> Slot {
         Slot::Tasks
@@ -450,6 +514,8 @@ impl Component for Tasks {
 
     fn draw_bar(&self, cx: &Cx<'_>, place: &SlotPlace, paint: &mut BarPaint<'_>) {
         let groups = self.groups(cx.desk);
+        // While a preview shows on this bar, another cell's opens at once (CMP.6).
+        let opts = preview::cell_opts(self.preview_shown(cx));
         let ctx = Ctx {
             theme: paint.kit,
             state: paint.state,
@@ -471,6 +537,7 @@ impl Component for Tasks {
                 group,
                 *r,
                 open,
+                opts,
             );
             placed.cells.push((group.key.clone(), *r));
         }
@@ -517,6 +584,9 @@ impl Component for Tasks {
     }
 
     fn activate(&mut self, cx: &Cx<'_>, widget: WidgetId, how: PanelActivation) -> Vec<Intent> {
+        if matches!(how, PanelActivation::HoverEnter | PanelActivation::HoverLeave) {
+            return self.cell_hovered(cx, widget, &how);
+        }
         let PanelActivation::Click { button, .. } = how else {
             return Vec::new();
         };
@@ -538,6 +608,7 @@ impl Component for Tasks {
                 let Some((_, r)) = placed.cells.iter().find(|(key, _)| *key == group.key) else {
                     return Vec::new();
                 };
+                self.menu_open = Some(group.key.clone());
                 self.menu_intents(cx, &group, on_output(cx, *r, placed.bar_height))
             }
             _ => group.click(cx.desk, button),
@@ -552,13 +623,28 @@ impl Component for Tasks {
         self.refresh(world);
     }
 
-    fn model_changed(&mut self, model: &PanelModel, _world: &World) -> bool {
-        // The bar draws nothing of the catalogue: only the menu reads it.
+    fn model_changed(&mut self, model: &PanelModel, world: &World) -> bool {
+        // The bar draws nothing of the catalogue: only the menu reads it, and the previews read
+        // the streams and players.
         self.apps = model.apps().map(TaskApp::of).collect();
+        if Media::concerned(world) {
+            self.media = Media::of(model);
+        }
         false
     }
 
     fn popup(&mut self, id: &PopupId, cx: &Cx<'_>) -> Option<Box<dyn PanelPopup>> {
+        if let PopupId::TaskPreview(key) = id {
+            self.groups(cx.desk).iter().find(|group| group.key == *key)?;
+            let preview = TaskPreview::new(
+                key.clone(),
+                self.order.clone(),
+                self.apps.clone(),
+                self.media.clone(),
+                self.hover.clone(),
+            );
+            return Some(Box::new(preview));
+        }
         if *id != PopupId::TaskOverflow {
             return None;
         }
@@ -585,6 +671,9 @@ impl Component for Tasks {
         let PopupId::TaskMenu(key) = owner else {
             return Vec::new();
         };
+        if !matches!(outcome, MenuOutcome::Opened(_)) {
+            self.menu_open = None;
+        }
         let MenuOutcome::Activated(path) = outcome else {
             return Vec::new();
         };
@@ -669,6 +758,7 @@ impl PanelPopup for OverflowPopup {
                 group,
                 r,
                 false,
+                HitOpts::default(),
             );
         }
         frame

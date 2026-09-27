@@ -665,7 +665,10 @@ fn render_frame(
     }
     // The panel's bands, while it has surfaces: the secure band with the overlays, the others in
     // the scene.
-    let mut shell = context.panel.scene(context.now, false);
+    let mut shell = context
+        .panel
+        .scene(context.now, false)
+        .map(|scene| scene.with_thumbnails(context.capture));
     if let Some(shell) = shell.as_mut() {
         shell.begin(&output, renderer, context.decorations);
     }

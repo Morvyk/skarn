@@ -158,6 +158,7 @@ impl Skarn {
             self.panel_ui_dismissed(id);
         }
         self.panel_toasts_sync();
+        self.panel_task_preview_sync();
         self.panel_tooltip_refresh();
         let ui = &self.panel.ui;
         let watch = ui

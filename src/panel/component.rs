@@ -490,6 +490,9 @@ pub struct PanelUi {
     /// What `panel_ui_refresh` took from the core, for the tests (`Skarn::panel_take_heard`).
     #[cfg(test)]
     pub(crate) heard: (DomainSet, Vec<PanelEvent>),
+    /// The live thumbnails of the open task preview's windows (CMP.6), kept by
+    /// `Skarn::panel_task_preview_sync`.
+    pub(crate) task_preview: super::tasks::preview::PreviewThumbs,
 }
 
 impl Default for PanelUi {
@@ -513,6 +516,7 @@ impl Default for PanelUi {
             applied: Vec::new(),
             #[cfg(test)]
             heard: (DomainSet::empty(), Vec::new()),
+            task_preview: Default::default(),
         }
     }
 }
@@ -681,6 +685,14 @@ impl ShellSource for PanelUi {
             // A surface not known yet is laid out again once it is (its revision moves).
             None => Frame::new(size),
         }
+    }
+
+    fn thumbnail<'a>(
+        &'a self,
+        key: crate::ui::kit::ThumbKey,
+        capture: &'a crate::capture::CaptureState,
+    ) -> Option<crate::ui::kit::paint::ThumbImage<'a>> {
+        self.task_preview.picture(key, capture)
     }
 
     fn revision(&self, id: ShellId) -> u64 {

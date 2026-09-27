@@ -1,8 +1,8 @@
 //! Live thumbnails for the pictures of the dialogs' tiles.
 //!
 //! The screencast picker shows every source it offers as a live picture: a thumbnail the capture
-//! subsystem draws ([`CaptureState::thumbnail_create`]), at most [`MAX_THUMBNAIL_FPS`] times a
-//! second and only when its source changed, in sRGB, without the pointer and never with Skarn's
+//! subsystem draws ([`CaptureState::thumbnail_create`]), at most [`PICKER_FPS`] times a second
+//! (the panel's hover previews ask for [`MAX_THUMBNAIL_FPS`]) and only when its source changed, in sRGB, without the pointer and never with Skarn's
 //! overlays in it, so the picker does not show up in the picture of the output it is on. The
 //! capture subsystem says when it drew some ([`Skarn::on_capture_thumbnails_updated`]), the
 //! dialog's output is repainted, and the painter draws each picture with its damage: fitted
@@ -25,16 +25,22 @@
 //! Until its thumbnail is first drawn, a slot shows its placeholder.
 //!
 //! [`Skarn::on_capture_thumbnails_updated`]: crate::state::Skarn::on_capture_thumbnails_updated
+//! [`MAX_THUMBNAIL_FPS`]: crate::capture::views::MAX_THUMBNAIL_FPS
 
 use std::{collections::HashMap, time::Duration};
 
 use smithay::utils::{Logical, Physical, Rectangle, Size};
 
 use super::kit::{paint::ThumbImage, Frame, Prim, Rect, ThumbKey};
-use crate::capture::{views::MAX_THUMBNAIL_FPS, CaptureSource, CaptureState, ThumbnailId, ThumbnailSpec};
+use crate::capture::{CaptureSource, CaptureState, ThumbnailId, ThumbnailSpec};
 
 /// How long a tile out of view keeps its thumbnail.
 pub const LINGER: Duration = Duration::from_secs(2);
+
+/// How many times a second the picker's thumbnails are drawn at most: a picker shows a dozen of
+/// them at once, so it keeps the rate it always had when the capture subsystem's cap went to 30
+/// for the panel's hover previews (03 C15).
+pub const PICKER_FPS: u32 = 15;
 
 /// A picture slot that gets a thumbnail: the key of its picture, and its size in pixels on the
 /// host output.
@@ -98,9 +104,18 @@ fn pixels(size: Size<i32, Logical>, scale: f64) -> Size<i32, Physical> {
 }
 
 /// The thumbnails of a dialog's picture slots (see the module documentation).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ThumbSet {
     thumbs: HashMap<ThumbKey, Thumb>,
+    /// How many times a second its thumbnails are drawn at most.
+    max_fps: u32,
+}
+
+/// The picker's: [`PICKER_FPS`].
+impl Default for ThumbSet {
+    fn default() -> Self {
+        ThumbSet::with_fps(PICKER_FPS)
+    }
 }
 
 /// The thumbnail of one slot.
@@ -116,6 +131,15 @@ struct Thumb {
 }
 
 impl ThumbSet {
+    /// A set whose thumbnails are drawn `max_fps` times a second at most (the capture subsystem
+    /// caps it at [`MAX_THUMBNAIL_FPS`](crate::capture::views::MAX_THUMBNAIL_FPS)).
+    pub fn with_fps(max_fps: u32) -> ThumbSet {
+        ThumbSet {
+            thumbs: HashMap::new(),
+            max_fps,
+        }
+    }
+
     /// Brings the thumbnails in step at `now`: `slots` are in view ([`in_view`]), `sources` what
     /// each tile the dialog offers shows, by the key of its picture (the tile of a source that is
     /// gone has none). Makes thumbnails in `capture` for the slots in view that have none, anew
@@ -156,7 +180,7 @@ impl ThumbSet {
             let id = capture.thumbnail_create(ThumbnailSpec {
                 source: source.clone(),
                 max_size: slot.size,
-                max_fps: MAX_THUMBNAIL_FPS,
+                max_fps: self.max_fps,
                 paint_cursor: false,
             });
             let thumb = Thumb {
@@ -209,7 +233,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        capture::policy::CapturePolicy,
+        capture::{
+            policy::CapturePolicy,
+            views::{Due, Throttle, MAX_THUMBNAIL_FPS},
+        },
         decor::{buttons::Glyph, Rgba},
         state::Skarn,
         ui::kit::{rect, widget_id, WidgetId},
@@ -425,6 +452,25 @@ mod tests {
         assert_ne!(third[&key(1)], second[&key(1)]);
         assert_eq!(third[&key(2)], second[&key(2)]);
         assert_eq!(capture.count(), 2);
+    }
+
+    #[test]
+    fn thumbnail_cap_is_30_and_picker_keeps_15() {
+        // The capture subsystem draws a thumbnail 30 times a second at most (03 C15)...
+        assert_eq!(MAX_THUMBNAIL_FPS, 30);
+        let start = std::time::Instant::now();
+        let mut fast = Throttle::new(60);
+        fast.updated(start, true);
+        fast.mark_dirty();
+        assert_eq!(fast.due(start), Due::At(start + Duration::from_secs(1) / 30));
+        // ...while the picker keeps asking for 15, and a set may ask for the cap.
+        assert_eq!(PICKER_FPS, 15);
+        assert_eq!(ThumbSet::default().max_fps, 15);
+        assert_eq!(ThumbSet::with_fps(MAX_THUMBNAIL_FPS).max_fps, 30);
+        let mut picker = Throttle::new(ThumbSet::default().max_fps);
+        picker.updated(start, true);
+        picker.mark_dirty();
+        assert_eq!(picker.due(start), Due::At(start + Duration::from_secs(1) / 15));
     }
 
     #[test]

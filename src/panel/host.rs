@@ -310,8 +310,9 @@ pub trait ShellSource {
     /// Bumped by the owner whenever what `layout` reads, other than the widget state, changed.
     fn revision(&self, id: ShellId) -> u64;
 
-    /// The picture of a `Prim::Thumb` (hover previews); never asked in captures.
-    fn thumbnail(&self, _key: ThumbKey) -> Option<ThumbImage<'_>> {
+    /// The picture of a `Prim::Thumb` (hover previews), a live thumbnail of `capture`'s; never
+    /// asked in captures.
+    fn thumbnail<'a>(&'a self, _key: ThumbKey, _capture: &'a crate::capture::CaptureState) -> Option<ThumbImage<'a>> {
         None
     }
 
