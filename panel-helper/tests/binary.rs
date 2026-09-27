@@ -171,6 +171,9 @@ fn statuses(peer: &mut Peer) -> Vec<(Service, ServiceState)> {
         match peer.recv::<ToSkarn>().expect("the startup batch").0 {
             ToSkarn::Status { service, state } => statuses.push((service, state)),
             ToSkarn::Done { .. } => return statuses,
+            // A service that settles at once (audio without a PipeWire here) publishes its domain
+            // in the same batch.
+            ToSkarn::Snapshot { .. } | ToSkarn::Upsert(_) | ToSkarn::Remove(_) => {}
             other => panic!("unexpected {other:?} in the startup batch"),
         }
     }

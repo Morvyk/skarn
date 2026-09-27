@@ -41,6 +41,9 @@ landlock = "0.4"
 rustix = { version = "1", features = ["process", "net", "fs", "event", "thread"] }
 # `close_range`, which rustix does not wrap (as the portal's file chooser does).
 libc = "0.2"
+# The mixer (01 §7.3.6): the PipeWire loop on the `panel-pw` thread, its pods. The portal's version
+# and feature (`object.serial` needs 0.3.41).
+pipewire = { version = "0.10.1", features = ["v0_3_49"] }
 # The state files (01 §7.4).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
