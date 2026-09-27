@@ -118,5 +118,23 @@ opt-level = 3
 [profile.dev.package.iced_graphics]
 opt-level = 3
 
+# Dev builds: line tables only, so backtraces and panics keep file:line while the objects stay a
+# fraction of full debug info's size (quicker to write, link and load).
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
+
+# No debug info at all for dependencies ("*" matches every package outside the workspace). Cargo
+# merges package overrides field by field, a named package's over "*", so the opt-level = 3
+# overrides above still apply and those crates get debug = false from here.
+[profile.dev.package."*"]
+debug = false
+
+# The release profile with thin LTO, 16 codegen units and incremental compilation: close to
+# release's speed at a fraction of its build time, for trying a change at full speed
+# (`cargo run --profile release-dev`, target/release-dev/). Installs use `release`.
+[profile.release-dev]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = true

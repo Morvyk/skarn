@@ -16,7 +16,7 @@ if [ "$(basename -- "$bin")" = skarn ]; then
         --test-renderer | --check-config | --ui-preview | --help | -h | msg) ;;
         *)
             # target/<profile>/skarn: the directory is the profile, except that dev builds go to
-            # debug/.
+            # debug/. Custom profiles (`--profile release-dev`) have a directory of their name.
             profile=$(basename -- "$(dirname -- "$bin")")
             case "$profile" in
                 debug) profile_args= ;;

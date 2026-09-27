@@ -65,6 +65,8 @@ The documents:
 * A seat: systemd-logind or seatd (via libseat), plus libinput, libudev, libgbm, libdrm, libxkbcommon.
 * Rust 1.80+ and `glslc` (shaderc) to compile the GLSL shaders. Prebuilt SPIR-V is committed under
   `shaders/prebuilt/` and used automatically when `glslc` is missing.
+* `mold` and `clang` to link: `.cargo/config.toml` links through clang with `-fuse-ld=mold` (see
+  [Building](#building) to go without).
 * For the portal and its file dialog (the whole workspace): Rust 1.88+, libclang and the
   libpipewire-0.3 headers to build; PipeWire, xdg-desktop-portal and xdg-desktop-portal-gtk (which
   serves every portal Skarn does not) at run time. Developed with PipeWire 1.6 and
@@ -98,8 +100,24 @@ development build needs nothing installed: see [The portal](#the-portal). `make 
 
 The release profile is tuned for this machine: `opt-level = 3`, fat LTO, one codegen unit and
 `-C target-cpu=native` (from `.cargo/config.toml`, so the binary is not portable to older CPUs;
-delete its `rustflags` line for a generic build, and keep the `runner` below it). Line tables are
-kept for readable backtraces.
+delete the `"-C", "target-cpu=native"` pair from its `rustflags` for a generic build, and keep the
+`runner` below it). Line tables are kept for readable backtraces.
+
+Every profile links with mold through clang (`linker` and `-fuse-ld=mold` in the same
+`[target.x86_64-unknown-linux-gnu]` table of `.cargo/config.toml`). Without mold or clang, delete
+the `linker` line and the `"-C", "link-arg=-fuse-ld=mold"` pair: Rust's default linker then links
+the same binaries, only more slowly.
+
+For trying a change at full speed without the release profile's long fat-LTO link, the
+`release-dev` profile is `release` with thin LTO, 16 codegen units and incremental compilation:
+
+```sh
+cargo run --profile release-dev    # target/release-dev/skarn and its helpers
+cargo build --profile release-dev --workspace
+```
+
+Dev builds (`cargo build`, `cargo test`) keep line tables for Skarn's own crates, so backtraces
+still name file and line, and no debug info for dependencies.
 
 ## Running
 
