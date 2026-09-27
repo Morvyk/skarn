@@ -1109,7 +1109,7 @@ impl Pictures {
     }
 
     /// Renders one texture per picture, in sRGB like the capture subsystem's thumbnails.
-    fn new(
+    pub(crate) fn new(
         renderer: &mut VulkanRenderer,
         pictures: &[(ThumbKey, Size<i32, Physical>, Rgba)],
     ) -> Result<Pictures, Box<dyn Error>> {

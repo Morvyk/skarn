@@ -145,9 +145,47 @@ pub fn task_close(windows: usize) -> &'static str {
     }
 }
 
+// ---- the hover preview (CMP.6) -------------------------------------------------------------
+
+/// A window's picture before its first thumbnail is drawn (03 §6.4.3).
+pub const TASK_NO_PREVIEW: &str = "No preview";
+
+/// A window's caption in the preview: its workspace, and whether it is minimised: "WS 3",
+/// "WS 3 · minimised", "minimised" without a workspace (03 §6.4.3).
+pub fn task_preview_caption(workspace: &str, minimised: bool) -> String {
+    let workspace = workspace.trim();
+    match (workspace.is_empty(), minimised) {
+        (true, false) => String::new(),
+        (true, true) => "minimised".to_owned(),
+        (false, false) => format!("WS {workspace}"),
+        (false, true) => format!("WS {workspace} · minimised"),
+    }
+}
+
+/// A stream's level beside its slider: its volume (1 = 100 %) in whole percent, "45%".
+pub fn task_preview_level(volume: f32) -> String {
+    let percent = if volume.is_finite() {
+        (volume * 100.0).round().max(0.0)
+    } else {
+        0.0
+    };
+    format!("{percent:.0}%")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_says_where_a_window_is_and_how_loud_an_app_plays() {
+        assert_eq!(task_preview_caption("3", false), "WS 3");
+        assert_eq!(task_preview_caption("3", true), "WS 3 · minimised");
+        assert_eq!(task_preview_caption("", true), "minimised");
+        assert_eq!(task_preview_caption(" ", false), "");
+        assert_eq!(task_preview_level(0.454), "45%");
+        assert_eq!(task_preview_level(1.5), "150%");
+        assert_eq!(task_preview_level(f32::NAN), "0%");
+    }
 
     #[test]
     fn a_pill_says_what_it_is_and_how_full() {

@@ -35,7 +35,11 @@ pub use super::host::ShellActivation as PanelActivation;
 use super::{
     bar::{self, BarItem, Slot, SlotPlace},
     config::PanelConfig,
-    core::{model::PanelModel, PanelEvent, ReplyTarget},
+    core::{
+        model::PanelModel,
+        requests::{ControlKey, ControlValue},
+        PanelEvent, ReplyTarget,
+    },
     desk::DeskView,
     host::{AnchorSpec, KeyboardMode, ShellHost, ShellId, ShellSource, WallWants},
     notifications::toasts::Toasts,
@@ -199,6 +203,11 @@ pub enum Intent {
     MenuModel { owner: PopupId, model: MenuModel },
     /// Closes `owner`'s open menu; its owner hears nothing more of it.
     CloseMenu { owner: PopupId },
+    /// A slider of the panel moved (a volume, a seek): the core's latest-wins control `key` holds
+    /// `value` until [`Intent::ReleaseControl`] (A2, 03 §6.7.4; CMP.6).
+    Control { key: ControlKey, value: ControlValue },
+    /// The slider of control `key` was let go (a drag ended, a wheel step was sent).
+    ReleaseControl(ControlKey),
 }
 
 /// Where a component's bar item draws: the frame, the kit's theme, the bar's widget state, the
@@ -430,6 +439,9 @@ pub struct PanelUi {
     /// What `panel_ui_refresh` took from the core, for the tests (`Skarn::panel_take_heard`).
     #[cfg(test)]
     pub(crate) heard: (DomainSet, Vec<PanelEvent>),
+    /// The live thumbnails of the open task preview's windows (CMP.6), kept by
+    /// `Skarn::panel_task_preview_sync`.
+    pub(crate) task_preview: super::tasks::preview::PreviewThumbs,
 }
 
 impl Default for PanelUi {
@@ -451,6 +463,7 @@ impl Default for PanelUi {
             applied: Vec::new(),
             #[cfg(test)]
             heard: (DomainSet::empty(), Vec::new()),
+            task_preview: Default::default(),
         }
     }
 }
@@ -617,6 +630,14 @@ impl ShellSource for PanelUi {
             // surface not known yet is laid out again once it is (its revision moves).
             Some(UiSurface::Wallpaper(_)) | None => Frame::new(size),
         }
+    }
+
+    fn thumbnail<'a>(
+        &'a self,
+        key: crate::ui::kit::ThumbKey,
+        capture: &'a crate::capture::CaptureState,
+    ) -> Option<crate::ui::kit::paint::ThumbImage<'a>> {
+        self.task_preview.picture(key, capture)
     }
 
     fn revision(&self, id: ShellId) -> u64 {

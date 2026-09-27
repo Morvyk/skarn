@@ -464,6 +464,81 @@ pub fn tray_menu() -> MenuTree {
     }
 }
 
+// ---- the hover preview (CMP.6) -------------------------------------------------------------
+
+/// The stream and the player of the hover preview's scene: mpv, started from the focused
+/// Konsole window (pid 1002), plays at 45 %.
+pub const PREVIEW_STREAM: skarn_panel_proto::panel::NodeId = skarn_panel_proto::panel::NodeId(71);
+pub const PREVIEW_PLAYER: skarn_panel_proto::panel::PlayerId = skarn_panel_proto::panel::PlayerId(7);
+
+/// The preview's stream and player (see [`PREVIEW_STREAM`]), the player's position sampled at
+/// monotonic `mono`: a minute into a four-minute track.
+pub fn task_media(mono: Duration) -> (skarn_panel_proto::panel::AudioNode, skarn_panel_proto::panel::Player) {
+    use skarn_panel_proto::panel::{
+        AudioNode, NodeKind, Playback, Player, PlayerCaps, PositionSample, StreamApp, Track,
+    };
+    let pids = vec![5555, 1002];
+    let stream = AudioNode {
+        id: PREVIEW_STREAM,
+        kind: NodeKind::Playback,
+        name: "mpv".into(),
+        description: "mpv".into(),
+        icon_name: None,
+        volume: 0.45,
+        mute: false,
+        device: None,
+        target: None,
+        running: true,
+        app: Some(StreamApp {
+            name: "mpv".into(),
+            binary: Some("mpv".into()),
+            pids: pids.clone(),
+            app_id: None,
+            media_name: Some("Aurora.flac".into()),
+        }),
+    };
+    let player = Player {
+        id: PREVIEW_PLAYER,
+        generation: 1,
+        bus_name: "org.mpris.MediaPlayer2.mpv".into(),
+        identity: "mpv".into(),
+        desktop_entry: None,
+        pids,
+        status: Playback::Playing,
+        loop_status: None,
+        shuffle: None,
+        can: PlayerCaps::PLAY | PlayerCaps::PAUSE | PlayerCaps::NEXT | PlayerCaps::CONTROL,
+        track: Track {
+            id: "/mpv/track/1".into(),
+            title: "Aurora".into(),
+            artists: vec!["The Fixtures".into()],
+            album: String::new(),
+            length_us: Some(240_000_000),
+            art: None,
+            art_blurred: None,
+        },
+        position: PositionSample {
+            position_us: 60_000_000,
+            rate: 1.0,
+            sampled_mono_us: mono.as_micros() as u64,
+        },
+    };
+    (stream, player)
+}
+
+/// `model` with the preview's stream and player added, as a later `Done` adds them (kept out of
+/// [`model`], whose audio and players domains are the mixer's and the media card's).
+pub fn with_task_media(model: &mut PanelModel, mono: Duration) {
+    let (stream, player) = task_media(mono);
+    model
+        .stage(Staged::Upsert(Object::AudioNode(stream)))
+        .expect("the fixture stays within the bounds");
+    model
+        .stage(Staged::Upsert(Object::Player(player)))
+        .expect("the fixture stays within the bounds");
+    model.apply_done().expect("the fixture applies");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

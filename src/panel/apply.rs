@@ -148,6 +148,7 @@ impl Skarn {
             self.panel_ui_dismissed(id);
         }
         self.panel_toasts_sync();
+        self.panel_task_preview_sync();
         self.panel_tooltip_refresh();
         let ui = &self.panel.ui;
         let watch = ui
@@ -429,6 +430,8 @@ impl Skarn {
                 }
                 Intent::MenuModel { owner, model } => self.panel_menu_model(owner, model.clone()),
                 Intent::CloseMenu { owner } => self.panel_close_menu(owner),
+                Intent::Control { key, value } => self.panel_set_control(*key, *value),
+                Intent::ReleaseControl(key) => self.panel_release_control(*key),
             }
             #[cfg(test)]
             self.panel.ui.applied.push(intent);

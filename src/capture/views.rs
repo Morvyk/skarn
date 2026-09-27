@@ -404,9 +404,9 @@ impl Mirrors {
  * Thumbnails.
  */
 
-/// The most times a second a thumbnail is drawn: live enough for a preview, cheap enough for a
-/// picker full of them.
-pub const MAX_THUMBNAIL_FPS: u32 = 15;
+/// The most times a second a thumbnail is drawn: the panel's hover previews play at this rate
+/// (03 C15). A picker full of thumbnails asks for fewer ([`crate::ui::thumbs::PICKER_FPS`]).
+pub const MAX_THUMBNAIL_FPS: u32 = 30;
 
 /// The box the thumbnails `SKARN_DEBUG_THUMBNAILS` makes fit into, in pixels.
 const DEBUG_THUMBNAIL_SIZE: (i32, i32) = (256, 160);
@@ -1654,7 +1654,7 @@ mod tests {
     }
 
     #[test]
-    fn a_thumbnail_is_drawn_fifteen_times_a_second_at_most() {
+    fn a_thumbnail_is_drawn_thirty_times_a_second_at_most() {
         let start = Instant::now();
         let mut fast = Throttle::new(60);
         fast.updated(start, true);

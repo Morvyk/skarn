@@ -305,6 +305,8 @@ impl Skarn {
         if let Some(host) = self.ui.host() {
             self.schedule_repaint_output(&host);
         }
+        // So are the open task preview's (CMP.6).
+        self.panel_task_preview_repaint();
     }
 
     /// The set of image capture sessions changed (created, stopped or destroyed; not cursor

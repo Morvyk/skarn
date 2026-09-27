@@ -14,6 +14,9 @@
 //! Each later component appends its own (A): `panel-tray-menu` (CMP.8, the tray with a menu
 //! three levels deep) and `panel-task-menu` (CMP.5, the focused app's task menu above its cell).
 //!
+//! The opened apps' hover preview (CMP.6): `panel-task-preview`, the focused app's preview above
+//! its cell with stand-in pictures, a volume row and a player row.
+//!
 //! The clock's (CMP.3): `panel-tooltip` (its tooltip open: a second passing damages only the
 //! tooltip's text) and `panel-calendar` (the calendar open above it, September 2026: a second
 //! render damages nothing, and a minute passing only the clock). They open their surfaces as the
@@ -271,6 +274,7 @@ pub(crate) fn run(
             preview_tray_menu(renderer, decorations, &output, dir, report)?;
             preview_clock(renderer, decorations, &output, dir, report)?;
             preview_task_menu(renderer, decorations, &output, dir, report)?;
+            preview_task_preview(renderer, decorations, &output, dir, report)?;
         }
     }
     Ok(())
@@ -1453,6 +1457,176 @@ pub(crate) fn preview_task_menu(
         &format!("{name}: moving along the menu damages two rows only"),
         rows.len() == 2 && damaged_exactly(&damage, &rows, scale),
         format!("damage {damage:?} within {rows:?}"),
+    );
+    Ok(())
+}
+
+// ---- the hover preview (CMP.6) -------------------------------------------------------------
+
+/// The hover preview scene at `output` (CMP.6, 04 §2.5's `panel-task-preview`): the focused app
+/// (Konsole, two windows) previewed above its cell, with stand-in pictures for its windows'
+/// thumbnails (one colour each, as S1's picker scenes have them), the volume row of the mpv it
+/// started and mpv's player row; checked as the bar is (the pictures by the model), then a second
+/// idle render damages nothing and the pointer coming onto the second window damages that block
+/// only.
+pub(crate) fn preview_task_preview(
+    renderer: &mut VulkanRenderer,
+    decorations: &DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    use super::tasks::preview::{picture_slots, window_widget, CARD_WIDTH};
+    use crate::decor::Rgba;
+
+    let name = output.name("panel-task-preview");
+    let host_size = output.logical();
+    let scale = Scale::from(output.scale);
+    let mut deco = Decorations::new(decorations);
+    deco.text_renderer();
+    let mut scene = BarScene::new(decorations, output);
+    let mut model = fixtures::model();
+    fixtures::with_task_media(&mut model, scene.now);
+    for component in &mut scene.ui.components {
+        component.model_changed(&model, &scene.ui.world);
+    }
+    scene.settle(&mut deco);
+
+    // The focused app's preview, as resting on its cell opens it.
+    let desk = &scene.ui.world.desk;
+    let group = tasks::groups(desk, &[])
+        .into_iter()
+        .find(|group| group.active(desk).is_some())
+        .expect("a focused app");
+    let cell = scene.widget(group.widget());
+    let popup = scene.open_popup(PopupId::TaskPreview(group.key.clone()));
+    scene.settle(&mut deco);
+
+    // A stand-in picture per window, at its thumbnail's size in pixels.
+    let colours = [Rgba::rgb(0x2e, 0x86, 0x5f), Rgba::rgb(0x8e, 0x44, 0xad)];
+    let slots = picture_slots(&scene.ui.world.desk, &group.key);
+    let stand_ins: Vec<_> = slots
+        .iter()
+        .zip(colours.iter().cycle())
+        .map(|((key, _, size), colour)| (*key, size.to_f64().to_physical(output.scale).to_i32_round(), *colour))
+        .collect();
+    // Drawn in sRGB, as the capture subsystem draws thumbnails, whatever the last scene's target.
+    renderer.set_output_color(PreviewOutput::new(output.size, output.scale, false).color);
+    let pictures = Pictures::new(renderer, &stand_ins)?;
+
+    let behind = backdrop(host_size);
+    let no_pictures = Pictures::none();
+    let (mut backdrop_painter, mut bar_painter, mut card_painter) = (Painter::new(), Painter::new(), Painter::new());
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let mut paint = |renderer: &mut VulkanRenderer, deco: &mut Decorations, scene: &BarScene| {
+        let (card, origin) = scene.layer(popup);
+        let mut elements = card_painter.elements(card, origin, scale, renderer, deco, &pictures, &output.color);
+        let own = elements.len();
+        elements.extend(bar_painter.elements(
+            scene.frame(),
+            scene.origin(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        elements.extend(backdrop_painter.elements(
+            &behind,
+            (0, 0).into(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        (elements, own, card_painter.provisional())
+    };
+
+    let started = std::time::Instant::now();
+    let (elements, own, provisional) = paint(renderer, &mut deco, &scene);
+    println!("  {name}: paint {:?}", started.elapsed());
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    let (card, origin) = scene.layer(popup);
+    let card = card.clone();
+    let prims = card.prims.len();
+    let icons = icon_prims(&card);
+    report.check(
+        &format!("{name}: elements"),
+        own <= prims && own + icons >= prims && !provisional,
+        format!("{own} elements for {prims} primitives, {icons} of them icons"),
+    );
+    // 360 wide, 5 px above the cell, with both windows, the stream at 45 % and the player.
+    let at = Rectangle::new(origin, card.size);
+    let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
+    let anchor = |key: &str| anchors.iter().find(|anchor| anchor.key == key);
+    let windows = group
+        .windows
+        .iter()
+        .filter(|window| anchor(&format!("task-preview:window:{}", window.id)).is_some())
+        .count();
+    let level = anchor(&format!("task-preview:volume:{}", fixtures::PREVIEW_STREAM.0)).and_then(|a| a.label.clone());
+    let player = anchor(&format!("task-preview:player:{}", fixtures::PREVIEW_PLAYER.0)).and_then(|a| a.label.clone());
+    report.check(
+        &format!("{name}: the preview above its cell"),
+        at.size.w == CARD_WIDTH
+            && at.loc.y + at.size.h == cell.loc.y - 5
+            && anchor("task-preview").is_some_and(|anchor| anchor.rect == at)
+            && windows == 2
+            && slots.len() == 2
+            && level.as_deref() == Some("45%")
+            && player.as_deref() == Some("Aurora")
+            && card
+                .prims
+                .iter()
+                .filter(|prim| matches!(prim, Prim::Thumb { .. }))
+                .count()
+                == 2,
+        format!("card {at:?}, cell {cell:?}, {windows} windows, level {level:?}, player {player:?}"),
+    );
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    check_pixels(
+        &name,
+        output,
+        &pixels,
+        &[
+            (&behind, (0, 0).into()),
+            (scene.frame(), scene.origin()),
+            (&card, origin),
+        ],
+        &pictures,
+        report,
+    );
+
+    // Drawn again, nothing changed: nothing is damaged.
+    scene.settle(&mut deco);
+    let (elements, ..) = paint(renderer, &mut deco, &scene);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // The pointer comes onto the second window: its block lights up, nothing else changes.
+    let second = window_widget(&group.windows[1].id);
+    if let Some(state) = scene.host.state_mut(popup) {
+        state.hover = Some(second);
+    }
+    scene.host.invalidate(popup);
+    scene.settle(&mut deco);
+    let (elements, ..) = paint(renderer, &mut deco, &scene);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    let block = scene.host.widget_rect(popup, second);
+    report.check(
+        &format!("{name}: hovering a window damages its block only"),
+        block.is_some_and(|block| damaged_exactly(&damage, &[block], scale)),
+        format!("damage {damage:?} within {block:?}"),
     );
     Ok(())
 }

@@ -83,6 +83,9 @@ pub struct ShellScene<'a> {
     now: Duration,
     /// A capture's list: no thumbnails, nothing recorded for the display.
     capture: bool,
+    /// Where the live thumbnails of `Prim::Thumb`s are (the hover previews, CMP.6): the display's
+    /// list only ([`ShellScene::with_thumbnails`]).
+    thumbnails: Option<&'a crate::capture::CaptureState>,
 }
 
 impl std::fmt::Debug for ShellScene<'_> {
@@ -109,6 +112,7 @@ impl Panel {
             stats: &mut self.stats,
             now,
             capture,
+            thumbnails: None,
         })
     }
 
@@ -116,6 +120,17 @@ impl Panel {
     /// its panel damage becomes `last_damage` and it counts in `frames` (A30).
     pub fn frame_done(&mut self, output: &str, rendered: bool) {
         self.host.finish_frame(output, rendered, &mut self.stats);
+    }
+}
+
+impl<'a> ShellScene<'a> {
+    /// The list with the live thumbnails of `capture` (the display's list; a capture's never
+    /// shows them).
+    pub fn with_thumbnails(mut self, capture: &'a crate::capture::CaptureState) -> ShellScene<'a> {
+        if !self.capture {
+            self.thumbnails = Some(capture);
+        }
+        self
     }
 }
 
@@ -212,6 +227,7 @@ impl ShellScene<'_> {
         output_color: &OutputColorState,
     ) -> Vec<SkarnRenderElement> {
         let (now, capture, source) = (self.now, self.capture, self.source);
+        let pictures = self.thumbnails;
         if !self.host.ensure_layout(id, source, deco, self.theme, now, self.stats) {
             return Vec::new();
         }
@@ -224,7 +240,10 @@ impl ShellScene<'_> {
         let since = now.saturating_sub(surface.opened);
         let step = surface.spec.animation.map(|transition| transition.at(since));
         let animating = surface.spec.animation.is_some_and(|transition| !transition.done(since));
-        let thumbs = Thumbs { source, capture };
+        let thumbs = Thumbs {
+            source,
+            capture: pictures.filter(|_| !capture),
+        };
         let painter = surface.painters.painter(scale.x, now);
         let mut cx = PaintCx {
             origin: rect.loc,
@@ -317,19 +336,17 @@ fn damage_between(last: &[Drawn], current: &[Drawn]) -> Vec<Rectangle<i32, Physi
     damage
 }
 
-/// The pictures of a surface's thumbnails: its source's, none in a capture (a picture of an
-/// output inside that output's capture would show itself a frame late, 02 §11.3).
+/// The pictures of a surface's thumbnails: its source's, from the capture state's live
+/// thumbnails; none in a capture (a picture of an output inside that output's capture would show
+/// itself a frame late, 02 §11.3).
 struct Thumbs<'a> {
     source: &'a dyn ShellSource,
-    capture: bool,
+    capture: Option<&'a crate::capture::CaptureState>,
 }
 
 impl ThumbSource for Thumbs<'_> {
     fn thumbnail(&self, key: ThumbKey) -> Option<ThumbImage<'_>> {
-        if self.capture {
-            return None;
-        }
-        self.source.thumbnail(key)
+        self.source.thumbnail(key, self.capture?)
     }
 }
 
