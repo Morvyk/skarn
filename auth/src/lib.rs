@@ -75,7 +75,12 @@ pub fn build_info() -> String {
 /// answers. `skarn_pid` is the pid the entry checks found at the other end of the link, which
 /// Skarn's `Hello` must name.
 pub fn run(link: OwnedFd, skarn_pid: u32) -> Exit {
-    let runtime = match tokio::runtime::Builder::new_current_thread().enable_io().build() {
+    // Timers too: the polkit agent's setup patience and its retries are `tokio::time`.
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(err) => {
             error!("cannot start the runtime: {err}");
