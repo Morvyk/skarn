@@ -347,6 +347,11 @@ fn main() -> ExitCode {
                     }
                     eprintln!("  idle: {}", cfg.idle.describe());
                     eprintln!("  lock: {}", cfg.lock.describe());
+                    // What skarn-auth would refuse is a note, not an error: the directory is the
+                    // system's state, which can change before the lock is ever used.
+                    if let Some(problem) = cfg.lock.pam_config_dir_problem() {
+                        eprintln!("  note: [lock] pam_config_dir: {problem}");
+                    }
                     let deco = &cfg.decorations;
                     eprintln!(
                         "  decorations: titlebar_height={} border_width={} resize_handle_width={} corner_radius={} font={:?} font_size={} bold={} icon_theme={:?}",

@@ -704,6 +704,15 @@ wake_on_key = true
 # Moving the pointer, a button or scrolling does too.
 wake_on_pointer = true
 
+# With [general] panel = true only: lock the session with the panel's lock screen
+# after this many seconds without a key or the pointer, and turn every
+# output off after screen_off_after seconds. 0 ... 86400; 0 = never. Idle
+# inhibitors (a playing video, skarn msg inhibit-idle) hold both off, and saving
+# the file restarts the count. With the panel off an idle daemon of your own
+# (Quickshell's IdleMonitor, swayidle) does this and these two do nothing.
+lock_after = 300
+screen_off_after = 600
+
 
 # ---------------------------------------------------------------------------
 # [lock]: the session lock (ext-session-lock: Quickshell's WlSessionLock,
@@ -722,6 +731,28 @@ color = "#000000"
 # A command run once when the lock screen dies while the session is locked
 # (a string runs through sh -c, a list is run as it is). Unset: nothing runs.
 # recovery = "qs -c skarn"
+
+# The rest is the panel's own lock screen ([general] panel = true: Super+L, the
+# lock action, [idle] lock_after), which checks passwords through PAM. Color and
+# recovery above are for lock screens of your own.
+#
+# The PAM service it checks them with: a file of that name in pam_config_dir,
+# else in /etc/pam.d. skarn-lock (installed by make install) checks the password
+# with pam_unix alone, so typing it wrong never locks the account. 1 ... 64 of
+# A-Z a-z 0-9 . _ -.
+pam_service = "skarn-lock"
+
+# A PAM directory of your own for that service (an absolute path; ~/ and $HOME
+# work). It and the service's file in it must belong to root or to you and be
+# writable by nobody else, or the lock refuses them (skarn --check-config says
+# so). Unset: the system's PAM directory.
+# pam_config_dir = "~/.config/skarn/pam.d"
+
+# Lock before the machine suspends or hibernates, so it wakes up locked.
+lock_on_sleep = true
+
+# Lock when logind asks (loginctl lock-session, a lock-on-lid-close setting).
+lock_on_logind_request = true
 
 
 # ---------------------------------------------------------------------------

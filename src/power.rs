@@ -117,8 +117,8 @@ impl fmt::Display for PowerCause {
     }
 }
 
-/// `[idle]`: what wakes outputs that are off. Only these two keys are output power's; the idle
-/// notifier's are not configuration.
+/// `[idle]`: what wakes outputs that are off, and the native panel's idle timers. The wake keys
+/// are output power's; the idle notifier's timeouts belong to its clients, not to configuration.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct IdleConfig {
@@ -126,6 +126,15 @@ pub struct IdleConfig {
     pub wake_on_key: bool,
     /// Pointer motion, a button or a scroll turns outputs that are off back on.
     pub wake_on_pointer: bool,
+    /// Seconds without physical input before the native lock, 0 = never. Only with `[general]
+    /// panel = true` (04 D5): the lock is the panel's, and without the panel an idle daemon of
+    /// the user's (the Quickshell port's `IdleMonitor`) does this, as in S1.
+    #[serde(deserialize_with = "idle_seconds::lock_after")]
+    pub lock_after: u32,
+    /// Seconds without physical input before every output goes off, 0 = never. Only with the
+    /// panel on, like `lock_after`.
+    #[serde(deserialize_with = "idle_seconds::screen_off_after")]
+    pub screen_off_after: u32,
 }
 
 impl Default for IdleConfig {
@@ -133,17 +142,61 @@ impl Default for IdleConfig {
         IdleConfig {
             wake_on_key: true,
             wake_on_pointer: true,
+            lock_after: 300,
+            screen_off_after: 600,
         }
     }
 }
 
 impl IdleConfig {
+    /// The longest idle timeout, a day: anything longer is a typo rather than a wish (04 §1.4).
+    pub const MAX_SECONDS: u32 = 86_400;
+
     /// For `--check-config`.
     pub fn describe(&self) -> String {
         format!(
-            "wake_on_key={} wake_on_pointer={}",
-            self.wake_on_key, self.wake_on_pointer
+            "wake_on_key={} wake_on_pointer={} lock_after={} screen_off_after={}",
+            self.wake_on_key, self.wake_on_pointer, self.lock_after, self.screen_off_after
         )
+    }
+
+    /// How long without input before the native lock; `None` when it never locks by itself.
+    pub fn lock_timeout(&self) -> Option<Duration> {
+        (self.lock_after > 0).then(|| Duration::from_secs(self.lock_after.into()))
+    }
+
+    /// How long without input before the outputs go off; `None` when they never go off by
+    /// themselves.
+    pub fn screen_off_timeout(&self) -> Option<Duration> {
+        (self.screen_off_after > 0).then(|| Duration::from_secs(self.screen_off_after.into()))
+    }
+}
+
+/// The range checks of `[idle]`'s timeouts, as `deserialize_with` functions: the key's name goes
+/// into the message, since the error itself only carries the value's line and column. Read as an
+/// `i64` so a negative value gets the same message as one that is too large.
+mod idle_seconds {
+    use serde::{de, Deserialize, Deserializer};
+
+    use super::IdleConfig;
+
+    fn checked<'de, D: Deserializer<'de>>(deserializer: D, key: &str) -> Result<u32, D::Error> {
+        let value = i64::deserialize(deserializer)?;
+        match u32::try_from(value) {
+            Ok(seconds) if seconds <= IdleConfig::MAX_SECONDS => Ok(seconds),
+            _ => Err(de::Error::custom(format!(
+                "{key} {value} is outside 0 ..= {} (seconds; 0 = never)",
+                IdleConfig::MAX_SECONDS
+            ))),
+        }
+    }
+
+    pub fn lock_after<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+        checked(deserializer, "lock_after")
+    }
+
+    pub fn screen_off_after<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+        checked(deserializer, "screen_off_after")
     }
 }
 

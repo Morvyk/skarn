@@ -34,6 +34,9 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
+    fmt,
+    os::unix::fs::MetadataExt,
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -64,6 +67,7 @@ use crate::{
     capture::policy::{client_class, may_lock},
     config::Command,
     decor::{PointerTarget, Rgba},
+    panel::config::ConfigPath,
     power::OutputPower,
     state::{root_surface, KeyboardFocusTarget, Skarn},
 };
@@ -72,7 +76,8 @@ use crate::{
 /// frame without its lock surface (the compositor's blanking) counts as locked too.
 pub const LOCK_SURFACE_WAIT: Duration = Duration::from_millis(500);
 
-/// `[lock]`: what the screens show without a locker, and what runs when the locker dies.
+/// `[lock]`: what the screens show without a locker, what runs when the locker dies, and how the
+/// native panel's lock checks passwords and when it locks by itself (04 §1.4, contract A10).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct LockConfig {
@@ -81,6 +86,17 @@ pub struct LockConfig {
     pub color: Rgba,
     /// Run once when the locker dies while the session is locked (a new locker, say).
     pub recovery: Option<Command>,
+    /// The PAM service skarn-auth checks the native lock's passwords with: a file of that name
+    /// in `pam_config_dir`, else in the system's PAM directory.
+    pub pam_service: PamService,
+    /// A private PAM directory (`pam_start_confdir`); unset uses the system's (`pam_start`).
+    /// skarn-auth refuses one that [`pam_dir_safe`] refuses, and `--check-config` says so first.
+    pub pam_config_dir: Option<ConfigPath>,
+    /// Lock before suspend and hibernate (logind's `PrepareForSleep`, held off by a delay
+    /// inhibitor until every output shows the lock). With the panel on only.
+    pub lock_on_sleep: bool,
+    /// Lock on logind's `Lock` signal (`loginctl lock-session`). With the panel on only.
+    pub lock_on_logind_request: bool,
 }
 
 impl Default for LockConfig {
@@ -88,7 +104,141 @@ impl Default for LockConfig {
         LockConfig {
             color: Rgba::rgb(0, 0, 0),
             recovery: None,
+            pam_service: PamService::default(),
+            pam_config_dir: None,
+            lock_on_sleep: true,
+            lock_on_logind_request: true,
         }
+    }
+}
+
+/// `[lock] pam_service` when the config does not set one: the `pam_unix`-only stack Skarn ships
+/// (contract U6, A10), so a mistyped password never counts towards a faillock.
+pub const DEFAULT_PAM_SERVICE: &str = "skarn-lock";
+
+/// A PAM service name: 1 to 64 of `A-Z a-z 0-9 . _ -` (04 §1.4). It names a file in a PAM
+/// directory, so it can hold no `/`, and `.` and `..` (a directory, never a stack) are refused
+/// too.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String")]
+pub struct PamService(String);
+
+impl PamService {
+    /// The name as written.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for PamService {
+    fn default() -> Self {
+        PamService(DEFAULT_PAM_SERVICE.into())
+    }
+}
+
+impl TryFrom<String> for PamService {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        if text.is_empty() || text.len() > 64 {
+            return Err(format!("pam_service {text:?} must be 1 ... 64 characters long"));
+        }
+        if let Some(bad) = text
+            .chars()
+            .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+        {
+            return Err(format!(
+                "pam_service {text:?} holds {bad:?}: only A-Z, a-z, 0-9, '.', '_' and '-' name a PAM service"
+            ));
+        }
+        if text == "." || text == ".." {
+            return Err(format!("pam_service {text:?} names a directory, not a PAM service"));
+        }
+        Ok(PamService(text))
+    }
+}
+
+impl fmt::Display for PamService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// What [`pam_dir_safe`] judges of a PAM directory or service file: its owner and mode, as
+/// `stat` reports them. A plain value, so the check is testable for owners no test can create.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PamPathMeta {
+    /// The owner's uid.
+    pub uid: u32,
+    /// `st_mode` (only the permission bits are looked at).
+    pub mode: u32,
+}
+
+impl PamPathMeta {
+    /// The owner and mode of `meta`.
+    pub fn of(meta: &std::fs::Metadata) -> Self {
+        PamPathMeta {
+            uid: meta.uid(),
+            mode: meta.mode(),
+        }
+    }
+}
+
+/// Why [`pam_dir_safe`] refused a directory or file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PamPathUnsafe {
+    /// Owned by someone who is neither root nor the user.
+    Owner(u32),
+    /// Its group may write to it.
+    GroupWritable,
+    /// Everyone may write to it.
+    WorldWritable,
+}
+
+impl fmt::Display for PamPathUnsafe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PamPathUnsafe::Owner(uid) => write!(f, "it is owned by uid {uid}, neither root nor you"),
+            PamPathUnsafe::GroupWritable => f.write_str("its group may write to it"),
+            PamPathUnsafe::WorldWritable => f.write_str("everyone may write to it"),
+        }
+    }
+}
+
+/// Whether a PAM directory (or a service file in it) may choose how the lock checks passwords
+/// (04 §1.4, contract A10): it must belong to root or to `user` and be writable by neither its
+/// group nor others. Anyone else who can change the stack can make any password unlock (a
+/// `pam_permit` line). skarn-auth keeps its own copy of this check (AUTH.1); this one is
+/// `--check-config`'s.
+pub fn pam_dir_safe(meta: PamPathMeta, user: u32) -> Result<(), PamPathUnsafe> {
+    if meta.uid != 0 && meta.uid != user {
+        Err(PamPathUnsafe::Owner(meta.uid))
+    } else if meta.mode & 0o020 != 0 {
+        Err(PamPathUnsafe::GroupWritable)
+    } else if meta.mode & 0o002 != 0 {
+        Err(PamPathUnsafe::WorldWritable)
+    } else {
+        Ok(())
+    }
+}
+
+/// `--check-config`'s look at a `[lock] pam_config_dir`, with what skarn-auth will do: the
+/// directory must be one and pass [`pam_dir_safe`], and so must the service's file in it when
+/// there is one (a missing file is not this check's: locking is then refused, contract A11).
+/// Blocks on the file system: the CLI's only.
+pub fn check_pam_config_dir(dir: &Path, service: &PamService, user: u32) -> Result<(), String> {
+    let meta = std::fs::metadata(dir).map_err(|err| format!("{} cannot be read: {err}", dir.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+    pam_dir_safe(PamPathMeta::of(&meta), user)
+        .map_err(|why| format!("skarn-auth will refuse {}: {why}", dir.display()))?;
+    let file = dir.join(service.as_str());
+    match std::fs::metadata(&file) {
+        Ok(meta) => pam_dir_safe(PamPathMeta::of(&meta), user)
+            .map_err(|why| format!("skarn-auth will refuse {}: {why}", file.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("{} cannot be read: {err}", file.display())),
     }
 }
 
@@ -100,10 +250,27 @@ impl LockConfig {
             255 => format!("#{r:02x}{g:02x}{b:02x}"),
             _ => format!("#{r:02x}{g:02x}{b:02x}{a:02x}"),
         };
-        match &self.recovery {
-            Some(command) => format!("color={color} recovery={command:?}", command = command.to_string()),
-            None => format!("color={color} recovery=unset"),
-        }
+        let recovery = match &self.recovery {
+            Some(command) => format!("{:?}", command.to_string()),
+            None => "unset".into(),
+        };
+        let pam_config_dir = match &self.pam_config_dir {
+            Some(dir) => dir.to_string(),
+            None => "unset".into(),
+        };
+        format!(
+            "color={color} recovery={recovery} pam_service={} pam_config_dir={pam_config_dir} lock_on_sleep={} \
+             lock_on_logind_request={}",
+            self.pam_service, self.lock_on_sleep, self.lock_on_logind_request
+        )
+    }
+
+    /// Why skarn-auth will refuse `pam_config_dir`, for the running user; `None` when it is unset
+    /// or fine. Blocks on the file system: the CLI's only.
+    pub fn pam_config_dir_problem(&self) -> Option<String> {
+        let dir = self.pam_config_dir.as_ref()?.resolve();
+        let user = rustix::process::getuid().as_raw();
+        check_pam_config_dir(&dir, &self.pam_service, user).err()
     }
 }
 
