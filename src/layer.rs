@@ -68,12 +68,19 @@ impl Skarn {
     }
 
     /// The part of `output` that windows may use: everything the panels have not claimed as
-    /// exclusive. In global logical coordinates, like [`Space::output_geometry`].
+    /// exclusive, and above Skarn's own bar while the output has one ([`BarZone`]). In global
+    /// logical coordinates, like [`Space::output_geometry`].
+    ///
+    /// Everything that places or fits windows asks this, and so does the IPC, so the bar's strip
+    /// is taken from the windows here and nowhere else (contract A22).
     ///
     /// [`Space::output_geometry`]: smithay::desktop::Space::output_geometry
+    /// [`BarZone`]: crate::panel::zone::BarZone
     pub fn work_area(&self, output: &Output) -> Option<Rectangle<i32, Logical>> {
         let geometry = self.space.output_geometry(output)?;
-        Some(work_area(geometry, layer_map_for_output(output).non_exclusive_zone()))
+        let layers = work_area(geometry, layer_map_for_output(output).non_exclusive_zone());
+        let strip = self.panel.zone.strip(output);
+        Some(crate::panel::zone::windows_area(geometry, layers, strip))
     }
 
     /// The output whose layer map holds `surface`, with the surface itself. Matches the layer
@@ -101,39 +108,56 @@ impl Skarn {
     /// re-fits the maximized windows on the output.
     ///
     /// `LayerMap::arrange` only reports a change when a surface's own geometry changed, so the
-    /// zone left to the windows is also compared with the one of the last call ([`LastZone`]):
+    /// area left to the windows is also compared with the one of the last call ([`LastZone`]):
     /// a bar that only shrinks its exclusive zone, or one that went away (unmapping arranges the
     /// map already, so the arrange here reports nothing), still gives the space back.
     pub fn arrange_layers(&mut self, output: &Output) {
         // Every new, committed or destroyed layer surface comes through here.
         self.ipc.touch(skarn_ipc::Topic::Layers);
-        let (changed, zone) = {
-            let mut map = layer_map_for_output(output);
-            let changed = map.arrange();
-            (changed, map.non_exclusive_zone())
-        };
-        let last = output.user_data().get_or_insert(LastZone::default);
-        if zone_changed(&last.0, changed, zone) {
-            // Only the windows maximized on this output, those of the workspaces it shows (the
-            // hidden ones are fitted again when they are shown): the others keep their work area.
-            let set = &self.workspaces.set;
-            let maximized: Vec<_> = self
-                .space
-                .elements()
-                .filter(|window| crate::window::is_maximized(window))
-                .filter(
-                    |window| match set.workspace_of(window).and_then(|id| set.shown_on(id)) {
-                        Some(shown) => shown == output.name(),
-                        None => self.space.outputs_for_element(window).first() == Some(output),
-                    },
-                )
-                .cloned()
-                .collect();
-            for window in maximized {
-                self.remaximize(&window);
-            }
-        }
+        let changed = layer_map_for_output(output).arrange();
+        self.refit_if_moved(output, changed);
         self.schedule_repaint_output(output);
+    }
+
+    /// Re-fits the maximized windows on `output` if its work area moved since it was last looked
+    /// at ([`LastZone`]), and always when `changed` (a layer surface moved). The layers' zones
+    /// ([`Skarn::arrange_layers`]) and the panel's strip ([`Skarn::panel_zone_sync`]) both come
+    /// through here, so what is compared is the one combined area.
+    pub(crate) fn refit_if_moved(&mut self, output: &Output, changed: bool) {
+        let (Some(geometry), Some(area)) = (self.space.output_geometry(output), self.work_area(output)) else {
+            return;
+        };
+        // Output-local, so an output moved in the layout is not the area moving (as in S1).
+        let local = Rectangle::new(area.loc - geometry.loc, area.size);
+        let last = output.user_data().get_or_insert(LastZone::default);
+        if zone_changed(&last.0, changed, local) {
+            // The IPC's `outputs` carry the work area.
+            self.ipc.touch(skarn_ipc::Topic::Outputs);
+            self.refit_maximized(output);
+        }
+    }
+
+    /// Fits the maximized windows on `output` to its work area again.
+    ///
+    /// Only the windows maximized on this output, those of the workspaces it shows (the hidden
+    /// ones are fitted again when they are shown): the others keep their work area.
+    pub fn refit_maximized(&mut self, output: &Output) {
+        let set = &self.workspaces.set;
+        let maximized: Vec<_> = self
+            .space
+            .elements()
+            .filter(|window| crate::window::is_maximized(window))
+            .filter(
+                |window| match set.workspace_of(window).and_then(|id| set.shown_on(id)) {
+                    Some(shown) => shown == output.name(),
+                    None => self.space.outputs_for_element(window).first() == Some(output),
+                },
+            )
+            .cloned()
+            .collect();
+        for window in maximized {
+            self.remaximize(&window);
+        }
     }
 
     /// The layer surface under `pos` (global logical) on one of `layers`, front to back, with
@@ -288,8 +312,8 @@ impl Skarn {
     }
 }
 
-/// Stored in an [`Output`]'s user data: the zone its layer map left to the windows when the
-/// layers were last arranged ([`Skarn::arrange_layers`]).
+/// Stored in an [`Output`]'s user data: the work area (output-local) its layer map and the
+/// panel's strip left to the windows when it was last looked at ([`Skarn::refit_if_moved`]).
 #[derive(Debug, Default)]
 struct LastZone(Cell<Option<Rectangle<i32, Logical>>>);
 
@@ -364,7 +388,7 @@ fn has_buffer(surface: &WlSurface) -> bool {
 /// A zone that has collapsed to nothing — a panel that claimed the whole output, or one that
 /// has not been configured yet — is ignored: windows with no area at all would be worse than
 /// windows under a bar.
-fn work_area(output: Rectangle<i32, Logical>, zone: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+pub(crate) fn work_area(output: Rectangle<i32, Logical>, zone: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
     let area = Rectangle::new(output.loc + zone.loc, zone.size);
     if area.size.is_empty() {
         output

@@ -1024,6 +1024,7 @@ impl Skarn {
     /// The panel was switched off: every surface closes, the clock stops.
     fn panel_host_stop(&mut self) {
         self.panel.host.dismiss_all();
+        self.panel_zone_sync();
         self.panel_detach_timers();
         self.schedule_repaint_all();
     }
@@ -1039,7 +1040,8 @@ impl Skarn {
         }
     }
 
-    /// Opens the bars and wallpapers the outputs should have and closes those they should not.
+    /// Opens the bars and wallpapers the outputs should have and closes those they should not;
+    /// the windows' work area follows the bars (KIT.9).
     fn panel_host_sync_surfaces(&mut self) {
         let now: Duration = self.clock.now().into();
         let outputs: Vec<String> = self.space.outputs().map(|output| output.name()).collect();
@@ -1063,6 +1065,7 @@ impl Skarn {
                 _ => {}
             }
         }
+        self.panel_zone_sync();
     }
 
     /// The body of `on_panel_config_changed` for the host: the surfaces, the theme and the clock.

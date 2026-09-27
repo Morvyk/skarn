@@ -13,6 +13,7 @@ pub mod core;
 pub mod host;
 pub mod stats;
 pub mod theme;
+pub mod zone;
 
 /// The panel's state (contract A2).
 #[derive(Debug, Default)]
@@ -35,6 +36,8 @@ pub struct Panel {
     /// A source that fills the host's surfaces in place of the components: the host's tests and
     /// previews (KIT.7, KIT.8, KIT.14). `None` in a running Skarn.
     pub stand_in: Option<StandIn>,
+    /// The bar's strip on each output that shows one, taken from the windows' work area (KIT.9).
+    pub zone: zone::BarZone,
 }
 
 impl Panel {
