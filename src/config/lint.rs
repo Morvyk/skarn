@@ -13,6 +13,8 @@
 
 use std::path::{Path, PathBuf};
 
+use skarn_ipc::{Action, BindValue};
+
 use super::Config;
 use crate::{
     helpers,
@@ -459,8 +461,9 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
-/// `--check-config`'s notes on what else `cfg` runs beside the native panel: none with the panel
-/// off, whose config is only checked. Never errors; the exit status does not change.
+/// `--check-config`'s notes on what else `cfg` runs beside the native panel, and on the panel's
+/// default binds its `[binds]` overrides: none with the panel off, whose config is only checked.
+/// Never errors; the exit status does not change.
 pub fn notes(cfg: &Config) -> Vec<String> {
     if !cfg.general.panel {
         return Vec::new();
@@ -481,7 +484,41 @@ pub fn notes(cfg: &Config) -> Vec<String> {
                 .to_owned(),
         );
     }
+    notes.extend(panel_chord_notes(cfg));
     notes
+}
+
+/// A note for each `[binds]` entry on a chord of the panel's default layer (S2 A5), which it
+/// replaces or, with "none", removes: read from the table [`super::compile_binds`] merges, so the
+/// two cannot disagree. Nothing without the default layers (`default_binds = false`).
+fn panel_chord_notes(cfg: &Config) -> Vec<String> {
+    if !cfg.general.default_binds {
+        return Vec::new();
+    }
+    let layer: Vec<(String, &str, &Action)> = super::panel_default_bind_table()
+        .iter()
+        .filter_map(|(chord, value)| match value {
+            BindValue::Bind { action, .. } => {
+                Some((super::parse_chord(chord).ok()?.canonical(), chord.as_str(), action))
+            }
+            BindValue::Unbind => None,
+        })
+        .collect();
+    cfg.binds
+        .iter()
+        .filter_map(|(chord, value)| {
+            let canonical = super::parse_chord(chord).ok()?.canonical();
+            let (_, default_chord, default) = layer.iter().find(|(bound, ..)| *bound == canonical)?;
+            let what = match value {
+                BindValue::Unbind => "removes",
+                BindValue::Bind { .. } => "replaces",
+            };
+            Some(format!(
+                "[binds] {chord:?} {what} the panel's default {default_chord} = {default}; delete the entry to \
+                 use the panel's"
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -614,6 +651,35 @@ mod tests {
         let notes = super::notes(&recovery);
         assert_eq!(notes.len(), 1);
         assert!(notes[0].starts_with("[lock] recovery"));
+    }
+
+    #[test]
+    fn a_bind_over_a_panel_chord_is_noted_only_with_the_panel_on() {
+        let binds = "[binds]\n\"Super+Space\" = { spawn = \"rofi -show drun\" }\n\"super+l\" = \"none\"\n\
+                     \"Super+D\" = { spawn = \"fuzzel\" }\n";
+        let on = panel_on(binds);
+        let notes = notes(&on);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes[0]
+                .starts_with("[binds] \"Super+Space\" replaces the panel's default Super+Space = {\"panel-toggle\":"),
+            "{}",
+            notes[0]
+        );
+        assert_eq!(
+            notes[1],
+            "[binds] \"super+l\" removes the panel's default Super+L = {\"lock\":{}}; delete the entry to use \
+             the panel's"
+        );
+        // report() prints them last.
+        let lines = report(Path::new("config.toml"), &on, &env(), &facts());
+        assert_eq!(lines.last().unwrap(), &format!("  note: {}", notes[1]));
+
+        // Nothing with the panel off, or without the default layers the entries would override.
+        let off = parse(&format!("[general]\npanel = false\n{binds}")).unwrap();
+        assert!(super::notes(&off).is_empty());
+        let bare = parse(&format!("[general]\npanel = true\ndefault_binds = false\n{binds}")).unwrap();
+        assert!(super::notes(&bare).is_empty());
     }
 
     #[test]

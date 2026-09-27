@@ -866,6 +866,27 @@ const DEFAULT_BINDS: &str = r#"
 "Super+MouseRight" = "resize-window-interactive"
 "#;
 
+/// The native panel's default key bindings (S2 contract A5, L2), in the same syntax: a second
+/// layer [`compile_binds`] merges after [`DEFAULT_BINDS`] and before `[binds]`, only with
+/// `[general] panel = true` (and `default_binds`). None of S1's defaults is on these chords. The
+/// media keys fire while the session is locked, the volume keys also repeat. `--check-config`
+/// notes a `[binds]` entry on one of these chords ([`panel_default_bind_table`]).
+const PANEL_DEFAULT_BINDS: &str = r#"
+[binds]
+"Super+Space" = { panel-toggle = "launcher" }
+"Super+C" = { panel-toggle = "clipboard" }
+"Super+L" = "lock"
+"Super+W" = { panel-toggle = "wallpaper" }
+"XF86AudioRaiseVolume" = { volume = "+5", repeat = true, when-locked = true }
+"XF86AudioLowerVolume" = { volume = "-5", repeat = true, when-locked = true }
+"XF86AudioMute" = { toggle-mute = "output", when-locked = true }
+"XF86AudioMicMute" = { toggle-mute = "input", when-locked = true }
+"XF86AudioPlay" = { media = "play-pause", when-locked = true }
+"XF86AudioPause" = { media = "play-pause", when-locked = true }
+"XF86AudioNext" = { media = "next", when-locked = true }
+"XF86AudioPrev" = { media = "previous", when-locked = true }
+"#;
+
 /// The chord [`compile_binds`] gives `exit` back when nothing else is bound to it.
 const EXIT_CHORD: &str = "Super+Shift+E";
 
@@ -882,26 +903,48 @@ pub(crate) fn default_bind_table() -> &'static BTreeMap<String, BindValue> {
 /// them.
 pub fn default_binds() -> Vec<Keybind> {
     static DEFAULTS: OnceLock<Vec<Keybind>> = OnceLock::new();
+    DEFAULTS.get_or_init(|| default_keybinds(default_bind_table())).clone()
+}
+
+/// The table [`PANEL_DEFAULT_BINDS`] holds, parsed once as [`default_bind_table`] is.
+pub(crate) fn panel_default_bind_table() -> &'static BTreeMap<String, BindValue> {
+    static TABLE: OnceLock<BTreeMap<String, BindValue>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        parse(PANEL_DEFAULT_BINDS)
+            .expect("the panel's default binds parse")
+            .binds
+    })
+}
+
+/// The native panel's default key bindings ([`PANEL_DEFAULT_BINDS`]), as [`default_binds`] gives
+/// Skarn's: [`BindOrigin::Default`], in the sorted order of their chord strings.
+pub fn panel_default_binds() -> Vec<Keybind> {
+    static DEFAULTS: OnceLock<Vec<Keybind>> = OnceLock::new();
     DEFAULTS
-        .get_or_init(|| {
-            default_bind_table()
-                .iter()
-                .filter(|(chord, _)| !crate::pointer_binds::is_pointer_chord(chord))
-                .map(|(chord, value)| {
-                    let BindValue::Bind { action, flags } = value else {
-                        unreachable!("no default bind is \"none\"");
-                    };
-                    let mut bind = parse_bind(chord, action.clone(), *flags).expect("a default chord parses");
-                    bind.origin = BindOrigin::Default;
-                    bind
-                })
-                .collect()
-        })
+        .get_or_init(|| default_keybinds(panel_default_bind_table()))
         .clone()
 }
 
+/// The key chords of a default table as [`Keybind`]s with [`BindOrigin::Default`].
+fn default_keybinds(table: &BTreeMap<String, BindValue>) -> Vec<Keybind> {
+    table
+        .iter()
+        .filter(|(chord, _)| !crate::pointer_binds::is_pointer_chord(chord))
+        .map(|(chord, value)| {
+            let BindValue::Bind { action, flags } = value else {
+                unreachable!("no default bind is \"none\"");
+            };
+            let mut bind = parse_bind(chord, action.clone(), *flags).expect("a default chord parses");
+            bind.origin = BindOrigin::Default;
+            bind
+        })
+        .collect()
+}
+
 /// Bindings compiled from a config: Skarn's defaults ([`default_binds`], unless `[general]
-/// default_binds = false`) with `[binds]` merged over them chord by chord (contract A33). Two
+/// default_binds = false`), then with `[general] panel = true` the panel's
+/// ([`panel_default_binds`], S2 A5) merged over them the same way, with `[binds]` merged over
+/// both chord by chord (contract A33). Two
 /// spellings of one chord (`super+shift+e`, `Super+Shift+E`) are one chord
 /// ([`Chord::canonical`]): an entry replaces the default of its chord and `"none"` removes it.
 /// Chords the defaults do not have follow them in the sorted order of the table's keys (as
@@ -916,14 +959,21 @@ pub fn default_binds() -> Vec<Keybind> {
 /// (replacing whatever that chord did) and an error is logged, so the compositor can always be
 /// left from the keyboard.
 pub fn compile_binds(config: &Config) -> Vec<Keybind> {
-    let mut binds: Vec<(String, Keybind)> = if config.general.default_binds {
-        default_binds()
-            .into_iter()
-            .map(|bind| (bind.chord().canonical(), bind))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut binds: Vec<(String, Keybind)> = Vec::new();
+    if config.general.default_binds {
+        let panel = if config.general.panel {
+            panel_default_binds()
+        } else {
+            Vec::new()
+        };
+        for bind in default_binds().into_iter().chain(panel) {
+            let canonical = bind.chord().canonical();
+            match binds.iter().position(|(bound, _)| *bound == canonical) {
+                Some(index) => binds[index].1 = bind,
+                None => binds.push((canonical, bind)),
+            }
+        }
+    }
     // The chords the table has bound so far, to point out one chord spelt twice.
     let mut configured = BTreeSet::new();
     for (chord, value) in &config.binds {
@@ -2845,6 +2895,98 @@ button_hover = "#ffffff40"
         assert!(bound(&binds, "Super+1").is_none());
         // Unset, it is true.
         assert!(parse("").unwrap().general.default_binds);
+    }
+
+    /// A5's table (L2): chord, action, `repeat`, `when-locked`.
+    fn panel_layer() -> Vec<(&'static str, Action, bool, bool)> {
+        use skarn_ipc::action::{AudioTarget, MediaCommand, PanelPopupName, VolumeChange};
+        let toggle = |popup| Action::PanelToggle {
+            popup,
+            output: OutputRef::Focused,
+        };
+        let volume = |change| Action::Volume {
+            change,
+            target: AudioTarget::Output,
+        };
+        let media = |command| Action::Media { command };
+        vec![
+            ("Super+Space", toggle(PanelPopupName::Launcher), false, false),
+            ("Super+C", toggle(PanelPopupName::Clipboard), false, false),
+            ("Super+L", Action::Lock {}, false, false),
+            ("Super+W", toggle(PanelPopupName::Wallpaper), false, false),
+            ("XF86AudioRaiseVolume", volume(VolumeChange::Raise(5)), true, true),
+            ("XF86AudioLowerVolume", volume(VolumeChange::Lower(5)), true, true),
+            (
+                "XF86AudioMute",
+                Action::ToggleMute {
+                    target: AudioTarget::Output,
+                },
+                false,
+                true,
+            ),
+            (
+                "XF86AudioMicMute",
+                Action::ToggleMute {
+                    target: AudioTarget::Input,
+                },
+                false,
+                true,
+            ),
+            ("XF86AudioPlay", media(MediaCommand::PlayPause), false, true),
+            ("XF86AudioPause", media(MediaCommand::PlayPause), false, true),
+            ("XF86AudioNext", media(MediaCommand::Next), false, true),
+            ("XF86AudioPrev", media(MediaCommand::Previous), false, true),
+        ]
+    }
+
+    #[test]
+    fn the_panel_adds_exactly_its_default_layer() {
+        let on = parse("[general]\npanel = true\n").unwrap();
+        let binds = compile_binds(&on);
+        let layer = panel_layer();
+        assert_eq!(binds.len(), default_binds().len() + layer.len());
+        assert_eq!(panel_default_binds().len(), layer.len());
+        for (chord, action, repeat, locked) in &layer {
+            let bind = bound(&binds, chord).unwrap_or_else(|| panic!("{chord} is bound"));
+            assert_eq!(bind.action, *action, "{chord}");
+            assert_eq!((bind.repeat, bind.locked, bind.inhibited), (*repeat, *locked, false), "{chord}");
+            assert_eq!(bind.origin, BindOrigin::Default, "{chord}");
+            assert!(bind.action.bindable() && !bind.action.pointer_only(), "{chord}");
+            // None is one of S1's defaults, which the layer leaves as they are.
+            assert!(bound(&default_binds(), chord).is_none(), "{chord} is not an S1 default");
+        }
+        for bind in default_binds() {
+            assert_eq!(bound(&binds, &bind.chord().describe()), Some(&bind));
+        }
+        // The panel off (the default): S1's set, unchanged.
+        assert_eq!(compile_binds(&parse("[general]\npanel = false\n").unwrap()), default_binds());
+        assert_eq!(compile_binds(&Config::default()), default_binds());
+        // No default layers at all: neither set.
+        let bare = parse("[general]\npanel = true\ndefault_binds = false\n").unwrap();
+        let binds = compile_binds(&bare);
+        assert_eq!(binds.len(), 1, "only the exit bind put back");
+        assert!(bound(&binds, "Super+Space").is_none());
+    }
+
+    #[test]
+    fn binds_override_the_panel_layer_chord_by_chord() {
+        let config = parse(
+            "[general]\npanel = true\n\n[binds]\n\"Super+Space\" = { spawn = \"rofi -show drun\" }\n\
+             \"super+l\" = \"none\"\n\"XF86AudioMute\" = { spawn = \"wpctl\" }\n",
+        )
+        .unwrap();
+        let binds = compile_binds(&config);
+        assert_eq!(binds.len(), default_binds().len() + panel_layer().len() - 1);
+        let space = bound(&binds, "Super+Space").unwrap();
+        assert_eq!(space.action, Action::spawn(Command::Shell("rofi -show drun".into())));
+        assert_eq!(space.origin, BindOrigin::Config);
+        assert!(bound(&binds, "Super+L").is_none(), "\"none\" removes a panel default");
+        // The entry's own flags: none.
+        let mute = bound(&binds, "XF86AudioMute").unwrap();
+        assert!(!mute.locked && mute.origin == BindOrigin::Config);
+        // The rest of the layer stays.
+        assert_eq!(bound(&binds, "Super+C").unwrap().origin, BindOrigin::Default);
+        assert!(bound(&binds, "XF86AudioRaiseVolume").unwrap().repeat);
     }
 
     #[test]

@@ -69,3 +69,10 @@
 {"stop-capture":{"session":7}}
 {"move-window-interactive":{}}
 {"resize-window-interactive":{}}
+{"lock":{}}
+{"panel-toggle":{"popup":"launcher","output":"focused"}}
+{"panel-toggle":{"popup":"control-centre","output":"DP-1"}}
+{"volume":{"change":"+5","target":"output"}}
+{"volume":{"change":"40","target":"input"}}
+{"toggle-mute":{"target":"input"}}
+{"media":{"command":"play-pause"}}
