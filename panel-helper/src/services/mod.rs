@@ -19,6 +19,7 @@ pub mod apps;
 pub mod desktop;
 pub mod audio;
 pub mod power;
+pub mod stats;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -65,6 +66,7 @@ pub fn registry() -> Vec<ServiceSpec> {
         audio::spec(),
         power::spec(),
         power::sleep_lock_spec(),
+        stats::spec(),
     ]
 }
 
