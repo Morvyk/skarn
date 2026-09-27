@@ -18,6 +18,12 @@
 //! wlr-data-control, which read every selection in the background: only regular clients see
 //! those globals ([`may_control_selection`]). The primary selection is focus-bound like the
 //! clipboard, so every client gets it, and both targets are bridged to X clients.
+//!
+//! Every new owner of the clipboard, whoever it is, is reported to
+//! [`Skarn::on_clipboard_changed`] (the panel's clipboard history). Smithay does not say which
+//! client set a selection: `wl_data_device` requires the keyboard focus, so it is the focused
+//! client, and the two data-control devices are dispatched through `DataControlSetter`, which
+//! notes the client whose request is being handled.
 
 use std::{
     cell::Cell,
@@ -29,7 +35,7 @@ use std::{
 };
 
 use smithay::{
-    delegate_data_control, delegate_ext_data_control, delegate_primary_selection,
+    delegate_primary_selection,
     input::{Seat, SeatHandler},
     reexports::{
         calloop::{
@@ -38,11 +44,22 @@ use smithay::{
             Interest, LoopHandle, Mode, PostAction, RegistrationToken,
         },
         wayland_protocols::{
-            ext::data_control::v1::server::ext_data_control_manager_v1::ExtDataControlManagerV1,
+            ext::data_control::v1::server::{
+                ext_data_control_device_v1::ExtDataControlDeviceV1,
+                ext_data_control_manager_v1::ExtDataControlManagerV1,
+                ext_data_control_source_v1::ExtDataControlSourceV1,
+            },
             wp::primary_selection::zv1::server::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
         },
-        wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
-        wayland_server::{Client, DisplayHandle, GlobalDispatch},
+        wayland_protocols_wlr::data_control::v1::server::{
+            zwlr_data_control_device_v1::ZwlrDataControlDeviceV1,
+            zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
+            zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
+        },
+        wayland_server::{
+            backend::ClientId, delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle,
+            GlobalDispatch, Resource,
+        },
     },
     wayland::selection::{
         data_device::{
@@ -51,23 +68,28 @@ use smithay::{
         },
         ext_data_control::{
             DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
-            ExtDataControlManagerGlobalData,
+            ExtDataControlDeviceUserData, ExtDataControlManagerGlobalData, ExtDataControlManagerUserData,
+            ExtDataControlSourceUserData,
         },
         primary_selection::{
             clear_primary_selection, current_primary_selection_userdata, set_primary_focus, set_primary_selection,
             PrimaryDeviceManagerGlobalData, PrimarySelectionHandler, PrimarySelectionState,
         },
         wlr_data_control::{
-            DataControlHandler as WlrDataControlHandler, DataControlManagerGlobalData,
-            DataControlState as WlrDataControlState,
+            DataControlDeviceUserData, DataControlHandler as WlrDataControlHandler, DataControlManagerGlobalData,
+            DataControlManagerUserData, DataControlSourceUserData, DataControlState as WlrDataControlState,
         },
         SelectionHandler, SelectionSource, SelectionTarget,
     },
 };
+// The tests' own compositor delegates data-control as Smithay does.
+#[cfg(test)]
+use smithay::{delegate_data_control, delegate_ext_data_control};
 use tracing::{debug, warn};
 
 use crate::{
     capture::policy::{client_class, may_control_selection},
+    hooks::ClipboardOwner,
     state::Skarn,
 };
 
@@ -175,6 +197,8 @@ pub struct SelectionState {
     wlr_control: WlrDataControlState,
     writers: SelectionWriters,
     next_owned: u64,
+    /// The client whose data-control request is being handled (`DataControlSetter`).
+    setter: Option<Client>,
 }
 
 impl SelectionState {
@@ -198,6 +222,7 @@ impl SelectionState {
             wlr_control,
             writers: SelectionWriters::new(WRITE_TIMEOUT),
             next_owned: 1,
+            setter: None,
         }
     }
 
@@ -478,13 +503,29 @@ impl Skarn {
     /// data-control and X clients alike. Returns its id, or `0` when it is larger than
     /// [`MAX_OWNED_BYTES`] and was refused (the selection is then left as it was).
     pub fn set_owned_selection(&mut self, target: SelectionTarget, selection: OwnedSelection) -> u64 {
+        self.take_selection(target, selection, false)
+    }
+
+    /// [`Skarn::set_owned_selection`] of the clipboard with an entry of the panel's clipboard
+    /// history, which the history then does not record again.
+    pub fn restore_owned_selection(&mut self, selection: OwnedSelection) -> u64 {
+        self.take_selection(SelectionTarget::Clipboard, selection, true)
+    }
+
+    fn take_selection(&mut self, target: SelectionTarget, selection: OwnedSelection, from_history: bool) -> u64 {
         let Some(selection) = self.selection.admit(selection) else {
             return 0;
         };
         let (id, mime_types) = (selection.id, selection.mime_types());
-        offer_owned(&self.display_handle, &self.seat, target, selection);
+        offer_owned(&self.display_handle, &self.seat, target, selection.clone());
         // Smithay only tells the handler about client selections, so the X clients are told here.
         crate::xwayland::wayland_selection_changed(self, target, Some(mime_types));
+        if target == SelectionTarget::Clipboard {
+            self.on_clipboard_changed(&ClipboardOwner::Skarn {
+                selection,
+                from_history,
+            });
+        }
         id
     }
 
@@ -494,6 +535,9 @@ impl Skarn {
     pub fn clear_owned_selection(&mut self, target: SelectionTarget, id: u64) {
         if clear_owned(&self.display_handle, &self.seat, target, id) {
             crate::xwayland::wayland_selection_changed(self, target, None);
+            if target == SelectionTarget::Clipboard {
+                self.on_clipboard_changed(&ClipboardOwner::None);
+            }
         }
     }
 
@@ -511,9 +555,27 @@ impl Skarn {
 impl SelectionHandler for Skarn {
     type SelectionUserData = SkarnSelection;
 
-    /// A Wayland client took a selection: offer it to the X clients too.
+    /// A Wayland client took a selection: offer it to the X clients too. Smithay calls this for
+    /// `wl_data_device` and both data-control devices, before the seat has the new selection.
     fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
-        crate::xwayland::wayland_selection_changed(self, ty, source.map(|source| source.mime_types()));
+        crate::xwayland::wayland_selection_changed(self, ty, source.as_ref().map(|source| source.mime_types()));
+        if ty != SelectionTarget::Clipboard {
+            return;
+        }
+        let owner = match source {
+            Some(source) => {
+                // A data-control client noted by its dispatch, else `wl_data_device`'s, which
+                // Smithay lets set the selection only while it has the keyboard focus.
+                let client = self.selection.setter.clone().or_else(|| {
+                    self.keyboard_focus()
+                        .and_then(|focus| focus.surface())
+                        .and_then(|surface| surface.client())
+                });
+                ClipboardOwner::Client { source, client }
+            }
+            None => ClipboardOwner::None,
+        };
+        self.on_clipboard_changed(&owner);
     }
 
     /// A Wayland client reads a selection that is not a client's: an X client's or Skarn's.
@@ -544,11 +606,59 @@ impl ExtDataControlHandler for Skarn {
         &self.selection.ext_control
     }
 }
-delegate_ext_data_control!(Skarn);
 
 impl WlrDataControlHandler for Skarn {
     fn data_control_state(&self) -> &WlrDataControlState {
         &self.selection.wlr_control
     }
 }
-delegate_data_control!(Skarn);
+
+// Smithay's `delegate_ext_data_control!` and `delegate_data_control!`, except for the devices,
+// which go through `DataControlSetter`.
+delegate_global_dispatch!(Skarn: [ExtDataControlManagerV1: ExtDataControlManagerGlobalData] => ExtDataControlState);
+delegate_dispatch!(Skarn: [ExtDataControlManagerV1: ExtDataControlManagerUserData] => ExtDataControlState);
+delegate_dispatch!(Skarn: [ExtDataControlDeviceV1: ExtDataControlDeviceUserData] => DataControlSetter);
+delegate_dispatch!(Skarn: [ExtDataControlSourceV1: ExtDataControlSourceUserData] => ExtDataControlState);
+delegate_global_dispatch!(Skarn: [ZwlrDataControlManagerV1: DataControlManagerGlobalData] => WlrDataControlState);
+delegate_dispatch!(Skarn: [ZwlrDataControlManagerV1: DataControlManagerUserData] => WlrDataControlState);
+delegate_dispatch!(Skarn: [ZwlrDataControlDeviceV1: DataControlDeviceUserData] => DataControlSetter);
+delegate_dispatch!(Skarn: [ZwlrDataControlSourceV1: DataControlSourceUserData] => WlrDataControlState);
+
+/// Dispatches the data-control devices as Smithay does, noting the client whose request is being
+/// handled: a `set_selection` reaches [`SelectionHandler::new_selection`] from inside it, which
+/// does not say who asked, and a clipboard manager setting the clipboard need not have the
+/// keyboard focus.
+pub struct DataControlSetter;
+
+/// `DataControlSetter`'s `Dispatch` of the device `$device` (user data `$data`), which Smithay's
+/// `$state` handles.
+macro_rules! data_control_setter {
+    ($device:ty, $data:ty, $state:ty) => {
+        impl Dispatch<$device, $data, Skarn> for DataControlSetter {
+            fn request(
+                state: &mut Skarn,
+                client: &Client,
+                resource: &$device,
+                request: <$device as Resource>::Request,
+                data: &$data,
+                dh: &DisplayHandle,
+                init: &mut DataInit<'_, Skarn>,
+            ) {
+                let outer = state.selection.setter.replace(client.clone());
+                <$state as Dispatch<$device, $data, Skarn>>::request(state, client, resource, request, data, dh, init);
+                state.selection.setter = outer;
+            }
+
+            fn destroyed(state: &mut Skarn, client: ClientId, resource: &$device, data: &$data) {
+                <$state as Dispatch<$device, $data, Skarn>>::destroyed(state, client, resource, data);
+            }
+        }
+    };
+}
+
+data_control_setter!(
+    ExtDataControlDeviceV1,
+    ExtDataControlDeviceUserData,
+    ExtDataControlState
+);
+data_control_setter!(ZwlrDataControlDeviceV1, DataControlDeviceUserData, WlrDataControlState);

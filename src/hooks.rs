@@ -16,9 +16,19 @@
 //! window protocols), created first so that neither side waits for the other. Each says who
 //! calls it.
 
-use smithay::{desktop::Window, output::Output, reexports::wayland_server::protocol::wl_output::WlOutput};
+use std::sync::Arc;
 
-use crate::state::{KeyboardFocusTarget, Skarn};
+use smithay::{
+    desktop::Window,
+    output::Output,
+    reexports::wayland_server::{protocol::wl_output::WlOutput, Client},
+    wayland::selection::SelectionSource,
+};
+
+use crate::{
+    selection::OwnedSelection,
+    state::{KeyboardFocusTarget, Skarn},
+};
 
 bitflags::bitflags! {
     /// What changed about a window, for [`Skarn::on_window_changed`]. Several bits may come at
@@ -54,6 +64,30 @@ pub enum ActivityKind {
     Key,
     /// The pointer moved, a button went down or up, or a wheel or touchpad scrolled.
     Pointer,
+}
+
+/// Who owns the clipboard now, for [`Skarn::on_clipboard_changed`] (the panel's clipboard
+/// history, S2 CORE.4). The primary selection is never reported.
+#[derive(Clone, Debug)]
+pub enum ClipboardOwner {
+    /// A Wayland client, through `wl_data_device` or a data-control device: `source` to ask for
+    /// the data, and `client`, the one that set it, when it is known (for `wl_data_device` the
+    /// one with the keyboard focus, which Smithay requires). Who the client is (its pid, app id,
+    /// sandbox) is looked up by the bodies that care, not at every copy.
+    Client {
+        source: SelectionSource,
+        client: Option<Client>,
+    },
+    /// An X client, through the XWM, offering `mime_types`.
+    X11 { mime_types: Vec<String> },
+    /// Skarn itself (a screenshot, OCR text, a calculator result), or an entry of the panel's
+    /// clipboard history put back (`from_history`).
+    Skarn {
+        selection: Arc<OwnedSelection>,
+        from_history: bool,
+    },
+    /// Nobody: the clipboard was cleared.
+    None,
 }
 
 #[cfg(test)]
@@ -288,6 +322,16 @@ impl Skarn {
         self.panel_core_config_changed(diff);
         self.panel_images_config_changed(diff);
         self.panel_host_config_changed(diff);
+    }
+
+    /// The clipboard (never the primary selection) has a new owner, or none. Called from
+    /// `SelectionHandler::new_selection` for a Wayland client's selection (`wl_data_device`, ext-
+    /// and wlr-data-control), from the XWM's `new_selection` and `cleared_selection` for an X
+    /// client's, and from [`Skarn::set_owned_selection`] and the functions that restore or clear
+    /// Skarn's own ([`crate::selection`]). Bodies: the panel's clipboard feed (CORE.4), which
+    /// returns at once while the panel is off.
+    pub fn on_clipboard_changed(&mut self, owner: &ClipboardOwner) {
+        self.panel_clipboard_changed(owner);
     }
 
     /// A service of the panel helper changed state (`Ready`, `Taken` by another program,
