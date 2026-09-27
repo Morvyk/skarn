@@ -823,6 +823,36 @@ packages must do.`
   installing; the PAM file is A10's two `pam_unix` lines. The Quickshell import is a module of the
   helper binary, runs before `serve()`, and is skipped when any Skarn target file already exists (A17
   layout: DND, wallpaper and the `imported` marker under the panel state dir).
+* **L18 (wave 5, CORE.3).** Output mode/scale/transform changes have no hook, so `panel_refresh`
+  starts with `panel_images_poll` while the panel is on. Wallpaper decodes use
+  `ReplyTarget::Wallpaper { output, generation }` with a per-decode serial (CMP.13 must not use that
+  target). `ProtocolError::Image(ImageError)`. Slot sizes (logical): tray 20, notification icon 32,
+  notification image 48, menu icon 16, art 64, clipboard thumbnail 416, wallpaper thumbnail
+  320×180. Replaced wallpapers are released after `transition_ms` + 1 s.
+  `Skarn::panel_wallpaper(&Output) -> WallpaperImages { sharp, blurred }`.
+* **L19 (wave 5, CORE.5/CORE.6).** Auth glue in `src/panel/core/auth.rs` (`PanelCore.auth: AuthState`);
+  `AttemptId`, `UnlockEvent`, `PolkitEvent`; `panel_unlock_respond(AttemptId, Secret)`,
+  `panel_unlock_cancel`, `panel_polkit_{start,respond,cancel}`. `PolkitOutcome::Authorised` ends a
+  request; Failed/Error leave it open. A timed-out attempt is never reported again. Launching lives
+  in `src/panel/core/launch.rs`; `panel_launch`, `panel_open_url`, `panel_web_search`,
+  `panel_copy_text` return bool; `Skarn::panel_tray_menu_event(item, generation, node, kind)` mints a
+  token for Clicked only. Every started launch sends `Req::Launched` once.
+* **L20 (wave 5, helper services).** Prefs is one singleton written by notifications (dnd) and
+  wallpapers, each read-modify-write (HLP.3 `PrefsStore`; HLP.11 writes prefs.json atomically).
+  Notifications also emit `NotificationClosed` for non-user closes. Tray: the Watcher is served
+  through `claim_served()`; menus cut at 1000 nodes / depth 8. MPRIS: art fetched for every player
+  (≤ 32); a local zbus player in tests for position drift. Calculator: locale radix via
+  `nl_langinfo_l`; `LC_ALL` removed for qalc; `calculator = "qalc"` means no fend fallback; fend only
+  when qalc fails (not on timeout). Clipboard: images PNG/JPEG/WebP/BMP only; a restore moves the entry
+  to the top under a new id; files restore answers uri-list and plain paths; thumbnails are raw
+  premultiplied `.thumb` files. Wallpapers: Contain returns the full requested size (transparent
+  margins); thumbnails default 320×180.
+* **L21 (wave 5, KIT.4/KIT.7).** `SmallStops` holds up to 4 stops. `Place::Cover` exists (wallpaper,
+  lock screen). `Panel.stand_in: Option<StandIn>` and `Panel::host_and_source()` (CMP.1 replaces the
+  stand-in). The host draws the bar strip (panel_background + 1 px panel_border) and the
+  panel_desktop backdrop itself. The rasters counter counts surfaces painted with a new layout or
+  scale. KIT.14 owns the bar/popup/fullscreen/damage preview scenes (the fullscreen case has no test
+  yet: KIT.14 or TEST.* must add it).
 
 ---
 
