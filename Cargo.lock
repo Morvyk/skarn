@@ -3331,6 +3331,8 @@ dependencies = [
 name = "skarn-panel-helper"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
+ "inotify",
  "landlock",
  "libc",
  "rustix 1.1.4",

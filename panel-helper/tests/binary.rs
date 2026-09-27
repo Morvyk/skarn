@@ -64,6 +64,7 @@ fn command(dir: &Path, session_bus: Option<&str>) -> Command {
         .env("XDG_STATE_HOME", dir.join("state"))
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("XDG_DATA_HOME", dir.join("data"))
+        .env("XDG_DATA_DIRS", dir.join("data-dirs"))
         .env("XDG_RUNTIME_DIR", dir)
         .env("DBUS_SESSION_BUS_ADDRESS", session_bus.unwrap_or(&nobus))
         .env(
@@ -171,6 +172,8 @@ fn statuses(peer: &mut Peer) -> Vec<(Service, ServiceState)> {
         match peer.recv::<ToSkarn>().expect("the startup batch").0 {
             ToSkarn::Status { service, state } => statuses.push((service, state)),
             ToSkarn::Done { .. } => return statuses,
+            // The services start right after the handshake: their first objects may share the batch.
+            ToSkarn::Snapshot { .. } | ToSkarn::Upsert(_) | ToSkarn::Remove(_) => {}
             other => panic!("unexpected {other:?} in the startup batch"),
         }
     }
