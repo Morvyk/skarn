@@ -9,19 +9,37 @@
 //!
 //! * [`wire`]: framing, reassembly, the limits, sending and receiving with fds, encoding and
 //!   decoding; every violation of the framing rules is an error, never a panic.
-//! * [`common`]: the types both links share (ids, services and their states, domains).
+//! * [`common`]: the types both links share (ids, services and their states, domains, images,
+//!   failures), and the bounds of 01 §5.7 with [`Validate`], which every receiver calls on each
+//!   decoded message: a broken bound is a protocol error like a broken frame.
+//! * `panel` (feature `panel`): the panel link's envelopes `ToSkarn` and `ToHelper` and the
+//!   domains' types (01 §6.2–§6.3).
+//! * `auth` (feature `auth`): the auth link's `ToAuth` and `FromAuth` (01 §6.5).
+//! * [`config`]: what each helper is told of Skarn's configuration (`PanelHelperConfig` with
+//!   `panel`, `AuthHelperConfig` with `auth`).
 //! * [`secret`]: `Secret` and the locked page (`SecretPage`) it keeps its bytes in.
 //! * [`testing`]: `Peer`, a blocking end of a link for tests and fakes.
 //! * `AsyncLink` (feature `tokio`): the helpers' end of a link.
+//!
+//! skarn-auth enables only `auth`, so it compiles none of the panel link's types; Skarn enables
+//! both.
 
 pub mod common;
+pub mod config;
 pub mod secret;
 pub mod testing;
 pub mod wire;
 
+#[cfg(feature = "panel")]
+pub mod panel;
+
+#[cfg(feature = "auth")]
+pub mod auth;
+
 #[cfg(feature = "tokio")]
 pub mod async_link;
 
+#[cfg(feature = "panel")]
 #[doc(hidden)]
 pub mod fuzzing;
 
@@ -31,6 +49,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "tokio")]
 pub use async_link::{AsyncLink, Incoming, Outgoing};
+pub use common::{BoundError, Validate};
 pub use secret::{MAX_SECRET, Secret, SecretError, SecretPage};
 pub use wire::{FdCount, WireError, WireMessage};
 

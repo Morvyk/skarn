@@ -5,85 +5,23 @@
 
 use std::os::fd::OwnedFd;
 
-use serde::{Deserialize, Serialize};
-
-use crate::BuildId;
-use crate::common::{DomainSet, IconRef, ReqId, Service, ServiceState, WatchSet};
-use crate::secret::Secret;
-use crate::wire::{self, FdCount, Receiver, WireMessage};
-
-/// What `decode_to_skarn` decodes. Until the catalogue exists (PROTO.2 makes this
-/// `crate::panel::ToSkarn`), a stand-in envelope over the common types, the variable-length ones
-/// and a secret included.
-pub type ToSkarn = StandIn;
-
-/// The stand-in envelope; see [`ToSkarn`].
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub enum StandIn {
-    Hello {
-        build: BuildId,
-        pid: u32,
-        version: String,
-        services: Vec<Service>,
-    },
-    Status {
-        service: Service,
-        state: ServiceState,
-    },
-    Done {
-        seq: u64,
-    },
-    Reply {
-        req: ReqId,
-        icon: Option<IconRef>,
-    },
-    Sets {
-        domains: DomainSet,
-        watch: WatchSet,
-    },
-    Unlock {
-        attempt: u64,
-        secret: Secret,
-    },
-    /// Carries one or two fds.
-    Fds {
-        count: u8,
-    },
-}
-
-impl WireMessage for StandIn {
-    fn fds(&self) -> FdCount {
-        match self {
-            StandIn::Fds { .. } => FdCount::Between(1, 2),
-            _ => FdCount::NONE,
-        }
-    }
-
-    fn kind(&self) -> &'static str {
-        match self {
-            StandIn::Hello { .. } => "hello",
-            StandIn::Status { .. } => "status",
-            StandIn::Done { .. } => "done",
-            StandIn::Reply { .. } => "reply",
-            StandIn::Sets { .. } => "sets",
-            StandIn::Unlock { .. } => "unlock",
-            StandIn::Fds { .. } => "fds",
-        }
-    }
-}
+use crate::common::Validate;
+use crate::panel::ToSkarn;
+use crate::wire::{self, Receiver, WireMessage};
 
 /// The `decode_to_skarn` target: `data` as a sequence of packets fed to one [`Receiver`], each
-/// completed message decoded as [`ToSkarn`].
+/// completed message decoded as [`ToSkarn`] and checked against its bounds, as Skarn's link does.
 pub fn decode_to_skarn(data: &[u8]) -> usize {
     decode_packets::<ToSkarn>(data)
 }
 
 /// Splits `data` into packets and feeds them to one receiver as `recv` would, decoding every
-/// message it completes as `T`; after an error it starts over, as a new link would. Each packet
-/// is a control byte (bit 0 `MSG_TRUNC`, bit 1 `MSG_CTRUNC`, bits 2–4 the fds that came with it),
-/// a little-endian `u32` length, and that many bytes (fewer at the end of the input). Returns
-/// how many messages decoded, so the work cannot be optimised away.
-pub fn decode_packets<T: WireMessage>(mut data: &[u8]) -> usize {
+/// message it completes as `T` and validating it; after an error it starts over, as a new link
+/// would. Each packet is a control byte (bit 0 `MSG_TRUNC`, bit 1 `MSG_CTRUNC`, bits 2–4 the fds
+/// that came with it), a little-endian `u32` length, and that many bytes (fewer at the end of the
+/// input). Returns how many messages decoded and passed their bounds, so the work cannot be
+/// optimised away.
+pub fn decode_packets<T: WireMessage + Validate>(mut data: &[u8]) -> usize {
     let mut rx = Receiver::new();
     let mut decoded = 0;
     while let [control, a, b, c, d, rest @ ..] = data {
@@ -93,8 +31,10 @@ pub fn decode_packets<T: WireMessage>(mut data: &[u8]) -> usize {
         let fds: Vec<OwnedFd> = (0..usize::from(control >> 2 & 7)).filter_map(|_| spare_fd()).collect();
         match rx.push_packet(packet, fds, control & 1 != 0, control & 2 != 0) {
             Ok(Some(message)) => {
-                if wire::decode_message::<T>(message).is_ok() {
-                    decoded += 1;
+                match wire::decode_message::<T>(message) {
+                    Ok((message, _fds)) if message.validate().is_ok() => decoded += 1,
+                    // A message that does not decode or breaks a bound ends the link.
+                    _ => rx = Receiver::new(),
                 }
             }
             Ok(None) => {}
@@ -117,7 +57,9 @@ fn spare_fd() -> Option<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::{FrameHeader, MAX_FRAME_PAYLOAD};
+    use crate::common::{IconRef, ReqId, bounds};
+    use crate::panel::{Answer, MenuKind, MenuNode, MenuTree, Toggle};
+    use crate::wire::{FdCount, FrameHeader, MAX_FRAME_PAYLOAD};
 
     /// xorshift64*: deterministic, so a failure reproduces.
     struct Rng(u64);
@@ -141,33 +83,14 @@ mod tests {
         out.extend_from_slice(bytes);
     }
 
+    /// One message of every variant of `ToSkarn` and of every object, event and answer (the
+    /// catalogue's samples), the ones that need fds left out.
     fn valid_messages() -> Vec<Vec<u8>> {
-        let messages = [
-            StandIn::Hello {
-                build: crate::BUILD_ID,
-                pid: 7,
-                version: "0.1.0 (test)".into(),
-                services: vec![Service::Apps],
-            },
-            StandIn::Status {
-                service: Service::Pam,
-                state: ServiceState::Ready,
-            },
-            StandIn::Done { seq: 1 << 40 },
-            StandIn::Reply {
-                req: ReqId(9),
-                icon: Some(IconRef::Name("x".into())),
-            },
-            StandIn::Sets {
-                domains: DomainSet::all(),
-                watch: WatchSet::CLIPBOARD,
-            },
-            StandIn::Unlock {
-                attempt: 1,
-                secret: Secret::from_bytes(b"pw").unwrap(),
-            },
-        ];
-        messages.iter().map(|msg| wire::encode(msg).unwrap().to_vec()).collect()
+        crate::panel::samples::to_skarn()
+            .iter()
+            .filter(|msg| msg.fds() == FdCount::NONE)
+            .map(|msg| wire::encode(msg).unwrap().to_vec())
+            .collect()
     }
 
     #[test]
@@ -180,7 +103,13 @@ mod tests {
                 &[&FrameHeader::default().to_bytes()[..], &message].concat(),
             );
         }
-        let fds = wire::encode(&StandIn::Fds { count: 2 }).unwrap();
+        let fds = wire::encode(&ToSkarn::Reply {
+            req: ReqId(3),
+            result: Ok(Answer::ClipboardContent {
+                entries: vec![vec!["text/plain".into()], vec!["image/png".into()]],
+            }),
+        })
+        .unwrap();
         packet(
             &mut data,
             2 << 2,
@@ -195,7 +124,20 @@ mod tests {
             ]
             .concat(),
         );
-        assert_eq!(decode_to_skarn(&data), 7);
+        assert_eq!(decode_to_skarn(&data), valid_messages().len() + 1);
+    }
+
+    /// A message that decodes but breaks a bound counts as an error, as it ends Skarn's link.
+    #[test]
+    fn a_broken_bound_does_not_count() {
+        let mut data = Vec::new();
+        let bad = ToSkarn::ClipboardWant {
+            serial: 1,
+            mime_type: "x".repeat(bounds::STRING + 1),
+        };
+        let bytes = wire::encode(&bad).unwrap();
+        packet(&mut data, 0, &[&FrameHeader::default().to_bytes()[..], &bytes].concat());
+        assert_eq!(decode_to_skarn(&data), 0);
     }
 
     /// What `cargo fuzz` would do, in miniature: random bytes, and valid messages mutated
@@ -232,13 +174,27 @@ mod tests {
 
     #[test]
     fn a_frame_split_message_decodes_across_packets() {
-        let secret = StandIn::Hello {
-            build: crate::BUILD_ID,
-            pid: 1,
-            version: "v".repeat(100_000),
-            services: vec![],
+        // A menu of 500 long labels: about 110 KB, within every bound.
+        let node = |id: i32, children: Vec<MenuNode>| MenuNode {
+            id,
+            label: "l".repeat(200),
+            access_key: None,
+            kind: MenuKind::Normal,
+            enabled: true,
+            icon: IconRef::None,
+            toggle: Toggle::None,
+            shortcut: None,
+            submenu: !children.is_empty(),
+            children,
         };
-        let frames = wire::encode_message(&secret, Vec::new()).unwrap();
+        let big = ToSkarn::Reply {
+            req: ReqId(1),
+            result: Ok(Answer::Menu(MenuTree {
+                revision: 1,
+                root: node(0, (1..=500).map(|id| node(id, Vec::new())).collect()),
+            })),
+        };
+        let frames = wire::encode_message(&big, Vec::new()).unwrap();
         assert!(frames.len() > 1 && frames[0].bytes.len() == MAX_FRAME_PAYLOAD + 4);
         let mut data = Vec::new();
         for frame in &frames {
