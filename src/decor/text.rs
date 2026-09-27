@@ -38,7 +38,9 @@ const LINE_HEIGHT_SCALE: f32 = 1.25;
 /// What font to render with.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontSpec {
-    /// Font family name; `None` picks the fontconfig sans-serif default.
+    /// Font family name; `None` picks the fontconfig sans-serif default. The generic names
+    /// `sans-serif`, `serif` and `monospace` pick fontconfig's defaults for them (the panel's
+    /// `font = ""` is `monospace`).
     pub family: Option<String>,
     /// Font size in pixels (em size, already multiplied by the output scale).
     pub size_px: f32,
@@ -60,9 +62,11 @@ impl FontSpec {
     }
 
     fn attrs(&self) -> Attrs<'_> {
-        let family = match &self.family {
+        let family = match self.family.as_deref() {
+            None | Some("sans-serif") => Family::SansSerif,
+            Some("serif") => Family::Serif,
+            Some("monospace") => Family::Monospace,
             Some(name) => Family::Name(name),
-            None => Family::SansSerif,
         };
         Attrs::new()
             .family(family)
@@ -107,6 +111,23 @@ impl TextRenderer {
     /// The line height in pixels used for `spec` (font size times 1.25, rounded up).
     pub fn line_height(&self, spec: &FontSpec) -> u32 {
         (spec.size() * LINE_HEIGHT_SCALE).ceil().max(1.0) as u32
+    }
+
+    /// The advance width in pixels of `text` as one line at `spec.size_px` (what
+    /// [`render`](Self::render) needs to draw it without shortening it), 0 for text of only
+    /// whitespace or without fonts. Shaping only: nothing is rasterised.
+    pub fn measure(&mut self, text: &str, spec: &FontSpec) -> f32 {
+        if self.face_count == 0 {
+            return 0.0;
+        }
+        let text = sanitise(text);
+        if text.is_empty() {
+            return 0.0;
+        }
+        let line_height = self.line_height(spec);
+        self.buffer
+            .set_metrics_and_size(&mut self.font_system, spec.metrics(line_height), None, None);
+        self.layout(&text, &spec.attrs())
     }
 
     /// Rasterises one line of `text` at `spec.size_px` pixels in `color`, without wrapping. Text
@@ -524,6 +545,36 @@ mod tests {
         };
         // Falls back to some font instead of failing.
         assert!(r.render("Title", &named, 1000, Rgba::rgb(0, 0, 0)).is_some());
+    }
+
+    #[test]
+    fn measuring_matches_rendering() {
+        let mut r = renderer().lock().unwrap();
+        let spec = spec(14.0);
+        assert_eq!(r.measure("  \t", &spec), 0.0);
+        let Some(image) = r.render("Hello, åäö", &spec, 10_000, Rgba::rgb(0, 0, 0)) else {
+            return;
+        };
+        let width = r.measure("Hello, åäö", &spec);
+        assert_eq!(image.width, width.ceil() as u32);
+        assert_eq!(r.measure("Hello,\nåäö", &spec), width, "one line, as rendered");
+        // Doubling the size doubles the advance (unhinted shaping), give or take rounding.
+        let double = r.measure(
+            "Hello, åäö",
+            &FontSpec {
+                size_px: 28.0,
+                ..spec.clone()
+            },
+        );
+        assert!((double - 2.0 * width).abs() < 1.0, "{width} {double}");
+        // The generic names pick fontconfig's defaults: a monospace advance is the same for every
+        // character.
+        let monospace = FontSpec {
+            family: Some("monospace".into()),
+            ..spec
+        };
+        let mono = |text: &str, r: &mut TextRenderer| r.measure(text, &monospace);
+        assert!((mono("iiii", &mut r) - mono("WWWW", &mut r)).abs() < 0.01);
     }
 
     #[test]
