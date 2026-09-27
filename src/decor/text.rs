@@ -20,14 +20,21 @@
 //!
 //! The screenshot tool's text boxes are the one multi-line use ([`TextRenderer::render_block`]):
 //! '\n' breaks lines, nothing wraps, and the caret stops come from the laid-out glyphs.
+//!
+//! The panel's paragraphs (notification bodies, 02 §4.2) wrap: [`TextRenderer::render_paragraph`]
+//! lays styled spans out at a width, keeps at most so many lines and ellipsises the last one it
+//! keeps, by the same binary search over that line alone, so the lines above it stay where the
+//! wrap put them. Links and underlined runs get a line drawn under them here (cosmic-text draws
+//! none), and the links' boxes are reported for hit testing.
 
-use std::time::Instant;
+use std::{ops::Range, time::Instant};
 
 use cosmic_text::{
-    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Weight, Wrap,
+    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight, Wrap,
 };
 
 use super::image::{Image, Rgba};
+use crate::ui::kit::{text::RichText, Align};
 
 /// The ellipsis used to shorten titles that do not fit.
 const ELLIPSIS: &str = "\u{2026}";
@@ -265,17 +272,39 @@ impl TextRenderer {
     /// Blends the glyphs of the current buffer contents into `image`. Returns whether at least
     /// one glyph image was produced.
     fn rasterise(&mut self, image: &mut Image, color: Rgba) -> bool {
+        let ink = [Ink {
+            color,
+            underline: false,
+        }];
+        self.rasterise_runs(image, 0..usize::MAX, 0, &ink, Underline::NONE)
+    }
+
+    /// Blends the glyphs of the layout runs (visual lines) `runs` of the current buffer contents
+    /// into `image`, `y_offset` pixels lower than laid out. A glyph is drawn in the ink its
+    /// metadata indexes (the last one when out of range), and the glyphs of an underlined ink get
+    /// `underline` under them. Returns whether at least one glyph image was produced.
+    fn rasterise_runs(
+        &mut self,
+        image: &mut Image,
+        runs: Range<usize>,
+        y_offset: i32,
+        inks: &[Ink],
+        underline: Underline,
+    ) -> bool {
         let TextRenderer {
             font_system,
             cache,
             buffer,
             ..
         } = self;
-        let src = color.premultiplied_bytes();
+        let ink_of = |metadata: usize| inks.get(metadata).or(inks.last()).copied();
         let mut drawn = false;
-        for run in buffer.layout_runs() {
-            let baseline = run.line_y.round() as i32;
+        for run in buffer.layout_runs().skip(runs.start).take(runs.len()) {
+            let baseline = run.line_y.round() as i32 + y_offset;
             for glyph in run.glyphs {
+                let Some(ink) = ink_of(glyph.metadata) else {
+                    continue;
+                };
                 let physical = glyph.physical((0.0, 0.0), 1.0);
                 let Some(glyph_image) = cache.get_image(font_system, physical.cache_key) else {
                     continue;
@@ -288,11 +317,13 @@ impl TextRenderer {
                 let y0 = baseline + physical.y - placement.top;
                 match glyph_image.content {
                     SwashContent::Mask => {
+                        let src = ink.color.premultiplied_bytes();
                         blend_mask(image, &glyph_image.data, placement.width, placement.height, x0, y0, src);
                         drawn = true;
                     }
                     SwashContent::Color => {
-                        blend_color(image, &glyph_image.data, placement.width, placement.height, x0, y0, color.a);
+                        let alpha = ink.color.a;
+                        blend_color(image, &glyph_image.data, placement.width, placement.height, x0, y0, alpha);
                         drawn = true;
                     }
                     SwashContent::SubpixelMask => {
@@ -300,9 +331,432 @@ impl TextRenderer {
                     }
                 }
             }
+            if underline.thickness == 0 {
+                continue;
+            }
+            // One line under each stretch of underlined glyphs, in their colour.
+            let top = baseline + underline.offset;
+            let underlined = |metadata: usize| ink_of(metadata).filter(|ink| ink.underline).map(|ink| ink.color);
+            for (from, to, color) in stretches(run.glyphs, underlined) {
+                let src = color.premultiplied_bytes();
+                let (x0, x1) = (from.floor().max(0.0) as u32, (to.ceil().max(0.0) as u32).min(image.width));
+                for y in top.max(0)..(top + underline.thickness as i32).min(image.height as i32) {
+                    for x in x0..x1 {
+                        image.blend(x, y as u32, src, 255);
+                    }
+                }
+            }
         }
         drawn
     }
+
+    /// Whether a font family called `name` is installed (compared without case). The generic
+    /// names (`sans-serif`, `monospace`, …) are no family's name.
+    pub fn has_family(&self, name: &str) -> bool {
+        let name = name.trim();
+        !name.is_empty()
+            && self
+                .font_system
+                .db()
+                .faces()
+                .any(|face| face.families.iter().any(|(family, _)| family.eq_ignore_ascii_case(name)))
+    }
+
+    /// The family to draw Nerd Font icon glyphs with when the panel font is `panel` (02 §4.4):
+    /// the panel font if it is an installed Nerd Font, else the first installed of the Nerd
+    /// symbol fonts; `None` when there is none of them (the caller draws with the panel font and
+    /// cosmic-text's fallbacks, and says so once).
+    pub fn glyphs_family(&self, panel: &str) -> Option<String> {
+        let panel = panel.trim();
+        if panel.to_ascii_lowercase().contains("nerd") && self.has_family(panel) {
+            return Some(panel.to_owned());
+        }
+        NERD_SYMBOLS
+            .into_iter()
+            .find(|name| self.has_family(name))
+            .map(str::to_owned)
+    }
+
+    /// Lays out `text` wrapped to `width_px` pixels, at most `max_lines` lines, the last one
+    /// ellipsised when there is more, and rasterises it: the text in `color`, the links in
+    /// `link_color` and underlined, the underlined runs underlined. Lines are aligned in the
+    /// width as `align` says. `None` for blank text, a zero width or no line, or without fonts.
+    ///
+    /// The image is `width_px` wide and one [`line_height`](Self::line_height) per line drawn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_paragraph(
+        &mut self,
+        text: &RichText,
+        spec: &FontSpec,
+        width_px: u32,
+        max_lines: u16,
+        color: Rgba,
+        link_color: Rgba,
+        align: Align,
+    ) -> Option<Paragraph> {
+        self.paragraph(text, spec, width_px, max_lines, Some((color, link_color)), align)
+    }
+
+    /// What [`render_paragraph`](Self::render_paragraph) would draw, without drawing it: its
+    /// lines, widest line and link boxes (`image` is `None`). Layout asks this.
+    pub fn measure_paragraph(
+        &mut self,
+        text: &RichText,
+        spec: &FontSpec,
+        width_px: u32,
+        max_lines: u16,
+    ) -> Option<Paragraph> {
+        self.paragraph(text, spec, width_px, max_lines, None, Align::Start)
+    }
+
+    /// [`render_paragraph`](Self::render_paragraph) (`colors` set) or
+    /// [`measure_paragraph`](Self::measure_paragraph).
+    fn paragraph(
+        &mut self,
+        text: &RichText,
+        spec: &FontSpec,
+        width_px: u32,
+        max_lines: u16,
+        colors: Option<(Rgba, Rgba)>,
+        align: Align,
+    ) -> Option<Paragraph> {
+        if self.face_count == 0 || width_px == 0 || max_lines == 0 {
+            return None;
+        }
+        let flat = Flat::new(text);
+        if flat.text.is_empty() {
+            return None;
+        }
+        let result = self.lay_out_paragraph(text, &flat, spec, width_px, max_lines, colors, align);
+        // The other layouts expect one unwrapped line.
+        self.buffer.set_wrap(&mut self.font_system, Wrap::None);
+        result
+    }
+
+    /// The body of [`paragraph`](Self::paragraph), for `text` flattened as `flat`.
+    #[allow(clippy::too_many_arguments)]
+    fn lay_out_paragraph(
+        &mut self,
+        text: &RichText,
+        flat: &Flat,
+        spec: &FontSpec,
+        width_px: u32,
+        max_lines: u16,
+        colors: Option<(Rgba, Rgba)>,
+        align: Align,
+    ) -> Option<Paragraph> {
+        let line_height = self.line_height(spec);
+        let width = width_px as f32;
+        let base = spec.attrs();
+        // One set of attributes per span (their metadata is the span's index), and a plain one
+        // (index `spans.len()`) for the ellipsis.
+        let plain = base.clone().metadata(text.spans.len());
+        let attrs: Vec<Attrs<'_>> = text
+            .spans
+            .iter()
+            .enumerate()
+            .map(|(i, span)| {
+                let mut attrs = base.clone().metadata(i);
+                if span.bold {
+                    attrs = attrs.weight(Weight::BOLD);
+                }
+                if span.italic {
+                    attrs = attrs.style(Style::Italic);
+                }
+                attrs
+            })
+            .collect();
+        let links: Vec<Option<u16>> = text.spans.iter().map(|span| span.link).collect();
+        let inks: Vec<Ink> = match colors {
+            Some((color, link_color)) => text
+                .spans
+                .iter()
+                .map(|span| Ink {
+                    color: if span.link.is_some() { link_color } else { color },
+                    underline: span.underline || span.link.is_some(),
+                })
+                .chain(std::iter::once(Ink {
+                    color,
+                    underline: false,
+                }))
+                .collect(),
+            None => Vec::new(),
+        };
+        let underline = Underline::for_size(spec.size());
+        let alignment = match align {
+            Align::Start => None,
+            Align::Centre => Some(cosmic_text::Align::Center),
+            Align::End => Some(cosmic_text::Align::Right),
+        };
+
+        self.buffer
+            .set_metrics_and_size(&mut self.font_system, spec.metrics(line_height), Some(width), None);
+        self.buffer.set_wrap(&mut self.font_system, Wrap::WordOrGlyph);
+        let spans = flat
+            .runs
+            .iter()
+            .map(|(range, i)| (&flat.text[range.clone()], attrs[*i].clone()));
+        self.buffer
+            .set_rich_text(&mut self.font_system, spans, &base, Shaping::Advanced, alignment);
+        // Each visual line: its text line, where it starts in that line, its width.
+        let lines: Vec<(usize, usize, f32)> = self
+            .buffer
+            .layout_runs()
+            .map(|run| {
+                let start = run.glyphs.iter().map(|glyph| glyph.start).min().unwrap_or(0);
+                (run.line_i, start, run.line_w)
+            })
+            .collect();
+        let kept = lines.len().min(usize::from(max_lines));
+        if kept == 0 {
+            return None;
+        }
+        let truncated = lines.len() > kept;
+        // Drawn as laid out: every line kept, or all but the last when it is ellipsised.
+        let whole = if truncated { kept - 1 } else { kept };
+        let mut widest = lines[..whole].iter().map(|line| line.2).fold(0.0, f32::max);
+        let mut image = colors.map(|_| Image::new(width_px, line_height * kept as u32));
+        let mut drawn = false;
+        if let Some(image) = &mut image {
+            drawn |= self.rasterise_runs(image, 0..whole, 0, &inks, underline);
+        }
+        let mut boxes = Vec::new();
+        link_boxes(&self.buffer, 0..whole, 0.0, &links, &mut boxes);
+        let mut count = whole;
+
+        if truncated {
+            // The last line kept, alone, shortened with "…" to the width: the longest prefix of
+            // its text line, from where the wrap started the line, that fits with it.
+            let (line_i, start, _) = lines[whole];
+            let cut = flat.line_starts.get(line_i).map_or(flat.text.len(), |at| at + start);
+            let line_end = flat.line_starts.get(line_i + 1).map_or(flat.text.len(), |next| next - 1);
+            let chars: Vec<usize> = flat.text[cut..line_end].char_indices().map(|(i, _)| cut + i).collect();
+            self.buffer.set_size(&mut self.font_system, None, None);
+            self.buffer.set_wrap(&mut self.font_system, Wrap::None);
+            let fits = |renderer: &mut TextRenderer, prefix_chars: usize, alignment| -> Option<f32> {
+                let end = chars.get(prefix_chars).copied().unwrap_or(line_end);
+                let end = cut + flat.text[cut..end].trim_end().len();
+                let spans = flat
+                    .clip(cut..end)
+                    .map(|(range, i)| (&flat.text[range], attrs[i].clone()))
+                    .chain(std::iter::once((ELLIPSIS, plain.clone())));
+                renderer
+                    .buffer
+                    .set_rich_text(&mut renderer.font_system, spans, &base, Shaping::Advanced, alignment);
+                let w: f32 = renderer.buffer.layout_runs().map(|run| run.line_w).sum();
+                (w <= width).then_some(w)
+            };
+            // Not even "…" alone may fit.
+            let best = fits(self, 0, None).map(|w| {
+                let (mut lo, mut hi, mut best) = (0usize, chars.len(), w);
+                while lo < hi {
+                    let mid = lo + (hi - lo).div_ceil(2);
+                    match fits(self, mid, None) {
+                        Some(w) => {
+                            lo = mid;
+                            best = w;
+                        }
+                        None => hi = mid - 1,
+                    }
+                }
+                (lo, best)
+            });
+            if let Some((prefix, w)) = best {
+                // Laid out again at the width, so it is aligned like the lines above it.
+                self.buffer.set_size(&mut self.font_system, Some(width), None);
+                fits(self, prefix, alignment);
+                let y = (whole as u32 * line_height) as i32;
+                if let Some(image) = &mut image {
+                    drawn |= self.rasterise_runs(image, 0..1, y, &inks, underline);
+                }
+                link_boxes(&self.buffer, 0..1, y as f32, &links, &mut boxes);
+                widest = widest.max(w);
+                count += 1;
+            }
+        }
+        if count == 0 || (colors.is_some() && !drawn) {
+            return None;
+        }
+        let image = image.map(|mut image| {
+            // Nothing fitted where the ellipsised line would be: as tall as the lines drawn.
+            image.height = line_height * count as u32;
+            image.pixels.truncate(image.width as usize * image.height as usize * 4);
+            image
+        });
+        Some(Paragraph {
+            image,
+            lines: count as u32,
+            line_height,
+            width: widest,
+            links: boxes,
+            truncated,
+        })
+    }
+}
+
+/// Where the Nerd Font icon glyphs are when the panel font has none (02 §4.4), in order.
+const NERD_SYMBOLS: [&str; 2] = ["Symbols Nerd Font Mono", "Symbols Nerd Font"];
+
+/// How one span of a paragraph is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Ink {
+    color: Rgba,
+    underline: bool,
+}
+
+/// Where an underline goes below the baseline, and how thick it is (pixels; 0: none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Underline {
+    offset: i32,
+    thickness: u32,
+}
+
+impl Underline {
+    const NONE: Underline = Underline {
+        offset: 0,
+        thickness: 0,
+    };
+
+    /// The underline of text of `size` pixels: an eighth of the size below the baseline, a
+    /// fourteenth of it thick, at least a pixel each.
+    fn for_size(size: f32) -> Underline {
+        Underline {
+            offset: (size / 8.0).round().max(1.0) as i32,
+            thickness: (size / 14.0).round().max(1.0) as u32,
+        }
+    }
+}
+
+/// The stretches of consecutive `glyphs` whose metadata `key` maps to the same `Some` value, as
+/// (left, right, value) in pixels.
+fn stretches<T: Copy + PartialEq>(
+    glyphs: &[cosmic_text::LayoutGlyph],
+    key: impl Fn(usize) -> Option<T>,
+) -> Vec<(f32, f32, T)> {
+    let mut out: Vec<(f32, f32, T)> = Vec::new();
+    let mut open = false;
+    for glyph in glyphs {
+        let Some(value) = key(glyph.metadata) else {
+            open = false;
+            continue;
+        };
+        let (from, to) = (glyph.x, glyph.x + glyph.w);
+        match out.last_mut() {
+            Some(last) if open && last.2 == value => {
+                last.0 = last.0.min(from);
+                last.1 = last.1.max(to);
+            }
+            _ => out.push((from, to, value)),
+        }
+        open = true;
+    }
+    out
+}
+
+/// Appends the boxes of the links on the layout runs `runs` of `buffer` to `out`, `y_offset`
+/// pixels lower than laid out. `links` is each span's link.
+fn link_boxes(buffer: &Buffer, runs: Range<usize>, y_offset: f32, links: &[Option<u16>], out: &mut Vec<LinkBox>) {
+    let link_of = |metadata: usize| links.get(metadata).copied().flatten();
+    for run in buffer.layout_runs().skip(runs.start).take(runs.len()) {
+        for (from, to, link) in stretches(run.glyphs, link_of) {
+            out.push(LinkBox {
+                link,
+                x: from,
+                y: run.line_top + y_offset,
+                w: to - from,
+                h: run.line_height,
+            });
+        }
+    }
+}
+
+/// A paragraph's spans as one text: '\r\n', '\r' and the Unicode line and paragraph separators
+/// become '\n' (the only line break left for cosmic-text to find), other control characters
+/// spaces, and the whitespace at either end is gone.
+#[derive(Debug, PartialEq)]
+struct Flat {
+    text: String,
+    /// Each span's part of `text` (non-empty, in order, together all of it) and the span's index.
+    runs: Vec<(Range<usize>, usize)>,
+    /// Where each line of `text` starts (0, and after each '\n').
+    line_starts: Vec<usize>,
+}
+
+impl Flat {
+    fn new(rich: &RichText) -> Flat {
+        let mut text = String::new();
+        let mut runs = Vec::new();
+        for (i, span) in rich.spans.iter().enumerate() {
+            let start = text.len();
+            let mut chars = span.text.chars().peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\r' if chars.peek() == Some(&'\n') => {}
+                    '\r' | '\n' | '\u{2028}' | '\u{2029}' => text.push('\n'),
+                    c if c.is_control() => text.push(' '),
+                    c => text.push(c),
+                }
+            }
+            if text.len() > start {
+                runs.push((start..text.len(), i));
+            }
+        }
+        let end = text.trim_end().len();
+        let begin = end - text[..end].trim_start().len();
+        let runs = runs
+            .into_iter()
+            .filter_map(|(range, i)| {
+                let (from, to) = (range.start.max(begin), range.end.min(end));
+                (from < to).then(|| (from - begin..to - begin, i))
+            })
+            .collect();
+        let text = text[begin..end].to_owned();
+        let line_starts = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        Flat {
+            text,
+            runs,
+            line_starts,
+        }
+    }
+
+    /// The parts of the runs inside `range`, with their spans' indices.
+    fn clip(&self, range: Range<usize>) -> impl Iterator<Item = (Range<usize>, usize)> + '_ {
+        self.runs.iter().filter_map(move |(run, i)| {
+            let (from, to) = (run.start.max(range.start), run.end.min(range.end));
+            (from < to).then_some((from..to, *i))
+        })
+    }
+}
+
+/// A paragraph laid out by [`TextRenderer::render_paragraph`] or
+/// [`TextRenderer::measure_paragraph`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Paragraph {
+    /// Premultiplied ARGB8888 (B, G, R, A in memory), as [`TextRenderer::render`]'s: as wide as
+    /// asked and `lines` lines tall. `None` when only measured.
+    pub image: Option<Image>,
+    /// How many lines are drawn.
+    pub lines: u32,
+    pub line_height: u32,
+    /// The advance of the widest line drawn (pixels).
+    pub width: f32,
+    /// Where the links are, line by line.
+    pub links: Vec<LinkBox>,
+    /// Whether text was left out: the last line drawn ends in "…".
+    pub truncated: bool,
+}
+
+/// Where a link is on one line of a paragraph (pixels from the paragraph's top-left corner).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LinkBox {
+    /// The span's link: an index into the owner's link targets.
+    pub link: u16,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 impl Default for TextRenderer {
@@ -438,6 +892,7 @@ fn blend_color(image: &mut Image, data: &[u8], w: u32, h: u32, x0: i32, y0: i32,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::kit::text::Span;
     use std::sync::{Mutex, OnceLock};
 
     /// One shared renderer: loading the font system takes a while.
@@ -682,6 +1137,185 @@ mod tests {
                 })
                 .collect();
             println!("|{line}|");
+        }
+    }
+
+    fn span(text: &str) -> Span {
+        Span {
+            text: text.into(),
+            ..Span::default()
+        }
+    }
+
+    const LOREM: &str = "The quick brown fox jumps over the lazy dog, and then it keeps running \
+                         through the forest until the evening comes and the light fades away.";
+
+    #[test]
+    fn paragraphs_are_flattened_with_one_kind_of_line_break() {
+        let text = RichText {
+            spans: vec![
+                span("  \r\nOne\r\ntwo\rthree\u{2029}"),
+                span(""),
+                Span {
+                    bold: true,
+                    ..span("four\tfive\u{85} ")
+                },
+                span(" \n "),
+            ],
+        };
+        let flat = Flat::new(&text);
+        assert_eq!(flat.text, "One\ntwo\nthree\nfour five");
+        assert_eq!(flat.runs, vec![(0..14, 0), (14..23, 2)]);
+        assert_eq!(flat.line_starts, vec![0, 4, 8, 14]);
+        assert_eq!(flat.clip(10..16).collect::<Vec<_>>(), vec![(10..14, 0), (14..16, 2)]);
+        assert!(Flat::new(&RichText::plain(" \n\t ")).text.is_empty());
+    }
+
+    #[test]
+    fn paragraphs_wrap_to_their_width_and_keep_at_most_their_lines() {
+        let mut r = renderer().lock().unwrap();
+        let spec = spec(14.0);
+        let white = Rgba::rgb(255, 255, 255);
+        let text = RichText::plain(LOREM);
+        let Some(all) = r.render_paragraph(&text, &spec, 200, 20, white, white, Align::Start) else {
+            return; // No fonts on this machine.
+        };
+        let lh = r.line_height(&spec);
+        assert!(all.lines >= 3, "{} lines", all.lines);
+        assert!(!all.truncated);
+        assert!(all.width <= 200.0 && all.width > 150.0, "{}", all.width);
+        let image = all.image.as_ref().unwrap();
+        assert_eq!((image.width, image.height), (200, lh * all.lines));
+        // Measuring agrees with drawing.
+        let measured = r.measure_paragraph(&text, &spec, 200, 20).unwrap();
+        assert_eq!((measured.lines, measured.width), (all.lines, all.width));
+        assert!(measured.image.is_none());
+
+        // Two lines of it: the second ellipsised, still within the width.
+        let two = r.render_paragraph(&text, &spec, 200, 2, white, white, Align::Start).unwrap();
+        assert_eq!(two.lines, 2);
+        assert!(two.truncated && two.width <= 200.0);
+        assert_eq!(two.image.as_ref().unwrap().height, 2 * lh);
+        let first = &image.pixels[..image.offset(0, lh)];
+        let two_first = &two.image.as_ref().unwrap().pixels[..image.offset(0, lh)];
+        assert_eq!(first, two_first, "the first line is where the wrap put it");
+        assert_eq!(r.measure_paragraph(&text, &spec, 200, 2).unwrap().lines, 2);
+
+        // Hard breaks count as lines; the last one kept shows there is more.
+        let lines = RichText::plain("one\ntwo\nthree");
+        let hard = r.measure_paragraph(&lines, &spec, 400, 2).unwrap();
+        assert_eq!((hard.lines, hard.truncated), (2, true));
+        let short = r.measure_paragraph(&lines, &spec, 400, 3).unwrap();
+        assert_eq!((short.lines, short.truncated), (3, false));
+        let two_words = r.measure(&format!("two{ELLIPSIS}"), &spec);
+        assert!((hard.width - two_words.max(r.measure("one", &spec))).abs() < 0.5);
+
+        // A word longer than the width breaks inside it.
+        let long = RichText::plain("x".repeat(80));
+        let broken = r.measure_paragraph(&long, &spec, 100, 10).unwrap();
+        assert!(broken.lines >= 4 && broken.width <= 100.0, "{broken:?}");
+
+        // Nothing to draw.
+        assert!(r.render_paragraph(&RichText::plain(" "), &spec, 200, 2, white, white, Align::Start).is_none());
+        assert!(r.render_paragraph(&text, &spec, 0, 2, white, white, Align::Start).is_none());
+        assert!(r.render_paragraph(&text, &spec, 200, 0, white, white, Align::Start).is_none());
+
+        // The single-line layouts are unwrapped again afterwards.
+        let line = r.render(LOREM, &spec, 10_000, white).unwrap();
+        assert_eq!(line.height, lh);
+        assert!(line.width > 400);
+    }
+
+    #[test]
+    fn links_are_coloured_underlined_and_boxed() {
+        let mut r = renderer().lock().unwrap();
+        let spec = spec(16.0);
+        let (white, red) = (Rgba::rgb(255, 255, 255), Rgba::rgb(255, 0, 0));
+        let text = RichText {
+            spans: vec![
+                span("Read "),
+                Span {
+                    link: Some(3),
+                    ..span("the notes")
+                },
+                span(" and then all of the rest of it on the next line"),
+            ],
+        };
+        let Some(paragraph) = r.render_paragraph(&text, &spec, 220, 4, white, red, Align::Start) else {
+            return;
+        };
+        assert!(paragraph.lines >= 2);
+        let lh = paragraph.line_height as f32;
+        let [link] = paragraph.links[..] else {
+            panic!("one box: {:?}", paragraph.links);
+        };
+        assert_eq!(link.link, 3);
+        assert_eq!((link.y, link.h), (0.0, lh), "on the first line");
+        // After "Read" and its space (a measured line leaves the space out).
+        let (read, space) = (r.measure("Read", &spec), r.measure("a a", &spec) - r.measure("aa", &spec));
+        assert!((link.x - read - space).abs() < 1.0, "{} vs {read} + {space}", link.x);
+        assert!((link.w - r.measure("the notes", &spec)).abs() < 1.0);
+        // Red inside the box (the glyphs and the underline), white text outside it, and the
+        // underline: a row of solid red under the baseline across the link.
+        let image = paragraph.image.unwrap();
+        let pixel = |x: u32, y: u32| {
+            let at = image.offset(x, y);
+            [image.pixels[at + 2], image.pixels[at + 1], image.pixels[at], image.pixels[at + 3]]
+        };
+        let (x0, x1) = (link.x.ceil() as u32 + 1, (link.x + link.w).floor() as u32 - 1);
+        let solid_row = (0..paragraph.line_height).find(|&y| (x0..x1).all(|x| pixel(x, y) == [255, 0, 0, 255]));
+        assert!(solid_row.is_some(), "an underline under the link");
+        for y in 0..paragraph.line_height {
+            for x in 0..image.width {
+                let [r_, g, b, a] = pixel(x, y);
+                if a == 0 {
+                    continue;
+                }
+                let inside = (x as f32) >= link.x.floor() && (x as f32) < (link.x + link.w).ceil();
+                if !inside && x + 1 < link.x as u32 {
+                    assert!(r_ == g && g == b, "white text at ({x}, {y}): {:?}", [r_, g, b, a]);
+                }
+                if inside && x > x0 && x < x1 {
+                    assert!(g == 0 && b == 0, "red link at ({x}, {y}): {:?}", [r_, g, b, a]);
+                }
+            }
+        }
+        // Measured, the same box.
+        let measured = r.measure_paragraph(&text, &spec, 220, 4).unwrap();
+        assert_eq!(measured.links, paragraph.links);
+    }
+
+    #[test]
+    fn families_are_found_by_name() {
+        let r = renderer().lock().unwrap();
+        let Some(installed) = r
+            .font_system
+            .db()
+            .faces()
+            .find_map(|face| face.families.first().map(|(name, _)| name.clone()))
+        else {
+            return;
+        };
+        assert!(r.has_family(&installed));
+        assert!(r.has_family(&installed.to_uppercase()));
+        assert!(!r.has_family("No Such Font Family 12345"));
+        assert!(!r.has_family(""));
+        assert!(!r.has_family("monospace"), "a generic name is no family");
+        // The glyphs: a Nerd Font panel font if installed, else the symbol fonts, else none.
+        let symbols = NERD_SYMBOLS.into_iter().find(|name| r.has_family(name));
+        assert_eq!(r.glyphs_family("No Such Font Family 12345").as_deref(), symbols);
+        assert_eq!(r.glyphs_family(&installed).as_deref(), {
+            if installed.to_ascii_lowercase().contains("nerd") {
+                Some(installed.as_str())
+            } else {
+                symbols
+            }
+        });
+        if r.has_family("JetBrainsMono Nerd Font") {
+            assert_eq!(
+                r.glyphs_family("JetBrainsMono Nerd Font").as_deref(),
+                Some("JetBrainsMono Nerd Font")
+            );
         }
     }
 

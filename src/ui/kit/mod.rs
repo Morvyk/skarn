@@ -36,12 +36,14 @@ pub mod measure;
 pub mod nav;
 pub mod paint;
 pub mod raster;
+pub mod text;
 pub mod text_edit;
 pub mod widgets;
 
 pub use image::{Fit, ImageKey, RoundClip};
+pub use text::{RichText, Span};
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use smithay::{
     input::pointer::CursorIcon,
@@ -117,8 +119,10 @@ pub enum FontFamily {
     Ui,
     /// `[panel] font` ("JetBrainsMono Nerd Font").
     Panel,
-    /// Nerd glyphs: drawn with the panel font until KIT.2 resolves a family that has them (02
-    /// §4.4).
+    /// Nerd Font icon glyphs: the panel font when it is a Nerd Font, else the first installed of
+    /// "Symbols Nerd Font Mono" and "Symbols Nerd Font", else the panel font anyway (02 §4.4;
+    /// resolved once the fonts are loaded, see
+    /// [`TextRenderer::glyphs_family`](crate::decor::text::TextRenderer::glyphs_family)).
     Glyphs,
 }
 
@@ -416,6 +420,31 @@ pub enum Prim {
         placeholder: Option<Rgba>,
         clip: Option<Rect>,
     },
+    /// Wrapped text (02 §4.2): lines of `rect`'s width, top-aligned in it and aligned in the width
+    /// as `align` says, at most `max_lines` of them and no more than `rect` holds, the last one
+    /// ellipsised when there is more. Links are drawn in `link_color` and underlined.
+    Paragraph {
+        key: PrimKey,
+        rect: Rect,
+        text: Arc<RichText>,
+        font: Font,
+        color: Rgba,
+        link_color: Rgba,
+        max_lines: u16,
+        align: Align,
+        clip: Option<Rect>,
+    },
+    /// A secret (02 §4.5): `len` dots in a row (at most [`text::MAX_DOTS`], and as many as
+    /// `rect` holds), centred vertically and aligned as `align` says, never the text itself.
+    Dots {
+        key: PrimKey,
+        rect: Rect,
+        len: u16,
+        font: Font,
+        color: Rgba,
+        align: Align,
+        clip: Option<Rect>,
+    },
 }
 
 impl Prim {
@@ -429,7 +458,9 @@ impl Prim {
             | Prim::Icon { key, .. }
             | Prim::Glyph { key, .. }
             | Prim::Thumb { key, .. }
-            | Prim::Image { key, .. } => *key,
+            | Prim::Image { key, .. }
+            | Prim::Paragraph { key, .. }
+            | Prim::Dots { key, .. } => *key,
         }
     }
 
@@ -441,7 +472,9 @@ impl Prim {
             | Prim::Icon { rect, .. }
             | Prim::Glyph { rect, .. }
             | Prim::Thumb { rect, .. }
-            | Prim::Image { rect, .. } => *rect,
+            | Prim::Image { rect, .. }
+            | Prim::Paragraph { rect, .. }
+            | Prim::Dots { rect, .. } => *rect,
         }
     }
 
@@ -453,7 +486,9 @@ impl Prim {
             | Prim::Icon { clip, .. }
             | Prim::Glyph { clip, .. }
             | Prim::Thumb { clip, .. }
-            | Prim::Image { clip, .. } => *clip,
+            | Prim::Image { clip, .. }
+            | Prim::Paragraph { clip, .. }
+            | Prim::Dots { clip, .. } => *clip,
         }
     }
 }
@@ -668,6 +703,55 @@ impl Frame {
             round,
             opacity,
             placeholder,
+            clip,
+        });
+    }
+
+    /// The paragraph `text` in `rect` (see [`Prim::Paragraph`]); blank text adds nothing. The
+    /// text is shared, so a frame laid out again holds the same paragraph without copying it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paragraph(
+        &mut self,
+        key: PrimKey,
+        rect: Rect,
+        text: &Arc<RichText>,
+        font: Font,
+        color: Rgba,
+        link_color: Rgba,
+        max_lines: u16,
+        align: Align,
+    ) {
+        if rect.is_empty() || max_lines == 0 || text.is_blank() {
+            return;
+        }
+        let clip = self.clip;
+        self.prims.push(Prim::Paragraph {
+            key,
+            rect,
+            text: Arc::clone(text),
+            font,
+            color,
+            link_color,
+            max_lines,
+            align,
+            clip,
+        });
+    }
+
+    /// `len` dots in `rect` for a secret of `len` characters (see [`Prim::Dots`]); none adds
+    /// nothing.
+    pub fn dots(&mut self, key: PrimKey, rect: Rect, len: usize, font: Font, color: Rgba, align: Align) {
+        if rect.is_empty() || len == 0 {
+            return;
+        }
+        let clip = self.clip;
+        self.prims.push(Prim::Dots {
+            key,
+            rect,
+            len: len.min(usize::from(text::MAX_DOTS)) as u16,
+            font,
+            color,
+            align,
             clip,
         });
     }

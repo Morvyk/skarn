@@ -56,6 +56,13 @@
 //! both, each drawing its part of the ring and only the picker's output the card; over the
 //! desktop the ring goes and a click picks nothing, and a click on a window picks it at once.
 //!
+//! The kit's paragraphs and secrets (02 §4.2, §4.5) are drawn on a card of their own in the panel
+//! font: a notification body with a bold run, an italic one and a link, cut to three lines, the
+//! same body in one centred line, and a password field's dots, written to
+//! `<out-dir>/paragraphs-<scale>x-<sdr|hdr>.png`. The card is checked against the model around the
+//! text, the link is looked for in its colour inside the box layout gave it, one more character
+//! of the secret damages nothing but its dots, and an idle render damages nothing.
+//!
 //! The PNGs are 8-bit sRGB, and for HDR 16-bit PQ/BT.2020 with a `cICP` chunk, which
 //! HDR-capable viewers show as an HDR output would.
 
@@ -67,6 +74,7 @@ use std::{
     io::BufWriter,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -100,10 +108,14 @@ use super::{
     kit::{
         grow,
         image::{ImageLimit, ImageSource},
+        inset,
+        measure::{MeasureCache, TextMeasure},
         nav,
         paint::{Painter, ThumbImage, ThumbSource},
-        rect, widget_id, Fit, Frame, ImageKey, ImageStyle, Prim, Rect, RoundClip, Theme, ThumbKey, WidgetId,
-        WidgetState,
+        rect,
+        text::ParagraphMetrics,
+        widget_id, Align, Fit, Font, FontFamily, Frame, ImageKey, ImageStyle, Prim, Rect, RichText, RoundClip, Span,
+        Theme, ThumbKey, WidgetId, WidgetState,
     },
     output_logical,
     pick_window::{self, PickWindow},
@@ -203,6 +215,12 @@ pub fn run(out_dir: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
         for hdr in [false, true] {
             let output = PreviewOutput::new(size.into(), scale, hdr);
             preview_images(&mut renderer, &decorations, &output, &dir, &mut report)?;
+        }
+    }
+    for (size, scale) in OUTPUTS {
+        for hdr in [false, true] {
+            let output = PreviewOutput::new(size.into(), scale, hdr);
+            preview_paragraphs(&mut renderer, &decorations, &output, &dir, &mut report)?;
         }
     }
     for shot in Shot::ALL {
@@ -2221,6 +2239,209 @@ fn preview_images(
     Ok(())
 }
 
+// ---- paragraphs and secrets ---------------------------------------------------------------
+
+/// The paragraph scene's text colour and link colour.
+const BODY_TEXT: Rgba = Rgba::rgb(0xfc, 0xfc, 0xfc);
+const LINK: Rgba = Rgba::rgb(0x3d, 0xae, 0xe9);
+/// Where the paragraph card is on the output, and its width.
+const PARAGRAPH_AT: (i32, i32) = (60, 60);
+const PARAGRAPH_CARD_W: i32 = 420;
+
+/// A notification body as the helper would send it (contract A9): a bold run, an italic one, a
+/// link, and more than three lines of it at the card's width.
+fn notification_body() -> RichText {
+    let span = |text: &str| Span {
+        text: text.into(),
+        ..Span::default()
+    };
+    RichText {
+        spans: vec![
+            Span {
+                bold: true,
+                ..span("Backup finished. ")
+            },
+            span("412 files were copied to the external disk; "),
+            Span {
+                italic: true,
+                ..span("three were skipped")
+            },
+            span(" because they changed while being read. "),
+            Span {
+                link: Some(0),
+                ..span("Open the report")
+            },
+            span(" to see which ones, or run the backup again later tonight when nothing is open."),
+        ],
+    }
+}
+
+/// The paragraph card laid out with `measure`: a notification body of at most three lines, the
+/// same text centred in one line, and a password field showing `secret_len` dots. Returns the
+/// frame, the body's metrics and the body's and the field's rectangles.
+fn paragraph_card(
+    measure: &mut TextMeasure<'_>,
+    font: Font,
+    body: &Arc<RichText>,
+    secret_len: usize,
+) -> (Frame, ParagraphMetrics, Rect, Rect) {
+    let id = widget_id("paragraphs");
+    let width = PARAGRAPH_CARD_W - 40;
+    let metrics = measure.paragraph(body, font, width, 3);
+    let body_rect = rect(20, 20, width, metrics.height);
+    let line = measure.paragraph(body, font, width, 1);
+    let line_rect = rect(20, body_rect.loc.y + body_rect.size.h + 16, width, line.height);
+    let field = rect(20, line_rect.loc.y + line_rect.size.h + 16, width, 32);
+    let mut frame = Frame::new((PARAGRAPH_CARD_W, field.loc.y + field.size.h + 20).into());
+    frame.fill((id, 0), frame.bounds(), CARD, [12.0; 4]);
+    frame.paragraph((id, 1), body_rect, body, font, BODY_TEXT, LINK, 3, Align::Start);
+    frame.paragraph((id, 2), line_rect, body, font, BODY_TEXT, LINK, 1, Align::Centre);
+    frame.fill((id, 3), field, Rgba::rgb(0x20, 0x24, 0x28), [4.0; 4]);
+    let dots = inset(field, 8);
+    frame.dots((id, 4), dots, secret_len, font, BODY_TEXT, Align::Start);
+    (frame, metrics, body_rect, dots)
+}
+
+/// The paragraph scene (02 §4.2, §4.5, §17.3): a wrapped notification body with a bold run, an
+/// italic one and a link, cut to three lines and ellipsised, the same body in one centred line,
+/// and a secret drawn as dots, all in the panel font on the real renderer. Checks that the body
+/// needs more than three lines and is drawn in three, that the link is drawn in the link colour
+/// inside the box layout reported, that nothing but the card is drawn outside the text (the
+/// model), that the secret's dots are one element, that one more character damages nothing but
+/// them, and that an idle render damages nothing. Written to
+/// `<out-dir>/paragraphs-<scale>x-<sdr|hdr>.png`.
+fn preview_paragraphs(
+    renderer: &mut VulkanRenderer,
+    decorations: &crate::decor::DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    let name = output.name("paragraphs");
+    let host = output.logical();
+    let scale = Scale::from(output.scale);
+    let mut deco = Decorations::new(&crate::decor::DecorationsConfig {
+        icon_theme: "hicolor".into(),
+        ..decorations.clone()
+    });
+    // The preview may wait for the fonts; the panel never does.
+    deco.text_renderer();
+    let font = Font {
+        size: 13.0,
+        bold: false,
+        family: FontFamily::Panel,
+    };
+    let body = Arc::new(notification_body());
+    let started = std::time::Instant::now();
+    let mut cache = MeasureCache::new();
+    let secret = "correct horse";
+    let (card, metrics, body_rect, dots_rect) = {
+        let mut measure = TextMeasure::new(&mut deco, &mut cache);
+        let laid_out = paragraph_card(&mut measure, font, &body, secret.chars().count());
+        let ready = measure.ready() && !measure.provisional();
+        report.check(&format!("{name}: fonts"), ready, format!("{measure:?}"));
+        laid_out
+    };
+    let layout_time = started.elapsed();
+    report.check(
+        &format!("{name}: three lines of more"),
+        metrics.lines == 3 && metrics.truncated,
+        format!("{metrics:?}"),
+    );
+
+    let behind = backdrop(host);
+    let origin = Point::from(PARAGRAPH_AT);
+    let no_pictures = Pictures(HashMap::new());
+    let mut backdrop_painter = Painter::new();
+    let mut painter = Painter::new();
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let mut paint = |renderer: &mut VulkanRenderer, deco: &mut Decorations, painter: &mut Painter, card: &Frame| {
+        let mut elements = painter.elements(card, origin, scale, renderer, deco, &no_pictures, &output.color);
+        let own = elements.len();
+        elements.extend(backdrop_painter.elements(
+            &behind,
+            (0, 0).into(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        (elements, own)
+    };
+
+    let started = std::time::Instant::now();
+    let (elements, own) = paint(renderer, &mut deco, &mut painter, &card);
+    let paint_time = started.elapsed();
+    println!("  {name}: layout {layout_time:?}, paint {paint_time:?}");
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    // The card, its field, two paragraphs and the row of dots.
+    let expected_elements = 2 + 2 + 1;
+    report.check(
+        &format!("{name}: elements"),
+        own == expected_elements && !painter.provisional(),
+        format!("{own} elements, {expected_elements} expected"),
+    );
+
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    check_pixels(
+        &name,
+        output,
+        &pixels,
+        &[(&behind, (0, 0).into()), (&card, origin)],
+        &no_pictures,
+        report,
+    );
+
+    // The link, in the link colour (its underline is solid), inside the box layout gave.
+    let want = expected(output, &[LINK]);
+    let link_boxes: Vec<Rect> = metrics.links.iter().map(|hit| hit.rect).collect();
+    let found = link_boxes.iter().any(|link| {
+        let r = physical_rect(origin + body_rect.loc, *link, scale);
+        (r.loc.y..r.loc.y + r.size.h).any(|y| {
+            (r.loc.x..r.loc.x + r.size.w).any(|x| {
+                let got = output.pixel(&pixels, x, y);
+                got.iter().zip(want).all(|(g, w)| (g - w).abs() <= output.tolerance())
+            })
+        })
+    });
+    report.check(
+        &format!("{name}: the link in its colour"),
+        !link_boxes.is_empty() && found,
+        format!("boxes {link_boxes:?}"),
+    );
+
+    // Drawn again, nothing changed: nothing is damaged.
+    let (elements, _) = paint(renderer, &mut deco, &mut painter, &card);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // One more character: only the row of dots is damaged, not the rest of the card.
+    let (card, ..) = {
+        let mut measure = TextMeasure::new(&mut deco, &mut cache);
+        paragraph_card(&mut measure, font, &body, secret.chars().count() + 1)
+    };
+    let (elements, _) = paint(renderer, &mut deco, &mut painter, &card);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    // The row is a line tall, centred on the dots' rectangle: inside the field around it.
+    let field = physical_rect(origin, grow(dots_rect, 8), scale);
+    report.check(
+        &format!("{name}: a character damages the dots only"),
+        !damage.is_empty() && damage.iter().all(|r| field.contains_rect(*r)),
+        format!("damage {damage:?} within {field:?}"),
+    );
+    Ok(())
+}
+
 // ---- the screenshot editor ----------------------------------------------------------------
 
 /// The screenshot editor's samples (03 §16.4), each reached through the modal manager's input
@@ -3178,7 +3399,12 @@ fn model(
                 Side::Edge => return None,
             },
             // Pictures are checked by the scenes that draw them (`preview_images`).
-            Prim::Text { .. } | Prim::Icon { .. } | Prim::Glyph { .. } | Prim::Image { .. } => {
+            Prim::Text { .. }
+            | Prim::Icon { .. }
+            | Prim::Glyph { .. }
+            | Prim::Image { .. }
+            | Prim::Paragraph { .. }
+            | Prim::Dots { .. } => {
                 if side(r, [0.0; 4], p, 3.0) != Side::Outside {
                     return None;
                 }
