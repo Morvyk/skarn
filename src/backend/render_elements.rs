@@ -34,6 +34,9 @@
 //! [`PhysicalTexture`] draws a texture onto exact physical pixels, whatever the target's scale:
 //! the screenshot tool's frozen pictures and export compositions must land on exactly the pixels
 //! they were made for, which a logical size cannot always say at fractional scales.
+//!
+//! [`ShadowElement`] is the drop shadow under a shell surface or a kit card: no texture, drawn
+//! analytically by the shadow pipeline at whatever scale the list is built at.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -63,7 +66,7 @@ use crate::{
     cursor::{Cursor, CursorFrame},
     decor::Decorations,
     panel::host::{scene::ShellScene, Band},
-    render::{CornerClip, VulkanError, VulkanFrame, VulkanRenderer, VulkanTexture},
+    render::{CornerClip, ShadowParams, VulkanError, VulkanFrame, VulkanRenderer, VulkanTexture},
 };
 
 /// Background colour behind the windows when nothing is fullscreen.
@@ -134,6 +137,12 @@ impl<E: Element> ColorManaged<E> {
     /// Whether the pixels are shown without conversion (and may be scanned out directly).
     pub fn is_passthrough(&self) -> bool {
         self.passthrough
+    }
+
+    /// The wrapped element.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn inner(&self) -> &E {
+        &self.inner
     }
 }
 
@@ -234,6 +243,8 @@ smithay::backend::renderer::element::render_elements! {
     Thumbnail = ColorManaged<TextureRenderElement<VulkanTexture>>,
     /// A texture on exact physical pixels (the screenshot tool, [`PhysicalTexture`]).
     Physical = ColorManaged<PhysicalTexture>,
+    /// The drop shadow of a shell surface or a kit card ([`ShadowElement`], sRGB SDR).
+    Shadow = ColorManaged<ShadowElement>,
 }
 
 impl std::fmt::Debug for SkarnRenderElement {
@@ -244,6 +255,7 @@ impl std::fmt::Debug for SkarnRenderElement {
             Self::Solid(e) => f.debug_tuple("Solid").field(e).finish(),
             Self::Thumbnail(e) => f.debug_tuple("Thumbnail").field(e).finish(),
             Self::Physical(e) => f.debug_tuple("Physical").field(e).finish(),
+            Self::Shadow(e) => f.debug_tuple("Shadow").field(e).finish(),
             Self::_GenericCatcher(_) => f.write_str("_GenericCatcher"),
         }
     }
@@ -365,6 +377,81 @@ impl RenderElement<VulkanRenderer> for PhysicalTexture {
         // Always composited: a frozen picture is never scanned out in place of the client
         // buffers under it (03 SH-8).
         None
+    }
+}
+
+/// A soft drop shadow (02 §6.2), drawn analytically by the GPU ([`VulkanFrame::draw_shadow`]):
+/// no texture, exact at every scale.
+///
+/// Its geometry is the shadow's box grown by the blur's reach (3σ), cut to wherever the shadow
+/// may show; the box is kept relative to that geometry, so a shadow that only moves (a sliding
+/// popup) keeps its commit and the damage tracker damages the old and the new place alone. The
+/// commit moves when the box, its corners, the blur or the colour change. A shadow is never
+/// opaque and never scanned out.
+#[derive(Debug)]
+pub struct ShadowElement {
+    id: Id,
+    commit: CommitCounter,
+    geometry: Rectangle<i32, Physical>,
+    /// The shadow, its box relative to `geometry`'s origin.
+    shadow: ShadowParams,
+}
+
+impl ShadowElement {
+    /// The shadow `shadow` (its box relative to `geometry`'s origin) drawn over `geometry`
+    /// (physical, relative to the output) as element `id` at `commit`.
+    pub fn new(id: Id, commit: CommitCounter, geometry: Rectangle<i32, Physical>, shadow: ShadowParams) -> Self {
+        ShadowElement {
+            id,
+            commit,
+            geometry,
+            shadow,
+        }
+    }
+
+    /// The shadow, its box in the output's physical space.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn shadow(&self) -> ShadowParams {
+        self.shadow.moved(self.geometry.loc)
+    }
+}
+
+impl Element for ShadowElement {
+    fn id(&self) -> &Id {
+        &self.id
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        self.commit
+    }
+
+    fn src(&self) -> Rectangle<f64, BufferCoords> {
+        Rectangle::from_size(
+            self.geometry
+                .size
+                .to_f64()
+                .to_logical(1.0)
+                .to_buffer(1.0, Transform::Normal),
+        )
+    }
+
+    fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.geometry
+    }
+}
+
+impl RenderElement<VulkanRenderer> for ShadowElement {
+    fn draw(
+        &self,
+        frame: &mut VulkanFrame<'_, '_>,
+        _src: Rectangle<f64, BufferCoords>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        _opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), VulkanError> {
+        // `dst` is where the tracker placed the geometry this frame: the box goes with it.
+        frame.draw_shadow(dst, damage, &self.shadow.moved(dst.loc));
+        Ok(())
     }
 }
 

@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 
 use ash::vk;
 use smithay::backend::renderer::{sync::SyncPoint, Color32F, ContextId, DebugFlags, Frame, Texture};
-use smithay::utils::{Buffer as BufferCoord, Physical, Rectangle, Size, Transform};
+use smithay::utils::{Buffer as BufferCoord, Physical, Point, Rectangle, Size, Transform};
 
 use super::math::{self, Mat3};
 use super::pipeline::{Pipelines, PushConstants};
@@ -245,6 +245,80 @@ impl CornerClip {
             }
         }
     }
+}
+
+/// The drop shadow of a rounded box (02 §6.2): the box's coverage blurred by a Gaussian of
+/// standard deviation `sigma`, in `color`. Drawn by [`VulkanFrame::draw_shadow`] with
+/// `shaders/shadow.frag`, whose coverage [`shadow_coverage`] mirrors on the CPU.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShadowParams {
+    /// The box casting the shadow (already grown by its spread and moved by its offset), in the
+    /// frame's physical space, like [`CornerClip::rect`].
+    pub rect: Rectangle<i32, Physical>,
+    /// Its corner radii in physical pixels: top-left, top-right, bottom-right, bottom-left.
+    pub radii: [f32; 4],
+    /// The blur's standard deviation in physical pixels (below half a pixel it is half a pixel).
+    pub sigma: f32,
+    /// The shadow's premultiplied colour where the box covers fully.
+    pub color: Color32F,
+}
+
+impl ShadowParams {
+    /// How far the shadow reaches past its box: 3σ, past which it is below 0.2 % of its colour.
+    pub fn reach(sigma: f32) -> i32 {
+        (3.0 * sigma.max(SHADOW_MIN_SIGMA)).ceil() as i32
+    }
+
+    /// The same shadow with its box moved by `by`.
+    pub fn moved(mut self, by: Point<i32, Physical>) -> ShadowParams {
+        self.rect.loc += by;
+        self
+    }
+}
+
+/// The smallest blur the shadow shader draws (a sharper one would divide by almost zero).
+const SHADOW_MIN_SIGMA: f32 = 0.5;
+
+/// The coverage of the rounded box `rect` (`[x, y, w, h]`, radii as [`ShadowParams::radii`])
+/// blurred by `sigma`, at the point `p` of the same space: `shaders/shadow.frag` function by
+/// function, so the self test and the previews can model its pixels.
+pub fn shadow_coverage(p: (f32, f32), rect: [f32; 4], radii: [f32; 4], sigma: f32) -> f32 {
+    let sigma = sigma.max(SHADOW_MIN_SIGMA);
+    let gaussian = |x: f32| (-(x * x) / (2.0 * sigma * sigma)).exp() / ((2.0 * std::f32::consts::PI).sqrt() * sigma);
+    // Abramowitz and Stegun 7.1.27, as the shader's `erf2`.
+    let erf = |x: f32| {
+        let a = x.abs();
+        let d = 1.0 + (0.278_393 + (0.230_389 + 0.078_108 * (a * a)) * a) * a;
+        let d = d * d;
+        x.signum() * (1.0 - 1.0 / (d * d))
+    };
+    let half = ((rect[2] * 0.5).max(0.0), (rect[3] * 0.5).max(0.0));
+    let q = (p.0 - (rect[0] + half.0), p.1 - (rect[1] + half.1));
+    let corner_at = |x: f32, y: f32| {
+        let top = if x < 0.0 { radii[0] } else { radii[1] };
+        let bottom = if x < 0.0 { radii[3] } else { radii[2] };
+        (if y < 0.0 { top } else { bottom }).clamp(0.0, half.0.min(half.1))
+    };
+    let row_coverage = |x: f32, y: f32, corner: f32| {
+        let delta = (half.1 - corner - y.abs()).min(0.0);
+        let curved = half.0 - corner + (corner * corner - delta * delta).max(0.0).sqrt();
+        let k = 0.5f32.sqrt() / sigma;
+        let low = 0.5 + 0.5 * erf((x - curved) * k);
+        let high = 0.5 + 0.5 * erf((x + curved) * k);
+        high - low
+    };
+    let (low, high) = (q.1 - half.1, q.1 + half.1);
+    let start = (-3.0 * sigma).clamp(low, high);
+    let end = (3.0 * sigma).clamp(low, high);
+    let step = (end - start) / 4.0;
+    let mut y = start + step * 0.5;
+    let mut value = 0.0;
+    for _ in 0..4 {
+        let row = q.1 - y;
+        value += row_coverage(q.0, row, corner_at(q.0, row)) * gaussian(y) * step;
+        y += step;
+    }
+    value.clamp(0.0, 1.0)
 }
 
 impl std::fmt::Debug for VulkanFrame<'_, '_> {
@@ -662,6 +736,40 @@ impl VulkanFrame<'_, '_> {
     pub fn source_color(&self) -> ImageDescription {
         self.source_color
     }
+
+    /// Draws `shadow` over the clamped damage rectangles of `dst` (see [`ShadowParams`]), one
+    /// quad per rectangle like [`Frame::draw_solid`]. The colour is converted from the pending
+    /// source description, as a solid's is. A pending corner clip is dropped: the shader reads
+    /// the clip's slots as the shadow's box, and a shadow is cut by where it is drawn instead.
+    pub fn draw_shadow(
+        &mut self,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        shadow: &ShadowParams,
+    ) {
+        let conversion = self.take_conversion();
+        let _ = self.take_clip();
+        if damage.is_empty() || shadow.color.a() <= 0.0 {
+            return;
+        }
+        self.bind_pipeline(self.pipelines.shadow_blend);
+        let mut pc = PushConstants::new();
+        pc.color = shadow.color.components();
+        pc.set_conversion(&conversion);
+        pc.corner_rect = [
+            shadow.rect.loc.x as f32,
+            shadow.rect.loc.y as f32,
+            shadow.rect.size.w as f32,
+            shadow.rect.size.h as f32,
+        ];
+        pc.corner_radii = shadow.radii;
+        pc.uv_off = [shadow.sigma, 0.0, 1.0, 0.0];
+        for rect in damage {
+            let rect = clamp_damage(*rect, dst.size);
+            let abs = Rectangle::new(dst.loc + rect.loc, rect.size);
+            self.draw_quad(abs, &mut pc);
+        }
+    }
 }
 
 impl Frame for VulkanFrame<'_, '_> {
@@ -830,6 +938,29 @@ impl Drop for VulkanFrame<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shadow_model_is_full_inside_half_on_an_edge_and_gone_past_three_sigma() {
+        // A 200 x 100 box with corners of 8, blurred by 12.
+        let rect = [100.0, 100.0, 200.0, 100.0];
+        let radii = [8.0; 4];
+        let at = |x: f32, y: f32| shadow_coverage((x, y), rect, radii, 12.0);
+        assert!(at(200.0, 150.0) > 0.99, "centre {}", at(200.0, 150.0));
+        // Halfway along an edge, on it: half covered (the erf's error is below 5e-4).
+        assert!((at(100.0, 150.0) - 0.5).abs() < 0.01, "edge {}", at(100.0, 150.0));
+        assert!((at(200.0, 200.0) - 0.5).abs() < 0.01, "edge {}", at(200.0, 200.0));
+        // 3σ out the tail is below 0.2 %; and it falls all the way.
+        assert!(at(64.0, 150.0) < 0.002, "3σ out {}", at(64.0, 150.0));
+        assert!(at(64.0, 150.0) < at(88.0, 150.0) && at(88.0, 150.0) < at(100.0, 150.0));
+        // A corner is rounder than a square box's: less covered on its diagonal.
+        let square = shadow_coverage((100.0, 100.0), rect, [0.0; 4], 12.0);
+        assert!(at(100.0, 100.0) < square, "{} vs {square}", at(100.0, 100.0));
+        // No blur at all is the box's coverage, floored at half a pixel.
+        let sharp = |x: f32| shadow_coverage((x, 150.0), rect, [0.0; 4], 0.0);
+        assert!(sharp(101.5) > 0.99 && sharp(98.5) < 0.01);
+        assert_eq!(ShadowParams::reach(12.0), 36);
+        assert_eq!(ShadowParams::reach(0.0), 2);
+    }
 
     #[test]
     fn offscreen_barriers_leave_the_texture_where_the_next_use_expects_it() {

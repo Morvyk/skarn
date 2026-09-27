@@ -75,6 +75,14 @@
 //! size an element of its rectangle has, drawn 1:1, and cached by its [`ShapeKey`]: the shape's
 //! numbers quantised to 1/64, so an easing dial rasterises again only when a step is visible, and
 //! an unchanged one is the same element (no damage).
+//!
+//! # Shadows
+//!
+//! A [`Prim::Shadow`] is no texture: it is a [`ShadowElement`] the GPU draws analytically at any
+//! scale (02 §6.2). Like a fill it keeps its element for as long as its key is laid out, and its
+//! commit moves only when the shadow itself changes (its box's size, corners, blur or colour, the
+//! group opacity included), not when it moves. [`Painter::paint_under`] paints a primitive behind
+//! a frame's own: the host's shadow of a whole surface.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -87,8 +95,9 @@ use smithay::{
     backend::renderer::{
         element::{
             memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
-            Kind,
+            Id, Kind,
         },
+        utils::CommitCounter,
         Color32F,
     },
     utils::{Logical, Physical, Point, Rectangle, Scale, Size},
@@ -102,7 +111,7 @@ use super::{
     Align, Font, FontFamily, Frame, Prim, PrimKey, Rect, ThumbKey,
 };
 use crate::{
-    backend::render_elements::{ColorManaged, SkarnRenderElement},
+    backend::render_elements::{ColorManaged, ShadowElement, SkarnRenderElement},
     capture::views::ViewTexture,
     color::{ImageDescription, OutputColorState},
     decor::{
@@ -111,7 +120,7 @@ use crate::{
         text::FontSpec,
         Decorations, IconLookup, IconSource, Image, Rgba, SolidPart,
     },
-    render::{CornerClip, VulkanRenderer},
+    render::{CornerClip, ShadowParams, VulkanRenderer},
 };
 
 /// A live picture: the damage-tracked texture, whose logical space is its pixel space (buffer
@@ -196,6 +205,33 @@ struct ParagraphLook {
 /// colour, the output scale (in 1/1000) and the decorations' generation; never the secret.
 type DotKey = (u32, bool, FontFamily, Rgba, u32, u64);
 
+/// A shadow's element identity: its id, and a commit that moves when the shadow changes.
+struct ShadowPart {
+    id: Id,
+    commit: CommitCounter,
+    /// The shadow last drawn, its box relative to the element's geometry.
+    shadow: Option<ShadowParams>,
+}
+
+impl ShadowPart {
+    fn new() -> ShadowPart {
+        ShadowPart {
+            id: Id::new(),
+            commit: CommitCounter::default(),
+            shadow: None,
+        }
+    }
+
+    /// The element drawing `shadow` (its box relative to `geometry`) over `geometry`.
+    fn element(&mut self, geometry: Rectangle<i32, Physical>, shadow: ShadowParams) -> ShadowElement {
+        if self.shadow != Some(shadow) {
+            self.shadow = Some(shadow);
+            self.commit.increment();
+        }
+        ShadowElement::new(self.id.clone(), self.commit, geometry, shadow)
+    }
+}
+
 /// Turns frames into render elements, keeping every element's identity from one paint to the
 /// next (see the module documentation). One painter paints one frame at a time: what a paint
 /// does not use is dropped.
@@ -217,6 +253,8 @@ pub struct Painter {
     dots: HashMap<(DotKey, u16, i32), Option<Texture>>,
     /// Rasterised shapes (`None`: too large to draw, cached too).
     shapes: HashMap<ShapeKey, Option<Texture>>,
+    /// Shadows by key.
+    shadows: HashMap<PrimKey, ShadowPart>,
     /// The last paint left text out because the fonts were loading.
     provisional: bool,
     /// The last paint left an icon or a picture out that is on its way.
@@ -252,6 +290,7 @@ impl std::fmt::Debug for Painter {
             .field("paragraphs", &self.paragraphs.len())
             .field("dots", &self.dots.len())
             .field("shapes", &self.shapes.len())
+            .field("shadows", &self.shadows.len())
             .field("provisional", &self.provisional)
             .field("pending", &self.pending)
             .finish()
@@ -269,6 +308,7 @@ struct Used {
     paragraphs: HashSet<ParagraphKey>,
     dots: HashSet<(DotKey, u16, i32)>,
     shapes: HashSet<ShapeKey>,
+    shadows: HashSet<PrimKey>,
 }
 
 impl Painter {
@@ -335,6 +375,18 @@ impl Painter {
 
     /// The render elements of `frame` painted as `cx` says, front to back.
     pub fn paint(&mut self, frame: &Frame, cx: &mut PaintCx<'_>) -> Vec<SkarnRenderElement> {
+        self.paint_under(None, frame, cx)
+    }
+
+    /// The render elements of `frame` painted as `cx` says, front to back, with `under` (in the
+    /// frame's coordinates) behind all of them: the host's shadow of the whole surface, which is
+    /// the host's and not the frame's.
+    pub fn paint_under(
+        &mut self,
+        under: Option<&Prim>,
+        frame: &Frame,
+        cx: &mut PaintCx<'_>,
+    ) -> Vec<SkarnRenderElement> {
         let (origin, scale, output_color) = (cx.origin, cx.scale, cx.output_color);
         let sf = scale.x.max(0.1);
         let opacity = cx.opacity.clamp(0.0, 1.0);
@@ -348,7 +400,7 @@ impl Painter {
         let texture = |element: MemoryRenderBufferRenderElement<VulkanRenderer>| {
             SkarnRenderElement::Texture(ColorManaged::new(element, ImageDescription::SDR_SRGB, output_color))
         };
-        for prim in &frame.prims {
+        for prim in under.into_iter().chain(&frame.prims) {
             let clip = prim.clip().map(physical);
             match prim {
                 Prim::Fill {
@@ -674,6 +726,37 @@ impl Painter {
                         }
                     }
                 }
+                Prim::Shadow {
+                    key,
+                    rect,
+                    radii,
+                    blur,
+                    spread,
+                    offset,
+                    color,
+                    ..
+                } => {
+                    let unique = used.shadows.insert(*key);
+                    debug_assert!(unique, "two shadows share the key {key:?}");
+                    if !unique {
+                        warn!(?key, "two shadows of a frame share a key");
+                    }
+                    let Some((geometry, shadow)) =
+                        shadow_geometry(physical(*rect), *radii, *blur, *spread, *offset, sf, clip)
+                    else {
+                        continue;
+                    };
+                    let shadow = ShadowParams {
+                        color: faded_premultiplied(*color, opacity),
+                        ..shadow
+                    };
+                    let part = self.shadows.entry(*key).or_insert_with(ShadowPart::new);
+                    elements.push(SkarnRenderElement::Shadow(ColorManaged::new(
+                        part.element(geometry, shadow),
+                        ImageDescription::SDR_SRGB,
+                        output_color,
+                    )));
+                }
             }
         }
         self.sweep(&used);
@@ -967,6 +1050,7 @@ impl Painter {
         self.paragraphs.retain(|key, _| used.paragraphs.contains(key));
         self.dots.retain(|key, _| used.dots.contains(key));
         self.shapes.retain(|key, _| used.shapes.contains(key));
+        self.shadows.retain(|key, _| used.shadows.contains(key));
     }
 }
 
@@ -1026,6 +1110,63 @@ fn icon_hash(source: &IconSource) -> u64 {
         (Arc::as_ptr(image) as usize).hash(&mut hasher);
     }
     hasher.finish()
+}
+
+/// Where a shadow of the card at `card` (physical) is drawn at scale `sf`, cut to `clip`, and the
+/// shadow (transparent; its box relative to that place): the box is the card grown by `spread`
+/// and moved by `offset`, its corners grown with it, and the shadow reaches 3σ past it. `None`
+/// when there is no box or nothing of it shows.
+fn shadow_geometry(
+    card: Rectangle<i32, Physical>,
+    radii: [f32; 4],
+    blur: f32,
+    spread: i32,
+    offset: (i32, i32),
+    sf: f64,
+    clip: Option<Rectangle<i32, Physical>>,
+) -> Option<(Rectangle<i32, Physical>, ShadowParams)> {
+    let px = |v: f64| (v * sf).round() as i32;
+    let grow = px(f64::from(spread));
+    let (w, h) = (card.size.w + 2 * grow, card.size.h + 2 * grow);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let boxed = Rectangle::new(
+        card.loc + Point::from((px(f64::from(offset.0)) - grow, px(f64::from(offset.1)) - grow)),
+        (w, h).into(),
+    );
+    let sigma = if blur.is_finite() {
+        (f64::from(blur.max(0.0)) * sf) as f32
+    } else {
+        0.0
+    };
+    let reach = ShadowParams::reach(sigma);
+    let whole = Rectangle::new(
+        boxed.loc - Point::from((reach, reach)),
+        (boxed.size.w + 2 * reach, boxed.size.h + 2 * reach).into(),
+    );
+    let geometry = match clip {
+        Some(clip) => whole.intersection(clip)?,
+        None => whole,
+    };
+    if geometry.is_empty() {
+        return None;
+    }
+    let radii = radii.map(|radius| {
+        let radius = if radius.is_finite() { radius.max(0.0) } else { 0.0 };
+        if radius > 0.0 {
+            ((f64::from(radius) * sf) as f32 + grow as f32).max(0.0)
+        } else {
+            0.0
+        }
+    });
+    let shadow = ShadowParams {
+        rect: Rectangle::new(boxed.loc - geometry.loc, boxed.size),
+        radii,
+        sigma,
+        color: Color32F::TRANSPARENT,
+    };
+    Some((geometry, shadow))
 }
 
 /// `offset` (logical) in whole physical pixels at scale `sf`.
@@ -1783,6 +1924,73 @@ mod tests {
         assert_eq!(physical_shift((0.3, f64::NAN).into(), 2.0), Point::from((1, 0)));
         let r = moved(prect(10, 20, 30, 40), (5, -5).into());
         assert_eq!(r, prect(15, 15, 30, 40), "the size never changes");
+    }
+
+    #[test]
+    fn a_shadow_reaches_three_sigma_past_its_grown_and_moved_box() {
+        // A card at (30, 60) 150 x 90 physical (100 x 60 at 1.5), σ 12, spread 2, 4 down.
+        let card = prect(30, 60, 150, 90);
+        let (geometry, shadow) = shadow_geometry(card, [8.0, 8.0, 0.0, 8.0], 12.0, 2, (0, 4), 1.5, None).unwrap();
+        // The box: grown by 3 px and moved by 6 px, all physical; σ 18 reaches 54 px.
+        let boxed = prect(27, 63, 156, 96);
+        assert_eq!(shadow.sigma, 18.0);
+        assert_eq!(geometry, prect(27 - 54, 63 - 54, 156 + 108, 96 + 108));
+        // The box is kept relative to the element, and its round corners grow with it.
+        assert_eq!(shadow.rect, Rectangle::new(boxed.loc - geometry.loc, boxed.size));
+        assert_eq!(shadow.radii, [15.0, 15.0, 0.0, 15.0]);
+        assert_eq!(shadow.color, Color32F::TRANSPARENT);
+        // A clip cuts the element but not the box: the part that shows is the same shadow.
+        let clip = prect(0, 0, 100, 100);
+        let (cut, cut_shadow) = shadow_geometry(card, [8.0; 4], 12.0, 2, (0, 4), 1.5, Some(clip)).unwrap();
+        assert_eq!(cut, prect(0, 9, 100, 91));
+        assert_eq!(cut_shadow.rect.loc + cut.loc, boxed.loc);
+        // Nothing to cast, or nothing of it showing: no element.
+        assert!(shadow_geometry(card, [0.0; 4], 12.0, -80, (0, 0), 1.0, None).is_none());
+        assert!(shadow_geometry(card, [0.0; 4], 12.0, 0, (0, 0), 1.0, Some(prect(0, 0, 5, 5))).is_none());
+        // No blur, or a nonsense one, still reaches the half-pixel floor's 2 px.
+        let (sharp, _) = shadow_geometry(card, [0.0; 4], f32::NAN, 0, (0, 0), 1.0, None).unwrap();
+        assert_eq!(sharp, prect(28, 58, 154, 94));
+    }
+
+    #[test]
+    fn a_shadow_keeps_its_element_until_it_changes_and_moves_without_a_new_commit() {
+        use smithay::backend::renderer::element::Element;
+
+        let mut part = ShadowPart::new();
+        let (geometry, shadow) = shadow_geometry(prect(0, 0, 100, 60), [8.0; 4], 12.0, 0, (0, 4), 1.0, None).unwrap();
+        let shadow = ShadowParams {
+            color: faded_premultiplied(Rgba::rgba(0, 0, 0, 102), 1.0),
+            ..shadow
+        };
+        let first = part.element(geometry, shadow);
+        let again = part.element(geometry, shadow);
+        assert_eq!(first.current_commit(), again.current_commit());
+        // Moved (a slide): same commit, new place.
+        let moved = part.element(Rectangle::new((5, 7).into(), geometry.size), shadow);
+        assert_eq!(moved.current_commit(), first.current_commit());
+        assert_eq!(moved.shadow().rect.loc, shadow.rect.loc + Point::from((5, 7)));
+        // Faded: a new commit, the same id.
+        let faded = ShadowParams {
+            color: faded_premultiplied(Rgba::rgba(0, 0, 0, 102), 0.5),
+            ..shadow
+        };
+        let fading = part.element(geometry, faded);
+        assert_ne!(fading.current_commit(), first.current_commit());
+        assert_eq!(fading.id(), first.id());
+    }
+
+    #[test]
+    fn frames_keep_shadows_behind_their_cards_and_transparent_ones_in_place() {
+        let mut frame = Frame::new((100, 60).into());
+        let clear = Rgba::rgba(0, 0, 0, 0);
+        frame.shadow((1, 0), frame.bounds(), [8.0; 4], 12.0, 0, (0, 4), clear);
+        frame.fill((1, 1), frame.bounds(), Rgba::rgb(1, 2, 3), [8.0; 4]);
+        let black = Rgba::rgb(0, 0, 0);
+        frame.shadow((2, 0), Rectangle::default(), [0.0; 4], 12.0, 0, (0, 0), black);
+        // An empty box adds nothing, a transparent one stays.
+        assert_eq!(frame.prims.len(), 2);
+        assert!(matches!(frame.prims[0], Prim::Shadow { key: (1, 0), .. }));
+        assert_eq!(frame.prims[0].rect(), frame.bounds());
     }
 
     #[test]

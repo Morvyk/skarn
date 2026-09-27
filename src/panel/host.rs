@@ -120,7 +120,7 @@ pub enum Dismiss {
 
 /// A soft shadow under a surface (02 §6.2): the card's box blurred by `blur` (σ, logical
 /// pixels), grown by `spread` and moved by `offset`, in `color`, with the card's corner radii.
-/// The host draws nothing for it until the shadow pipeline exists (KIT.5, A31).
+/// The host draws it behind the surface as a [`Prim::Shadow`](crate::ui::kit::Prim::Shadow) (`scene.rs`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShadowStyle {
     pub blur: f32,

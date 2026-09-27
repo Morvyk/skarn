@@ -17,14 +17,16 @@ use crate::color::math::Conversion;
 const QUAD_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.vert.spv"));
 const TEXTURE_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/texture.frag.spv"));
 const SOLID_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/solid.frag.spv"));
+const SHADOW_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.frag.spv"));
 
 /// Push constants shared by all shaders (see `shaders/push_constants.glsl`).
 ///
 /// Layout (240 bytes, std430-compatible, all `f32`):
 /// * `mvp`: column-major `mat4` mapping the unit quad to clip space;
 /// * `uv_mat`: column-major 2x2 matrix `(m00, m10, m01, m11)` applied to the unit quad;
-/// * `uv_off`: `xy` = UV offset, `z` = alpha multiplier, `w` = 1.0 to apply the debug tint;
-/// * `color`: premultiplied solid colour (solid pipelines only);
+/// * `uv_off`: `xy` = UV offset, `z` = alpha multiplier, `w` = 1.0 to apply the debug tint; the
+///   shadow pipeline reads `x` as the blur's sigma instead (`y` reserved, 0);
+/// * `color`: premultiplied solid colour (solid and shadow pipelines only);
 /// * `color_params`: `(src_tf, dst_tf, src_scale, dst_scale)` of the colour conversion
 ///   (`shaders/color.glsl`, mirroring [`crate::color::math`]);
 /// * `color_params2`: `(src_power, identity flag, clamp flag, roll-off flag)`; with the
@@ -48,7 +50,8 @@ pub struct PushConstants {
     /// Origin and size of the quad being drawn, in the frame's physical space (the vertex
     /// shader turns it into the fragment position the rounded-corner clip needs).
     pub quad_rect: [f32; 4],
-    /// Origin and size of the rounded rectangle to clip the draw to.
+    /// Origin and size of the rounded rectangle to clip the draw to (the shadow pipeline: the
+    /// box that casts the shadow).
     pub corner_rect: [f32; 4],
     /// Corner radii in pixels: top-left, top-right, bottom-right, bottom-left. All zero
     /// means no clipping.
@@ -234,7 +237,7 @@ mod tests {
     }
 }
 
-/// The four pipelines for one colour attachment format.
+/// The pipelines for one colour attachment format.
 #[derive(Debug, Clone, Copy)]
 pub struct Pipelines {
     /// Textured quad with premultiplied blending.
@@ -245,6 +248,9 @@ pub struct Pipelines {
     pub solid_blend: vk::Pipeline,
     /// Solid colour, blending disabled (clear / opaque fills).
     pub solid_opaque: vk::Pipeline,
+    /// The drop shadow of a rounded box (`shaders/shadow.frag`), always blended: it is never
+    /// opaque.
+    pub shadow_blend: vk::Pipeline,
 }
 
 /// Owns the pipeline layout, shader modules and the per-format pipelines.
@@ -256,6 +262,7 @@ pub struct PipelineCache {
     vert: vk::ShaderModule,
     texture_frag: vk::ShaderModule,
     solid_frag: vk::ShaderModule,
+    shadow_frag: vk::ShaderModule,
     pipelines: HashMap<vk::Format, Pipelines>,
 }
 
@@ -298,7 +305,7 @@ impl PipelineCache {
         };
 
         let mut modules = Vec::new();
-        for spv in [QUAD_VERT, TEXTURE_FRAG, SOLID_FRAG] {
+        for spv in [QUAD_VERT, TEXTURE_FRAG, SOLID_FRAG, SHADOW_FRAG] {
             match shader_module(device, spv) {
                 Ok(m) => modules.push(m),
                 Err(err) => {
@@ -321,6 +328,7 @@ impl PipelineCache {
             vert: modules[0],
             texture_frag: modules[1],
             solid_frag: modules[2],
+            shadow_frag: modules[3],
             pipelines: HashMap::new(),
         })
     }
@@ -342,6 +350,7 @@ impl PipelineCache {
             (self.texture_frag, false),
             (self.solid_frag, true),
             (self.solid_frag, false),
+            (self.shadow_frag, true),
         ] {
             match self.create_one(device, format, frag, blend) {
                 Ok(p) => made.push(p),
@@ -361,6 +370,7 @@ impl PipelineCache {
             texture_opaque: made[1],
             solid_blend: made[2],
             solid_opaque: made[3],
+            shadow_blend: made[4],
         })
     }
 
@@ -444,10 +454,12 @@ impl PipelineCache {
             device.destroy_pipeline(p.texture_opaque, None);
             device.destroy_pipeline(p.solid_blend, None);
             device.destroy_pipeline(p.solid_opaque, None);
+            device.destroy_pipeline(p.shadow_blend, None);
         }
         device.destroy_shader_module(self.vert, None);
         device.destroy_shader_module(self.texture_frag, None);
         device.destroy_shader_module(self.solid_frag, None);
+        device.destroy_shader_module(self.shadow_frag, None);
         device.destroy_pipeline_layout(self.layout, None);
         device.destroy_descriptor_set_layout(self.set_layout, None);
     }
