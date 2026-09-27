@@ -13,10 +13,26 @@
 //!                                                       hyprland-toplevel-export: one frame
 //! e2e-probe capture-output --output NAME --out PATH [--cursor]
 //!                                                       ext-image-copy-capture: one frame
+//! e2e-probe clip-set --mime M (--data TEXT | --file PATH) [--mime M2 (--data … | --file …)]…
+//!                                                       wlr-data-control: own the clipboard
+//! e2e-probe clip-get [--mime M] [--out PATH]            wlr-data-control: read the clipboard
+//! e2e-probe bus-owners --out FILE NAME…                 the session bus: who owns each name
+//! e2e-probe canary FILE                                 writes FILE and exits
 //! ```
 //!
 //! The one-shot commands print what they found and exit 0; a failure prints `{"error": …}` and
-//! exits 1. `lock` prints `{"event":"locked"}` once the compositor confirms the lock (its lock
+//! exits 1. `clip-set` (04 §2.6.2) offers the types in the order given and prints
+//! `{"event":"set","mimes":[…]}` once it owns the clipboard, `{"event":"sent","mime":M}` for each
+//! read, and `{"event":"cancelled"}` when another owner replaces it, and then exits 0: it serves
+//! until then. `clip-get` prints `{"mimes":[…],"mime":M,"bytes":N,"text":…}` (`text` is `null`
+//! when the content is not UTF-8; `--out` writes the bytes), or `{"mimes":[],"mime":null}` when
+//! nothing owns the clipboard; without `--mime` it reads the first text type offered, else the
+//! first type. Both use wlr-data-control, which Skarn offers to regular clients ([S1 §1.2]), so
+//! neither needs the keyboard focus. `bus-owners` (PN-38, run from `[general] startup`) writes a
+//! line `NAME PID` (`NAME none` when nobody owns it) for each name on the session bus of
+//! `DBUS_SESSION_BUS_ADDRESS`, replacing FILE at once when all are known, and prints
+//! `{"owners":{NAME:PID|null}}`. `canary` (PN-39, the `Exec` of a fake activation file) writes FILE
+//! and exits. Neither of the last two connects to the compositor. `lock` prints `{"event":"locked"}` once the compositor confirms the lock (its lock
 //! surfaces, one an output, painted in `--colour`), then holds the lock until a line `unlock` on
 //! stdin: a probe killed while it holds the lock leaves the session locked, as a crashed locker
 //! must; meanwhile it prints the keys its lock surfaces get (`{"event":"key","key":N,"state":
@@ -24,7 +40,8 @@
 //! the compositor closes it, as it does when its output goes. `idle` prints `{"event":"idled"}`
 //! and `{"event":"resumed"}` until it is killed.
 
-use std::path::PathBuf;
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -67,6 +84,12 @@ use wayland_protocols::ext::workspace::v1::client::{
     ext_workspace_group_handle_v1::{self, ExtWorkspaceGroupHandleV1},
     ext_workspace_handle_v1::{self, ExtWorkspaceHandleV1},
     ext_workspace_manager_v1::{self, ExtWorkspaceManagerV1},
+};
+use wayland_protocols_wlr::data_control::v1::client::{
+    zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
+    zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
+    zwlr_data_control_offer_v1::{self, ZwlrDataControlOfferV1},
+    zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
 };
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
@@ -150,6 +173,22 @@ struct State {
     layer_closed: bool,
     shm: Option<WlShm>,
     capture: Capture,
+    clipboard: Clipboard,
+}
+
+/// The clipboard as wlr-data-control shows it, and what `clip-set` serves.
+#[derive(Default)]
+struct Clipboard {
+    /// Each offer the device introduced, with the types it announced.
+    offers: Vec<(ZwlrDataControlOfferV1, Vec<String>)>,
+    /// The clipboard's offer once the device said which (`Some(None)`: nobody owns it).
+    selection: Option<Option<ZwlrDataControlOfferV1>>,
+    /// `clip-set`'s types and their content, in the order offered.
+    served: Vec<(String, Vec<u8>)>,
+    /// `clip-set`'s source was replaced.
+    cancelled: bool,
+    /// The compositor withdrew the device.
+    finished: bool,
 }
 
 impl State {
@@ -181,6 +220,13 @@ fn run(args: &[String]) -> Result<(), String> {
         .first()
         .map(String::as_str)
         .ok_or("no command (see the source's docs)")?;
+    // These need no compositor: `canary` runs as a D-Bus activation's `Exec`, where there may be
+    // no Wayland display at all.
+    match command {
+        "bus-owners" => return bus_owners(args),
+        "canary" => return canary(args),
+        _ => {}
+    }
     let conn = Connection::connect_to_env().map_err(|err| format!("cannot connect: {err}"))?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn).map_err(|err| err.to_string())?;
     let qh = queue.handle();
@@ -207,6 +253,8 @@ fn run(args: &[String]) -> Result<(), String> {
         "idle" => idle(args, &globals, &mut queue, &mut state),
         "export-frame" => export_frame(args, &conn, &globals, &mut queue, &mut state),
         "capture-output" => capture_output(args, &conn, &globals, &mut queue, &mut state),
+        "clip-set" => clip_set(args, &conn, &globals, &mut queue, &mut state),
+        "clip-get" => clip_get(args, &conn, &globals, &mut queue, &mut state),
         other => Err(format!("unknown command {other:?}")),
     }
 }
@@ -454,6 +502,289 @@ fn idle(args: &[String], globals: &GlobalList, queue: &mut Queue, state: &mut St
     loop {
         queue.blocking_dispatch(state).map_err(|err| err.to_string())?;
     }
+}
+
+/// The types `clip-get` prefers when none is asked for, best first: what a paste of text takes.
+const TEXT_TYPES: [&str; 5] = [
+    "text/plain;charset=utf-8",
+    "text/plain",
+    "UTF8_STRING",
+    "TEXT",
+    "STRING",
+];
+
+/// The most `clip-get` reads: the largest selection a scenario sets is a small PNG.
+const CLIP_LIMIT: usize = 64 << 20;
+
+/// `clip-set`'s arguments: each `--mime` with the `--data` or `--file` that follows it, in order.
+fn clip_set_args(args: &[String]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut types: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
+        let mut value = || rest.next().ok_or_else(|| format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--mime" => {
+                let mime = value()?;
+                if mime.is_empty() || types.iter().any(|(m, _)| m == mime) {
+                    return Err(format!("bad or repeated --mime {mime:?}"));
+                }
+                types.push((mime.clone(), None));
+            }
+            "--data" | "--file" => {
+                let content = match arg.as_str() {
+                    "--data" => value()?.clone().into_bytes(),
+                    _ => {
+                        let path = value()?;
+                        std::fs::read(path).map_err(|err| format!("cannot read {path}: {err}"))?
+                    }
+                };
+                match types.last_mut() {
+                    Some((_, slot @ None)) => *slot = Some(content),
+                    _ => return Err(format!("{arg} must follow a --mime of its own")),
+                }
+            }
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+    }
+    if types.is_empty() {
+        return Err("clip-set needs --mime M --data TEXT (or --file PATH)".into());
+    }
+    types
+        .into_iter()
+        .map(|(mime, content)| {
+            content
+                .map(|c| (mime.clone(), c))
+                .ok_or(format!("--mime {mime} has no content"))
+        })
+        .collect()
+}
+
+/// The type `clip-get` reads from `offered`: `wanted`, else the first text type, else the first.
+fn clip_type<'a>(offered: &'a [String], wanted: Option<&str>) -> Result<&'a str, String> {
+    if let Some(wanted) = wanted {
+        return offered
+            .iter()
+            .find(|mime| *mime == wanted)
+            .map(String::as_str)
+            .ok_or_else(|| format!("the clipboard offers no {wanted:?} (it offers {offered:?})"));
+    }
+    TEXT_TYPES
+        .iter()
+        .find_map(|text| offered.iter().find(|mime| mime == text))
+        .or(offered.first())
+        .map(String::as_str)
+        .ok_or_else(|| "the clipboard offers no type".into())
+}
+
+/// A wlr-data-control device of the seat, once the compositor has said what the clipboard is.
+fn data_device(
+    globals: &GlobalList,
+    queue: &mut Queue,
+    state: &mut State,
+) -> Result<(ZwlrDataControlManagerV1, ZwlrDataControlDeviceV1), String> {
+    let qh = queue.handle();
+    let seat: WlSeat = bind(globals, &qh, 1..=7)?;
+    let manager: ZwlrDataControlManagerV1 = bind(globals, &qh, 1..=2)?;
+    let device = manager.get_data_device(&seat, &qh, ());
+    // The device sends the current selection at once (its offer first).
+    roundtrip(queue, state)?;
+    Ok((manager, device))
+}
+
+fn clip_set(
+    args: &[String],
+    conn: &Connection,
+    globals: &GlobalList,
+    queue: &mut Queue,
+    state: &mut State,
+) -> Result<(), String> {
+    state.clipboard.served = clip_set_args(args)?;
+    let qh = queue.handle();
+    let (manager, device) = data_device(globals, queue, state)?;
+    let source = manager.create_data_source(&qh, ());
+    for (mime, _) in &state.clipboard.served {
+        source.offer(mime.clone());
+    }
+    device.set_selection(Some(&source));
+    roundtrip(queue, state)?;
+    if state.clipboard.cancelled || state.clipboard.finished {
+        return Err("the compositor did not take the selection".into());
+    }
+    let mimes: Vec<&str> = state.clipboard.served.iter().map(|(m, _)| m.as_str()).collect();
+    emit(json!({ "event": "set", "mimes": mimes }));
+    while !state.clipboard.cancelled && !state.clipboard.finished {
+        wl::dispatch_timeout(conn, queue, state, None)?;
+    }
+    source.destroy();
+    emit(json!({ "event": "cancelled" }));
+    Ok(())
+}
+
+fn clip_get(
+    args: &[String],
+    conn: &Connection,
+    globals: &GlobalList,
+    queue: &mut Queue,
+    state: &mut State,
+) -> Result<(), String> {
+    data_device(globals, queue, state)?;
+    wait(conn, queue, state, "the device's selection", |s| {
+        s.clipboard.selection.is_some() || s.clipboard.finished
+    })?;
+    let Some(Some(offer)) = state.clipboard.selection.clone() else {
+        emit(json!({ "mimes": [], "mime": null }));
+        return Ok(());
+    };
+    let offered = state
+        .clipboard
+        .offers
+        .iter()
+        .find(|(o, _)| *o == offer)
+        .map(|(_, mimes)| mimes.clone())
+        .unwrap_or_default();
+    let mime = clip_type(&offered, arg_value(args, "--mime"))?;
+    let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(|err| err.to_string())?;
+    offer.receive(mime.to_owned(), write.as_fd());
+    conn.flush().map_err(|err| err.to_string())?;
+    // Only the owner holds a write end now, so the read ends when it has written everything.
+    drop(write);
+    let bytes = read_to_end(read, CLIP_LIMIT, TIMEOUT)?;
+    if let Some(out) = arg_value(args, "--out") {
+        std::fs::write(out, &bytes).map_err(|err| format!("cannot write {out}: {err}"))?;
+    }
+    let text = std::str::from_utf8(&bytes).ok();
+    emit(json!({ "mimes": offered, "mime": mime, "bytes": bytes.len(), "text": text }));
+    Ok(())
+}
+
+/// Reads `fd` to its end, at most `limit` bytes, failing when a read waits longer than `timeout`
+/// (an owner that never writes).
+fn read_to_end(fd: OwnedFd, limit: usize, timeout: Duration) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::from(fd);
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("timed out reading the selection".into());
+        }
+        let mut fds = [rustix::event::PollFd::new(&file, rustix::event::PollFlags::IN)];
+        let timespec = rustix::event::Timespec {
+            tv_sec: left.as_secs() as i64,
+            tv_nsec: i64::from(left.subsec_nanos()),
+        };
+        match rustix::event::poll(&mut fds, Some(&timespec)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            Ok(_) => {}
+            Err(err) => return Err(err.to_string()),
+        }
+        match file.read(&mut chunk) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) if bytes.len() + n > limit => return Err(format!("the selection is over {limit} bytes")),
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+}
+
+/// `bus-owners`' arguments: the file after `--out`, and the names.
+fn bus_owners_args(args: &[String]) -> Result<(PathBuf, Vec<String>), String> {
+    let mut out = None;
+    let mut names = Vec::new();
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
+        if arg == "--out" {
+            out = Some(PathBuf::from(rest.next().ok_or("--out needs a file")?));
+        } else {
+            zbus::names::BusName::try_from(arg.as_str()).map_err(|err| format!("bad bus name {arg:?}: {err}"))?;
+            names.push(arg.clone());
+        }
+    }
+    let out = out.ok_or("bus-owners needs --out FILE")?;
+    if names.is_empty() {
+        return Err("bus-owners needs at least one name".into());
+    }
+    Ok((out, names))
+}
+
+fn bus_owners(args: &[String]) -> Result<(), String> {
+    let (out, names) = bus_owners_args(args)?;
+    // Only a bus the environment names: zbus's fallback would be the user's own session bus.
+    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        .ok()
+        .filter(|address| !address.is_empty())
+        .ok_or("DBUS_SESSION_BUS_ADDRESS is not set")?;
+    let owners = query_owners(&address, &names)?;
+    write_owners(&out, &owners)?;
+    let map: serde_json::Map<String, Value> = owners.iter().map(|(name, pid)| (name.clone(), json!(pid))).collect();
+    emit(json!({ "owners": map }));
+    Ok(())
+}
+
+/// The process owning each of `names` on the bus at `address` (`None`: nobody).
+fn query_owners(address: &str, names: &[String]) -> Result<Vec<(String, Option<u32>)>, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("cannot make a tokio runtime: {err}"))?;
+    runtime.block_on(async {
+        let failed = |err: zbus::Error| format!("the bus at {address}: {err}");
+        let connection = zbus::connection::Builder::address(address)
+            .map_err(failed)?
+            .build()
+            .await
+            .map_err(failed)?;
+        let bus = zbus::fdo::DBusProxy::new(&connection).await.map_err(failed)?;
+        let mut owners = Vec::with_capacity(names.len());
+        for name in names {
+            let bus_name = zbus::names::BusName::try_from(name.as_str()).map_err(|err| err.to_string())?;
+            let pid = match bus.get_connection_unix_process_id(bus_name).await {
+                Ok(pid) => Some(pid),
+                Err(zbus::fdo::Error::NameHasNoOwner(_)) => None,
+                Err(err) => return Err(format!("the owner of {name}: {err}")),
+            };
+            owners.push((name.clone(), pid));
+        }
+        Ok(owners)
+    })
+}
+
+/// Writes `NAME PID` lines to `out` through a rename, so that a test waiting for the file never
+/// reads half of it.
+fn write_owners(out: &Path, owners: &[(String, Option<u32>)]) -> Result<(), String> {
+    let text: String = owners
+        .iter()
+        .map(|(name, pid)| match pid {
+            Some(pid) => format!("{name} {pid}\n"),
+            None => format!("{name} none\n"),
+        })
+        .collect();
+    write_replacing(out, text.as_bytes())
+}
+
+fn canary(args: &[String]) -> Result<(), String> {
+    let [_, file] = args else {
+        return Err("canary needs exactly one FILE".into());
+    };
+    write_replacing(Path::new(file), format!("canary {}\n", std::process::id()).as_bytes())?;
+    emit(json!({ "canary": file }));
+    Ok(())
+}
+
+/// Replaces `path` with `bytes` at once (a temporary file beside it, renamed).
+fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("{} is not a file", path.display()))?;
+    let mut temporary = name.to_owned();
+    temporary.push(format!(".{}.tmp", std::process::id()));
+    let temporary = path.with_file_name(temporary);
+    std::fs::write(&temporary, bytes)
+        .and_then(|()| std::fs::rename(&temporary, path))
+        .map_err(|err| format!("cannot write {}: {err}", path.display()))
 }
 
 /// Makes the shm buffer a capture asked for, in the first format of `formats` the probe reads.
@@ -995,3 +1326,283 @@ delegate_noop!(State: ignore ExtOutputImageCaptureSourceManagerV1);
 delegate_noop!(State: ignore ExtImageCopyCaptureManagerV1);
 delegate_noop!(State: ignore HyprlandToplevelExportManagerV1);
 delegate_noop!(State: ignore ZwlrLayerShellV1);
+delegate_noop!(State: ignore ZwlrDataControlManagerV1);
+
+impl Dispatch<ZwlrDataControlDeviceV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrDataControlDeviceV1,
+        event: zwlr_data_control_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let clipboard = &mut state.clipboard;
+        match event {
+            zwlr_data_control_device_v1::Event::DataOffer { id } => clipboard.offers.push((id, Vec::new())),
+            zwlr_data_control_device_v1::Event::Selection { id } => {
+                // The offer that was the clipboard before is done with.
+                if let Some(Some(old)) = clipboard.selection.take() {
+                    if id.as_ref() != Some(&old) {
+                        old.destroy();
+                        clipboard.offers.retain(|(offer, _)| *offer != old);
+                    }
+                }
+                clipboard.selection = Some(id);
+            }
+            zwlr_data_control_device_v1::Event::Finished => clipboard.finished = true,
+            // The primary selection's offers are not kept.
+            zwlr_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
+                offer.destroy();
+                clipboard.offers.retain(|(o, _)| *o != offer);
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(State, ZwlrDataControlDeviceV1, [
+        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ZwlrDataControlOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrDataControlOfferV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        offer: &ZwlrDataControlOfferV1,
+        event: zwlr_data_control_offer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event {
+            if let Some((_, mimes)) = state.clipboard.offers.iter_mut().find(|(o, _)| o == offer) {
+                mimes.push(mime_type);
+            }
+        }
+    }
+}
+
+impl Dispatch<ZwlrDataControlSourceV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZwlrDataControlSourceV1,
+        event: zwlr_data_control_source_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
+                let content = state
+                    .clipboard
+                    .served
+                    .iter()
+                    .find(|(mime, _)| *mime == mime_type)
+                    .map(|(_, content)| content.clone());
+                emit(json!({ "event": "sent", "mime": mime_type }));
+                // Written on a thread of its own: a reader that drains slowly must not hold up
+                // the connection, and the fd closes (the reader's end of file) when it is done.
+                if let Some(content) = content {
+                    std::thread::spawn(move || {
+                        use std::io::Write;
+                        let _ = std::fs::File::from(fd).write_all(&content);
+                    });
+                }
+            }
+            zwlr_data_control_source_v1::Event::Cancelled => state.clipboard.cancelled = true,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skarn_e2e::services::FakeService;
+    use skarn_e2e::{Session, SessionBuilder, Skip, gate, probes, scenario};
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    /// Each `--mime` takes the `--data` or `--file` after it; anything out of order is refused
+    /// rather than guessed at.
+    #[test]
+    fn clip_set_pairs_types_with_their_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("x.png");
+        std::fs::write(&png, [0x89, b'P', b'N', b'G']).unwrap();
+        let png = png.to_str().unwrap();
+        let parsed = clip_set_args(&args(&[
+            "clip-set",
+            "--mime",
+            "text/plain",
+            "--data",
+            "alpha",
+            "--mime",
+            "image/png",
+            "--file",
+            png,
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed,
+            [
+                ("text/plain".to_owned(), b"alpha".to_vec()),
+                ("image/png".to_owned(), vec![0x89, b'P', b'N', b'G']),
+            ]
+        );
+        let empty = clip_set_args(&args(&["clip-set", "--mime", "text/plain", "--data", ""])).unwrap();
+        assert_eq!(empty, [("text/plain".to_owned(), Vec::new())]);
+        for bad in [
+            &["clip-set"][..],
+            &["clip-set", "--data", "alpha"],
+            &["clip-set", "--mime", "text/plain"],
+            &["clip-set", "--mime", "text/plain", "--data", "a", "--data", "b"],
+            &[
+                "clip-set", "--mime", "a/b", "--data", "a", "--mime", "a/b", "--data", "b",
+            ],
+            &["clip-set", "--mime", "text/plain", "--data"],
+            &["clip-set", "--mime", "text/plain", "--file", "/nonexistent/skarn-e2e"],
+            &["clip-set", "--mime", "text/plain", "--data", "a", "alpha"],
+        ] {
+            assert!(clip_set_args(&args(bad)).is_err(), "{bad:?} was taken");
+        }
+    }
+
+    /// Without `--mime`, a text type is read before anything else, the UTF-8 one first.
+    #[test]
+    fn clip_get_prefers_text() {
+        let offered = args(&["image/png", "text/plain", "text/plain;charset=utf-8"]);
+        assert_eq!(clip_type(&offered, None), Ok("text/plain;charset=utf-8"));
+        assert_eq!(clip_type(&offered, Some("image/png")), Ok("image/png"));
+        assert!(clip_type(&offered, Some("text/html")).is_err());
+        assert_eq!(clip_type(&args(&["image/png", "UTF8_STRING"]), None), Ok("UTF8_STRING"));
+        assert_eq!(clip_type(&args(&["image/png"]), None), Ok("image/png"));
+        assert!(clip_type(&[], None).is_err());
+    }
+
+    #[test]
+    fn bus_owners_takes_a_file_and_names() {
+        let (out, names) = bus_owners_args(&args(&[
+            "bus-owners",
+            "--out",
+            "/tmp/x",
+            "org.freedesktop.Notifications",
+            "org.kde.StatusNotifierWatcher",
+        ]))
+        .unwrap();
+        assert_eq!(out, Path::new("/tmp/x"));
+        assert_eq!(
+            names,
+            ["org.freedesktop.Notifications", "org.kde.StatusNotifierWatcher"]
+        );
+        for bad in [
+            &["bus-owners", "org.a.B"][..],
+            &["bus-owners", "--out", "/tmp/x"],
+            &["bus-owners", "--out"],
+            &["bus-owners", "--out", "/tmp/x", "not a name"],
+        ] {
+            assert!(bus_owners_args(&args(bad)).is_err(), "{bad:?} was taken");
+        }
+    }
+
+    /// On a private bus: a name this process owns names this process, a name nobody owns says
+    /// so, and the file holds both lines.
+    #[test]
+    fn bus_owners_names_each_owner() {
+        let Ok(bus) = skarn_testkit::PrivateBus::session() else {
+            return;
+        };
+        let _notifications = FakeService::notifications(bus.address());
+        let names = args(&["org.freedesktop.Notifications", "org.skarn.E2e.Nobody"]);
+        let owners = query_owners(bus.address(), &names).unwrap();
+        assert_eq!(
+            owners,
+            [
+                ("org.freedesktop.Notifications".to_owned(), Some(std::process::id())),
+                ("org.skarn.E2e.Nobody".to_owned(), None),
+            ]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("owners");
+        write_owners(&out, &owners).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            format!(
+                "org.freedesktop.Notifications {}\norg.skarn.E2e.Nobody none\n",
+                std::process::id()
+            )
+        );
+        // Nothing but the file is left beside it.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn canary_writes_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canary");
+        let file_text = file.to_str().unwrap();
+        canary(&args(&["canary", file_text])).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("canary {}\n", std::process::id())
+        );
+        assert!(canary(&args(&["canary"])).is_err());
+        assert!(canary(&args(&["canary", file_text, "more"])).is_err());
+    }
+
+    /// What `clip-get` prints, failing the test when it fails.
+    fn clip_get_json(s: &Session, extra: &[&str]) -> Value {
+        let mut argv = vec!["clip-get"];
+        argv.extend_from_slice(extra);
+        probes::run(s, &argv, skarn_e2e::PATIENCE)
+            .pop()
+            .expect("clip-get printed nothing")
+    }
+
+    scenario! {
+        /// The clipboard through the real compositor: `clip-set` owns it with two types and
+        /// serves each read, `clip-get` reads the text by default and the image when asked, and a
+        /// second `clip-set` replaces the first, which then exits.
+        fn clip_set_and_get_round_trip() -> Result<(), Skip> {
+            gate()?;
+            let s = SessionBuilder::new().start()?;
+            s.require_ipc()?;
+            let empty = clip_get_json(&s, &[]);
+            assert_eq!(empty["mime"], Value::Null, "{empty}");
+
+            let cover = skarn_e2e::dirs::fixtures().join("art/cover.png");
+            let cover_bytes = std::fs::read(&cover).unwrap();
+            let mut first = probes::spawn(
+                &s,
+                &[
+                    "clip-set",
+                    "--mime",
+                    "text/plain;charset=utf-8",
+                    "--data",
+                    "alpha",
+                    "--mime",
+                    "image/png",
+                    "--file",
+                    cover.to_str().unwrap(),
+                ],
+            );
+            first.wait_json(|line| line["event"] == "set");
+            let text = clip_get_json(&s, &[]);
+            assert_eq!(text["text"], "alpha", "{text}");
+            assert_eq!(text["mimes"], json!(["text/plain;charset=utf-8", "image/png"]));
+            let out = s.dirs().path().join("clip.png");
+            let image = clip_get_json(&s, &["--mime", "image/png", "--out", out.to_str().unwrap()]);
+            assert_eq!(image["bytes"], cover_bytes.len(), "{image}");
+            assert_eq!(std::fs::read(&out).unwrap(), cover_bytes);
+            first.wait_json(|line| line["event"] == "sent" && line["mime"] == "image/png");
+
+            let _second = probes::spawn(&s, &["clip-set", "--mime", "text/plain", "--data", "beta"]);
+            first.wait_json(|line| line["event"] == "cancelled");
+            assert!(first.wait_exit(skarn_e2e::PATIENCE).is_some_and(|status| status.success()));
+            assert_eq!(clip_get_json(&s, &[])["text"], "beta");
+            Ok(())
+        }
+    }
+}
