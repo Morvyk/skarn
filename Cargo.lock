@@ -3282,6 +3282,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "skarn-testkit"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "pipewire",
+ "rustix 1.1.4",
+ "tempfile",
+ "tokio",
+ "zbus",
+]
+
+[[package]]
 name = "skrifa"
 version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
