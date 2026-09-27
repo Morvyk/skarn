@@ -321,6 +321,8 @@ pub(crate) fn finish_startup(state: &mut Skarn, event_loop: &EventLoop<'static, 
     // After XWayland, whose DISPLAY the portal exports once it is known. `apply_config` above
     // only recorded `[general] portal`.
     state.start_portal();
+    // After the portal, before the gate is armed: the gate waits for the helper's bus names.
+    state.start_panel();
     if let Err(err) = crate::config::watch::install(&event_loop.handle()) {
         warn!("config live reload is disabled: {err}");
     }
@@ -363,6 +365,9 @@ pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Ska
         // After everything that shows or hides a surface this turn (workspaces, minimizing, output
         // power, the lock): whether an idle inhibitor counts.
         state.idle_refresh();
+        // After everything that changes windows, focus, the lock and idle this turn: the helper's
+        // completed batches are applied, the panel's UI is told once, what it queued goes out.
+        state.panel_refresh();
         // After everything that changes state this turn: `sync` replies, deadlines, and
         // connections with requests left over.
         state.ipc_refresh();
@@ -380,6 +385,7 @@ pub(crate) fn main_loop(mut state: Skarn, mut event_loop: EventLoop<'static, Ska
     // IPC clients hear `shutdown` and the socket goes before the portal stops.
     state.stop_ipc();
     state.stop_portal();
+    state.stop_panel();
     // Once the portal was told to stop, so that it exports nothing more: the environment every
     // session of the user shares goes back to what Skarn found (bounded, half a second at most).
     state.restore_session_env();

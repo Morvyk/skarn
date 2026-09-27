@@ -189,6 +189,7 @@ impl Skarn {
         if locked {
             self.screenshot_session_locked();
         }
+        self.panel_lock_changed(locked);
     }
 
     /// Skarn's dialogs took the seat (`modal = true`: the first dialog is shown, the keyboard
@@ -273,7 +274,21 @@ impl Skarn {
     /// with the new values already in [`Skarn::panel`]. Bodies: the helpers switched on and off and their `Config` (CORE.2), the
     /// surfaces, theme, zone and clock (KIT.7), the bar's contents (CMP.1); each returns at once
     /// while the panel is off, unless `diff.enabled` switched it.
-    pub fn on_panel_config_changed(&mut self, _diff: &crate::panel::config::PanelConfigDiff) {}
+    pub fn on_panel_config_changed(&mut self, diff: &crate::panel::config::PanelConfigDiff) {
+        self.panel_core_config_changed(diff);
+    }
+
+    /// A service of the panel helper changed state (`Ready`, `Taken` by another program,
+    /// `Unavailable`, …; contract A24). Called by [`Skarn::panel_refresh`] when the helper
+    /// reports a state that differs from the last one, with the new state already in
+    /// `self.panel.core.services`. Only while the panel is on. Bodies: the components' "Handled
+    /// by another program" (CMP.1).
+    pub fn on_panel_service_changed(
+        &mut self,
+        _service: skarn_panel_proto::panel::Service,
+        _state: &skarn_panel_proto::panel::ServiceState,
+    ) {
+    }
 
     /// IPC connection `conn` closed (the peer went away, a limit closed it, the IPC was switched
     /// off or Skarn exits), after its pending replies were dropped. Whatever the connection held
