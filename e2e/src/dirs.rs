@@ -197,7 +197,9 @@ pub const PANEL_GPU_STATS: &str = "echo 42,1024,32768";
 /// * `share/` (the whole `XDG_DATA_DIRS`): copies of the fixture desktop entries and icons, so
 ///   the launcher lists the fixtures and never the machine's applications;
 /// * `pictures/Wallpapers/` (`[panel.wallpaper] folder`): three solid 64×36 PNGs, red, green and
-///   blue, plus the committed fixture wallpapers.
+///   blue, plus the committed fixture wallpapers;
+/// * `proc/` (`SKARN_PANEL_PROC`): a copy of the fixture `/proc` whose `stat` alternates between
+///   the fixture's two snapshots, one each read ([`alternate_stat`]).
 pub struct PanelDirs {
     pub bin: PathBuf,
     pub pam: PathBuf,
@@ -205,6 +207,8 @@ pub struct PanelDirs {
     pub wallpapers: PathBuf,
     /// Where the fake `xdg-open` writes each URL it was given, one per line.
     pub opened_urls: PathBuf,
+    /// The fake `/proc`, when the fixture exists.
+    pub proc: Option<PathBuf>,
 }
 
 impl PanelDirs {
@@ -218,6 +222,7 @@ impl PanelDirs {
             share: root.join("share"),
             wallpapers: dirs.pictures.join("Wallpapers"),
             opened_urls: dirs.logs.join("opened-urls"),
+            proc: fixtures().join("proc").is_dir().then(|| root.join("proc")),
         };
         fs::create_dir_all(&panel.bin)?;
         write_executable(&panel.bin.join("xdg-open"), &xdg_open_script(&panel.opened_urls))?;
@@ -253,8 +258,60 @@ impl PanelDirs {
         if committed.is_dir() {
             copy_tree(&committed, &panel.wallpapers)?;
         }
+        if let Some(proc) = &panel.proc {
+            copy_tree(&fixtures().join("proc"), proc)?;
+            alternate_stat(proc)?;
+        }
         Ok(panel)
     }
+}
+
+/// Makes `dir/stat` alternate between the fixture's two snapshots (`stat` and `stat.next`) each
+/// time a reader closes it, so that every CPU reading of the panel helper, which compares one read
+/// with the one before, sees the same load (25 %: the helper takes the difference either way
+/// round). A thread swaps the file in at once, long before the next sample; it ends when `dir` is
+/// removed with the session.
+pub fn alternate_stat(dir: &Path) -> io::Result<()> {
+    use rustix::fs::inotify;
+    let snapshots = [fs::read(dir.join("stat"))?, fs::read(dir.join("stat.next"))?];
+    let watcher = inotify::init(inotify::CreateFlags::CLOEXEC)?;
+    inotify::add_watch(
+        &watcher,
+        dir,
+        inotify::WatchFlags::CLOSE_NOWRITE | inotify::WatchFlags::DELETE_SELF | inotify::WatchFlags::ONLYDIR,
+    )?;
+    let dir = dir.to_owned();
+    std::thread::Builder::new()
+        .name("skarn-e2e-proc".into())
+        .spawn(move || {
+            let mut buf = [std::mem::MaybeUninit::uninit(); 4096];
+            let mut reader = inotify::Reader::new(&watcher, &mut buf);
+            let mut next = 1;
+            loop {
+                let event = match reader.next() {
+                    Ok(event) => event,
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(_) => return,
+                };
+                let flags = event.events();
+                if flags.intersects(inotify::ReadFlags::DELETE_SELF | inotify::ReadFlags::IGNORED) {
+                    return;
+                }
+                if !flags.contains(inotify::ReadFlags::CLOSE_NOWRITE)
+                    || event.file_name().is_none_or(|name| name.to_bytes() != b"stat")
+                {
+                    continue;
+                }
+                let temporary = dir.join(".stat.tmp");
+                let swapped =
+                    fs::write(&temporary, &snapshots[next]).and_then(|()| fs::rename(&temporary, dir.join("stat")));
+                if swapped.is_err() {
+                    return;
+                }
+                next = 1 - next;
+            }
+        })?;
+    Ok(())
 }
 
 /// The e2e crate's fixtures (`e2e/fixtures/`).
@@ -510,6 +567,82 @@ mod tests {
         let mut env = base_env(&parent, &dirs, "unix:path=/tmp/bus", None);
         panel_env(&mut env, &panel);
         assert_eq!(env[OsStr::new("VK_DRIVER_FILES")], "/x.json");
+    }
+
+    /// The fixtures reach the session: the desktop entries and icons in its data directory, the
+    /// committed wallpaper beside the generated ones, and a fake `/proc` of its own.
+    #[test]
+    fn a_panel_session_gets_the_fixtures() {
+        let dirs = PrivateDirs::new().unwrap();
+        let panel = PanelDirs::create(&dirs, Path::new("/nonexistent")).unwrap();
+        let applications = panel.share.join("applications");
+        for entry in [
+            "fixture-app",
+            "firefox",
+            "org.kde.konsole",
+            "fixture-hidden",
+            "fixture-missing",
+        ] {
+            assert!(applications.join(format!("{entry}.desktop")).is_file(), "{entry}");
+        }
+        let icons = panel.share.join("icons/hicolor");
+        assert!(icons.join("index.theme").is_file());
+        for size in [16, 22, 48] {
+            for icon in ["fixture-app", "fixture-tray"] {
+                let image = crate::Image::load(&icons.join(format!("{size}x{size}/apps/{icon}.png"))).unwrap();
+                assert_eq!((image.width, image.height), (size, size), "{icon}");
+            }
+        }
+        assert!(panel.wallpapers.join("yellow.jpg").is_file());
+        let proc = panel.proc.as_deref().unwrap();
+        assert!(proc.starts_with(dirs.path()));
+        assert!(proc.join("meminfo").is_file());
+    }
+
+    /// The first line of a `/proc/stat`: (idle + iowait, total), as the helper reads it.
+    fn cpu_times(stat: &str) -> (u64, u64) {
+        let fields: Vec<u64> = stat.lines().next().unwrap()[4..]
+            .split_whitespace()
+            .take(8)
+            .map(|field| field.parse().unwrap())
+            .collect();
+        (fields[3] + fields[4], fields.iter().sum())
+    }
+
+    /// Each read of the fake `stat` is followed by the other snapshot, and between the two the
+    /// CPU was 25 % busy; `meminfo` says 8 of 32 GiB are used.
+    #[test]
+    fn the_fake_proc_alternates_at_25_percent() {
+        let dir = tempfile::tempdir().unwrap();
+        copy_tree(&fixtures().join("proc"), dir.path()).unwrap();
+        alternate_stat(dir.path()).unwrap();
+        let stat = dir.path().join("stat");
+        let mut readings = Vec::new();
+        let inode = || std::os::unix::fs::MetadataExt::ino(&fs::metadata(&stat).unwrap());
+        for _ in 0..3 {
+            let read = inode();
+            readings.push(cpu_times(&fs::read_to_string(&stat).unwrap()));
+            // The swap follows the read's close at once; this waits for the thread without
+            // opening the file (which would be a read of its own).
+            let deadline = std::time::Instant::now() + crate::PATIENCE;
+            while inode() == read {
+                assert!(std::time::Instant::now() < deadline, "stat was never swapped");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert_eq!(readings[0], readings[2]);
+        let (idle_a, total_a) = readings[0];
+        let (idle_b, total_b) = readings[1];
+        let (idle, total) = (idle_b.abs_diff(idle_a), total_b.abs_diff(total_a));
+        assert_eq!((total - idle) * 100 / total, 25);
+
+        let meminfo = fs::read_to_string(dir.path().join("meminfo")).unwrap();
+        let kib = |key: &str| -> u64 {
+            let line = meminfo.lines().find(|line| line.starts_with(key)).unwrap();
+            line[key.len()..].trim().trim_end_matches(" kB").parse().unwrap()
+        };
+        assert_eq!(kib("MemTotal:"), 32 << 20);
+        assert_eq!(kib("MemTotal:") - kib("MemAvailable:"), 8 << 20);
     }
 
     /// The fake `xdg-open` records what it was asked to open, one line each.

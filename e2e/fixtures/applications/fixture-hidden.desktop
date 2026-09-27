@@ -1,0 +1,8 @@
+# skarn-e2e: NoDisplay, so the launcher never lists it.
+[Desktop Entry]
+Type=Application
+Name=Fixture Hidden
+Icon=fixture-app
+Exec=e2e-solid-window --app-id fixture-hidden
+NoDisplay=true
+Categories=Utility;

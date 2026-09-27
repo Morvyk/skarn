@@ -1,0 +1,9 @@
+# skarn-e2e: a Terminal=true entry, which Skarn starts in the configured terminal.
+[Desktop Entry]
+Type=Application
+Name=Fixture Terminal Tool
+Comment=A command-line program of the end-to-end tests
+Icon=fixture-app
+Exec=e2e-probe outputs
+Terminal=true
+Categories=System;Monitor;

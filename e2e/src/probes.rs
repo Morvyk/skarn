@@ -15,6 +15,10 @@
 //! | `idle --timeout-ms N` | `{"event":"idled"}`, `{"event":"resumed"}` |
 //! | `export-frame (--app-id A \| --title T) --out PATH` | `{"width","height","path"}` |
 //! | `capture-output --output NAME --out PATH [--cursor]` | `{"width","height","path"}` |
+//! | `clip-set --mime M (--data TEXT \| --file PATH)…` | `{"event":"set"}`, `"sent"` per read, `"cancelled"` when replaced |
+//! | `clip-get [--mime M] [--out PATH]` | `{"mimes","mime","bytes","text"}` |
+//! | `bus-owners --out FILE NAME…` | `{"owners":{NAME:PID\|null}}`; FILE holds `NAME PID` lines |
+//! | `canary FILE` | `{"canary":FILE}` once FILE is written |
 
 use std::path::Path;
 use std::time::Duration;
