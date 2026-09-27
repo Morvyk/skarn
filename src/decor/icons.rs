@@ -76,21 +76,35 @@ impl IconLoader {
     /// pixels. PNGs keep their native size, SVGs are rendered at exactly `size_px`. Results,
     /// including misses, are cached.
     pub fn load_named(&mut self, name: &str, size_px: u32) -> Option<Arc<Image>> {
-        let key = (name.to_owned(), size_px);
-        if let Some(cached) = self.named.get(&key) {
-            return cached.clone();
+        if let Some(cached) = self.cached(name, size_px) {
+            return cached;
         }
-        let image = self.lookup(name, size_px).and_then(|path| load_file(&path, size_px)).map(Arc::new);
+        let image = find_icon(name, size_px, &self.theme)
+            .and_then(|path| load_file(&path, size_px))
+            .map(Arc::new);
         if image.is_none() {
             tracing::debug!(name, size_px, theme = %self.theme, "icon not found");
         }
+        self.insert_named(name, size_px, image.clone());
+        image
+    }
+
+    /// What an earlier lookup of `name` at `size_px` found (`Some(None)`: a miss), without
+    /// looking anything up: the panel's and the titlebars' way in, which leave the looking up to
+    /// the `skarn-ui-raster` thread (02 §5.3).
+    pub fn cached(&self, name: &str, size_px: u32) -> Option<Option<Arc<Image>>> {
+        self.named.get(&(name.to_owned(), size_px)).cloned()
+    }
+
+    /// Caches what a lookup of `name` at `size_px` found, here or on the `skarn-ui-raster`
+    /// thread.
+    pub fn insert_named(&mut self, name: &str, size_px: u32, image: Option<Arc<Image>>) {
         if self.named.len() >= MAX_CACHE_ENTRIES {
             // Keys come from clients (icon names, app ids): never let them grow the caches
             // without bound. Dropping everything is fine, the next lookups refill it.
             self.named.clear();
         }
-        self.named.insert(key, image.clone());
-        image
+        self.named.insert((name.to_owned(), size_px), image);
     }
 
     /// The name of the application with the given xdg `app_id`, from its `.desktop` file (see
@@ -131,18 +145,19 @@ impl IconLoader {
     pub fn clear(&mut self) {
         self.named.clear();
     }
+}
 
-    /// Finds the file for an icon name: an absolute path as is, otherwise a theme lookup.
-    fn lookup(&self, name: &str, size_px: u32) -> Option<PathBuf> {
-        if name.is_empty() {
-            return None;
-        }
-        let path = Path::new(name);
-        if path.is_absolute() {
-            return path.is_file().then(|| path.to_path_buf());
-        }
-        theme_lookup(name, size_px, &self.theme)
+/// Finds the file for an icon name: an absolute path as is, otherwise a lookup in `theme` and
+/// the fallback themes. Blocks on the file system.
+pub fn find_icon(name: &str, size_px: u32, theme: &str) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
     }
+    let path = Path::new(name);
+    if path.is_absolute() {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    theme_lookup(name, size_px, theme)
 }
 
 /// Finds the file of the theme icon `name` for about `size_px` pixels in `theme`, then in the
@@ -205,6 +220,8 @@ fn detect_theme() -> Option<String> {
 /// Reads and decodes an icon file by extension: a PNG at its own size, an SVG rendered at
 /// `size_px`.
 pub fn load_file(path: &Path, size_px: u32) -> Option<Image> {
+    #[cfg(test)]
+    loads::record(path);
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -295,7 +312,24 @@ pub fn decode_png(bytes: &[u8]) -> Result<Image, String> {
 /// Rasterises SVG data into a `size` x `size` premultiplied image; the drawing is scaled to fit
 /// and centred on a transparent background.
 pub fn render_svg(bytes: &[u8], size: u32) -> Result<Image, String> {
-    if size == 0 {
+    render_svg_fit(bytes, size, size, SvgFit::Contain)
+}
+
+/// How [`render_svg_fit`] fits a drawing into its image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SvgFit {
+    /// Scaled to cover the image, centred, the overflow cut.
+    Cover,
+    /// Scaled to fit inside the image, centred on transparency.
+    Contain,
+    /// Scaled to the image in each direction on its own.
+    Stretch,
+}
+
+/// Rasterises SVG data into a `width` x `height` premultiplied image, the drawing fitted as
+/// `fit` says.
+pub fn render_svg_fit(bytes: &[u8], width: u32, height: u32, fit: SvgFit) -> Result<Image, String> {
+    if width == 0 || height == 0 {
         return Err("zero icon size".into());
     }
     let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).map_err(|e| e.to_string())?;
@@ -304,22 +338,53 @@ pub fn render_svg(bytes: &[u8], size: u32) -> Result<Image, String> {
     if !(w > 0.0 && h > 0.0) {
         return Err("SVG has no size".into());
     }
-    let scale = (size as f32 / w).min(size as f32 / h);
-    let tx = (size as f32 - w * scale) / 2.0;
-    let ty = (size as f32 - h * scale) / 2.0;
-    let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty);
-    let mut pixmap = tiny_skia::Pixmap::new(size, size).ok_or("cannot allocate pixmap")?;
+    let (sx, sy) = (width as f32 / w, height as f32 / h);
+    let (sx, sy) = match fit {
+        SvgFit::Cover => (sx.max(sy), sx.max(sy)),
+        SvgFit::Contain => (sx.min(sy), sx.min(sy)),
+        SvgFit::Stretch => (sx, sy),
+    };
+    let tx = (width as f32 - w * sx) / 2.0;
+    let ty = (height as f32 - h * sy) / 2.0;
+    let transform = tiny_skia::Transform::from_scale(sx, sy).post_translate(tx, ty);
+    let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or("cannot allocate pixmap")?;
     resvg::render(&tree, transform, &mut pixmap.as_mut());
     // tiny-skia is premultiplied R, G, B, A; we want B, G, R, A.
     let mut pixels = pixmap.take();
     for p in pixels.chunks_exact_mut(4) {
         p.swap(0, 2);
     }
-    Ok(Image {
-        width: size,
-        height: size,
-        pixels,
-    })
+    Ok(Image { width, height, pixels })
+}
+
+/// Which thread read which icon file, for the tests that check the panel and the titlebars never
+/// read one on the thread that asked (02 §5.3).
+#[cfg(test)]
+pub(crate) mod loads {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+
+    static LOADS: Mutex<Vec<(PathBuf, Option<String>)>> = Mutex::new(Vec::new());
+
+    pub(super) fn record(path: &Path) {
+        let thread = std::thread::current().name().map(str::to_owned);
+        LOADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((path.to_path_buf(), thread));
+    }
+
+    /// The names of the threads that read `path`, in order (`None`: an unnamed thread).
+    pub(crate) fn threads_of(path: &Path) -> Vec<Option<String>> {
+        let loads = LOADS.lock().unwrap_or_else(|e| e.into_inner());
+        loads
+            .iter()
+            .filter(|(read, _)| read == path)
+            .map(|(_, thread)| thread.clone())
+            .collect()
+    }
 }
 
 /// What we keep of one `.desktop` file.
@@ -914,7 +979,7 @@ mod tests {
                 "{name}: {:?} in {:?} from {:?}",
                 image.as_ref().map(|i| (i.width, i.height)),
                 start.elapsed(),
-                loader.lookup(name, 24)
+                find_icon(name, 24, loader.theme())
             );
         }
     }

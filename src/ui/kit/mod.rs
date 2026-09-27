@@ -30,12 +30,16 @@
 //! them. Colours are straight 8-bit sRGB ([`Rgba`]) like the decoration colours; everything is
 //! drawn as sRGB SDR content and converted for HDR outputs by the shaders, as decorations are.
 
+pub mod image;
 pub mod layout;
 pub mod measure;
 pub mod nav;
 pub mod paint;
+pub mod raster;
 pub mod text_edit;
 pub mod widgets;
+
+pub use image::{Fit, ImageKey, RoundClip};
 
 use std::collections::HashMap;
 
@@ -369,7 +373,8 @@ pub enum Prim {
         align: Align,
         clip: Option<Rect>,
     },
-    /// An application or window icon, scaled into the square centred in `rect`.
+    /// An application or window icon, scaled into the square centred in `rect`. Looked up off
+    /// the main thread (02 §5.3): the square stays empty until the icon arrives.
     Icon {
         key: PrimKey,
         rect: Rect,
@@ -395,6 +400,22 @@ pub enum Prim {
         color: Rgba,
         clip: Option<Rect>,
     },
+    /// A picture of the image store (02 §5): `fit` into `rect`, rounded with `radii`, then cut
+    /// to `round` (another rounded rectangle, for a picture larger than its card, whose corners
+    /// then replace `radii`) and to `clip`; drawn at `opacity` (255: opaque). Until the picture
+    /// is there (unknown, evicted, still uploading) its slot shows `placeholder` as a fill with
+    /// the picture's radii, or nothing.
+    Image {
+        key: PrimKey,
+        rect: Rect,
+        image: ImageKey,
+        fit: Fit,
+        radii: [f32; 4],
+        round: Option<RoundClip>,
+        opacity: u8,
+        placeholder: Option<Rgba>,
+        clip: Option<Rect>,
+    },
 }
 
 impl Prim {
@@ -407,7 +428,8 @@ impl Prim {
             | Prim::Text { key, .. }
             | Prim::Icon { key, .. }
             | Prim::Glyph { key, .. }
-            | Prim::Thumb { key, .. } => *key,
+            | Prim::Thumb { key, .. }
+            | Prim::Image { key, .. } => *key,
         }
     }
 
@@ -418,7 +440,8 @@ impl Prim {
             | Prim::Text { rect, .. }
             | Prim::Icon { rect, .. }
             | Prim::Glyph { rect, .. }
-            | Prim::Thumb { rect, .. } => *rect,
+            | Prim::Thumb { rect, .. }
+            | Prim::Image { rect, .. } => *rect,
         }
     }
 
@@ -429,7 +452,31 @@ impl Prim {
             | Prim::Text { clip, .. }
             | Prim::Icon { clip, .. }
             | Prim::Glyph { clip, .. }
-            | Prim::Thumb { clip, .. } => *clip,
+            | Prim::Thumb { clip, .. }
+            | Prim::Image { clip, .. } => *clip,
+        }
+    }
+}
+
+/// How a [`Prim::Image`] is drawn (see there): [`Frame::image`]'s options, by default covering
+/// its rectangle, square, opaque, with nothing in its place until it is there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageStyle {
+    pub fit: Fit,
+    pub radii: [f32; 4],
+    pub round: Option<RoundClip>,
+    pub opacity: u8,
+    pub placeholder: Option<Rgba>,
+}
+
+impl Default for ImageStyle {
+    fn default() -> ImageStyle {
+        ImageStyle {
+            fit: Fit::Cover,
+            radii: [0.0; 4],
+            round: None,
+            opacity: 255,
+            placeholder: None,
         }
     }
 }
@@ -594,6 +641,33 @@ impl Frame {
             radii,
             placeholder,
             color,
+            clip,
+        });
+    }
+
+    /// The picture `image` in `rect`, drawn as `style` says. A transparent one (`opacity` 0)
+    /// keeps its place, like a transparent fill.
+    pub fn image(&mut self, key: PrimKey, rect: Rect, image: ImageKey, style: ImageStyle) {
+        if rect.is_empty() {
+            return;
+        }
+        let clip = self.clip;
+        let ImageStyle {
+            fit,
+            radii,
+            round,
+            opacity,
+            placeholder,
+        } = style;
+        self.prims.push(Prim::Image {
+            key,
+            rect,
+            image,
+            fit,
+            radii,
+            round,
+            opacity,
+            placeholder,
             clip,
         });
     }
