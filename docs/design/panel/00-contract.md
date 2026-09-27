@@ -989,6 +989,56 @@ packages must do.`
   do not animate; the history has no Delete key; toasts are placed from `theme.bar_height`. Anchors
   `toast:<id>[:close|:action:<key>|:age]`, `notifications[:dnd|:clear]`,
   `notification:<id>[:age|:close|:action:<key>]`.
+* **L40 (wave 10, KIT.14).** The host's own preview scenes (`host-bar`, `host-damage`, `host-popup`,
+  `host-toasts`, `host-fullscreen`) use a stand-in source in src/panel/host/preview.rs (the test
+  source is cfg(test)). e2e/tests/kit.rs holds K-1…K-5 and K-7 on `SessionBuilder::panel()`; K-7 skips
+  without `SKARN_E2E_VALIDATION=1`. Opening a popup damages the whole output once (every element
+  behind it changes z-index). `PreviewOutput::{output, model}` and `matches_pixel` are `pub(crate)`.
+* **L41 (wave 10, TEST.3).** `SKARN_PANEL_PROC` points at a per-session copy (`PanelDirs::proc`) whose
+  `stat` and `stat.next` swap after each read (an inotify thread), so CPU reads move; the first sample
+  after a watch starts is None. Fixture apps: `fixture-app` (actions "New Window", "New Green Window"),
+  `firefox`, `org.kde.konsole`. `clip-get` prints JSON `{mimes, mime, bytes, text}`; `bus-owners`
+  writes `NAME none` atomically. The fixture loader test is panel-helper/tests/e2e_fixtures.rs.
+* **L42 (wave 10, CMP.14).** The internal lock: `UiSurface::Lock(output)`, `PanelUi.lock: LockScreen`,
+  `Panel.idle`; keys reach it as `KeyAction::LockUi` when the secure band is open (no `KeyFilter`
+  field), with only BackSpace repeated by keycode, so no `UiKey` copies of secret text are kept. No
+  `LockView.internal`. The field always shows dots. A PAM info line on an unlocking attempt becomes a
+  notification after the unlock (PAM's text). The panel-off switch is deferred in
+  `apply_panel_config` and re-applied in `finish_unlock` (`panel_lock_apply_deferred`). Caps Lock is
+  read from the keyboard's modifier state (no `DeskView.caps_lock`). `LockScreen.deaf` (cfg(test))
+  keeps core-only sleep-lock tests from locking. Idle polls every min(lock, screen-off), at least 1 s.
+  `lock` answers ok when locked or already locked, `unsupported`/`auth` when refused. Anchors `lock`,
+  `lock:{field, clock, error, caps}`; panel-layout reports `internal: true`.
+* **L43 (wave 10, CMP.10; merge).** `Intent::{SetControl, ReleaseControl, Dropdown}` (the one control
+  pair: CMP.6's `Intent::Control` was folded into `SetControl` at the merge);
+  `Skarn::{panel_ui_set_control, panel_open_dropdown}` in mixer.rs; `World::controls` from
+  `panel_controls_shown`; `PanelPopup::next_change` (popups animate). The bar always has the mixer
+  button (panel-bar counts 1 + 4 + 4 + 1 + 1 + 1 hits; `panel-bar-hover` hovers it). Changing a
+  volume unmutes. Fixture audio: sinks 40/41/43, source 42, streams 50 (Firefox, pid 1000)/51/52,
+  cards 30–32. A focused slider cannot be stepped from the keyboard. Painter quirk: equal texts
+  share a texture, so a label changing to another label's text damages both.
+* **L44 (wave 10, CMP.7).** The launcher keeps its own selection and grid scroll (the field is its
+  only focus stop; Tab moves nothing, panes by Ctrl+Tab or click). `Intent::{CopyText, WebSearch}`,
+  `PanelPopup::take_intents()`. `apply.rs`: an `OnOpen` popup focuses its first text field; Ctrl+V /
+  Shift+Insert in a popup field reads the selection; a popup's own menus are placed in card
+  coordinates. No calc debounce: one question out at a time, the newest asked next. The kit's
+  `entry` composites over translucent tiles. Anchors: popup kind `launcher`, `launcher:search`,
+  `launcher:app:<AppId>.desktop`, `launcher:result` (the copy text), `launcher:web`,
+  `launcher:pane:<…>`, `launcher:empty`. The fixture has 40 apps; favourites dolphin, firefox, a
+  missing id. The web row starts the real `xdg-open`: tests must not click it.
+* **L45 (wave 10, CMP.13).** The wallpaper picker is a panel popup with `Place::Cover` and its own
+  35 % scrim (not an S1 dialog), so it appears in captures. `PopupId::WallpaperPicker`,
+  `PanelPopup::{place, opened}`; `Skarn::panel_wallpaper_poll` per turn from `panel_refresh` starts
+  the band's fade. The picker keeps its selection itself and has no text stop (so no Ctrl+V). A card
+  edge, not a shadow. Components should emit the same elements in every state (transparent when
+  off): adding or removing elements damages the whole output. Anchors `wallpaper:<rel_path>`,
+  `wallpaper-picker:{search, status}`.
+* **L46 (wave 10, CMP.6).** `ShellSource::thumbnail(&self, key, &CaptureState)` and
+  `ShellScene::with_thumbnails`; `PanelUi.task_preview` (a `ThumbSet` at 30 fps,
+  `MAX_THUMBNAIL_FPS = 30`, `thumbs::PICKER_FPS`); `panel_task_preview_sync` at the end of
+  `panel_apply`. Captures show the placeholder, so PN checks of thumbnails read the display.
+  Matching (tasks/matching.rs): pid ancestry, Flatpak/desktop id, binary/name, media name.
+  `fixtures::with_task_media`. Anchors `task-preview[:window|:volume|:mute|:player]:<id>`.
 
 ---
 
