@@ -13,6 +13,11 @@
 //! timing on a made-up clock, keys) and on the whole compositor with wayland-client clients: the
 //! light popup grab, the keyboard focus a surface takes and gives back, the key filter, and A26's
 //! client grabs and focus loss.
+//!
+//! The anchor cases (KIT.13) read the test source's anchors (every widget above by a key of its
+//! own, [`TestSource::anchors`]) on the host alone at 1, 1.5 and 2, and on the whole compositor
+//! along CMP's first path: a click on a bar button drained from the queue opens a popup anchored
+//! to that button.
 
 use std::{
     cell::RefCell,
@@ -73,6 +78,8 @@ pub(crate) enum TestSurface {
     /// A card of 300 × 200 with a scroll view ([`LIST`]), a wheel target ([`WHEEL`]), a slider
     /// ([`SLIDER`]) and three widgets whose hover is timed ([`PLAIN`], [`PREVIEW`], [`TIP`]).
     Controls,
+    /// Nothing but what the host draws itself (the wallpaper of the compositor's cases).
+    Blank,
 }
 
 /// The lock card's colour.
@@ -138,6 +145,8 @@ pub(crate) struct TestSource {
     pub wall_at: RefCell<BTreeMap<ShellId, i64>>,
     /// Surfaces that change by themselves at a monotonic instant.
     pub next: RefCell<BTreeMap<ShellId, Duration>>,
+    /// The owner's states of the anchors, by key (`open`, `stale`, …).
+    pub marks: RefCell<BTreeMap<String, AnchorState>>,
 }
 
 impl TestSource {
@@ -154,12 +163,17 @@ impl TestSource {
     pub(crate) fn bump(&self, id: ShellId) {
         *self.revisions.borrow_mut().entry(id).or_default() += 1;
     }
+
+    /// Puts the anchor `key` in the owner's states `state`.
+    pub(crate) fn mark(&self, key: &str, state: AnchorState) {
+        self.marks.borrow_mut().insert(key.to_owned(), state);
+    }
 }
 
 impl ShellSource for TestSource {
     fn size(&self, id: ShellId, _cx: &mut LayoutCx<'_, '_>) -> Size<i32, Logical> {
         match self.kind(id) {
-            TestSurface::Bar | TestSurface::Lock => Size::default(),
+            TestSurface::Bar | TestSurface::Lock | TestSurface::Blank => Size::default(),
             TestSurface::Popup => (300, 200).into(),
             TestSurface::Menu => (240, 120).into(),
             TestSurface::Submenu => (200, 80).into(),
@@ -210,6 +224,7 @@ impl ShellSource for TestSource {
                 }
             }
             TestSurface::Tooltip => card(&mut frame, "test/tooltip"),
+            TestSurface::Blank => {}
             TestSurface::Lock => frame.fill((widget_id("test/lock"), 0), frame.bounds(), LOCK_CARD, [0.0; 4]),
             TestSurface::Controls => {
                 card(&mut frame, "test/controls");
@@ -265,6 +280,47 @@ impl ShellSource for TestSource {
             at_unix_ms: self.wall_at.borrow().get(&id).copied(),
         }
     }
+
+    /// The bar's buttons are `button:<n>`; the popup is `popup` and its field `popup:field`
+    /// (labelled with the text it draws); the menus' rows `menu:item:<n>` and
+    /// `submenu:item:<n>`; the tooltip `tooltip`, the lock card `lock`; the controls'
+    /// `controls:row:<n>`, `controls:wheel`, `controls:slider`, `controls:tip`. Each in the
+    /// states [`TestSource::mark`] gave its key.
+    fn anchors(&self, id: ShellId) -> Vec<AnchorSpec> {
+        let widgets = |prefix: &str, widgets: &mut dyn Iterator<Item = WidgetId>| -> Vec<AnchorSpec> {
+            widgets
+                .enumerate()
+                .map(|(n, widget)| AnchorSpec::widget(format!("{prefix}:{n}"), widget))
+                .collect()
+        };
+        let anchors = match self.kind(id) {
+            TestSurface::Bar => widgets("button", &mut (0..3).map(bar_button)),
+            TestSurface::Popup => vec![
+                AnchorSpec::surface("popup"),
+                AnchorSpec::widget("popup:field", FIELD).label("text"),
+            ],
+            TestSurface::Menu => widgets("menu:item", &mut (0..3).map(menu_row)),
+            TestSurface::Submenu => widgets("submenu:item", &mut (0..2).map(menu_row)),
+            TestSurface::Tooltip => vec![AnchorSpec::surface("tooltip")],
+            TestSurface::Lock => vec![AnchorSpec::surface("lock")],
+            TestSurface::Controls => {
+                let mut anchors = widgets("controls:row", &mut (0..10).map(list_row));
+                anchors.push(AnchorSpec::widget("controls:wheel", WHEEL));
+                anchors.push(AnchorSpec::widget("controls:slider", SLIDER));
+                anchors.push(AnchorSpec::widget("controls:tip", TIP));
+                anchors
+            }
+            TestSurface::Blank => Vec::new(),
+        };
+        let marks = self.marks.borrow();
+        anchors
+            .into_iter()
+            .map(|anchor| match marks.get(&anchor.key) {
+                Some(state) => anchor.state(*state),
+                None => anchor,
+            })
+            .collect()
+    }
 }
 
 /// A [`TestSource`] shared between a test and the panel's stand-in.
@@ -290,6 +346,10 @@ impl ShellSource for Shared {
 
     fn wall_wants(&self, id: ShellId, now: &WallTime) -> WallWants {
         self.0.wall_wants(id, now)
+    }
+
+    fn anchors(&self, id: ShellId) -> Vec<AnchorSpec> {
+        self.0.anchors(id)
     }
 }
 
@@ -1915,4 +1975,314 @@ fn a_window_that_maps_takes_the_keyboard_and_closes_an_on_open_popup() {
     // Nothing gives the keyboard back to the first window afterwards.
     harness.dispatch();
     assert!(window_focused(&harness, &window));
+}
+
+/*
+ * Anchors (KIT.13)
+ */
+
+/// The anchors' keys and rectangles, in their order.
+fn placed(anchors: &[Anchor]) -> Vec<(&str, Rect)> {
+    anchors
+        .iter()
+        .map(|anchor| (anchor.key.as_str(), anchor.rect))
+        .collect()
+}
+
+/// The anchor called `key`.
+fn anchor<'a>(anchors: &'a [Anchor], key: &str) -> &'a Anchor {
+    anchors
+        .iter()
+        .find(|anchor| anchor.key == key)
+        .unwrap_or_else(|| panic!("no anchor {key} in {anchors:?}"))
+}
+
+/// The test bar's buttons where the bar of a 1280 × 720 output puts them.
+fn bar_anchors() -> Vec<(&'static str, Rect)> {
+    ["button:0", "button:1", "button:2"]
+        .into_iter()
+        .enumerate()
+        .map(|(n, key)| {
+            let button = bar_button_rect(n);
+            (
+                key,
+                rect(button.loc.x, 674 + button.loc.y, button.size.w, button.size.h),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_test_bars_anchors_are_exact_at_every_scale() {
+    for scale in [1.0, 1.5, 2.0] {
+        let mut fx = Fixture::new();
+        fx.host
+            .set_output(OUT, (1280, 720).into(), scale, OutputView::default());
+        let bar = fx.bar();
+        let anchors = fx.host.anchors(OUT, &fx.source);
+        assert_eq!(placed(&anchors), bar_anchors(), "at {scale}");
+        assert!(anchors
+            .iter()
+            .all(|anchor| anchor.label.is_none() && anchor.state.names().is_empty()));
+        assert_eq!(fx.host.widget_rect(bar, bar_button(1)), Some(rect(48, 677, 40, 40)));
+        // On another output there is nothing.
+        assert!(fx.host.anchors("OUT-2", &fx.source).is_empty());
+    }
+}
+
+#[test]
+fn widget_rect_finds_what_the_last_frame_draws() {
+    let mut fx = Fixture::new();
+    let bar = fx.bar();
+    let popup = fx.popup_above(bar, 0);
+    // Not placed yet: nowhere.
+    assert_eq!(fx.host.widget_rect(popup, FIELD), None);
+    assert!(fx.layout(popup));
+    let card = fx.host.rect(popup).unwrap();
+    assert_eq!(
+        fx.host.widget_rect(popup, FIELD),
+        Some(rect(card.loc.x + 12, card.loc.y + 12, 276, 32))
+    );
+    // A widget the frame does not draw is nowhere.
+    assert_eq!(fx.host.widget_rect(popup, bar_button(0)), None);
+    assert_eq!(fx.host.widget_rect(ShellId(999), FIELD), None);
+    // A widget that takes no pointer is found by what it draws: the tooltip's card.
+    let tooltip = fx.child(TestSurface::Tooltip, popup, false);
+    assert!(fx.layout(tooltip));
+    let at = fx.host.rect(tooltip).unwrap();
+    assert_eq!(fx.host.widget_rect(tooltip, widget_id("test/tooltip")), Some(at));
+}
+
+#[test]
+fn anchors_follow_the_scroll_the_stacking_and_the_bands_that_show() {
+    let mut fx = Fixture::new();
+    let bar = fx.bar();
+    let card = (100, 100);
+    let controls = fx.controls(card);
+    let rows = |anchors: &[Anchor]| -> Vec<(String, Rect)> {
+        anchors
+            .iter()
+            .filter(|anchor| anchor.key.starts_with("controls:row:"))
+            .map(|anchor| (anchor.key.clone(), anchor.rect))
+            .collect()
+    };
+    // The rows show through a 100 px viewport: the third is cut, the rest are not there.
+    let anchors = fx.host.anchors(OUT, &fx.source);
+    assert_eq!(
+        rows(&anchors),
+        [
+            ("controls:row:0".to_owned(), rect(100, 100, 300, 40)),
+            ("controls:row:1".to_owned(), rect(100, 140, 300, 40)),
+            ("controls:row:2".to_owned(), rect(100, 180, 300, 20)),
+        ]
+    );
+    assert_eq!(anchor(&anchors, "controls:slider").rect, rect(250, 200, 150, 50));
+    // The bar's first, then the popup band's.
+    assert_eq!(anchors[0].key, "button:0");
+    assert_eq!(anchors.last().unwrap().key, "controls:tip");
+    // Scrolled by 60: the next rows.
+    fx.host.state_mut(controls).unwrap().scroll.insert(LIST, 60);
+    assert!(fx.layout(controls));
+    assert_eq!(
+        rows(&fx.host.anchors(OUT, &fx.source)),
+        [
+            ("controls:row:1".to_owned(), rect(100, 100, 300, 20)),
+            ("controls:row:2".to_owned(), rect(100, 120, 300, 40)),
+            ("controls:row:3".to_owned(), rect(100, 160, 300, 40)),
+        ]
+    );
+
+    // The source's states and labels come through; a tooltip is in front of the popups.
+    let popup = fx.popup_above(bar, 2);
+    assert!(fx.layout(popup));
+    let tooltip = fx.child(TestSurface::Tooltip, controls, false);
+    assert!(fx.layout(tooltip));
+    fx.source.mark(
+        "button:2",
+        AnchorState {
+            open: true,
+            ..AnchorState::default()
+        },
+    );
+    let anchors = fx.host.anchors(OUT, &fx.source);
+    assert_eq!(anchor(&anchors, "button:2").state.names(), ["open"]);
+    let field = anchor(&anchors, "popup:field");
+    assert_eq!(field.label.as_deref(), Some("text"));
+    assert_eq!(Some(field.rect), fx.host.widget_rect(popup, FIELD));
+    assert_eq!(anchor(&anchors, "popup").rect, fx.host.rect(popup).unwrap());
+    assert_eq!(anchors.last().unwrap().key, "tooltip");
+
+    // Over a fullscreen window the bar's anchors go, the popups' stay; locked, only the
+    // secure band's show.
+    let fullscreen = OutputView {
+        fullscreen: true,
+        ..OutputView::default()
+    };
+    fx.host.set_output(OUT, (1280, 720).into(), 1.5, fullscreen);
+    let anchors = fx.host.anchors(OUT, &fx.source);
+    assert!(anchors.iter().all(|anchor| !anchor.key.starts_with("button:")));
+    assert!(anchors.iter().any(|anchor| anchor.key == "popup:field"));
+    let lock = fx.open(TestSurface::Lock, SurfaceSpec::new(Band::Secure, OUT, Place::Cover));
+    let locked = OutputView {
+        locked: true,
+        ..OutputView::default()
+    };
+    fx.host.set_output(OUT, (1280, 720).into(), 1.5, locked);
+    assert!(fx.layout(lock));
+    assert_eq!(
+        placed(&fx.host.anchors(OUT, &fx.source)),
+        [("lock", rect(0, 0, 1280, 720))]
+    );
+}
+
+#[test]
+fn anchors_carry_the_seats_hover_and_press() {
+    let mut fx = Fixture::new();
+    let card = (100, 100);
+    fx.controls(card);
+    fx.over(card, TIP, ms(0));
+    let anchors = fx.host.anchors(OUT, &fx.source);
+    assert_eq!(anchor(&anchors, "controls:tip").state.names(), ["hover"]);
+    assert!(anchor(&anchors, "controls:wheel").state.names().is_empty());
+    // Pressed while the button is down; a widget focused without the keyboard is not `focused`.
+    fx.over(card, WHEEL, ms(10));
+    let hit = fx.hit(Band::Popup, centre_of(card, controls_rect(WHEEL))).unwrap();
+    fx.host.press(&hit, BTN_LEFT, true);
+    let anchors = fx.host.anchors(OUT, &fx.source);
+    assert_eq!(anchor(&anchors, "controls:wheel").state.names(), ["hover", "pressed"]);
+    assert!(anchor(&anchors, "controls:tip").state.names().is_empty());
+    fx.host
+        .release(BTN_LEFT, centre_of(card, controls_rect(WHEEL)).into(), ms(20));
+    assert_eq!(
+        anchor(&fx.host.anchors(OUT, &fx.source), "controls:wheel")
+            .state
+            .names(),
+        ["hover"]
+    );
+}
+
+/// [`panel_harness`] with its wallpaper blank, so the only anchors are those of the bar and of
+/// what a test opens.
+fn anchor_harness() -> Option<(Harness, Rc<TestSource>)> {
+    let (mut harness, source) = panel_harness()?;
+    if let Some(wallpaper) = harness.state.panel.host.wallpaper(OUT) {
+        source.set(wallpaper, TestSurface::Blank);
+        harness.state.panel.host.invalidate(wallpaper);
+    }
+    Some((harness, source))
+}
+
+#[test]
+fn the_compositors_anchors_of_the_test_bar_are_exact_at_1_1_5_and_2() {
+    let Some((mut harness, _source)) = anchor_harness() else {
+        return;
+    };
+    let output = harness
+        .state
+        .space
+        .outputs()
+        .find(|output| output.name() == OUT)
+        .cloned()
+        .unwrap();
+    for scale in [1.0, 1.5, 2.0] {
+        // The same logical output at another scale.
+        let mode = smithay::output::Mode {
+            size: ((1280.0 * scale) as i32, (720.0 * scale) as i32).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(Some(mode), None, Some(smithay::output::Scale::Fractional(scale)), None);
+        harness.state.panel_host_flush();
+        let anchors = harness.state.panel_anchors(OUT);
+        assert_eq!(placed(&anchors), bar_anchors(), "at {scale}");
+        let bar = harness.state.panel.host.bar(OUT).unwrap();
+        assert_eq!(harness.state.panel.host.rect(bar), Some(rect(0, 674, 1280, 46)));
+        // A stale bar is laid out again before its anchors are read.
+        harness.state.panel.host.invalidate(bar);
+        assert_eq!(placed(&harness.state.panel_anchors(OUT)), bar_anchors());
+    }
+    assert!(harness.state.panel_anchors("OUT-9").is_empty());
+}
+
+#[test]
+fn a_click_on_a_bar_button_opens_its_popup_above_it_as_the_owner_would() {
+    let Some((mut harness, source)) = anchor_harness() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("a bar button opening its popup");
+    let bar = harness.state.panel.host.bar(OUT).unwrap();
+    harness.state.panel.host.take_events();
+
+    // The person clicks the third button, where its anchor says it is.
+    let button = anchor(&harness.state.panel_anchors(OUT), "button:2").rect;
+    click(&mut harness, centre_of((0, 0), button).into());
+    let clicks: Vec<_> = harness
+        .state
+        .panel
+        .host
+        .take_events()
+        .into_iter()
+        .filter(|(_, _, event)| !matches!(event, ShellActivation::HoverEnter | ShellActivation::HoverLeave))
+        .collect();
+    let left = ShellActivation::Click {
+        button: MouseButton::Left,
+        double: false,
+    };
+    assert_eq!(clicks, [(bar, bar_button(2), left)]);
+    assert!(harness.state.panel.host.take_events().is_empty(), "drained");
+
+    // The owner opens the button's popup anchored to the button, gives its field the focus
+    // and marks the button open.
+    let (id, widget, _) = clicks[0];
+    let anchor_rect = harness.state.panel.host.widget_rect(id, widget).unwrap();
+    assert_eq!(anchor_rect, button);
+    let now: Duration = harness.state.clock.now().into();
+    let spec = SurfaceSpec {
+        keyboard: KeyboardMode::OnOpen,
+        ..SurfaceSpec::new(
+            Band::Popup,
+            OUT,
+            Place::Anchored {
+                anchor: anchor_rect,
+                edge: Edge::Above,
+                gap: 5,
+                align: CrossAlign::Centre,
+            },
+        )
+    };
+    let popup = harness.state.panel.host.open(spec, now);
+    source.set(popup, TestSurface::Popup);
+    source.mark(
+        "button:2",
+        AnchorState {
+            open: true,
+            ..AnchorState::default()
+        },
+    );
+    harness.state.panel.host.state_mut(popup).unwrap().focused = Some(FIELD);
+    harness.dispatch();
+    assert!(shell_focused(&harness, popup));
+
+    let anchors = harness.state.panel_anchors(OUT);
+    // Centred on the button it would reach past the left edge: it slides to the margin, 5 px
+    // above the button.
+    let card = rect(place::MARGIN, button.loc.y - 5 - 200, 300, 200);
+    assert_eq!(anchor(&anchors, "popup").rect, card);
+    let field = anchor(&anchors, "popup:field");
+    assert_eq!(field.rect, rect(card.loc.x + 12, card.loc.y + 12, 276, 32));
+    assert_eq!(field.label.as_deref(), Some("text"));
+    assert_eq!(field.state.names(), ["focused"]);
+    let opened = anchor(&anchors, "button:2");
+    assert!(opened.state.open && !opened.state.pressed, "{:?}", opened.state);
+
+    // Its field is where a click reaches it.
+    click(&mut harness, centre_of((0, 0), field.rect).into());
+    let clicks: Vec<_> = harness
+        .state
+        .panel
+        .host
+        .take_events()
+        .into_iter()
+        .filter(|(_, _, event)| matches!(event, ShellActivation::Click { .. }))
+        .collect();
+    assert_eq!(clicks, [(popup, FIELD, left)]);
 }

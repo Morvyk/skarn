@@ -41,7 +41,24 @@
 //! pointer target has a place for each band, presses on a surface are swallowed, a popup chain
 //! closes on a click outside it, and a surface that takes the keyboard holds the focus as
 //! `KeyboardFocusTarget::Shell` ([`focus`]).
+//!
+//! # What the owner hears
+//!
+//! Input reaches the components only through three queues the owner drains (`panel_apply`, after
+//! every input event and in `panel_refresh`): [`ShellHost::take_events`], the
+//! [`ShellActivation`]s of widgets in the order input made them; [`ShellHost::take_keys`], the
+//! keys the kit's navigation left; and [`ShellHost::dismissed`], the surfaces the host closed. A
+//! typical path: a click on a bar button is `(bar, button, Click)`; the owner opens its popup
+//! anchored to [`ShellHost::widget_rect`] of that button (`Place::Anchored`), and marks the
+//! button's [anchor](anchors) `open`.
+//!
+//! # Anchors
+//!
+//! Each component names the places on its surfaces by a stable key ([`ShellSource::anchors`]);
+//! [`ShellHost::anchors`] adds where they are and what the seat does to them, for the tests
+//! (the `panel-layout` verb, the harness's `click(anchor)`) ([`anchors`]).
 
+pub mod anchors;
 pub mod focus;
 pub mod input;
 pub mod place;
@@ -69,7 +86,10 @@ use smithay::{
     utils::{Logical, Physical, Rectangle, Size},
 };
 
-// The components place their popups and toasts with these (CMP.*, KIT.11).
+// The components place their popups and toasts with these (CMP.*, KIT.11), and name their
+// anchors with these (KIT.13).
+#[allow(unused_imports)]
+pub use self::anchors::{Anchor, AnchorSpec, AnchorState};
 pub use self::input::ShellHit;
 #[allow(unused_imports)]
 pub use self::place::{CrossAlign, Edge, Place, ToastStack};
@@ -269,6 +289,13 @@ pub trait ShellSource {
     /// What the surface shows of the wall clock (A15); asked after every paint.
     fn wall_wants(&self, _id: ShellId, _now: &WallTime) -> WallWants {
         WallWants::default()
+    }
+
+    /// The anchors of surface `id` (A13, 04 §2.2): its widgets and itself by their stable keys,
+    /// with the text they show and the states only the owner knows. Asked when a test reads
+    /// them, never while painting.
+    fn anchors(&self, _id: ShellId) -> Vec<AnchorSpec> {
+        Vec::new()
     }
 }
 
@@ -666,7 +693,10 @@ impl ShellHost {
         self.surfaces.get(&id)?.laid.as_ref().map(|laid| &laid.frame)
     }
 
-    /// What input did to widgets since the last call (KIT.8 queues them).
+    /// What input did to widgets since the last call, in the order it happened, across every
+    /// surface: a surface's owner drains it after each input event (`panel_apply`). It may name
+    /// a surface that closed after it was queued (a drag's `DragEnd` is queued as its surface
+    /// closes): the owner drops those.
     pub fn take_events(&mut self) -> Vec<(ShellId, WidgetId, ShellActivation)> {
         std::mem::take(&mut self.events)
     }
