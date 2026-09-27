@@ -4,7 +4,7 @@
 //! The verbs' methods panic on an error reply, because in a test an unexpected error is a
 //! failure; [`TestCtl::request`] returns the error for tests that expect one.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -84,6 +84,140 @@ pub struct ReadbackInfo {
 pub struct FrameCounters {
     pub rendered: u64,
     pub presented: u64,
+}
+
+/// `panel-layout`'s answer (contract A13, 04 §2.2): what the panel shows on an output, in
+/// logical coordinates of the output.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PanelLayout {
+    /// `None` while the output shows no bar (none configured, a fullscreen window, locked).
+    pub bar: Option<LogicalRect>,
+    /// Back to front: the bar's, the toasts', the popups', the lock's.
+    pub anchors: Vec<Anchor>,
+    pub popups: Vec<PanelSurface>,
+    pub toasts: Vec<PanelSurface>,
+    pub lock: PanelLock,
+}
+
+impl PanelLayout {
+    /// The anchor called `key`, if it shows.
+    pub fn anchor(&self, key: &str) -> Option<&Anchor> {
+        self.anchors.iter().find(|anchor| anchor.key == key)
+    }
+
+    /// The popup whose surface is called `kind`, if it is open.
+    pub fn popup(&self, kind: &str) -> Option<&PanelSurface> {
+        self.popups.iter().find(|popup| popup.kind.as_deref() == Some(kind))
+    }
+}
+
+/// A place on the panel a test names by its stable key (`launcher`, `pill:3`, `clock`, …).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Anchor {
+    pub key: String,
+    pub rect: LogicalRect,
+    /// The text drawn, if any (a password field's dot count, never its text).
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Of `hover`, `pressed`, `open`, `selected`, `disabled`, `stale`, `focused`.
+    pub state: Vec<String>,
+}
+
+impl Anchor {
+    /// Whether it is in `state` (`"open"`, `"hover"`, …).
+    pub fn is(&self, state: &str) -> bool {
+        self.state.iter().any(|name| name == state)
+    }
+
+    /// Its centre, output-local: where a click on it goes (add the output's position for the
+    /// pointer's global one).
+    pub fn centre(&self) -> (f64, f64) {
+        (
+            f64::from(self.rect.x) + f64::from(self.rect.width) / 2.0,
+            f64::from(self.rect.y) + f64::from(self.rect.height) / 2.0,
+        )
+    }
+}
+
+/// An open popup or toast: its surface's anchor key (`None` when it has none) and its card.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PanelSurface {
+    pub kind: Option<String>,
+    pub rect: LogicalRect,
+}
+
+/// The lock in `panel-layout`: S1's phase (`unlocked`, `locking`, `locked`, `abandoned`) and
+/// whether it is the panel's own lock screen.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PanelLock {
+    pub phase: String,
+    pub internal: bool,
+}
+
+/// `panel-stats`' answer (04 §2.2.1): counters since Skarn started, never reset (take deltas).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PanelStats {
+    pub enabled: bool,
+    pub timer_wakeups: u64,
+    pub layouts: u64,
+    pub rasters: u64,
+    pub max_apply_us: u64,
+    /// Frames rendered with the panel, by output.
+    pub frames: BTreeMap<String, u64>,
+    /// The panel's damage in each output's last frame.
+    pub last_damage: BTreeMap<String, Vec<LogicalRect>>,
+    pub images: ImageCounts,
+    pub helpers: Helpers,
+}
+
+impl PanelStats {
+    /// The frames rendered with the panel on `output`.
+    pub fn frames_of(&self, output: &str) -> u64 {
+        self.frames.get(output).copied().unwrap_or(0)
+    }
+}
+
+/// `panel-stats`' `images`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct ImageCounts {
+    pub count: u64,
+    pub bytes: u64,
+}
+
+/// `panel-stats`' `helpers`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Helpers {
+    pub panel: HelperStats,
+    pub auth: HelperStats,
+}
+
+/// A helper in `panel-stats`: its process, its services and (skarn-panel-helper's) its link and
+/// replicas.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct HelperStats {
+    /// `disabled`, `starting`, `running`, `restarting`, `failed`, `missing` or `outdated`.
+    pub state: String,
+    pub pid: Option<u32>,
+    pub restarts: u32,
+    pub version: Option<String>,
+    #[serde(default)]
+    pub packets_in: u64,
+    #[serde(default)]
+    pub packets_out: u64,
+    /// `owned`, `taken:<comm>`, `off`, `ok`, `unavailable:<reason>`, `registered`, `ready` or
+    /// `starting`, by service name.
+    pub services: BTreeMap<String, String>,
+    /// skarn-panel-helper's replicas by domain name.
+    #[serde(default)]
+    pub domains: BTreeMap<String, DomainStats>,
+}
+
+/// A replica in `panel-stats`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct DomainStats {
+    pub synced: bool,
+    pub stale: bool,
+    pub objects: u64,
 }
 
 struct Inner {
@@ -267,6 +401,18 @@ impl TestCtl {
     pub fn set_wall_clock(&self, set: WallClockSet) {
         self.call("set-wall-clock", set.fields());
     }
+
+    /// `panel-layout` (contract A13): the bar, the anchors, the open popups and toasts, and the
+    /// lock on `output`. Panics with the panel off (`no-panel`): [`TestCtl::request`] expects it.
+    pub fn panel_layout(&self, output: &str) -> PanelLayout {
+        serde_json::from_value(self.call("panel-layout", json!({ "output": output })))
+            .expect("a malformed panel-layout reply")
+    }
+
+    /// `panel-stats` (contract A13): the panel's counters and both helpers' states.
+    pub fn panel_stats(&self) -> PanelStats {
+        serde_json::from_value(self.call("panel-stats", Value::Null)).expect("a malformed panel-stats reply")
+    }
 }
 
 /// Where `set-wall-clock` puts the panel's wall clock.
@@ -412,6 +558,64 @@ mod tests {
             WallClockSet::offset(65_000).utc_offset(-18_000).frozen().fields(),
             json!({ "offset_ms": 65_000, "utc_offset_s": -18_000, "frozen": true })
         );
+    }
+
+    /// The panel verbs' replies as Skarn writes them (`src/backend/testctl.rs`).
+    #[test]
+    fn panel_replies_decode() {
+        let layout: PanelLayout = serde_json::from_value(json!({
+            "bar": {"x": 0, "y": 674, "width": 1280, "height": 46},
+            "anchors": [
+                {"key": "clock", "rect": {"x": 1200, "y": 677, "width": 70, "height": 40}, "state": ["open"]},
+                {"key": "polkit:field", "rect": {"x": 10, "y": 20, "width": 200, "height": 32}, "label": "4",
+                 "state": ["focused"]}
+            ],
+            "popups": [{"kind": "calendar", "rect": {"x": 900, "y": 300, "width": 360, "height": 369}}],
+            "toasts": [{"kind": null, "rect": {"x": 900, "y": 10, "width": 360, "height": 80}}],
+            "lock": {"phase": "unlocked", "internal": false}
+        }))
+        .unwrap();
+        let clock = layout.anchor("clock").unwrap();
+        assert!(clock.is("open") && !clock.is("hover"));
+        assert_eq!(clock.label, None);
+        assert_eq!(clock.centre(), (1235.0, 697.0));
+        assert_eq!(layout.anchor("polkit:field").unwrap().label.as_deref(), Some("4"));
+        assert_eq!(
+            layout.popup("calendar").unwrap().rect,
+            LogicalRect::new(900, 300, 360, 369)
+        );
+        assert_eq!(layout.toasts[0].kind, None);
+        assert_eq!(layout.lock.phase, "unlocked");
+        assert!(layout.anchor("launcher").is_none());
+        let hidden: PanelLayout = serde_json::from_value(json!({
+            "bar": null, "anchors": [], "popups": [], "toasts": [],
+            "lock": {"phase": "locked", "internal": true}
+        }))
+        .unwrap();
+        assert_eq!(hidden.bar, None);
+
+        let stats: PanelStats = serde_json::from_value(json!({
+            "enabled": true, "timer_wakeups": 12, "layouts": 40, "rasters": 18, "max_apply_us": 850,
+            "frames": {"HEADLESS-1": 31},
+            "last_damage": {"HEADLESS-1": [{"x": 1210, "y": 674, "width": 58, "height": 46}]},
+            "images": {"count": 7, "bytes": 1843200},
+            "helpers": {
+                "panel": {"state": "running", "pid": 4242, "restarts": 0, "version": "0.1.0",
+                          "packets_in": 310, "packets_out": 22,
+                          "services": {"notifications": "owned", "pipewire": "ok"},
+                          "domains": {"apps": {"synced": true, "stale": false, "objects": 120}}},
+                "auth": {"state": "running", "pid": 4243, "restarts": 0, "version": "0.1.0",
+                         "services": {"polkit-agent": "registered", "pam": "ready"}}
+            }
+        }))
+        .unwrap();
+        assert_eq!(stats.frames_of("HEADLESS-1"), 31);
+        assert_eq!(stats.frames_of("HEADLESS-2"), 0);
+        assert_eq!(stats.last_damage["HEADLESS-1"], [LogicalRect::new(1210, 674, 58, 46)]);
+        assert_eq!(stats.helpers.panel.pid, Some(4242));
+        assert_eq!(stats.helpers.panel.domains["apps"].objects, 120);
+        assert_eq!(stats.helpers.auth.services["pam"], "ready");
+        assert_eq!(stats.helpers.auth.packets_in, 0);
     }
 
     #[test]

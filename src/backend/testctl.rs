@@ -34,7 +34,7 @@
 //! timer.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     fmt,
     io::{self, BufWriter, Read, Write},
     os::{
@@ -53,6 +53,10 @@ use rustix::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use skarn_panel_proto::{
+    common::Unavailable,
+    panel::{Domain, Service, ServiceState},
+};
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -73,7 +77,7 @@ use smithay::{
         },
         drm::control::crtc,
     },
-    utils::{Buffer as BufferCoord, Physical, Point, Rectangle, Size, Transform},
+    utils::{Buffer as BufferCoord, Logical, Physical, Point, Rectangle, Size, Transform},
 };
 use tracing::{debug, info, warn};
 
@@ -82,6 +86,12 @@ use crate::{
     client::RetryingListener,
     config::Chord,
     input::InputSource,
+    lock::PhaseKind,
+    panel::{
+        core::PanelStatus,
+        host::{Anchor, Band},
+        stats::{DomainStats, HelpersStats},
+    },
     render::VulkanTextureMapping,
     state::Skarn,
     synthetic::keymap::{keycode_for, resolve_chord, KeyStroke},
@@ -187,6 +197,12 @@ pub enum TestRequest {
     /// time), neither for the system's clock again; `utc_offset_s` (default 0) and `frozen`
     /// (default false) go with either. Monotonic timers are untouched.
     SetWallClock(WallClockSet),
+    /// The panel on an output (contract A13, 04 §2.2): the bar's rectangle, every anchor, the
+    /// open popups and toasts, and the lock's phase. `no-panel` with the panel off.
+    PanelLayout { output: String },
+    /// The panel's counters and its helpers' states (04 §2.2.1, A13, A30). `no-panel` with the
+    /// panel off.
+    PanelStats,
 }
 
 /// `set-wall-clock`'s fields, parsed into the clock's override (`None`: the system's clock).
@@ -295,6 +311,8 @@ pub enum ErrorCode {
     Timeout,
     /// A keysym or character the current keymap cannot produce.
     NoKeysym,
+    /// A panel verb while `[general] panel` is off.
+    NoPanel,
     /// A verb whose effect is not built yet (none today: `set-wall-clock` has its effect since
     /// KIT.7; kept for the next verb added ahead of its effect, S1 IPC.2's pattern).
     #[allow(dead_code)]
@@ -314,6 +332,7 @@ impl ErrorCode {
             ErrorCode::Busy => "busy",
             ErrorCode::Timeout => "timeout",
             ErrorCode::NoKeysym => "no-keysym",
+            ErrorCode::NoPanel => "no-panel",
             ErrorCode::Unsupported => "unsupported",
         }
     }
@@ -1188,7 +1207,75 @@ impl Skarn {
                 self.panel_set_wall_clock(set);
                 done(Ok(()))
             }
+            TestRequest::PanelLayout { output } => Handled::Reply(self.testctl_panel_layout(&output)),
+            TestRequest::PanelStats => Handled::Reply(self.testctl_panel_stats()),
         }
+    }
+
+    /// `panel-layout`: what the panel shows on `output`, as the next paint shows it (the stale
+    /// surfaces are laid out first). Rectangles are output-local logical pixels. The bar is
+    /// `null` while it does not show (over a fullscreen window, locked), and only the anchors,
+    /// popups and toasts of the bands that show are listed, so a test sees what a person would.
+    pub(crate) fn testctl_panel_layout(&mut self, output: &str) -> Result<Value, TestError> {
+        if !self.panel.enabled {
+            return Err(no_panel());
+        }
+        if !self.space.outputs().any(|known| known.name() == output) {
+            return Err(no_such_output(output));
+        }
+        let anchors: Vec<Value> = self.panel_anchors(output).iter().map(anchor_value).collect();
+        let phase = phase_name(self.lock.phase());
+        let visible = self.panel.host.visible(output);
+        let (host, source) = self.panel.host_and_source();
+        let host = &*host;
+        let bar = host
+            .bar(output)
+            .filter(|_| visible.bar)
+            .and_then(|id| host.rect(id))
+            .map(rect_value);
+        // A popup or toast is named by its whole-surface anchor (`launcher`, `toast:<id>`, …).
+        let surfaces = |band: Band| -> Vec<Value> {
+            if !visible.band(band) {
+                return Vec::new();
+            }
+            host.ids()
+                .filter(|&id| {
+                    host.spec(id)
+                        .is_some_and(|spec| spec.band == band && spec.output == output)
+                })
+                .filter_map(|id| {
+                    let rect = host.rect(id)?;
+                    let kind = source
+                        .anchors(id)
+                        .into_iter()
+                        .find(|anchor| anchor.widget.is_none())
+                        .map(|anchor| anchor.key);
+                    Some(json!({ "kind": kind, "rect": rect_value(rect) }))
+                })
+                .collect()
+        };
+        Ok(json!({
+            "bar": bar,
+            "anchors": anchors,
+            "popups": surfaces(Band::Popup),
+            "toasts": surfaces(Band::Toast),
+            // `internal` is CMP.14's, with the panel's own lock (A13).
+            "lock": { "phase": phase, "internal": false },
+        }))
+    }
+
+    /// `panel-stats`: the counters as they stand, with what is read when asked (the image store,
+    /// both helpers' states from `panel_status()`, A30).
+    pub(crate) fn testctl_panel_stats(&self) -> Result<Value, TestError> {
+        if !self.panel.enabled {
+            return Err(no_panel());
+        }
+        let mut stats = self.panel.stats.clone();
+        stats.enabled = self.panel.enabled;
+        stats.images = self.decorations.images().stats();
+        fill_helpers(&mut stats.helpers, &self.panel_status());
+        serde_json::to_value(&stats)
+            .map_err(|err| TestError::new(ErrorCode::Io, format!("cannot write the stats: {err}")))
     }
 
     /// A key of the headless keyboard goes down or up, binds and all.
@@ -1629,6 +1716,157 @@ impl IdleWait {
 /// `no-such-output` for `name`.
 fn no_such_output(name: &str) -> TestError {
     TestError::new(ErrorCode::NoSuchOutput, format!("no headless output named {name}"))
+}
+
+/// `no-panel`: a panel verb with `[general] panel` off (04 §2.2).
+fn no_panel() -> TestError {
+    TestError::new(ErrorCode::NoPanel, "the panel is off ([general] panel = false)")
+}
+
+/*
+ * The panel's verbs' replies
+ */
+
+/// A rectangle as the panel verbs write it: `{"x","y","width","height"}`.
+fn rect_value(rect: Rectangle<i32, Logical>) -> Value {
+    json!({ "x": rect.loc.x, "y": rect.loc.y, "width": rect.size.w, "height": rect.size.h })
+}
+
+/// An anchor of `panel-layout` (04 §2.2): `label` only when it draws text, `state` the names of
+/// the states it is in.
+fn anchor_value(anchor: &Anchor) -> Value {
+    let mut value = json!({ "key": anchor.key, "rect": rect_value(anchor.rect), "state": anchor.state.names() });
+    if let Some(label) = &anchor.label {
+        value["label"] = label.as_str().into();
+    }
+    value
+}
+
+/// The lock's phase in `panel-layout`.
+fn phase_name(phase: PhaseKind) -> &'static str {
+    match phase {
+        PhaseKind::Unlocked => "unlocked",
+        PhaseKind::Locking => "locking",
+        PhaseKind::Locked => "locked",
+        PhaseKind::Abandoned => "abandoned",
+    }
+}
+
+/// Fills `panel-stats`' `helpers` with what `panel_status()` says of both helpers; the link's
+/// packet counters are kept (CORE.2 counts them as they go).
+fn fill_helpers(helpers: &mut HelpersStats, status: &PanelStatus) {
+    let services = |services: &BTreeMap<Service, ServiceState>| -> BTreeMap<String, String> {
+        services
+            .iter()
+            .map(|(service, state)| (service_name(*service).to_owned(), service_value(*service, state)))
+            .collect()
+    };
+    let panel = &mut helpers.panel;
+    panel.state = status.state;
+    panel.pid = status.pid;
+    panel.restarts = status.restarts;
+    panel.version = status.version.clone();
+    panel.services = services(&status.services);
+    panel.domains = status
+        .domains
+        .iter()
+        .map(|domain| {
+            let stats = DomainStats {
+                synced: domain.synced,
+                stale: domain.stale,
+                objects: domain.objects as u64,
+            };
+            (domain_name(domain.domain).to_owned(), stats)
+        })
+        .collect();
+    let auth = &mut helpers.auth;
+    auth.state = status.auth.state;
+    auth.pid = status.auth.pid;
+    auth.restarts = status.auth.restarts;
+    auth.version = status.auth.version.clone();
+    auth.services = services(&status.auth.services);
+}
+
+/// A service's name in `panel-stats` (04 §2.2.1: a D-Bus name's service by what it serves,
+/// `status-notifier-watcher`, the audio by `pipewire`, the power actions by `logind`).
+fn service_name(service: Service) -> &'static str {
+    match service {
+        Service::SessionBus => "session-bus",
+        Service::SystemBus => "system-bus",
+        Service::Apps => "apps",
+        Service::Tray => "tray",
+        Service::TrayWatcher => "status-notifier-watcher",
+        Service::Notifications => "notifications",
+        Service::Mpris => "mpris",
+        Service::Audio => "pipewire",
+        Service::Stats => "stats",
+        Service::Weather => "weather",
+        Service::Calc => "calculator",
+        Service::Clipboard => "clipboard",
+        Service::Wallpapers => "wallpapers",
+        Service::Power => "logind",
+        Service::SleepLock => "sleep-lock",
+        Service::Pam => "pam",
+        Service::Polkit => "polkit-agent",
+    }
+}
+
+/// A service's state in `panel-stats` (04 §2.2.1): a D-Bus name held is `owned` and one another
+/// program holds `taken:<its comm>` (its pid when the comm is unknown), the polkit agent
+/// `registered`, PAM `ready`, any other service that runs `ok`; `off` when `[panel]` switched
+/// it off, `unavailable:<reason>`, and `starting` before the helper said.
+fn service_value(service: Service, state: &ServiceState) -> String {
+    match state {
+        ServiceState::Starting => "starting".into(),
+        ServiceState::Ready => match service {
+            Service::Notifications | Service::TrayWatcher => "owned",
+            Service::Polkit => "registered",
+            Service::Pam => "ready",
+            _ => "ok",
+        }
+        .into(),
+        ServiceState::Disabled => "off".into(),
+        ServiceState::Taken { owner: Some(owner), .. } => format!("taken:{owner}"),
+        ServiceState::Taken {
+            owner_pid: Some(pid), ..
+        } => format!("taken:{pid}"),
+        ServiceState::Taken { .. } => "taken:unknown".into(),
+        ServiceState::Unavailable { reason, .. } => format!("unavailable:{}", unavailable_name(*reason)),
+    }
+}
+
+/// Why a service is unavailable, as `panel-stats` writes it.
+fn unavailable_name(reason: Unavailable) -> &'static str {
+    match reason {
+        Unavailable::NoSessionBus => "no-session-bus",
+        Unavailable::NoSystemBus => "no-system-bus",
+        Unavailable::NoPipeWire => "no-pipewire",
+        Unavailable::NoGpu => "no-gpu",
+        Unavailable::NotInstalled => "not-installed",
+        Unavailable::Offline => "offline",
+        Unavailable::NoPlace => "no-place",
+        Unavailable::NotInSession => "not-in-session",
+        Unavailable::Denied => "denied",
+        Unavailable::Failed => "failed",
+    }
+}
+
+/// A replicated domain's name in `panel-stats`.
+fn domain_name(domain: Domain) -> &'static str {
+    match domain {
+        Domain::Apps => "apps",
+        Domain::Favourites => "favourites",
+        Domain::Tray => "tray",
+        Domain::Notifications => "notifications",
+        Domain::Prefs => "prefs",
+        Domain::Audio => "audio",
+        Domain::Players => "players",
+        Domain::Stats => "stats",
+        Domain::Weather => "weather",
+        Domain::Clipboard => "clipboard",
+        Domain::Wallpapers => "wallpapers",
+        Domain::Power => "power",
+    }
 }
 
 /// The reply to a failed `output-add` or `output-remove`.
