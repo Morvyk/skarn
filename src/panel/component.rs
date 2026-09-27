@@ -25,16 +25,20 @@
 
 use std::{cell::RefCell, collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
-use skarn_panel_proto::panel::{AppId, ItemId, Req, Service, ServiceState, WatchSet};
+use skarn_panel_proto::{
+    common::DomainSet,
+    panel::{AppId, ItemId, NotifId, Req, Service, ServiceState, WatchSet},
+};
 use smithay::utils::{Logical, Size};
 
 pub use super::host::ShellActivation as PanelActivation;
 use super::{
     bar::{self, BarItem, Slot, SlotPlace},
     config::PanelConfig,
-    core::{model::PanelModel, ReplyTarget},
+    core::{model::PanelModel, PanelEvent, ReplyTarget},
     desk::DeskView,
     host::{AnchorSpec, KeyboardMode, ShellHost, ShellId, ShellSource, WallWants},
+    notifications::toasts::Toasts,
     strings,
     theme::PanelTheme,
 };
@@ -86,6 +90,9 @@ pub struct World {
     pub desk: DeskView,
     /// The helpers' services as last reported (01 `Status`, CORE.2 and CORE.5).
     pub services: BTreeMap<Service, ServiceState>,
+    /// The domains of the helper's model the last `Done` changed, for a component to skip a
+    /// change that is not its own (every domain until the first).
+    pub changed: DomainSet,
 }
 
 impl World {
@@ -102,6 +109,7 @@ impl World {
             config,
             desk: DeskView::default(),
             services: BTreeMap::new(),
+            changed: DomainSet::all(),
         }
     }
 
@@ -164,6 +172,11 @@ pub enum Intent {
     },
     /// What the panel shows that the helper keeps fresh.
     Watch(WatchSet),
+    /// Invokes notification `id`'s action `key` (`"default"`: the notification itself) with a
+    /// token minted for the click (CORE.6, CMP.9).
+    NotifInvoke { id: NotifId, key: String },
+    /// Opens a link of the panel (`http`, `https` and `mailto` only) with the opener (CORE.6).
+    OpenUrl(String),
 }
 
 /// Where a component's bar item draws: the frame, the kit's theme, the bar's widget state, the
@@ -234,6 +247,12 @@ pub trait Component {
         false
     }
 
+    /// A transient event of the core (L32: a reply, a menu's change, …), after the model changed:
+    /// whether its item shows something else now.
+    fn panel_event(&mut self, _event: &PanelEvent, _world: &World) -> bool {
+        false
+    }
+
     /// Its popup `id` for `cx.output`, if it is the one that has it.
     fn popup(&mut self, _id: &PopupId, _cx: &Cx<'_>) -> Option<Box<dyn PanelPopup>> {
         None
@@ -296,6 +315,11 @@ pub trait PanelPopup {
         false
     }
 
+    /// A transient event of the core (L32): whether it shows something else now.
+    fn panel_event(&mut self, _event: &PanelEvent, _world: &World) -> bool {
+        false
+    }
+
     /// Its anchors (04 §2.2).
     fn anchors(&self, _cx: &Cx<'_>) -> Vec<AnchorSpec> {
         Vec::new()
@@ -315,6 +339,8 @@ pub(crate) enum UiSurface {
     Popup,
     Menu,
     Tooltip,
+    /// A notification's toast ([`Toasts`], CMP.9).
+    Toast,
 }
 
 /// The open popup.
@@ -354,6 +380,8 @@ pub struct PanelUi {
     pub(crate) popup: Option<OpenPopup>,
     pub(crate) menus: Vec<OpenMenu>,
     pub(crate) tooltip: Option<OpenTooltip>,
+    /// The notifications' toasts (CMP.9).
+    pub(crate) toasts: Toasts,
     /// A hook reported a change the [`DeskView`] reflects.
     pub(crate) desk_dirty: bool,
     /// `panel_apply` is running (an effect it applies may flush the host again).
@@ -361,6 +389,9 @@ pub struct PanelUi {
     /// The intents applied, in order, for the tests.
     #[cfg(test)]
     pub(crate) applied: Vec<Intent>,
+    /// What `panel_ui_refresh` took from the core, for the tests (`Skarn::panel_take_heard`).
+    #[cfg(test)]
+    pub(crate) heard: (DomainSet, Vec<PanelEvent>),
 }
 
 impl Default for PanelUi {
@@ -374,10 +405,13 @@ impl Default for PanelUi {
             popup: None,
             menus: Vec::new(),
             tooltip: None,
+            toasts: Toasts::default(),
             desk_dirty: true,
             applying: false,
             #[cfg(test)]
             applied: Vec::new(),
+            #[cfg(test)]
+            heard: (DomainSet::empty(), Vec::new()),
         }
     }
 }
@@ -446,6 +480,7 @@ impl PanelUi {
         self.popup = None;
         self.menus.clear();
         self.tooltip = None;
+        self.toasts.clear();
     }
 
     /// The widget of bar `id` whose popup is open.
@@ -510,6 +545,7 @@ impl ShellSource for PanelUi {
                 .menu_of(id)
                 .and_then(|menu| menu.stack.size(id, lcx))
                 .unwrap_or_default(),
+            Some(UiSurface::Toast) => self.toasts.size(id, &self.world, lcx),
             // The host sizes the bar and the wallpaper itself.
             _ => Size::default(),
         }
@@ -537,6 +573,7 @@ impl ShellSource for PanelUi {
                 .menu_of(id)
                 .and_then(|menu| menu.stack.layout(id, size, lcx))
                 .unwrap_or_else(|| Frame::new(size)),
+            Some(UiSurface::Toast) => self.toasts.layout(id, &self.world, size, lcx),
             // The wallpaper's picture is CMP.13's; until then the host's backdrop shows. A
             // surface not known yet is laid out again once it is (its revision moves).
             Some(UiSurface::Wallpaper(_)) | None => Frame::new(size),
@@ -553,6 +590,9 @@ impl ShellSource for PanelUi {
     }
 
     fn next_change(&self, id: ShellId, now: Duration, _scale: f64) -> Option<Duration> {
+        if self.surfaces.get(&id) == Some(&UiSurface::Toast) {
+            return self.toasts.next_change(id, now);
+        }
         let running = self.anim.borrow().get(&id).is_some_and(|anim| anim.running(now));
         running.then_some(now + ANIMATION_STEP)
     }
@@ -575,6 +615,7 @@ impl ShellSource for PanelUi {
                 .popup_of(id)
                 .map(|open| open.popup.wall_wants(&self.world.cx(&open.output, None)))
                 .unwrap_or_default(),
+            Some(UiSurface::Toast) => self.toasts.wall_wants(id, self.world.wall.unix_ms),
             _ => WallWants::default(),
         }
     }
@@ -598,6 +639,7 @@ impl ShellSource for PanelUi {
                 .popup_of(id)
                 .map(|open| open.popup.anchors(&self.world.cx(&open.output, None)))
                 .unwrap_or_default(),
+            Some(UiSurface::Toast) => self.toasts.anchors(id, &self.world),
             _ => Vec::new(),
         }
     }

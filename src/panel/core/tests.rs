@@ -199,7 +199,7 @@ fn a_batch_applies_at_its_done_and_the_ui_hears_once() {
         return;
     };
     let peer = connected(&mut h);
-    let _ = h.state.panel_take_changes();
+    let _ = h.state.panel_take_heard();
     let refreshes = h.state.panel.core.ui_refreshes;
     send(
         &peer,
@@ -218,7 +218,7 @@ fn a_batch_applies_at_its_done_and_the_ui_hears_once() {
     assert_eq!(app_names(&h.state), ["a", "b"]);
     assert!(h.state.panel.core.model.domain(Domain::Apps).synced);
     assert_eq!(h.state.panel.core.ui_refreshes, refreshes + 1);
-    let (changed, events) = h.state.panel_take_changes();
+    let (changed, events) = h.state.panel_take_heard();
     assert_eq!(changed, DomainSet::APPS);
     assert!(events.is_empty());
     // Nothing new: nothing to tell.
@@ -234,11 +234,11 @@ fn a_batch_applies_at_its_done_and_the_ui_hears_once() {
         ],
     );
     turn(&mut h);
-    assert!(h.state.panel_take_changes().1.is_empty());
+    assert!(h.state.panel_take_heard().1.is_empty());
     send(&peer, &[ToSkarn::Done { seq: 2 }]);
     turn(&mut h);
     assert_eq!(
-        h.state.panel_take_changes().1,
+        h.state.panel_take_heard().1,
         [PanelEvent::LockRequested, PanelEvent::SleepImminent { cookie: 9 }]
     );
 }
@@ -270,7 +270,7 @@ fn a_dead_helpers_domains_turn_stale_and_are_replaced_without_an_empty_state() {
         )
         .unwrap();
     turn(&mut h);
-    let _ = h.state.panel_take_changes();
+    let _ = h.state.panel_take_heard();
 
     // The helper crashes.
     peer.close();
@@ -279,7 +279,7 @@ fn a_dead_helpers_domains_turn_stale_and_are_replaced_without_an_empty_state() {
     assert!(h.state.panel.core.helper.is_backing_off());
     assert!(h.state.panel.core.model.domain(Domain::Apps).stale);
     assert_eq!(app_names(&h.state), ["a", "b"], "stale, still there");
-    let (changed, events) = h.state.panel_take_changes();
+    let (changed, events) = h.state.panel_take_heard();
     assert_eq!(changed, DomainSet::APPS);
     assert_eq!(
         events,
@@ -479,11 +479,11 @@ fn requests_time_out_late_replies_are_dropped_and_three_timeouts_mean_a_hang() {
     assert!(h.state.panel.core.wake.is_some(), "a timer for the deadline");
     advance(&mut h, Duration::from_millis(4999));
     turn(&mut h);
-    assert!(h.state.panel_take_changes().1.is_empty());
+    assert!(h.state.panel_take_heard().1.is_empty());
     advance(&mut h, Duration::from_millis(1));
     turn(&mut h);
     assert_eq!(
-        h.state.panel_take_changes().1,
+        h.state.panel_take_heard().1,
         [PanelEvent::Reply {
             target: ReplyTarget::None,
             result: Err(ReqFailure::Timeout),
@@ -500,7 +500,7 @@ fn requests_time_out_late_replies_are_dropped_and_three_timeouts_mean_a_hang() {
     );
     turn(&mut h);
     assert!(h.state.panel.core.connected());
-    assert!(h.state.panel_take_changes().1.is_empty());
+    assert!(h.state.panel_take_heard().1.is_empty());
 
     // A request that breaks a bound never leaves.
     let invalid = Req::Calc {
@@ -512,7 +512,7 @@ fn requests_time_out_late_replies_are_dropped_and_three_timeouts_mean_a_hang() {
         .unwrap();
     turn(&mut h);
     assert!(matches!(
-        &h.state.panel_take_changes().1[..],
+        &h.state.panel_take_heard().1[..],
         [PanelEvent::Reply {
             result: Err(ReqFailure::Invalid(_)),
             ..
@@ -611,7 +611,7 @@ fn a_control_has_one_request_in_flight_the_last_value_lands_and_echoes_are_suppr
     // While held, and for 250 ms after the release, the UI shows its own value.
     h.state.panel_release_control(key);
     turn(&mut h);
-    let _ = h.state.panel_take_changes();
+    let _ = h.state.panel_take_heard();
     advance(&mut h, Duration::from_millis(249));
     turn(&mut h);
     assert_eq!(h.state.panel.core.control_shown(key), Some(ControlValue::Volume(0.999)));
@@ -619,7 +619,7 @@ fn a_control_has_one_request_in_flight_the_last_value_lands_and_echoes_are_suppr
     turn(&mut h);
     assert_eq!(h.state.panel.core.control_shown(key), None);
     assert_eq!(
-        h.state.panel_take_changes().0,
+        h.state.panel_take_heard().0,
         DomainSet::AUDIO,
         "the model's value shows again"
     );
@@ -662,7 +662,7 @@ fn a_flood_of_upserts_is_read_within_the_budget_with_one_ui_call_per_turn() {
         let called = h.state.panel.core.ui_refreshes - before_refreshes;
         assert!(called <= 1, "{called} UI calls in one turn");
         refreshes += called;
-        let _ = h.state.panel_take_changes();
+        let _ = h.state.panel_take_heard();
     }
     let _peer = sender.join().unwrap();
     assert!(turns >= 100_100 / super::link::READ_FRAMES as u64, "{turns} turns");

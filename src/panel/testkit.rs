@@ -635,7 +635,7 @@ impl PanelHarness {
             let auth = &state.panel.core.auth;
             auth.connected() && auth.services.len() == 2
         });
-        harness.state.panel_take_changes();
+        harness.state.panel_take_heard();
         harness.state.panel.host.take_events();
         let anchor = harness.state.clock.now().into();
         Some(PanelHarness {
@@ -928,7 +928,7 @@ mod tests {
     fn events(h: &mut PanelHarness, what: &str) -> Vec<PanelEvent> {
         let deadline = Instant::now() + PATIENCE;
         loop {
-            let events = h.state.panel_take_changes().1;
+            let events = h.state.panel_take_heard().1;
             if !events.is_empty() {
                 return events;
             }
@@ -970,7 +970,7 @@ mod tests {
         h.turn_until("the snapshot", |state| state.panel.core.model.apps().next().is_some());
         assert_eq!(app_ids(&h.state), ["firefox", "foot"]);
         assert!(h.state.panel.core.model.domain(Domain::Apps).synced);
-        let (changed, _) = h.state.panel_take_changes();
+        let (changed, _) = h.state.panel_take_heard();
         assert!(changed.contains(DomainSet::APPS));
 
         // A removal, in the next batch.
@@ -996,7 +996,7 @@ mod tests {
         h.helper_request();
         h.advance(DEFAULT_DEADLINE);
         assert_eq!(
-            h.state.panel_take_changes().1,
+            h.state.panel_take_heard().1,
             [PanelEvent::Reply {
                 target: ReplyTarget::Power,
                 result: Err(Failure::Timeout)

@@ -28,6 +28,7 @@ use tracing::{debug, info, warn};
 use super::{
     component::{Intent, OpenMenu, OpenPopup, PanelActivation, PopupId, UiSurface},
     config::PanelConfigDiff,
+    core::PanelEvent,
     host::{Band, CrossAlign, Edge, Place, ShadowStyle, ShellId, SurfaceSpec},
 };
 use crate::{
@@ -46,29 +47,52 @@ use crate::{
 impl Skarn {
     /// The UI's turn: called by [`Skarn::panel_refresh`] at most once per main-loop turn, when
     /// the helper's replicas changed or a transient event arrived. The components copy what they
-    /// draw from the replicas ([`Component::model_changed`](super::component::Component)); the
-    /// transient events stay in the core for the components that handle them to take with
-    /// [`Skarn::panel_take_changes`] (the framework's own items read none).
+    /// draw from the replicas ([`Component::model_changed`](super::component::Component)), told
+    /// which domains changed ([`World::changed`](super::component::World)); then the UI takes the
+    /// core's transient events ([`Skarn::panel_take_changes`], L32) and gives each to every
+    /// component and the open popup, and a notification that arrived to the toasts (CMP.9).
     pub fn panel_ui_refresh(&mut self) {
         if self.panel.stand_in.is_some() {
             return;
         }
+        let (changed, events) = self.panel_take_changes();
+        #[cfg(test)]
+        {
+            let heard = &mut self.panel.ui.heard;
+            heard.0 |= changed;
+            heard.1.extend(events.iter().cloned());
+        }
         let panel = &mut self.panel;
         let ui = &mut panel.ui;
+        ui.world.changed = changed;
         let model = &panel.core.model;
         let mut bars = false;
         for component in &mut ui.components {
             bars |= component.model_changed(model, &ui.world);
         }
-        let popup = ui
+        let mut popup = ui
             .popup
             .as_mut()
             .is_some_and(|open| open.popup.model_changed(model, &ui.world));
+        for event in &events {
+            for component in &mut ui.components {
+                bars |= component.panel_event(event, &ui.world);
+            }
+            if let Some(open) = ui.popup.as_mut() {
+                popup |= open.popup.panel_event(event, &ui.world);
+            }
+        }
         if bars {
             ui.bump_bars(&mut panel.host);
         }
         if let Some(id) = ui.popup.as_ref().map(|open| open.id).filter(|_| popup) {
             ui.bump(&mut panel.host, id);
+        }
+        self.panel_toasts_model_changed();
+        for event in events {
+            if let PanelEvent::NotificationArrived { id, replaced } = event {
+                self.panel_notification_arrived(id, replaced);
+            }
         }
         self.panel_apply();
     }
@@ -102,6 +126,7 @@ impl Skarn {
         for id in dismissed {
             self.panel_ui_dismissed(id);
         }
+        self.panel_toasts_sync();
         self.panel_tooltip_refresh();
         self.panel.ui.applying = false;
     }
@@ -129,6 +154,9 @@ impl Skarn {
             ui.bump_bars(&mut panel.host);
         }
         if let Some(id) = ui.popup.as_ref().map(|open| open.id).filter(|_| popup) {
+            ui.bump(&mut panel.host, id);
+        }
+        for id in ui.toasts.wall_changed(&ui.world) {
             ui.bump(&mut panel.host, id);
         }
         if !self.panel.ui.applying {
@@ -218,6 +246,7 @@ impl Skarn {
                 self.panel_apply_intents(intents, None);
             }
             Some(UiSurface::Menu) => self.panel_menu_input(MenuInput::Activation(id, widget, how)),
+            Some(UiSurface::Toast) => self.panel_toast_event(id, widget, how),
             _ => {}
         }
     }
@@ -266,6 +295,7 @@ impl Skarn {
             Some(UiSurface::Tooltip) => {
                 self.panel.ui.tooltip.take_if(|open| open.id == id);
             }
+            Some(UiSurface::Toast) => self.panel.ui.toasts.forget_surface(id),
             _ => {}
         }
         self.panel.ui.forget(id);
@@ -311,7 +341,7 @@ impl Skarn {
 
     /// Applies `intents` in order; `origin` is the bar widget they came from (a popup opens above
     /// it).
-    fn panel_apply_intents(&mut self, intents: Vec<Intent>, origin: Option<(ShellId, WidgetId)>) {
+    pub(crate) fn panel_apply_intents(&mut self, intents: Vec<Intent>, origin: Option<(ShellId, WidgetId)>) {
         for intent in intents {
             match &intent {
                 Intent::Helper { body, target } => {
@@ -336,6 +366,14 @@ impl Skarn {
                     anchor,
                 } => self.panel_open_menu(owner, model.clone(), output, *anchor, origin),
                 Intent::Watch(watch) => self.panel_set_watch(*watch),
+                Intent::NotifInvoke { id, key } => {
+                    if self.panel_notification_invoke(*id, key).is_err() {
+                        debug!("the panel helper is not connected; a notification's action is dropped");
+                    }
+                }
+                Intent::OpenUrl(url) => {
+                    self.panel_open_url(url);
+                }
             }
             #[cfg(test)]
             self.panel.ui.applied.push(intent);
@@ -493,6 +531,17 @@ impl Skarn {
             component.config_changed(&ui.world);
         }
         ui.bump_all(&mut panel.host);
+    }
+
+    /// What the UI took from the core since the test last looked, then what the core still
+    /// holds: the tests' `panel_take_changes`, now that [`Skarn::panel_ui_refresh`] takes the
+    /// changes and events itself (L32).
+    #[cfg(test)]
+    pub(crate) fn panel_take_heard(&mut self) -> (skarn_panel_proto::common::DomainSet, Vec<PanelEvent>) {
+        let (changed, events) = self.panel_take_changes();
+        let (heard, mut all) = std::mem::take(&mut self.panel.ui.heard);
+        all.extend(events);
+        (heard | changed, all)
     }
 
     /// The body of `on_panel_service_changed` for the components: what they show for a service

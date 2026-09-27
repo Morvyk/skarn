@@ -679,7 +679,7 @@ mod tests {
         turn_until(&mut h, "the activation's answer", |state| {
             state.panel.core.launches.activations.is_empty()
         });
-        assert!(h.state.panel_take_changes().1.is_empty(), "the UI hears nothing of it");
+        assert!(h.state.panel_take_heard().1.is_empty(), "the UI hears nothing of it");
 
         // Refused by the helper: the entry's Exec= starts, with a token of its own.
         assert!(h.state.panel_launch(&AppId("failed".into()), None));
@@ -699,7 +699,7 @@ mod tests {
         let (token, _) = recorded(&failed_out);
         assert_ne!(token, sent);
         assert_granted(&mut h, &token);
-        assert!(h.state.panel_take_changes().1.is_empty());
+        assert!(h.state.panel_take_heard().1.is_empty());
 
         // Unanswered past its deadline: the same.
         assert!(h.state.panel_launch(&AppId("late".into()), None));
