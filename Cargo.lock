@@ -3230,6 +3230,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "skarn-ipc",
+ "skarn-panel-proto",
  "skarn-protocols",
  "smithay",
  "thiserror 2.0.20",

@@ -53,6 +53,9 @@ sha2 = "0.10"
 # versions as Smithay's, so one crate instance each.
 wayland-client = "0.31.15"
 wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
+# The private protocol with the panel's helpers (docs/design/panel/01-architecture-helpers.md
+# §4-§6): both links' messages, and the config structs Skarn builds from `[panel]` and sends them.
+skarn-panel-proto = { path = "panel-proto", features = ["panel", "auth"] }
 
 # The in-process capture and xdg-foreign harnesses (src/capture/tests.rs, src/foreign/tests.rs)
 # talk to the compositor as wayland-client clients. Same minor versions as Smithay's, so one crate
