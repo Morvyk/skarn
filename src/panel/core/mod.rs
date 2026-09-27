@@ -23,6 +23,7 @@
 
 pub mod images;
 pub mod auth;
+pub mod clipboard;
 pub mod launch;
 pub mod link;
 pub mod model;
@@ -164,6 +165,8 @@ pub enum ProtocolError {
     NoHello,
     /// An image's memfd the store refused (01 §5.6).
     Image(crate::ui::kit::image::ImageError),
+    /// A clipboard restore's memfd that is not sealed (01 §4.2).
+    Clipboard(images::CopyError),
 }
 
 impl ProtocolError {
@@ -183,6 +186,7 @@ impl ProtocolError {
             ProtocolError::Hung => "hung",
             ProtocolError::NoHello => "no-hello",
             ProtocolError::Image(_) => "image",
+            ProtocolError::Clipboard(_) => "clipboard",
         }
     }
 }
@@ -211,6 +215,7 @@ impl fmt::Display for ProtocolError {
             ),
             ProtocolError::NoHello => write!(f, "no hello within {} s", HELLO_TIMEOUT.as_secs()),
             ProtocolError::Image(err) => write!(f, "image: {err}"),
+            ProtocolError::Clipboard(err) => write!(f, "clipboard content: {err}"),
         }
     }
 }
@@ -308,6 +313,8 @@ pub struct PanelCore {
     pub images: images::PanelImages,
     /// skarn-auth, its link and what goes on on it (CORE.5).
     pub auth: AuthState,
+    /// The clipboard feed: the offer standing, the restores (CORE.4).
+    pub clipboard: clipboard::ClipboardFeed,
     #[cfg(test)]
     pub(crate) test: TestPeer,
 }
@@ -342,6 +349,7 @@ impl Default for PanelCore {
             ui_refreshes: 0,
             images: images::PanelImages::default(),
             auth: AuthState::default(),
+            clipboard: clipboard::ClipboardFeed::default(),
             #[cfg(test)]
             test: TestPeer::default(),
         }
@@ -894,6 +902,7 @@ impl Skarn {
         core.watch_sent = WatchSet::empty();
         // The helper's sleep inhibitor went with it: nobody waits for an answer.
         core.auth.sleeps.clear();
+        core.clipboard.link_down();
         core.news = true;
         core.dirty = true;
         self.panel_images_link_down();
@@ -1046,12 +1055,18 @@ impl Skarn {
 
     /// Queues `msg` for the helper; `panel_refresh` sends it. A full queue means a stuck helper.
     fn panel_queue(&mut self, msg: ToHelper) {
+        self.panel_queue_with(msg, Vec::new());
+    }
+
+    /// [`Skarn::panel_queue`] of a message that carries `fds`, which the link closes once sent
+    /// (or at once, without a link).
+    fn panel_queue_with(&mut self, msg: ToHelper, fds: Vec<OwnedFd>) {
         let now = self.panel.core.clock.now();
         let Some(link) = self.panel.core.link.as_mut() else {
             return;
         };
         let serial = link.link.serial;
-        match link.link.queue(&msg, Vec::new(), now) {
+        match link.link.queue(&msg, fds, now) {
             Ok(()) => self.panel.core.dirty = true,
             Err(err) => self.panel_protocol_error(serial, ProtocolError::Queue(err)),
         }
@@ -1230,6 +1245,8 @@ impl Skarn {
                 Ok(true)
             }
             ToSkarn::Reply { req, result } => {
+                // A restore's memfds, one per entry, are the clipboard feed's.
+                let mut restore = None;
                 match core.requests.answer(req) {
                     Answered::Pending(ReplyTarget::Control(key)) => core.controls.replied(key),
                     Answered::Pending(ReplyTarget::Wallpaper { generation, .. }) => {
@@ -1241,13 +1258,23 @@ impl Skarn {
                         {
                             core.open_menus.insert(*item);
                         }
+                        if let (
+                            ReplyTarget::ClipboardRestore { .. },
+                            Ok(skarn_panel_proto::panel::Answer::ClipboardContent { entries }),
+                        ) = (&target, &result)
+                        {
+                            restore = Some(entries.clone());
+                        }
                         core.push_event(PanelEvent::Reply { target, result });
                     }
                     Answered::Late => debug!(req = req.0, "a reply after its deadline; dropped"),
                     Answered::Unknown => return Err(ProtocolError::UnknownReply(req)),
                 }
-                // A clipboard restore's memfds are the clipboard glue's (CORE.4); closed here.
-                drop(fds);
+                match restore {
+                    Some(entries) => self.panel_clipboard_content(entries, fds),
+                    // Any other reply's fds (a late restore's) are closed.
+                    None => drop(fds),
+                }
                 Ok(false)
             }
             ToSkarn::Image(def) => self.panel_image_defined(def, fds).map(|()| false),
@@ -1255,10 +1282,8 @@ impl Skarn {
                 self.panel_image_gone(id);
                 Ok(false)
             }
-            // The clipboard's wants are the feed's (CORE.4): until it exists, the message is
-            // checked (above) and its fds closed.
-            ToSkarn::ClipboardWant { .. } => {
-                drop(fds);
+            ToSkarn::ClipboardWant { serial, mime_type } => {
+                self.panel_clipboard_want(serial, mime_type);
                 Ok(false)
             }
         }
