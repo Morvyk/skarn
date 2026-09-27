@@ -141,15 +141,24 @@ fn the_lock_table_parses_with_positions() {
         LockConfig {
             color: Rgba::rgb(0x10, 0x20, 0x30),
             recovery: Some(Command::Argv(vec!["swaylock".into(), "-f".into()])),
+            ..LockConfig::default()
         }
     );
-    assert_eq!(config.lock.describe(), "color=#102030 recovery=\"swaylock -f\"");
+    assert_eq!(
+        config.lock.describe(),
+        "color=#102030 recovery=\"swaylock -f\" pam_service=skarn-lock pam_config_dir=unset lock_on_sleep=true \
+         lock_on_logind_request=true"
+    );
     let shell: crate::config::Config = toml::from_str("[lock]\nrecovery = \"qs -c skarn\"\n").unwrap();
     assert_eq!(shell.lock.recovery, Some(Command::Shell("qs -c skarn".into())));
     assert_eq!(shell.lock.color, Rgba::rgb(0, 0, 0));
 
     assert_eq!(crate::config::Config::default().lock, LockConfig::default());
-    assert_eq!(LockConfig::default().describe(), "color=#000000 recovery=unset");
+    assert_eq!(
+        LockConfig::default().describe(),
+        "color=#000000 recovery=unset pam_service=skarn-lock pam_config_dir=unset lock_on_sleep=true \
+         lock_on_logind_request=true"
+    );
 
     let err = toml::from_str::<crate::config::Config>("[lock]\ncolour = \"#000000\"\n").unwrap_err();
     assert!(err.to_string().contains("colour"), "{err}");
@@ -163,6 +172,193 @@ fn the_example_config_has_the_lock_defaults() {
     let example = include_str!("../../config.example.toml");
     let config: crate::config::Config = toml::from_str(example).unwrap();
     assert_eq!(config.lock, LockConfig::default());
+}
+
+#[test]
+fn the_native_locks_keys_parse_with_their_defaults() {
+    let defaults = LockConfig::default();
+    assert_eq!(defaults.pam_service.as_str(), "skarn-lock");
+    assert_eq!(defaults.pam_config_dir, None);
+    assert!(defaults.lock_on_sleep);
+    assert!(defaults.lock_on_logind_request);
+
+    let config: crate::config::Config = toml::from_str(
+        "[lock]\npam_service = \"my.lock_2-test\"\npam_config_dir = \"~/pam\"\nlock_on_sleep = false\n\
+         lock_on_logind_request = false\n",
+    )
+    .unwrap();
+    assert_eq!(config.lock.pam_service.as_str(), "my.lock_2-test");
+    assert_eq!(
+        config.lock.pam_config_dir.as_ref().map(ConfigPath::as_str),
+        Some("~/pam")
+    );
+    assert!(!config.lock.lock_on_sleep && !config.lock.lock_on_logind_request);
+    assert_eq!(
+        config.lock.describe(),
+        "color=#000000 recovery=unset pam_service=my.lock_2-test pam_config_dir=~/pam lock_on_sleep=false \
+         lock_on_logind_request=false"
+    );
+    // `config-get`'s JSON reads back as the same table.
+    let json = serde_json::to_value(&config.lock).unwrap();
+    assert_eq!(json["pam_service"], "my.lock_2-test");
+    assert_eq!(json["pam_config_dir"], "~/pam");
+    assert_eq!(serde_json::from_value::<LockConfig>(json).unwrap(), config.lock);
+    let unset = serde_json::to_value(LockConfig::default()).unwrap();
+    assert_eq!(
+        serde_json::from_value::<LockConfig>(unset).unwrap(),
+        LockConfig::default()
+    );
+
+    for bad in [
+        "\"pam/../x\"",
+        "\"\"",
+        "\"..\"",
+        "\"skarn lock\"",
+        "\"sk\u{e4}rn\"",
+        "true",
+    ] {
+        let text = format!("[lock]\npam_service = {bad}\n");
+        let err = toml::from_str::<crate::config::Config>(&text).unwrap_err();
+        let span = err.span().unwrap_or_else(|| panic!("{bad}: no position in {err}"));
+        assert_eq!(&text[span], bad, "{err}");
+    }
+    let long = format!("[lock]\npam_service = \"{}\"\n", "a".repeat(65));
+    let err = toml::from_str::<crate::config::Config>(&long).unwrap_err();
+    assert!(err.to_string().contains("1 ... 64"), "{err}");
+    let longest = format!("[lock]\npam_service = \"{}\"\n", "a".repeat(64));
+    toml::from_str::<crate::config::Config>(&longest).unwrap();
+
+    for bad in ["\"relative/pam\"", "\"\"", "\"$FOO/pam\""] {
+        let text = format!("[lock]\npam_config_dir = {bad}\n");
+        let err = toml::from_str::<crate::config::Config>(&text).unwrap_err();
+        assert!(err.span().is_some(), "{bad}: {err}");
+    }
+    let err = toml::from_str::<crate::config::Config>("[lock]\npam_dir = \"/x\"\n").unwrap_err();
+    assert!(err.to_string().contains("pam_dir"), "{err}");
+}
+
+#[test]
+fn pam_service_names_only_a_file() {
+    for good in ["skarn-lock", "login", "a", "x.y_z-0", "..."] {
+        assert!(PamService::try_from(good.to_string()).is_ok(), "{good}");
+    }
+    for bad in ["", ".", "..", "a/b", "/etc/shadow", "a b", "a\nb", "\u{e5}"] {
+        assert!(PamService::try_from(bad.to_string()).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_pam_directory_must_be_roots_or_the_users_and_writable_by_nobody_else() {
+    const USER: u32 = 1000;
+    let meta = |uid, mode| PamPathMeta { uid, mode };
+    // Directories (S_IFDIR) and files (S_IFREG) alike: only the owner and the write bits count.
+    for kind in [0o040_000, 0o100_000] {
+        assert_eq!(pam_dir_safe(meta(0, kind | 0o755), USER), Ok(()));
+        assert_eq!(pam_dir_safe(meta(USER, kind | 0o700), USER), Ok(()));
+        assert_eq!(pam_dir_safe(meta(USER, kind | 0o644), USER), Ok(()));
+        assert_eq!(
+            pam_dir_safe(meta(0, kind | 0o1755), USER),
+            Ok(()),
+            "the sticky bit is no write bit"
+        );
+        // Another owner, whatever the mode.
+        assert_eq!(
+            pam_dir_safe(meta(1001, kind | 0o700), USER),
+            Err(PamPathUnsafe::Owner(1001))
+        );
+        assert_eq!(
+            pam_dir_safe(meta(65534, kind | 0o755), USER),
+            Err(PamPathUnsafe::Owner(65534))
+        );
+        // Group- or world-writable, even when root's.
+        assert_eq!(
+            pam_dir_safe(meta(0, kind | 0o775), USER),
+            Err(PamPathUnsafe::GroupWritable)
+        );
+        assert_eq!(
+            pam_dir_safe(meta(USER, kind | 0o720), USER),
+            Err(PamPathUnsafe::GroupWritable)
+        );
+        assert_eq!(
+            pam_dir_safe(meta(0, kind | 0o757), USER),
+            Err(PamPathUnsafe::WorldWritable)
+        );
+        assert_eq!(
+            pam_dir_safe(meta(USER, kind | 0o1777), USER),
+            Err(PamPathUnsafe::GroupWritable)
+        );
+        assert_eq!(
+            pam_dir_safe(meta(USER, kind | 0o702), USER),
+            Err(PamPathUnsafe::WorldWritable)
+        );
+    }
+    // Root checks as root.
+    assert_eq!(pam_dir_safe(meta(0, 0o700), 0), Ok(()));
+    assert_eq!(pam_dir_safe(meta(1000, 0o700), 0), Err(PamPathUnsafe::Owner(1000)));
+}
+
+#[test]
+fn check_config_refuses_an_unsafe_pam_directory_on_disk() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let user = rustix::process::getuid().as_raw();
+    let dir = Dir::new("pam-dir-safe");
+    let pam = dir.0.join("pam.d");
+    std::fs::DirBuilder::new().mode(0o755).create(&pam).unwrap();
+    let service = PamService::default();
+    assert_eq!(
+        check_pam_config_dir(&pam, &service, user),
+        Ok(()),
+        "no service file yet is fine"
+    );
+    let file = pam.join("skarn-lock");
+    std::fs::write(&file, "auth required pam_unix.so\naccount required pam_unix.so\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(check_pam_config_dir(&pam, &service, user), Ok(()));
+
+    // A group-writable directory, then a world-writable service file.
+    std::fs::set_permissions(&pam, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let err = check_pam_config_dir(&pam, &service, user).unwrap_err();
+    assert!(err.contains("group may write"), "{err}");
+    std::fs::set_permissions(&pam, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o646)).unwrap();
+    let err = check_pam_config_dir(&pam, &service, user).unwrap_err();
+    assert!(
+        err.contains("skarn-lock") && err.contains("everyone may write"),
+        "{err}"
+    );
+    // Another service is not looked at.
+    let other = PamService::try_from("other".to_string()).unwrap();
+    assert_eq!(check_pam_config_dir(&pam, &other, user), Ok(()));
+
+    // Not there, or not a directory.
+    assert!(check_pam_config_dir(&dir.0.join("missing"), &service, user)
+        .unwrap_err()
+        .contains("cannot be read"));
+    assert!(check_pam_config_dir(&file, &service, user)
+        .unwrap_err()
+        .contains("not a directory"));
+    // Another owner (the tests run as the user, so a directory of theirs belongs to another user
+    // when checked on behalf of some other uid; skipped as root, whose files every check allows).
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    if user != 0 {
+        let err = check_pam_config_dir(&pam, &service, user + 1).unwrap_err();
+        assert!(err.contains(&format!("owned by uid {user}")), "{err}");
+    }
+
+    // Through the config, as --check-config asks.
+    let config = LockConfig {
+        pam_config_dir: Some(ConfigPath::try_from(pam.display().to_string()).unwrap()),
+        ..LockConfig::default()
+    };
+    assert_eq!(config.pam_config_dir_problem(), None);
+    std::fs::set_permissions(&pam, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(config.pam_config_dir_problem().is_some());
+    assert_eq!(
+        LockConfig::default().pam_config_dir_problem(),
+        None,
+        "unset: the system's directory"
+    );
 }
 
 #[test]
