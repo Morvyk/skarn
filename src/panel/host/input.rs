@@ -507,6 +507,13 @@ impl ShellHost {
         }
     }
 
+    /// When the pointer came onto the widget it is over (the instant [`Skarn`] gave the host),
+    /// for the in-process harness's fake clock (A12): its delays count from there.
+    #[cfg(test)]
+    pub(crate) fn hovered_since(&self) -> Option<Duration> {
+        self.input.hovered.map(|hovered| hovered.since)
+    }
+
     /// The next instant the hover timing has something to do at, if any.
     pub fn hover_deadline(&self) -> Option<Duration> {
         let leaving = self.input.leaving.iter().map(|leaving| leaving.at).min();

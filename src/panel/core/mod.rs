@@ -357,6 +357,14 @@ impl Default for PanelCore {
 }
 
 impl PanelCore {
+    /// Moves the core's clock `by` forward and has the next `panel_refresh` look at the
+    /// deadlines, as the core's timer would (the in-process harness's fake clock, A12).
+    #[cfg(test)]
+    pub(crate) fn advance_clock(&mut self, by: Duration) {
+        self.clock.advance(by);
+        self.dirty = true;
+    }
+
     /// Whether the helper's handshake is done: requests can go out.
     pub fn connected(&self) -> bool {
         self.link.as_ref().is_some_and(|link| link.hello.is_some())
