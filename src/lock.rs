@@ -742,6 +742,21 @@ impl Skarn {
         };
         self.disarm_lock_timer();
         info!(generation, waited = ?since.elapsed(), "session locked");
+        // A sleep lock waiting for the lock to show is answered now (S2 CORE.5).
+        self.panel_sleep_lock_check();
+    }
+
+    /// Whether [`lock_ready`] holds now for the current (or last) lock's generation, the wait
+    /// for the lock surfaces counted as over: every output presented a locked frame of it or is
+    /// dark. For the sleep lock (S2 CORE.5), which asks for an abandoned lock too, where no
+    /// `locked` event says so.
+    pub fn lock_ready_now(&self) -> bool {
+        let statuses: Vec<OutputLockStatus> = self
+            .space
+            .outputs()
+            .map(|output| self.output_lock_status(output))
+            .collect();
+        lock_ready(self.lock.current_generation(), self.backend.is_active(), true, statuses)
     }
 
     /// The per-turn step of the lock (01 §16.1): an unlock asked for is resolved, a locker that
@@ -1063,6 +1078,26 @@ impl SessionLockHandler for Skarn {
     }
 }
 delegate_session_lock!(Skarn);
+
+/// A lock phase set directly, for the tests of what the rest of Skarn does while the session is
+/// locked (the panel's auth glue, S2 CORE.5): no locker and no frames are needed.
+#[cfg(test)]
+impl Skarn {
+    /// Locks the session as a locker that died would leave it: `Abandoned`, a new generation.
+    pub(crate) fn lock_abandoned_for_test(&mut self) {
+        self.lock.generation += 1;
+        self.lock.phase = LockPhase::Abandoned {
+            generation: self.lock.generation,
+        };
+        self.on_lock_changed(true);
+    }
+
+    /// Unlocks a session locked by [`Skarn::lock_abandoned_for_test`].
+    pub(crate) fn unlock_for_test(&mut self) {
+        self.lock.phase = LockPhase::Unlocked;
+        self.on_lock_changed(false);
+    }
+}
 
 #[cfg(test)]
 mod tests;

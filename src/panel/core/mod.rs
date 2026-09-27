@@ -17,10 +17,11 @@
 //!   stale and stay drawn, its pending requests fail with `HelperGone`.
 //!
 //! With `[general] panel = false` nothing of this runs: no process, no source, no timer, and
-//! [`Skarn::panel_refresh`] returns at once. skarn-auth and its link are the auth glue's (CORE.5);
-//! images, the clipboard feed and launching are CORE.3, CORE.4 and CORE.6's, in files of their
-//! own next to this one.
+//! [`Skarn::panel_refresh`] returns at once. skarn-auth and its link are the auth glue's
+//! ([`auth`], CORE.5), which the same step applies, times and flushes; images, the clipboard feed
+//! and launching are CORE.3, CORE.4 and CORE.6's, in files of their own next to this one.
 
+pub mod auth;
 pub mod link;
 pub mod model;
 pub mod requests;
@@ -53,6 +54,7 @@ use smithay::reexports::calloop::{
 };
 use tracing::{debug, error, info, warn};
 
+pub use self::auth::{AuthState, AuthStatus, PolkitEvent, UnlockEvent};
 pub use self::requests::{ControlKey, ControlValue, ReplyTarget};
 use self::{
     link::{Link, LinkEnd, QueueError},
@@ -106,8 +108,13 @@ pub enum PanelEvent {
     MenuGone { item: ItemId },
     /// logind asked the session to lock (`loginctl lock-session`).
     LockRequested,
-    /// The session is about to sleep (the auth glue answers `SleepLockReady { cookie }`, A11).
+    /// The session is about to sleep: lock, then call [`Skarn::panel_sleep_lock_ready`] (the
+    /// auth glue answers `SleepLockReady { cookie }` by itself after 4 s, A11).
     SleepImminent { cookie: u64 },
+    /// The lock screen's unlock attempts (CORE.5).
+    Unlock(UnlockEvent),
+    /// The polkit dialog's requests (CORE.5).
+    Polkit(PolkitEvent),
 }
 
 /// A request made while no helper is connected: it was not sent.
@@ -240,8 +247,6 @@ pub(crate) struct TestPeer {
     pub(crate) attached: bool,
     /// How often the core would have started a helper since.
     pub(crate) spawns: u32,
-    /// The auth link's fd, held for the auth glue (CORE.5).
-    pub(crate) auth: Option<OwnedFd>,
     /// A binary to start instead of the one [`helpers::find_binary`] finds.
     pub(crate) binary: Option<std::path::PathBuf>,
 }
@@ -292,6 +297,8 @@ pub struct PanelCore {
     open_menus: BTreeSet<ItemId>,
     /// `panel_ui_refresh` calls, for the tests.
     pub(crate) ui_refreshes: u64,
+    /// skarn-auth, its link and what goes on on it (CORE.5).
+    pub auth: AuthState,
     #[cfg(test)]
     pub(crate) test: TestPeer,
 }
@@ -323,6 +330,7 @@ impl Default for PanelCore {
             restarts: 0,
             open_menus: BTreeSet::new(),
             ui_refreshes: 0,
+            auth: AuthState::default(),
             #[cfg(test)]
             test: TestPeer::default(),
         }
@@ -409,6 +417,8 @@ pub struct PanelStatus {
     pub domains: Vec<DomainStatus>,
     /// Requests waiting for their reply.
     pub pending_requests: usize,
+    /// skarn-auth (CORE.5).
+    pub auth: AuthStatus,
 }
 
 /// One replica in [`PanelStatus`].
@@ -461,11 +471,13 @@ impl Skarn {
         self.panel.core.started = true;
         if !self.panel.enabled {
             self.panel.core.helper.state = ProcState::Disabled;
+            self.panel.core.auth.helper.state = ProcState::Disabled;
             return;
         }
         self.portal.gate.wait_for(GateWaiter::PanelNames);
         self.panel.core.gate_pending = true;
         self.spawn_panel_helper();
+        self.panel_auth_start();
     }
 
     /// Applies `[general] panel`. Before [`Skarn::start_panel`] it is only recorded. Switching
@@ -486,6 +498,7 @@ impl Skarn {
             core.helper.policy.reset();
             core.restarts = 0;
             self.spawn_panel_helper();
+            self.panel_auth_set_enabled(true);
             return;
         }
         info!("[general] panel = false: stopping the panel helper");
@@ -505,12 +518,14 @@ impl Skarn {
             core.test.attached = false;
         }
         self.panel_names_reported();
+        self.panel_auth_set_enabled(false);
     }
 
     /// Compositor exit: SIGTERM to the helper, without waiting (it also exits at the end of its
     /// link, which closes with Skarn).
     pub fn stop_panel(&self) {
         self.panel.core.helper.terminate_all();
+        self.panel_auth_terminate();
     }
 
     /// The body of `on_panel_config_changed` for the core: the helper on or off, and its
@@ -528,6 +543,9 @@ impl Skarn {
         }
         if let Some(config) = &diff.helper {
             self.panel_helper_config_changed(config);
+        }
+        if let Some(config) = &diff.auth {
+            self.panel_auth_config_changed(config);
         }
     }
 
@@ -711,7 +729,7 @@ impl Skarn {
     /// (01 §13.2, contract A12): the panel is switched on and started, Skarn's `Hello` is written
     /// at once, and from then on the core treats the peer as its helper, except that a restart
     /// only counts ([`TestPeer::spawns`]) until the test attaches the next peer. `auth` is the
-    /// auth link's fd, kept for the auth glue (CORE.5).
+    /// auth link's fd: a peer attached in skarn-auth's place (`attach_auth_for_test`).
     #[cfg(test)]
     pub(crate) fn attach_for_test(&mut self, link: OwnedFd, auth: Option<OwnedFd>) {
         self.panel_link_down();
@@ -720,9 +738,6 @@ impl Skarn {
         core.started = true;
         core.helper.enabled = true;
         core.test.attached = true;
-        if auth.is_some() {
-            core.test.auth = auth;
-        }
         // A pending restart is this attach.
         if let ProcState::Backoff { timer } = std::mem::replace(&mut core.helper.state, ProcState::Idle) {
             self.handle.remove(timer);
@@ -730,6 +745,9 @@ impl Skarn {
         let hello = self.panel_hello().expect("the test's config makes a valid hello");
         let serial = self.panel.core.helper.next_serial();
         self.panel_open_link(link, serial, hello);
+        if let Some(auth) = auth {
+            self.attach_auth_for_test(auth);
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -858,6 +876,8 @@ impl Skarn {
         }
         core.helper_config = None;
         core.watch_sent = WatchSet::empty();
+        // The helper's sleep inhibitor went with it: nobody waits for an answer.
+        core.auth.sleeps.clear();
         core.news = true;
         core.dirty = true;
     }
@@ -1055,6 +1075,8 @@ impl Skarn {
                 self.panel.stats.note_apply_us(us);
             }
         }
+        // What skarn-auth sent.
+        self.panel_auth_apply();
 
         // 2. Deadlines: requests, the handshake, a queue the helper does not take.
         let core = &mut self.panel.core;
@@ -1076,6 +1098,7 @@ impl Skarn {
         if let (Some(err), Some(serial)) = (overdue, core.link_serial()) {
             self.panel_protocol_error(serial, err);
         }
+        self.panel_auth_deadlines(now);
         let core = &mut self.panel.core;
         for key in core.controls.settle(now) {
             core.changed |= control_domain(key);
@@ -1102,8 +1125,9 @@ impl Skarn {
             }
         }
 
-        // 6. Everything queued, as far as the socket takes it.
+        // 6. Everything queued, as far as the sockets take it.
         self.panel_flush(false);
+        self.auth_flush(false);
         // Whatever marked the core dirty during the step (a request the UI made, the link's end)
         // has it looked at again next turn.
         self.panel_arm_wake(now);
@@ -1153,6 +1177,7 @@ impl Skarn {
                     core.changed |= applied.changed;
                     core.news = true;
                 }
+                let mut sleeps = Vec::new();
                 for event in applied.events {
                     core.push_event(match event {
                         Event::NotificationArrived { id, replaced } => PanelEvent::NotificationArrived { id, replaced },
@@ -1160,8 +1185,15 @@ impl Skarn {
                             PanelEvent::MenuChanged { item, generation, tree }
                         }
                         Event::LockRequested => PanelEvent::LockRequested,
-                        Event::SleepImminent { cookie } => PanelEvent::SleepImminent { cookie },
+                        // The auth glue records it (its 4 s patience) and passes it on.
+                        Event::SleepImminent { cookie } => {
+                            sleeps.push(cookie);
+                            continue;
+                        }
                     });
+                }
+                for cookie in sleeps {
+                    self.panel_sleep_imminent(cookie);
                 }
                 Ok(true)
             }
@@ -1248,6 +1280,7 @@ impl Skarn {
             core.controls.next_deadline(),
             link.filter(|link| link.hello.is_none()).map(|link| link.hello_deadline),
             link.and_then(|link| link.link.stuck_at()),
+            core.auth.next_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -1336,8 +1369,10 @@ impl Skarn {
     }
 
     /// The body of `on_lock_changed` for the core: the helper hears the session's lock state
-    /// (logind's `LockedHint`); skarn-auth's is the auth glue's.
+    /// (logind's `LockedHint`); skarn-auth hears it too, and the auth glue looks at its polkit
+    /// queue and sleep locks again ([`Skarn::panel_auth_lock_changed`]).
     pub(crate) fn panel_lock_changed(&mut self, locked: bool) {
+        self.panel_auth_lock_changed(locked);
         if !self.panel.enabled {
             return;
         }
@@ -1377,6 +1412,7 @@ impl Skarn {
                 })
                 .collect(),
             pending_requests: core.requests.len(),
+            auth: self.panel_auth_status(),
         }
     }
 }
