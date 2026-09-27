@@ -1586,13 +1586,14 @@ impl Skarn {
         let path = config_path();
         let result = match load(&path) {
             Ok(config) => {
-                self.config = config.clone();
+                let old = std::mem::replace(&mut self.config, config.clone());
                 // A reload goes back to the file: `configure-output` overrides are forgotten
                 // (02 I31). A file that fails to load keeps them, as it keeps everything else.
                 self.backend.output_overrides.clear();
                 // Before the environment is applied, which carries `SKARN_SOCKET`.
                 self.ipc_apply_config(&config.ipc);
                 self.apply_config(&config);
+                self.apply_panel_config(&old, &config);
                 self.apply_input_config(&config);
                 // `[capture] indicator` shows or hides it at once.
                 self.ui_sharing_changed();

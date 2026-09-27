@@ -16,8 +16,16 @@ use std::{fmt, path::PathBuf};
 
 use chrono::format::{Fixed, Item, Numeric, StrftimeItems};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
+use skarn_panel_proto::config as proto;
+use tracing::{debug, info};
 
-use crate::screenshot::config::{pieces, PathEnv, Piece, Variables};
+use crate::{
+    config::Config,
+    decor::DecorationsConfig,
+    lock::LockConfig,
+    screenshot::config::{pieces, PathEnv, Piece, Variables},
+    state::Skarn,
+};
 
 /// A range check for one numeric key, as a `deserialize_with` function: the key's name is in the
 /// message, since the error only carries the value's line and column. A NaN is outside every
@@ -218,6 +226,62 @@ impl PanelConfig {
             format!("panel.tray: enable={}", self.tray.enable),
             format!("panel.system_monitor: gpu={}", self.system_monitor.gpu.as_str()),
         ]
+    }
+
+    /// What skarn-panel-helper is told (04 §1.8, contract A6): the helper-facing keys of
+    /// `[panel]`, `[lock] lock_on_sleep`/`lock_on_logind_request` and `[decorations] icon_theme`,
+    /// expanded with `env` and switched-off services as `None`. Sent in the helper's `Hello` and
+    /// again whenever it changes ([`PanelConfigDiff::helper`]).
+    pub fn helper_config(
+        &self,
+        lock: &LockConfig,
+        decorations: &DecorationsConfig,
+        env: &PathEnv,
+    ) -> proto::PanelHelperConfig {
+        let weather = &self.weather;
+        let notifications = &self.notifications;
+        let clipboard = &self.clipboard;
+        let place = weather.place.trim();
+        proto::PanelHelperConfig {
+            favourites_file: self.launcher.favourites_path(env),
+            calculator: self.launcher.calculator.into(),
+            currency_rates: self.launcher.currency_rates,
+            weather: weather.enable.then(|| proto::WeatherSettings {
+                place: (!place.is_empty()).then(|| place.to_owned()),
+                coordinates: weather.coordinates(),
+                units: weather.units.into(),
+                refresh_minutes: weather.refresh_minutes,
+                ip_location: weather.ip_location,
+            }),
+            notifications: notifications.enable.then_some(proto::NotificationSettings {
+                history_size: notifications.history_size,
+                history_days: notifications.history_days,
+            }),
+            clipboard: clipboard.enable.then_some(proto::ClipboardSettings {
+                history_size: clipboard.history_size,
+                max_item_bytes: u64::from(clipboard.max_item_mib) << 20,
+                persist: clipboard.persist,
+                record_sandboxed: clipboard.record_sandboxed,
+            }),
+            wallpaper_folder: self.wallpaper.folder.expand(env),
+            tray: self.tray.enable,
+            gpu: self.system_monitor.gpu.into(),
+            sandbox: self.sandbox,
+            // `""` as written: the helper finds the desktop's theme as the titlebars do.
+            icon_theme: decorations.icon_theme.trim().to_owned(),
+            lock_on_sleep: lock.lock_on_sleep,
+            lock_on_logind_request: lock.lock_on_logind_request,
+        }
+    }
+
+    /// What skarn-auth is told (04 §1.8, contract A6, L5): `[lock] pam_service`, the expanded
+    /// `pam_config_dir` and `[panel] polkit_agent`.
+    pub fn auth_config(&self, lock: &LockConfig, env: &PathEnv) -> proto::AuthHelperConfig {
+        proto::AuthHelperConfig {
+            pam_service: lock.pam_service.as_str().to_owned(),
+            pam_config_dir: lock.pam_config_dir.as_ref().map(|dir| dir.expand(env)),
+            polkit_agent: self.polkit_agent,
+        }
     }
 }
 
@@ -1048,6 +1112,227 @@ impl GpuSource {
     }
 }
 
+// The config's enums on the wire (contract A6). Separate types, so that the wire's variant order
+// (its format) and the config's spellings can change apart.
+
+impl From<Calculator> for proto::CalcMode {
+    fn from(calculator: Calculator) -> Self {
+        match calculator {
+            Calculator::Auto => proto::CalcMode::Auto,
+            Calculator::Qalc => proto::CalcMode::Qalc,
+            Calculator::Builtin => proto::CalcMode::Builtin,
+            Calculator::Off => proto::CalcMode::Off,
+        }
+    }
+}
+
+impl From<TemperatureUnits> for proto::TemperatureUnits {
+    fn from(units: TemperatureUnits) -> Self {
+        match units {
+            TemperatureUnits::Celsius => proto::TemperatureUnits::Celsius,
+            TemperatureUnits::Fahrenheit => proto::TemperatureUnits::Fahrenheit,
+        }
+    }
+}
+
+impl From<GpuSource> for proto::GpuSource {
+    fn from(gpu: GpuSource) -> Self {
+        match gpu {
+            GpuSource::Auto => proto::GpuSource::Auto,
+            GpuSource::Nvidia => proto::GpuSource::Nvidia,
+            GpuSource::Amd => proto::GpuSource::Amd,
+            GpuSource::None => proto::GpuSource::None,
+        }
+    }
+}
+
+/// `[panel.wallpaper] fill` in `Req::WallpaperDecode` (contract A6, A23; CORE.3 sends it).
+impl From<WallpaperFill> for skarn_panel_proto::panel::WallpaperFill {
+    fn from(fill: WallpaperFill) -> Self {
+        use skarn_panel_proto::panel::WallpaperFill as Wire;
+        match fill {
+            WallpaperFill::Cover => Wire::Cover,
+            WallpaperFill::Contain => Wire::Contain,
+            WallpaperFill::Stretch => Wire::Stretch,
+        }
+    }
+}
+
+/// What a reload changed for the panel, by who has to act on it (04 §1.6, contract A24): each
+/// class names the keys whose change it reports, and the bodies of
+/// [`Skarn::on_panel_config_changed`] each look at theirs. The new values are in
+/// [`crate::panel::Panel::config`] (and [`Skarn::config`]) by the time the hook runs.
+///
+/// Every class is reported whether the panel is on or off; a body does nothing while
+/// `self.panel.enabled` is false, and switching the panel on builds everything from the config
+/// as it then is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PanelConfigDiff {
+    /// `[general] panel`, when it changed: the helpers start or stop, the surfaces open or close,
+    /// the panel's default binds come or go (CORE.2, KIT.7, CMP.1; `compile_binds` reads it).
+    pub enabled: Option<bool>,
+    /// The surfaces and their layout: `[panel] position`, `height`, `font`, `font_size`,
+    /// `outputs`, `workspace_pills` and `[panel.wallpaper] enable` (relaid out at the next frame;
+    /// a new height moves the zone; `outputs` and the wallpaper open or close surfaces). KIT.7.
+    pub layout: bool,
+    /// The clocks: `clock_format`, `clock_tooltip_format`, `date_format`, `first_weekday` (the
+    /// next tick; the wall clock re-arms, a format gaining seconds ticks every second).
+    pub clock: bool,
+    /// The panel's colours: `[decorations] accent` and the `panel_*` keys (the theme rebuilt, a
+    /// restyle at the next frame). The titlebar keys are not the panel's.
+    pub theme: bool,
+    /// `[panel.launcher] search_url` and `terminal`: read at their next use.
+    pub launcher: bool,
+    /// What the components read when they next need it: the toasts' timing
+    /// (`toast_min_seconds`, `toast_max_seconds`, `honour_app_timeout`, `critical_in_dnd`),
+    /// `[panel.mixer]`, `[panel.wallpaper] fill` and `transition_ms`, and `[panel.clipboard]
+    /// ignore_apps` (Skarn filters offers before the helper sees them, A21).
+    pub components: bool,
+    /// `[idle] lock_after` and `screen_off_after`: re-armed, counting from now (L5).
+    pub idle: bool,
+    /// skarn-panel-helper's config, when any key it is built from changed
+    /// ([`PanelConfig::helper_config`]): sent as `ToHelper::Config`. `sandbox` applies at the
+    /// helper's next start; a favourites file in another directory restarts it under the sandbox
+    /// (A28, CORE.2).
+    pub helper: Option<proto::PanelHelperConfig>,
+    /// skarn-auth's config, when it changed ([`PanelConfig::auth_config`]): sent as
+    /// `ToAuth::Config`.
+    pub auth: Option<proto::AuthHelperConfig>,
+}
+
+impl PanelConfigDiff {
+    /// The change from `old` to `new`, with paths expanded with `env`.
+    pub fn between(old: &Config, new: &Config, env: &PathEnv) -> PanelConfigDiff {
+        let helper = |config: &Config| config.panel.helper_config(&config.lock, &config.decorations, env);
+        let auth = |config: &Config| config.panel.auth_config(&config.lock, env);
+        let (new_helper, new_auth) = (helper(new), auth(new));
+        PanelConfigDiff {
+            enabled: (old.general.panel != new.general.panel).then_some(new.general.panel),
+            layout: layout_keys(&old.panel) != layout_keys(&new.panel),
+            clock: clock_keys(&old.panel) != clock_keys(&new.panel),
+            theme: theme_keys(&old.decorations) != theme_keys(&new.decorations),
+            launcher: launcher_keys(&old.panel) != launcher_keys(&new.panel),
+            components: component_keys(&old.panel) != component_keys(&new.panel),
+            idle: (old.idle.lock_after, old.idle.screen_off_after) != (new.idle.lock_after, new.idle.screen_off_after),
+            helper: (helper(old) != new_helper).then_some(new_helper),
+            auth: (auth(old) != new_auth).then_some(new_auth),
+        }
+    }
+
+    /// Whether nothing of the panel changed.
+    pub fn is_empty(&self) -> bool {
+        *self == PanelConfigDiff::default()
+    }
+
+    /// The names of the classes that changed, for the log.
+    pub fn names(&self) -> Vec<&'static str> {
+        [
+            ("enabled", self.enabled.is_some()),
+            ("layout", self.layout),
+            ("clock", self.clock),
+            ("theme", self.theme),
+            ("launcher", self.launcher),
+            ("components", self.components),
+            ("idle", self.idle),
+            ("helper", self.helper.is_some()),
+            ("auth", self.auth.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, changed)| changed.then_some(name))
+        .collect()
+    }
+}
+
+// The keys of each class of `PanelConfigDiff`, compared as tuples. Every key of `[panel]` is in
+// one of them or in the helpers' configs; the diff's tests change each key in turn.
+
+fn layout_keys(panel: &PanelConfig) -> impl PartialEq + '_ {
+    (
+        panel.position,
+        panel.height,
+        &panel.font,
+        panel.font_size,
+        &panel.outputs,
+        panel.workspace_pills,
+        panel.wallpaper.enable,
+    )
+}
+
+fn clock_keys(panel: &PanelConfig) -> impl PartialEq + '_ {
+    (
+        &panel.clock_format,
+        &panel.clock_tooltip_format,
+        &panel.date_format,
+        panel.first_weekday,
+    )
+}
+
+fn theme_keys(decorations: &DecorationsConfig) -> impl PartialEq {
+    let d = decorations;
+    [
+        d.accent,
+        d.panel_background,
+        d.panel_popup_background,
+        d.panel_card,
+        d.panel_card_hover,
+        d.panel_card_active,
+        d.panel_border,
+        d.panel_divider,
+        d.panel_text,
+        d.panel_subtext,
+        d.panel_on_accent,
+        d.panel_negative,
+        d.panel_neutral,
+        d.panel_positive,
+        d.panel_desktop,
+    ]
+}
+
+fn launcher_keys(panel: &PanelConfig) -> impl PartialEq + '_ {
+    (&panel.launcher.search_url, &panel.launcher.terminal)
+}
+
+fn component_keys(panel: &PanelConfig) -> impl PartialEq + '_ {
+    let notifications = &panel.notifications;
+    (
+        (
+            notifications.toast_min_seconds,
+            notifications.toast_max_seconds,
+            notifications.honour_app_timeout,
+            notifications.critical_in_dnd,
+        ),
+        &panel.mixer,
+        panel.wallpaper.fill,
+        panel.wallpaper.transition_ms,
+        &panel.clipboard.ignore_apps,
+    )
+}
+
+impl Skarn {
+    /// Applies `new`'s panel keys after a reload from `old` (04 §1.6): records `[general] panel`
+    /// and `[panel]` in [`Skarn::panel`], gives the kit the panel's font family (L7), and tells
+    /// the areas what changed through [`Skarn::on_panel_config_changed`], unless nothing did.
+    /// Called by [`Skarn::try_reload_config`] after [`Skarn::apply_config`].
+    pub fn apply_panel_config(&mut self, old: &Config, new: &Config) {
+        let diff = PanelConfigDiff::between(old, new, &PathEnv::current());
+        self.panel.enabled = new.general.panel;
+        if self.panel.config != new.panel {
+            self.panel.config = new.panel.clone();
+        }
+        self.decorations.set_panel_font(&new.panel.font);
+        if diff.is_empty() {
+            return;
+        }
+        match diff.enabled {
+            Some(true) => info!("panel switched on"),
+            Some(false) => info!("panel switched off"),
+            None => {}
+        }
+        debug!(changed = ?diff.names(), "panel config changed");
+        self.on_panel_config_changed(&diff);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1519,5 +1804,396 @@ gpu = "nvidia"
             off[2]
         );
         assert!(off[5].contains("folder=/data/Bilder/Wallpapers"), "{}", off[5]);
+    }
+
+    fn example() -> Config {
+        parse(include_str!("../../config.example.toml")).unwrap()
+    }
+
+    #[test]
+    fn the_example_tells_the_helpers_what_04_says() {
+        let config = example();
+        let helper = config.panel.helper_config(&config.lock, &config.decorations, &env());
+        assert_eq!(
+            helper,
+            proto::PanelHelperConfig {
+                favourites_file: "/home/me/.state/skarn/panel/favourites.json".into(),
+                calculator: proto::CalcMode::Auto,
+                currency_rates: true,
+                weather: Some(proto::WeatherSettings {
+                    place: None,
+                    coordinates: None,
+                    units: proto::TemperatureUnits::Celsius,
+                    refresh_minutes: 15,
+                    ip_location: true,
+                }),
+                notifications: Some(proto::NotificationSettings {
+                    history_size: 200,
+                    history_days: 7,
+                }),
+                clipboard: Some(proto::ClipboardSettings {
+                    history_size: 500,
+                    max_item_bytes: 32 * 1024 * 1024,
+                    persist: true,
+                    record_sandboxed: true,
+                }),
+                wallpaper_folder: "/data/Bilder/Wallpapers".into(),
+                tray: true,
+                gpu: proto::GpuSource::Auto,
+                sandbox: true,
+                icon_theme: String::new(),
+                lock_on_sleep: true,
+                lock_on_logind_request: true,
+            }
+        );
+        assert_eq!(
+            config.panel.auth_config(&config.lock, &env()),
+            proto::AuthHelperConfig {
+                pam_service: "skarn-lock".into(),
+                pam_config_dir: None,
+                polkit_agent: true,
+            }
+        );
+    }
+
+    /// A config with every helper-facing key away from its default.
+    fn everything_set() -> Config {
+        parse(
+            r#"
+[decorations]
+icon_theme = " Papirus-Dark "
+
+[lock]
+pam_service = "login"
+pam_config_dir = "$XDG_DATA_HOME/pam"
+lock_on_sleep = false
+lock_on_logind_request = false
+
+[panel]
+polkit_agent = false
+sandbox = false
+
+[panel.launcher]
+favourites_file = "~/favs.json"
+calculator = "builtin"
+currency_rates = false
+
+[panel.weather]
+place = " Stockholm "
+latitude = 59.33
+longitude = 18.07
+units = "fahrenheit"
+refresh_minutes = 30
+ip_location = false
+
+[panel.notifications]
+history_size = 0
+history_days = 365
+
+[panel.clipboard]
+persist = false
+history_size = 1000
+max_item_mib = 256
+record_sandboxed = false
+
+[panel.wallpaper]
+folder = "/mnt/HDD/Pictures/Wallpapers"
+
+[panel.tray]
+enable = false
+
+[panel.system_monitor]
+gpu = "nvidia"
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn every_helper_key_reaches_its_field() {
+        let config = everything_set();
+        let helper = config.panel.helper_config(&config.lock, &config.decorations, &env());
+        assert_eq!(helper.favourites_file, PathBuf::from("/home/me/favs.json"));
+        assert_eq!(helper.calculator, proto::CalcMode::Builtin);
+        assert!(!helper.currency_rates);
+        assert_eq!(
+            helper.weather,
+            Some(proto::WeatherSettings {
+                place: Some("Stockholm".into()),
+                coordinates: Some((59.33, 18.07)),
+                units: proto::TemperatureUnits::Fahrenheit,
+                refresh_minutes: 30,
+                ip_location: false,
+            })
+        );
+        assert_eq!(
+            helper.notifications,
+            Some(proto::NotificationSettings {
+                history_size: 0,
+                history_days: 365,
+            })
+        );
+        assert_eq!(
+            helper.clipboard,
+            Some(proto::ClipboardSettings {
+                history_size: 1000,
+                max_item_bytes: 256 << 20,
+                persist: false,
+                record_sandboxed: false,
+            })
+        );
+        assert_eq!(helper.wallpaper_folder, PathBuf::from("/mnt/HDD/Pictures/Wallpapers"));
+        assert!(!helper.tray);
+        assert_eq!(helper.gpu, proto::GpuSource::Nvidia);
+        assert!(!helper.sandbox);
+        assert_eq!(helper.icon_theme, "Papirus-Dark");
+        assert!(!helper.lock_on_sleep && !helper.lock_on_logind_request);
+        assert_eq!(
+            config.panel.auth_config(&config.lock, &env()),
+            proto::AuthHelperConfig {
+                pam_service: "login".into(),
+                pam_config_dir: Some("/home/me/.data/pam".into()),
+                polkit_agent: false,
+            }
+        );
+
+        // A service switched off is `None`, and the other calculators map one to one.
+        let off = parse(
+            "[panel.weather]\nenable = false\n[panel.notifications]\nenable = false\n\
+             [panel.clipboard]\nenable = false\n",
+        )
+        .unwrap();
+        let helper = off.panel.helper_config(&off.lock, &off.decorations, &env());
+        assert_eq!(
+            (helper.weather, helper.notifications, helper.clipboard),
+            (None, None, None)
+        );
+        for (calculator, mode) in [
+            (Calculator::Auto, proto::CalcMode::Auto),
+            (Calculator::Qalc, proto::CalcMode::Qalc),
+            (Calculator::Builtin, proto::CalcMode::Builtin),
+            (Calculator::Off, proto::CalcMode::Off),
+        ] {
+            assert_eq!(proto::CalcMode::from(calculator), mode);
+        }
+        for (gpu, source) in [
+            (GpuSource::Auto, proto::GpuSource::Auto),
+            (GpuSource::Nvidia, proto::GpuSource::Nvidia),
+            (GpuSource::Amd, proto::GpuSource::Amd),
+            (GpuSource::None, proto::GpuSource::None),
+        ] {
+            assert_eq!(proto::GpuSource::from(gpu), source);
+        }
+    }
+
+    #[test]
+    fn both_configs_round_trip_through_postcard_and_are_valid() {
+        use skarn_panel_proto::{wire, Validate};
+
+        for config in [example(), everything_set()] {
+            let helper = config.panel.helper_config(&config.lock, &config.decorations, &env());
+            let auth = config.panel.auth_config(&config.lock, &env());
+            helper.validate().unwrap();
+            auth.validate().unwrap();
+            let bytes = wire::encode(&helper).unwrap();
+            assert_eq!(wire::decode::<proto::PanelHelperConfig>(&bytes).unwrap(), helper);
+            let bytes = wire::encode(&auth).unwrap();
+            assert_eq!(wire::decode::<proto::AuthHelperConfig>(&bytes).unwrap(), auth);
+        }
+    }
+
+    #[test]
+    fn each_fill_maps_to_its_wire_value() {
+        use skarn_panel_proto::panel::WallpaperFill as Wire;
+
+        for (text, wire) in [
+            ("cover", Wire::Cover),
+            ("contain", Wire::Contain),
+            ("stretch", Wire::Stretch),
+        ] {
+            let fill = panel(&format!("[panel.wallpaper]\nfill = {text:?}\n"))
+                .unwrap()
+                .wallpaper
+                .fill;
+            assert_eq!(Wire::from(fill), wire, "{text}");
+        }
+    }
+
+    /// `config` with the keys at `changes` (dotted paths into its JSON form) set.
+    fn changed(config: &Config, changes: &[(&str, serde_json::Value)]) -> Config {
+        let mut json = serde_json::to_value(config).unwrap();
+        for (path, value) in changes {
+            let mut node = &mut json;
+            for key in path.split('.') {
+                let table = node.as_object_mut().unwrap_or_else(|| panic!("{path}"));
+                node = table.entry(key).or_insert(serde_json::Value::Null);
+            }
+            *node = value.clone();
+        }
+        serde_json::from_value(json).unwrap_or_else(|err| panic!("{changes:?}: {err}"))
+    }
+
+    #[test]
+    fn a_change_of_each_key_lands_in_its_class() {
+        let base = Config::default();
+        assert!(PanelConfigDiff::between(&base, &base, &env()).is_empty());
+        assert!(PanelConfigDiff::between(&example(), &example(), &env()).is_empty());
+
+        // (the keys set, the one class that must change). `[panel] position` has one value.
+        let cases: &[(&[(&str, serde_json::Value)], &str)] = &[
+            (&[("general.panel", json!(true))], "enabled"),
+            (&[("panel.height", json!(40))], "layout"),
+            (&[("panel.font", json!("Inter"))], "layout"),
+            (&[("panel.font_size", json!(12.0))], "layout"),
+            (&[("panel.outputs", json!(["DP-1"]))], "layout"),
+            (&[("panel.workspace_pills", json!(false))], "layout"),
+            (&[("panel.wallpaper.enable", json!(false))], "layout"),
+            (&[("panel.clock_format", json!("%H.%M"))], "clock"),
+            (&[("panel.clock_tooltip_format", json!("%T"))], "clock"),
+            (&[("panel.date_format", json!("%F"))], "clock"),
+            (&[("panel.first_weekday", json!("sunday"))], "clock"),
+            (
+                &[("panel.launcher.search_url", json!("https://example.org/?q=%s"))],
+                "launcher",
+            ),
+            (&[("panel.launcher.terminal", json!("foot"))], "launcher"),
+            (&[("panel.notifications.toast_min_seconds", json!(2.0))], "components"),
+            (&[("panel.notifications.toast_max_seconds", json!(30.0))], "components"),
+            (&[("panel.notifications.honour_app_timeout", json!(true))], "components"),
+            (&[("panel.notifications.critical_in_dnd", json!(false))], "components"),
+            (&[("panel.mixer.max_volume", json!(150))], "components"),
+            (&[("panel.mixer.step", json!(1))], "components"),
+            (&[("panel.wallpaper.fill", json!("stretch"))], "components"),
+            (&[("panel.wallpaper.transition_ms", json!(0))], "components"),
+            (&[("panel.clipboard.ignore_apps", json!([]))], "components"),
+            (&[("idle.lock_after", json!(0))], "idle"),
+            (&[("idle.screen_off_after", json!(60))], "idle"),
+            (&[("panel.sandbox", json!(false))], "helper"),
+            (&[("panel.launcher.favourites_file", json!("/tmp/favs.json"))], "helper"),
+            (&[("panel.launcher.calculator", json!("qalc"))], "helper"),
+            (&[("panel.launcher.currency_rates", json!(false))], "helper"),
+            (&[("panel.weather.enable", json!(false))], "helper"),
+            (&[("panel.weather.place", json!("Oslo"))], "helper"),
+            (
+                &[
+                    ("panel.weather.latitude", json!(59.9)),
+                    ("panel.weather.longitude", json!(10.7)),
+                ],
+                "helper",
+            ),
+            (&[("panel.weather.units", json!("fahrenheit"))], "helper"),
+            (&[("panel.weather.refresh_minutes", json!(60))], "helper"),
+            (&[("panel.weather.ip_location", json!(false))], "helper"),
+            (&[("panel.notifications.enable", json!(false))], "helper"),
+            (&[("panel.notifications.history_size", json!(10))], "helper"),
+            (&[("panel.notifications.history_days", json!(1))], "helper"),
+            (&[("panel.clipboard.enable", json!(false))], "helper"),
+            (&[("panel.clipboard.persist", json!(false))], "helper"),
+            (&[("panel.clipboard.history_size", json!(10))], "helper"),
+            (&[("panel.clipboard.max_item_mib", json!(1))], "helper"),
+            (&[("panel.clipboard.record_sandboxed", json!(false))], "helper"),
+            (&[("panel.wallpaper.folder", json!("/w"))], "helper"),
+            (&[("panel.tray.enable", json!(false))], "helper"),
+            (&[("panel.system_monitor.gpu", json!("amd"))], "helper"),
+            (&[("decorations.icon_theme", json!("Papirus"))], "helper"),
+            (&[("lock.lock_on_sleep", json!(false))], "helper"),
+            (&[("lock.lock_on_logind_request", json!(false))], "helper"),
+            (&[("panel.polkit_agent", json!(false))], "auth"),
+            (&[("lock.pam_service", json!("login"))], "auth"),
+            (&[("lock.pam_config_dir", json!("/etc/skarn/pam"))], "auth"),
+        ];
+        for (changes, class) in cases {
+            let diff = PanelConfigDiff::between(&base, &changed(&base, changes), &env());
+            assert_eq!(diff.names(), [*class], "{changes:?}");
+        }
+
+        // Every key of `[panel]` is one of the cases (so a new key needs a class).
+        fn leaves(prefix: &str, value: &serde_json::Value, out: &mut Vec<String>) {
+            match value.as_object() {
+                Some(table) => table
+                    .iter()
+                    .for_each(|(key, value)| leaves(&format!("{prefix}.{key}"), value, out)),
+                None => out.push(prefix.to_owned()),
+            }
+        }
+        let mut keys = Vec::new();
+        leaves("panel", &serde_json::to_value(&base.panel).unwrap(), &mut keys);
+        for key in keys.iter().filter(|key| *key != "panel.position") {
+            assert!(
+                cases
+                    .iter()
+                    .any(|(changes, _)| changes.iter().any(|(path, _)| path == key)),
+                "{key} has no class"
+            );
+        }
+
+        // Every panel colour is the theme's; the titlebars', `[idle]`'s wake rules and the
+        // external lock's colour are nobody's here.
+        let decorations = serde_json::to_value(&base.decorations).unwrap();
+        for key in decorations.as_object().unwrap().keys() {
+            let path = format!("decorations.{key}");
+            let value = match key.as_str() {
+                "icon_theme" => continue,
+                "titlebar_height" | "border_width" | "resize_handle_width" | "corner_radius" => json!(3),
+                "font_size" => json!(20.0),
+                "bold" => json!(true),
+                "font" => json!("Inter"),
+                _ => json!("#123456"),
+            };
+            let diff = PanelConfigDiff::between(&base, &changed(&base, &[(&path, value)]), &env());
+            let theirs = key == "accent" || key.starts_with("panel_");
+            assert_eq!(diff.names(), if theirs { vec!["theme"] } else { vec![] }, "{key}");
+        }
+        for (path, value) in [("idle.wake_on_key", json!(false)), ("lock.color", json!("#ff0000"))] {
+            assert!(
+                PanelConfigDiff::between(&base, &changed(&base, &[(path, value)]), &env()).is_empty(),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_diff_carries_the_new_helper_configs() {
+        let old = Config::default();
+        let new = everything_set();
+        let diff = PanelConfigDiff::between(&old, &new, &env());
+        assert_eq!(
+            diff.helper,
+            Some(new.panel.helper_config(&new.lock, &new.decorations, &env()))
+        );
+        assert_eq!(diff.auth, Some(new.panel.auth_config(&new.lock, &env())));
+        assert_eq!(diff.enabled, None);
+        let on = changed(&new, &[("general.panel", json!(true))]);
+        let diff = PanelConfigDiff::between(&new, &on, &env());
+        assert_eq!(diff.enabled, Some(true));
+        assert_eq!(diff.names(), ["enabled"]);
+        assert_eq!(PanelConfigDiff::between(&on, &new, &env()).enabled, Some(false));
+    }
+
+    #[test]
+    fn a_reload_records_the_panel_and_its_font() {
+        use crate::{input::seat_tests::Harness, ui::kit::FontFamily};
+
+        let Some(mut harness) = Harness::new() else { return };
+        let state = &mut harness.state;
+        let old = Config::default();
+        let new = changed(
+            &old,
+            &[("general.panel", json!(true)), ("panel.font", json!(" Inter "))],
+        );
+        state.apply_panel_config(&old, &new);
+        assert!(state.panel.enabled);
+        assert_eq!(state.panel.config, new.panel);
+        assert_eq!(
+            state.decorations.family_name(FontFamily::Panel).as_deref(),
+            Some("Inter")
+        );
+        state.apply_panel_config(&new, &old);
+        assert!(!state.panel.enabled);
+        assert_eq!(state.panel.config, old.panel);
+        assert_eq!(
+            state.decorations.family_name(FontFamily::Panel).as_deref(),
+            Some("JetBrainsMono Nerd Font")
+        );
     }
 }
