@@ -9,6 +9,7 @@
 
 pub mod config;
 pub mod stats;
+pub mod theme;
 
 /// The panel's state (contract A2).
 #[derive(Debug, Default)]
@@ -19,4 +20,6 @@ pub struct Panel {
     pub config: config::PanelConfig,
     /// The counters `panel-stats` answers with (A30).
     pub stats: stats::PanelStats,
+    /// The panel's palette, font and bar height (KIT.1), from `[decorations]` and `[panel]`.
+    pub theme: theme::PanelTheme,
 }

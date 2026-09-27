@@ -8,7 +8,8 @@
 //! [`FocusStop`]s for the keyboard and the [`ScrollArea`]s. The widgets in [`widgets`] are
 //! functions that append to a frame. Nothing is measured while laying out: text gets the line
 //! height its style reserves ([`Theme::line`]) and is fitted into its rectangle (ellipsised if
-//! it is too long) only when it is painted.
+//! it is too long) only when it is painted. The panel's surfaces, which size themselves to their
+//! text, measure it while laying out ([`layout::LayoutCx`], [`measure::TextMeasure`]).
 //!
 //! A frame is kept until something it was built from changes, so hit testing and keyboard
 //! navigation ([`nav`]) work on the cached frame and input never lays anything out again.
@@ -29,6 +30,8 @@
 //! them. Colours are straight 8-bit sRGB ([`Rgba`]) like the decoration colours; everything is
 //! drawn as sRGB SDR content and converted for HDR outputs by the shaders, as decorations are.
 
+pub mod layout;
+pub mod measure;
 pub mod nav;
 pub mod paint;
 pub mod text_edit;
@@ -41,7 +44,10 @@ use smithay::{
     utils::{Logical, Point, Rectangle, Size},
 };
 
-use crate::decor::{buttons::Glyph, DecorationsConfig, IconSource, Rgba};
+use crate::{
+    decor::{buttons::Glyph, DecorationsConfig, IconSource, Rgba},
+    panel::theme::PanelTheme,
+};
 
 /// A widget's identity across frames: the hash of a stable key (see [`widget_id`]).
 pub type WidgetId = u64;
@@ -89,16 +95,32 @@ pub enum TextStyle {
     Heading,
 }
 
-/// A font size (logical pixels) and weight; the family is `[decorations] font`.
+/// A font: size (logical pixels), weight and family.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Font {
     pub size: f32,
     pub bold: bool,
+    pub family: FontFamily,
+}
+
+/// Which configured family a [`Font`] uses. Only the choice travels in a frame, so `Font` stays
+/// `Copy` and primitives stay cheap to compare; the names come from the config when the text is
+/// measured or painted ([`Decorations::family_name`](crate::decor::Decorations::family_name)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FontFamily {
+    /// `[decorations] font`: the dialogs and the titles (`""`: fontconfig's sans-serif).
+    #[default]
+    Ui,
+    /// `[panel] font` ("JetBrainsMono Nerd Font").
+    Panel,
+    /// Nerd glyphs: drawn with the panel font until KIT.2 resolves a family that has them (02
+    /// §4.4).
+    Glyphs,
 }
 
 /// Line height relative to the font size, the one [`TextRenderer`](crate::decor::text::TextRenderer)
 /// rasterises with, so the lines a layout reserves are the lines text is drawn in.
-const LINE_HEIGHT_SCALE: f32 = 1.25;
+pub(crate) const LINE_HEIGHT_SCALE: f32 = 1.25;
 
 /// The dialogs' colours, corner radius and font, from `[decorations]`.
 ///
@@ -137,12 +159,35 @@ pub struct Theme {
     /// The [`Decorations::generation`](crate::decor::Decorations::generation) this theme was
     /// built from.
     pub generation: u64,
+    /// The family of every font of the theme: [`FontFamily::Ui`] for the dialogs,
+    /// [`FontFamily::Panel`] for the panel.
+    pub family: FontFamily,
+    /// A selection, an open button, the current tab.
+    pub active: Rgba,
+    /// Dividers, and the tracks of sliders and rings.
+    pub divider: Rgba,
+    /// Warnings and middling readings.
+    pub warning: Rgba,
+    /// Success.
+    pub positive: Rgba,
+    /// The colour of drop shadows: black at 40 %.
+    pub shadow: Rgba,
+    /// Corner radius of buttons and cells (the dialogs round them as their cards, the panel less).
+    pub control_radius: i32,
 }
+
+/// Black at 40 %: the drop shadow of every card (02 §3.2, a constant, 02 §13.3).
+const SHADOW: Rgba = Rgba::rgba(0, 0, 0, 0x66);
 
 impl Theme {
     /// The theme for the (sanitised) decorations config `config` of generation `generation`.
+    ///
+    /// The tokens the dialogs did not have are derived, so they keep their look: `active` is the
+    /// accent at 25 %, `divider` the outline, `warning` and `positive` Breeze Dark's, and buttons
+    /// are rounded like cards.
     pub fn new(config: &DecorationsConfig, generation: u64) -> Theme {
         let accent = config.accent.with_alpha(255);
+        let radius = config.corner_radius.clamp(6, 16);
         Theme {
             card: config.active_background.with_alpha(255),
             tile: config.inactive_background.with_alpha(255),
@@ -154,34 +199,64 @@ impl Theme {
             danger: config.close_hover,
             outline: config.inactive_border,
             scrim: Rgba::rgba(0, 0, 0, 0x80),
-            radius: config.corner_radius.clamp(6, 16),
+            radius,
             font_size: config.font_size,
             bold: config.bold,
             generation,
+            family: FontFamily::Ui,
+            active: accent.with_alpha(0x40),
+            divider: config.inactive_border,
+            warning: Rgba::rgb(0xf6, 0x74, 0x00),
+            positive: Rgba::rgb(0x27, 0xae, 0x60),
+            shadow: SHADOW,
+            control_radius: radius,
+        }
+    }
+
+    /// The panel's palette (03 §1.4) for the kit's widgets: every colour keeps its alpha (the
+    /// panel is translucent, unlike the dialogs' opaque cards), cards are rounded by 6 and
+    /// buttons and cells by 4, and every font is the panel's family.
+    pub fn panel(theme: &PanelTheme, generation: u64) -> Theme {
+        Theme {
+            card: theme.popup,
+            tile: theme.card,
+            text: theme.text,
+            text_dim: theme.subtext,
+            accent: theme.accent,
+            on_accent: theme.on_accent,
+            hover: theme.card_hover,
+            danger: theme.negative,
+            outline: theme.border,
+            // The polkit dialog's and the weather card's scrim (03 §1.4).
+            scrim: Rgba::rgba(0, 0, 0, 0x59),
+            radius: 6,
+            font_size: theme.font_size,
+            bold: false,
+            generation,
+            family: FontFamily::Panel,
+            active: theme.card_active,
+            divider: theme.divider,
+            warning: theme.neutral,
+            positive: theme.positive,
+            shadow: SHADOW,
+            control_radius: 4,
         }
     }
 
     /// The font of `style`.
     pub fn font(&self, style: TextStyle) -> Font {
         let u = self.font_size;
-        match style {
-            TextStyle::Title => Font {
-                size: u * 1.4,
-                bold: true,
-            },
-            TextStyle::Body => Font {
-                size: u,
-                bold: self.bold,
-            },
-            TextStyle::Strong => Font { size: u, bold: true },
-            TextStyle::Caption => Font {
-                size: u * 0.9,
-                bold: self.bold,
-            },
-            TextStyle::Heading => Font {
-                size: u * 0.9,
-                bold: true,
-            },
+        let (size, bold) = match style {
+            TextStyle::Title => (u * 1.4, true),
+            TextStyle::Body => (u, self.bold),
+            TextStyle::Strong => (u, true),
+            TextStyle::Caption => (u * 0.9, self.bold),
+            TextStyle::Heading => (u * 0.9, true),
+        };
+        Font {
+            size,
+            bold,
+            family: self.family,
         }
     }
 
@@ -742,12 +817,26 @@ mod tests {
             theme.font(TextStyle::Title),
             Font {
                 size: 13.0 * 1.4,
-                bold: true
+                bold: true,
+                family: FontFamily::Ui,
             }
         );
         assert_eq!(theme.line(TextStyle::Title), 23);
         assert_eq!(theme.line(TextStyle::Caption), 15);
         assert!(!theme.font(TextStyle::Body).bold && theme.font(TextStyle::Heading).bold);
+        // The panel's tokens, derived so the dialogs keep their look (02 §3.2).
+        assert_eq!(theme.family, FontFamily::Ui);
+        assert_eq!(theme.active, Rgba::rgba(0x3d, 0xae, 0xe9, 0x40));
+        assert_eq!(theme.divider, theme.outline);
+        assert_eq!(theme.warning, Rgba::rgb(0xf6, 0x74, 0x00));
+        assert_eq!(theme.positive, Rgba::rgb(0x27, 0xae, 0x60));
+        assert_eq!(theme.shadow, Rgba::rgba(0, 0, 0, 0x66));
+        assert_eq!(theme.control_radius, theme.radius);
+        let panel = Theme {
+            family: FontFamily::Panel,
+            ..theme.clone()
+        };
+        assert_eq!(panel.font(TextStyle::Caption).family, FontFamily::Panel);
 
         // Translucent backgrounds become opaque; the radius stays in 6..=16.
         let config = DecorationsConfig {

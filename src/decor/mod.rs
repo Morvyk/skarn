@@ -75,7 +75,10 @@ use smithay::{
         Color32F,
     },
     desktop::Window,
-    reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+    reexports::{
+        calloop::ping::{make_ping, PingSource},
+        wayland_server::protocol::wl_buffer::WlBuffer,
+    },
     utils::{Logical, Physical, Point, Rectangle, Scale, Size},
     wayland::shm::{with_buffer_contents, BufferData},
 };
@@ -87,6 +90,7 @@ use crate::{
     render::{CornerClip, VulkanRenderer},
     shell::ResizeEdge,
     state::Skarn,
+    ui::kit::FontFamily,
 };
 
 pub use buttons::Button;
@@ -670,8 +674,19 @@ impl SolidPart {
         rect: Rectangle<i32, Logical>,
         scale: Scale<f64>,
     ) -> SolidColorRenderElement {
-        let geometry = physical_rect(origin, rect, scale);
+        self.element_at(physical_rect(origin, rect, scale))
+    }
+
+    /// The element for the part covering `geometry` (physical, relative to the output): the
+    /// kit's painter, which slides surfaces by whole physical pixels, computes it itself.
+    pub(crate) fn element_at(&self, geometry: Rectangle<i32, Physical>) -> SolidColorRenderElement {
         SolidColorRenderElement::new(self.id.clone(), geometry, self.commit, self.color, Kind::Unspecified)
+    }
+
+    /// The commit counter, which moves only when the size or the colour changes.
+    #[cfg(test)]
+    pub(crate) fn commit(&self) -> CommitCounter {
+        self.commit
     }
 }
 
@@ -741,7 +756,9 @@ pub fn with_decoration<T>(window: &Window, f: impl FnOnce(&mut WindowDecoration)
 }
 
 /// The text renderer, loaded on a thread at startup because scanning the system fonts takes
-/// a while and nothing needs text before the first window appears.
+/// a while and nothing needs text before the first window appears. The titles and the dialogs
+/// wait for it on first use ([`Decorations::text_renderer`]); the panel never does
+/// ([`Decorations::text_ready`]).
 enum TextState {
     Loading(JoinHandle<TextRenderer>),
     Ready(Box<TextRenderer>),
@@ -758,6 +775,11 @@ pub struct Decorations {
     text: TextState,
     icons: IconLoader,
     glyphs: HashMap<(Button, bool, u32, Rgba), MemoryRenderBuffer>,
+    /// Pinged by the font loader thread when it is done, until the panel's host takes it
+    /// ([`Decorations::take_fonts_loaded`]).
+    fonts_loaded: Option<PingSource>,
+    /// `[panel] font`, trimmed (`""`: fontconfig's monospace), for [`FontFamily::Panel`].
+    panel_font: String,
 }
 
 impl Decorations {
@@ -765,12 +787,29 @@ impl Decorations {
     pub fn new(config: &DecorationsConfig) -> Decorations {
         let config = config.sanitised();
         let icons = IconLoader::new(theme_option(&config));
+        let (ping, fonts_loaded) = match make_ping() {
+            Ok((ping, source)) => (Some(ping), Some(source)),
+            Err(err) => {
+                warn!("cannot create the font loader's wakeup ({err}); the panel draws its text late");
+                (None, None)
+            }
+        };
+        let loader = std::thread::spawn(move || {
+            let renderer = TextRenderer::new();
+            // Wakes the loop so the panel, which never waits for the fonts, draws its text now.
+            if let Some(ping) = ping {
+                ping.ping();
+            }
+            renderer
+        });
         Decorations {
             config,
             generation: 1,
-            text: TextState::Loading(std::thread::spawn(TextRenderer::new)),
+            text: TextState::Loading(loader),
             icons,
             glyphs: HashMap::new(),
+            fonts_loaded,
+            panel_font: crate::panel::config::PanelConfig::default().font,
         }
     }
 
@@ -808,8 +847,60 @@ impl Decorations {
         self.generation
     }
 
+    /// Whether the text renderer is loaded, without waiting for it (02 §4.1): the panel measures
+    /// and draws text only once this is true, and lays out provisionally until then. The loader
+    /// thread pings [`Decorations::take_fonts_loaded`]'s source when it finishes, so whoever
+    /// registered it knows when to lay out again.
+    pub(crate) fn text_ready(&mut self) -> bool {
+        match &self.text {
+            TextState::Loading(handle) if handle.is_finished() => {
+                // Finished: joining returns at once.
+                self.text_renderer().is_some()
+            }
+            TextState::Loading(_) | TextState::Failed => false,
+            TextState::Ready(_) => true,
+        }
+    }
+
+    /// The source the font loader thread pings when it is done, once: the panel's host
+    /// registers it on the event loop and lays its surfaces out again when it fires. Until it
+    /// is registered the ping waits in it.
+    // Registered by the panel's host (KIT.7).
+    #[allow(dead_code)]
+    pub(crate) fn take_fonts_loaded(&mut self) -> Option<PingSource> {
+        self.fonts_loaded.take()
+    }
+
+    /// Sets the family of [`FontFamily::Panel`] (`[panel] font`); returns whether it changed.
+    /// A change moves the generation, since every text drawn in the old family is stale.
+    // Called when the panel's config is applied (CFG.3, KIT.7).
+    #[allow(dead_code)]
+    pub(crate) fn set_panel_font(&mut self, font: &str) -> bool {
+        let font = font.trim();
+        if font == self.panel_font {
+            return false;
+        }
+        self.panel_font = font.to_owned();
+        self.generation += 1;
+        true
+    }
+
+    /// The name to give fontconfig for `family` (`None`: its sans-serif default).
+    pub fn family_name(&self, family: FontFamily) -> Option<String> {
+        match family {
+            FontFamily::Ui => (!self.config.font.trim().is_empty()).then(|| self.config.font.trim().to_owned()),
+            // The glyphs are the panel font's until KIT.2 looks for a Nerd family (02 §4.4).
+            FontFamily::Panel | FontFamily::Glyphs => Some(if self.panel_font.is_empty() {
+                "monospace".to_owned()
+            } else {
+                self.panel_font.clone()
+            }),
+        }
+    }
+
     /// The text renderer, waiting for the loader thread the first time. The compositor's
-    /// dialogs share it with the titles.
+    /// dialogs share it with the titles; the panel asks [`Decorations::text_ready`] first and
+    /// never waits.
     pub(crate) fn text_renderer(&mut self) -> Option<&mut TextRenderer> {
         if let TextState::Loading(_) = self.text {
             let TextState::Loading(handle) = std::mem::replace(&mut self.text, TextState::Failed) else {
@@ -833,7 +924,7 @@ impl Decorations {
     /// The title font at output scale `scale`: the configured family, size and weight.
     pub(crate) fn font_spec(&self, scale: f64) -> FontSpec {
         FontSpec {
-            family: (!self.config.font.trim().is_empty()).then(|| self.config.font.trim().to_owned()),
+            family: self.family_name(FontFamily::Ui),
             size_px: self.config.font_size * scale as f32,
             bold: self.config.bold,
         }
@@ -1663,6 +1754,53 @@ mod tests {
         let described = DecorationsConfig::default().describe_colours();
         let expected: Vec<String> = BREEZE_DARK.iter().map(|(key, colour)| format!("{key}={colour}")).collect();
         assert_eq!(described, expected.join(" "));
+    }
+
+    #[test]
+    fn families_follow_the_config_and_the_fonts_are_never_waited_for() {
+        let mut deco = Decorations::new(&DecorationsConfig {
+            font: " Noto Sans ".into(),
+            ..DecorationsConfig::default()
+        });
+        assert_eq!(deco.family_name(FontFamily::Ui).as_deref(), Some("Noto Sans"));
+        assert_eq!(
+            deco.family_name(FontFamily::Panel).as_deref(),
+            Some("JetBrainsMono Nerd Font")
+        );
+        let panel = deco.family_name(FontFamily::Panel);
+        assert_eq!(deco.family_name(FontFamily::Glyphs), panel);
+        let generation = deco.generation();
+        assert!(!deco.set_panel_font("JetBrainsMono Nerd Font "), "unchanged");
+        assert!(deco.set_panel_font(""));
+        assert_eq!(deco.generation(), generation + 1, "texts in the old family are stale");
+        assert_eq!(deco.family_name(FontFamily::Panel).as_deref(), Some("monospace"));
+        let plain = Decorations::new(&DecorationsConfig::default());
+        assert_eq!(plain.family_name(FontFamily::Ui), None);
+
+        // The loader pings its source when it is done; `text_ready` never waits for it.
+        let source = deco.take_fonts_loaded().expect("a wakeup for the fonts");
+        assert!(deco.take_fonts_loaded().is_none(), "taken once");
+        let mut event_loop: smithay::reexports::calloop::EventLoop<bool> =
+            smithay::reexports::calloop::EventLoop::try_new().unwrap();
+        event_loop
+            .handle()
+            .insert_source(source, |(), _, pinged| *pinged = true)
+            .unwrap();
+        let mut pinged = false;
+        let started = Instant::now();
+        while !pinged && started.elapsed() < std::time::Duration::from_secs(60) {
+            // Only asks; the loop's own wait is what blocks here.
+            let _ = deco.text_ready();
+            event_loop
+                .dispatch(std::time::Duration::from_millis(100), &mut pinged)
+                .unwrap();
+        }
+        assert!(pinged, "the loader pinged");
+        // The thread may still be returning after its ping.
+        while !deco.text_ready() && started.elapsed() < std::time::Duration::from_secs(60) {
+            std::thread::yield_now();
+        }
+        assert!(deco.text_ready());
     }
 
     #[test]

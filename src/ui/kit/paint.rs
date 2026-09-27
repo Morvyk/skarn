@@ -35,23 +35,48 @@
 //! size an element can have by at most a pixel on the side the viewport cuts. The [`CornerClip`]
 //! keeps the whole rectangle, so a tile half scrolled out keeps its rounded corners exactly where
 //! they were.
+//!
+//! # Opacity and offset
+//!
+//! A panel surface fades and slides as a group ([`PaintCx::opacity`], [`PaintCx::offset`]). The
+//! opacity multiplies every fill's colour (a fill's commit moves only when the product does) and
+//! is every texture element's alpha, which the texture shader multiplies by. The offset moves
+//! every element by whole physical pixels, so a sliding surface keeps its textures 1:1 and its
+//! fills seamless, and the damage tracker damages only the old and the new geometry.
+//!
+//! # Fonts
+//!
+//! A text's font names a family ([`super::FontFamily`]), resolved by the decorations. The
+//! dialogs' [`Painter::elements`] waits for the fonts the first time it draws text, as S1 did;
+//! [`Painter::paint`] never waits: while the fonts load it leaves text out and says so
+//! ([`Painter::provisional`]), and the owner paints again when they arrive.
+//!
+//! # Scales
+//!
+//! A painter keeps what one paint used, so a surface drawn at two scales (the display and a
+//! capture at another scale) would rasterise everything again at every paint. [`PainterSet`]
+//! keeps one painter per scale.
 
 use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
+    time::Duration,
 };
 
 use smithay::{
-    backend::renderer::element::{
-        memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
-        Kind,
+    backend::renderer::{
+        element::{
+            memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+            Kind,
+        },
+        Color32F,
     },
     utils::{Logical, Physical, Point, Rectangle, Scale, Size},
 };
 use tracing::warn;
 
-use super::{Align, Font, Frame, Prim, PrimKey, Rect, ThumbKey};
+use super::{Align, Font, FontFamily, Frame, Prim, PrimKey, Rect, ThumbKey};
 use crate::{
     backend::render_elements::{ColorManaged, SkarnRenderElement},
     capture::views::ViewTexture,
@@ -105,10 +130,10 @@ impl Texture {
     }
 }
 
-/// What a text texture depends on: the text, the font size (physical, in 1/64 px) and weight,
-/// the colour, the width available (physical pixels), the output scale (in 1/1000) and the
-/// decorations' generation (the font family).
-type TextKey = (String, u32, bool, Rgba, u32, u32, u64);
+/// What a text texture depends on: the text, the font size (physical, in 1/64 px), weight and
+/// family, the colour, the width available (physical pixels), the output scale (in 1/1000) and
+/// the decorations' generation (the families' names).
+type TextKey = (String, u32, bool, FontFamily, Rgba, u32, u32, u64);
 
 /// A decoded icon and the source it was decoded from (compared on every use: the key is only
 /// a hash of it).
@@ -129,6 +154,26 @@ pub struct Painter {
     icons: HashMap<(u64, u32, u64), CachedIcon>,
     /// Glyphs by (glyph, size in pixels, colour).
     glyphs: HashMap<(Glyph, u32, Rgba), Texture>,
+    /// The last paint left text out because the fonts were loading.
+    provisional: bool,
+}
+
+/// Where and how a frame is painted: the surface's place on the output and its group opacity
+/// and slide, the output's scale and colour state, and what the painter draws with.
+pub struct PaintCx<'a> {
+    /// The frame's top-left corner, logical, relative to the output.
+    pub origin: Point<i32, Logical>,
+    /// An animated slide added to `origin`, rounded to whole physical pixels.
+    pub offset: Point<f64, Logical>,
+    /// The group opacity, 0 ..= 1 (fades).
+    pub opacity: f32,
+    pub scale: Scale<f64>,
+    pub renderer: &'a mut VulkanRenderer,
+    /// Fonts, icons and the text renderer.
+    pub deco: &'a mut Decorations,
+    /// The pictures of [`Prim::Thumb`]s.
+    pub thumbs: &'a dyn ThumbSource,
+    pub output_color: &'a OutputColorState,
 }
 
 impl std::fmt::Debug for Painter {
@@ -138,6 +183,7 @@ impl std::fmt::Debug for Painter {
             .field("texts", &self.texts.len())
             .field("icons", &self.icons.len())
             .field("glyphs", &self.glyphs.len())
+            .field("provisional", &self.provisional)
             .finish()
     }
 }
@@ -160,7 +206,8 @@ impl Painter {
     /// The render elements of `frame` with the card's top-left corner at `origin` (logical,
     /// relative to the output), front to back, for an output at `scale` in the colour state
     /// `output_color`. Pictures come from `thumbs`; fonts, icons and the text renderer from
-    /// `deco`.
+    /// `deco`. The dialogs' way in: it waits for the fonts the first time a frame has text, as
+    /// S1 always did, and draws opaque and in place.
     #[allow(clippy::too_many_arguments)]
     pub fn elements(
         &mut self,
@@ -172,14 +219,49 @@ impl Painter {
         thumbs: &dyn ThumbSource,
         output_color: &OutputColorState,
     ) -> Vec<SkarnRenderElement> {
+        if frame.prims.iter().any(|prim| matches!(prim, Prim::Text { .. })) {
+            // Loads the fonts if they are not yet: `paint` itself never waits.
+            deco.text_renderer();
+        }
+        self.paint(
+            frame,
+            &mut PaintCx {
+                origin,
+                offset: Point::default(),
+                opacity: 1.0,
+                scale,
+                renderer,
+                deco,
+                thumbs,
+                output_color,
+            },
+        )
+    }
+
+    /// Whether the last paint left text out because the fonts were loading: the surface is to be
+    /// laid out and painted again when they arrive.
+    // Read by the panel's host (KIT.7).
+    #[allow(dead_code)]
+    pub fn provisional(&self) -> bool {
+        self.provisional
+    }
+
+    /// The render elements of `frame` painted as `cx` says, front to back.
+    pub fn paint(&mut self, frame: &Frame, cx: &mut PaintCx<'_>) -> Vec<SkarnRenderElement> {
+        let (origin, scale, output_color) = (cx.origin, cx.scale, cx.output_color);
         let sf = scale.x.max(0.1);
+        let opacity = cx.opacity.clamp(0.0, 1.0);
+        let alpha = (opacity < 1.0).then_some(opacity);
+        let shift = physical_shift(cx.offset, sf);
+        let physical = |rect: Rect| moved(physical_rect(origin, rect, scale), shift);
         let mut used = Used::default();
+        self.provisional = false;
         let mut elements = Vec::with_capacity(frame.prims.len());
         let texture = |element: MemoryRenderBufferRenderElement<VulkanRenderer>| {
             SkarnRenderElement::Texture(ColorManaged::new(element, ImageDescription::SDR_SRGB, output_color))
         };
         for prim in &frame.prims {
-            let clip = prim.clip().map(|clip| physical_rect(origin, clip, scale));
+            let clip = prim.clip().map(physical);
             match prim {
                 Prim::Fill {
                     key,
@@ -202,12 +284,11 @@ impl Painter {
                     if !unique {
                         warn!(?key, "two fills of a dialog share a key");
                     }
-                    let part = self.solids.entry(*key).or_insert_with(SolidPart::new);
-                    part.update(visible.size, color.to_color32f());
-                    let corner = corner_clip(physical_rect(origin, *rect, scale), radii, sf);
+                    let part = self.solid(*key, visible.size, *color, opacity);
+                    let corner = corner_clip(physical(*rect), radii, sf);
                     elements.push(SkarnRenderElement::Solid(
                         ColorManaged::new(
-                            part.element(origin, visible, scale),
+                            part.element_at(physical(visible)),
                             ImageDescription::SDR_SRGB,
                             output_color,
                         )
@@ -222,14 +303,14 @@ impl Painter {
                     align,
                     ..
                 } => {
-                    let area = physical_rect(origin, *rect, scale);
-                    let Some(rendered) = self.text(deco, text, *font, *color, area.size.w, sf, &mut used) else {
+                    let area = physical(*rect);
+                    let Some(rendered) = self.text(cx.deco, text, *font, *color, area.size.w, sf, &mut used) else {
                         continue;
                     };
                     let (logical, size) = fit_up(rendered.size, sf);
                     let dest = align_in(area, size, *align);
                     if let Some(placement) = place(dest, logical, rendered.size, clip, sf) {
-                        match placement.memory_element(renderer, &rendered.buffer) {
+                        match placement.memory_element(cx.renderer, &rendered.buffer, alpha) {
                             Ok(element) => elements.push(texture(element)),
                             Err(err) => warn!("cannot draw a dialog's text: {err}"),
                         }
@@ -237,11 +318,12 @@ impl Painter {
                 }
                 Prim::Icon { rect, source, .. } => {
                     let (area, logical) = square(origin, *rect, scale);
-                    let Some(icon) = self.icon(deco, source, area.size.w as u32, &mut used) else {
+                    let area = moved(area, shift);
+                    let Some(icon) = self.icon(cx.deco, source, area.size.w as u32, &mut used) else {
                         continue;
                     };
                     if let Some(placement) = place(area, logical, icon.size, clip, sf) {
-                        match placement.memory_element(renderer, &icon.buffer) {
+                        match placement.memory_element(cx.renderer, &icon.buffer, alpha) {
                             Ok(element) => elements.push(texture(element)),
                             Err(err) => warn!("cannot draw a dialog's icon: {err}"),
                         }
@@ -249,9 +331,10 @@ impl Painter {
                 }
                 Prim::Glyph { rect, glyph, color, .. } => {
                     let (area, logical) = square(origin, *rect, scale);
+                    let area = moved(area, shift);
                     let glyph = self.glyph(*glyph, area.size.w as u32, *color, &mut used);
                     if let Some(placement) = place(area, logical, glyph.size, clip, sf) {
-                        match placement.memory_element(renderer, &glyph.buffer) {
+                        match placement.memory_element(cx.renderer, &glyph.buffer, alpha) {
                             Ok(element) => elements.push(texture(element)),
                             Err(err) => warn!("cannot draw a dialog's glyph: {err}"),
                         }
@@ -265,15 +348,16 @@ impl Painter {
                     color,
                     ..
                 } => {
-                    let slot = physical_rect(origin, *rect, scale);
-                    let Some(picture) = thumbs.thumbnail(*source) else {
+                    let slot = physical(*rect);
+                    let Some(picture) = cx.thumbs.thumbnail(*source) else {
                         // No picture yet: the placeholder, 40 % of the slot (at most 48 px).
                         let side = ((rect.size.w.min(rect.size.h) as f64 * 0.4).round() as i32).min(48);
                         let r = super::centred(*rect, (side, side).into());
                         let (area, logical) = square(origin, r, scale);
+                        let area = moved(area, shift);
                         let glyph = self.glyph(*placeholder, area.size.w as u32, *color, &mut used);
                         if let Some(placement) = place(area, logical, glyph.size, clip, sf) {
-                            match placement.memory_element(renderer, &glyph.buffer) {
+                            match placement.memory_element(cx.renderer, &glyph.buffer, alpha) {
                                 Ok(element) => elements.push(texture(element)),
                                 Err(err) => warn!("cannot draw a thumbnail placeholder: {err}"),
                             }
@@ -285,7 +369,7 @@ impl Painter {
                     if let Some(placement) = place(dest, logical, picture.size, clip, sf) {
                         let element = picture.texture.element(
                             placement.location.to_f64(),
-                            None,
+                            alpha,
                             Some(placement.src),
                             Some(placement.size),
                         );
@@ -300,6 +384,14 @@ impl Painter {
         self.sweep(&used);
         elements.reverse();
         elements
+    }
+
+    /// The fill of `key`, `size` logical pixels of `color` at group opacity `opacity`: its commit
+    /// moves only when the size or the colour drawn changes.
+    fn solid(&mut self, key: PrimKey, size: Size<i32, Logical>, color: Rgba, opacity: f32) -> &SolidPart {
+        let part = self.solids.entry(key).or_insert_with(SolidPart::new);
+        part.update(size, faded_premultiplied(color, opacity));
+        part
     }
 
     /// The texture of `text` in `font` and `color`, at most `max_width` pixels wide, at output
@@ -323,6 +415,7 @@ impl Painter {
             text.to_owned(),
             (size_px * 64.0).round() as u32,
             font.bold,
+            font.family,
             color,
             max_width as u32,
             (sf * 1000.0).round() as u32,
@@ -333,8 +426,13 @@ impl Painter {
             used.texts.insert(key);
             return cached;
         }
+        if !deco.text_ready() {
+            // Loading (never waited for here): drawn when the fonts are there, nothing cached.
+            self.provisional = true;
+            return None;
+        }
         let spec = FontSpec {
-            family: deco.font_spec(sf).family,
+            family: deco.family_name(font.family),
             size_px,
             bold: font.bold,
         };
@@ -412,6 +510,95 @@ fn icon_hash(source: &IconSource) -> u64 {
         (Arc::as_ptr(image) as usize).hash(&mut hasher);
     }
     hasher.finish()
+}
+
+/// `offset` (logical) in whole physical pixels at scale `sf`.
+fn physical_shift(offset: Point<f64, Logical>, sf: f64) -> Point<i32, Physical> {
+    let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+    Point::from((
+        (finite(offset.x) * sf).round() as i32,
+        (finite(offset.y) * sf).round() as i32,
+    ))
+}
+
+/// `rect` moved by `shift`.
+fn moved(rect: Rectangle<i32, Physical>, shift: Point<i32, Physical>) -> Rectangle<i32, Physical> {
+    Rectangle::new(rect.loc + shift, rect.size)
+}
+
+/// `color` drawn at group opacity `opacity`, premultiplied as fills are.
+fn faded_premultiplied(color: Rgba, opacity: f32) -> Color32F {
+    let color = color.to_color32f();
+    if opacity >= 1.0 {
+        return color;
+    }
+    let o = opacity.max(0.0);
+    Color32F::new(color.r() * o, color.g() * o, color.b() * o, color.a() * o)
+}
+
+/// The painters of one surface, one per scale it is drawn at (at most [`PainterSet::MAX`]): the
+/// display paints at the output's scale, and a capture at another scale (a thumbnail of the
+/// output, a scaled screencast) gets its own painter instead of making the display's rasterise
+/// everything again on every frame.
+// The panel's host keeps one per surface (KIT.7).
+#[allow(dead_code)]
+#[derive(Debug, Default)]
+pub struct PainterSet {
+    /// (scale in 1/1000, last used, painter), in no order.
+    painters: Vec<(u32, Duration, Painter)>,
+}
+
+#[allow(dead_code)]
+impl PainterSet {
+    /// The most scales a surface keeps painters for.
+    pub const MAX: usize = 3;
+    /// A painter unused for this long is dropped, with its textures.
+    pub const IDLE: Duration = Duration::from_secs(10);
+
+    /// An empty set.
+    pub fn new() -> PainterSet {
+        PainterSet::default()
+    }
+
+    /// The painter for `scale` at monotonic time `now`, made if there is none. Painters unused
+    /// for [`PainterSet::IDLE`] are dropped first, and with [`PainterSet::MAX`] scales in use the
+    /// one used longest ago makes room.
+    pub fn painter(&mut self, scale: f64, now: Duration) -> &mut Painter {
+        let key = (scale.max(0.0) * 1000.0).round() as u32;
+        self.painters
+            .retain(|(other, used, _)| *other == key || now.saturating_sub(*used) < Self::IDLE);
+        let index = match self.painters.iter().position(|(other, ..)| *other == key) {
+            Some(index) => index,
+            None => {
+                if self.painters.len() >= Self::MAX {
+                    let oldest = (0..self.painters.len())
+                        .min_by_key(|&i| self.painters[i].1)
+                        .expect("the set is full");
+                    self.painters.swap_remove(oldest);
+                }
+                self.painters.push((key, now, Painter::new()));
+                self.painters.len() - 1
+            }
+        };
+        let entry = &mut self.painters[index];
+        entry.1 = entry.1.max(now);
+        &mut entry.2
+    }
+
+    /// How many scales it keeps painters for.
+    pub fn len(&self) -> usize {
+        self.painters.len()
+    }
+
+    /// Whether it keeps none.
+    pub fn is_empty(&self) -> bool {
+        self.painters.is_empty()
+    }
+
+    /// Drops every painter (the surface closed, or its output went away).
+    pub fn clear(&mut self) {
+        self.painters.clear();
+    }
 }
 
 /// Where text of `size` pixels goes in `area`: aligned horizontally as `align` says, centred
@@ -546,12 +733,13 @@ impl Placement {
         &self,
         renderer: &mut VulkanRenderer,
         buffer: &MemoryRenderBuffer,
+        alpha: Option<f32>,
     ) -> Result<MemoryRenderBufferRenderElement<VulkanRenderer>, crate::render::VulkanError> {
         MemoryRenderBufferRenderElement::from_buffer(
             renderer,
             self.location.to_f64(),
             buffer,
-            None,
+            alpha,
             Some(self.src),
             Some(self.size),
             Kind::Unspecified,
@@ -841,5 +1029,77 @@ mod tests {
         assert_eq!(icon_hash(&a), icon_hash(&same));
         assert_ne!(icon_hash(&a), icon_hash(&other));
         assert_ne!(icon_hash(&a), icon_hash(&IconSource::default()));
+    }
+
+    #[test]
+    fn opacity_multiplies_fills_without_new_commits_when_unchanged() {
+        let mut painter = Painter::new();
+        let (key, size, colour) = ((1, 0), Size::from((40, 20)), Rgba::rgba(0x20, 0x40, 0x80, 0xf0));
+        let commit = |painter: &mut Painter, opacity: f32| painter.solid(key, size, colour, opacity).commit();
+
+        let opaque = commit(&mut painter, 1.0);
+        assert_eq!(commit(&mut painter, 1.0), opaque, "an idle repaint commits nothing");
+        let half = commit(&mut painter, 0.5);
+        assert_ne!(half, opaque, "a fade step is a new commit");
+        assert_eq!(commit(&mut painter, 0.5), half, "the same step again is not");
+        assert_eq!(commit(&mut painter, 1.0), commit(&mut painter, 1.0));
+
+        // The colour is premultiplied, so every channel follows the opacity.
+        let full = colour.to_color32f();
+        let faded = faded_premultiplied(colour, 0.5);
+        for (a, b) in [
+            (full.r(), faded.r()),
+            (full.g(), faded.g()),
+            (full.b(), faded.b()),
+            (full.a(), faded.a()),
+        ] {
+            assert!((a * 0.5 - b).abs() < 1e-6, "{a} {b}");
+        }
+        assert_eq!(faded_premultiplied(colour, 1.0), full);
+        assert_eq!(faded_premultiplied(colour, -1.0).a(), 0.0);
+    }
+
+    #[test]
+    fn offsets_move_by_whole_physical_pixels() {
+        assert_eq!(physical_shift((0.0, 0.0).into(), 1.5), Point::from((0, 0)));
+        assert_eq!(physical_shift((10.0, -4.4).into(), 1.5), Point::from((15, -7)));
+        assert_eq!(physical_shift((0.3, f64::NAN).into(), 2.0), Point::from((1, 0)));
+        let r = moved(prect(10, 20, 30, 40), (5, -5).into());
+        assert_eq!(r, prect(15, 15, 30, 40), "the size never changes");
+    }
+
+    #[test]
+    fn painter_sets_keep_display_and_capture_scales_apart() {
+        let s = Duration::from_secs;
+        let mut set = PainterSet::new();
+        // The display paints at 1.5; a capture of the output at 1.
+        let grey = Rgba::rgb(1, 2, 3);
+        set.painter(1.5, s(0)).solid((1, 0), (10, 10).into(), grey, 1.0);
+        set.painter(1.0, s(0)).solid((2, 0), (10, 10).into(), grey, 1.0);
+        assert_eq!(set.len(), 2);
+        let display = set.painter(1.5, s(1));
+        assert!(display.solids.contains_key(&(1, 0)) && !display.solids.contains_key(&(2, 0)));
+        // A paint by one sweeps only its own caches.
+        set.painter(1.0, s(1)).sweep(&Used::default());
+        assert!(set.painter(1.5, s(1)).solids.contains_key(&(1, 0)));
+        assert!(set.painter(1.0, s(1)).solids.is_empty());
+        // Scales that round to the same thousandth share a painter.
+        set.painter(1.5004, s(1));
+        assert_eq!(set.len(), 2);
+
+        // At most three: the one used longest ago makes room.
+        set.painter(2.0, s(2));
+        set.painter(1.0, s(3));
+        set.painter(1.25, s(4));
+        assert_eq!(set.len(), 3);
+        let keys: Vec<u32> = set.painters.iter().map(|(key, ..)| *key).collect();
+        assert!(!keys.contains(&1500), "{keys:?}");
+        // Unused for ten seconds: dropped with its textures.
+        set.painter(1.25, Duration::from_millis(12_500));
+        assert_eq!(set.len(), 2, "2.0 was last used at 2 s");
+        set.painter(1.25, s(30));
+        assert_eq!(set.len(), 1);
+        set.clear();
+        assert!(set.is_empty());
     }
 }
