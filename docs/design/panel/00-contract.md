@@ -874,6 +874,43 @@ packages must do.`
   `LastZone` holds the combined work area (layers plus strip), output-local. A refit republishes the
   IPC outputs topic. `panel_zone_sync()` is called from `panel_host_sync_surfaces` and the host's
   output handling.
+* **L26 (wave 7, KIT.10).** `SliderSpec { .., knob_scale: Option<f32> }`, `SliderSpec::new(value)`; the
+  owner tweens the knob with `knob_scale(&mut AnimState, ctx, id, now)` (widgets have no clock, and
+  `WidgetState` has no `anim`). The slider's focus ring surrounds the whole slider (a moving ring
+  damaged two places per drag step). `panel_button(frame, ctx, id, r, &ButtonContent, &PanelButton)`;
+  `PanelButton { open, enabled, level, opts: HitOpts, highlight: 32, padding: 12 }`, `level` from
+  `panel_button_anim` (`Motion::BUTTON`); `ButtonContent` labels carry their `Font`
+  (`PanelTheme::font(PanelText::Glyph/Caption)`). `RowContent` adds `icon: Option<RowIcon>`,
+  `icon_size`, `trailing_width` (owner-measured), `selected`, `enabled`, `focusable`.
+  `tabs(labels, current)` / `tabs_fitted(.., measure, max_w)` return rects, ids from `tab_id(group, i)`.
+  `badge_count` draws nothing at 0; the bell's count is `ButtonContent::GlyphCaption`, not a badge.
+* **L27 (wave 7, KIT.11).** `MenuStack::open(host, model, place, output, parent: Option<ShellId>, now)`;
+  `MenuKind::Submenu(Option<MenuModel>)` (None = pending "…"); `MenuOutcome::Opened(path)`;
+  `MenuInput { Activation, Key, Dismissed }`; `set_model`, `owns/levels/root/size/layout/revision`
+  for delegation. `menu(frame, ctx, measure, model, open)`. The root menu keeps the keyboard and
+  `ShellHost::key_target` routes keys to the newest `OnOpen` child. Host change for every panel
+  surface: an arrow key that moves no focus is also queued through `take_keys`.
+  `tooltip_size(text, theme, measure, max_w)`, `tooltip(frame, ctx, Arc<RichText>)`; the owner (CMP.1)
+  shows the tooltip surface. Menu cards have no border (the shadow draws the edge).
+* **L28 (wave 7, KIT.12).** `WidgetState::selected: HashMap<WidgetId, usize>` and `Frame.virtuals`.
+  Pastes are drained with `Skarn::take_pastes() -> Vec<(ShellId, String)>` beside `take_keys`;
+  `read_selection_text` returns bool. `entry(frame, ctx, measure, id, r, edit, placeholder, focused)`
+  and `secret_entry` take a `&mut TextMeasure`. `SecretEdit::take(&mut self) -> Result<Secret,
+  SecretError>` (A27, via `Secret::from_page`). `TextEdit::field_key -> Option<FieldKey { Edit, Paste,
+  Copy, Cut }>`, `EditKey::{Select(Motion), SelectAll}`. `VirtualList` is vertical only. The
+  calendar is one focus stop (a 42-cell `VirtualArea`, `cell_id`, `cell_date`, `cell_index`) with
+  English weekday headings.
+* **L29 (wave 7, KIT.13).** Anchors come from `ShellSource::anchors(id) -> Vec<AnchorSpec>` (a widget or,
+  with `widget: None`, the whole surface); the host ORs in its seat states. `Panel::anchors(&self,
+  output)` reads the last layout; `Skarn::panel_anchors(&mut self, output)` lays out stale surfaces
+  first and is what TEST.2 and CMP.1 call. `Anchor { key, rect, label, state }`, `AnchorState` a
+  struct of bools with `names()`. The test source gains `TestSurface::Blank`.
+* **L30 (wave 7, TEST.4).** The harness clock cannot drive Skarn's `Clock<Monotonic>`: it counts from
+  the host's `hovered_since` and calls `hover_tick` at that instant plus the rest time (test-only
+  `advance_clock`, `hovered_since`). `add_output_scaled(name, size, loc, scale)`, with `add_output`
+  delegating at 1.0. `FakeHelper`: `remove(ObjectRef)`, `image(id, usage, w, h, rgba)`,
+  `expect_hello()` / `hello(services)`, `ready(statuses)` sends `Status`es and a `Done` (L10). The
+  module is `#![allow(dead_code)]` until the CMP tests use it.
 
 ---
 
