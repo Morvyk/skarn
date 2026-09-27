@@ -13,12 +13,15 @@
 //!
 //! * [`link`]: the entry checks, the `Hello`, and the dispatch of Skarn's messages.
 //! * [`publisher`]: batching and coalescing of what the services publish (01 §7.2).
+//! * [`images`]: decoding, scaling and sealing every foreign picture, the ids Skarn holds, and
+//!   the helper's cache of recent pixels (01 §5.6, contract A8).
 //! * [`services`]: the service registry, each service's context, panic restarts, the buses and
 //!   their names.
 //! * [`persist`]: atomic state files and debounced writers (01 §7.4).
 //! * [`sandbox`]: `no_new_privs` and Landlock (01 §9.3).
 //! * [`logging`]: journald, a daily file and stderr.
 
+pub mod images;
 pub mod link;
 pub mod logging;
 pub mod persist;
@@ -317,24 +320,13 @@ pub fn spawn_thread<T: Send + 'static>(
 // Images
 // ---------------------------------------------------------------------------------------------
 
-/// What Skarn says about the images it holds (01 §5.6).
+/// What Skarn says about the images it holds (01 §5.6), answered by [`images::Images::serve`].
 #[derive(Debug)]
 pub enum ImageNotice {
     /// Skarn evicted these; it would have to ask again.
     Released(Vec<ImageId>),
     /// Skarn needs these again: each is answered with `Image` or `ImageGone`.
     Wanted(Vec<ImageId>),
-}
-
-/// Answers Skarn's image notices until the images pipeline (HLP.13) exists: the helper holds no
-/// pixels, so every wanted id is gone.
-async fn images(publish: Publisher, mut notices: mpsc::UnboundedReceiver<ImageNotice>) {
-    while let Some(notice) = notices.recv().await {
-        match notice {
-            ImageNotice::Released(_) => {}
-            ImageNotice::Wanted(ids) => ids.into_iter().for_each(|id| publish.image_gone(id)),
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -377,8 +369,9 @@ pub async fn serve(
     }
     let (persist, persist_control) = persist::Persist::new();
     let (image_tx, image_rx) = mpsc::unbounded_channel();
-    tokio::spawn(images(publisher.clone(), image_rx));
-    let shared = services::Shared::new(&hello, env, buses, publisher.clone(), persist);
+    let images = images::Images::new(publisher.clone(), &hello.held_images);
+    tokio::spawn(images.clone().serve(image_rx));
+    let shared = services::Shared::new(&hello, env, buses, publisher.clone(), persist, images);
     let router = services::start(specs, &shared);
     let exit = link::dispatch(link, shared, router, image_tx, stop).await;
     persist_control.shutdown(persist::SHUTDOWN_PATIENCE).await;
