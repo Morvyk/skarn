@@ -276,6 +276,7 @@ impl Skarn {
                 &pointer,
                 scale,
                 hidden,
+                self.panel.scene(pointer.now, true).as_mut(),
             ));
             let hdr_content = scene.hdr_content();
             let (texture, sync) =

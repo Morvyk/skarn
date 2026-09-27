@@ -10,6 +10,11 @@
 //! which never contain overlays: a dialog never shows up in the stream it is choosing, and a
 //! thumbnail of an output never shows the dialog drawn over it.
 //!
+//! The panel's secure band (the native lock screen, 02 §7.7, contract A10) is an overlay too, the
+//! last of them: behind the dialogs' card and scrim, in front of everything in the scene, so it
+//! is never in a capture, and it shows over the lock's colour while the session is locked (the
+//! scene's lock branch keeps the overlays).
+//!
 //! Overlays are sRGB SDR like decorations: every element is wrapped with
 //! `ColorManaged::new(.., ImageDescription::SDR_SRGB, output_color)`, so an HDR output converts
 //! them like any other SDR content.
@@ -39,6 +44,7 @@ use crate::{
     capture::{views::debug_thumbnails, CaptureState},
     color::{ImageDescription, OutputColorState},
     decor::Decorations,
+    panel::host::{scene::ShellScene, Band},
     render::VulkanRenderer,
     ui::Ui,
 };
@@ -68,13 +74,15 @@ pub(crate) struct OverlayContext<'a> {
 /// corner (in front of the scrim: sharing goes on while a dialog is up), then the dialog's card
 /// on its host output, then what the dialog draws besides it (the colour picker's crosshair on
 /// the output under the pointer), then the scrim that dims every output while a dialog is up
-/// (not while the colour picker is: the user picks from the screen as it is).
+/// (not while the colour picker is: the user picks from the screen as it is), then the panel's
+/// secure band (`shell`, while the session is locked).
 pub(crate) fn overlay_elements(
     ctx: &mut OverlayContext<'_>,
     output: &Output,
     renderer: &mut VulkanRenderer,
     scale: Scale<f64>,
     output_color: &OutputColorState,
+    shell: Option<&mut ShellScene<'_>>,
 ) -> Vec<SkarnRenderElement> {
     let mut elements = Vec::new();
     // While the session is locked only the sharing indicator: the strip shows the session, and
@@ -95,6 +103,9 @@ pub(crate) fn overlay_elements(
         scale,
         output_color,
     ));
+    if let Some(shell) = shell {
+        elements.extend(shell.band(Band::Secure, output, renderer, ctx.decorations, scale, output_color));
+    }
     elements
 }
 

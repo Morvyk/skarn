@@ -295,7 +295,9 @@ pub enum ErrorCode {
     Timeout,
     /// A keysym or character the current keymap cannot produce.
     NoKeysym,
-    /// A verb whose effect is not built yet.
+    /// A verb whose effect is not built yet (none today: `set-wall-clock` has its effect since
+    /// KIT.7; kept for the next verb added ahead of its effect, S1 IPC.2's pattern).
+    #[allow(dead_code)]
     Unsupported,
 }
 
@@ -1181,11 +1183,11 @@ impl Skarn {
             })),
             TestRequest::Keysym { name, mods, state } => done(self.testctl_keysym(&name, &mods, state)),
             TestRequest::Type { text } => done(self.testctl_type(&text)),
-            // The panel's clock and its effect are KIT.7's (A13).
-            TestRequest::SetWallClock(_) => done(Err(TestError::new(
-                ErrorCode::Unsupported,
-                "set-wall-clock: the panel has no clock yet",
-            ))),
+            // The panel's clock runs from the override from now on (A13).
+            TestRequest::SetWallClock(WallClockSet(set)) => {
+                self.panel_set_wall_clock(set);
+                done(Ok(()))
+            }
         }
     }
 

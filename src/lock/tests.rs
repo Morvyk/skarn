@@ -946,6 +946,7 @@ fn a_locked_output_shows_and_captures_only_its_lock_surface_and_the_pointer() {
         &mut device.renderer,
         &sdr,
         scale,
+        None,
     );
     let ids: Vec<Id> = elements.iter().map(|element| element.id().clone()).collect();
     assert_eq!(
@@ -979,6 +980,7 @@ fn a_locked_output_shows_and_captures_only_its_lock_surface_and_the_pointer() {
         &mut device.renderer,
         &sdr,
         scale,
+        None,
     );
     let ids: Vec<Id> = elements.iter().map(|element| element.id().clone()).collect();
     assert_eq!(ids, [pointer_id, Id::from_wayland_resource(&lock_surface)]);
@@ -996,6 +998,7 @@ fn a_locked_output_shows_and_captures_only_its_lock_surface_and_the_pointer() {
         &mut device.renderer,
         &sdr,
         scale,
+        None,
     );
     assert!(content.lock.is_none());
     assert!(elements
@@ -1310,4 +1313,70 @@ fn a_sleep_lock_is_answered_only_once_every_output_shows_the_lock() {
     });
     locker.wait_locked(&mut harness);
     assert!(locker.seen.locked);
+}
+
+#[test]
+fn a_locked_output_shows_the_panels_secure_band_and_its_capture_only_the_lock() {
+    use crate::panel::{
+        host::{
+            tests::{Shared, TestSource, TestSurface},
+            Band, Place, SurfaceSpec,
+        },
+        StandIn,
+    };
+
+    let Some((mut harness, output)) = headless() else {
+        return;
+    };
+    let dir = Dir::new("lock-secure-band");
+    let mut socket = TestSocket::connect(&mut harness, &dir.0.join("test.sock"));
+    // The panel on, with a lock card standing in for the native lock screen (CMP.14).
+    let source = std::rc::Rc::new(TestSource::default());
+    harness.state.panel.stand_in = Some(StandIn(Box::new(Shared(source.clone()))));
+    let mut on = crate::config::Config::default();
+    on.general.panel = true;
+    harness.state.apply_panel_config(&crate::config::Config::default(), &on);
+    let mut locker = Locker::regular(&mut harness, Some(GREEN));
+    locker.lock(&mut harness);
+    locker.wait_locked(&mut harness);
+    let now: Duration = harness.state.clock.now().into();
+    let card = harness
+        .state
+        .panel
+        .host
+        .open(SurfaceSpec::new(Band::Secure, "HEADLESS-1", Place::Cover), now);
+    source.set(card, TestSurface::Lock);
+    pump_until(&mut harness, "the lock card on screen", |state| {
+        state.panel.host.secure_drawn("HEADLESS-1")
+    });
+
+    // The display shows the card over everything (an overlay).
+    let shown = socket.readback(&mut harness, &dir, "HEADLESS-1");
+    assert!(share(&shown, [0x20, 0x40, 0xa0]) > 0.9, "the lock card shows");
+
+    // A capture's list is the lock's alone: the panel adds nothing to it, no secure band (L3).
+    let scale = smithay::utils::Scale::from(1.0);
+    let sdr = crate::color::OutputColorState::SDR;
+    let id = output.user_data().get::<OutputId>().copied().unwrap();
+    let state = &mut harness.state;
+    let device = state.backend.devices.get_mut(&id.node).unwrap();
+    let mut shell = state.panel.scene(now, true);
+    assert!(shell.is_some(), "the panel has surfaces");
+    if let Some(shell) = shell.as_mut() {
+        shell.begin(&output, &mut device.renderer, &mut state.decorations);
+    }
+    let (with_panel, clear, _) = crate::backend::render_elements::output_elements_at(
+        &output,
+        &state.space,
+        &mut state.decorations,
+        Vec::new(),
+        &mut device.renderer,
+        &sdr,
+        scale,
+        shell.as_mut(),
+    );
+    let lock_surface = lock_view(&output).and_then(|view| view.surface).unwrap();
+    let ids: Vec<Id> = with_panel.iter().map(|element| element.id().clone()).collect();
+    assert_eq!(ids, [Id::from_wayland_resource(&lock_surface)]);
+    assert_eq!(clear, Rgba::rgb(0, 0, 0).to_color32f(), "[lock] color");
 }
