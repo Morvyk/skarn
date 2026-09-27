@@ -81,7 +81,10 @@ use wayland_protocols_wlr::data_control::v1::client::{
 };
 
 use super::*;
-use crate::client::{test_client, ClientRole, ClientState};
+use crate::{
+    client::{test_client, ClientRole, ClientState},
+    input::seat_tests::Harness as SeatHarness,
+};
 
 /*
  * Owned selections
@@ -1310,4 +1313,153 @@ fn data_control_sets_both_selections() {
         app.read(&mut harness, &mut [&mut manager], Device::Data, "text/plain"),
         b"from wlr too"
     );
+}
+
+/*
+ * Pastes into the panel's fields (the whole compositor: the seat harness)
+ */
+
+/// Sends what `peer` queued and returns once the compositor of `harness` answered everything.
+fn skarn_sync(peer: &mut Peer, harness: &mut SeatHarness) {
+    let syncs = peer.seen.syncs;
+    let _callback = peer.conn.display().sync(&peer.qh, ());
+    for _ in 0..16 {
+        let _ = peer.conn.flush();
+        harness.dispatch();
+        peer.queue.blocking_dispatch(&mut peer.seen).expect("client dispatch");
+        if peer.seen.syncs > syncs {
+            return;
+        }
+    }
+    panic!("the compositor never answered wl_display.sync");
+}
+
+/// A regular client of the whole compositor, with every selection device it sees.
+fn skarn_peer(harness: &mut SeatHarness) -> Peer {
+    let (server, stream) = UnixStream::pair().expect("a socket pair");
+    let client = harness
+        .state
+        .display_handle
+        .insert_client(server, Arc::new(ClientState::default()))
+        .expect("a client");
+    let mut peer = Peer::new(client, stream);
+    skarn_sync(&mut peer, harness);
+    peer.bind_globals();
+    skarn_sync(&mut peer, harness);
+    peer
+}
+
+/// Runs the compositor and `peer` until a paste arrives; what arrived.
+fn pasted(harness: &mut SeatHarness, peer: &mut Peer) -> Vec<(ShellId, String)> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        harness.dispatch();
+        peer.pump();
+        let pastes = harness.state.take_pastes();
+        if !pastes.is_empty() {
+            return pastes;
+        }
+        assert!(Instant::now() < deadline, "the paste never arrived");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_paste_reads_a_clients_text_without_blocking() {
+    let Some(mut harness) = SeatHarness::new() else {
+        return;
+    };
+    let mut peer = skarn_peer(&mut harness);
+    let field = ShellId(7);
+    peer.ext_copy(
+        SelectionTarget::Clipboard,
+        "text/plain;charset=utf-8",
+        "grüße\nzwei".as_bytes(),
+    );
+    skarn_sync(&mut peer, &mut harness);
+    assert!(harness.state.read_selection_text(PASTE_LIMIT, PASTE_TIMEOUT, field));
+    assert!(
+        harness.state.take_pastes().is_empty(),
+        "nothing before the owner answered"
+    );
+    assert_eq!(pasted(&mut harness, &mut peer), [(field, "grüße\nzwei".to_owned())]);
+    assert!(harness.state.selection.pastes.reading.is_empty());
+
+    // An owner offering plain `text/plain` only is read as that; at most `limit` bytes, a char
+    // cut off at the limit left out.
+    peer.ext_copy(SelectionTarget::Clipboard, "text/plain", "ååååå".as_bytes());
+    skarn_sync(&mut peer, &mut harness);
+    assert!(harness.state.read_selection_text(7, PASTE_TIMEOUT, field));
+    assert_eq!(pasted(&mut harness, &mut peer), [(field, "ååå".to_owned())]);
+
+    // No text on the clipboard: nothing to read.
+    peer.ext_copy(SelectionTarget::Clipboard, "image/png", b"\x89PNG");
+    skarn_sync(&mut peer, &mut harness);
+    assert!(!harness.state.read_selection_text(PASTE_LIMIT, PASTE_TIMEOUT, field));
+    // Only the clipboard: the primary selection is never pasted.
+    peer.ext_copy(SelectionTarget::Primary, "text/plain", b"primary");
+    skarn_sync(&mut peer, &mut harness);
+    assert!(!harness.state.read_selection_text(PASTE_LIMIT, PASTE_TIMEOUT, field));
+    assert!(harness.state.selection.pastes.reading.is_empty());
+}
+
+#[test]
+fn skarns_own_clipboard_pastes_at_once_and_a_silent_owner_times_out() {
+    let Some(mut harness) = SeatHarness::new() else {
+        return;
+    };
+    let state = &mut harness.state;
+    assert!(
+        !state.read_selection_text(PASTE_LIMIT, PASTE_TIMEOUT, ShellId(1)),
+        "an empty clipboard"
+    );
+    state.set_compositor_clipboard(CompositorSelection::Text(Arc::from("recognised text")));
+    assert!(state.read_selection_text(PASTE_LIMIT, PASTE_TIMEOUT, ShellId(1)));
+    assert_eq!(state.take_pastes(), [(ShellId(1), "recognised text".to_owned())]);
+    state.set_compositor_clipboard(CompositorSelection::Png(Arc::from(&b"\x89PNG"[..])));
+    assert!(!state.read_selection_text(PASTE_LIMIT, PASTE_TIMEOUT, ShellId(1)));
+
+    // An owner that never writes nor closes: given up after the timeout, with nothing pasted.
+    let (read, write) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+    assert!(harness
+        .state
+        .read_paste(read, PASTE_LIMIT, Duration::from_millis(20), ShellId(2)));
+    rustix::io::write(&write, b"partial").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !harness.state.selection.pastes.reading.is_empty() {
+        assert!(Instant::now() < deadline, "the paste never timed out");
+        harness
+            .event_loop
+            .dispatch(Some(Duration::from_millis(5)), &mut harness.state)
+            .unwrap();
+    }
+    assert!(harness.state.take_pastes().is_empty());
+
+    // A newer paste for the same surface replaces one being read.
+    let (read, write) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+    assert!(harness.state.read_paste(read, PASTE_LIMIT, PASTE_TIMEOUT, ShellId(3)));
+    let (newer, newer_write) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+    assert!(harness.state.read_paste(newer, PASTE_LIMIT, PASTE_TIMEOUT, ShellId(3)));
+    rustix::io::write(&write, b"old").unwrap();
+    drop(write);
+    rustix::io::write(&newer_write, b"new").unwrap();
+    drop(newer_write);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pastes = loop {
+        harness.dispatch();
+        let pastes = harness.state.take_pastes();
+        if !pastes.is_empty() {
+            break pastes;
+        }
+        assert!(Instant::now() < deadline, "the paste never arrived");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(pastes, [(ShellId(3), "new".to_owned())]);
+}
+
+#[test]
+fn a_paste_cut_off_mid_char_drops_it_and_invalid_bytes_are_replaced() {
+    assert_eq!(paste_text("aå".as_bytes()[..2].to_vec()), "a");
+    assert_eq!(paste_text(b"a\xffb".to_vec()), "a\u{fffd}b");
+    assert_eq!(paste_text(Vec::new()), "");
 }

@@ -1,11 +1,19 @@
-//! Text being typed into a dialog: the screenshot tool's text boxes.
+//! Text being typed into a dialog or a panel field: the screenshot tool's text boxes, the
+//! panel's entries (02 §12.10).
 //!
-//! A [`TextEdit`] is the text and a caret, nothing else: the dialog draws it (with
-//! `TextRenderer::render_block`, whose caret stops say where each char boundary is) and turns
-//! keys into [`EditKey`]s with [`TextEdit::key`]. The caret moves by chars, not grapheme
-//! clusters, so a letter with a combining mark takes two presses to cross; it needs no new
-//! dependency, and the text boxes are short. The text is never wrapped: its lines are its
-//! '\n'-separated lines.
+//! A [`TextEdit`] is the text, a caret and a selection, nothing else: the dialog draws it (with
+//! `TextRenderer::render_block`, whose caret stops say where each char boundary is; the panel's
+//! [`entry`](super::widgets::entry::entry)) and turns keys into [`EditKey`]s with
+//! [`TextEdit::key`] (the screenshot tool's boxes, which draw no selection) or
+//! [`TextEdit::field_key`] (the panel's fields: Shift selects, Ctrl+A, and the clipboard keys).
+//! The caret moves by chars, not grapheme clusters, so a letter with a combining mark takes two
+//! presses to cross; it needs no new dependency, and the fields are short. The text is never
+//! wrapped: its lines are its '\n'-separated lines.
+//!
+//! A selection is the text between an anchor and the caret. Typing, deleting and pasting replace
+//! it; moving without Shift drops it (Left and Right to its start and end).
+
+use std::ops::Range;
 
 use smithay::input::keyboard::Keysym;
 
@@ -17,6 +25,8 @@ pub struct TextEdit {
     text: String,
     /// A byte offset into `text`, on a char boundary.
     caret: usize,
+    /// The selection's other end (a byte offset on a char boundary), while there is one.
+    anchor: Option<usize>,
     /// The most bytes the text may have: inserts past it are ignored.
     max_bytes: usize,
     /// The column (in chars) Up and Down aim for: the caret's when the first of them was
@@ -50,6 +60,64 @@ pub enum EditKey {
     WordRight,
     /// Deletes back to the start of the word before the caret.
     DeleteWordBack,
+    /// Moves the caret as the motion does, extending the selection (with Shift).
+    Select(Motion),
+    /// Selects the whole text (Ctrl+A).
+    SelectAll,
+}
+
+/// A caret motion, which Shift turns into a selection ([`EditKey::Select`]).
+#[cfg_attr(not(test), allow(dead_code))] // The panel's fields (CMP.*).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Motion {
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    WordLeft,
+    WordRight,
+}
+
+impl Motion {
+    /// The edit that moves the caret this way without selecting.
+    fn edit(self) -> EditKey {
+        match self {
+            Motion::Left => EditKey::Left,
+            Motion::Right => EditKey::Right,
+            Motion::Up => EditKey::Up,
+            Motion::Down => EditKey::Down,
+            Motion::Home => EditKey::Home,
+            Motion::End => EditKey::End,
+            Motion::WordLeft => EditKey::WordLeft,
+            Motion::WordRight => EditKey::WordRight,
+        }
+    }
+}
+
+/// What a key does to a panel field ([`TextEdit::field_key`]): an edit, or one of the clipboard's
+/// keys, which the field's owner carries out (a paste reads the clipboard without blocking,
+/// [`Skarn::read_selection_text`](crate::state::Skarn::read_selection_text), and inserts what
+/// arrives with [`TextEdit::insert_str`]).
+#[cfg_attr(not(test), allow(dead_code))] // The panel's fields (CMP.*).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKey {
+    Edit(EditKey),
+    /// Ctrl+V, Shift+Insert.
+    Paste,
+    /// Ctrl+C: the selection to the clipboard.
+    Copy,
+    /// Ctrl+X: the selection to the clipboard, and out of the text.
+    Cut,
+}
+
+/// The first line of `text` (up to a '\n', without a '\r' before it): what a single-line field
+/// keeps of a paste.
+#[cfg_attr(not(test), allow(dead_code))] // The panel's fields (CMP.*).
+pub fn first_line(text: &str) -> &str {
+    let line = text.split('\n').next().unwrap_or_default();
+    line.strip_suffix('\r').unwrap_or(line)
 }
 
 #[cfg_attr(not(test), allow(dead_code))] // The screenshot tool's text boxes (SHOT.7).
@@ -63,10 +131,62 @@ impl TextEdit {
         text.truncate(end);
         TextEdit {
             caret: text.len(),
+            anchor: None,
             text,
             max_bytes,
             column: None,
         }
+    }
+
+    /// Empties the text (a field submitted or cancelled).
+    pub fn clear(&mut self) {
+        self.text.clear();
+        (self.caret, self.anchor, self.column) = (0, None, None);
+    }
+
+    /// The selected bytes, when something is selected.
+    pub fn selection(&self) -> Option<Range<usize>> {
+        let anchor = self.anchor.filter(|anchor| *anchor != self.caret)?;
+        Some(anchor.min(self.caret)..anchor.max(self.caret))
+    }
+
+    /// The selected text, when something is selected.
+    pub fn selected_text(&self) -> Option<&str> {
+        self.selection().map(|range| &self.text[range])
+    }
+
+    /// Takes the selected text out (Ctrl+X), when something is selected.
+    pub fn cut(&mut self) -> Option<String> {
+        let range = self.selection()?;
+        let cut = self.text[range.clone()].to_owned();
+        self.replace(range, "");
+        Some(cut)
+    }
+
+    /// Inserts `text` at the caret in place of the selection (a paste): control characters other
+    /// than '\n' left out, and cut on a char boundary to what `max_bytes` leaves. Returns whether
+    /// the text changed. Single-line fields pass [`first_line`] of what they paste.
+    pub fn insert_str(&mut self, text: &str) -> bool {
+        let clean: String = text.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+        let selected = self.selection().unwrap_or(self.caret..self.caret);
+        let room = self.max_bytes.saturating_sub(self.text.len() - selected.len());
+        let mut end = clean.len().min(room);
+        while !clean.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 && selected.is_empty() {
+            return false;
+        }
+        self.column = None;
+        self.replace(selected, &clean[..end]);
+        true
+    }
+
+    /// Replaces `range` with `with`, the caret after it and the selection gone.
+    fn replace(&mut self, range: Range<usize>, with: &str) {
+        self.text.replace_range(range.clone(), with);
+        self.caret = range.start + with.len();
+        self.anchor = None;
     }
 
     pub fn text(&self) -> &str {
@@ -106,27 +226,142 @@ impl TextEdit {
         Some(edit)
     }
 
+    /// What `key` does to a single-line panel field: a char it types, BackSpace and Delete, Left,
+    /// Right, Home and End (with Ctrl, Left and Right by words and BackSpace a word; with Shift
+    /// they select), Ctrl+A, and the clipboard's Ctrl+V (or Shift+Insert), Ctrl+C and Ctrl+X.
+    /// `None` for anything else: Return, Tab, Up and Down (the host's activation and navigation),
+    /// Esc, chords with Alt or Super, and the field owner's own Ctrl chords.
+    pub fn field_key(key: &UiKey) -> Option<FieldKey> {
+        let mods = key.mods;
+        if mods.alt || mods.logo {
+            return None;
+        }
+        let motion = match key.modified {
+            Keysym::Left | Keysym::KP_Left if mods.ctrl => Some(Motion::WordLeft),
+            Keysym::Right | Keysym::KP_Right if mods.ctrl => Some(Motion::WordRight),
+            Keysym::Left | Keysym::KP_Left => Some(Motion::Left),
+            Keysym::Right | Keysym::KP_Right => Some(Motion::Right),
+            Keysym::Home | Keysym::KP_Home => Some(Motion::Home),
+            Keysym::End | Keysym::KP_End => Some(Motion::End),
+            _ => None,
+        };
+        if let Some(motion) = motion {
+            let edit = if mods.shift {
+                EditKey::Select(motion)
+            } else {
+                motion.edit()
+            };
+            return Some(FieldKey::Edit(edit));
+        }
+        if mods.ctrl {
+            return match (key.modified, key.raw_latin) {
+                (Keysym::BackSpace, _) => Some(FieldKey::Edit(EditKey::DeleteWordBack)),
+                (_, Some(Keysym::a)) => Some(FieldKey::Edit(EditKey::SelectAll)),
+                (_, Some(Keysym::v)) => Some(FieldKey::Paste),
+                (_, Some(Keysym::c)) => Some(FieldKey::Copy),
+                (_, Some(Keysym::x)) => Some(FieldKey::Cut),
+                _ => None,
+            };
+        }
+        let edit = match key.modified {
+            Keysym::Insert | Keysym::KP_Insert if mods.shift => return Some(FieldKey::Paste),
+            Keysym::BackSpace => EditKey::Backspace,
+            Keysym::Delete | Keysym::KP_Delete => EditKey::Delete,
+            _ => EditKey::Insert(key.text.filter(|text| !text.is_control())?),
+        };
+        Some(FieldKey::Edit(edit))
+    }
+
     /// Applies `key`; false when nothing changed (the caret at the end already, an insert past
     /// `max_bytes`). Up and Down keep the column, counted in chars.
+    ///
+    /// With a selection, typing and deleting replace it, Left and Right go to its start and end,
+    /// and any other motion without Shift drops it.
     pub fn apply(&mut self, key: EditKey) -> bool {
-        if !matches!(key, EditKey::Up | EditKey::Down) {
+        if !matches!(
+            key,
+            EditKey::Up | EditKey::Down | EditKey::Select(Motion::Up | Motion::Down)
+        ) {
             self.column = None;
+        }
+        if let Some(selected) = self.selection() {
+            let typed = match key {
+                EditKey::Insert(text) => Some(text),
+                EditKey::Newline => Some('\n'),
+                _ => None,
+            };
+            match key {
+                EditKey::Insert(_) | EditKey::Newline => {
+                    let text = typed.unwrap_or('\n');
+                    // A char that does not fit even in the selection's place changes nothing.
+                    if self.text.len() - selected.len() + text.len_utf8() > self.max_bytes {
+                        return false;
+                    }
+                    self.replace(selected, text.encode_utf8(&mut [0; 4]));
+                    return true;
+                }
+                EditKey::Backspace | EditKey::Delete | EditKey::DeleteWordBack => {
+                    self.replace(selected, "");
+                    return true;
+                }
+                EditKey::Left | EditKey::Right => {
+                    self.anchor = None;
+                    self.caret = if key == EditKey::Left {
+                        selected.start
+                    } else {
+                        selected.end
+                    };
+                    return true;
+                }
+                _ => {}
+            }
         }
         match key {
             EditKey::Insert(text) => self.insert(text),
             EditKey::Newline => self.insert('\n'),
             EditKey::Backspace => self.delete_to(self.prev_boundary()),
             EditKey::Delete => self.delete_to(self.next_boundary()),
-            EditKey::Left => self.move_to(self.prev_boundary()),
-            EditKey::Right => self.move_to(self.next_boundary()),
-            EditKey::Up => self.vertical(false),
-            EditKey::Down => self.vertical(true),
-            EditKey::Home => self.move_to(self.line_start(self.caret)),
-            EditKey::End => self.move_to(self.line_end(self.caret)),
-            EditKey::WordLeft => self.move_to(self.word_left()),
-            EditKey::WordRight => self.move_to(self.word_right()),
+            EditKey::Left => self.motion(Motion::Left, false),
+            EditKey::Right => self.motion(Motion::Right, false),
+            EditKey::Up => self.motion(Motion::Up, false),
+            EditKey::Down => self.motion(Motion::Down, false),
+            EditKey::Home => self.motion(Motion::Home, false),
+            EditKey::End => self.motion(Motion::End, false),
+            EditKey::WordLeft => self.motion(Motion::WordLeft, false),
+            EditKey::WordRight => self.motion(Motion::WordRight, false),
             EditKey::DeleteWordBack => self.delete_to(self.word_left()),
+            EditKey::Select(motion) => self.motion(motion, true),
+            EditKey::SelectAll => {
+                let before = self.selection();
+                (self.anchor, self.caret) = (Some(0), self.text.len());
+                self.selection() != before
+            }
         }
+    }
+
+    /// Moves the caret as `motion` says, extending the selection when `select`, else dropping
+    /// it. Returns whether the caret or the selection changed.
+    fn motion(&mut self, motion: Motion, select: bool) -> bool {
+        let before = (self.caret, self.selection());
+        let to = match motion {
+            Motion::Left => Some(self.prev_boundary()),
+            Motion::Right => Some(self.next_boundary()),
+            Motion::Up => self.vertical(false),
+            Motion::Down => self.vertical(true),
+            Motion::Home => Some(self.line_start(self.caret)),
+            Motion::End => Some(self.line_end(self.caret)),
+            Motion::WordLeft => Some(self.word_left()),
+            Motion::WordRight => Some(self.word_right()),
+        };
+        self.anchor = if select {
+            Some(self.anchor.unwrap_or(self.caret))
+        } else {
+            None
+        };
+        if let Some(to) = to {
+            self.caret = to;
+        }
+        (self.caret, self.selection()) != before
     }
 
     /// The caret's line (counted from 0) and its byte offset within that line.
@@ -142,6 +377,7 @@ impl TextEdit {
         }
         self.text.insert(self.caret, text);
         self.caret += text.len_utf8();
+        self.anchor = None;
         true
     }
 
@@ -151,15 +387,8 @@ impl TextEdit {
         if range.is_empty() {
             return false;
         }
-        self.caret = range.start;
-        self.text.replace_range(range, "");
+        self.replace(range, "");
         true
-    }
-
-    fn move_to(&mut self, to: usize) -> bool {
-        let moved = to != self.caret;
-        self.caret = to;
-        moved
     }
 
     fn prev_boundary(&self) -> usize {
@@ -188,8 +417,9 @@ impl TextEdit {
             .map_or(self.text.len(), |newline| at + newline)
     }
 
-    /// The caret one line up or `down`, at the column it aims for or its line's end.
-    fn vertical(&mut self, down: bool) -> bool {
+    /// Where the caret goes one line up or `down`: the column it aims for or its line's end;
+    /// `None` past the first or last line.
+    fn vertical(&mut self, down: bool) -> Option<usize> {
         let start = self.line_start(self.caret);
         let column = *self
             .column
@@ -197,12 +427,12 @@ impl TextEdit {
         let target = if down {
             let end = self.line_end(self.caret);
             if end == self.text.len() {
-                return false;
+                return None;
             }
             end + 1
         } else {
             if start == 0 {
-                return false;
+                return None;
             }
             self.line_start(start - 1)
         };
@@ -211,7 +441,7 @@ impl TextEdit {
             .char_indices()
             .nth(column)
             .map_or(end, |(offset, _)| target + offset);
-        self.move_to(offset)
+        Some(offset)
     }
 
     /// The start of the word before the caret: back over whitespace, then over the rest.
@@ -396,5 +626,119 @@ mod tests {
         assert_eq!(edit(Keysym::Escape, false), None);
         assert_eq!(edit(Keysym::Tab, false), None);
         assert_eq!(TextEdit::key(&key(Keysym::a, false, true)), None);
+    }
+
+    #[test]
+    fn shift_selects_and_typing_or_deleting_replaces_the_selection() {
+        use Motion::{End, Home, Left, WordLeft};
+        let mut edit = at("hello wörld", 12);
+        assert!(edit.apply(EditKey::Select(WordLeft)));
+        assert_eq!(edit.selected_text(), Some("wörld"));
+        // More Shift+movement extends it from the same anchor.
+        assert!(edit.apply(EditKey::Select(Left)));
+        assert_eq!(edit.selected_text(), Some(" wörld"));
+        assert!(edit.apply(EditKey::Insert('!')));
+        assert_eq!((edit.text(), edit.caret(), edit.selection()), ("hello!", 6, None));
+        // Left and Right go to the selection's ends and drop it.
+        let mut edit = at("abcdef", 1);
+        edit.apply(EditKey::Select(End));
+        assert!(edit.apply(EditKey::Left));
+        assert_eq!((edit.caret(), edit.selection()), (1, None));
+        edit.apply(EditKey::Select(End));
+        edit.apply(EditKey::Right);
+        assert_eq!((edit.caret(), edit.selection()), (6, None));
+        // Any other key without Shift drops it too.
+        edit.apply(EditKey::Select(Home));
+        assert!(edit.apply(EditKey::End));
+        assert_eq!(edit.selection(), None);
+        // Backspace, Delete and Ctrl+Backspace take the selection only.
+        for delete in [EditKey::Backspace, EditKey::Delete, EditKey::DeleteWordBack] {
+            let mut edit = at("one two three", 4);
+            edit.apply(EditKey::Select(Motion::WordRight));
+            assert!(edit.apply(delete));
+            assert_eq!((edit.text(), edit.caret()), ("one  three", 4), "{delete:?}");
+        }
+        // A selection moved back to its anchor is none.
+        let mut edit = at("ab", 1);
+        edit.apply(EditKey::Select(Left));
+        edit.apply(EditKey::Select(Motion::Right));
+        assert_eq!(edit.selection(), None);
+    }
+
+    #[test]
+    fn select_all_cut_and_paste() {
+        let mut edit = at("firefox", 3);
+        assert!(edit.apply(EditKey::SelectAll));
+        assert_eq!(edit.selected_text(), Some("firefox"));
+        assert!(!edit.apply(EditKey::SelectAll), "already all");
+        assert_eq!(edit.cut().as_deref(), Some("firefox"));
+        assert_eq!(edit.cut(), None);
+        assert_eq!(edit.text(), "");
+        // A paste goes in at the caret, in place of a selection, without control chars.
+        assert!(edit.insert_str("fire\u{7}fox"));
+        assert_eq!((edit.text(), edit.caret()), ("firefox", 7));
+        edit.apply(EditKey::Select(Motion::WordLeft));
+        assert!(edit.insert_str("ball"));
+        assert_eq!(edit.text(), "ball");
+        assert!(!edit.insert_str(""), "nothing to paste");
+        // Cut on a char boundary to what the limit leaves.
+        let mut edit = TextEdit::new("ab".into(), 5);
+        assert!(edit.insert_str("åäö"));
+        assert_eq!(edit.text(), "abå");
+        assert!(edit.insert_str("xy"));
+        assert_eq!(edit.text(), "abåx");
+        assert!(!edit.insert_str("z"), "full");
+        // With a selection, what it frees counts.
+        edit.apply(EditKey::SelectAll);
+        assert!(edit.insert_str("xyzåö"));
+        assert_eq!(edit.text(), "xyzå");
+        edit.clear();
+        assert_eq!((edit.text(), edit.caret(), edit.selection()), ("", 0, None));
+        // What a single-line field keeps.
+        assert_eq!(first_line("one\r\ntwo"), "one");
+        assert_eq!(first_line("just one"), "just one");
+        assert_eq!(first_line(""), "");
+    }
+
+    #[test]
+    fn field_keys_select_and_ask_for_the_clipboard() {
+        let key = |keysym: Keysym, ctrl: bool, shift: bool| {
+            TextEdit::field_key(&UiKey {
+                keycode: Keycode::new(38),
+                modified: keysym,
+                raw_latin: Some(keysym),
+                mods: ModifiersState {
+                    ctrl,
+                    shift,
+                    ..ModifiersState::default()
+                },
+                text: key_text(keysym),
+            })
+        };
+        let edit = |edit| Some(FieldKey::Edit(edit));
+        assert_eq!(key(Keysym::a, false, false), edit(EditKey::Insert('a')));
+        assert_eq!(key(Keysym::A, false, true), edit(EditKey::Insert('A')));
+        assert_eq!(key(Keysym::Left, false, false), edit(EditKey::Left));
+        assert_eq!(key(Keysym::Left, false, true), edit(EditKey::Select(Motion::Left)));
+        assert_eq!(key(Keysym::Right, true, true), edit(EditKey::Select(Motion::WordRight)));
+        assert_eq!(key(Keysym::End, false, true), edit(EditKey::Select(Motion::End)));
+        assert_eq!(key(Keysym::Home, false, false), edit(EditKey::Home));
+        assert_eq!(key(Keysym::BackSpace, true, false), edit(EditKey::DeleteWordBack));
+        assert_eq!(key(Keysym::a, true, false), edit(EditKey::SelectAll));
+        assert_eq!(key(Keysym::v, true, false), Some(FieldKey::Paste));
+        assert_eq!(key(Keysym::Insert, false, true), Some(FieldKey::Paste));
+        assert_eq!(key(Keysym::c, true, false), Some(FieldKey::Copy));
+        assert_eq!(key(Keysym::x, true, false), Some(FieldKey::Cut));
+        // The host's and the owner's: activation, navigation, Esc, other chords.
+        for (keysym, ctrl) in [
+            (Keysym::Return, false),
+            (Keysym::Tab, false),
+            (Keysym::Up, false),
+            (Keysym::Down, false),
+            (Keysym::Escape, false),
+            (Keysym::q, true),
+        ] {
+            assert_eq!(key(keysym, ctrl, false), None, "{keysym:?}");
+        }
     }
 }

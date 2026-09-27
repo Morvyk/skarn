@@ -15,6 +15,11 @@
 //! widget that ends up where the focused one was. The focused widget is scrolled into view, and
 //! any keyboard navigation shows the focus ring.
 //!
+//! A virtual list or grid ([`widgets::grid`](super::widgets::grid)) is one stop whose items are
+//! not all laid out: while it has the focus, the arrows, Page Up and Down, Home and End move its
+//! selected index ([`WidgetState::selected`]) and scroll it to show the selected item; an arrow
+//! that cannot move within it (Up in its first row) moves the focus out of it as above.
+//!
 //! **Pointer.** The front-most [`Hit`](super::Hit) under the pointer is hovered and decides the
 //! pointer's shape. A button press on a widget focuses it (without a focus ring) and marks it
 //! pressed; the release clicks it if the pointer is still over it. A press on a
@@ -176,6 +181,15 @@ fn set_offset(state: &mut WidgetState, area: &ScrollArea, offset: i32) -> bool {
 pub fn navigate(frame: &Frame, state: &mut WidgetState, key: NavKey) -> bool {
     let before = state.clone();
     state.focus_visible = true;
+    if let Some(area) = state.focused.and_then(|id| frame.virtual_area(id)) {
+        if let Some((index, offset)) = area.navigate(state.selected(area.id), key) {
+            state.selected.insert(area.id, index);
+            if let Some(scroll) = frame.scroll_area(area.id) {
+                set_offset(state, scroll, offset);
+            }
+            return *state != before;
+        }
+    }
     let target = match key {
         NavKey::Next => tab(&frame.stops, state.focused, false),
         NavKey::Previous => tab(&frame.stops, state.focused, true),

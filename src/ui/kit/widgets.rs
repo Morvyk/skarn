@@ -25,6 +25,10 @@
 pub mod dropdown;
 pub mod menu;
 pub mod tooltip;
+pub mod calendar;
+pub mod entry;
+pub mod grid;
+pub mod list;
 
 use smithay::input::pointer::CursorIcon;
 

@@ -24,9 +24,15 @@
 //! client set a selection: `wl_data_device` requires the keyboard focus, so it is the focused
 //! client, and the two data-control devices are dispatched through `DataControlSetter`, which
 //! notes the client whose request is being handled.
+//!
+//! The panel's text fields paste from the clipboard without waiting for its owner either
+//! ([`Skarn::read_selection_text`]): a client's or an X client's text comes through a pipe that a
+//! non-blocking fd in the event loop reads, up to a limit and a timeout, and the text is queued
+//! for the field's surface ([`Skarn::take_pastes`]). The text is never logged.
 
 use std::{
     cell::Cell,
+    collections::HashMap,
     io,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
     rc::Rc,
@@ -34,6 +40,7 @@ use std::{
     time::Duration,
 };
 
+use rustix::pipe::{pipe_with, PipeFlags};
 use smithay::{
     delegate_primary_selection,
     input::{Seat, SeatHandler},
@@ -63,8 +70,8 @@ use smithay::{
     },
     wayland::selection::{
         data_device::{
-            clear_data_device_selection, current_data_device_selection_userdata, set_data_device_focus,
-            set_data_device_selection, DataDeviceHandler,
+            clear_data_device_selection, current_data_device_selection_userdata, request_data_device_client_selection,
+            set_data_device_focus, set_data_device_selection, DataDeviceHandler, SelectionRequestError,
         },
         ext_data_control::{
             DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
@@ -90,6 +97,7 @@ use tracing::{debug, warn};
 use crate::{
     capture::policy::{client_class, may_control_selection},
     hooks::ClipboardOwner,
+    panel::host::ShellId,
     state::Skarn,
 };
 
@@ -122,6 +130,14 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How much a writer writes per wake-up, so one large read does not hold up the loop.
 const WRITE_CHUNK: usize = 64 << 10;
+
+/// The most a paste into a panel field reads (02 §12.10): more is cut off.
+#[cfg_attr(not(test), allow(dead_code))] // The panel's fields (CMP.*).
+pub const PASTE_LIMIT: usize = 64 << 10;
+
+/// How long a paste waits for the clipboard's owner before it gives up and pastes nothing.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const PASTE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The user data of a compositor selection: which of Skarn's owners it stands for.
 #[derive(Clone, Debug)]
@@ -199,6 +215,28 @@ pub struct SelectionState {
     next_owned: u64,
     /// The client whose data-control request is being handled (`DataControlSetter`).
     setter: Option<Client>,
+    /// The panel's pastes being read, and those read.
+    pastes: Pastes,
+}
+
+/// The pastes into the panel's fields ([`Skarn::read_selection_text`]).
+#[derive(Debug, Default)]
+struct Pastes {
+    /// Numbers the reads, so that a read overtaken by a newer one for the same surface is
+    /// dropped.
+    serial: u64,
+    /// The read in progress for each surface.
+    reading: HashMap<ShellId, PasteRead>,
+    /// The texts read, for their surfaces' owners, in the order they arrived.
+    done: Vec<(ShellId, String)>,
+}
+
+/// A paste being read: the pipe's source and its timeout.
+#[derive(Debug)]
+struct PasteRead {
+    serial: u64,
+    source: RegistrationToken,
+    timer: Option<RegistrationToken>,
 }
 
 impl SelectionState {
@@ -223,6 +261,7 @@ impl SelectionState {
             writers: SelectionWriters::new(WRITE_TIMEOUT),
             next_owned: 1,
             setter: None,
+            pastes: Pastes::default(),
         }
     }
 
@@ -476,6 +515,20 @@ impl Writer {
     }
 }
 
+/// The text of `bytes` read from a selection: UTF-8, with a sequence the read cut off at the
+/// limit dropped and anything else invalid replaced.
+fn paste_text(mut bytes: Vec<u8>) -> String {
+    if let Err(err) = std::str::from_utf8(&bytes) {
+        if err.error_len().is_none() {
+            bytes.truncate(err.valid_up_to());
+        }
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
 /// Adds `O_NONBLOCK` to `fd`'s flags.
 fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
     let flags = rustix::fs::fcntl_getfl(fd)?;
@@ -549,6 +602,172 @@ impl Skarn {
     /// Serves a read of Skarn's own `selection` without blocking the loop.
     pub fn write_owned_selection(&mut self, selection: &OwnedSelection, mime_type: &str, fd: OwnedFd) {
         serve_owned(&self.selection.writers, &self.handle, selection, mime_type, fd);
+    }
+
+    /// Reads the clipboard's text for the panel's surface `then` (a paste, 02 §12.10) without
+    /// waiting for its owner: at most `limit` bytes of `text/plain;charset=utf-8` (or the first
+    /// other text type the owner offers), given up after `timeout`. The text arrives in
+    /// [`Skarn::take_pastes`] once read (Skarn's own clipboard at once); an empty or failed read
+    /// arrives as nothing. A newer paste for `then` replaces one still being read. Returns whether
+    /// a read started (false: the clipboard is empty or holds no text).
+    #[cfg_attr(not(test), allow(dead_code))] // The panel's fields (CMP.*).
+    pub fn read_selection_text(&mut self, limit: usize, timeout: Duration, then: ShellId) -> bool {
+        self.cancel_paste(then);
+        if let Some(owned) = self.owned_selection(SelectionTarget::Clipboard) {
+            let Some(bytes) = TEXT_MIME_TYPES.iter().find_map(|mime| owned.bytes(mime)) else {
+                return false;
+            };
+            let bytes = bytes[..bytes.len().min(limit)].to_vec();
+            self.paste_done(then, None, bytes);
+            return true;
+        }
+        let x11 = matches!(
+            current_data_device_selection_userdata(&self.seat).as_deref(),
+            Some(SkarnSelection::X11)
+        );
+        let pipe = || match pipe_with(PipeFlags::CLOEXEC) {
+            Ok(pipe) => Some(pipe),
+            Err(err) => {
+                warn!("cannot make a pipe to paste through: {err}");
+                None
+            }
+        };
+        let read = if x11 {
+            let Some((read, write)) = pipe() else {
+                return false;
+            };
+            let seat = self.seat.clone();
+            let mime_type = TEXT_MIME_TYPES[0].to_owned();
+            crate::xwayland::wayland_selection_requested(self, SelectionTarget::Clipboard, mime_type, write, seat);
+            read
+        } else {
+            // The first text type the client offers: Smithay says which it does not by refusing
+            // the request, which takes the fd with it.
+            let mut read = None;
+            for mime_type in TEXT_MIME_TYPES {
+                let Some((reader, write)) = pipe() else {
+                    return false;
+                };
+                match request_data_device_client_selection(&self.seat, mime_type.to_owned(), write) {
+                    Ok(()) => {
+                        read = Some(reader);
+                        break;
+                    }
+                    Err(SelectionRequestError::InvalidMimetype) => continue,
+                    Err(err) => {
+                        debug!("nothing to paste: {err}");
+                        return false;
+                    }
+                }
+            }
+            let Some(read) = read else {
+                debug!("nothing to paste: the clipboard holds no text");
+                return false;
+            };
+            read
+        };
+        self.read_paste(read, limit, timeout, then)
+    }
+
+    /// Reads a paste for `then` from `fd` (the pipe's read end) in the event loop, as
+    /// [`Skarn::read_selection_text`] says.
+    fn read_paste(&mut self, fd: OwnedFd, limit: usize, timeout: Duration, then: ShellId) -> bool {
+        if let Err(err) = set_nonblocking(fd.as_fd()) {
+            debug!("cannot paste: {err}");
+            return false;
+        }
+        let pastes = &mut self.selection.pastes;
+        pastes.serial += 1;
+        let serial = pastes.serial;
+        let mut bytes = Vec::new();
+        let mut chunk = vec![0; WRITE_CHUNK.min(limit.max(1))];
+        let source = Generic::new(fd, Interest::READ, Mode::Level);
+        let inserted = self.handle.insert_source(source, move |_, fd, state: &mut Skarn| {
+            loop {
+                let room = (limit - bytes.len()).min(chunk.len());
+                if room == 0 {
+                    break;
+                }
+                match rustix::io::read(fd.as_fd(), &mut chunk[..room]) {
+                    Ok(0) => break,
+                    Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+                    Err(rustix::io::Errno::AGAIN) => return Ok(PostAction::Continue),
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(err) => {
+                        debug!("a paste ended early: {err}");
+                        bytes.clear();
+                        break;
+                    }
+                }
+            }
+            state.paste_done(then, Some(serial), std::mem::take(&mut bytes));
+            Ok(PostAction::Remove)
+        });
+        let source = match inserted {
+            Ok(token) => token,
+            Err(err) => {
+                debug!("cannot paste: {}", err.error);
+                return false;
+            }
+        };
+        let timer = self
+            .handle
+            .insert_source(Timer::from_duration(timeout), move |_, _, state: &mut Skarn| {
+                let pastes = &mut state.selection.pastes;
+                if pastes.reading.get(&then).is_some_and(|read| read.serial == serial) {
+                    debug!("the clipboard's owner took too long to paste");
+                    // The timer drops itself as it returns; only the reader is left.
+                    if let Some(read) = pastes.reading.remove(&then) {
+                        state.handle.remove(read.source);
+                    }
+                }
+                TimeoutAction::Drop
+            });
+        let timer = match timer {
+            Ok(token) => Some(token),
+            Err(err) => {
+                debug!("cannot time a paste: {}", err.error);
+                None
+            }
+        };
+        let read = PasteRead { serial, source, timer };
+        self.selection.pastes.reading.insert(then, read);
+        true
+    }
+
+    /// Ends the paste being read for `then`, if any, without a text.
+    fn cancel_paste(&mut self, then: ShellId) {
+        if let Some(read) = self.selection.pastes.reading.remove(&then) {
+            self.handle.remove(read.source);
+            if let Some(timer) = read.timer {
+                self.handle.remove(timer);
+            }
+        }
+    }
+
+    /// A paste for `then` was read (`serial`: the read's, `None`: served at once): its text is
+    /// queued unless a newer read for `then` overtook it.
+    fn paste_done(&mut self, then: ShellId, serial: Option<u64>, bytes: Vec<u8>) {
+        if let Some(serial) = serial {
+            let pastes = &mut self.selection.pastes;
+            if pastes.reading.get(&then).map(|read| read.serial) != Some(serial) {
+                return;
+            }
+            // The source removes itself as it returns; only the timer is left.
+            if let Some(timer) = pastes.reading.remove(&then).and_then(|read| read.timer) {
+                self.handle.remove(timer);
+            }
+        }
+        let text = paste_text(bytes);
+        if !text.is_empty() {
+            self.selection.pastes.done.push((then, text));
+        }
+    }
+
+    /// The texts pasted since the last call, for their surfaces' owners, oldest first.
+    #[cfg_attr(not(test), allow(dead_code))] // The panel's fields (CMP.*).
+    pub fn take_pastes(&mut self) -> Vec<(ShellId, String)> {
+        std::mem::take(&mut self.selection.pastes.done)
     }
 }
 
