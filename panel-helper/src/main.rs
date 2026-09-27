@@ -7,6 +7,8 @@
 //! inherits them; then logging (its file writer is the first thread), the runtime, and the rest.
 //! Until logging exists, errors go to stderr, which is Skarn's log.
 
+mod migrate;
+
 use std::process::ExitCode;
 
 use skarn_panel_helper::{
@@ -145,6 +147,8 @@ fn run() -> Exit {
                 return Exit::Fatal;
             }
         };
+        // The port's state, once, before any service reads the files it writes (04 D15, A17).
+        migrate::import_once(migrate::Paths::new(&env.dirs, &hello.config.favourites_file)).await;
         serve(socket, hello, env, services::registry(), stop).await
     });
     tracing::info!("exiting: {exit:?}");
