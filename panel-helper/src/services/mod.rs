@@ -15,6 +15,8 @@
 //! **Registration.** Each service package appends one line to [`registry`] and its `mod` line
 //! below.
 
+pub mod power;
+
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::os::fd::OwnedFd;
@@ -50,7 +52,7 @@ pub const BUS_PATIENCE: Duration = Duration::from_secs(1);
 
 /// The services compiled in, in start order. Each service package appends its line.
 pub fn registry() -> Vec<ServiceSpec> {
-    vec![]
+    vec![power::spec(), power::sleep_lock_spec()]
 }
 
 // ---------------------------------------------------------------------------------------------

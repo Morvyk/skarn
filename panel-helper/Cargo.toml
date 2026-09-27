@@ -49,6 +49,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-journald = "0.3"
 tracing-appender = "0.2"
+# `StreamExt` for zbus's signal streams (logind's `PrepareForSleep`, the session's `Lock`). The
+# portal's version.
+futures-util = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
