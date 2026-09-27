@@ -123,6 +123,7 @@ impl Skarn {
         self.ipc_window_closed(window);
         self.workspace_window_closed(window);
         self.ftm.mark_dirty();
+        self.panel_desk_dirty();
     }
 
     /// A managed window is listed from now on: an xdg toplevel got its first buffer and was
@@ -133,6 +134,7 @@ impl Skarn {
     pub fn on_window_opened(&mut self, window: &Window) {
         self.ipc_window_opened(window);
         self.ftm.mark_dirty();
+        self.panel_desk_dirty();
     }
 
     /// Something about `window` changed, as `change` says. Called from:
@@ -165,6 +167,7 @@ impl Skarn {
         if change.contains(WindowChange::URGENT) {
             self.workspace_protocol_changed();
         }
+        self.panel_desk_dirty();
     }
 
     /// The keyboard focus moved to `focus`; `None` = nothing has it. Called from
@@ -185,6 +188,8 @@ impl Skarn {
         self.ftm.mark_dirty();
         // A panel surface whose keyboard was taken closes (A26).
         self.panel_focus_changed(focus);
+        // Only marks and wakes: the keyboard is locked here.
+        self.panel_desk_dirty();
     }
 
     /// The workspace model changed: a workspace was created, destroyed, renamed, shown, hidden or
@@ -195,6 +200,7 @@ impl Skarn {
         self.ipc_workspaces_changed();
         self.ftm.mark_dirty();
         self.workspace_protocol_changed();
+        self.panel_desk_dirty();
     }
 
     /// The focused output changed (`None`: no output left). Called by `apply_workspace_changes`
@@ -203,6 +209,7 @@ impl Skarn {
     /// output went.
     pub fn on_focused_output_changed(&mut self, _output: Option<&Output>) {
         self.ipc_focused_output_changed();
+        self.panel_desk_dirty();
     }
 
     /// `output` was powered off (`on = false`) or back on, once the change took effect. Called
@@ -216,6 +223,7 @@ impl Skarn {
         // For a sleep lock too, when the lock was abandoned (no `lock_check` then).
         self.panel_sleep_lock_check();
         self.panel_host_power_changed(output);
+        self.panel_desk_dirty();
     }
 
     /// The session was locked (`true`: from the moment the screens are blanked) or unlocked.
@@ -230,6 +238,7 @@ impl Skarn {
         }
         self.panel_lock_changed(locked);
         self.panel_host_lock_changed(locked);
+        self.panel_desk_dirty();
     }
 
     /// Skarn's dialogs took the seat (`modal = true`: the first dialog is shown, the keyboard
@@ -268,6 +277,7 @@ impl Skarn {
         self.lock_output_added(output);
         self.panel_outputs_changed(None);
         self.panel_host_output_added(output);
+        self.panel_desk_dirty();
     }
 
     /// An output is about to be removed (start of `remove_output`; also for `enabled = false`).
@@ -282,6 +292,7 @@ impl Skarn {
         self.lock_output_removed(output);
         self.panel_outputs_changed(Some(output));
         self.panel_host_output_removed(output);
+        self.panel_desk_dirty();
     }
 
     /// Capture thumbnails changed: the capture pass drew at least one of them.
@@ -324,6 +335,7 @@ impl Skarn {
         self.panel_core_config_changed(diff);
         self.panel_images_config_changed(diff);
         self.panel_host_config_changed(diff);
+        self.panel_ui_config_changed(diff);
     }
 
     /// The clipboard (never the primary selection) has a new owner, or none. Called from
@@ -344,9 +356,10 @@ impl Skarn {
     /// components' "Handled by another program" (CMP.1).
     pub fn on_panel_service_changed(
         &mut self,
-        _service: skarn_panel_proto::panel::Service,
-        _state: &skarn_panel_proto::panel::ServiceState,
+        service: skarn_panel_proto::panel::Service,
+        state: &skarn_panel_proto::panel::ServiceState,
     ) {
+        self.panel_ui_service_changed(service, state);
     }
 
     /// IPC connection `conn` closed (the peer went away, a limit closed it, the IPC was switched

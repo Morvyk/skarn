@@ -104,6 +104,8 @@ impl Skarn {
     /// (a clock step, a resume). Nothing is drawn for a tick that changed nothing visible.
     pub fn panel_wall_tick(&mut self, tick: Tick) {
         self.panel.stats.timer_wakeups += 1;
+        // The components' time moves on first: what shows something else is laid out again.
+        self.panel_ui_tick();
         let (host, source) = self.panel.host_and_source();
         host.wall_tick(source, tick.stepped);
         self.panel_host_flush();
@@ -115,6 +117,7 @@ impl Skarn {
     pub fn panel_set_wall_clock(&mut self, set: Option<WallClockOverride>) {
         let now: Duration = self.clock.now().into();
         self.panel.clock.set_override(set, now);
+        self.panel_ui_tick();
         let (host, source) = self.panel.host_and_source();
         host.wall_tick(source, true);
         self.panel_host_flush();

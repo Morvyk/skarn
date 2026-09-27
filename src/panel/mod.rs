@@ -16,6 +16,13 @@ pub mod stats;
 pub(crate) mod testkit;
 pub mod theme;
 pub mod zone;
+pub mod bar;
+pub mod component;
+pub mod desk;
+pub mod fixtures;
+pub mod preview;
+pub mod strings;
+pub mod tooltip;
 
 /// The panel's state (contract A2).
 #[derive(Debug, Default)]
@@ -40,21 +47,23 @@ pub struct Panel {
     pub stand_in: Option<StandIn>,
     /// The bar's strip on each output that shows one, taken from the windows' work area (KIT.9).
     pub zone: zone::BarZone,
+    /// The components, the compositor's facts they draw from and what they have open (CMP.1).
+    pub ui: component::PanelUi,
 }
 
 impl Panel {
     /// The host and the source that fills its surfaces, borrowed apart.
     pub fn host_and_source(&mut self) -> (&mut host::ShellHost, &dyn host::ShellSource) {
-        (&mut self.host, source(&self.stand_in))
+        (&mut self.host, source(&self.stand_in, &self.ui))
     }
 }
 
-/// The source of the host's surfaces: the stand-in when there is one, else the components (until
-/// they exist, CMP.1, cards without content: the host still draws the bar's strip).
-fn source(stand_in: &Option<StandIn>) -> &dyn host::ShellSource {
+/// The source of the host's surfaces: the stand-in when there is one, else the components
+/// (CMP.1).
+fn source<'a>(stand_in: &'a Option<StandIn>, ui: &'a component::PanelUi) -> &'a dyn host::ShellSource {
     match stand_in {
         Some(stand_in) => stand_in.0.as_ref(),
-        None => &host::NoContent,
+        None => ui,
     }
 }
 
