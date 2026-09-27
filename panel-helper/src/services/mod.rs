@@ -43,6 +43,9 @@ use crate::{BusAddresses, Dirs, Environment, Seams};
 
 pub mod http;
 pub mod weather;
+pub mod markup;
+pub mod notifications;
+pub mod prefs;
 
 /// How long a service that panicked waits before it starts again.
 pub const RESTART_DELAY: Duration = Duration::from_secs(1);
@@ -67,6 +70,7 @@ pub fn registry() -> Vec<ServiceSpec> {
         power::spec(),
         power::sleep_lock_spec(),
         stats::spec(),
+        notifications::spec(),
     ]
 }
 
