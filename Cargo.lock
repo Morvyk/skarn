@@ -3385,6 +3385,8 @@ dependencies = [
  "futures-util",
  "pipewire",
  "rustix 1.1.4",
+ "skarn-auth",
+ "skarn-panel-proto",
  "tempfile",
  "tokio",
  "zbus",

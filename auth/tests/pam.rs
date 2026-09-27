@@ -173,7 +173,7 @@ impl Auth {
             FromAuth::Hello(hello) => {
                 assert_eq!(hello.build, BUILD_ID);
                 assert_eq!(hello.pid, auth.child.id());
-                assert_eq!(hello.services, vec![Service::Pam]);
+                assert_eq!(hello.services, vec![Service::Pam, Service::Polkit]);
             }
             other => panic!("expected the helper's hello, got {other:?}"),
         }
@@ -184,10 +184,20 @@ impl Auth {
         self.peer.send(&msg, Vec::new()).unwrap();
     }
 
+    /// The next message but the polkit agent's status (`Disabled` in these tests, sent whenever
+    /// its task first runs; polkit/tests.rs covers it).
     fn recv(&mut self) -> FromAuth {
-        let (msg, fds) = self.peer.recv::<FromAuth>().unwrap();
-        assert!(fds.is_empty());
-        msg
+        loop {
+            let (msg, fds) = self.peer.recv::<FromAuth>().unwrap();
+            assert!(fds.is_empty());
+            match msg {
+                FromAuth::Status {
+                    service: Service::Polkit,
+                    state,
+                } => assert_eq!(state, ServiceState::Disabled),
+                msg => return msg,
+            }
+        }
     }
 
     /// The next `Status { Pam, .. }`.
