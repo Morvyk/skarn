@@ -38,6 +38,7 @@ use super::{
     core::{model::PanelModel, PanelEvent, ReplyTarget},
     desk::DeskView,
     host::{AnchorSpec, KeyboardMode, ShellHost, ShellId, ShellSource, WallWants},
+    lock_screen::LockScreen,
     notifications::toasts::Toasts,
     strings,
     theme::PanelTheme,
@@ -377,6 +378,8 @@ pub(crate) enum UiSurface {
     Tooltip,
     /// A notification's toast ([`Toasts`], CMP.9).
     Toast,
+    /// The lock screen on an output, in the secure band ([`LockScreen`], CMP.14).
+    Lock(String),
 }
 
 /// The open popup.
@@ -418,6 +421,8 @@ pub struct PanelUi {
     pub(crate) tooltip: Option<OpenTooltip>,
     /// The notifications' toasts (CMP.9).
     pub(crate) toasts: Toasts,
+    /// The lock screen, one state for every output (CMP.14).
+    pub(crate) lock: LockScreen,
     /// A hook reported a change the [`DeskView`] reflects.
     pub(crate) desk_dirty: bool,
     /// `panel_apply` is running (an effect it applies may flush the host again).
@@ -444,6 +449,7 @@ impl Default for PanelUi {
             menus: Vec::new(),
             tooltip: None,
             toasts: Toasts::default(),
+            lock: LockScreen::default(),
             desk_dirty: true,
             applying: false,
             watch: WatchSet::empty(),
@@ -613,6 +619,7 @@ impl ShellSource for PanelUi {
                 .and_then(|menu| menu.stack.layout(id, size, lcx))
                 .unwrap_or_else(|| Frame::new(size)),
             Some(UiSurface::Toast) => self.toasts.layout(id, &self.world, size, lcx),
+            Some(UiSurface::Lock(output)) => self.lock.layout(output, &self.world, size, lcx),
             // The wallpaper's picture is CMP.13's; until then the host's backdrop shows. A
             // surface not known yet is laid out again once it is (its revision moves).
             Some(UiSurface::Wallpaper(_)) | None => Frame::new(size),
@@ -629,8 +636,10 @@ impl ShellSource for PanelUi {
     }
 
     fn next_change(&self, id: ShellId, now: Duration, _scale: f64) -> Option<Duration> {
-        if self.surfaces.get(&id) == Some(&UiSurface::Toast) {
-            return self.toasts.next_change(id, now);
+        match self.surfaces.get(&id) {
+            Some(UiSurface::Toast) => return self.toasts.next_change(id, now),
+            Some(UiSurface::Lock(_)) => return self.lock.next_change(now),
+            _ => {}
         }
         let running = self.anim.borrow().get(&id).is_some_and(|anim| anim.running(now));
         running.then_some(now + ANIMATION_STEP)
@@ -680,6 +689,7 @@ impl ShellSource for PanelUi {
                 .unwrap_or_default(),
             Some(UiSurface::Toast) => self.toasts.anchors(id, &self.world),
             Some(UiSurface::Menu) => self.menu_of(id).map(|menu| menu.stack.anchors(id)).unwrap_or_default(),
+            Some(UiSurface::Lock(_)) => self.lock.anchors(&self.world),
             _ => Vec::new(),
         }
     }

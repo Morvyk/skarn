@@ -59,14 +59,47 @@ use crate::{
 
 #[test]
 fn a_lock_request_starts_takes_over_or_is_refused() {
-    assert_eq!(lock_request(PhaseKind::Unlocked), LockRequest::Start);
-    assert_eq!(
-        lock_request(PhaseKind::Abandoned),
-        LockRequest::TakeOver,
-        "a new locker takes over from one that died"
+    for auth_failed in [false, true] {
+        assert_eq!(lock_request(PhaseKind::Unlocked, auth_failed), LockRequest::Start);
+        assert_eq!(
+            lock_request(PhaseKind::Abandoned, auth_failed),
+            LockRequest::TakeOver,
+            "a new locker takes over from one that died"
+        );
+        assert_eq!(lock_request(PhaseKind::Locking, auth_failed), LockRequest::Refuse);
+        assert_eq!(lock_request(PhaseKind::Locked, auth_failed), LockRequest::Refuse);
+    }
+}
+
+/// The native lock (S2 CMP.14, 03 §6.11.1): a client locker is refused while skarn-auth can open
+/// the lock screen.
+#[test]
+fn client_lock_refused_while_internal() {
+    assert_eq!(lock_request(PhaseKind::Internal, false), LockRequest::Refuse);
+}
+
+/// ... and takes over, as from a locker that died, once skarn-auth cannot (missing, given up
+/// on, PAM unavailable): the session is never left without a way to unlock.
+#[test]
+fn client_takes_over_when_auth_failed() {
+    assert_eq!(lock_request(PhaseKind::Internal, true), LockRequest::TakeOver);
+}
+
+/// A frame of the native lock counts for `locked` (and the sleep lock) once it held the lock
+/// screen (`with_surface`, from `ShellHost::secure_drawn`), or any locked frame of its
+/// generation once the wait passed; a frame of an earlier lock never.
+#[test]
+fn ready_counts_internal_ui_frames() {
+    assert!(
+        !lock_ready(3, true, false, [presented(3, false)]),
+        "the lock colour only"
     );
-    assert_eq!(lock_request(PhaseKind::Locking), LockRequest::Refuse);
-    assert_eq!(lock_request(PhaseKind::Locked), LockRequest::Refuse);
+    assert!(lock_ready(3, true, false, [presented(3, true)]), "the lock screen");
+    assert!(lock_ready(3, true, true, [presented(3, false)]), "after the wait");
+    assert!(
+        !lock_ready(3, true, true, [presented(2, true)]),
+        "an earlier lock's frame"
+    );
 }
 
 #[test]
@@ -1272,7 +1305,10 @@ fn a_sleep_lock_is_answered_only_once_every_output_shows_the_lock() {
         return;
     };
     // A peer in the panel helper's place, past its handshake, says the machine is about to sleep.
+    // The lock screen does not hear it: this is the core's sleep lock with a client locker alone
+    // (S2 CORE.5, contract A11), the test playing the UI.
     harness.state.config.general.panel = true;
+    harness.state.panel.ui.lock.deaf = true;
     let (mut peer, fd) = Peer::pair().unwrap();
     harness.state.attach_for_test(fd, None);
     assert!(matches!(peer.recv::<ToHelper>().unwrap().0, ToHelper::Hello(_)));
@@ -1431,4 +1467,102 @@ fn a_lock_closes_the_panels_popups_and_the_unlock_gives_the_keyboard_to_their_wi
     assert!(locker.unlock(&mut harness));
     pump_until(&mut harness, "the unlock", |state| !state.is_locked());
     assert!(keyboard_focus(&harness).is_some_and(|focus| focus.same_window(&window)));
+}
+
+/// The native lock (S2 CMP.14, contract A10): its lock screen is drawn on the display, a frame
+/// counts as locked once it held the lock screen, and a capture of the output holds only the lock
+/// colour, never the secure band.
+#[test]
+fn the_lock_screen_is_on_the_display_and_in_no_capture() {
+    use skarn_panel_proto::auth::{Service as AuthService, ServiceState};
+
+    use crate::panel::{
+        host::Band,
+        testkit::{FakeAuth, FakeHelper},
+    };
+
+    let Some((mut harness, output)) = headless() else {
+        return;
+    };
+    let dir = Dir::new("lock-screen");
+    let mut socket = TestSocket::connect(&mut harness, &dir.0.join("test.sock"));
+    let mut on = crate::config::Config::default();
+    on.general.panel = true;
+    harness.state.config = on.clone();
+    harness.state.apply_panel_config(&crate::config::Config::default(), &on);
+    // Both helpers faked, skarn-auth's PAM ready: locking is allowed.
+    let (mut helper, helper_fd) = FakeHelper::pair();
+    let (mut auth, auth_fd) = FakeAuth::pair();
+    harness.state.attach_for_test(helper_fd, Some(auth_fd));
+    auth.expect_hello();
+    auth.hello(&[AuthService::Pam, AuthService::Polkit]);
+    auth.ready();
+    helper.expect_hello();
+    helper.hello(&[]);
+    pump_until(&mut harness, "skarn-auth's PAM", |state| {
+        state.panel_refresh();
+        state.panel.core.auth.services.get(&AuthService::Pam) == Some(&ServiceState::Ready)
+    });
+
+    assert_eq!(harness.state.lock_internal(LockReason::User), LockStart::Locked);
+    assert_eq!(harness.state.lock.phase(), PhaseKind::Internal);
+    assert!(!harness.state.lock_ready_now(), "no locked frame yet");
+    assert!(harness.state.keyboard_focus().is_none());
+    pump_until(&mut harness, "the lock screen on screen", |state| {
+        state.panel_refresh();
+        state.lock_ready_now()
+    });
+    assert!(
+        harness.state.panel.host.secure_drawn("HEADLESS-1"),
+        "the frame that counted held the lock screen"
+    );
+    assert!(harness.state.lock_is_shown(), "the sleep lock may answer");
+
+    // The display shows the lock screen: `panel_desktop` without a wallpaper.
+    let shown = socket.readback(&mut harness, &dir, "HEADLESS-1");
+    assert!(share(&shown, [0x1b, 0x1e, 0x20]) > 0.8, "the lock screen shows");
+
+    // A capture's list is the lock colour's alone: no secure band (L3), no password field.
+    let now: Duration = harness.state.clock.now().into();
+    let scale = smithay::utils::Scale::from(1.0);
+    let sdr = crate::color::OutputColorState::SDR;
+    let id = output.user_data().get::<OutputId>().copied().unwrap();
+    let state = &mut harness.state;
+    let device = state.backend.devices.get_mut(&id.node).unwrap();
+    let mut shell = state.panel.scene(now, true);
+    assert!(shell.is_some(), "the panel has surfaces");
+    if let Some(shell) = shell.as_mut() {
+        shell.begin(&output, &mut device.renderer, &mut state.decorations);
+    }
+    let (captured, clear, _) = crate::backend::render_elements::output_elements_at(
+        &output,
+        &state.space,
+        &mut state.decorations,
+        Vec::new(),
+        &mut device.renderer,
+        &sdr,
+        scale,
+        shell.as_mut(),
+    );
+    assert!(captured.is_empty(), "{} elements in a capture", captured.len());
+    assert_eq!(clear, Rgba::rgb(0, 0, 0).to_color32f(), "[lock] color");
+    // The display's secure band (an overlay the display adds, `overlay.rs`) has them.
+    let mut display = state.panel.scene(now, false).expect("the panel has surfaces");
+    display.begin(&output, &mut device.renderer, &mut state.decorations);
+    let secure = display.band(
+        Band::Secure,
+        &output,
+        &mut device.renderer,
+        &mut state.decorations,
+        scale,
+        &sdr,
+    );
+    assert!(secure.len() > 3, "the display's secure band: {} elements", secure.len());
+
+    let generation = harness.state.lock.generation();
+    assert!(harness.state.unlock_internal(generation));
+    pump_until(&mut harness, "the lock screen gone", |state| {
+        state.panel_refresh();
+        !state.panel.host.is_open(Band::Secure, None)
+    });
 }

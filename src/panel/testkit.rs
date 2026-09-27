@@ -1133,12 +1133,17 @@ mod tests {
             return;
         };
         let _watchdog = Watchdog::new("events, the wall clock and a crash");
-        // An event applies at its batch's done.
+        // An event applies at its batch's done. The lock screen takes this one (S2 CMP.14): the
+        // session locks, and both helpers hear it.
         h.helper.event(Event::LockRequested);
         h.helper.done();
         assert_eq!(events(&mut h, "the event"), [PanelEvent::LockRequested]);
-        h.helper.nothing_for(Duration::from_millis(20));
-        h.auth.nothing_for(Duration::from_millis(20));
+        assert_eq!(h.state.lock.phase(), crate::lock::PhaseKind::Internal);
+        while h.helper_next() != (ToHelper::LockState { locked: true }) {}
+        assert_eq!(
+            h.auth_next(),
+            skarn_panel_proto::auth::ToAuth::LockState { locked: true }
+        );
 
         // The wall clock stands where the test set it, and moves with the fake clock.
         let noon = 1_780_000_000_000;

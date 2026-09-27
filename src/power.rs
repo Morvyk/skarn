@@ -104,6 +104,8 @@ pub enum PowerCause {
     Bind,
     /// Input woke the outputs up.
     Wake,
+    /// `[idle] screen_off_after` passed without input (the panel's idle timer, S2 CMP.14).
+    Idle,
 }
 
 impl fmt::Display for PowerCause {
@@ -113,6 +115,7 @@ impl fmt::Display for PowerCause {
             PowerCause::Protocol => "wlr-output-power",
             PowerCause::Bind => "binding",
             PowerCause::Wake => "wake",
+            PowerCause::Idle => "idle",
         })
     }
 }

@@ -328,12 +328,13 @@ pub fn sleep_lock_due(asked: bool, shown: bool, expired: bool) -> bool {
 /// Whether the session shows only the lock, or nothing needs to be waited for, for the sleep
 /// lock: unlocked (a lock was refused, or the session was never locked), or locked with `locked`
 /// sent (every output presented a locked frame or is dark). While locking it does not; an
-/// abandoned lock does once `ready` (`lock_ready` for its generation) holds.
+/// abandoned lock, and the native lock (S2 CMP.14: once every output presented a frame that held
+/// the lock screen), do once `ready` (`lock_ready` for its generation) holds.
 pub fn lock_shown(phase: PhaseKind, ready: impl FnOnce() -> bool) -> bool {
     match phase {
         PhaseKind::Unlocked | PhaseKind::Locked => true,
         PhaseKind::Locking => false,
-        PhaseKind::Abandoned => ready(),
+        PhaseKind::Abandoned | PhaseKind::Internal => ready(),
     }
 }
 
