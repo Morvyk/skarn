@@ -123,7 +123,13 @@ use super::{
         rect,
         shape::ShapeKey,
         text::ParagraphMetrics,
-        widget_id, Align, Caps, Fit, Font, FontFamily, Frame, ImageKey, ImageStyle, Paint, Prim, Rect, RichText,
+        widget_id,
+        widgets::{
+            dropdown,
+            menu::{self, MenuItem, MenuKind, MenuModel},
+            tooltip, Ctx,
+        },
+        Align, Caps, Fit, Font, FontFamily, Frame, ImageKey, ImageStyle, Paint, Prim, Rect, RichText,
         RoundClip, Shape, SmallStops, Span, Theme, ThumbKey, WidgetId, WidgetState,
     },
     output_logical,
@@ -142,6 +148,7 @@ use crate::{
     color::{math, ImageDescription, OutputColorState, SdrTransfer},
     config::{self, parse_keybind, Action},
     decor::{physical_rect, Decorations, IconSource, Rgba},
+    panel::host::place::SUBMENU_OVERLAP,
     ipc::{ConnId, JobId},
     portal::shortcuts::ShortcutGrabs,
     render::{VulkanRenderer, VulkanTexture},
@@ -242,6 +249,12 @@ pub fn run(out_dir: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
         for hdr in [false, true] {
             let output = PreviewOutput::new(size.into(), scale, hdr);
             preview_shapes(&mut renderer, &mut deco, &output, &dir, &mut report)?;
+        }
+    }
+    for (size, scale) in OUTPUTS {
+        for hdr in [false, true] {
+            let output = PreviewOutput::new(size.into(), scale, hdr);
+            preview_menus(&mut renderer, &decorations, &output, &dir, &mut report)?;
         }
     }
     for shot in Shot::ALL {
@@ -2816,6 +2829,226 @@ fn preview_shapes(
         &format!("{name}: a visible step damages the dial only"),
         !damage.is_empty() && damage.iter().all(|r| dial.contains_rect(*r)),
         format!("damage {damage:?} within {dial:?}"),
+    );
+    Ok(())
+}
+
+// ---- menus --------------------------------------------------------------------------------
+
+/// Where the menu scene's root menu is on the output.
+const MENU_AT: (i32, i32) = (60, 60);
+
+/// The menu scene's menu: a shortcut, a submenu (a plain row, a ticked check, a chosen radio
+/// item), a separator, a dangerous action and a disabled row.
+fn menu_scene_model() -> MenuModel {
+    let more = MenuModel::new(
+        vec![
+            MenuItem::new(21, "Alpha"),
+            MenuItem {
+                kind: MenuKind::Check(true),
+                ..MenuItem::new(22, "Show hidden")
+            },
+            MenuItem {
+                kind: MenuKind::Radio(true),
+                ..MenuItem::new(23, "Speakers")
+            },
+            MenuItem {
+                kind: MenuKind::Radio(false),
+                ..MenuItem::new(24, "Headphones")
+            },
+        ],
+        0,
+    );
+    MenuModel::new(
+        vec![
+            MenuItem {
+                shortcut: Some("Ctrl+N".into()),
+                ..MenuItem::new(1, "New window")
+            },
+            MenuItem::submenu(2, "More", Some(more)),
+            MenuItem::separator(3),
+            MenuItem {
+                danger: true,
+                ..MenuItem::new(4, "Close")
+            },
+            MenuItem {
+                enabled: false,
+                ..MenuItem::new(5, "Unpin")
+            },
+        ],
+        240,
+    )
+}
+
+/// The menu scene's cards and where they are: the menu with its submenu open and the pointer on
+/// row `hover`, the submenu beside it with the keyboard on its second row, a tooltip under the
+/// menu and a dropdown on a card right of the submenu.
+fn menu_scene(theme: &Theme, measure: &mut TextMeasure<'_>, hover: u32) -> Vec<(Frame, Point<i32, Logical>)> {
+    let model = menu_scene_model();
+    let root_state = WidgetState {
+        hover: Some(menu::row_id(hover)),
+        ..WidgetState::default()
+    };
+    let mut root = Frame::new(menu::menu_size(&model, theme, measure));
+    let ctx = Ctx {
+        theme,
+        state: &root_state,
+    };
+    menu::menu(&mut root, &ctx, measure, &model, Some(2));
+    let more = model.at(&[2]).expect("the submenu");
+    let sub_state = WidgetState {
+        focused: Some(menu::row_id(22)),
+        focus_visible: true,
+        ..WidgetState::default()
+    };
+    let mut sub = Frame::new(menu::menu_size(more, theme, measure));
+    let ctx = Ctx {
+        theme,
+        state: &sub_state,
+    };
+    menu::menu(&mut sub, &ctx, measure, more, None);
+    // Beside "More" (the second row), overlapping the menu, its first row level with it.
+    let sub_at = Point::from((
+        MENU_AT.0 + root.size.w - SUBMENU_OVERLAP,
+        MENU_AT.1 + menu::ROW_HEIGHT,
+    ));
+    let text = Arc::new(RichText::plain("Volume 40 % on Speakers"));
+    let mut tip = Frame::new(tooltip::tooltip_size(&text, theme, measure, 0));
+    let idle = WidgetState::default();
+    tooltip::tooltip(&mut tip, &Ctx { theme, state: &idle }, &text);
+    let tip_at = Point::from((MENU_AT.0, MENU_AT.1 + root.size.h + 40));
+    let mut choice = Frame::new((240, 52).into());
+    choice.fill((widget_id("dropdown-card"), 0), choice.bounds(), CARD, [8.0; 4]);
+    let id = widget_id("dropdown");
+    let button = rect(10, 10, 220, dropdown::DROPDOWN_HEIGHT);
+    dropdown::dropdown(&mut choice, &Ctx { theme, state: &idle }, id, button, "Speakers", false, true);
+    let choice_at = Point::from((sub_at.x + sub.size.w + 40, MENU_AT.1));
+    vec![
+        (root, Point::from(MENU_AT)),
+        (sub, sub_at),
+        (tip, tip_at),
+        (choice, choice_at),
+    ]
+}
+
+/// The menu scene (02 §7.5, §7.6, §12.5–§12.7, §17.3): a menu with a shortcut, a submenu, a
+/// separator, a dangerous and a disabled row, its submenu open beside it with checks and radio
+/// items and the keyboard's ring, a tooltip and a dropdown, in the panel's palette and font on
+/// the real renderer. Checks that each card's primitives are its elements, the fills against the
+/// model (the translucent popup colour over the desktop), that an idle render damages nothing, and
+/// that the pointer moving from one row to another damages those rows only. Written to
+/// `<out-dir>/menus-<scale>x-<sdr|hdr>.png`.
+fn preview_menus(
+    renderer: &mut VulkanRenderer,
+    decorations: &crate::decor::DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    let name = output.name("menus");
+    let host = output.logical();
+    let scale = Scale::from(output.scale);
+    let mut deco = Decorations::new(decorations);
+    // The preview may wait for the fonts; the panel never does.
+    deco.text_renderer();
+    let panel = crate::panel::theme::PanelTheme::from_config(
+        decorations,
+        &crate::panel::config::PanelConfig::default(),
+        1,
+    );
+    let theme = Theme::panel(&panel, deco.generation());
+    let mut cache = MeasureCache::new();
+    let started = std::time::Instant::now();
+    let cards = menu_scene(&theme, &mut TextMeasure::new(&mut deco, &mut cache), 1);
+    let layout_time = started.elapsed();
+
+    let behind = backdrop(host);
+    let no_pictures = Pictures(HashMap::new());
+    let mut backdrop_painter = Painter::new();
+    let mut painters: Vec<Painter> = cards.iter().map(|_| Painter::new()).collect();
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    // Front to back: the dropdown, the tooltip, the submenu over the menu, the desktop.
+    let mut paint = |renderer: &mut VulkanRenderer,
+                     deco: &mut Decorations,
+                     painters: &mut [Painter],
+                     cards: &[(Frame, Point<i32, Logical>)]| {
+        let mut elements = Vec::new();
+        let mut own = Vec::new();
+        for (painter, (card, origin)) in painters.iter_mut().zip(cards).rev() {
+            let before = elements.len();
+            elements.extend(painter.elements(card, *origin, scale, renderer, deco, &no_pictures, &output.color));
+            own.push(elements.len() - before);
+        }
+        own.reverse();
+        elements.extend(backdrop_painter.elements(
+            &behind,
+            (0, 0).into(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        (elements, own)
+    };
+
+    let started = std::time::Instant::now();
+    let (elements, own) = paint(renderer, &mut deco, &mut painters, &cards);
+    let paint_time = started.elapsed();
+    println!("  {name}: layout {layout_time:?}, paint {paint_time:?}");
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    let prims: Vec<usize> = cards.iter().map(|(card, _)| card.prims.len()).collect();
+    report.check(
+        &format!("{name}: elements"),
+        own == prims,
+        format!("{own:?} elements for {prims:?} primitives"),
+    );
+
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    let mut layers: Vec<(&Frame, Point<i32, Logical>)> = vec![(&behind, (0, 0).into())];
+    layers.extend(cards.iter().map(|(card, origin)| (card, *origin)));
+    check_pixels(&name, output, &pixels, &layers, &no_pictures, report);
+
+    // Drawn again, nothing changed: nothing is damaged.
+    let (elements, _) = paint(renderer, &mut deco, &mut painters, &cards);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // The pointer moves from the first row to "Close": those two rows change, nothing else.
+    let moved = menu_scene(&theme, &mut TextMeasure::new(&mut deco, &mut cache), 4);
+    let (elements, _) = paint(renderer, &mut deco, &mut painters, &moved);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    let rows = |frame: &Frame, id: u32| frame.stop_of(menu::row_id(id)).map(|stop| stop.rect);
+    let (root, origin) = &cards[0];
+    let lit = [rows(root, 1), rows(root, 4)];
+    let allowed: Vec<Rectangle<i32, Physical>> = lit
+        .iter()
+        .flatten()
+        .map(|row| physical_rect(*origin, grow(*row, 1), scale))
+        .collect();
+    let span = allowed
+        .iter()
+        .copied()
+        .reduce(|a, b| a.merge(b))
+        .unwrap_or_default();
+    let separator = physical_rect(*origin, rect(8, menu::MENU_PADDING + 2 * menu::ROW_HEIGHT + 4, 8, 1), scale);
+    report.check(
+        &format!("{name}: a hover damages two rows only"),
+        !damage.is_empty()
+            && damage.iter().all(|r| span.contains_rect(*r))
+            && damage.iter().any(|r| r.overlaps(allowed[0]))
+            && damage.iter().any(|r| r.overlaps(allowed[1]))
+            && !damage.iter().any(|r| r.overlaps(separator)),
+        format!("damage {damage:?} within {allowed:?}"),
     );
     Ok(())
 }

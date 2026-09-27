@@ -43,7 +43,8 @@
 //! A key the filter hands over (`KeyAction::Shell`) goes to the surface with the keyboard: the
 //! kit's navigation (Tab, the arrows, Home, End, Page Up and Down) moves its focus, Enter and
 //! Space activate the focused widget, and everything else, the text a field types, Escape,
-//! Delete, chords, is queued for the owner ([`ShellHost::take_keys`]). In a text field the keys
+//! Delete, chords, an arrow with nowhere to go (a menu's Left and Right), is queued for the owner
+//! ([`ShellHost::take_keys`]). A submenu open over the surface gets its keys. In a text field the keys
 //! that edit text (Left, Right, Home, End, Space) are the owner's too. Arrows, Backspace and
 //! Delete repeat at the keyboard's rate while held. Synthetic input never reaches the secure
 //! band: its presses and scrolls are dropped here, and the key filter refuses its keys.
@@ -569,13 +570,14 @@ impl ShellHost {
         laid.frame.stop_of(focused).is_some_and(|stop| stop.text)
     }
 
-    /// A key for `id`, the surface with the keyboard (see the module documentation). Returns
-    /// whether it repeats while held.
+    /// A key for `id`, the surface with the keyboard (see the module documentation), or for the
+    /// submenu open over it ([`ShellHost::key_target`]). Returns whether it repeats while held.
     pub(crate) fn key(&mut self, id: ShellId, key: &UiKey) -> bool {
         use smithay::input::keyboard::Keysym;
         if !self.surfaces.contains_key(&id) {
             return false;
         }
+        let id = self.key_target(id);
         let text = self.text_focused(id);
         let chord = key.mods.ctrl || key.mods.alt || key.mods.logo;
         if !chord {
@@ -592,11 +594,20 @@ impl ShellHost {
                     )
             });
             if let Some(nav) = nav {
-                self.with_state(id, |frame, state| {
-                    if let Some(frame) = frame {
-                        nav::navigate(frame, state, nav);
-                    }
-                });
+                let moved = self
+                    .with_state(id, |frame, state| {
+                        let before = state.focused;
+                        if let Some(frame) = frame {
+                            nav::navigate(frame, state, nav);
+                        }
+                        state.focused != before
+                    })
+                    .unwrap_or(false);
+                if !moved && matches!(nav, NavKey::Arrow(_)) {
+                    // Nowhere to go that way: the owner's (a menu opens or closes a submenu).
+                    self.keys.push((id, *key));
+                    self.ping();
+                }
                 return !matches!(nav, NavKey::Next | NavKey::Previous);
             }
             let how = match key.modified {
