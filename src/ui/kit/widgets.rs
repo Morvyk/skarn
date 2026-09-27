@@ -22,6 +22,11 @@
 //! would damage everything drawn between the widget it left and the one it reached; this way a
 //! hover or focus change only changes two colours.
 
+pub mod calendar;
+pub mod entry;
+pub mod grid;
+pub mod list;
+
 use smithay::input::pointer::CursorIcon;
 
 use super::{

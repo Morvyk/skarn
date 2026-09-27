@@ -338,12 +338,21 @@ pub struct WidgetState {
     pub focus_visible: bool,
     /// Scroll offsets of the scroll views, in logical pixels from the top of their content.
     pub scroll: HashMap<WidgetId, i32>,
+    /// The selected item of each virtual list or grid, by index: the keyboard moves it without
+    /// the items being laid out ([`widgets::grid`], [`nav`]).
+    pub selected: HashMap<WidgetId, usize>,
 }
 
 impl WidgetState {
     /// The scroll offset of scroll view `id`, as last set (the layout clamps it).
     pub fn scroll_offset(&self, id: WidgetId) -> i32 {
         self.scroll.get(&id).copied().unwrap_or(0)
+    }
+
+    /// The selected item of virtual list or grid `id`, as last set (the layout clamps it).
+    #[cfg_attr(not(test), allow(dead_code))] // The panel's lists (CMP.*).
+    pub fn selected(&self, id: WidgetId) -> Option<usize> {
+        self.selected.get(&id).copied()
     }
 }
 
@@ -647,6 +656,9 @@ pub struct Frame {
     pub scrolls: Vec<ScrollArea>,
     /// The widgets that capture the pointer while pressed, back to front.
     pub drags: Vec<DragArea>,
+    /// The virtual lists and grids: each is one focus stop whose items the keyboard walks by
+    /// index ([`nav`]).
+    pub virtuals: Vec<widgets::grid::VirtualArea>,
     /// The viewport of the scroll view being laid out, which everything added is cut to.
     clip: Option<Rect>,
     /// The scroll view being laid out.
@@ -962,6 +974,11 @@ impl Frame {
     /// The focus stop of widget `id`.
     pub fn stop_of(&self, id: WidgetId) -> Option<&FocusStop> {
         self.stops.iter().find(|stop| stop.id == id)
+    }
+
+    /// Virtual list or grid `id`.
+    pub fn virtual_area(&self, id: WidgetId) -> Option<&widgets::grid::VirtualArea> {
+        self.virtuals.iter().find(|area| area.id == id)
     }
 
     /// Scroll view `id`.
