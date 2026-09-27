@@ -38,6 +38,9 @@ use crate::persist::Persist;
 use crate::publisher::Publisher;
 use crate::{BusAddresses, Dirs, Environment, Seams};
 
+pub mod http;
+pub mod weather;
+
 /// How long a service that panicked waits before it starts again.
 pub const RESTART_DELAY: Duration = Duration::from_secs(1);
 
@@ -54,7 +57,7 @@ pub const BUS_PATIENCE: Duration = Duration::from_secs(1);
 
 /// The services compiled in, in start order. Each service package appends its line.
 pub fn registry() -> Vec<ServiceSpec> {
-    vec![apps::spec()]
+    vec![apps::spec(), ServiceSpec::new(Service::Weather, Some(Domain::Weather), weather::run)]
 }
 
 // ---------------------------------------------------------------------------------------------
