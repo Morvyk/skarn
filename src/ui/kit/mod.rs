@@ -36,12 +36,14 @@ pub mod measure;
 pub mod nav;
 pub mod paint;
 pub mod raster;
+pub mod shape;
 pub mod text;
 pub mod text_edit;
 pub mod time;
 pub mod widgets;
 
 pub use image::{Fit, ImageKey, RoundClip};
+pub use shape::{Caps, Paint, Shape, SmallStops};
 pub use text::{RichText, Span};
 
 use std::{collections::HashMap, sync::Arc};
@@ -446,6 +448,14 @@ pub enum Prim {
         align: Align,
         clip: Option<Rect>,
     },
+    /// A vector shape (02 §6.1) in `rect`, rasterised on the CPU at the output's scale and drawn
+    /// as a texture covering `rect`.
+    Shape {
+        key: PrimKey,
+        rect: Rect,
+        shape: Shape,
+        clip: Option<Rect>,
+    },
 }
 
 impl Prim {
@@ -461,7 +471,8 @@ impl Prim {
             | Prim::Thumb { key, .. }
             | Prim::Image { key, .. }
             | Prim::Paragraph { key, .. }
-            | Prim::Dots { key, .. } => *key,
+            | Prim::Dots { key, .. }
+            | Prim::Shape { key, .. } => *key,
         }
     }
 
@@ -475,7 +486,8 @@ impl Prim {
             | Prim::Thumb { rect, .. }
             | Prim::Image { rect, .. }
             | Prim::Paragraph { rect, .. }
-            | Prim::Dots { rect, .. } => *rect,
+            | Prim::Dots { rect, .. }
+            | Prim::Shape { rect, .. } => *rect,
         }
     }
 
@@ -489,7 +501,8 @@ impl Prim {
             | Prim::Thumb { clip, .. }
             | Prim::Image { clip, .. }
             | Prim::Paragraph { clip, .. }
-            | Prim::Dots { clip, .. } => *clip,
+            | Prim::Dots { clip, .. }
+            | Prim::Shape { clip, .. } => *clip,
         }
     }
 }
@@ -755,6 +768,17 @@ impl Frame {
             align,
             clip,
         });
+    }
+
+    /// The shape `shape` in `rect` (see [`Prim::Shape`]). One that draws nothing (an arc swept
+    /// over 0°) keeps its place, like a transparent fill, so an animation never adds or removes an
+    /// element.
+    pub fn shape(&mut self, key: PrimKey, rect: Rect, shape: Shape) {
+        if rect.is_empty() {
+            return;
+        }
+        let clip = self.clip;
+        self.prims.push(Prim::Shape { key, rect, shape, clip });
     }
 
     /// Makes `rect` act on widget `id` for the pointer (the part inside the current scroll

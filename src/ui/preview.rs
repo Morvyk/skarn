@@ -63,6 +63,14 @@
 //! text, the link is looked for in its colour inside the box layout gave it, one more character
 //! of the secret damages nothing but its dots, and an idle render damages nothing.
 //!
+//! The kit's shapes (02 §6.1) are drawn on a card of their own: a 240° speed dial with round caps,
+//! its needle and hub, a ring at three quarters, a rounded outline and a gradient, written to
+//! `<out-dir>/shapes-<scale>x-<sdr|hdr>.png`. Points on each stroke, in the dial's opening, past
+//! the value's round cap, on the needle, inside the ring and the outline, and at both ends and the
+//! middle of the gradient are checked against the colours the shapes were given; the card around
+//! them against the model. An idle render and an easing step too small to see (under 1/64°)
+//! damage nothing; a visible step damages the dial and nothing else.
+//!
 //! The PNGs are 8-bit sRGB, and for HDR 16-bit PQ/BT.2020 with a `cICP` chunk, which
 //! HDR-capable viewers show as an HDR output would.
 
@@ -113,9 +121,10 @@ use super::{
         nav,
         paint::{Painter, ThumbImage, ThumbSource},
         rect,
+        shape::ShapeKey,
         text::ParagraphMetrics,
-        widget_id, Align, Fit, Font, FontFamily, Frame, ImageKey, ImageStyle, Prim, Rect, RichText, RoundClip, Span,
-        Theme, ThumbKey, WidgetId, WidgetState,
+        widget_id, Align, Caps, Fit, Font, FontFamily, Frame, ImageKey, ImageStyle, Paint, Prim, Rect, RichText,
+        RoundClip, Shape, SmallStops, Span, Theme, ThumbKey, WidgetId, WidgetState,
     },
     output_logical,
     pick_window::{self, PickWindow},
@@ -227,6 +236,12 @@ pub fn run(out_dir: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
         for hdr in [false, true] {
             let output = PreviewOutput::new(size.into(), scale, hdr);
             preview_paragraphs(&mut renderer, &decorations, &output, &dir, &mut report)?;
+        }
+    }
+    for (size, scale) in OUTPUTS {
+        for hdr in [false, true] {
+            let output = PreviewOutput::new(size.into(), scale, hdr);
+            preview_shapes(&mut renderer, &mut deco, &output, &dir, &mut report)?;
         }
     }
     for shot in Shot::ALL {
@@ -2542,6 +2557,269 @@ fn preview_paragraphs(
     Ok(())
 }
 
+// ---- shapes -------------------------------------------------------------------------------
+
+/// The shape scene's colours: a dial's and a ring's track, their value, the needle and hub, and
+/// the outline.
+const TRACK: Rgba = Rgba::rgb(0x55, 0x5a, 0x60);
+const ACCENT: Rgba = Rgba::rgb(0x3d, 0xae, 0xe9);
+const NEEDLE: Rgba = Rgba::rgb(0xfc, 0xfc, 0xfc);
+const OUTLINE: Rgba = Rgba::rgb(0xf6, 0x74, 0x00);
+/// Where the shape card is on the output.
+const SHAPES_AT: (i32, i32) = (60, 60);
+/// The dial's and the ring's squares on the card (136 px, as the control centre's), their
+/// strokes, and how far the needle reaches from the dial's middle.
+const DIAL: (i32, i32) = (20, 20);
+const RING: (i32, i32) = (176, 20);
+const DIAL_SIDE: i32 = 136;
+const DIAL_STROKE: f32 = 8.0;
+const RING_STROKE: f32 = 12.0;
+const NEEDLE_LENGTH: f32 = 46.0;
+
+/// The shape card with the dial showing `value` (degrees of its 240°): the dial's track and value
+/// (round caps) with its needle and hub, a ring at three quarters (butt caps), an outline and a
+/// red-to-blue gradient.
+fn shape_card(value: f32) -> Frame {
+    let id = widget_id("shapes");
+    let mut frame = Frame::new((520, 176).into());
+    frame.fill((id, 0), frame.bounds(), CARD, [12.0; 4]);
+    let dial = rect(DIAL.0, DIAL.1, DIAL_SIDE, DIAL_SIDE);
+    let arc = |start: f32, sweep: f32, width: f32, caps: Caps, colour: Rgba| Shape::Arc {
+        start,
+        sweep,
+        width,
+        caps,
+        paint: Paint::Solid(colour),
+    };
+    frame.shape((id, 1), dial, arc(240.0, 240.0, DIAL_STROKE, Caps::Round, TRACK));
+    frame.shape((id, 2), dial, arc(240.0, value, DIAL_STROKE, Caps::Round, ACCENT));
+    let middle = DIAL_SIDE as f32 / 2.0;
+    let (sin, cos) = (240.0 + value).to_radians().sin_cos();
+    frame.shape(
+        (id, 3),
+        dial,
+        Shape::Line {
+            a: (middle, middle),
+            b: (middle + NEEDLE_LENGTH * sin, middle - NEEDLE_LENGTH * cos),
+            width: 4.0,
+            paint: Paint::Solid(NEEDLE),
+        },
+    );
+    let hub = super::kit::centred(dial, (10, 10).into());
+    frame.shape(
+        (id, 4),
+        hub,
+        Shape::Disc {
+            paint: Paint::Solid(NEEDLE),
+        },
+    );
+    let ring = rect(RING.0, RING.1, DIAL_SIDE, DIAL_SIDE);
+    frame.shape((id, 5), ring, arc(0.0, 360.0, RING_STROKE, Caps::Butt, TRACK));
+    frame.shape((id, 6), ring, arc(0.0, 270.0, RING_STROKE, Caps::Butt, ACCENT));
+    frame.shape(
+        (id, 7),
+        rect(332, 20, 168, 60),
+        Shape::Stroke {
+            radii: [8.0; 4],
+            width: 2.0,
+            paint: Paint::Solid(OUTLINE),
+        },
+    );
+    frame.shape(
+        (id, 8),
+        rect(332, 96, 168, 60),
+        Shape::Gradient {
+            radii: [8.0; 4],
+            paint: Paint::Linear {
+                from: (20.0, 0.0),
+                to: (148.0, 0.0),
+                stops: SmallStops::new(&[(0.0, RED), (1.0, BLUE)]),
+            },
+        },
+    );
+    frame
+}
+
+/// The shape scene (02 §6.1, §17.3): the kit's shapes rasterised by tiny-skia at each scale and
+/// drawn on the real renderer. Checks the colours on each stroke, in the dial's opening, past the
+/// value's round cap, on the needle and its hub, inside the ring and the outline, and along the
+/// gradient; the card around them against the model; that each shape is one element; that an
+/// idle render and a step under 1/64° damage nothing; and that a visible step of the dial damages
+/// only the dial. Written to `<out-dir>/shapes-<scale>x-<sdr|hdr>.png`.
+fn preview_shapes(
+    renderer: &mut VulkanRenderer,
+    deco: &mut Decorations,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    let name = output.name("shapes");
+    let host = output.logical();
+    let scale = Scale::from(output.scale);
+    let value = 150.0;
+    let card = shape_card(value);
+    let behind = backdrop(host);
+    let origin = Point::from(SHAPES_AT);
+    let no_pictures = Pictures(HashMap::new());
+    let mut backdrop_painter = Painter::new();
+    let mut painter = Painter::new();
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let mut paint = |renderer: &mut VulkanRenderer, deco: &mut Decorations, painter: &mut Painter, card: &Frame| {
+        let mut elements = painter.elements(card, origin, scale, renderer, deco, &no_pictures, &output.color);
+        let own = elements.len();
+        elements.extend(backdrop_painter.elements(
+            &behind,
+            (0, 0).into(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        (elements, own)
+    };
+
+    let started = std::time::Instant::now();
+    let (elements, own) = paint(renderer, deco, &mut painter, &card);
+    let paint_time = started.elapsed();
+    println!("  {name}: paint with rasterisation {paint_time:?}");
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    report.check(
+        &format!("{name}: elements"),
+        own == card.prims.len(),
+        format!("{own} elements for {} primitives", card.prims.len()),
+    );
+
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    check_pixels(
+        &name,
+        output,
+        &pixels,
+        &[(&behind, (0, 0).into()), (&card, origin)],
+        &no_pictures,
+        report,
+    );
+
+    // Card-local logical points.
+    let at = |x: f32, y: f32| {
+        Point::from((
+            f64::from(SHAPES_AT.0) + f64::from(x),
+            f64::from(SHAPES_AT.1) + f64::from(y),
+        ))
+    };
+    // On the circle of `radius` in the dial's or the ring's square, `degrees` clockwise from 12
+    // o'clock.
+    let on = |square: (i32, i32), radius: f32, degrees: f32| {
+        let middle = DIAL_SIDE as f32 / 2.0;
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        at(
+            square.0 as f32 + middle + radius * sin,
+            square.1 as f32 + middle - radius * cos,
+        )
+    };
+    let dial_r = (DIAL_SIDE as f32 - DIAL_STROKE) / 2.0;
+    let ring_r = (DIAL_SIDE as f32 - RING_STROKE) / 2.0;
+    // Two logical pixels past the value's end along the circle: inside its round cap only.
+    let past = (2.0 / dial_r).to_degrees();
+    let end = 240.0 + value;
+    let beyond = end + 4.0 * past;
+    let lit = vec![CARD, TRACK, ACCENT];
+    let checks: [(&str, Point<f64, Logical>, Vec<Rgba>); 16] = [
+        ("dial value at 12 o'clock", on(DIAL, dial_r, 0.0), lit.clone()),
+        ("dial value past its start", on(DIAL, dial_r, 250.0), lit.clone()),
+        ("dial track past the value", on(DIAL, dial_r, 90.0), vec![CARD, TRACK]),
+        ("dial open at the bottom", on(DIAL, dial_r, 180.0), vec![CARD]),
+        ("dial value's round cap", on(DIAL, dial_r, end + past), lit.clone()),
+        ("dial track after it", on(DIAL, dial_r, beyond), vec![CARD, TRACK]),
+        ("needle", on(DIAL, NEEDLE_LENGTH / 2.0, end), vec![CARD, NEEDLE]),
+        ("hub", on(DIAL, 0.0, 0.0), vec![CARD, NEEDLE]),
+        ("ring value at 3/4", on(RING, ring_r, 225.0), vec![CARD, TRACK, ACCENT]),
+        ("ring track after 3/4", on(RING, ring_r, 315.0), vec![CARD, TRACK]),
+        ("inside the ring", on(RING, 0.0, 0.0), vec![CARD]),
+        ("outline", at(416.0, 20.5), vec![CARD, OUTLINE]),
+        ("inside the outline", at(416.0, 50.0), vec![CARD]),
+        ("gradient before its start", at(340.0, 126.0), vec![CARD, RED]),
+        ("gradient after its end", at(492.0, 126.0), vec![CARD, BLUE]),
+        ("gradient's rounded corner", at(332.5, 96.5), vec![]),
+    ];
+    for (what, p, layers) in checks {
+        if layers.is_empty() {
+            // Only that it is not the gradient's end colour: the corner blends with the card.
+            let result = matches(output, &pixels, p, &[CARD, RED]);
+            report.check(&format!("{name}: {what}"), result.is_err(), format!("{result:?}"));
+            continue;
+        }
+        let result = matches(output, &pixels, p, &layers);
+        report.check(&format!("{name}: {what}"), result.is_ok(), format!("{result:?}"));
+    }
+    // Halfway along the gradient: halfway between its colours, as encoded.
+    let p = at(416.0, 126.0);
+    let (x, y) = pixel_at(output, p);
+    let t = ((f64::from(x) + 0.5) / output.scale - f64::from(SHAPES_AT.0) - 352.0) / 128.0;
+    let lerp = |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * t.clamp(0.0, 1.0)).round() as u8;
+    let middle = Rgba::rgb(lerp(RED.r, BLUE.r), lerp(RED.g, BLUE.g), lerp(RED.b, BLUE.b));
+    let halfway = near(output, &pixels, x, y, expected(output, &[middle]), 0.03);
+    report.check(
+        &format!("{name}: gradient halfway"),
+        halfway.is_ok(),
+        format!("{halfway:?}"),
+    );
+
+    // Drawn again, nothing changed: nothing is damaged.
+    let (elements, _) = paint(renderer, deco, &mut painter, &card);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+    // An easing step under 1/64° (one that moves no quantised number of the arc or of the needle's
+    // end, which the step's trigonometry may push across a rounding boundary): the same textures,
+    // nothing damaged.
+    let keys = |card: &Frame| -> Vec<ShapeKey> {
+        card.prims
+            .iter()
+            .filter_map(|prim| match prim {
+                Prim::Shape { rect, shape, .. } => {
+                    let px = (
+                        (f64::from(rect.size.w) * output.scale).round() as i32,
+                        (f64::from(rect.size.h) * output.scale).round() as i32,
+                    );
+                    Some(ShapeKey::new(shape, rect.size, px.into()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let unchanged = keys(&card);
+    let step = [0.005, 0.003, 0.002, 0.001, 0.0005]
+        .into_iter()
+        .find(|step| keys(&shape_card(value + step)) == unchanged)
+        .unwrap_or(0.0);
+    let (elements, _) = paint(renderer, deco, &mut painter, &shape_card(value + step));
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: a step too small to see"),
+        step > 0.0 && damage.is_none(),
+        format!("a step of {step}°, damage {damage:?}"),
+    );
+    // A visible step: the dial's value and needle, inside the dial's square only.
+    let (elements, _) = paint(renderer, deco, &mut painter, &shape_card(value + 20.0));
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    let dial = physical_rect(origin, grow(rect(DIAL.0, DIAL.1, DIAL_SIDE, DIAL_SIDE), 1), scale);
+    report.check(
+        &format!("{name}: a visible step damages the dial only"),
+        !damage.is_empty() && damage.iter().all(|r| dial.contains_rect(*r)),
+        format!("damage {damage:?} within {dial:?}"),
+    );
+    Ok(())
+}
+
 // ---- the screenshot editor ----------------------------------------------------------------
 
 /// The screenshot editor's samples (03 §16.4), each reached through the modal manager's input
@@ -3504,7 +3782,8 @@ fn model(
             | Prim::Glyph { .. }
             | Prim::Image { .. }
             | Prim::Paragraph { .. }
-            | Prim::Dots { .. } => {
+            | Prim::Dots { .. }
+            | Prim::Shape { .. } => {
                 if side(r, [0.0; 4], p, 3.0) != Side::Outside {
                     return None;
                 }
