@@ -68,6 +68,13 @@
 //! drawn from a box-filtered copy the raster thread makes, once it is there. Bundled SVGs are
 //! rasterised at the slot's size and drawn 1:1. Whatever is still on its way sets
 //! [`Painter::pending`]: the owner paints again next frame.
+//!
+//! # Shapes
+//!
+//! A [`Prim::Shape`] is rasterised on this thread by tiny-skia ([`super::shape`]) at the physical
+//! size an element of its rectangle has, drawn 1:1, and cached by its [`ShapeKey`]: the shape's
+//! numbers quantised to 1/64, so an easing dial rasterises again only when a step is visible, and
+//! an unchanged one is the same element (no damage).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -90,6 +97,7 @@ use tracing::warn;
 
 use super::{
     image::{Fit, ImageKey, TextureLookup},
+    shape::ShapeKey,
     text::{self, RichText},
     Align, Font, FontFamily, Frame, Prim, PrimKey, Rect, ThumbKey,
 };
@@ -207,6 +215,8 @@ pub struct Painter {
     /// Rows of a secret's dots by their look, how many and the width they fit in (`None`: the font draws none, cached
     /// too).
     dots: HashMap<(DotKey, u16, i32), Option<Texture>>,
+    /// Rasterised shapes (`None`: too large to draw, cached too).
+    shapes: HashMap<ShapeKey, Option<Texture>>,
     /// The last paint left text out because the fonts were loading.
     provisional: bool,
     /// The last paint left an icon or a picture out that is on its way.
@@ -241,6 +251,7 @@ impl std::fmt::Debug for Painter {
             .field("pictures", &self.pictures.len())
             .field("paragraphs", &self.paragraphs.len())
             .field("dots", &self.dots.len())
+            .field("shapes", &self.shapes.len())
             .field("provisional", &self.provisional)
             .field("pending", &self.pending)
             .finish()
@@ -257,6 +268,7 @@ struct Used {
     pictures: HashSet<PictureKey>,
     paragraphs: HashSet<ParagraphKey>,
     dots: HashSet<(DotKey, u16, i32)>,
+    shapes: HashSet<ShapeKey>,
 }
 
 impl Painter {
@@ -645,6 +657,23 @@ impl Painter {
                         }
                     }
                 }
+                Prim::Shape { rect, shape, .. } => {
+                    // The texture covers the rectangle at the size an element of it has, 1:1.
+                    let slot = Rectangle::new(
+                        physical(*rect).loc,
+                        (physical_len(rect.size.w, sf), physical_len(rect.size.h, sf)).into(),
+                    );
+                    let key = ShapeKey::new(shape, rect.size, slot.size);
+                    let Some(drawn) = self.shape(key, &mut used) else {
+                        continue;
+                    };
+                    if let Some(placement) = place(slot, rect.size, drawn.size, clip, sf) {
+                        match placement.memory_element(cx.renderer, &drawn.buffer, alpha) {
+                            Ok(element) => elements.push(texture(element)),
+                            Err(err) => warn!("cannot draw a shape: {err}"),
+                        }
+                    }
+                }
             }
         }
         self.sweep(&used);
@@ -858,6 +887,22 @@ impl Painter {
         row
     }
 
+    /// The texture of the shape `key`: rasterised once and kept while it is drawn, so an unchanged
+    /// shape damages nothing and an animated one rasterises again only when its key changes.
+    fn shape(&mut self, key: ShapeKey, used: &mut Used) -> Option<Texture> {
+        used.shapes.insert(key);
+        self.shapes
+            .entry(key)
+            .or_insert_with(|| {
+                let image = key.rasterise();
+                if image.is_none() && !key.size().is_empty() {
+                    warn!(size = ?key.size(), "a shape too large to draw");
+                }
+                image.map(|image| Texture::new(&image))
+            })
+            .clone()
+    }
+
     /// The texture of the icon `source` for a slot of `size_px` pixels.
     fn icon(&mut self, deco: &mut Decorations, source: &IconSource, size_px: u32, used: &mut Used) -> Option<Texture> {
         let key = (icon_hash(source), size_px, deco.generation());
@@ -921,6 +966,7 @@ impl Painter {
         self.pictures.retain(|key, _| used.pictures.contains(key));
         self.paragraphs.retain(|key, _| used.paragraphs.contains(key));
         self.dots.retain(|key, _| used.dots.contains(key));
+        self.shapes.retain(|key, _| used.shapes.contains(key));
     }
 }
 
@@ -1690,6 +1736,44 @@ mod tests {
         }
         assert_eq!(faded_premultiplied(colour, 1.0), full);
         assert_eq!(faded_premultiplied(colour, -1.0).a(), 0.0);
+    }
+
+    #[test]
+    fn shapes_are_cached_by_their_quantised_key_and_swept() {
+        use super::super::{shape::Paint, Caps, Shape};
+
+        let dial = |sweep: f32| Shape::Arc {
+            start: 240.0,
+            sweep,
+            width: 8.0,
+            caps: Caps::Round,
+            paint: Paint::Solid(Rgba::rgb(0x3d, 0xae, 0xe9)),
+        };
+        let key = |sweep: f32| ShapeKey::new(&dial(sweep), (68, 68).into(), (102, 102).into());
+        let mut painter = Painter::new();
+        let mut used = Used::default();
+        let first = painter.shape(key(120.0), &mut used).expect("drawn");
+        assert_eq!(first.size, Size::from((102, 102)));
+        // An easing step too small to see is the same texture; a visible one is another.
+        painter.shape(key(120.004), &mut used);
+        assert_eq!(painter.shapes.len(), 1);
+        painter.shape(key(121.0), &mut used);
+        assert_eq!(painter.shapes.len(), 2);
+        // The paint that drew only the new value keeps only it.
+        let mut next = Used::default();
+        painter.shape(key(121.0), &mut next);
+        painter.sweep(&next);
+        assert_eq!(painter.shapes.keys().collect::<Vec<_>>(), vec![&key(121.0)]);
+        // Too large: nothing, and remembered as nothing.
+        let huge = ShapeKey::new(&dial(90.0), (5000, 5000).into(), (10_000, 10_000).into());
+        assert!(painter.shape(huge, &mut next).is_none());
+        assert!(painter.shapes.contains_key(&huge));
+        // A frame keeps a shape that draws nothing, so its element stays in the list.
+        let mut frame = Frame::new((100, 100).into());
+        frame.shape((1, 0), super::super::rect(10, 10, 68, 68), dial(0.0));
+        frame.shape((1, 1), super::super::rect(10, 10, 0, 68), dial(90.0));
+        assert_eq!(frame.prims.len(), 1);
+        assert_eq!(frame.prims[0].rect(), super::super::rect(10, 10, 68, 68));
     }
 
     #[test]
