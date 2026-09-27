@@ -745,6 +745,27 @@ packages must do.`
   `application.name` and `application.process.id` on its client as well as its node (A29).
   `FakePolkit::reject_registration(bool)` is sticky. `PrivatePipeWire::start()` returns
   `Result<_, Skip>`; `start_in(dir, name)` exists for e2e sessions.
+* **L5 (wave 2, CFG.2).** `[lock] pam_config_dir` is an `Option<ConfigPath>` (expands `~/`, `$HOME`,
+  `$XDG_*`; must end absolute): CFG.3 passes `pam_config_dir.as_ref().map(ConfigPath::resolve)`.
+  `PamService` also refuses "." and "..". `IdleConfig::{lock_timeout, screen_off_timeout}() ->
+  Option<Duration>` (None = never); counting from the later of last activity and the apply time is
+  CMP.14/CORE.5's. `pam_dir_safe(PamPathMeta, uid)` in `src/lock.rs` is AUTH.1's reference. An
+  unsafe `pam_config_dir` is a `note:` in `--check-config`, not an error; the PAM-file annotation is
+  CFG.4's.
+* **L6 (wave 2, PROTO.2).** Edition 2024 reserves `gen`: every `gen` field of 01 is `generation`
+  (same wire bytes). The auth Hello is `SkarnAuthHello { build, skarn_pid, config: AuthHelperConfig,
+  locked }`; `ToAuth::Config(AuthHelperConfig)` re-sends config on reload. One `TemperatureUnits`
+  enum. Extra bounds: paths and clipboard URLs 4 KiB (`bounds::PATH`), pid lists ≤ 9, artists ≤ 16,
+  mime types ≤ 64. Weather `Current`/`Hour` and `GpuVendor { Nvidia, Amd }` are concrete. Replica
+  size limits are `Object::max_count()` for CORE.2 to enforce. `MenuNode` refuses depth > 8 while
+  decoding.
+* **L7 (wave 2, KIT.1).** `LayoutCx<'a, 'm>` has two lifetimes. `Row::new(gap)` with
+  `start/end(Item)` and `layout(area) -> Vec<Rect>`. Panel font family via
+  `Decorations::{family_name, set_panel_font}` (whoever applies `[panel] font` calls it); the
+  font-loaded ping comes from `Decorations::take_fonts_loaded()` (KIT.7 registers it).
+  `TextMeasure::{provisional, estimating}` and `Painter::provisional()` mark text laid out before
+  fonts loaded. `PainterSet::painter(scale, now)` (MAX 3, idle drop 10 s). `PaintCx.offset` shifts
+  by whole physical pixels.
 
 ---
 
