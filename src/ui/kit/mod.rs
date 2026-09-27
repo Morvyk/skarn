@@ -115,7 +115,8 @@ pub struct Theme {
     pub text: Rgba,
     /// Secondary text: `inactive_text`.
     pub text_dim: Rgba,
-    /// Primary buttons, selections and switched-on switches: `active_border`.
+    /// Primary buttons, selections and switched-on switches: `accent` (contract A4; no longer
+    /// `active_border`, which is only a border).
     pub accent: Rgba,
     /// Text and glyphs on [`Theme::accent`]: black or white, whichever contrasts more with it.
     pub on_accent: Rgba,
@@ -141,7 +142,7 @@ pub struct Theme {
 impl Theme {
     /// The theme for the (sanitised) decorations config `config` of generation `generation`.
     pub fn new(config: &DecorationsConfig, generation: u64) -> Theme {
-        let accent = config.active_border.with_alpha(255);
+        let accent = config.accent.with_alpha(255);
         Theme {
             card: config.active_background.with_alpha(255),
             tile: config.inactive_background.with_alpha(255),
@@ -725,10 +726,12 @@ mod tests {
     #[test]
     fn default_theme_follows_the_decorations() {
         let theme = Theme::new(&DecorationsConfig::default(), 7);
-        assert_eq!(theme.card, Rgba::rgb(0x2b, 0x2b, 0x31));
-        assert_eq!(theme.tile, Rgba::rgb(0x1e, 0x1e, 0x22));
-        assert_eq!(theme.text, Rgba::rgb(0xec, 0xec, 0xee));
-        assert_eq!(theme.accent, Rgba::rgb(0x4c, 0x5a, 0x78));
+        // Breeze Dark (contract A4).
+        assert_eq!(theme.card, Rgba::rgb(0x27, 0x2c, 0x31));
+        assert_eq!(theme.tile, Rgba::rgb(0x20, 0x24, 0x28));
+        assert_eq!(theme.text, Rgba::rgb(0xfc, 0xfc, 0xfc));
+        assert_eq!(theme.accent, Rgba::rgb(0x3d, 0xae, 0xe9));
+        assert_eq!(theme.danger, Rgba::rgb(0xda, 0x44, 0x53));
         assert_eq!(theme.hover, Rgba::rgba(0xff, 0xff, 0xff, 0x28));
         assert_eq!(theme.hover_overlay(true).a, 0x58);
         assert_eq!(theme.radius, 10);
@@ -760,6 +763,15 @@ mod tests {
             ..DecorationsConfig::default()
         };
         assert_eq!(Theme::new(&round, 1).radius, 16);
+
+        // The accent is `accent`, opaque; `active_border` is only the focused window's border.
+        let accented = DecorationsConfig {
+            accent: Rgba::rgba(0x11, 0x22, 0x33, 0x44),
+            active_border: Rgba::rgb(0xff, 0x00, 0x00),
+            ..DecorationsConfig::default()
+        };
+        assert_eq!(Theme::new(&accented, 1).accent, Rgba::rgb(0x11, 0x22, 0x33));
+        assert_eq!(Theme::new(&accented, 1).on_accent, Rgba::rgb(255, 255, 255));
     }
 
     #[test]
@@ -774,15 +786,17 @@ mod tests {
         let grey = Rgba::rgb(0x77, 0x77, 0x77);
         assert!((contrast(grey, white) - 4.48).abs() < 0.01, "{}", contrast(grey, white));
 
-        // Text on the accent is white on the default dark blue, black on a light accent.
+        // Text on the accent is white on a dark blue, black on a light accent (Breeze's blue
+        // included).
         assert_eq!(on_colour(Rgba::rgb(0x4c, 0x5a, 0x78)), white);
         assert_eq!(on_colour(Rgba::rgb(0xe0, 0xe0, 0xa0)), black);
         assert_eq!(on_colour(Rgba::rgb(0xff, 0xcc, 0x00)), black);
-        let light = DecorationsConfig {
-            active_border: Rgba::rgb(0xa0, 0xd0, 0xff),
+        assert_eq!(Theme::new(&DecorationsConfig::default(), 1).on_accent, black);
+        let dark = DecorationsConfig {
+            accent: Rgba::rgb(0x4c, 0x5a, 0x78),
             ..DecorationsConfig::default()
         };
-        assert_eq!(Theme::new(&light, 1).on_accent, black);
+        assert_eq!(Theme::new(&dark, 1).on_accent, white);
         // Whatever the accent, the chosen colour is readable on it (4.5:1 is always reachable
         // with black or white: their contrasts multiply to at least 21).
         for accent in [

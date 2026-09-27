@@ -70,6 +70,8 @@ pub struct Config {
     pub idle: crate::power::IdleConfig,
     /// The session lock's colour and recovery command.
     pub lock: crate::lock::LockConfig,
+    /// Skarn's own panel, which `[general] panel` switches on (see [`crate::panel::config`]).
+    pub panel: crate::panel::config::PanelConfig,
 }
 
 /// `[capture]`: who may capture the screen directly, and whether sharing is shown.
@@ -230,6 +232,9 @@ pub struct GeneralConfig {
     pub xwayland: bool,
     /// Run xdg-desktop-portal-skarn (see [`crate::portal`]).
     pub portal: bool,
+    /// Draw Skarn's own panel and run its helpers (skarn-panel-helper, skarn-auth), with
+    /// `[panel]`'s settings. false: nothing of the panel exists, as in S1 (see [`crate::panel`]).
+    pub panel: bool,
     /// Export the session environment to D-Bus activation and the systemd user manager, which
     /// every graphical session of the user shares (see [`crate::portal`]). Skarn puts back what
     /// it found there when it exits ([`crate::portal::shared_env`]).
@@ -264,6 +269,7 @@ impl Default for GeneralConfig {
             startup: Vec::new(),
             xwayland: true,
             portal: true,
+            panel: false,
             export_environment: true,
             chromium_prefer_qt6: true,
             env: BTreeMap::new(),
@@ -2132,6 +2138,9 @@ mod tests {
         assert_eq!(config.input, InputConfig::default());
         // The file chooser copies these defaults and checks them against the example.
         assert_eq!(config.decorations, crate::decor::DecorationsConfig::default());
+        // The panel's tables write out their defaults too, with the panel off.
+        assert_eq!(config.panel, crate::panel::config::PanelConfig::default());
+        assert!(!config.general.panel);
     }
 
     #[test]
@@ -3021,12 +3030,30 @@ wake_on_pointer = false
 [lock]
 color = "#102030"
 recovery = "swaylock"
+
+[panel]
+outputs = ["DP-1"]
+clock_format = "%T"
+
+[panel.launcher]
+favourites_file = "$XDG_STATE_HOME/favs.json"
+
+[panel.weather]
+latitude = 59.33
+longitude = 18.07
 "##;
         let config = parse(text).unwrap();
         assert_eq!(through_json(&config), config);
 
         let json = serde_json::to_value(&config).unwrap();
         let at = |key: &str| value_at(&json, key).cloned().unwrap_or_else(|| panic!("no {key}"));
+        assert_eq!(at("panel.outputs"), serde_json::json!(["DP-1"]));
+        assert_eq!(at("panel.clock_format"), "%T");
+        assert_eq!(at("panel.launcher.favourites_file"), "$XDG_STATE_HOME/favs.json");
+        assert_eq!(at("panel.weather.longitude"), 18.07);
+        assert_eq!(at("panel.wallpaper.folder"), "$XDG_PICTURES_DIR/Wallpapers");
+        assert_eq!(at("general.panel"), false);
+        assert_eq!(at("decorations.accent"), "#3daee9ff");
         assert_eq!(at("general.repeat_rate"), 30);
         assert_eq!(at("general.env.QT_QPA_PLATFORMTHEME"), "qt6ct");
         assert_eq!(at("outputs.DP-1.hdr"), "auto");
@@ -3041,7 +3068,7 @@ recovery = "swaylock"
             serde_json::json!({ "spawn": { "command": "kitty" }, "repeat": true })
         );
         assert_eq!(at("decorations.active_border"), "#4c5a7880");
-        assert_eq!(at("decorations.active_text"), "#ececeeff", "defaults are written out too");
+        assert_eq!(at("decorations.active_text"), "#fcfcfcff", "defaults are written out too");
         assert_eq!(at("input.accel_profile"), "flat");
         assert_eq!(at("capture.clients"), "portal");
         assert_eq!(at("workspaces.on_other_output"), "jump");

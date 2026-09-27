@@ -72,7 +72,7 @@ const SCREEN_MARGIN: i32 = 24;
 pub struct PickWindow {
     /// The program asking, as the card names it.
     app: Option<String>,
-    /// The ring's colour: the theme's accent (`[decorations] active_border`).
+    /// The ring's colour: the theme's accent (`[decorations] accent`).
     accent: Rgba,
     /// The window under the pointer.
     under: Option<WindowUnder>,
@@ -191,7 +191,7 @@ impl Dialog for PickWindow {
     /// Windows move and close while the picker is up: the window under the pointer is worked
     /// out again, and the ring follows it. The ring's colour follows `[decorations]`.
     fn refresh(&mut self, skarn: &mut Skarn) -> bool {
-        self.accent = skarn.decorations.config().active_border.with_alpha(255);
+        self.accent = skarn.decorations.config().accent.with_alpha(255);
         let under = skarn.pick_window_under(skarn.pointer.current_location());
         self.set_under(under);
         false

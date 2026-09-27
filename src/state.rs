@@ -359,6 +359,9 @@ pub struct Skarn {
     /// xdg-desktop-portal-skarn: its process, the session environment, the startup gate (see
     /// [`crate::portal`]).
     pub portal: PortalState,
+    /// Skarn's own panel (see [`crate::panel`]); nothing of it runs while `[general] panel` is
+    /// false.
+    pub panel: crate::panel::Panel,
     /// The dialogs the compositor draws itself (see [`crate::ui`]).
     pub ui: Ui,
     /// xdg-foreign: the windows clients exported, by handle (see [`crate::foreign`]).
@@ -616,6 +619,7 @@ impl Skarn {
             decorations,
             capture,
             portal,
+            panel: crate::panel::Panel::default(),
             ui: Ui::default(),
             foreign,
             minimized: Vec::new(),
