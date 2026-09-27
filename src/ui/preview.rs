@@ -220,6 +220,12 @@ pub fn run(out_dir: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
     for (size, scale) in OUTPUTS {
         for hdr in [false, true] {
             let output = PreviewOutput::new(size.into(), scale, hdr);
+            preview_panel_images(&mut renderer, &decorations, &output, &mut report)?;
+        }
+    }
+    for (size, scale) in OUTPUTS {
+        for hdr in [false, true] {
+            let output = PreviewOutput::new(size.into(), scale, hdr);
             preview_paragraphs(&mut renderer, &decorations, &output, &dir, &mut report)?;
         }
     }
@@ -2230,6 +2236,100 @@ fn preview_images(
 
     // Drawn again, nothing changed: nothing is damaged.
     let elements = paint(renderer, &mut deco, &mut painter);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+    Ok(())
+}
+
+/// The panel core's image glue (CORE.3, 01 §13.5): a picture defined from a sealed memfd as the
+/// helper sends it in `ToSkarn::Image` (its use's limit, its id as the store's key), drawn on the
+/// real renderer; an unsealed memfd is refused. Checks only (no PNG): the image scene shows the
+/// pictures themselves.
+fn preview_panel_images(
+    renderer: &mut VulkanRenderer,
+    decorations: &crate::decor::DecorationsConfig,
+    output: &PreviewOutput,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    use skarn_panel_proto::panel::{ImageDef, ImageId, ImageUse};
+
+    use crate::panel::core::images;
+
+    let name = output.name("panel-images");
+    let scale = Scale::from(output.scale);
+    let mut deco = Decorations::new(decorations);
+    let def = ImageDef {
+        id: ImageId([0x5c; 16]),
+        usage: ImageUse::Art,
+        width: 128,
+        height: 64,
+        stride: 128 * 4,
+    };
+    let fd = sealed_image(128, 64, |x, _| if x < 64 { RED } else { BLUE })?;
+    let key = images::define(deco.images_mut(), &def, fd);
+    report.check(
+        &format!("{name}: defined"),
+        key == Ok(images::key(def.id)),
+        format!("{key:?}"),
+    );
+    let unsealed = rustix::fs::memfd_create("skarn-preview-image", rustix::fs::MemfdFlags::CLOEXEC)?;
+    rustix::fs::ftruncate(&unsealed, 128 * 64 * 4)?;
+    let other = ImageDef {
+        id: ImageId([0x5d; 16]),
+        ..def.clone()
+    };
+    let refused = images::define(deco.images_mut(), &other, unsealed);
+    report.check(
+        &format!("{name}: unsealed refused"),
+        refused == Err(crate::ui::kit::image::ImageError::NotSealed),
+        format!("{refused:?}"),
+    );
+
+    let mut card = Frame::new((300, 180).into());
+    let id = widget_id("panel-images");
+    card.fill((id, 0), card.bounds(), CARD, [12.0; 4]);
+    card.image(
+        (id, 1),
+        rect(20, 20, 256, 128),
+        images::key(def.id),
+        ImageStyle {
+            fit: Fit::Stretch,
+            placeholder: Some(MAGENTA),
+            ..ImageStyle::default()
+        },
+    );
+    let origin = Point::from(CARD_AT);
+    let no_pictures = Pictures(HashMap::new());
+    let mut painter = Painter::new();
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let mut frames = 0;
+    loop {
+        deco.images_mut().begin_frame(renderer);
+        let elements = painter.elements(&card, origin, scale, renderer, &mut deco, &no_pictures, &output.color);
+        render(renderer, &mut tracker, &mut target, usize::from(frames > 0), &elements)?;
+        frames += 1;
+        if !painter.pending() || frames >= 16 {
+            break;
+        }
+    }
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let at = |x: i32, y: i32| Point::from((f64::from(CARD_AT.0 + x) + 0.5, f64::from(CARD_AT.1 + y) + 0.5));
+    let checks: [(&str, Point<f64, Logical>, Vec<Rgba>); 3] = [
+        ("left half", at(60, 80), vec![RED]),
+        ("right half", at(220, 80), vec![BLUE]),
+        ("card", at(150, 165), vec![CARD]),
+    ];
+    for (what, p, layers) in checks {
+        let result = matches(output, &pixels, p, &layers);
+        report.check(&format!("{name}: {what}"), result.is_ok(), format!("{result:?}"));
+    }
+    let elements = painter.elements(&card, origin, scale, renderer, &mut deco, &no_pictures, &output.color);
     let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
     report.check(
         &format!("{name}: idle second render"),

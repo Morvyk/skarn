@@ -225,6 +225,7 @@ impl Skarn {
         self.workspace_protocol_changed();
         self.screenshot_outputs_changed();
         self.lock_output_added(output);
+        self.panel_outputs_changed(None);
     }
 
     /// An output is about to be removed (start of `remove_output`; also for `enabled = false`).
@@ -237,6 +238,7 @@ impl Skarn {
         self.workspace_protocol_changed();
         self.screenshot_outputs_changed();
         self.lock_output_removed(output);
+        self.panel_outputs_changed(Some(output));
     }
 
     /// Capture thumbnails changed: the capture pass drew at least one of them.
@@ -272,10 +274,12 @@ impl Skarn {
     /// by class as `diff` says (04 §1.6, contract A24). Called by [`Skarn::apply_panel_config`]
     /// once per reload that changed any of them, after the rest of the config was applied and
     /// with the new values already in [`Skarn::panel`]. Bodies: the helpers switched on and off and their `Config` (CORE.2), the
+    /// helper's pictures dropped and the wallpapers looked at again (CORE.3), the
     /// surfaces, theme, zone and clock (KIT.7), the bar's contents (CMP.1); each returns at once
     /// while the panel is off, unless `diff.enabled` switched it.
     pub fn on_panel_config_changed(&mut self, diff: &crate::panel::config::PanelConfigDiff) {
         self.panel_core_config_changed(diff);
+        self.panel_images_config_changed(diff);
     }
 
     /// A service of the panel helper changed state (`Ready`, `Taken` by another program,

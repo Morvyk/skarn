@@ -21,6 +21,7 @@
 //! images, the clipboard feed and launching are CORE.3, CORE.4 and CORE.6's, in files of their
 //! own next to this one.
 
+pub mod images;
 pub mod link;
 pub mod model;
 pub mod requests;
@@ -39,9 +40,8 @@ use rustix::{io::Errno, net::AddressFamily, net::SocketFlags, net::SocketType};
 use skarn_panel_proto::{
     common::DomainSet,
     panel::{
-        BoundError, Domain, Event, Failure as ReqFailure, HelperHello, ImageSizes, ItemId, MenuTree, NotifId,
-        PanelHelperConfig, Req, ReqId, Service, ServiceState, SkarnHello, ToHelper, ToSkarn, Validate, WatchSet,
-        MAX_VOLUME,
+        BoundError, Domain, Event, Failure as ReqFailure, HelperHello, ItemId, MenuTree, NotifId, PanelHelperConfig,
+        Req, ReqId, Service, ServiceState, SkarnHello, ToHelper, ToSkarn, Validate, WatchSet, MAX_VOLUME,
     },
     wire::{self, WireError, WireMessage},
     BuildId, BUILD_ID,
@@ -154,6 +154,8 @@ pub enum ProtocolError {
     Hung,
     /// No `Hello` within [`HELLO_TIMEOUT`].
     NoHello,
+    /// An image's memfd the store refused (01 §5.6).
+    Image(crate::ui::kit::image::ImageError),
 }
 
 impl ProtocolError {
@@ -172,6 +174,7 @@ impl ProtocolError {
             ProtocolError::Stuck => "stuck",
             ProtocolError::Hung => "hung",
             ProtocolError::NoHello => "no-hello",
+            ProtocolError::Image(_) => "image",
         }
     }
 }
@@ -199,6 +202,7 @@ impl fmt::Display for ProtocolError {
                 requests::HANG_TIMEOUTS
             ),
             ProtocolError::NoHello => write!(f, "no hello within {} s", HELLO_TIMEOUT.as_secs()),
+            ProtocolError::Image(err) => write!(f, "image: {err}"),
         }
     }
 }
@@ -292,6 +296,8 @@ pub struct PanelCore {
     open_menus: BTreeSet<ItemId>,
     /// `panel_ui_refresh` calls, for the tests.
     pub(crate) ui_refreshes: u64,
+    /// The helper's images: what Skarn holds, the sizes, the wallpapers (CORE.3).
+    pub images: images::PanelImages,
     #[cfg(test)]
     pub(crate) test: TestPeer,
 }
@@ -323,6 +329,7 @@ impl Default for PanelCore {
             restarts: 0,
             open_menus: BTreeSet::new(),
             ui_refreshes: 0,
+            images: images::PanelImages::default(),
             #[cfg(test)]
             test: TestPeer::default(),
         }
@@ -378,6 +385,11 @@ impl PanelCore {
     fn fail(&mut self, target: ReplyTarget, failure: ReqFailure) {
         match target {
             ReplyTarget::Control(key) => self.controls.replied(key),
+            // A wallpaper decode is the images' own (CORE.3).
+            ReplyTarget::Wallpaper { generation, .. } => {
+                self.images.answers.push((generation, Err(failure)));
+                self.dirty = true;
+            }
             target => self.push_event(PanelEvent::Reply {
                 target,
                 result: Err(failure),
@@ -586,9 +598,8 @@ impl Skarn {
             build: BUILD_ID,
             skarn_pid: std::process::id(),
             config,
-            // The images' glue (CORE.3) fills in the sizes and the images Skarn holds.
-            sizes: ImageSizes::default(),
-            held_images: Vec::new(),
+            sizes: self.panel_image_sizes(),
+            held_images: self.panel.core.images.held_images(),
             locked: self.is_locked(),
             watch: self.panel.core.watch,
         };
@@ -703,6 +714,7 @@ impl Skarn {
         });
         core.watch_sent = hello.watch;
         core.helper_config = Some(hello.config.clone());
+        core.images.sizes_sent = Some(hello.sizes);
         self.panel_queue(ToHelper::Hello(hello));
         self.panel_flush(false);
     }
@@ -860,6 +872,7 @@ impl Skarn {
         core.watch_sent = WatchSet::empty();
         core.news = true;
         core.dirty = true;
+        self.panel_images_link_down();
     }
 
     /// The startup gate's `PanelNames` waiter reports, once.
@@ -1030,6 +1043,10 @@ impl Skarn {
     /// set, the controls' values and everything queued go out. Returns at once when the panel
     /// is off or nothing happened: it never blocks, and does work in proportion to what changed.
     pub fn panel_refresh(&mut self) {
+        // What drawing evicted and what the outputs became need a look every turn (CORE.3).
+        if self.panel.enabled {
+            self.panel_images_poll();
+        }
         if !self.panel.core.dirty {
             return;
         }
@@ -1076,6 +1093,8 @@ impl Skarn {
         if let (Some(err), Some(serial)) = (overdue, core.link_serial()) {
             self.panel_protocol_error(serial, err);
         }
+        // The wallpapers' decodes, answers and fades (CORE.3).
+        self.panel_wallpaper_refresh();
         let core = &mut self.panel.core;
         for key in core.controls.settle(now) {
             core.changed |= control_domain(key);
@@ -1125,6 +1144,8 @@ impl Skarn {
             info!(pid = hello.pid, version = hello.version, "panel helper connected");
             link.hello = Some(hello);
             core.news = true;
+            // The wallpapers' decodes go to this helper once its `Prefs` came.
+            core.images.wallpaper_dirty = true;
             return Ok(false);
         }
         let model = |result: Result<(), ModelError>| result.map(|()| false).map_err(ProtocolError::Model);
@@ -1149,6 +1170,9 @@ impl Skarn {
                 }
                 link.last_seq = Some(seq);
                 let applied = core.model.apply_done().map_err(ProtocolError::Model)?;
+                if applied.changed.contains(DomainSet::PREFS) {
+                    core.images.wallpaper_dirty = true;
+                }
                 if !applied.changed.is_empty() {
                     core.changed |= applied.changed;
                     core.news = true;
@@ -1168,6 +1192,9 @@ impl Skarn {
             ToSkarn::Reply { req, result } => {
                 match core.requests.answer(req) {
                     Answered::Pending(ReplyTarget::Control(key)) => core.controls.replied(key),
+                    Answered::Pending(ReplyTarget::Wallpaper { generation, .. }) => {
+                        core.images.answers.push((generation, result));
+                    }
                     Answered::Pending(target) => {
                         if let (ReplyTarget::Menu { item, .. }, Ok(skarn_panel_proto::panel::Answer::Menu(_))) =
                             (&target, &result)
@@ -1183,9 +1210,14 @@ impl Skarn {
                 drop(fds);
                 Ok(false)
             }
-            // Images are the images' glue (CORE.3), the clipboard's wants the feed's (CORE.4):
-            // until they exist, the message is checked (above) and its fds closed.
-            ToSkarn::Image(_) | ToSkarn::ImageGone { .. } | ToSkarn::ClipboardWant { .. } => {
+            ToSkarn::Image(def) => self.panel_image_defined(def, fds).map(|()| false),
+            ToSkarn::ImageGone { id } => {
+                self.panel_image_gone(id);
+                Ok(false)
+            }
+            // The clipboard's wants are the feed's (CORE.4): until it exists, the message is
+            // checked (above) and its fds closed.
+            ToSkarn::ClipboardWant { .. } => {
                 drop(fds);
                 Ok(false)
             }
@@ -1248,6 +1280,7 @@ impl Skarn {
             core.controls.next_deadline(),
             link.filter(|link| link.hello.is_none()).map(|link| link.hello_deadline),
             link.and_then(|link| link.link.stuck_at()),
+            core.images.next_deadline(),
         ]
         .into_iter()
         .flatten()
