@@ -334,6 +334,7 @@ impl Skarn {
                 self.window_for_surface_tree(&surface)?
             }
             PointerTarget::Decoration(window, _) => window,
+            PointerTarget::Shell(_) => return None,
         };
         (!win::is_override_redirect(&window)).then_some(window)
     }

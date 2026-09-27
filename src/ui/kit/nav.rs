@@ -17,14 +17,17 @@
 //!
 //! **Pointer.** The front-most [`Hit`](super::Hit) under the pointer is hovered and decides the
 //! pointer's shape. A button press on a widget focuses it (without a focus ring) and marks it
-//! pressed; the release clicks it if the pointer is still over it.
+//! pressed; the release clicks it if the pointer is still over it. A press on a
+//! [`DragArea`](super::DragArea) starts a drag ([`drag_start`]), whose moves are reported in the
+//! area's coordinates wherever the pointer goes ([`drag_point`]). The wheel scrolls the innermost
+//! scroll view of its axis under the pointer, vertical or horizontal ([`scroll_along`]).
 
 use smithay::{
     input::pointer::CursorIcon,
     utils::{Logical, Point},
 };
 
-use super::{FocusStop, Frame, Rect, ScrollArea, WidgetId, WidgetState};
+use super::{Axis, DragArea, FocusStop, Frame, Rect, ScrollArea, WidgetId, WidgetState};
 
 /// A direction of the arrow keys.
 // Made from key presses by the modal manager, which does not exist yet.
@@ -139,6 +142,14 @@ pub fn scroll_into_view(frame: &Frame, state: &mut WidgetState, id: WidgetId) ->
     let Some(area) = stop.scroll.and_then(|scroll| frame.scroll_area(scroll)) else {
         return false;
     };
+    if area.axis == Axis::Horizontal {
+        let viewport = area.viewport;
+        let right = stop.rect.loc.x + stop.rect.size.w + SCROLL_MARGIN;
+        let lowest = right + area.offset - (viewport.loc.x + viewport.size.w);
+        let highest = stop.rect.loc.x - SCROLL_MARGIN + area.offset - viewport.loc.x;
+        let offset = area.offset.max(lowest).min(highest).clamp(0, area.max_offset());
+        return set_offset(state, area, offset);
+    }
     // At offset `o` the widget is `area.offset - o` lower than laid out. The smallest offset
     // that shows its bottom and the largest that shows its top; a widget taller than the
     // viewport shows its top.
@@ -193,7 +204,8 @@ fn page(frame: &Frame, state: &mut WidgetState, down: bool) -> Option<WidgetId> 
     let area = focused
         .and_then(|stop| stop.scroll)
         .and_then(|id| frame.scroll_area(id))
-        .or_else(|| frame.scrolls.first())?;
+        .filter(|area| area.axis == Axis::Vertical)
+        .or_else(|| frame.scrolls.iter().find(|area| area.axis == Axis::Vertical))?;
     let page = (f64::from(area.viewport.size.h) * PAGE).round() as i32;
     let offset = (area.offset + if down { page } else { -page }).clamp(0, area.max_offset());
     let delta = offset - area.offset;
@@ -228,8 +240,6 @@ pub fn pointer_motion(frame: &Frame, state: &mut WidgetState, point: Option<Poin
 
 /// A button went down at `point`: the widget there is pressed and focused, without a focus
 /// ring. Returns the widget.
-// Called by the modal manager's pointer grab, which does not exist yet.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn press(frame: &Frame, state: &mut WidgetState, point: Point<f64, Logical>) -> Option<WidgetId> {
     let id = frame.hit_at(point).map(|hit| hit.id);
     state.pressed = id;
@@ -244,8 +254,6 @@ pub fn press(frame: &Frame, state: &mut WidgetState, point: Point<f64, Logical>)
 
 /// The button came up at `point`: returns the widget clicked (the pressed one, if the pointer
 /// is still over it).
-// Called by the modal manager's pointer grab, which does not exist yet.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn release(frame: &Frame, state: &mut WidgetState, point: Point<f64, Logical>) -> Option<WidgetId> {
     let pressed = state.pressed.take()?;
     (frame.hit_at(point).map(|hit| hit.id) == Some(pressed)).then_some(pressed)
@@ -254,11 +262,41 @@ pub fn release(frame: &Frame, state: &mut WidgetState, point: Point<f64, Logical
 /// Scrolls the scroll view under `point` by `delta` logical pixels (positive: down). Returns
 /// whether its offset changed.
 pub fn scroll(frame: &Frame, state: &mut WidgetState, point: Point<f64, Logical>, delta: f64) -> bool {
-    let Some(area) = frame.scroll_area_at(point) else {
-        return false;
-    };
+    scroll_along(frame, state, point, Axis::Vertical, delta) == Some(true)
+}
+
+/// Scrolls the innermost scroll view of `axis` under `point` by `delta` logical pixels
+/// (positive: down, or right). `None` when there is no such view there; else whether its offset
+/// changed (a view already at its end keeps the wheel all the same, as a browser's does).
+pub fn scroll_along(
+    frame: &Frame,
+    state: &mut WidgetState,
+    point: Point<f64, Logical>,
+    axis: Axis,
+    delta: f64,
+) -> Option<bool> {
+    let area = frame
+        .scrolls
+        .iter()
+        .rev()
+        .find(|area| area.axis == axis && area.viewport.to_f64().contains(point))?;
     let offset = (f64::from(area.offset) + delta).round() as i32;
-    set_offset(state, area, offset.clamp(0, area.max_offset()))
+    Some(set_offset(state, area, offset.clamp(0, area.max_offset())))
+}
+
+/// A button went down at `point` on a drag area: the area, and where in it the drag starts
+/// (area-local); `None` when there is no drag area there.
+pub fn drag_start(frame: &Frame, point: Point<f64, Logical>) -> Option<(&DragArea, Point<f64, Logical>)> {
+    let area = frame.drag_at(point)?;
+    Some((area, point - area.rect.loc.to_f64()))
+}
+
+/// Where `point` (card-local, anywhere) is on drag area `area`: area-local, clamped to it, so a
+/// slider dragged past its end stays at its end.
+pub fn drag_point(area: &DragArea, point: Point<f64, Logical>) -> Point<f64, Logical> {
+    let local = point - area.rect.loc.to_f64();
+    let (w, h) = (f64::from(area.rect.size.w), f64::from(area.rect.size.h));
+    (local.x.clamp(0.0, w), local.y.clamp(0.0, h)).into()
 }
 
 #[cfg(test)]
@@ -406,6 +444,8 @@ mod tests {
             viewport: rect(0, 100, 300, 200),
             content_height: 1000,
             offset,
+            axis: Axis::Vertical,
+            content_width: 300,
         });
         let mut ids = Vec::new();
         frame.clipped(view, rect(0, 100, 300, 200), |frame| {
@@ -541,5 +581,48 @@ mod tests {
             !scroll(&frame, &mut state, (10.0, 150.0).into(), -45.0),
             "already at the top"
         );
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_view_of_its_axis_and_a_drag_is_clamped_to_its_area() {
+        // A row of chips 600 wide in a 300 wide view, over a vertical list.
+        let (mut frame, list, _) = list(0);
+        let chips = widget_id("chips");
+        frame.scrolls.push(ScrollArea {
+            id: chips,
+            viewport: rect(0, 100, 300, 40),
+            content_height: 40,
+            offset: 0,
+            axis: Axis::Horizontal,
+            content_width: 600,
+        });
+        let mut state = WidgetState::default();
+        // Over the chips each axis finds its own view.
+        let over = Point::from((10.0, 110.0));
+        assert_eq!(
+            scroll_along(&frame, &mut state, over, Axis::Horizontal, 500.0),
+            Some(true)
+        );
+        assert_eq!(state.scroll_offset(chips), 300, "clamped to the content");
+        assert_eq!(scroll_along(&frame, &mut state, over, Axis::Vertical, 30.0), Some(true));
+        assert_eq!(state.scroll_offset(list), 30);
+        assert!(
+            scroll(&frame, &mut state, over, 20.0),
+            "the vertical wheel still scrolls the list"
+        );
+        // Off every view of that axis: nothing.
+        assert_eq!(
+            scroll_along(&frame, &mut state, (10.0, 350.0).into(), Axis::Horizontal, 5.0),
+            None
+        );
+
+        let slider = widget_id("slider");
+        frame.drag(slider, rect(20, 350, 100, 20), CursorIcon::Pointer, Axis::Horizontal);
+        let (area, at) = drag_start(&frame, (30.0, 355.0).into()).expect("a drag area");
+        assert_eq!((area.id, at), (slider, Point::from((10.0, 5.0))));
+        assert_eq!(frame.hit_at((30.0, 355.0).into()).map(|hit| hit.id), Some(slider));
+        assert_eq!(drag_point(area, (500.0, 0.0).into()), Point::from((100.0, 0.0)));
+        assert_eq!(drag_point(area, (-5.0, 400.0).into()), Point::from((0.0, 20.0)));
+        assert!(drag_start(&frame, (5.0, 355.0).into()).is_none());
     }
 }

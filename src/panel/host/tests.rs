@@ -1,12 +1,18 @@
 //! The host's tests, and the test [`ShellSource`] the host's later packages and previews use
-//! (contract A12): a bar with three buttons, a popup with a text field, a two-level menu, and a
-//! lock card for the secure band.
+//! (contract A12): a bar with three buttons, a popup with a text field, a two-level menu, a lock
+//! card for the secure band, and a card of controls (a scroll view, a wheel target, a slider and
+//! widgets whose hover is timed).
 //!
 //! The host's own cases run on the host alone (placement, stacking, caching, visibility, the
 //! wall clock's wishes, the panel's damage), on the whole compositor without a GPU (the seat
 //! harness: the panel switched on and off, outputs coming and going, `set-wall-clock`, the clock's
 //! resolution following what shows) and on a headless compositor that renders (the bands in the
 //! display's frames and in a capture's list).
+//!
+//! The input cases (KIT.8) run on the host alone (hit testing, clicks, drags, the wheel, hover
+//! timing on a made-up clock, keys) and on the whole compositor with wayland-client clients: the
+//! light popup grab, the keyboard focus a surface takes and gives back, the key filter, and A26's
+//! client grabs and focus loss.
 
 use std::{
     cell::RefCell,
@@ -20,10 +26,13 @@ use smithay::{
         element::{Element, Id},
         utils::CommitCounter,
     },
+    desktop::Window,
     input::pointer::CursorIcon,
     output::Output,
-    utils::{Logical, Rectangle, Size},
+    reexports::wayland_server::Resource as _,
+    utils::{Logical, Point, Rectangle, Size},
 };
+use wayland_client::Proxy as _;
 
 use super::*;
 use crate::{
@@ -32,11 +41,15 @@ use crate::{
         headless::{headless_for_tests, HeadlessOutputSpec},
     },
     config::Config,
-    input::seat_tests::Harness,
+    input::{
+        seat_tests::{App, Harness, Toplevel, Watchdog},
+        InputSource,
+    },
     panel::StandIn,
+    state::KeyboardFocusTarget,
     ui::kit::{
         time::{Deadline, OverrideBase, Resolution, Tick, WallClockOverride},
-        Align, TextStyle,
+        Align, Axis, HitOpts, ScrollArea, TextStyle,
     },
 };
 
@@ -57,6 +70,9 @@ pub(crate) enum TestSurface {
     Tooltip,
     /// The lock card: the whole output in [`LOCK_CARD`].
     Lock,
+    /// A card of 300 × 200 with a scroll view ([`LIST`]), a wheel target ([`WHEEL`]), a slider
+    /// ([`SLIDER`]) and three widgets whose hover is timed ([`PLAIN`], [`PREVIEW`], [`TIP`]).
+    Controls,
 }
 
 /// The lock card's colour.
@@ -74,6 +90,36 @@ pub(crate) fn bar_button_rect(n: usize) -> Rect {
 
 /// The popup's text field.
 pub(crate) const FIELD: WidgetId = widget_id("test/popup/field");
+
+/// The controls' scroll view: 300 × 100 at the top, over 400 of rows ([`list_row`]).
+pub(crate) const LIST: WidgetId = widget_id("test/controls/list");
+/// A widget that takes the wheel, under the scroll view on the left.
+pub(crate) const WHEEL: WidgetId = widget_id("test/controls/wheel");
+/// A horizontal slider, under the scroll view on the right.
+pub(crate) const SLIDER: WidgetId = widget_id("test/controls/slider");
+/// Along the bottom: a widget hovered at once, one whose hover is delayed (300 ms, with a
+/// 250 ms grace, a task button's preview) and one with a tooltip.
+pub(crate) const PLAIN: WidgetId = widget_id("test/controls/plain");
+pub(crate) const PREVIEW: WidgetId = widget_id("test/controls/preview");
+pub(crate) const TIP: WidgetId = widget_id("test/controls/tip");
+
+/// Where the controls' widgets are (card-local).
+pub(crate) fn controls_rect(widget: WidgetId) -> Rect {
+    match widget {
+        LIST => rect(0, 0, 300, 100),
+        WHEEL => rect(0, 100, 150, 50),
+        SLIDER => rect(150, 100, 150, 50),
+        PLAIN => rect(0, 150, 100, 50),
+        PREVIEW => rect(100, 150, 100, 50),
+        TIP => rect(200, 150, 100, 50),
+        _ => Rect::default(),
+    }
+}
+
+/// Row `n` of the controls' scroll view (40 high).
+pub(crate) fn list_row(n: usize) -> WidgetId {
+    widget_id(&format!("test/controls/row/{n}"))
+}
 
 /// The menu's row `n` (0 ..= 2); row 1 opens the submenu.
 pub(crate) fn menu_row(n: usize) -> WidgetId {
@@ -118,6 +164,7 @@ impl ShellSource for TestSource {
             TestSurface::Menu => (240, 120).into(),
             TestSurface::Submenu => (200, 80).into(),
             TestSurface::Tooltip => (120, 24).into(),
+            TestSurface::Controls => (300, 200).into(),
         }
     }
 
@@ -150,7 +197,7 @@ impl ShellSource for TestSource {
                     Align::Start,
                 );
                 frame.hit(FIELD, field, CursorIcon::Text);
-                frame.stop(FIELD, field);
+                frame.text_stop(FIELD, field);
             }
             TestSurface::Menu | TestSurface::Submenu => {
                 card(&mut frame, "test/menu");
@@ -164,6 +211,42 @@ impl ShellSource for TestSource {
             }
             TestSurface::Tooltip => card(&mut frame, "test/tooltip"),
             TestSurface::Lock => frame.fill((widget_id("test/lock"), 0), frame.bounds(), LOCK_CARD, [0.0; 4]),
+            TestSurface::Controls => {
+                card(&mut frame, "test/controls");
+                let viewport = controls_rect(LIST);
+                let mut area = ScrollArea {
+                    id: LIST,
+                    viewport,
+                    content_height: 400,
+                    offset: 0,
+                    axis: Axis::Vertical,
+                    content_width: viewport.size.w,
+                };
+                area.offset = cx.state.scroll_offset(LIST).clamp(0, area.max_offset());
+                let offset = area.offset;
+                frame.scrolls.push(area);
+                frame.clipped(LIST, viewport, |frame| {
+                    for n in 0..10 {
+                        let row = rect(0, 40 * n as i32 - offset, 300, 40);
+                        frame.hit(list_row(n), row, CursorIcon::Default);
+                        frame.stop(list_row(n), row);
+                    }
+                });
+                frame.hit(WHEEL, controls_rect(WHEEL), CursorIcon::Default);
+                frame.drag(SLIDER, controls_rect(SLIDER), CursorIcon::Pointer, Axis::Horizontal);
+                frame.hit(PLAIN, controls_rect(PLAIN), CursorIcon::Default);
+                let preview = HitOpts {
+                    hover_delay: Duration::from_millis(300),
+                    leave_grace: Duration::from_millis(250),
+                    tooltip: false,
+                };
+                frame.hit_with(PREVIEW, controls_rect(PREVIEW), CursorIcon::Default, preview);
+                let tip = HitOpts {
+                    tooltip: true,
+                    ..HitOpts::default()
+                };
+                frame.hit_with(TIP, controls_rect(TIP), CursorIcon::Help, tip);
+            }
         }
         frame
     }
@@ -930,4 +1013,906 @@ fn a_capture_holds_the_bands_the_display_shows_but_no_secure_band() {
     assert_eq!(geometry.iter().filter(|rect| **rect == (0, 0, 640, 480)).count(), 1);
     // The display's frame counts are the display's: the capture recorded nothing.
     assert!(state.panel.host.frames[HEADLESS].current.is_empty());
+}
+
+/*
+ * Input on the host alone (KIT.8)
+ */
+
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+
+fn ms(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
+
+/// Where the centre of `r` is, from a card at `origin`.
+fn centre_of(origin: (i32, i32), r: Rect) -> (f64, f64) {
+    (
+        f64::from(origin.0 + r.loc.x) + f64::from(r.size.w) / 2.0,
+        f64::from(origin.1 + r.loc.y) + f64::from(r.size.h) / 2.0,
+    )
+}
+
+/// A key as xkb reads it with nothing held: `text` is what it types.
+fn ui_key(keycode: u32, sym: smithay::input::keyboard::Keysym, text: Option<char>) -> UiKey {
+    UiKey {
+        keycode: smithay::input::keyboard::Keycode::new(keycode),
+        modified: sym,
+        raw_latin: Some(sym),
+        mods: Default::default(),
+        text,
+    }
+}
+
+impl Fixture {
+    /// A controls card at `at` (output-local) in the popup band, laid out.
+    fn controls(&mut self, at: (i32, i32)) -> ShellId {
+        let spec = SurfaceSpec::new(Band::Popup, OUT, Place::Fixed(at.into()));
+        let id = self.open(TestSurface::Controls, spec);
+        assert!(self.layout(id));
+        assert_eq!(self.host.rect(id), Some(rect(at.0, at.1, 300, 200)));
+        id
+    }
+
+    fn hit(&self, band: Band, at: (f64, f64)) -> Option<ShellHit> {
+        self.host.hit(band, OUT, at.into())
+    }
+
+    /// The pointer goes over the controls' `widget` at `now`.
+    fn over(&mut self, card: (i32, i32), widget: WidgetId, now: Duration) {
+        let hit = self.hit(Band::Popup, centre_of(card, controls_rect(widget))).unwrap();
+        assert_eq!(hit.widget, Some(widget));
+        self.host.pointer_moved(Some(&hit), now);
+    }
+}
+
+#[test]
+fn the_pointer_hits_the_front_surface_of_a_band_and_its_widget() {
+    let mut fx = Fixture::new();
+    let bar = fx.bar();
+    let hit = fx.hit(Band::Bar, (4.0 + 44.0 + 10.0, 674.0 + 10.0)).expect("the bar");
+    assert_eq!(
+        hit,
+        ShellHit {
+            id: bar,
+            band: Band::Bar,
+            output: OUT.into(),
+            local: (58.0, 10.0).into(),
+            widget: Some(bar_button(1)),
+            cursor: CursorIcon::Pointer,
+        }
+    );
+    // Between the buttons it is the bar all the same; above it, nothing of the bar band.
+    assert_eq!(
+        fx.hit(Band::Bar, (1000.0, 700.0)).map(|hit| (hit.id, hit.widget)),
+        Some((bar, None))
+    );
+    assert!(fx.hit(Band::Bar, (1000.0, 600.0)).is_none());
+    assert!(fx.hit(Band::Popup, (1000.0, 700.0)).is_none());
+
+    // The popup opened last is in front; a tooltip takes no pointer.
+    let back = fx.controls((100, 100));
+    let front = fx.controls((150, 100));
+    let at = (200.0, 150.0);
+    assert_eq!(fx.hit(Band::Popup, at).map(|hit| hit.id), Some(front));
+    assert_eq!(fx.hit(Band::Popup, (120.0, 150.0)).map(|hit| hit.id), Some(back));
+    let tooltip = fx.child(TestSurface::Tooltip, front, false);
+    assert!(fx.layout(tooltip));
+    let over_tooltip = fx.host.rect(tooltip).unwrap().loc.to_f64() + Point::from((2.0, 2.0));
+    assert_ne!(
+        fx.hit(Band::Popup, (over_tooltip.x, over_tooltip.y)).map(|hit| hit.id),
+        Some(tooltip)
+    );
+
+    // Over a fullscreen window the bar is not there, the popups are.
+    let fullscreen = OutputView {
+        fullscreen: true,
+        ..OutputView::default()
+    };
+    fx.host.set_output(OUT, (1280, 720).into(), 1.5, fullscreen);
+    assert!(fx.hit(Band::Bar, (1000.0, 700.0)).is_none());
+    assert_eq!(fx.hit(Band::Popup, at).map(|hit| hit.id), Some(front));
+}
+
+#[test]
+fn a_click_is_a_release_over_the_pressed_widget_and_a_second_one_is_double() {
+    let mut fx = Fixture::new();
+    let bar = fx.bar();
+    let button = |n: usize| centre_of((0, 674), bar_button_rect(n));
+    let click = |fx: &mut Fixture, code: u32, down: (f64, f64), up: (f64, f64), now: Duration| {
+        let hit = fx.hit(Band::Bar, down).unwrap();
+        fx.host.press(&hit, code, true);
+        let swallowed = fx.host.release(code, up.into(), now);
+        assert!(swallowed);
+        fx.host.take_events()
+    };
+    let left = |double| ShellActivation::Click {
+        button: MouseButton::Left,
+        double,
+    };
+    assert_eq!(
+        click(&mut fx, BTN_LEFT, button(0), button(0), ms(0)),
+        [(bar, bar_button(0), left(false))]
+    );
+    assert_eq!(fx.host.state(bar).unwrap().pressed, None);
+    // Within 400 ms: a double click, and the next one starts again.
+    assert_eq!(
+        click(&mut fx, BTN_LEFT, button(0), button(0), ms(300)),
+        [(bar, bar_button(0), left(true))]
+    );
+    assert_eq!(
+        click(&mut fx, BTN_LEFT, button(0), button(0), ms(400)),
+        [(bar, bar_button(0), left(false))]
+    );
+    // Right clicks activate on release too.
+    assert_eq!(
+        click(&mut fx, BTN_RIGHT, button(1), button(1), ms(2000)),
+        [(
+            bar,
+            bar_button(1),
+            ShellActivation::Click {
+                button: MouseButton::Right,
+                double: false
+            }
+        )]
+    );
+    // Released elsewhere: nothing.
+    assert!(click(&mut fx, BTN_LEFT, button(1), button(2), ms(4000)).is_empty());
+    // A press is focused only on a widget that is a focus stop, and pressed while held.
+    let hit = fx.hit(Band::Bar, button(2)).unwrap();
+    fx.host.press(&hit, BTN_LEFT, true);
+    assert_eq!(fx.host.state(bar).unwrap().pressed, Some(bar_button(2)));
+    assert!(
+        !fx.host.release(BTN_RIGHT, button(2).into(), ms(5000)),
+        "another button"
+    );
+    assert!(fx.host.release(BTN_LEFT, button(2).into(), ms(5000)));
+}
+
+#[test]
+fn a_drag_follows_the_pointer_anywhere_and_ends_on_release_or_close() {
+    let mut fx = Fixture::new();
+    let card = (100, 100);
+    let controls = fx.controls(card);
+    let slider = controls_rect(SLIDER);
+    let hit = fx
+        .hit(Band::Popup, (100.0 + 150.0 + 30.0, 100.0 + 100.0 + 20.0))
+        .unwrap();
+    assert_eq!(hit.widget, Some(SLIDER));
+    fx.host.press(&hit, BTN_LEFT, true);
+    assert!(fx.host.dragging());
+    assert_eq!(fx.host.pressed_output().as_deref(), Some(OUT));
+    // Far off the card, and back over it: clamped to the slider.
+    fx.host.drag_moved((1000.0, 50.0).into());
+    fx.host.drag_moved((0.0, 0.0).into());
+    fx.host.drag_moved((100.0 + 150.0 + 75.5, 100.0 + 100.0 + 10.0).into());
+    assert!(fx.host.release(BTN_LEFT, (0.0, 0.0).into(), ms(10)));
+    assert!(!fx.host.dragging());
+    let moves = [
+        ShellActivation::DragStart { x: 30.0, y: 20.0 },
+        ShellActivation::DragMove {
+            x: f64::from(slider.size.w),
+            y: 0.0,
+        },
+        ShellActivation::DragMove { x: 0.0, y: 0.0 },
+        ShellActivation::DragMove { x: 75.5, y: 10.0 },
+        ShellActivation::DragEnd,
+    ];
+    assert_eq!(
+        fx.host.take_events(),
+        moves.map(|event| (controls, SLIDER, event)).to_vec()
+    );
+    // Its surface closing ends it too.
+    let hit = fx
+        .hit(Band::Popup, (100.0 + 150.0 + 30.0, 100.0 + 100.0 + 20.0))
+        .unwrap();
+    fx.host.press(&hit, BTN_LEFT, true);
+    fx.host.take_events();
+    fx.host.close(controls);
+    assert!(!fx.host.dragging());
+    assert_eq!(fx.host.take_events(), [(controls, SLIDER, ShellActivation::DragEnd)]);
+    // Its release clicks nothing (the seat's list keeps it from the client).
+    assert!(!fx.host.release(BTN_LEFT, (0.0, 0.0).into(), ms(20)));
+    assert!(fx.host.take_events().is_empty());
+}
+
+#[test]
+fn the_wheel_scrolls_the_view_of_its_axis_or_is_the_widgets() {
+    let mut fx = Fixture::new();
+    let card = (100, 100);
+    let controls = fx.controls(card);
+    let list = fx.hit(Band::Popup, (250.0, 150.0)).unwrap();
+    assert_eq!(list.widget, Some(list_row(1)));
+    // A notch is 48 px.
+    fx.host.axis(&list, (0.0, 15.0), Some((0, 120)));
+    assert_eq!(fx.host.state(controls).unwrap().scroll_offset(LIST), 48);
+    assert!(fx.layout(controls));
+    // A touchpad's amounts as they are, up to the end of the content.
+    fx.host.axis(&list, (0.0, 1000.0), None);
+    assert_eq!(fx.host.state(controls).unwrap().scroll_offset(LIST), 300);
+    assert!(fx.layout(controls));
+    fx.host.axis(&list, (0.0, 10.0), None);
+    assert!(fx.host.take_events().is_empty(), "a view at its end keeps the wheel");
+    // Horizontally there is no view there: the row under the pointer hears it.
+    let list = fx.hit(Band::Popup, (250.0, 150.0)).unwrap();
+    fx.host.axis(&list, (10.0, 0.0), None);
+    assert_eq!(
+        fx.host.take_events(),
+        [(
+            controls,
+            list.widget.unwrap(),
+            ShellActivation::Wheel {
+                dx: 10.0,
+                dy: 0.0,
+                v120: None
+            }
+        )]
+    );
+    // Off every scroll view the widget hears it, with the wheel's steps.
+    let wheel = fx.hit(Band::Popup, centre_of(card, controls_rect(WHEEL))).unwrap();
+    fx.host.axis(&wheel, (0.0, -15.0), Some((0, -120)));
+    assert_eq!(
+        fx.host.take_events(),
+        [(
+            controls,
+            WHEEL,
+            ShellActivation::Wheel {
+                dx: 0.0,
+                dy: -15.0,
+                v120: Some(-120)
+            }
+        )]
+    );
+}
+
+#[test]
+fn hovering_is_timed_on_a_made_up_clock() {
+    let mut fx = Fixture::new();
+    let card = (100, 100);
+    let controls = fx.controls(card);
+    let events = |fx: &mut Fixture| -> Vec<(WidgetId, ShellActivation)> {
+        fx.host
+            .take_events()
+            .into_iter()
+            .map(|(id, widget, event)| {
+                assert_eq!(id, controls);
+                (widget, event)
+            })
+            .collect()
+    };
+    use ShellActivation::{HoverEnter, HoverLeave};
+
+    // Told at once by default.
+    fx.over(card, PLAIN, ms(0));
+    assert_eq!(events(&mut fx), [(PLAIN, HoverEnter)]);
+    assert_eq!(fx.host.state(controls).unwrap().hover, Some(PLAIN));
+    // The preview's hover waits 300 ms.
+    fx.over(card, PREVIEW, ms(10));
+    assert_eq!(events(&mut fx), [(PLAIN, HoverLeave)]);
+    assert_eq!(fx.host.hover_deadline(), Some(ms(310)));
+    fx.host.hover_tick(ms(309));
+    assert!(events(&mut fx).is_empty());
+    fx.host.hover_tick(ms(310));
+    assert_eq!(events(&mut fx), [(PREVIEW, HoverEnter)]);
+    // Left for less than its 250 ms grace, it never hears of it.
+    fx.over(card, PLAIN, ms(400));
+    assert_eq!(events(&mut fx), [(PLAIN, HoverEnter)]);
+    assert_eq!(fx.host.hover_deadline(), Some(ms(650)));
+    fx.over(card, PREVIEW, ms(500));
+    assert_eq!(events(&mut fx), [(PLAIN, HoverLeave)]);
+    fx.host.hover_tick(ms(800));
+    assert!(events(&mut fx).is_empty());
+    assert_eq!(fx.host.hover_deadline(), None);
+    // Left for longer, it does, once the grace is over.
+    fx.over(card, TIP, ms(600));
+    assert_eq!(events(&mut fx), [(TIP, HoverEnter)]);
+    fx.host.hover_tick(ms(849));
+    assert!(events(&mut fx).is_empty());
+    fx.host.hover_tick(ms(850));
+    assert_eq!(events(&mut fx), [(PREVIEW, HoverLeave)]);
+    // The tooltip is due after the pointer rested for 500 ms.
+    assert_eq!(fx.host.hover_deadline(), Some(ms(1100)));
+    fx.host.hover_tick(ms(1099));
+    assert_eq!(fx.host.tooltip(), None);
+    fx.host.hover_tick(ms(1100));
+    assert_eq!(fx.host.tooltip(), Some((controls, TIP)));
+    assert_eq!(fx.host.hover_deadline(), None);
+    // A press hides it, and it stays hidden while the pointer stays.
+    let hit = fx.hit(Band::Popup, centre_of(card, controls_rect(TIP))).unwrap();
+    fx.host.press(&hit, BTN_LEFT, true);
+    assert_eq!(fx.host.tooltip(), None);
+    fx.host.hover_tick(ms(3000));
+    assert_eq!(fx.host.tooltip(), None);
+    // Off the surface: its hover is gone.
+    fx.host.pointer_moved(None, ms(3100));
+    assert_eq!(events(&mut fx), [(TIP, HoverLeave)]);
+    assert_eq!(fx.host.state(controls).unwrap().hover, None);
+}
+
+#[test]
+fn keys_navigate_activate_or_go_to_the_owner() {
+    use smithay::input::keyboard::Keysym;
+    let mut fx = Fixture::new();
+    let bar = fx.bar();
+    let popup = fx.popup_above(bar, 0);
+    assert!(fx.layout(popup));
+    // Tab focuses the field, which takes text: letters, Backspace and the keys along the text
+    // are the owner's (those two repeat), Enter activates it.
+    assert!(!fx.host.key(popup, &ui_key(23, Keysym::Tab, None)));
+    assert_eq!(fx.host.state(popup).unwrap().focused, Some(FIELD));
+    assert!(fx.layout(popup));
+    assert_eq!(fx.host.shell_keys(Some(popup)), crate::input::ShellKeys::Text);
+    let a = ui_key(38, Keysym::a, Some('a'));
+    assert!(!fx.host.key(popup, &a));
+    assert!(fx.host.key(popup, &ui_key(22, Keysym::BackSpace, None)));
+    assert!(fx.host.key(popup, &ui_key(113, Keysym::Left, None)));
+    let space = ui_key(65, Keysym::space, Some(' '));
+    fx.host.key(popup, &space);
+    let escape = ui_key(9, Keysym::Escape, None);
+    fx.host.key(popup, &escape);
+    let keys: Vec<Keysym> = fx.host.take_keys().iter().map(|(_, key)| key.modified).collect();
+    assert_eq!(
+        keys,
+        [
+            Keysym::a,
+            Keysym::BackSpace,
+            Keysym::Left,
+            Keysym::space,
+            Keysym::Escape
+        ]
+    );
+    fx.host.key(popup, &ui_key(36, Keysym::Return, None));
+    assert_eq!(
+        fx.host.take_events(),
+        [(popup, FIELD, ShellActivation::Key(Activation::Enter))]
+    );
+
+    // A menu: the arrows move (and repeat), Space activates, a chord is the owner's.
+    let menu = fx.popup_above(bar, 2);
+    fx.source.set(menu, TestSurface::Menu);
+    assert!(fx.layout(menu));
+    assert_eq!(fx.host.shell_keys(Some(menu)), crate::input::ShellKeys::Nav);
+    assert!(fx.host.key(menu, &ui_key(116, Keysym::Down, None)));
+    assert!(fx.layout(menu));
+    assert!(fx.host.key(menu, &ui_key(116, Keysym::Down, None)));
+    assert_eq!(fx.host.state(menu).unwrap().focused, Some(menu_row(1)));
+    assert!(fx.host.state(menu).unwrap().focus_visible);
+    fx.host.key(menu, &space);
+    assert_eq!(
+        fx.host.take_events(),
+        [(menu, menu_row(1), ShellActivation::Key(Activation::Space))]
+    );
+    let ctrl_tab = UiKey {
+        mods: smithay::input::keyboard::ModifiersState {
+            ctrl: true,
+            ..Default::default()
+        },
+        ..ui_key(23, Keysym::Tab, None)
+    };
+    fx.host.key(menu, &ctrl_tab);
+    assert_eq!(fx.host.take_keys(), [(menu, ctrl_tab)]);
+    assert_eq!(fx.host.shell_keys(None), crate::input::ShellKeys::None);
+}
+
+/*
+ * Input on the whole compositor (KIT.8, A26)
+ */
+
+const KEY_ESCAPE: u32 = 9;
+const KEY_A: u32 = 38;
+const KEY_Q: u32 = 24;
+const KEY_SPACE: u32 = 65;
+const KEY_SHIFT_L: u32 = 50;
+const KEY_SUPER_L: u32 = 133;
+
+/// A click with the left button at `at` (global), as a person makes it.
+fn click(harness: &mut Harness, at: Point<f64, Logical>) {
+    use smithay::backend::input::ButtonState;
+    harness.state.pointer_motion_to(at, 0, InputSource::Physical);
+    harness
+        .state
+        .pointer_button(BTN_LEFT, ButtonState::Pressed, 0, InputSource::Physical);
+    harness
+        .state
+        .pointer_button(BTN_LEFT, ButtonState::Released, 0, InputSource::Physical);
+}
+
+/// The key `keycode` goes down and up.
+fn tap(harness: &mut Harness, keycode: u32) {
+    use smithay::backend::input::KeyState;
+    harness.key(keycode, KeyState::Pressed, InputSource::Physical, true);
+    harness.key(keycode, KeyState::Released, InputSource::Physical, true);
+}
+
+/// The centre of the bar's button `n` (global).
+fn bar_button_at(n: usize) -> Point<f64, Logical> {
+    centre_of((0, 674), bar_button_rect(n)).into()
+}
+
+/// A window of a client, mapped and focused, with its centre and a place for a popup away from
+/// it (a 300 × 200 card there covers no part of the window).
+fn client_window(harness: &mut Harness) -> (App, Toplevel, Window, Point<f64, Logical>, (i32, i32)) {
+    let mut app = harness.connect();
+    let toplevel = app.window(harness, 300, 200);
+    let window = harness
+        .state
+        .space
+        .elements()
+        .last()
+        .cloned()
+        .expect("the window is mapped");
+    let geometry = harness.state.space.element_geometry(&window).unwrap();
+    let centre = Point::from((
+        f64::from(geometry.loc.x + geometry.size.w / 2),
+        f64::from(geometry.loc.y + geometry.size.h / 2),
+    ));
+    let away = if geometry.loc.x >= 320 { (8, 8) } else { (960, 8) };
+    let card = rect(away.0, away.1, 300, 200);
+    assert!(!card.overlaps(geometry), "{geometry:?}");
+    app.sync(harness);
+    app.events();
+    (app, toplevel, window, centre, away)
+}
+
+/// Opens a surface of `kind` at `at` in the popup band, taking the keyboard as `keyboard` says,
+/// and lets the event loop turn.
+fn open_popup(
+    harness: &mut Harness,
+    source: &TestSource,
+    kind: TestSurface,
+    at: (i32, i32),
+    keyboard: KeyboardMode,
+) -> ShellId {
+    let now: Duration = harness.state.clock.now().into();
+    let spec = SurfaceSpec {
+        keyboard,
+        ..SurfaceSpec::new(Band::Popup, OUT, Place::Fixed(at.into()))
+    };
+    let id = harness.state.panel.host.open(spec, now);
+    source.set(id, kind);
+    harness.dispatch();
+    id
+}
+
+fn keyboard_focus(harness: &Harness) -> Option<KeyboardFocusTarget> {
+    harness.state.keyboard_focus()
+}
+
+fn shell_focused(harness: &Harness, id: ShellId) -> bool {
+    matches!(keyboard_focus(harness), Some(KeyboardFocusTarget::Shell(focus)) if focus.id == id)
+}
+
+fn window_focused(harness: &Harness, window: &Window) -> bool {
+    keyboard_focus(harness).is_some_and(|focus| focus.same_window(window))
+}
+
+/// The events of `app` since the last call that start with `prefix`.
+fn client_events(app: &mut App, harness: &mut Harness, prefix: &str) -> Vec<String> {
+    app.sync(harness);
+    app.events()
+        .into_iter()
+        .filter(|event| event.starts_with(prefix))
+        .collect()
+}
+
+/// The keysyms of the keys the panel queued for its owners since the last call.
+fn panel_keys(harness: &mut Harness) -> Vec<(ShellId, u32)> {
+    harness
+        .state
+        .panel
+        .host
+        .take_keys()
+        .into_iter()
+        .map(|(id, key)| (id, key.keycode.raw()))
+        .collect()
+}
+
+#[test]
+fn a_click_on_the_bar_reaches_no_client_and_moves_no_focus() {
+    let Some((mut harness, _source)) = panel_harness() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("a click on the bar");
+    let (mut first, _toplevel, lower, _, _) = client_window(&mut harness);
+    let (mut app, _toplevel, window, _, _) = client_window(&mut harness);
+    assert!(window_focused(&harness, &window));
+    let stack: Vec<Window> = harness.state.space.elements().cloned().collect();
+    let bar = harness.state.panel.host.bar(OUT).unwrap();
+    harness.state.panel.host.take_events();
+
+    click(&mut harness, bar_button_at(1));
+    let clicks: Vec<_> = harness
+        .state
+        .panel
+        .host
+        .take_events()
+        .into_iter()
+        .filter(|(_, _, event)| !matches!(event, ShellActivation::HoverEnter | ShellActivation::HoverLeave))
+        .collect();
+    assert_eq!(
+        clicks,
+        [(
+            bar,
+            bar_button(1),
+            ShellActivation::Click {
+                button: MouseButton::Left,
+                double: false
+            }
+        )]
+    );
+    assert!(client_events(&mut app, &mut harness, "pointer.button").is_empty());
+    assert!(client_events(&mut first, &mut harness, "pointer.button").is_empty());
+    assert!(window_focused(&harness, &window), "the focus stays");
+    assert!(!window_focused(&harness, &lower));
+    let after: Vec<Window> = harness.state.space.elements().cloned().collect();
+    assert_eq!(after, stack, "nothing was raised");
+    assert!(harness.state.suppressed_keys.is_empty());
+}
+
+#[test]
+fn a_click_outside_a_popup_closes_it_and_only_the_next_one_reaches_the_client() {
+    let Some((mut harness, source)) = panel_harness() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("a click outside a popup");
+    let (mut app, _toplevel, _window, centre, away) = client_window(&mut harness);
+    let popup = open_popup(&mut harness, &source, TestSurface::Popup, away, KeyboardMode::None);
+    harness.state.panel.host.dismissed();
+
+    click(&mut harness, centre);
+    assert_eq!(harness.state.panel.host.dismissed(), [popup]);
+    assert!(harness.state.panel.host.spec(popup).is_none());
+    assert!(
+        client_events(&mut app, &mut harness, "pointer.button").is_empty(),
+        "neither the press nor the release"
+    );
+    click(&mut harness, centre);
+    assert_eq!(
+        client_events(&mut app, &mut harness, "pointer.button"),
+        [
+            format!("pointer.button {BTN_LEFT} pressed"),
+            format!("pointer.button {BTN_LEFT} released")
+        ]
+    );
+}
+
+#[test]
+fn a_click_on_the_bar_with_a_popup_open_reaches_the_bar() {
+    let Some((mut harness, source)) = panel_harness() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("a click on the bar under a popup");
+    let popup = open_popup(&mut harness, &source, TestSurface::Popup, (8, 8), KeyboardMode::None);
+    let bar = harness.state.panel.host.bar(OUT).unwrap();
+    harness.state.panel.host.take_events();
+    click(&mut harness, bar_button_at(2));
+    // The bar's owner switches popups: the host closed nothing.
+    assert!(harness.state.panel.host.spec(popup).is_some());
+    assert!(harness.state.panel.host.dismissed().is_empty());
+    let events = harness.state.panel.host.take_events();
+    assert!(events.iter().any(|(id, widget, event)| *id == bar
+        && *widget == bar_button(2)
+        && matches!(event, ShellActivation::Click { .. })));
+    // A click on the popup itself is the popup's.
+    let field = centre_of((8, 8), rect(12, 12, 276, 32)).into();
+    click(&mut harness, field);
+    assert!(harness.state.panel.host.spec(popup).is_some());
+    let events = harness.state.panel.host.take_events();
+    assert!(events.iter().any(|(id, widget, _)| *id == popup && *widget == FIELD));
+}
+
+#[test]
+fn an_on_open_popup_takes_the_keyboard_and_gives_it_back_when_it_closes() {
+    let Some((mut harness, source)) = panel_harness() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("a popup taking the keyboard");
+    let (mut app, toplevel, window, _, away) = client_window(&mut harness);
+    let surface = toplevel.surface.id().protocol_id();
+    let popup = open_popup(&mut harness, &source, TestSurface::Popup, away, KeyboardMode::OnOpen);
+    assert!(shell_focused(&harness, popup));
+    assert_eq!(
+        client_events(&mut app, &mut harness, "keyboard.leave"),
+        [format!("keyboard.leave {surface}")]
+    );
+
+    // Typed keys land in the field; the client gets none.
+    tap(&mut harness, KEY_A);
+    assert_eq!(panel_keys(&mut harness), [(popup, KEY_A)]);
+    assert!(client_events(&mut app, &mut harness, "keyboard.key").is_empty());
+
+    // Esc is the owner's, which closes the popup, with Shift held: the window gets the keyboard
+    // back, and with it the modifiers held.
+    use smithay::backend::input::KeyState;
+    harness.key(KEY_SHIFT_L, KeyState::Pressed, InputSource::Physical, true);
+    tap(&mut harness, KEY_ESCAPE);
+    assert_eq!(panel_keys(&mut harness), [(popup, KEY_ESCAPE)]);
+    harness.state.panel.host.close(popup);
+    harness.dispatch();
+    assert!(window_focused(&harness, &window));
+    let events = client_events(&mut app, &mut harness, "keyboard.");
+    assert_eq!(events[0], format!("keyboard.enter {surface}"));
+    assert!(
+        events.contains(&"keyboard.modifiers 1".to_owned()),
+        "Shift is held: {events:?}"
+    );
+    harness.key(KEY_SHIFT_L, KeyState::Released, InputSource::Physical, true);
+    assert_eq!(
+        client_events(&mut app, &mut harness, "keyboard.key"),
+        [format!("keyboard.key {} released", KEY_SHIFT_L - 8)]
+    );
+}
+
+#[test]
+fn binds_fire_over_a_popup_and_a_letter_goes_to_its_field() {
+    let Some((mut harness, source)) = panel_harness() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("binds over a popup");
+    let quit = crate::config::Action::EmitEvent {
+        name: "test.quit".into(),
+        data: Default::default(),
+    };
+    harness
+        .state
+        .binds
+        .push(crate::config::parse_keybind("q", quit).unwrap());
+    let popup = open_popup(&mut harness, &source, TestSurface::Popup, (8, 8), KeyboardMode::OnOpen);
+    assert!(shell_focused(&harness, popup));
+    // No text field focused: the bound letter is the bind's.
+    tap(&mut harness, KEY_Q);
+    assert!(panel_keys(&mut harness).is_empty());
+    // The field focused: it types there.
+    harness.state.panel.host.state_mut(popup).unwrap().focused = Some(FIELD);
+    tap(&mut harness, KEY_Q);
+    assert_eq!(panel_keys(&mut harness), [(popup, KEY_Q)]);
+    // Super+Shift+E (exit) still fires.
+    harness.super_shift_e(InputSource::Physical, true);
+    assert!(!harness.state.running, "the exit bind fired");
+    assert!(harness.state.suppressed_keys.is_empty());
+}
+
+#[test]
+fn a_drag_captures_the_pointer_and_no_client_sees_its_motion() {
+    use smithay::backend::input::ButtonState;
+    let Some((mut harness, source)) = panel_harness() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("a drag");
+    let (mut app, toplevel, _window, centre, away) = client_window(&mut harness);
+    let surface = toplevel.surface.id().protocol_id();
+    let controls = open_popup(&mut harness, &source, TestSurface::Controls, away, KeyboardMode::None);
+    let slider = centre_of(away, controls_rect(SLIDER));
+    harness.state.pointer_motion_to(slider.into(), 0, InputSource::Physical);
+    harness
+        .state
+        .pointer_button(BTN_LEFT, ButtonState::Pressed, 0, InputSource::Physical);
+    assert!(harness.state.panel.host.dragging());
+    // Over the client's window: it is not entered, the slider hears where the pointer is.
+    harness.state.pointer_motion_to(centre, 0, InputSource::Physical);
+    harness
+        .state
+        .pointer_motion_to(centre + Point::from((5.0, 5.0)), 0, InputSource::Physical);
+    assert!(client_events(&mut app, &mut harness, "pointer.").is_empty());
+    harness
+        .state
+        .pointer_button(BTN_LEFT, ButtonState::Released, 0, InputSource::Physical);
+    let events: Vec<ShellActivation> = harness
+        .state
+        .panel
+        .host
+        .take_events()
+        .into_iter()
+        .filter(|(id, widget, _)| *id == controls && *widget == SLIDER)
+        .map(|(_, _, event)| event)
+        .filter(|event| !matches!(event, ShellActivation::HoverEnter | ShellActivation::HoverLeave))
+        .collect();
+    assert!(matches!(events.first(), Some(ShellActivation::DragStart { .. })));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ShellActivation::DragMove { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(events.last(), Some(&ShellActivation::DragEnd));
+    // Released: the client under the pointer has it again.
+    let entered = client_events(&mut app, &mut harness, "pointer.enter");
+    assert!(
+        entered.len() == 1 && entered[0].starts_with(&format!("pointer.enter {surface} ")),
+        "{entered:?}"
+    );
+    assert!(
+        harness.state.panel.host.spec(controls).is_some(),
+        "the drag closed nothing"
+    );
+}
+
+#[test]
+fn the_wheel_over_a_panel_surface_scrolls_it_and_reaches_no_client() {
+    use smithay::backend::input::{Axis, AxisSource};
+    let Some((mut harness, source)) = panel_harness() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("the wheel");
+    let (mut app, _toplevel, _window, centre, away) = client_window(&mut harness);
+    let controls = open_popup(&mut harness, &source, TestSurface::Controls, away, KeyboardMode::None);
+    let notch = || {
+        smithay::input::pointer::AxisFrame::new(0)
+            .source(AxisSource::Wheel)
+            .value(Axis::Vertical, 15.0)
+            .v120(Axis::Vertical, 120)
+    };
+    let list = centre_of(away, controls_rect(LIST));
+    harness.state.pointer_motion_to(list.into(), 0, InputSource::Physical);
+    harness.state.pointer_axis(notch(), InputSource::Physical);
+    assert_eq!(
+        harness.state.panel.host.state(controls).unwrap().scroll_offset(LIST),
+        48
+    );
+    let wheel = centre_of(away, controls_rect(WHEEL));
+    harness.state.pointer_motion_to(wheel.into(), 0, InputSource::Physical);
+    harness.state.pointer_axis(notch(), InputSource::Physical);
+    let events = harness.state.panel.host.take_events();
+    let wheel = ShellActivation::Wheel {
+        dx: 0.0,
+        dy: 15.0,
+        v120: Some(120),
+    };
+    assert!(events.contains(&(controls, WHEEL, wheel)));
+    assert!(client_events(&mut app, &mut harness, "pointer.axis").is_empty());
+    // Over the window, the window scrolls (the popup stays: a scroll is no click).
+    harness.state.pointer_motion_to(centre, 0, InputSource::Physical);
+    harness.state.pointer_axis(notch(), InputSource::Physical);
+    assert!(!client_events(&mut app, &mut harness, "pointer.axis").is_empty());
+    assert!(harness.state.panel.host.spec(controls).is_some());
+}
+
+/// A dialog of Skarn's own that shows an empty card and answers nothing.
+struct Card;
+
+impl crate::ui::Dialog for Card {
+    fn layout(&self, _theme: &crate::ui::kit::Theme, _state: &WidgetState, _host: Size<i32, Logical>) -> Frame {
+        Frame::new((200, 100).into())
+    }
+
+    fn activate(&mut self, _id: WidgetId, _how: Activation, _now: Duration) -> crate::ui::Reaction {
+        crate::ui::Reaction::Ignored
+    }
+}
+
+#[test]
+fn a_dialog_closes_the_popups_and_gives_the_keyboard_back_to_the_window_not_the_popup() {
+    let Some((mut harness, source)) = panel_harness() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("a dialog over a popup");
+    let (_app, _toplevel, window, _, away) = client_window(&mut harness);
+    let popup = open_popup(&mut harness, &source, TestSurface::Popup, away, KeyboardMode::OnOpen);
+    assert!(shell_focused(&harness, popup));
+    harness.state.panel.host.dismissed();
+    let owner = crate::ui::ModalOwner::Picker(smithay::reexports::wayland_server::backend::ObjectId::null());
+    harness.state.ui_open(crate::ui::Modal::new(Card), owner.clone(), None);
+    assert!(harness.state.ui.is_modal());
+    assert_eq!(harness.state.panel.host.dismissed(), [popup]);
+    harness.dispatch();
+    assert!(keyboard_focus(&harness).is_none(), "the dialog holds the keyboard");
+    harness.state.ui.cancel(owner, crate::ui::Cancel::Dismissed);
+    harness.state.ui_apply();
+    harness.dispatch();
+    assert!(!harness.state.ui.is_modal());
+    assert!(window_focused(&harness, &window));
+}
+
+/*
+ * A26: a client's grabs, and the keyboard taken away
+ */
+
+#[test]
+fn a_click_on_the_bar_ends_a_clients_menu_grab_and_a_popup_then_gets_the_keys() {
+    let Some((mut harness, source)) = panel_harness() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("a client's menu and a bar click");
+    let (mut app, toplevel, window, centre, away) = client_window(&mut harness);
+    click(&mut harness, centre);
+    let menu = app.menu(&mut harness, &toplevel);
+    assert!(
+        matches!(keyboard_focus(&harness), Some(KeyboardFocusTarget::Popup(popup)) if popup.wl_surface().id().protocol_id() == menu.surface.id().protocol_id())
+    );
+    assert!(harness.state.seat.get_keyboard().unwrap().is_grabbed());
+    let bar = harness.state.panel.host.bar(OUT).unwrap();
+    harness.state.panel.host.take_events();
+
+    click(&mut harness, bar_button_at(0));
+    assert_eq!(client_events(&mut app, &mut harness, "popup."), ["popup.done"]);
+    assert!(!harness.state.seat.get_keyboard().unwrap().is_grabbed());
+    assert!(!harness.state.pointer.is_grabbed());
+    assert!(
+        window_focused(&harness, &window),
+        "the menu's window has the keyboard back"
+    );
+    let events = harness.state.panel.host.take_events();
+    assert!(events.iter().any(|(id, widget, event)| *id == bar
+        && *widget == bar_button(0)
+        && matches!(event, ShellActivation::Click { .. })));
+
+    // Its owner opens the popup: typing reaches the field.
+    let popup = open_popup(&mut harness, &source, TestSurface::Popup, away, KeyboardMode::OnOpen);
+    assert!(shell_focused(&harness, popup));
+    tap(&mut harness, KEY_A);
+    assert_eq!(panel_keys(&mut harness), [(popup, KEY_A)]);
+    assert!(client_events(&mut app, &mut harness, "keyboard.key").is_empty());
+}
+
+#[test]
+fn a_key_that_opens_a_popup_ends_a_clients_menu_grab() {
+    use smithay::backend::input::KeyState;
+    let Some((mut harness, source)) = panel_harness() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("a client's menu and a popup's key");
+    // `Super+Space` stands for the panel's launcher bind (CMP.2): the test opens the popup
+    // when it fires, as the launcher's arm does.
+    let launcher = crate::config::Action::EmitEvent {
+        name: "test.launcher".into(),
+        data: Default::default(),
+    };
+    harness
+        .state
+        .binds
+        .insert(0, crate::config::parse_keybind("Super+Space", launcher).unwrap());
+    let (mut app, toplevel, window, centre, away) = client_window(&mut harness);
+    click(&mut harness, centre);
+    let _menu = app.menu(&mut harness, &toplevel);
+    assert!(matches!(keyboard_focus(&harness), Some(KeyboardFocusTarget::Popup(_))));
+
+    harness.key(KEY_SUPER_L, KeyState::Pressed, InputSource::Physical, true);
+    harness.key(KEY_SPACE, KeyState::Pressed, InputSource::Physical, true);
+    assert!(
+        harness
+            .state
+            .suppressed_keys
+            .contains(&smithay::input::keyboard::Keycode::new(KEY_SPACE)),
+        "the bind took Space from the menu"
+    );
+    let popup = open_popup(&mut harness, &source, TestSurface::Popup, away, KeyboardMode::OnOpen);
+    harness.key(KEY_SPACE, KeyState::Released, InputSource::Physical, true);
+    harness.key(KEY_SUPER_L, KeyState::Released, InputSource::Physical, true);
+    assert_eq!(client_events(&mut app, &mut harness, "popup."), ["popup.done"]);
+    assert!(shell_focused(&harness, popup));
+    tap(&mut harness, KEY_A);
+    assert_eq!(panel_keys(&mut harness), [(popup, KEY_A)]);
+    assert!(client_events(&mut app, &mut harness, "keyboard.key").is_empty());
+
+    // Closed, it gives the keyboard to the menu's window, not to the dead menu.
+    harness.state.panel.host.close(popup);
+    harness.dispatch();
+    assert!(window_focused(&harness, &window));
+}
+
+#[test]
+fn a_window_that_maps_takes_the_keyboard_and_closes_an_on_open_popup() {
+    let Some((mut harness, source)) = panel_harness() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("a window mapping over a popup");
+    let (_app, _toplevel, first, _, away) = client_window(&mut harness);
+    let popup = open_popup(&mut harness, &source, TestSurface::Popup, away, KeyboardMode::OnOpen);
+    assert!(shell_focused(&harness, popup));
+    harness.state.panel.host.dismissed();
+
+    let mut other = harness.connect();
+    let _toplevel = other.window(&mut harness, 200, 100);
+    harness.dispatch();
+    let window = harness.state.space.elements().last().cloned().unwrap();
+    assert_ne!(window, first);
+    assert!(window_focused(&harness, &window), "the new window has the keyboard");
+    assert_eq!(harness.state.panel.host.dismissed(), [popup]);
+    assert!(harness.state.panel.host.spec(popup).is_none());
+    assert_eq!(harness.state.panel.host.keyboard_holder(), None);
+    // Nothing gives the keyboard back to the first window afterwards.
+    harness.dispatch();
+    assert!(window_focused(&harness, &window));
 }

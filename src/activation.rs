@@ -191,7 +191,8 @@ impl Skarn {
         let window = match focus {
             Some(KeyboardFocusTarget::Window(window)) => Some(window.clone()),
             Some(KeyboardFocusTarget::Popup(popup)) => self.window_for_surface_tree(popup.wl_surface()),
-            Some(KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_)) | None => None,
+            Some(KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_) | KeyboardFocusTarget::Shell(_))
+            | None => None,
         };
         if let Some(window) = window {
             if win::set_urgent(&window, false) {

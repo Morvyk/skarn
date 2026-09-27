@@ -1838,7 +1838,7 @@ impl Ui {
 
 /// The navigation a key asks for: Tab and Shift+Tab, the arrows, Home and End, Page Up and
 /// Page Down, the keypad's too.
-fn nav_key(key: &UiKey) -> Option<NavKey> {
+pub(crate) fn nav_key(key: &UiKey) -> Option<NavKey> {
     Some(match key.modified {
         Keysym::Tab if key.mods.shift => NavKey::Previous,
         Keysym::Tab => NavKey::Next,
@@ -2144,6 +2144,7 @@ impl Skarn {
             KeyboardFocusTarget::Layer(layer) => self.layer_for_surface(layer.wl_surface()).is_some(),
             // Only while the session is locked, and the lock never gives it back.
             KeyboardFocusTarget::Lock(_) => false,
+            KeyboardFocusTarget::Shell(shell) => shell.alive(),
         }
     }
 
@@ -2157,7 +2158,7 @@ impl Skarn {
             KeyboardFocusTarget::Layer(layer) => self
                 .layer_for_surface(layer.wl_surface())
                 .and_then(|(output, _)| self.space.output_geometry(&output)),
-            KeyboardFocusTarget::Lock(_) => None,
+            KeyboardFocusTarget::Lock(_) | KeyboardFocusTarget::Shell(_) => None,
         }
     }
 
@@ -2166,6 +2167,10 @@ impl Skarn {
     /// would stay open and deaf to clicks elsewhere. The focus then goes back to its window or
     /// layer surface.
     fn ui_focus_before(&self, focus: Option<KeyboardFocusTarget>) -> Option<KeyboardFocusTarget> {
+        // The panel closes its popups for the dialogs: where it had the keyboard from.
+        if let Some(KeyboardFocusTarget::Shell(shell)) = &focus {
+            return self.panel_focus_before(shell);
+        }
         let Some(KeyboardFocusTarget::Popup(popup)) = focus else {
             return focus;
         };

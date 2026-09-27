@@ -34,7 +34,16 @@
 //! closes every surface, so the S1 scene is what it was. What the host changes (a surface opened,
 //! closed or invalidated) it marks for a repaint of the outputs where it shows, and a ping has
 //! [`Skarn::panel_host_flush`] schedule them once the event loop polls again.
+//!
+//! # Input
+//!
+//! The pointer and the keyboard reach the surfaces without a Wayland client ([`input`]): the
+//! pointer target has a place for each band, presses on a surface are swallowed, a popup chain
+//! closes on a click outside it, and a surface that takes the keyboard holds the focus as
+//! `KeyboardFocusTarget::Shell` ([`focus`]).
 
+pub mod focus;
+pub mod input;
 pub mod place;
 pub mod scene;
 pub mod timers;
@@ -45,6 +54,10 @@ pub(crate) mod tests;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -57,6 +70,7 @@ use smithay::{
 };
 
 // The components place their popups and toasts with these (CMP.*, KIT.11).
+pub use self::input::ShellHit;
 #[allow(unused_imports)]
 pub use self::place::{CrossAlign, Edge, Place, ToastStack};
 use super::{stats::PanelStats, theme::PanelTheme};
@@ -411,6 +425,8 @@ struct Surface {
     painted: Option<(u64, u32)>,
     /// The instant its source said its content changes by itself: laid out again from then on.
     due: Option<Duration>,
+    /// Cleared when it closes: its keyboard focus is dead then ([`focus::ShellFocus`]).
+    alive: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for Surface {
@@ -474,6 +490,8 @@ pub struct ShellHost {
     wake: Option<Ping>,
     /// The host's own timer (frame wishes further than a frame away), see [`timers`].
     timer: timers::HostTimer,
+    /// The seat on the surfaces: presses, drags, hover, the keyboard ([`input`], [`focus`]).
+    pub(crate) input: input::HostInput,
 }
 
 impl fmt::Debug for ShellHost {
@@ -496,10 +514,14 @@ impl ShellHost {
         ShellHost::default()
     }
 
-    /// Opens a surface as `spec` says at monotonic time `now`.
+    /// Opens a surface as `spec` says at monotonic time `now`. One that opens `OnOpen` takes the
+    /// keyboard as soon as the seat is free ([`focus`]).
     pub fn open(&mut self, spec: SurfaceSpec, now: Duration) -> ShellId {
         self.next_id += 1;
         let id = ShellId(self.next_id);
+        if spec.keyboard == KeyboardMode::OnOpen {
+            self.input.wish = Some(id);
+        }
         self.mark(&spec.output, spec.band);
         self.surfaces.insert(
             id,
@@ -513,6 +535,7 @@ impl ShellHost {
                 painters: PainterSet::new(),
                 painted: None,
                 due: None,
+                alive: Arc::new(AtomicBool::new(true)),
             },
         );
         id
@@ -538,6 +561,8 @@ impl ShellHost {
             self.close_tree(child, true);
         }
         if let Some(surface) = self.surfaces.remove(&id) {
+            surface.alive.store(false, Ordering::Relaxed);
+            self.input_closed(id);
             self.mark(&surface.spec.output, surface.spec.band);
             if report_root {
                 self.dismissed.push(id);
@@ -841,6 +866,26 @@ impl ShellHost {
         true
     }
 
+    /// Lays out every surface that shows and whose layout is stale (before input acts on them).
+    pub(crate) fn ensure_layouts(
+        &mut self,
+        source: &dyn ShellSource,
+        deco: &mut Decorations,
+        theme: &PanelTheme,
+        now: Duration,
+        stats: &mut PanelStats,
+    ) {
+        let ids: Vec<ShellId> = self
+            .surfaces
+            .iter()
+            .filter(|(_, surface)| self.visible(&surface.spec.output).band(surface.spec.band))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.ensure_layout(id, source, deco, theme, now, stats);
+        }
+    }
+
     /// The wall-clock wishes of every surface that shows (A15).
     pub fn wall_wants(&self, source: &dyn ShellSource, now: &WallTime) -> WallWants {
         self.surfaces
@@ -891,6 +936,19 @@ fn backdrop(frame: &mut Frame, id: WidgetId, color: Rgba, edge: Option<Rgba>) {
 // ---- the compositor's side ----------------------------------------------------------------
 
 impl Skarn {
+    /// Lays out the panel's surfaces that show and are stale, before input acts on them.
+    pub(crate) fn panel_ensure_layouts(&mut self) {
+        if self.panel.host.is_empty() {
+            return;
+        }
+        let now: Duration = self.clock.now().into();
+        let panel = &mut self.panel;
+        let source = super::source(&panel.stand_in);
+        panel
+            .host
+            .ensure_layouts(source, &mut self.decorations, &panel.theme, now, &mut panel.stats);
+    }
+
     /// What `output` is showing, for the host.
     pub(crate) fn panel_output_view(&self, output: &Output) -> OutputView {
         OutputView {
@@ -917,6 +975,8 @@ impl Skarn {
     /// raster thread answered. Runs after each change the host made (from its ping), after each
     /// display frame and from the hooks; cheap when nothing changed.
     pub fn panel_host_flush(&mut self) {
+        // The keyboard moves as the host asked (also after the panel's last surface closed).
+        self.panel_focus_refresh();
         if !self.panel.enabled && self.panel.host.is_empty() {
             return;
         }
@@ -1062,6 +1122,7 @@ impl Skarn {
             return;
         }
         if locked {
+            self.panel.host.end_drag();
             self.panel.host.dismiss_chains(None);
         }
         self.panel.host.invalidate_all();
@@ -1072,6 +1133,7 @@ impl Skarn {
     /// (KR-21), so its session records the window, not a popup, as the focus to give back.
     pub(crate) fn panel_host_modal_changed(&mut self, modal: bool) {
         if modal && !self.panel.host.is_empty() {
+            self.panel.host.end_drag();
             self.panel.host.dismiss_chains(None);
             self.panel_host_flush();
         }

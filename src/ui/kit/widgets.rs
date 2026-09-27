@@ -25,8 +25,8 @@
 use smithay::input::pointer::CursorIcon;
 
 use super::{
-    centred, faded, grow, inset, rect, widget_id, Align, Frame, Rect, ScrollArea, TextStyle, Theme, ThumbKey, WidgetId,
-    WidgetState,
+    centred, faded, grow, inset, rect, widget_id, Align, Axis, Frame, Rect, ScrollArea, TextStyle, Theme, ThumbKey,
+    WidgetId, WidgetState,
 };
 use crate::decor::{buttons::Glyph, IconSource, Rgba};
 
@@ -551,6 +551,8 @@ pub fn scroll_view(
         viewport,
         content_height,
         offset: 0,
+        axis: Axis::Vertical,
+        content_width: viewport.size.w,
     };
     area.offset = ctx.state.scroll_offset(id).clamp(0, area.max_offset());
     let (offset, max) = (area.offset, area.max_offset());

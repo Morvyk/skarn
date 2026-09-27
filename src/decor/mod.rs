@@ -573,11 +573,13 @@ pub fn physical_rect(
     Rectangle::<i32, Physical>::from_extremities(top_left, bottom_right)
 }
 
-/// What is under the pointer: a client surface (with its global origin) or a decoration.
+/// What is under the pointer: a client surface (with its global origin), a decoration, or one of
+/// the panel's surfaces (02 §9.1).
 #[derive(Debug, Clone)]
 pub enum PointerTarget {
     Surface(smithay::reexports::wayland_server::protocol::wl_surface::WlSurface, Point<f64, Logical>),
     Decoration(Window, DecorationHit),
+    Shell(crate::panel::host::ShellHit),
 }
 
 /// What a window's icon can come from; [`icons::chain`] orders it.
@@ -1518,15 +1520,27 @@ impl Skarn {
     /// and a client surface above a frame wins over it. A fullscreen window on the output
     /// takes everything (its letterbox bars included) but its dialogs, which are drawn above
     /// it (see `crate::backend::render_elements`).
+    ///
+    /// The panel's bands are in the stack where the scene draws them (02 §9.1): its secure band
+    /// in front of the lock surfaces while locked, the popup band in front of the overlay layer,
+    /// the toasts behind it (neither over a fullscreen window: the host does not show them
+    /// there), the bar behind the top layer and the wallpaper behind everything.
     pub fn pointer_target(&self, pos: Point<f64, Logical>) -> Option<PointerTarget> {
+        use crate::panel::host::Band;
         use smithay::desktop::WindowSurfaceType;
-        // While the session is locked only the lock surfaces are there.
+        // While the session is locked only the lock surfaces (the panel's among them) are there.
         if let Some(target) = crate::lock::lock_pointer_target(self, pos) {
-            return target;
+            return self.shell_target(Band::Secure, pos).or(target);
+        }
+        if let Some(target) = self.shell_target(Band::Popup, pos) {
+            return Some(target);
         }
         // The overlay layer is above everything, a fullscreen window included (see
         // `crate::layer`).
         if let Some(target) = self.layer_target(&crate::layer::ABOVE[..1], pos) {
+            return Some(target);
+        }
+        if let Some(target) = self.shell_target(Band::Toast, pos) {
             return Some(target);
         }
         if let Some(output) = self.space.output_under(pos).next() {
@@ -1548,8 +1562,11 @@ impl Skarn {
                     .map(|(surface, loc)| PointerTarget::Surface(surface, (loc + geometry.loc).to_f64()));
             }
         }
-        // Panels and launchers are above the windows.
+        // Panels and launchers are above the windows, and above Skarn's own bar.
         if let Some(target) = self.layer_target(&crate::layer::ABOVE[1..], pos) {
+            return Some(target);
+        }
+        if let Some(target) = self.shell_target(Band::Bar, pos) {
             return Some(target);
         }
         let pointer_output = self
@@ -1565,8 +1582,22 @@ impl Skarn {
         {
             return Some(target);
         }
-        // Docks and the wallpaper, below every window.
+        // Docks and the wallpaper, below every window; Skarn's wallpaper behind them.
         self.layer_target(&crate::layer::BELOW, pos)
+            .or_else(|| self.shell_target(Band::Wallpaper, pos))
+    }
+
+    /// The panel's surface of `band` under `pos`, if one shows there and takes the pointer.
+    fn shell_target(&self, band: crate::panel::host::Band, pos: Point<f64, Logical>) -> Option<PointerTarget> {
+        if self.panel.host.is_empty() {
+            return None;
+        }
+        let output = self.space.output_under(pos).next()?;
+        let origin = self.space.output_geometry(output)?.loc.to_f64();
+        self.panel
+            .host
+            .hit(band, &output.name(), pos - origin)
+            .map(PointerTarget::Shell)
     }
 
     /// What of `window` the pointer is over at `pos`: one of its surfaces (popups included), else

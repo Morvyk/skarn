@@ -14,6 +14,10 @@
 //!    `stop-sharing` and `screenshot` bindings goes to the dialog and never to a client, so a
 //!    dialog can never trap the user (modifiers reach it through its keyboard grab, see
 //!    [`KeyFilter::press`]); inhibited shortcuts change nothing here, no client gets the keys;
+//!    then, while one of the panel's surfaces has the keyboard ([`crate::panel::host::focus`],
+//!    [`ShellKeys`]): in a text field every key that types goes to the field, bound or not;
+//!    otherwise binds, runtime binds and global shortcuts come first as below, modifiers go on
+//!    (to no client), and every other key goes to the panel;
 //! 4. keyboard shortcuts inhibit ([`crate::shortcuts_inhibit`]), while the focused surface's
 //!    inhibitor is active: binds with `when-inhibited = true` and `toggle-shortcuts-inhibit`
 //!    fire, and every other key, global shortcuts' included, goes to the focused client;
@@ -189,6 +193,24 @@ pub enum KeyAction {
         id: String,
         forward: bool,
     },
+    /// A key pressed while one of the panel's surfaces has the keyboard: it goes to the panel's
+    /// host ([`Skarn::panel_key`]).
+    Shell(UiKey),
+}
+
+/// What the keyboard filter does for the panel (02 §9.7), from what has the keyboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShellKeys {
+    /// No panel surface has the keyboard.
+    #[default]
+    None,
+    /// One has, and its focused widget is no text field: binds come first.
+    Nav,
+    /// One has, and its focused widget is a text field: every key that types is the field's.
+    Text,
+    /// The secure band (the native lock screen) is open: typed keys are its, and synthetic
+    /// presses reach nothing (02 KR-22).
+    Secure,
 }
 
 /// Maps a pressed key to an action, if it is bound.
@@ -271,6 +293,8 @@ pub struct KeyFilter<'a, G: GrabObject<Id = ObjectId> = SkarnShortcutV1> {
     pub lock_focused: bool,
     /// Whether the focused surface inhibits keyboard shortcuts ([`crate::shortcuts_inhibit`]).
     pub inhibited: bool,
+    /// Whether one of the panel's surfaces has the keyboard, and how it takes keys.
+    pub shell: ShellKeys,
 }
 
 impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
@@ -297,6 +321,9 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
             suppressed.push(key.keycode);
             return Some(KeyAction::Ui(key));
         }
+        if self.shell != ShellKeys::None {
+            return self.press_shell(key, action, suppressed);
+        }
         if self.inhibited && !self.modal {
             return self.press_inhibited(key, true, suppressed);
         }
@@ -309,6 +336,34 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
         }
         let grab = self.grabs.match_press(&key.mods, key.raw_latin, key.modified)?;
         Some(KeyAction::ShortcutDown(key.keycode, grab))
+    }
+
+    /// A key went down while one of the panel's surfaces has the keyboard (`action`: the binding
+    /// it presses). In a text field (or the secure band) a key that types goes to the panel even
+    /// when it is bound, so a plain letter always lands in the field; otherwise bindings, runtime
+    /// binds and global shortcuts come first (`Super+Space` still toggles the launcher). A
+    /// modifier goes on, to a target that ignores it; every other key is the panel's.
+    fn press_shell(&self, key: UiKey, action: Option<KeyAction>, suppressed: &mut Vec<Keycode>) -> Option<KeyAction> {
+        let typing = key.text.is_some() && !key.mods.ctrl && !key.mods.alt && !key.mods.logo;
+        if typing && matches!(self.shell, ShellKeys::Text | ShellKeys::Secure) {
+            suppressed.push(key.keycode);
+            return Some(KeyAction::Shell(key));
+        }
+        if let Some(action) = action {
+            suppressed.push(key.keycode);
+            return Some(action);
+        }
+        if let Some(action) = self.press_runtime(&key, suppressed) {
+            return Some(action);
+        }
+        if let Some(grab) = self.grabs.match_press(&key.mods, key.raw_latin, key.modified) {
+            return Some(KeyAction::ShortcutDown(key.keycode, grab));
+        }
+        if is_modifier(&key) {
+            return None;
+        }
+        suppressed.push(key.keycode);
+        Some(KeyAction::Shell(key))
     }
 
     /// Step 6: the runtime bind `key` presses, if any. Its key is swallowed unless it is a
@@ -358,9 +413,24 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
     /// acted on, not even when a binding names the keysym (02 §13.2 rule 5), and the dialogs never
     /// get a synthetic press: the seat functions drop them while one is up. While shortcuts are
     /// inhibited, only the binds that fire then may take it ([`KeyFilter::press_inhibited`]).
+    ///
+    /// While the panel's secure band is open a synthetic press reaches nothing, not even a
+    /// `when-locked` bind (02 KR-22); while another of its surfaces has the keyboard it goes to
+    /// the panel, after the binds when its caller asked for them.
     pub fn press_synthetic(&self, key: UiKey, binds: bool, suppressed: &mut Vec<Keycode>) -> Option<KeyAction> {
+        if self.shell == ShellKeys::Secure {
+            suppressed.push(key.keycode);
+            return Some(KeyAction::Swallowed);
+        }
         if self.locked {
             return self.press_locked(key, false, binds, suppressed);
+        }
+        if self.shell != ShellKeys::None {
+            let action = binds
+                .then(|| key_action(self.binds, &key.mods, key.raw_latin, key.modified))
+                .flatten()
+                .filter(|action| !matches!(action, KeyAction::VtSwitch(_)));
+            return self.press_shell(key, action, suppressed);
         }
         let raw = key.modified.raw();
         if !binds || (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw) {
@@ -595,6 +665,9 @@ impl Skarn {
         } else if key_state == KeyState::Pressed && self.ui.is_modal() {
             trace!(?keycode, ?source, "synthetic key press dropped: a dialog is up");
             return;
+        } else if key_state == KeyState::Pressed && self.panel.host.is_open(crate::panel::host::Band::Secure, None) {
+            trace!(?keycode, ?source, "synthetic key press dropped: the lock screen is up");
+            return;
         }
         self.deliver_key(keycode, key_state, time_msec, time, source, binds);
         self.finish_seat_input();
@@ -631,8 +704,15 @@ impl Skarn {
         }
 
         let mut suppressed = std::mem::take(&mut self.suppressed_keys);
-        // Read before the keyboard's lock is taken for the filter.
-        let lock_focused = matches!(keyboard.current_focus(), Some(KeyboardFocusTarget::Lock(_)));
+        // Read before the keyboard's lock is taken for the filter, on the panel's surfaces as they
+        // are now.
+        self.panel_ensure_layouts();
+        let focus = keyboard.current_focus();
+        let lock_focused = matches!(focus, Some(KeyboardFocusTarget::Lock(_)));
+        let shell = self.panel.host.shell_keys(match &focus {
+            Some(KeyboardFocusTarget::Shell(focus)) => Some(focus.id),
+            _ => None,
+        });
         // A runtime bind on a modifier key, whose key the client gets as well.
         let mut observed = None;
         let action = keyboard.input::<KeyAction, _>(self, keycode, key_state, serial, time, |state, mods, handle| {
@@ -644,6 +724,7 @@ impl Skarn {
                 locked: state.is_locked(),
                 lock_focused,
                 inhibited: state.shortcuts_inhibited(),
+                shell,
             };
             let action = match (key_state, source) {
                 (KeyState::Pressed, InputSource::Physical) => {
@@ -681,7 +762,11 @@ impl Skarn {
             }
             Some(KeyAction::VtSwitch(vt)) => self.switch_vt(vt),
             Some(KeyAction::Ui(key)) => self.ui_key(key),
-            Some(KeyAction::Release(keycode)) => self.ui_key_released(keycode),
+            Some(KeyAction::Release(keycode)) => {
+                self.ui_key_released(keycode);
+                self.panel_key_released(keycode);
+            }
+            Some(KeyAction::Shell(key)) => self.panel_key(key),
             Some(KeyAction::ShortcutDown(keycode, grab)) => self.portal.grabs.press(keycode, grab, now),
             Some(KeyAction::ShortcutUp(keycode)) => {
                 self.portal.grabs.release(keycode, now);
@@ -778,7 +863,7 @@ impl Skarn {
         match self.keyboard_focus()? {
             KeyboardFocusTarget::Window(window) => Some(window),
             KeyboardFocusTarget::Popup(popup) => self.window_for_surface_tree(popup.wl_surface()),
-            KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_) => None,
+            KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_) | KeyboardFocusTarget::Shell(_) => None,
         }
     }
 
@@ -804,6 +889,7 @@ impl Skarn {
         if !self.pointer_input_allowed(source, ActivityKind::Pointer) {
             return;
         }
+        self.panel_before_pointer(source);
         self.deliver_motion_relative(delta, delta_unaccel, time_usec);
         self.finish_seat_input();
     }
@@ -814,7 +900,7 @@ impl Skarn {
         let old_location = pointer.current_location();
         let mut location = old_location;
 
-        let under = self.surface_under(location);
+        let under = self.pointer_focus_under(location);
         pointer.relative_motion(
             self,
             under,
@@ -856,7 +942,7 @@ impl Skarn {
                     .unwrap_or(old_location);
             }
         }
-        let under = self.surface_under(location);
+        let under = self.pointer_focus_under(location);
         let over_surface = under.is_some();
         let focus_surface = under.as_ref().map(|(surface, _)| surface.clone());
         pointer.motion(
@@ -873,6 +959,7 @@ impl Skarn {
             self.activate_pointer_constraint(&surface, location);
         }
         self.update_decoration_hover(location, over_surface);
+        self.panel_pointer_moved(location);
         // Crossing onto another output makes it the focused output (01 W10).
         self.workspace_pointer_moved();
         self.focus_follows_mouse();
@@ -914,6 +1001,7 @@ impl Skarn {
         if !self.pointer_input_allowed(source, ActivityKind::Pointer) {
             return Ok(());
         }
+        self.panel_before_pointer(source);
         let location = self.clamp_to_outputs(location);
         let moved = self.move_pointer_to(location, time_msec);
         self.finish_seat_input();
@@ -929,6 +1017,7 @@ impl Skarn {
         if !self.pointer_input_allowed(source, ActivityKind::Pointer) {
             return;
         }
+        self.panel_before_pointer(source);
         let location = self.clamp_to_layout(location);
         if self.move_pointer_to(location, time_msec).is_err() {
             debug!(?location, "warp ignored: a client holds the pointer locked");
@@ -945,7 +1034,7 @@ impl Skarn {
         if self.active_pointer_constraint().map(|constraint| constraint.locked).unwrap_or(false) {
             return Err(PointerLocked);
         }
-        let under = self.surface_under(location);
+        let under = self.pointer_focus_under(location);
         let over_surface = under.is_some();
         let focus_surface = under.as_ref().map(|(surface, _)| surface.clone());
         pointer.motion(self, under, &MotionEvent { location, serial, time });
@@ -954,6 +1043,7 @@ impl Skarn {
             self.activate_pointer_constraint(&surface, location);
         }
         self.update_decoration_hover(location, over_surface);
+        self.panel_pointer_moved(location);
         self.workspace_pointer_moved();
         self.focus_follows_mouse();
         self.schedule_repaint_all();
@@ -1102,6 +1192,12 @@ impl Skarn {
             self.finish_seat_input();
             return;
         }
+        // Then the panel's surfaces, which no client sees (the light popup grab, 02 §9.4).
+        self.panel_before_pointer(source);
+        if self.panel_button(button, state, source) {
+            self.finish_seat_input();
+            return;
+        }
         self.deliver_button(button, state, time_msec);
         self.finish_seat_input();
     }
@@ -1122,6 +1218,7 @@ impl Skarn {
                     )
                 }
                 Some(PointerTarget::Decoration(_, hit)) => format!("decoration {hit:?}"),
+                Some(PointerTarget::Shell(hit)) => format!("panel surface {hit:?}"),
                 None => "nothing".into(),
             };
             debug!(?state, button, ?location, target, "pointer button");
@@ -1193,7 +1290,8 @@ impl Skarn {
         let window = match target {
             Some(PointerTarget::Surface(surface, _)) => self.window_for_surface_tree(&surface),
             Some(PointerTarget::Decoration(window, _)) => Some(window),
-            None => None,
+            // The panel's wallpaper is the bare desktop (its other surfaces took the press).
+            Some(PointerTarget::Shell(_)) | None => None,
         }
         .or(fullscreen);
 
@@ -1261,6 +1359,11 @@ impl Skarn {
         if !self.pointer_input_allowed(source, ActivityKind::Pointer) {
             return;
         }
+        self.panel_before_pointer(source);
+        if self.panel_axis(&frame, source) {
+            self.finish_seat_input();
+            return;
+        }
         let pointer = self.pointer.clone();
         pointer.axis(self, frame);
         pointer.frame(self);
@@ -1290,6 +1393,8 @@ impl Skarn {
         if self.ui.has_commands() {
             self.ui_apply();
         }
+        // A panel surface that asked for the keyboard, or gave it back, gets its way now.
+        self.panel_focus_refresh();
     }
 
     /// Clamps a position to the outputs whatever their layout: a position on an output is kept
@@ -1413,6 +1518,7 @@ mod tests {
             locked: false,
             lock_focused: false,
             inhibited: false,
+            shell: ShellKeys::None,
         }
     }
 
@@ -1516,6 +1622,7 @@ mod tests {
                 locked: true,
                 lock_focused: true,
                 inhibited: false,
+                shell: ShellKeys::None,
             };
             let mut suppressed = Vec::new();
             assert_eq!(locked.press(vt, &mut suppressed), Some(KeyAction::VtSwitch(2)));
@@ -1555,6 +1662,7 @@ mod tests {
             locked: true,
             lock_focused: false,
             inhibited: false,
+            shell: ShellKeys::None,
         };
         let mut suppressed = Vec::new();
         assert_eq!(nowhere.press(vt, &mut suppressed), Some(KeyAction::VtSwitch(2)));
@@ -2147,5 +2255,93 @@ mod tests {
             }
             assert!(suppressed.is_empty());
         }
+    }
+
+    /// 02 §17.1's key-filter rows: while a panel surface has the keyboard, a letter goes to its
+    /// text field even when it is bound, `Super+Space` still runs its bind, modifiers go on, and
+    /// synthetic presses reach nothing while the secure band is open.
+    #[test]
+    fn the_panel_takes_typed_keys_in_a_text_field_and_binds_come_first_otherwise() {
+        const KEY_Q: u32 = 24;
+        const KEY_SPACE: u32 = 65;
+        const KEY_SHIFT_L: u32 = 50;
+        const KEY_ESCAPE: u32 = 9;
+        let launcher = Action::spawn(Command::Shell("launcher".into()));
+        let quit = Action::spawn(Command::Shell("quit".into()));
+        let binds = vec![
+            parse_keybind("Super+Space", launcher.clone()).unwrap(),
+            parse_keybind("q", quit.clone()).unwrap(),
+        ];
+        let grabs = grabs(&[]);
+        let typed = |keycode, sym, text| UiKey {
+            text: Some(text),
+            ..key(keycode, ModifiersState::default(), sym, sym)
+        };
+        let q = typed(KEY_Q, Keysym::q, 'q');
+        let a = typed(KEY_A, Keysym::a, 'a');
+        let space = key(KEY_SPACE, mods(true, false), Keysym::space, Keysym::space);
+        let shift = key(KEY_SHIFT_L, mods(false, true), Keysym::Shift_L, Keysym::Shift_L);
+        let escape = key(KEY_ESCAPE, ModifiersState::default(), Keysym::Escape, Keysym::Escape);
+        let shell = |shell| KeyFilter {
+            shell,
+            ..filter(&binds, &grabs, false)
+        };
+
+        // A text field: the bound letter is typed, Super+Space runs its bind, Shift goes on.
+        let text = shell(ShellKeys::Text);
+        let mut suppressed = Vec::new();
+        assert_eq!(text.press(q, &mut suppressed), Some(KeyAction::Shell(q)));
+        assert_eq!(
+            text.press(space, &mut suppressed),
+            Some(KeyAction::Bind(launcher.clone()))
+        );
+        assert_eq!(text.press(shift, &mut suppressed), None);
+        assert_eq!(text.press(escape, &mut suppressed), Some(KeyAction::Shell(escape)));
+        assert_eq!(
+            suppressed,
+            [KEY_Q, KEY_SPACE, KEY_ESCAPE].map(Keycode::new),
+            "the releases of the keys the panel or a bind took are swallowed"
+        );
+        // A synthetic key types too, after the binds its caller asked for.
+        let mut suppressed = Vec::new();
+        assert_eq!(
+            text.press_synthetic(a, false, &mut suppressed),
+            Some(KeyAction::Shell(a))
+        );
+        assert_eq!(
+            text.press_synthetic(space, true, &mut suppressed),
+            Some(KeyAction::Bind(launcher.clone()))
+        );
+
+        // No text field: binds come first, the other keys are the panel's.
+        let nav = shell(ShellKeys::Nav);
+        let mut suppressed = Vec::new();
+        assert_eq!(nav.press(q, &mut suppressed), Some(KeyAction::Bind(quit)));
+        assert_eq!(nav.press(a, &mut suppressed), Some(KeyAction::Shell(a)));
+        assert_eq!(nav.press(shift, &mut suppressed), None);
+
+        // The secure band: a person's keys are typed; synthetic ones reach nothing, not even a
+        // bind, and their releases neither.
+        let secure = shell(ShellKeys::Secure);
+        let mut suppressed = Vec::new();
+        assert_eq!(secure.press(a, &mut suppressed), Some(KeyAction::Shell(a)));
+        let mut suppressed = Vec::new();
+        for key in [a, q, space] {
+            assert_eq!(
+                secure.press_synthetic(key, true, &mut suppressed),
+                Some(KeyAction::Swallowed)
+            );
+        }
+        assert_eq!(suppressed, [KEY_A, KEY_Q, KEY_SPACE].map(Keycode::new));
+        // A lock that holds (the native lock's secure band) refuses them the same way.
+        let locked = KeyFilter {
+            locked: true,
+            lock_focused: true,
+            ..secure
+        };
+        assert_eq!(
+            locked.press_synthetic(a, true, &mut Vec::new()),
+            Some(KeyAction::Swallowed)
+        );
     }
 }

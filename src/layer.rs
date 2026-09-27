@@ -233,7 +233,8 @@ impl Skarn {
         };
         match focus {
             KeyboardFocusTarget::Window(_) => self.focus_before_layer = Some(focus),
-            KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_) => {}
+            // The panel's surfaces close when they lose the keyboard: nothing to go back to.
+            KeyboardFocusTarget::Layer(_) | KeyboardFocusTarget::Lock(_) | KeyboardFocusTarget::Shell(_) => {}
             KeyboardFocusTarget::Popup(popup) => {
                 let window = find_popup_root_surface(&popup)
                     .ok()

@@ -46,7 +46,7 @@ pub use image::{Fit, ImageKey, RoundClip};
 pub use shape::{Caps, Paint, Shape, SmallStops};
 pub use text::{RichText, Span};
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use smithay::{
     input::pointer::CursorIcon,
@@ -554,6 +554,40 @@ pub struct Hit {
     /// Already cut to the scroll viewport the widget is in.
     pub rect: Rect,
     pub cursor: CursorIcon,
+    /// How hovering it is timed (the panel's host, 02 §9.3; the dialogs ignore it).
+    pub opts: HitOpts,
+}
+
+/// How the panel's host times hovering a widget (02 §9.3): the delay before it hears
+/// `HoverEnter`, the grace before `HoverLeave` (the pointer may come back meanwhile and it hears
+/// neither), and whether it has a tooltip, which is due after the pointer rested on it for
+/// [`TOOLTIP_DELAY`]. By default hovering is told at once and there is no tooltip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HitOpts {
+    pub hover_delay: Duration,
+    pub leave_grace: Duration,
+    pub tooltip: bool,
+}
+
+/// How long the pointer rests on a widget before its tooltip is due (02 §7.6).
+pub const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+
+/// The direction a scroll view scrolls or a drag area follows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Axis {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+
+/// A widget that captures the pointer while a button is held on it (a slider): the panel's host
+/// sends it the drag's start, every move wherever the pointer goes, and its end (02 §9.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DragArea {
+    pub id: WidgetId,
+    /// Already cut to the scroll viewport the widget is in.
+    pub rect: Rect,
+    pub axis: Axis,
 }
 
 /// A widget the keyboard can focus.
@@ -568,6 +602,9 @@ pub struct FocusStop {
     /// The group of widgets laid out in rows (a grid of tiles) the widget is in: Left and Right
     /// walk the group in reading order ([`nav`]).
     pub group: Option<WidgetId>,
+    /// Whether it takes typed text (a text field): the panel's keyboard gives it every key that
+    /// types, bound or not, and keeps the keys that edit text away from navigation (02 §9.7).
+    pub text: bool,
 }
 
 /// A scroll view of a frame.
@@ -578,14 +615,20 @@ pub struct ScrollArea {
     pub viewport: Rect,
     /// The height of everything in it.
     pub content_height: i32,
-    /// The offset the frame was laid out at (clamped to the content).
+    /// The offset the frame was laid out at (clamped to the content), along `axis`.
     pub offset: i32,
+    /// Which way it scrolls; a horizontal one (a row of chips) is as wide as `content_width`.
+    pub axis: Axis,
+    pub content_width: i32,
 }
 
 impl ScrollArea {
-    /// The largest offset: the content's bottom at the viewport's bottom.
+    /// The largest offset: the content's far end at the viewport's far end.
     pub fn max_offset(&self) -> i32 {
-        (self.content_height - self.viewport.size.h).max(0)
+        match self.axis {
+            Axis::Vertical => (self.content_height - self.viewport.size.h).max(0),
+            Axis::Horizontal => (self.content_width - self.viewport.size.w).max(0),
+        }
     }
 }
 
@@ -602,6 +645,8 @@ pub struct Frame {
     pub stops: Vec<FocusStop>,
     /// The scroll views.
     pub scrolls: Vec<ScrollArea>,
+    /// The widgets that capture the pointer while pressed, back to front.
+    pub drags: Vec<DragArea>,
     /// The viewport of the scroll view being laid out, which everything added is cut to.
     clip: Option<Rect>,
     /// The scroll view being laid out.
@@ -834,26 +879,57 @@ impl Frame {
     /// Makes `rect` act on widget `id` for the pointer (the part inside the current scroll
     /// viewport; nothing when none of it is).
     pub fn hit(&mut self, id: WidgetId, rect: Rect, cursor: CursorIcon) {
+        self.hit_with(id, rect, cursor, HitOpts::default());
+    }
+
+    /// [`Frame::hit`] with its hover timed as `opts` says (the panel's host).
+    pub fn hit_with(&mut self, id: WidgetId, rect: Rect, cursor: CursorIcon, opts: HitOpts) {
+        if let Some(rect) = self.cut(rect) {
+            self.hits.push(Hit { id, rect, cursor, opts });
+        }
+    }
+
+    /// Makes `rect` a drag area of widget `id` following `axis` (the part inside the current
+    /// scroll viewport; nothing when none of it is). It is a hit as well, with `cursor`.
+    pub fn drag(&mut self, id: WidgetId, rect: Rect, cursor: CursorIcon, axis: Axis) {
+        if let Some(rect) = self.cut(rect) {
+            self.hits.push(Hit {
+                id,
+                rect,
+                cursor,
+                opts: HitOpts::default(),
+            });
+            self.drags.push(DragArea { id, rect, axis });
+        }
+    }
+
+    /// `rect` cut to the current scroll viewport, `None` when nothing of it is left.
+    fn cut(&self, rect: Rect) -> Option<Rect> {
         let rect = match self.clip {
-            Some(clip) => match rect.intersection(clip) {
-                Some(rect) => rect,
-                None => return,
-            },
+            Some(clip) => rect.intersection(clip)?,
             None => rect,
         };
-        if !rect.is_empty() {
-            self.hits.push(Hit { id, rect, cursor });
-        }
+        (!rect.is_empty()).then_some(rect)
     }
 
     /// Makes widget `id` at `rect` focusable (the next stop in tab order).
     pub fn stop(&mut self, id: WidgetId, rect: Rect) {
+        self.push_stop(id, rect, false);
+    }
+
+    /// Makes text field `id` at `rect` focusable: a stop that takes typed text.
+    pub fn text_stop(&mut self, id: WidgetId, rect: Rect) {
+        self.push_stop(id, rect, true);
+    }
+
+    fn push_stop(&mut self, id: WidgetId, rect: Rect, text: bool) {
         let (scroll, group) = (self.scroll, self.group);
         self.stops.push(FocusStop {
             id,
             rect,
             scroll,
             group,
+            text,
         });
     }
 
@@ -899,6 +975,11 @@ impl Frame {
             .iter()
             .rev()
             .find(|area| area.viewport.to_f64().contains(point))
+    }
+
+    /// The front-most drag area containing `point`.
+    pub fn drag_at(&self, point: Point<f64, Logical>) -> Option<&DragArea> {
+        self.drags.iter().rev().find(|area| area.rect.to_f64().contains(point))
     }
 }
 

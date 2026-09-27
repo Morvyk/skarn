@@ -295,6 +295,7 @@ impl Skarn {
         let window = match self.pointer_target(location)? {
             PointerTarget::Decoration(window, _) => window,
             PointerTarget::Surface(surface, _) => self.window_for_surface_tree(&surface)?,
+            PointerTarget::Shell(_) => return None,
         };
         let id = self.ipc_window_id(&window)?;
         let geometry = self.space.element_geometry(&window)?;

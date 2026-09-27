@@ -216,7 +216,8 @@ impl TestState {
                 | KeyAction::RepeatBind(_)
                 | KeyAction::VtSwitch(_)
                 | KeyAction::Swallowed
-                | KeyAction::ClientBind { .. },
+                | KeyAction::ClientBind { .. }
+                | KeyAction::Shell(_),
             )
             | None => {}
         }
@@ -568,6 +569,7 @@ impl Harness {
             locked: false,
             lock_focused: false,
             inhibited: false,
+            shell: crate::input::ShellKeys::None,
         };
         let action = filter.press(key, &mut self.state.suppressed);
         match &action {
@@ -589,6 +591,7 @@ impl Harness {
             locked: false,
             lock_focused: false,
             inhibited: false,
+            shell: crate::input::ShellKeys::None,
         };
         let keycode = Keycode::new(keycode);
         let action = filter.release(keycode, &mut self.state.suppressed);

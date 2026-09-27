@@ -183,6 +183,8 @@ impl Skarn {
         self.activation_focus_changed(focus);
         self.shortcuts_inhibit_focus_changed(focus);
         self.ftm.mark_dirty();
+        // A panel surface whose keyboard was taken closes (A26).
+        self.panel_focus_changed(focus);
     }
 
     /// The workspace model changed: a workspace was created, destroyed, renamed, shown, hidden or

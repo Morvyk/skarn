@@ -450,6 +450,7 @@ impl Harness {
                 locked: false,
                 lock_focused: false,
                 inhibited: false,
+                shell: crate::input::ShellKeys::None,
             };
             let action = match state {
                 KeyState::Pressed => filter.press(UiKey::new(keycode, mods, &handle), suppressed),

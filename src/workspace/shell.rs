@@ -318,7 +318,7 @@ impl Skarn {
             Some(KeyboardFocusTarget::Layer(layer)) => self
                 .layer_for_surface(layer.wl_surface())
                 .map(|(output, _)| output.name()),
-            Some(KeyboardFocusTarget::Lock(_)) | None => None,
+            Some(KeyboardFocusTarget::Lock(_) | KeyboardFocusTarget::Shell(_)) | None => None,
         };
         if let Some(output) = output {
             let changes = self.workspaces.set.keyboard_on(&output);
