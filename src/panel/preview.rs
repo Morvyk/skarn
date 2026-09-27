@@ -504,7 +504,9 @@ impl Layers {
         for (id, painter) in surfaces.iter().zip(&mut self.painters).rev() {
             let (frame, origin) = scene.layer(*id);
             let own = painter.elements(frame, origin, scale, renderer, deco, &no_pictures, &output.color);
-            whole &= own.len() == frame.prims.len() && !painter.provisional();
+            // An icon the machine's theme does not have draws nothing (the opened apps').
+            let prims = frame.prims.len();
+            whole &= own.len() <= prims && own.len() + icon_prims(frame) >= prims && !painter.provisional();
             elements.extend(own);
         }
         elements.extend(self.backdrop.elements(
@@ -556,7 +558,7 @@ pub(crate) fn preview_clock(
     let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
     let (elements, whole) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
     render(renderer, &mut tracker, &mut target, 0, &elements)?;
-    report.check(&format!("{name}: elements"), whole, "one element per primitive");
+    report.check(&format!("{name}: elements"), whole, "one element per primitive but missing icons");
     let clock = scene.widget(CLOCK);
     let bubble = scene.host.rect(tooltip).unwrap_or_default();
     let label = scene.ui.tooltip.as_ref().map(|open| open.text.to_plain());
@@ -611,7 +613,7 @@ pub(crate) fn preview_clock(
     let (elements, whole) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
     println!("  {name}: paint {:?}", started.elapsed());
     render(renderer, &mut tracker, &mut target, 0, &elements)?;
-    report.check(&format!("{name}: elements"), whole, "one element per primitive");
+    report.check(&format!("{name}: elements"), whole, "one element per primitive but missing icons");
     let card = scene.host.rect(popup).unwrap_or_default();
     let clock = scene.widget(CLOCK);
     let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
