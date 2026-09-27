@@ -4,7 +4,8 @@
 //! solid rectangles and textured quads, waits on the exported sync_file, reads the pixels
 //! back through `ExportMem` and checks them. Also proves zero-copy rendering by CPU-mapping a
 //! linear buffer, exercises the dma-buf texture path, partial texture updates and content
-//! preservation across frames (buffer age). The HDR section renders into an FP16 PQ/BT.2020
+//! preservation across frames (buffer age), rounded clips and the drop shadow against a CPU model
+//! of its shader. The HDR section renders into an FP16 PQ/BT.2020
 //! target and checks the shader conversion against the CPU reference in
 //! [`crate::color::math`], the bit-exact passthrough of PQ sources and PQ content on an SDR
 //! target. The offscreen section renders into textures (`Offscreen`/`Bind<VulkanTexture>`),
@@ -41,7 +42,8 @@ use smithay::backend::renderer::{
 use smithay::utils::{Buffer as BufferCoord, DeviceFd, Physical, Rectangle, Size, Transform};
 
 use super::{
-    CornerClip, PendingReadback, VulkanError, VulkanFrame, VulkanRenderer, VulkanTarget, VulkanTexture, MAX_FRAME_SLOTS,
+    shadow_coverage, CornerClip, PendingReadback, ShadowParams, VulkanError, VulkanFrame, VulkanRenderer, VulkanTarget,
+    VulkanTexture, MAX_FRAME_SLOTS,
 };
 use crate::color::{math, HdrToSdr, ImageDescription, Luminance, OutputColorState, SdrTransfer, TransferFunction};
 
@@ -613,6 +615,9 @@ pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
     report.pixel("rounded texture: cut bottom-right at (40,90)", pixel(&rounded, 40, 90), background, 2);
     report.pixel("rounded texture: centre at (26,76)", pixel(&rounded, 26, 76), white, 0);
 
+    // ---- (8c) the drop shadow against the CPU model of its shader ------------------------
+    shadow_checks(&mut renderer, &mut report, &mut scanout, size)?;
+
     // ---- (9) shm-style import formats and copy_texture ----------------------------------
     let shm_formats: Vec<_> = renderer.shm_formats().collect();
     report.check(
@@ -691,6 +696,78 @@ pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
     if report.failed > 0 {
         return Err(format!("{} check(s) failed", report.failed).into());
     }
+    Ok(())
+}
+
+/// The drop shadow (02 §6.2): a white shadow of a rounded box over the clear colour, read back
+/// and compared with [`shadow_coverage`], the CPU model of `shaders/shadow.frag`, along a row and
+/// a column through the box's centre (the Gaussian's centre, its edges and its far tail), at a
+/// corner and past its reach. It is drawn in two damage rectangles with a corner clip left
+/// pending, which must change nothing: the shader reads the clip's slots as its box, so a clip
+/// that reached it would move the whole shadow into the top-left corner.
+fn shadow_checks(
+    renderer: &mut VulkanRenderer,
+    report: &mut Report,
+    scanout: &mut Dmabuf,
+    size: Size<i32, Physical>,
+) -> Result<(), Box<dyn Error>> {
+    // An 80 x 40 box centred at (128, 64), corners of 10, blurred by σ = 6.
+    let (bx, by, bw, bh, sigma) = (88, 44, 80, 40, 6.0);
+    let shadow = ShadowParams {
+        rect: rect(bx, by, bw, bh),
+        radii: [10.0; 4],
+        sigma,
+        color: WHITE,
+    };
+    let reach = ShadowParams::reach(sigma);
+    let dst = rect(bx - reach, by - reach, bw + 2 * reach, bh + 2 * reach);
+    let pixels = {
+        let mut target = renderer.bind(scanout)?;
+        let sync = {
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.clear(CLEAR, &[full_rect(size)])?;
+            frame.set_corner_clip(Some(CornerClip::uniform(rect(0, 0, 8, 8), 4.0)));
+            let (w, h) = (dst.size.w, dst.size.h);
+            frame.draw_shadow(dst, &[rect(0, 0, w, h / 2), rect(0, h / 2, w, h - h / 2)], &shadow);
+            frame.finish()?
+        };
+        report.check("shadow frame sync point wait", sync.wait().is_ok(), "");
+        readback(renderer, &target)?
+    };
+    // White over the clear colour, blended in the target's encoding by the coverage.
+    let model = |x: i32, y: i32| {
+        let box_ = [bx as f32, by as f32, bw as f32, bh as f32];
+        let c = shadow_coverage((x as f32 + 0.5, y as f32 + 0.5), box_, [10.0; 4], sigma);
+        let bg = CLEAR.components();
+        let over = blend_over([c, c, c, c], bg);
+        bgra(over[0], over[1], over[2], over[3])
+    };
+    let white = bgra(1.0, 1.0, 1.0, 1.0);
+    let background = bgra(0.1, 0.2, 0.3, 1.0);
+    report.pixel("shadow: the Gaussian's centre is the colour", pixel(&pixels, 128, 64), white, 1);
+    report.pixel("shadow: the model's centre", pixel(&pixels, 128, 64), model(128, 64), 2);
+    report.pixel("shadow: half covered on the left edge", pixel(&pixels, 88, 64), model(88, 64), 2);
+    report.pixel("shadow: half covered on the top edge", pixel(&pixels, 128, 44), model(128, 44), 2);
+    report.pixel("shadow: the tail 1σ out", pixel(&pixels, 81, 64), model(81, 64), 2);
+    report.pixel("shadow: the corner", pixel(&pixels, 90, 46), model(90, 46), 2);
+    report.pixel("shadow: the far tail 3σ out", pixel(&pixels, 70, 64), background, 1);
+    report.pixel("shadow: nothing past its reach", pixel(&pixels, 60, 64), background, 2);
+    // Every pixel of the row and the column through the centre, across both damage rectangles.
+    let row = (dst.loc.x..dst.loc.x + dst.size.w).map(|x| (x, 64));
+    let column = (dst.loc.y..dst.loc.y + dst.size.h).map(|y| (128, y));
+    let worst = row
+        .chain(column)
+        .map(|(x, y)| {
+            let (got, want) = (pixel(&pixels, x, y), model(x, y));
+            let off = got.iter().zip(want).map(|(g, w)| g.abs_diff(w)).max().unwrap_or(0);
+            (off, x, y, got, want)
+        })
+        .max_by_key(|(off, ..)| *off);
+    report.check(
+        "shadow: the row and the column through the centre follow the model",
+        worst.is_some_and(|(off, ..)| off <= 2),
+        format!("worst (difference, x, y, got, model): {worst:?}"),
+    );
     Ok(())
 }
 

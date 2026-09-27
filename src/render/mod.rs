@@ -99,7 +99,7 @@ use upload::UploadBatch;
 // Public API re-exports (the backend and shell modules compile against these names).
 #[allow(unused_imports)]
 pub use export::{PendingReadback, VulkanTextureMapping};
-pub use frame::{CornerClip, VulkanFrame};
+pub use frame::{shadow_coverage, CornerClip, ShadowParams, VulkanFrame};
 pub use sync::VulkanFence;
 pub use texture::{VulkanTarget, VulkanTexture};
 

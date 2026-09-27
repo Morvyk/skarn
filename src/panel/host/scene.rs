@@ -16,6 +16,14 @@
 //! or a capture's. The painter keeps every element whose content did not change, so an idle
 //! surface damages nothing, and an open transition is its opacity and offset (no layout).
 //!
+//! # Shadows
+//!
+//! A surface whose [`SurfaceSpec::shadow`](super::SurfaceSpec::shadow) is set casts it: its
+//! painter paints a [`Prim::Shadow`] of the whole card behind the frame's own primitives
+//! ([`Painter::paint_under`]), so the shadow is the last of the surface's elements, fades and
+//! slides with it, and is in every list the surface is in (captures included). The frame the
+//! source laid out is left alone: the shadow is the host's, not the component's (02 §6.2, A31).
+//!
 //! # After a display frame
 //!
 //! A display list (not a capture) records, per output, the earliest instant a visible surface
@@ -25,6 +33,7 @@
 //! frame is the frame's panel damage (`panel-stats`' `last_damage`, A30).
 //!
 //! [`PainterSet`]: crate::ui::kit::paint::PainterSet
+//! [`Painter::paint_under`]: crate::ui::kit::paint::Painter::paint_under
 
 use std::time::Duration;
 
@@ -34,7 +43,7 @@ use smithay::{
     utils::{Logical, Physical, Point, Rectangle, Scale},
 };
 
-use super::{Band, Drawn, OutputView, ShellHost, ShellId, ShellSource};
+use super::{Band, Drawn, OutputView, ShadowStyle, ShellHost, ShellId, ShellSource};
 use crate::{
     backend::render_elements::SkarnRenderElement,
     color::OutputColorState,
@@ -43,9 +52,26 @@ use crate::{
     render::VulkanRenderer,
     ui::kit::{
         paint::{PaintCx, ThumbImage, ThumbSource},
-        ThumbKey,
+        widget_id, Frame, Prim, PrimKey, ThumbKey,
     },
 };
+
+/// The key of a surface's own shadow in its painter (no widget of a source has it).
+const SHADOW: PrimKey = (widget_id("host/shadow"), 0);
+
+/// The shadow `style` of the card `frame` lays out, behind everything in it.
+fn surface_shadow(frame: &Frame, style: ShadowStyle) -> Prim {
+    Prim::Shadow {
+        key: SHADOW,
+        rect: frame.bounds(),
+        radii: style.radii,
+        blur: style.blur,
+        spread: style.spread,
+        offset: style.offset,
+        color: style.color,
+        clip: None,
+    }
+}
 
 /// The host borrowed for one element list (see the module documentation).
 pub struct ShellScene<'a> {
@@ -212,7 +238,8 @@ impl ShellScene<'_> {
             thumbs: &thumbs,
             output_color,
         };
-        let elements = painter.paint(&laid.frame, &mut cx);
+        let shadow = surface.spec.shadow.map(|style| surface_shadow(&laid.frame, style));
+        let elements = painter.paint_under(shadow.as_ref(), &laid.frame, &mut cx);
         let pending = painter.pending();
         let painted = (laid.serial, (scale.x * 1000.0).round() as u32);
         if surface.painted != Some(painted) {
@@ -334,5 +361,138 @@ mod tests {
         let current = vec![drawn(&a, changed, 0), drawn(&b, same, 30), drawn(&d, same, 60)];
         let rects: Vec<i32> = damage_between(&last, &current).iter().map(|rect| rect.loc.x).collect();
         assert_eq!(rects, vec![0, 30, 20, 60, 40]);
+    }
+
+    /// 02 §18 KIT.7's shadow check (KIT.5): on a headless compositor that renders, the popup
+    /// band of a popup with a shadow ends with one shadow element, behind the card, around the
+    /// card's box moved by the shadow's offset; a tooltip without one casts none.
+    #[test]
+    fn a_popup_with_a_shadow_casts_it_behind_its_card_and_a_tooltip_casts_none() {
+        use std::rc::Rc;
+
+        use crate::{
+            backend::{
+                device::OutputId,
+                headless::{headless_for_tests, HeadlessOutputSpec},
+            },
+            config::Config,
+            input::seat_tests::Harness,
+            panel::{
+                host::{
+                    tests::{Shared, TestSource, TestSurface},
+                    Place, SurfaceSpec,
+                },
+                StandIn,
+            },
+            render::ShadowParams,
+        };
+
+        let Some(mut harness) = Harness::new() else {
+            return;
+        };
+        if let Err(why) = headless_for_tests(&mut harness.state) {
+            eprintln!("skipped: {why}");
+            return;
+        }
+        let spec = HeadlessOutputSpec::parse("HEADLESS-1=640x480@60").unwrap();
+        let output = harness
+            .state
+            .add_headless_output(&spec)
+            .expect("the output is added")
+            .expect("the output is enabled");
+        let source = Rc::new(TestSource::default());
+        harness.state.panel.stand_in = Some(StandIn(Box::new(Shared(source.clone()))));
+        let mut on = Config::default();
+        on.general.panel = true;
+        harness.state.apply_panel_config(&Config::default(), &on);
+        harness.dispatch();
+
+        // The popup band's elements, front to back, and the shadows among them.
+        let band = |harness: &mut Harness| -> (Vec<SkarnRenderElement>, Vec<ShadowParams>) {
+            let now: Duration = harness.state.clock.now().into();
+            let scale = Scale::from(1.0);
+            let sdr = OutputColorState::SDR;
+            let id = output.user_data().get::<OutputId>().copied().unwrap();
+            let state = &mut harness.state;
+            let device = state.backend.devices.get_mut(&id.node).unwrap();
+            let mut shell = state.panel.scene(now, false).expect("the panel has surfaces");
+            shell.begin(&output, &mut device.renderer, &mut state.decorations);
+            let elements = shell.band(
+                Band::Popup,
+                &output,
+                &mut device.renderer,
+                &mut state.decorations,
+                scale,
+                &sdr,
+            );
+            let shadows = elements
+                .iter()
+                .filter_map(|element| match element {
+                    SkarnRenderElement::Shadow(shadow) => Some(shadow.inner().shadow()),
+                    _ => None,
+                })
+                .collect();
+            (elements, shadows)
+        };
+
+        let now: Duration = harness.state.clock.now().into();
+        let popup = harness.state.panel.host.open(
+            SurfaceSpec {
+                shadow: Some(ShadowStyle::POPUP),
+                ..SurfaceSpec::new(Band::Popup, "HEADLESS-1", Place::Centred)
+            },
+            now,
+        );
+        source.set(popup, TestSurface::Popup);
+        let (elements, shadows) = band(&mut harness);
+        let card = harness.state.panel.host.rect(popup).expect("the popup is placed");
+        assert_eq!(shadows.len(), 1, "{elements:?}");
+        // Behind the card: the last of the band's elements, the card's fill right in front of it.
+        assert!(
+            matches!(elements.last(), Some(SkarnRenderElement::Shadow(_))),
+            "{elements:?}"
+        );
+        let scale = Scale::from(1.0);
+        let fill = &elements[elements.len() - 2];
+        assert!(matches!(fill, SkarnRenderElement::Solid(_)), "{fill:?}");
+        assert_eq!(fill.geometry(scale), card.to_physical_precise_round(1.0));
+        let shadow = shadows[0];
+        let (dx, dy) = ShadowStyle::POPUP.offset;
+        let expected = Rectangle::new(card.loc + Point::from((dx, dy)), card.size).to_physical_precise_round(1.0);
+        assert_eq!(shadow.rect, expected);
+        assert_eq!(shadow.radii, ShadowStyle::POPUP.radii);
+        assert_eq!(shadow.sigma, ShadowStyle::POPUP.blur);
+        assert!((shadow.color.a() - 0.4).abs() < 0.01, "{:?}", shadow.color);
+        let reach = ShadowParams::reach(shadow.sigma);
+        let geometry = elements.last().unwrap().geometry(scale);
+        assert_eq!(
+            geometry,
+            Rectangle::new(
+                expected.loc - Point::from((reach, reach)),
+                (expected.size.w + 2 * reach, expected.size.h + 2 * reach).into()
+            )
+        );
+        // Painted again unchanged: the same shadow element at the same commit (no damage).
+        let (again, _) = band(&mut harness);
+        let (before, after) = (elements.last().unwrap(), again.last().unwrap());
+        assert_eq!(
+            (before.id(), before.current_commit()),
+            (after.id(), after.current_commit())
+        );
+
+        // A tooltip, without a shadow, casts none.
+        harness.state.panel.host.close(popup);
+        let now: Duration = harness.state.clock.now().into();
+        let tooltip = harness.state.panel.host.open(
+            SurfaceSpec {
+                input: false,
+                ..SurfaceSpec::new(Band::Popup, "HEADLESS-1", Place::Centred)
+            },
+            now,
+        );
+        source.set(tooltip, TestSurface::Tooltip);
+        let (elements, shadows) = band(&mut harness);
+        assert!(!elements.is_empty());
+        assert!(shadows.is_empty(), "{elements:?}");
     }
 }

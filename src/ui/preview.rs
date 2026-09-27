@@ -3788,6 +3788,17 @@ fn model(
                     return None;
                 }
             }
+            // A shadow darkens up to 3σ past its box, wherever that is moved to.
+            Prim::Shadow {
+                blur, spread, offset, ..
+            } => {
+                let reach = 3.0 * f64::from(blur.max(0.0))
+                    + f64::from((*spread).max(0))
+                    + f64::from(offset.0.abs().max(offset.1.abs()));
+                if side(r, [0.0; 4], p, reach + EDGE) != Side::Outside {
+                    return None;
+                }
+            }
             Prim::Thumb { source, radii, .. } => {
                 let Some(picture) = pictures.0.get(source) else {
                     // The placeholder glyph is somewhere in the slot.

@@ -456,6 +456,20 @@ pub enum Prim {
         shape: Shape,
         clip: Option<Rect>,
     },
+    /// The soft shadow of the rounded box `rect` (02 §6.2), drawn by the GPU: the box grown by
+    /// `spread` and moved by `offset` (logical pixels), blurred by a Gaussian of standard
+    /// deviation `blur` (logical pixels), in `color` where the box covers fully. It reaches 3σ
+    /// past its box; `rect` is the card's, and a card drawn after its shadow covers it.
+    Shadow {
+        key: PrimKey,
+        rect: Rect,
+        radii: [f32; 4],
+        blur: f32,
+        spread: i32,
+        offset: (i32, i32),
+        color: Rgba,
+        clip: Option<Rect>,
+    },
 }
 
 impl Prim {
@@ -472,11 +486,12 @@ impl Prim {
             | Prim::Image { key, .. }
             | Prim::Paragraph { key, .. }
             | Prim::Dots { key, .. }
-            | Prim::Shape { key, .. } => *key,
+            | Prim::Shape { key, .. }
+            | Prim::Shadow { key, .. } => *key,
         }
     }
 
-    /// Where the primitive is drawn, before clipping.
+    /// Where the primitive is drawn, before clipping (a shadow's box: the shadow reaches past it).
     pub fn rect(&self) -> Rect {
         match self {
             Prim::Fill { rect, .. }
@@ -487,7 +502,8 @@ impl Prim {
             | Prim::Image { rect, .. }
             | Prim::Paragraph { rect, .. }
             | Prim::Dots { rect, .. }
-            | Prim::Shape { rect, .. } => *rect,
+            | Prim::Shape { rect, .. }
+            | Prim::Shadow { rect, .. } => *rect,
         }
     }
 
@@ -502,7 +518,8 @@ impl Prim {
             | Prim::Image { clip, .. }
             | Prim::Paragraph { clip, .. }
             | Prim::Dots { clip, .. }
-            | Prim::Shape { clip, .. } => *clip,
+            | Prim::Shape { clip, .. }
+            | Prim::Shadow { clip, .. } => *clip,
         }
     }
 }
@@ -779,6 +796,39 @@ impl Frame {
         }
         let clip = self.clip;
         self.prims.push(Prim::Shape { key, rect, shape, clip });
+    }
+
+    /// The shadow of the rounded box `rect` (see [`Prim::Shadow`]), added before the card that
+    /// casts it so that the card covers it. A transparent one keeps its place, like a transparent
+    /// fill.
+    // For cards inside a surface (the components, CMP.*); a surface's own shadow is the host's
+    // (`src/panel/host/scene.rs`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn shadow(
+        &mut self,
+        key: PrimKey,
+        rect: Rect,
+        radii: [f32; 4],
+        blur: f32,
+        spread: i32,
+        offset: (i32, i32),
+        color: Rgba,
+    ) {
+        if rect.is_empty() {
+            return;
+        }
+        let clip = self.clip;
+        self.prims.push(Prim::Shadow {
+            key,
+            rect,
+            radii,
+            blur,
+            spread,
+            offset,
+            color,
+            clip,
+        });
     }
 
     /// Makes `rect` act on widget `id` for the pointer (the part inside the current scroll
