@@ -26,6 +26,23 @@ pub fn pill_tooltip(number: Option<u32>, name: Option<&str>, windows: u32) -> St
     format!("{what} · {count}")
 }
 
+// ---- the opened apps (CMP.5) ---------------------------------------------------------------
+
+/// The task menu's entry that runs the app's desktop entry again (03 §6.4.4).
+pub const TASK_NEW_WINDOW: &str = "New window";
+/// The task menu's entry that kills the app's processes (`kill-window`).
+pub const TASK_FORCE_KILL: &str = "Force kill";
+
+/// The task menu's close entry for an app with `windows` windows: "Close window" for one,
+/// "Close all windows" for more.
+pub fn task_close(windows: usize) -> &'static str {
+    if windows > 1 {
+        "Close all windows"
+    } else {
+        "Close window"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

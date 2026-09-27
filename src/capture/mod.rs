@@ -467,6 +467,9 @@ impl Skarn {
             // Every managed window: those of hidden workspaces stay listed.
             let windows: Vec<Window> = self.managed_windows().cloned().collect();
             self.capture.toplevels.sync(&windows);
+            // The panel's opened apps list what this lists: a flush the hook's ping ran before
+            // this sync saw the old list.
+            self.panel_desk_dirty();
         }
         if self.capture.has_live_sessions() || self.capture.has_cursor_sessions() {
             // After the list was synced, so a window that closed stops its sessions in this pass.

@@ -13,13 +13,16 @@
 use std::time::Duration;
 
 use skarn_ipc::model::{Window, Workspace};
-use skarn_panel_proto::panel::{App, AppId, Domain, IconRef, Launch, MainCategories, Object};
+use skarn_panel_proto::panel::{App, AppAction, AppId, Domain, IconRef, Launch, MainCategories, Object};
 
 use super::{
     core::model::{PanelModel, Staged},
     desk::{DeskView, OutputFacts},
 };
-use crate::ui::kit::{rect, time::WallTime};
+use crate::{
+    decor::IconSource,
+    ui::kit::{rect, time::WallTime},
+};
 
 /// The fixture's output: 1280 × 720 logical pixels at the origin.
 pub const OUTPUT: &str = "PREVIEW-1";
@@ -136,11 +139,44 @@ pub fn desk() -> DeskView {
         }],
         focused_output: Some(OUTPUT.to_owned()),
         locked: false,
+        icons: WINDOWS
+            .iter()
+            .enumerate()
+            .map(|(index, &(app, ..))| {
+                let icon = IconSource {
+                    app_id: APPS[app].0.to_owned(),
+                    ..IconSource::default()
+                };
+                (format!("w{}", index + 1), icon)
+            })
+            .collect(),
     }
 }
 
+/// The desktop actions of the fixture's apps (the opened apps' menu, CMP.5): (app, action id,
+/// name).
+const ACTIONS: [(&str, &str, &str); 3] = [
+    ("firefox", "new-window", "New Window"),
+    ("firefox", "new-private-window", "New Private Window"),
+    ("org.kde.konsole", "NewTab", "New Tab"),
+];
+
 /// An app of the catalogue.
 fn app(id: &str, name: &str) -> App {
+    let actions = ACTIONS
+        .iter()
+        .filter(|(app, ..)| *app == id)
+        .map(|&(_, action, name)| AppAction {
+            id: action.into(),
+            name: name.into(),
+            icon: IconRef::None,
+            launch: Launch::Exec {
+                argv: vec![id.into(), format!("--{action}")],
+                cwd: None,
+                terminal: false,
+            },
+        })
+        .collect();
     App {
         id: AppId(id.into()),
         name: name.into(),
@@ -155,7 +191,7 @@ fn app(id: &str, name: &str) -> App {
             cwd: None,
             terminal: false,
         },
-        actions: Vec::new(),
+        actions,
         path: format!("/usr/share/applications/{id}.desktop"),
     }
 }
