@@ -70,6 +70,8 @@ impl Skarn {
             return;
         }
         let (changed, events) = self.panel_take_changes();
+        // What the latest-wins controls show, before the components look (CMP.10).
+        self.panel.ui.world.controls = self.panel_controls_shown();
         #[cfg(test)]
         {
             let heard = &mut self.panel.ui.heard;
@@ -429,6 +431,10 @@ impl Skarn {
                 }
                 Intent::MenuModel { owner, model } => self.panel_menu_model(owner, model.clone()),
                 Intent::CloseMenu { owner } => self.panel_close_menu(owner),
+                // The mixer's (CMP.10, `super::mixer`).
+                Intent::SetControl { key, value } => self.panel_ui_set_control(*key, Some(*value)),
+                Intent::ReleaseControl(key) => self.panel_ui_set_control(*key, None),
+                Intent::Dropdown { owner, widget, model } => self.panel_open_dropdown(owner, *widget, model.clone()),
             }
             #[cfg(test)]
             self.panel.ui.applied.push(intent);

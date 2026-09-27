@@ -145,6 +145,39 @@ pub fn task_close(windows: usize) -> &'static str {
     }
 }
 
+// ---- the mixer (CMP.10) -------------------------------------------------------------------
+
+/// The mixer's tabs (03 §6.7.3).
+pub const MIXER_TAB: &str = "Mixer";
+pub const DEVICES_TAB: &str = "Devices";
+/// The master blocks' titles.
+pub const OUTPUT: &str = "Output";
+pub const INPUT: &str = "Input";
+/// The master dropdowns with no device to choose.
+pub const NO_OUTPUTS: &str = "No output devices";
+pub const NO_INPUTS: &str = "No input devices";
+/// The Mixer tab without streams, and the Devices tab without cards.
+pub const NO_STREAMS: &str = "No apps playing audio";
+pub const NO_DEVICES: &str = "No sound devices";
+/// Both tabs and the button's tooltip when the helper's audio cannot work (no PipeWire).
+pub const AUDIO_UNAVAILABLE: &str = "Audio unavailable";
+/// The profile that switches a card off.
+pub const PROFILE_OFF: &str = "Off";
+
+/// A volume as the mixer shows it: "45%".
+pub fn volume_percent(percent: u32) -> String {
+    format!("{percent}%")
+}
+
+/// The volume button's tooltip (03 §6.7.2): "Volume 45% · Speakers", "Muted · Speakers".
+pub fn mixer_tooltip(percent: u32, muted: bool, sink: &str) -> String {
+    if muted {
+        format!("Muted · {sink}")
+    } else {
+        format!("Volume {percent}% · {sink}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +206,13 @@ mod tests {
             "Updates\n1\n2\n3\n4"
         );
         assert_eq!(tray_tooltip("x", Some(("", "only body"))), "only body");
+    }
+
+    #[test]
+    fn the_mixer_says_the_level_and_the_device() {
+        assert_eq!(volume_percent(45), "45%");
+        assert_eq!(mixer_tooltip(45, false, "Speakers"), "Volume 45% · Speakers");
+        assert_eq!(mixer_tooltip(45, true, "Speakers"), "Muted · Speakers");
     }
 
     #[test]

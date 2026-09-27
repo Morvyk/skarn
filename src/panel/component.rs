@@ -35,7 +35,7 @@ pub use super::host::ShellActivation as PanelActivation;
 use super::{
     bar::{self, BarItem, Slot, SlotPlace},
     config::PanelConfig,
-    core::{model::PanelModel, PanelEvent, ReplyTarget},
+    core::{model::PanelModel, ControlKey, ControlValue, PanelEvent, ReplyTarget},
     desk::DeskView,
     host::{AnchorSpec, KeyboardMode, ShellHost, ShellId, ShellSource, WallWants},
     notifications::toasts::Toasts,
@@ -93,6 +93,11 @@ pub struct World {
     /// The domains of the helper's model the last `Done` changed, for a component to skip a
     /// change that is not its own (every domain until the first).
     pub changed: DomainSet,
+    /// What the core's latest-wins controls show instead of the model's values (CMP.10): a
+    /// slider's own value while it is held and for 250 ms after, so the helper's echo of an older
+    /// value never makes it jump back (01 §5.4). Refreshed at every UI turn and whenever an
+    /// [`Intent::SetControl`] or [`Intent::ReleaseControl`] is applied.
+    pub controls: BTreeMap<ControlKey, ControlValue>,
 }
 
 impl World {
@@ -110,6 +115,7 @@ impl World {
             desk: DeskView::default(),
             services: BTreeMap::new(),
             changed: DomainSet::all(),
+            controls: BTreeMap::new(),
         }
     }
 
@@ -199,6 +205,20 @@ pub enum Intent {
     MenuModel { owner: PopupId, model: MenuModel },
     /// Closes `owner`'s open menu; its owner hears nothing more of it.
     CloseMenu { owner: PopupId },
+
+    // ---- the mixer (CMP.10) ----
+    /// Sets latest-wins control `key` to `value` (a slider dragged or wheeled, a volume key):
+    /// held until [`Intent::ReleaseControl`] ([`Skarn::panel_set_control`], 01 §5.4).
+    SetControl { key: ControlKey, value: ControlValue },
+    /// Lets go of control `key` (the drag ended; a wheel notch or a key is a set and a release).
+    ReleaseControl(ControlKey),
+    /// Opens `model` as `owner`'s dropdown menu under widget `widget` of the open popup (02
+    /// §12.5): the choice comes back to `owner`'s [`Component::menu_outcome`].
+    Dropdown {
+        owner: PopupId,
+        widget: WidgetId,
+        model: MenuModel,
+    },
 }
 
 /// Where a component's bar item draws: the frame, the kit's theme, the bar's widget state, the
@@ -364,6 +384,12 @@ pub trait PanelPopup {
     /// It closed (Escape, an outside click, its button, the lock): what should happen then.
     fn closed(&mut self, _cx: &Cx<'_>) -> Vec<Intent> {
         Vec::new()
+    }
+
+    /// The next monotonic instant it changes by itself (a slider's knob growing, CMP.10), or
+    /// `None`; asked after every paint.
+    fn next_change(&self, _now: Duration) -> Option<Duration> {
+        None
     }
 }
 
@@ -631,6 +657,9 @@ impl ShellSource for PanelUi {
     fn next_change(&self, id: ShellId, now: Duration, _scale: f64) -> Option<Duration> {
         if self.surfaces.get(&id) == Some(&UiSurface::Toast) {
             return self.toasts.next_change(id, now);
+        }
+        if let Some(open) = self.popup_of(id) {
+            return open.popup.next_change(now);
         }
         let running = self.anim.borrow().get(&id).is_some_and(|anim| anim.running(now));
         running.then_some(now + ANIMATION_STEP)

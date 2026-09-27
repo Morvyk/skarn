@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use skarn_ipc::model::{Window, Workspace};
 use skarn_panel_proto::panel::{
-    App, AppAction, AppId, Domain, IconRef, ImageId, ItemId, Launch, MainCategories, MenuKind, MenuNode, MenuTree,
-    NotifAction, NotifId, Notification, Object, Prefs, RichText, Span, Toggle, Tooltip, TrayCategory, TrayItem,
-    TrayStatus, Urgency,
+    App, AppAction, AppId, AudioDefaults, AudioDevice, AudioNode, Availability, DeviceId, Domain, IconRef, ImageId,
+    ItemId, Launch, MainCategories, MenuKind, MenuNode, MenuTree, NodeId, NodeKind, NotifAction, NotifId, Notification,
+    Object, Prefs, Profile, RichText, Span, StreamApp, Toggle, Tooltip, TrayCategory, TrayItem, TrayStatus, Urgency,
 };
 
 use super::{
@@ -330,6 +330,11 @@ pub fn model() -> PanelModel {
     for item in tray_items() {
         stage(Staged::Upsert(Object::TrayItem(item)));
     }
+    // Audio (CMP.10).
+    stage(Staged::Snapshot(Domain::Audio));
+    for object in audio() {
+        stage(Staged::Upsert(object));
+    }
     model.apply_done().expect("the fixture applies");
     model
 }
@@ -462,6 +467,139 @@ pub fn tray_menu() -> MenuTree {
             ],
         ),
     }
+}
+
+// ---- audio (CMP.10) -----------------------------------------------------------------------
+
+/// The fixture's sinks: the built-in speakers (the default, 45 %) and the HDMI output of the
+/// graphics card.
+pub const SPEAKERS: NodeId = NodeId(40);
+pub const HDMI: NodeId = NodeId(41);
+/// The built-in microphone (the default, 30 %).
+pub const MICROPHONE: NodeId = NodeId(42);
+/// A stream of Firefox's first window (pid 1000, 80 %), a muted one of an app with its own icon
+/// name, and a recording one.
+pub const FIREFOX_STREAM: NodeId = NodeId(50);
+pub const MUSIC_STREAM: NodeId = NodeId(51);
+pub const RECORDER_STREAM: NodeId = NodeId(52);
+/// A sink of the USB headset, whose card is off (left over: PipeWire removes such nodes).
+pub const HEADSET: NodeId = NodeId(43);
+/// The cards: the built-in one, the graphics card's HDMI, and a USB headset switched off.
+pub const BUILT_IN: DeviceId = DeviceId(30);
+pub const HDMI_CARD: DeviceId = DeviceId(31);
+pub const HEADSET_CARD: DeviceId = DeviceId(32);
+
+fn audio_node(id: NodeId, kind: NodeKind, description: &str, volume: f32) -> AudioNode {
+    AudioNode {
+        id,
+        kind,
+        name: format!("node.{}", id.0),
+        description: description.to_owned(),
+        icon_name: None,
+        volume,
+        mute: false,
+        device: None,
+        target: None,
+        running: true,
+        app: None,
+    }
+}
+
+fn stream_app(name: &str, pids: Vec<u32>) -> StreamApp {
+    StreamApp {
+        name: name.to_owned(),
+        binary: None,
+        pids,
+        app_id: None,
+        media_name: None,
+    }
+}
+
+fn profile(index: u32, name: &str, description: &str, priority: u32) -> Profile {
+    Profile {
+        index,
+        name: name.to_owned(),
+        description: description.to_owned(),
+        priority,
+        available: Availability::Yes,
+    }
+}
+
+/// The helper's `audio` domain of the fixture (see the constants).
+pub fn audio() -> Vec<Object> {
+    let sink = |id, description, volume, device| AudioNode {
+        device: Some(device),
+        ..audio_node(id, NodeKind::Sink, description, volume)
+    };
+    let firefox = AudioNode {
+        app: Some(stream_app("Firefox", vec![1000])),
+        target: Some(SPEAKERS),
+        ..audio_node(FIREFOX_STREAM, NodeKind::Playback, "AudioStream", 0.8)
+    };
+    let music = AudioNode {
+        icon_name: Some("multimedia-audio-player".into()),
+        mute: true,
+        app: Some(stream_app("Music", vec![4321])),
+        ..audio_node(MUSIC_STREAM, NodeKind::Playback, "Playback", 0.6)
+    };
+    let recorder = AudioNode {
+        app: Some(stream_app("Recorder", vec![4400])),
+        target: Some(MICROPHONE),
+        ..audio_node(RECORDER_STREAM, NodeKind::Capture, "Capture", 1.0)
+    };
+    let off = |index| profile(index, "off", "Off", 0);
+    vec![
+        Object::AudioNode(sink(SPEAKERS, "Built-in Audio Analog Stereo", 0.45, BUILT_IN)),
+        Object::AudioNode(sink(HDMI, "HDMI / DisplayPort", 1.0, HDMI_CARD)),
+        Object::AudioNode(sink(HEADSET, "USB Headset", 0.5, HEADSET_CARD)),
+        Object::AudioNode(AudioNode {
+            device: Some(BUILT_IN),
+            ..audio_node(MICROPHONE, NodeKind::Source, "Built-in Audio Microphone", 0.3)
+        }),
+        Object::AudioNode(firefox),
+        Object::AudioNode(music),
+        Object::AudioNode(recorder),
+        Object::AudioDevice(AudioDevice {
+            id: BUILT_IN,
+            name: "alsa_card.pci-0000_00_1f.3".into(),
+            description: "Built-in Audio".into(),
+            icon_name: Some("audio-card-analog-pci".into()),
+            profiles: vec![
+                profile(
+                    1,
+                    "output:analog-stereo+input:analog-stereo",
+                    "Analog Stereo Duplex",
+                    6565,
+                ),
+                profile(2, "output:analog-stereo", "Analog Stereo Output", 6500),
+                off(0),
+            ],
+            active: 1,
+        }),
+        Object::AudioDevice(AudioDevice {
+            id: HDMI_CARD,
+            name: "alsa_card.pci-0000_01_00.1".into(),
+            description: "HDMI / DisplayPort".into(),
+            icon_name: None,
+            profiles: vec![
+                profile(3, "output:hdmi-stereo", "Digital Stereo (HDMI) Output", 5900),
+                off(0),
+            ],
+            active: 3,
+        }),
+        Object::AudioDevice(AudioDevice {
+            id: HEADSET_CARD,
+            name: "alsa_card.usb-headset".into(),
+            description: "USB Headset".into(),
+            icon_name: Some("audio-headset".into()),
+            profiles: vec![profile(1, "output:analog-stereo", "Analog Stereo Output", 6500), off(0)],
+            active: 0,
+        }),
+        Object::AudioDefaults(AudioDefaults {
+            sink: Some(SPEAKERS),
+            source: Some(MICROPHONE),
+        }),
+    ]
 }
 
 #[cfg(test)]
