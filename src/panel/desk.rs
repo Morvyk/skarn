@@ -13,9 +13,15 @@
 // The later components read all of it (CMP.3–CMP.14).
 #![cfg_attr(not(test), allow(dead_code))]
 
+use std::collections::BTreeMap;
+
 use skarn_ipc::model::{Power, Window, Workspace};
 
-use crate::{state::Skarn, ui::kit::Rect};
+use crate::{
+    decor::{with_decoration, IconSource},
+    state::Skarn,
+    ui::kit::Rect,
+};
 
 /// A window as the panel sees it: the IPC's description (id, app id, title, pid, icon, workspace,
 /// output, state, geometry).
@@ -52,6 +58,11 @@ pub struct DeskView {
     /// The active window's id.
     pub active_window: Option<String>,
     pub locked: bool,
+    /// Each window's icon as its titlebar draws it, by window id (the opened apps, 03 §6.4.1):
+    /// the IPC's descriptor names the icon, but its own pixels (`xdg_toplevel_icon_v1`
+    /// buffers, `_NET_WM_ICON`) are only here, and reading the descriptor's PNG would be file
+    /// I/O on the main thread.
+    pub icons: BTreeMap<String, IconSource>,
 }
 
 impl DeskView {
@@ -115,6 +126,14 @@ impl Skarn {
                 }
             })
             .collect();
+        let icons = self
+            .capture
+            .toplevels()
+            .map(|info| {
+                let icon = with_decoration(info.window, |deco| deco.icon_source.clone());
+                (info.identifier.to_string(), icon)
+            })
+            .collect();
         DeskView {
             generation: 0,
             windows,
@@ -123,6 +142,7 @@ impl Skarn {
             focused_output,
             active_window,
             locked: self.is_locked(),
+            icons,
         }
     }
 }

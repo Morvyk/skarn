@@ -1,0 +1,719 @@
+//! The opened apps (03 §6.4.1, §6.4.2; UX §3): one cell on the bar per application, holding all
+//! of its windows, with the indicator of how many there are and whether one is focused; a click
+//! focuses or cycles, a middle click closes, a right click opens the task menu ([`menu`]).
+//!
+//! # Groups
+//!
+//! Every window the IPC lists is a task, except those on a special workspace and those no larger
+//! than 1 × 1 (a client's hidden helper toplevel); minimised ones count. Windows are grouped by
+//! their lower-cased app id, else by `pid-<pid>`, else each alone as `id-<window id>` (the port's
+//! keys, Q `services/Windows.qml:77-85`). A group keeps its place while it exists and a new one
+//! comes last, so the bar never reshuffles under the pointer; inside a group the windows go by
+//! workspace number, then left to right, then top to bottom, which is the order a click cycles
+//! through them.
+//!
+//! # Cells
+//!
+//! A cell is 40 × 46 with the first window's icon at 24 px (the titlebar's icon, its own pixels
+//! included: [`DeskView::icons`]). Along its bottom edge, 2 px above the screen's, the indicator:
+//! a 14 × 2 accent bar for the focused app, else a 4 × 2 dot in the secondary text colour, then a
+//! 2 × 2 dot for each further window up to three; all in the danger colour while one of the
+//! windows wants attention. The bar's width moves over 150 ms. An app whose windows are all
+//! minimised shows its icon at 60 %: the kit draws icons opaque, so a veil of the bar's colour at
+//! 40 % lies over it, lifted while the cell is highlighted.
+//!
+//! # Overflow
+//!
+//! The bar gives the cells the room it has (03 §6.1); when they do not all fit, the last slot is
+//! a `…` cell whose popup ([`PopupId::TaskOverflow`]) holds the rest, three to a row, with the
+//! same clicks. Only drawn cells have anchors (`task:<key>`, `task-overflow`, and the popup's
+//! `task-overflow-popup`), so a test clicks what a user could.
+//!
+//! The component copies the helper's app catalogue (for the menu's desktop actions and **New
+//! window**) when the model changes, and remembers where it drew its cells on each bar: the
+//! popup and the menu open above them, and the popup holds what did not fit there.
+
+pub mod menu;
+
+use std::{cell::RefCell, collections::BTreeMap, time::Duration};
+
+use skarn_ipc::action::Action;
+use smithay::utils::{Logical, Size};
+
+use self::menu::TaskApp;
+use super::{
+    bar::{BarItem, Slot, SlotPlace, TASK_GAP, TASK_WIDTH},
+    component::{BarPaint, Component, Cx, Intent, PanelActivation, PanelPopup, PopupId, World},
+    core::model::PanelModel,
+    desk::{DeskView, TaskWindow},
+    host::{AnchorSpec, AnchorState, MouseButton},
+    theme::{PanelText, PanelTheme},
+};
+use crate::{
+    decor::{IconSource, Rgba},
+    ui::kit::{
+        faded,
+        layout::LayoutCx,
+        measure::TextMeasure,
+        rect,
+        time::{AnimState, Motion},
+        widget_id,
+        widgets::{
+            menu::MenuOutcome,
+            row::{panel_button, panel_button_anim, ButtonContent, Label, PanelButton},
+            Ctx,
+        },
+        Frame, Rect, WidgetId,
+    },
+};
+
+/// A task's icon.
+pub const TASK_ICON: i32 = 24;
+/// The indicator: its height, its distance from the screen's edge, the focused app's bar, the
+/// others' dot, a further window's dot and the gap between them; at most this many further
+/// windows are shown.
+const INDICATOR_HEIGHT: i32 = 2;
+const INDICATOR_LIFT: i32 = 2;
+const FOCUSED_WIDTH: f32 = 14.0;
+const UNFOCUSED_WIDTH: f32 = 4.0;
+const EXTRA_DOT: i32 = 2;
+const EXTRA_GAP: i32 = 2;
+const MAX_EXTRA_DOTS: usize = 3;
+/// What an app whose windows are all minimised is drawn at.
+const MINIMISED_OPACITY: f32 = 0.6;
+/// The overflow popup: columns, its padding, and its corner radius.
+const OVERFLOW_COLUMNS: usize = 3;
+const OVERFLOW_PADDING: i32 = 4;
+const OVERFLOW_RADIUS: f32 = 6.0;
+
+/// A cell's parts beyond the button's own.
+const PART_INDICATOR: u8 = 16;
+const PART_EXTRA: u8 = 17;
+const PART_VEIL: u8 = 24;
+
+/// The `…` cell and the overflow popup's card.
+pub const OVERFLOW: WidgetId = widget_id("bar/task-overflow");
+const OVERFLOW_CARD: WidgetId = widget_id("tasks/overflow/card");
+/// The `…` cell's label.
+const ELLIPSIS: &str = "…";
+
+/// The group key of `window` (03 §6.4.1): its app id in lower case, else its pid, else itself.
+pub fn app_key(window: &TaskWindow) -> String {
+    let app_id = window.app_id.trim();
+    if !app_id.is_empty() {
+        app_id.to_lowercase()
+    } else if let Some(pid) = window.pid {
+        format!("pid-{pid}")
+    } else {
+        format!("id-{}", window.id)
+    }
+}
+
+/// Whether `window` is a task: not on a special workspace, larger than 1 × 1 (Q
+/// `services/Windows.qml:71-75`).
+pub fn listed(window: &TaskWindow, desk: &DeskView) -> bool {
+    let special = window.workspace.as_deref().is_some_and(|id| {
+        desk.workspaces
+            .iter()
+            .any(|workspace| workspace.id == id && workspace.special)
+    });
+    !special && window.geometry.width > 1 && window.geometry.height > 1
+}
+
+/// The widget of the cell of the group `key`.
+pub fn task_widget(key: &str) -> WidgetId {
+    widget_id(&format!("bar/task/{key}"))
+}
+
+/// One application's windows, as its cell shows them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskGroup {
+    pub key: String,
+    /// By workspace number, then x, then y: the order a click cycles through.
+    pub windows: Vec<TaskWindow>,
+}
+
+impl TaskGroup {
+    /// Its cell's widget.
+    pub fn widget(&self) -> WidgetId {
+        task_widget(&self.key)
+    }
+
+    /// Its window that is the active one, if any: the app is focused.
+    pub fn active<'a>(&'a self, desk: &DeskView) -> Option<&'a TaskWindow> {
+        let active = desk.active_window.as_deref()?;
+        self.windows.iter().find(|window| window.id == active)
+    }
+
+    /// The window focused last (the highest focus stamp; the newest of those never focused).
+    pub fn latest(&self) -> Option<&TaskWindow> {
+        self.windows
+            .iter()
+            .max_by_key(|window| (window.focus_seq, window.created_seq))
+    }
+
+    /// Whether one of its windows wants attention.
+    pub fn urgent(&self) -> bool {
+        self.windows.iter().any(|window| window.urgent)
+    }
+
+    /// Whether every window of it is minimised.
+    pub fn minimised(&self) -> bool {
+        !self.windows.is_empty() && self.windows.iter().all(|window| window.minimized)
+    }
+
+    /// The pid Force kill needs: the first window's that has one.
+    pub fn pid(&self) -> Option<u32> {
+        self.windows.iter().find_map(|window| window.pid)
+    }
+
+    /// The icon its cell shows: its first window's, as that window's titlebar draws it.
+    pub fn icon(&self, desk: &DeskView) -> IconSource {
+        let Some(first) = self.windows.first() else {
+            return IconSource::default();
+        };
+        desk.icons.get(&first.id).cloned().unwrap_or_else(|| IconSource {
+            name: first.icon.name.clone(),
+            app_id: first.app_id.clone(),
+            sandbox_app_id: first.sandbox.as_ref().and_then(|sandbox| sandbox.app_id.clone()),
+            ..IconSource::default()
+        })
+    }
+
+    /// What a click with `button` on its cell asks for (03 §6.4.2, C14): the left button focuses
+    /// the window focused last, or the next one when the app is focused (a focused window that
+    /// is minimised is restored by `focus-window`); the middle one closes the active window, else
+    /// the one focused last; the right one is the menu's ([`Tasks`]).
+    pub fn click(&self, desk: &DeskView, button: MouseButton) -> Vec<Intent> {
+        let target = match button {
+            MouseButton::Left => match self.active(desk) {
+                Some(active) => {
+                    let at = self
+                        .windows
+                        .iter()
+                        .position(|window| window.id == active.id)
+                        .unwrap_or(0);
+                    self.windows.get((at + 1) % self.windows.len())
+                }
+                None => self.latest(),
+            },
+            MouseButton::Middle => self.active(desk).or_else(|| self.latest()),
+            MouseButton::Right => None,
+        };
+        let Some(target) = target else {
+            return Vec::new();
+        };
+        let id = Some(target.id.clone());
+        vec![Intent::Action(match button {
+            MouseButton::Middle => Action::CloseWindow { id },
+            _ => Action::FocusWindow {
+                id,
+                app_id: None,
+                title: None,
+                raise: true,
+                warp_pointer: false,
+            },
+        })]
+    }
+}
+
+/// The groups of `desk` in the bar's order: those `order` names in its order, then any it does
+/// not name in the order their first windows were listed.
+pub fn groups(desk: &DeskView, order: &[String]) -> Vec<TaskGroup> {
+    let number = |window: &TaskWindow| {
+        window
+            .workspace
+            .as_deref()
+            .and_then(|id| desk.workspaces.iter().find(|workspace| workspace.id == id))
+            .and_then(|workspace| workspace.number)
+            .unwrap_or(u32::MAX)
+    };
+    let mut groups: Vec<TaskGroup> = Vec::new();
+    for window in desk.windows.iter().filter(|window| listed(window, desk)) {
+        let key = app_key(window);
+        match groups.iter_mut().find(|group| group.key == key) {
+            Some(group) => group.windows.push(window.clone()),
+            None => groups.push(TaskGroup {
+                key,
+                windows: vec![window.clone()],
+            }),
+        }
+    }
+    for group in &mut groups {
+        group
+            .windows
+            .sort_by_key(|window| (number(window), window.geometry.x, window.geometry.y));
+    }
+    // Stable: the groups `order` does not know keep their listing order, after the rest.
+    groups.sort_by_key(|group| order.iter().position(|key| *key == group.key).unwrap_or(usize::MAX));
+    groups
+}
+
+/// `order` brought up to `desk`: the groups gone leave, the ones still there keep their places,
+/// new ones come last (Q `services/Windows.qml:86-90`).
+pub fn next_order(order: &[String], desk: &DeskView) -> Vec<String> {
+    groups(desk, order).into_iter().map(|group| group.key).collect()
+}
+
+/// What a cell shows, to tell whether a change of the desk changed the bar.
+#[derive(Clone, Debug, PartialEq)]
+struct CellView {
+    key: String,
+    windows: Vec<String>,
+    focused: bool,
+    urgent: bool,
+    minimised: bool,
+    icon: IconSource,
+}
+
+impl CellView {
+    fn of(group: &TaskGroup, desk: &DeskView) -> CellView {
+        CellView {
+            key: group.key.clone(),
+            windows: group.windows.iter().map(|window| window.id.clone()).collect(),
+            focused: group.active(desk).is_some(),
+            urgent: group.urgent(),
+            minimised: group.minimised(),
+            icon: group.icon(desk),
+        }
+    }
+}
+
+/// Where the cells of one bar were drawn (bar-local), and what did not fit.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Placed {
+    /// The bar's height, to put its rectangles on the output.
+    bar_height: i32,
+    cells: Vec<(String, Rect)>,
+    overflow: Option<Rect>,
+    hidden: Vec<String>,
+}
+
+/// `r` on the bar of `cx.output` (bar-local) in the output's coordinates: the bar runs along the
+/// output's bottom edge.
+fn on_output(cx: &Cx<'_>, r: Rect, bar_height: i32) -> Rect {
+    let height = cx
+        .desk
+        .output(cx.output)
+        .map_or(bar_height, |output| output.logical.size.h);
+    let y = height - bar_height.min(height);
+    rect(r.loc.x, r.loc.y + y, r.size.w, r.size.h)
+}
+
+/// Draws the cell of `group` in `r`: its button with the icon, the veil of a minimised app, and
+/// the indicator (see the module documentation). `anim` tweens the highlight and the indicator's
+/// width (the bar's); without it they jump (the overflow popup's).
+#[allow(clippy::too_many_arguments)]
+fn draw_cell(
+    frame: &mut Frame,
+    ctx: &Ctx<'_>,
+    anim: Option<&mut AnimState>,
+    now: Duration,
+    theme: &PanelTheme,
+    back: Rgba,
+    desk: &DeskView,
+    group: &TaskGroup,
+    r: Rect,
+    open: bool,
+) {
+    let id = group.widget();
+    let mut button = PanelButton {
+        open,
+        ..PanelButton::default()
+    };
+    let focused = group.active(desk).is_some();
+    let target = if focused { FOCUSED_WIDTH } else { UNFOCUSED_WIDTH };
+    let width = match anim {
+        Some(anim) => {
+            button.level = Some(panel_button_anim(anim, ctx, id, &button, now));
+            anim.value((id, PART_INDICATOR), target, Motion::INDICATOR, now)
+        }
+        None => target,
+    };
+    let icon = group.icon(desk);
+    panel_button(
+        frame,
+        ctx,
+        id,
+        r,
+        &ButtonContent::Icon {
+            source: &icon,
+            size: TASK_ICON,
+        },
+        &button,
+    );
+    let highlighted = open || ctx.state.hover == Some(id) || ctx.state.pressed == Some(id);
+    if group.minimised() && !highlighted {
+        let middle_y = r.loc.y + r.size.h / 2;
+        let at = rect(
+            r.loc.x + (r.size.w - TASK_ICON) / 2,
+            middle_y - TASK_ICON / 2,
+            TASK_ICON,
+            TASK_ICON,
+        );
+        frame.fill(
+            (id, PART_VEIL),
+            at,
+            faded(back.with_alpha(255), 1.0 - MINIMISED_OPACITY),
+            [0.0; 4],
+        );
+    }
+
+    let colour = if group.urgent() {
+        theme.negative
+    } else if focused {
+        theme.accent
+    } else {
+        theme.subtext
+    };
+    let width = width.round().max(1.0) as i32;
+    let extra = group.windows.len().saturating_sub(1).min(MAX_EXTRA_DOTS);
+    let total = width + extra as i32 * (EXTRA_GAP + EXTRA_DOT);
+    let y = r.loc.y + r.size.h - INDICATOR_LIFT - INDICATOR_HEIGHT;
+    let mut x = r.loc.x + (r.size.w - total) / 2;
+    let round = [INDICATOR_HEIGHT as f32 / 2.0; 4];
+    frame.fill((id, PART_INDICATOR), rect(x, y, width, INDICATOR_HEIGHT), colour, round);
+    x += width;
+    for n in 0..extra {
+        x += EXTRA_GAP;
+        frame.fill(
+            (id, PART_EXTRA + n as u8),
+            rect(x, y, EXTRA_DOT, INDICATOR_HEIGHT),
+            colour,
+            round,
+        );
+        x += EXTRA_DOT;
+    }
+}
+
+/// The opened apps' component (see the module documentation).
+#[derive(Debug, Default)]
+pub struct Tasks {
+    /// The groups' keys in the bar's order.
+    order: Vec<String>,
+    /// What the cells showed at the last look.
+    shown: Vec<CellView>,
+    /// The helper's app catalogue, as far as the menu needs it.
+    apps: Vec<TaskApp>,
+    /// Where the cells were drawn on each output's bar at its last layout.
+    placed: RefCell<BTreeMap<String, Placed>>,
+}
+
+impl Tasks {
+    /// The groups in the bar's order.
+    pub fn groups(&self, desk: &DeskView) -> Vec<TaskGroup> {
+        groups(desk, &self.order)
+    }
+
+    /// Brings the order and the cells' views up to `world`'s desk: whether the bar shows
+    /// something else.
+    fn refresh(&mut self, world: &World) -> bool {
+        self.order = next_order(&self.order, &world.desk);
+        let shown: Vec<CellView> = self
+            .groups(&world.desk)
+            .iter()
+            .map(|group| CellView::of(group, &world.desk))
+            .collect();
+        let changed = shown != self.shown;
+        self.shown = shown;
+        changed
+    }
+
+    /// The task menu of group `key` above `anchor` (output-local), the open popup (a preview,
+    /// the overflow) closed first.
+    fn menu_intents(&self, cx: &Cx<'_>, group: &TaskGroup, anchor: Rect) -> Vec<Intent> {
+        let entry = menu::entry(group, &self.apps);
+        vec![
+            Intent::ClosePopup,
+            Intent::Menu {
+                owner: PopupId::TaskMenu(group.key.clone()),
+                model: menu::model(group, entry),
+                output: cx.output.to_owned(),
+                anchor,
+            },
+        ]
+    }
+}
+
+impl Component for Tasks {
+    fn slot(&self) -> Slot {
+        Slot::Tasks
+    }
+
+    fn bar_item(&self, cx: &Cx<'_>, _measure: &mut TextMeasure<'_>) -> Option<BarItem> {
+        Some(BarItem::Cells {
+            count: self.groups(cx.desk).len(),
+            width: TASK_WIDTH,
+            gap: TASK_GAP,
+        })
+    }
+
+    fn draw_bar(&self, cx: &Cx<'_>, place: &SlotPlace, paint: &mut BarPaint<'_>) {
+        let groups = self.groups(cx.desk);
+        let ctx = Ctx {
+            theme: paint.kit,
+            state: paint.state,
+        };
+        let mut placed = Placed {
+            bar_height: place.rect.size.h,
+            ..Placed::default()
+        };
+        for (group, r) in groups.iter().zip(&place.cells) {
+            let open = cx.open == Some(group.widget());
+            draw_cell(
+                paint.frame,
+                &ctx,
+                Some(&mut *paint.anim),
+                paint.now,
+                cx.theme,
+                cx.theme.bar,
+                cx.desk,
+                group,
+                *r,
+                open,
+            );
+            placed.cells.push((group.key.clone(), *r));
+        }
+        if let Some(r) = place.overflow {
+            let mut button = PanelButton {
+                open: cx.open == Some(OVERFLOW),
+                ..PanelButton::default()
+            };
+            button.level = Some(panel_button_anim(paint.anim, &ctx, OVERFLOW, &button, paint.now));
+            let label = Label::new(ELLIPSIS, cx.theme.font(PanelText::Strong));
+            panel_button(paint.frame, &ctx, OVERFLOW, r, &ButtonContent::Text(label), &button);
+            placed.overflow = Some(r);
+            placed.hidden = groups
+                .iter()
+                .skip(place.cells.len())
+                .map(|group| group.key.clone())
+                .collect();
+        }
+        self.placed.borrow_mut().insert(cx.output.to_owned(), placed);
+    }
+
+    fn bar_anchors(&self, cx: &Cx<'_>) -> Vec<AnchorSpec> {
+        // The host leaves out the cells its frame does not draw: those in the overflow.
+        let mut anchors: Vec<AnchorSpec> = self
+            .groups(cx.desk)
+            .iter()
+            .map(|group| {
+                AnchorSpec::widget(format!("task:{}", group.key), group.widget()).state(AnchorState {
+                    open: cx.open == Some(group.widget()),
+                    selected: group.active(cx.desk).is_some(),
+                    ..AnchorState::default()
+                })
+            })
+            .collect();
+        anchors.push(AnchorSpec::widget("task-overflow", OVERFLOW).state(AnchorState {
+            open: cx.open == Some(OVERFLOW),
+            ..AnchorState::default()
+        }));
+        anchors
+    }
+
+    fn owns(&self, widget: WidgetId) -> bool {
+        widget == OVERFLOW || self.order.iter().any(|key| task_widget(key) == widget)
+    }
+
+    fn activate(&mut self, cx: &Cx<'_>, widget: WidgetId, how: PanelActivation) -> Vec<Intent> {
+        let PanelActivation::Click { button, .. } = how else {
+            return Vec::new();
+        };
+        if widget == OVERFLOW {
+            return match button {
+                MouseButton::Left => vec![Intent::TogglePopup {
+                    id: PopupId::TaskOverflow,
+                    output: cx.output.to_owned(),
+                }],
+                _ => Vec::new(),
+            };
+        }
+        let Some(group) = self.groups(cx.desk).into_iter().find(|group| group.widget() == widget) else {
+            return Vec::new();
+        };
+        match button {
+            MouseButton::Right => {
+                let placed = self.placed.borrow().get(cx.output).cloned().unwrap_or_default();
+                let Some((_, r)) = placed.cells.iter().find(|(key, _)| *key == group.key) else {
+                    return Vec::new();
+                };
+                self.menu_intents(cx, &group, on_output(cx, *r, placed.bar_height))
+            }
+            _ => group.click(cx.desk, button),
+        }
+    }
+
+    fn desk_changed(&mut self, world: &World) -> bool {
+        self.refresh(world)
+    }
+
+    fn config_changed(&mut self, world: &World) {
+        self.refresh(world);
+    }
+
+    fn model_changed(&mut self, model: &PanelModel, _world: &World) -> bool {
+        // The bar draws nothing of the catalogue: only the menu reads it.
+        self.apps = model.apps().map(TaskApp::of).collect();
+        false
+    }
+
+    fn popup(&mut self, id: &PopupId, cx: &Cx<'_>) -> Option<Box<dyn PanelPopup>> {
+        if *id != PopupId::TaskOverflow {
+            return None;
+        }
+        let placed = self.placed.borrow().get(cx.output).cloned()?;
+        let anchor = on_output(cx, placed.overflow?, placed.bar_height);
+        (!placed.hidden.is_empty()).then(|| {
+            Box::new(OverflowPopup {
+                keys: placed.hidden,
+                apps: self.apps.clone(),
+                anchor,
+            }) as Box<dyn PanelPopup>
+        })
+    }
+
+    fn button_of(&self, id: &PopupId) -> Option<WidgetId> {
+        match id {
+            PopupId::TaskOverflow => Some(OVERFLOW),
+            PopupId::TaskMenu(key) | PopupId::TaskPreview(key) => Some(task_widget(key)),
+            _ => None,
+        }
+    }
+
+    fn menu_outcome(&mut self, owner: &PopupId, outcome: MenuOutcome, cx: &Cx<'_>) -> Vec<Intent> {
+        let PopupId::TaskMenu(key) = owner else {
+            return Vec::new();
+        };
+        let MenuOutcome::Activated(path) = outcome else {
+            return Vec::new();
+        };
+        let Some(group) = self.groups(cx.desk).into_iter().find(|group| group.key == *key) else {
+            return Vec::new();
+        };
+        let Some(item) = path.first() else {
+            return Vec::new();
+        };
+        menu::intents(&group, menu::entry(&group, &self.apps), *item)
+    }
+}
+
+/// The popup of the `…` cell: the groups that did not fit on the bar when it opened, three to a
+/// row, with the cells' clicks. A left click on one closes it; a right click replaces it with the
+/// task menu, above the `…` cell.
+struct OverflowPopup {
+    keys: Vec<String>,
+    apps: Vec<TaskApp>,
+    /// The `…` cell, output-local.
+    anchor: Rect,
+}
+
+impl OverflowPopup {
+    /// Its groups still there, in the order they had.
+    fn groups(&self, desk: &DeskView) -> Vec<TaskGroup> {
+        let mut all = groups(desk, &self.keys);
+        all.retain(|group| self.keys.contains(&group.key));
+        all
+    }
+
+    /// The cell of the `n`th group.
+    fn cell(n: usize, bar_height: i32) -> Rect {
+        let (column, row) = ((n % OVERFLOW_COLUMNS) as i32, (n / OVERFLOW_COLUMNS) as i32);
+        rect(
+            OVERFLOW_PADDING + column * (TASK_WIDTH + TASK_GAP),
+            OVERFLOW_PADDING + row * (bar_height + TASK_GAP),
+            TASK_WIDTH,
+            bar_height,
+        )
+    }
+}
+
+/// The size of the overflow popup for `count` groups with cells `bar_height` tall.
+fn overflow_size(count: usize, bar_height: i32) -> Size<i32, Logical> {
+    let columns = count.clamp(1, OVERFLOW_COLUMNS) as i32;
+    let rows = count.div_ceil(OVERFLOW_COLUMNS).max(1) as i32;
+    (
+        2 * OVERFLOW_PADDING + columns * TASK_WIDTH + (columns - 1) * TASK_GAP,
+        2 * OVERFLOW_PADDING + rows * bar_height + (rows - 1) * TASK_GAP,
+    )
+        .into()
+}
+
+impl PanelPopup for OverflowPopup {
+    fn id(&self) -> PopupId {
+        PopupId::TaskOverflow
+    }
+
+    fn size(&self, cx: &Cx<'_>, _lcx: &mut LayoutCx<'_, '_>) -> Size<i32, Logical> {
+        overflow_size(self.groups(cx.desk).len(), cx.theme.bar_height)
+    }
+
+    fn layout(&self, cx: &Cx<'_>, size: Size<i32, Logical>, lcx: &mut LayoutCx<'_, '_>) -> Frame {
+        let mut frame = Frame::new(size);
+        let bounds = frame.bounds();
+        frame.fill((OVERFLOW_CARD, 0), bounds, lcx.theme.card, [OVERFLOW_RADIUS; 4]);
+        let ctx = Ctx {
+            theme: lcx.theme,
+            state: lcx.state,
+        };
+        for (n, group) in self.groups(cx.desk).iter().enumerate() {
+            let r = OverflowPopup::cell(n, cx.theme.bar_height);
+            draw_cell(
+                &mut frame,
+                &ctx,
+                None,
+                lcx.now,
+                cx.theme,
+                cx.theme.popup,
+                cx.desk,
+                group,
+                r,
+                false,
+            );
+        }
+        frame
+    }
+
+    fn activate(&mut self, cx: &Cx<'_>, widget: WidgetId, how: PanelActivation) -> Vec<Intent> {
+        let PanelActivation::Click { button, .. } = how else {
+            return Vec::new();
+        };
+        let Some(group) = self.groups(cx.desk).into_iter().find(|group| group.widget() == widget) else {
+            return Vec::new();
+        };
+        match button {
+            MouseButton::Right => {
+                let entry = menu::entry(&group, &self.apps);
+                vec![
+                    Intent::ClosePopup,
+                    Intent::Menu {
+                        owner: PopupId::TaskMenu(group.key.clone()),
+                        model: menu::model(&group, entry),
+                        output: cx.output.to_owned(),
+                        anchor: self.anchor,
+                    },
+                ]
+            }
+            MouseButton::Left => {
+                let mut intents = group.click(cx.desk, button);
+                intents.push(Intent::ClosePopup);
+                intents
+            }
+            MouseButton::Middle => group.click(cx.desk, button),
+        }
+    }
+
+    fn anchors(&self, cx: &Cx<'_>) -> Vec<AnchorSpec> {
+        let mut anchors = vec![AnchorSpec::surface("task-overflow-popup")];
+        anchors.extend(self.groups(cx.desk).iter().map(|group| {
+            AnchorSpec::widget(format!("task:{}", group.key), group.widget()).state(AnchorState {
+                selected: group.active(cx.desk).is_some(),
+                ..AnchorState::default()
+            })
+        }));
+        anchors
+    }
+}
+
+#[cfg(test)]
+mod tests;

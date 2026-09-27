@@ -28,6 +28,7 @@ pub mod tooltip;
 pub mod notifications;
 pub mod tray;
 pub mod workspaces;
+pub mod tasks;
 
 /// The panel's state (contract A2).
 #[derive(Debug, Default)]
