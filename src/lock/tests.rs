@@ -1253,3 +1253,61 @@ fn dialogs_are_suspended_while_locked_and_come_back_at_unlock() {
     assert!(!harness.state.ui.is_modal());
     assert!(keyboard_focus(&harness).is_some_and(|focus| focus.same_window(&window)));
 }
+
+/// The native panel's sleep lock with an S1 client locker (S2 CORE.5, contract A11): asked for
+/// while the session is locking, `SleepLockReady` goes to the panel helper only once every
+/// output presented a locked frame (the phase `Locked`), never before.
+#[test]
+fn a_sleep_lock_is_answered_only_once_every_output_shows_the_lock() {
+    use skarn_panel_proto::{
+        panel::{Event, HelperHello, ToHelper, ToSkarn},
+        testing::Peer,
+        BUILD_ID,
+    };
+
+    let Some((mut harness, _output)) = headless() else {
+        return;
+    };
+    // A peer in the panel helper's place, past its handshake, says the machine is about to sleep.
+    harness.state.config.general.panel = true;
+    let (mut peer, fd) = Peer::pair().unwrap();
+    harness.state.attach_for_test(fd, None);
+    assert!(matches!(peer.recv::<ToHelper>().unwrap().0, ToHelper::Hello(_)));
+    let hello = HelperHello {
+        build: BUILD_ID,
+        pid: 4242,
+        version: "0.1.0 (test)".into(),
+        services: Vec::new(),
+    };
+    peer.send(&ToSkarn::Hello(hello), Vec::new()).unwrap();
+    peer.send(&ToSkarn::Event(Event::SleepImminent { cookie: 5 }), Vec::new())
+        .unwrap();
+    peer.send(&ToSkarn::Done { seq: 1 }, Vec::new()).unwrap();
+    pump_until(&mut harness, "the sleep notice", |state| {
+        state.panel_refresh();
+        state
+            .panel_take_changes()
+            .1
+            .contains(&crate::panel::core::PanelEvent::SleepImminent { cookie: 5 })
+    });
+
+    // A locker that has not drawn: locking, then `locked` after the wait and a presented frame.
+    let mut locker = Locker::regular(&mut harness, None);
+    locker.lock(&mut harness);
+    assert_eq!(harness.state.lock.phase(), PhaseKind::Locking);
+    harness.state.panel_sleep_lock_ready(5);
+    let mut answered = false;
+    pump_until(&mut harness, "the sleep lock's answer", |state| {
+        state.panel_refresh();
+        let locked = state.lock.phase() == PhaseKind::Locked;
+        while let Some((message, _)) = peer.try_recv::<ToHelper>().unwrap() {
+            if message == (ToHelper::SleepLockReady { cookie: 5 }) {
+                assert!(locked, "answered before every output showed the lock");
+                answered = true;
+            }
+        }
+        answered
+    });
+    locker.wait_locked(&mut harness);
+    assert!(locker.seen.locked);
+}

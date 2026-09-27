@@ -177,6 +177,8 @@ impl Skarn {
         self.ipc.touch(skarn_ipc::Topic::Outputs);
         // An output that went dark counts as locked.
         self.lock_check();
+        // For a sleep lock too, when the lock was abandoned (no `lock_check` then).
+        self.panel_sleep_lock_check();
     }
 
     /// The session was locked (`true`: from the moment the screens are blanked) or unlocked.
@@ -285,8 +287,9 @@ impl Skarn {
     /// A service of the panel helper changed state (`Ready`, `Taken` by another program,
     /// `Unavailable`, …; contract A24). Called by [`Skarn::panel_refresh`] when the helper
     /// reports a state that differs from the last one, with the new state already in
-    /// `self.panel.core.services`. Only while the panel is on. Bodies: the components' "Handled
-    /// by another program" (CMP.1).
+    /// `self.panel.core.services`; likewise for skarn-auth's `Pam` and `Polkit`, in
+    /// `self.panel.core.auth.services` (CORE.5). Only while the panel is on. Bodies: the
+    /// components' "Handled by another program" (CMP.1).
     pub fn on_panel_service_changed(
         &mut self,
         _service: skarn_panel_proto::panel::Service,
