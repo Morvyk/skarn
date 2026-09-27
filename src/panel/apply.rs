@@ -46,9 +46,10 @@ use crate::{
 impl Skarn {
     /// The UI's turn: called by [`Skarn::panel_refresh`] at most once per main-loop turn, when
     /// the helper's replicas changed or a transient event arrived. The components copy what they
-    /// draw from the replicas ([`Component::model_changed`](super::component::Component)); the
-    /// transient events stay in the core for the components that handle them to take with
-    /// [`Skarn::panel_take_changes`] (the framework's own items read none).
+    /// draw from the replicas ([`Component::model_changed`](super::component::Component)), then
+    /// hear the transient events they take ([`Component::helper_events`](super::component::Component),
+    /// the tray's menus so far); the other events stay in the core for
+    /// [`Skarn::panel_take_changes`].
     pub fn panel_ui_refresh(&mut self) {
         if self.panel.stand_in.is_some() {
             return;
@@ -70,6 +71,14 @@ impl Skarn {
         if let Some(id) = ui.popup.as_ref().map(|open| open.id).filter(|_| popup) {
             ui.bump(&mut panel.host, id);
         }
+        // The events the components take (the tray's menus); the rest stay in the core.
+        let events = self.panel_take_events(super::tray::takes);
+        let mut intents = Vec::new();
+        let ui = &mut self.panel.ui;
+        for component in &mut ui.components {
+            intents.extend(component.helper_events(&events, &ui.world));
+        }
+        self.panel_apply_intents(intents, None);
         self.panel_apply();
     }
 
@@ -103,6 +112,12 @@ impl Skarn {
             self.panel_ui_dismissed(id);
         }
         self.panel_tooltip_refresh();
+        let ui = &self.panel.ui;
+        let watch = ui
+            .components
+            .iter()
+            .fold(ui.watch, |watch, component| watch | component.watch());
+        self.panel_set_watch(watch);
         self.panel.ui.applying = false;
     }
 
@@ -335,7 +350,33 @@ impl Skarn {
                     output,
                     anchor,
                 } => self.panel_open_menu(owner, model.clone(), output, *anchor, origin),
-                Intent::Watch(watch) => self.panel_set_watch(*watch),
+                Intent::Watch(watch) => {
+                    self.panel.ui.watch = *watch;
+                    let ui = &self.panel.ui;
+                    let all = ui
+                        .components
+                        .iter()
+                        .fold(*watch, |all, component| all | component.watch());
+                    self.panel_set_watch(all);
+                }
+                Intent::TrayActivate { item, generation, kind } => {
+                    let at = self.pointer.current_location().to_i32_round();
+                    if self.panel_tray_activate(*item, *generation, *kind, at).is_err() {
+                        debug!("the panel helper is not connected; a tray click is dropped");
+                    }
+                }
+                Intent::TrayMenuEvent {
+                    item,
+                    generation,
+                    node,
+                    event,
+                } => {
+                    if self.panel_tray_menu_event(*item, *generation, *node, *event).is_err() {
+                        debug!("the panel helper is not connected; a tray menu's event is dropped");
+                    }
+                }
+                Intent::MenuModel { owner, model } => self.panel_menu_model(owner, model.clone()),
+                Intent::CloseMenu { owner } => self.panel_close_menu(owner),
             }
             #[cfg(test)]
             self.panel.ui.applied.push(intent);
@@ -450,6 +491,13 @@ impl Skarn {
             debug!(?owner, "a menu without a component to answer it is not opened");
             return;
         };
+        // No anchor given: above the bar widget it came from.
+        let anchor = match origin {
+            Some((surface, widget)) if anchor.is_empty() => {
+                self.panel.host.widget_rect(surface, widget).unwrap_or(anchor)
+            }
+            _ => anchor,
+        };
         let place = Place::Anchored {
             anchor,
             edge: Edge::Above,
@@ -469,6 +517,37 @@ impl Skarn {
             output: output.to_owned(),
             stack,
         });
+    }
+
+    /// Replaces the model of `owner`'s open menu (a D-Bus menu's answer or change): the levels
+    /// that closed with it are forgotten.
+    fn panel_menu_model(&mut self, owner: &PopupId, model: crate::ui::kit::widgets::menu::MenuModel) {
+        let panel = &mut self.panel;
+        let ui = &mut panel.ui;
+        let Some(menu) = ui.menus.iter_mut().find(|menu| menu.popup == *owner) else {
+            return;
+        };
+        let before: Vec<ShellId> = menu.stack.levels().collect();
+        menu.stack.replace_model(&mut panel.host, model);
+        let after: Vec<ShellId> = menu.stack.levels().collect();
+        for level in before.into_iter().filter(|level| !after.contains(level)) {
+            ui.forget(level);
+        }
+    }
+
+    /// Closes `owner`'s open menu, without telling its owner.
+    fn panel_close_menu(&mut self, owner: &PopupId) {
+        let panel = &mut self.panel;
+        let ui = &mut panel.ui;
+        let Some(index) = ui.menus.iter().position(|menu| menu.popup == *owner) else {
+            return;
+        };
+        let mut menu = ui.menus.remove(index);
+        let levels: Vec<ShellId> = menu.stack.levels().collect();
+        menu.stack.close(&mut panel.host);
+        for level in levels {
+            ui.forget(level);
+        }
     }
 
     /// The body of `on_panel_config_changed` for the components: the config they read, and the

@@ -1390,6 +1390,15 @@ impl Skarn {
         (std::mem::take(&mut core.changed), std::mem::take(&mut core.events))
     }
 
+    /// The transient events `wanted` picks, taken out in order; the others stay for
+    /// [`Skarn::panel_take_changes`] (the components take theirs as each learns to, CMP.8 first).
+    pub fn panel_take_events(&mut self, wanted: impl Fn(&PanelEvent) -> bool) -> Vec<PanelEvent> {
+        let events = std::mem::take(&mut self.panel.core.events);
+        let (taken, kept) = events.into_iter().partition(|event| wanted(event));
+        self.panel.core.events = kept;
+        taken
+    }
+
     /// Sends `body` to the helper: its reply comes back as [`PanelEvent::Reply`] with `target`,
     /// or as `Timeout` or `HelperGone`. A request that breaks a bound is not sent; it fails with
     /// `Invalid`. Refused while no helper is connected.

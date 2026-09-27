@@ -696,6 +696,7 @@ pub(crate) fn components() -> Vec<Box<dyn Component>> {
     vec![
         Box::new(LauncherButton),
         Box::new(Pills::default()),
+        Box::new(super::tray::Tray::default()),
         Box::new(Clock::default()),
     ]
 }

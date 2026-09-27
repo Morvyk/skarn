@@ -13,7 +13,10 @@
 use std::time::Duration;
 
 use skarn_ipc::model::{Window, Workspace};
-use skarn_panel_proto::panel::{App, AppId, Domain, IconRef, Launch, MainCategories, Object};
+use skarn_panel_proto::panel::{
+    App, AppId, Domain, IconRef, ItemId, Launch, MainCategories, MenuKind, MenuNode, MenuTree, Object, Toggle, Tooltip,
+    TrayCategory, TrayItem, TrayStatus,
+};
 
 use super::{
     core::model::{PanelModel, Staged},
@@ -169,8 +172,143 @@ pub fn model() -> PanelModel {
     for (id, name) in APPS {
         stage(Staged::Upsert(Object::App(app(id, name))));
     }
+    // The tray (CMP.8).
+    stage(Staged::Snapshot(Domain::Tray));
+    for item in tray_items() {
+        stage(Staged::Upsert(Object::TrayItem(item)));
+    }
     model.apply_done().expect("the fixture applies");
     model
+}
+
+// ---- the tray (CMP.8) ---------------------------------------------------------------------
+
+/// The tray item whose menu is [`tray_menu`], the one that only activates, and the one that
+/// only has a menu.
+pub const TRAY_NETWORK: ItemId = ItemId(1);
+pub const TRAY_UPDATES: ItemId = ItemId(2);
+pub const TRAY_CHAT: ItemId = ItemId(3);
+
+/// Three tray items, in registration order: a network applet that is only a menu (with a
+/// tooltip), an updater that only activates (with an overlay, asking for attention), and a chat
+/// program that activates on a left click and has a menu.
+pub fn tray_items() -> Vec<TrayItem> {
+    let item = |id: ItemId, title: &str, icon: &str| TrayItem {
+        id,
+        generation: 1,
+        title: title.into(),
+        sni_id: title.to_lowercase(),
+        category: TrayCategory::ApplicationStatus,
+        status: TrayStatus::Active,
+        icon: IconRef::Name(icon.into()),
+        overlay: IconRef::None,
+        tooltip: None,
+        item_is_menu: false,
+        has_menu: false,
+        pid: Some(2000 + id.0 as u32),
+    };
+    vec![
+        TrayItem {
+            category: TrayCategory::Hardware,
+            tooltip: Some(Tooltip {
+                title: "Wi-Fi".into(),
+                body: "Connected to Home\n72 %".into(),
+            }),
+            item_is_menu: true,
+            has_menu: true,
+            ..item(TRAY_NETWORK, "Network", "network-wireless")
+        },
+        TrayItem {
+            category: TrayCategory::SystemServices,
+            status: TrayStatus::NeedsAttention,
+            overlay: IconRef::Name("emblem-important".into()),
+            ..item(TRAY_UPDATES, "Updates", "system-software-update")
+        },
+        TrayItem {
+            category: TrayCategory::Communications,
+            has_menu: true,
+            ..item(TRAY_CHAT, "Chat", "internet-chat")
+        },
+    ]
+}
+
+/// A dbusmenu node `id` labelled `label`, enabled, with nothing else.
+fn menu_node(id: i32, label: &str) -> MenuNode {
+    MenuNode {
+        id,
+        label: label.into(),
+        access_key: None,
+        kind: MenuKind::Normal,
+        enabled: true,
+        icon: IconRef::None,
+        toggle: Toggle::None,
+        shortcut: None,
+        submenu: false,
+        children: Vec::new(),
+    }
+}
+
+/// A submenu node holding `children`.
+fn menu_submenu(id: i32, label: &str, children: Vec<MenuNode>) -> MenuNode {
+    MenuNode {
+        submenu: true,
+        children,
+        ..menu_node(id, label)
+    }
+}
+
+/// The network applet's menu, three levels deep as the helper answers `MenuOpen` with its
+/// submenus read: a check, a submenu of radio items with a separator and a submenu of its own
+/// (one row disabled), a separator, a row with a shortcut and an icon, and a submenu not read
+/// yet.
+pub fn tray_menu() -> MenuTree {
+    let separator = |id| MenuNode {
+        kind: MenuKind::Separator,
+        ..menu_node(id, "")
+    };
+    let radio = |id, label, on| MenuNode {
+        toggle: Toggle::Radio(on),
+        ..menu_node(id, label)
+    };
+    let more = menu_submenu(
+        24,
+        "More Networks",
+        vec![
+            menu_node(241, "Guest"),
+            MenuNode {
+                enabled: false,
+                ..menu_node(242, "Café")
+            },
+        ],
+    );
+    let wifi = menu_submenu(
+        2,
+        "Wi-Fi",
+        vec![radio(21, "Home", true), radio(22, "Office", false), separator(23), more],
+    );
+    MenuTree {
+        revision: 7,
+        root: menu_submenu(
+            0,
+            "",
+            vec![
+                MenuNode {
+                    toggle: Toggle::Check(true),
+                    access_key: Some('E'),
+                    ..menu_node(1, "Enable Networking")
+                },
+                wifi,
+                separator(3),
+                MenuNode {
+                    shortcut: Some("Ctrl+I".into()),
+                    icon: IconRef::Name("dialog-information".into()),
+                    ..menu_node(4, "Connection Information")
+                },
+                menu_submenu(5, "VPN", Vec::new()),
+                menu_node(6, "Quit"),
+            ],
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -189,6 +327,17 @@ mod tests {
             );
         }
         assert!(model.domain(Domain::Apps).synced);
+        let tray: Vec<ItemId> = model.tray_items().map(|item| item.id).collect();
+        assert_eq!(tray, [TRAY_NETWORK, TRAY_UPDATES, TRAY_CHAT]);
+    }
+
+    #[test]
+    fn the_fixture_tray_menu_is_three_levels_within_the_bounds() {
+        use skarn_panel_proto::panel::Validate;
+        let tree = tray_menu();
+        assert!(tree.validate().is_ok());
+        let wifi = &tree.root.children[1];
+        assert!(wifi.children[3].submenu && !wifi.children[3].children.is_empty());
     }
 
     #[test]

@@ -26,6 +26,33 @@ pub fn pill_tooltip(number: Option<u32>, name: Option<&str>, windows: u32) -> St
     format!("{what} · {count}")
 }
 
+// ---- the tray (CMP.8) ---------------------------------------------------------------------
+
+/// The one row of a tray menu whose program did not answer within the request's 2 s (03 §6.5).
+pub const TRAY_NO_RESPONSE: &str = "No response";
+
+/// The one row of a tray submenu that was read and holds nothing.
+pub const TRAY_MENU_EMPTY: &str = "Empty";
+
+/// A tray item's tooltip (03 §6.5): its tooltip's title over at most four lines of its body,
+/// else its title.
+pub fn tray_tooltip(title: &str, tooltip: Option<(&str, &str)>) -> String {
+    let (head, body) = tooltip.unwrap_or_default();
+    let body: Vec<&str> = body
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .take(4)
+        .collect();
+    let head = head.trim();
+    match (head.is_empty(), body.is_empty()) {
+        (true, true) => title.trim().to_owned(),
+        (false, true) => head.to_owned(),
+        (true, false) => body.join("\n"),
+        (false, false) => format!("{head}\n{}", body.join("\n")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -35,5 +62,17 @@ mod tests {
         assert_eq!(pill_tooltip(Some(3), None, 2), "Workspace 3 · 2 windows");
         assert_eq!(pill_tooltip(Some(1), Some("web"), 1), "web · 1 window");
         assert_eq!(pill_tooltip(Some(4), None, 0), "Workspace 4 · no windows");
+    }
+
+    #[test]
+    fn a_tray_tooltip_is_its_title_and_four_lines_of_body_else_the_items_title() {
+        assert_eq!(tray_tooltip("nm-applet", None), "nm-applet");
+        assert_eq!(tray_tooltip("nm-applet", Some((" ", ""))), "nm-applet");
+        assert_eq!(tray_tooltip("x", Some(("Wi-Fi", ""))), "Wi-Fi");
+        assert_eq!(
+            tray_tooltip("x", Some(("Updates", "1\n\n2\n3\n4\n5"))),
+            "Updates\n1\n2\n3\n4"
+        );
+        assert_eq!(tray_tooltip("x", Some(("", "only body"))), "only body");
     }
 }
