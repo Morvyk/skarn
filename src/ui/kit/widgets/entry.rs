@@ -26,10 +26,13 @@ use skarn_panel_proto::{Secret, SecretError, SecretPage};
 use smithay::input::{keyboard::Keysym, pointer::CursorIcon};
 
 use super::{hover, radii, rings, Ctx, OFF, PART_BODY, PART_OWN};
-use crate::ui::{
-    kit::text_edit::TextEdit,
-    kit::{inset, measure::TextMeasure, rect, text, Align, Font, Frame, Rect, TextStyle, WidgetId},
-    UiKey,
+use crate::{
+    decor::Rgba,
+    ui::{
+        kit::text_edit::TextEdit,
+        kit::{inset, measure::TextMeasure, rect, text, Align, Font, Frame, Rect, TextStyle, WidgetId},
+        UiKey,
+    },
 };
 
 /// A field's height.
@@ -51,13 +54,22 @@ fn field(frame: &mut Frame, ctx: &Ctx<'_>, id: WidgetId, r: Rect, focused: bool)
     let theme = ctx.theme;
     let radius = theme.control_radius.min(r.size.h / 2) as f32;
     rings(frame, ctx, id, r, radius, None, true);
-    let border = if focused {
-        theme.accent
+    let (border, inside) = if theme.tile.a == 255 {
+        let border = if focused {
+            theme.accent
+        } else {
+            theme.outline.with_alpha(255)
+        };
+        (border, theme.tile)
     } else {
-        theme.outline.with_alpha(255)
+        // The panel's translucent palette (CMP.7): the inside is laid over the border's fill,
+        // so a see-through tile would show the border (a white or accent field). Both are taken
+        // as they look over the card instead, which the inside then covers.
+        let border = if focused { theme.accent } else { theme.outline };
+        (over(border, theme.card), over(theme.tile, theme.card))
     };
     frame.fill((id, PART_BODY), r, border, radii(radius));
-    frame.fill((id, PART_INSIDE), inset(r, 1), theme.tile, radii(radius - 1.0));
+    frame.fill((id, PART_INSIDE), inset(r, 1), inside, radii(radius - 1.0));
     hover(frame, ctx, id, inset(r, 1), radii(radius - 1.0), true);
     frame.hit(id, r, CursorIcon::Text);
     frame.text_stop(id, r);
@@ -67,6 +79,18 @@ fn field(frame: &mut Frame, ctx: &Ctx<'_>, id: WidgetId, r: Rect, focused: bool)
         r.loc.y + (r.size.h - line) / 2,
         (r.size.w - 2 * PADDING).max(0),
         line,
+    )
+}
+
+/// `top` laid over `bottom`, with `bottom`'s opacity (or `top`'s, if more).
+fn over(top: Rgba, bottom: Rgba) -> Rgba {
+    let a = f32::from(top.a) / 255.0;
+    let mix = |top: u8, bottom: u8| (f32::from(top) * a + f32::from(bottom) * (1.0 - a)).round() as u8;
+    Rgba::rgba(
+        mix(top.r, bottom.r),
+        mix(top.g, bottom.g),
+        mix(top.b, bottom.b),
+        bottom.a.max(top.a),
     )
 }
 

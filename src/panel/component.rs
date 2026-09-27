@@ -220,6 +220,12 @@ pub enum Intent {
         widget: WidgetId,
         model: MenuModel,
     },
+    /// Makes this text the clipboard, owned by Skarn (the launcher's calculator result, CMP.7,
+    /// [`Skarn::panel_copy_text`]).
+    CopyText(String),
+    /// Searches the web for this query with `[panel.launcher] search_url` (the launcher's web
+    /// row, CMP.7, [`Skarn::panel_web_search`]).
+    WebSearch(String),
 }
 
 /// Where a component's bar item draws: the frame, the kit's theme, the bar's widget state, the
@@ -391,6 +397,12 @@ pub trait PanelPopup {
     /// `None`; asked after every paint.
     fn next_change(&self, _now: Duration) -> Option<Duration> {
         None
+    }
+
+    /// What it wants done that came of neither a click nor a key: a paste, a helper's answer
+    /// ([`PanelPopup::panel_event`]). Taken after those (CMP.7).
+    fn take_intents(&mut self) -> Vec<Intent> {
+        Vec::new()
     }
 }
 

@@ -26,6 +26,11 @@
 //! The lock screen's (CMP.14): `panel-lock`, one wrong attempt shown over the fixture's blurred
 //! wallpaper (an in-memory picture of one colour, so the model can check it under its veil); a
 //! key typed damages only the field.
+//!
+//! The launcher's (CMP.7): `panel-launcher` (the card open on the favourites above its button: a
+//! second render damages nothing, the pointer coming onto an app damages only its cell) and
+//! `panel-launcher-search` (All Apps searched for `pi`: the calculator's answer, the web row, the
+//! app found).
 
 use std::{error::Error, path::Path, sync::Arc, time::Duration};
 
@@ -280,6 +285,7 @@ pub(crate) fn run(
             preview_tray_menu(renderer, decorations, &output, dir, report)?;
             preview_clock(renderer, decorations, &output, dir, report)?;
             preview_task_menu(renderer, decorations, &output, dir, report)?;
+            preview_launcher(renderer, decorations, &output, dir, report)?;
             preview_lock(renderer, decorations, &output, dir, report)?;
             preview_mixer(renderer, decorations, &output, dir, report)?;
         }
@@ -1834,6 +1840,195 @@ pub(crate) fn preview_lock(
         &format!("{name}: a key damages the field only"),
         dots == [1] && !typed && !damage.is_empty() && damage.iter().all(|r| within.contains_rect(*r)),
         format!("dots {dots:?}, damage {damage:?} within {within:?}"),
+    );
+    Ok(())
+}
+
+// ---- the launcher (CMP.7) ------------------------------------------------------------------
+
+/// The launcher's scenes at `output`: `panel-launcher` and `panel-launcher-search`, with their
+/// checks.
+pub(crate) fn preview_launcher(
+    renderer: &mut VulkanRenderer,
+    decorations: &DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    use skarn_panel_proto::panel::{Answer, AppId, CalcEngine, CalcKind, CalcResult, Service, ServiceState};
+
+    use super::{
+        component::PanelActivation,
+        core::{PanelEvent, ReplyTarget},
+        host::MouseButton,
+        launcher::{self, app_widget},
+    };
+
+    let host_size = output.logical();
+    let scale = Scale::from(output.scale);
+    let mut deco = Decorations::new(decorations);
+    // The preview may wait for the fonts; the panel never does.
+    deco.text_renderer();
+    renderer.set_output_color(output.color);
+    let no_pictures = Pictures::none();
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let model = fixtures::model();
+    // The bar with the fixture's catalogue, the helper's calculator ready.
+    let new_scene = |deco: &mut Decorations| {
+        let mut scene = BarScene::new(decorations, output);
+        scene.ui.world.services.insert(Service::Calc, ServiceState::Ready);
+        for component in &mut scene.ui.components {
+            component.model_changed(&model, &scene.ui.world);
+        }
+        scene.settle(deco);
+        scene
+    };
+
+    // The card on the favourites, above its button at the output's left margin.
+    let name = output.name("panel-launcher");
+    let mut scene = new_scene(&mut deco);
+    let popup = scene.open_popup(PopupId::Launcher);
+    scene.settle(&mut deco);
+    let surfaces = [scene.bar, popup];
+    let mut layers = Layers::new(host_size);
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let (elements, whole) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    report.check(&format!("{name}: elements"), whole, "one element per primitive but missing icons");
+    let card = scene.host.rect(popup).unwrap_or_default();
+    let bar_top = scene.origin().y;
+    let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
+    let anchor = |key: &str| anchors.iter().find(|anchor| anchor.key == key);
+    let favourites: Vec<&str> = anchors
+        .iter()
+        .filter_map(|anchor| anchor.key.strip_prefix("launcher:app:"))
+        .collect();
+    report.check(
+        &format!("{name}: the card"),
+        card.loc.x == 8
+            && card.loc.y + card.size.h + 5 == bar_top
+            && (card.size.w, card.size.h) == launcher::CARD
+            && anchor("launcher").is_some_and(|anchor| anchor.state.open)
+            && anchor("launcher:pane:favourites").is_some_and(|anchor| anchor.state.selected)
+            && favourites == ["org.kde.dolphin.desktop", "firefox.desktop"],
+        format!("card {card:?} over the bar at {bar_top}, favourites {favourites:?}"),
+    );
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    let frames = layers.frames(&scene, &surfaces);
+    check_pixels(&name, output, &pixels, &frames, &no_pictures, report);
+
+    // Drawn again, nothing changed: nothing is damaged.
+    scene.settle(&mut deco);
+    let (elements, _) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // The pointer comes onto Dolphin: its cell changes, nothing else.
+    let dolphin = app_widget(&AppId("org.kde.dolphin".into()));
+    if let Some(state) = scene.host.state_mut(popup) {
+        state.hover = Some(dolphin);
+    }
+    scene.host.invalidate(popup);
+    scene.settle(&mut deco);
+    let (elements, _) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    let cell: Vec<Rect> = scene.host.widget_rect(popup, dolphin).into_iter().collect();
+    report.check(
+        &format!("{name}: hovering an app damages its cell only"),
+        cell.len() == 1 && damaged_exactly(&damage, &cell, scale),
+        format!("damage {damage:?} within {cell:?}"),
+    );
+
+    // All Apps searched for `pi`: the calculator's answer first, the web row, and Gwenview (by
+    // its keyword `picture`).
+    let name = output.name("panel-launcher-search");
+    let mut scene = new_scene(&mut deco);
+    let popup = scene.open_popup(PopupId::Launcher);
+    let asked = {
+        let ui = &mut scene.ui;
+        let open = ui.popup.as_mut().expect("the launcher is open");
+        let cx = ui.world.cx(fixtures::OUTPUT, None);
+        let all = open
+            .popup
+            .anchors(&cx)
+            .into_iter()
+            .find(|anchor| anchor.key == "launcher:pane:all")
+            .and_then(|anchor| anchor.widget);
+        if let Some(all) = all {
+            let click = PanelActivation::Click {
+                button: MouseButton::Left,
+                double: false,
+            };
+            open.popup.activate(&cx, all, click);
+        }
+        open.popup.paste(&cx, "pi".into());
+        let asked = open.popup.take_intents();
+        let reply = PanelEvent::Reply {
+            target: ReplyTarget::Calc { generation: 1 },
+            result: Ok(Answer::Calc(Some(CalcResult {
+                display: "= 3.1415927".into(),
+                copy: "3.1415927".into(),
+                kind: CalcKind::Math,
+                engine: CalcEngine::Qalc,
+            }))),
+        };
+        for component in &mut ui.components {
+            component.panel_event(&reply, &ui.world);
+        }
+        open.popup.panel_event(&reply, &ui.world);
+        asked
+    };
+    report.check(
+        &format!("{name}: the calculator is asked"),
+        asked.len() == 1,
+        format!("{asked:?}"),
+    );
+    scene.ui.bump(&mut scene.host, popup);
+    scene.settle(&mut deco);
+    let surfaces = [scene.bar, popup];
+    let mut layers = Layers::new(host_size);
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let (elements, whole) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    report.check(&format!("{name}: elements"), whole, "one element per primitive but missing icons");
+    let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
+    let anchor = |key: &str| anchors.iter().find(|anchor| anchor.key == key);
+    let apps: Vec<&str> = anchors
+        .iter()
+        .filter_map(|anchor| anchor.key.strip_prefix("launcher:app:"))
+        .collect();
+    let result = anchor("launcher:result");
+    let web = anchor("launcher:web").and_then(|anchor| anchor.label.clone());
+    report.check(
+        &format!("{name}: the strip and the app"),
+        result.is_some_and(|anchor| anchor.label.as_deref() == Some("3.1415927") && anchor.state.selected)
+            && web.as_deref() == Some("Search the web for “pi”")
+            && apps == ["org.kde.gwenview.desktop"]
+            && anchor("launcher:search").and_then(|anchor| anchor.label.as_deref()) == Some("pi"),
+        format!("result {result:?}, web {web:?}, apps {apps:?}"),
+    );
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    let frames = layers.frames(&scene, &surfaces);
+    check_pixels(&name, output, &pixels, &frames, &no_pictures, report);
+
+    // Drawn again, nothing changed: nothing is damaged.
+    scene.settle(&mut deco);
+    let (elements, _) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
     );
     Ok(())
 }

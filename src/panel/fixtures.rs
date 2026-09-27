@@ -14,9 +14,10 @@ use std::time::Duration;
 
 use skarn_ipc::model::{Window, Workspace};
 use skarn_panel_proto::panel::{
-    App, AppAction, AppId, AudioDefaults, AudioDevice, AudioNode, Availability, DeviceId, Domain, IconRef, ImageId,
-    ItemId, Launch, MainCategories, MenuKind, MenuNode, MenuTree, NodeId, NodeKind, NotifAction, NotifId, Notification,
-    Object, Prefs, Profile, RichText, Span, StreamApp, Toggle, Tooltip, TrayCategory, TrayItem, TrayStatus, Urgency,
+    App, AppAction, AppId, AudioDefaults, AudioDevice, AudioNode, Availability, DeviceId, Domain, Favourites, IconRef,
+    ImageId, ItemId, Launch, MainCategories, MenuKind, MenuNode, MenuTree, NodeId, NodeKind, NotifAction, NotifId,
+    Notification, Object, Prefs, Profile, RichText, Span, StreamApp, Toggle, Tooltip, TrayCategory, TrayItem,
+    TrayStatus, Urgency,
 };
 
 use super::{
@@ -188,7 +189,8 @@ fn app(id: &str, name: &str) -> App {
         comment: String::new(),
         keywords: Vec::new(),
         icon: IconRef::Name(id.into()),
-        categories: MainCategories::empty(),
+        // The launcher's categories (CMP.7).
+        categories: desk_app_categories(id),
         startup_wm_class: None,
         launch: Launch::Exec {
             argv: vec![id.into()],
@@ -198,6 +200,261 @@ fn app(id: &str, name: &str) -> App {
         actions,
         path: format!("/usr/share/applications/{id}.desktop"),
     }
+}
+
+// ---- the launcher (CMP.7) -----------------------------------------------------------------
+
+/// The launcher's favourites, in the order they were added: two of the desk's apps, and one no
+/// longer installed (kept, never shown).
+pub const FAVOURITES: [&str; 3] = ["org.kde.dolphin", "firefox", "org.example.gone"];
+
+/// The launcher's catalogue besides the desk's four apps (03 §5.4: forty in all, every
+/// category): (desktop id, name, generic name, keywords, categories).
+const LAUNCHER_APPS: [(&str, &str, &str, &str, MainCategories); 36] = [
+    (
+        "org.kde.elisa",
+        "Elisa",
+        "Music Player",
+        "audio;songs",
+        MainCategories::AUDIO_VIDEO,
+    ),
+    (
+        "vlc",
+        "VLC media player",
+        "Media Player",
+        "video;movie",
+        MainCategories::AUDIO_VIDEO,
+    ),
+    (
+        "org.kde.kdenlive",
+        "Kdenlive",
+        "Video Editor",
+        "",
+        MainCategories::AUDIO_VIDEO,
+    ),
+    (
+        "org.kde.kate",
+        "Kate",
+        "Advanced Text Editor",
+        "editor;code",
+        MainCategories::DEVELOPMENT.union(MainCategories::UTILITY),
+    ),
+    (
+        "org.kde.kdevelop",
+        "KDevelop",
+        "Integrated Development Environment",
+        "ide",
+        MainCategories::DEVELOPMENT,
+    ),
+    (
+        "org.kde.lokalize",
+        "Lokalize",
+        "Translation Tool",
+        "po",
+        MainCategories::DEVELOPMENT,
+    ),
+    (
+        "org.kde.kalzium",
+        "Kalzium",
+        "Periodic Table",
+        "chemistry",
+        MainCategories::EDUCATION.union(MainCategories::SCIENCE),
+    ),
+    (
+        "org.kde.kwordquiz",
+        "KWordQuiz",
+        "Flash Card Trainer",
+        "",
+        MainCategories::EDUCATION,
+    ),
+    (
+        "org.kde.kpat",
+        "KPatience",
+        "Patience Card Game",
+        "solitaire",
+        MainCategories::GAME,
+    ),
+    (
+        "org.kde.kmines",
+        "KMines",
+        "Minesweeper-like Game",
+        "",
+        MainCategories::GAME,
+    ),
+    ("steam", "Steam", "", "games", MainCategories::GAME),
+    (
+        "org.kde.krita",
+        "Krita",
+        "Digital Painting",
+        "paint;draw",
+        MainCategories::GRAPHICS,
+    ),
+    (
+        "gimp",
+        "GNU Image Manipulation Program",
+        "Image Editor",
+        "photo",
+        MainCategories::GRAPHICS,
+    ),
+    (
+        "org.kde.gwenview",
+        "Gwenview",
+        "Image Viewer",
+        "photo;picture",
+        MainCategories::GRAPHICS,
+    ),
+    (
+        "org.kde.okular",
+        "Okular",
+        "Document Viewer",
+        "pdf",
+        MainCategories::GRAPHICS.union(MainCategories::OFFICE),
+    ),
+    (
+        "thunderbird",
+        "Thunderbird",
+        "Mail Client",
+        "email",
+        MainCategories::NETWORK,
+    ),
+    (
+        "org.kde.konversation",
+        "Konversation",
+        "IRC Client",
+        "chat",
+        MainCategories::NETWORK,
+    ),
+    (
+        "chromium",
+        "Chromium",
+        "Web Browser",
+        "browser",
+        MainCategories::NETWORK,
+    ),
+    (
+        "libreoffice-writer",
+        "LibreOffice Writer",
+        "Word Processor",
+        "document",
+        MainCategories::OFFICE,
+    ),
+    (
+        "libreoffice-calc",
+        "LibreOffice Calc",
+        "Spreadsheet",
+        "table",
+        MainCategories::OFFICE,
+    ),
+    (
+        "org.kde.kalgebra",
+        "KAlgebra",
+        "Graph Calculator",
+        "math",
+        MainCategories::SCIENCE.union(MainCategories::EDUCATION),
+    ),
+    (
+        "org.kde.kstars",
+        "KStars",
+        "Desktop Planetarium",
+        "astronomy",
+        MainCategories::SCIENCE,
+    ),
+    (
+        "systemsettings",
+        "System Settings",
+        "",
+        "preferences",
+        MainCategories::SETTINGS,
+    ),
+    (
+        "org.kde.kinfocenter",
+        "Info Center",
+        "System Information",
+        "",
+        MainCategories::SETTINGS.union(MainCategories::SYSTEM),
+    ),
+    (
+        "pavucontrol",
+        "Volume Control",
+        "",
+        "sound;mixer",
+        MainCategories::SETTINGS.union(MainCategories::AUDIO_VIDEO),
+    ),
+    (
+        "org.kde.plasma-systemmonitor",
+        "System Monitor",
+        "",
+        "processes",
+        MainCategories::SYSTEM,
+    ),
+    (
+        "org.kde.partitionmanager",
+        "KDE Partition Manager",
+        "",
+        "disk",
+        MainCategories::SYSTEM,
+    ),
+    ("htop", "Htop", "Process Viewer", "", MainCategories::SYSTEM),
+    (
+        "org.kde.ark",
+        "Ark",
+        "Archiving Tool",
+        "zip;tar",
+        MainCategories::UTILITY,
+    ),
+    (
+        "org.kde.kcalc",
+        "KCalc",
+        "Scientific Calculator",
+        "calculator",
+        MainCategories::UTILITY,
+    ),
+    (
+        "org.kde.spectacle",
+        "Spectacle",
+        "Screenshot Capture Utility",
+        "screenshot",
+        MainCategories::UTILITY,
+    ),
+    ("org.kde.kwrite", "KWrite", "Text Editor", "", MainCategories::UTILITY),
+    (
+        "org.kde.filelight",
+        "Filelight",
+        "Disk Usage Analyzer",
+        "",
+        MainCategories::UTILITY.union(MainCategories::SYSTEM),
+    ),
+    ("wine", "Wine", "Windows Program Loader", "", MainCategories::empty()),
+    ("zeal", "Zeal", "Documentation Browser", "docs", MainCategories::empty()),
+    ("org.example.tool", "Äpfel Tool", "", "", MainCategories::empty()),
+];
+
+/// The desk's apps' categories in the launcher.
+fn desk_app_categories(id: &str) -> MainCategories {
+    match id {
+        "firefox" => MainCategories::NETWORK,
+        "org.kde.konsole" => MainCategories::SYSTEM,
+        "org.kde.dolphin" => MainCategories::SYSTEM.union(MainCategories::UTILITY),
+        "code" => MainCategories::DEVELOPMENT,
+        _ => MainCategories::empty(),
+    }
+}
+
+/// The launcher's catalogue besides the desk's apps (see [`LAUNCHER_APPS`]).
+pub fn launcher_apps() -> Vec<App> {
+    LAUNCHER_APPS
+        .iter()
+        .map(|&(id, name, generic, keywords, categories)| App {
+            generic_name: generic.into(),
+            keywords: keywords
+                .split(';')
+                .filter(|keyword| !keyword.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            categories,
+            ..app(id, name)
+        })
+        .collect()
 }
 
 // ---- notifications (CMP.9) ----------------------------------------------------------------
@@ -318,6 +575,14 @@ pub fn model() -> PanelModel {
     for (id, name) in APPS {
         stage(Staged::Upsert(Object::App(app(id, name))));
     }
+    // The launcher's catalogue and favourites (CMP.7).
+    for app in launcher_apps() {
+        stage(Staged::Upsert(Object::App(app)));
+    }
+    stage(Staged::Snapshot(Domain::Favourites));
+    stage(Staged::Upsert(Object::Favourites(Favourites {
+        ids: FAVOURITES.iter().map(|id| AppId((*id).into())).collect(),
+    })));
     // Notifications and Do Not Disturb (CMP.9).
     stage(Staged::Snapshot(Domain::Notifications));
     for notification in notifications() {
