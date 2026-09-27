@@ -99,13 +99,15 @@ pub enum HelperState {
     Outdated,
 }
 
-/// `helpers.panel`: the process and its link.
+/// `helpers.panel`: the process and its link, with the rest of 01's `PanelStatus` (A13).
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PanelHelperStats {
     pub state: HelperState,
     /// `null` while no process runs.
     pub pid: Option<u32>,
     pub restarts: u32,
+    /// The version its `Hello` gave; `null` before one came.
+    pub version: Option<String>,
     /// Packets read from the link.
     pub packets_in: u64,
     /// Packets written to the link.
@@ -113,6 +115,17 @@ pub struct PanelHelperStats {
     /// Each service's state by name (`"notifications": "owned"`, `"weather": "ok"`, …): `owned`,
     /// `taken:<comm>`, `off`, `ok`, `unavailable:<reason>`.
     pub services: BTreeMap<String, String>,
+    /// Each replicated domain's replica by name (`"apps"`, `"notifications"`, …).
+    pub domains: BTreeMap<String, DomainStats>,
+}
+
+/// One replica in `helpers.panel.domains`: whether its snapshot came, whether it is stale since
+/// the helper restarted, and how many objects it holds.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DomainStats {
+    pub synced: bool,
+    pub stale: bool,
+    pub objects: u64,
 }
 
 /// `helpers.auth`: the process.
@@ -122,6 +135,8 @@ pub struct AuthHelperStats {
     /// `null` while no process runs.
     pub pid: Option<u32>,
     pub restarts: u32,
+    /// The version its `Hello` gave; `null` before one came.
+    pub version: Option<String>,
     /// `"polkit-agent": "registered"`, `"pam": "ready"`, …
     pub services: BTreeMap<String, String>,
 }
@@ -144,9 +159,9 @@ mod tests {
                 "frames": {}, "last_damage": {},
                 "images": {"count": 0, "bytes": 0},
                 "helpers": {
-                    "panel": {"state": "disabled", "pid": null, "restarts": 0, "packets_in": 0, "packets_out": 0,
-                              "services": {}},
-                    "auth": {"state": "disabled", "pid": null, "restarts": 0, "services": {}}
+                    "panel": {"state": "disabled", "pid": null, "restarts": 0, "version": null,
+                              "packets_in": 0, "packets_out": 0, "services": {}, "domains": {}},
+                    "auth": {"state": "disabled", "pid": null, "restarts": 0, "version": null, "services": {}}
                 }
             })
         );
