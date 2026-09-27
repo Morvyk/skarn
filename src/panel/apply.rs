@@ -21,6 +21,7 @@
 
 use std::time::Duration;
 
+use skarn_ipc::action::PanelPopupName;
 use skarn_panel_proto::panel::{Service, ServiceState};
 use smithay::input::keyboard::Keysym;
 use tracing::{debug, info, warn};
@@ -42,6 +43,17 @@ use crate::{
         UiKey,
     },
 };
+
+/// What [`Skarn::panel_toggle_action`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PanelToggle {
+    /// The popup opened, or closed as the one open there.
+    Toggled,
+    /// The output has no bar (`[panel] outputs`, or not set up yet).
+    NoBar,
+    /// No component of this build has that popup yet.
+    NotYet,
+}
 
 impl Skarn {
     /// The UI's turn: called by [`Skarn::panel_refresh`] at most once per main-loop turn, when
@@ -327,7 +339,9 @@ impl Skarn {
                 Intent::Launch { app, action } => {
                     self.panel_launch(app, action.as_deref());
                 }
-                Intent::TogglePopup { id, output } => self.panel_toggle_popup(id, output, origin),
+                Intent::TogglePopup { id, output } => {
+                    self.panel_toggle_popup(id, output, origin);
+                }
                 Intent::ClosePopup => self.panel_close_popup(),
                 Intent::Menu {
                     owner,
@@ -342,8 +356,39 @@ impl Skarn {
         }
     }
 
+    /// The `panel-toggle` action (A5): `popup` on `output`'s panel, opened above its button or
+    /// closed when it is the one open there. The arm in `src/ipc/actions.rs` answers from what
+    /// this found; the lock and the panel being off are its checks.
+    pub(crate) fn panel_toggle_action(&mut self, popup: PanelPopupName, output: &str) -> PanelToggle {
+        let id = match popup {
+            PanelPopupName::Launcher => PopupId::Launcher,
+            PanelPopupName::Calendar => PopupId::Calendar,
+            PanelPopupName::Notifications => PopupId::Notifications,
+            PanelPopupName::Mixer => PopupId::Mixer,
+            PanelPopupName::ControlCentre => PopupId::ControlCentre,
+            // Dialogs rather than popups (03 §6.8.6, §6.10.2, §6.13.2): their packages (CMP.11,
+            // CMP.12, CMP.13) open them here.
+            PanelPopupName::Clipboard | PanelPopupName::Wallpaper | PanelPopupName::Power => {
+                return PanelToggle::NotYet;
+            }
+        };
+        // The host's own tests fill the surfaces with a stand-in: no component answers.
+        if self.panel.stand_in.is_some() {
+            return PanelToggle::NotYet;
+        }
+        if self.panel.ui.bar_of(output).is_none() {
+            return PanelToggle::NoBar;
+        }
+        if self.panel_toggle_popup(&id, output, None) {
+            PanelToggle::Toggled
+        } else {
+            PanelToggle::NotYet
+        }
+    }
+
     /// Opens popup `id` above `origin` on `output`, or closes it if it is the open one there.
-    fn panel_toggle_popup(&mut self, id: &PopupId, output: &str, origin: Option<(ShellId, WidgetId)>) {
+    /// False when no component has that popup (it is closed only).
+    fn panel_toggle_popup(&mut self, id: &PopupId, output: &str, origin: Option<(ShellId, WidgetId)>) -> bool {
         let same = self
             .panel
             .ui
@@ -354,7 +399,7 @@ impl Skarn {
             self.panel_close_popup();
         }
         if same {
-            return;
+            return true;
         }
         let ui = &mut self.panel.ui;
         let bar = ui.bar_of(output);
@@ -366,7 +411,7 @@ impl Skarn {
             .find_map(|(owner, component)| component.popup(id, &cx).map(|popup| (owner, popup)));
         let Some((owner, popup)) = found else {
             debug!(?id, "the panel has no such popup yet");
-            return;
+            return false;
         };
         // Above its button; from a key (no button), above the component's button on that
         // output's bar, else above the bar's middle.
@@ -405,6 +450,7 @@ impl Skarn {
         if let Some(bar) = bar {
             ui.bump(&mut self.panel.host, bar);
         }
+        true
     }
 
     /// Closes the open popup (its owner hears it).
@@ -520,7 +566,7 @@ impl Skarn {
 mod tests {
     use std::time::Duration;
 
-    use skarn_ipc::action::{Action, OutputRef, WorkspaceRef};
+    use skarn_ipc::action::{Action, OutputRef, PanelPopupName, WorkspaceRef};
 
     use super::*;
     use crate::{
@@ -654,6 +700,194 @@ mod tests {
         h.turn();
         let (_, pill) = h.anchor("pill:1");
         assert!(pill.state.selected);
+    }
+
+    /// The launcher's popup and nothing else, standing in for S2 CMP.7's launcher.
+    struct StubLauncher;
+
+    impl crate::panel::component::Component for StubLauncher {
+        fn slot(&self) -> crate::panel::bar::Slot {
+            crate::panel::bar::Slot::Launcher
+        }
+
+        fn bar_item(
+            &self,
+            _cx: &crate::panel::component::Cx<'_>,
+            _measure: &mut crate::ui::kit::measure::TextMeasure<'_>,
+        ) -> Option<crate::panel::bar::BarItem> {
+            None
+        }
+
+        fn draw_bar(
+            &self,
+            _cx: &crate::panel::component::Cx<'_>,
+            _place: &crate::panel::bar::SlotPlace,
+            _paint: &mut crate::panel::component::BarPaint<'_>,
+        ) {
+        }
+
+        fn bar_anchors(&self, _cx: &crate::panel::component::Cx<'_>) -> Vec<crate::panel::host::AnchorSpec> {
+            Vec::new()
+        }
+
+        fn owns(&self, _widget: WidgetId) -> bool {
+            false
+        }
+
+        fn popup(
+            &mut self,
+            id: &PopupId,
+            _cx: &crate::panel::component::Cx<'_>,
+        ) -> Option<Box<dyn crate::panel::component::PanelPopup>> {
+            (*id == PopupId::Launcher).then(|| Box::new(StubPopup) as Box<dyn crate::panel::component::PanelPopup>)
+        }
+    }
+
+    struct StubPopup;
+
+    impl crate::panel::component::PanelPopup for StubPopup {
+        fn id(&self) -> PopupId {
+            PopupId::Launcher
+        }
+
+        fn size(
+            &self,
+            _cx: &crate::panel::component::Cx<'_>,
+            _lcx: &mut crate::ui::kit::layout::LayoutCx<'_, '_>,
+        ) -> smithay::utils::Size<i32, smithay::utils::Logical> {
+            (200, 100).into()
+        }
+
+        fn layout(
+            &self,
+            _cx: &crate::panel::component::Cx<'_>,
+            size: smithay::utils::Size<i32, smithay::utils::Logical>,
+            _lcx: &mut crate::ui::kit::layout::LayoutCx<'_, '_>,
+        ) -> crate::ui::kit::Frame {
+            crate::ui::kit::Frame::new(size)
+        }
+
+        fn anchors(&self, _cx: &crate::panel::component::Cx<'_>) -> Vec<crate::panel::host::AnchorSpec> {
+            vec![crate::panel::host::AnchorSpec::surface("stub-launcher")]
+        }
+    }
+
+    fn toggle(popup: PanelPopupName, output: OutputRef) -> Action {
+        Action::PanelToggle { popup, output }
+    }
+
+    /// `action` as a binding runs it: its error, if it failed.
+    fn run(h: &mut PanelHarness, action: &Action) -> Result<skarn_ipc::ActionReply, skarn_ipc::ErrorBody> {
+        match h.state.run_action(action, &ActionContext::bind()) {
+            ActionStart::Done(result) => result,
+            ActionStart::Pending(_) => panic!("{action} answers at once"),
+        }
+    }
+
+    #[test]
+    fn panel_toggle_opens_and_closes_a_popup_on_the_focused_output() {
+        let Some(mut h) = PanelHarness::new() else {
+            return;
+        };
+        let _watchdog = Watchdog::new("panel-toggle");
+        // Without a component that has it (the launcher is CMP.7's), the action says so.
+        let launcher = toggle(PanelPopupName::Launcher, OutputRef::Focused);
+        let err = run(&mut h, &launcher).unwrap_err();
+        assert_eq!(err.code, skarn_ipc::ErrorCode::Unsupported);
+        assert_eq!(err.data, Some(serde_json::json!({ "feature": "panel-launcher" })));
+        // So are the dialogs until their packages open them.
+        for popup in [
+            PanelPopupName::Clipboard,
+            PanelPopupName::Wallpaper,
+            PanelPopupName::Power,
+        ] {
+            let err = run(&mut h, &toggle(popup, OutputRef::Focused)).unwrap_err();
+            assert_eq!(
+                err.data,
+                Some(serde_json::json!({ "feature": format!("panel-{popup}") }))
+            );
+        }
+
+        h.state.panel.ui.components.push(Box::new(StubLauncher));
+        let reply = run(&mut h, &launcher).unwrap();
+        assert_eq!(reply.output.as_deref(), Some(OUT));
+        h.turn();
+        assert!(h.state.panel.host.is_open(Band::Popup, None));
+        assert_eq!(
+            h.state.panel.ui.popup.as_ref().map(|open| open.output.as_str()),
+            Some(OUT)
+        );
+        assert!(keys(&mut h).iter().any(|key| key == "stub-launcher"));
+        // Again: the open one closes.
+        run(&mut h, &launcher).unwrap();
+        h.turn();
+        assert!(h.state.panel.ui.popup.is_none());
+        assert!(!h.state.panel.host.is_open(Band::Popup, None));
+
+        // An output by name; one that does not exist, or every output, is refused.
+        run(&mut h, &toggle(PanelPopupName::Launcher, OutputRef::Name(OUT.into()))).unwrap();
+        h.turn();
+        assert!(h.state.panel.ui.popup.is_some());
+        let err = run(
+            &mut h,
+            &toggle(PanelPopupName::Launcher, OutputRef::Name("DP-9".into())),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, skarn_ipc::ErrorCode::NoSuchOutput);
+        let err = run(&mut h, &toggle(PanelPopupName::Launcher, OutputRef::All)).unwrap_err();
+        assert_eq!(err.code, skarn_ipc::ErrorCode::InvalidParams);
+        assert!(
+            h.state.panel.ui.popup.is_some(),
+            "a refused toggle leaves the open popup"
+        );
+    }
+
+    #[test]
+    fn super_space_opens_the_launcher() {
+        let Some(mut h) = PanelHarness::new() else {
+            return;
+        };
+        let _watchdog = Watchdog::new("Super+Space");
+        h.state.panel.ui.components.push(Box::new(StubLauncher));
+        h.key("Super+Space");
+        assert!(h.state.panel.ui.popup.is_some(), "the panel's default layer bound it");
+        assert!(keys(&mut h).iter().any(|key| key == "stub-launcher"));
+    }
+
+    #[test]
+    fn panel_toggle_is_input_blocked_while_locked() {
+        let Some(mut h) = PanelHarness::new() else {
+            return;
+        };
+        let _watchdog = Watchdog::new("panel-toggle while locked");
+        h.state.panel.ui.components.push(Box::new(StubLauncher));
+        h.state.lock_abandoned_for_test();
+        let err = run(&mut h, &toggle(PanelPopupName::Launcher, OutputRef::Focused)).unwrap_err();
+        assert_eq!(err.code, skarn_ipc::ErrorCode::InputBlocked);
+        assert_eq!(err.data, Some(serde_json::json!({ "reason": "locked" })));
+        h.turn();
+        assert!(h.state.panel.ui.popup.is_none());
+        h.state.unlock_for_test();
+        run(&mut h, &toggle(PanelPopupName::Launcher, OutputRef::Focused)).unwrap();
+    }
+
+    #[test]
+    fn the_other_panel_actions_wait_for_their_packages() {
+        let Some(mut h) = PanelHarness::new() else {
+            return;
+        };
+        let _watchdog = Watchdog::new("the panel's actions");
+        for (action, feature) in [
+            ("lock", "lock"),
+            (r#"{"volume":"+5"}"#, "audio"),
+            (r#"{"toggle-mute":"input"}"#, "audio"),
+            (r#"{"media":"next"}"#, "media"),
+        ] {
+            let action: Action = action.parse().unwrap();
+            let err = run(&mut h, &action).unwrap_err();
+            assert_eq!(err.code, skarn_ipc::ErrorCode::Unsupported, "{action}");
+            assert_eq!(err.data, Some(serde_json::json!({ "feature": feature })), "{action}");
+        }
     }
 
     #[test]

@@ -582,6 +582,8 @@ Two kinds of actions are restricted:
 | button state | `"press"`, `"release"`, `"click"` |
 | scroll source | `"wheel"`, `"finger"`, `"continuous"` |
 | key sequence | one chord (`"ctrl+shift+t"`) or a list of chords, pressed in order |
+| volume change | `"+5"`, `"-5"` (percent points, 1–100) or `"40"` (the level, 0–100); always a string |
+| audio target | `"output"` (the default sink), `"input"` (the default source) |
 
 ### The catalogue
 
@@ -690,6 +692,28 @@ delivery explicitly and is what scripts want.
 | `resize-window-interactive` | window | on a pointer binding: resizes it from the edges of the quarter the pointer is in |
 
 Over the IPC both answer `invalid-params`.
+
+#### The native panel
+
+These act on Skarn's own panel (`[general] panel = true`). With the panel off they answer
+`unsupported` with `data.feature = "panel"`. There is no `unlock` action: only the lock screen
+unlocks.
+
+| Action | Fields | Class | Does | Reply |
+|--------|--------|-------|------|-------|
+| `lock` | – | session | locks the session with the panel's lock screen; already locked (by any locker), nothing happens. Refused locking is `unsupported` with `data.feature = "auth"` | `{}` |
+| `panel-toggle` | **`popup`**: `"launcher"`, `"calendar"`, `"notifications"`, `"mixer"`, `"control-centre"`, `"clipboard"`, `"wallpaper"`, `"power"`; *`output`* = `"focused"` | window | opens that popup on the output's panel (the clipboard manager at the pointer), or closes it if it is the one open there. While the session is locked it is `input-blocked` (`data.reason = "locked"`); `output` is resolved as `focus-output`'s is (`no-such-output`, `no-outputs`; `"*"` is `invalid-params`); an output without a bar (`[panel] outputs`) is `no-such-output`; a popup this build does not have yet is `unsupported` (`data.feature = "panel-<popup>"`) | `{output}` |
+| `volume` | **`change`**: `"+N"`, `"-N"` (percent points, 1–100) or `"N"` (0–100), always a string; *`target`* = `"output"` | window | the default sink's (`"output"`) or source's (`"input"`) volume, clamped to 0–100 %; a raise unmutes. Without the panel helper or a sound server, `unsupported` (`data.feature = "audio"`) | `{}` |
+| `toggle-mute` | **`target`** = `"output"` | window | mutes or unmutes the default sink or source; `unsupported` (`"audio"`) as `volume` | `{}` |
+| `media` | **`command`**: `"play-pause"`, `"next"`, `"previous"`, `"stop"` | window | the preferred media player (the one playing, else the last that played); `stop` pauses it (the panel keeps showing its track); no player: nothing happens. Without the panel helper, `unsupported` (`data.feature = "media"`) | `{}` |
+
+With the panel on and `[general] default_binds = true`, Skarn adds a second set of default
+bindings for these, after its own and before `[binds]` (which overrides them chord by chord, as
+it does the first set): `Super+Space` opens the launcher, `Super+C` the clipboard manager,
+`Super+W` the wallpaper picker, `Super+L` locks, and the media keys (`XF86AudioRaiseVolume` and
+`XF86AudioLowerVolume` by 5 points with `repeat`, `XF86AudioMute`, `XF86AudioMicMute`,
+`XF86AudioPlay`, `XF86AudioPause`, `XF86AudioNext`, `XF86AudioPrev`) work while the session is
+locked. `skarn --check-config` notes every `[binds]` entry that overrides one of them.
 
 ### While one of Skarn's dialogs is up
 

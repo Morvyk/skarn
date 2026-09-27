@@ -24,10 +24,11 @@ use std::{fmt, path::Path};
 
 use serde_json::{json, Value};
 use skarn_ipc::{
-    action::{Command, Dimension, Direction, LayoutRef, Signal, Toggle},
+    action::{Command, Dimension, Direction, LayoutRef, MediaCommand, PanelPopupName, Signal, Toggle},
     model::Peer,
     Action, ActionReply, ClassSet, ErrorBody, ErrorCode, Event, OutputRef,
 };
+use skarn_panel_proto::panel::MprisCmd;
 use smithay::{
     desktop::{Window, WindowSurface},
     input::keyboard::Layout,
@@ -40,6 +41,7 @@ use super::{window_data::IpcWindowData, ConnId, JobId};
 use crate::{
     client::ClientState,
     hooks::WindowChange,
+    panel::apply::PanelToggle,
     state::{KeyboardFocusTarget, Skarn},
     window as win,
     workspace::{actions::workspace_error, reference::WorkspaceTarget, ActivationSource},
@@ -141,11 +143,29 @@ fn pointer_binds_only(action: &Action) -> IpcError {
 
 /// The answer of an action whose package has not landed yet (contract A22).
 fn unsupported(feature: &str) -> ActionStart {
-    ActionStart::Done(Err(IpcError::new(
+    ActionStart::Done(Err(unsupported_error(feature)))
+}
+
+/// [`unsupported`]'s error.
+fn unsupported_error(feature: &str) -> IpcError {
+    IpcError::new(
         ErrorCode::Unsupported,
         format!("{feature} is not supported by this build of Skarn yet"),
     )
-    .with_data(json!({ "feature": feature }))))
+    .with_data(json!({ "feature": feature }))
+}
+
+/// What the `media` action asks a player (S2 A5 → 01's `MprisCmd`). MPRIS's `Stop` is not
+/// offered to the panel (a stopped player drops its track, which the media card would lose), so
+/// `stop` pauses.
+#[allow(dead_code)] // The media arm is S2 CMP.11's.
+pub(crate) fn mpris_command(command: MediaCommand) -> MprisCmd {
+    match command {
+        MediaCommand::PlayPause => MprisCmd::PlayPause,
+        MediaCommand::Next => MprisCmd::Next,
+        MediaCommand::Previous => MprisCmd::Previous,
+        MediaCommand::Stop => MprisCmd::Pause,
+    }
 }
 
 fn done() -> ActionStart {
@@ -457,6 +477,51 @@ impl Skarn {
             Action::MoveWindowInteractive {} | Action::ResizeWindowInteractive {} => {
                 ActionStart::Done(Err(pointer_binds_only(action)))
             }
+
+            // The native panel (S2 contract A5): nothing to act on with the panel off.
+            Action::Lock {}
+            | Action::PanelToggle { .. }
+            | Action::Volume { .. }
+            | Action::ToggleMute { .. }
+            | Action::Media { .. }
+                if !self.panel.enabled =>
+            {
+                unsupported("panel")
+            }
+            Action::PanelToggle { popup, output } => ActionStart::Done(self.panel_toggle_arm(*popup, output, origin)),
+            // The lock screen's (S2 CMP.14).
+            Action::Lock {} => unsupported("lock"),
+            // The mixer's (S2 CMP.10); without the helper's audio they will answer this too.
+            Action::Volume { .. } | Action::ToggleMute { .. } => unsupported("audio"),
+            // The control centre's media card (S2 CMP.11), through [`mpris_command`].
+            Action::Media { .. } => unsupported("media"),
+        }
+    }
+
+    /// `panel-toggle` with the panel on: refused while the session is locked (the lock screen
+    /// holds the outputs), else the popup opens or closes on the output `output` names.
+    fn panel_toggle_arm(&mut self, popup: PanelPopupName, output: &OutputRef, origin: &ActionOrigin) -> ActionResult {
+        if self.is_locked() {
+            return Err(
+                IpcError::new(ErrorCode::InputBlocked, "panel-toggle: the session is locked")
+                    .with_data(json!({ "reason": "locked" })),
+            );
+        }
+        let name = self.resolve_output_ref(output)?;
+        match self.panel_toggle_action(popup, &name) {
+            PanelToggle::Toggled => {
+                debug!(popup = popup.as_str(), output = name, "panel popup toggled by {origin}");
+                Ok(ActionReply {
+                    output: Some(name),
+                    ..ActionReply::default()
+                })
+            }
+            PanelToggle::NoBar => Err(IpcError::new(
+                ErrorCode::NoSuchOutput,
+                format!("panel-toggle: {name} has no panel"),
+            )
+            .with_data(json!({ "output": name }))),
+            PanelToggle::NotYet => Err(unsupported_error(&format!("panel-{popup}"))),
         }
     }
 
@@ -1260,6 +1325,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_panels_actions_need_their_classes() {
+        // S2's 00 §1.4 rows.
+        for (action, class) in [
+            ("lock", Class::Session),
+            (r#"{"panel-toggle":"launcher"}"#, Class::Window),
+            (r#"{"volume":"+5"}"#, Class::Window),
+            ("toggle-mute", Class::Window),
+            (r#"{"media":"next"}"#, Class::Window),
+        ] {
+            let action: Action = action.parse().unwrap();
+            assert_eq!(action.class(), class, "{action}");
+            assert!(action.bindable() && !action.pointer_only(), "{action}");
+            let err = precheck(&action, &ipc(&[Class::Read])).unwrap_err();
+            assert_eq!(err.code, ErrorCode::PermissionDenied, "{action}");
+            assert_eq!(precheck(&action, &ipc(&[class])), Ok(()), "{action}");
+        }
+    }
+
+    #[test]
+    fn media_stop_pauses() {
+        assert_eq!(mpris_command(MediaCommand::PlayPause), MprisCmd::PlayPause);
+        assert_eq!(mpris_command(MediaCommand::Next), MprisCmd::Next);
+        assert_eq!(mpris_command(MediaCommand::Previous), MprisCmd::Previous);
+        assert_eq!(mpris_command(MediaCommand::Stop), MprisCmd::Pause);
+    }
+
     fn at(x: f64, y: f64) -> Point<f64, Logical> {
         Point::from((x, y))
     }
@@ -1850,5 +1942,34 @@ mod seat_tests {
             "x".repeat(MAX_EVENT_DATA)
         );
         assert_eq!(run(&mut harness, &big).unwrap_err(), "too-large");
+    }
+
+    #[test]
+    fn the_panels_actions_are_unsupported_with_the_panel_off() {
+        let Some(mut harness) = one_output() else {
+            return;
+        };
+        assert!(!harness.state.panel.enabled);
+        for action in [
+            r#""lock""#,
+            r#"{"panel-toggle":"launcher"}"#,
+            r#"{"panel-toggle":{"popup":"power","output":"A"}}"#,
+            r#"{"volume":"-5"}"#,
+            r#""toggle-mute""#,
+            r#"{"media":"play-pause"}"#,
+        ] {
+            let parsed: Action = action.parse().unwrap();
+            let ActionStart::Done(Err(err)) = harness.state.run_action(&parsed, &ActionContext::bind()) else {
+                panic!("{action} is refused at once");
+            };
+            assert_eq!(err.code, ErrorCode::Unsupported, "{action}");
+            assert_eq!(err.data, Some(json!({ "feature": "panel" })), "{action}");
+        }
+        // Locked or not: the panel being off comes first.
+        harness.state.lock_abandoned_for_test();
+        assert_eq!(
+            run(&mut harness, r#"{"panel-toggle":"launcher"}"#).unwrap_err(),
+            "unsupported"
+        );
     }
 }

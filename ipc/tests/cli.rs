@@ -265,6 +265,19 @@ fn every_command_sends_the_expected_request() {
             "action",
             json!({"key": {"key": "Super_L", "state": "press", "binds": true}}),
         ),
+        // The panel's actions (S2 A5): a volume that reads as a JSON number is the string.
+        (
+            vec!["panel-toggle", "launcher"],
+            "action",
+            json!({"panel-toggle": "launcher"}),
+        ),
+        (vec!["volume", "-5"], "action", json!({"volume": "-5"})),
+        (
+            vec!["volume", "40", "target=input"],
+            "action",
+            json!({"volume": {"change": "40", "target": "input"}}),
+        ),
+        (vec!["lock"], "action", json!("lock")),
         (vec!["click"], "action", json!({"pointer-button": "left"})),
         (vec!["click", "right"], "action", json!({"pointer-button": "right"})),
         (

@@ -324,6 +324,36 @@ vrr = "auto"
 #   { toggle-hdr = "DP-1" }     toggle HDR on that output ("*" = the output under the
 #                               pointer) until the next config reload
 #
+# With the native panel ([general] panel = true), also:
+#   { panel-toggle = "launcher" }
+#                               open or close a popup of the panel on the focused output:
+#                               "launcher", "calendar", "notifications", "mixer",
+#                               "control-centre", "clipboard", "wallpaper", "power"
+#   "lock"                      lock the session with the panel's lock screen
+#   { volume = "+5" }           the default speakers' volume: "+5", "-5" or "40" (percent);
+#                               { volume = { change = "+5", target = "input" } } is the
+#                               microphone's
+#   "toggle-mute"               mute the default speakers; { toggle-mute = "input" } the
+#                               microphone
+#   { media = "play-pause" }    the media player: "play-pause", "next", "previous", "stop"
+# and a second set of default bindings, added after the one below (so this table
+# overrides them the same way, and default_binds = false drops them too;
+# `skarn --check-config` notes an entry here that overrides one):
+#   "Super+Space" = { panel-toggle = "launcher" }
+#   "Super+C" = { panel-toggle = "clipboard" }
+#   "Super+L" = "lock"
+#   "Super+W" = { panel-toggle = "wallpaper" }
+#   "XF86AudioRaiseVolume" = { volume = "+5", repeat = true, when-locked = true }
+#   "XF86AudioLowerVolume" = { volume = "-5", repeat = true, when-locked = true }
+#   "XF86AudioMute" = { toggle-mute = "output", when-locked = true }
+#   "XF86AudioMicMute" = { toggle-mute = "input", when-locked = true }
+#   "XF86AudioPlay" and "XF86AudioPause" = { media = "play-pause", when-locked = true }
+#   "XF86AudioNext" = { media = "next", when-locked = true }
+#   "XF86AudioPrev" = { media = "previous", when-locked = true }
+# Other panel bindings to add yourself, for example:
+#   "Super+A" = { panel-toggle = "control-centre" }
+#   "Super+Shift+P" = { panel-toggle = "power" }
+#
 # Mouse buttons: a chord whose key is MouseLeft, MouseRight, MouseMiddle, MouseBack
 # or MouseForward (with at least one modifier) is a pointer binding, and takes one of
 # two actions, without flags:
