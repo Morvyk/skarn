@@ -629,9 +629,12 @@ fn an_uninstalled_build_uses_its_trees_pam_directory() {
     auth.wait();
     let log = auth.log_text();
     let file = tree.join("data/pam").join(&service);
+    // The helper names the file by its resolved path: the tree may sit behind a symlinked target
+    // directory, so either spelling counts.
+    let spellings = [file.display().to_string(), fs::canonicalize(&file).unwrap().display().to_string()];
     let named: Vec<&str> = log
         .lines()
-        .filter(|line| line.contains(" INFO ") && line.contains(&*file.display().to_string()))
+        .filter(|line| line.contains(" INFO ") && spellings.iter().any(|path| line.contains(path.as_str())))
         .collect();
     assert_eq!(named.len(), 1, "one info line names the file: {log}");
 
