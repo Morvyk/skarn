@@ -52,6 +52,7 @@ pub mod prefs;
 
 pub mod dbusmenu;
 pub mod tray;
+pub mod wallpapers;
 
 /// How long a service that panicked waits before it starts again.
 pub const RESTART_DELAY: Duration = Duration::from_secs(1);
@@ -81,6 +82,7 @@ pub fn registry() -> Vec<ServiceSpec> {
         mpris::spec(),
         calc::spec(),
         clipboard::spec(),
+        wallpapers::spec(),
     ]
 }
 

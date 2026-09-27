@@ -74,6 +74,12 @@ inotify = "0.11"
 # `StreamExt` for zbus's signal streams (logind's `PrepareForSleep`, the session's `Lock`). The
 # portal's version.
 futures-util = { version = "0.3", default-features = false }
+# Wallpapers (01 §7.3.10): the ids are SipHash-1-3 of the canonical path, which std offers only
+# as an unstable, unkeyed hasher; the thumbnails are PNGs with the specification's `Thumb::URI`
+# and `Thumb::MTime` text chunks, which `image` neither writes nor reads. The versions the tree
+# already builds.
+siphasher = "1"
+png = "0.18"
 
 [dev-dependencies]
 tempfile = "3"
