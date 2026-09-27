@@ -853,6 +853,27 @@ packages must do.`
   panel_desktop backdrop itself. The rasters counter counts surfaces painted with a new layout or
   scale. KIT.14 owns the bar/popup/fullscreen/damage preview scenes (the fullscreen case has no test
   yet: KIT.14 or TEST.* must add it).
+* **L22 (wave 6, CORE.4).** `ClipboardOwner::Client { source, client: Option<Client> }` (pid, app id,
+  sandbox looked up in the body); `ClipboardOwner` lives in src/hooks.rs. selection.rs routes both
+  data-control devices through a `DataControlSetter` dispatcher that records the requesting client
+  (wl_data_device: the keyboard-focused client). `restore_owned_selection(OwnedSelection) -> u64`
+  marks a restore `from_history`. The hook also fires from XWM `cleared_selection` and
+  `clear_owned_selection`. An X11 owner's app id is the focused X11 window's class. A want for an
+  unoffered type is dropped and the offer stays. `ProtocolError::Clipboard`, `panel_queue_with`.
+* **L23 (wave 6, KIT.5).** `Painter::paint_under(under, frame, cx)` draws a surface's shadow behind it;
+  `ColorManaged::inner()`, `ShadowElement::shadow()`; `render::shadow_coverage` (CPU model) is
+  exported for KIT.14's checks. Blur is at least 0.5 physical px; a spread also grows corner radii;
+  the shadow is not cut out under the card (a translucent card darkens it ~2%).
+* **L24 (wave 6, KIT.8).** Press, drag and hover timing live in the host's `HostInput` (not in
+  `WidgetState`). Tooltips: a hit opts in with `HitOpts.tooltip`; after 500 ms `ShellHost::tooltip()`
+  names it and the owner draws it. Text fields are `Frame::text_stop`; `ShellKeys::Text` when one has
+  focus; `ShellKeys::Secure` whenever a secure-band surface is open. Wallpaper-band presses are not
+  swallowed (S1's desktop click path still runs). `Skarn::panel_ensure_layouts` lays out stale
+  surfaces before pointer and key handling.
+* **L25 (wave 6, KIT.9).** `BarZone` keeps a height per output name (the rect is computed on demand).
+  `LastZone` holds the combined work area (layers plus strip), output-local. A refit republishes the
+  IPC outputs topic. `panel_zone_sync()` is called from `panel_host_sync_surfaces` and the host's
+  output handling.
 
 ---
 
