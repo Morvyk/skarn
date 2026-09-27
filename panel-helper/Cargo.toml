@@ -30,7 +30,7 @@ harness = false
 skarn-panel-proto = { path = "../panel-proto", features = ["panel", "tokio"] }
 # The runtime: one thread for the link, the publisher and the services, plus a blocking pool of 4
 # (01 §7.2). The portal's version.
-tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal", "io-util"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal", "io-util", "process"] }
 # The session and system buses (01 §7.3.1), the names claimed first (contract A16). The portal's
 # version.
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
@@ -38,9 +38,12 @@ zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 landlock = "0.4"
 # The entry checks (the death signal, the link's type and peer), `no_new_privs`, `poll` for Skarn's
 # `Hello`. The version Skarn uses.
-rustix = { version = "1", features = ["process", "net", "fs", "event", "thread"] }
+rustix = { version = "1", features = ["process", "net", "fs", "event", "thread", "time"] }
 # `close_range`, which rustix does not wrap (as the portal's file chooser does).
 libc = "0.2"
+# NVIDIA's load and memory (01 §7.3.11). The library is opened at run time (dlopen), so the helper
+# needs no NVIDIA driver to link or run; without one the GPU is simply not read.
+nvml-wrapper = "0.13"
 # The state files (01 §7.4).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
