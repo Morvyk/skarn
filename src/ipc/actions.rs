@@ -489,8 +489,14 @@ impl Skarn {
                 unsupported("panel")
             }
             Action::PanelToggle { popup, output } => ActionStart::Done(self.panel_toggle_arm(*popup, output, origin)),
-            // The lock screen's (S2 CMP.14).
-            Action::Lock {} => unsupported("lock"),
+            // The lock screen's (S2 CMP.14): a session locked already (by anyone) is fine; a lock
+            // skarn-auth could not open is refused (contract A11).
+            Action::Lock {} => match self.lock_internal(crate::lock::LockReason::User) {
+                crate::lock::LockStart::Locked | crate::lock::LockStart::Already => {
+                    ActionStart::Done(Ok(ActionReply::default()))
+                }
+                crate::lock::LockStart::Refused => unsupported("auth"),
+            },
             // The mixer's (S2 CMP.10); without the helper's audio they will answer this too.
             Action::Volume { .. } | Action::ToggleMute { .. } => unsupported("audio"),
             // The control centre's media card (S2 CMP.11), through [`mpris_command`].

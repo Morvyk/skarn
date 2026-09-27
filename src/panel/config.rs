@@ -1314,6 +1314,12 @@ impl Skarn {
     /// the areas what changed through [`Skarn::on_panel_config_changed`], unless nothing did.
     /// Called by [`Skarn::try_reload_config`] after [`Skarn::apply_config`].
     pub fn apply_panel_config(&mut self, old: &Config, new: &Config) {
+        // Switching the panel off waits while its lock screen holds the session (S2 CMP.14).
+        let deferred = self.panel_lock_defers(old, new);
+        let (old, new) = match &deferred {
+            Some((old, new)) => (old, new),
+            None => (old, new),
+        };
         let diff = PanelConfigDiff::between(old, new, &PathEnv::current());
         self.panel.enabled = new.general.panel;
         if self.panel.config != new.panel {

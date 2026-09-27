@@ -196,6 +196,10 @@ pub enum KeyAction {
     /// A key pressed while one of the panel's surfaces has the keyboard: it goes to the panel's
     /// host ([`Skarn::panel_key`]).
     Shell(UiKey),
+    /// A physical key pressed while the panel's lock screen holds the session (S2 CMP.14,
+    /// contract A10): nobody has the keyboard then, and the key goes straight to the lock screen
+    /// ([`Skarn::panel_lock_key`]), never through the host's queues.
+    LockUi(UiKey),
 }
 
 /// What the keyboard filter does for the panel (02 §9.7), from what has the keyboard.
@@ -457,8 +461,9 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
     /// A key went down while the session is locked: a VT switch key switches (`vt`: physical
     /// input only), a bind with `when-locked = true` fires (`binds`: for a synthetic key, when its
     /// caller asked for binds), and every other key goes to the lock surface that has the
-    /// keyboard ([`KeyFilter::lock_focused`]), or nowhere. Dialogs and global shortcuts get
-    /// nothing.
+    /// keyboard ([`KeyFilter::lock_focused`]), or, while the panel's lock screen shows (its
+    /// secure band, [`ShellKeys::Secure`]), a physical one to the lock screen
+    /// ([`KeyAction::LockUi`]), or nowhere. Dialogs and global shortcuts get nothing.
     fn press_locked(&self, key: UiKey, vt: bool, binds: bool, suppressed: &mut Vec<Keycode>) -> Option<KeyAction> {
         let raw = key.modified.raw();
         if vt && (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw) {
@@ -478,6 +483,10 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
             return None;
         }
         suppressed.push(key.keycode);
+        // `vt` is set for physical keys only: a synthetic one never types into the lock screen.
+        if vt && self.shell == ShellKeys::Secure {
+            return Some(KeyAction::LockUi(key));
+        }
         Some(KeyAction::Swallowed)
     }
 
@@ -765,8 +774,10 @@ impl Skarn {
             Some(KeyAction::Release(keycode)) => {
                 self.ui_key_released(keycode);
                 self.panel_key_released(keycode);
+                self.panel_lock_key_released(keycode);
             }
             Some(KeyAction::Shell(key)) => self.panel_key(key),
+            Some(KeyAction::LockUi(key)) => self.panel_lock_key(key),
             Some(KeyAction::ShortcutDown(keycode, grab)) => self.portal.grabs.press(keycode, grab, now),
             Some(KeyAction::ShortcutUp(keycode)) => {
                 self.portal.grabs.release(keycode, now);
@@ -2343,5 +2354,54 @@ mod tests {
             locked.press_synthetic(a, true, &mut Vec::new()),
             Some(KeyAction::Swallowed)
         );
+    }
+
+    /// The native lock (S2 CMP.14, contract A10): with its lock screen showing and nobody holding
+    /// the keyboard, a person's keys go to the lock screen, VT switches and when-locked binds
+    /// keep their priority, and a synthetic key reaches nothing.
+    #[test]
+    fn the_native_lock_screen_gets_the_physical_keys_only() {
+        const KEY_M: u32 = 58;
+        let mute = Action::spawn(Command::Shell("mute".into()));
+        let mut locked_mute = parse_keybind("Super+M", mute.clone()).unwrap();
+        locked_mute.locked = true;
+        let binds = vec![parse_keybind("Super+Return", Action::EXIT).unwrap(), locked_mute];
+        let grabs = grabs(&[]);
+        let vt = key(KEY_F2, ctrl_alt(), Keysym::F2, Keysym::XF86_Switch_VT_2);
+        let muted = key(KEY_M, mods(true, false), Keysym::m, Keysym::m);
+        let exit = key(KEY_RETURN, mods(true, false), Keysym::Return, Keysym::Return);
+        let typed = UiKey {
+            text: Some('a'),
+            ..key(KEY_A, ModifiersState::default(), Keysym::a, Keysym::a)
+        };
+        let lock = KeyFilter {
+            locked: true,
+            lock_focused: false,
+            shell: ShellKeys::Secure,
+            ..filter(&binds, &grabs, false)
+        };
+        let mut suppressed = Vec::new();
+        assert_eq!(lock.press(vt, &mut suppressed), Some(KeyAction::VtSwitch(2)));
+        assert_eq!(lock.press(muted, &mut suppressed), Some(KeyAction::Bind(mute)));
+        assert_eq!(lock.press(typed, &mut suppressed), Some(KeyAction::LockUi(typed)));
+        assert_eq!(lock.press(exit, &mut suppressed), Some(KeyAction::LockUi(exit)));
+        assert_eq!(suppressed, [KEY_F2, KEY_M, KEY_A, KEY_RETURN].map(Keycode::new));
+        assert_eq!(
+            lock.release(Keycode::new(KEY_A), &mut suppressed),
+            Some(KeyAction::Release(Keycode::new(KEY_A)))
+        );
+        // Synthetic keys: nothing, not even the when-locked bind.
+        for key in [typed, muted, exit] {
+            assert_eq!(
+                lock.press_synthetic(key, true, &mut Vec::new()),
+                Some(KeyAction::Swallowed)
+            );
+        }
+        // Without the lock screen (a lock that has no UI yet) a person's key goes nowhere.
+        let blank = KeyFilter {
+            shell: ShellKeys::None,
+            ..lock
+        };
+        assert_eq!(blank.press(typed, &mut Vec::new()), Some(KeyAction::Swallowed));
     }
 }

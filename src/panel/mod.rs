@@ -29,6 +29,8 @@ pub mod notifications;
 pub mod tray;
 pub mod workspaces;
 pub mod tasks;
+pub mod idle;
+pub mod lock_screen;
 
 /// The panel's state (contract A2).
 #[derive(Debug, Default)]
@@ -55,6 +57,8 @@ pub struct Panel {
     pub zone: zone::BarZone,
     /// The components, the compositor's facts they draw from and what they have open (CMP.1).
     pub ui: component::PanelUi,
+    /// The idle lock and screen-off timer (CMP.14).
+    pub idle: idle::PanelIdle,
 }
 
 impl Panel {

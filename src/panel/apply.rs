@@ -110,6 +110,8 @@ impl Skarn {
         }
         self.panel_apply_intents(intents, None);
         self.panel_toasts_model_changed();
+        // The lock screen's (CMP.14): logind's `Lock`, the sleep notice, the unlock attempts.
+        self.panel_lock_events(&events);
         for event in events {
             if let PanelEvent::NotificationArrived { id, replaced } = event {
                 self.panel_notification_arrived(id, replaced);
@@ -186,6 +188,10 @@ impl Skarn {
         for id in ui.toasts.wall_changed(&ui.world) {
             ui.bump(&mut panel.host, id);
         }
+        // The lock screen's time and date (CMP.14).
+        if ui.lock.wall_changed(&ui.world) {
+            ui.bump_lock(&mut panel.host);
+        }
         if !self.panel.ui.applying {
             self.panel_tooltip_refresh();
         }
@@ -247,6 +253,8 @@ impl Skarn {
                 }
             }
         }
+        // The lock screen follows the lock (CMP.14).
+        self.panel_lock_sync();
         self.panel_ui_tick();
     }
 
@@ -637,6 +645,8 @@ impl Skarn {
     /// The body of `on_panel_config_changed` for the components: the config they read, and the
     /// bar laid out again.
     pub(crate) fn panel_ui_config_changed(&mut self, diff: &PanelConfigDiff) {
+        // The idle timers (CMP.14).
+        self.panel_idle_config_changed(diff);
         let panel = &mut self.panel;
         let ui = &mut panel.ui;
         ui.world.config = panel.config.clone();
@@ -1006,7 +1016,6 @@ mod tests {
         };
         let _watchdog = Watchdog::new("the panel's actions");
         for (action, feature) in [
-            ("lock", "lock"),
             (r#"{"volume":"+5"}"#, "audio"),
             (r#"{"toggle-mute":"input"}"#, "audio"),
             (r#"{"media":"next"}"#, "media"),

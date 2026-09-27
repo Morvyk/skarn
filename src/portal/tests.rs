@@ -217,7 +217,8 @@ impl TestState {
                 | KeyAction::VtSwitch(_)
                 | KeyAction::Swallowed
                 | KeyAction::ClientBind { .. }
-                | KeyAction::Shell(_),
+                | KeyAction::Shell(_)
+                | KeyAction::LockUi(_),
             )
             | None => {}
         }

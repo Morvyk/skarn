@@ -145,9 +145,42 @@ pub fn task_close(windows: usize) -> &'static str {
     }
 }
 
+// ---- the lock screen (CMP.14) --------------------------------------------------------------
+
+/// The password field's placeholder until PAM asks something else.
+pub const LOCK_PASSWORD: &str = "Password";
+/// A wrong password (PAM's `Wrong`).
+pub const LOCK_WRONG: &str = "Wrong password";
+/// An attempt that got no answer within its 60 s.
+pub const LOCK_TIMED_OUT: &str = "Authentication timed out";
+/// skarn-auth starting or restarting: the field waits (03 §6.11.6).
+pub const LOCK_RESTARTING: &str = "Authentication service restarting…";
+/// The field's placeholder while skarn-auth cannot check passwords.
+pub const LOCK_UNAVAILABLE_FIELD: &str = "Authentication unavailable";
+/// The line under the field then: the way out (03 §6.11.6).
+pub const LOCK_UNAVAILABLE: &str = "Authentication unavailable. Switch to a text console (Ctrl+Alt+F2) to recover.";
+/// Under the field while Caps Lock is on.
+pub const CAPS_LOCK_ON: &str = "Caps Lock is on";
+/// The notification of a lock refused because nothing could unlock it (contract A11).
+pub const LOCKING_UNAVAILABLE: &str = "Locking is unavailable";
+pub const LOCKING_UNAVAILABLE_BODY: &str = "Skarn cannot check passwords, so the screen was not locked.";
+
+/// The lock screen's date, without the year: "Sunday 27 September" (03 §6.11.2).
+pub fn lock_date(date: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    let weekday = WEEKDAYS[date.weekday().num_days_from_monday() as usize];
+    format!("{weekday} {} {}", date.day(), month_name(date.month()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lock_screen_names_the_day_without_the_year() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 9, 27).unwrap();
+        assert_eq!(lock_date(date), "Sunday 27 September");
+    }
 
     #[test]
     fn a_pill_says_what_it_is_and_how_full() {

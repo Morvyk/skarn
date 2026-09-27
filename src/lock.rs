@@ -23,6 +23,16 @@
 //! resolves against the lock that holds the session ([`unlock_verdict`]): that lock must be gone
 //! (it is destroyed by the request) while its client is still connected.
 //!
+//! # The native lock (S2 CMP.14)
+//!
+//! With the panel on, Skarn locks by itself too ([`Skarn::lock_internal`], [`LockPhase::Internal`]):
+//! the screens are blanked as for a locker, and every output shows the panel's lock screen in its
+//! secure band, an overlay no capture contains (`crate::panel::lock_screen`). There is no lock
+//! surface and nobody holds the keyboard: the key filter hands a person's keys to the lock
+//! screen. Only PAM's `Unlocked` for an attempt of this lock ends it ([`Skarn::unlock_internal`]);
+//! a client locker is refused meanwhile, unless skarn-auth can no longer unlock, when one may
+//! take over as from a locker that died. A frame counts as locked once it held the lock screen.
+//!
 //! # Where the rest of Skarn looks
 //!
 //! Every output carries a [`LockView`] in its user data while the session is locked
@@ -315,6 +325,45 @@ fn update_lock_view(output: &Output, update: impl FnOnce(&mut LockView) -> bool)
     view.as_mut().is_some_and(update)
 }
 
+/// Why the native lock (S2's lock screen, [`LockPhase::Internal`]) locked the session: for the
+/// log, and so that each way in is tested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockReason {
+    /// `Super+L`, the `lock` action.
+    User,
+    /// `[idle] lock_after` passed without input.
+    Idle,
+    /// The machine is about to sleep (logind's `PrepareForSleep`, through the panel helper).
+    Sleep,
+    /// logind's `Lock` (`loginctl lock-session`).
+    Logind,
+    /// The power grid's Lock tile.
+    PowerGrid,
+}
+
+impl fmt::Display for LockReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            LockReason::User => "user",
+            LockReason::Idle => "idle",
+            LockReason::Sleep => "sleep",
+            LockReason::Logind => "logind",
+            LockReason::PowerGrid => "power grid",
+        })
+    }
+}
+
+/// What [`Skarn::lock_internal`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockStart {
+    /// The session was unlocked and is locked now.
+    Locked,
+    /// Someone holds the session locked already: nothing changed.
+    Already,
+    /// skarn-auth could not unlock it (contract A11): the session stays unlocked.
+    Refused,
+}
+
 /// Where the lock is (01 §9.2).
 #[derive(Debug, Default)]
 pub enum LockPhase {
@@ -337,6 +386,14 @@ pub enum LockPhase {
     /// The locker died while locked (or while locking): the session stays locked until a new
     /// locker unlocks it.
     Abandoned { generation: u64 },
+    /// The panel's own lock screen holds the session (S2 CMP.14): no client, no lock surface,
+    /// the UI is the panel's secure band, and only PAM's `Unlocked` for this generation ends it
+    /// ([`Skarn::unlock_internal`]).
+    Internal {
+        generation: u64,
+        since: Instant,
+        reason: LockReason,
+    },
 }
 
 /// [`LockPhase`] without its objects, for the pure decisions.
@@ -346,6 +403,7 @@ pub enum PhaseKind {
     Locking,
     Locked,
     Abandoned,
+    Internal,
 }
 
 impl LockPhase {
@@ -356,6 +414,7 @@ impl LockPhase {
             LockPhase::Locking { .. } => PhaseKind::Locking,
             LockPhase::Locked { .. } => PhaseKind::Locked,
             LockPhase::Abandoned { .. } => PhaseKind::Abandoned,
+            LockPhase::Internal { .. } => PhaseKind::Internal,
         }
     }
 
@@ -363,7 +422,7 @@ impl LockPhase {
     fn client(&self) -> Option<&ClientId> {
         match self {
             LockPhase::Locking { client, .. } | LockPhase::Locked { client, .. } => Some(client),
-            LockPhase::Unlocked | LockPhase::Abandoned { .. } => None,
+            LockPhase::Unlocked | LockPhase::Abandoned { .. } | LockPhase::Internal { .. } => None,
         }
     }
 
@@ -372,7 +431,7 @@ impl LockPhase {
         match self {
             LockPhase::Locking { locker, .. } => locker.ext_session_lock().is_alive(),
             LockPhase::Locked { lock, .. } => lock.is_alive(),
-            LockPhase::Unlocked | LockPhase::Abandoned { .. } => false,
+            LockPhase::Unlocked | LockPhase::Abandoned { .. } | LockPhase::Internal { .. } => false,
         }
     }
 }
@@ -388,12 +447,16 @@ pub enum LockRequest {
     Refuse,
 }
 
-/// What a lock request does in phase `phase`, once a locker that died was noticed.
-pub fn lock_request(phase: PhaseKind) -> LockRequest {
+/// What a lock request does in phase `phase`, once a locker that died was noticed. The native
+/// lock refuses a client locker unless `auth_failed` (skarn-auth can no longer unlock it: its
+/// binary is missing, it was given up on, or its PAM is unavailable): then a locker may take
+/// over, as from a locker that died (03 §6.11.1).
+pub fn lock_request(phase: PhaseKind, auth_failed: bool) -> LockRequest {
     match phase {
         PhaseKind::Unlocked => LockRequest::Start,
         PhaseKind::Abandoned => LockRequest::TakeOver,
-        PhaseKind::Locking | PhaseKind::Locked => LockRequest::Refuse,
+        PhaseKind::Internal if auth_failed => LockRequest::TakeOver,
+        PhaseKind::Locking | PhaseKind::Locked | PhaseKind::Internal => LockRequest::Refuse,
     }
 }
 
@@ -486,12 +549,19 @@ impl LockState {
         self.phase.kind()
     }
 
+    /// The generation of the current (or last) lock: the native lock screen's attempts belong
+    /// to it.
+    pub fn generation(&self) -> u64 {
+        self.current_generation()
+    }
+
     /// The generation of the current (or last) lock.
     fn current_generation(&self) -> u64 {
         match &self.phase {
             LockPhase::Locking { generation, .. }
             | LockPhase::Locked { generation, .. }
-            | LockPhase::Abandoned { generation } => *generation,
+            | LockPhase::Abandoned { generation }
+            | LockPhase::Internal { generation, .. } => *generation,
             LockPhase::Unlocked => self.generation,
         }
     }
@@ -573,16 +643,20 @@ impl Skarn {
     }
 
     /// The keyboard focus moved to `focus` (from `SeatHandler::focus_changed`): while the session
-    /// is locked only a lock surface may have it. Anything else is a path that forgot to ask
+    /// is locked only a lock surface may have it, and under the native lock nothing may (its keys
+    /// come through the key filter, contract A10). Anything else is a path that forgot to ask
     /// [`Skarn::lock_keeps_keyboard`]: logged, and corrected by [`Skarn::lock_refresh`] in the
     /// same loop turn (not from here: Smithay calls this from `set_focus`).
     pub(crate) fn lock_focus_changed(&mut self, focus: Option<&KeyboardFocusTarget>) {
         if !self.is_locked() {
             return;
         }
-        if let Some(focus) = focus.filter(|focus| !matches!(focus, KeyboardFocusTarget::Lock(_))) {
+        let internal = self.lock.phase.kind() == PhaseKind::Internal;
+        if let Some(focus) = focus.filter(|focus| internal || !matches!(focus, KeyboardFocusTarget::Lock(_))) {
             error!(?focus, "the keyboard focus left the lock screen; taking it back");
-            self.lock.restore_focus = Some(focus.clone());
+            if !matches!(focus, KeyboardFocusTarget::Lock(_)) {
+                self.lock.restore_focus = Some(focus.clone());
+            }
             self.lock.refocus = true;
         }
     }
@@ -659,10 +733,61 @@ impl Skarn {
         // focus of their surface).
         self.refresh_pointer_focus();
 
-        self.arm_lock_timer();
-        info!(generation, outputs = outputs.len(), "session locking");
+        match &self.lock.phase {
+            LockPhase::Internal { reason, .. } => {
+                info!(generation, outputs = outputs.len(), %reason, "session locked by the lock screen")
+            }
+            _ => {
+                self.arm_lock_timer();
+                info!(generation, outputs = outputs.len(), "session locking");
+            }
+        }
         self.on_lock_changed(true);
         self.lock_check();
+    }
+
+    /// Locks the session with the panel's own lock screen (S2 CMP.14, 03 §6.11.1): `Super+L` and
+    /// the `lock` action, the idle lock, the sleep lock, logind's `Lock`, the power grid's tile.
+    /// An unlocked session is blanked at once as for a locker ([`Skarn::start_lock`]), and every
+    /// output shows the lock screen in the panel's secure band from its next frame; a session
+    /// someone holds locked already is left as it is. Refused, the session staying unlocked with
+    /// one log line and a notification, when skarn-auth could not unlock it (contract A11).
+    pub fn lock_internal(&mut self, reason: LockReason) -> LockStart {
+        if self.is_locked() {
+            debug!(%reason, phase = ?self.lock.phase.kind(), "locked already");
+            return LockStart::Already;
+        }
+        if !self.panel_can_lock() {
+            self.panel_lock_refused(reason);
+            return LockStart::Refused;
+        }
+        self.lock.generation += 1;
+        self.lock.phase = LockPhase::Internal {
+            generation: self.lock.generation,
+            since: Instant::now(),
+            reason,
+        };
+        self.start_lock();
+        self.panel_lock_sync();
+        LockStart::Locked
+    }
+
+    /// Ends the native lock of `generation`: only the lock screen calls this, when PAM said
+    /// `Unlocked` for an attempt of this lock (03 §6.11.1). Nothing else ends a native lock: no
+    /// action, bind, client or logind `Unlock`. False (and nothing changes) when `generation`
+    /// does not hold the session.
+    pub fn unlock_internal(&mut self, generation: u64) -> bool {
+        match &self.lock.phase {
+            LockPhase::Internal {
+                generation: holding, ..
+            } if *holding == generation => {}
+            phase => {
+                warn!(generation, phase = ?phase.kind(), "an unlock for a lock that does not hold the session");
+                return false;
+            }
+        }
+        self.finish_unlock();
+        true
     }
 
     /// Re-checks `locked` every [`LOCK_SURFACE_WAIT`] while locking: the wait for the lock
@@ -698,12 +823,17 @@ impl Skarn {
         }
     }
 
-    /// What `output` says for the `locked` check.
+    /// What `output` says for the `locked` check. Under the native lock a frame counts as one
+    /// "with its lock surface" when it held the lock screen, the panel's secure band (A10).
     fn output_lock_status(&self, output: &Output) -> OutputLockStatus {
+        let internal = self.lock.phase.kind() == PhaseKind::Internal;
         match self.lock_presented(output) {
-            Some(presented) => OutputLockStatus {
+            Some((generation, with_surface)) => OutputLockStatus {
                 dark: self.output_power(output) == OutputPower::Off,
-                presented,
+                presented: (
+                    generation,
+                    with_surface || (internal && self.panel.host.secure_drawn(&output.name())),
+                ),
             },
             // No backend state: it shows nothing.
             None => OutputLockStatus {
@@ -717,6 +847,11 @@ impl Skarn {
     /// frame of a locked output, when an output is powered off, by the wait timer and once per
     /// loop turn while locking (an output that went away). Nothing unless locking.
     pub(crate) fn lock_check(&mut self) {
+        if self.lock.phase.kind() == PhaseKind::Internal {
+            // No `locked` to send: a sleep lock waiting for the lock screen to show is looked at.
+            self.panel_sleep_lock_check();
+            return;
+        }
         let LockPhase::Locking { since, generation, .. } = &self.lock.phase else {
             return;
         };
@@ -749,14 +884,25 @@ impl Skarn {
     /// Whether [`lock_ready`] holds now for the current (or last) lock's generation, the wait
     /// for the lock surfaces counted as over: every output presented a locked frame of it or is
     /// dark. For the sleep lock (S2 CORE.5), which asks for an abandoned lock too, where no
-    /// `locked` event says so.
+    /// `locked` event says so. Under the native lock a frame counts once it held the lock
+    /// screen, or any locked frame once [`LOCK_SURFACE_WAIT`] passed since it locked, as for a
+    /// locker.
     pub fn lock_ready_now(&self) -> bool {
         let statuses: Vec<OutputLockStatus> = self
             .space
             .outputs()
             .map(|output| self.output_lock_status(output))
             .collect();
-        lock_ready(self.lock.current_generation(), self.backend.is_active(), true, statuses)
+        let waited = match &self.lock.phase {
+            LockPhase::Internal { since, .. } => since.elapsed() >= LOCK_SURFACE_WAIT,
+            _ => true,
+        };
+        lock_ready(
+            self.lock.current_generation(),
+            self.backend.is_active(),
+            waited,
+            statuses,
+        )
     }
 
     /// The per-turn step of the lock (01 §16.1): an unlock asked for is resolved, a locker that
@@ -765,7 +911,7 @@ impl Skarn {
     pub fn lock_refresh(&mut self) {
         let unlock_pending = std::mem::take(&mut self.lock.unlock_pending);
         match self.lock.phase.kind() {
-            PhaseKind::Unlocked | PhaseKind::Abandoned => {}
+            PhaseKind::Unlocked | PhaseKind::Abandoned | PhaseKind::Internal => {}
             PhaseKind::Locking => {
                 if !self.lock.phase.locker_alive() {
                     self.lock_abandon("the locker went away before the session was locked");
@@ -880,6 +1026,8 @@ impl Skarn {
         }
         self.refresh_pointer_focus();
         self.on_lock_changed(false);
+        // `[general] panel = false` read while the lock screen held the session (S2 CMP.14).
+        self.panel_lock_apply_deferred();
     }
 
     /// Gives the keyboard to a lock surface if no live lock surface has it (or the safety net
@@ -891,6 +1039,16 @@ impl Skarn {
         };
         let refocus = std::mem::take(&mut self.lock.refocus);
         let focus = keyboard.current_focus();
+        if self.lock.phase.kind() == PhaseKind::Internal {
+            // The native lock has no lock surface: nobody has the keyboard, and its keys reach
+            // the lock screen through the key filter (contract A10). A `None` focus is right.
+            if focus.is_some() {
+                keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+                // Smithay does not report a cleared focus.
+                self.on_focus_changed(None);
+            }
+            return;
+        }
         let has_lock = matches!(&focus, Some(KeyboardFocusTarget::Lock(surface)) if surface.alive());
         if has_lock && !refocus {
             return;
@@ -1013,7 +1171,9 @@ impl SessionLockHandler for Skarn {
         if matches!(self.lock.phase.kind(), PhaseKind::Locking | PhaseKind::Locked) && !self.lock.phase.locker_alive() {
             self.lock_abandon("the locker went away");
         }
-        match lock_request(self.lock.phase.kind()) {
+        // A native lock that skarn-auth can no longer open gives way to a locker (03 §6.11.1).
+        let auth_failed = self.lock.phase.kind() == PhaseKind::Internal && !self.panel_can_lock();
+        match lock_request(self.lock.phase.kind(), auth_failed) {
             LockRequest::Start => {
                 self.lock.generation += 1;
                 self.lock.phase = LockPhase::Locking {
@@ -1026,7 +1186,15 @@ impl SessionLockHandler for Skarn {
             }
             LockRequest::TakeOver => {
                 let generation = self.lock.current_generation();
-                info!(generation, "a new locker takes over the abandoned lock");
+                let internal = self.lock.phase.kind() == PhaseKind::Internal;
+                if internal {
+                    warn!(
+                        generation,
+                        "skarn-auth cannot open the lock screen: a locker takes over"
+                    );
+                } else {
+                    info!(generation, "a new locker takes over the abandoned lock");
+                }
                 self.lock.surfaces.clear();
                 self.lock.phase = LockPhase::Locking {
                     locker: confirmation,
@@ -1034,6 +1202,10 @@ impl SessionLockHandler for Skarn {
                     since: Instant::now(),
                     generation,
                 };
+                if internal {
+                    // The lock screen goes: the locker's surfaces show instead.
+                    self.panel_lock_sync();
+                }
                 self.arm_lock_timer();
                 self.lock_check();
             }

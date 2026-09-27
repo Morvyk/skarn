@@ -1260,7 +1260,7 @@ impl Skarn {
             "popups": surfaces(Band::Popup),
             "toasts": surfaces(Band::Toast),
             // `internal` is CMP.14's, with the panel's own lock (A13).
-            "lock": { "phase": phase, "internal": false },
+            "lock": { "phase": phase, "internal": self.lock.phase() == PhaseKind::Internal },
         }))
     }
 
@@ -1742,12 +1742,12 @@ fn anchor_value(anchor: &Anchor) -> Value {
     value
 }
 
-/// The lock's phase in `panel-layout`.
+/// The lock's phase in `panel-layout`: the native lock is `locked` (with `internal: true`).
 fn phase_name(phase: PhaseKind) -> &'static str {
     match phase {
         PhaseKind::Unlocked => "unlocked",
         PhaseKind::Locking => "locking",
-        PhaseKind::Locked => "locked",
+        PhaseKind::Locked | PhaseKind::Internal => "locked",
         PhaseKind::Abandoned => "abandoned",
     }
 }

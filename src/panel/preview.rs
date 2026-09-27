@@ -18,6 +18,10 @@
 //! tooltip's text) and `panel-calendar` (the calendar open above it, September 2026: a second
 //! render damages nothing, and a minute passing only the clock). They open their surfaces as the
 //! panel does, but without the popups' shadow and fade, which KIT.5's and KIT.14's scenes check.
+//!
+//! The lock screen's (CMP.14): `panel-lock`, one wrong attempt shown over the fixture's blurred
+//! wallpaper (an in-memory picture of one colour, so the model can check it under its veil); a
+//! key typed damages only the field.
 
 use std::{error::Error, path::Path, sync::Arc, time::Duration};
 
@@ -271,6 +275,7 @@ pub(crate) fn run(
             preview_tray_menu(renderer, decorations, &output, dir, report)?;
             preview_clock(renderer, decorations, &output, dir, report)?;
             preview_task_menu(renderer, decorations, &output, dir, report)?;
+            preview_lock(renderer, decorations, &output, dir, report)?;
         }
     }
     Ok(())
@@ -1453,6 +1458,184 @@ pub(crate) fn preview_task_menu(
         &format!("{name}: moving along the menu damages two rows only"),
         rows.len() == 2 && damaged_exactly(&damage, &rows, scale),
         format!("damage {damage:?} within {rows:?}"),
+    );
+    Ok(())
+}
+
+// ---- the lock screen (CMP.14) --------------------------------------------------------------
+
+/// The lock screen at `output`: `panel-lock` (04 §2.5), the fixture's user over the fixture's
+/// blurred wallpaper with one wrong attempt shown, and its checks: the picture under its veil
+/// against the model (it counts as a fill of its colour at its opacity), one element per
+/// primitive, the anchors, an idle second render that damages nothing, and a key typed into the
+/// field that damages the field only and shows as a dot.
+pub(crate) fn preview_lock(
+    renderer: &mut VulkanRenderer,
+    decorations: &DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    use super::lock_screen::{LockScreen, FIELD};
+    use crate::ui::kit::image::ImageSource;
+
+    let name = output.name("panel-lock");
+    let host_size = output.logical();
+    let scale = Scale::from(output.scale);
+    let mut deco = Decorations::new(decorations);
+    // The preview may wait for the fonts; the panel never does.
+    deco.text_renderer();
+    deco.images_mut().register(
+        fixtures::LOCK_BACKGROUND,
+        ImageSource::Memory(Arc::new(fixtures::lock_background())),
+    );
+    renderer.set_output_color(output.color);
+    let theme = PanelTheme::from_config(decorations, &PanelConfig::default(), 1);
+    let now = Duration::from_secs(10);
+    let mut host = ShellHost::new();
+    let locked = OutputView {
+        locked: true,
+        ..OutputView::default()
+    };
+    host.set_output(fixtures::OUTPUT, host_size, output.scale, locked);
+    let id = host.open(SurfaceSpec::new(Band::Secure, fixtures::OUTPUT, Place::Cover), now);
+    let mut ui = PanelUi::default();
+    let mut world = World::new(theme.clone(), PanelConfig::default());
+    world.wall = fixtures::wall(now);
+    ui.world = world;
+    ui.surfaces.insert(id, UiSurface::Lock(fixtures::OUTPUT.to_owned()));
+    ui.lock = LockScreen::fixture(fixtures::OUTPUT, fixtures::LOCK_USER, Some(fixtures::LOCK_BACKGROUND));
+    let mut stats = PanelStats::default();
+    host.ensure_layouts(&ui, &mut deco, &theme, now, &mut stats);
+
+    let no_pictures = Pictures::none();
+    let mut painter = Painter::new();
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let origin = host.rect(id).map(|card| card.loc).unwrap_or_default();
+    // Frames until the picture is uploaded (within each frame's budget) and the fonts are in.
+    let mut age = 0;
+    let mut own = 0;
+    for _ in 0..64 {
+        deco.images_mut().begin_frame(renderer);
+        let frame = host.frame(id).ok_or("the lock screen is not laid out")?;
+        let elements = painter.elements(frame, origin, scale, renderer, &mut deco, &no_pictures, &output.color);
+        own = elements.len();
+        render(renderer, &mut tracker, &mut target, age, &elements)?;
+        age = 1;
+        if !painter.pending() && !painter.provisional() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let frame = host.frame(id).ok_or("the lock screen is not laid out")?;
+    report.check(
+        &format!("{name}: elements"),
+        !painter.pending() && own == frame.prims.len(),
+        format!("{own} elements for {} primitives", frame.prims.len()),
+    );
+    let anchors = host.anchors(fixtures::OUTPUT, &ui);
+    let anchor = |key: &str| anchors.iter().find(|anchor| anchor.key == key);
+    let label = |key: &str| anchor(key).and_then(|anchor| anchor.label.clone());
+    let field = anchor("lock:field").map(|anchor| anchor.rect).unwrap_or_default();
+    report.check(
+        &format!("{name}: the lock screen"),
+        label("lock:clock").as_deref() == Some("14:05")
+            && label("lock:error").as_deref() == Some(super::strings::LOCK_WRONG)
+            && label("lock:field").as_deref() == Some("0")
+            && anchor("lock").is_some_and(|anchor| anchor.rect.size == host_size)
+            && field.size.w == 340
+            && field.size.h == 46
+            && field.loc.x == (host_size.w - 340) / 2,
+        format!("{} anchors, the field at {field:?}", anchors.len()),
+    );
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    // The model: the picture as a fill of its one colour at its opacity.
+    let mut model = frame.clone();
+    let mut pictures = 0;
+    for prim in &mut model.prims {
+        if let Prim::Image {
+            key,
+            rect,
+            opacity,
+            clip,
+            image,
+            ..
+        } = prim
+        {
+            pictures += usize::from(*image == fixtures::LOCK_BACKGROUND);
+            *prim = Prim::Fill {
+                key: *key,
+                rect: *rect,
+                color: fixtures::LOCK_BLUR.with_alpha(*opacity),
+                radii: [0.0; 4],
+                clip: *clip,
+            };
+        }
+    }
+    report.check(
+        &format!("{name}: the blurred wallpaper"),
+        pictures == 1,
+        format!("{pictures} pictures of the fixture's blurred wallpaper"),
+    );
+    check_pixels(&name, output, &pixels, &[(&model, origin)], &no_pictures, report);
+
+    // Drawn again, nothing changed: nothing is damaged.
+    let frame = host.frame(id).ok_or("the lock screen is not laid out")?;
+    let elements = painter.elements(frame, origin, scale, renderer, &mut deco, &no_pictures, &output.color);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // A key typed: a dot in the field, no text of it anywhere, and the field alone damaged.
+    let texts = |frame: &Frame| -> Vec<String> {
+        frame
+            .prims
+            .iter()
+            .filter_map(|prim| match prim {
+                Prim::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let before = texts(host.frame(id).ok_or("the lock screen is not laid out")?);
+    ui.lock.type_char('q');
+    ui.bump(&mut host, id);
+    host.ensure_layouts(&ui, &mut deco, &theme, now, &mut stats);
+    let frame = host.frame(id).ok_or("the lock screen is not laid out")?;
+    let dots: Vec<usize> = frame
+        .prims
+        .iter()
+        .filter_map(|prim| match prim {
+            Prim::Dots { len, .. } => Some(usize::from(*len)),
+            _ => None,
+        })
+        .collect();
+    // Only the placeholder went; nothing typed is text.
+    let after = texts(frame);
+    let placeholder = super::strings::LOCK_PASSWORD;
+    let typed = after
+        != before
+            .iter()
+            .filter(|text| *text != placeholder)
+            .cloned()
+            .collect::<Vec<_>>();
+    let elements = painter.elements(frame, origin, scale, renderer, &mut deco, &no_pictures, &output.color);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    let within = host
+        .widget_rect(id, FIELD)
+        .map(|field| physical_rect(Point::default(), grow(field, 1), scale))
+        .unwrap_or_default();
+    report.check(
+        &format!("{name}: a key damages the field only"),
+        dots == [1] && !typed && !damage.is_empty() && damage.iter().all(|r| within.contains_rect(*r)),
+        format!("dots {dots:?}, damage {damage:?} within {within:?}"),
     );
     Ok(())
 }

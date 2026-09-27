@@ -464,6 +464,29 @@ pub fn tray_menu() -> MenuTree {
     }
 }
 
+// ---- the lock screen (CMP.14) --------------------------------------------------------------
+
+/// The login name the lock screen shows in the fixture.
+pub const LOCK_USER: &str = "alex";
+
+/// The colour of the fixture's blurred wallpaper: CORE.3's one-eighth picture of an output, which
+/// the blur leaves nearly one colour.
+pub const LOCK_BLUR: crate::decor::Rgba = crate::decor::Rgba::rgb(0x3a, 0x5f, 0x8c);
+
+/// The fixture's blurred wallpaper's key in the kit's image store.
+pub const LOCK_BACKGROUND: crate::ui::kit::ImageKey = crate::ui::kit::ImageKey::bundled("fixture/lock-blurred");
+
+/// The fixture's blurred wallpaper: one eighth of the fixture's output, [`LOCK_BLUR`] throughout,
+/// premultiplied as the helper's decodes are.
+pub fn lock_background() -> crate::decor::Image {
+    let (w, h) = (OUTPUT_SIZE.0 as u32 / 8, OUTPUT_SIZE.1 as u32 / 8);
+    let mut image = crate::decor::Image::new(w, h);
+    for pixel in image.pixels.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&LOCK_BLUR.premultiplied_bytes());
+    }
+    image
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
