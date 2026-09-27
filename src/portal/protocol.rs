@@ -1145,7 +1145,7 @@ impl PortalHandler for Skarn {
     }
 
     fn portal_ready(&mut self) {
-        self.release_startup_gate("the portal is ready");
+        self.startup_gate_ready(super::supervisor::GateWaiter::Portal);
     }
 
     fn portal_toplevel_size(&self, identifier: &str) -> Option<Size<i32, Logical>> {
