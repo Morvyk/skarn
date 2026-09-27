@@ -715,6 +715,11 @@ glob cannot).
 
 ### 7.1 Surfaces and their source
 
+> **Contract (00):** A15: `ShellSource` gains `wall_wants(id, now) -> WallWants { seconds,
+> at_unix_ms }`, OR-ed by the host after each paint into `WallClock::{set_resolution, want_at}`.
+> A31: `ShadowStyle` is KIT.7's type and `SurfaceSpec.shadow` draws nothing until KIT.5 appends the
+> shadow element to the host scene.
+
 The host does not call into components through `&mut Skarn`. It keeps each surface's geometry
 and input state, and asks a **source** (CMP's `Panel` components) for frames lazily, when it
 paints or hit-tests a stale surface — the S1 modal manager's `ensure_layout` pattern
@@ -1022,6 +1027,11 @@ gains `hover_delay` and `leave_grace` fields (`Frame::hit_with(id, rect, cursor,
 
 ### 9.4 Buttons and the light popup grab
 
+> **Contract (00):** A26: before a press on a `Shell` target, when the pointer or keyboard is
+> grabbed, `Skarn::end_client_grabs()` dismisses a client's popup chain and unsets both grabs (a
+> client `xdg_popup` grab would otherwise outlive the swallowed press); an interactive move or
+> resize ends too.
+
 `deliver_button` (`src/input.rs:1109-1149`) gains, before its S1 body:
 
 ```text
@@ -1066,6 +1076,12 @@ otherwise emits `Wheel { dx, dy, v120 }` to the hit widget (the mixer's ±5 %, t
 `Scroll`). The client under the surface gets nothing (it has no pointer focus there anyway).
 
 ### 9.7 Keyboard focus
+
+> **Contract (00):** A26: an `OnOpen` surface runs `end_client_grabs()` before `set_focus(Shell)`
+> (a live `PopupKeyboardGrab` ignores other focus) and records the popup's root window or layer,
+> never the dead popup; KIT.8's `on_focus_changed` body closes a surface whose focus another path
+> took, without restoring. A10: secure-band surfaces use `keyboard: None`; the internal lock keeps
+> the focus `None`.
 
 ```rust
 // src/state.rs
@@ -1166,9 +1182,14 @@ CMP returns these through `ShellSource::next_change`, using `Quantised`.
 
 ### 10.4 The wall clock
 
-> **Contract (00):** A15: the timer is armed at the next minute, and at the next second only while
-> something visible shows seconds (idle: no wake-up). A13: `set-wall-clock` takes `unix_ms` or
-> `offset_ms`, `utc_offset_s = 0`, `frozen = false`.
+> **Contract (00):** A15: the timer is armed at the next minute, at the next second only while
+> something visible shows seconds, and at any earlier instant a visible surface wants (idle: no
+> wake-up). The API is `set_resolution`, `want_at` and `set_override(Option<WallClockOverride>,
+> mono)`, not `set_active`. Without an override the timer is a `CLOCK_REALTIME` `timerfd` with
+> `TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET`, so a suspend or a clock step re-ticks at once (the
+> "within one second after resume" below no longer applies). A13: `set-wall-clock` takes `unix_ms`
+> or `offset_ms`, `utc_offset_s = 0`, `frozen = false`; KIT.6 parses it, KIT.7 applies it and owns
+> `panel_wall_tick`, TEST.1 owns `Session::set_wall_clock`.
 
 ```rust
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1405,6 +1426,9 @@ CMP's.
 
 ### 12.11 Secret entry (`entry.rs`)
 
+> **Contract (00):** A27: the text lives in a `SecretPage` (locked, `MADV_DONTDUMP`, never
+> reallocated); `take` copies it into PROTO.1's `Secret` and zeroes the page.
+
 `SecretEdit` (§4.5): insert, Backspace, Ctrl+Backspace (clear), Ctrl+U (clear), Enter; no
 selection, copy, cut, paste or drag; draws `Prim::Dots`; `take(self) -> Zeroizing<String>` moves
 the secret out for AUTH; dropping it zeroes it. The owner clears it on submit, cancel, hide, and
@@ -1580,6 +1604,9 @@ validation with the S1 variables and require no `VUID-` and no hazard line.
 
 ### 17.2 In-process seat harness (`src/input/seat_tests.rs` pattern, new `src/panel/host/tests.rs`)
 
+> **Contract (00):** A12: `src/panel/host/tests.rs` and its test `ShellSource` are KIT.7's; KIT.8
+> and KIT.13 append their cases. A26 adds the client-grab and focus-loss cases to KIT.8.
+
 A real `Skarn` without GPU (the harness's own words, `src/input/seat_tests.rs:1-20`) with a test
 `ShellSource` (a bar with three buttons, a popup with a text field, a two-level menu) and
 wayland-client clients:
@@ -1654,7 +1681,8 @@ world data empty; the bar still draws: CMP's empty states). Waits on state, neve
 
 > **Contract (00):** 00 §2 is the plan (§2.5 lists each change: KIT.1 depends on CFG.1 and loses
 > the keys; KIT.2 loses `parse_markup`; KIT.13 provides `Panel::anchors`; KIT.15 writes only
-> `docs/UI-KIT.md` and the HDR note).
+> `docs/UI-KIT.md` and the HDR note; KIT.5 appends the shadow to KIT.7's host scene and owns the
+> shadow check; KIT.7 owns `panel_wall_tick`, the verb's effect and the test `ShellSource`).
 
 Ids are `S2.KIT.<n>` (the `S2.` prefix is left out below). Rules, lanes and hot files follow
 [S1] §2.0: (A) = append-only edit; "serialize" = packages restructuring the same file never run

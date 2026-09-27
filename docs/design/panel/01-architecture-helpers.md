@@ -1001,6 +1001,11 @@ pub enum MprisCmd { PlayPause, Play, Pause, Next, Previous, SetShuffle(bool), Se
 
 #### 6.3.5 Audio (PipeWire)
 
+> **Contract (00):** A29: `StreamApp.pids` starts from the stream's Client: `application.process.id`
+> for a `client.api = "pipewire-pulse"` client (its `pipewire.sec.pid` is the pulse daemon's),
+> `pipewire.sec.pid` for a native client with `application.process.id` as the fallback, then the
+> ancestors.
+
 ```rust
 pub struct NodeId(pub u64);            // PipeWire object.serial (never reused), not the global id
 pub struct DeviceId(pub u64);          // object.serial of the Device
@@ -1141,6 +1146,10 @@ pub struct FileItem { pub name: String, pub path: String, pub icon: IconRef, pub
 
 #### 6.3.10 Wallpapers
 
+> **Contract (00):** A6, A23: `WallpaperDecode` gains `fill: WallpaperFill { Cover, Contain,
+> Stretch }`; CORE.3 requests both variants per output (the blurred one at one eighth of the size)
+> whenever the choice or an output's size changes, and holds them for CMP.13 and CMP.14.
+
 ```rust
 pub struct WallpaperId(pub u64);       // SipHash-1-3 of the canonical path, fixed keys
 pub struct WallpaperFolder { pub path: String, pub state: FolderState /* Scanning, Ready, Missing,
@@ -1182,6 +1191,10 @@ helper is down (the launcher keeps its replica). Only `DBusActivatable` needs th
 what binds and the IPC's `spawn` get, and logs the launch.
 
 ### 6.5 The auth link
+
+> **Contract (00):** A27: `Secret` keeps its bytes in a `SecretPage` (one page, `mlock`ed when the
+> limit allows, `MADV_DONTDUMP`, zeroed and unlocked on drop, at most 1 KiB), and so does the auth
+> link's decode buffer.
 
 ```rust
 /// Skarn → skarn-auth.
@@ -1355,6 +1368,10 @@ which Skarn scales up bilinearly.
 
 #### 7.3.6 Audio
 
+> **Contract (00):** A29 overrides "`pipewire.sec.pid` … before `application.process.id`": the
+> pid is resolved through the stream's `client.id`, and a pipewire-pulse client's is its
+> `application.process.id`.
+
 The portal's pattern: a dedicated thread running the PipeWire loop, registry listener for `Node`,
 `Device`, `Metadata` (`default`); `Props`, `Route`, `EnumProfile`, `Profile` params subscribed per
 object; a small `pods.rs` building and parsing the pods, unit-tested on captured pod bytes. Keys:
@@ -1428,7 +1445,10 @@ kept; calls on the pool; init failure → no NVIDIA); AMD through `/sys/class/dr
 #### 7.3.12 Power, sleep lock, session lock signals
 
 > **Contract (00):** A3: `[lock] lock_before_sleep` is `lock_on_sleep`; `lock_on_logind_request`
-> gates the `Lock` signal. A19: `interactive = false`.
+> gates the `Lock` signal. A19: `interactive = false`. A11: in Skarn, CORE.5 turns `SleepImminent`
+> into a `PanelEvent` and answers through `panel_sleep_lock_ready` (4 s cap from the event), CMP.14
+> locks or, when locking is refused, answers at once. A15: Skarn's clock needs no resume event (a
+> realtime `timerfd` with `TFD_TIMER_CANCEL_ON_SET`).
 
 * `PowerCaps` from `CanSuspend`, `CanHibernate`, `CanReboot`, `CanPowerOff` at start and every time
   the power grid is about to show (`Watch` is not needed: the UI sends `Power` requests only after
@@ -1502,7 +1522,9 @@ acceptance to contain none of `image`, `resvg`, `pipewire`, `fend-core`, `nvml-w
 
 > **Contract (00):** A10: `pam_config_dir` is unset by default (then `pam_start` with
 > `/etc/pam.d`); DEL.1 installs `/etc/pam.d/skarn-lock` with the two `pam_unix` lines (U6); there
-> is no baked `SKARN_DATADIR`. skarn-auth refuses an unsafe `pam_config_dir` (04 §1.4).
+> is no baked `SKARN_DATADIR`. skarn-auth refuses an unsafe `pam_config_dir` (04 §1.4). A
+> skarn-auth running from a cargo target directory, with no system service file, falls back to the
+> tree's `data/pam/` (an installed one never does).
 
 * Service and directory from `[lock] pam_service` (default `"skarn-lock"`) and `[lock] pam_config_dir`
   (default `$SKARN_DATADIR/pam.d`, baked at build time like `LIBEXECDIR`, installed by `make install`
@@ -1549,6 +1571,10 @@ acceptance to contain none of `image`, `resvg`, `pipewire`, `fend-core`, `nvml-w
 
 ### 8.4 Hardening
 
+> **Contract (00):** A27: no `mlockall` (with `MCL_FUTURE` it exhausts the 8 MiB `RLIMIT_MEMLOCK`
+> here and threads, allocations and PAM's `dlopen` fail); only the secret pages are locked and
+> marked `MADV_DONTDUMP`. `PR_SET_DUMPABLE 0`, `RLIMIT_CORE 0` and the reduced environment stay.
+
 `prctl(PR_SET_DUMPABLE, 0)` (no ptrace by other same-uid processes without `CAP_SYS_PTRACE`, no core
 dumps), `setrlimit(RLIMIT_CORE, 0)`, `mlockall(MCL_CURRENT | MCL_FUTURE)` (≤ 16 MiB; failure logged,
 not fatal), environment reduced to `PATH`, `LANG`, `LC_*`, `DBUS_SYSTEM_BUS_ADDRESS`, `XDG_*`,
@@ -1581,7 +1607,10 @@ process.
 ### 9.3 Landlock for the panel helper (`sandbox.rs`)
 
 > **Contract (00):** A17: writes are also allowed beneath the parent directory of
-> `[panel.launcher] favourites_file`.
+> `[panel.launcher] favourites_file`. A28 overrides the first bullet: Landlock and
+> `no_new_privs` are per thread, so both are applied on the main thread right after reading
+> Skarn's `Hello` (which carries `sandbox` and `favourites_file`), before the tokio runtime, the
+> `panel-pw` thread, the blocking pool and the bus connections exist.
 
 * Applied after the buses are connected and the PipeWire thread started, before the first service
   reads foreign data. `landlock` 0.4 with `CompatLevel::BestEffort` (older kernels get less, never

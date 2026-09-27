@@ -878,6 +878,10 @@ Keyboard: ↑/↓, Enter, Esc (kit menu).
 
 #### 6.4.5 Matching streams and players to apps (`tasks/matching.rs`, pure)
 
+> **Contract (00):** A29: `s.pids` start from the stream's client: `application.process.id` for a
+> pipewire-pulse client (its `pipewire.sec.pid` is the daemon's), `pipewire.sec.pid` for a native
+> one. The rules below are unchanged.
+
 For a group with window pids `P`, app id `a`, desktop id `d`, titles `T`:
 * **Stream** `s` matches when (in order, first rule that decides): any of `s.pids` (the stream's
   `pipewire.sec.pid` then client `application.process.id`, each followed by its ancestors up to
@@ -986,6 +990,11 @@ Empty: "No notifications". Newest first, 8 px apart. **Card**:
 received_unix_ms) / 1000))`; `< 60` → `"{s}s"`, `< 3600` → `"{s/60}m"`, `< 86400` → `"{s/3600}h"`,
 else `"{s/86400}d"` (Q `common/Utils.qml:29-37`). They tick with the wall clock while the popup
 or a toast is shown; only labels whose text changed are relaid out.
+
+> **Contract (00):** A15: the clock ticks at minute boundaries, so the component asks for the next
+> label change through `ShellSource::wall_wants`: `at_unix_ms` = the earliest `received +
+> (⌊age / unit⌋ + 1) · unit` over the visible labels (`seconds` while an age under 60 s shows).
+> A notification received at :30 reads `2m` at an age of 120 s.
 
 **Input:** click an action button or a clickable card → `Helper(NotifInvoke{id, key, token})`
 (token = `child_token()`; the helper emits `ActivationToken` then `ActionInvoked`, HS §3), then
@@ -1316,7 +1325,13 @@ both, newest first; pick "one"; a data-control client then reads "one").
 > captured), not in the lock branch; the conversation is 01's
 > `UnlockTry`/`UnlockPrompt`/`UnlockResult` with a 60 s attempt. A11: locking is refused when
 > skarn-auth cannot unlock. A3: the timeouts are `[idle] lock_after`, `screen_off_after`; the PAM
-> service `[lock] pam_service = "skarn-lock"`.
+> service `[lock] pam_service = "skarn-lock"`. A10: the keyboard focus stays `None` for the whole
+> internal lock (secure surfaces use `keyboard: None`, keys arrive as `KeyAction::LockUi`), and
+> `lock_focus_changed`/`lock_give_keyboard` treat `PhaseKind::Internal` as having no surface to
+> refocus. A11: §6.11.5's sleep path goes through CORE.5: CMP.14 answers
+> `PanelEvent::SleepImminent` with `lock_internal(Sleep)` then `panel_sleep_lock_ready(cookie)`, or
+> with `panel_sleep_lock_ready` alone when locking is refused. A23: the background is CORE.3's
+> `blurred` image from `panel_wallpaper(output)`.
 
 #### 6.11.1 The internal locker (`src/lock.rs`, serialize)
 
@@ -1467,7 +1482,8 @@ dialog closes on `SUCCESS`; logs have no sentinel).
 
 > **Contract (00):** A23, A8: Skarn asks `Req::WallpaperDecode` per output size (with `fill`) and
 > the blurred variant; the images arrive premultiplied ARGB8888 into the kit's store; there is no
-> `ToHelper::Outputs` or `Event::WallpaperImage`.
+> `ToHelper::Outputs` or `Event::WallpaperImage`. CORE.3 sends both requests (the blurred one at one
+> eighth of the size) and holds the handles; CMP.13 draws `sharp` from `panel_wallpaper(output)`.
 
 #### 6.13.1 Drawing (`wallpaper/mod.rs`)
 

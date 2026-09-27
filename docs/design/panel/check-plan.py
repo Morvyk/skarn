@@ -12,7 +12,11 @@ and checks that
   5. every package is in exactly one lane, its lane column agrees, and a lane's packages are in
      strictly increasing waves;
   6. every package the hot-file table names for a file lists that file in its Files column;
-  7. the wave counts add up to the number of packages.
+  7. the wave counts add up to the number of packages;
+  8. a file that two packages list in their Files columns is in the hot-file table, which names
+     both of them (so no shared file escapes the parallel rule);
+  9. every other package the hot-file table names for a file that one package "(creates)"
+     depends on the creator, directly or through others (it edits a file its branch would lack).
 
 Then prints, per wave, where a restructuring package and an append-only one share a file (the
 restructuring one merges first). Run: python3 docs/design/panel/check-plan.py
@@ -105,6 +109,12 @@ def paths_in(cell):
     return out
 
 
+def is_path(tok):
+    """A backticked token in a Files cell names a file when it has a slash or an extension (crate
+    and feature names, `zeroize` or rustix `mm`, do not)."""
+    return " " not in tok and ("/" in tok or "." in tok or tok == "Makefile")
+
+
 def covers(cell_paths, hot):
     for hp in expand(hot):
         for cp in cell_paths:
@@ -119,7 +129,7 @@ def covers(cell_paths, hot):
 
 def main():
     text = DOC.read_text()
-    pkgs, lanes, hot, waves = {}, {}, [], {}
+    pkgs, lanes, hot, waves, creators = {}, {}, [], {}, []
     for header, rows in tables(text):
         h = [c.lower() for c in header]
         if h[:6] == ["id", "package", "files", "depends on", "lane", "acceptance"]:
@@ -133,8 +143,11 @@ def main():
                 lanes[r[0].strip("`")] = ID.findall(r[1])
         elif h[:3] == ["file", "serialize (merge order)", "append-only (a)"]:
             for r in rows:
+                made = re.findall(r"(" + ID.pattern + r")\s*\(creates", r[1])
                 for f in re.findall(r"`([^`]+)`", r[0]):
                     hot.append((f, ID.findall(r[1]), ID.findall(r[2])))
+                    if made:
+                        creators.append((f, made[0], ID.findall(r[1]) + ID.findall(r[2])))
         elif h[:3] == ["wave", "packages", "count"]:
             for r in rows:
                 if r[0].isdigit():
@@ -223,6 +236,34 @@ def main():
     # 7. counts
     if sum(len(v) for v in waves.values()) != len(pkgs):
         err("wave counts do not add up to the package count")
+
+    # 8. every shared file is a hot file naming its packages
+    ids = sorted(pkgs)
+    for i, a in enumerate(ids):
+        for b in ids[i + 1:]:
+            for fa in pkgs[a]["files"]:
+                if not is_path(fa):
+                    continue
+                shared = [fb for fb in pkgs[b]["files"] if is_path(fb) and covers([fa], fb)]
+                if not shared:
+                    continue
+                rows = [(f, ser, app) for f, ser, app in hot if covers([fa], f) or any(covers([fb], f) for fb in shared)]
+                if not any(a in ser + app and b in ser + app for f, ser, app in rows):
+                    err(f"{fa}: listed by {a} and {b} but no hot-file row names both")
+
+    # 9. editors of a created file depend on its creator
+    def closure(k, seen=None):
+        seen = set() if seen is None else seen
+        for d in pkgs.get(k, {}).get("deps", []):
+            if d not in seen:
+                seen.add(d)
+                closure(d, seen)
+        return seen
+
+    for f, maker, editors in creators:
+        for e in editors:
+            if e != maker and e in pkgs and maker not in closure(e):
+                err(f"{f}: {e} edits it but does not depend on {maker}, which creates it")
 
     # merge order inside waves
     print("\nInside a wave, the restructuring package merges before the append-only ones:")

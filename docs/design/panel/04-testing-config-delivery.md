@@ -265,7 +265,9 @@ Rules:
 
 ### 1.4 `[idle]` and `[lock]`
 
-> **Contract (00):** A10: the shipped `skarn-lock` is `pam_unix` only (U6), not `include login`.
+> **Contract (00):** A10: the shipped `skarn-lock` is `pam_unix` only (U6), not `include login`; a
+> skarn-auth running from a cargo target directory, with no system service file, uses the tree's
+> `data/pam/`. A4: `desktop_background` below is `panel_desktop`.
 
 `IdleConfig` (`src/power.rs:124-138`) gains, in the same `Copy` struct:
 
@@ -335,6 +337,11 @@ applied (a font that is not installed, a missing wallpaper folder) is applied as
 and reported in the log and in the affected component ("<folder> does not exist" [UX §12]).
 
 ### 1.7 `--check-config`
+
+> **Contract (00):** A5: the note for a `[binds]` entry over a panel default chord is CMP.2's,
+> appended to `src/config/lint.rs`. A10: the `lock` line names the PAM file that will be used,
+> the development tree's `data/pam/skarn-lock` included. A4: `desktop_background` is
+> `panel_desktop`.
 
 `src/main.rs:300-387` gains, in this order, after the `general` line (which gains `panel=`):
 
@@ -490,8 +497,10 @@ behaviour crosses processes, a TTY item when only real hardware or the user's se
 
 ### 2.2 Test seams
 
-> **Contract (00):** A13: `set-wall-clock` is KIT.6's with `unix_ms`/`offset_ms`, `utc_offset_s`,
-> `frozen`; `panel-stats.helpers` also carries 01's `PanelStatus`. 00 §1.7's seam table adds 01's
+> **Contract (00):** A13: `set-wall-clock` is KIT.6's (parsing, `TestCtl::set_wall_clock`) and
+> KIT.7's (its effect) with `unix_ms`/`offset_ms`, `utc_offset_s`, `frozen`; TEST.1 adds
+> `Session::set_wall_clock`; `panel-layout.lock.internal` is filled by CMP.14;
+> `panel-stats.helpers` also carries 01's `PanelStatus`. 00 §1.7's seam table adds 01's
 > URL variables and `SKARN_PANEL_QALC`.
 
 **Skarn** (headless only, the test socket, TEST.2):
@@ -506,6 +515,10 @@ The verbs answer `no-panel` when `[general] panel = false`, and are never on KMS
 does not exist there, `src/backend/testctl.rs:5-8`).
 
 #### 2.2.1 `panel-stats`
+
+> **Contract (00):** A30: `PanelStats` (`src/panel/stats.rs`) is CFG.1's, created whole in wave 1;
+> KIT.7 increments `timer_wakeups`, `layouts`, `rasters`, `frames`, `last_damage`, CORE.2 the
+> link's counters; TEST.2 owns only the verbs.
 
 ```json
 {"enabled": true,
@@ -581,7 +594,9 @@ first in `PATH`; the wallpaper folder and favourites file are config keys.
 ### 2.4 The in-process seat harness
 
 > **Contract (00):** A12: `PanelHarness` is the whole-compositor `src/input/seat_tests.rs` harness
-> with the panel on; there is no `PanelHost` trait (R4 settled).
+> with the panel on; there is no `PanelHost` trait (R4 settled). TEST.4 gives it `click_at`,
+> `hover_at` and `key`; `anchors()`, `click(anchor)` and `hover(anchor, for)` are appended by CMP.1,
+> which depends on KIT.13's `Panel::anchors`.
 
 `src/panel/testkit.rs` (TEST.4), used by every area's in-process panel tests:
 
@@ -769,7 +784,10 @@ exists here).
 
 > **Contract (00):** A14: owners are TEST.6, TEST.7, TEST.8 (00 §1.7); PN-51…PN-55 are added;
 > PN-23 opens the manager with `Super+C`; PN-36/PN-37 follow A11; PN-40 asserts zone option A
-> (A22).
+> (A22). A3, A4, A13 renames: "clock" is `set_wall_clock(unix_ms = …)`; PN-1 blends over
+> `panel_desktop` (not `desktop_background`); PN-10 sets `calculator = "builtin"` (`""` is refused
+> by A3's enum). A29: PN-19's `TestStream` runs in a child process of the fixture window's pid (or
+> sets `application.process.id` to it), so the pid path is the one matched.
 
 `e2e/tests/panel.rs` (A per scenario). Every scenario begins with `gate()?` and
 `SessionBuilder::new().panel()`; "clock" means `set_wall_clock(epoch of 2026-09-27T14:05:10Z)`
@@ -1381,7 +1399,7 @@ table into `docs/S2-TTY-CHECKLIST.md`.
 | [HELP-ready] | the helpers' startup order of §3.5 (names claimed before anything else, then `Ready`) | HELP | DEL.2 |
 | [HELP-services:*] | notifications, tray, MPRIS, PipeWire, stats, weather, catalogue, clipboard, wallpaper scan, logind, PAM, polkit, each with the behaviour its scenario expects | HELP | TEST.7 |
 | [KIT-scene] | the bar in the output's scene (in readbacks), the zone, hidden under fullscreen and lock | KIT | TEST.2, TEST.6 |
-| [KIT-clock] | `WallClock` with `set(WallClockOverride::{Absolute{epoch_ms, frozen}, Offset{ms}, System})`, re-arming at once, recomputing after clock jumps and resume; the second/minute scheduling of §1.2 | KIT | TEST.2, PN-7/17/43–45 |
+| [KIT-clock] | `WallClock` with `set(WallClockOverride::{Absolute{epoch_ms, frozen}, Offset{ms}, System})`, re-arming at once, recomputing after clock jumps and resume; the second/minute scheduling of §1.2 (00 A15: `set_override(Option<WallClockOverride>)`, the realtime `timerfd` for jumps and resume) | KIT | TEST.2, PN-7/17/43–45 |
 | [KIT-anchors] | `Panel::anchors(output) -> Vec<Anchor { key: String, rect: Rectangle<i32, Logical>, label: Option<String>, state: AnchorState }>`, filled by every component with the keys of §2.2 | KIT (+ UI keys) | TEST.2 |
 | [KIT-host] | `trait PanelHost` hosting panel model, layout and input outside `Skarn` | KIT | TEST.4 |
 | [KIT-painter] | rendering panel frames offscreen from a model, as `--ui-preview` needs | KIT | TEST.5 |

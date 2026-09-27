@@ -108,12 +108,14 @@ pub struct Panel {
     pub enabled: bool,                   // [general] panel, as last applied (CFG.1)
     pub config: config::PanelConfig,     // [panel] (CFG.1)
     pub theme: theme::PanelTheme,        // KIT.1
-    pub clock: WallClock,                // KIT.7 adds the field; the type is KIT.6's (kit/time.rs)
+    pub clock: WallClock,                // KIT.7 adds the field, `panel_wall_tick` and the effect of
+                                         // `set-wall-clock`; the type is KIT.6's (kit/time.rs)
     pub host: host::ShellHost,           // KIT.7
     pub zone: zone::BarZone,             // KIT.9
     pub core: core::PanelCore,           // CORE.2: 01's `PanelState`, renamed; its `enabled` and
                                          // `config` fields are the two above
-    pub stats: stats::PanelStats,        // TEST.2
+    pub stats: stats::PanelStats,        // CFG.1 (the whole struct of 04 §2.2.1); KIT.7 and CORE.2
+                                         // add the increments; TEST.2 the verbs that read it
     pub ui: PanelUi,                     // CMP.1: components, DeskView, popups (03 §5)
 }
 ```
@@ -125,7 +127,8 @@ kit's store (A8). The rest of `src/panel/` is 02 §2.1 (`theme.rs`, `host.rs`, `
 `core/clipboard.rs` (CORE.4) and the manager is `src/panel/clipboard.rs` (CMP.12);
 `seat_tests.rs` is `src/panel/testkit.rs` (TEST.4, A12) plus tests beside each module;
 `preview_scenes.rs` is `src/panel/preview.rs`; `coalesce.rs` does not exist (01's `Controls` in
-CORE.2 is the one latest-wins coalescer, used through `panel_set_control`); `stats.rs` is TEST.2's.
+CORE.2 is the one latest-wins coalescer, used through `panel_set_control`); `stats.rs` is CFG.1's
+(A30: the counters exist before the packages that increment them).
 `src/panel/apply.rs` is created by CORE.2 with an empty `panel_ui_refresh` and filled by CMP.1.
 
 **A3 — One configuration tree.** Every key, its default and its owner; 04 §1's tables are the
@@ -213,9 +216,12 @@ only with the panel on and `[general] default_binds = true`:
 | `XF86AudioPlay`, `XF86AudioPause`, `XF86AudioNext`, `XF86AudioPrev` | `{ media = "play-pause" }`, the same, `{ media = "next" }`, `{ media = "previous" }` | `when-locked` |
 
 None is an S1 default. Owner CMP.2 (actions, arms, the layer, `docs/IPC.md` rows so S1's name test
-keeps passing). The user's `"Super+Space" = { spawn = "rofi -show drun" }`
-(`~/.config/skarn/config.toml:35`) overrides the launcher chord until they delete it (DOC.1's
-migration section; `--check-config` notes it, CFG.4). Overrides 04 D16, §1.5 and §3.7's bind table.
+keeps passing, and the `--check-config` note below). The user's `"Super+Space" = { spawn = "rofi
+-show drun" }` (`~/.config/skarn/config.toml:35`) overrides the launcher chord until they delete it
+(DOC.1's migration section). `--check-config` notes every `[binds]` entry that overrides a chord of
+this layer: the note is **CMP.2's**, one rule appended to CFG.4's `src/config/lint.rs` that reads
+the same table `compile_binds` merges (one list, no copy in CFG). Overrides 04 D16, §1.5 and §3.7's
+bind table.
 
 **A6 — The wire is 01's.** `skarn-panel-proto` carries exactly 01 §4–§6 (envelopes `ToSkarn`,
 `ToHelper`, `ToAuth`, `FromAuth`; `Snapshot`/`Upsert`/`Remove`/`Done`; `Req`/`Answer`/`Failure`;
@@ -233,6 +239,11 @@ and 04's `Ready` are superseded; the components read 01's types (mapping in §1.
 * **`--build-info`**: both helper binaries print `<name> <version> build=<hex> test-seams=<yes|no>`
   and exit (04 §2.2; 01 §3.4's check is unchanged). The build id is 01's (`BUILD_ID: [u8; 16]`
   from `panel-proto/build.rs`), not 04's 20-byte `PROTO_BUILD_ID`.
+* **The wallpaper's fill mode** (A23): `Req::WallpaperDecode { path, width, height, blurred, fill:
+  WallpaperFill }` with `enum WallpaperFill { Cover, Contain, Stretch }` in
+  `panel-proto/src/panel.rs` (PROTO.2; its golden bytes include `fill`). CFG.1's own config enum
+  `[panel.wallpaper] fill` maps to it through `From` in CFG.3 (`src/panel/config.rs`, which
+  already builds the proto structs); CORE.3 sends it.
 * **`ToHelper::Watch(WatchSet)`** (01) replaces 03's `ToHelper::Visible(PopupSet)`;
   `Event::NotificationArrived` (01) replaces `Event::Notified`; `Answer::Calc` replaces
   `Event::CalcResult`; `Answer::Menu(MenuTree)` replaces `Reply::Menu(MenuNode)`; 01's
@@ -286,6 +297,24 @@ parsing anything. 02's `parse_markup` is not in Skarn; its fuzz target moves to 
   `make install` puts it in `$(PAMDIR)` (`/etc/pam.d`). skarn-auth refuses a `pam_config_dir` (and
   a service file in it) not owned by root or the user or writable by group or others (04 §1.4).
   01's baked `SKARN_DATADIR` default is dropped.
+* **An uninstalled build still locks** (AUTH.1): when `pam_config_dir` is unset and neither
+  `/etc/pam.d/<service>` nor `/usr/lib/pam.d/<service>` exists, and skarn-auth itself runs from a
+  cargo target directory (its canonical path is `<tree>/target/<profile>/skarn-auth` and
+  `<tree>/Cargo.toml` exists: the `cargo run` layout of 04 §3.2, the helpers beside `skarn`), it uses
+  `pam_start_confdir` on the tree's `<tree>/data/pam/` (DEL.1 ships `data/pam/skarn-lock`), after
+  `pam_dir_safe` (a directory owned by the user is allowed, as for `pam_config_dir`). It logs one
+  `info` line naming the file. An installed skarn-auth never falls back: a missing
+  `/etc/pam.d/skarn-lock` there stays `Pam: Unavailable{NotInstalled}` and A11 applies.
+  `--check-config` prints which PAM file will be used, the fallback included (CFG.4). No
+  environment variable is added (01's `SKARN_AUTH_PAM_DIR` stays dropped).
+* **The keyboard focus during the internal lock is `None`** (CMP.14). Secure-band surfaces open
+  with `keyboard: KeyboardMode::None`; S1's `start_lock` already clears the focus and nothing sets
+  it until the unlock; keys reach the lock UI only as `KeyAction::LockUi` from `press_locked`.
+  CMP.14 makes `lock_focus_changed` and `lock_give_keyboard` (`src/lock.rs:413-421`, `:706`)
+  treat `PhaseKind::Internal` as "no lock surface to give the keyboard to": a `None` focus is
+  correct there and logs nothing, and any other focus is taken back to `None` (logged, as S1 does).
+  The host's own "record and restore" never runs for secure surfaces; the unlock restores
+  `lock.restore_focus` as S1 does.
 * Idle timers come from `[idle]` (A3). `PowerCause::Idle` is new (`src/power.rs`, (A)).
 Overrides 01 §8.2 (confdir default), 03 C2, §6.11.1 "Render", §7.12, 04 D6, §1.4 (`include login`),
 §3.3's PAM file, §11 R7.
@@ -299,13 +328,31 @@ skarn-auth is merely starting or restarting (`Backoff`), locking proceeds and th
 (03 §6.11.6). The sleep lock refused means the machine sleeps unlocked, as with no locker in S1.
 Overrides 01 ARC-20's "never depends on a helper to lock" for these three states.
 
+**The sleep lock is split between CORE.5 and CMP.14** (the lock itself is CMP.14's, which CORE.5
+precedes). CORE.5 turns the helper's `SleepImminent{cookie}` into `PanelEvent::SleepImminent
+{cookie}` and provides `Skarn::panel_sleep_lock_ready(cookie)`: from that call on it answers
+`ToHelper::SleepLockReady{cookie}` as soon as the session is not in S1's `Locking` phase: at once
+when it is unlocked (a refused lock), else when `lock_ready` (`src/lock.rs:269`) holds for the
+current generation (every output presented a locked frame or is off); and at the latest 4 s after the `SleepImminent` arrived, whether or not anyone called it (so
+an unhandled event can never hold the inhibitor past logind's delay). CORE.5 proves this without
+the native lock: with an S1 client locker (`ext-session-lock`) in the seat harness, and with a lock
+phase set directly in a unit test. CMP.14 handles the event: when `panel_can_lock()` it calls
+`lock_internal(LockReason::Sleep)` (a no-op when already locked by anyone) and then
+`panel_sleep_lock_ready(cookie)`; when locking is refused (above) it calls
+`panel_sleep_lock_ready(cookie)` at once and the unlocked session makes it answer at once, so the
+machine sleeps unlocked without waiting 4 s. `LockRequested` (logind's `Lock`) is the same: CORE.5
+emits the event, CMP.14 locks or refuses.
+
 **A12 — The test harnesses.**
 * **In process:** the whole-compositor seat harness `src/input/seat_tests.rs` (a real `Skarn`
   without GPU, `pub(crate) struct Harness`, `:140`) is the base of every panel test that routes
   input (02 §17.2). **TEST.4** adds `src/panel/testkit.rs`: `FakeHelper` and `FakeAuth` (04 §2.4)
   built on `skarn_panel_proto::testing::Peer` (PROTO.1) and attached with
   `PanelCore::attach_for_test(link_fd, auth_fd)` (CORE.2), and `PanelHarness` = that `Harness` with
-  the panel on, a fake clock, `click(anchor)`, `hover(anchor, for)`, `key(chord)`, `anchors()`.
+  the panel on, a fake clock, `click_at(point, button)`, `hover_at(point, for)` and `key(chord)`.
+  The anchor-based helpers `anchors()`, `click(anchor)` and `hover(anchor, for)` need KIT.13's
+  `Panel::anchors`, which TEST.4 does not depend on: **CMP.1** appends them to
+  `src/panel/testkit.rs` (A) and is their first user; every later CMP test has them.
   There is **no `PanelHost` trait** (04 [KIT-host], R4 resolved) and no `TestState`-based panel
   harness (03 §5.4's `src/panel/seat_tests.rs`; `src/ui/seat_tests.rs` stays for S1's dialogs).
 * **Out of process:** one set of fakes, in the **`testkit/` crate (`skarn-testkit`, TKIT.1)**, used by
@@ -319,15 +366,28 @@ Overrides 01 ARC-20's "never depends on a helper to lock" for these three states
   is it), one scene file `src/panel/preview.rs` (CMP.1 creates, each component appends its scene
   with the model and damage checks, 04 §2.5's scene names); TEST.5 adds the goldens, `--bless` and
   `SKARN_PREVIEW_STRICT` over all of them at the end (04's split .5a/.5b/.5c is dropped). KIT.14
-  keeps the kit's and the host's own scenes with a test `ShellSource` (`src/panel/host/preview.rs`).
+  keeps the kit's and the host's own scenes (`src/panel/host/preview.rs`) with the test
+  `ShellSource`.
+* **The test `ShellSource`** (02 §17.2: a bar with three buttons, a popup with a text field, a
+  two-level menu) is **KIT.7's**, in `src/panel/host/tests.rs` (new), with KIT.7's own host cases;
+  KIT.8 (input and focus cases) and KIT.13 (anchors) append to it (A), and KIT.14's scenes use it.
 
 **A13 — Test-socket verbs.** Three verbs, headless only:
 * **`set-wall-clock`** (KIT.6): fields `unix_ms: i64` *or* `offset_ms: i64` (neither = back to the
   system clock), `utc_offset_s: i32 = 0`, `frozen: bool = false`; the scheduler re-arms at once;
   monotonic timers are untouched. Replaces 02's `{unix_ms, utc_offset_s}`, 03's `{unix_ms, tz}` and
-  04's `{epoch_ms | offset_ms, frozen}` (panel sessions also run with `TZ=UTC`).
+  04's `{epoch_ms | offset_ms, frozen}` (panel sessions also run with `TZ=UTC`). Three owners, in
+  wave order: **KIT.6** the parsing (the `TestRequest::SetWallClock` arm in
+  `src/backend/testctl.rs`, parsed into A15's `WallClockOverride`) and the e2e client method
+  `TestCtl::set_wall_clock` (`e2e/src/testctl.rs`); **KIT.7** the effect (the arm calls
+  `self.panel.clock.set_override(..)`; KIT.6's arm answers `unsupported` until then, S1's IPC.2
+  pattern), with an
+  acceptance test in which the verb moves `panel.clock.now()` and re-arms the timer; **TEST.1**
+  only the pass-through `Session::set_wall_clock` (`e2e/src/session.rs`).
 * **`panel-layout {output}`** (TEST.2) — 04 §2.2: the bar rect, every anchor (`key`, `rect`,
-  `label`, `state`), open popups and toasts, plus `lock: {phase, internal}`. The anchors come from
+  `label`, `state`), open popups and toasts, plus `lock: {phase, internal}`. TEST.2 fills `phase`
+  from S1's `PhaseKind` and writes `internal: false`; **CMP.14**, which adds
+  `PhaseKind::Internal`, fills `internal` (one line in `src/backend/testctl.rs`, (A)). The anchors come from
   KIT.13's `Panel::anchors(output)`, registered by each component with 04's keys (`launcher`,
   `pill:<n>`, `task:<app key>`, `tray:<item id>`, `notifications`, `mixer`, `control-centre`,
   `clock`, `tooltip`, `calendar:day:<date>`, `calendar:week:<n>`, `menu:item:<n>`, `toast:<id>`,
@@ -352,9 +412,44 @@ TEST.8), KIT.14 the K ones; the component packages prove themselves in process a
 **A15 — The wall clock ticks at the minute unless seconds are shown** (04 §1.2, §4.2): `WallClock`
 (KIT.6) arms its timer at the next minute boundary, and at the next second only while something
 visible shows seconds (a clock format with seconds, the clock tooltip, the doughnut ring, an age
-under 60 s, the seek captions). An idle desktop therefore has **0 timer wake-ups** (PN-43). Local
+under 60 s, the seek captions), and at any earlier instant a visible surface asks for (an age label
+turning from `1m` to `2m`). An idle desktop therefore has **0 timer wake-ups** (PN-43). Local
 offsets are computed on `skarn-ui-raster` (02 §10.4). Overrides 02 §10.4 and §16 ("1 timer wake per
-second"), 03 C13 and §1.2.
+second"), 03 C13 and §1.2. The interface (KIT.6 the clock, KIT.7 the host side):
+
+```rust
+// src/ui/kit/time.rs (KIT.6)
+pub enum Resolution { Minute, Second }
+pub struct WallClockOverride { pub base: OverrideBase, pub utc_offset_s: i32, pub frozen: bool }
+pub enum OverrideBase { Absolute { unix_ms: i64 }, Offset { ms: i64 } }  // A13's two fields
+impl WallClock {
+    pub fn now(&self, mono: Duration) -> WallTime;
+    pub fn set_resolution(&mut self, r: Resolution);        // re-arms when it changes
+    pub fn want_at(&mut self, unix_ms: Option<i64>);         // one extra instant, re-arms
+    pub fn set_override(&mut self, o: Option<WallClockOverride>, mono: Duration); // None: system
+}
+// src/panel/host.rs (KIT.7): on `ShellSource`, next to `next_change`
+fn wall_wants(&self, id: ShellId, now: &WallTime) -> WallWants { WallWants::default() }
+pub struct WallWants { pub seconds: bool, pub at_unix_ms: Option<i64> }
+```
+
+After each paint KIT.7's host takes, over the visible surfaces, the OR of `seconds` and the
+earliest `at_unix_ms`, and calls `set_resolution` and `want_at` (the bar's source reports
+`seconds` when `clock_format.resolution()` is `Second`). CMP.3 (tooltip), CMP.9 (ages: the earliest
+`received + (⌊age / unit⌋ + 1) · unit` over the visible labels, so `1m` turns `2m` at 120 s, not at
+the next minute boundary) and CMP.11 (ring, seek captions) implement `wall_wants`. Nothing visible
+wants anything on an idle desktop, so the budget holds.
+
+**The system clock is followed through suspend and time steps** (KIT.6). Without an override the
+timer is a `timerfd` on `CLOCK_REALTIME` armed with `TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET`
+for the next wall instant (rustix `time`, a calloop `Generic` source), not a monotonic calloop
+`Timer`: an absolute realtime timer whose instant passed during suspend fires at resume, and a
+clock step (an NTP step, `date -s`, resume) makes the read fail with `ECANCELED`, which ticks at once and
+re-arms. Each tick re-reads the realtime clock and re-arms from it, so no drift accumulates. While
+a `set-wall-clock` override is active the timer is a monotonic calloop `Timer` (the override's time
+runs on the monotonic clock). The wake-ups stay one per minute. The bar clock and the lock screen
+therefore show the right time at wake (P12, P15). Overrides 02 §10.4's "the first tick after resume
+comes within one second" and 04 [KIT-clock]'s open "recomputing after clock jumps and resume".
 
 **A16 — The startup gate waits for three things.** `StartupGate` (`src/portal/supervisor.rs:527`)
 becomes `{ waiting, timer, open, pending: BTreeSet<GateWaiter> }` with `enum GateWaiter { Portal,
@@ -406,8 +501,16 @@ zones are taken from the windows' area. PN-40 asserts this (04 R5 resolved).
 
 **A23 — The wallpaper protocol is 01's** (§6.3.10): Skarn asks `WallpaperDecode { path, width,
 height, blurred }` per distinct output size (and the blurred variant for the lock screen), with the
-`[panel.wallpaper] fill` mode added to the request; 03's `ToHelper::Outputs` and pushed
-`Event::WallpaperImage` do not exist. The cross-fade is `transition_ms` (400).
+`[panel.wallpaper] fill` mode added to the request (A6: `fill: WallpaperFill`); 03's
+`ToHelper::Outputs` and pushed `Event::WallpaperImage` do not exist. The cross-fade is
+`transition_ms` (400). **CORE.3 requests and holds both variants**: its per-output wallpaper
+handles are `WallpaperImages { sharp: Option<ImageId>, blurred: Option<ImageId> }`; with the panel
+on it sends both decodes whenever `Prefs.wallpaper` changes, an output is added or its physical
+size changes — `sharp` at the output's physical size, `blurred` at one eighth of it in each
+dimension (03 §6.13.1's size; the blur hides the upscale) — and releases the old ones after the
+cross-fade. It exposes `Skarn::panel_wallpaper(output) -> WallpaperImages`. CMP.13 draws `sharp`
+(the band, the cross-fade, the picker); CMP.14 draws `blurred` behind the lock UI (depending on
+CORE.3), `panel_desktop` while it is missing.
 
 **A24 — Hooks.** S2 adds three hooks to `src/hooks.rs` (S1's A11: append-only bodies):
 `on_panel_config_changed(&PanelConfigDiff)` (CFG.3; its `enabled: Option<bool>` replaces 01's
@@ -420,6 +523,105 @@ method of the panel called by its timer, not a hook. The bodies other areas add 
 crates (`panel-proto`, `panel-helper`, `auth`, `testkit`) declare `edition = "2024"` and
 `rust-version = "1.87"` (the portal's, `portal/Cargo.toml:5`: they use tokio and zbus). §0.5's
 lessons are binding.
+
+A26–A31 come from the adversarial review of this contract (conflict log #69–#92).
+
+**A26 — Shell input ends a client's grabs first** (KIT.8). A press swallowed for a shell surface
+never reaches Smithay, so a client's `xdg_popup` grab would outlive it (`PopupPointerGrab` ends
+itself only inside `button`, `smithay:desktop/wayland/popup/grab.rs:581-611`), and while that grab
+lives `PopupKeyboardGrab::set_focus` ignores every other focus (`grab.rs:456-476`). KIT.8 adds
+`Skarn::end_client_grabs() -> Option<KeyboardFocusTarget>` in `src/panel/host/focus.rs`, the steps
+S1 takes before its dialogs and the lock (`ui_focus_before`, `src/ui/mod.rs:2168-2185`;
+`start_lock`, `src/lock.rs:443-484`), written once more rather than refactoring those S1 files:
+when the keyboard focus is a `Popup`, dismiss every popup of its root (`PopupManager::
+dismiss_popup`; children go with their parent); `keyboard.unset_grab`;
+`pointer.unset_grab`; `self.interactive = None` (an interactive move or resize ends); return the
+root's window or layer surface, never the dead popup.
+* **A press** whose target is `Shell` runs it first when `pointer.is_grabbed() ||
+  keyboard.is_grabbed()`, then the shell handling of 02 §9.4. S1's modal session and the lock are
+  not "client grabs": they win in `pointer_target` and the key filter before the shell is asked.
+* **A `keyboard: OnOpen` surface** (the launcher by click or `Super+Space`, the clipboard manager)
+  runs it before `set_focus(Shell)` and records what it returns as the focus to restore.
+* **Focus taken away closes the surface.** KIT.8 adds an `on_focus_changed` body (`src/hooks.rs`,
+  (A)): when the focus moves from `Shell(id)` to anything the host did not set itself (a window
+  mapping and `focus_window` taking the keyboard, a client's `xdg_activation`), the host closes that
+  surface's chain without restoring the recorded focus (the new one stands) and reports it in
+  `dismissed()`, as KDE's Kickoff closes on focus loss. The body only marks the chain closed and
+  asks for a repaint: it never touches the keyboard (it runs inside Smithay's keyboard lock,
+  `src/hooks.rs:140-145`).
+* KIT.8's acceptance adds seat-harness cases: a client `xdg_popup` with a grab open → click the
+  bar's button → the client gets `popup_done`, the test source's popup opens and typing reaches
+  its field; a client popup open → `Super+Space` (the test source's `OnOpen` popup through a test
+  bind) → typing reaches the field; an `OnOpen` popup open → a new window maps → the popup is
+  dismissed and the window has the keyboard.
+Overrides 02 §9.4 (the swallowed press "never saw either" is kept, the grab is ended first) and
+§9.7.
+
+**A27 — Secrets in memory: lock the pages that hold them, not the process** (PROTO.1, KIT.12,
+AUTH.1). `mlockall(MCL_CURRENT | MCL_FUTURE)` does not fit this machine's `RLIMIT_MEMLOCK` of
+8 MiB (soft and hard): every later mapping counts, so thread stacks, the allocator and PAM's
+`dlopen` start failing, and skarn-auth would die or report `Pam: Unavailable` (then A11 refuses
+locking). It is dropped. Instead one type holds every secret byte: `SecretPage`, one page-aligned
+page (4 KiB) holding at most 1 KiB (01 §6.5's bound; longer is a protocol error), `mlock`ed and
+`madvise(MADV_DONTDUMP)`ed at allocation (rustix `mm`; a failure is logged once at `debug` and is
+not fatal), zeroed and `munlock`ed on drop, never reallocated. PROTO.1's `Secret` and its decode
+buffer for the auth link use it; KIT.12's `SecretEdit` keeps its text in one and `take()` copies
+into a `Secret` and zeroes itself; skarn-auth keeps `PR_SET_DUMPABLE 0`, `RLIMIT_CORE 0` and the
+reduced environment, and zeroes the conversation copy it hands PAM (PAM frees it). At most a few
+pages are locked per process. AUTH.1's acceptance adds: `VmLck` in `/proc/self/status` ≤ 64 KiB
+after 100 attempts, and the 100th attempt still unlocks. Overrides 01 §8.4 and §9.2 ("mlock"), and
+§1.2's "`mlockall`ed".
+
+**A28 — The panel helper's sandbox comes before its first thread** (HLP.1). `no_new_privs` and a
+Landlock domain apply to the calling thread and to the threads and children it creates afterwards
+(`landlock_restrict_self(2)`), so 01 §9.3's order (after the buses and the `panel-pw` thread) would
+leave `panel-pw`, which parses other clients' PipeWire properties, and any blocking-pool thread
+already started, outside the sandbox. The order in `main` is: the entry checks of 01 §3.2; a
+blocking, `poll`-bounded (5 s) read of Skarn's `Hello` from the link fd (Skarn writes it right after
+the spawn, 01 §5.1) and its build check, the `Hello` carrying `sandbox` and `favourites_file` (the
+other allowed directories come from the helper's environment); `PR_SET_NO_NEW_PRIVS`; `landlock_restrict_self` (when `sandbox`); only then the tokio
+runtime, the `panel-pw` thread, the blocking pool, the bus connections (names first, A16) and the
+answering `Hello`. The ruleset handles filesystem rights only (no ABI 6 scopes: an abstract D-Bus
+address must still connect). Because the domain is fixed at start, CORE.2's
+`on_panel_config_changed` body restarts the panel helper when `favourites_file`'s directory changes
+with `sandbox = true` (like `sandbox` itself, it cannot be widened live). HLP.1's acceptance adds: a
+write outside the allowed directories fails from a `spawn_blocking` task and from the `panel-pw`
+thread, not only from the main thread, and every `/proc/self/task/*/status` shows `NoNewPrivs: 1`.
+Overrides 01 §9.3's first bullet.
+
+**A29 — A stream's pid comes from its client, and a pulse client's is `application.process.id`**
+(HLP.6). For every client of `pipewire-pulse` (Firefox, Chromium and Helium, Spotify, Discord)
+`pipewire.sec.pid` is the pid of the pipewire-pulse daemon, not the application's (checked with
+`pw-dump` here: kded6 through libcanberra has `application.process.id` 1636731 and
+`pipewire.sec.pid` 42082, the daemon). The helper resolves a stream node's pid through its
+`client.id` to the Client object's properties: when the client's `client.api` is
+`"pipewire-pulse"`, it uses `application.process.id`; for a native client it uses
+`pipewire.sec.pid`, with `application.process.id` as the fallback when that is absent; the node's
+own `application.process.id` is the last resort. Then the ancestors, as 01 specifies.
+`StreamApp.binary` (`application.process.binary`) and `name` (`application.name`) stay the
+fallbacks CMP.6 already applies (03 §6.4.5) when no pid matches. HLP.6 adds a unit case built from
+captured properties of a pulse client and a native client; PN-19 plays its `TestStream` from a
+child process of the fixture window's pid (or sets `application.process.id` to it) so the pid path
+is the one exercised. Overrides 01 §6.3.5 (`StreamApp.pids`' comment) and §7.3.6's "before".
+
+**A30 — `PanelStats` exists before its counters** (CFG.1). 04 §2.2.1 has each owning package add
+its one-line increment, but the struct was TEST.2's (wave 8), after the packages that count. CFG.1
+creates `src/panel/stats.rs` with the whole `PanelStats` (every counter of 04 §2.2.1, `Default`,
+`Serialize`) and the `Panel.stats` field; **KIT.7** increments `timer_wakeups` (the wall clock's and
+the host's timers), `layouts`, `rasters`, `frames` and `last_damage`; **CORE.2** `packets_in`,
+`packets_out`, `max_apply_us`; `images` is read from KIT.3's store and `helpers` from
+`panel_status()` when the verb answers. Each of them tests its own counter. TEST.2 owns only the
+verbs and their parsing. Overrides 04 §2.2.1's "The struct `PanelStats` … are TEST.2's".
+
+**A31 — Backward edges removed from the plan** (§2). The review found interfaces used before the
+package that provides them merged; each is fixed by a stub in the earlier package that the later
+one fills, by moving the interface, or by a dependency and a re-wave (conflict log #69–#92):
+CMP.10 depends on CMP.2 (wave 10) and TEST.8 moves to lane `cmp-core` so the plan keeps thirteen
+waves; the panel-chord note is CMP.2's (A5), which therefore depends on CFG.4; the sleep lock is split (A11); the anchor helpers are
+CMP.1's (A12); the verb's effect is KIT.7's (A13); A15's interface; A30; KIT.5 appends the shadow
+to KIT.7's host scene and KIT.7 defines `SurfaceSpec.shadow: Option<ShadowStyle>` (drawn as nothing
+until KIT.5); the test `ShellSource` is KIT.7's (A12); the lock's `internal` flag is CMP.14's
+(A13); the image sizes' hook body is CORE.3's (§1.6).
 
 ### 0.3 The drafts' open decisions, as decided
 
@@ -584,9 +786,11 @@ requests, rebuilds the `DeskView` if a hook marked it dirty, calls `panel_ui_ref
 * **D-Bus names** are claimed with `DoNotQueue`, never `ReplaceExisting` or `AllowReplacement`
   (01 ARC-12); no D-Bus activation file is installed for any Skarn name (04 D12).
 * **The panel helper** runs under Landlock with `no_new_privs` (01 §9.3, plus A17's favourites
-  directory); **skarn-auth** is non-dumpable, `mlockall`ed, with a reduced environment and no
-  `no_new_privs` (`unix_chkpwd` is setuid, 01 §8.4); its test seams exist only with the cargo
-  feature `test-seams`, which `make install` refuses (04 D8).
+  directory), both applied on the main thread before any other thread exists (A28);
+  **skarn-auth** is non-dumpable, with no core dumps, its secrets in locked, undumpable pages
+  (A27; no `mlockall`), a reduced environment and no `no_new_privs` (`unix_chkpwd` is setuid, 01
+  §8.4); its test seams exist only with the cargo feature `test-seams`, which `make install`
+  refuses (04 D8).
 * **Launching** is Skarn's, audited at `info` (A7); links and web searches open only `http`,
   `https` and `mailto` through `xdg-open` as an argv.
 * **Activation tokens** are minted by Skarn only for a click or key on its own UI (01 ARC-9).
@@ -681,10 +885,12 @@ lock_on_logind_request = true
 * **Reload** follows 04 §1.6 through `apply_panel_config(&old, &new)` and the hook
   `on_panel_config_changed(&PanelConfigDiff)` (CFG.3); helper-facing keys are re-sent as
   `PanelHelperConfig`/`AuthHelperConfig`; `sandbox` and `polkit_agent` apply at the next helper
-  start. Turning the panel off while the native lock holds is deferred to the unlock.
+  start; a `favourites_file` moved to another directory restarts the panel helper when `sandbox`
+  is on (A28). Turning the panel off while the native lock holds is deferred to the unlock.
 * **`--check-config`** prints 04 §1.7's lines (with `sandbox=` on the `panel` line), the helper
-  paths, the font, `qalc`, folder and PAM annotations, and the conflict notes (CFG.4), plus a note
-  when a `[binds]` entry overrides one of the panel's default chords (A5).
+  paths, the font, `qalc`, folder and PAM annotations (the PAM file that will be used, A10's
+  development-tree fallback included), and the conflict notes (CFG.4), plus a note when a `[binds]`
+  entry overrides one of the panel's default chords (CMP.2, A5).
 * **Nothing writes the user's config.** The user's own values (for the TTY checklist) are in DOC.1's
   migration section: `[general] panel = true`, `[panel.wallpaper] folder =
   "/mnt/HDD/Pictures/Wallpapers"`, the rofi `Super+Space` bind removed.
@@ -755,11 +961,11 @@ Names and owners are binding; bodies follow the design doc.
 
 | Hook | Created by | Called from | Bodies added by |
 |------|-----------|-------------|-----------------|
-| `on_output_added`, `on_output_removed` (exist, `:219`, `:230`) | S1 | unchanged | KIT.7 (bars, surfaces), CORE.2 (image sizes), CMP.1 (desk dirty) |
+| `on_output_added`, `on_output_removed` (exist, `:219`, `:230`) | S1 | unchanged | KIT.7 (bars, surfaces), CORE.3 (image sizes, the wallpaper decodes), CMP.1 (desk dirty) |
 | `on_output_power_changed` (`:175`) | S1 | unchanged | KIT.7 (visibility), CORE.5 (the sleep lock's check), CMP.1 |
 | `on_lock_changed` (`:186`) | S1 | unchanged | KIT.7 (close popups, the secure band), CORE.2 (`LockState` to both helpers), CMP.1 |
 | `on_modal_changed` (`:197`) | S1 | unchanged | KIT.7 (close popup chains) |
-| `on_window_opened`, `on_window_changed`, `on_window_closed`, `on_focus_changed`, `on_workspaces_changed`, `on_focused_output_changed` (exist) | S1 | unchanged | CMP.1 (`panel_desk_dirty`) |
+| `on_window_opened`, `on_window_changed`, `on_window_closed`, `on_focus_changed`, `on_workspaces_changed`, `on_focused_output_changed` (exist) | S1 | unchanged | CMP.1 (`panel_desk_dirty`); `on_focus_changed` also KIT.8 (a keyboard-holding shell surface that lost the focus closes, A26) |
 | `on_config_reloaded` (`:265`) | S1 | unchanged | none (CFG.3 calls `apply_panel_config` from `try_reload_config`) |
 | `on_panel_config_changed(&PanelConfigDiff)` | CFG.3 | CFG.3 (`apply_panel_config`) | CORE.2 (helpers on and off, `Config` messages), KIT.7 (surfaces, theme, zone, the clock's resolution), CMP.1 (the bar's contents); the default-bind layer needs no body (`compile_binds` reads `Panel.enabled`) |
 | `on_panel_service_changed(Service, &ServiceState)` | CORE.2 | CORE.2 (`panel_refresh`) | CMP.1 ("Handled by another program") |
@@ -769,35 +975,35 @@ Names and owners are binding; bodies follow the design doc.
 
 | Provider | Items | Consumers |
 |----------|-------|-----------|
-| CFG.1 | `Panel { enabled, config }`, `PanelConfig` and its tables, `ConfigPath`, `ClockFormat::resolution()`, the `[decorations]` keys | every S2 area |
+| CFG.1 | `Panel { enabled, config, stats }`, `PanelConfig` and its tables, `ConfigPath`, `ClockFormat::resolution()`, the `[decorations]` keys, `PanelStats` (A30) | every S2 area; KIT.7, CORE.2 (increments), TEST.2 (the verbs) |
 | CFG.2 | `IdleConfig::{lock_after, screen_off_after}`, `LockConfig::{pam_service, pam_config_dir, lock_on_sleep, lock_on_logind_request}`, `pam_dir_safe` | CMP.14, CORE.5, AUTH.1 (the same check, its own copy) |
-| CFG.3 | `apply_panel_config`, `PanelConfigDiff`, `PanelConfig::{helper_config, auth_config}` | CORE.2, KIT.7, KIT.6 |
-| PROTO.1 | `wire`, `BuildId`/`BUILD_ID`, `Secret`, `testing::Peer`, `AsyncLink` | CORE.2, HLP.1, AUTH.1, TEST.4 |
-| PROTO.2 | the catalogue of 01 §5–§6 with A6's changes, `Validate`, `fds()`, `PanelHelperConfig`, `AuthHelperConfig` | everyone on either side of a link |
+| CFG.3 | `apply_panel_config`, `PanelConfigDiff`, `PanelConfig::{helper_config, auth_config}`, `From<config::WallpaperFill> for proto::WallpaperFill` (A6) | CORE.2, CORE.3, KIT.7 |
+| PROTO.1 | `wire`, `BuildId`/`BUILD_ID`, `Secret` on `SecretPage` (A27), `testing::Peer`, `AsyncLink` | CORE.2, HLP.1, AUTH.1, TEST.4, KIT.12 |
+| PROTO.2 | the catalogue of 01 §5–§6 with A6's changes (`WallpaperFill` included), `Validate`, `fds()`, `PanelHelperConfig`, `AuthHelperConfig` | everyone on either side of a link |
 | CORE.1 | `src/helpers::{HelperSupervisor, HelperSpec, RestartPolicy, find_binary}`, `GateWaiter`, `Skarn::startup_gate_ready` | the portal, CORE.2, CORE.5, CFG.4 |
 | CORE.2 | `PanelCore` (`model`, `services`, `auth_state`), `Skarn::{panel_take_changes, panel_request, panel_set_control, panel_release_control, panel_set_watch, panel_status, set_panel_enabled}`, `PanelEvent`, `ReplyTarget`, `attach_for_test` | CMP.*, TEST.2, TEST.4 |
-| CORE.3 | `Skarn::panel_want_images`, `ImageSizes`, the wallpaper handles per output | CMP.13, KIT.3 (releases) |
+| CORE.3 | `Skarn::panel_want_images`, `ImageSizes`, `Skarn::panel_wallpaper(output) -> WallpaperImages { sharp, blurred }` (A23) | CMP.13, CMP.14, KIT.3 (releases) |
 | CORE.4 | the feed; `Skarn::panel_clipboard_restore(ClipId)` | CMP.12 |
-| CORE.5 | `Skarn::{panel_unlock, panel_unlock_respond, panel_unlock_cancel, panel_polkit_start, panel_polkit_respond, panel_polkit_cancel, panel_can_lock}`, `PanelEvent::{Unlock, Polkit, LockRequested, SleepImminent}` | CMP.14, CMP.15 |
+| CORE.5 | `Skarn::{panel_unlock, panel_unlock_respond, panel_unlock_cancel, panel_polkit_start, panel_polkit_respond, panel_polkit_cancel, panel_can_lock, panel_sleep_lock_ready}`, `PanelEvent::{Unlock, Polkit, LockRequested, SleepImminent}` (A11) | CMP.14, CMP.15 |
 | CORE.6 | `Skarn::{panel_launch, panel_open_url, panel_web_search, panel_copy_text, panel_tray_activate, panel_notification_invoke}` | CMP.5, CMP.7, CMP.8, CMP.9 |
 | KIT.1 | `Font { family }`, `FontFamily`, `Theme::panel`, `PanelTheme`, `LayoutCx`, `TextMeasure`, `Row`, `PaintCx`, `PainterSet` | KIT.*, CMP.* |
 | KIT.2 | kit `RichText`/`Span`, `Prim::{Paragraph, Dots}`, `FontFamily::Glyphs` | CMP.9, CMP.14, CMP.15 |
 | KIT.3 | `ImageStore::{define, forget, take_releases, get}`, `ImageKey`, `ImageLimit`, `ImageError`, `ImageSource::BundledSvg`, `Prim::Image`, async `Prim::Icon` | CORE.3, CMP.* |
 | KIT.4 | `Shape`, `Paint`, `Caps`, `Prim::Shape` | CMP.11 |
-| KIT.5 | `Prim::Shadow` | KIT.7, KIT.11 |
-| KIT.6 | `Tween`, `Ease`, `AnimState`, `Quantised`, `Transition`, `WallClock`, `WallTime`, `Skarn::panel_wall_tick`, `set-wall-clock` | KIT.7, CMP.*, TEST.* |
-| KIT.7 | `ShellHost`, `SurfaceSpec`, `Band`, `Place`, `ShellSource`, `ShellActivation`, `ToastStack`, `Visible`, `secure_drawn` | CMP.* |
-| KIT.8 | `PointerTarget::Shell`, `KeyboardFocusTarget::Shell`, `KeyAction::Shell`, the popup grab | CMP.*, CMP.14 |
+| KIT.5 | `Prim::Shadow`, the shadow element of KIT.7's `SurfaceSpec.shadow` in the host scene (KIT.5 itself) | KIT.11, the host |
+| KIT.6 | `Tween`, `Ease`, `AnimState`, `Quantised`, `Transition`, `WallClock::{now, set_resolution, want_at, set_override}`, `WallTime`, `Resolution`, `WallClockOverride` (A15), the `set-wall-clock` parsing and `TestCtl::set_wall_clock` (A13) | KIT.7, CMP.*, TEST.* |
+| KIT.7 | `ShellHost`, `SurfaceSpec` (with `shadow: Option<ShadowStyle>`), `Band`, `Place`, `ShellSource` (with `wall_wants`, A15), `WallWants`, `ShellActivation`, `ToastStack`, `Visible`, `secure_drawn`, `Skarn::panel_wall_tick`, the effect of `set-wall-clock`, the test `ShellSource` (`src/panel/host/tests.rs`, A12) | KIT.5, KIT.8, KIT.13, KIT.14, CMP.* |
+| KIT.8 | `PointerTarget::Shell`, `KeyboardFocusTarget::Shell`, `KeyAction::Shell`, the popup grab, `Skarn::end_client_grabs` (A26) | CMP.*, CMP.14 |
 | KIT.9 | `BarZone`, `Skarn::work_area` with the strip, `refit_maximized` | S1 placement, the IPC |
-| KIT.10–KIT.12 | the widgets of 02 §12, `MenuModel`/`MenuStack`, `SecretEdit::take`, `Skarn::read_selection_text` | CMP.* |
-| KIT.13 | `Panel::anchors(output) -> Vec<Anchor>`, `ShellHost::widget_rect`, the test `ShellSource` | TEST.2, CMP.* |
-| CMP.1 | `Component`/`PanelPopup`, `Intent`, `PopupId`, `Cx`, `DeskView`, `Skarn::{panel_apply, panel_ui_refresh, panel_desk_dirty}`, `src/panel/fixtures.rs`, `src/panel/preview.rs` | CMP.*, TEST.5 |
-| CMP.2 | the five actions in `skarn_ipc::Action`, the panel default layer in `compile_binds` | CFG.4 (the note), every component (arms) |
-| CMP.14 | `LockPhase::Internal`, `Skarn::{lock_internal, unlock_internal}`, `KeyAction::LockUi`, `PowerCause::Idle` | CMP.11, CMP.15, CORE.5 (sleep) |
-| TEST.2 | `PanelStats`, the verbs `panel-layout`, `panel-stats` | the harness |
-| TEST.4 | `FakeHelper`, `FakeAuth`, `PanelHarness` | CMP.* tests |
+| KIT.10–KIT.12 | the widgets of 02 §12, `MenuModel`/`MenuStack`, `SecretEdit::take` (on a `SecretPage`, A27), `Skarn::read_selection_text` | CMP.* |
+| KIT.13 | `Panel::anchors(output) -> Vec<Anchor>`, `ShellHost::widget_rect`, anchors on KIT.7's test `ShellSource` | TEST.2, CMP.1 (the harness's anchor helpers), CMP.* |
+| CMP.1 | `Component`/`PanelPopup`, `Intent`, `PopupId`, `Cx`, `DeskView`, `Skarn::{panel_apply, panel_ui_refresh, panel_desk_dirty}`, `src/panel/fixtures.rs`, `src/panel/preview.rs`, `PanelHarness::{anchors, click, hover}` (A12) | CMP.*, TEST.5 |
+| CMP.2 | the five actions in `skarn_ipc::Action`, the panel default layer in `compile_binds`, the `--check-config` note over it (A5) | every component (arms): CMP.10, CMP.11 (through CMP.10), CMP.14 |
+| CMP.14 | `LockPhase::Internal`, `Skarn::{lock_internal, unlock_internal}`, `KeyAction::LockUi`, `PowerCause::Idle`, the handling of `SleepImminent` and `LockRequested` (A11) | CMP.11, CMP.15 |
+| TEST.2 | the verbs `panel-layout`, `panel-stats` (reading CFG.1's `PanelStats`, A30) | the harness |
+| TEST.4 | `FakeHelper`, `FakeAuth`, `PanelHarness` with `click_at`, `hover_at`, `key` (A12) | CMP.* tests |
 | TKIT.1 | `skarn-testkit`: buses, PipeWire, the fakes | HLP.*, AUTH.2, TEST.1, TEST.3 |
-| TEST.1 | `SessionBuilder::{panel, pipewire, bus_services_dir, startup}`, `Session::{panel_layout, panel_stats, set_wall_clock, anchor, click_anchor, restart_skarn, helper_pid, logs_contain, system_bus_address}` | KIT.14, TEST.6–TEST.8 |
+| TEST.1 | `SessionBuilder::{panel, pipewire, bus_services_dir, startup}`, `Session::{panel_layout, panel_stats, set_wall_clock, anchor, click_anchor, restart_skarn, helper_pid, logs_contain, system_bus_address}` (`set_wall_clock` passes through to KIT.6's `TestCtl::set_wall_clock`, A13) | KIT.14, TEST.6–TEST.8 |
 
 ### 1.7 Testing conventions
 
@@ -882,32 +1088,32 @@ libseat (package `seatd`): a missing `-lseat` is an environment problem, not the
 
 | Id | Package | Files | Depends on | Lane | Acceptance |
 |----|---------|-------|------------|------|------------|
-| CFG.1 | `[general] panel`; `src/panel/mod.rs` with `Panel { enabled, config }` and the `Skarn::panel` field (A2); `[panel]` and every sub-table (A3, 04 §1.2); `ConfigPath` (the `PathEnv` extension); the `[decorations]` keys and Breeze Dark defaults, `Theme::accent` from `accent` (A4); `--check-config` lines; example sections; `Serialize` derives | `src/panel/{mod,config}.rs` (new), `src/config/mod.rs` [H], `src/decor/mod.rs` [H], `src/ui/kit/mod.rs` (A: the accent line and the tests pinning the old defaults), `src/screenshot/config.rs` (A), `src/state.rs` (A), `src/main.rs` (A), `config.example.toml` (A) | — | `config` | 04 §2.3's config and decorations rows with A3's keys (every default, every bound and the next value refused with line and column, `position = "top"` refused, one of latitude/longitude refused, `search_url` rules, `ClockFormat`, `ConfigPath`, unknown keys in every sub-table); the A4 defaults; `Theme::new` takes `accent`; `skarn --check-config config.example.toml` passes and lists every key; the JSON round trip of the example passes; `--ui-preview` passes under validation (the dialogs' new accent) |
+| CFG.1 | `[general] panel`; `src/panel/mod.rs` with `Panel { enabled, config }` and the `Skarn::panel` field (A2); `[panel]` and every sub-table (A3, 04 §1.2); `ConfigPath` (the `PathEnv` extension); the `[decorations]` keys and Breeze Dark defaults, `Theme::accent` from `accent` (A4); `--check-config` lines; example sections; `Serialize` derives; `src/panel/stats.rs` with the whole `PanelStats` and the `Panel.stats` field (A30) | `src/panel/{mod,config,stats}.rs` (new), `src/config/mod.rs` [H], `src/decor/mod.rs` [H], `src/ui/kit/mod.rs` (A: the accent line and the tests pinning the old defaults), `src/screenshot/config.rs` (A), `src/state.rs` (A), `src/main.rs` (A), `config.example.toml` (A) | — | `config` | 04 §2.3's config and decorations rows with A3's keys (every default, every bound and the next value refused with line and column, `position = "top"` refused, one of latitude/longitude refused, `search_url` rules, `ClockFormat`, `ConfigPath`, unknown keys in every sub-table); the A4 defaults; `Theme::new` takes `accent`; `skarn --check-config config.example.toml` passes and lists every key; the JSON round trip of the example passes; `PanelStats::default()` serialises to 04 §2.2.1's shape with every counter zero; `--ui-preview` passes under validation (the dialogs' new accent) |
 | CFG.2 | `[idle] lock_after`, `screen_off_after`; `[lock] pam_service`, `pam_config_dir` with `pam_dir_safe`, `lock_on_sleep`, `lock_on_logind_request` (A3, A10) | `src/power.rs` [H], `src/lock.rs` [H], `config.example.toml` (A), `src/main.rs` (A) | CFG.1 (files) | `config` | 04 §2.3's `[idle]`/`[lock]` rows; `PamService` charset; the unsafe-directory cases (group-writable, another owner) |
-| CFG.3 | Reload: `apply_panel_config(&old, &new)`, `PanelConfigDiff`, the hook `on_panel_config_changed`; `PanelConfig::{helper_config, auth_config}` building PROTO.2's structs (A6) | `src/panel/config.rs`, `src/config/mod.rs` (A: one call in `try_reload_config`), `src/hooks.rs` (A), `Cargo.toml` (A: the proto dependency), `Cargo.lock` (A) | CFG.2, PROTO.2 | `config` | diff unit tests (each key lands in 04 §1.6's class; equal configs give an empty diff); `helper_config()` of the example equals a hand-written value; postcard round trip of both structs |
-| CFG.4 | The conflict lint and `--check-config`'s annotations (helpers found, font, `qalc`, wallpaper folder, PAM service) and the note for a `[binds]` entry over a panel default chord (A5) | `src/config/lint.rs` (new), `src/main.rs` (A) | CFG.3, CORE.1 | `config` | 04 §2.3's lint rows (`env FOO=1 qs -c skarn` matched, `sh -c 'waybar'` not; nothing with the panel off); the example's output has one line per table in 04 §1.7's order |
-| PROTO.1 | `panel-proto/` (`skarn-panel-proto`, edition 2024): `wire` (framing, fds over rustix, reassembly, limits), `BuildId`/`BUILD_ID` build script, `common`, `Secret`, `testing::Peer`, feature `tokio` (`AsyncLink`) (01 §3.4, §4, §6.1) | `panel-proto/**` (new), `Cargo.toml` (A: member, `postcard`, `zeroize`), `Cargo.lock` (A) | — | `proto` | 01 §14.2 PROTO.1: frames 0 B … 4 MiB with 0…4 fds over a real SEQPACKET pair; every violation an error, never a panic; `BuildId` changes with a file under `src/`; `Secret`'s `Debug` redacted and its buffer zero after drop; a `cargo fuzz` target `decode_to_skarn` |
-| PROTO.2 | The catalogue (01 §5–§6) with A6's changes (`PanelHelperConfig`, `AuthHelperConfig`, `Notification.sender_pids`), `fds()` per message, `Validate` with 01 §5.7's bounds | `panel-proto/src/{panel,auth,common,config}.rs` | PROTO.1 | `proto` | every variant round-trips; golden bytes for one instance of each (a reorder fails); every bound of 01 §5.7 has a passing and a failing case |
+| CFG.3 | Reload: `apply_panel_config(&old, &new)`, `PanelConfigDiff`, the hook `on_panel_config_changed`; `PanelConfig::{helper_config, auth_config}` building PROTO.2's structs, the `WallpaperFill` mapping (A6) | `src/panel/config.rs`, `src/config/mod.rs` (A: one call in `try_reload_config`), `src/hooks.rs` (A), `Cargo.toml` (A: the proto dependency), `Cargo.lock` (A) | CFG.2, PROTO.2 | `config` | diff unit tests (each key lands in 04 §1.6's class; equal configs give an empty diff); `helper_config()` of the example equals a hand-written value; postcard round trip of both structs; each `fill` value maps to its `WallpaperFill` |
+| CFG.4 | The conflict lint and `--check-config`'s annotations (helpers found, font, `qalc`, wallpaper folder, the PAM file that will be used with A10's development-tree fallback); the panel-chord note is CMP.2's, appended to this file (A5) | `src/config/lint.rs` (new), `src/main.rs` (A) | CFG.3, CORE.1 | `config` | 04 §2.3's lint rows (`env FOO=1 qs -c skarn` matched, `sh -c 'waybar'` not; nothing with the panel off); the example's output has one line per table in 04 §1.7's order; the PAM annotation names `/etc/pam.d/skarn-lock`, a development tree's `data/pam/skarn-lock` (a temp tree laid out as `target/<profile>/`) or `missing` |
+| PROTO.1 | `panel-proto/` (`skarn-panel-proto`, edition 2024): `wire` (framing, fds over rustix, reassembly, limits), `BuildId`/`BUILD_ID` build script, `common`, `Secret` on `SecretPage` (A27), `testing::Peer`, feature `tokio` (`AsyncLink`) (01 §3.4, §4, §6.1) | `panel-proto/**` (new), `Cargo.toml` (A: member, `postcard`, `zeroize`), `Cargo.lock` (A) | — | `proto` | 01 §14.2 PROTO.1: frames 0 B … 4 MiB with 0…4 fds over a real SEQPACKET pair; every violation an error, never a panic; `BuildId` changes with a file under `src/`; `Secret`'s `Debug` redacted and its buffer zero after drop; a `SecretPage` is page-aligned, `mlock`ed when the limit allows (a refusal is not an error) and holds at most 1 KiB (a longer secret is a protocol error); a `cargo fuzz` target `decode_to_skarn` |
+| PROTO.2 | The catalogue (01 §5–§6) with A6's changes (`PanelHelperConfig`, `AuthHelperConfig`, `Notification.sender_pids`, `WallpaperDecode.fill: WallpaperFill`), `fds()` per message, `Validate` with 01 §5.7's bounds | `panel-proto/src/{panel,auth,common,config}.rs` | PROTO.1 | `proto` | every variant round-trips; golden bytes for one instance of each (a reorder fails); every bound of 01 §5.7 has a passing and a failing case |
 | CORE.1 | Generic supervision extracted into `src/helpers/` (01 §3.1); the portal uses it; `StartupGate` with `GateWaiter { Portal, PanelNames, AuthAgent }` and `startup_gate_ready` (A16) | `src/helpers/{mod,policy,process}.rs` (new), `src/portal/supervisor.rs` [H], `src/portal/mod.rs` [H], `src/main.rs` (A) | — | `core` | every existing `supervisor.rs` test passes unchanged; `find_binary` looks in three places, never `PATH`; `after_exit` with `fatal = [2]` does not restart on 2 and restarts on 3; the gate opens when every registered waiter reported, a failed or disabled waiter counts as reported, it opens at 2 s regardless, commands run once, waiters after it opened are ignored |
-| CORE.2 | The panel core: `PanelCore` (01's `PanelState`, A2), `set_panel_enabled`, `start_panel`/`stop_panel`, the link source, staging, `panel_refresh` and its per-turn line (§1.1), `Requests`, `Controls` (the one latest-wins coalescer), `panel_status()`, `attach_for_test`, the hook `on_panel_service_changed`, the bodies of 01 §2.5 and of `on_panel_config_changed` (helpers on/off, `Config`), `PanelNames` in the gate, `src/panel/apply.rs` with an empty `panel_ui_refresh` | `src/panel/core/{mod,link,model,requests,tests}.rs` (new), `src/panel/apply.rs` (new), `src/panel/mod.rs` (A), `src/backend/mod.rs` (A: three lines), `src/hooks.rs` (A) | CORE.1, PROTO.2, CFG.3 | `core` | 01 §13.2's in-process scenarios except images, clipboard and auth (handshake and build mismatch, atomic `Done`, the replica property over 10 000 random operations, stale then replaced without an empty state, one `panel_ui_refresh` per turn for 100 000 upserts, every protocol error kills the link through the policy, latest-wins and echo suppression, timeouts and hang detection); with `panel = false` no source is registered and no hook body runs past its first test |
-| CORE.3 | Image glue (A8): `Image`/`ImageGone` into KIT.3's store, `ImageSizes` from output scales, `held_images`, `ImageRelease`, `ImageWanted`, `panel_want_images`, the wallpaper handles per output; the `skarn-panel-img` copy worker | `src/panel/core/images.rs` (new), `src/panel/core/mod.rs` (A) | CORE.2, KIT.3 | `core` | unit: an invalid memfd is a protocol error; evictions send `ImageRelease`; `held_images` in the next `Hello`; sizes follow the largest scale; a 64 MiB copy runs on `skarn-panel-img` (thread-name assertion); a `--ui-preview` case imports a fixture memfd and draws it at 1, 1.5, 2 into sRGB and PQ under validation |
+| CORE.2 | The panel core: `PanelCore` (01's `PanelState`, A2), `set_panel_enabled`, `start_panel`/`stop_panel`, the link source, staging, `panel_refresh` and its per-turn line (§1.1), `Requests`, `Controls` (the one latest-wins coalescer), `panel_status()`, `attach_for_test`, the hook `on_panel_service_changed`, the bodies of 01 §2.5 and of `on_panel_config_changed` (helpers on/off, `Config`), `PanelNames` in the gate, `src/panel/apply.rs` with an empty `panel_ui_refresh`; the link's `PanelStats` counters (A30); the panel helper's restart when `favourites_file`'s directory changes with `sandbox` on (A28) | `src/panel/core/{mod,link,model,requests,tests}.rs` (new), `src/panel/apply.rs` (new), `src/panel/mod.rs` (A), `src/backend/mod.rs` (A: three lines), `src/hooks.rs` (A) | CORE.1, PROTO.2, CFG.3 | `core` | 01 §13.2's in-process scenarios except images, clipboard and auth (handshake and build mismatch, atomic `Done`, the replica property over 10 000 random operations, stale then replaced without an empty state, one `panel_ui_refresh` per turn for 100 000 upserts, every protocol error kills the link through the policy, latest-wins and echo suppression, timeouts and hang detection); with `panel = false` no source is registered and no hook body runs past its first test; `packets_in`, `packets_out` and `max_apply_us` move as 04 §2.2.1 says; a `favourites_file` in a new directory restarts the fake helper only with `sandbox = true` |
+| CORE.3 | Image glue (A8): `Image`/`ImageGone` into KIT.3's store, `ImageSizes` from output scales, `held_images`, `ImageRelease`, `ImageWanted`, `panel_want_images`, the wallpaper handles per output with both variants and `panel_wallpaper` (A23), the `on_output_added`/`on_output_removed` bodies; the `skarn-panel-img` copy worker | `src/panel/core/images.rs` (new), `src/panel/core/mod.rs` (A), `src/hooks.rs` (A) | CORE.2, KIT.3 | `core` | unit: an invalid memfd is a protocol error; evictions send `ImageRelease`; `held_images` in the next `Hello`; sizes follow the largest scale; a 64 MiB copy runs on `skarn-panel-img` (thread-name assertion); a set `Prefs.wallpaper` sends two `WallpaperDecode` per output size (sharp, and blurred at one eighth) with `fill`, an output resize sends both again, and the old images are released after the cross-fade; a `--ui-preview` case imports a fixture memfd and draws it at 1, 1.5, 2 into sRGB and PQ under validation |
 | CORE.4 | The clipboard feed and restore (A21, 01 §6.3.9): hook `on_clipboard_changed` and its three call sites, filters, offers, pipes, `panel_clipboard_restore` into the owned selection | `src/panel/core/clipboard.rs` (new), `src/panel/core/mod.rs` (A), `src/hooks.rs` (A), `src/selection.rs` (A: two calls), `src/xwayland.rs` (A: one call) | CORE.3 | `core` | 01 §14.2 CORE.4 in the selection and seat harnesses: a Wayland source's bytes reach the fake peer through the pipe and Skarn holds no fd afterwards; a password-hint offer is never offered; `ignore_apps` honoured; a stale serial is dropped; a restored entry is readable by a data-control client and is not fed back; `new_selection` fires for data-control sources (else the handlers get the call, 01 §18) |
-| CORE.5 | Auth glue: the auth link, `AuthState` (attempts, the polkit queue of ≤ 8, waiting while locked), the unlock and polkit API, `panel_can_lock` (A11), `SleepImminent` → `SleepLockReady`, `LockRequested`, `LockState`, `AuthAgent` in the gate | `src/panel/core/auth.rs` (new), `src/panel/core/mod.rs` (A), `src/lock.rs` (A: `lock_ready` exposed), `src/hooks.rs` (A) | CORE.2, CFG.2 | `core-auth` | in process with `FakeAuth`: the attempt timeline (60 s, the 90 s kill, fake clock); polkit requests queue and wait for the unlock; secrets zeroed after the send and absent from tracing at `trace`; `SleepLockReady` only after every output presented a locked frame, or at 4 s; `panel_can_lock` false for a missing binary, `Failed`, `Pam: Unavailable`, true in `Backoff` |
+| CORE.5 | Auth glue: the auth link, `AuthState` (attempts, the polkit queue of ≤ 8, waiting while locked), the unlock and polkit API, `panel_can_lock` (A11), `PanelEvent::SleepImminent` and `panel_sleep_lock_ready` (A11), `PanelEvent::LockRequested`, `LockState`, `AuthAgent` in the gate | `src/panel/core/auth.rs` (new), `src/panel/core/mod.rs` (A), `src/lock.rs` (A: `lock_ready` exposed), `src/hooks.rs` (A) | CORE.2, CFG.2 | `core-auth` | in process with `FakeAuth`: the attempt timeline (60 s, the 90 s kill, fake clock); polkit requests queue and wait for the unlock; secrets zeroed after the send and absent from tracing at `trace`; after `panel_sleep_lock_ready`, `SleepLockReady` only once every output presented a locked frame (an S1 client locker in the seat harness, and a lock phase set directly in a unit test), at once when the session is unlocked, and 4 s after `SleepImminent` when nobody called it; `panel_can_lock` false for a missing binary, `Failed`, `Pam: Unavailable`, true in `Backoff` |
 | CORE.6 | Launching (A7): `panel_launch` (argv, terminal prefix, D-Bus with fallback), `panel_open_url`, `panel_web_search`, `panel_copy_text`, token minting for tray and notification requests | `src/panel/core/launch.rs` (new), `src/panel/core/mod.rs` (A) | CORE.2 | `core-launch` | 01 §14.2 CORE.6: the child has `XDG_ACTIVATION_TOKEN` (the spawn harness of `src/activation.rs`'s tests); terminal prefix; a D-Bus failure falls back to argv; scheme allow-list; `a b&c` → `a%20b%26c` |
-| HLP.1 | `panel-helper/` skeleton: entry checks, `--build-info`, logging, runtime, `AsyncLink`, handshake, names claimed before anything else (A16), publisher, service registry and status, panic restart, persistence, Landlock (+ the favourites directory, A17), the `SKARN_PANEL_*` seams (§1.7) | `panel-helper/{Cargo.toml, src/{main,lib,link,publisher,persist,sandbox,logging}.rs, src/services/mod.rs}` (new), `Cargo.toml` (A), `Cargo.lock` (A) | PROTO.2 | `helper` | 01 §14.2 HLP.1 with `testing::Peer`: build mismatch → exit 2; handshake; a service panicking 4 times → `Unavailable{Failed}`; 10 000 upserts of 10 objects → ≤ 10 per batch; nothing sent in 60 s idle (fake clock); a write outside the allowed dirs fails under Landlock (skip without Landlock); persistence survives a kill between write and rename; `--build-info` prints the build id |
+| HLP.1 | `panel-helper/` skeleton: entry checks, `--build-info`, logging, runtime, `AsyncLink`, handshake, names claimed before anything else (A16), publisher, service registry and status, panic restart, persistence, Landlock (+ the favourites directory, A17) and `no_new_privs` applied before any thread exists (A28), the `SKARN_PANEL_*` seams (§1.7) | `panel-helper/{Cargo.toml, src/{main,lib,link,publisher,persist,sandbox,logging}.rs, src/services/mod.rs}` (new), `Cargo.toml` (A), `Cargo.lock` (A) | PROTO.2 | `helper` | 01 §14.2 HLP.1 with `testing::Peer`: build mismatch → exit 2; handshake; a service panicking 4 times → `Unavailable{Failed}`; 10 000 upserts of 10 objects → ≤ 10 per batch; nothing sent in 60 s idle (fake clock); a write outside the allowed dirs fails under Landlock from the main thread, a `spawn_blocking` task and a thread started like `panel-pw` (skip without Landlock); every `/proc/self/task/*/status` shows `NoNewPrivs: 1`; persistence survives a kill between write and rename; `--build-info` prints the build id |
 | HLP.2 | Apps catalogue, the desktop-entry parser, field codes, favourites, D-Bus activation, inotify rescan (no port import, A17) | `panel-helper/src/services/{apps,desktop}.rs` (new), `panel-helper/src/services/mod.rs` (A), `panel-helper/Cargo.toml` (A) | HLP.1, TKIT.1 | `helper` | 01 §14.2 HLP.2 (parser cases, a temp `XDG_DATA_DIRS` snapshot, favourites persist, `Activate` with the token recorded by a fake on the private bus) |
 | HLP.13 | The image pipeline: decoders with limits, scaling, premultiplying to ARGB8888 (A8), memfd sealing, `ImageId`, the helper's LRU, the 64 px blurred cover | `panel-helper/src/images.rs` (new), `panel-helper/src/lib.rs` (A), `panel-helper/Cargo.toml` (A), `Cargo.lock` (A) | HLP.1 | `helper-img` | 01 §14.2 HLP.13: fixtures (PNG, JPEG with EXIF rotation, WebP, BMP, SVG, SNI pixmap, `image-data` 3 and 4 channels); oversize and malformed inputs refused without a panic (`cargo fuzz` target `decode`); seals verified; equal pixels → equal id; output premultiplied |
 | HLP.3 | Notifications server (01 §7.3.3) with `markup.rs` (A9) and `sender_pids` | `panel-helper/src/services/{notifications,markup}.rs` (new), `panel-helper/src/services/mod.rs` (A), `panel-helper/Cargo.toml` (A) | HLP.13, TKIT.1 | `helper` | 01 §14.2 HLP.3; markup fixtures and a fuzz target `markup` (never panics; output text a subsequence of the input's); transient entries removed after 60 s and never persisted (A18) |
 | HLP.4 | Tray watcher, host, dbusmenu (01 §7.3.4) | `panel-helper/src/services/{tray,dbusmenu}.rs` (new), `panel-helper/src/services/mod.rs` (A), `panel-helper/Cargo.toml` (A) | HLP.13, TKIT.1 | `helper-img` | 01 §14.2 HLP.4 with `FakeSniItem` |
 | HLP.5 | MPRIS (01 §7.3.5) | `panel-helper/src/services/mpris.rs` (new), `panel-helper/src/services/mod.rs` (A), `panel-helper/Cargo.toml` (A) | HLP.13, HLP.8, TKIT.1 | `helper-media` | 01 §14.2 HLP.5 with `FakeMpris` (art over `https` through HLP.8's `http.rs` with a fixture URL) |
-| HLP.6 | PipeWire audio (01 §7.3.6) | `panel-helper/src/services/audio/{mod,pods}.rs` (new), `panel-helper/src/services/mod.rs` (A), `panel-helper/Cargo.toml` (A), `Cargo.lock` (A) | HLP.1, TKIT.1 | `helper-media` | 01 §14.2 HLP.6 against `PrivatePipeWire` |
+| HLP.6 | PipeWire audio (01 §7.3.6), a stream's pid from its client (A29) | `panel-helper/src/services/audio/{mod,pods}.rs` (new), `panel-helper/src/services/mod.rs` (A), `panel-helper/Cargo.toml` (A), `Cargo.lock` (A) | HLP.1, TKIT.1 | `helper-media` | 01 §14.2 HLP.6 against `PrivatePipeWire`; A29's unit case from captured properties of a pipewire-pulse client (the app's `application.process.id`, not the daemon's `pipewire.sec.pid`) and of a native one |
 | HLP.7 | Stats (01 §7.3.11) with `SKARN_PANEL_GPU_STATS` and `SKARN_PANEL_PROC` | `panel-helper/src/services/stats.rs` (new), `panel-helper/src/services/mod.rs` (A), `panel-helper/Cargo.toml` (A), `Cargo.lock` (A) | HLP.1 | `helper-files` | 01 §14.2 HLP.7; sampling only while `Watch.STATS` |
 | HLP.8 | HTTP through `curl`, weather, geolocation, caches (01 §7.3.7) | `panel-helper/src/services/{http,weather}.rs` (new), `panel-helper/src/services/mod.rs` (A), `panel-helper/Cargo.toml` (A) | HLP.1 | `helper-net` | 01 §14.2 HLP.8 (a fixture server and `e2e/fixtures/open-meteo.json`; offline mode; stale cache; `http://` refused without a test URL variable) |
 | HLP.9 | Calculator (01 §7.3.8) | `panel-helper/src/services/calc.rs` (new), `panel-helper/src/services/mod.rs` (A), `panel-helper/Cargo.toml` (A), `Cargo.lock` (A) | HLP.8 | `helper-net` | 01 §14.2 HLP.9 |
 | HLP.10 | Clipboard store (01 §7.3.9), persisted by default (U7) | `panel-helper/src/services/clipboard.rs` (new), `panel-helper/src/services/mod.rs` (A), `panel-helper/Cargo.toml` (A) | HLP.13 | `helper-files` | 01 §14.2 HLP.10; the history survives a helper restart with `persist = true` and is emptied at start with `false` |
 | HLP.11 | Wallpapers (01 §7.3.10) with `fill` (A23), the choice in `Prefs.wallpaper` (A17) | `panel-helper/src/services/wallpapers.rs` (new), `panel-helper/src/services/mod.rs` (A), `panel-helper/Cargo.toml` (A) | HLP.13 | `helper-sys` | 01 §14.2 HLP.11 without the port import; `cover`, `contain`, `stretch` on a fixture |
 | HLP.12 | logind: power (`interactive = false`, A19), the sleep inhibitor, session signals (01 §7.3.12) | `panel-helper/src/services/power.rs` (new), `panel-helper/src/services/mod.rs` (A), `panel-helper/Cargo.toml` (A) | HLP.1, TKIT.1 | `helper-sys` | 01 §14.2 HLP.12 with `FakeLogind` (calls with `false`) |
-| AUTH.1 | `auth/` (`skarn-auth`): entry checks, `--build-info`, hardening, the PAM thread and attempts, `pam_start_confdir`/`pam_start`, `pam_dir_safe`, feature `test-seams` (04 D8) | `auth/**` (new), `Cargo.toml` (A), `Cargo.lock` (A) | PROTO.2 | `auth` | 01 §14.2 AUTH.1 with a test confdir (`pam_permit`, `pam_deny`, `pam_exec` sentinel, a two-prompt stack); `NoNewPrivs: 0`, dumpable 0; `cargo tree -p skarn-auth` has none of `image`, `resvg`, `pipewire`, `fend-core`, `nvml-wrapper`; without `test-seams` `SKARN_AUTH_POLKIT_SOCKET` is ignored |
+| AUTH.1 | `auth/` (`skarn-auth`): entry checks, `--build-info`, hardening (A27: secrets in locked pages, no `mlockall`), the PAM thread and attempts, `pam_start_confdir`/`pam_start`, the development-tree fallback (A10), `pam_dir_safe`, feature `test-seams` (04 D8) | `auth/**` (new), `Cargo.toml` (A), `Cargo.lock` (A) | PROTO.2 | `auth` | 01 §14.2 AUTH.1 with a test confdir (`pam_permit`, `pam_deny`, `pam_exec` sentinel, a two-prompt stack); `NoNewPrivs: 0`, dumpable 0; `VmLck` ≤ 64 KiB after 100 attempts and the 100th attempt still unlocks; the fallback is taken from a temp tree laid out as `target/<profile>/skarn-auth` with `data/pam/`, and not from any other path; `cargo tree -p skarn-auth` has none of `image`, `resvg`, `pipewire`, `fend-core`, `nvml-wrapper`; without `test-seams` `SKARN_AUTH_POLKIT_SOCKET` is ignored |
 | AUTH.2 | The polkit agent (01 §8.3) | `auth/src/polkit/**` (new), `auth/src/lib.rs` (A) | AUTH.1, TKIT.1 | `auth` | 01 §14.2 AUTH.2 with `FakePolkit` and `FakeAgentHelper` on the private system bus |
 | TKIT.1 | `testkit/` (`skarn-testkit`, A12): `PrivateBus::{session, system}`, `PrivatePipeWire` + `TestStream`, `FakeLogind`, `FakePolkit`, `FakeAgentHelper`, `FakeSniItem`, `FakeMpris`, `NotifyClient` | `testkit/**` (new), `Cargo.toml` (A), `Cargo.lock` (A) | — | `testkit` | each fake's own tests against an in-process client on a private bus; the system-bus fake refuses to start when `DBUS_SYSTEM_BUS_ADDRESS` would be `/run/dbus/system_bus_socket`; `FakeAgentHelper` follows polkit's line protocol as [HS §6] reads it |
 | KIT.0 | `build.rs` globs `shaders/*.glsl` (02 KR-20); the include-check test | `build.rs` [H], `src/render/pipeline.rs` (A: the test) | — | `kit-core` | 02 §18 KIT.0 |
@@ -915,40 +1121,40 @@ libseat (package `seatd`): a missing `-lseat` is an environment problem, not the
 | KIT.2 | Text: the kit's `RichText` (no parser, A9), `render_paragraph`, link boxes, `Prim::Paragraph`, `Prim::Dots`, the `Glyphs` family, `has_family` | `src/ui/kit/text.rs` (new), `src/ui/kit/{mod,paint}.rs` [H], `src/decor/text.rs` [H] | KIT.1 | `kit-core` | 02 §17.1's secret rows; a paragraph preview scene |
 | KIT.3 | Images and icons (A8): `skarn-ui-raster`, `ImageStore` with `ImageLimit`, banded uploads, `create_memory_texture`, `Prim::Image`, async `Prim::Icon` for every painter | `src/ui/kit/{raster,image}.rs` (new), `src/ui/kit/{mod,paint}.rs` [H], `src/decor/mod.rs` [H], `src/decor/icons.rs`, `src/render/upload.rs`, `Cargo.toml` (A: rustix `mm`, `zeroize`), `Cargo.lock` (A) | KIT.1 | `kit-core` | 02 §17.1's store rows with premultiplied fixtures and 01's per-use limits; an image preview scene; a cold icon lookup arrives through the worker, never `load_named` on the calling thread |
 | KIT.4 | Shapes and gradients | `src/ui/kit/shape.rs` (new), `src/ui/kit/{mod,paint}.rs` [H] | KIT.1 | `kit-core` | 02 §18 KIT.4 |
-| KIT.5 | The drop shadow (02 §6.2) | `shaders/shadow.frag`, `shaders/prebuilt/shadow.frag.spv` (new), `build.rs` [H], `src/render/{pipeline,frame,selftest}.rs` [H], `src/backend/render_elements.rs` [H], `src/ui/kit/{mod,paint}.rs` [H] | KIT.0, KIT.1 | `kit-core` | `--test-renderer`'s shadow case and `--ui-preview` under validation; the push block still 240 bytes |
-| KIT.6 | Time: `Tween`, `Ease`, `AnimState`, `Quantised`, `WallClock` with minute/second resolution (A15) and offsets on the worker, `panel_wall_tick`, the `set-wall-clock` verb (A13) and `Session::set_wall_clock` | `src/ui/kit/time.rs` (new), `src/ui/kit/mod.rs` (A), `src/backend/testctl.rs` (A), `e2e/src/testctl.rs` (A) | KIT.3 | `kit-host` | 02 §17.1's time rows; the timer is armed at the next minute with nothing showing seconds and at the next second otherwise (fake clock); the verb's parsing (both fields refused together) |
-| KIT.7 | The host and the scene (02 §7, §11): `ShellHost`, bands in both branches and captures, the secure band (A10), `ToastStack`, visibility, painter sets per output, frame wishes, hook bodies | `src/panel/host.rs`, `src/panel/host/{place,scene,timers}.rs` (new), `src/backend/render_elements.rs` [H], `src/backend/{overlay,surface}.rs` [H], `src/capture/scene.rs` [H], `src/state.rs` (A), `src/hooks.rs` (A), `src/panel/mod.rs` (A) | KIT.1, KIT.6 | `kit-host` | 02 §18 KIT.7; a capture of a locked output built by the scene has no secure-band element (unit, L3); S1's capture tests and `--ui-preview` unchanged with the panel off |
-| KIT.8 | Input (02 §9): `PointerTarget::Shell`, the order in `pointer_target`, swallowed buttons, the popup grab, drags, wheel, hover timers, `KeyboardFocusTarget::Shell`, the key filter's shell branch, synthetic refusal for the secure band | `src/panel/host/{input,focus}.rs` (new), `src/panel/host.rs` (A), `src/input.rs` [H], `src/decor/mod.rs` [H], `src/state.rs` [H], `src/ui/kit/nav.rs` [H] | KIT.7 | `kit-host` | 02 §17.2 on the whole-compositor harness; 02 §17.1's key-filter rows |
+| KIT.5 | The drop shadow (02 §6.2), and its element for a surface whose `SurfaceSpec.shadow` is set (KIT.7 draws nothing for it until then, A31) | `shaders/shadow.frag`, `shaders/prebuilt/shadow.frag.spv` (new), `build.rs` [H], `src/render/{pipeline,frame,selftest}.rs` [H], `src/backend/render_elements.rs` [H], `src/ui/kit/{mod,paint}.rs` [H], `src/panel/host/scene.rs` (A) | KIT.0, KIT.1, KIT.7 | `kit-core` | `--test-renderer`'s shadow case and `--ui-preview` under validation; the push block still 240 bytes; the host scene of a popup with `shadow` holds a shadow element behind the card and a tooltip without one holds none (unit; 02 §18 KIT.7's shadow check) |
+| KIT.6 | Time: `Tween`, `Ease`, `AnimState`, `Quantised`, `WallClock` with A15's interface (`set_resolution`, `want_at`, `set_override`) and offsets on the worker, the realtime `timerfd` with `TFD_TIMER_CANCEL_ON_SET` (A15), the `set-wall-clock` parsing and `TestCtl::set_wall_clock` (A13) | `src/ui/kit/time.rs` (new), `src/ui/kit/mod.rs` (A), `src/backend/testctl.rs` (A), `e2e/src/testctl.rs` (A), `Cargo.toml` (A: rustix `time`) | KIT.3 | `kit-host` | 02 §17.1's time rows; the timer is armed at the next minute with nothing showing seconds, at the next second with `Second`, and at a `want_at` instant earlier than either (fake clock); a clock step (an injected `ECANCELED`) ticks at once and re-arms; an override uses the monotonic timer and `None` returns to the `timerfd`; the verb's parsing (both fields refused together) |
+| KIT.7 | The host and the scene (02 §7, §11): `ShellHost`, bands in both branches and captures, the secure band (A10), `ToastStack`, visibility, painter sets per output, frame wishes, hook bodies; `Panel.clock`, `panel_wall_tick`, `wall_wants` and the resolution taken after each paint (A15); the effect of `set-wall-clock` (A13); `SurfaceSpec.shadow: Option<ShadowStyle>` drawn as nothing until KIT.5; the test `ShellSource` (A12); the host's `PanelStats` counters (A30) | `src/panel/host.rs`, `src/panel/host/{place,scene,timers,tests}.rs` (new), `src/backend/render_elements.rs` [H], `src/backend/{overlay,surface}.rs` [H], `src/capture/scene.rs` [H], `src/state.rs` (A), `src/hooks.rs` (A), `src/panel/mod.rs` (A), `src/backend/testctl.rs` (A) | KIT.1, KIT.6 | `kit-host` | 02 §18 KIT.7 (the shadow check is KIT.5's); a capture of a locked output built by the scene has no secure-band element (unit, L3); `set-wall-clock` moves `panel.clock.now()` and re-arms the timer (unit); a visible test surface wanting seconds switches the clock to `Second` and closing it back to `Minute`; `timer_wakeups`, `layouts`, `rasters`, `frames` and `last_damage` move as 04 §2.2.1 says; S1's capture tests and `--ui-preview` unchanged with the panel off |
+| KIT.8 | Input (02 §9): `PointerTarget::Shell`, the order in `pointer_target`, swallowed buttons, the popup grab, drags, wheel, hover timers, `KeyboardFocusTarget::Shell`, the key filter's shell branch, synthetic refusal for the secure band; A26: `end_client_grabs` before a shell press and an `OnOpen` focus, and the `on_focus_changed` body that closes a surface whose focus was taken | `src/panel/host/{input,focus}.rs` (new), `src/panel/host.rs` (A), `src/panel/host/tests.rs` (A), `src/hooks.rs` (A), `src/input.rs` [H], `src/decor/mod.rs` [H], `src/state.rs` [H], `src/ui/kit/nav.rs` [H] | KIT.7 | `kit-host` | 02 §17.2 on the whole-compositor harness; 02 §17.1's key-filter rows; A26's three seat-harness cases (a client popup grab and a bar click, a client popup and a key-opened `OnOpen` popup, a window mapping while an `OnOpen` popup holds the keyboard) |
 | KIT.9 | The exclusive zone (A22): `BarZone`, `work_area`, `refit_maximized` | `src/panel/zone.rs` (new), `src/layer.rs` [H], `src/panel/mod.rs` (A) | KIT.7 | `kit-zone` | area maths with and without a client bar's zone; K-2 (in KIT.14) |
 | KIT.10 | Widgets I: slider, tabs, progress line, rows and panel buttons, badge | `src/ui/kit/widgets/{slider,tabs,progress,row}.rs` (new), `src/ui/kit/widgets.rs` (A) | KIT.1, KIT.8 | `kit-zone` | `slider_value`, tab fitting; preview scenes |
 | KIT.11 | Widgets II: menus and `MenuStack`, dropdown (a menu, 02 Q9), tooltip widget | `src/ui/kit/widgets/{menu,dropdown,tooltip}.rs` (new), `src/ui/kit/widgets.rs` (A), `src/panel/host.rs` (A) | KIT.2, KIT.7, KIT.8 | `kit-menus` | seat-harness menu cases (open, submenu after 200 ms, Left closes, Esc chain, outside click); a menu preview scene |
-| KIT.12 | Widgets III: virtual list and grid, calendar grid, entry with selection and paste, `SecretEdit`, `read_selection_text` | `src/ui/kit/widgets/{list,grid,calendar,entry}.rs` (new), `src/ui/kit/widgets.rs` (A), `src/ui/kit/text_edit.rs`, `src/ui/kit/nav.rs` [H], `src/selection.rs` (A) | KIT.2, KIT.3, KIT.8 | `kit-lists` | 02 §17.1's calendar and secret rows; grid navigation over 10 000 items; paste in the harness |
-| KIT.13 | Anchors (A13): `Panel::anchors`, `widget_rect`, the test `ShellSource`, the `ShellActivation` queue exercised | `src/panel/host/anchors.rs` (new), `src/panel/host.rs` (A) | KIT.8 | `kit-host` | the test source drives §17.2's and §17.3's cases; anchors of the test bar are exact at 1, 1.5, 2 |
+| KIT.12 | Widgets III: virtual list and grid, calendar grid, entry with selection and paste, `SecretEdit` on a `SecretPage` (A27), `read_selection_text` | `src/ui/kit/widgets/{list,grid,calendar,entry}.rs` (new), `src/ui/kit/widgets.rs` (A), `src/ui/kit/text_edit.rs`, `src/ui/kit/nav.rs` [H], `src/selection.rs` (A) | KIT.2, KIT.3, KIT.8, CFG.3, PROTO.1 | `kit-lists` | 02 §17.1's calendar and secret rows; grid navigation over 10 000 items; paste in the harness |
+| KIT.13 | Anchors (A13): `Panel::anchors`, `widget_rect`, anchors on KIT.7's test `ShellSource`, the `ShellActivation` queue exercised | `src/panel/host/anchors.rs` (new), `src/panel/host.rs` (A), `src/panel/host/tests.rs` (A) | KIT.8 | `kit-host` | the test source drives §17.2's and §17.3's cases; anchors of the test bar are exact at 1, 1.5, 2 |
 | KIT.14 | The kit's and host's preview scenes (02 §17.3) and K-1…K-5, K-7 | `src/panel/host/preview.rs` (new), `src/ui/preview.rs` (A), `e2e/tests/kit.rs` (new) | KIT.5, KIT.9, KIT.10, KIT.11, KIT.12, KIT.13, TEST.1 | `kit-host` | the scenes under validation; `make e2e` passes K-1…K-5, K-7 |
 | KIT.15 | `docs/UI-KIT.md`, the `docs/HDR.md` note on translucent panels (A20) | `docs/UI-KIT.md` (new), `docs/HDR.md` | KIT.14 | `kit-host` | review |
-| CMP.1 | The framework (03 §5): `Component`/`PanelPopup`, `Intent` (with 01's `Req`, `ToAuth`, A6), `PopupId`, `Cx`, `DeskView` and its hook lines, `panel_apply`/`panel_ui_refresh`, `strings.rs`, the bar (03 §6.1), tooltips, `fixtures.rs`, `preview.rs` with the `panel-bar` scenes, "Handled by another program" | `src/panel/{component,desk,strings,bar,tooltip,fixtures,preview}.rs` (new), `src/panel/apply.rs` [H], `src/panel/mod.rs` (A), `src/hooks.rs` (A), `src/ui/preview.rs` (A) | KIT.9, KIT.10, KIT.13, CORE.2, TEST.4 | `cmp-core` | 03 §11.1 CMP.1's units (without the config ones, CFG.1's); `panel-bar` and `panel-bar-hover` scenes at 1, 1.5, 2 × SDR, PQ with the damage invariants under validation; anchors for every bar item |
-| CMP.2 | The actions and the panel's default layer (A5): `Action` variants, arms (`unsupported` until the owner fills them, S1's IPC.2 pattern), `panel-toggle` dispatch, `compile_binds`' layer, `docs/IPC.md` rows | `ipc/src/action.rs` [H], `src/ipc/actions.rs` (A), `src/config/mod.rs` [H], `config.example.toml` (A: the `[binds]` paragraph), `docs/IPC.md` (A), `src/panel/apply.rs` (A) | CMP.1 | `cmp-core` | 03 §11.1 CMP.2's units with L2's chords; S1's `docs/IPC.md` name test passes; `panel-toggle` while locked → `input-blocked`; panel off → `unsupported` `feature = "panel"` |
-| CMP.3 | Clock and calendar (03 §6.9) on `WallClock` (A15) | `src/panel/{clock,calendar}.rs` (new), `src/panel/{bar,strings,fixtures,preview}.rs` (A) | CMP.1, KIT.6, KIT.12 | `cmp-clock` | 03 §6.9's tests; `panel-tooltip`, `panel-calendar` scenes |
+| CMP.1 | The framework (03 §5): `Component`/`PanelPopup`, `Intent` (with 01's `Req`, `ToAuth`, A6), `PopupId`, `Cx`, `DeskView` and its hook lines, `panel_apply`/`panel_ui_refresh`, `strings.rs`, the bar (03 §6.1), tooltips, `fixtures.rs`, `preview.rs` with the `panel-bar` scenes, "Handled by another program"; the anchor helpers of `PanelHarness` (A12) | `src/panel/{component,desk,strings,bar,tooltip,fixtures,preview}.rs` (new), `src/panel/apply.rs` [H], `src/panel/mod.rs` (A), `src/hooks.rs` (A), `src/ui/preview.rs` (A), `src/panel/testkit.rs` (A) | KIT.9, KIT.10, KIT.13, CORE.2, TEST.4 | `cmp-core` | 03 §11.1 CMP.1's units (without the config ones, CFG.1's); `panel-bar` and `panel-bar-hover` scenes at 1, 1.5, 2 × SDR, PQ with the damage invariants under validation; anchors for every bar item, and `PanelHarness::click("launcher")` reaches the launcher button |
+| CMP.2 | The actions and the panel's default layer (A5): `Action` variants, arms (`unsupported` until the owner fills them, S1's IPC.2 pattern), `panel-toggle` dispatch, `compile_binds`' layer, `docs/IPC.md` rows, the `--check-config` note for a `[binds]` entry over a chord of the layer (A5) | `ipc/src/action.rs` [H], `src/ipc/actions.rs` (A), `src/config/mod.rs` [H], `src/config/lint.rs` (A), `config.example.toml` (A: the `[binds]` paragraph), `docs/IPC.md` (A), `src/panel/apply.rs` (A) | CMP.1, CFG.4 | `cmp-core` | 03 §11.1 CMP.2's units with L2's chords; S1's `docs/IPC.md` name test passes; `panel-toggle` while locked → `input-blocked`; panel off → `unsupported` `feature = "panel"`; with `panel = true` a `"Super+Space" = { spawn = … }` entry gets the note and nothing is noted with `panel = false` (04 §2.3's `lint.rs` style) |
+| CMP.3 | Clock and calendar (03 §6.9) on `WallClock`; `wall_wants` for the bar (a format with seconds) and the tooltip (A15) | `src/panel/{clock,calendar}.rs` (new), `src/panel/{bar,strings,fixtures,preview}.rs` (A) | CMP.1, KIT.6, KIT.12 | `cmp-clock` | 03 §6.9's tests; `panel-tooltip`, `panel-calendar` scenes |
 | CMP.4 | Workspace pills (03 §6.3) | `src/panel/workspaces.rs` (new), `src/panel/{bar,strings,fixtures,preview}.rs` (A) | CMP.1 | `cmp-pills` | 03 §6.3's units |
 | CMP.5 | Opened apps: grouping, cells, indicator, clicks, menu, overflow (03 §6.4.1–6.4.4) | `src/panel/tasks/{mod,menu}.rs` (new), `src/panel/{bar,strings,fixtures,preview}.rs` (A) | CMP.1, KIT.11 | `cmp-tasks` | 03 §6.4's units for these parts; `panel-task-menu` scene |
 | CMP.6 | Hover previews and stream/player matching (03 §6.4.3, §6.4.5); `MAX_THUMBNAIL_FPS` 30, the picker 15 | `src/panel/tasks/{preview,matching}.rs` (new), `src/panel/tasks/mod.rs` (A), `src/capture/views.rs` [H], `src/ui/thumbs.rs` (A), `src/panel/{strings,fixtures,preview}.rs` (A) | CMP.5, KIT.10 | `cmp-tasks` | 03 §6.4's matching and timing units; `thumbnail_cap_is_30_and_picker_keeps_15`; `panel-task-preview` scene |
 | CMP.7 | The launcher (03 §6.2) with A7's launch and 01's `Calc` | `src/panel/launcher/{mod,search}.rs` (new), `src/panel/{strings,fixtures,preview,apply}.rs` (A) | CMP.2, KIT.11, KIT.12, CORE.6 | `cmp-tray` | 03 §6.2's units and seat-harness tests; `panel-launcher` scene |
 | CMP.8 | The tray (03 §6.5) | `src/panel/tray/{mod,menu}.rs` (new), `src/panel/{bar,strings,fixtures,preview}.rs` (A) | CMP.1, KIT.11, CORE.6 | `cmp-tray` | 03 §6.5's units; `panel-tray-menu` scene |
-| CMP.9 | Notifications and toasts (03 §6.6, A18) | `src/panel/notifications/{mod,toasts,rules}.rs` (new), `src/panel/{bar,strings,fixtures,preview}.rs` (A) | CMP.1, KIT.2, CORE.6 | `cmp-notif` | 03 §6.6's units with A18's defaults; `panel-notifications`, `panel-toasts` scenes |
-| CMP.10 | The mixer (03 §6.7) through `panel_set_control`; the `volume` and `toggle-mute` arms | `src/panel/mixer.rs` (new), `src/panel/{bar,strings,fixtures,preview}.rs` (A), `src/ipc/actions.rs` (A) | CMP.1, KIT.10, KIT.11 | `cmp-audio` | 03 §6.7's units (the coalescer's are CORE.2's); `panel-mixer`, `panel-mixer-devices` scenes |
-| CMP.11 | Control centre and power grid (03 §6.8, A19); the weather SVGs; the `media` arm | `src/panel/control_centre/{mod,clock_card,weather,media,monitor}.rs`, `src/panel/power_grid.rs`, `data/weather/*.svg` (new), `src/panel/{bar,strings,fixtures,preview}.rs` (A), `src/ipc/actions.rs` (A) | CMP.3, CMP.10, KIT.3, KIT.4 | `cmp-clock` | 03 §6.8's units; `panel-control-centre`, `panel-power` scenes |
+| CMP.9 | Notifications and toasts (03 §6.6, A18) | `src/panel/notifications/{mod,toasts,rules}.rs` (new), `src/panel/{bar,strings,fixtures,preview}.rs` (A) | CMP.1, KIT.2, CORE.6 | `cmp-notif` | 03 §6.6's units with A18's defaults; `wall_wants.at_unix_ms` for the visible ages (A15): a notification received at :30 reads `2m` at an age of 120 s; `panel-notifications`, `panel-toasts` scenes |
+| CMP.10 | The mixer (03 §6.7) through `panel_set_control`; the `volume` and `toggle-mute` arms | `src/panel/mixer.rs` (new), `src/panel/{bar,strings,fixtures,preview}.rs` (A), `src/ipc/actions.rs` (A) | CMP.1, CMP.2, KIT.10, KIT.11 | `cmp-audio` | 03 §6.7's units (the coalescer's are CORE.2's); `panel-mixer`, `panel-mixer-devices` scenes |
+| CMP.11 | Control centre and power grid (03 §6.8, A19); the weather SVGs; the `media` arm (CMP.2's variant, through CMP.10); `wall_wants` for the ring and the seek captions (A15) | `src/panel/control_centre/{mod,clock_card,weather,media,monitor}.rs`, `src/panel/power_grid.rs`, `data/weather/*.svg` (new), `src/panel/{bar,strings,fixtures,preview}.rs` (A), `src/ipc/actions.rs` (A) | CMP.3, CMP.10, KIT.3, KIT.4 | `cmp-clock` | 03 §6.8's units; `panel-control-centre`, `panel-power` scenes |
 | CMP.12 | The clipboard manager (03 §6.10.2) | `src/panel/clipboard.rs` (new), `src/panel/{strings,fixtures,preview}.rs` (A) | CMP.2, CORE.4, KIT.12 | `cmp-audio` | 03 §6.10's manager units; `panel-clipboard` scene |
-| CMP.13 | Wallpaper band content, cross-fade and picker (03 §6.13, A23) | `src/panel/wallpaper/{mod,picker}.rs` (new), `src/panel/{strings,fixtures,preview}.rs` (A) | CMP.2, CORE.3, KIT.12 | `cmp-pills` | 03 §6.13's units; `panel-wallpaper` scene; the band under validation |
-| CMP.14 | The native lock and idle (03 §6.11 with A10, A11): `LockPhase::Internal`, routing, the secure-band lock UI, the conversation, idle timers, `PowerCause::Idle`, logind events, the `lock` arm | `src/panel/{lock_screen,idle}.rs` (new), `src/lock.rs` [H], `src/input.rs` [H], `src/power.rs` (A), `src/lock/tests.rs` (A), `src/ipc/actions.rs` (A), `src/panel/{strings,fixtures,preview,apply}.rs` (A) | CMP.2, CORE.5, KIT.12, CFG.2 | `cmp-core` | 03 §6.11's units and seat-harness tests (`internal_lock_routes_physical_keys_only`, `unlock_restores_focus`, the secure surface absent from a capture's element list); refused locking per A11; `panel-lock` scene |
+| CMP.13 | Wallpaper band content (CORE.3's `sharp` image), cross-fade and picker (03 §6.13, A23) | `src/panel/wallpaper/{mod,picker}.rs` (new), `src/panel/{strings,fixtures,preview}.rs` (A) | CMP.2, CORE.3, KIT.12 | `cmp-pills` | 03 §6.13's units; `panel-wallpaper` scene; the band under validation |
+| CMP.14 | The native lock and idle (03 §6.11 with A10, A11): `LockPhase::Internal`, routing, the keyboard focus `None` while locked (A10), the secure-band lock UI on CORE.3's `blurred` image (A23), the conversation, idle timers, `PowerCause::Idle`, `SleepImminent` and `LockRequested` through CORE.5 (A11), the `lock` arm, `panel-layout`'s `lock.internal` (A13) | `src/panel/{lock_screen,idle}.rs` (new), `src/lock.rs` [H], `src/input.rs` [H], `src/power.rs` (A), `src/lock/tests.rs` (A), `src/ipc/actions.rs` (A), `src/backend/testctl.rs` (A), `src/panel/{strings,fixtures,preview,apply}.rs` (A) | CMP.2, CORE.3, CORE.5, KIT.12, CFG.2 | `cmp-core` | 03 §6.11's units and seat-harness tests (`internal_lock_routes_physical_keys_only`, `unlock_restores_focus`, the secure surface absent from a capture's element list, no `error!` logged during an internal lock and unlock); refused locking per A11; `SleepImminent` → the internal lock and then `SleepLockReady`, refused → `SleepLockReady` at once; the lock background drawn from a fixture blurred image; `panel-layout` reports `lock.internal = true`; `panel-lock` scene |
 | CMP.15 | The polkit dialog (03 §6.12 with 01's messages) | `src/panel/polkit.rs` (new), `src/panel/{strings,fixtures,preview}.rs` (A) | CMP.14 | `cmp-core` | 03 §6.12's tests; `panel-polkit` scene |
-| TEST.1 | The e2e infrastructure: `SessionBuilder::{panel, pipewire, bus_services_dir, startup}` on `skarn-testkit`, `Session`'s additions, the stale-binary guard for the helpers and the `test-seams` check, `e2e/tests/panel.rs` with PN-0 | `e2e/src/{bus,dirs,session,lib}.rs` [H], `e2e/tests/panel.rs` (new), `e2e/Cargo.toml` (A), `Cargo.lock` (A) | TKIT.1, DEL.1, CORE.2, TEST.2, HLP.1, AUTH.1 | `harness` | harness unit tests; PN-0: a `panel()` session starts, `panel-stats` shows both helpers running, it stops with no stray process under its `XDG_RUNTIME_DIR` |
-| TEST.2 | `panel-layout` and `panel-stats` (A13), `PanelStats` and the counters | `src/backend/testctl.rs` [H], `src/panel/stats.rs` (new), `src/panel/mod.rs` (A), `e2e/src/testctl.rs` [H] | KIT.6, KIT.13, CORE.2 | `harness` | verb parsing and `no-panel`; the counters move as 04 §2.2.1 says (unit) |
+| TEST.1 | The e2e infrastructure: `SessionBuilder::{panel, pipewire, bus_services_dir, startup}` on `skarn-testkit`, `Session`'s additions (`set_wall_clock` a pass-through, A13), the stale-binary guard for the helpers and the `test-seams` check, `e2e/tests/panel.rs` with PN-0 | `e2e/src/{bus,dirs,session,lib}.rs` [H], `e2e/tests/panel.rs` (new), `e2e/Cargo.toml` (A), `Cargo.lock` (A) | TKIT.1, DEL.1, CORE.2, TEST.2, HLP.1, AUTH.1 | `harness` | harness unit tests; PN-0: a `panel()` session starts, `panel-stats` shows both helpers running, it stops with no stray process under its `XDG_RUNTIME_DIR` |
+| TEST.2 | `panel-layout` and `panel-stats` (A13), reading CFG.1's `PanelStats` (A30) | `src/backend/testctl.rs` [H], `e2e/src/testctl.rs` [H] | KIT.6, KIT.7, KIT.13, CORE.2 | `harness` | verb parsing and `no-panel`; the replies have 04 §2.2's shape, `lock.internal` false until CMP.14; `panel-stats` returns the counters KIT.7 and CORE.2 moved (unit) |
 | TEST.3 | `e2e-probe` verbs (04 §2.6.2) and the fixtures | `e2e/src/bin/e2e-probe.rs` [H], `e2e/fixtures/**` (new) | TEST.1 | `harness` | each verb's unit test; fixtures load |
-| TEST.4 | `src/panel/testkit.rs` (A12): `FakeHelper`, `FakeAuth`, `PanelHarness` | `src/panel/testkit.rs` (new), `src/panel/mod.rs` (A), `src/input/seat_tests.rs` (A: accessors) | CORE.2, KIT.8, PROTO.2 | `harness` | a snapshot/`Done` reaches the model; a malformed packet closes the link without a panic; the fake clock drives a hover delay |
+| TEST.4 | `src/panel/testkit.rs` (A12): `FakeHelper`, `FakeAuth`, `PanelHarness` with `click_at`, `hover_at`, `key` (the anchor helpers are CMP.1's) | `src/panel/testkit.rs` (new), `src/panel/mod.rs` (A), `src/input/seat_tests.rs` (A: accessors) | CORE.2, KIT.8, PROTO.2 | `harness` | a snapshot/`Done` reaches the model; a malformed packet closes the link without a panic; the fake clock drives a hover delay |
 | TEST.5 | Goldens over every panel scene, `--bless`, `--golden-dir`, `SKARN_PREVIEW_STRICT` (04 §2.5, A12) | `src/panel/preview.rs` [H], `src/main.rs` (A), `tests/golden/panel/**` (new) | KIT.14, CMP.3, CMP.4, CMP.6, CMP.7, CMP.8, CMP.9, CMP.10, CMP.11, CMP.12, CMP.13, CMP.14, CMP.15 | `preview` | strict: model, damage and goldens pass at 1, 1.5, 2, SDR and PQ, under validation; goldens < 3 MiB |
 | TEST.6 | Cross-cutting scenarios (A14): PN-1…PN-6, PN-33, PN-34, PN-34b, PN-38…PN-50, PN-52, PN-55; `e2e/README.md` | `e2e/tests/panel.rs` (A), `e2e/README.md` | TEST.1, TEST.2, TEST.3, CMP.2, CMP.8, CMP.9, CMP.11, HLP.3, HLP.4, HLP.7, CORE.4 | `harness` | the scenarios pass with `SKARN_E2E_VALIDATION=1` |
 | TEST.7 | Owed component scenarios: PN-7…PN-21, PN-23, PN-24, PN-53, PN-54 | `e2e/tests/panel.rs` (A) | TEST.3, CMP.3, CMP.4, CMP.6, CMP.7, CMP.8, CMP.9, CMP.10, CMP.11, CMP.12, CMP.13, HLP.2, HLP.3, HLP.4, HLP.5, HLP.6, HLP.7, HLP.8, HLP.9, HLP.10, HLP.11, DEL.3 | `cmp-notif` | the scenarios pass, or each failure has a fix package |
-| TEST.8 | Owed lock, polkit, power and secret scenarios: PN-22, PN-25…PN-32, PN-35…PN-37, PN-51 | `e2e/tests/panel.rs` (A) | TEST.3, CMP.11, CMP.14, CMP.15, AUTH.2, HLP.12, CORE.5 | `harness` | as TEST.7; PN-32 finds no secret anywhere |
+| TEST.8 | Owed lock, polkit, power and secret scenarios: PN-22, PN-25…PN-32, PN-35…PN-37, PN-51 | `e2e/tests/panel.rs` (A) | TEST.3, CMP.11, CMP.14, CMP.15, AUTH.2, HLP.12, CORE.5 | `cmp-core` | as TEST.7; PN-32 finds no secret anywhere |
 | DEL.1 | Delivery: the runner builds both helpers (04 §3.2), the Makefile (`build`, `install`, `uninstall`, `e2e-build` with `test-seams`, `PAMDIR`, the `test-seams=no` check), `data/pam/skarn-lock` (A10), the `.cargo/config.toml` comment, the runner test | `tools/cargo-runner.sh`, `Makefile`, `data/pam/skarn-lock` (new), `.cargo/config.toml`, `e2e/tests/delivery.rs` (new) | HLP.1, AUTH.1 | `testkit` | the runner test (a fake `CARGO`: the build line names both helpers with the profile; `--check-config`, `--ui-preview`, `msg` build nothing); `make install DESTDIR=$(mktemp -d)` installs the helpers 0755 and `skarn-lock` 0644 with exactly the two `pam_unix` lines and passes the seams check; `make uninstall` leaves nothing |
 | DEL.3 | The one-time port import (04 D15, A17) | `panel-helper/src/migrate.rs` (new), `panel-helper/src/main.rs` (A: one call) | HLP.1 | `migrate` | 04 §2.3's migration rows on fixture trees |
 | DOC.1 | The documents of A20 | `docs/PANEL.md`, `docs/S2-TTY-CHECKLIST.md` (new), `README.md`, `docs/ARCHITECTURE.md`, `docs/WORKSPACES.md`, `config.example.toml` (A: review) | every other S2 package | `docs` | review; every S2 key appears in `docs/PANEL.md` and `config.example.toml` (a unit test compares the key lists); `skarn --check-config config.example.toml` passes |
@@ -979,8 +1185,8 @@ A lane is a sequence of packages one agent runs at a time, in its own worktree a
 | `kit-zone` | KIT.9 → KIT.10 |
 | `kit-menus` | KIT.11 |
 | `kit-lists` | KIT.12 |
-| `harness` | TEST.4 → TEST.2 → TEST.1 → TEST.3 → TEST.6 → TEST.8 |
-| `cmp-core` | CMP.1 → CMP.2 → CMP.14 → CMP.15 |
+| `harness` | TEST.4 → TEST.2 → TEST.1 → TEST.3 → TEST.6 |
+| `cmp-core` | CMP.1 → CMP.2 → CMP.14 → CMP.15 → TEST.8 |
 | `cmp-clock` | CMP.3 → CMP.11 |
 | `cmp-pills` | CMP.4 → CMP.13 |
 | `cmp-tasks` | CMP.5 → CMP.6 |
@@ -996,9 +1202,10 @@ Packages that restructure a file are listed in merge order; append-only packages
 
 | File | Serialize (merge order) | Append-only (A) |
 |------|-------------------------|-----------------|
-| `src/panel/mod.rs` | CFG.1 (creates) | KIT.1, CORE.2, KIT.7, KIT.9, TEST.4, CMP.1, TEST.2 |
+| `src/panel/mod.rs` | CFG.1 (creates) | KIT.1, CORE.2, KIT.7, KIT.9, TEST.4, CMP.1 |
 | `src/panel/config.rs` | CFG.1, CFG.3 | — |
 | `src/config/mod.rs` | CFG.1, CMP.2 | CFG.3 |
+| `src/config/lint.rs` | CFG.4 (creates) | CMP.2 |
 | `src/decor/mod.rs` | CFG.1, KIT.1, KIT.3, KIT.8 | — |
 | `src/ui/kit/mod.rs` | KIT.1, KIT.3, KIT.2, KIT.4, KIT.5 | CFG.1, KIT.6 |
 | `src/ui/kit/paint.rs` | KIT.1, KIT.3, KIT.2, KIT.4, KIT.5 | — |
@@ -1008,6 +1215,8 @@ Packages that restructure a file are listed in merge order; append-only packages
 | `src/backend/render_elements.rs` | KIT.7, KIT.5 | — |
 | `src/backend/overlay.rs`, `src/backend/surface.rs`, `src/capture/scene.rs` | KIT.7 | — |
 | `src/panel/host.rs` | KIT.7 (creates) | KIT.8, KIT.11, KIT.13 |
+| `src/panel/host/scene.rs` | KIT.7 (creates) | KIT.5 |
+| `src/panel/host/tests.rs` | KIT.7 (creates) | KIT.8, KIT.13 |
 | `src/input.rs` | KIT.8, CMP.14 | — |
 | `src/state.rs` | KIT.8 | CFG.1, KIT.7 |
 | `src/ui/kit/nav.rs` | KIT.8, KIT.12 | — |
@@ -1018,17 +1227,19 @@ Packages that restructure a file are listed in merge order; append-only packages
 | `src/portal/supervisor.rs`, `src/portal/mod.rs` | CORE.1 | — |
 | `src/panel/core/mod.rs` | CORE.2 (creates) | CORE.3, CORE.5, CORE.6, CORE.4 |
 | `src/panel/apply.rs` | CORE.2 (creates the stub), CMP.1 | CMP.2, CMP.7, CMP.14 |
-| `src/hooks.rs` | — | CFG.3, CORE.2, KIT.7, CORE.5, CORE.4, CMP.1 |
+| `src/hooks.rs` | — | CFG.3, CORE.2, KIT.7, CORE.3, CORE.5, KIT.8, CORE.4, CMP.1 |
 | `src/backend/mod.rs` | — | CORE.2 |
 | `src/selection.rs` | — | CORE.4, KIT.12 |
 | `src/xwayland.rs` | — | CORE.4 |
-| `src/backend/testctl.rs`, `e2e/src/testctl.rs` | TEST.2 | KIT.6 |
+| `src/backend/testctl.rs` | TEST.2 | KIT.6, KIT.7, CMP.14 |
+| `e2e/src/testctl.rs` | TEST.2 | KIT.6 |
 | `src/main.rs` | — | CFG.1, CORE.1, CFG.2, CFG.4, TEST.5 |
 | `config.example.toml` | — | CFG.1, CFG.2, CMP.2, DOC.1 |
-| `Cargo.toml` | — | PROTO.1, TKIT.1, CFG.3, HLP.1, AUTH.1, KIT.3 |
+| `Cargo.toml` | — | PROTO.1, TKIT.1, CFG.3, HLP.1, AUTH.1, KIT.3, KIT.6 |
 | `Cargo.lock` | — | PROTO.1, TKIT.1, CFG.3, HLP.1, AUTH.1, KIT.3, HLP.13, HLP.6, HLP.7, HLP.9, TEST.1 |
 | `panel-proto/**` | PROTO.1, PROTO.2 | — |
-| `panel-helper/src/services/mod.rs`, `panel-helper/Cargo.toml` | HLP.1 (creates) | HLP.2, HLP.6, HLP.7, HLP.8, HLP.12, HLP.3, HLP.4, HLP.5, HLP.9, HLP.10, HLP.11 |
+| `panel-helper/src/services/mod.rs` | HLP.1 (creates) | HLP.2, HLP.6, HLP.7, HLP.8, HLP.12, HLP.3, HLP.4, HLP.5, HLP.9, HLP.10, HLP.11 |
+| `panel-helper/Cargo.toml` | HLP.1 (creates) | HLP.2, HLP.13, HLP.6, HLP.7, HLP.8, HLP.12, HLP.3, HLP.4, HLP.5, HLP.9, HLP.10, HLP.11 |
 | `panel-helper/src/lib.rs` | HLP.1 (creates) | HLP.13 |
 | `panel-helper/src/main.rs` | HLP.1 (creates) | DEL.3 |
 | `auth/src/lib.rs` | AUTH.1 (creates) | AUTH.2 |
@@ -1045,6 +1256,7 @@ Packages that restructure a file are listed in merge order; append-only packages
 | `src/lock/tests.rs` | — | CMP.14 |
 | `src/screenshot/config.rs` | — | CFG.1 |
 | `src/input/seat_tests.rs` | — | TEST.4 |
+| `src/panel/testkit.rs` | TEST.4 (creates) | CMP.1 |
 | `e2e/src/bus.rs`, `e2e/src/dirs.rs`, `e2e/src/session.rs`, `e2e/src/lib.rs` | TEST.1 | — |
 | `e2e/tests/panel.rs` | TEST.1 (creates) | TEST.6, TEST.7, TEST.8 |
 | `e2e/src/bin/e2e-probe.rs` | TEST.3 | — |
@@ -1070,23 +1282,27 @@ the plan, the parallel rule is the law.
 | 6 | CORE.4, KIT.5, KIT.8, KIT.9 | 4 |
 | 7 | KIT.10, KIT.11, KIT.12, KIT.13, TEST.4 | 5 |
 | 8 | TEST.2, CMP.1 | 2 |
-| 9 | TEST.1, CMP.2, CMP.3, CMP.4, CMP.5, CMP.8, CMP.9, CMP.10 | 8 |
-| 10 | KIT.14, CMP.6, CMP.7, CMP.11, CMP.12, CMP.13, CMP.14, TEST.3 | 8 |
-| 11 | KIT.15, CMP.15, TEST.6, TEST.7 | 4 |
-| 12 | TEST.5, TEST.8 | 2 |
+| 9 | TEST.1, CMP.2, CMP.3, CMP.4, CMP.5, CMP.8, CMP.9 | 7 |
+| 10 | KIT.14, CMP.6, CMP.7, CMP.10, CMP.13, CMP.14, TEST.3 | 7 |
+| 11 | KIT.15, CMP.11, CMP.12, CMP.15 | 4 |
+| 12 | TEST.5, TEST.6, TEST.7, TEST.8 | 4 |
 | 13 | DOC.1 | 1 |
 | | **Total** | **70** |
 
 Inside a wave the restructuring package merges first: in wave 4 KIT.2 before KIT.6
 (`src/ui/kit/mod.rs`). Across waves the hot-file table's order holds; note that KIT.7 (wave 5)
 restructures `src/backend/render_elements.rs` before KIT.5 (wave 6) adds the shadow variant to it,
-the reverse of 02 §18.2's list.
+the reverse of 02 §18.2's list, and KIT.5 then appends the shadow element to KIT.7's host scene
+(A31). CMP.10 waits for CMP.2's actions (wave 10), which moves CMP.11 and CMP.12 to wave 11 and
+TEST.6 and TEST.7 to wave 12; TEST.8 runs in lane `cmp-core` after CMP.15 (it depends on CMP.14 and
+CMP.15 anyway), so it shares wave 12 and the plan keeps thirteen waves.
 
 The longest dependency chain is thirteen packages: CFG.1 → KIT.1 → KIT.3 → KIT.6 → KIT.7 → KIT.8 →
 KIT.13 → CMP.1 → CMP.2 → CMP.14 → CMP.15 → TEST.8 → DOC.1 (the kit's generalisation before its
 images and time, those before the host, the host before input and anchors, the framework before
 the actions, the actions before the lock, the lock before polkit and the owed security
-scenarios). The helper side is short (PROTO.1 → PROTO.2 → HLP.1 → HLP.13 → HLP.3, done by wave 5),
+scenarios); CFG.1 … CMP.1 → CMP.2 → CMP.10 → CMP.11 → TEST.6 → DOC.1 is as long since CMP.10
+waits for CMP.2. The helper side is short (PROTO.1 → PROTO.2 → HLP.1 → HLP.13 → HLP.3, done by wave 5),
 so the kit is the critical path, as 03 §13 foresaw; the first visible bar (KIT.7–KIT.9, KIT.13,
 CMP.1) lands in wave 8.
 
@@ -1095,7 +1311,8 @@ CMP.1) lands in wave 8.
 cycle; every package is in one wave, after all its dependencies; no two packages of a wave
 restructure one file; each file's restructuring packages are listed in wave order; every package is
 in one lane, lanes run in increasing waves; every package §2.3 names for a file lists the file in
-its Files column; the counts add up. It prints the merge orders above. Run it after any amendment
+its Files column; a file two packages list is in §2.3 with both of them; every package that edits
+a file another one "(creates)" depends on the creator; the counts add up. It prints the merge orders above. Run it after any amendment
 to §2 (`python3 docs/design/panel/check-plan.py`).
 
 ### 2.5 From the drafts' ids to the contract's
@@ -1104,31 +1321,31 @@ to §2 (`python3 docs/design/panel/check-plan.py`).
 |----------|-------------|--------|
 | 01 CORE.1 | CORE.1 | the gate's waiters are an enum of three (A16) |
 | 01 CORE.2 | CORE.2 | `PanelState` → `PanelCore` under `src/panel/core/` (A2); `[general] panel`, `[panel]`, `--check-config`, `config.example.toml` move to CFG.1; the `panel-status` verb to TEST.2 (A13); creates the `apply.rs` stub |
-| 01 CORE.3 | CORE.3 | the store is KIT.3's; CORE.3 is the glue and the copy worker (A8) |
+| 01 CORE.3 | CORE.3 | the store is KIT.3's; CORE.3 is the glue and the copy worker (A8); both wallpaper variants and the output hooks' image-size bodies (A23, §1.6) |
 | 01 CORE.4 | CORE.4 | also the feed of 03 §6.10.1 (A21) |
-| 01 CORE.5 | CORE.5 | `panel_can_lock` (A11); `AuthAgent` (A16) |
+| 01 CORE.5 | CORE.5 | `panel_can_lock` and `panel_sleep_lock_ready`, the lock itself left to CMP.14 (A11); `AuthAgent` (A16) |
 | 01 CORE.6 | CORE.6 | also `panel_copy_text` |
-| 01 PROTO.1, PROTO.2 | PROTO.1, PROTO.2 | PROTO.2 adds the config structs and `sender_pids` (A6, §1.5) |
-| 01 HLP.1–HLP.13 | HLP.1–HLP.13 | HLP.1 takes the seams and `--build-info`; HLP.2 and HLP.11 lose the port import (DEL.3); HLP.3 owns the markup fuzz target (A9); HLP.5 depends on HLP.8 (its art fetch uses `http.rs`); HLP.12 `interactive = false` (A19) |
-| 01 AUTH.1, AUTH.2 | AUTH.1, AUTH.2 | AUTH.1 gets `test-seams`, `--build-info`, `pam_dir_safe`; the PAM file moves to DEL.1 (A10) |
+| 01 PROTO.1, PROTO.2 | PROTO.1, PROTO.2 | PROTO.1's `Secret` on a `SecretPage` (A27); PROTO.2 adds the config structs, `sender_pids` and `WallpaperFill` (A6, §1.5) |
+| 01 HLP.1–HLP.13 | HLP.1–HLP.13 | HLP.1 takes the seams and `--build-info`; HLP.2 and HLP.11 lose the port import (DEL.3); HLP.3 owns the markup fuzz target (A9); HLP.5 depends on HLP.8 (its art fetch uses `http.rs`); HLP.12 `interactive = false` (A19); HLP.1 sandboxes before any thread (A28); HLP.6 resolves pids through the client (A29) |
+| 01 AUTH.1, AUTH.2 | AUTH.1, AUTH.2 | AUTH.1 gets `test-seams`, `--build-info`, `pam_dir_safe`, the development-tree fallback (A10) and locked secret pages instead of `mlockall` (A27); the PAM file moves to DEL.1 (A10) |
 | 01 TKIT.1 | TKIT.1 | takes 04's fakes (A12) |
 | 01 TKIT.2 | — | its PH scenarios are PN scenarios of TEST.6–TEST.8 (A14) |
 | 01 HDOC.1 | DOC.1 | A20 |
-| 02 KIT.0–KIT.14 | KIT.0–KIT.14 | KIT.1 loses the keys and titlebar defaults to CFG.1 and depends on it; KIT.2 loses `parse_markup` (A9); KIT.3's format and limits (A8); KIT.6's resolution and verb fields (A13, A15); KIT.13 provides `Panel::anchors` for `panel-layout`; KIT.14 loses K-6 (PN-51) and depends on TEST.1 |
+| 02 KIT.0–KIT.14 | KIT.0–KIT.14 | KIT.1 loses the keys and titlebar defaults to CFG.1 and depends on it; KIT.2 loses `parse_markup` (A9); KIT.3's format and limits (A8); KIT.6's resolution and verb fields (A13, A15); KIT.13 provides `Panel::anchors` for `panel-layout`; KIT.14 loses K-6 (PN-51) and depends on TEST.1; KIT.5 appends the shadow to KIT.7's host scene and depends on KIT.7; KIT.7 takes `panel_wall_tick`, the verb's effect, the test `ShellSource` and the host counters; KIT.8 takes A26; KIT.12 depends on PROTO.1 and CFG.3 (A27) |
 | 02 KIT.15 | KIT.15 | `docs/UI-KIT.md` and the HDR note only; ARCHITECTURE is DOC.1's |
 | 03 CMP.1 | CMP.1 | loses `config.rs`, the `[decorations]` keys, `[general] panel` (CFG.1), the `panel-state` verb (TEST.2), the per-turn step (CORE.2), `seat_tests.rs` (TEST.4), the e2e scaffold (TEST.1) |
 | 03 CMP.2 | CMP.2 | arms answer `unsupported` until their owner fills them |
-| 03 CMP.3–CMP.15 | CMP.3–CMP.15 | CMP.6 no longer depends on CMP.10 (no `coalesce.rs`, A2); CMP.10 and CMP.11 fill their arms; CMP.12 is the manager only (A21); CMP.13 on 01's wallpaper messages (A23); CMP.14 draws the lock in the secure band and no longer edits `render_elements.rs` or `overlay.rs` (A10) |
+| 03 CMP.3–CMP.15 | CMP.3–CMP.15 | CMP.6 no longer depends on CMP.10 (no `coalesce.rs`, A2); CMP.10 and CMP.11 fill their arms; CMP.12 is the manager only (A21); CMP.13 on 01's wallpaper messages (A23); CMP.14 draws the lock in the secure band and no longer edits `render_elements.rs` or `overlay.rs` (A10); CMP.10 depends on CMP.2 (A31); CMP.14 depends on CORE.3 (A23) |
 | 03 CMP.16 | TEST.6, TEST.7, TEST.8 | its scenarios are PN scenarios (A14); its TTY items are §3.2 |
 | 03 CMP.17 | DOC.1 | A20 |
-| 04 CFG.1 | CFG.1 | also creates `src/panel/mod.rs` and the `Skarn` field (A2); the panel's default binds go to CMP.2 (they need CMP.2's actions); A4's key names |
+| 04 CFG.1 | CFG.1 | also creates `src/panel/mod.rs` and the `Skarn` field (A2) and `PanelStats` (A30); the panel's default binds go to CMP.2 (they need CMP.2's actions); A4's key names |
 | 04 CFG.2 | CFG.2 | A10's PAM defaults |
 | 04 CFG.3 | CFG.3 | builds PROTO.2's structs instead of adding them to the proto crate |
-| 04 CFG.4 | CFG.4 | also the note for a `[binds]` entry over a panel default |
+| 04 CFG.4 | CFG.4 | also the PAM file annotation with A10's fallback; the note for a `[binds]` entry over a panel default is CMP.2's (A5) |
 | 04 TEST.1 | TEST.1 | on `skarn-testkit`; creates `e2e/tests/panel.rs` with PN-0 |
-| 04 TEST.2 | TEST.2 | `set-wall-clock` is KIT.6's; `panel-stats` absorbs 01's `panel-status` (A13) |
+| 04 TEST.2 | TEST.2 | `set-wall-clock` is KIT.6's and KIT.7's; `panel-stats` absorbs 01's `panel-status` (A13); `PanelStats` is CFG.1's (A30) |
 | 04 TEST.3 | TEST.3 | probes and fixtures only; the fakes are TKIT.1's |
-| 04 TEST.4 | TEST.4 | on the whole-compositor harness, no `PanelHost` (A12) |
+| 04 TEST.4 | TEST.4 | on the whole-compositor harness, no `PanelHost`; point-based helpers, the anchor-based ones are CMP.1's (A12) |
 | 04 TEST.5 (.5a, .5b, .5c) | TEST.5 | one package at the end; the scenes are the components' (A12) |
 | 04 TEST.6, TEST.7 | TEST.6, TEST.7, TEST.8 | A14's split |
 | 04 DEL.1 | DEL.1 | also `data/pam/skarn-lock` with U6's stack |
@@ -1182,8 +1399,8 @@ table into `docs/S2-TTY-CHECKLIST.md`.
 | P1 | The bar | start Skarn | one full-width bar along the bottom of DP-1, 69 physical px, crisp JetBrains Mono Nerd Font, Breeze Dark; order: launcher, pills, divider, apps … tray, divider, bell, volume, control centre, clock at the far right; maximised windows stop above it |
 | P2 | Fullscreen | mpv fullscreen; `RUST_LOG=skarn=debug` | no bar; zero-copy for the video as in S1 T1; no toast over it |
 | P3 | Idle cost | the desktop idle at 240 Hz for a minute; `top -p $(pgrep -d, -x skarn),$(pgrep -d, skarn-panel)` | Skarn and the helpers near 0 % CPU; the clock changes at the minute |
-| P4 | Launcher | `Super+Space`; favourites (add Dolphin, restart Skarn); categories; `dol` Enter; `1 + 5` Enter, paste; `10 eur to sek` Enter, paste; `wayland protocols` on the web row; right-click an app | opens **above its button**, not centred; Favourites first and kept; every XDG category; Dolphin starts focused; `6` and the SEK amount pasted; the browser searches; the menu offers Favourites and the app's desktop actions |
-| P5 | Tasks | hover Firefox playing audio, a minimised window, one on another workspace; right-click; middle click | live previews with HDR-correct colours; the volume slider and mute change only Firefox; MPRIS back, play/pause, forward; the menu shows the desktop actions and Close; middle click closes |
+| P4 | Launcher | `Super+Space`; favourites (add Dolphin, restart Skarn); categories; `dol` Enter; `1 + 5` Enter, paste; `10 eur to sek` Enter, paste; `wayland protocols` on the web row; right-click an app; with a Firefox context menu open, click the launcher button, then again with `Super+Space` | opens **above its button**, not centred; Favourites first and kept; every XDG category; Dolphin starts focused; `6` and the SEK amount pasted; the browser searches; the menu offers Favourites and the app's desktop actions; the Firefox menu closes and typing reaches the launcher's field both times (A26) |
+| P5 | Tasks | hover Firefox playing audio, a minimised window, one on another workspace; right-click; middle click | live previews with HDR-correct colours; the volume slider and mute change only Firefox (a pipewire-pulse client, A29); MPRIS back, play/pause, forward; the menu shows the desktop actions and Close; middle click closes |
 | P6 | Workspaces | the pills; `Super+1…9`; the wheel over the pills | pills beside the launcher follow |
 | P7 | Clock | hover; click; next/previous month; wheel | an `HH:MM:SS` tooltip ticking; a calendar with ISO week numbers (27 September 2026 is in week 39), Monday first |
 | P8 | Mixer | the button's wheel and middle click; the Mixer tab with Firefox and Helium playing; the Devices tab: switch a card's profile, set one Off | master and per-app sliders move the real volumes, each with its output's name; Off hides that card's devices from the Mixer tab and switching back restores them |
@@ -1193,7 +1410,7 @@ table into `docs/S2-TTY-CHECKLIST.md`.
 | P12 | Power grid | the power button; Esc; Sleep; Log out twice | the grid fills DP-1; Esc closes; Sleep locks, then suspends, and the machine wakes to the lock screen; Log out ends Skarn after the second press |
 | P13 | Clipboard | copy in Helium, Dolphin (files), kitty, an X11 app, a screenshot; a KeePassXC password; `Super+C`; close the source app and paste; restart Skarn and `Super+C` again | text, images as images, files and folders with their icons; the KeePassXC entry absent; the manager at the pointer; content survives the source closing; the history survives the restart (U7) |
 | P14 | Lock | `Super+L`; three wrong passwords, then the right one; 5 min idle; 10 min idle; a key; a video for 6 min | real PAM; "Wrong password" each time and **no lockout after the typos** (U6); auto-lock at 5 min, screens off at 10 and back on at the key, still locked; no lock while the video plays |
-| P15 | Lock safety and sleep | while locked: `Ctrl+Alt+F2` and back; `pkill -9 skarn-auth`; `systemctl suspend` unlocked | still locked; unlocking works after skarn-auth restarts; the lock screen is presented before the machine sleeps and shows at wake |
+| P15 | Lock safety and sleep | while locked: `Ctrl+Alt+F2` and back; `pkill -9 skarn-auth`; `systemctl suspend` unlocked, wait two minutes, wake | still locked; unlocking works after skarn-auth restarts; the lock screen is presented before the machine sleeps and shows at wake with the current time, not the time of the suspend (A15) |
 | P16 | Locked captures | a screencast of DP-1 running (OBS or a browser share), then `Super+L`; after unlocking, stop it | the recording shows only the lock colour while locked, never the lock screen, clock or dots (L3) |
 | P17 | Polkit | `pkexec true`; wrong then right password; Cancel; `pkexec true` while locked | the dialog on DP-1; retry works; Cancel ends pkexec with an error; while locked it waits until unlock |
 | P18 | Wallpaper | `Super+W`, choose with the keyboard; restart Skarn; HDR on; start `swaybg -c '#ff0000'` | the picker lists `/mnt/HDD/Pictures/Wallpapers` recursively, thumbnails arriving progressively; the cross-fade; kept after the restart; colours right in HDR; `swaybg` covers Skarn's wallpaper (L4); the lock screen shows it blurred |
@@ -1202,7 +1419,7 @@ table into `docs/S2-TTY-CHECKLIST.md`.
 | P21 | Coexistence | add `qs -c skarn` back to `startup`, restart | the native panel keeps notifications, tray and polkit; the port's bar is drawn over the native one (A22); `--check-config` notes it. Remove it again |
 | P22 | Reload | change `[decorations] accent`, `[panel] height = 50`, `font_size = 14`; `panel = false`, then `true` | restyled at once; the bar resizes and windows follow; off removes the bar and stops the helpers (`pgrep skarn-panel`), on brings them back |
 | P23 | Titlebars | delete the explicit `[decorations]` colour lines | Breeze Dark titlebars and dialogs with the blue accent (U5) |
-| P24 | Delivery | `cargo run --release` from the tree; `sudo make install` (or a `DESTDIR` staging) | the helpers beside `target/release/skarn`; installed under `/usr/lib/skarn` with `/etc/pam.d/skarn-lock` |
+| P24 | Delivery | `cargo run --release` from the tree before `sudo make install` and `Super+L`; then `sudo make install` (or a `DESTDIR` staging) | the helpers beside `target/release/skarn`; before the install the lock works through the tree's `data/pam/skarn-lock` (A10; `--check-config` names it); installed under `/usr/lib/skarn` with `/etc/pam.d/skarn-lock` |
 | P25 | First start | with the port's state still in `~/.local/state/quickshell/by-shell/…` and none of Skarn's | the port's favourites, DND, wallpaper and weather place are there at the first start (DEL.3), once |
 | P26 | Media keys | volume up/down held, mute, play/pause/next/previous, also while locked | volume repeats while held; all work while locked (A5) |
 | P27 | Multi-monitor (if available) | a second monitor | a bar per monitor; popups on the clicked monitor, key-opened ones on the focused one; toasts on the focused one; the lock on both |
@@ -1284,3 +1501,27 @@ code, with its resolution.
 | 66 | Action arms before their owners (mechanical check) | 03 CMP.2 implemented `volume`, `media`, `lock` before CMP.10, CMP.11, CMP.14 existed | CMP.2's arms answer `unsupported` until the owners fill them |
 | 67 | Scenarios before the harness (mechanical check) | 03's CMP packages owned e2e scenarios needing the helpers' services | owed to TEST.7/TEST.8, which depend on the services (A14) |
 | 68 | KIT.14's session (mechanical check) | 02 KIT.14 ran headless panel sessions without depending on the harness | KIT.14 depends on TEST.1 |
+| 69 | CMP.10's arms before CMP.2's actions (review: consistency, blocker) | CMP.10 wrote the `volume` and `toggle-mute` arms in wave 9 beside CMP.2, which adds the variants, without depending on it | CMP.10 depends on CMP.2 and moves to wave 10; CMP.11's `media` arm follows through CMP.10; TEST.8 moves to lane `cmp-core`, so the plan keeps thirteen waves (A31, §2.4) |
+| 70 | The panel-chord note (review: consistency) | CFG.4 (wave 4) was to note `[binds]` entries over CMP.2's chords (wave 9) | the note is CMP.2's, one rule appended to CFG.4's `src/config/lint.rs` reading `compile_binds`' table; CFG.4 no longer mentions it (A5) |
+| 71 | The sleep lock (review: consistency) | CORE.5 (wave 5) answered `SleepLockReady` "after a locked frame", which needs CMP.14's `lock_internal` (wave 10); the refused-lock path had no owner | CORE.5 emits `PanelEvent::SleepImminent` and provides `panel_sleep_lock_ready` with the 4 s cap, proved with a client locker; CMP.14 locks or, when refused, answers at once (A11) |
+| 72 | The harness's anchor helpers (review: consistency) | TEST.4 (wave 7) offered `click(anchor)` built on KIT.13 (wave 7) without depending on it | TEST.4 ships `click_at`, `hover_at`, `key`; CMP.1 appends `anchors`, `click`, `hover` to `src/panel/testkit.rs` (A12) |
+| 73 | `set-wall-clock` before `Panel.clock` (review: consistency) | KIT.6 (wave 4) owned the verb and `panel_wall_tick`; `Panel.clock` is KIT.7's (wave 5); TEST.1 also claimed `set_wall_clock` | KIT.6 parses and owns `TestCtl::set_wall_clock`; KIT.7 applies it and owns `panel_wall_tick`, with a test; TEST.1 only passes it through (A13) |
+| 74 | Reporting "seconds visible" (review: consistency) | A15 armed the second only while something showed seconds, with no interface for it; 02 had `set_active` and a three-field override | `WallClock::{set_resolution, want_at, set_override}`, `WallClockOverride`, `ShellSource::wall_wants`; KIT.7 ORs over visible surfaces after each paint (A15) |
+| 75 | `PanelStats` after its counters (review: consistency) | the struct was TEST.2's (wave 8); KIT.6, KIT.7 and CORE.2 were to add increments before it existed | CFG.1 creates the whole struct; KIT.7 and CORE.2 increment and test their counters; TEST.2 keeps the verbs (A30) |
+| 76 | The shadow and the test source (review: consistency) | KIT.7 consumed KIT.5's `Prim::Shadow` though KIT.5 now follows it, and no one made the host draw shadows; KIT.7 and KIT.8 needed KIT.13's test `ShellSource` | KIT.7 defines `SurfaceSpec.shadow` (nothing drawn); KIT.5 appends the element to the host scene and depends on KIT.7; the test `ShellSource` is KIT.7's `src/panel/host/tests.rs`, extended by KIT.8 and KIT.13 (A12, A31) |
+| 77 | The wallpaper fill on the wire (review: consistency) | A23 added `fill` to `WallpaperDecode` but PROTO.2 and A6 did not | `WallpaperDecode.fill: WallpaperFill { Cover, Contain, Stretch }` in PROTO.2, mapped from the config by CFG.3 (A6) |
+| 78 | `panel-layout`'s `lock.internal` (review: consistency) | TEST.2 (wave 8) was to report `LockPhase::Internal`, which CMP.14 adds in wave 10 | TEST.2 writes `internal: false`; CMP.14 fills it in `src/backend/testctl.rs` (A13) |
+| 79 | Renamed keys in the PN catalogue (review: consistency) | PN-10 set `calculator = ""` (refused by A3); PN-1 read `desktop_background` (A4's `panel_desktop`); 04's "clock" used `epoch` | 04 §2.7's Contract note: PN-10 uses `calculator = "builtin"`, PN-1 reads `panel_desktop`, the clock is set with `unix_ms`; 04 §1.4's `desktop_background` likewise |
+| 80 | The image sizes' hook body (review: consistency) | the hooks table gave CORE.2 the image-size body of `on_output_added`/`on_output_removed`, but `ImageSizes` is CORE.3's | CORE.3 writes those bodies (`src/hooks.rs` (A)), with the wallpaper decodes (§1.6, A23) |
+| 81 | Shell input under a client's grab (review: feasibility) | 02 §9.4 swallowed shell presses and §9.7 set `Shell` focus with a client `xdg_popup` grab still live, so the client's menu kept the keyboard | `end_client_grabs` before a shell press and an `OnOpen` focus, as S1 does before its dialogs and the lock; three seat-harness cases (A26) |
+| 82 | `mlockall` in skarn-auth (review: feasibility) | 01 §8.4 `mlockall(MCL_CURRENT \| MCL_FUTURE)`; `RLIMIT_MEMLOCK` is 8 MiB here, so threads and allocations fail after it | only the secret pages are locked (`SecretPage`, `MADV_DONTDUMP`); `VmLck` checked after 100 attempts (A27) |
+| 83 | Landlock is per thread (review: feasibility) | 01 §9.3 sandboxed after the buses and the `panel-pw` thread started | NNP and Landlock first in `main`, after reading Skarn's `Hello`, before any thread; per-thread acceptance (A28) |
+| 84 | Pids of pipewire-pulse streams (review: feasibility) | 01 preferred `pipewire.sec.pid`, which is the pulse daemon's for every pulse client | the pid comes from the stream's client: `application.process.id` for `client.api = "pipewire-pulse"`, `pipewire.sec.pid` for native clients; binary and name stay the fallbacks (A29) |
+| 85 | The clock after suspend and time steps (review: feasibility) | A15's minute timer was monotonic, so a woken machine showed the pre-sleep time for up to a minute | a `CLOCK_REALTIME` `timerfd` with `TFD_TIMER_ABSTIME \| TFD_TIMER_CANCEL_ON_SET`; `ECANCELED` ticks at once; the monotonic timer only under an override (A15) |
+| 86 | The keyboard focus of the internal lock (review: feasibility) | unspecified; an `OnOpen` secure surface would trip S1's `lock_focus_changed` error and refocus | focus `None` for the whole internal lock, keys through `KeyAction::LockUi`; `lock_focus_changed` and `lock_give_keyboard` know `PhaseKind::Internal` (A10) |
+| 87 | A keyboard-holding popup losing the focus (review: feasibility) | nothing closed the launcher when a mapping window took the keyboard | KIT.8's `on_focus_changed` body closes the surface without restoring its recorded focus (A26) |
+| 88 | Age labels between minute ticks (review: requirements) | with minute ticks, `1m` could show until an age of 2 min 59 s | `ShellSource::wall_wants` returns the next label change; CMP.9 tests `2m` at 120 s (A15) |
+| 89 | The lock screen's blurred wallpaper (review: requirements) | CMP.13 and CMP.14 ran side by side and neither requested the blurred variant | CORE.3 requests and holds both variants and exposes `panel_wallpaper`; CMP.14 depends on CORE.3 (A23) |
+| 90 | Locking from an uninstalled tree (review: requirements) | A10 dropped 01's shipped confdir, so `cargo run` without `sudo make install` refused every lock and idle lock | skarn-auth running from a cargo target directory falls back to the tree's `data/pam/` when the system has no service file; an installed one never does (A10) |
+| 91 | `panel-helper/Cargo.toml` (mechanical check) | HLP.13 appended to it without being in its hot-file row; the checker did not compare Files columns with each other | HLP.13 added to the row; check-plan.py now requires every file two packages list to be a hot file naming both |
+| 92 | CMP.2's rule in `src/config/lint.rs` (mechanical check) | #70 gave CMP.2 an edit of the file CFG.4 creates, and nothing on CMP.2's path depended on CFG.4 | CMP.2 depends on CFG.4 (wave 4, no re-wave); check-plan.py now requires every editor of a created file to depend on its creator |
