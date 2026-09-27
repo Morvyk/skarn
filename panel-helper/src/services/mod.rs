@@ -33,6 +33,7 @@ use skarn_panel_proto::panel::{
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::Instant;
 
+use crate::images::Images;
 use crate::persist::Persist;
 use crate::publisher::Publisher;
 use crate::{BusAddresses, Dirs, Environment, Seams};
@@ -111,6 +112,8 @@ pub struct ServiceCx {
     pub locked: watch::Receiver<bool>,
     /// The sizes images are decoded at.
     pub sizes: watch::Receiver<ImageSizes>,
+    /// Where decoded images go (the decoding permits, the ids Skarn holds).
+    pub images: Images,
     pub buses: Arc<Buses>,
     pub seams: Arc<Seams>,
     pub dirs: Arc<Dirs>,
@@ -268,6 +271,7 @@ pub struct Shared {
     pub locked: watch::Sender<bool>,
     pub sizes: watch::Sender<ImageSizes>,
     pub publish: Publisher,
+    pub images: Images,
     buses: Arc<Buses>,
     env: Environment,
     persist: Persist,
@@ -275,13 +279,21 @@ pub struct Shared {
 
 impl Shared {
     /// The channels, holding what Skarn's `Hello` said.
-    pub fn new(hello: &SkarnHello, env: Environment, buses: Buses, publish: Publisher, persist: Persist) -> Shared {
+    pub fn new(
+        hello: &SkarnHello,
+        env: Environment,
+        buses: Buses,
+        publish: Publisher,
+        persist: Persist,
+        images: Images,
+    ) -> Shared {
         Shared {
             config: watch::Sender::new(Arc::new(hello.config.clone())),
             watch: watch::Sender::new(hello.watch),
             locked: watch::Sender::new(hello.locked),
             sizes: watch::Sender::new(hello.sizes),
             publish,
+            images,
             buses: Arc::new(buses),
             env,
             persist,
@@ -344,6 +356,7 @@ pub fn start(specs: Vec<ServiceSpec>, shared: &Shared) -> Router {
             watch: shared.watch.subscribe(),
             locked: shared.locked.subscribe(),
             sizes: shared.sizes.subscribe(),
+            images: shared.images.clone(),
             buses: shared.buses.clone(),
             seams: shared.env.seams.clone(),
             dirs: shared.env.dirs.clone(),

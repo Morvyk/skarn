@@ -41,6 +41,14 @@ landlock = "0.4"
 rustix = { version = "1", features = ["process", "net", "fs", "event", "thread"] }
 # `close_range`, which rustix does not wrap (as the portal's file chooser does).
 libc = "0.2"
+# The image pipeline (01 §5.6, §7.1, contract A8): every foreign picture is decoded here, never in
+# Skarn. Only the four raster formats the panel meets (PNG, JPEG, WebP, BMP), each decoder under
+# `image::Limits`; SVG through Skarn's resvg with no text and no external files. Scaling with
+# fast_image_resize (wallpapers are up to 8192 px a side); the content id is SHA-256.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+resvg = { version = "0.47", default-features = false }
+fast_image_resize = "6"
+sha2 = "0.10"
 # The state files (01 §7.4).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
