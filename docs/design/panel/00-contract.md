@@ -766,6 +766,32 @@ packages must do.`
   `TextMeasure::{provisional, estimating}` and `Painter::provisional()` mark text laid out before
   fonts loaded. `PainterSet::painter(scale, now)` (MAX 3, idle drop 10 s). `PaintCx.offset` shifts
   by whole physical pixels.
+* **L8 (wave 3, CFG.3).** `PanelConfigDiff::between(&Config, &Config, &PathEnv)` with classes enabled,
+  layout, clock, theme, launcher, components, idle, helper, auth (unlisted keys classed as in the
+  commit: wallpaper `enable` → layout; `clipboard.ignore_apps`, toast/mixer/fill/transition keys →
+  components; `sandbox`, `icon_theme`, lock_on_* → helper; `polkit_agent`, `[lock] pam_*` → auth).
+  `PanelConfig::helper_config(&LockConfig, &DecorationsConfig, &PathEnv)` and `auth_config(&LockConfig,
+  &PathEnv)`. `apply_panel_config` sets `Panel.enabled`/`config` itself before the hook, and runs only
+  on reload: CORE.2's `start_panel` records them at startup (e.g. `apply_panel_config(&Config::default(),
+  &self.config.clone())`). CORE.2 validates `helper_config()` before sending (paths > 4 KiB) and
+  restarts the helper when `favourites_file.parent()` changes (A28).
+* **L9 (wave 3, KIT.3).** Banded uploads need `ImageStore::begin_frame(renderer)` and
+  `VulkanRenderer::submit_uploads()` (KIT.7's host calls them). `ImageError { NotSealed, WrongSize,
+  TooLarge, Map }`; `ImageLimit { Icon, Picture, Wallpaper }` (CORE.3 maps each `ImageUse`). Bundled
+  SVGs: `register(_, ImageSource::BundledSvg { name, bytes })`, `ImageKey::bundled(name)`. Downscales
+  use a box filter. Icon lookups on the raster thread are one job per name; the next name in a chain is
+  a later job. `request_local_offsets` drops a request while one is in flight (KIT.6 asks again).
+  `state.enable_ui_raster()` in `finish_startup`.
+* **L10 (wave 3, HLP.1).** Names whose service is not built yet are reported Ready (owned); final states
+  are Ready, Taken, Disabled, Unavailable. Bus addresses are passed explicitly (`BusAddresses`). Every
+  flush carrying statuses ends with `Done`. Logging starts after the sandbox (`SKARN_PANEL_HELPER_LOG`,
+  `_STDERR`); errors before it go to stderr. Exits: bad/missing first Hello → 2, no Hello in 5 s → 1,
+  Skarn closing first → 0. `SKARN_PANEL_QALC` adds its binary to Landlock's execute rules.
+* **L11 (wave 3, AUTH.1).** A `pam_config_dir` without the service file gives `Pam: Unavailable
+  { NotInstalled }` (no fall back to the system files). The auth Hello's `skarn_pid` must equal the link
+  peer's pid (else exit 2). Logging to stderr filtered by `SKARN_AUTH_LOG`. `HelperHello.services` is
+  `[Pam]` until AUTH.2 adds Polkit; `ToAuth::Polkit*` is ignored until then. Result mapping: auth
+  errors → Wrong; other failures → Error(pam_strerror). Makefile install lines are DEL.1's.
 
 ---
 
