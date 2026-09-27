@@ -1099,7 +1099,7 @@ mod tests {
             .owned_selection(SelectionTarget::Clipboard)
             .expect("Skarn owns it");
         assert_eq!(owned.mime_types(), entries);
-        let (_, events) = h.state.panel_take_changes();
+        let (_, events) = h.state.panel_take_heard();
         assert!(events.iter().any(|event| matches!(
             event,
             PanelEvent::Reply {

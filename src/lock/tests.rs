@@ -1289,7 +1289,7 @@ fn a_sleep_lock_is_answered_only_once_every_output_shows_the_lock() {
     pump_until(&mut harness, "the sleep notice", |state| {
         state.panel_refresh();
         state
-            .panel_take_changes()
+            .panel_take_heard()
             .1
             .contains(&crate::panel::core::PanelEvent::SleepImminent { cookie: 5 })
     });

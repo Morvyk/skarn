@@ -117,7 +117,7 @@ fn connected(h: &mut Harness, services: &[(Service, ServiceState)]) -> Peers {
             && state.panel.core.auth.connected()
             && state.panel.core.auth.services.len() == services.len()
     });
-    h.state.panel_take_changes();
+    h.state.panel_take_heard();
     Peers { panel, auth }
 }
 
@@ -128,7 +128,12 @@ const READY: &[(Service, ServiceState)] = &[
 
 /// The events the UI would take now.
 fn events(h: &mut Harness) -> Vec<PanelEvent> {
-    h.state.panel_take_changes().1
+    h.state.panel_take_heard().1
+}
+
+/// How many events the UI took or would take now (`panel_ui_refresh` takes them, L32).
+fn heard(state: &Skarn) -> usize {
+    state.panel.core.events.len() + state.panel.ui.heard.1.len()
 }
 
 fn secret(text: &str) -> Secret {
@@ -285,7 +290,7 @@ fn prompts_answers_and_results_follow_the_attempt() {
     ] {
         peers.auth.send(&msg, Vec::new()).unwrap();
     }
-    turn_until(&mut h, "the prompt", |state| state.panel.core.events.len() >= 2);
+    turn_until(&mut h, "the prompt", |state| heard(state) >= 2);
     turn(&mut h);
     assert_eq!(
         events(&mut h),
@@ -456,7 +461,7 @@ fn polkit_requests_queue_wait_for_the_unlock_and_the_ninth_is_cancelled() {
             Vec::new(),
         )
         .unwrap();
-    turn_until(&mut h, "the prompt", |state| state.panel.core.events.len() >= 2);
+    turn_until(&mut h, "the prompt", |state| heard(state) >= 2);
     turn(&mut h);
     assert_eq!(
         events(&mut h),
@@ -492,7 +497,7 @@ fn polkit_requests_queue_wait_for_the_unlock_and_the_ninth_is_cancelled() {
             Vec::new(),
         )
         .unwrap();
-    turn_until(&mut h, "the success", |state| state.panel.core.events.len() >= 2);
+    turn_until(&mut h, "the success", |state| heard(state) >= 2);
     turn(&mut h);
     assert_eq!(
         events(&mut h),
@@ -675,7 +680,7 @@ fn secret_log_child() {
                 Vec::new(),
             )
             .unwrap();
-        turn_until(&mut h, "the prompt", |state| !state.panel.core.events.is_empty());
+        turn_until(&mut h, "the prompt", |state| heard(state) > 0);
         h.state.panel_unlock_respond(attempt, secret("battery-staple-sentinel"));
         peers.auth.send(&FromAuth::PolkitBegin(request(1)), Vec::new()).unwrap();
         turn_until(&mut h, "the request", |state| state.panel_polkit_current().is_some());

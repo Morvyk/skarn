@@ -21,18 +21,20 @@ use smithay::{
 
 use super::{
     bar::{CLOCK, LAUNCHER},
-    component::{PanelUi, UiSurface, World},
+    component::{OpenPopup, PanelUi, PopupId, UiSurface, World},
     config::PanelConfig,
     fixtures,
-    host::{OutputView, ShellHost, ShellId, SurfaceSpec},
+    host::{Band, CrossAlign, Edge, OutputView, Place, ShadowStyle, ShellHost, ShellId, SurfaceSpec},
+    notifications::{history, toast_duration, toasts::TOAST_LINE, Card, BELL},
     stats::PanelStats,
     theme::PanelTheme,
 };
 use crate::{
+    backend::render_elements::SkarnRenderElement,
     decor::{physical_rect, Decorations, DecorationsConfig},
-    render::VulkanRenderer,
+    render::{VulkanRenderer, VulkanTexture},
     ui::{
-        kit::{grow, paint::Painter, Frame, Rect, WidgetId},
+        kit::{grow, paint::Painter, rect, widgets::progress::progress_fill, Frame, Prim, Rect, WidgetId},
         preview::{backdrop, check_pixels, read, render, write_png, Pictures, PreviewOutput, Report},
     },
 };
@@ -139,6 +141,7 @@ pub(crate) fn run(
             );
             let output = PreviewOutput::new(size.into(), scale, hdr);
             preview_bar(renderer, decorations, &output, dir, report)?;
+            preview_notifications(renderer, decorations, &output, dir, report)?;
         }
     }
     Ok(())
@@ -207,7 +210,7 @@ pub(crate) fn preview_bar(
         own == prims && !painter.provisional(),
         format!("{own} elements for {prims} primitives"),
     );
-    // The launcher, four pills, the divider and the clock, in the user's order (U3).
+    // The launcher, four pills, the divider, the bell and the clock, in the user's order (U3).
     let launcher = scene.widget(LAUNCHER);
     let clock = scene.widget(CLOCK);
     let bar = Rectangle::new(scene.origin(), scene.frame().size);
@@ -217,7 +220,7 @@ pub(crate) fn preview_bar(
             && bar.loc.y + bar.size.h == host_size.h
             && launcher.loc.x == 4
             && clock.loc.x + clock.size.w == host_size.w - 4
-            && scene.frame().hits.len() == 1 + 4 + 1,
+            && scene.frame().hits.len() == 1 + 4 + 1 + 1,
         format!(
             "bar {bar:?}, launcher {launcher:?}, clock {clock:?}, {} hits",
             scene.frame().hits.len()
@@ -312,4 +315,397 @@ fn damaged_exactly(damage: &[Rectangle<i32, Physical>], widgets: &[Rect], scale:
         && allowed
             .iter()
             .all(|allowed| damage.iter().any(|r| r.overlaps(*allowed)))
+}
+
+// ---- notifications (CMP.9) ----------------------------------------------------------------
+
+/// The history popup and the toasts over the fixture's bar, filled from the fixture's model.
+struct NotificationScene {
+    bar: BarScene,
+    /// The surfaces over the bar, front to back.
+    surfaces: Vec<ShellId>,
+    /// Their painters, the bar's and the desktop's.
+    painters: Vec<Painter>,
+    bar_painter: Painter,
+    backdrop_painter: Painter,
+}
+
+impl NotificationScene {
+    /// The bar with the fixture's model: the bell shows the history's count.
+    fn new(decorations: &DecorationsConfig, output: &PreviewOutput, deco: &mut Decorations) -> NotificationScene {
+        let mut bar = BarScene::new(decorations, output);
+        let model = fixtures::model();
+        let ui = &mut bar.ui;
+        for component in &mut ui.components {
+            component.model_changed(&model, &ui.world);
+        }
+        bar.settle(deco);
+        NotificationScene {
+            bar,
+            surfaces: Vec::new(),
+            painters: Vec::new(),
+            bar_painter: Painter::new(),
+            backdrop_painter: Painter::new(),
+        }
+    }
+
+    /// Opens the history above the bell, as a click on it does.
+    fn open_history(&mut self, deco: &mut Decorations) -> ShellId {
+        let scene = &mut self.bar;
+        let bell = scene.widget(BELL);
+        let ui = &mut scene.ui;
+        let (world, components) = (&ui.world, &mut ui.components);
+        let cx = world.cx(fixtures::OUTPUT, None);
+        let popup = components
+            .iter_mut()
+            .find_map(|component| component.popup(&PopupId::Notifications, &cx))
+            .expect("the bell has its popup");
+        let spec = SurfaceSpec {
+            shadow: Some(ShadowStyle::POPUP),
+            ..SurfaceSpec::new(
+                Band::Popup,
+                fixtures::OUTPUT,
+                Place::Anchored {
+                    anchor: bell,
+                    edge: Edge::Above,
+                    gap: 5,
+                    align: CrossAlign::Centre,
+                },
+            )
+        };
+        let id = scene.host.open(spec, scene.now);
+        ui.surfaces.insert(id, UiSurface::Popup);
+        ui.popup = Some(OpenPopup {
+            id,
+            output: fixtures::OUTPUT.to_owned(),
+            button: Some((scene.bar, BELL)),
+            popup,
+        });
+        self.surfaces.push(id);
+        self.painters.push(Painter::new());
+        scene.settle(deco);
+        id
+    }
+
+    /// Two toasts, as `panel_toasts_sync` opens them: the fixture's newest notification at half
+    /// its time (the newer, nearest the bar) over the one before it with `older_left` of its
+    /// time left.
+    fn toast(&mut self, deco: &mut Decorations, older_left: f64) -> (ShellId, ShellId) {
+        let scene = &mut self.bar;
+        let model = fixtures::model();
+        let now = scene.now;
+        let ui = &mut scene.ui;
+        let notifications = fixtures::notifications();
+        let (older, newer) = (&notifications[3], &notifications[4]);
+        for (notification, left) in [(older, older_left), (newer, 0.5)] {
+            let card = std::sync::Arc::new(Card::new(notification, &model, &ui.world.desk));
+            let duration = toast_duration(notification, &ui.world).expect("not critical");
+            // Started as long ago as leaves `left` of it now.
+            let started = now.saturating_sub(duration.mul_f64(1.0 - left));
+            ui.toasts.arrive(card, Some(duration), started);
+        }
+        let (opened, gone) = ui
+            .toasts
+            .place(&mut scene.host, deco, &ui.world, Some(fixtures::OUTPUT), now);
+        assert!(gone.is_empty() && opened.len() == 2, "both toasts fit");
+        for id in &opened {
+            ui.surfaces.insert(*id, UiSurface::Toast);
+        }
+        // The newer is opened last and drawn in front.
+        self.surfaces.extend(opened.iter().rev());
+        self.painters.extend([Painter::new(), Painter::new()]);
+        scene.settle(deco);
+        (opened[0], opened[1])
+    }
+
+    fn frame(&self, id: ShellId) -> &Frame {
+        self.bar.host.frame(id).expect("the surface is laid out")
+    }
+
+    fn rect(&self, id: ShellId) -> Rect {
+        self.bar.host.rect(id).expect("the surface is placed")
+    }
+
+    /// Every surface's render elements, front to back, over the bar and the desktop; how many are
+    /// the scene's own (the desktop's are not), and whether an icon is still on its way.
+    fn paint(
+        &mut self,
+        renderer: &mut VulkanRenderer,
+        deco: &mut Decorations,
+        behind: &Frame,
+        output: &PreviewOutput,
+    ) -> (Vec<SkarnRenderElement>, usize, bool) {
+        let scale = Scale::from(output.scale);
+        let no_pictures = Pictures::none();
+        let mut elements = Vec::new();
+        let mut pending = false;
+        for (id, painter) in self.surfaces.iter().zip(&mut self.painters) {
+            let frame = self.bar.host.frame(*id).expect("laid out");
+            let origin = self.bar.host.rect(*id).expect("placed").loc;
+            elements.extend(painter.elements(frame, origin, scale, renderer, deco, &no_pictures, &output.color));
+            pending |= painter.pending();
+        }
+        elements.extend(self.bar_painter.elements(
+            self.bar.frame(),
+            self.bar.origin(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        let own = elements.len();
+        elements.extend(self.backdrop_painter.elements(
+            behind,
+            (0, 0).into(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        (elements, own, pending)
+    }
+
+    /// Every frame of the scene with its origin, back to front, for the CPU model.
+    fn layers<'a>(&'a self, behind: &'a Frame) -> Vec<(&'a Frame, Point<i32, Logical>)> {
+        let mut layers = vec![(behind, Point::default()), (self.bar.frame(), self.bar.origin())];
+        for id in self.surfaces.iter().rev() {
+            layers.push((self.frame(*id), self.rect(*id).loc));
+        }
+        layers
+    }
+
+    /// How many primitives the scene's own frames hold, and how many of them are icons (a theme
+    /// icon this machine does not have draws nothing).
+    fn prims(&self) -> (usize, usize) {
+        let frames = std::iter::once(self.bar.frame()).chain(self.surfaces.iter().map(|id| self.frame(*id)));
+        frames.fold((0, 0), |(all, icons), frame| {
+            let own = frame
+                .prims
+                .iter()
+                .filter(|prim| matches!(prim, Prim::Icon { .. }))
+                .count();
+            (all + frame.prims.len(), icons + own)
+        })
+    }
+}
+
+/// Renders `scene` until no icon is on its way (the raster thread looks them up), for at most
+/// about a second; returns the last render's elements and how many are the scene's own.
+fn render_settled(
+    renderer: &mut VulkanRenderer,
+    deco: &mut Decorations,
+    scene: &mut NotificationScene,
+    behind: &Frame,
+    output: &PreviewOutput,
+    tracker: &mut OutputDamageTracker,
+    target: &mut VulkanTexture,
+) -> Result<usize, Box<dyn Error>> {
+    let mut age = 0;
+    for _ in 0..200 {
+        deco.images_mut().begin_frame(renderer);
+        let (elements, own, pending) = scene.paint(renderer, deco, behind, output);
+        render(renderer, tracker, target, age, &elements)?;
+        age = 1;
+        if !pending {
+            return Ok(own);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (elements, own, _) = scene.paint(renderer, deco, behind, output);
+    render(renderer, tracker, target, 1, &elements)?;
+    Ok(own)
+}
+
+/// The notification scenes at `output`: `panel-notifications` (the history popup above the
+/// bell) and `panel-toasts` (two toasts, the newer at half its line), with their checks.
+pub(crate) fn preview_notifications(
+    renderer: &mut VulkanRenderer,
+    decorations: &DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    let scale = Scale::from(output.scale);
+    let host_size = output.logical();
+    let behind = backdrop(host_size);
+    let no_pictures = Pictures::none();
+    renderer.set_output_color(output.color);
+
+    // The history.
+    let name = output.name("panel-notifications");
+    let mut deco = Decorations::new(decorations);
+    deco.text_renderer();
+    let mut scene = NotificationScene::new(decorations, output, &mut deco);
+    let popup = scene.open_history(&mut deco);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let own = render_settled(
+        renderer,
+        &mut deco,
+        &mut scene,
+        &behind,
+        output,
+        &mut tracker,
+        &mut target,
+    )?;
+    let (prims, icons) = scene.prims();
+    report.check(
+        &format!("{name}: elements"),
+        own <= prims && own + icons >= prims,
+        format!("{own} elements for {prims} primitives, {icons} of them icons"),
+    );
+    let at = scene.rect(popup);
+    let bar = Rectangle::new(scene.bar.origin(), scene.bar.frame().size);
+    let bell = scene.bar.widget(BELL);
+    let cards = scene.frame(popup).stops.len();
+    report.check(
+        &format!("{name}: the history above its bell"),
+        at.size.w == 400
+            && at.loc.y + at.size.h == bar.loc.y - 5
+            && at.loc.x <= bell.loc.x + bell.size.w
+            && at.loc.x + at.size.w >= bell.loc.x
+            && cards >= 5,
+        format!("popup {at:?}, bell {bell:?}, {cards} focus stops"),
+    );
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    check_pixels(&name, output, &pixels, &scene.layers(&behind), &no_pictures, report);
+
+    // Drawn again, nothing changed: nothing is damaged.
+    let (elements, ..) = scene.paint(renderer, &mut deco, &behind, output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // A minute on: only the age labels read something else (the bar is not laid out again).
+    let ui = &mut scene.bar.ui;
+    ui.world.wall.unix_ms += 60_000;
+    if let Some(open) = ui.popup.as_mut() {
+        open.popup.wall_changed(&ui.world);
+    }
+    ui.bump(&mut scene.bar.host, popup);
+    let bar_scene = &mut scene.bar;
+    bar_scene.host.ensure_layouts(
+        &bar_scene.ui,
+        &mut deco,
+        &bar_scene.theme,
+        bar_scene.now,
+        &mut bar_scene.stats,
+    );
+    let (elements, ..) = scene.paint(renderer, &mut deco, &behind, output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    let origin = scene.rect(popup).loc;
+    let age_widgets: Vec<WidgetId> = history(&fixtures::model(), &fixtures::desk())
+        .iter()
+        .map(|card| card.age_widget())
+        .collect();
+    let ages: Vec<Rect> = scene
+        .frame(popup)
+        .prims
+        .iter()
+        .filter(|prim| age_widgets.contains(&prim.key().0))
+        .map(|prim| {
+            let mut r = prim.rect();
+            r.loc += origin;
+            r
+        })
+        .collect();
+    let allowed: Vec<Rectangle<i32, Physical>> = ages
+        .iter()
+        .map(|r| physical_rect(Point::default(), grow(*r, 1), scale))
+        .collect();
+    report.check(
+        &format!("{name}: an age tick damages the age labels only"),
+        !damage.is_empty()
+            && !ages.is_empty()
+            && damage
+                .iter()
+                .all(|r| allowed.iter().any(|allowed| allowed.contains_rect(*r))),
+        format!("damage {damage:?} within {allowed:?}"),
+    );
+
+    // The toasts.
+    let name = output.name("panel-toasts");
+    let mut deco = Decorations::new(decorations);
+    deco.text_renderer();
+    let mut scene = NotificationScene::new(decorations, output, &mut deco);
+    let (older, newer) = scene.toast(&mut deco, 0.8);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let own = render_settled(
+        renderer,
+        &mut deco,
+        &mut scene,
+        &behind,
+        output,
+        &mut tracker,
+        &mut target,
+    )?;
+    let (prims, icons) = scene.prims();
+    report.check(
+        &format!("{name}: elements"),
+        own <= prims && own + icons >= prims,
+        format!("{own} elements for {prims} primitives, {icons} of them icons"),
+    );
+    let (old_at, new_at) = (scene.rect(older), scene.rect(newer));
+    let line = scene.frame(newer).prims.iter().find_map(|prim| match prim {
+        Prim::Fill { key, rect, .. } if key.0 == TOAST_LINE => Some(*rect),
+        _ => None,
+    });
+    let half = progress_fill(new_at.size.w - 8, 0.5);
+    report.check(
+        &format!("{name}: stacked at the bottom right, the newer at half its line"),
+        new_at.loc.x + new_at.size.w == host_size.w - 10
+            && new_at.loc.y + new_at.size.h == bar.loc.y - 5
+            && old_at.loc.y + old_at.size.h == new_at.loc.y - 8
+            && new_at.size.w == 380
+            && line.is_some_and(|line| line.size.w == half && line.loc.y + line.size.h == new_at.size.h),
+        format!("older {old_at:?}, newer {new_at:?}, line {line:?} (half: {half})"),
+    );
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    check_pixels(&name, output, &pixels, &scene.layers(&behind), &no_pictures, report);
+
+    let (elements, ..) = scene.paint(renderer, &mut deco, &behind, output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // The newer's line reaches its next pixel: that line alone changes.
+    let step = scene
+        .bar
+        .ui
+        .toasts
+        .next_change(newer, scene.bar.now)
+        .expect("a running toast names its next step");
+    scene.bar.now = step;
+    scene.bar.host.invalidate(newer);
+    let bar_scene = &mut scene.bar;
+    bar_scene
+        .host
+        .ensure_layouts(&bar_scene.ui, &mut deco, &bar_scene.theme, step, &mut bar_scene.stats);
+    let (elements, ..) = scene.paint(renderer, &mut deco, &behind, output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    let within = line.map(|line| {
+        let track = rect(new_at.loc.x, new_at.loc.y + line.loc.y, new_at.size.w, line.size.h);
+        physical_rect(Point::default(), grow(track, 1), scale)
+    });
+    report.check(
+        &format!("{name}: a line step damages the line only"),
+        !damage.is_empty() && within.is_some_and(|within| damage.iter().all(|r| within.contains_rect(*r))),
+        format!("damage {damage:?} within {within:?}"),
+    );
+    Ok(())
 }

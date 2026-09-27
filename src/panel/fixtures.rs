@@ -13,7 +13,10 @@
 use std::time::Duration;
 
 use skarn_ipc::model::{Window, Workspace};
-use skarn_panel_proto::panel::{App, AppId, Domain, IconRef, Launch, MainCategories, Object};
+use skarn_panel_proto::panel::{
+    App, AppId, Domain, IconRef, ImageId, Launch, MainCategories, NotifAction, NotifId, Notification, Object, Prefs,
+    RichText, Span, Urgency,
+};
 
 use super::{
     core::model::{PanelModel, Staged},
@@ -160,6 +163,115 @@ fn app(id: &str, name: &str) -> App {
     }
 }
 
+// ---- notifications (CMP.9) ----------------------------------------------------------------
+
+/// The fixture's notification picture (the critical one's).
+pub const NOTIFICATION_IMAGE: ImageId = ImageId([0x9c; 16]);
+
+/// A notification of the fixture, `age_s` seconds old at the fixture's clock.
+fn notification(id: u32, app: &str, summary: &str, body: Vec<Span>, age_s: i64) -> Notification {
+    Notification {
+        id: NotifId(id),
+        app_name: app.into(),
+        app_icon: IconRef::None,
+        desktop_entry: None,
+        sender_pids: Vec::new(),
+        summary: summary.into(),
+        body: RichText {
+            spans: body,
+            links: Vec::new(),
+        },
+        actions: Vec::new(),
+        default_action: false,
+        action_icons: false,
+        image: None,
+        urgency: Urgency::Normal,
+        category: None,
+        resident: false,
+        transient: false,
+        expire_timeout_ms: -1,
+        received_unix_ms: UNIX_MS - age_s * 1000,
+        alive: true,
+    }
+}
+
+fn span(text: &str) -> Span {
+    Span {
+        text: text.into(),
+        ..Span::default()
+    }
+}
+
+/// The fixture's notifications (03 §5.4), oldest first: a day-old one, a critical one with a
+/// picture, one whose only action is the unlabelled default, one with two actions and a link
+/// in bold text, and a plain one from Firefox's window (matched by the sender's pid).
+pub fn notifications() -> Vec<Notification> {
+    let old = notification(
+        1,
+        "Discover",
+        "Updates available",
+        vec![span("12 packages can be upgraded.")],
+        86_400 + 3600,
+    );
+    let mut critical = notification(
+        2,
+        "Power",
+        "Battery low",
+        vec![span("5 % left. Plug in the charger now.")],
+        3 * 3600,
+    );
+    critical.urgency = Urgency::Critical;
+    critical.app_icon = IconRef::Name("battery-caution".into());
+    critical.image = Some(NOTIFICATION_IMAGE);
+    let mut mail = notification(3, "Mail", "Anna", vec![span("Lunch at noon?")], 45 * 60);
+    mail.default_action = true;
+    mail.app_icon = IconRef::Name("mail-unread".into());
+    let mut build = notification(
+        4,
+        "Konsole",
+        "Build finished",
+        vec![
+            span("The "),
+            Span {
+                text: "release".into(),
+                bold: true,
+                ..Span::default()
+            },
+            span(" notes are at "),
+            Span {
+                text: "example.org".into(),
+                underline: true,
+                link: Some(0),
+                ..Span::default()
+            },
+            span("."),
+        ],
+        2 * 60,
+    );
+    build.body.links = vec!["https://example.org/notes".into()];
+    build.desktop_entry = Some(AppId("org.kde.konsole".into()));
+    build.actions = vec![
+        NotifAction {
+            key: "show".into(),
+            label: "Show".into(),
+        },
+        NotifAction {
+            key: "rerun".into(),
+            label: "Run again".into(),
+        },
+    ];
+    let mut download = notification(
+        5,
+        "Firefox",
+        "Download finished",
+        vec![span("report.pdf has finished downloading.")],
+        30,
+    );
+    // Firefox's first window (pid 1000), through the sender's parent.
+    download.sender_pids = vec![4242, 1000];
+    vec![old, critical, mail, build, download]
+}
+
 /// The helper's side of the fixture, as a `Done` would have applied it: the apps of the desk's
 /// windows. The components append their domains here (A).
 pub fn model() -> PanelModel {
@@ -169,6 +281,13 @@ pub fn model() -> PanelModel {
     for (id, name) in APPS {
         stage(Staged::Upsert(Object::App(app(id, name))));
     }
+    // Notifications and Do Not Disturb (CMP.9).
+    stage(Staged::Snapshot(Domain::Notifications));
+    for notification in notifications() {
+        stage(Staged::Upsert(Object::Notification(notification)));
+    }
+    stage(Staged::Snapshot(Domain::Prefs));
+    stage(Staged::Upsert(Object::Prefs(Prefs::default())));
     model.apply_done().expect("the fixture applies");
     model
 }
