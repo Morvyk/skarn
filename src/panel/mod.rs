@@ -10,6 +10,7 @@
 pub mod apply;
 pub mod config;
 pub mod core;
+pub mod host;
 pub mod stats;
 pub mod theme;
 
@@ -26,4 +27,37 @@ pub struct Panel {
     pub theme: theme::PanelTheme,
     /// The helper, its link and the replicas of its domains (CORE.2): 01's `PanelState`.
     pub core: core::PanelCore,
+    /// The wall clock (A15): what time the panel shows, and a timer that fires only when that
+    /// can change. Attached while the panel is on (KIT.7).
+    pub clock: crate::ui::kit::time::WallClock,
+    /// The non-modal host of the panel's surfaces: bands, placement, painting (KIT.7).
+    pub host: host::ShellHost,
+    /// A source that fills the host's surfaces in place of the components: the host's tests and
+    /// previews (KIT.7, KIT.8, KIT.14). `None` in a running Skarn.
+    pub stand_in: Option<StandIn>,
+}
+
+impl Panel {
+    /// The host and the source that fills its surfaces, borrowed apart.
+    pub fn host_and_source(&mut self) -> (&mut host::ShellHost, &dyn host::ShellSource) {
+        (&mut self.host, source(&self.stand_in))
+    }
+}
+
+/// The source of the host's surfaces: the stand-in when there is one, else the components (until
+/// they exist, CMP.1, cards without content: the host still draws the bar's strip).
+fn source(stand_in: &Option<StandIn>) -> &dyn host::ShellSource {
+    match stand_in {
+        Some(stand_in) => stand_in.0.as_ref(),
+        None => &host::NoContent,
+    }
+}
+
+/// A [`host::ShellSource`] standing in for the components ([`Panel::stand_in`]).
+pub struct StandIn(pub Box<dyn host::ShellSource>);
+
+impl std::fmt::Debug for StandIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StandIn")
+    }
 }

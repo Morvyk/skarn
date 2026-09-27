@@ -573,6 +573,10 @@ struct RenderContext<'a> {
     // the capture state mutably.
     ui: &'a mut crate::ui::Ui,
     capture: &'a crate::capture::CaptureState,
+    /// The panel, whose bands go into the list (02 §11.1).
+    panel: &'a mut crate::panel::Panel,
+    /// The monotonic time of the render.
+    now: Duration,
 }
 
 /// Copies the render state of the pointer element in `elements` to the id of `surface` (the
@@ -659,6 +663,12 @@ fn render_frame(
             ));
         }
     }
+    // The panel's bands, while it has surfaces: the secure band with the overlays, the others in
+    // the scene.
+    let mut shell = context.panel.scene(context.now, false);
+    if let Some(shell) = shell.as_mut() {
+        shell.begin(&output, renderer, context.decorations);
+    }
     // Skarn's own overlays: behind the pointer, in front of every client. Captures build their
     // own lists and never see them.
     let mut overlay = OverlayContext {
@@ -666,10 +676,13 @@ fn render_frame(
         capture: context.capture,
         decorations: &mut *context.decorations,
     };
-    custom.extend(overlay_elements(&mut overlay, &output, renderer, scale, &color_state));
+    custom.extend(overlay_elements(&mut overlay, &output, renderer, scale, &color_state, shell.as_mut()));
 
     let (elements, clear_color, content) =
-        output_elements(&output, context.space, context.decorations, custom, renderer, &color_state);
+        output_elements(&output, context.space, context.decorations, custom, renderer, &color_state, shell.as_mut());
+    if let Some(shell) = shell.as_mut() {
+        shell.end(&output, renderer, context.decorations);
+    }
 
     let flags = frame_flags(surface.disable_direct_scanout, surface.extra_frame_flags, color_state.is_hdr());
 
@@ -958,6 +971,8 @@ impl Skarn {
             decorations: &mut self.decorations,
             ui: &mut self.ui,
             capture: &self.capture,
+            panel: &mut self.panel,
+            now: now.into(),
         };
         let result = render_frame(surface, &mut device.renderer, context);
         let frame_duration = frame_duration(&output);
@@ -969,6 +984,10 @@ impl Skarn {
                 surface.color.hdr_content = outcome.content.hdr_content;
                 surface.color.set_fullscreen_content(outcome.content.fullscreen);
                 self.post_repaint(&output, frame_target, dmabuf_feedback, &outcome.states);
+                // The panel's damage and frame count (A30), and what its surfaces want now that
+                // they were drawn: the wall clock's resolution (A15), the repaints they asked for.
+                self.panel.frame_done(&output.name(), outcome.rendered);
+                self.panel_host_flush();
                 for surface in &outcome.output_changed_surfaces {
                     crate::color::protocol::ColorManagementState::surface_output_changed(self, surface);
                 }
@@ -997,11 +1016,23 @@ impl Skarn {
                 });
                 let commit_deadline =
                     next_commit_deadline.map(|deadline| Time::elapsed(&now, deadline).max(Duration::from_millis(1)));
-                let delay = match (animation, commit_deadline) {
+                let mut delay = match (animation, commit_deadline) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (Some(a), None) | (None, Some(a)) => Some(a),
                     (None, None) => None,
                 };
+                // A panel surface that animates, or changes at a later instant (02 §10.2): within
+                // a frame this render loop draws it, further away the panel's own timer wakes for
+                // it, so an idle output renders nothing in between.
+                let now_mono: Duration = now.into();
+                if let Some(at) = self.panel.host.wish(&output.name()) {
+                    let wait = at.saturating_sub(now_mono);
+                    if wait <= frame_duration {
+                        delay = Some(delay.map_or(wait, |delay| delay.min(wait)));
+                    } else {
+                        self.panel_wake_at(at);
+                    }
+                }
                 if let Some(delay) = delay {
                     // Bounded by one frame: while this timer is armed the surface counts as
                     // busy, so input-driven repaints wait for it instead of rendering at once.

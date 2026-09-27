@@ -9,8 +9,11 @@
 //!
 //! An output's scene is its own element list ([`output_elements_at`]) at the output's scale
 //! and in its upright orientation, so the buffer holds the output's native resolution as the
-//! screen shows it. The pointer (and a drag icon) come first when the pointer is on the output;
-//! sessions that do not paint cursors draw the list without the pointer.
+//! screen shows it. With the panel on it holds the panel's wallpaper, bar, toast and popup bands
+//! as the display does, painted at the capture's scale, without the pictures of hover previews
+//! (02 §11.3); never the secure band, which is an overlay. The pointer (and a drag icon) come
+//! first when the pointer is on the output; sessions that do not paint cursors draw the list
+//! without the pointer.
 //!
 //! A window's scene is its client area as the client drew it ([`window_scene`]): the window's
 //! geometry, which leaves out client-side shadows, with its popups, but without Skarn's titlebar
@@ -64,6 +67,7 @@ use crate::{
     color::OutputColorState,
     cursor::Cursor,
     decor::Decorations,
+    panel::host::scene::ShellScene,
     render::{VulkanRenderer, VulkanTexture},
     state::DndIcon,
 };
@@ -136,7 +140,8 @@ pub(crate) struct CapturePointer<'a> {
 
 /// The scene of `output`, which sits at `geometry` in the global layout, drawn at `scale`.
 /// `hidden` leaves client surfaces out (the screenshot tool's `hide_pid`, contract A36); captures
-/// pass `None`.
+/// pass `None`. `shell` is the panel's part (`Panel::scene` for a capture), `None` while it has
+/// no surface.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn output_scene(
     renderer: &mut VulkanRenderer,
@@ -147,7 +152,11 @@ pub(crate) fn output_scene(
     pointer: &CapturePointer<'_>,
     scale: Scale<f64>,
     hidden: Option<Hidden<'_>>,
+    mut shell: Option<&mut ShellScene<'_>>,
 ) -> CaptureScene {
+    if let Some(shell) = shell.as_mut() {
+        shell.begin(output, renderer, decorations);
+    }
     let sdr = OutputColorState::SDR;
     let origin = geometry.loc.to_f64();
     let mut front = Vec::new();
@@ -173,8 +182,8 @@ pub(crate) fn output_scene(
         }
     }
     let (elements, clear, content) = match hidden {
-        Some(hidden) => output_elements_except(output, space, decorations, front, renderer, &sdr, scale, hidden),
-        None => output_elements_at(output, space, decorations, front, renderer, &sdr, scale),
+        Some(hidden) => output_elements_except(output, space, decorations, front, renderer, &sdr, scale, hidden, shell),
+        None => output_elements_at(output, space, decorations, front, renderer, &sdr, scale, shell),
     };
     CaptureScene {
         hdr_content: content.hdr_content,

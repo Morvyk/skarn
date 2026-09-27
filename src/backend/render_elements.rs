@@ -62,6 +62,7 @@ use crate::{
     color::{protocol::ColorManagementState, ImageDescription, OutputColorState},
     cursor::{Cursor, CursorFrame},
     decor::Decorations,
+    panel::host::{scene::ShellScene, Band},
     render::{CornerClip, VulkanError, VulkanFrame, VulkanRenderer, VulkanTexture},
 };
 
@@ -640,9 +641,10 @@ pub fn output_elements(
     custom: Vec<SkarnRenderElement>,
     renderer: &mut VulkanRenderer,
     output_color: &OutputColorState,
+    shell: Option<&mut ShellScene<'_>>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
     let scale = Scale::from(output.current_scale().fractional_scale());
-    output_elements_at(output, space, decorations, custom, renderer, output_color, scale)
+    output_elements_at(output, space, decorations, custom, renderer, output_color, scale, shell)
 }
 
 /// Assembles the complete element list for `output` drawn at `scale` for the colour state
@@ -658,6 +660,10 @@ pub fn output_elements(
 /// output's scale and colour state ([`output_elements`]); a capture passes the scale of its
 /// buffer and [`OutputColorState::SDR`], and the renderer has to be in the same colour state
 /// when the list is drawn.
+///
+/// `shell` is the panel's part (02 §11.1): its bands go where they belong in the list, drawn at
+/// the list's scale. `None` (the panel is off, or has no surface) is S1's list.
+#[allow(clippy::too_many_arguments)]
 pub fn output_elements_at(
     output: &Output,
     space: &Space<Window>,
@@ -666,8 +672,9 @@ pub fn output_elements_at(
     renderer: &mut VulkanRenderer,
     output_color: &OutputColorState,
     scale: Scale<f64>,
+    shell: Option<&mut ShellScene<'_>>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
-    output_elements_except(output, space, decorations, custom, renderer, output_color, scale, &|_| false)
+    output_elements_except(output, space, decorations, custom, renderer, output_color, scale, &|_| false, shell)
 }
 
 /// Which client surfaces a list leaves out: the screenshot tool's `hide_pid` (contract A36).
@@ -683,6 +690,13 @@ fn is_hidden(window: &Window, hidden: Hidden<'_>) -> bool {
 /// [`output_elements_at`] without the windows and layer surfaces `hidden` names (a window goes
 /// with its popups and its decoration). What they covered shows through, as if they were not
 /// mapped; a hidden fullscreen window leaves its black background.
+///
+/// The panel's bands (`shell`), front to back: the popup band in front of the overlay layer, the
+/// toast band between the overlay and the top layer, the bar band in front of the windows, the
+/// wallpaper band behind the background layer. Over a fullscreen window only the popup band, and
+/// only while a popup is open there (else the list is S1's, and the window can still go straight
+/// to a plane). While the session is locked none: the lock screen's UI is the secure band, an
+/// overlay, which is in `custom` for the display and in no capture (A10, L3).
 #[allow(clippy::too_many_arguments)]
 pub fn output_elements_except(
     output: &Output,
@@ -693,13 +707,21 @@ pub fn output_elements_except(
     output_color: &OutputColorState,
     scale: Scale<f64>,
     hidden: Hidden<'_>,
+    mut shell: Option<&mut ShellScene<'_>>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
     let mut content = OutputContent::default();
     let mut elements = custom;
+    let band = |shell: &mut Option<&mut ShellScene<'_>>,
+                band: Band,
+                decorations: &mut Decorations,
+                renderer: &mut VulkanRenderer| match shell {
+        Some(shell) => shell.band(band, output, renderer, decorations, scale, output_color),
+        None => Vec::new(),
+    };
 
     // While the session is locked the output shows its lock surface over the lock's colour, and
     // nothing of the session: no window, no layer surface (01 W35). Captures of the output come
-    // through here too, so they show the lock screen.
+    // through here too, so they show the lock screen (and never the secure band).
     if let Some(view) = crate::lock::lock_view(output) {
         let surface = view.surface.as_ref().filter(|surface| surface.alive());
         if let Some(surface) = surface {
@@ -717,6 +739,11 @@ pub fn output_elements_except(
 
     if let Some(window) = crate::shell::fullscreen_window(output) {
         content.fullscreen_window = true;
+        // An open popup of the panel is drawn over it (a key-opened launcher, 02 Q4); the bar,
+        // the toasts and the wallpaper are not.
+        if shell.as_ref().is_some_and(|shell| shell.has_popup(output)) {
+            elements.extend(band(&mut shell, Band::Popup, decorations, renderer));
+        }
         // A fullscreen window covers the panels and the wallpaper, but never the overlay
         // layer: a notification or a lock screen has to stay visible. With nothing on that
         // layer the list holds only the window, which is what lets it go straight to a plane.
@@ -769,9 +796,24 @@ pub fn output_elements_except(
         return (elements, CLEAR_COLOR, content);
     };
     let map = layer_map_for_output(output);
-    elements.extend(layer_elements(&map, &crate::layer::ABOVE, renderer, scale, output_color, &mut content, hidden));
+    let (overlay_layer, top_layer) = if shell.is_some() {
+        // Each layer on its own, so the toast band goes between them.
+        let (overlay, top) = crate::layer::ABOVE.split_at(1);
+        (
+            layer_elements(&map, overlay, renderer, scale, output_color, &mut content, hidden),
+            layer_elements(&map, top, renderer, scale, output_color, &mut content, hidden),
+        )
+    } else {
+        let above = layer_elements(&map, &crate::layer::ABOVE, renderer, scale, output_color, &mut content, hidden);
+        (above, Vec::new())
+    };
     let below = layer_elements(&map, &crate::layer::BELOW, renderer, scale, output_color, &mut content, hidden);
     drop(map);
+    elements.extend(band(&mut shell, Band::Popup, decorations, renderer));
+    elements.extend(overlay_layer);
+    elements.extend(band(&mut shell, Band::Toast, decorations, renderer));
+    elements.extend(top_layer);
+    elements.extend(band(&mut shell, Band::Bar, decorations, renderer));
 
     // All windows overlapping the output by geometry, not only those the space already
     // attributes to it: a window that just moved here must be drawn before the next
@@ -789,6 +831,7 @@ pub fn output_elements_except(
         ));
     }
     elements.extend(below);
+    elements.extend(band(&mut shell, Band::Wallpaper, decorations, renderer));
     (elements, CLEAR_COLOR, content)
 }
 

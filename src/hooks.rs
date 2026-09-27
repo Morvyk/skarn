@@ -177,6 +177,7 @@ impl Skarn {
         self.ipc.touch(skarn_ipc::Topic::Outputs);
         // An output that went dark counts as locked.
         self.lock_check();
+        self.panel_host_power_changed(output);
     }
 
     /// The session was locked (`true`: from the moment the screens are blanked) or unlocked.
@@ -190,14 +191,16 @@ impl Skarn {
             self.screenshot_session_locked();
         }
         self.panel_lock_changed(locked);
+        self.panel_host_lock_changed(locked);
     }
 
     /// Skarn's dialogs took the seat (`modal = true`: the first dialog is shown, the keyboard
     /// and pointer are grabbed) or gave it back (the last one closed). Called by the modal
     /// manager's `ui_start_session` and `ui_end_session` ([`crate::ui`]).
-    pub fn on_modal_changed(&mut self, _modal: bool) {
+    pub fn on_modal_changed(&mut self, modal: bool) {
         self.synthetic_refresh();
         self.ipc_modal_changed();
+        self.panel_host_modal_changed(modal);
     }
 
     /// Idle inhibition started or ended (a visible idle inhibitor, or an IPC holder). Called by
@@ -225,6 +228,7 @@ impl Skarn {
         self.workspace_protocol_changed();
         self.screenshot_outputs_changed();
         self.lock_output_added(output);
+        self.panel_host_output_added(output);
     }
 
     /// An output is about to be removed (start of `remove_output`; also for `enabled = false`).
@@ -237,6 +241,7 @@ impl Skarn {
         self.workspace_protocol_changed();
         self.screenshot_outputs_changed();
         self.lock_output_removed(output);
+        self.panel_host_output_removed(output);
     }
 
     /// Capture thumbnails changed: the capture pass drew at least one of them.
@@ -276,6 +281,7 @@ impl Skarn {
     /// while the panel is off, unless `diff.enabled` switched it.
     pub fn on_panel_config_changed(&mut self, diff: &crate::panel::config::PanelConfigDiff) {
         self.panel_core_config_changed(diff);
+        self.panel_host_config_changed(diff);
     }
 
     /// A service of the panel helper changed state (`Ready`, `Taken` by another program,

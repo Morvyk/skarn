@@ -395,6 +395,7 @@ impl Skarn {
             &pointer,
             geometry.scale,
             None,
+            self.panel.scene(pointer.now, true).as_mut(),
         );
         let pass = CapturePass {
             node,
