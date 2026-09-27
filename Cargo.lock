@@ -3246,6 +3246,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "skarn-auth"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix 1.1.4",
+ "skarn-panel-proto",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zbus",
+ "zeroize",
+]
+
+[[package]]
 name = "skarn-e2e"
 version = "0.1.0"
 dependencies = [

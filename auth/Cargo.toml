@@ -1,0 +1,54 @@
+[package]
+name = "skarn-auth"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT"
+publish = false
+description = "Skarn's authentication helper: PAM for the native lock screen, and the polkit agent"
+
+# skarn-auth is the one process that sees passwords (docs/design/panel/01-architecture-helpers.md
+# §8, contract A10, A27). It parses no image, markup or network data and links none of the crates
+# that do: its dependencies are the protocol crate (auth link only), tokio, zbus for the polkit
+# agent, rustix and libc, and libpam through a small hand-written FFI (src/pam.rs).
+
+# The library holds everything but the entry point, so that the tests can reach the pure parts
+# (the PAM file's choice, the environment filter, the seams); the tests of the PAM conversation
+# run the real binary, as Skarn does.
+[lib]
+name = "skarn_auth"
+path = "src/lib.rs"
+
+[[bin]]
+name = "skarn-auth"
+path = "src/main.rs"
+
+[features]
+default = []
+# The test seams (04 D8, contract §1.7): `SKARN_AUTH_POLKIT_SOCKET` and `SKARN_AUTH_POLKIT_HELPER`
+# are read only in a build with this feature, which `make e2e-build` enables and `make install`
+# refuses (`--build-info` says `test-seams=yes`). Where a password goes must not be steerable
+# through the environment of an installed binary.
+test-seams = []
+
+[dependencies]
+# The auth link's messages only, and `AsyncLink`.
+skarn-panel-proto = { path = "../panel-proto", features = ["auth", "tokio"] }
+# The link and the polkit agent on one current-thread runtime; PAM runs on a thread of its own.
+tokio = { version = "1", features = ["rt", "macros", "sync", "net", "signal"] }
+# The polkit agent (AUTH.2): the system bus, with the portal's version and features.
+zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+# The link's checks (socket type, peer credentials), the death signal, dumpability and the core
+# limit. The version Skarn uses.
+rustix = { version = "1", features = ["net", "process", "fs"] }
+# libpam's types, getpwuid_r, close_range and malloc/free for the conversation's answers.
+libc = "0.2"
+# Zeroes the answers handed back when a conversation fails half-way.
+zeroize = "1"
+# Logging to stderr, which is Skarn's log.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+# Private PAM directories for the tests.
+tempfile = "3"
