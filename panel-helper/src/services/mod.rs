@@ -16,6 +16,7 @@
 //! below.
 
 pub mod apps;
+pub mod calc;
 pub mod desktop;
 pub mod audio;
 pub mod mpris;
@@ -77,6 +78,7 @@ pub fn registry() -> Vec<ServiceSpec> {
         notifications::spec(),
         tray::spec(),
         mpris::spec(),
+        calc::spec(),
     ]
 }
 
