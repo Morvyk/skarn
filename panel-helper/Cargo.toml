@@ -30,8 +30,9 @@ harness = false
 skarn-panel-proto = { path = "../panel-proto", features = ["panel", "tokio"] }
 # The runtime: one thread for the link, the publisher and the services, plus a blocking pool of 4
 # (01 §7.2); `process` for curl (01 §7.3.7). The portal's version.
-# (01 §7.2). The portal's version.
-tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal", "io-util", "process"] }
+# (01 §7.2). The portal's version. `net` for the clipboard's pipes, read without holding a thread
+# of the blocking pool (01 §7.3.9).
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal", "io-util", "process", "net"] }
 # The session and system buses (01 §7.3.1), the names claimed first (contract A16). The portal's
 # version.
 zbus = { version = "5.19", default-features = false, features = ["tokio"] }
