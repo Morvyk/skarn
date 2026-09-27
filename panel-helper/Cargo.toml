@@ -63,6 +63,8 @@ tracing-appender = "0.2"
 # The applications directories' watch (01 §7.3.2), as an async stream on the runtime. Skarn's
 # version.
 inotify = "0.11"
+# `StreamExt` for zbus's signal streams (logind's `PrepareForSleep`, the session's `Lock`). The
+# portal's version.
 futures-util = { version = "0.3", default-features = false }
 
 [dev-dependencies]
