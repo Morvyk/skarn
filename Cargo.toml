@@ -21,7 +21,8 @@ smithay = { version = "0.7.0", default-features = false, features = [
 ash = "0.38"
 bitflags = "2"
 libc = "0.2"
-rustix = { version = "1", features = ["fs", "event", "pipe", "stdio", "net", "process", "rand"] }
+# `mm`: the kit maps the helpers' sealed image memfds read-only instead of copying them (contract A8).
+rustix = { version = "1", features = ["fs", "event", "pipe", "stdio", "net", "process", "rand", "mm"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
@@ -36,6 +37,9 @@ cosmic-text = "0.15"
 freedesktop-icons = "0.4"
 png = "0.18"
 resvg = { version = "0.47", default-features = false }
+# The kit's secret text is zeroed when it is dropped (02 §4.5, contract A27; used from KIT.12). The
+# version the proto crate already locks.
+zeroize = "1"
 # skarn_portal_v1, the private protocol spoken with xdg-desktop-portal-skarn.
 skarn-protocols = { path = "protocols", features = ["server"] }
 # The IPC's types; `cli` is `skarn msg`, which Skarn's binary runs before anything else.

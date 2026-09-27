@@ -57,7 +57,7 @@ pub mod toplevel_icon;
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::Arc,
     thread::JoinHandle,
     time::Instant,
@@ -76,7 +76,10 @@ use smithay::{
     },
     desktop::Window,
     reexports::{
-        calloop::ping::{make_ping, PingSource},
+        calloop::{
+            channel::{self, Event},
+            ping::{make_ping, PingSource},
+        },
         wayland_server::protocol::wl_buffer::WlBuffer,
     },
     utils::{Logical, Physical, Point, Rectangle, Scale, Size},
@@ -90,13 +93,20 @@ use crate::{
     render::{CornerClip, VulkanRenderer},
     shell::ResizeEdge,
     state::Skarn,
-    ui::kit::FontFamily,
+    ui::kit::{
+        image::{Fit, ImageKey, ImageStore},
+        raster::{self, Raster, RasterDone, RasterJob, Submitted},
+        FontFamily,
+    },
 };
 
 pub use buttons::Button;
 pub use image::{Image, Rgba};
 use icons::IconLoader;
 use text::{FontSpec, TextRenderer};
+
+/// What an icon lookup that never blocks finds ([`Decorations::icon_async`]).
+pub use raster::Lookup as IconLookup;
 
 /// `[decorations]` in the config file.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -780,7 +790,21 @@ pub struct Decorations {
     fonts_loaded: Option<PingSource>,
     /// `[panel] font`, trimmed (`""`: fontconfig's monospace), for [`FontFamily::Panel`].
     panel_font: String,
+    /// The `skarn-ui-raster` thread (02 §5.3): icons, SVGs, downscales and local time offsets
+    /// off the main thread, once Skarn enabled it ([`Skarn::enable_ui_raster`]).
+    raster: Raster,
+    /// Which icon cache the icon lookups in flight are for: bumped whenever the cache is dropped,
+    /// so an answer for the old one is thrown away.
+    icon_epoch: u64,
+    /// The kit's pictures (02 §5.2).
+    images: ImageStore,
+    /// The local time zone's offset from UTC (seconds) by the minute it holds for (its first Unix
+    /// second), from the raster thread (02 §10.4).
+    local_offsets: BTreeMap<i64, i32>,
 }
+
+/// The most minutes [`Decorations::local_offset`] remembers.
+const LOCAL_OFFSETS_KEPT: usize = 8;
 
 impl Decorations {
     /// Creates the resources for `config` and starts loading the fonts in the background.
@@ -810,6 +834,10 @@ impl Decorations {
             glyphs: HashMap::new(),
             fonts_loaded,
             panel_font: crate::panel::config::PanelConfig::default().font,
+            raster: Raster::default(),
+            icon_epoch: 0,
+            images: ImageStore::default(),
+            local_offsets: BTreeMap::new(),
         }
     }
 
@@ -833,6 +861,9 @@ impl Decorations {
         } else {
             self.icons.clear();
         }
+        // The lookups in flight are for the dropped cache: their answers are thrown away.
+        self.icon_epoch += 1;
+        self.raster.forget_icons_before(self.icon_epoch);
         self.config = config;
         self.generation += 1;
         self.glyphs.clear();
@@ -995,6 +1026,172 @@ impl Decorations {
         None
     }
 
+    /// Has jobs go to the `skarn-ui-raster` thread from now on, which answers through `sink`
+    /// (whose owner hands each answer to [`Decorations::on_raster_done`]). Without it (the
+    /// previews, the unit tests) every lookup is done where it is asked, as S1 did.
+    pub(crate) fn enable_raster(&mut self, sink: raster::Sink) {
+        self.raster.enable(sink);
+    }
+
+    /// The icon image for `source` at `size_px`, as [`Decorations::icon`] finds it, without
+    /// ever touching the file system here (02 §5.3): the icon loader's cache answers, and a
+    /// theme icon it does not have yet is looked up on the raster thread (`Pending`; asked once
+    /// however often this is called). A pixel source (an `xdg_toplevel_icon_v1` buffer, an X11
+    /// icon) is already in memory and answers at once. Without the raster thread it is
+    /// [`Decorations::icon`].
+    pub(crate) fn icon_async(&mut self, source: &IconSource, size_px: u32) -> IconLookup {
+        use skarn_ipc::model::IconSourceKind;
+
+        if !self.raster.usable() {
+            return self
+                .icon(source, size_px)
+                .map_or(IconLookup::Missing, IconLookup::Ready);
+        }
+        let index = self.icons.index();
+        let chain = icons::chain(&source.facts(), index.as_deref());
+        for kind in &chain.order {
+            let name = match kind {
+                IconSourceKind::ToplevelName => chain.toplevel_name,
+                IconSourceKind::DesktopEntry => chain.entry_icon.as_ref().map(|icon| icon.as_str()),
+                IconSourceKind::ToplevelBuffer | IconSourceKind::X11 => {
+                    let images = if *kind == IconSourceKind::X11 {
+                        &source.x11
+                    } else {
+                        &source.buffers
+                    };
+                    match best_image(images, size_px) {
+                        Some(image) => return IconLookup::Ready(image.clone()),
+                        None => continue,
+                    }
+                }
+                _ => None,
+            };
+            let Some(name) = name.filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            match self.icons.cached(name, size_px) {
+                Some(Some(image)) => return IconLookup::Ready(image),
+                Some(None) => continue,
+                None => {}
+            }
+            let job = RasterJob::Icon {
+                name: name.to_owned(),
+                px: size_px,
+                theme: self.icons.theme().to_owned(),
+                epoch: self.icon_epoch,
+            };
+            match self.raster.submit(job) {
+                Submitted::Queued | Submitted::InFlight => return IconLookup::Pending,
+                // The thread is gone: S1's lookup, here, for the rest of the session.
+                Submitted::Unavailable(_) => {
+                    if let Some(image) = self.icons.load_named(name, size_px) {
+                        return IconLookup::Ready(image);
+                    }
+                }
+            }
+        }
+        IconLookup::Missing
+    }
+
+    /// The raster thread answered: its result goes where it belongs (the icon loader's cache,
+    /// the image store, the local offsets). Returns whether anything drawn may change (the
+    /// caller repaints).
+    pub(crate) fn on_raster_done(&mut self, done: RasterDone) -> bool {
+        self.raster.answered(&done);
+        match done {
+            RasterDone::Icon { name, px, epoch, image } => {
+                if epoch != self.icon_epoch {
+                    return false;
+                }
+                self.icons.insert_named(&name, px, image);
+            }
+            RasterDone::Svg { key, size, fit, image } => self.images.set_svg_raster(key, size, fit, image),
+            RasterDone::Downscale { key, to, image } => self.images.set_downscaled(key, to, image),
+            RasterDone::LocalOffsets(offsets) => {
+                for (unix_s, offset) in offsets {
+                    self.local_offsets.insert(unix_s - unix_s.rem_euclid(60), offset);
+                }
+                while self.local_offsets.len() > LOCAL_OFFSETS_KEPT {
+                    self.local_offsets.pop_first();
+                }
+            }
+        }
+        true
+    }
+
+    /// The kit's pictures.
+    pub(crate) fn images(&self) -> &ImageStore {
+        &self.images
+    }
+
+    /// The kit's pictures, to define, register and forget them.
+    pub(crate) fn images_mut(&mut self) -> &mut ImageStore {
+        &mut self.images
+    }
+
+    /// The bundled SVG `key` rasterised at `size` pixels with `fit`, on the raster thread when
+    /// there is one (`Pending` until it answers).
+    pub(crate) fn svg_image(&mut self, key: ImageKey, size: (u32, u32), fit: Fit) -> IconLookup {
+        if let Some(made) = self.images.svg_raster(key, size, fit) {
+            return made.map_or(IconLookup::Missing, IconLookup::Ready);
+        }
+        let Some(bytes) = self.images.svg(key) else {
+            return IconLookup::Missing;
+        };
+        match self.raster.submit(RasterJob::Svg { key, bytes, size, fit }) {
+            Submitted::Queued | Submitted::InFlight => IconLookup::Pending,
+            Submitted::Unavailable(job) => {
+                let RasterDone::Svg { image, .. } = raster::run(job) else {
+                    unreachable!("an SVG job answers with an SVG");
+                };
+                self.images.set_svg_raster(key, size, fit, image.clone());
+                image.map_or(IconLookup::Missing, IconLookup::Ready)
+            }
+        }
+    }
+
+    /// The picture `key` scaled down to `to` pixels (02 §5.2: a texture drawn below half its
+    /// size aliases), made on the raster thread: `Pending` until it is there, `Missing` when it
+    /// cannot be made (and always without the thread); the full-size texture is drawn meanwhile.
+    pub(crate) fn downscaled_image(&mut self, key: ImageKey, to: (u32, u32)) -> IconLookup {
+        if !self.raster.usable() {
+            return IconLookup::Missing;
+        }
+        match self.images.downscaled(key, to) {
+            Ok(Some(made)) => IconLookup::Ready(made),
+            Ok(None) if self.raster.in_flight(&raster::PendingKey::Downscale { key, to }) => IconLookup::Pending,
+            Ok(None) => IconLookup::Missing,
+            Err(job) => match self.raster.submit(job) {
+                Submitted::Queued | Submitted::InFlight => IconLookup::Pending,
+                Submitted::Unavailable(_) => {
+                    self.images.set_downscaled(key, to, None);
+                    IconLookup::Missing
+                }
+            },
+        }
+    }
+
+    /// Asks for the local time zone's offsets from UTC at the Unix times `at` (seconds), which
+    /// [`Decorations::local_offset`] answers once the raster thread has read them (at once
+    /// without it). A request while one is in flight is dropped: ask again after the answer.
+    // The wall clock's (KIT.6).
+    #[allow(dead_code)]
+    pub(crate) fn request_local_offsets(&mut self, at: &[i64]) -> bool {
+        match self.raster.submit(RasterJob::LocalOffsets { at: at.to_vec() }) {
+            Submitted::Queued => false,
+            Submitted::InFlight => false,
+            Submitted::Unavailable(job) => self.on_raster_done(raster::run(job)),
+        }
+    }
+
+    /// The local time zone's offset from UTC (seconds east) during the minute of `unix_s`, if it
+    /// was asked for and read.
+    // The wall clock's (KIT.6).
+    #[allow(dead_code)]
+    pub(crate) fn local_offset(&self, unix_s: i64) -> Option<i32> {
+        self.local_offsets.get(&(unix_s - unix_s.rem_euclid(60))).copied()
+    }
+
     /// Builds the render elements of `window`'s decoration, front to back.
     ///
     /// `frame_origin` is the frame's top-left corner in global logical coordinates,
@@ -1097,11 +1294,28 @@ impl Decorations {
             let icon_key = (deco.icon_generation, icon_px, self.generation);
             let stale = deco.cached_icon.as_ref().map(|cached| cached.key != icon_key).unwrap_or(true);
             if stale {
-                let buffer = self
-                    .icon(&deco.icon_source, icon_px)
-                    .filter(|image| !image.is_empty())
-                    .map(|image| (image.to_memory_buffer(1), Size::from((image.width as i32, image.height as i32))));
-                deco.cached_icon = Some(CachedIcon { key: icon_key, buffer });
+                // Never on this thread (02 §5.3): a theme icon not looked up yet arrives from the
+                // raster thread a frame or so later (its answer repaints), meanwhile the slot is
+                // empty and nothing is cached, so the next frame asks again.
+                let found = if has_titlebar {
+                    self.icon_async(&deco.icon_source, icon_px)
+                } else {
+                    IconLookup::Missing
+                };
+                deco.cached_icon = match found {
+                    IconLookup::Pending => None,
+                    IconLookup::Ready(image) if !image.is_empty() => Some(CachedIcon {
+                        key: icon_key,
+                        buffer: Some((
+                            image.to_memory_buffer(1),
+                            Size::from((image.width as i32, image.height as i32)),
+                        )),
+                    }),
+                    IconLookup::Ready(_) | IconLookup::Missing => Some(CachedIcon {
+                        key: icon_key,
+                        buffer: None,
+                    }),
+                };
             }
             if let Some((buffer, size)) = deco
                 .cached_icon
@@ -1442,6 +1656,36 @@ impl Skarn {
         self.schedule_repaint_all();
     }
 
+    /// Starts routing the kit's slow work to the `skarn-ui-raster` thread (02 §2.2, §5.3): icon
+    /// lookups, SVGs, downscales and local time offsets. The thread itself starts with its first
+    /// job; its answers come back through a calloop channel ([`Skarn::on_ui_raster_done`]).
+    /// Called once at startup; without it everything is done where it is asked, as in the
+    /// previews and the unit tests.
+    pub(crate) fn enable_ui_raster(&mut self) {
+        let (sender, receiver) = channel::channel();
+        let inserted = self.handle.insert_source(receiver, |event, _, state: &mut Skarn| {
+            if let Event::Msg(done) = event {
+                state.on_ui_raster_done(done);
+            }
+        });
+        match inserted {
+            Ok(_) => self.decorations.enable_raster(Box::new(move |done| {
+                // The loop is gone only when Skarn is exiting.
+                let _ = sender.send(done);
+            })),
+            Err(err) => warn!("cannot watch the UI raster thread ({err}); icons are looked up on the main thread"),
+        }
+    }
+
+    /// The raster thread answered: what was waiting for it is drawn. The titlebars and the
+    /// dialogs do not know which icons they asked for, so every output is repainted (an answer
+    /// comes once per icon and size, so this is rare).
+    fn on_ui_raster_done(&mut self, done: RasterDone) {
+        if self.decorations.on_raster_done(done) {
+            self.schedule_repaint_all();
+        }
+    }
+
     /// Applies `[decorations]` from a (re)loaded config. A reload also has the icon thread
     /// scan the desktop entries again (02 §14.3).
     pub fn apply_decorations_config(&mut self, config: &DecorationsConfig) {
@@ -1754,6 +1998,106 @@ mod tests {
         let described = DecorationsConfig::default().describe_colours();
         let expected: Vec<String> = BREEZE_DARK.iter().map(|(key, colour)| format!("{key}={colour}")).collect();
         assert_eq!(described, expected.join(" "));
+    }
+
+    #[test]
+    fn a_cold_icon_arrives_through_the_raster_thread() {
+        use std::{sync::mpsc, time::Duration};
+
+        // A made-up theme directory with one 256 px icon, and a desktop entry naming it.
+        let dir = std::env::temp_dir().join(format!("skarn-kit-icons-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let theme = dir.join("icons/hicolor/256x256/apps");
+        std::fs::create_dir_all(&theme).unwrap();
+        let path = theme.join("skarn-kit-test.png");
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 256, 256);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[0x20, 0x40, 0x80, 0xff].repeat(256 * 256))
+            .unwrap();
+        writer.finish().unwrap();
+        std::fs::write(&path, png).unwrap();
+        let apps = dir.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Kit test\nExec=true\nIcon={}\n",
+            path.display()
+        );
+        std::fs::write(apps.join("skarn-kit-test.desktop"), entry).unwrap();
+
+        // A theme is named, so nothing asks gsettings for one.
+        let config = DecorationsConfig {
+            icon_theme: "hicolor".into(),
+            ..DecorationsConfig::default()
+        };
+        let mut deco = Decorations::new(&config);
+        deco.set_icon_index(Arc::new(icons::DesktopIndex::scan(&[apps])));
+        let (sender, answers) = mpsc::channel();
+        deco.enable_raster(Box::new(move |done| {
+            let _ = sender.send(done);
+        }));
+        let source = IconSource {
+            app_id: "skarn-kit-test".into(),
+            ..IconSource::default()
+        };
+        assert!(matches!(deco.icon_async(&source, 48), IconLookup::Pending));
+        assert!(
+            matches!(deco.icon_async(&source, 48), IconLookup::Pending),
+            "still pending"
+        );
+        let done = answers
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the raster thread answers");
+        assert!(
+            answers.recv_timeout(Duration::from_millis(200)).is_err(),
+            "asked for once however often it was looked up"
+        );
+        assert!(deco.on_raster_done(done), "the answer repaints");
+        let IconLookup::Ready(image) = deco.icon_async(&source, 48) else {
+            panic!("the icon is in the cache now");
+        };
+        assert_eq!((image.width, image.height), (48, 48), "scaled down on the thread");
+        assert_eq!(
+            &image.pixels[..4],
+            &[0x80, 0x40, 0x20, 0xff],
+            "premultiplied B, G, R, A"
+        );
+        // The file was read on the raster thread, and only there: never on the thread that asked.
+        assert_eq!(
+            icons::loads::threads_of(&path),
+            vec![Some(crate::ui::kit::raster::THREAD_NAME.to_owned())]
+        );
+
+        // A config change drops the icon cache: an answer for the old one is thrown away.
+        deco.set_config(&DecorationsConfig {
+            icon_theme: "Adwaita".into(),
+            ..config
+        });
+        let late = RasterDone::Icon {
+            name: path.display().to_string(),
+            px: 48,
+            epoch: 0,
+            image: None,
+        };
+        assert!(!deco.on_raster_done(late));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn local_offsets_are_read_where_asked_without_the_thread() {
+        let mut deco = Decorations::new(&DecorationsConfig {
+            icon_theme: "hicolor".into(),
+            ..DecorationsConfig::default()
+        });
+        // 1 699 999 980 is a minute's first second.
+        assert_eq!(deco.local_offset(1_699_999_990), None);
+        assert!(deco.request_local_offsets(&[1_699_999_990]));
+        let offset = deco.local_offset(1_699_999_980).expect("the minute is known");
+        assert_eq!(deco.local_offset(1_700_000_039), Some(offset), "the whole minute");
+        assert_eq!(deco.local_offset(1_700_000_040), None);
     }
 
     #[test]

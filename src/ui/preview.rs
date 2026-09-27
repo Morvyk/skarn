@@ -98,9 +98,12 @@ use super::{
     color_picker::{self, ColorPicker},
     indicator::{self, Indicator},
     kit::{
-        grow, nav,
+        grow,
+        image::{ImageLimit, ImageSource},
+        nav,
         paint::{Painter, ThumbImage, ThumbSource},
-        rect, widget_id, Frame, Prim, Rect, Theme, ThumbKey, WidgetId, WidgetState,
+        rect, widget_id, Fit, Frame, ImageKey, ImageStyle, Prim, Rect, RoundClip, Theme, ThumbKey, WidgetId,
+        WidgetState,
     },
     output_logical,
     pick_window::{self, PickWindow},
@@ -194,6 +197,12 @@ pub fn run(out_dir: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
         for hdr in [false, true] {
             let output = PreviewOutput::new(size.into(), scale, hdr);
             preview_pick_window(&mut renderer, &mut deco, &theme, &output, &dir, &mut report)?;
+        }
+    }
+    for (size, scale) in OUTPUTS {
+        for hdr in [false, true] {
+            let output = PreviewOutput::new(size.into(), scale, hdr);
+            preview_images(&mut renderer, &decorations, &output, &dir, &mut report)?;
         }
     }
     for shot in Shot::ALL {
@@ -1898,6 +1907,320 @@ fn read(renderer: &mut VulkanRenderer, texture: &VulkanTexture, fourcc: Fourcc) 
     Ok(renderer.map_texture(&mapping)?.to_vec())
 }
 
+// ---- the image store ----------------------------------------------------------------------
+
+/// The pictures of the image scene (02 §5, §17.3): two helper pictures defined from sealed
+/// memfds as the panel helper sends them, a checkerboard drawn far below its size, a "blurred"
+/// cover scaled up under a scrim and cut to a card, a bundled SVG and a wallpaper large enough to
+/// be uploaded in bands.
+const HALVES: ImageKey = ImageKey(0x4b49_5433_0001);
+const COVER: ImageKey = ImageKey(0x4b49_5433_0002);
+const CHECKER: ImageKey = ImageKey(0x4b49_5433_0003);
+const WALLPAPER: ImageKey = ImageKey(0x4b49_5433_0004);
+const NEXT_WALLPAPER: ImageKey = ImageKey(0x4b49_5433_0005);
+const PREVIEW_SVG: &str = "preview/yellow";
+static YELLOW_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#f0c020"/></svg>"##;
+
+const RED: Rgba = Rgba::rgb(0xe0, 0x30, 0x30);
+const BLUE: Rgba = Rgba::rgb(0x30, 0x60, 0xe0);
+const GREEN: Rgba = Rgba::rgb(0x40, 0xb0, 0x60);
+const YELLOW: Rgba = Rgba::rgb(0xf0, 0xc0, 0x20);
+const PURPLE: Rgba = Rgba::rgb(0x70, 0x40, 0x90);
+const MAGENTA: Rgba = Rgba::rgb(0xff, 0x00, 0xff);
+const CARD: Rgba = Rgba::rgb(0x31, 0x36, 0x3b);
+/// The album card's scrim: black at 45 %.
+const SCRIM: Rgba = Rgba::rgba(0, 0, 0, 0x73);
+/// Where the card is on the output.
+const CARD_AT: (i32, i32) = (40, 40);
+
+/// A sealed memfd of `w` x `h` premultiplied pixels (rows of exactly `w` pixels) coloured by
+/// `pixel`, as the panel helper makes them (01 §5.6).
+fn sealed_image(w: u32, h: u32, pixel: impl Fn(u32, u32) -> Rgba) -> Result<std::os::fd::OwnedFd, Box<dyn Error>> {
+    use std::io::Write;
+
+    use rustix::fs::{fcntl_add_seals, memfd_create, MemfdFlags, SealFlags};
+
+    let fd = memfd_create("skarn-preview-image", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
+    let mut bytes = Vec::with_capacity(w as usize * h as usize * 4);
+    for y in 0..h {
+        for x in 0..w {
+            bytes.extend_from_slice(&pixel(x, y).premultiplied_bytes());
+        }
+    }
+    let mut file = fs::File::from(fd);
+    file.write_all(&bytes)?;
+    let fd = std::os::fd::OwnedFd::from(file);
+    fcntl_add_seals(
+        &fd,
+        SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE | SealFlags::SEAL,
+    )?;
+    Ok(fd)
+}
+
+/// The card of the image scene.
+fn image_card() -> Frame {
+    let mut frame = Frame::new((760, 320).into());
+    let id = widget_id("images");
+    let style = ImageStyle::default();
+    frame.fill((id, 0), frame.bounds(), CARD, [12.0; 4]);
+    frame.image(
+        (id, 1),
+        rect(20, 20, 200, 200),
+        HALVES,
+        ImageStyle {
+            fit: Fit::Cover,
+            radii: [12.0; 4],
+            ..style
+        },
+    );
+    frame.image(
+        (id, 2),
+        rect(240, 20, 200, 200),
+        HALVES,
+        ImageStyle {
+            fit: Fit::Contain,
+            ..style
+        },
+    );
+    frame.image(
+        (id, 3),
+        rect(460, 20, 120, 60),
+        ImageKey::bundled(PREVIEW_SVG),
+        ImageStyle {
+            fit: Fit::Contain,
+            ..style
+        },
+    );
+    frame.image(
+        (id, 4),
+        rect(600, 20, 140, 60),
+        CHECKER,
+        ImageStyle {
+            fit: Fit::Stretch,
+            ..style
+        },
+    );
+    // The album card's recipe: a small blurred cover scaled up, cut to the card, under a scrim.
+    let card = rect(480, 100, 240, 180);
+    frame.image(
+        (id, 5),
+        rect(460, 90, 280, 210),
+        COVER,
+        ImageStyle {
+            fit: Fit::Stretch,
+            round: Some(RoundClip {
+                rect: card,
+                radii: [16.0; 4],
+            }),
+            ..style
+        },
+    );
+    frame.fill((id, 6), card, SCRIM, [16.0; 4]);
+    frame.image(
+        (id, 7),
+        rect(20, 240, 420, 60),
+        WALLPAPER,
+        ImageStyle {
+            fit: Fit::Stretch,
+            radii: [8.0; 4],
+            placeholder: Some(MAGENTA),
+            ..style
+        },
+    );
+    frame
+}
+
+/// The image scene: the kit's image store and `Prim::Image` on the real renderer, with the raster
+/// thread doing the SVG and the downscale as in Skarn. Checks that the wallpaper is uploaded in
+/// bands over several frames with its placeholder drawn meanwhile, the colours each fit puts
+/// where (cover crops the middle, contain letterboxes, the round clip cuts the cover to its
+/// card, the scrim darkens it), that a checkerboard drawn at a seventh of its size shows its
+/// box-filtered mean rather than aliasing, and that an idle render damages nothing. Written to
+/// `<out-dir>/images-<scale>x-<sdr|hdr>.png`.
+fn preview_images(
+    renderer: &mut VulkanRenderer,
+    decorations: &crate::decor::DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    use std::sync::mpsc;
+
+    let name = output.name("images");
+    let host = output.logical();
+    let scale = Scale::from(output.scale);
+    // A theme is named, so nothing asks gsettings for one; the raster thread answers into a
+    // channel this scene drains between frames, as Skarn's loop would.
+    let mut deco = Decorations::new(&crate::decor::DecorationsConfig {
+        icon_theme: "hicolor".into(),
+        ..decorations.clone()
+    });
+    let (sender, answers) = mpsc::channel();
+    deco.enable_raster(Box::new(move |done| {
+        let _ = sender.send(done);
+    }));
+
+    let halves = sealed_image(256, 128, |x, _| if x < 128 { RED } else { BLUE })?;
+    let checker = sealed_image(1024, 1024, |x, y| {
+        if (x + y) % 2 == 0 {
+            Rgba::rgb(0, 0, 0)
+        } else {
+            Rgba::rgb(255, 255, 255)
+        }
+    })?;
+    let wallpaper = sealed_image(2048, 2048, |_, _| PURPLE)?;
+    let images = deco.images_mut();
+    let defined = [
+        images.define(HALVES, halves, 256, 128, 256 * 4, ImageLimit::Picture),
+        images.define(CHECKER, checker, 1024, 1024, 1024 * 4, ImageLimit::Picture),
+        images.define(WALLPAPER, wallpaper, 2048, 2048, 2048 * 4, ImageLimit::Wallpaper),
+    ];
+    let mut cover = crate::decor::Image::new(64, 64);
+    for pixel in cover.pixels.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&GREEN.premultiplied_bytes());
+    }
+    images.register(COVER, ImageSource::Memory(std::sync::Arc::new(cover)));
+    images.register(
+        ImageKey(0),
+        ImageSource::BundledSvg {
+            name: PREVIEW_SVG,
+            bytes: YELLOW_SVG,
+        },
+    );
+    report.check(
+        &format!("{name}: defined"),
+        defined.iter().all(Result::is_ok),
+        format!("{defined:?}"),
+    );
+
+    let behind = backdrop(host);
+    let card = image_card();
+    let origin = Point::from(CARD_AT);
+    let no_pictures = Pictures(HashMap::new());
+    let mut backdrop_painter = Painter::new();
+    let mut painter = Painter::new();
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let mut paint = |renderer: &mut VulkanRenderer, deco: &mut Decorations, painter: &mut Painter| {
+        let mut elements = painter.elements(&card, origin, scale, renderer, deco, &no_pictures, &output.color);
+        elements.extend(backdrop_painter.elements(
+            &behind,
+            (0, 0).into(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        elements
+    };
+    let at = |x: i32, y: i32| Point::from((f64::from(CARD_AT.0 + x) + 0.5, f64::from(CARD_AT.1 + y) + 0.5));
+
+    // The first frame: the wallpaper is 16 MiB, four times a frame's budget, so it shows its
+    // placeholder.
+    let elements = paint(renderer, &mut deco, &mut painter);
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let placeholder = matches(output, &pixels, at(230, 270), &[MAGENTA]);
+    report.check(
+        &format!("{name}: placeholder while uploading"),
+        painter.pending() && placeholder.is_ok(),
+        format!("pending {}, {placeholder:?}", painter.pending()),
+    );
+
+    // The next wallpaper, uploaded before it is drawn (as for a cross-fade), in the same frames'
+    // budget.
+    let next = sealed_image(2048, 2048, |_, _| GREEN)?;
+    deco.images_mut()
+        .define(NEXT_WALLPAPER, next, 2048, 2048, 2048 * 4, ImageLimit::Wallpaper)?;
+    deco.images_mut().prefetch(NEXT_WALLPAPER);
+
+    // Frames until nothing is on its way: the answers of the raster thread arrive between them.
+    let mut frames = 1;
+    let mut prefetching = true;
+    while (painter.pending() || prefetching) && frames < 64 {
+        if let Ok(done) = answers.recv_timeout(Duration::from_millis(20)) {
+            deco.on_raster_done(done);
+        }
+        while let Ok(done) = answers.try_recv() {
+            deco.on_raster_done(done);
+        }
+        // As the host does for each frame: a frame without damage submitted nothing.
+        deco.images_mut().begin_frame(renderer);
+        // What is drawn uploads first; the prefetch takes what is left of the frame's budget.
+        let elements = paint(renderer, &mut deco, &mut painter);
+        prefetching = deco.images_mut().upload_wanted(renderer);
+        render(renderer, &mut tracker, &mut target, 1, &elements)?;
+        frames += 1;
+    }
+    let uploaded = |key| deco.images().get(key).is_some_and(|info| info.uploaded);
+    report.check(
+        &format!("{name}: uploaded in bands"),
+        !painter.pending() && frames >= 8 && uploaded(WALLPAPER) && uploaded(NEXT_WALLPAPER),
+        format!("{frames} frames, {:?}", deco.images().stats()),
+    );
+    // Forgotten by its owner, it is gone without a release (the owner tells the helper).
+    deco.images_mut().forget(NEXT_WALLPAPER);
+    let releases = deco.images_mut().take_releases();
+    report.check(
+        &format!("{name}: forgotten"),
+        deco.images().get(NEXT_WALLPAPER).is_none() && releases.is_empty(),
+        format!("releases {releases:?}"),
+    );
+
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    let checks: [(&str, Point<f64, Logical>, Vec<Rgba>); 10] = [
+        ("cover, left of the middle", at(70, 120), vec![RED]),
+        ("cover, right of the middle", at(170, 120), vec![BLUE]),
+        ("contain, left", at(290, 120), vec![RED]),
+        ("contain, right", at(390, 120), vec![BLUE]),
+        ("contain, above the picture", at(340, 40), vec![CARD]),
+        ("SVG", at(520, 50), vec![YELLOW]),
+        ("cover under the scrim", at(600, 200), vec![GREEN, SCRIM]),
+        ("cover cut to its card", at(470, 200), vec![CARD]),
+        ("cover cut above its card", at(600, 95), vec![CARD]),
+        ("wallpaper", at(230, 270), vec![PURPLE]),
+    ];
+    for (what, p, layers) in checks {
+        let result = matches(output, &pixels, p, &layers);
+        report.check(&format!("{name}: {what}"), result.is_ok(), format!("{result:?}"));
+    }
+    // The checkerboard at a seventh of its size: its mean grey, not aliased black and white.
+    let (x, y) = pixel_at(output, at(670, 50));
+    let grey = near(
+        output,
+        &pixels,
+        x,
+        y,
+        expected(output, &[Rgba::rgb(128, 128, 128)]),
+        0.03,
+    );
+    report.check(&format!("{name}: downscaled"), grey.is_ok(), format!("{grey:?}"));
+    // The rest of the card and the desktop, where the model knows them.
+    check_pixels(
+        &name,
+        output,
+        &pixels,
+        &[(&behind, (0, 0).into()), (&card, origin)],
+        &no_pictures,
+        report,
+    );
+
+    // Drawn again, nothing changed: nothing is damaged.
+    let elements = paint(renderer, &mut deco, &mut painter);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+    Ok(())
+}
+
 // ---- the screenshot editor ----------------------------------------------------------------
 
 /// The screenshot editor's samples (03 §16.4), each reached through the modal manager's input
@@ -2854,7 +3177,8 @@ fn model(
                 Side::Outside => {}
                 Side::Edge => return None,
             },
-            Prim::Text { .. } | Prim::Icon { .. } | Prim::Glyph { .. } => {
+            // Pictures are checked by the scenes that draw them (`preview_images`).
+            Prim::Text { .. } | Prim::Icon { .. } | Prim::Glyph { .. } | Prim::Image { .. } => {
                 if side(r, [0.0; 4], p, 3.0) != Side::Outside {
                     return None;
                 }

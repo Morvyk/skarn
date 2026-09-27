@@ -314,6 +314,8 @@ pub(crate) fn finish_startup(state: &mut Skarn, event_loop: &EventLoop<'static, 
         // After the outputs exist, so XWayland is told the scale of the first one.
         state.start_xwayland();
     }
+    // Icons and the kit's other slow work leave the main thread from here on (docs/design/panel/02 §5.3).
+    state.enable_ui_raster();
     // Before the portal and the startup commands, which must find SKARN_SOCKET (02 §3.2).
     state.start_ipc();
     // After XWayland, whose DISPLAY the portal exports once it is known. `apply_config` above

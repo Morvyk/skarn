@@ -3244,6 +3244,7 @@ dependencies = [
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
  "xcursor",
+ "zeroize",
 ]
 
 [[package]]

@@ -56,6 +56,18 @@
 //! A painter keeps what one paint used, so a surface drawn at two scales (the display and a
 //! capture at another scale) would rasterise everything again at every paint. [`PainterSet`]
 //! keeps one painter per scale.
+//!
+//! # Icons and pictures
+//!
+//! Icons are looked up without blocking ([`Decorations::icon_async`]): one the icon loader does
+//! not have yet is asked of the `skarn-ui-raster` thread, its square stays empty, and it is looked
+//! up again at the next paint (a lookup that is still pending is never cached as a miss). A
+//! [`Prim::Image`] of the image store is its GPU texture, filled in bands over frames (02 §5.2):
+//! until the picture is complete (or when it is unknown or evicted) its placeholder is drawn.
+//! Helper pictures are scaled by the GPU; one drawn below half its size in both directions is
+//! drawn from a box-filtered copy the raster thread makes, once it is there. Bundled SVGs are
+//! rasterised at the slot's size and drawn 1:1. Whatever is still on its way sets
+//! [`Painter::pending`]: the owner paints again next frame.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -76,7 +88,10 @@ use smithay::{
 };
 use tracing::warn;
 
-use super::{Align, Font, FontFamily, Frame, Prim, PrimKey, Rect, ThumbKey};
+use super::{
+    image::{Fit, ImageKey, TextureLookup},
+    Align, Font, FontFamily, Frame, Prim, PrimKey, Rect, ThumbKey,
+};
 use crate::{
     backend::render_elements::{ColorManaged, SkarnRenderElement},
     capture::views::ViewTexture,
@@ -85,7 +100,7 @@ use crate::{
         buttons::{render_glyph, Glyph},
         physical_rect,
         text::FontSpec,
-        Decorations, IconSource, Image, Rgba, SolidPart,
+        Decorations, IconLookup, IconSource, Image, Rgba, SolidPart,
     },
     render::{CornerClip, VulkanRenderer},
 };
@@ -142,6 +157,10 @@ struct CachedIcon {
     texture: Option<Texture>,
 }
 
+/// A picture made on the CPU and drawn through a memory buffer: a bundled SVG rasterised at a
+/// size with a fit, or a helper picture scaled down to a size (no fit).
+type PictureKey = (ImageKey, (u32, u32), Option<Fit>);
+
 /// Turns frames into render elements, keeping every element's identity from one paint to the
 /// next (see the module documentation). One painter paints one frame at a time: what a paint
 /// does not use is dropped.
@@ -154,8 +173,12 @@ pub struct Painter {
     icons: HashMap<(u64, u32, u64), CachedIcon>,
     /// Glyphs by (glyph, size in pixels, colour).
     glyphs: HashMap<(Glyph, u32, Rgba), Texture>,
+    /// Rasterised SVGs and downscaled pictures.
+    pictures: HashMap<PictureKey, Texture>,
     /// The last paint left text out because the fonts were loading.
     provisional: bool,
+    /// The last paint left an icon or a picture out that is on its way.
+    pending: bool,
 }
 
 /// Where and how a frame is painted: the surface's place on the output and its group opacity
@@ -183,7 +206,9 @@ impl std::fmt::Debug for Painter {
             .field("texts", &self.texts.len())
             .field("icons", &self.icons.len())
             .field("glyphs", &self.glyphs.len())
+            .field("pictures", &self.pictures.len())
             .field("provisional", &self.provisional)
+            .field("pending", &self.pending)
             .finish()
     }
 }
@@ -195,6 +220,7 @@ struct Used {
     texts: HashSet<TextKey>,
     icons: HashSet<(u64, u32, u64)>,
     glyphs: HashSet<(Glyph, u32, Rgba)>,
+    pictures: HashSet<PictureKey>,
 }
 
 impl Painter {
@@ -246,6 +272,15 @@ impl Painter {
         self.provisional
     }
 
+    /// Whether the last paint left out an icon or a picture that is on its way (looked up on the
+    /// raster thread, or a texture being uploaded band by band): the surface is to be painted
+    /// again next frame.
+    // Read by the panel's host (KIT.7).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn pending(&self) -> bool {
+        self.pending
+    }
+
     /// The render elements of `frame` painted as `cx` says, front to back.
     pub fn paint(&mut self, frame: &Frame, cx: &mut PaintCx<'_>) -> Vec<SkarnRenderElement> {
         let (origin, scale, output_color) = (cx.origin, cx.scale, cx.output_color);
@@ -256,6 +291,7 @@ impl Painter {
         let physical = |rect: Rect| moved(physical_rect(origin, rect, scale), shift);
         let mut used = Used::default();
         self.provisional = false;
+        self.pending = false;
         let mut elements = Vec::with_capacity(frame.prims.len());
         let texture = |element: MemoryRenderBufferRenderElement<VulkanRenderer>| {
             SkarnRenderElement::Texture(ColorManaged::new(element, ImageDescription::SDR_SRGB, output_color))
@@ -379,6 +415,144 @@ impl Painter {
                         ));
                     }
                 }
+                Prim::Image {
+                    key,
+                    rect,
+                    image,
+                    fit,
+                    radii,
+                    round,
+                    opacity: own,
+                    placeholder,
+                    clip: logical_clip,
+                } => {
+                    let opacity = opacity * f32::from(*own) / 255.0;
+                    let alpha = (opacity < 1.0).then_some(opacity);
+                    // The slot, with a size an element can have, and where the picture is cut:
+                    // the scroll viewport and the round clip.
+                    let at = physical(*rect).loc;
+                    let slot = Rectangle::new(
+                        at,
+                        (physical_len(rect.size.w, sf), physical_len(rect.size.h, sf)).into(),
+                    );
+                    let cut = match (clip, round.map(|round| physical(round.rect))) {
+                        (Some(a), Some(b)) => Some(a.intersection(b).unwrap_or_default()),
+                        (a, b) => a.or(b),
+                    };
+                    if cut.is_some_and(|cut| cut.is_empty()) {
+                        continue;
+                    }
+                    let corner = |dest: Rectangle<i32, Physical>| match round {
+                        Some(round) => corner_clip(physical(round.rect), &round.radii, sf),
+                        None => corner_clip(dest, radii, sf),
+                    };
+                    let placeholder_fill =
+                        |painter: &mut Painter, elements: &mut Vec<SkarnRenderElement>, used: &mut Used| {
+                            let Some(colour) = placeholder else {
+                                return;
+                            };
+                            let mut visible = *rect;
+                            for cut in [*logical_clip, round.map(|round| round.rect)].into_iter().flatten() {
+                                match visible.intersection(cut) {
+                                    Some(inside) => visible = inside,
+                                    None => return,
+                                }
+                            }
+                            if !used.solids.insert(*key) {
+                                warn!(?key, "a picture shares its key with a fill");
+                            }
+                            let part = painter.solid(*key, visible.size, *colour, opacity);
+                            elements.push(SkarnRenderElement::Solid(
+                                ColorManaged::new(
+                                    part.element_at(physical(visible)),
+                                    ImageDescription::SDR_SRGB,
+                                    output_color,
+                                )
+                                .with_corner(corner(physical(*rect))),
+                            ));
+                        };
+                    if cx.deco.images().svg(*image).is_some() {
+                        // A bundled SVG: rasterised at the slot's size with its fit, drawn 1:1.
+                        let size = (slot.size.w.max(1) as u32, slot.size.h.max(1) as u32);
+                        let picture = match cx.deco.svg_image(*image, size, *fit) {
+                            IconLookup::Ready(picture) => picture,
+                            IconLookup::Pending => {
+                                self.pending = true;
+                                placeholder_fill(self, &mut elements, &mut used);
+                                continue;
+                            }
+                            IconLookup::Missing => {
+                                placeholder_fill(self, &mut elements, &mut used);
+                                continue;
+                            }
+                        };
+                        let texture = self.picture((*image, size, Some(*fit)), &picture, &mut used);
+                        if let Some(placement) = place(slot, rect.size, texture.size, cut, sf) {
+                            match placement.memory_element(cx.renderer, &texture.buffer, alpha) {
+                                Ok(element) => elements.push(texture_corner(element, corner(slot), output_color)),
+                                Err(err) => warn!("cannot draw a picture: {err}"),
+                            }
+                        }
+                        continue;
+                    }
+                    let gpu = match cx.deco.images_mut().texture(*image, cx.renderer) {
+                        TextureLookup::Ready(gpu) => gpu,
+                        TextureLookup::Uploading => {
+                            self.pending = true;
+                            placeholder_fill(self, &mut elements, &mut used);
+                            continue;
+                        }
+                        TextureLookup::Missing => {
+                            placeholder_fill(self, &mut elements, &mut used);
+                            continue;
+                        }
+                    };
+                    let (dest, logical, src) = fit_image(slot, rect.size, gpu.size, *fit, sf);
+                    // Drawn below half its size both ways: from a box-filtered copy, once made.
+                    let factor = (
+                        f64::from(dest.size.w) / src.size.w.max(1.0),
+                        f64::from(dest.size.h) / src.size.h.max(1.0),
+                    );
+                    if factor.0 < 0.5 && factor.1 < 0.5 {
+                        let to = (
+                            (f64::from(gpu.size.w) * factor.0).round().max(1.0) as u32,
+                            (f64::from(gpu.size.h) * factor.1).round().max(1.0) as u32,
+                        );
+                        let small = match cx.deco.downscaled_image(*image, to) {
+                            IconLookup::Ready(small) => Some(small),
+                            IconLookup::Pending => {
+                                self.pending = true;
+                                None
+                            }
+                            IconLookup::Missing => None,
+                        };
+                        if let Some(small) = small {
+                            let texture = self.picture((*image, to, None), &small, &mut used);
+                            let ratio = (
+                                f64::from(texture.size.w) / f64::from(gpu.size.w),
+                                f64::from(texture.size.h) / f64::from(gpu.size.h),
+                            );
+                            let src = Rectangle::new(
+                                (src.loc.x * ratio.0, src.loc.y * ratio.1).into(),
+                                (src.size.w * ratio.0, src.size.h * ratio.1).into(),
+                            );
+                            if let Some(placement) = place_src(dest, logical, src, cut, sf) {
+                                match placement.memory_element(cx.renderer, &texture.buffer, alpha) {
+                                    Ok(element) => elements.push(texture_corner(element, corner(dest), output_color)),
+                                    Err(err) => warn!("cannot draw a picture: {err}"),
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some(placement) = place_src(dest, logical, src, cut, sf) {
+                        let element = gpu.element(placement.location.to_f64(), alpha, placement.src, placement.size);
+                        elements.push(SkarnRenderElement::Thumbnail(
+                            ColorManaged::new(element, ImageDescription::SDR_SRGB, output_color)
+                                .with_corner(corner(dest)),
+                        ));
+                    }
+                }
             }
         }
         self.sweep(&used);
@@ -452,14 +626,20 @@ impl Painter {
     /// The texture of the icon `source` for a slot of `size_px` pixels.
     fn icon(&mut self, deco: &mut Decorations, source: &IconSource, size_px: u32, used: &mut Used) -> Option<Texture> {
         let key = (icon_hash(source), size_px, deco.generation());
-        used.icons.insert(key);
         if let Some(cached) = self.icons.get(&key).filter(|cached| cached.source == *source) {
+            used.icons.insert(key);
             return cached.texture.clone();
         }
-        let texture = deco
-            .icon(source, size_px)
-            .filter(|image| !image.is_empty())
-            .map(|image| Texture::new(&image));
+        let texture = match deco.icon_async(source, size_px) {
+            IconLookup::Ready(image) if !image.is_empty() => Some(Texture::new(&image)),
+            IconLookup::Ready(_) | IconLookup::Missing => None,
+            // On its way from the raster thread: nothing cached, asked again next paint.
+            IconLookup::Pending => {
+                self.pending = true;
+                return None;
+            }
+        };
+        used.icons.insert(key);
         self.icons.insert(
             key,
             CachedIcon {
@@ -487,12 +667,65 @@ impl Painter {
             .clone()
     }
 
+    /// The texture of `picture`, a CPU-made picture of `key` (see [`PictureKey`]): made once
+    /// and kept while it is drawn, so an unchanged picture damages nothing.
+    fn picture(&mut self, key: PictureKey, picture: &Image, used: &mut Used) -> Texture {
+        used.pictures.insert(key);
+        self.pictures
+            .entry(key)
+            .or_insert_with(|| Texture::new(picture))
+            .clone()
+    }
+
     /// Drops everything the last paint did not use.
     fn sweep(&mut self, used: &Used) {
         self.solids.retain(|key, _| used.solids.contains(key));
         self.texts.retain(|key, _| used.texts.contains(key));
         self.icons.retain(|key, _| used.icons.contains(key));
         self.glyphs.retain(|key, _| used.glyphs.contains(key));
+        self.pictures.retain(|key, _| used.pictures.contains(key));
+    }
+}
+
+/// A memory texture element rounded by `corner`, tagged sRGB SDR.
+fn texture_corner(
+    element: MemoryRenderBufferRenderElement<VulkanRenderer>,
+    corner: Option<CornerClip>,
+    output_color: &OutputColorState,
+) -> SkarnRenderElement {
+    SkarnRenderElement::Texture(
+        ColorManaged::new(element, ImageDescription::SDR_SRGB, output_color).with_corner(corner),
+    )
+}
+
+/// A picture of `size` pixels in `slot` (physical, whose logical size is `logical`) as `fit`
+/// says: where it is drawn (physical, a size an element can have), its logical size and the part
+/// of the picture shown (its pixels). Cover crops the picture's middle to the slot's shape;
+/// Contain fits it inside, centred; Stretch fills the slot with all of it.
+fn fit_image(
+    slot: Rectangle<i32, Physical>,
+    logical: Size<i32, Logical>,
+    size: Size<i32, Physical>,
+    fit: Fit,
+    sf: f64,
+) -> (Rectangle<i32, Physical>, Size<i32, Logical>, Rectangle<f64, Logical>) {
+    let (w, h) = (f64::from(size.w.max(1)), f64::from(size.h.max(1)));
+    let full = Rectangle::from_size((w, h).into());
+    match fit {
+        Fit::Stretch => (slot, logical, full),
+        Fit::Contain => {
+            let dest = fit_picture(slot, size, sf);
+            (dest, logical_for(dest.size, sf), full)
+        }
+        Fit::Cover => {
+            let scale = (f64::from(slot.size.w.max(1)) / w).max(f64::from(slot.size.h.max(1)) / h);
+            let shown = Size::from((
+                (f64::from(slot.size.w) / scale).min(w),
+                (f64::from(slot.size.h) / scale).min(h),
+            ));
+            let src = Rectangle::new(((w - shown.w) / 2.0, (h - shown.h) / 2.0).into(), shown);
+            (slot, logical, src)
+        }
     }
 }
 
@@ -757,10 +990,21 @@ fn place(
     sf: f64,
 ) -> Option<Placement> {
     let full = Rectangle::from_size((f64::from(texture.w), f64::from(texture.h)).into());
+    place_src(dest, logical, full, clip, sf)
+}
+
+/// [`place`] for a texture of which only `src` (texture pixels) is drawn over `dest`.
+fn place_src(
+    dest: Rectangle<i32, Physical>,
+    logical: Size<i32, Logical>,
+    src: Rectangle<f64, Logical>,
+    clip: Option<Rectangle<i32, Physical>>,
+    sf: f64,
+) -> Option<Placement> {
     let Some(clip) = clip else {
         return Some(Placement {
             location: dest.loc,
-            src: full,
+            src,
             size: logical,
         });
     };
@@ -769,13 +1013,17 @@ fn place(
     let (y, h, lh) = crop_axis(dest.loc.y, dest.size.h, logical.h, clip.loc.y, clip_end.1, sf)?;
     // Texture pixels per physical pixel of the destination.
     let ratio = (
-        f64::from(texture.w) / f64::from(dest.size.w.max(1)),
-        f64::from(texture.h) / f64::from(dest.size.h.max(1)),
+        src.size.w / f64::from(dest.size.w.max(1)),
+        src.size.h / f64::from(dest.size.h.max(1)),
     );
     Some(Placement {
         location: (x, y).into(),
         src: Rectangle::new(
-            (f64::from(x - dest.loc.x) * ratio.0, f64::from(y - dest.loc.y) * ratio.1).into(),
+            (
+                src.loc.x + f64::from(x - dest.loc.x) * ratio.0,
+                src.loc.y + f64::from(y - dest.loc.y) * ratio.1,
+            )
+                .into(),
             (f64::from(w) * ratio.0, f64::from(h) * ratio.1).into(),
         ),
         size: (lw, lh).into(),
@@ -1029,6 +1277,73 @@ mod tests {
         assert_eq!(icon_hash(&a), icon_hash(&same));
         assert_ne!(icon_hash(&a), icon_hash(&other));
         assert_ne!(icon_hash(&a), icon_hash(&IconSource::default()));
+    }
+
+    #[test]
+    fn a_pending_icon_is_retried_and_only_a_real_miss_is_cached() {
+        use std::sync::mpsc;
+
+        use crate::decor::DecorationsConfig;
+
+        let mut deco = Decorations::new(&DecorationsConfig {
+            icon_theme: "hicolor".into(),
+            ..DecorationsConfig::default()
+        });
+        let (sender, answers) = mpsc::channel();
+        deco.enable_raster(Box::new(move |done| {
+            let _ = sender.send(done);
+        }));
+        let source = IconSource {
+            name: Some("skarn-kit-no-such-icon".into()),
+            ..IconSource::default()
+        };
+        let mut painter = Painter::new();
+        let mut used = Used::default();
+        assert!(painter.icon(&mut deco, &source, 32, &mut used).is_none());
+        assert!(painter.pending, "on its way: paint again");
+        assert!(
+            painter.icons.is_empty() && used.icons.is_empty(),
+            "a pending lookup is not a miss"
+        );
+
+        let done = answers
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the raster thread answers");
+        assert!(deco.on_raster_done(done));
+        painter.pending = false;
+        assert!(
+            painter.icon(&mut deco, &source, 32, &mut used).is_none(),
+            "there is no such icon"
+        );
+        assert!(!painter.pending);
+        assert_eq!(painter.icons.len(), 1, "a real miss is cached");
+    }
+
+    #[test]
+    fn pictures_fill_their_slot_as_their_fit_says() {
+        let slot = prect(10, 20, 200, 100);
+        let logical = Size::from((200, 100));
+        // A square picture of 400 px.
+        let square = Size::from((400, 400));
+        let (dest, size, src) = fit_image(slot, logical, square, Fit::Stretch, 1.0);
+        assert_eq!((dest, size), (slot, logical));
+        assert_eq!(src, Rectangle::from_size((400.0, 400.0).into()));
+        // Cover: the middle band of the picture, the slot's shape, fills the slot.
+        let (dest, _, src) = fit_image(slot, logical, square, Fit::Cover, 1.0);
+        assert_eq!(dest, slot);
+        assert_eq!(src, Rectangle::new((0.0, 100.0).into(), (400.0, 200.0).into()));
+        // Contain: all of it, as tall as the slot, centred.
+        let (dest, size, src) = fit_image(slot, logical, square, Fit::Contain, 1.0);
+        assert_eq!(dest, prect(60, 20, 100, 100));
+        assert_eq!(size, Size::from((100, 100)));
+        assert_eq!(src, Rectangle::from_size((400.0, 400.0).into()));
+
+        // A cut through a cropped picture shows the matching part of the crop.
+        let src = Rectangle::new((0.0, 100.0).into(), (400.0, 200.0).into());
+        let p = place_src(slot, logical, src, Some(prect(0, 70, 300, 100)), 1.0).unwrap();
+        assert_eq!(p.location, (10, 70).into());
+        assert_eq!(p.src, Rectangle::new((0.0, 200.0).into(), (400.0, 100.0).into()));
+        assert_eq!(p.size, Size::from((200, 50)));
     }
 
     #[test]
