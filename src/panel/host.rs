@@ -213,6 +213,40 @@ impl SurfaceSpec {
         }
     }
 
+    /// A menu level (02 §7.5, KIT.11) on `output` placed as `place`: a popup that takes the
+    /// keyboard as it opens, with the popups' shadow. A root menu (no `parent`, or the popup it
+    /// was opened from) fades in; a submenu (`parent`: the menu level it opens from) appears at
+    /// once, as KDE's do.
+    pub fn menu(output: &str, place: Place, parent: Option<ShellId>, submenu: bool) -> SurfaceSpec {
+        SurfaceSpec {
+            keyboard: KeyboardMode::OnOpen,
+            shadow: Some(ShadowStyle::POPUP),
+            parent,
+            animation: (!submenu).then_some(Transition::POPUP),
+            ..SurfaceSpec::new(Band::Popup, output, place)
+        }
+    }
+
+    /// The tooltip of a widget of `parent` at `anchor` (output-local) on `output` (02 §7.6): 5 px
+    /// above it (a bar item's lands 5 px above the bar), taking neither the pointer nor the
+    /// keyboard, without a shadow.
+    pub fn tooltip(output: &str, anchor: Rect, parent: ShellId) -> SurfaceSpec {
+        SurfaceSpec {
+            input: false,
+            parent: Some(parent),
+            ..SurfaceSpec::new(
+                Band::Popup,
+                output,
+                Place::Anchored {
+                    anchor,
+                    edge: Edge::Above,
+                    gap: 5,
+                    align: CrossAlign::Centre,
+                },
+            )
+        }
+    }
+
     /// Whether it is a tooltip: a popup-band surface of another surface that takes no input,
     /// stacked in front of every other popup.
     pub fn is_tooltip(&self) -> bool {
@@ -519,7 +553,11 @@ impl ShellHost {
     pub fn open(&mut self, spec: SurfaceSpec, now: Duration) -> ShellId {
         self.next_id += 1;
         let id = ShellId(self.next_id);
-        if spec.keyboard == KeyboardMode::OnOpen {
+        // A submenu of a menu that has the keyboard (or is about to) takes it by being where the
+        // keys go ([`ShellHost::key_target`]): the keyboard stays with the chain, and goes back to
+        // the menu under it when the submenu closes.
+        let in_keyed_chain = spec.parent.is_some_and(|parent| self.leads_to_keys(parent));
+        if spec.keyboard == KeyboardMode::OnOpen && !in_keyed_chain {
             self.input.wish = Some(id);
         }
         self.mark(&spec.output, spec.band);
@@ -714,6 +752,42 @@ impl ShellHost {
             .iter()
             .find(|(_, surface)| surface.spec.band == band && surface.spec.output == output)
             .map(|(id, _)| *id)
+    }
+
+    /// Where the keys of `holder`, the surface with the keyboard, go (KIT.11): down its chain to
+    /// the latest surface of each level that took the keyboard as it opened, so a submenu gets
+    /// the keys of the menu it opened from while it is open, and the menu gets them back once it
+    /// closes, without the keyboard focus moving.
+    pub(crate) fn key_target(&self, holder: ShellId) -> ShellId {
+        let mut target = holder;
+        while let Some(child) = self
+            .surfaces
+            .iter()
+            .rev()
+            .find(|(_, surface)| surface.spec.parent == Some(target) && surface.spec.keyboard == KeyboardMode::OnOpen)
+            .map(|(id, _)| *id)
+        {
+            target = child;
+        }
+        target
+    }
+
+    /// Whether `id` has the keyboard (or asked for it) or is where its holder's keys go, through
+    /// surfaces that took the keyboard as they opened.
+    fn leads_to_keys(&self, mut id: ShellId) -> bool {
+        let holder = self.input.keyboard.as_ref().map(|hold| hold.id);
+        loop {
+            if Some(id) == holder || Some(id) == self.input.wish {
+                return true;
+            }
+            match self.surfaces.get(&id) {
+                Some(surface) if surface.spec.keyboard == KeyboardMode::OnOpen => match surface.spec.parent {
+                    Some(parent) => id = parent,
+                    None => return false,
+                },
+                _ => return false,
+            }
+        }
     }
 
     /// Whether `output`'s last display frame held a secure-band surface: a lock counts that
