@@ -1,0 +1,29 @@
+[package]
+name = "skarn-panel-proto-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Fuzz targets of skarn-panel-proto: cargo fuzz run decode_to_skarn (nightly, cargo-fuzz)"
+
+# Not a member of Skarn's workspace, and not part of `make check`: it needs a nightly toolchain and
+# cargo-fuzz. Run from panel-proto/: `cargo +nightly fuzz run decode_to_skarn`. The targets call
+# `skarn_panel_proto::fuzzing`, whose bodies the crate's own tests also run over pseudo-random
+# input.
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+skarn-panel-proto = { path = ".." }
+
+# Its own workspace, so that Skarn's does not claim it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "decode_to_skarn"
+path = "fuzz_targets/decode_to_skarn.rs"
+test = false
+doc = false
+bench = false
