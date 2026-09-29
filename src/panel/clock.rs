@@ -55,8 +55,6 @@ pub fn local_date(time: &WallTime) -> NaiveDate {
 
 /// The ISO 8601 week number of `date` (Monday first; week 1 holds the year's first Thursday), as
 /// the calendar's week column shows it.
-// For the control centre's clock card (CMP.11); the calendar's grid numbers its own rows.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn iso_week(date: NaiveDate) -> u32 {
     use chrono::Datelike;
     date.iso_week().week()

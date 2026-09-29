@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 536 240" width="536" height="240">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#34445a"/>
+      <stop offset="1" stop-color="#5f7188"/>
+    </linearGradient>
+  </defs>
+  <rect width="536" height="240" fill="url(#sky)"/>
+  <g transform="translate(20 0) scale(1.8)" fill="#7f8fa3" fill-opacity="0.95">
+    <ellipse cx="60" cy="50" rx="60" ry="26"/><circle cx="40" cy="32" r="26"/><circle cx="78" cy="24" r="32"/>
+  </g>
+  <g transform="translate(300 -10) scale(1.9)" fill="#8a9aae" fill-opacity="0.95">
+    <ellipse cx="60" cy="50" rx="60" ry="26"/><circle cx="40" cy="32" r="26"/><circle cx="78" cy="24" r="32"/>
+  </g>
+  <g stroke="#a9c8ea" stroke-width="2.4" stroke-linecap="round" stroke-opacity="0.8">
+    <path d="M70 120l-6 22M130 140l-6 22M190 115l-6 22M250 150l-6 22M310 125l-6 22M370 150l-6 22M430 120l-6 22M490 145l-6 22M100 190l-6 22M220 195l-6 22M340 200l-6 22M460 195l-6 22"/>
+  </g>
+</svg>

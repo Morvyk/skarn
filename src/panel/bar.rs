@@ -377,6 +377,8 @@ pub(crate) fn components() -> Vec<Box<dyn Component>> {
         Box::new(super::tray::Tray::default()),
         Box::new(super::tasks::Tasks::default()),
         Box::new(super::mixer::Mixer::default()),
+        // The control centre and, with it, the power grid (CMP.11).
+        Box::new(super::control_centre::ControlCentre::default()),
         Box::new(Clock::default()),
         // No item on the bar: the wallpaper picker (CMP.13).
         Box::new(super::wallpaper::picker::WallpaperPicker::default()),

@@ -309,6 +309,154 @@ pub fn task_preview_level(volume: f32) -> String {
     format!("{percent:.0}%")
 }
 
+// ---- the control centre and the power grid (CMP.11) ----------------------------------------
+
+/// The control centre button's tooltip.
+pub const CONTROL_CENTRE: &str = "Control centre";
+
+/// The weather card without anything to show (03 §6.8.3).
+pub const WEATHER_LOADING: &str = "Loading the weather…";
+pub const WEATHER_NO_PLACE: &str = "Set the weather place in the config";
+pub const WEATHER_UNAVAILABLE: &str = "Weather unavailable";
+
+/// The media card without a player.
+pub const NOTHING_PLAYING: &str = "Nothing playing";
+
+/// A dial with no reading (before the first sample, without a GPU) and what the GPU dial says
+/// without one (UX D18).
+pub const DIAL_NONE: &str = "–";
+pub const NO_GPU: &str = "No GPU";
+/// The GPU dial's detail for a GPU the helper cannot read and did not name.
+pub const GPU_UNSUPPORTED: &str = "Unsupported";
+
+/// The power grid's hint line, and the line of a tile that logind would ask authentication for.
+pub const POWER_HINT: &str = "←→↑↓ to choose, Enter to press, Esc to close";
+pub const NEEDS_AUTHENTICATION: &str = "Needs authentication";
+
+/// The weekday of `date`, "Sunday" (the clock card's line over the date).
+pub fn weekday_name(date: chrono::NaiveDate) -> &'static str {
+    use chrono::Datelike;
+    WEEKDAYS[date.weekday().num_days_from_monday() as usize]
+}
+
+/// The ISO 8601 week under the clock card's date: "Week 39".
+pub fn iso_week_label(week: u32) -> String {
+    format!("Week {week}")
+}
+
+/// The weather's condition in words (03 §6.8.3).
+pub fn weather_condition(condition: crate::panel::control_centre::weather::Condition) -> &'static str {
+    use crate::panel::control_centre::weather::Condition;
+    match condition {
+        Condition::Clear => "Clear",
+        Condition::PartlyCloudy => "Partly cloudy",
+        Condition::Cloudy => "Cloudy",
+        Condition::Fog => "Fog",
+        Condition::Drizzle => "Drizzle",
+        Condition::Rain => "Rain",
+        Condition::Snow => "Snow",
+        Condition::Thunderstorm => "Thunderstorm",
+    }
+}
+
+/// The weather's second line: "H 16°  L 9°  Humidity 72%", leaving out the extremes the helper did
+/// not send.
+pub fn weather_detail(high: Option<String>, low: Option<String>, humidity: u8) -> String {
+    let mut parts = Vec::new();
+    if let Some(high) = high {
+        parts.push(format!("H {high}"));
+    }
+    if let Some(low) = low {
+        parts.push(format!("L {low}"));
+    }
+    parts.push(format!("Humidity {humidity}%"));
+    parts.join("  ")
+}
+
+/// The note on weather the helper could not refresh: "updated 14:05".
+pub fn weather_updated(time: &str) -> String {
+    if time.is_empty() {
+        "not updated".to_owned()
+    } else {
+        format!("updated {time}")
+    }
+}
+
+/// The loop button's state in words.
+pub fn loop_name(status: Option<skarn_panel_proto::panel::LoopStatus>) -> &'static str {
+    use skarn_panel_proto::panel::LoopStatus;
+    match status {
+        None | Some(LoopStatus::None) => "Loop off",
+        Some(LoopStatus::Playlist) => "Loop playlist",
+        Some(LoopStatus::Track) => "Loop track",
+    }
+}
+
+/// A dial's percentage, whole: "45%".
+pub fn dial_percent(percent: f32) -> String {
+    format!("{}%", percent.round().max(0.0) as u32)
+}
+
+/// A memory dial's detail: "12.3 / 31.2 GiB".
+pub fn memory_detail(used: &str, total: &str) -> String {
+    format!("{used} / {total} GiB")
+}
+
+/// A tile of the power grid.
+pub fn power_label(choice: crate::panel::power_grid::PowerChoice) -> &'static str {
+    use crate::panel::power_grid::PowerChoice;
+    match choice {
+        PowerChoice::Lock => "Lock",
+        PowerChoice::LogOut => "Log out",
+        PowerChoice::Sleep => "Sleep",
+        PowerChoice::Hibernate => "Hibernate",
+        PowerChoice::Reboot => "Reboot",
+        PowerChoice::PowerOff => "Shut down",
+    }
+}
+
+/// The line under the grid while a tile is armed: "Press again to reboot".
+pub fn power_armed(choice: crate::panel::power_grid::PowerChoice) -> String {
+    use crate::panel::power_grid::PowerChoice;
+    let what = match choice {
+        PowerChoice::LogOut => "log out",
+        PowerChoice::Reboot => "reboot",
+        PowerChoice::PowerOff => "shut down",
+        other => return format!("Press again to {}", power_label(other).to_lowercase()),
+    };
+    format!("Press again to {what}")
+}
+
+#[cfg(test)]
+mod control_centre_tests {
+    use super::*;
+    use crate::panel::power_grid::PowerChoice;
+
+    #[test]
+    fn the_weather_and_the_dials_read_in_words() {
+        assert_eq!(
+            weather_detail(Some("16°".into()), Some("9°".into()), 72),
+            "H 16°  L 9°  Humidity 72%"
+        );
+        assert_eq!(weather_detail(None, Some("9°".into()), 5), "L 9°  Humidity 5%");
+        assert_eq!(weather_updated("14:05"), "updated 14:05");
+        assert_eq!(dial_percent(45.4), "45%");
+        assert_eq!(dial_percent(99.6), "100%");
+        assert_eq!(memory_detail("12.3", "31.2"), "12.3 / 31.2 GiB");
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 9, 27).unwrap();
+        assert_eq!(weekday_name(date), "Sunday");
+        assert_eq!(iso_week_label(39), "Week 39");
+    }
+
+    #[test]
+    fn an_armed_tile_says_what_the_next_press_does() {
+        assert_eq!(power_armed(PowerChoice::LogOut), "Press again to log out");
+        assert_eq!(power_armed(PowerChoice::Reboot), "Press again to reboot");
+        assert_eq!(power_armed(PowerChoice::PowerOff), "Press again to shut down");
+        assert_eq!(power_label(PowerChoice::PowerOff), "Shut down");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

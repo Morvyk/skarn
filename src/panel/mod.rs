@@ -34,6 +34,8 @@ pub mod lock_screen;
 pub mod mixer;
 pub mod launcher;
 pub mod wallpaper;
+pub mod control_centre;
+pub mod power_grid;
 
 /// The panel's state (contract A2).
 #[derive(Debug, Default)]

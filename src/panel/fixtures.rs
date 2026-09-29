@@ -1020,9 +1020,175 @@ pub fn with_task_media(model: &mut PanelModel, mono: Duration) {
     model.apply_done().expect("the fixture applies");
 }
 
+// ---- the control centre (CMP.11) -----------------------------------------------------------
+
+/// The blurred cover of the fixture's playing player (64 × 64 in the preview).
+pub const PLAYER_ART: ImageId = ImageId([0x6a; 16]);
+/// The fixture's players: Spotify plays, Firefox is paused.
+pub const SPOTIFY: skarn_panel_proto::panel::PlayerId = skarn_panel_proto::panel::PlayerId(60);
+pub const FIREFOX_PLAYER: skarn_panel_proto::panel::PlayerId = skarn_panel_proto::panel::PlayerId(61);
+/// The fixture's forecast is for this place, and this many hours.
+pub const WEATHER_PLACE: &str = "Stockholm";
+
+/// The fixture's weather: Stockholm, 14° and partly cloudy at 14:05 UTC, then 24 hours from
+/// 15:00 that pass through each sort of sky.
+pub fn weather() -> skarn_panel_proto::panel::Weather {
+    use skarn_panel_proto::{
+        config::TemperatureUnits,
+        panel::{Current, Hour, Weather, WeatherState},
+    };
+    // 2026-09-27 15:00:00 UTC.
+    let first = 1_790_521_200;
+    let codes = [2, 3, 3, 61, 63, 80, 95, 3, 45, 2, 1, 0, 0, 1, 2, 3, 71, 73, 85, 51, 53, 2, 1, 0];
+    let hourly = codes
+        .iter()
+        .enumerate()
+        .map(|(n, code)| Hour {
+            unix_s: first + n as i64 * 3600,
+            temperature: 14.0 - 0.4 * n as f32,
+            code: *code,
+            is_day: !(4..=15).contains(&n),
+        })
+        .collect();
+    Weather {
+        state: WeatherState::Ok,
+        place: WEATHER_PLACE.into(),
+        units: TemperatureUnits::Celsius,
+        current: Some(Current {
+            temperature: 14.2,
+            humidity_percent: 72,
+            code: 2,
+            is_day: true,
+        }),
+        today_max: Some(16.0),
+        today_min: Some(9.0),
+        hourly,
+        fetched_unix_s: Some(first - 3300),
+        stale: false,
+    }
+}
+
+/// The fixture's system stats: one dial of each colour (CPU accent, RAM accent, GPU `neutral`,
+/// VRAM `negative`).
+pub fn stats() -> skarn_panel_proto::panel::Stats {
+    use skarn_panel_proto::panel::{GpuStats, GpuVendor, Stats};
+    let gib = 1u64 << 30;
+    Stats {
+        cpu_percent: Some(37.0),
+        ram_used: gib * 123 / 10,
+        ram_total: gib * 312 / 10,
+        gpu: GpuStats::Some {
+            name: "RTX 3080".into(),
+            util_percent: 72.0,
+            vram_used: gib * 94 / 10,
+            vram_total: gib * 10,
+            vendor: GpuVendor::Nvidia,
+        },
+        sampled_mono_us: 1,
+    }
+}
+
+/// The fixture's players (see [`SPOTIFY`]), their positions sampled at monotonic `mono`.
+pub fn players(mono: Duration) -> Vec<skarn_panel_proto::panel::Player> {
+    use skarn_panel_proto::panel::{LoopStatus, Playback, Player, PlayerCaps, PositionSample, Track};
+    let sampled_mono_us = mono.as_micros() as u64;
+    vec![
+        Player {
+            id: FIREFOX_PLAYER,
+            generation: 1,
+            bus_name: "org.mpris.MediaPlayer2.firefox.instance1".into(),
+            identity: "Firefox".into(),
+            desktop_entry: None,
+            pids: vec![1000],
+            status: Playback::Paused,
+            loop_status: None,
+            shuffle: None,
+            can: PlayerCaps::PLAY | PlayerCaps::PAUSE,
+            track: Track {
+                id: "/firefox/1".into(),
+                title: "A video that is paused".into(),
+                artists: vec![],
+                album: String::new(),
+                length_us: None,
+                art: None,
+                art_blurred: None,
+            },
+            position: PositionSample {
+                position_us: 0,
+                rate: 1.0,
+                sampled_mono_us,
+            },
+        },
+        Player {
+            id: SPOTIFY,
+            generation: 1,
+            bus_name: "org.mpris.MediaPlayer2.spotify".into(),
+            identity: "Spotify".into(),
+            desktop_entry: None,
+            pids: vec![2000],
+            status: Playback::Playing,
+            loop_status: Some(LoopStatus::Playlist),
+            shuffle: Some(true),
+            can: PlayerCaps::all(),
+            track: Track {
+                id: "/spotify/track/1".into(),
+                title: "Aurora".into(),
+                artists: vec!["The Fixtures".into(), "Guest".into()],
+                album: "Northern Lights".into(),
+                length_us: Some(240_000_000),
+                art: None,
+                art_blurred: Some(PLAYER_ART),
+            },
+            position: PositionSample {
+                position_us: 60_000_000,
+                rate: 1.0,
+                sampled_mono_us,
+            },
+        },
+    ]
+}
+
+/// What logind allows the fixture's machine: everything, hibernate too.
+pub fn power_caps() -> skarn_panel_proto::panel::PowerCaps {
+    use skarn_panel_proto::panel::{Can, PowerCaps};
+    PowerCaps {
+        suspend: Can::Yes,
+        hibernate: Can::Yes,
+        reboot: Can::Yes,
+        power_off: Can::Yes,
+    }
+}
+
+/// `model` with the control centre's domains added, as later `Done`s add them (kept out of
+/// [`model`], whose players domain is CMP.6's own): the weather, the stats, the two players with
+/// their positions sampled at `mono`, and what logind allows.
+pub fn with_control_centre(model: &mut PanelModel, mono: Duration) {
+    let mut stage = |op| model.stage(op).expect("the fixture stays within the bounds");
+    stage(Staged::Snapshot(Domain::Weather));
+    stage(Staged::Upsert(Object::Weather(weather())));
+    stage(Staged::Snapshot(Domain::Stats));
+    stage(Staged::Upsert(Object::Stats(stats())));
+    stage(Staged::Upsert(Object::PowerCaps(power_caps())));
+    for player in players(mono) {
+        stage(Staged::Upsert(Object::Player(player)));
+    }
+    model.apply_done().expect("the fixture applies");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_control_centres_fixture_fits_the_bounds_and_the_cards() {
+        use skarn_panel_proto::panel::Validate;
+        let mut model = model();
+        with_control_centre(&mut model, Duration::from_secs(10));
+        assert!(weather().validate().is_ok() && stats().validate().is_ok());
+        assert_eq!(model.players().count(), 2);
+        assert_eq!(model.weather().map(|weather| weather.hourly.len()), Some(24));
+        assert!(model.power_caps().is_some() && model.stats().is_some());
+    }
 
     #[test]
     fn the_fixture_model_holds_the_desks_apps() {
