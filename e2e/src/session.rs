@@ -120,6 +120,9 @@ pub struct SessionBuilder {
     pipewire: bool,
     bus_services: bool,
     startup: Vec<String>,
+    skarn_env: Vec<(OsString, OsString)>,
+    wait_helpers: bool,
+    alone: bool,
 }
 
 impl Default for SessionBuilder {
@@ -151,6 +154,9 @@ impl SessionBuilder {
             pipewire: false,
             bus_services: false,
             startup: Vec::new(),
+            skarn_env: Vec::new(),
+            wait_helpers: true,
+            alone: false,
         }
     }
 
@@ -275,6 +281,30 @@ impl SessionBuilder {
         self
     }
 
+    /// Sets `name` in Skarn's own environment, after the harness's seams (so it can point a
+    /// helper's variable, `SKARN_AUTH_HELPER`, somewhere else), and in that of a restart.
+    pub fn skarn_env(mut self, name: &str, value: impl Into<OsString>) -> SessionBuilder {
+        self.skarn_env.push((name.into(), value.into()));
+        self
+    }
+
+    /// Runs a copy of Skarn's binary from a directory of the session's own, where no helper sits
+    /// beside it: Skarn looks a helper up next to its executable when its variable names nothing
+    /// that runs, so this is what makes `SKARN_AUTH_HELPER=/nonexistent` leave skarn-auth
+    /// `missing` (PN-36).
+    pub fn skarn_alone(mut self) -> SessionBuilder {
+        self.alone = true;
+        self
+    }
+
+    /// Makes [`SessionBuilder::start`] (and a restart) return without waiting for both helpers
+    /// to be `running`: for a scenario that starts one on purpose where it cannot run (a missing
+    /// binary, PN-36) and reads `panel-stats` itself.
+    pub fn without_helper_wait(mut self) -> SessionBuilder {
+        self.wait_helpers = false;
+        self
+    }
+
     /// Adds `command` to `[general] startup`, after any a config snippet lists.
     pub fn startup(mut self, command: &str) -> SessionBuilder {
         self.startup.push(command.into());
@@ -307,6 +337,15 @@ impl SessionBuilder {
         let validation = std::env::var_os("SKARN_E2E_VALIDATION").is_some_and(|v| v == "1");
 
         let dirs = PrivateDirs::new().expect("cannot make the session's directories");
+        let skarn = if self.alone {
+            let dir = dirs.path().join("skarn-alone");
+            fs::create_dir(&dir).expect("cannot make the directory of Skarn's copy");
+            let copy = dir.join("skarn");
+            fs::copy(&skarn, &copy).expect("cannot copy Skarn's binary");
+            copy
+        } else {
+            skarn
+        };
         let parent = self.parent_env.clone().unwrap_or_else(dirs::process_env);
         // The buses themselves get the base environment with addresses that lead nowhere.
         let bus_env = dirs::base_env(&parent, &dirs, "unix:path=/nonexistent", None);
@@ -360,6 +399,9 @@ impl SessionBuilder {
                 skarn_env.insert(name.into(), value);
             }
         }
+        for (name, value) in &self.skarn_env {
+            skarn_env.insert(name.clone(), value.clone());
+        }
         if validation {
             for (name, value) in validation_env(&parent) {
                 skarn_env.insert(name.into(), value);
@@ -397,6 +439,7 @@ impl SessionBuilder {
             ipc: None,
             base_env: base,
             validation,
+            wait_helpers: self.wait_helpers,
             qs: Mutex::new(None),
             qs_config: None,
             qs_env: Mutex::new(Env::new()),
@@ -772,6 +815,8 @@ pub struct Session {
     ipc: Option<Ipc>,
     base_env: Env,
     validation: bool,
+    /// Whether `connect` waits for both helpers to run (a panel session).
+    wait_helpers: bool,
     qs: Mutex<Option<Client>>,
     qs_config: Option<PathBuf>,
     /// What `qs` gets on top of the clients' environment: the test seams and the builder's.
@@ -814,7 +859,7 @@ impl Session {
         }
         self.ipc = ipc_socket.map(|path| Ipc::connect(&path).expect("cannot connect to the IPC"));
         self.x_display = self.xwayland.then(|| self.wait_x_display());
-        if self.panel.is_some() {
+        if self.panel.is_some() && self.wait_helpers {
             self.wait_helpers_running();
         }
     }
