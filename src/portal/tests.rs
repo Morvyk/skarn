@@ -653,7 +653,8 @@ impl Harness {
             ModalOwner::Shortcuts(_)
             | ModalOwner::ColorPicker(_)
             | ModalOwner::Screenshot(_)
-            | ModalOwner::Ipc { .. } => None,
+            | ModalOwner::Ipc { .. }
+            | ModalOwner::Polkit(_) => None,
         };
         self.state.ui.modals().filter_map(|(owner, _)| index(owner)).collect()
     }
@@ -676,6 +677,7 @@ impl Harness {
             }
             ModalOwner::Screenshot(id) => format!("s{id}"),
             ModalOwner::Ipc { job, .. } => format!("i{}", job.0),
+            ModalOwner::Polkit(req) => format!("k{req}"),
         };
         self.state.ui.modals().map(|(owner, _)| label(owner)).collect()
     }

@@ -171,6 +171,10 @@ pub enum ModalOwner {
     /// The IPC's `pick-color` or `pick-window` (`pick`) of connection `conn`, answered through
     /// its job `job` ([`crate::ipc::shot`]). The connection closing removes the dialog.
     Ipc { conn: ConnId, job: JobId, pick: IpcPick },
+    /// The panel's polkit dialog for request `req` ([`crate::panel::polkit`], S2 CMP.15): Skarn's
+    /// own, answered on the main loop. It answers only a cancellation; the rest of its
+    /// conversation goes through the panel.
+    Polkit(u64),
 }
 
 /// What an IPC dialog picks.
@@ -217,6 +221,7 @@ impl ModalOwner {
             ModalOwner::Ipc {
                 pick: IpcPick::Window, ..
             } => Outcome::PickWindow(WindowOutcome::Cancel(reason)),
+            ModalOwner::Polkit(_) => Outcome::Polkit(reason),
         }
     }
 }
@@ -297,6 +302,8 @@ pub enum Outcome {
     ColorPicker(ColorOutcome),
     Screenshot(ScreenshotOutcome),
     PickWindow(WindowOutcome),
+    /// The polkit dialog's request is cancelled, for this reason (S2 CMP.15).
+    Polkit(Cancel),
 }
 
 /// Where the pointer is, for a dialog that follows it over every output (the colour picker).
@@ -1943,6 +1950,8 @@ impl Skarn {
     /// takes the seat back. Never called from a grab callback.
     pub fn ui_apply(&mut self) {
         debug_assert!(!self.ui.in_grab, "ui_apply runs inside a grab callback");
+        // What the panel's polkit dialog left for the panel (an answer to send, S2 CMP.15).
+        self.panel_polkit_drain();
         let (mut repaint_host, mut repaint_all) = (false, false);
         let mut repaint = Vec::new();
         loop {
@@ -2002,6 +2011,7 @@ impl Skarn {
             }
             (ModalOwner::Screenshot(id), Outcome::Screenshot(outcome)) => self.screenshot_ui_answered(id, outcome),
             (ModalOwner::Ipc { conn, job, pick }, outcome) => self.ipc_pick_answered(conn, job, pick, outcome),
+            (ModalOwner::Polkit(req), Outcome::Polkit(_)) => self.panel_polkit_answered(req),
             // A dialog answers in its own kind, and a cancelled one as its owner says
             // (`ModalOwner::cancelled`): anything else is a bug, and the owner gets nothing.
             (owner, outcome) => warn!(?owner, ?outcome, "a dialog answered what its owner does not take"),

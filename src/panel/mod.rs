@@ -34,6 +34,7 @@ pub mod lock_screen;
 pub mod mixer;
 pub mod launcher;
 pub mod wallpaper;
+pub mod polkit;
 
 /// The panel's state (contract A2).
 #[derive(Debug, Default)]
@@ -62,6 +63,8 @@ pub struct Panel {
     pub ui: component::PanelUi,
     /// The idle lock and screen-off timer (CMP.14).
     pub idle: idle::PanelIdle,
+    /// The request the polkit dialog shows (CMP.15).
+    pub polkit: polkit::PolkitUi,
 }
 
 impl Panel {

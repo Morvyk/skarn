@@ -33,6 +33,10 @@
 //! wallpaper (an in-memory picture of one colour, so the model can check it under its veil); a
 //! key typed damages only the field.
 //!
+//! The polkit dialog's (CMP.15): `panel-polkit` (one identity) and `panel-polkit-identities`
+//! (three, their list and the details open), shown by the modal manager over the stand-in desktop;
+//! a key typed damages only the field.
+//!
 //! The launcher's (CMP.7): `panel-launcher` (the card open on the favourites above its button: a
 //! second render damages nothing, the pointer coming onto an app damages only its cell) and
 //! `panel-launcher-search` (All Apps searched for `pi`: the calculator's answer, the web row, the
@@ -296,6 +300,7 @@ pub(crate) fn run(
             preview_mixer(renderer, decorations, &output, dir, report)?;
             preview_wallpaper(renderer, decorations, &output, dir, report)?;
             preview_task_preview(renderer, decorations, &output, dir, report)?;
+            preview_polkit(renderer, decorations, &output, dir, report)?;
         }
     }
     Ok(())
@@ -2545,6 +2550,181 @@ pub(crate) fn preview_task_preview(
         &format!("{name}: hovering a window damages its block only"),
         block.is_some_and(|block| damaged_exactly(&damage, &[block], scale)),
         format!("damage {damage:?} within {block:?}"),
+    );
+    Ok(())
+}
+
+// ---- the polkit dialog (CMP.15) ------------------------------------------------------------
+
+/// The polkit dialog's scenes at `output` (04 §2.5): `panel-polkit` (one identity, one wrong try
+/// shown) and `panel-polkit-identities` (three identities, their list and the details open), each
+/// shown by the modal manager over the stand-in desktop, as S1's dialogs are.
+///
+/// Each is checked as they are: its pixels against the CPU model (scrim and card, text and icons
+/// excluded), one element per primitive (a theme icon the machine lacks draws nothing, so the
+/// icons may be missing), an idle second render that damages nothing, and a key typed through the
+/// manager that damages the field only and shows as a dot, with no text of it in the frame.
+pub(crate) fn preview_polkit(
+    renderer: &mut VulkanRenderer,
+    decorations: &DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    for (scene, identities, open) in [("panel-polkit", 1, false), ("panel-polkit-identities", 3, true)] {
+        preview_polkit_scene(renderer, decorations, output, dir, report, scene, identities, open)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preview_polkit_scene(
+    renderer: &mut VulkanRenderer,
+    decorations: &DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+    scene: &str,
+    identities: usize,
+    open: bool,
+) -> Result<(), Box<dyn Error>> {
+    use std::{cell::RefCell, rc::Rc};
+
+    use smithay::input::keyboard::{Keycode, Keysym, ModifiersState};
+
+    use super::polkit::{Model, PolkitDialog, FIELD, IDENTITY};
+    use crate::ui::{
+        card_origin,
+        kit::{widget_id, Theme},
+        Dialog, Modal, ModalOwner, RepeatInfo, Ui, UiKey,
+    };
+
+    let name = output.name(scene);
+    let host_size = output.logical();
+    let scale = Scale::from(output.scale);
+    let mut deco = Decorations::new(decorations);
+    // The preview may wait for the fonts; the panel never does.
+    deco.text_renderer();
+    renderer.set_output_color(output.color);
+    let theme = Theme::new(decorations, deco.generation());
+    let model = Rc::new(RefCell::new(Model::fixture(identities, open)));
+    let dialog = PolkitDialog::new(model.clone());
+    let output_host = output.output("PREVIEW-1", (0, 0).into());
+    let mut ui = Ui::default();
+    ui.enqueue(
+        Modal::new(PolkitDialog::new(model.clone())),
+        ModalOwner::Polkit(1),
+        None,
+    );
+    let entry = ui.next_entry().expect("the dialog was queued");
+    ui.begin(None);
+    ui.show(entry, &output_host, theme.clone(), Duration::ZERO);
+
+    let state = ui.widget_state().cloned().unwrap_or_default();
+    let card = dialog.layout(&theme, &state, host_size);
+    let origin = card_origin(host_size, card.size);
+    let behind = crate::ui::preview::backdrop(host_size);
+    let mut dimmed = Frame::new(host_size);
+    dimmed.fill((widget_id("scrim"), 0), dimmed.bounds(), theme.scrim, [0.0; 4]);
+
+    let mut backdrop_painter = Painter::new();
+    let no_pictures = Pictures::none();
+    // What the manager draws on the output, over the desktop; and how many elements are its.
+    let mut paint = |ui: &mut Ui, renderer: &mut VulkanRenderer, deco: &mut Decorations| {
+        let mut elements = ui.output_elements(&output_host, renderer, deco, None, scale, &output.color);
+        let dialog = elements.len();
+        elements.extend(backdrop_painter.elements(
+            &behind,
+            (0, 0).into(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        (elements, dialog)
+    };
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+
+    // The first render draws everything; the scrim is one of the manager's elements.
+    let (elements, dialog_elements) = paint(&mut ui, renderer, &mut deco);
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    let own = dialog_elements.saturating_sub(1);
+    let prims = card.prims.len();
+    let icons = icon_prims(&card);
+    report.check(
+        &format!("{name}: elements"),
+        own <= prims && own + icons >= prims,
+        format!("{own} elements for {prims} primitives, {icons} of them icons"),
+    );
+    // The card is the 440 wide of 03 §6.12 with 20 px margins, and several identities show as a
+    // dropdown.
+    let field = card
+        .hits
+        .iter()
+        .find(|hit| hit.id == FIELD)
+        .map(|hit| hit.rect)
+        .unwrap_or_default();
+    let dropdown = card.hits.iter().any(|hit| hit.id == IDENTITY);
+    report.check(
+        &format!("{name}: the dialog"),
+        card.size.w == 440 && field.size.w == 400 && field.loc.x == 20 && dropdown == (identities > 1),
+        format!("card {:?}, field {field:?}, identities {identities}", card.size),
+    );
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    check_pixels(
+        &name,
+        output,
+        &pixels,
+        &[(&behind, (0, 0).into()), (&dimmed, (0, 0).into()), (&card, origin)],
+        &no_pictures,
+        report,
+    );
+
+    // Drawn again, nothing changed: nothing is damaged.
+    let (elements, _) = paint(&mut ui, renderer, &mut deco);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // A key typed through the manager: a dot in the field, none of it as text, the field alone
+    // damaged.
+    let key = UiKey {
+        keycode: Keycode::new(0),
+        modified: Keysym::q,
+        raw_latin: Some(Keysym::q),
+        mods: ModifiersState::default(),
+        text: Some('q'),
+    };
+    ui.key(&key, Duration::from_millis(10), RepeatInfo::new(0, 0));
+    let state = ui.widget_state().cloned().unwrap_or_default();
+    let typed = dialog.layout(&theme, &state, host_size);
+    let dots: Vec<usize> = typed
+        .prims
+        .iter()
+        .filter_map(|prim| match prim {
+            Prim::Dots { len, .. } => Some(usize::from(*len)),
+            _ => None,
+        })
+        .collect();
+    let leaked = typed
+        .prims
+        .iter()
+        .any(|prim| matches!(prim, Prim::Text { text, .. } if text == "q"));
+    let (elements, _) = paint(&mut ui, renderer, &mut deco);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    let within = physical_rect(origin, grow(field, 1), scale);
+    report.check(
+        &format!("{name}: a key damages the field only"),
+        dots == [1] && !leaked && !damage.is_empty() && damage.iter().all(|r| within.contains_rect(*r)),
+        format!("dots {dots:?}, damage {damage:?} within {within:?}"),
     );
     Ok(())
 }

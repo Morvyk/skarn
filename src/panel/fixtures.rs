@@ -1020,6 +1020,47 @@ pub fn with_task_media(model: &mut PanelModel, mono: Duration) {
     model.apply_done().expect("the fixture applies");
 }
 
+// ---- the polkit dialog (CMP.15) ------------------------------------------------------------
+
+/// The fixture's polkit request number.
+pub const POLKIT_REQ: u64 = 7;
+
+/// The request the preview's polkit dialog shows (the disks' mount, `polkit.gnome`-style):
+/// one identity, or `identities` (at most three: the user, a second user, a group) as
+/// polkit offers the members of an administrators' group.
+pub fn polkit_request(identities: usize) -> skarn_panel_proto::auth::PolkitRequest {
+    use skarn_panel_proto::auth::{Identity, IdentityKind, PolkitRequest};
+    let all = [
+        Identity {
+            kind: IdentityKind::User,
+            id: 1000,
+            name: LOCK_USER.into(),
+        },
+        Identity {
+            kind: IdentityKind::User,
+            id: 1001,
+            name: "sam".into(),
+        },
+        Identity {
+            kind: IdentityKind::Group,
+            id: 998,
+            name: "wheel".into(),
+        },
+    ];
+    PolkitRequest {
+        req: POLKIT_REQ,
+        action_id: "org.freedesktop.udisks2.filesystem-mount-system".into(),
+        message: "Authentication is required to mount the filesystem on /dev/sdb1".into(),
+        icon_name: "drive-harddisk".into(),
+        details: vec![
+            ("polkit.subject-pid".into(), "4242".into()),
+            ("polkit.caller-pid".into(), "4242".into()),
+            ("vendor".into(), "The udisks Project".into()),
+        ],
+        identities: all.into_iter().take(identities.clamp(1, 3)).collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

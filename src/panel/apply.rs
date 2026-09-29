@@ -120,6 +120,8 @@ impl Skarn {
         self.panel_toasts_model_changed();
         // The lock screen's (CMP.14): logind's `Lock`, the sleep notice, the unlock attempts.
         self.panel_lock_events(&events);
+        // The polkit dialog's (CMP.15): a request to show, PAM's prompts, the results.
+        self.panel_polkit_events(&events);
         for event in events {
             if let PanelEvent::NotificationArrived { id, replaced } = event {
                 self.panel_notification_arrived(id, replaced);
@@ -762,6 +764,10 @@ impl Skarn {
     pub(crate) fn panel_ui_config_changed(&mut self, diff: &PanelConfigDiff) {
         // The idle timers (CMP.14).
         self.panel_idle_config_changed(diff);
+        // The polkit dialog goes with the panel (CMP.15).
+        if diff.enabled == Some(false) {
+            self.panel_polkit_off();
+        }
         let panel = &mut self.panel;
         let ui = &mut panel.ui;
         ui.world.config = panel.config.clone();
