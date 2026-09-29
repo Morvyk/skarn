@@ -1,7 +1,7 @@
 //! The helper's preferences (01 §6.3.3, §7.4, contract A17): `prefs.json` and the `Prefs`
 //! singleton Skarn replicates. Two services own a field each, the notification service `dnd` and
 //! the wallpaper service `wallpaper`, and the port import's marker (`imported`, DEL.3) rides along
-//! untouched; an `Upsert` replaces the singleton whole, so each field's owner must publish the
+//! untouched; a publish replaces the singleton whole, so each field's owner must publish the
 //! other's current value too. Both therefore go through one [`PrefsStore`] per file: the first
 //! service to ask loads it, every change is published whole and written (debounced) whole.
 
@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use skarn_panel_proto::panel::{Object, Prefs};
+use skarn_panel_proto::panel::{Domain, Object, Prefs};
 
 use serde::{Deserialize, Serialize};
 
@@ -88,9 +88,11 @@ impl PrefsStore {
         }
     }
 
-    /// Publishes the current preferences.
+    /// Publishes the current preferences. As a snapshot of the singleton's domain, not an upsert:
+    /// Skarn's replica of `Prefs` counts as synced (and so is believed, by the wallpaper's
+    /// decodes) only after a snapshot, and the helper has no other place that sends one.
     pub fn publish(&self, publish: &Publisher) {
-        publish.upsert(Object::Prefs(self.get()));
+        publish.snapshot(Domain::Prefs, [Object::Prefs(self.get())]);
     }
 
     /// Changes the preferences with `change`; when that changed anything, the file is written
@@ -109,6 +111,8 @@ impl PrefsStore {
 
 #[cfg(test)]
 mod tests {
+    use skarn_panel_proto::panel::ToSkarn;
+
     use super::*;
 
     fn dirs(root: &Path) -> Dirs {
@@ -120,6 +124,30 @@ mod tests {
             thumbnails: root.join("cache/thumbnails"),
             qalculate: root.join("data/qalculate"),
         }
+    }
+
+    /// Skarn believes a domain only once it was synced, and only a snapshot syncs it: the
+    /// wallpaper is never decoded from a `Prefs` that arrived as an upsert.
+    #[tokio::test]
+    async fn the_preferences_go_out_as_a_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = dirs(root.path());
+        let (persist, _control) = Persist::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let publish = Publisher::start(tx);
+        PrefsStore::shared(&dirs, &persist).publish(&publish);
+        let mut sent = Vec::new();
+        while let Some(outgoing) = rx.recv().await {
+            let done = matches!(outgoing.msg, ToSkarn::Done { .. });
+            sent.push(outgoing.msg);
+            if done {
+                break;
+            }
+        }
+        assert!(
+            sent.contains(&ToSkarn::Snapshot { domain: Domain::Prefs }),
+            "no snapshot of Prefs in {sent:?}"
+        );
     }
 
     #[tokio::test]

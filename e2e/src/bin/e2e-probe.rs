@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! e2e-probe outputs                                     the wl_output globals: their names
-//! e2e-probe layer --output NAME [--namespace NS] [--height N] [--colour RRGGBB]
+//! e2e-probe layer --output NAME [--namespace NS] [--height N] [--colour RRGGBB] [--background --fill]
 //!                                                       a layer-shell bar until it is closed
 //! e2e-probe toplevels                                   ext-foreign-toplevel-list: the windows
 //! e2e-probe wlr-toplevels [--activate APP_ID]           wlr-foreign-toplevel: the handles
@@ -469,17 +469,22 @@ fn layer(
     let compositor: WlCompositor = bind(globals, &qh, 4..=6)?;
     let shell: ZwlrLayerShellV1 = bind(globals, &qh, 1..=4)?;
     let surface = compositor.create_surface(&qh, ());
-    let layer = shell.get_layer_surface(
-        &surface,
-        Some(&output),
-        zwlr_layer_shell_v1::Layer::Top,
-        namespace.into(),
-        &qh,
-        (),
-    );
-    layer.set_size(0, height);
-    layer.set_anchor(Anchor::Bottom | Anchor::Left | Anchor::Right);
-    layer.set_exclusive_zone(height as i32);
+    // `--background` (with `--fill`) is a wallpaper client: the Background layer, the whole output.
+    let kind = if wl::has_flag(args, "--background") {
+        zwlr_layer_shell_v1::Layer::Background
+    } else {
+        zwlr_layer_shell_v1::Layer::Top
+    };
+    let layer = shell.get_layer_surface(&surface, Some(&output), kind, namespace.into(), &qh, ());
+    if wl::has_flag(args, "--fill") {
+        layer.set_size(0, 0);
+        layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+        layer.set_exclusive_zone(-1);
+    } else {
+        layer.set_size(0, height);
+        layer.set_anchor(Anchor::Bottom | Anchor::Left | Anchor::Right);
+        layer.set_exclusive_zone(height as i32);
+    }
     surface.commit();
     state.layer_surface = Some(surface);
     while !state.layer_closed {
