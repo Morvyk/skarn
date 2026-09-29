@@ -309,6 +309,35 @@ pub fn task_preview_level(volume: f32) -> String {
     format!("{percent:.0}%")
 }
 
+// ---- the polkit dialog (CMP.15) -------------------------------------------------------------
+
+/// The polkit dialog's heading (03 §6.12).
+pub const POLKIT_TITLE: &str = "Authentication required";
+/// What the dialog says when polkit gave no message of its own.
+pub const POLKIT_NO_MESSAGE: &str = "An application needs your permission to continue.";
+/// The line under the field after a wrong password (03 §6.12).
+pub const POLKIT_FAILED: &str = "Authentication failed, try again";
+/// The field's placeholder while the conversation starts and while a password is being checked.
+pub const POLKIT_WAITING: &str = "Please wait\u{2026}";
+/// The dialog's buttons.
+pub const POLKIT_CANCEL: &str = "Cancel";
+pub const POLKIT_AUTHENTICATE: &str = "Authenticate";
+/// The expander that shows what polkit says of the action, and the same when it is open.
+pub const POLKIT_DETAILS: &str = "Details";
+pub const POLKIT_HIDE_DETAILS: &str = "Hide details";
+/// The first row of the details: polkit's id of the action.
+pub const POLKIT_ACTION: &str = "Action";
+
+/// The line above the field: who the request authenticates as. A group is named as one (polkit
+/// offers the members of an administrators' group as such).
+pub fn polkit_as(name: &str, group: bool) -> String {
+    if group {
+        format!("Authenticating as {name} (group)")
+    } else {
+        format!("Authenticating as {name}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

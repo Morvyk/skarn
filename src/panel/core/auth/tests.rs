@@ -70,6 +70,8 @@ fn connected(h: &mut Harness, services: &[(Service, ServiceState)]) -> Peers {
     h.state.config.general.panel = true;
     // The tests play the lock screen's part themselves (S2 CMP.14 locks on the sleep notice).
     h.state.panel.ui.lock.deaf = true;
+    // ... and the polkit dialog's (S2 CMP.15).
+    h.state.panel.polkit.deaf = true;
     let (mut panel, panel_fd) = Peer::pair().unwrap();
     let (mut auth, auth_fd) = Peer::pair().unwrap();
     h.state.attach_for_test(panel_fd, Some(auth_fd));
