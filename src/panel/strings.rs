@@ -486,6 +486,51 @@ mod control_centre_tests {
     }
 }
 
+// ---- the clipboard manager (CMP.12) -------------------------------------------------------
+
+/// The manager's search field while it is empty (Q `modules/Clipboard.qml:88`).
+pub const CLIPBOARD_SEARCH: &str = "Search clipboard…";
+/// The list when the history holds nothing.
+pub const CLIPBOARD_EMPTY: &str = "Clipboard is empty";
+/// The list before the helper's first snapshot of the history.
+pub const CLIPBOARD_LOADING: &str = "Loading…";
+/// The list with `[panel.clipboard] enable = false`.
+pub const CLIPBOARD_OFF: &str = "Clipboard history is off";
+/// The list when the query matches nothing.
+pub const CLIPBOARD_NO_MATCH: &str = "Nothing in the history matches";
+/// The line over the list after the wipe button's first press.
+pub const CLIPBOARD_WIPE_ARMED: &str = "Press again to clear the history";
+/// The line over the list while the panel helper is down: the entries shown are the last it sent
+/// and cannot be picked.
+pub const CLIPBOARD_HELPER_DOWN: &str = "The panel helper is not running";
+
+/// A size the way the history shows it: "512 B", "48 KiB", "2.1 MiB".
+pub fn byte_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let value = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if value < KIB * KIB {
+        format!("{:.0} KiB", value / KIB)
+    } else if value < KIB * KIB * KIB {
+        format!("{:.1} MiB", value / (KIB * KIB))
+    } else {
+        format!("{:.1} GiB", value / (KIB * KIB * KIB))
+    }
+}
+
+/// The line under a picture of the history: "1920×1080 · PNG · 2.1 MiB" (Q `:173`).
+pub fn clipboard_image_caption(width: u32, height: u32, mime: &str, bytes: u64) -> String {
+    let format = mime.strip_prefix("image/").unwrap_or(mime);
+    let format = format.split(['+', ';']).next().unwrap_or(format).to_uppercase();
+    format!("{width}×{height} · {format} · {}", byte_size(bytes))
+}
+
+/// What a file row of the history leaves out: "+3 more".
+pub fn clipboard_more(count: u32) -> String {
+    format!("+{count} more")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

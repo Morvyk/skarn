@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use skarn_ipc::action::PanelPopupName;
 use skarn_panel_proto::panel::{Service, ServiceState};
-use smithay::input::keyboard::Keysym;
+use smithay::{input::keyboard::Keysym, utils::Point};
 use tracing::{debug, info, warn};
 
 use super::{
@@ -498,10 +498,9 @@ impl Skarn {
             PanelPopupName::Wallpaper => PopupId::WallpaperPicker,
             // The power grid is a popup over the whole output (CMP.11), as the picker is.
             PanelPopupName::Power => PopupId::PowerGrid,
-            // The clipboard manager is CMP.12's dialog: it opens here.
-            PanelPopupName::Clipboard => {
-                return PanelToggle::NotYet;
-            }
+            // The clipboard manager opens at the pointer (CMP.12, 03 §6.10.2; the popup places
+            // itself).
+            PanelPopupName::Clipboard => PopupId::Clipboard,
         };
         // The host's own tests fill the surfaces with a stand-in: no component answers.
         if self.panel.stand_in.is_some() {
@@ -532,7 +531,18 @@ impl Skarn {
         if same {
             return true;
         }
+        // Where the pointer is on `output`, for the popups that open at it (CMP.12).
+        let pointer = {
+            let origin = self
+                .space
+                .outputs()
+                .find(|candidate| candidate.name() == output)
+                .and_then(|output| self.space.output_geometry(output))
+                .map_or(Point::default(), |geometry| geometry.loc);
+            self.pointer.current_location().to_i32_round() - origin
+        };
         let ui = &mut self.panel.ui;
+        ui.world.pointer = pointer;
         let bar = ui.bar_of(output);
         let (world, components) = (&ui.world, &mut ui.components);
         let cx = world.cx(output, None);
@@ -987,14 +997,6 @@ mod tests {
         };
         let _watchdog = Watchdog::new("panel-toggle");
         let launcher = toggle(PanelPopupName::Launcher, OutputRef::Focused);
-        // Without a component that has it, the action says so: the clipboard manager until its
-        // package opens it.
-        let popup = PanelPopupName::Clipboard;
-        let err = run(&mut h, &toggle(popup, OutputRef::Focused)).unwrap_err();
-        assert_eq!(
-            err.data,
-            Some(serde_json::json!({ "feature": format!("panel-{popup}") }))
-        );
         // The power grid is the control centre's (CMP.11): it opens, and closes again.
         let power = toggle(PanelPopupName::Power, OutputRef::Focused);
         assert_eq!(run(&mut h, &power).unwrap().output.as_deref(), Some(OUT));

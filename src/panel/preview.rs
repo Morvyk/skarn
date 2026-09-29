@@ -307,6 +307,7 @@ pub(crate) fn run(
             preview_task_preview(renderer, decorations, &output, dir, report)?;
             preview_control_centre(renderer, decorations, &output, dir, report)?;
             preview_power_grid(renderer, decorations, &output, dir, report)?;
+            preview_clipboard(renderer, decorations, &output, dir, report)?;
             preview_polkit(renderer, decorations, &output, dir, report)?;
         }
     }
@@ -3239,5 +3240,234 @@ pub(crate) fn preview_power_grid(
     let pixels = read(renderer, &target, output.fourcc())?;
     let path = dir.join(format!("{}.png", output.name("panel-power-armed")));
     write_png(&path, output, &pixels)?;
+    Ok(())
+}
+
+// ---- the clipboard manager (CMP.12) --------------------------------------------------------
+
+/// The `panel-clipboard` scene at `output` (04 §2.5, 03 §6.10.2): the manager opened at the
+/// pointer over the fixture's bar, on the fixture's history (a word, code, a picture, files with a
+/// thumbnail and "+2 more", a colour, a link) with the two stand-in thumbnails defined from sealed
+/// memfds as the helper sends them. Checked: one element per primitive (a theme icon the machine
+/// lacks draws nothing), the card at the pointer + (12, 12), the anchors, the picture's pixels, the
+/// rest against the CPU model, an idle second render that damages nothing, the wipe button's first
+/// press damaging only itself and its hint, and the pointer on a row damaging that row only.
+pub(crate) fn preview_clipboard(
+    renderer: &mut VulkanRenderer,
+    decorations: &DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    use super::{
+        clipboard::{entry_widget, CARD, POINTER_OFFSET, WIPE},
+        component::PanelActivation,
+        core::images,
+        host::MouseButton,
+    };
+    use crate::ui::{
+        kit::image::ImageLimit,
+        preview::{matches, sealed_image},
+    };
+    use skarn_panel_proto::panel::ClipId;
+
+    let name = output.name("panel-clipboard");
+    let scale = Scale::from(output.scale);
+    let host_size = output.logical();
+    let mut deco = Decorations::new(decorations);
+    deco.text_renderer();
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let no_pictures = Pictures::none();
+
+    // The thumbnails as the helper sends them: the picture's at the card's width, the photo's
+    // at a file row's size.
+    let defined = [
+        deco.images_mut().define(
+            images::key(fixtures::CLIP_IMAGE),
+            sealed_image(416, 234, |_, _| fixtures::CLIP_IMAGE_COLOUR)?,
+            416,
+            234,
+            416 * 4,
+            ImageLimit::Picture,
+        ),
+        deco.images_mut().define(
+            images::key(fixtures::CLIP_FILE_THUMB),
+            sealed_image(96, 96, |_, _| fixtures::CLIP_FILE_THUMB_COLOUR)?,
+            96,
+            96,
+            96 * 4,
+            ImageLimit::Picture,
+        ),
+    ];
+    report.check(
+        &format!("{name}: defined"),
+        defined.iter().all(Result::is_ok),
+        format!("{defined:?}"),
+    );
+
+    // The bar with the fixture's history, and the manager opened as `panel-toggle clipboard`
+    // opens it, the pointer over the bar's right half above it.
+    let mut model = fixtures::model();
+    fixtures::with_clipboard(&mut model);
+    let mut scene = BarScene::new(decorations, output);
+    scene.ui.world.pointer = Point::from((600, 60));
+    for component in &mut scene.ui.components {
+        component.model_changed(&model, &scene.ui.world);
+    }
+    scene.settle(&mut deco);
+    let popup = {
+        let (world, components) = (&scene.ui.world, &mut scene.ui.components);
+        let cx = world.cx(fixtures::OUTPUT, None);
+        components
+            .iter_mut()
+            .find_map(|component| component.popup(&PopupId::Clipboard, &cx))
+            .ok_or("a component has the manager")?
+    };
+    let spec = SurfaceSpec {
+        keyboard: popup.keyboard(),
+        ..SurfaceSpec::new(
+            Band::Popup,
+            fixtures::OUTPUT,
+            popup.place().ok_or("the manager places itself")?,
+        )
+    };
+    let surface = scene.host.open(spec, scene.now);
+    scene.ui.surfaces.insert(surface, UiSurface::Popup);
+    scene.ui.popup = Some(OpenPopup {
+        id: surface,
+        output: fixtures::OUTPUT.to_owned(),
+        button: None,
+        popup,
+    });
+    scene.settle(&mut deco);
+
+    let surfaces = [scene.bar, surface];
+    let mut layers = Layers::new(host_size);
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    // Drawn until the thumbnails are uploaded.
+    let mut whole = false;
+    let mut age = 0;
+    for _ in 0..64 {
+        deco.images_mut().begin_frame(renderer);
+        let (elements, all) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+        render(renderer, &mut tracker, &mut target, age, &elements)?;
+        (age, whole) = (1, all);
+        if !layers.painters.iter().any(|painter| painter.pending()) {
+            break;
+        }
+    }
+    report.check(
+        &format!("{name}: elements"),
+        whole,
+        "one element per primitive but missing icons",
+    );
+
+    let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
+    let anchor = |key: &str| anchors.iter().find(|anchor| anchor.key == key);
+    let entries: Vec<&str> = anchors
+        .iter()
+        .filter_map(|anchor| anchor.key.strip_prefix("clipboard:entry:"))
+        .collect();
+    let card = anchor("clipboard").map(|anchor| anchor.rect);
+    report.check(
+        &format!("{name}: the card"),
+        card.is_some_and(|card| {
+            (card.loc.x, card.loc.y) == (600 + POINTER_OFFSET.0, 60 + POINTER_OFFSET.1)
+                && (card.size.w, card.size.h) == CARD
+        }) && entries.len() >= 4
+            && entries[0] == "6"
+            && anchor("clipboard:entry:6").is_some_and(|anchor| anchor.state.selected)
+            && anchor("clipboard:search").is_some()
+            && anchor("clipboard:wipe").is_some_and(|anchor| !anchor.state.disabled)
+            && anchor("clipboard:hint").is_none(),
+        format!("card {card:?}, entries {entries:?}"),
+    );
+
+    // The picture's own pixels: the middle of its row's picture.
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let row = anchor("clipboard:entry:4").map(|anchor| anchor.rect);
+    let middle = row.map(|row| {
+        Point::from((
+            f64::from(row.loc.x + row.size.w / 2) + 0.5,
+            f64::from(row.loc.y + 8 + 80) + 0.5,
+        ))
+    });
+    let picture = middle.map(|middle| matches(output, &pixels, middle, &[fixtures::CLIP_IMAGE_COLOUR]));
+    report.check(
+        &format!("{name}: the picture's thumbnail"),
+        picture.as_ref().is_some_and(Result::is_ok),
+        format!("{picture:?} at {middle:?}"),
+    );
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    let frames = layers.frames(&scene, &surfaces);
+    check_pixels(&name, output, &pixels, &frames, &no_pictures, report);
+
+    // Drawn again, nothing changed: nothing is damaged.
+    scene.settle(&mut deco);
+    let (elements, _) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // The first press on the trash button arms it: the button and the hint over the list change,
+    // nothing else.
+    let now = scene.now;
+    let armed = {
+        let ui = &mut scene.ui;
+        let open = ui.popup.as_mut().ok_or("the manager is open")?;
+        let mut cx = ui.world.cx(fixtures::OUTPUT, None);
+        cx.now.mono = now;
+        let click = PanelActivation::Click {
+            button: MouseButton::Left,
+            double: false,
+        };
+        Some(open.popup.activate(&cx, WIPE, click))
+    };
+    scene.ui.bump(&mut scene.host, surface);
+    scene
+        .host
+        .ensure_layouts(&scene.ui, &mut deco, &scene.theme, now, &mut scene.stats);
+    let (elements, _) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
+    let rects: Vec<Rect> = ["clipboard:wipe", "clipboard:hint"]
+        .iter()
+        .filter_map(|key| anchors.iter().find(|anchor| anchor.key == *key))
+        .map(|anchor| anchor.rect)
+        .collect();
+    report.check(
+        &format!("{name}: arming the wipe damages its button and the hint only"),
+        armed.as_ref().is_some_and(Vec::is_empty) && rects.len() == 2 && damaged_exactly(&damage, &rects, scale),
+        format!("armed {armed:?}, damage {damage:?} within {rects:?}"),
+    );
+
+    // The pointer on the code's row: that row changes, nothing else.
+    let code = entry_widget(ClipId(5));
+    if let Some(state) = scene.host.state_mut(surface) {
+        state.hover = Some(code);
+    }
+    scene.host.invalidate(surface);
+    scene
+        .host
+        .ensure_layouts(&scene.ui, &mut deco, &scene.theme, now, &mut scene.stats);
+    let (elements, _) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
+    let row: Vec<Rect> = anchors
+        .iter()
+        .filter(|anchor| anchor.key == "clipboard:entry:5")
+        .map(|anchor| anchor.rect)
+        .collect();
+    report.check(
+        &format!("{name}: hovering a row damages that row only"),
+        row.len() == 1 && damaged_exactly(&damage, &row, scale),
+        format!("damage {damage:?} within {row:?}"),
+    );
     Ok(())
 }

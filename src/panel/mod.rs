@@ -37,6 +37,8 @@ pub mod wallpaper;
 pub mod polkit;
 pub mod control_centre;
 pub mod power_grid;
+// The clipboard manager (CMP.12).
+pub mod clipboard;
 
 /// The panel's state (contract A2).
 #[derive(Debug, Default)]

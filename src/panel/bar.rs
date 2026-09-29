@@ -382,6 +382,8 @@ pub(crate) fn components() -> Vec<Box<dyn Component>> {
         Box::new(Clock::default()),
         // No item on the bar: the wallpaper picker (CMP.13).
         Box::new(super::wallpaper::picker::WallpaperPicker::default()),
+        // No item on the bar either: the clipboard manager (CMP.12).
+        Box::new(super::clipboard::ClipboardManager::default()),
     ]
 }
 

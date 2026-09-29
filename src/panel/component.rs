@@ -29,7 +29,7 @@ use skarn_panel_proto::{
     common::DomainSet,
     panel::{ActivateKind, AppId, ItemId, MenuEventKind, NotifId, Req, Service, ServiceState, WatchSet},
 };
-use smithay::utils::{Logical, Size};
+use smithay::utils::{Logical, Point, Size};
 
 pub use super::host::ShellActivation as PanelActivation;
 use super::{
@@ -83,6 +83,8 @@ pub enum PopupId {
     WallpaperPicker,
     /// The power grid (CMP.11, 03 §6.8.6), over the whole output.
     PowerGrid,
+    /// The clipboard manager, at the pointer (CMP.12, 03 §6.10.2).
+    Clipboard,
 }
 
 /// What the components draw from besides their own state (see the module documentation).
@@ -103,6 +105,9 @@ pub struct World {
     /// value never makes it jump back (01 §5.4). Refreshed at every UI turn and whenever an
     /// [`Intent::SetControl`] or [`Intent::ReleaseControl`] is applied.
     pub controls: BTreeMap<ControlKey, ControlValue>,
+    /// Where the pointer was, on the output a popup opens on, when the popup opens: for the ones
+    /// that open at the pointer (the clipboard manager, CMP.12). Output-local logical pixels.
+    pub pointer: Point<i32, Logical>,
 }
 
 impl World {
@@ -121,6 +126,7 @@ impl World {
             services: BTreeMap::new(),
             changed: DomainSet::all(),
             controls: BTreeMap::new(),
+            pointer: Point::default(),
         }
     }
 
