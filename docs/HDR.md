@@ -64,6 +64,25 @@ SDR white level and the transfer curve used to decode SDR content.
   gamma-2.2-ish space of SDR mode; the result differs slightly from SDR mode for
   such pixels (opaque pixels are unaffected). Compositing in linear light or in an
   intermediate buffer is on the roadmap.
+* **Translucent panels**: the panel's bar, popups, menus, toasts and cards are translucent
+  sRGB SDR fills (the bar's default background is 94 % opaque, a popup's 96 %, a card's fill 5 %
+  white, the wallpaper picker's and the polkit dialog's scrim 35 % black) and, like every
+  translucent element, they blend in the framebuffer's encoding. On an HDR output that is PQ,
+  where the blend of a dark colour with a bright backdrop lands lower than in the gamma-2.2-ish
+  encoding of SDR mode, so the panel looks somewhat *darker* over a bright desktop than on the
+  same desktop in SDR. The difference grows with the fill's transparency and the backdrop's
+  brightness. With the default 203 cd/m² SDR white, sRGB values `0x20` over a white backdrop come
+  out about 7 codes darker (of 255, in gamma 2.2) at 94 % opacity (38 against 45), about 5 at
+  96 %, and about 3 over a mid-grey one; over a dark desktop it vanishes. A 50 % dark fill over
+  white is about 40 codes darker, the 35 % scrim about 40, which is why the pixel checks of the
+  previews model PQ blending for HDR targets instead of comparing with the SDR render. Nothing
+  else changes: opaque fills, the wallpaper's picture and the panel's opaque backdrop are exact,
+  and each element's own colour is converted exactly (sRGB, times `sdr_white`); only the mix with
+  what is behind it differs. The panel keeps its popups at least 90 % opaque
+  (`PanelTheme::from_config`), which also bounds this effect; a user who sets a much more
+  translucent `panel_background` sees the HDR/SDR difference grow. The fix is the
+  roadmap item above: compositing in linear light or in an intermediate buffer.
+  See `docs/UI-KIT.md` for how the kit draws.
 * **Passthrough**: when `OutputColorState::is_passthrough` accepts a source (same
   curve and primaries as the framebuffer, or the SDR `gamma22` rule above), no
   arithmetic is done at all. PQ/BT.2020 client buffers on an HDR output are
