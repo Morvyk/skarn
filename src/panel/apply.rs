@@ -476,6 +476,8 @@ impl Skarn {
                 Intent::WebSearch(query) => {
                     self.panel_web_search(query);
                 }
+                // The power grid's (CMP.11, `super::power_grid`).
+                Intent::Lock { then } => self.panel_lock_then(*then),
             }
             #[cfg(test)]
             self.panel.ui.applied.push(intent);
@@ -494,9 +496,10 @@ impl Skarn {
             PanelPopupName::ControlCentre => PopupId::ControlCentre,
             // The wallpaper picker is a popup over the whole output (CMP.13).
             PanelPopupName::Wallpaper => PopupId::WallpaperPicker,
-            // Dialogs rather than popups (03 §6.8.6, §6.10.2): their packages (CMP.11, CMP.12)
-            // open them here.
-            PanelPopupName::Clipboard | PanelPopupName::Power => {
+            // The power grid is a popup over the whole output (CMP.11), as the picker is.
+            PanelPopupName::Power => PopupId::PowerGrid,
+            // The clipboard manager is CMP.12's dialog: it opens here.
+            PanelPopupName::Clipboard => {
                 return PanelToggle::NotYet;
             }
         };
@@ -541,6 +544,10 @@ impl Skarn {
             debug!(?id, "the panel has no such popup yet");
             return false;
         };
+        // The weather card's backgrounds are pictures Skarn has itself (CMP.11).
+        if *id == PopupId::ControlCentre {
+            crate::panel::control_centre::weather::register(self.decorations.images_mut());
+        }
         // Above its button; from a key (no button), above the component's button on that
         // output's bar, else above the bar's middle.
         let button = origin
@@ -980,18 +987,22 @@ mod tests {
         };
         let _watchdog = Watchdog::new("panel-toggle");
         let launcher = toggle(PanelPopupName::Launcher, OutputRef::Focused);
-        // Without a component that has it, the action says so: the dialogs until their packages
-        // open them.
-        for popup in [
-            PanelPopupName::Clipboard,
-            PanelPopupName::Power,
-        ] {
-            let err = run(&mut h, &toggle(popup, OutputRef::Focused)).unwrap_err();
-            assert_eq!(
-                err.data,
-                Some(serde_json::json!({ "feature": format!("panel-{popup}") }))
-            );
-        }
+        // Without a component that has it, the action says so: the clipboard manager until its
+        // package opens it.
+        let popup = PanelPopupName::Clipboard;
+        let err = run(&mut h, &toggle(popup, OutputRef::Focused)).unwrap_err();
+        assert_eq!(
+            err.data,
+            Some(serde_json::json!({ "feature": format!("panel-{popup}") }))
+        );
+        // The power grid is the control centre's (CMP.11): it opens, and closes again.
+        let power = toggle(PanelPopupName::Power, OutputRef::Focused);
+        assert_eq!(run(&mut h, &power).unwrap().output.as_deref(), Some(OUT));
+        h.turn();
+        assert!(keys(&mut h).iter().any(|key| key == "power-grid"));
+        run(&mut h, &power).unwrap();
+        h.turn();
+        assert!(h.state.panel.ui.popup.is_none());
 
         let reply = run(&mut h, &launcher).unwrap();
         assert_eq!(reply.output.as_deref(), Some(OUT));
@@ -1062,7 +1073,6 @@ mod tests {
         for (action, feature) in [
             (r#"{"volume":"+5"}"#, "audio"),
             (r#"{"toggle-mute":"input"}"#, "audio"),
-            (r#"{"media":"next"}"#, "media"),
         ] {
             let action: Action = action.parse().unwrap();
             let err = run(&mut h, &action).unwrap_err();

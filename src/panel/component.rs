@@ -81,6 +81,8 @@ pub enum PopupId {
     TaskOverflow,
     /// The wallpaper picker (CMP.13, 03 §6.13.2), over the whole output.
     WallpaperPicker,
+    /// The power grid (CMP.11, 03 §6.8.6), over the whole output.
+    PowerGrid,
 }
 
 /// What the components draw from besides their own state (see the module documentation).
@@ -228,6 +230,12 @@ pub enum Intent {
     /// Searches the web for this query with `[panel.launcher] search_url` (the launcher's web
     /// row, CMP.7, [`Skarn::panel_web_search`]).
     WebSearch(String),
+
+    // ---- the power grid (CMP.11) ----
+    /// Locks the session with the panel's own lock screen (the power grid's Lock tile; Sleep and
+    /// Hibernate set `then`), then asks logind for `then` ([`Skarn::panel_lock_then`]). A lock
+    /// that skarn-auth refuses (contract A11) tells the user and does nothing more.
+    Lock { then: Option<skarn_panel_proto::panel::PowerAction> },
 }
 
 /// Where a component's bar item draws: the frame, the kit's theme, the bar's widget state, the

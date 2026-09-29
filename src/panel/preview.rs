@@ -21,6 +21,11 @@
 //! The wallpaper's (CMP.13): `panel-wallpaper`, the band's picture under the picker with six
 //! stand-in thumbnails, then the band's cross-fade to another picture.
 //!
+//! The control centre's (CMP.11): `panel-control-centre` (the popup above its button with the
+//! weather over its bundled SVG, two players and the four dials; a second passing damages the ring
+//! and the seek slider only, and a dial easing its own cell) and `panel-power` (the power grid over
+//! the whole output, a tile hovered and then armed).
+//!
 //! The opened apps' hover preview (CMP.6): `panel-task-preview`, the focused app's preview above
 //! its cell with stand-in pictures, a volume row and a player row.
 //!
@@ -300,6 +305,8 @@ pub(crate) fn run(
             preview_mixer(renderer, decorations, &output, dir, report)?;
             preview_wallpaper(renderer, decorations, &output, dir, report)?;
             preview_task_preview(renderer, decorations, &output, dir, report)?;
+            preview_control_centre(renderer, decorations, &output, dir, report)?;
+            preview_power_grid(renderer, decorations, &output, dir, report)?;
             preview_polkit(renderer, decorations, &output, dir, report)?;
         }
     }
@@ -371,7 +378,7 @@ pub(crate) fn preview_bar(
         own <= prims && own + icons >= prims && !painter.provisional(),
         format!("{own} elements for {prims} primitives, {icons} of them icons"),
     );
-    // The launcher, four pills, the divider, the four apps, the bell, the mixer and the clock, in
+    // The launcher, four pills, the divider, the four apps, the bell, the mixer, the control centre and the clock, in
     // the user's order (U3).
     let launcher = scene.widget(LAUNCHER);
     let clock = scene.widget(CLOCK);
@@ -382,7 +389,7 @@ pub(crate) fn preview_bar(
             && bar.loc.y + bar.size.h == host_size.h
             && launcher.loc.x == 4
             && clock.loc.x + clock.size.w == host_size.w - 4
-            && scene.frame().hits.len() == 1 + 4 + 4 + 1 + 1 + 1,
+            && scene.frame().hits.len() == 1 + 4 + 4 + 1 + 1 + 1 + 1,
         format!(
             "bar {bar:?}, launcher {launcher:?}, clock {clock:?}, {} hits",
             scene.frame().hits.len()
@@ -2726,5 +2733,511 @@ fn preview_polkit_scene(
         dots == [1] && !leaked && !damage.is_empty() && damage.iter().all(|r| within.contains_rect(*r)),
         format!("dots {dots:?}, damage {damage:?} within {within:?}"),
     );
+    Ok(())
+}
+
+// ---- the control centre and the power grid (CMP.11) ----------------------------------------
+
+/// Whether `damage` touches `must` and nothing outside `allowed` (a pixel for rounding).
+fn damage_within(damage: &[Rectangle<i32, Physical>], must: Rect, allowed: &[Rect], scale: Scale<f64>) -> bool {
+    let allowed: Vec<Rectangle<i32, Physical>> = allowed
+        .iter()
+        .map(|widget| physical_rect(Point::default(), grow(*widget, 1), scale))
+        .collect();
+    let must = physical_rect(Point::default(), grow(must, 1), scale);
+    !damage.is_empty()
+        && damage
+            .iter()
+            .all(|r| allowed.iter().any(|allowed| allowed.contains_rect(*r)))
+        && damage.iter().any(|r| r.overlaps(must))
+}
+
+/// The `panel-control-centre` scene at `output` (CMP.11, 04 §2.5, 03 §6.8): the popup above its
+/// button with the fixture's weather (partly cloudy over its bundled SVG, 24 chips), stats (one
+/// dial of each colour), and two players (Spotify playing over its blurred cover, Firefox
+/// paused), on an output tall enough for the whole 707 px. Checked as the bar is (the fills by the
+/// CPU model, one element per primitive once the SVG and the cover have arrived), then: an idle
+/// second render damages nothing, the pointer on the power button damages that button only, a
+/// second passing damages the ring, the seek slider and its times only, and the CPU dial easing
+/// to another value damages its own cell only, then nothing.
+pub(crate) fn preview_control_centre(
+    renderer: &mut VulkanRenderer,
+    decorations: &DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    use std::sync::mpsc;
+
+    use skarn_panel_proto::{
+        common::DomainSet,
+        panel::{Object, Stats},
+    };
+
+    use super::{
+        control_centre::{self, clock_card, media, monitor, weather},
+        core::{images, model::Staged},
+    };
+    use crate::{
+        decor::Rgba,
+        ui::{kit::image::ImageLimit, preview::sealed_image},
+    };
+
+    // Taller than the fixture's output, so that the popup shows whole.
+    let tall = PreviewOutput::new(
+        (output.size.w, (800.0 * output.scale).round() as i32).into(),
+        output.scale,
+        output.color.is_hdr(),
+    );
+    let output = &tall;
+    let name = output.name("panel-control-centre");
+    let host_size = output.logical();
+    let scale = Scale::from(output.scale);
+    // A theme is named, so nothing asks gsettings for one; the raster thread answers into a
+    // channel this scene drains between frames, as Skarn's loop would.
+    let mut deco = Decorations::new(&DecorationsConfig {
+        icon_theme: "hicolor".into(),
+        ..decorations.clone()
+    });
+    let (sender, answers) = mpsc::channel();
+    deco.enable_raster(Box::new(move |done| {
+        let _ = sender.send(done);
+    }));
+    deco.text_renderer();
+    weather::register(deco.images_mut());
+    let cover = sealed_image(64, 64, |x, y| {
+        Rgba::rgb(40 + (x * 3) as u8, 70 + (y * 2) as u8, 120 + ((x + y) % 64) as u8)
+    })?;
+    let defined = deco.images_mut().define(
+        images::key(fixtures::PLAYER_ART),
+        cover,
+        64,
+        64,
+        64 * 4,
+        ImageLimit::Picture,
+    );
+    report.check(&format!("{name}: defined"), defined.is_ok(), format!("{defined:?}"));
+
+    let mut scene = BarScene::new(decorations, output);
+    let mut model = fixtures::model();
+    fixtures::with_control_centre(&mut model, scene.now);
+    for component in &mut scene.ui.components {
+        component.model_changed(&model, &scene.ui.world);
+    }
+    scene.ui.bump(&mut scene.host, scene.bar);
+    scene.settle(&mut deco);
+    scene.ui.world.wall.mono = scene.now;
+    let popup = scene.open_popup(PopupId::ControlCentre);
+    scene.settle(&mut deco);
+    let surfaces = [scene.bar, popup];
+
+    let behind = backdrop(host_size);
+    let mut painters = [Painter::new(), Painter::new()];
+    let mut backdrop_painter = Painter::new();
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    renderer.set_output_color(output.color);
+    // The elements front to back, whether every primitive became one (but the icons the
+    // machine's theme lacks), and whether a picture is still on its way.
+    let mut paint = |renderer: &mut VulkanRenderer, deco: &mut Decorations, scene: &BarScene| {
+        let no_pictures = Pictures::none();
+        let mut elements = Vec::new();
+        let (mut whole, mut pending) = (true, false);
+        for (id, painter) in surfaces.iter().zip(painters.iter_mut()).rev() {
+            let (frame, origin) = scene.layer(*id);
+            let own = painter.elements(frame, origin, scale, renderer, deco, &no_pictures, &output.color);
+            let prims = frame.prims.len();
+            whole &= own.len() <= prims && own.len() + icon_prims(frame) >= prims && !painter.provisional();
+            pending |= painter.pending();
+            elements.extend(own);
+        }
+        elements.extend(backdrop_painter.elements(
+            &behind,
+            (0, 0).into(),
+            scale,
+            renderer,
+            deco,
+            &no_pictures,
+            &output.color,
+        ));
+        (elements, whole, pending)
+    };
+
+    // Frames until the SVG's raster and the cover's upload are in.
+    let (mut age, mut whole) = (0, false);
+    let started = std::time::Instant::now();
+    for frame in 0..64 {
+        if frame > 0 {
+            if let Ok(done) = answers.recv_timeout(Duration::from_millis(20)) {
+                deco.on_raster_done(done);
+            }
+            while let Ok(done) = answers.try_recv() {
+                deco.on_raster_done(done);
+            }
+        }
+        deco.images_mut().begin_frame(renderer);
+        let (elements, all, pending) = paint(renderer, &mut deco, &scene);
+        render(renderer, &mut tracker, &mut target, age, &elements)?;
+        (age, whole) = (1, all);
+        if !pending {
+            break;
+        }
+    }
+    println!("  {name}: paint {:?}", started.elapsed());
+    report.check(
+        &format!("{name}: elements"),
+        whole,
+        "one element per primitive but missing icons",
+    );
+
+    let card = scene.host.rect(popup).unwrap_or_default();
+    let button = scene.widget(control_centre::CONTROL_CENTRE);
+    let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
+    let anchor = |key: &str| anchors.iter().find(|anchor| anchor.key == key);
+    let label = |key: &str| anchor(key).and_then(|anchor| anchor.label.clone());
+    let power = anchor("control-centre:power").map(|anchor| anchor.rect).unwrap_or_default();
+    report.check(
+        &format!("{name}: the control centre"),
+        anchors
+            .iter()
+            .any(|anchor| anchor.key == "control-centre" && anchor.rect == card)
+            && anchors
+                .iter()
+                .any(|anchor| anchor.key == "control-centre" && anchor.rect == button && anchor.state.open)
+            && card.size.w == control_centre::WIDTH
+            && card.size.h == control_centre::HEIGHT
+            && card.loc.y + card.size.h + 5 == button.loc.y
+            && power.size.w == clock_card::POWER_SIZE
+            && power.loc.x + power.size.w + 8 + 12 == card.loc.x + card.size.w
+            && power.loc.y == card.loc.y + 12 + 8
+            && label("control-centre:clock").as_deref() == Some("14:05")
+            && label("control-centre:date").as_deref() == Some("27th September 2026")
+            && label("control-centre:weather:temperature").as_deref() == Some("14°")
+            && label("control-centre:weather:place").as_deref() == Some("Stockholm")
+            && anchors
+                .iter()
+                .filter(|anchor| anchor.key.starts_with("control-centre:weather:hour:"))
+                .count()
+                >= 8
+            && anchor("control-centre:tab:0").is_some_and(|anchor| anchor.state.selected)
+            && label("control-centre:title").as_deref() == Some("Aurora")
+            && label("control-centre:dial:cpu").as_deref() == Some("37%")
+            && label("control-centre:dial:vram").as_deref() == Some("94%"),
+        format!("card {card:?} above the button {button:?}, power {power:?}, {} anchors", anchors.len()),
+    );
+    // Two cards side by side under the weather: the media card left, the monitor right.
+    let media_card = anchor("control-centre:media").map(|anchor| anchor.rect).unwrap_or_default();
+    let dial = |name: &str| {
+        anchor(&format!("control-centre:dial:{name}"))
+            .map(|anchor| anchor.rect)
+            .unwrap_or_default()
+    };
+    report.check(
+        &format!("{name}: the cards"),
+        media_card.size.w == media::CARD
+            && media_card.size.h == media::CARD
+            && dial("cpu").loc.x < dial("gpu").loc.x
+            && dial("cpu").loc.y < dial("ram").loc.y
+            && dial("gpu").loc.y < dial("vram").loc.y
+            && dial("cpu").loc.x > media_card.loc.x + media_card.size.w,
+        format!("media {media_card:?}, dials {:?} {:?} {:?}", dial("cpu"), dial("gpu"), dial("ram")),
+    );
+
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    let frames: Vec<(&Frame, Point<i32, Logical>)> = std::iter::once((&behind, Point::default()))
+        .chain(surfaces.iter().map(|id| scene.layer(*id)))
+        .collect();
+    check_pixels(&name, output, &pixels, &frames, &Pictures::none(), report);
+
+    // Drawn again, nothing changed: nothing is damaged.
+    let (elements, ..) = paint(renderer, &mut deco, &scene);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // What moves with time: the ring, and the seek slider with its times (the player's position
+    // is anchored on the monotonic clock, which the scene's fixture wall does not follow). The
+    // wall time is kept at the scene's instant before each layout, so a layout for another
+    // reason (a hover, a dial) finds the ring where it was.
+    let ring = scene
+        .host
+        .widget_rect(popup, clock_card::RING_WIDGET)
+        .unwrap_or_default();
+    let seek = scene.host.widget_rect(popup, media::SEEK).unwrap_or_default();
+    let times = Rect::new(
+        (seek.loc.x, seek.loc.y + seek.size.h).into(),
+        (seek.size.w, 18).into(),
+    );
+
+    // The pointer on the power button: its disc lights `negative`, nothing else changes but the
+    // slider's position, which moves with the scene's clock.
+    if let Some(state) = scene.host.state_mut(popup) {
+        state.hover = Some(clock_card::POWER);
+    }
+    scene.host.invalidate(popup);
+    scene.ui.world.wall.mono = scene.now;
+    scene.settle(&mut deco);
+    let (elements, ..) = paint(renderer, &mut deco, &scene);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    report.check(
+        &format!("{name}: hovering the power button damages it only"),
+        damage_within(&damage, power, &[power, seek, times], scale),
+        format!("damage {damage:?} within {power:?}, {seek:?}, {times:?}"),
+    );
+    if let Some(state) = scene.host.state_mut(popup) {
+        state.hover = None;
+    }
+    scene.host.invalidate(popup);
+    scene.ui.world.wall.mono = scene.now;
+    scene.settle(&mut deco);
+    let (elements, ..) = paint(renderer, &mut deco, &scene);
+    render(renderer, &mut tracker, &mut target, 1, &elements)?;
+
+    // A second passes: the ring's arc grows, the knob and the times may move; nothing else.
+    scene.advance_wall(Duration::from_secs(1));
+    scene.ui.world.wall.mono = scene.now;
+    scene.settle(&mut deco);
+    let (elements, ..) = paint(renderer, &mut deco, &scene);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    report.check(
+        &format!("{name}: a second damages the ring, the seek slider and its times only"),
+        damage_within(&damage, ring, &[ring, seek, times], scale),
+        format!("damage {damage:?} within {ring:?}, {seek:?}, {times:?}"),
+    );
+
+    // The CPU at 80 %: its dial eases over 300 ms, damaging its own cell; then nothing changes.
+    let mut hot: Stats = fixtures::stats();
+    hot.cpu_percent = Some(80.0);
+    model.stage(Staged::Upsert(Object::Stats(hot))).expect("the fixture stays within the bounds");
+    model.apply_done().expect("the fixture applies");
+    scene.ui.world.changed = DomainSet::STATS;
+    for component in &mut scene.ui.components {
+        component.model_changed(&model, &scene.ui.world);
+    }
+    let ui = &mut scene.ui;
+    if let Some(open) = ui.popup.as_mut() {
+        open.popup.model_changed(&model, &ui.world);
+    }
+    let cell = scene
+        .host
+        .widget_rect(popup, monitor::Dial::Cpu.widget())
+        .unwrap_or_default();
+    let mut halfway = Vec::new();
+    for step in 0..5 {
+        scene.now += Duration::from_millis(100);
+        scene.ui.world.wall.mono = scene.now;
+        scene.ui.bump(&mut scene.host, popup);
+        scene
+            .host
+            .ensure_layouts(&scene.ui, &mut deco, &scene.theme, scene.now, &mut scene.stats);
+        let (elements, ..) = paint(renderer, &mut deco, &scene);
+        let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+        if step == 0 {
+            halfway = damage.unwrap_or_default();
+        }
+    }
+    let settled = {
+        scene.now += Duration::from_millis(100);
+        scene.ui.world.wall.mono = scene.now;
+        scene.ui.bump(&mut scene.host, popup);
+        scene
+            .host
+            .ensure_layouts(&scene.ui, &mut deco, &scene.theme, scene.now, &mut scene.stats);
+        let (elements, ..) = paint(renderer, &mut deco, &scene);
+        render(renderer, &mut tracker, &mut target, 1, &elements)?
+    };
+    let cpu = scene
+        .host
+        .anchors(fixtures::OUTPUT, &scene.ui)
+        .into_iter()
+        .find(|anchor| anchor.key == "control-centre:dial:cpu")
+        .and_then(|anchor| anchor.label);
+    // Once it arrived only the time-bound slider and its times still change.
+    let allowed: Vec<Rectangle<i32, Physical>> = [seek, times]
+        .iter()
+        .map(|widget| physical_rect(Point::default(), grow(*widget, 1), scale))
+        .collect();
+    let quiet = settled
+        .iter()
+        .flatten()
+        .all(|r| allowed.iter().any(|allowed| allowed.contains_rect(*r)));
+    report.check(
+        &format!("{name}: the CPU dial eases within its own cell"),
+        cpu.as_deref() == Some("80%") && damage_within(&halfway, cell, &[cell, seek, times], scale) && quiet,
+        format!("{cpu:?}, halfway {halfway:?} within {cell:?}, settled {settled:?}"),
+    );
+    Ok(())
+}
+
+/// The `panel-power` scene at `output` (CMP.11, 04 §2.5, 03 §6.8.6): the power grid over the whole
+/// fixture output as `panel-toggle power` opens it, six tiles (the fixture's machine can
+/// hibernate), a 60 % scrim over the desktop and the bar. Checked by the CPU model, its anchors, an
+/// idle second render; the pointer on Reboot damages that tile only; pressing it arms it (the
+/// tile turns `negative`, the line under the grid says what the next press does) and damages the
+/// tile and that line only.
+pub(crate) fn preview_power_grid(
+    renderer: &mut VulkanRenderer,
+    decorations: &DecorationsConfig,
+    output: &PreviewOutput,
+    dir: &Path,
+    report: &mut Report,
+) -> Result<(), Box<dyn Error>> {
+    use super::{
+        component::PanelActivation,
+        host::MouseButton,
+        power_grid::{PowerChoice, TILE},
+    };
+
+    let name = output.name("panel-power");
+    let host_size = output.logical();
+    let scale = Scale::from(output.scale);
+    let mut deco = Decorations::new(decorations);
+    deco.text_renderer();
+    renderer.set_output_color(output.color);
+    let mut target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+
+    let mut scene = BarScene::new(decorations, output);
+    let mut model = fixtures::model();
+    fixtures::with_control_centre(&mut model, scene.now);
+    for component in &mut scene.ui.components {
+        component.model_changed(&model, &scene.ui.world);
+    }
+    scene.settle(&mut deco);
+
+    // The grid over the whole output, as the panel opens a popup that places itself.
+    let (world, components) = (&scene.ui.world, &mut scene.ui.components);
+    let cx = world.cx(fixtures::OUTPUT, None);
+    let grid = components
+        .iter_mut()
+        .find_map(|component| component.popup(&PopupId::PowerGrid, &cx))
+        .ok_or("a component has the power grid")?;
+    let spec = SurfaceSpec {
+        keyboard: grid.keyboard(),
+        ..SurfaceSpec::new(Band::Popup, fixtures::OUTPUT, grid.place().unwrap_or(Place::Cover))
+    };
+    let surface = scene.host.open(spec, scene.now);
+    scene.ui.surfaces.insert(surface, UiSurface::Popup);
+    scene.ui.popup = Some(OpenPopup {
+        id: surface,
+        output: fixtures::OUTPUT.to_owned(),
+        button: None,
+        popup: grid,
+    });
+    scene.settle(&mut deco);
+    let surfaces = [scene.bar, surface];
+    let mut layers = Layers::new(host_size);
+    let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+    let (elements, whole) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    render(renderer, &mut tracker, &mut target, 0, &elements)?;
+    report.check(
+        &format!("{name}: elements"),
+        whole,
+        "one element per primitive but missing icons",
+    );
+
+    let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
+    let anchor = |key: &str| anchors.iter().find(|anchor| anchor.key == key);
+    let tiles: Vec<&str> = anchors
+        .iter()
+        .filter(|anchor| anchor.key.starts_with("power:"))
+        .map(|anchor| anchor.key.as_str())
+        .collect();
+    let tile = |key: &str| anchor(key).map(|anchor| anchor.rect).unwrap_or_default();
+    report.check(
+        &format!("{name}: the grid"),
+        anchor("power-grid").is_some_and(|anchor| anchor.rect == Rectangle::from_size(host_size))
+            && tiles
+                == [
+                    "power:lock",
+                    "power:log-out",
+                    "power:sleep",
+                    "power:hibernate",
+                    "power:reboot",
+                    "power:shut-down",
+                ]
+            && tile("power:lock").size.w == TILE
+            && tile("power:lock").loc.y == tile("power:sleep").loc.y
+            && tile("power:hibernate").loc.y > tile("power:lock").loc.y
+            && tile("power:hibernate").loc.x == tile("power:lock").loc.x
+            && anchor("power:hibernate").is_some_and(|anchor| !anchor.state.disabled)
+            && anchor("power-grid:hint").and_then(|anchor| anchor.label.as_deref())
+                == Some("←→↑↓ to choose, Enter to press, Esc to close"),
+        format!("{tiles:?}"),
+    );
+
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{name}.png"));
+    write_png(&path, output, &pixels)?;
+    println!("wrote {}", path.display());
+    let frames = layers.frames(&scene, &surfaces);
+    check_pixels(&name, output, &pixels, &frames, &Pictures::none(), report);
+
+    // Drawn again, nothing changed: nothing is damaged.
+    scene.settle(&mut deco);
+    let (elements, _) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?;
+    report.check(
+        &format!("{name}: idle second render"),
+        damage.is_none(),
+        format!("damage {damage:?}"),
+    );
+
+    // The pointer on Reboot: that tile lights up, nothing else changes.
+    let reboot = tile("power:reboot");
+    if let Some(state) = scene.host.state_mut(surface) {
+        state.hover = Some(PowerChoice::Reboot.widget());
+    }
+    scene.host.invalidate(surface);
+    scene.settle(&mut deco);
+    let (elements, _) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    report.check(
+        &format!("{name}: hovering a tile damages it only"),
+        damaged_exactly(&damage, &[reboot], scale),
+        format!("damage {damage:?} within {reboot:?}"),
+    );
+
+    // A press arms it: the tile turns `negative` and the line under the grid says what is next.
+    let ui = &mut scene.ui;
+    let cx = ui.world.cx(fixtures::OUTPUT, None);
+    let open = ui.popup.as_mut().ok_or("the grid is open")?;
+    let intents = open.popup.activate(
+        &cx,
+        PowerChoice::Reboot.widget(),
+        PanelActivation::Click {
+            button: MouseButton::Left,
+            double: false,
+        },
+    );
+    report.check(
+        &format!("{name}: the first press only arms"),
+        intents.is_empty(),
+        format!("{intents:?}"),
+    );
+    scene.ui.bump(&mut scene.host, surface);
+    scene.settle(&mut deco);
+    let (elements, _) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
+    let armed = anchors.iter().find(|anchor| anchor.key == "power-grid:armed");
+    let line = armed.map(|anchor| anchor.rect).unwrap_or_default();
+    report.check(
+        &format!("{name}: arming damages the tile and the line under the grid only"),
+        armed.is_some_and(|anchor| anchor.label.as_deref() == Some("Press again to reboot"))
+            && anchors
+                .iter()
+                .any(|anchor| anchor.key == "power:reboot" && anchor.state.open)
+            && damage_within(&damage, reboot, &[reboot, line], scale),
+        format!("damage {damage:?} within {reboot:?} and {line:?}"),
+    );
+    let pixels = read(renderer, &target, output.fourcc())?;
+    let path = dir.join(format!("{}.png", output.name("panel-power-armed")));
+    write_png(&path, output, &pixels)?;
     Ok(())
 }

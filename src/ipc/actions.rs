@@ -158,7 +158,6 @@ fn unsupported_error(feature: &str) -> IpcError {
 /// What the `media` action asks a player (S2 A5 → 01's `MprisCmd`). MPRIS's `Stop` is not
 /// offered to the panel (a stopped player drops its track, which the media card would lose), so
 /// `stop` pauses.
-#[allow(dead_code)] // The media arm is S2 CMP.11's.
 pub(crate) fn mpris_command(command: MediaCommand) -> MprisCmd {
     match command {
         MediaCommand::PlayPause => MprisCmd::PlayPause,
@@ -507,8 +506,13 @@ impl Skarn {
                 Ok(()) => done(),
                 Err(_) => unsupported("audio"),
             },
-            // The control centre's media card (S2 CMP.11), through [`mpris_command`].
-            Action::Media { .. } => unsupported("media"),
+            // The control centre's media card (S2 CMP.11): the preferred player, through the
+            // helper ([`mpris_command`]); no player: nothing happens, without the helper it is
+            // `unsupported`.
+            Action::Media { command } => match self.panel_media_action(*command) {
+                Ok(()) => done(),
+                Err(_) => unsupported("media"),
+            },
         }
     }
 
