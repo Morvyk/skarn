@@ -177,8 +177,6 @@ fn slide(start: i32, len: i32, min: i32, max: i32) -> i32 {
 /// and 5 px above the bar, the newest nearest the bar, 8 px apart, and no taller than three
 /// quarters of the output: the oldest that would reach higher are left out. Pure: the owner
 /// (CMP) opens each toast [`Place::Fixed`] at the origin it gets here and animates moves itself.
-// The toasts stack with it (CMP.9).
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ToastStack {
     /// From the output's right edge.
@@ -199,7 +197,6 @@ impl Default for ToastStack {
     }
 }
 
-#[allow(dead_code)]
 impl ToastStack {
     /// The origins of toasts of `sizes`, newest first, on an output of `bounds` with the bar's
     /// strip `bar`: one per toast that fits, in the same order (the rest, the oldest, are left
