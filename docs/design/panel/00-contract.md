@@ -1039,6 +1039,40 @@ packages must do.`
   `panel_apply`. Captures show the placeholder, so PN checks of thumbnails read the display.
   Matching (tasks/matching.rs): pid ancestry, Flatpak/desktop id, binary/name, media name.
   `fixtures::with_task_media`. Anchors `task-preview[:window|:volume|:mute|:player]:<id>`.
+* **L47 (wave 11, KIT.15).** docs/UI-KIT.md (new, the kit and the panel host as built) and a
+  "Translucent panels" bullet in docs/HDR.md (numbers from a PQ/gamma-2.2 model at 203 nits, not from
+  a render). `ToastStack`'s `allow(dead_code)` is gone. Several kit modules still carry blanket
+  `allow(dead_code)` whose reasons are gone (row, grid, list, layout, time, menu, host `NoContent`,
+  place `SUBMENU_OVERLAP`): a clean-up. DOC.1's docs/PANEL.md should link to UI-KIT.md.
+* **L48 (wave 11, CMP.11).** The control centre (clock card with the seconds ring, weather over ten
+  bundled SVGs in data/weather compiled in with `include_bytes!`, media card, four dials) and the power
+  grid (`PopupId::PowerGrid`, a `Place::Cover` popup with its own scrim, so it is captured and only the
+  toggled output shows it). `Intent::Lock { then: Option<PowerAction> }`: Lock calls
+  `lock_internal(LockReason::PowerGrid)`; Sleep/Hibernate call it with `LockReason::Sleep` and send
+  `Power(Suspend)` at once (the sleep lock covers the gap); Refused sends nothing. Reboot needs two
+  presses within 3 s; a Challenge tile shows "Needs authentication" as a caption (popups have no tooltip
+  path). The arc and the needle come from one whole degree of the eased value. `media` acts on the
+  first playing player, else the first (docs/IPC.md says "the last that played": DOC.1 fixes it); with
+  no player it is ok and does nothing. The seek slider uses `SetControl(ControlKey::Seek)`.
+  `fixtures::with_control_centre(model, mono)` (later Upserts). `World.wall.mono` is refreshed every
+  `panel_apply`. The Nerd Font codepoints are from memory: check them with the font. Scenes
+  `panel-control-centre` (800 px tall output) and `panel-power`; `panel-bar` counts 13 hits.
+* **L49 (wave 11, CMP.12).** The clipboard manager is a popup at the pointer (`PopupId::Clipboard`,
+  `Place::AtPoint`, `World.pointer`, output-local logical, set by `panel_toggle_popup` for
+  keyboard-opened popups), so it is captured; a 1 px ring, no shadow. Up/Down/PgUp/PgDn move the
+  selection, Tab reaches nothing (L44), Home/End edit the field. Thumbnails the LRU evicted are not
+  re-requested (no intent for `panel_want_images`); a failed restore is only logged. The default bind is
+  `Super+V` (04 D16; A5's text says `Super+C`). A tall card flips upward and pins to the top margin.
+  Anchors `clipboard`, `clipboard:{search, wipe, status, hint}`, `clipboard:entry:<ClipId>`.
+* **L50 (wave 11, CMP.15).** The polkit dialog is a modal-manager `Dialog` (`ModalOwner::Polkit`,
+  `Outcome::Polkit`, `Panel.polkit: PolkitUi` with a cfg(test) `deaf` flag, `panel_polkit_drain` at the
+  start of `ui_apply`; its request is `polkit::Model`), so it is not a panel-host surface and has no
+  panel-layout anchors. It draws with S1's opaque theme (the manager's 0x80 scrim, not 03's 35 %). The
+  field is drawn by hand (no caret, no paste, no BackSpace repeat) and takes physical keys directly, so
+  no `UiKey` copies of secret text are kept. The identity dropdown is inline. Closing on Authorised or
+  Closed removes the owner (no PolkitCancel); Esc, Cancel and a refusal cancel. skarn-auth ends a request
+  after three failures. Not done: "polkit: Taken" in the control centre. TEST.8's scenario reads
+  `h.state.panel.polkit.model()` in process or the overlay, with physical keys.
 
 ---
 
