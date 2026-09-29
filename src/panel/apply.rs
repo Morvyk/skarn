@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use skarn_ipc::action::PanelPopupName;
 use skarn_panel_proto::panel::{Service, ServiceState};
-use smithay::input::keyboard::Keysym;
+use smithay::{input::keyboard::Keysym, utils::Point};
 use tracing::{debug, info, warn};
 
 use super::{
@@ -492,9 +492,11 @@ impl Skarn {
             PanelPopupName::ControlCentre => PopupId::ControlCentre,
             // The wallpaper picker is a popup over the whole output (CMP.13).
             PanelPopupName::Wallpaper => PopupId::WallpaperPicker,
-            // Dialogs rather than popups (03 §6.8.6, §6.10.2): their packages (CMP.11, CMP.12)
-            // open them here.
-            PanelPopupName::Clipboard | PanelPopupName::Power => {
+            // The clipboard manager opens at the pointer (CMP.12, 03 §6.10.2; the popup places
+            // itself).
+            PanelPopupName::Clipboard => PopupId::Clipboard,
+            // The power grid is a dialog rather than a popup (03 §6.8.6): CMP.11 opens it here.
+            PanelPopupName::Power => {
                 return PanelToggle::NotYet;
             }
         };
@@ -527,7 +529,18 @@ impl Skarn {
         if same {
             return true;
         }
+        // Where the pointer is on `output`, for the popups that open at it (CMP.12).
+        let pointer = {
+            let origin = self
+                .space
+                .outputs()
+                .find(|candidate| candidate.name() == output)
+                .and_then(|output| self.space.output_geometry(output))
+                .map_or(Point::default(), |geometry| geometry.loc);
+            self.pointer.current_location().to_i32_round() - origin
+        };
         let ui = &mut self.panel.ui;
+        ui.world.pointer = pointer;
         let bar = ui.bar_of(output);
         let (world, components) = (&ui.world, &mut ui.components);
         let cx = world.cx(output, None);
@@ -974,18 +987,10 @@ mod tests {
         };
         let _watchdog = Watchdog::new("panel-toggle");
         let launcher = toggle(PanelPopupName::Launcher, OutputRef::Focused);
-        // Without a component that has it, the action says so: the dialogs until their packages
-        // open them.
-        for popup in [
-            PanelPopupName::Clipboard,
-            PanelPopupName::Power,
-        ] {
-            let err = run(&mut h, &toggle(popup, OutputRef::Focused)).unwrap_err();
-            assert_eq!(
-                err.data,
-                Some(serde_json::json!({ "feature": format!("panel-{popup}") }))
-            );
-        }
+        // Without a component that has it, the action says so: the power grid until its package
+        // opens it.
+        let err = run(&mut h, &toggle(PanelPopupName::Power, OutputRef::Focused)).unwrap_err();
+        assert_eq!(err.data, Some(serde_json::json!({ "feature": "panel-power" })));
 
         let reply = run(&mut h, &launcher).unwrap();
         assert_eq!(reply.output.as_deref(), Some(OUT));

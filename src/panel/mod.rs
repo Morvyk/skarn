@@ -34,6 +34,8 @@ pub mod lock_screen;
 pub mod mixer;
 pub mod launcher;
 pub mod wallpaper;
+// The clipboard manager (CMP.12).
+pub mod clipboard;
 
 /// The panel's state (contract A2).
 #[derive(Debug, Default)]

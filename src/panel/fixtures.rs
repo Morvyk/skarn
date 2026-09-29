@@ -21,6 +21,8 @@ use skarn_panel_proto::panel::{
 };
 // The wallpapers (CMP.13).
 use skarn_panel_proto::panel::{FolderState, WallpaperFolder, WallpaperId, WallpaperItem};
+// The clipboard manager (CMP.12).
+use skarn_panel_proto::panel::{ClipEntry, ClipId, ClipKind, FileItem};
 
 use super::{
     core::model::{PanelModel, Staged},
@@ -1017,6 +1019,110 @@ pub fn with_task_media(model: &mut PanelModel, mono: Duration) {
     model
         .stage(Staged::Upsert(Object::Player(player)))
         .expect("the fixture stays within the bounds");
+    model.apply_done().expect("the fixture applies");
+}
+
+// ---- the clipboard manager (CMP.12) -------------------------------------------------------
+
+/// The picture entry's thumbnail, and the colour of the stand-in pixels the scenes define for it.
+pub const CLIP_IMAGE: ImageId = ImageId([0xc1; 16]);
+pub const CLIP_IMAGE_COLOUR: Rgba = Rgba::rgb(0x2e, 0x86, 0xab);
+/// The thumbnail of the photo in the files entry.
+pub const CLIP_FILE_THUMB: ImageId = ImageId([0xc2; 16]);
+pub const CLIP_FILE_THUMB_COLOUR: Rgba = Rgba::rgb(0xd8, 0xa4, 0x5a);
+
+/// The fixture's history, oldest first (ids 1 to 6): a link, a colour, three files and two more
+/// left out, a picture, some code and a word.
+pub fn clipboard_entries() -> Vec<ClipEntry> {
+    let entry = |id: u64, kind: ClipKind, search: &str, source: Option<&str>| ClipEntry {
+        id: ClipId(id),
+        kind,
+        search_text: search.to_owned(),
+        copied_unix_ms: UNIX_MS - (7 - id as i64) * 60_000,
+        source_app: source.map(str::to_owned),
+    };
+    let file = |name: &str, dir: &str, icon: &str, exists: bool, thumb: Option<ImageId>| FileItem {
+        name: name.to_owned(),
+        path: format!("{dir}/{name}"),
+        icon: IconRef::Name(icon.to_owned()),
+        exists,
+        thumb,
+    };
+    let dir = "/home/user/Documents/Projects/Skarn/design/drafts";
+    vec![
+        entry(
+            1,
+            ClipKind::Link {
+                url: "https://docs.rs/smithay/0.7.0/smithay/wayland/selection/index.html".into(),
+            },
+            "https://docs.rs/smithay/0.7.0/smithay/wayland/selection/index.html",
+            Some("firefox"),
+        ),
+        entry(
+            2,
+            ClipKind::Color {
+                rgba: [0x3a, 0x5f, 0x8c, 0xff],
+                text: "#3a5f8c".into(),
+            },
+            "#3a5f8c",
+            None,
+        ),
+        entry(
+            3,
+            ClipKind::Files {
+                items: vec![
+                    file("Report Q3.pdf", dir, "application-pdf", true, None),
+                    file("photo.jpg", dir, "image-jpeg", true, Some(CLIP_FILE_THUMB)),
+                    file("old-notes.txt", dir, "text-plain", false, None),
+                ],
+                more: 2,
+            },
+            &format!("report q3.pdf {dir}/report q3.pdf photo.jpg {dir}/photo.jpg old-notes.txt {dir}/old-notes.txt")
+                .to_lowercase(),
+            Some("org.kde.dolphin"),
+        ),
+        entry(
+            4,
+            ClipKind::Image {
+                thumb: Some(CLIP_IMAGE),
+                width: 1920,
+                height: 1080,
+                mime: "image/png".into(),
+                bytes: 2_202_009,
+            },
+            "",
+            None,
+        ),
+        entry(
+            5,
+            ClipKind::Text {
+                preview: "fn main() {\n    let clipboard = history.newest();\n    println!(\"{clipboard:?}\");\n}\n"
+                    .into(),
+                bytes: 84,
+            },
+            "fn main() {\n    let clipboard = history.newest();\n    println!(\"{clipboard:?}\");\n}\n",
+            Some("org.kde.konsole"),
+        ),
+        entry(
+            6,
+            ClipKind::Text {
+                preview: "alpha".into(),
+                bytes: 5,
+            },
+            "alpha",
+            Some("firefox"),
+        ),
+    ]
+}
+
+/// `model` with the fixture's clipboard history added, as a later `Done` adds it (kept out of
+/// [`model`], whose domains are the components' own).
+pub fn with_clipboard(model: &mut PanelModel) {
+    let mut stage = |op| model.stage(op).expect("the fixture stays within the bounds");
+    stage(Staged::Snapshot(Domain::Clipboard));
+    for entry in clipboard_entries() {
+        stage(Staged::Upsert(Object::ClipEntry(entry)));
+    }
     model.apply_done().expect("the fixture applies");
 }
 
