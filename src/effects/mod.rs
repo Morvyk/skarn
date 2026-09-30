@@ -32,3 +32,6 @@ pub use rules::{
     resolve_layer, resolve_panel, resolve_window, BlurMode, BlurOverrides, BlurParams, EffectSet, LayerSubject,
     PanelSubject, Resolution, Resolved, Rules, Subject, WindowSubject, X11Subject,
 };
+
+#[cfg(test)]
+mod seat_tests;
