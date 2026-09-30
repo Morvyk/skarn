@@ -1393,6 +1393,32 @@ mod tests {
         let config = panel("").unwrap();
         assert_eq!(config, PanelConfig::default());
         assert!(!parse("").unwrap().general.panel, "L1: the panel is off by default");
+        // `[panel.effects]`: a table for every group and kind, all empty (built apart: the `json!`
+        // macro's recursion limit).
+        let tables = [
+            "all",
+            "popups",
+            "menus",
+            "covers",
+            "bar",
+            "launcher",
+            "calendar",
+            "notifications",
+            "mixer",
+            "control_centre",
+            "task_preview",
+            "task_overflow",
+            "clipboard",
+            "wallpaper_picker",
+            "power_grid",
+            "task_menu",
+            "tray_menu",
+            "tooltip",
+            "toast",
+            "lock",
+        ];
+        let effects: serde_json::Map<String, serde_json::Value> =
+            tables.into_iter().map(|name| (name.to_owned(), json!({}))).collect();
         assert_eq!(
             serde_json::to_value(&config).unwrap(),
             json!({
@@ -1413,7 +1439,8 @@ mod tests {
                               "transition_ms": 400},
                 "mixer": {"max_volume": 100, "step": 5},
                 "tray": {"enable": true},
-                "system_monitor": {"gpu": "auto"}
+                "system_monitor": {"gpu": "auto"},
+                "effects": effects
             })
         );
         let env = env();
@@ -2092,6 +2119,8 @@ gpu = "nvidia"
             (&[("panel.wallpaper.fill", json!("stretch"))], "components"),
             (&[("panel.wallpaper.transition_ms", json!(0))], "components"),
             (&[("panel.clipboard.ignore_apps", json!([]))], "components"),
+            (&[("panel.effects.popups.blur", json!(true))], "effects"),
+            (&[("panel.effects.bar.opacity", json!(0.9))], "effects"),
             (&[("idle.lock_after", json!(0))], "idle"),
             (&[("idle.screen_off_after", json!(60))], "idle"),
             (&[("panel.sandbox", json!(false))], "helper"),

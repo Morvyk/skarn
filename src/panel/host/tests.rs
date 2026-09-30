@@ -46,6 +46,7 @@ use crate::{
         headless::{headless_for_tests, HeadlessOutputSpec},
     },
     config::Config,
+    effects::{rules::BlurMode, state::PanelRules, Effects, PanelKind},
     input::{
         seat_tests::{App, Harness, Toplevel, Watchdog},
         InputSource,
@@ -2285,4 +2286,331 @@ fn a_click_on_a_bar_button_opens_its_popup_above_it_as_the_owner_would() {
         .filter(|(_, _, event)| matches!(event, ShellActivation::Click { .. }))
         .collect();
     assert_eq!(clicks, [(popup, FIELD, left)]);
+}
+
+/*
+ * Effects: kinds, `[panel.effects]`, `[[panel_rule]]` and opacity (EFX.9)
+ */
+
+/// The host's share of the rules of `text` at the generation of a fresh [`Effects`].
+fn rules_of(text: &str) -> PanelRules {
+    Effects::new(&crate::config::parse(text).unwrap()).panel_rules()
+}
+
+/// A host with [`OUT`] known and the rules of `text`.
+fn host_with(text: &str) -> ShellHost {
+    let mut host = ShellHost::new();
+    host.set_output(OUT, (1280, 720).into(), 1.5, OutputView::default());
+    host.set_effects(rules_of(text));
+    host
+}
+
+fn opened(host: &mut ShellHost, spec: SurfaceSpec) -> ShellId {
+    host.open(spec, Duration::ZERO)
+}
+
+fn popup_of(kind: PanelKind) -> SurfaceSpec {
+    SurfaceSpec {
+        kind,
+        ..SurfaceSpec::new(Band::Popup, OUT, Place::Centred)
+    }
+}
+
+#[test]
+fn a_spec_knows_its_kind_from_its_band_and_its_constructor() {
+    let kind = |spec: SurfaceSpec| spec.kind;
+    assert_eq!(kind(SurfaceSpec::bar(OUT)), PanelKind::Bar);
+    assert_eq!(kind(SurfaceSpec::new(Band::Toast, OUT, Place::Centred)), PanelKind::Toast);
+    assert_eq!(kind(SurfaceSpec::new(Band::Secure, OUT, Place::Cover)), PanelKind::Lock);
+    assert_eq!(kind(SurfaceSpec::new(Band::Popup, OUT, Place::Centred)), PanelKind::Popup);
+    assert_eq!(
+        kind(SurfaceSpec::menu(OUT, Place::Centred, None, false)),
+        PanelKind::TaskMenu
+    );
+    let tooltip = SurfaceSpec::tooltip(OUT, rect(0, 0, 10, 10), ShellId(1));
+    assert_eq!(kind(tooltip), PanelKind::Tooltip);
+    // The wallpaper has no kind: nothing is behind it, the rules do not address it.
+    let wallpaper = SurfaceSpec::wallpaper(OUT);
+    assert_eq!(crate::effects::subject::panel_kind_of(&wallpaper), None);
+    assert!(crate::effects::subject::panel_subject(&wallpaper).is_none());
+    assert_eq!(
+        crate::effects::subject::panel_kind_of(&SurfaceSpec::bar(OUT)),
+        Some(PanelKind::Bar)
+    );
+    // The radii: a card's, none for the bar, the lock screen and what covers the output.
+    assert_eq!(SurfaceSpec::bar(OUT).corner_radii, [0.0; 4]);
+    assert_eq!(
+        SurfaceSpec::menu(OUT, Place::Centred, None, false).corner_radii,
+        ShadowStyle::POPUP.radii
+    );
+    assert_eq!(
+        SurfaceSpec::new(Band::Toast, OUT, Place::Centred).corner_radii,
+        ShadowStyle::TOAST.radii
+    );
+    assert_eq!(SurfaceSpec::new(Band::Secure, OUT, Place::Cover).corner_radii, [0.0; 4]);
+}
+
+#[test]
+fn every_popup_id_names_its_kind() {
+    use crate::panel::component::PopupId;
+
+    let item = skarn_panel_proto::panel::ItemId(3);
+    let ids = [
+        (PopupId::Launcher, PanelKind::Launcher),
+        (PopupId::Calendar, PanelKind::Calendar),
+        (PopupId::Notifications, PanelKind::Notifications),
+        (PopupId::Mixer, PanelKind::Mixer),
+        (PopupId::ControlCentre, PanelKind::ControlCentre),
+        (PopupId::TaskPreview("a".into()), PanelKind::TaskPreview),
+        (PopupId::TaskMenu("a".into()), PanelKind::TaskMenu),
+        (PopupId::TrayMenu { item, generation: 1 }, PanelKind::TrayMenu),
+        (PopupId::TaskOverflow, PanelKind::TaskOverflow),
+        (PopupId::WallpaperPicker, PanelKind::WallpaperPicker),
+        (PopupId::PowerGrid, PanelKind::PowerGrid),
+        (PopupId::Clipboard, PanelKind::Clipboard),
+    ];
+    for (id, kind) in &ids {
+        assert_eq!(id.kind(), *kind, "{id:?}");
+    }
+    // Every named kind of the rules but the bar, the toast, the tooltip and the lock screen is a
+    // popup of the panel.
+    for kind in PanelKind::NAMED {
+        let opener = !matches!(
+            kind,
+            PanelKind::Bar | PanelKind::Toast | PanelKind::Tooltip | PanelKind::Lock
+        );
+        assert_eq!(ids.iter().any(|(_, named)| *named == kind), opener, "{kind:?}");
+    }
+    // What a menu is, by its opener.
+    assert_eq!(ids[7].0.menu_kind(), PanelKind::TrayMenu);
+    assert_eq!(PopupId::Launcher.menu_kind(), PanelKind::TaskMenu);
+}
+
+#[test]
+fn a_submenu_is_a_menu_of_its_parents_kind() {
+    let mut host = host_with("[panel.effects.tray_menu]\nopacity = 0.8\n");
+    let root = opened(&mut host, SurfaceSpec::menu(OUT, Place::Centred, None, false));
+    host.update(root, |spec| spec.kind = PanelKind::TrayMenu);
+    let sub = opened(&mut host, SurfaceSpec::menu(OUT, Place::Centred, Some(root), true));
+    assert_eq!(host.spec(sub).unwrap().kind, PanelKind::TrayMenu);
+    assert_eq!(host.effects(sub).unwrap().opacity(), 0.8);
+    // A menu opened from a popup is not its popup's kind.
+    let launcher = opened(&mut host, popup_of(PanelKind::Launcher));
+    let menu = opened(&mut host, SurfaceSpec::menu(OUT, Place::Centred, Some(launcher), false));
+    assert_eq!(host.spec(menu).unwrap().kind, PanelKind::TaskMenu);
+}
+
+#[test]
+fn a_rule_matching_a_kind_changes_the_resolved_opacity_of_that_surface_only() {
+    let mut host = host_with("[[panel_rule]]\nkind = \"launcher\"\nopacity = 0.8\n");
+    let launcher = opened(&mut host, popup_of(PanelKind::Launcher));
+    let calendar = opened(&mut host, popup_of(PanelKind::Calendar));
+    let bar = opened(&mut host, SurfaceSpec::bar(OUT));
+    assert_eq!(host.effects(launcher).unwrap().opacity(), 0.8);
+    assert_eq!(host.effects(launcher).unwrap().matched, [1]);
+    assert_eq!(host.opacity(calendar), 1.0);
+    assert_eq!(host.opacity(bar), 1.0);
+    assert!(host.effects(calendar).unwrap().matched.is_empty());
+    // The wallpaper is not addressed and takes nothing.
+    let wallpaper = opened(&mut host, SurfaceSpec::wallpaper(OUT));
+    assert!(host.effects(wallpaper).is_none());
+    assert_eq!(host.opacity(wallpaper), 1.0);
+
+    // A rule by output.
+    let mut host = host_with("[[panel_rule]]\noutput = \"OUT-2\"\nopacity = 0.5\n");
+    let here = opened(&mut host, popup_of(PanelKind::Mixer));
+    let there = opened(
+        &mut host,
+        SurfaceSpec {
+            output: "OUT-2".into(),
+            ..popup_of(PanelKind::Mixer)
+        },
+    );
+    assert_eq!((host.opacity(here), host.opacity(there)), (1.0, 0.5));
+}
+
+#[test]
+fn panel_effects_tables_apply_by_group_then_kind_then_rule() {
+    let text = "[panel.effects.all]\nopacity = 0.9\nblur_size = 5\n\
+                [panel.effects.popups]\nopacity = 0.8\n\
+                [panel.effects.calendar]\nopacity = 0.7\n\
+                [[panel_rule]]\nkind = \"mixer\"\nopacity = 0.6\n";
+    let mut host = host_with(text);
+    let opacity = |host: &mut ShellHost, kind| {
+        let id = opened(host, popup_of(kind));
+        host.effects(id).unwrap().opacity()
+    };
+    // The kind beats its group, the group beats `all`, a rule beats the tables.
+    assert_eq!(opacity(&mut host, PanelKind::Calendar), 0.7);
+    assert_eq!(opacity(&mut host, PanelKind::Launcher), 0.8);
+    assert_eq!(opacity(&mut host, PanelKind::Mixer), 0.6);
+    assert_eq!(opacity(&mut host, PanelKind::Tooltip), 0.9);
+    // The catch-all `Popup` is in the group `popups` and in `all`.
+    assert_eq!(opacity(&mut host, PanelKind::Popup), 0.8);
+    // A field no later table sets stays (blur_size from `all`), laid over `[blur]`.
+    let id = opened(&mut host, popup_of(PanelKind::Calendar));
+    assert_eq!(host.effects(id).unwrap().blur.size, 5.0);
+    assert_eq!(host.effects(id).unwrap().blur.passes, 3);
+    // The bar's one default: it blurs only what is below the windows.
+    let bar = opened(&mut host, SurfaceSpec::bar(OUT));
+    assert!(host.effects(bar).unwrap().blur.xray);
+    assert!(!host.effects(id).unwrap().blur.xray);
+}
+
+#[test]
+fn a_new_generation_resolves_again_and_only_a_changed_result_repaints() {
+    let first = crate::config::parse("[panel.effects.launcher]\nopacity = 0.8\n").unwrap();
+    let mut effects = Effects::new(&first);
+    let mut host = ShellHost::new();
+    host.set_output(OUT, (1280, 720).into(), 1.5, OutputView::default());
+    host.set_effects(effects.panel_rules());
+    let launcher = opened(&mut host, popup_of(PanelKind::Launcher));
+    let calendar = opened(&mut host, popup_of(PanelKind::Calendar));
+    let resolved = host.resolutions();
+    assert_eq!(host.opacity(launcher), 0.8);
+    host.take_repaints();
+
+    // The same rules again (a reload that changed nothing here): the generation moved, so every
+    // surface is resolved again, and nothing repaints.
+    effects.apply_config(&first);
+    assert_eq!(effects.generation(), 2);
+    host.set_effects(effects.panel_rules());
+    assert_eq!(host.resolutions(), resolved + 2);
+    assert!(host.take_repaints().is_empty());
+
+    // Another opacity for the launcher: one surface changed, the output repaints.
+    let second = crate::config::parse("[panel.effects.launcher]\nopacity = 0.6\n").unwrap();
+    effects.apply_config(&second);
+    host.set_effects(effects.panel_rules());
+    assert_eq!(host.opacity(launcher), 0.6);
+    assert_eq!(host.opacity(calendar), 1.0);
+    assert_eq!(host.take_repaints(), BTreeSet::from([OUT.to_owned()]));
+
+    // Reading, painting and an update that keeps the kind and the output do not run the engine.
+    let resolved = host.resolutions();
+    host.update(launcher, |spec| spec.dismiss = Dismiss::Explicit);
+    host.invalidate(launcher);
+    assert_eq!(host.resolutions(), resolved);
+    // A new kind does.
+    host.update(launcher, |spec| spec.kind = PanelKind::Calendar);
+    assert_eq!(host.resolutions(), resolved + 1);
+    assert_eq!(host.opacity(launcher), 1.0);
+}
+
+#[test]
+fn the_lock_screen_takes_opacity_and_never_blur() {
+    let text = "[panel.effects.all]\nblur = true\nopacity = 0.9\n[[panel_rule]]\nkind = \"all\"\nblur_size = 30\n";
+    let mut host = host_with(text);
+    let lock = opened(&mut host, SurfaceSpec::new(Band::Secure, OUT, Place::Cover));
+    let popup = opened(&mut host, popup_of(PanelKind::Launcher));
+    let bar = opened(&mut host, SurfaceSpec::bar(OUT));
+    assert!(!host.effects(lock).unwrap().blurred());
+    assert_eq!(host.effects(lock).unwrap().resolved.blur, BlurMode::Off);
+    assert_eq!(host.effects(lock).unwrap().opacity(), 0.9);
+    assert!(host.effects(popup).unwrap().blurred());
+    assert!(host.effects(bar).unwrap().blurred());
+    assert_eq!(host.effects(popup).unwrap().blur.size, 30.0);
+    // The tables refuse it outright where they can.
+    let error = crate::config::parse("[panel.effects.lock]\nblur = true\n").unwrap_err();
+    assert!(error.contains("nothing is drawn behind the lock screen"), "{error}");
+    assert!(crate::config::parse("[panel.effects.lock]\nopacity = 0.9\n").is_ok());
+    assert!(crate::config::parse("[panel.effects.bar]\nblur = \"client\"\n").is_err());
+}
+
+#[test]
+fn the_compositors_config_apply_hands_the_host_its_rules() {
+    let Some((mut harness, source)) = panel_harness() else {
+        return;
+    };
+    let bar = harness.state.panel.host.bar(OUT).expect("the panel opened a bar");
+    assert_eq!(harness.state.panel.host.opacity(bar), 1.0);
+    let popup = opened(&mut harness.state.panel.host, popup_of(PanelKind::Calendar));
+    source.set(popup, TestSurface::Popup);
+
+    let mut config = panel(true, &Config::default());
+    config.panel.effects = toml::from_str("[popups]\nopacity = 0.75\n[bar]\nopacity = 0.95\n").unwrap();
+    harness.state.effects_apply_config(&config);
+    assert_eq!(harness.state.panel.host.opacity(bar), 0.95);
+    assert_eq!(harness.state.panel.host.opacity(popup), 0.75);
+    assert_eq!(harness.state.panel.host.effects(popup).unwrap().kind, PanelKind::Calendar);
+
+    // A `[[panel_rule]]` is read with the tables, and a reload without either gives it back.
+    config.panel_rule = crate::config::parse("[[panel_rule]]\nkind = \"calendar\"\nopacity = 0.5\n")
+        .unwrap()
+        .panel_rule;
+    harness.state.effects_apply_config(&config);
+    assert_eq!(harness.state.panel.host.opacity(popup), 0.5);
+    harness.state.effects_apply_config(&panel(true, &Config::default()));
+    assert_eq!(harness.state.panel.host.opacity(popup), 1.0);
+    assert_eq!(harness.state.panel.host.opacity(bar), 1.0);
+}
+
+/// The popup band's elements of the headless output, front to back: id, commit and the alpha of
+/// a solid's colour.
+fn popup_band(harness: &mut Harness, output: &Output) -> Vec<(Id, CommitCounter, Option<f32>)> {
+    let now: Duration = harness.state.clock.now().into();
+    let scale = smithay::utils::Scale::from(1.0);
+    let sdr = crate::color::OutputColorState::SDR;
+    let id = output.user_data().get::<OutputId>().copied().unwrap();
+    let state = &mut harness.state;
+    let device = state.backend.devices.get_mut(&id.node).unwrap();
+    let mut shell = state.panel.scene(now, false).expect("the panel has surfaces");
+    shell.begin(output, &mut device.renderer, &mut state.decorations);
+    shell
+        .band(Band::Popup, output, &mut device.renderer, &mut state.decorations, scale, &sdr)
+        .iter()
+        .map(|element| {
+            let alpha = match element {
+                crate::backend::render_elements::SkarnRenderElement::Solid(solid) => Some(solid.inner().color().a()),
+                _ => None,
+            };
+            (element.id().clone(), element.current_commit(), alpha)
+        })
+        .collect()
+}
+
+#[test]
+fn the_rules_opacity_multiplies_into_the_painted_alpha_and_damages_only_its_surface() {
+    let Some((mut harness, output, source)) = rendering() else {
+        return;
+    };
+    let now: Duration = harness.state.clock.now().into();
+    let host = &mut harness.state.panel.host;
+    let card = |place: Place| SurfaceSpec {
+        kind: PanelKind::Launcher,
+        ..SurfaceSpec::new(Band::Popup, HEADLESS, place)
+    };
+    let left = host.open(card(Place::Fixed((20, 20).into())), now);
+    let right = SurfaceSpec {
+        kind: PanelKind::Calendar,
+        ..card(Place::Fixed((340, 20).into()))
+    };
+    let right = host.open(right, now);
+    source.set(left, TestSurface::Popup);
+    source.set(right, TestSurface::Popup);
+    let before = popup_band(&mut harness, &output);
+    // Three elements a card (the field's caret and fill, the card's), the later card in front:
+    // the right one's first.
+    assert_eq!(before.len(), 6, "{before:?}");
+    let (front, back) = (&before[..3], &before[3..]);
+    assert!(back[2].2.unwrap() > 0.9, "{back:?}");
+    let again = popup_band(&mut harness, &output);
+    assert_eq!(again, before, "an idle repaint changes nothing");
+
+    // The launcher (`left`, the back one) gets a rule: the alpha of its fills follows, and the
+    // other surface's elements are the very same at the same commits.
+    let mut config = Config::default();
+    config.panel.effects = toml::from_str("[launcher]\nopacity = 0.5\n").unwrap();
+    harness.state.effects_apply_config(&config);
+    let after = popup_band(&mut harness, &output);
+    assert_eq!(&after[..3], front, "the other surface is untouched");
+    for (faded, plain) in after[3..].iter().zip(back) {
+        assert_eq!(faded.0, plain.0);
+        if let (Some(faded), Some(plain)) = (faded.2, plain.2) {
+            assert!((faded - plain * 0.5).abs() < 1e-3, "{after:?} {before:?}");
+        }
+    }
+    assert_ne!(after[5].1, back[2].1, "the launcher's card is a new commit");
+    // And once more, unchanged.
+    assert_eq!(popup_band(&mut harness, &output), after);
 }

@@ -18,7 +18,7 @@ use skarn_ipc::{Action, BindValue};
 use super::Config;
 use crate::{
     effects::{
-        config::{BlurSetting, EffectFields, PanelEffects, PanelGroup, PanelSel},
+        config::{BlurSetting, EffectFields, PanelEffects, PanelGroup, PanelKind, PanelSel},
         rules::Rules,
     },
     helpers,
@@ -252,10 +252,9 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
     lines.push(format!("  workspaces: {}", cfg.workspaces.describe()));
     lines.push(format!("  ipc: {}", cfg.ipc.describe()));
     lines.push(format!("  screenshot: {}", cfg.screenshot.describe()));
-    // `[panel.effects]` is `[panel]`'s (EFX.9): until it exists the tables are the defaults.
-    let panel_effects = PanelEffects::default();
+    let panel_effects = &cfg.panel.effects;
     lines.push(format!("  blur: {}", cfg.blur.describe()));
-    for line in Rules::from_config(cfg, &panel_effects).describe() {
+    for line in Rules::from_config(cfg, panel_effects).describe() {
         lines.push(format!("  {line}"));
     }
     for line in panel_lines(cfg, env, facts) {
@@ -335,7 +334,7 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
         let (chord, origin) = (bind.chord.describe(), bind.origin.as_str());
         lines.push(format!("  bind {chord} -> {} ({origin})", bind.action.name()));
     }
-    for note in notes(cfg).into_iter().chain(effect_notes(cfg, &panel_effects)) {
+    for note in notes(cfg).into_iter().chain(effect_notes(cfg, panel_effects)) {
         lines.push(format!("  note: {note}"));
     }
     lines
@@ -508,6 +507,27 @@ struct RuleView {
     catch_all: bool,
     /// A `[[panel_rule]]` that names the group `all` (which has the lock screen in it).
     names_all: bool,
+    /// A `[[panel_rule]]`: whether it can reach the bar (painted with `panel_background`) and
+    /// whether it can reach a surface painted with `panel_popup_background`.
+    panel_reach: (bool, bool),
+}
+
+/// Whether a surface of `kind` is painted with `panel_background` and not with
+/// `panel_popup_background`: the bar. The lock screen (no blur) is not a popup either.
+fn reach_bar(kind: PanelKind) -> bool {
+    matches!(kind, PanelKind::Bar | PanelKind::Lock)
+}
+
+/// What a `[panel.effects]` table reaches, as [`RuleView::panel_reach`]: a group or `all` by its
+/// members.
+fn table_reach(name: &str) -> (bool, bool) {
+    match PanelSel::parse(name) {
+        Ok(sel) => (
+            sel.contains(PanelKind::Bar),
+            PanelKind::NAMED.iter().any(|&kind| !reach_bar(kind) && sel.contains(kind)),
+        ),
+        Err(_) => (false, false),
+    }
 }
 
 fn rule_views(cfg: &Config) -> Vec<RuleView> {
@@ -526,6 +546,7 @@ fn rule_views(cfg: &Config) -> Vec<RuleView> {
             effects: rule.effects(),
             catch_all: rule.matcher().is_empty() && rule.exclude.is_none(),
             names_all: false,
+            panel_reach: (false, false),
         });
     }
     for (at, rule) in cfg.layer_rule.iter().enumerate() {
@@ -535,6 +556,7 @@ fn rule_views(cfg: &Config) -> Vec<RuleView> {
             effects: rule.effects(),
             catch_all: rule.matcher().is_empty() && rule.exclude.is_none(),
             names_all: false,
+            panel_reach: (false, false),
         });
     }
     for (at, rule) in cfg.panel_rule.iter().enumerate() {
@@ -547,6 +569,13 @@ fn rule_views(cfg: &Config) -> Vec<RuleView> {
                 .kind
                 .as_ref()
                 .is_some_and(|kind| kind.any(|sel| *sel == PanelSel::Group(PanelGroup::All))),
+            panel_reach: match &rule.kind {
+                None => (true, true),
+                Some(kinds) => (
+                    kinds.any(|sel| sel.contains(PanelKind::Bar)),
+                    kinds.any(|sel| PanelKind::NAMED.iter().any(|&kind| !reach_bar(kind) && sel.contains(kind))),
+                ),
+            },
         });
     }
     views
@@ -627,26 +656,71 @@ pub fn effect_notes(cfg: &Config, panel_effects: &PanelEffects) -> Vec<String> {
             ));
         }
     }
-    // Panel surfaces are drawn over their blur, so an opaque panel colour hides it.
-    if cfg.decorations.panel_background.a >= 240 {
-        let blurs = |fx: &EffectFields| fx.blur == Some(BlurSetting::On);
-        let mut blurring: Vec<String> = views
-            .iter()
-            .filter(|view| view.table == "panel_rule" && blurs(&view.effects))
-            .map(|view| view.name.clone())
-            .collect();
-        blurring.extend(
-            panel_effects
-                .tables()
-                .into_iter()
-                .filter(|(_, fields)| blurs(&fields.effects()))
-                .map(|(name, _)| format!("[panel.effects.{name}]")),
-        );
-        for who in blurring {
+    // Panel surfaces are drawn over their blur, so an opaque panel colour hides it: the bar's
+    // `panel_background`, the popups' `panel_popup_background`.
+    let (bar_hides, popup_hides) = (
+        cfg.decorations.panel_background.a >= 240,
+        cfg.decorations.panel_popup_background.a >= 240,
+    );
+    let blurs = |fx: &EffectFields| fx.blur == Some(BlurSetting::On);
+    let mut blurring: Vec<(String, (bool, bool))> = views
+        .iter()
+        .filter(|view| view.table == "panel_rule" && blurs(&view.effects))
+        .map(|view| (view.name.clone(), view.panel_reach))
+        .collect();
+    blurring.extend(
+        panel_effects
+            .tables()
+            .into_iter()
+            .filter(|(_, fields)| blurs(&fields.effects()))
+            .map(|(name, _)| (format!("[panel.effects.{name}]"), table_reach(name))),
+    );
+    for (who, (bar, popups)) in &blurring {
+        if *bar && bar_hides {
             notes.push(format!(
                 "{who} blurs panel surfaces, but [decorations] panel_background is at least 94% opaque: the panel \
                  is drawn over the blur: lower panel_background's alpha to show it"
             ));
+        } else if *popups && popup_hides {
+            notes.push(format!(
+                "{who} blurs panel surfaces, but [decorations] panel_popup_background is at least 94% opaque: the \
+                 popups are drawn over the blur: lower panel_popup_background's alpha to show it"
+            ));
+        }
+    }
+    // The popups' background is held at 90 % unless a `[panel.effects]` table blurs them, and
+    // even then at 40 % (`PanelTheme::from_config`): a rule does not lift the clamp.
+    let popup_alpha = cfg.decorations.panel_popup_background.a;
+    let percent = (u32::from(popup_alpha) * 100 + 127) / 255;
+    let table_lifts = panel_effects
+        .tables()
+        .into_iter()
+        .any(|(name, fields)| blurs(&fields.effects()) && table_reach(name).1);
+    if popup_alpha < 230 && !table_lifts {
+        for (who, (_, popups)) in blurring.iter().filter(|(who, _)| who.starts_with("panel_rule")) {
+            if *popups {
+                notes.push(format!(
+                    "{who} blurs popups, but panel_popup_background ({percent}% opaque) is held at 90%: only a \
+                     [panel.effects] table with blur = true lowers that to 40%, a [[panel_rule]] does not"
+                ));
+            }
+        }
+    } else if table_lifts && popup_alpha < 102 {
+        notes.push(format!(
+            "[decorations] panel_popup_background ({percent}% opaque) is held at 40% while [panel.effects] blurs popups"
+        ));
+    }
+    // The tables of `[panel.effects]` are checked like the rules' fields.
+    for (name, fields) in panel_effects.tables() {
+        let fx = fields.effects();
+        if !cfg.blur.enabled && fx.sets_blur() && fx.blur != Some(BlurSetting::Off) {
+            notes.push(format!(
+                "[panel.effects.{name}] sets blur, but [blur] enabled = false: nothing is blurred"
+            ));
+        }
+        if fx.blur_size.is_some() || fx.blur_passes.is_some() {
+            let who = format!("[panel.effects.{name}]");
+            notes.extend(reach(&who, fx.blur_size, fx.blur_passes, fx.blur_passes.is_some()));
         }
     }
     if panel_effects.all.blur == Some(BlurSetting::On) {
@@ -1061,7 +1135,8 @@ mod tests {
     }
 
     fn effect_notes_of(text: &str) -> Vec<String> {
-        effect_notes(&parse(text).unwrap(), &PanelEffects::default())
+        let cfg = parse(text).unwrap();
+        effect_notes(&cfg, &cfg.panel.effects)
     }
 
     #[test]
@@ -1187,11 +1262,11 @@ mod tests {
 
     #[test]
     fn a_panel_rule_for_all_with_blur_skips_the_lock_screen() {
-        let text = "[decorations]\npanel_background = \"#20232680\"\n[[panel_rule]]\nkind = [\"all\"]\nblur = true\n\
+        let text = "[decorations]\npanel_background = \"#20232680\"\npanel_popup_background = \"#202326e6\"\n[[panel_rule]]\nkind = [\"all\"]\nblur = true\n\
                     [[panel_rule]]\nkind = \"popups\"\nblur = true\n";
         assert_eq!(
             effect_notes_of(text),
-            ["panel_rule 1 (line 3) turns blur on for kind \"all\", which skips the lock screen: nothing is drawn behind it"]
+            ["panel_rule 1 (line 4) turns blur on for kind \"all\", which skips the lock screen: nothing is drawn behind it"]
         );
     }
 
@@ -1211,5 +1286,59 @@ mod tests {
         // With an `exclude` or a match field the rule is not for everyone; before the rule is fine.
         assert!(effect_notes_of("[[window_rule]]\nopacity = 0.9\n[[window_rule]]\napp_id = \"a\"\nopacity = 0.8\n").is_empty());
         assert!(effect_notes_of("[[window_rule]]\nopacity = 0.8\n[[window_rule]]\nexclude = { app_id = \"a\" }\nopacity = 0.9\n").is_empty());
+    }
+
+    #[test]
+    fn panel_effects_come_from_the_panel_table_in_the_report() {
+        let lines = effect_lines("[panel.effects.bar]\nblur = true\nblur_size = 30\nblur_xray = true\n[panel.effects.popups]\nblur = true\n");
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("  panel effects: popups(blur=on) bar(blur=on blur_size=30 blur_xray=on)")
+        );
+        assert_eq!(effect_lines("").last().map(String::as_str), Some("  panel effects: -"));
+    }
+
+    #[test]
+    fn popup_blur_is_checked_against_the_popup_background() {
+        let decorations = |bar: &str, popup: &str| {
+            format!("[decorations]\npanel_background = \"{bar}\"\npanel_popup_background = \"{popup}\"\n")
+        };
+        // A popup table over an opaque popup background: the popups hide it; the bar's colour
+        // is not what matters to it.
+        let text = format!("{}[panel.effects.popups]\nblur = true\n", decorations("#202326b8", "#202326f5"));
+        let notes = effect_notes_of(&text);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("[panel.effects.popups] blurs panel surfaces, but [decorations] panel_popup_background is at least 94% opaque"), "{notes:?}");
+        assert!(effect_notes_of(&format!("{}[panel.effects.popups]\nblur = true\n", decorations("#202326f5", "#202326c0"))).is_empty());
+        // And the other way round for the bar.
+        let notes = effect_notes_of(&format!("{}[panel.effects.bar]\nblur = true\n", decorations("#202326f5", "#202326c0")));
+        assert!(notes[0].contains("panel_background is at least 94% opaque"), "{notes:?}");
+        assert!(effect_notes_of(&format!("{}[panel.effects.bar]\nblur = true\n", decorations("#202326b8", "#202326f5"))).is_empty());
+    }
+
+    #[test]
+    fn the_popup_clamp_is_explained_where_a_rule_cannot_lift_it() {
+        let colours = "[decorations]\npanel_background = \"#202326b8\"\npanel_popup_background = \"#20232680\"\n";
+        // A rule for popups does not lift the 90 % floor.
+        let notes = effect_notes_of(&format!("{colours}[[panel_rule]]\nkind = \"popups\"\nblur = true\n"));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("panel_rule 1 (line 4) blurs popups, but panel_popup_background (50% opaque) is held at 90%"), "{notes:?}");
+        // A table does, to 40 %; below that the floor holds.
+        assert!(effect_notes_of(&format!("{colours}[panel.effects.popups]\nblur = true\n")).is_empty());
+        let dim = "[decorations]\npanel_popup_background = \"#20232630\"\n[panel.effects.menus]\nblur = true\n";
+        let notes = effect_notes_of(dim);
+        assert_eq!(notes, ["[decorations] panel_popup_background (19% opaque) is held at 40% while [panel.effects] blurs popups"]);
+        // A rule for the bar only has nothing to lift.
+        assert!(effect_notes_of(&format!("{colours}[[panel_rule]]\nkind = \"bar\"\nblur = true\n")).is_empty());
+    }
+
+    #[test]
+    fn panel_effect_tables_get_the_blur_notes_of_the_rules() {
+        let colours = "[decorations]\npanel_background = \"#202326b8\"\npanel_popup_background = \"#202326b8\"\n";
+        let notes = effect_notes_of(&format!("{colours}[panel.effects.bar]\nblur = true\nblur_size = 100\n"));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("[panel.effects.bar]: size 100 is more than 3 passes reach"), "{notes:?}");
+        let notes = effect_notes_of(&format!("{colours}[blur]\nenabled = false\n[panel.effects.popups]\nblur = true\n[panel.effects.bar]\nblur = false\n"));
+        assert_eq!(notes, ["[panel.effects.popups] sets blur, but [blur] enabled = false: nothing is blurred"]);
     }
 }

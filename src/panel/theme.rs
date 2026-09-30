@@ -231,6 +231,45 @@ mod tests {
     }
 
     #[test]
+    fn a_blurred_popup_table_lowers_the_popup_clamp_to_forty_percent() {
+        let decorations = DecorationsConfig {
+            panel_popup_background: Rgba::rgba(10, 20, 30, 0x20),
+            ..DecorationsConfig::default()
+        };
+        let popup = |effects: &str| {
+            let panel = PanelConfig {
+                effects: toml::from_str(effects).unwrap(),
+                ..PanelConfig::default()
+            };
+            PanelTheme::from_config(&decorations, &panel, 0).popup.a
+        };
+        assert_eq!(popup(""), 230, "no blur: 90 %");
+        // Any table for what is drawn with the popup background lifts it, to 40 % at least.
+        for table in ["popups", "menus", "covers", "all", "toast", "tooltip", "launcher", "tray_menu"] {
+            assert_eq!(popup(&format!("[{table}]\nblur = true\n")), 102, "{table}");
+        }
+        // Not the bar's or the lock screen's, not blur off, not opacity.
+        for other in [
+            "[bar]\nblur = true\n",
+            "[lock]\nopacity = 0.5\n",
+            "[popups]\nblur = false\n",
+            "[popups]\nopacity = 0.5\n",
+        ] {
+            assert_eq!(popup(other), 230, "{other}");
+        }
+        // A popup background above the floor is left as it is.
+        let clear = DecorationsConfig {
+            panel_popup_background: Rgba::rgba(10, 20, 30, 0x80),
+            ..DecorationsConfig::default()
+        };
+        let panel = PanelConfig {
+            effects: toml::from_str("[popups]\nblur = true\n").unwrap(),
+            ..PanelConfig::default()
+        };
+        assert_eq!(PanelTheme::from_config(&clear, &panel, 0).popup.a, 0x80);
+    }
+
+    #[test]
     fn the_type_scale_follows_the_font_size() {
         let theme = PanelTheme::default();
         let size = |style| theme.font(style).size;
