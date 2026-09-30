@@ -15,7 +15,7 @@
 use std::sync::atomic::Ordering;
 
 use ash::vk;
-use smithay::backend::renderer::{sync::SyncPoint, Color32F, ContextId, DebugFlags, Frame, Texture};
+use smithay::backend::renderer::{sync::SyncPoint, Color32F, ContextId, DebugFlags, Frame, Texture, TextureFilter};
 use smithay::utils::{Buffer as BufferCoord, Physical, Point, Rectangle, Size, Transform};
 
 use super::math::{self, Mat3};
@@ -23,6 +23,7 @@ use super::pipeline::{Pipelines, PushConstants};
 use super::texture::{TargetBacking, TextureKind, VulkanTarget, VulkanTexture};
 use super::{VulkanError, VulkanRenderer};
 use crate::color::math::Conversion;
+use super::blur::BlurLook;
 use crate::color::ImageDescription;
 
 /// The colour subresource range used for every image.
@@ -45,6 +46,11 @@ pub enum Pass {
     Texture,
     /// A drop shadow.
     Shadow,
+    /// The composite of a blurred backdrop.
+    Backdrop,
+    /// A pass of a blur chain (`VulkanRenderer::blur_chain`): not part of any frame, counted with
+    /// the frames so that the GPU work a turn asked for is in one place.
+    Blur,
 }
 
 /// The draws of one kind and the pixels their scissors covered (a pixel drawn twice counts
@@ -65,24 +71,35 @@ pub struct RenderStats {
     pub solid: PassStats,
     pub texture: PassStats,
     pub shadow: PassStats,
+    pub backdrop: PassStats,
+    pub blur: PassStats,
 }
 
 impl RenderStats {
     /// Every pass together.
     pub fn total(&self) -> PassStats {
-        let passes = [self.clear, self.solid, self.texture, self.shadow];
+        let passes = [
+            self.clear,
+            self.solid,
+            self.texture,
+            self.shadow,
+            self.backdrop,
+            self.blur,
+        ];
         PassStats {
             draws: passes.iter().map(|pass| pass.draws).sum(),
             area: passes.iter().map(|pass| pass.area).sum(),
         }
     }
 
-    fn pass_mut(&mut self, pass: Pass) -> &mut PassStats {
+    pub(super) fn pass_mut(&mut self, pass: Pass) -> &mut PassStats {
         match pass {
             Pass::Clear => &mut self.clear,
             Pass::Solid => &mut self.solid,
             Pass::Texture => &mut self.texture,
             Pass::Shadow => &mut self.shadow,
+            Pass::Backdrop => &mut self.backdrop,
+            Pass::Blur => &mut self.blur,
         }
     }
 }
@@ -707,6 +724,98 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             let abs = Rectangle::new(dest.loc + rect.loc, rect.size);
             self.draw_quad(Pass::Texture, abs, &mut pc);
         }
+    }
+
+    /// Draws the pixels of a blurred backdrop, `b` (level 1 of a blur chain: [`BlurImages::backdrop`]),
+    /// over the clamped damage rectangles of `dst`, like [`Frame::render_texture_from_to`]: `src`
+    /// is the part of `b`, in its texels, that `dst` shows, so a pixel `(X, Y)` of the region the
+    /// chain blurred (measured from its origin) is at `((X + 0.5) / 2, (Y + 0.5) / 2)` in `b`. The
+    /// texture is sampled bilinearly whatever the renderer's filters are.
+    ///
+    /// `b` holds the working state (`blur::working_state`): tag it with its description first
+    /// ([`VulkanFrame::set_source_color`], which the draw consumes like any source) and the
+    /// conversion turns linear light into the output's encoding. The look (brightness, contrast,
+    /// vibrancy, noise) is applied on the way; `alpha` fades the whole thing (blending on); a
+    /// pending corner clip rounds it. Every rectangle honours the damage handed in: nothing is
+    /// drawn outside it, and nothing depends on what the target held before.
+    ///
+    /// [`BlurImages::backdrop`]: super::blur::BlurImages::backdrop
+    pub fn draw_backdrop(
+        &mut self,
+        b: &VulkanTexture,
+        src: Rectangle<f64, BufferCoord>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        look: &BlurLook,
+        alpha: f32,
+    ) -> Result<(), VulkanError> {
+        let conversion = self.take_conversion();
+        let clip = self.take_clip();
+        let tex_size = b.size();
+        if src.size.is_empty() || tex_size.is_empty() || damage.is_empty() || alpha <= 0.0 {
+            return Ok(());
+        }
+        if !std::sync::Arc::ptr_eq(&b.0.device, &self.renderer.device) {
+            return Err(VulkanError::Other("texture belongs to a different Vulkan device".into()));
+        }
+        if self.target.texture().is_some_and(|target| target.same_image(b)) {
+            return Err(VulkanError::Other("cannot sample the texture the frame renders into".into()));
+        }
+        if b.0.kind != TextureKind::Offscreen || !b.is_initialized() {
+            // No chain has run into it: nothing to show, and it may still be in `UNDEFINED`.
+            return Ok(());
+        }
+        let tex_mat = math::build_texture_mat(src, dst, tex_size, Transform::Normal);
+        let sampler = self.renderer.samplers.get(TextureFilter::Linear, TextureFilter::Linear);
+        let set_layout = self.renderer.pipelines.set_layout;
+        let descriptor = self.renderer.slots[self.slot].descriptors.alloc(
+            &self.renderer.device.device,
+            set_layout,
+            b.0.view,
+            sampler,
+            b.sample_layout(),
+        )?;
+        self.used_textures.push(b.clone());
+
+        // An opaque square backdrop needs no blending (and so no read of what it covers); a
+        // fading or rounded one does (a clip cuts away pixels as transparent).
+        let pipeline = if alpha == 1.0 && clip.is_none() {
+            self.pipelines.backdrop_opaque
+        } else {
+            self.pipelines.backdrop_blend
+        };
+        self.bind_pipeline(pipeline);
+        let cb = self.cb_render();
+        let layout = self.renderer.pipelines.layout;
+        // SAFETY: `cb` is recording with a compatible pipeline bound.
+        unsafe {
+            self.renderer.device.device.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::GRAPHICS,
+                layout,
+                0,
+                &[descriptor],
+                &[],
+            );
+        }
+        let mut pc = PushConstants::new();
+        pc.set_conversion(&conversion);
+        CornerClip::push(clip, &mut pc);
+        pc.color = [look.brightness, look.contrast, look.vibrancy, look.vibrancy_darkness];
+        for rect in damage {
+            let rect = clamp_damage(*rect, dst.size);
+            if rect.size.w <= 0 || rect.size.h <= 0 {
+                continue;
+            }
+            let uv = tex_mat
+                * Mat3::translation(rect.loc.x as f32, rect.loc.y as f32)
+                * Mat3::scale(rect.size.w as f32, rect.size.h as f32);
+            pc.uv_mat = [uv.0[0][0], uv.0[0][1], uv.0[1][0], uv.0[1][1]];
+            pc.uv_off = [uv.0[2][0], uv.0[2][1], alpha, look.noise];
+            let abs = Rectangle::new(dst.loc + rect.loc, rect.size);
+            self.draw_quad(Pass::Backdrop, abs, &mut pc);
+        }
+        Ok(())
     }
 
     /// Ends the frame and submits it; idempotent (used by `finish` and `Drop`).

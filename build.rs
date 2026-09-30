@@ -14,7 +14,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Shader entry points, compiled one by one.
-const SHADERS: &[&str] = &["quad.vert", "texture.frag", "solid.frag", "shadow.frag"];
+const SHADERS: &[&str] = &[
+    "quad.vert",
+    "texture.frag",
+    "solid.frag",
+    "shadow.frag",
+    "blur_down.frag",
+    "blur_up.frag",
+    "backdrop.frag",
+];
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());

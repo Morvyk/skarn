@@ -54,7 +54,7 @@
 
 pub mod selftest;
 
-mod blur;
+pub mod blur;
 mod device;
 mod dmabuf;
 mod export;
@@ -240,6 +240,9 @@ pub struct VulkanRenderer {
     conversion_cache: Option<(ImageDescription, Conversion)>,
     /// What the frames since the last [`VulkanRenderer::take_stats`] drew.
     stats: RenderStats,
+    /// How many times a frame or blur chain had to wait on the CPU for the GPU to free its slot
+    /// (every slot of a full ring in flight): the no-stall promise of the blur, counted.
+    blocked_waits: u64,
 }
 
 impl fmt::Debug for VulkanRenderer {
@@ -337,6 +340,7 @@ impl VulkanRenderer {
             output_color: OutputColorState::SDR,
             conversion_cache: None,
             stats: RenderStats::default(),
+            blocked_waits: 0,
         };
         // From here on `Drop` cleans up whatever has been created.
 
@@ -694,11 +698,19 @@ impl VulkanRenderer {
         self.slots.len()
     }
 
+    /// How often recording had to wait for the GPU because the whole ring was in flight.
+    fn blocked_waits(&self) -> u64 {
+        self.blocked_waits
+    }
+
     /// Waits for the slot's previous frame (already complete unless [`Self::acquire_slot`]
     /// found the ring full), resets its command buffers, fence and descriptor pools and
     /// starts recording.
     pub(crate) fn prepare_slot(&mut self, index: usize) -> Result<(), VulkanError> {
         let value = self.slots[index].value;
+        if value > 0 && value > self.completed_value()? {
+            self.blocked_waits += 1;
+        }
         self.wait_timeline(value)?;
         let slot = &mut self.slots[index];
         let dev = &self.device.device;
