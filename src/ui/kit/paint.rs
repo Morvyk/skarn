@@ -152,13 +152,22 @@ impl ThumbSource for NoThumbnails {
 struct Texture {
     buffer: MemoryRenderBuffer,
     size: Size<i32, Physical>,
+    /// Where the box the picture is aligned as begins in it: text holds the ink that lies outside
+    /// its advance and line box (an icon glyph wider than its advance), and is drawn that much
+    /// further up and left. Zero for everything else.
+    origin: Point<i32, Physical>,
+    /// The size of that box (the picture's own size unless `origin` says otherwise).
+    advance: Size<i32, Physical>,
 }
 
 impl Texture {
     fn new(image: &Image) -> Texture {
+        let size = Size::from((image.width as i32, image.height as i32));
         Texture {
             buffer: image.to_memory_buffer(1),
-            size: Size::from((image.width as i32, image.height as i32)),
+            size,
+            origin: Point::from((0, 0)),
+            advance: size,
         }
     }
 }
@@ -447,8 +456,7 @@ impl Painter {
                     let Some(rendered) = self.text(cx.deco, text, *font, *color, area.size.w, sf, &mut used) else {
                         continue;
                     };
-                    let (logical, size) = fit_up(rendered.size, sf);
-                    let dest = align_in(area, size, *align);
+                    let (dest, logical) = text_box(area, &rendered, *align, sf);
                     if let Some(placement) = place(dest, logical, rendered.size, clip, sf) {
                         match placement.memory_element(cx.renderer, &rendered.buffer, alpha) {
                             Ok(element) => elements.push(texture(element)),
@@ -816,11 +824,14 @@ impl Painter {
         };
         let rendered = deco
             .text_renderer()
-            .and_then(|renderer| renderer.render(text, &spec, max_width as u32, color))
-            .map(|image| {
+            .and_then(|renderer| renderer.render_inked(text, &spec, max_width as u32, color))
+            .map(|line| {
                 // Padded to a size an element can have at this scale, so it is drawn 1:1.
-                let (_, size) = fit_up(Size::from((image.width as i32, image.height as i32)), sf);
-                Texture::new(&pad(&image, size))
+                let (_, size) = fit_up(Size::from((line.image.width as i32, line.image.height as i32)), sf);
+                let mut texture = Texture::new(&pad(&line.image, size));
+                texture.origin = Point::from(line.origin);
+                texture.advance = Size::from((line.advance.0 as i32, line.advance.1 as i32));
+                texture
             });
         self.texts.insert(key.clone(), rendered.clone());
         used.texts.insert(key);
@@ -994,7 +1005,7 @@ impl Painter {
             return cached.texture.clone();
         }
         let texture = match deco.icon_async(source, size_px) {
-            IconLookup::Ready(image) if !image.is_empty() => Some(Texture::new(&image)),
+            IconLookup::Ready(image) if !image.is_empty() => Some(Texture::new(&squared(&image))),
             IconLookup::Ready(_) | IconLookup::Missing => None,
             // On its way from the raster thread: nothing cached, asked again next paint.
             IconLookup::Pending => {
@@ -1270,6 +1281,21 @@ fn align_in(area: Rectangle<i32, Physical>, size: Size<i32, Physical>, align: Al
     Rectangle::new((x, y).into(), size)
 }
 
+/// Where the texture of a text is drawn in `area`, and its logical size. The advance box (the
+/// text's own extent) is aligned in the area as text without overflow is; the texture, which also
+/// holds the ink that lies outside that box, hangs off it by its origin.
+fn text_box(
+    area: Rectangle<i32, Physical>,
+    text: &Texture,
+    align: Align,
+    sf: f64,
+) -> (Rectangle<i32, Physical>, Size<i32, Logical>) {
+    let (_, advance) = fit_up(text.advance, sf);
+    let (logical, size) = fit_up(text.size, sf);
+    let inside = align_in(area, advance, align);
+    (Rectangle::new(inside.loc - text.origin, size), logical)
+}
+
 /// The rounded-corner clip of a primitive whose whole rectangle is `rect` (physical).
 fn corner_clip(rect: Rectangle<i32, Physical>, radii: &[f32; 4], sf: f64) -> Option<CornerClip> {
     let radii = radii.map(|radius| radius * sf as f32);
@@ -1278,15 +1304,29 @@ fn corner_clip(rect: Rectangle<i32, Physical>, radii: &[f32; 4], sf: f64) -> Opt
 
 /// The physical square centred in `rect` whose side is the physical length of the rectangle's
 /// shorter side, and that side in logical pixels.
+///
+/// `rect` is rounded at both corners, so its physical size can be a pixel less than the physical
+/// length of its side (14 logical pixels at 1.25 are 18 wide from one origin and 17 from
+/// another). A square of that length would then overhang the rectangle by a pixel, and an icon
+/// whose clip is its own cell would be cut by it: the clip trims a whole logical pixel off the
+/// icon. So the side is the longest an element can have that fits the rectangle, which is the
+/// side itself except where the rounding takes a pixel.
 fn square(
     origin: Point<i32, Logical>,
     rect: Rect,
     scale: Scale<f64>,
 ) -> (Rectangle<i32, Physical>, Size<i32, Logical>) {
     let area = physical_rect(origin, rect, scale);
-    let side = rect.size.w.min(rect.size.h).max(1);
+    let mut side = rect.size.w.min(rect.size.h).max(1);
+    let room = area.size.w.min(area.size.h);
+    if physical_len(side, scale.x) > room {
+        side = fit_down(room, scale.x).max(1);
+    }
     let px = physical_len(side, scale.x).max(1);
-    let at = (area.loc.x + (area.size.w - px) / 2, area.loc.y + (area.size.h - px) / 2);
+    let at = (
+        area.loc.x + (area.size.w - px).div_euclid(2),
+        area.loc.y + (area.size.h - px).div_euclid(2),
+    );
     (Rectangle::new(at.into(), (px, px).into()), (side, side).into())
 }
 
@@ -1374,6 +1414,26 @@ fn pad(image: &Image, size: Size<i32, Physical>) -> Image {
         padded.pixels[to..to + row].copy_from_slice(&image.pixels[from..from + row]);
     }
     padded
+}
+
+/// `image` centred on a transparent square of its longer side. An icon is drawn in a square
+/// slot, so one that is not square (a wide or tall PNG, a window's own buffer, the raster
+/// thread's downscale of either) would be stretched to fill it: this keeps its proportions and
+/// all of it.
+fn squared(image: &Image) -> Image {
+    if image.width == image.height {
+        return image.clone();
+    }
+    let side = image.width.max(image.height);
+    let (dx, dy) = ((side - image.width) / 2, (side - image.height) / 2);
+    let mut square = Image::new(side, side);
+    let row = image.width as usize * 4;
+    for y in 0..image.height {
+        let from = image.offset(0, y);
+        let to = square.offset(dx, y + dy);
+        square.pixels[to..to + row].copy_from_slice(&image.pixels[from..from + row]);
+    }
+    square
 }
 
 /// Where a texture element goes: its top-left corner (whole physical pixels), the part of
@@ -1668,6 +1728,53 @@ mod tests {
     }
 
     #[test]
+    fn a_glyph_wider_than_its_advance_hangs_evenly_off_its_box() {
+        // A 24 px glyph whose advance box is 14 x 30 and whose ink reaches 5 px past the box on
+        // each side and 2 above it: centred in a 20 x 30 label, the box (not the texture) is
+        // centred, so the ink stays where the font put it and nothing is cut by the label.
+        let image = Image::new(24, 32);
+        let mut text = Texture::new(&image);
+        text.origin = (5, 2).into();
+        text.advance = (14, 30).into();
+        for sf in [1.0, 1.25, 1.5, 2.0] {
+            let area = prect(100, 40, 20, 30);
+            let (dest, logical) = text_box(area, &text, Align::Centre, sf);
+            let plain = align_in(area, fit_up(text.advance, sf).1, Align::Centre);
+            assert_eq!(dest.loc, plain.loc - Point::from((5, 2)), "at {sf}");
+            let whole = fit_up(Size::from((24, 32)), sf);
+            assert_eq!(dest.size, whole.1, "the whole texture at {sf}");
+            assert_eq!(logical, whole.0);
+        }
+        // Without overflow the box is the texture and nothing moves.
+        let flat = Texture::new(&Image::new(14, 30));
+        assert_eq!(
+            text_box(prect(0, 0, 20, 30), &flat, Align::Start, 1.0).0,
+            align_in(prect(0, 0, 20, 30), (14, 30).into(), Align::Start)
+        );
+    }
+
+    #[test]
+    fn a_wide_or_tall_icon_is_centred_in_a_square_not_stretched() {
+        let mut wide = Image::new(6, 2);
+        wide.pixels.fill(9);
+        let square = squared(&wide);
+        assert_eq!((square.width, square.height), (6, 6));
+        let row = |y: u32| &square.pixels[square.offset(0, y)..square.offset(6, y)];
+        let opaque = |y: u32| row(y).iter().all(|&b| b == 9);
+        assert!(!opaque(0) && !opaque(1) && opaque(2) && opaque(3) && !opaque(4) && !opaque(5));
+        let mut tall = Image::new(2, 5);
+        tall.pixels.fill(9);
+        let square = squared(&tall);
+        assert_eq!((square.width, square.height), (5, 5));
+        // Three columns over two: the extra one goes to the far side.
+        assert_eq!(square.pixels[square.offset(0, 0)..square.offset(1, 0)], [0; 4]);
+        assert_eq!(square.pixels[square.offset(1, 0)..square.offset(3, 0)], [9; 8]);
+        assert_eq!(square.pixels[square.offset(3, 0)..square.offset(5, 0)], [0; 8]);
+        let round = Image::new(3, 3);
+        assert_eq!(squared(&round), round);
+    }
+
+    #[test]
     fn padding_keeps_the_pixels_in_the_top_left_corner() {
         let mut image = Image::new(3, 2);
         image.pixels.fill(7);
@@ -1677,6 +1784,58 @@ mod tests {
         assert_eq!(&padded.pixels[padded.offset(3, 0)..padded.offset(5, 0)], &[0; 8]);
         assert_eq!(&padded.pixels[padded.offset(0, 2)..], &[0; 20]);
         assert_eq!(pad(&image, (3, 2).into()), image);
+    }
+
+    /// What an icon primitive of `rect` shows at `scale` when its clip is `clip` (logical):
+    /// the placement of a texture of `texture` pixels, and the square it was meant to fill.
+    fn icon_shown(
+        origin: (i32, i32),
+        rect: Rect,
+        clip: Rect,
+        scale: f64,
+        texture: i32,
+    ) -> (Option<Placement>, Rectangle<i32, Physical>) {
+        let scale = Scale::from(scale);
+        let (area, logical) = square(origin.into(), rect, scale);
+        let clip = physical_rect(origin.into(), clip, scale);
+        (
+            place(area, logical, (texture, texture).into(), Some(clip), scale.x),
+            area,
+        )
+    }
+
+    #[test]
+    fn an_icon_is_drawn_whole_wherever_its_cell_falls_on_the_pixel_grid() {
+        // A cell clipped to its own rectangle (the tile of a scrolled list, a bar cell) at every
+        // scale the panel meets: the icon is the physical square of its side, inside the cell, and
+        // shows the whole of its texture, whatever the rounding of the cell's two corners does.
+        let mut cut = Vec::new();
+        for sf in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5] {
+            for origin in [(0, 0), (3, 1), (7, 5)] {
+                for side in [8, 12, 14, 16, 18, 20, 22, 24, 28, 32, 40, 42] {
+                    for x in 0..24 {
+                        for y in 0..6 {
+                            let cell = super::super::rect(x, y, side, side);
+                            let (placed, area) = icon_shown(origin, cell, cell, sf, 64);
+                            let cell_px = physical_rect(origin.into(), cell, Scale::from(sf));
+                            // A pixel of rounding may cost a logical pixel of the side, no more.
+                            let whole = placed.is_some_and(|p| {
+                                (p.src.size.w - 64.0).abs() < 1e-6
+                                    && (p.src.size.h - 64.0).abs() < 1e-6
+                                    && (side - 1..=side).contains(&p.size.w)
+                                    && physical_len(p.size.w, sf) == area.size.w
+                                    && p.location == area.loc
+                            });
+                            if !whole || !cell_px.contains_rect(area) {
+                                cut.push((sf, origin, side, x, y));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let shown = &cut[..cut.len().min(8)];
+        assert!(cut.is_empty(), "{} icons cut, e.g. {shown:?}", cut.len());
     }
 
     #[test]
