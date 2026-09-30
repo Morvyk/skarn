@@ -369,6 +369,14 @@ mod tests {
     }
 
     #[test]
+    fn a_list_without_groups_is_left_alone() {
+        let size: Size<i32, Physical> = (1000, 800).into();
+        let id = Id::new();
+        let out = Padding::default().apply(vec![solid(&id, 0, 0, 10, 10, true)], &[], SCALE, size);
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
     fn pads_are_where_nothing_covers_them() {
         let size: Size<i32, Physical> = (1000, 800).into();
         let (cover, behind) = (Id::new(), Id::new());

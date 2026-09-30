@@ -656,6 +656,7 @@ fractions of the output, per frame.
 | the clock's tooltip, two windows behind | 52.7 % of the screen in a frame | 0.056 % |
 | control centre opens over a window | 63 % in a frame; about 13 000 empty renders a second while open | 12.8 % (its card, sliding in); its ring's 126x126 px frames |
 | control centre closes | 63 % | 12.8 % |
+| focus one of two windows side by side | 13.5 % (both windows, completely) | 2 % (two titlebars and borders) |
 
 The 12.8 % frames are the popup's card sliding in and out: every element of it moves, so the tracker
 paints old and new place. The window behind is not touched.
@@ -692,6 +693,12 @@ paints old and new place. The window behind is not touched.
    plane) and a fullscreen or locked list, where the window alone in the list is what lets the compositor
    scan it out. `SKARN_DISABLE_PADDING=1` turns it off; with it off the `dmg8` scenario paints 47.8 % of
    the screen for a tooltip.
+   Raising a window moved it to the front of the list too, which changes the position of every element of
+   the windows it passed, so clicking between two windows side by side painted both completely (13.5 % of
+   a 4K screen for two 600x400 windows). The display now lists the windows in the order they were first
+   drawn in, except that windows whose drawings overlap (shadows and popups included) keep their stacking
+   (`stable_order` in `render_elements.rs`): focusing a window that overlaps nothing paints two titlebars and
+   two borders (2 %, `dmg9`). Captures keep the stacking order.
 3. *The control centre spun.* `panel_ui_tick` ran with every apply and compared the whole `WallTime`,
    whose monotonic field changes at every read; the control centre's `wall_changed` always answers
    "lay me out again" (its ring), so each apply invalidated the popup, which marked a repaint and pinged the

@@ -477,9 +477,10 @@ mod tests {
     }
 
     fn scissored(area: u64) -> Scissored {
-        let mut scissored = Scissored::default();
-        scissored.total = PassCounts { draws: 1, area };
-        scissored
+        Scissored {
+            total: PassCounts { draws: 1, area },
+            ..Scissored::default()
+        }
     }
 
     #[test]
