@@ -120,6 +120,26 @@ pub struct Route {
     pub volumes: Option<Volumes>,
 }
 
+impl Route {
+    /// Takes over what the same route (`old`) said of the volumes that this event leaves out: a
+    /// `Route` may report only the mute, and reading it as a mono volume of 1.0 (the master's)
+    /// would make the sink 100 % loud on screen.
+    pub fn keep_volumes_of(&mut self, old: Option<&Route>) {
+        let Some(old) = old.filter(|old| old.index == self.index && old.device == self.device) else {
+            return;
+        };
+        match (&mut self.volumes, &old.volumes) {
+            (Some(volumes), Some(before)) => {
+                let mut merged = before.clone();
+                merged.merge(std::mem::take(volumes));
+                *volumes = merged;
+            }
+            (slot @ None, Some(before)) => *slot = Some(before.clone()),
+            _ => {}
+        }
+    }
+}
+
 /// One of a card's profiles (`EnumProfile`, `Profile`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileParam {
@@ -167,7 +187,10 @@ pub fn parse_props(pod: &Pod) -> Option<Volumes> {
     for prop in object.props() {
         let value = prop.value();
         match prop.key().0 {
-            spa::sys::SPA_PROP_channelVolumes => volumes.channels = floats(value),
+            // An empty array says nothing (the mono `volume` beside it is the master's 1.0).
+            spa::sys::SPA_PROP_channelVolumes => {
+                volumes.channels = floats(value).filter(|channels| !channels.is_empty())
+            }
             spa::sys::SPA_PROP_mute => volumes.mute = value.get_bool().ok(),
             spa::sys::SPA_PROP_volume => volumes.volume = value.get_float().ok().and_then(sane),
             _ => {}
@@ -310,6 +333,204 @@ pub fn profile(index: u32) -> PodBuf {
             property(spa::sys::SPA_PARAM_PROFILE_save, Value::Bool(true)),
         ],
     })
+}
+
+/// Pods shaped as PipeWire 1.6 sends them for the user's real graph (a `pw-dump` of it: the ADI-2
+/// DAC's sink and card, the GB202's HDMI card), for the tests here and in the service.
+#[cfg(test)]
+pub(super) mod dump {
+    use spa::utils::Id;
+
+    use super::*;
+
+    fn id(key: u32, value: u32) -> Property {
+        property(key, Value::Id(Id(value)))
+    }
+
+    fn channel_map() -> Property {
+        property(
+            spa::sys::SPA_PROP_channelMap,
+            Value::ValueArray(ValueArray::Id(vec![
+                Id(spa::sys::SPA_AUDIO_CHANNEL_FL),
+                Id(spa::sys::SPA_AUDIO_CHANNEL_FR),
+            ])),
+        )
+    }
+
+    fn floats(key: u32, values: &[f32]) -> Property {
+        property(key, Value::ValueArray(ValueArray::Float(values.to_vec())))
+    }
+
+    /// A `params` struct: alternating keys and values.
+    fn params(pairs: &[(&str, Value)]) -> Property {
+        property(
+            spa::sys::SPA_PROP_params,
+            Value::Struct(
+                pairs
+                    .iter()
+                    .flat_map(|(key, value)| [Value::String((*key).into()), value.clone()])
+                    .collect(),
+            ),
+        )
+    }
+
+    fn props_of(properties: Vec<Property>) -> Object {
+        Object {
+            type_: SpaTypes::ObjectParamProps.as_raw(),
+            id: ParamType::Props.as_raw(),
+            properties,
+        }
+    }
+
+    /// The `Props` a sink's adapter reports first: the master `volume` 1.0 beside the channel
+    /// volumes (linear: 0.262143 is the 64 % `wpctl` shows), the soft and monitor volumes, and a
+    /// `params` struct.
+    pub fn adapter_props(channels: &[f32]) -> PodBuf {
+        serialize(props_of(vec![
+            property(spa::sys::SPA_PROP_volume, Value::Float(1.0)),
+            property(spa::sys::SPA_PROP_mute, Value::Bool(false)),
+            floats(spa::sys::SPA_PROP_channelVolumes, channels),
+            channel_map(),
+            property(spa::sys::SPA_PROP_softMute, Value::Bool(false)),
+            floats(spa::sys::SPA_PROP_softVolumes, channels),
+            property(spa::sys::SPA_PROP_monitorMute, Value::Bool(false)),
+            floats(spa::sys::SPA_PROP_monitorVolumes, &[1.0, 1.0]),
+            params(&[
+                ("monitor.channel-volumes", Value::Bool(false)),
+                ("channelmix.min-volume", Value::Float(0.0)),
+                ("channelmix.max-volume", Value::Float(10.0)),
+                ("resample.quality", Value::Int(4)),
+                ("audioconvert.filter-graph", Value::String(String::new())),
+            ]),
+        ]))
+    }
+
+    /// The second, empty `Props` the same node lists (the ALSA device's: a name and a `params`
+    /// struct, no volumes at all).
+    pub fn second_props() -> PodBuf {
+        serialize(props_of(vec![
+            property(spa::sys::SPA_PROP_device, Value::String("front:1".into())),
+            property(spa::sys::SPA_PROP_deviceName, Value::String(String::new())),
+            property(spa::sys::SPA_PROP_cardName, Value::String(String::new())),
+            property(spa::sys::SPA_PROP_latencyOffsetNsec, Value::Long(0)),
+            params(&[
+                ("audio.channels", Value::Int(2)),
+                ("api.alsa.multi-rate", Value::Bool(true)),
+            ]),
+        ]))
+    }
+
+    /// A `Props` carrying nothing but the master `volume` of 1.0.
+    pub fn master_only() -> PodBuf {
+        serialize(props_of(vec![property(spa::sys::SPA_PROP_volume, Value::Float(1.0))]))
+    }
+
+    /// A `Props` whose channel volumes are an empty array (a node with no channels yet).
+    pub fn no_channels() -> PodBuf {
+        serialize(props_of(vec![
+            property(spa::sys::SPA_PROP_volume, Value::Float(1.0)),
+            property(spa::sys::SPA_PROP_mute, Value::Bool(false)),
+            floats(spa::sys::SPA_PROP_channelVolumes, &[]),
+        ]))
+    }
+
+    /// The route's own `props` as the card reports them: the mute, the channel volumes, the
+    /// volume base and step, the channel map, the soft volumes and the latency offset.
+    pub fn route_props(channels: &[f32]) -> Object {
+        props_of(vec![
+            property(spa::sys::SPA_PROP_mute, Value::Bool(false)),
+            floats(spa::sys::SPA_PROP_channelVolumes, channels),
+            property(spa::sys::SPA_PROP_volumeBase, Value::Float(1.0)),
+            property(spa::sys::SPA_PROP_volumeStep, Value::Float(1.5e-5)),
+            channel_map(),
+            floats(spa::sys::SPA_PROP_softVolumes, channels),
+            property(spa::sys::SPA_PROP_latencyOffsetNsec, Value::Long(0)),
+        ])
+    }
+
+    /// A route's `props` that say only the mute.
+    pub fn route_props_mute_only() -> Object {
+        props_of(vec![property(spa::sys::SPA_PROP_mute, Value::Bool(false))])
+    }
+
+    /// A route's `props` that say only the master volume, 1.0.
+    pub fn route_props_master_only() -> Object {
+        props_of(vec![property(spa::sys::SPA_PROP_volume, Value::Float(1.0))])
+    }
+
+    /// The ADI-2's active `Route` ("analog-output", card device 4) with `props` as its `props`
+    /// (`None`: the route reports none).
+    pub fn route(props: Option<Object>) -> PodBuf {
+        let mut properties = vec![
+            property(spa::sys::SPA_PARAM_ROUTE_index, Value::Int(2)),
+            id(spa::sys::SPA_PARAM_ROUTE_direction, spa::sys::SPA_DIRECTION_OUTPUT),
+            property(spa::sys::SPA_PARAM_ROUTE_name, Value::String("analog-output".into())),
+            property(
+                spa::sys::SPA_PARAM_ROUTE_description,
+                Value::String("Analog Output".into()),
+            ),
+            property(spa::sys::SPA_PARAM_ROUTE_priority, Value::Int(9900)),
+            id(
+                spa::sys::SPA_PARAM_ROUTE_available,
+                spa::sys::SPA_PARAM_AVAILABILITY_unknown,
+            ),
+            property(
+                spa::sys::SPA_PARAM_ROUTE_info,
+                Value::Struct(vec![
+                    Value::Int(4),
+                    Value::String("port.type".into()),
+                    Value::String("analog".into()),
+                    Value::String("route.hw-volume".into()),
+                    Value::String("false".into()),
+                ]),
+            ),
+            property(
+                spa::sys::SPA_PARAM_ROUTE_profiles,
+                Value::ValueArray(ValueArray::Int(vec![3, 1, 2])),
+            ),
+            property(spa::sys::SPA_PARAM_ROUTE_device, Value::Int(4)),
+        ];
+        if let Some(props) = props {
+            properties.push(property(spa::sys::SPA_PARAM_ROUTE_props, Value::Object(props)));
+        }
+        properties.extend([
+            property(
+                spa::sys::SPA_PARAM_ROUTE_devices,
+                Value::ValueArray(ValueArray::Int(vec![4])),
+            ),
+            property(spa::sys::SPA_PARAM_ROUTE_profile, Value::Int(3)),
+            property(spa::sys::SPA_PARAM_ROUTE_save, Value::Bool(true)),
+        ]);
+        serialize(Object {
+            type_: SpaTypes::ObjectParamRoute.as_raw(),
+            id: ParamType::Route.as_raw(),
+            properties,
+        })
+    }
+
+    /// A card's profile as `EnumProfile` and `Profile` list it (the `classes` are left out).
+    pub fn profile_param(index: i32, name: &str, description: &str, priority: i32, available: Availability) -> PodBuf {
+        let available = match available {
+            Availability::Yes => spa::sys::SPA_PARAM_AVAILABILITY_yes,
+            Availability::No => spa::sys::SPA_PARAM_AVAILABILITY_no,
+            _ => spa::sys::SPA_PARAM_AVAILABILITY_unknown,
+        };
+        serialize(Object {
+            type_: SpaTypes::ObjectParamProfile.as_raw(),
+            id: ParamType::EnumProfile.as_raw(),
+            properties: vec![
+                property(spa::sys::SPA_PARAM_PROFILE_index, Value::Int(index)),
+                property(spa::sys::SPA_PARAM_PROFILE_name, Value::String(name.into())),
+                property(
+                    spa::sys::SPA_PARAM_PROFILE_description,
+                    Value::String(description.into()),
+                ),
+                property(spa::sys::SPA_PARAM_PROFILE_priority, Value::Int(priority)),
+                id(spa::sys::SPA_PARAM_PROFILE_available, available),
+                property(spa::sys::SPA_PARAM_PROFILE_save, Value::Bool(false)),
+            ],
+        })
+    }
 }
 
 #[cfg(test)]

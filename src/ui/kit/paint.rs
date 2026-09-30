@@ -11,8 +11,12 @@
 //!
 //! A fill keeps its element (id and commit counter) for as long as its [`PrimKey`] is laid out,
 //! and the counter only moves when its size or colour changes. A texture is cached by what it
-//! shows (text, font, colour, width, scale; icon and size; glyph, size and colour), so the same
-//! content is the same element in every frame. Laying an unchanged dialog out again and painting
+//! shows (text, font, colour, width, scale; icon and size; glyph, size and colour), and each
+//! primitive draws it from a buffer of its own ([`Painter::buffer`]) that it keeps for as long as
+//! it is drawn from the same texture, so the same content is the same element in every frame
+//! and no two elements of a frame have one id (the damage tracker follows an element by its id,
+//! and with two of one it forgot where the first was: a label that changed left its old picture
+//! behind while another label read the same). Laying an unchanged dialog out again and painting
 //! it therefore damages nothing. After each paint whatever the frame did not use is dropped.
 //!
 //! Transparent fills are drawn too: they are the states of widgets that are off, and they keep
@@ -87,7 +91,10 @@
 use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -148,9 +155,18 @@ impl ThumbSource for NoThumbnails {
 }
 
 /// A rasterised texture and its size in pixels.
+///
+/// It is the picture, not what draws it: every primitive drawn from it gets a buffer of its own
+/// ([`Painter::buffer`]). The damage tracker follows an element by its id, which is its buffer's,
+/// so with two elements of one buffer in a frame (two labels that both read "100%", two rows
+/// with one icon) it has one place per id to remember: when one of them changes or goes it does
+/// not know to redraw where it was, and the old picture stays under the new one.
 #[derive(Clone, Debug)]
 struct Texture {
-    buffer: MemoryRenderBuffer,
+    /// The pixels, and what tells this texture from every other (a primitive keeps its buffer for
+    /// as long as it is drawn from the same texture).
+    image: Arc<Image>,
+    token: u64,
     size: Size<i32, Physical>,
     /// Where the box the picture is aligned as begins in it: text holds the ink that lies outside
     /// its advance and line box (an icon glyph wider than its advance), and is drawn that much
@@ -162,9 +178,11 @@ struct Texture {
 
 impl Texture {
     fn new(image: &Image) -> Texture {
+        static TOKENS: AtomicU64 = AtomicU64::new(0);
         let size = Size::from((image.width as i32, image.height as i32));
         Texture {
-            buffer: image.to_memory_buffer(1),
+            image: Arc::new(image.clone()),
+            token: TOKENS.fetch_add(1, Ordering::Relaxed),
             size,
             origin: Point::from((0, 0)),
             advance: size,
@@ -247,6 +265,9 @@ impl ShadowPart {
 #[derive(Default)]
 pub struct Painter {
     solids: HashMap<PrimKey, SolidPart>,
+    /// The buffer each texture primitive draws from, and the texture ([`Texture::token`]) it was
+    /// made of.
+    buffers: HashMap<PrimKey, (u64, MemoryRenderBuffer)>,
     /// Text textures (`None`: nothing could be drawn, cached too).
     texts: HashMap<TextKey, Option<Texture>>,
     /// Icons by (hash of the source, size in pixels, decorations generation).
@@ -292,6 +313,7 @@ impl std::fmt::Debug for Painter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Painter")
             .field("solids", &self.solids.len())
+            .field("buffers", &self.buffers.len())
             .field("texts", &self.texts.len())
             .field("icons", &self.icons.len())
             .field("glyphs", &self.glyphs.len())
@@ -310,6 +332,7 @@ impl std::fmt::Debug for Painter {
 #[derive(Default)]
 struct Used {
     solids: HashSet<PrimKey>,
+    buffers: HashSet<PrimKey>,
     texts: HashSet<TextKey>,
     icons: HashSet<(u64, u32, u64)>,
     glyphs: HashSet<(Glyph, u32, Rgba)>,
@@ -411,6 +434,7 @@ impl Painter {
         };
         for prim in under.into_iter().chain(&frame.prims) {
             let clip = prim.clip().map(physical);
+            let prim_key = prim.key();
             match prim {
                 Prim::Fill {
                     key,
@@ -458,7 +482,8 @@ impl Painter {
                     };
                     let (dest, logical) = text_box(area, &rendered, *align, sf);
                     if let Some(placement) = place(dest, logical, rendered.size, clip, sf) {
-                        match placement.memory_element(cx.renderer, &rendered.buffer, alpha) {
+                        let buffer = self.buffer(prim_key, &rendered, &mut used);
+                        match placement.memory_element(cx.renderer, &buffer, alpha) {
                             Ok(element) => elements.push(texture(element)),
                             Err(err) => warn!("cannot draw a dialog's text: {err}"),
                         }
@@ -471,7 +496,8 @@ impl Painter {
                         continue;
                     };
                     if let Some(placement) = place(area, logical, icon.size, clip, sf) {
-                        match placement.memory_element(cx.renderer, &icon.buffer, alpha) {
+                        let buffer = self.buffer(prim_key, &icon, &mut used);
+                        match placement.memory_element(cx.renderer, &buffer, alpha) {
                             Ok(element) => elements.push(texture(element)),
                             Err(err) => warn!("cannot draw a dialog's icon: {err}"),
                         }
@@ -482,7 +508,8 @@ impl Painter {
                     let area = moved(area, shift);
                     let glyph = self.glyph(*glyph, area.size.w as u32, *color, &mut used);
                     if let Some(placement) = place(area, logical, glyph.size, clip, sf) {
-                        match placement.memory_element(cx.renderer, &glyph.buffer, alpha) {
+                        let buffer = self.buffer(prim_key, &glyph, &mut used);
+                        match placement.memory_element(cx.renderer, &buffer, alpha) {
                             Ok(element) => elements.push(texture(element)),
                             Err(err) => warn!("cannot draw a dialog's glyph: {err}"),
                         }
@@ -505,7 +532,8 @@ impl Painter {
                         let area = moved(area, shift);
                         let glyph = self.glyph(*placeholder, area.size.w as u32, *color, &mut used);
                         if let Some(placement) = place(area, logical, glyph.size, clip, sf) {
-                            match placement.memory_element(cx.renderer, &glyph.buffer, alpha) {
+                            let buffer = self.buffer(prim_key, &glyph, &mut used);
+                            match placement.memory_element(cx.renderer, &buffer, alpha) {
                                 Ok(element) => elements.push(texture(element)),
                                 Err(err) => warn!("cannot draw a thumbnail placeholder: {err}"),
                             }
@@ -600,7 +628,8 @@ impl Painter {
                         };
                         let texture = self.picture((*image, size, Some(*fit)), &picture, &mut used);
                         if let Some(placement) = place(slot, rect.size, texture.size, cut, sf) {
-                            match placement.memory_element(cx.renderer, &texture.buffer, alpha) {
+                            let buffer = self.buffer(prim_key, &texture, &mut used);
+                            match placement.memory_element(cx.renderer, &buffer, alpha) {
                                 Ok(element) => elements.push(texture_corner(element, corner(slot), output_color)),
                                 Err(err) => warn!("cannot draw a picture: {err}"),
                             }
@@ -649,7 +678,8 @@ impl Painter {
                                 (src.size.w * ratio.0, src.size.h * ratio.1).into(),
                             );
                             if let Some(placement) = place_src(dest, logical, src, cut, sf) {
-                                match placement.memory_element(cx.renderer, &texture.buffer, alpha) {
+                                let buffer = self.buffer(prim_key, &texture, &mut used);
+                                match placement.memory_element(cx.renderer, &buffer, alpha) {
                                     Ok(element) => elements.push(texture_corner(element, corner(dest), output_color)),
                                     Err(err) => warn!("cannot draw a picture: {err}"),
                                 }
@@ -689,7 +719,8 @@ impl Painter {
                     // Top-aligned; the texture is the rectangle's width (the lines are aligned in it).
                     let (logical, size) = fit_up(rendered.size, sf);
                     if let Some(placement) = place(Rectangle::new(area.loc, size), logical, rendered.size, clip, sf) {
-                        match placement.memory_element(cx.renderer, &rendered.buffer, alpha) {
+                        let buffer = self.buffer(prim_key, &rendered, &mut used);
+                        match placement.memory_element(cx.renderer, &buffer, alpha) {
                             Ok(element) => elements.push(texture(element)),
                             Err(err) => warn!("cannot draw a paragraph: {err}"),
                         }
@@ -711,7 +742,8 @@ impl Painter {
                     let (logical, size) = fit_up(row.size, sf);
                     let dest = align_in(area, size, *align);
                     if let Some(placement) = place(dest, logical, row.size, clip, sf) {
-                        match placement.memory_element(cx.renderer, &row.buffer, alpha) {
+                        let buffer = self.buffer(prim_key, &row, &mut used);
+                        match placement.memory_element(cx.renderer, &buffer, alpha) {
                             Ok(element) => elements.push(texture(element)),
                             Err(err) => warn!("cannot draw a secret's dots: {err}"),
                         }
@@ -728,7 +760,8 @@ impl Painter {
                         continue;
                     };
                     if let Some(placement) = place(slot, rect.size, drawn.size, clip, sf) {
-                        match placement.memory_element(cx.renderer, &drawn.buffer, alpha) {
+                        let buffer = self.buffer(prim_key, &drawn, &mut used);
+                        match placement.memory_element(cx.renderer, &buffer, alpha) {
                             Ok(element) => elements.push(texture(element)),
                             Err(err) => warn!("cannot draw a shape: {err}"),
                         }
@@ -770,6 +803,21 @@ impl Painter {
         self.sweep(&used);
         elements.reverse();
         elements
+    }
+
+    /// The buffer primitive `key` draws `texture` from: its own, kept for as long as it is drawn
+    /// from the same texture, so that its element keeps its identity from paint to paint and no
+    /// other element shares it (see [`Texture`]).
+    fn buffer(&mut self, key: PrimKey, texture: &Texture, used: &mut Used) -> MemoryRenderBuffer {
+        used.buffers.insert(key);
+        match self.buffers.get(&key) {
+            Some((token, buffer)) if *token == texture.token => buffer.clone(),
+            _ => {
+                let buffer = texture.image.to_memory_buffer(1);
+                self.buffers.insert(key, (texture.token, buffer.clone()));
+                buffer
+            }
+        }
     }
 
     /// The fill of `key`, `size` logical pixels of `color` at group opacity `opacity`: its commit
@@ -1054,6 +1102,7 @@ impl Painter {
     /// Drops everything the last paint did not use.
     fn sweep(&mut self, used: &Used) {
         self.solids.retain(|key, _| used.solids.contains(key));
+        self.buffers.retain(|key, _| used.buffers.contains(key));
         self.texts.retain(|key, _| used.texts.contains(key));
         self.icons.retain(|key, _| used.icons.contains(key));
         self.glyphs.retain(|key, _| used.glyphs.contains(key));
@@ -1751,6 +1800,41 @@ mod tests {
             text_box(prect(0, 0, 20, 30), &flat, Align::Start, 1.0).0,
             align_in(prect(0, 0, 20, 30), (14, 30).into(), Align::Start)
         );
+    }
+
+    /// A buffer's id is what the damage tracker follows an element by (the buffer's `Debug` shows
+    /// it): primitives that draw the same texture must not share one, or a label that changes
+    /// leaves its old picture behind while another label still reads the same.
+    #[test]
+    fn primitives_of_one_texture_draw_from_buffers_of_their_own() {
+        let mut painter = Painter::new();
+        let mut used = Used::default();
+        let hundred = Texture::new(&Image::new(28, 16));
+        let ninety = Texture::new(&Image::new(21, 16));
+        let (first, second) = ((7, 0), (8, 0));
+        let a = format!("{:?}", painter.buffer(first, &hundred, &mut used));
+        let b = format!("{:?}", painter.buffer(second, &hundred, &mut used));
+        assert_ne!(a, b, "two labels reading the same text");
+
+        // The next paint: each keeps its own buffer, so neither is damaged for nothing.
+        painter.sweep(&used);
+        let mut used = Used::default();
+        assert_eq!(format!("{:?}", painter.buffer(first, &hundred, &mut used)), a);
+        assert_eq!(format!("{:?}", painter.buffer(second, &hundred, &mut used)), b);
+
+        // The first label changes to a text of its own: a new buffer, the second's is kept.
+        painter.sweep(&used);
+        let mut used = Used::default();
+        let now = format!("{:?}", painter.buffer(first, &ninety, &mut used));
+        assert!(now != a && now != b);
+        assert_eq!(format!("{:?}", painter.buffer(second, &hundred, &mut used)), b);
+
+        // A label no longer drawn gives its buffer up.
+        painter.sweep(&used);
+        let mut used = Used::default();
+        painter.buffer(second, &hundred, &mut used);
+        painter.sweep(&used);
+        assert_eq!(painter.buffers.len(), 1);
     }
 
     #[test]

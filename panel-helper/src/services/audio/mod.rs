@@ -37,8 +37,8 @@ use pw::spa::param::ParamType;
 use pw::types::ObjectType;
 use skarn_panel_proto::common::{Unavailable, bounds};
 use skarn_panel_proto::panel::{
-    Answer, AudioDefaults, AudioDevice, AudioNode, DeviceId, Domain, Failure, MAX_VOLUME, NodeId, NodeKind, Object,
-    ObjectRef, Profile, Req, Service, ServiceState, StreamApp,
+    Answer, AudioDefaults, AudioDevice, AudioNode, Availability, DeviceId, Domain, Failure, MAX_VOLUME, NodeId,
+    NodeKind, Object, ObjectRef, Profile, Req, Service, ServiceState, StreamApp,
 };
 use tokio::sync::mpsc;
 
@@ -345,6 +345,13 @@ struct DeviceEntry {
     proxy: pw::device::Device,
     _listener: pw::device::DeviceListener,
     props: Props,
+    card: CardParams,
+}
+
+/// What a card's params say: `EnumProfile`, `Profile` and `Route` (apart from the proxy, so the
+/// tests can feed it the pods PipeWire sends).
+#[derive(Default)]
+struct CardParams {
     /// `EnumProfile`, by index.
     profiles: BTreeMap<u32, ProfileParam>,
     /// The `Profile`'s index.
@@ -528,7 +535,7 @@ impl Model {
                         move |_seq, param, _index, _next, pod| {
                             with(&me, |model| {
                                 if let (Some(device), Some(pod)) = (model.devices.get_mut(&id), pod) {
-                                    device.param(param, pod);
+                                    device.card.param(param, pod);
                                 }
                                 model.flush();
                             })
@@ -543,9 +550,7 @@ impl Model {
                         proxy,
                         _listener: listener,
                         props,
-                        profiles: BTreeMap::new(),
-                        active: None,
-                        routes: BTreeMap::new(),
+                        card: CardParams::default(),
                     },
                 );
             }
@@ -823,7 +828,7 @@ impl Model {
     fn route_of(&self, node: &NodeEntry) -> Option<(&DeviceEntry, &Route, i32)> {
         let (device, card_device) = self.device_of(node)?;
         let card_device = card_device?;
-        let route = device.routes.get(&card_device)?;
+        let route = device.card.routes.get(&card_device)?;
         let direction = match node.kind {
             NodeKind::Sink => RouteDirection::Output,
             _ => RouteDirection::Input,
@@ -836,9 +841,10 @@ impl Model {
 
     /// What the node's volume is: its route's for a card-backed node, else its own `Props`.
     fn volumes_of<'a>(&'a self, node: &'a NodeEntry) -> &'a Volumes {
-        self.route_of(node)
-            .and_then(|(_, route, _)| route.volumes.as_ref())
-            .unwrap_or(&node.volumes)
+        preferred_volumes(
+            self.route_of(node).and_then(|(_, route, _)| route.volumes.as_ref()),
+            &node.volumes,
+        )
     }
 
     fn node_by_serial(&self, serial: NodeId) -> Option<&NodeEntry> {
@@ -851,13 +857,21 @@ impl Model {
 
     fn handle(&mut self, request: Request) {
         let Request { body, reply } = request;
-        let result = match body {
-            Req::SetVolume { node, volume } => self.set_volume(node, volume),
-            Req::SetMute { node, mute } => self.set_mute(node, mute),
-            Req::SetDefault { node } => self.set_default(node),
-            Req::SetProfile { device, index } => self.set_profile(device, index),
-            other => Err(Failure::Invalid(format!("not an audio request: {other:?}"))),
+        let (what, result) = match body {
+            Req::SetVolume { node, volume } => ("volume", self.set_volume(node, volume)),
+            Req::SetMute { node, mute } => ("mute", self.set_mute(node, mute)),
+            Req::SetDefault { node } => ("default", self.set_default(node)),
+            Req::SetProfile { device, index } => ("profile", self.set_profile(device, index)),
+            other => (
+                "request",
+                Err(Failure::Invalid(format!("not an audio request: {other:?}"))),
+            ),
         };
+        // Skarn only hears that it failed, and nobody waits for the answer of most of them: the
+        // helper's own log is where a refused volume or profile shows.
+        if let Err(failure) = &result {
+            tracing::info!("audio: the {what} request failed: {failure:?}");
+        }
         reply.send(result);
     }
 
@@ -926,8 +940,8 @@ impl Model {
             .values()
             .find(|device| device.serial == id.0)
             .ok_or(Failure::Gone)?;
-        if !device.profiles.is_empty() && !device.profiles.contains_key(&index) {
-            return Err(Failure::Invalid(format!("the card has no profile {index}")));
+        if let Some(reason) = device.card.refusal(index) {
+            return Err(Failure::Invalid(reason));
         }
         // PipeWire answers a bad `set_param` only with an error event (logged by the core
         // listener); the card's `Profile` param coming back is what confirms it.
@@ -935,11 +949,14 @@ impl Model {
         device
             .proxy
             .set_param(ParamType::Profile, 0, pods::profile(index).pod());
+        // Ask for what the card is on now, rather than wait for the subscription to say: the
+        // card row shows the new profile as soon as PipeWire has switched.
+        device.proxy.enum_params(0, Some(ParamType::Profile), 0, u32::MAX);
         Ok(Answer::Ok)
     }
 }
 
-impl DeviceEntry {
+impl CardParams {
     fn param(&mut self, param: ParamType, pod: &pw::spa::pod::Pod) {
         if param == ParamType::EnumProfile {
             if let Some(profile) = pods::parse_profile(pod) {
@@ -950,14 +967,31 @@ impl DeviceEntry {
                 self.active = Some(profile.index);
             }
         } else if param == ParamType::Route {
-            if let Some(route) = pods::parse_route(pod) {
+            if let Some(mut route) = pods::parse_route(pod) {
                 if let Some(card_device) = route.device {
+                    route.keep_volumes_of(self.routes.get(&card_device));
                     self.routes.insert(card_device, route);
                 }
             }
         }
     }
 
+    /// Why profile `index` cannot be chosen, when it cannot: the card has no such profile, or it
+    /// is one PipeWire says cannot be used (its port is unplugged; the mixer does not list it
+    /// either, 03 §6.7.3). Off and the profile the card is on are always fine.
+    fn refusal(&self, index: u32) -> Option<String> {
+        if self.profiles.is_empty() {
+            return None;
+        }
+        let Some(profile) = self.profiles.get(&index) else {
+            return Some(format!("the card has no profile {index}"));
+        };
+        let usable = profile.available != Availability::No || profile.name == "off" || self.active == Some(index);
+        (!usable).then(|| format!("profile {index} ({}) is not available", profile.name))
+    }
+}
+
+impl DeviceEntry {
     fn audio_device(&self) -> AudioDevice {
         let get = |key: &str| {
             self.props
@@ -974,8 +1008,8 @@ impl DeviceEntry {
             name,
             description,
             icon_name: get("device.icon-name").map(clip),
-            profiles: ordered_profiles(self.profiles.values()),
-            active: self.active.unwrap_or(0),
+            profiles: ordered_profiles(self.card.profiles.values()),
+            active: self.card.active.unwrap_or(0),
         }
     }
 }
@@ -1057,6 +1091,13 @@ fn parent_pid(pid: u32) -> Option<u32> {
 fn default_name(value: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(value).ok()?;
     Some(value.get("name")?.as_str()?.to_owned())
+}
+
+/// The volumes a node has: its route's when the route says any, else its own `Props`. (A route
+/// event without channel volumes is no reason to fall back to the mono `volume`, which is the
+/// master's 1.0: that would show 100 %.)
+fn preferred_volumes<'a>(route: Option<&'a Volumes>, node: &'a Volumes) -> &'a Volumes {
+    route.filter(|volumes| !volumes.linear().is_empty()).unwrap_or(node)
 }
 
 /// The cubic UI volume of a linear one, capped at [`MAX_VOLUME`].
@@ -1308,6 +1349,203 @@ mod tests {
         assert_eq!(volume_write(&[1.0], f32::NAN), Some(vec![0.0]));
         assert_eq!(volume_write(&[1.0], 9.0), Some(vec![MAX_VOLUME.powi(3)]));
         assert_eq!(volume_write(&[], 0.5), None);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The user's real graph (S2.FIX.6): pods as PipeWire sends them for the ADI-2 DAC's sink
+    // (card 36, sink 62, `wpctl` says 0.64) and the GB202's HDMI card
+    // -----------------------------------------------------------------------------------------
+
+    /// What the mixer shows of a node whose `Props` came in `pods` (in that order) and whose
+    /// route, if any, is `route`: the cubic volume of the loudest channel, as `audio_node` does.
+    fn shown_volume(pods: &[&pods::PodBuf], route: Option<&pods::PodBuf>) -> f32 {
+        let mut node = Volumes::default();
+        for pod in pods {
+            node.merge(pods::parse_props(pod.pod()).expect("a Props object"));
+        }
+        let mut card = CardParams::default();
+        if let Some(route) = route {
+            card.param(ParamType::Route, route.pod());
+        }
+        let route = card.routes.get(&4).and_then(|route| route.volumes.as_ref());
+        let volumes = preferred_volumes(route, &node);
+        volumes
+            .linear()
+            .iter()
+            .copied()
+            .fold(None, |max: Option<f32>, v| Some(max.map_or(v, |max| max.max(v))))
+            .map_or(1.0, to_cubic)
+    }
+
+    #[test]
+    fn the_real_sink_reads_64_percent_whatever_the_params_order() {
+        let linear = 0.262_143;
+        let first = pods::dump::adapter_props(&[linear, linear]);
+        let second = pods::dump::second_props();
+        let master = pods::dump::master_only();
+        let empty = pods::dump::no_channels();
+        let route = pods::dump::route(Some(pods::dump::route_props(&[linear, linear])));
+        let bare_route = pods::dump::route(None);
+        let near = |volume: f32| (volume - 0.64).abs() < 1e-4;
+        // The node's own Props, in every order, with the second (volume-less) object, one that
+        // carries only the master's 1.0 after the channel volumes, and one with an empty array.
+        for order in [
+            vec![&first],
+            vec![&first, &second],
+            vec![&second, &first],
+            vec![&first, &second, &master],
+            vec![&second, &first, &master, &master],
+            vec![&first, &empty],
+            vec![&first, &master, &second, &empty],
+        ] {
+            assert!(near(shown_volume(&order, None)), "Props alone");
+            assert!(near(shown_volume(&order, Some(&route))), "with the route");
+            // A route that reports no props: the node's own are read.
+            assert!(near(shown_volume(&order, Some(&bare_route))), "a bare route");
+        }
+        // The route alone says it as well, and the real values are the ones the dump lists.
+        assert!(near(shown_volume(&[], Some(&route))), "the route alone");
+    }
+
+    #[test]
+    fn a_route_event_that_leaves_the_volumes_out_keeps_them() {
+        let linear = 0.262_143;
+        let mut card = CardParams::default();
+        let volume = |card: &CardParams| {
+            let volumes = card.routes[&4].volumes.clone().expect("the route's volumes");
+            to_cubic(volumes.linear().into_iter().fold(0.0, f32::max))
+        };
+        card.param(
+            ParamType::Route,
+            pods::dump::route(Some(pods::dump::route_props(&[linear, linear]))).pod(),
+        );
+        assert!((volume(&card) - 0.64).abs() < 1e-4);
+        // A mute only, the master volume only (1.0: what a mono reading would call 100 %), an
+        // empty array, and no props at all: none of them moves the volume.
+        for props in [
+            Some(pods::dump::route_props_mute_only()),
+            Some(pods::dump::route_props_master_only()),
+            None,
+        ] {
+            card.param(ParamType::Route, pods::dump::route(props).pod());
+            assert!((volume(&card) - 0.64).abs() < 1e-4, "{:?}", card.routes[&4].volumes);
+        }
+        // A new value is taken.
+        card.param(
+            ParamType::Route,
+            pods::dump::route(Some(pods::dump::route_props(&[0.125, 0.125]))).pod(),
+        );
+        assert!((volume(&card) - 0.5).abs() < 1e-4);
+    }
+
+    /// The GB202's HDMI card as `pw-dump` lists it: the profiles (only `hdmi-stereo` and Off are
+    /// available, Pro Audio is unknown, the rest are unplugged outputs), Off active.
+    fn gb202() -> CardParams {
+        use skarn_panel_proto::panel::Availability::{No, Unknown, Yes};
+        let mut card = CardParams::default();
+        let listed = [
+            (0, "off", "Off", 0, Yes),
+            (1, "output:hdmi-stereo", "Digital Stereo (HDMI) Output", 5900, Yes),
+            (
+                2,
+                "output:hdmi-stereo-extra1",
+                "Digital Stereo (HDMI 2) Output",
+                5700,
+                No,
+            ),
+            (
+                3,
+                "output:hdmi-stereo-extra2",
+                "Digital Stereo (HDMI 3) Output",
+                5700,
+                No,
+            ),
+            (
+                4,
+                "output:hdmi-stereo-extra3",
+                "Digital Stereo (HDMI 4) Output",
+                5700,
+                No,
+            ),
+            (
+                5,
+                "output:hdmi-surround-extra1",
+                "Digital Surround 5.1 (HDMI 2) Output",
+                600,
+                No,
+            ),
+            (11, "pro-audio", "Pro Audio", 1, Unknown),
+        ];
+        for (index, name, description, priority, available) in listed {
+            card.param(
+                ParamType::EnumProfile,
+                pods::dump::profile_param(index, name, description, priority, available).pod(),
+            );
+        }
+        card.param(
+            ParamType::Profile,
+            pods::dump::profile_param(0, "off", "Off", 0, Yes).pod(),
+        );
+        card
+    }
+
+    #[test]
+    fn a_cards_profile_click_shows_in_what_the_helper_publishes() {
+        let mut card = gb202();
+        let published = |card: &CardParams| {
+            (
+                ordered_profiles(card.profiles.values())
+                    .iter()
+                    .map(|profile| profile.index)
+                    .collect::<Vec<_>>(),
+                card.active.unwrap_or(0),
+            )
+        };
+        // By priority with Off last, and Off active.
+        assert_eq!(published(&card), (vec![1, 2, 3, 4, 5, 11, 0], 0));
+        // The clicks of the user's log: 1, then 11, then 0. Each `Profile` coming back is what
+        // the card row shows.
+        for (index, name, description, available) in [
+            (
+                1u32,
+                "output:hdmi-stereo",
+                "Digital Stereo (HDMI) Output",
+                skarn_panel_proto::panel::Availability::Yes,
+            ),
+            (
+                11,
+                "pro-audio",
+                "Pro Audio",
+                skarn_panel_proto::panel::Availability::Unknown,
+            ),
+            (0, "off", "Off", skarn_panel_proto::panel::Availability::Yes),
+        ] {
+            assert_eq!(card.refusal(index), None, "{name} can be chosen");
+            card.param(
+                ParamType::Profile,
+                pods::dump::profile_param(index as i32, name, description, 0, available).pod(),
+            );
+            assert_eq!(card.active, Some(index));
+        }
+        // Not a profile the card has, and a profile PipeWire says is unavailable: refused, with
+        // the reason for the log; Off and the one the card is on never are.
+        assert!(card.refusal(99).is_some_and(|reason| reason.contains("no profile 99")));
+        assert!(card.refusal(2).is_some_and(|reason| reason.contains("not available")));
+        assert_eq!(card.refusal(0), None);
+        card.param(
+            ParamType::Profile,
+            pods::dump::profile_param(
+                2,
+                "output:hdmi-stereo-extra1",
+                "x",
+                0,
+                skarn_panel_proto::panel::Availability::No,
+            )
+            .pod(),
+        );
+        assert_eq!(card.refusal(2), None, "it is the one the card is on");
+        // A card that listed nothing yet leaves the choice to PipeWire.
+        assert_eq!(CardParams::default().refusal(3), None);
     }
 
     #[test]
