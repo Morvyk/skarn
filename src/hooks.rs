@@ -121,6 +121,7 @@ impl Skarn {
         self.ui_window_closed(window);
         self.portal_window_closed(window);
         self.ipc_window_closed(window);
+        self.effects_window_closed(window);
         self.workspace_window_closed(window);
         self.ftm.mark_dirty();
         self.panel_desk_dirty();
@@ -161,6 +162,7 @@ impl Skarn {
             self.window_icon_changed(window);
         }
         self.ipc_window_changed(window, change);
+        self.effects_window_changed(window, change);
         if change.intersects(!(WindowChange::ICON | WindowChange::URGENT)) {
             self.ftm.mark_dirty();
         }
@@ -182,6 +184,8 @@ impl Skarn {
     /// freezes the compositor.
     pub fn on_focus_changed(&mut self, focus: Option<&KeyboardFocusTarget>) {
         self.ipc_focus_changed(focus);
+        // After the IPC followed the focus: the subject reads `focused` from it.
+        self.effects_focus_changed();
         self.workspace_focus_changed(focus);
         self.activation_focus_changed(focus);
         self.shortcuts_inhibit_focus_changed(focus);

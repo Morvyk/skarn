@@ -913,6 +913,8 @@ impl Skarn {
         if data.set_tag(tag, on) {
             // Tags are the IPC's own: no flag of the hook's names them, but the window changed.
             self.on_window_changed(&window, WindowChange::empty());
+            // A rule may match on the tag.
+            self.effects_tags_changed(&window);
         }
         Ok(self.reply_window(&window))
     }

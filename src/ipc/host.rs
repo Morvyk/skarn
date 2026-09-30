@@ -362,7 +362,7 @@ impl Skarn {
 
     /// The process behind `window`: its pid and where that came from, its program, and the
     /// sandbox its client connected through.
-    fn ipc_window_process(
+    pub(crate) fn ipc_window_process(
         &self,
         window: &Window,
     ) -> (Option<u32>, Option<PidSource>, Option<String>, Option<SandboxInfo>) {
