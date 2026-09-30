@@ -203,6 +203,10 @@ pub enum TestRequest {
     /// The panel's counters and its helpers' states (04 §2.2.1, A13, A30). `no-panel` with the
     /// panel off.
     PanelStats,
+    /// The polkit dialog, when one is open: its title, message, the count of dots in its field
+    /// and its line (never the typed text). `no-panel` with the panel off, `no-dialog` when none
+    /// is open.
+    Dialog,
 }
 
 /// `set-wall-clock`'s fields, parsed into the clock's override (`None`: the system's clock).
@@ -313,6 +317,8 @@ pub enum ErrorCode {
     NoKeysym,
     /// A panel verb while `[general] panel` is off.
     NoPanel,
+    /// `dialog` while no polkit dialog is open.
+    NoDialog,
     /// A verb whose effect is not built yet (none today: `set-wall-clock` has its effect since
     /// KIT.7; kept for the next verb added ahead of its effect, S1 IPC.2's pattern).
     #[allow(dead_code)]
@@ -333,6 +339,7 @@ impl ErrorCode {
             ErrorCode::Timeout => "timeout",
             ErrorCode::NoKeysym => "no-keysym",
             ErrorCode::NoPanel => "no-panel",
+            ErrorCode::NoDialog => "no-dialog",
             ErrorCode::Unsupported => "unsupported",
         }
     }
@@ -1209,6 +1216,7 @@ impl Skarn {
             }
             TestRequest::PanelLayout { output } => Handled::Reply(self.testctl_panel_layout(&output)),
             TestRequest::PanelStats => Handled::Reply(self.testctl_panel_stats()),
+            TestRequest::Dialog => Handled::Reply(self.testctl_dialog()),
         }
     }
 
@@ -1261,6 +1269,30 @@ impl Skarn {
             "toasts": surfaces(Band::Toast),
             // `internal` is CMP.14's, with the panel's own lock (A13).
             "lock": { "phase": phase, "internal": self.lock.phase() == PhaseKind::Internal },
+        }))
+    }
+
+    /// `dialog`: the polkit dialog that is open, as `{"title","message","dots","line"}` where
+    /// `line` is `null` or `{"text","error"}`. `dots` is how many characters the field holds:
+    /// nothing typed into it is ever written out.
+    pub(crate) fn testctl_dialog(&self) -> Result<Value, TestError> {
+        if !self.panel.enabled {
+            return Err(no_panel());
+        }
+        let model = self
+            .panel
+            .polkit
+            .model()
+            .ok_or_else(|| TestError::new(ErrorCode::NoDialog, "no polkit dialog is open"))?;
+        let model = model.borrow();
+        let line = model
+            .line()
+            .map(|line| json!({ "text": line.text, "error": line.error }));
+        Ok(json!({
+            "title": crate::panel::strings::POLKIT_TITLE,
+            "message": model.message_text(),
+            "dots": model.typed_chars(),
+            "line": line,
         }))
     }
 

@@ -2658,6 +2658,10 @@ mod test8 {
 
             let first = ask(&s, "cookie-1");
             wait_dialog(&s);
+            let shown = wait_until("the dialog's probe", PATIENCE, || s.dialog());
+            assert_eq!(shown.title, "Authentication required");
+            assert_eq!(shown.message, "Test wants to act");
+            assert_eq!(shown.dots, 0);
             s.wait_idle();
             let dimmed = count_pixels(&s, &out, Rgb(255, 0, 0));
             assert_eq!(dimmed, 0, "the dialog's scrim does not dim the window");
@@ -2679,6 +2683,12 @@ mod test8 {
             assert_eq!(sessions[1].cookie, "cookie-2");
             assert_eq!(second.outcome(), None, "a wrong password ended the request");
             assert_eq!(keyboard(&s), "dialog", "the dialog went after a wrong password");
+            // The dialog says so, with an empty field (only the dot count is ever reported).
+            let failed = wait_until("the failure line", PATIENCE, || {
+                s.dialog().filter(|d| d.line.as_ref().is_some_and(|l| l.error)).filter(|d| d.dots == 0)
+            });
+            assert_eq!(failed.line.unwrap().text, "Authentication failed, try again");
+            assert_eq!(failed.message, "Test wants to act");
             s.ctl().tap("Escape");
             assert_eq!(second.wait(), Outcome::Cancelled);
             wait_no_dialog(&s);
@@ -2725,9 +2735,8 @@ mod test8 {
 
     scenario! {
         /// PN-31: with the fake authority refusing a second agent, skarn-auth's agent is `taken`
-        /// after a restart; a request then reaches nobody, so no dialog opens. (The control
-        /// centre's "Handled by another program" line for polkit is not drawn: L50 lists it as
-        /// not done, and `World::handled_elsewhere` is what a component would ask.)
+        /// after a restart; a request then reaches nobody, so no dialog opens, and the control
+        /// centre says "Polkit: Handled by another program" (anchor `control-centre:polkit`).
         fn panel_polkit_taken_shows_no_dialog() -> Result<(), Skip> {
             gate()?;
             let mut s = SessionBuilder::new().panel().start()?;
@@ -2745,6 +2754,14 @@ mod test8 {
             assert!(!rejected.is_empty(), "the agent never tried to register: {:?}", s.polkit().calls());
             std::thread::sleep(Duration::from_millis(500));
             assert_ne!(keyboard(&s), "dialog");
+            assert!(s.dialog().is_none(), "the probe found a dialog");
+            // The control centre says who holds it.
+            let out = output(&s);
+            s.click_anchor(&out, "control-centre");
+            let line = wait_until("the polkit line", PATIENCE, || {
+                s.panel_layout(&out).anchor("control-centre:polkit").and_then(|anchor| anchor.label.clone())
+            });
+            assert_eq!(line, "Polkit: Handled by another program");
             Ok(())
         }
     }

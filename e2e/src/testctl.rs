@@ -413,6 +413,35 @@ impl TestCtl {
     pub fn panel_stats(&self) -> PanelStats {
         serde_json::from_value(self.call("panel-stats", Value::Null)).expect("a malformed panel-stats reply")
     }
+
+    /// `dialog`: the polkit dialog that is open, or `None` when Skarn answers `no-dialog`. Panics
+    /// on any other error (the panel off is one).
+    pub fn dialog(&self) -> Option<DialogInfo> {
+        match self.request("dialog", Value::Null) {
+            Ok(reply) => Some(serde_json::from_value(reply).expect("a malformed dialog reply")),
+            Err(err) if err.code == "no-dialog" => None,
+            Err(err) => panic!("test socket: dialog failed: {err}"),
+        }
+    }
+}
+
+/// `dialog`'s answer: what the polkit dialog shows. Only the number of characters the field holds
+/// is reported, never what was typed.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct DialogInfo {
+    pub title: String,
+    pub message: String,
+    /// The dots in the password field.
+    pub dots: usize,
+    /// The line under the field (PAM's, or "Authentication failed, try again").
+    pub line: Option<DialogLine>,
+}
+
+/// The line under the polkit dialog's field.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct DialogLine {
+    pub text: String,
+    pub error: bool,
 }
 
 /// Where `set-wall-clock` puts the panel's wall clock.
@@ -616,6 +645,14 @@ mod tests {
         assert_eq!(stats.helpers.panel.domains["apps"].objects, 120);
         assert_eq!(stats.helpers.auth.services["pam"], "ready");
         assert_eq!(stats.helpers.auth.packets_in, 0);
+
+        let dialog: DialogInfo = serde_json::from_value(json!({
+            "title": "Authentication required", "message": "Test wants to act", "dots": 3,
+            "line": {"text": "Authentication failed, try again", "error": true}
+        }))
+        .unwrap();
+        assert_eq!(dialog.dots, 3);
+        assert!(dialog.line.unwrap().error);
     }
 
     #[test]

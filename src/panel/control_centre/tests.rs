@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use skarn_ipc::action::{MediaCommand, PanelPopupName};
 use skarn_panel_proto::panel::{
-    Can, Domain, LoopStatus, MprisCmd, Object, PowerAction, PowerCaps, Req, ToHelper, WatchSet,
+    Can, Domain, LoopStatus, MprisCmd, Object, PowerAction, PowerCaps, Req, Service, ServiceState, ToHelper, WatchSet,
 };
 
 use crate::{
@@ -397,4 +397,37 @@ fn the_media_action_asks_the_preferred_player() {
             cmd: MprisCmd::Pause
         }
     );
+}
+
+fn shows_polkit_line(h: &mut PanelHarness) -> bool {
+    h.anchors().iter().any(|(_, anchor)| anchor.key == "control-centre:polkit")
+}
+
+#[test]
+fn a_polkit_agent_held_elsewhere_shows_a_line_in_the_clock_card() {
+    let Some(mut h) = harness() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("the polkit line");
+    feed(&mut h, None);
+    h.click("control-centre");
+    h.turn();
+    // Nobody holds it: no line (the element is there, empty).
+    assert!(!shows_polkit_line(&mut h));
+    h.state.panel_ui_service_changed(
+        Service::Polkit,
+        &ServiceState::Taken {
+            owner: Some("hyprpolkitagent".into()),
+            owner_pid: Some(4242),
+        },
+    );
+    h.turn();
+    assert_eq!(
+        label(&mut h, "control-centre:polkit").as_deref(),
+        Some("Polkit: Handled by another program")
+    );
+    // The agent registered after all: the line goes.
+    h.state.panel_ui_service_changed(Service::Polkit, &ServiceState::Ready);
+    h.turn();
+    assert!(!shows_polkit_line(&mut h));
 }

@@ -672,3 +672,41 @@ fn nothing_typed_is_kept_where_a_key_could_leave_a_copy() {
     // The dialog's area is not a rectangle nobody can click: sanity for the geometry above.
     let _ = Rectangle::<i32, Logical>::default();
 }
+
+#[test]
+fn the_test_sockets_dialog_probe_reports_the_dot_count_and_the_line_never_the_text() {
+    let Some(mut h) = PanelHarness::new() else {
+        return;
+    };
+    let _watchdog = Watchdog::new("the dialog probe");
+    // Nothing open: `no-dialog`.
+    let err = h.state.testctl_dialog().unwrap_err();
+    assert_eq!(err.code, crate::backend::testctl::ErrorCode::NoDialog, "{err}");
+    let req = begin(&mut h, 1);
+    assert_eq!(next_start(&mut h), (req, 0));
+    h.auth.polkit_prompt(req, true, "Password: ");
+    h.turn_until("the prompt", |state| {
+        state
+            .panel
+            .polkit
+            .model()
+            .is_some_and(|m| m.borrow().conversation() == Conversation::Prompt)
+    });
+    type_text(&mut h, "wrong-one");
+    let reply = h.state.testctl_dialog().unwrap();
+    assert_eq!(reply["title"], strings::POLKIT_TITLE);
+    assert_eq!(reply["message"], fixtures::polkit_request(1).message.trim());
+    assert_eq!(reply["dots"], 9);
+    assert!(reply["line"].is_null());
+    assert!(!reply.to_string().contains("wrong-one"), "no secret text: {reply}");
+    h.key("Return");
+    assert_eq!(next_respond(&mut h), (req, b"wrong-one".to_vec()));
+    h.auth.polkit_result(req, PolkitOutcome::Failed);
+    assert_eq!(next_start(&mut h), (req, 0));
+    let reply = h.state.testctl_dialog().unwrap();
+    assert_eq!(reply["dots"], 0);
+    assert_eq!(
+        reply["line"],
+        serde_json::json!({ "text": strings::POLKIT_FAILED, "error": true })
+    );
+}

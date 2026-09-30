@@ -294,6 +294,7 @@ fn the_panel_verbs_parse() {
         }
     );
     assert_eq!(request(r#"{"id":2,"verb":"panel-stats"}"#), TestRequest::PanelStats);
+    assert_eq!(request(r#"{"id":2,"verb":"dialog"}"#), TestRequest::Dialog);
     assert_eq!(
         request(r#"{"id":2,"verb":"panel-stats","extra":1}"#),
         TestRequest::PanelStats
@@ -345,6 +346,7 @@ fn replies_are_one_json_line() {
         (ErrorCode::Timeout, "timeout"),
         (ErrorCode::NoKeysym, "no-keysym"),
         (ErrorCode::NoPanel, "no-panel"),
+        (ErrorCode::NoDialog, "no-dialog"),
         (ErrorCode::Unsupported, "unsupported"),
     ];
     for (code, name) in codes {

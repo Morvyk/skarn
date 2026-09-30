@@ -9,6 +9,11 @@
 /// 04 PN-31): another notification daemon, another tray watcher, another polkit agent.
 pub const HANDLED_ELSEWHERE: &str = "Handled by another program";
 
+/// The control centre's polkit line: `line` (what [`HANDLED_ELSEWHERE`] says) after the service.
+pub fn polkit_elsewhere(line: &str) -> String {
+    format!("Polkit: {line}")
+}
+
 // ---- the bar ------------------------------------------------------------------------------
 
 /// A workspace pill's tooltip: "Workspace 3 · 2 windows", "web · 1 window" (03 §6.3).

@@ -199,12 +199,7 @@ pub struct Model {
 impl Model {
     /// The dialog of `request`, its conversation starting.
     pub fn new(request: PolkitRequest) -> Model {
-        let message = if request.message.trim().is_empty() {
-            strings::POLKIT_NO_MESSAGE
-        } else {
-            request.message.trim()
-        };
-        let message = Arc::new(RichText::plain(message));
+        let message = Arc::new(RichText::plain(Self::message_of(&request)));
         Model {
             request,
             message,
@@ -238,8 +233,22 @@ impl Model {
         model
     }
 
+    /// The message the card shows for `request`: its own, else the stock line.
+    fn message_of(request: &PolkitRequest) -> &str {
+        if request.message.trim().is_empty() {
+            strings::POLKIT_NO_MESSAGE
+        } else {
+            request.message.trim()
+        }
+    }
+
     pub fn req(&self) -> u64 {
         self.request.req
+    }
+
+    /// The message as drawn (for the test socket's `dialog`).
+    pub fn message_text(&self) -> &str {
+        Self::message_of(&self.request)
     }
 
     pub fn conversation(&self) -> Conversation {
