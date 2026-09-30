@@ -913,6 +913,8 @@ impl Skarn {
         if data.set_tag(tag, on) {
             // Tags are the IPC's own: no flag of the hook's names them, but the window changed.
             self.on_window_changed(&window, WindowChange::empty());
+            // A rule may match on the tag.
+            self.effects_tags_changed(&window);
         }
         Ok(self.reply_window(&window))
     }
@@ -1807,6 +1809,22 @@ mod seat_tests {
             run(&mut harness, r#"{"focus-window":{"title":"no such title"}}"#).unwrap_err(),
             "no-such-window"
         );
+    }
+
+    #[test]
+    fn tag_window_reevaluates_the_rules_that_match_on_tags() {
+        let Some(mut harness) = one_output() else {
+            return;
+        };
+        let rules = crate::config::parse("[[window_rule]]\ntag = \"work\"\nopacity = 0.75\n").unwrap();
+        harness.state.effects_apply_config(&rules);
+        let mut app = harness.connect();
+        let window = open(&mut harness, &mut app);
+        assert_eq!(crate::effects::window::resolved(&window).opacity, None);
+        assert!(run(&mut harness, r#"{"tag-window":"work"}"#).is_ok());
+        assert_eq!(crate::effects::window::resolved(&window).opacity, Some(0.75));
+        assert!(run(&mut harness, r#"{"tag-window":"work"}"#).is_ok());
+        assert_eq!(crate::effects::window::resolved(&window).opacity, None);
     }
 
     #[test]

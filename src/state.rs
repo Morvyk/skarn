@@ -352,6 +352,8 @@ pub struct Skarn {
 
     /// The active configuration (defaults until the config file is loaded).
     pub config: Config,
+    /// Window, layer and panel effects: the compiled rules and their generation (milestone EFX).
+    pub effects: crate::effects::Effects,
     /// The xkb settings the keymap was built from, so a reload only rebuilds it on a change.
     pub keyboard_settings: crate::config::keyboard::XkbSettings,
     /// Key bindings compiled from the configuration.
@@ -626,6 +628,7 @@ impl Skarn {
             dnd_icon: None,
             backend,
             config,
+            effects: crate::effects::Effects::default(),
             keyboard_settings,
             binds: Vec::new(),
             pointer_binds: crate::pointer_binds::compile_pointer_binds(&Config::default()),

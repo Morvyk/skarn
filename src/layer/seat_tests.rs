@@ -214,13 +214,13 @@ delegate_noop!(Seen: XdgPositioner);
 delegate_noop!(Seen: ZwlrLayerShellV1);
 
 /// A layer surface of the client.
-struct Layer {
-    surface: WlSurface,
-    layer: ZwlrLayerSurfaceV1,
+pub(crate) struct Layer {
+    pub(crate) surface: WlSurface,
+    pub(crate) layer: ZwlrLayerSurfaceV1,
 }
 
 /// A shell client, as Quickshell is one: layer surfaces and their popups.
-struct Shell {
+pub(crate) struct Shell {
     conn: Connection,
     queue: EventQueue<Seen>,
     qh: QueueHandle<Seen>,
@@ -237,7 +237,7 @@ struct Shell {
 }
 
 impl Shell {
-    fn connect(harness: &mut Harness) -> Shell {
+    pub(crate) fn connect(harness: &mut Harness) -> Shell {
         let (server, client) = UnixStream::pair().expect("a socket pair");
         harness.state.accept_client(server, ClientRole::Regular);
         let socket = client.try_clone().expect("a second handle on the socket");
@@ -291,7 +291,7 @@ impl Shell {
 
     /// Sends what is queued and returns once the compositor answered everything; `false` when
     /// the connection died (a protocol error).
-    fn sync(&mut self, harness: &mut Harness) -> bool {
+    pub(crate) fn sync(&mut self, harness: &mut Harness) -> bool {
         let syncs = self.seen.syncs;
         let _callback = self.conn.display().sync(&self.qh, ());
         for _ in 0..16 {
@@ -324,7 +324,7 @@ impl Shell {
     }
 
     /// The client's `wl_output` of the output called `name`.
-    fn output(&self, name: &str) -> WlOutput {
+    pub(crate) fn output(&self, name: &str) -> WlOutput {
         self.seen
             .output_names
             .iter()
@@ -357,9 +357,24 @@ impl Shell {
         size: (u32, u32),
         keyboard: zwlr_layer_surface_v1::KeyboardInteractivity,
     ) -> Layer {
+        self.layer_named(harness, "test", output, layer, anchor, size, keyboard)
+    }
+
+    /// [`Shell::layer`] with the namespace `namespace`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn layer_named(
+        &mut self,
+        harness: &mut Harness,
+        namespace: &str,
+        output: Option<&WlOutput>,
+        layer: zwlr_layer_shell_v1::Layer,
+        anchor: zwlr_layer_surface_v1::Anchor,
+        size: (u32, u32),
+        keyboard: zwlr_layer_surface_v1::KeyboardInteractivity,
+    ) -> Layer {
         let surface = self.compositor.as_ref().unwrap().create_surface(&self.qh, ());
         let shell = self.layer_shell.as_ref().unwrap();
-        let layer_surface = shell.get_layer_surface(&surface, output, layer, "test".into(), &self.qh, ());
+        let layer_surface = shell.get_layer_surface(&surface, output, layer, namespace.into(), &self.qh, ());
         layer_surface.set_anchor(anchor);
         layer_surface.set_size(size.0, size.1);
         layer_surface.set_keyboard_interactivity(keyboard);

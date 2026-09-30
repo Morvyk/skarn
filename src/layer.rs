@@ -422,6 +422,7 @@ impl WlrLayerShellHandler for Skarn {
             return;
         }
         debug!(namespace, ?layer, output = output.name(), "layer surface mapped");
+        self.effects_evaluate_layer(&output, &layer_surface);
         self.arrange_layers(&output);
     }
 
@@ -477,6 +478,8 @@ pub fn handle_commit(state: &mut Skarn, surface: &WlSurface) -> bool {
             .map(|data| data.initial_configure_sent)
             .unwrap_or(true)
     });
+    // A `set_layer` arrives with a commit: the rules see the layer it has now.
+    state.effects_evaluate_layer(&output, &layer);
     // The layout runs first: the configure carries the size the surface was given.
     state.arrange_layers(&output);
     if !initial_configure_sent {
@@ -496,7 +499,7 @@ pub fn handle_commit(state: &mut Skarn, surface: &WlSurface) -> bool {
 }
 
 #[cfg(test)]
-mod seat_tests;
+pub(crate) mod seat_tests;
 
 #[cfg(test)]
 mod tests {

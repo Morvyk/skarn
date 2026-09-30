@@ -485,6 +485,18 @@ pub(crate) struct Toplevel {
     _toplevel: XdgToplevel,
 }
 
+impl Toplevel {
+    /// Asks for another title; takes effect at the next [`App::sync`].
+    pub(crate) fn set_title(&self, title: &str) {
+        self._toplevel.set_title(title.into());
+    }
+
+    /// Sets the application id; takes effect at the next [`App::sync`].
+    pub(crate) fn set_app_id(&self, app_id: &str) {
+        self._toplevel.set_app_id(app_id.into());
+    }
+}
+
 /// A menu of a toplevel (an `xdg_popup`), which may hold a grab.
 pub(crate) struct Menu {
     pub(crate) surface: WlSurface,
