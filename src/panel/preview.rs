@@ -697,7 +697,9 @@ pub(crate) fn preview_clock(
             && label("calendar:month").as_deref() == Some("September 2026")
             && weeks
             && today
-            && card.size.w == 300
+            && card.size.w == super::calendar::WIDTH
+            && label("calendar:time").as_deref() == Some("14:05:10")
+            && label("calendar:year").as_deref() == Some("Day 270 of 365, 73.9%")
             && card.loc.y + card.size.h + 5 == clock.loc.y
             && card.loc.x + card.size.w <= host_size.w,
         format!("card {card:?} above the clock {clock:?}, {} anchors", anchors.len()),
@@ -719,16 +721,36 @@ pub(crate) fn preview_clock(
         format!("damage {damage:?}"),
     );
 
-    // A minute passes: only the clock changes, not the calendar.
-    scene.advance_wall(Duration::from_secs(60));
+    // A second passes: the popup asks for seconds, and only its time line changes.
+    let time_line = |scene: &BarScene| {
+        let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
+        anchors
+            .iter()
+            .find(|anchor| anchor.key == "calendar:time")
+            .map(|anchor| (anchor.rect, anchor.label.clone()))
+            .unwrap_or_default()
+    };
+    scene.advance_wall(Duration::from_secs(1));
     scene.settle(&mut deco);
     let (elements, _) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
     let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
-    let within = physical_rect(Point::default(), grow(clock, 1), scale);
+    let (time, shown) = time_line(&scene);
     report.check(
-        &format!("{name}: a minute damages the clock only"),
-        !damage.is_empty() && damage.iter().all(|r| within.contains_rect(*r)),
-        format!("damage {damage:?} within {within:?}"),
+        &format!("{name}: a second damages the time line only"),
+        shown.as_deref() == Some("14:05:11") && damaged_exactly(&damage, &[time], scale),
+        format!("{shown:?}, damage {damage:?} at {time:?}"),
+    );
+
+    // A minute passes: the clock and the time line change, not the rest of the calendar.
+    scene.advance_wall(Duration::from_secs(59));
+    scene.settle(&mut deco);
+    let (elements, _) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+    let damage = render(renderer, &mut tracker, &mut target, 1, &elements)?.unwrap_or_default();
+    let (time, _) = time_line(&scene);
+    report.check(
+        &format!("{name}: a minute damages the clock and the time line only"),
+        damaged_exactly(&damage, &[clock, time], scale),
+        format!("damage {damage:?} at {clock:?} and {time:?}"),
     );
     Ok(())
 }

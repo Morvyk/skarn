@@ -127,10 +127,12 @@ pub fn cell_id(id: WidgetId, index: usize) -> WidgetId {
 
 /// The week column's width.
 pub const WEEK_COLUMN: i32 = 36;
+/// The gap between the week column and the first day column.
+pub const WEEK_GAP: i32 = 6;
 /// A day cell's size.
-pub const CELL: (i32, i32) = (32, 28);
+pub const CELL: (i32, i32) = (32, 30);
 /// The calendar's size at the default cells: the header row and six weeks.
-pub const CALENDAR_SIZE: (i32, i32) = (WEEK_COLUMN + 7 * CELL.0, 7 * CELL.1);
+pub const CALENDAR_SIZE: (i32, i32) = (WEEK_COLUMN + WEEK_GAP + 7 * CELL.0, 7 * CELL.1);
 
 /// The weekday headings, Monday first.
 // English, as the week column's "W"; the clock's strings may pass their own later (CMP.3).
@@ -146,15 +148,15 @@ const PART_FOCUS_GAP: u8 = 15;
 const PART_CELLS: u8 = 16;
 
 /// The calendar in `r`: a header row ("W" in the accent colour and the weekdays), then the six
-/// weeks, each with its number in a 36 px column and its days in cells sharing the rest of the
-/// width. Today is filled with the accent, its number bold in `on_accent`; a selected day is
+/// weeks, each with its number (accent-coloured) in a 36 px column, a 6 px gap and its days in
+/// cells sharing the rest of the width, 2 px apart. Today is filled with the accent, its number bold in `on_accent`; a selected day is
 /// filled with `active`; days outside the month are dimmed to half. The day `focus` (the
 /// keyboard's) has a ring while the focus ring shows.
 pub fn calendar(frame: &mut Frame, ctx: &Ctx<'_>, id: WidgetId, r: Rect, grid: &MonthGrid, focus: Option<NaiveDate>) {
     let theme = ctx.theme;
-    let cell_w = ((r.size.w - WEEK_COLUMN) / 7).max(1);
+    let cell_w = ((r.size.w - WEEK_COLUMN - WEEK_GAP) / 7).max(1);
     let cell_h = (r.size.h / 7).max(1);
-    let (x0, y0) = (r.loc.x + WEEK_COLUMN, r.loc.y + cell_h);
+    let (x0, y0) = (r.loc.x + WEEK_COLUMN + WEEK_GAP, r.loc.y + cell_h);
     let cell = |index: usize| {
         let (row, column) = ((index / 7) as i32, (index % 7) as i32);
         rect(x0 + column * cell_w, y0 + row * cell_h, cell_w, cell_h)
@@ -190,7 +192,7 @@ pub fn calendar(frame: &mut Frame, ctx: &Ctx<'_>, id: WidgetId, r: Rect, grid: &
             at,
             &text,
             caption,
-            theme.text_dim,
+            theme.accent,
             Align::Centre,
         );
     }
@@ -232,7 +234,8 @@ pub fn calendar(frame: &mut Frame, ctx: &Ctx<'_>, id: WidgetId, r: Rect, grid: &
         } else {
             OFF
         };
-        let dot = inset(at, 2);
+        // One pixel each side: 2 px between neighbours.
+        let dot = inset(at, 1);
         frame.fill((id, part), dot, fill, radii(radius));
         let hover = if ctx.hovered(hit) {
             theme.hover_overlay(ctx.pressed(hit))
@@ -394,7 +397,7 @@ mod tests {
         });
         assert_eq!(
             fill,
-            Some((theme.accent, inset(rect(36 + 6 * 32, 28 + 3 * 28, 32, 28), 2)))
+            Some((theme.accent, inset(rect(36 + 6 + 6 * 32, 30 + 3 * 30, 32, 30), 1)))
         );
         let number = idle.prims.iter().find_map(|prim| match prim {
             Prim::Text { key, text, color, .. } if *key == (id, PART_CELLS + 3 * index as u8 + 2) => {
@@ -405,7 +408,7 @@ mod tests {
         assert_eq!(number, Some(("27".to_owned(), theme.on_accent)));
         assert_eq!(cell_date(&grid, index), Some(today));
         assert_eq!(
-            idle.hit_at((36.0 + 6.0 * 32.0 + 5.0, 28.0 * 4.0 + 5.0).into())
+            idle.hit_at((42.0 + 6.0 * 32.0 + 5.0, 30.0 * 4.0 + 5.0).into())
                 .map(|hit| hit.id),
             Some(cell_id(id, 27))
         );

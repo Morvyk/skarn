@@ -130,8 +130,15 @@ pub fn month_title(year: i32, month: u32) -> String {
     format!("{} {year}", month_name(month))
 }
 
-/// The calendar's button back to the current month.
-pub const CALENDAR_TODAY: &str = "Today";
+/// How far through the year it is, the left of the progress row: "Day 270 of 365".
+pub fn year_day(day: u32, days: u32) -> String {
+    format!("Day {day} of {days}")
+}
+
+/// The right of the progress row: the fraction of the year gone, to one decimal ("73.9%").
+pub fn year_percent(fraction: f64) -> String {
+    format!("{:.1}%", fraction * 100.0)
+}
 
 // ---- the opened apps (CMP.5) ---------------------------------------------------------------
 
@@ -604,6 +611,8 @@ mod tests {
         let date = chrono::NaiveDate::from_ymd_opt(2026, 9, 27).unwrap();
         assert_eq!(full_date(date), "Sunday 27 September 2026");
         assert_eq!(month_title(2027, 1), "January 2027");
+        assert_eq!(year_day(270, 365), "Day 270 of 365");
+        assert_eq!(year_percent(0.7391), "73.9%");
         assert_eq!(month_name(0), "");
         assert_eq!(month_name(13), "");
     }

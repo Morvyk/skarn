@@ -60,6 +60,21 @@ pub fn iso_week(date: NaiveDate) -> u32 {
     date.iso_week().week()
 }
 
+/// How far through its year `local` is: the day of the year (1-based), the year's length in days
+/// (365 or 366) and the fraction of the year elapsed since 1 January 00:00 (local, as the date).
+pub fn year_progress(local: NaiveDateTime) -> (u32, u32, f64) {
+    use chrono::Datelike;
+    let year = local.year();
+    let start = NaiveDate::from_ymd_opt(year, 1, 1).and_then(|d| d.and_hms_opt(0, 0, 0));
+    let next = NaiveDate::from_ymd_opt(year + 1, 1, 1).and_then(|d| d.and_hms_opt(0, 0, 0));
+    let (Some(start), Some(next)) = (start, next) else {
+        return (local.ordinal(), 365, 0.0);
+    };
+    let span = (next - start).num_milliseconds() as f64;
+    let fraction = ((local - start).num_milliseconds() as f64 / span).clamp(0.0, 1.0);
+    (local.ordinal(), (next - start).num_days() as u32, fraction)
+}
+
 /// The clock (see the module documentation).
 #[derive(Debug, Default)]
 pub struct Clock {
@@ -148,7 +163,11 @@ impl Component for Clock {
     }
 
     fn popup(&mut self, id: &PopupId, cx: &Cx<'_>) -> Option<Box<dyn PanelPopup>> {
-        (*id == PopupId::Calendar).then(|| Box::new(CalendarPopup::new(local_date(&cx.now))) as Box<dyn PanelPopup>)
+        (*id == PopupId::Calendar).then(|| {
+            let mut popup = CalendarPopup::new(local_date(&cx.now));
+            popup.see(&cx.now);
+            Box::new(popup) as Box<dyn PanelPopup>
+        })
     }
 
     fn button_of(&self, id: &PopupId) -> Option<WidgetId> {
@@ -179,6 +198,20 @@ mod tests {
         assert_eq!(iso_week(date(2026, 12, 28)), 53);
         // The fixture's Sunday.
         assert_eq!(iso_week(date(2026, 9, 27)), 39);
+    }
+
+    #[test]
+    fn year_progress_counts_days_and_leap_years() {
+        let at = |y, m, d, h| date(y, m, d).and_hms_opt(h, 0, 0).unwrap();
+        assert_eq!(year_progress(at(2026, 1, 1, 0)), (1, 365, 0.0));
+        let (day, days, fraction) = year_progress(at(2026, 9, 27, 14));
+        assert_eq!((day, days), (270, 365));
+        assert!((fraction - (269.0 + 14.0 / 24.0) / 365.0).abs() < 1e-9);
+        // 2024 is a leap year: 29 February is day 60 of 366.
+        assert_eq!(year_progress(at(2024, 2, 29, 0)).0, 60);
+        assert_eq!(year_progress(at(2024, 12, 31, 23)).1, 366);
+        assert!(year_progress(at(2100, 12, 31, 23)).2 < 1.0);
+        assert_eq!(year_progress(at(2100, 3, 1, 0)).1, 365, "2100 is not a leap year");
     }
 
     #[test]
