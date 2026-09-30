@@ -1584,3 +1584,46 @@ lead writes them from package reports; a later package follows this section over
   `Window`, bindable, optional `id`, no-focused-window error, reply `{window: id}`. `blur: "client"` is never
   reported yet (`ipc_window_effects` in `src/ipc/host.rs` passes `false`: **EFX.8 passes the real value**, and
   "off when a backdrop cannot show"). The blur look and the override are not in `effects` (additive later).
+* **L4 (wave 4: EFX.8, EFX.9 merged; verified: 3404 tests, e2e 223, strict goldens unchanged).**
+  **EFX.9 (panel kinds, `[panel.effects]`, panel opacity).** `PanelConfig::effects: PanelEffects`; the lock-blur
+  error is raised at parse time (`deserialize_with`, so it carries the table's line and column); `SurfaceSpec`
+  gains `kind` and `corner_radii` (`new` derives the kind from the band; `menu()` gives `TaskMenu`, `tooltip()`
+  gives `Tooltip`; `PopupId::kind()/menu_kind()` refine it in `panel/apply.rs`; a submenu takes its parent menu's
+  kind; a menu opened from a non-menu popup is `task_menu`); `panel_kind_of` returns `spec.kind` (None for the
+  wallpaper band, which carries the placeholder `Popup`). **Resolution is pushed, not lazy:** the compositor hands
+  the host a `PanelRules` snapshot (`Effects::panel_rules()`, `Effects::rules` is an `Arc<Rules>`) at every
+  config apply (`ShellHost::set_effects`), and each `Surface` stores a `SurfaceEffects` re-resolved at `open`,
+  `update` and `set_effects`; the cache key is (generation, kind, `panel_hash`). `ShellScene::paint` sets
+  `PaintCx::opacity = transition × rule` (shadow and text fade with it). Host API for EFX.10:
+  `ShellHost::effects(id) -> Option<&SurfaceEffects>` (`kind`, `matched`, `resolved`, `blur: BlurParams`,
+  `blurred()`, `opacity()`), radii in `host.spec(id).corner_radii` (logical px). The popup colour clamp
+  (`panel_popup_background`) falls from 90 % to 40 % while any `[panel.effects]` table other than `bar`/`lock` has
+  `blur = true` (a `[[panel_rule]]` does not lift it). Lints: a blurred table/rule hidden by an opaque
+  `panel_background`/`panel_popup_background`, a rule that blurs popups cannot lift the clamp, size and
+  `[blur] enabled = false` checks apply to the panel tables; `--check-config` prints `panel effects: ...`. Modal
+  dialogs (polkit etc.) are not host surfaces and have no kind. `EvalCounts.panel` is not incremented by the host
+  (it has a test-only `resolutions()`). Radii: lock and bar 0, covers 0, popup and toast bands 8.
+  **EFX.8 (backdrops; src/effects/{backdrop,track,context,blurred}.rs).** `blur_spec` (rule + client request +
+  policy → shape), `BackdropElement`, `BlurContext` (`track`/`execute` over a `BlurGpu` trait: a fake GPU for the
+  logic tests, `RenderGpu` for the real one), `BlurScene` (`BlurScene::new(&mut ctx, &config, ListSpec{scale,
+  size, color})`, `blur.request(BackdropRequest{owner, shape, params, alpha}, corner) -> Option<SkarnRender
+  Element>`, `blur.list()`, `blur.config()`), per-output context `SurfaceData::blur`, `MAX_JOBS_PER_TURN = 6` with
+  a stale fallback (the deferred job runs next frame by itself), `MAX_BLUR_BYTES` per `BlurContext` (per output),
+  images freed lazily on the next `track` after 5 s, xray sharing (a backdrop at/after `xray_start` ignores `xray`).
+  Measured (headless 3840×2160 @1.5, validation on): SDR error vs the reference 0.78/255 at scales 1, 1.5, 2; PQ
+  about 0.1/255; idle 2 s: 0 frames, 0 jobs; own patch: exactly the patch (45 000 px), 0 jobs; a 30-frame pointer
+  sweep: ~58k px, 0 jobs; a patch beneath: 64 600 px (340×190 = patch + reach 20 per side), 1 job; first job ~114 ms
+  CPU (pipeline build + allocation), steady ~1.0 ms CPU; `track` ~3 µs for 4 backdrops / 51 elements; GPU time
+  not measured (EFX.13). **Deviations from the text:** a window's backdrop is the LAST element of its group,
+  **after** the decoration elements (a titlebar change never re-blurs); a layer surface's backdrop goes **after** its
+  surface elements (before would paint it over the surface); the scene is drawn relative to the region's corner so a
+  window's rounded clip (in list coordinates) is moved (`ColorManaged::draw_moved`, `Beneath::draw`); the clear
+  colour goes to S as the display's encoded value; `BackdropElement::src()` is constant (half the geometry size):
+  the picture's place comes from the state's origin at draw time (a changing `src` made the trackers damage
+  everything); `ipc_window_effects` and its layer twin now report the real values (`"cannot show"` is only `[blur]
+  enabled = false`; the opaque case has no IPC hook); `on_client_blur_changed` has no explicit invalidation (the list
+  builder reads the committed request every list) and touches the IPC object so `effects.blur` follows; output
+  captures show blurred windows WITHOUT blur until EFX.11; popup blur (a window's popups) is not built; the lock band
+  returns before any builder (untested); `set_output_color` logs at debug twice per job; four allows in
+  client/window/layer remain with reasons. `Scissored::from_render` does not list the `backdrop`/`blur` counters
+  (EFX.13). The PanelConfig diff gains an `effects` class that rebuilds the theme for the clamp lift.
