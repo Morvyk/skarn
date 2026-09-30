@@ -20,6 +20,7 @@ use crate::color::{
 };
 use crate::config::{Config, Keybind};
 use crate::decor::Decorations;
+use crate::effects::protocol::{BackgroundEffectHandler, BackgroundEffectState};
 use crate::foreign::ForeignState;
 use crate::portal::PortalState;
 use crate::ui::Ui;
@@ -367,6 +368,8 @@ pub struct Skarn {
     pub children: Vec<std::process::Child>,
     /// `wp_color_manager_v1` state.
     pub color_management: ColorManagementState,
+    /// `ext-background-effect-v1` and KDE's blur protocol (see [`crate::effects::protocol`]).
+    pub background_effect: BackgroundEffectState,
     /// Window decoration resources (fonts, icons, config).
     pub decorations: Decorations,
     /// Screen capture (see [`crate::capture`]).
@@ -564,6 +567,10 @@ impl Skarn {
         let pointer = seat.add_pointer();
 
         let color_management = ColorManagementState::new::<Skarn>(&dh);
+        let background_effect = BackgroundEffectState::new::<Skarn>(
+            &dh,
+            crate::effects::client::client_requests_allowed(&config.blur),
+        );
         let xwayland_shell_state = XWaylandShellState::new::<Skarn>(&dh);
         // `xdg_toplevel_icon_v1` is implemented in tree (see `decor::toplevel_icon`), so a
         // client that frees an icon buffer early is not disconnected for it.
@@ -632,6 +639,7 @@ impl Skarn {
             cursor_selection: (None, None),
             children: Vec::new(),
             color_management,
+            background_effect,
             decorations,
             capture,
             portal,
@@ -1265,6 +1273,10 @@ impl CompositorHandler for Skarn {
         if ColorManagementState::commit_surface(surface) {
             ColorManagementHandler::surface_color_changed(self, surface);
         }
+        // Likewise the blur region a client asked for (`ext-background-effect-v1`, KDE's blur).
+        if BackgroundEffectState::commit_surface(surface) {
+            self.on_client_blur_changed(surface);
+        }
         // Captures of the client's windows may have something new to show (a window, its popups
         // or its subsurfaces; for XWayland, any X11 window).
         if let Some(client) = surface.client() {
@@ -1613,3 +1625,10 @@ impl ColorManagementHandler for Skarn {
     }
 }
 crate::delegate_color_management!(Skarn);
+
+impl BackgroundEffectHandler for Skarn {
+    fn background_effect_state(&mut self) -> &mut BackgroundEffectState {
+        &mut self.background_effect
+    }
+}
+crate::delegate_background_effect!(Skarn);

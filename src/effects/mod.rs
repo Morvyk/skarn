@@ -17,8 +17,10 @@
 // Until EFX.4 and later packages call the engine, the binary uses only the configuration types.
 #![allow(dead_code)]
 
+pub mod client;
 pub mod config;
 pub mod pattern;
+pub mod protocol;
 pub mod rules;
 
 #[allow(unused_imports)]
