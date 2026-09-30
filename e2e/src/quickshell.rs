@@ -155,11 +155,15 @@ pub fn install(source: &Path, config_home: &Path, pam_dir: &Path) -> io::Result<
     Ok(dest)
 }
 
-/// The copy's `pam/password.conf`.
+/// The copy's `pam/password.conf`. A wrong password must reach `pam_deny` (`PAM_AUTH_ERR`):
+/// `pam_exec` alone answers a failing script with `PAM_SYSTEM_ERR`, "System error" (the stack of
+/// `dirs.rs`'s `pam_stack`, L54).
 fn pam_config(script: &Path) -> String {
     format!(
         "# skarn-e2e: the test password, never the user's (04 TD12).\n\
-         auth required pam_exec.so expose_authtok quiet {}\n\
+         auth [success=1 default=ignore] pam_exec.so type=auth expose_authtok quiet {}\n\
+         auth requisite pam_deny.so\n\
+         auth required pam_permit.so\n\
          account required pam_permit.so\n",
         script.display()
     )
@@ -279,7 +283,11 @@ mod tests {
         assert_eq!(fs::read_to_string(dest.join("bar/Bar.qml")).unwrap(), "Item {}\n");
         assert!(!dest.join(".git").exists());
         let conf = fs::read_to_string(dest.join("pam/password.conf")).unwrap();
-        assert!(conf.contains("pam_exec.so expose_authtok"), "{conf}");
+        assert!(conf.contains("pam_exec.so type=auth expose_authtok"), "{conf}");
+        assert!(
+            conf.contains("auth requisite pam_deny.so"),
+            "a wrong password must be an auth error: {conf}"
+        );
         assert!(!conf.contains("pam_unix"));
         // The source is untouched.
         assert_eq!(

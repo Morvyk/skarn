@@ -12,6 +12,7 @@
 use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate};
+use skarn_panel_proto::panel::Service;
 use smithay::input::pointer::CursorIcon;
 
 use super::{Draw, Part};
@@ -46,6 +47,10 @@ const WEEKDAY: WidgetId = widget_id("control-centre/weekday");
 /// The pretty date and the week under it.
 pub const PRETTY: WidgetId = widget_id("control-centre/pretty-date");
 const WEEK: WidgetId = widget_id("control-centre/week");
+/// The line at the card's foot that says another program is the session's polkit agent (03 §6.12).
+pub const POLKIT: WidgetId = widget_id("control-centre/polkit");
+/// Its distance from the card's bottom edge.
+const POLKIT_INSET: i32 = 8;
 /// The power glyph (`nf-md-power`).
 const POWER_GLYPH: &str = "\u{f0425}";
 /// The power button's hover: `negative` at 35 % (UX D8).
@@ -233,6 +238,21 @@ pub(super) fn draw(d: &mut Draw<'_, '_, '_>, r: Rect) {
         (WEEK, 0),
         rect(x, y, w, caption_h),
         &week,
+        caption,
+        theme.subtext,
+        Align::Start,
+    );
+
+    // The foot of the card: where another program holds the polkit agent's name, say so. The text
+    // is empty otherwise, so the popup's elements are the same in every state (L45).
+    let polkit = match d.cx.world.handled_elsewhere(Service::Polkit) {
+        Some(line) => strings::polkit_elsewhere(line),
+        None => String::new(),
+    };
+    d.frame.text(
+        (POLKIT, 0),
+        rect(x, r.loc.y + r.size.h - POLKIT_INSET - caption_h, w, caption_h),
+        &polkit,
         caption,
         theme.subtext,
         Align::Start,

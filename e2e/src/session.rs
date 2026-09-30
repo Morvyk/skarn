@@ -1050,6 +1050,11 @@ impl Session {
         self.ctl().panel_layout(output)
     }
 
+    /// `dialog`: the polkit dialog's title, message, dot count and line, `None` when none is open.
+    pub fn dialog(&self) -> Option<crate::testctl::DialogInfo> {
+        self.ctl().dialog()
+    }
+
     /// `panel-stats` (contract A13): the panel's counters and both helpers.
     pub fn panel_stats(&self) -> PanelStats {
         self.ctl().panel_stats()

@@ -35,7 +35,7 @@ use std::{
 
 use skarn_panel_proto::{
     common::DomainSet,
-    panel::{MprisCmd, PlayerId, PowerCaps, Req, Stats, WatchSet, Weather},
+    panel::{MprisCmd, PlayerId, PowerCaps, Req, Service, Stats, WatchSet, Weather},
 };
 use smithay::utils::{Logical, Size};
 
@@ -530,6 +530,12 @@ impl PanelPopup for ControlCentrePopup {
             AnchorSpec::surface("control-centre"),
             AnchorSpec::widget("control-centre:power", clock_card::POWER),
         ];
+        // The polkit line (only while another program is the agent).
+        if let Some(line) = cx.world.handled_elsewhere(Service::Polkit) {
+            anchors.push(
+                AnchorSpec::widget("control-centre:polkit", clock_card::POLKIT).label(strings::polkit_elsewhere(line)),
+            );
+        }
         // The clock card.
         if !cx.now.provisional {
             let time = cx.now.local();
