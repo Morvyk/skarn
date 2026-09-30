@@ -24,7 +24,9 @@ use std::{fmt, path::Path};
 
 use serde_json::{json, Value};
 use skarn_ipc::{
-    action::{Command, Dimension, Direction, LayoutRef, MediaCommand, PanelPopupName, Signal, Toggle},
+    action::{
+        BlurState, Command, Dimension, Direction, LayoutRef, MediaCommand, OpacityArg, PanelPopupName, Signal, Toggle,
+    },
     model::Peer,
     Action, ActionReply, ClassSet, ErrorBody, ErrorCode, Event, OutputRef,
 };
@@ -40,6 +42,7 @@ use tracing::{debug, error, info, trace};
 use super::{window_data::IpcWindowData, ConnId, JobId};
 use crate::{
     client::ClientState,
+    effects::window::BlurRequest,
     hooks::WindowChange,
     panel::apply::PanelToggle,
     state::{KeyboardFocusTarget, Skarn},
@@ -370,6 +373,12 @@ impl Skarn {
             }
             Action::TagWindow { tag, state, id } => {
                 ActionStart::Done(self.tag_window_action(tag, *state, id.as_deref()))
+            }
+            Action::SetWindowOpacity { opacity, id } => {
+                ActionStart::Done(self.set_window_opacity_action(*opacity, id.as_deref()))
+            }
+            Action::SetWindowBlur { state, id } => {
+                ActionStart::Done(self.set_window_blur_action(*state, id.as_deref()))
             }
 
             // Workspaces and the focused output (01 §4.1, `crate::workspace::actions`).
@@ -919,6 +928,33 @@ impl Skarn {
         Ok(self.reply_window(&window))
     }
 
+    /// `set-window-opacity`: overrides (or, `reset`, stops overriding) the opacity of a window over
+    /// its rules (EFX contract §8.1). The effects' own function checks the range; the IPC reports
+    /// it as `invalid-params` like any argument.
+    fn set_window_opacity_action(&mut self, opacity: OpacityArg, id: Option<&str>) -> ActionResult {
+        let window = self.target_window(id, "set-window-opacity")?;
+        let opacity = match opacity {
+            OpacityArg::Set(opacity) => Some(opacity as f32),
+            OpacityArg::Reset => None,
+        };
+        self.set_window_opacity(&window, opacity).map_err(invalid_params)?;
+        Ok(self.reply_window(&window))
+    }
+
+    /// `set-window-blur`: overrides the blur setting of a window over its rules (EFX contract §8.1).
+    fn set_window_blur_action(&mut self, state: BlurState, id: Option<&str>) -> ActionResult {
+        let window = self.target_window(id, "set-window-blur")?;
+        let request = match state {
+            BlurState::On => BlurRequest::On,
+            BlurState::Off => BlurRequest::Off,
+            BlurState::Client => BlurRequest::Client,
+            BlurState::Toggle => BlurRequest::Toggle,
+            BlurState::Reset => BlurRequest::Reset,
+        };
+        self.set_window_blur(&window, request);
+        Ok(self.reply_window(&window))
+    }
+
     /// `switch-keyboard-layout`: the xkb group of the seat's keymap ([`resolve_layout`]); the
     /// focused client is told the new group with its modifiers.
     fn switch_keyboard_layout(&mut self, layout: &LayoutRef) -> ActionResult {
@@ -1334,6 +1370,8 @@ mod tests {
             ("lower-window", Class::Window),
             ("set-window-urgent", Class::Window),
             (r#"{"tag-window":"work"}"#, Class::Window),
+            (r#"{"set-window-opacity":0.8}"#, Class::Window),
+            (r#"{"set-window-blur":"toggle"}"#, Class::Window),
             (r#"{"switch-keyboard-layout":"next"}"#, Class::Window),
             (r#"{"stop-capture":3}"#, Class::Capture),
         ] {
@@ -1571,6 +1609,7 @@ mod tests {
 /// machine without a DRM render node the tests print why and pass.
 #[cfg(test)]
 mod seat_tests {
+    use skarn_ipc::model::BlurSource;
     use smithay::{reexports::wayland_server::Resource, wayland::seat::WaylandFocus};
 
     use super::*;
@@ -1825,6 +1864,79 @@ mod seat_tests {
         assert_eq!(crate::effects::window::resolved(&window).opacity, Some(0.75));
         assert!(run(&mut harness, r#"{"tag-window":"work"}"#).is_ok());
         assert_eq!(crate::effects::window::resolved(&window).opacity, None);
+    }
+
+    #[test]
+    fn opacity_and_blur_overrides_show_in_the_window_object() {
+        let Some(mut harness) = one_output() else {
+            return;
+        };
+        let rules = crate::config::parse("[[window_rule]]\napp_id = \".*\"\nopacity = 0.9\n").unwrap();
+        harness.state.effects_apply_config(&rules);
+        let mut app = harness.connect();
+        let first = open(&mut harness, &mut app);
+        let second = open(&mut harness, &mut app);
+        let effects = |harness: &Harness, window: &Window| harness.state.ipc_window(window).unwrap().effects;
+        let before = effects(&harness, &second);
+        assert_eq!(
+            (before.opacity, before.blur, before.rules),
+            (0.9, BlurSource::Off, vec![1])
+        );
+
+        // The focused window by default, another one by id.
+        let reply = run(&mut harness, r#"{"set-window-opacity":0.8}"#).unwrap();
+        assert_eq!(reply.window.as_deref(), Some(id(&harness, &second).as_str()));
+        assert_eq!(effects(&harness, &second).opacity, 0.8);
+        let first_id = id(&harness, &first);
+        let by_id = format!(r#"{{"set-window-opacity":{{"opacity":0.5,"id":"{first_id}"}}}}"#);
+        assert!(run(&mut harness, &by_id).is_ok());
+        assert_eq!(effects(&harness, &first).opacity, 0.5);
+        assert_eq!(effects(&harness, &first).rules, [1], "the rules still match");
+
+        // Outside the range the action does not even parse, so nothing changes.
+        let err = Action::from_value(json!({"set-window-opacity": 2.0})).unwrap_err();
+        assert!(err.contains("outside 0.1 ..= 1.0"), "{err}");
+        assert_eq!(effects(&harness, &second).opacity, 0.8);
+
+        assert!(run(&mut harness, r#"{"set-window-opacity":"reset"}"#).is_ok());
+        assert_eq!(effects(&harness, &second).opacity, 0.9, "back to the rule's");
+
+        // Blur: toggle turns it on (`ipc`), again off; `reset` returns to the rules.
+        assert!(run(&mut harness, r#"{"set-window-blur":"toggle"}"#).is_ok());
+        assert_eq!(effects(&harness, &second).blur, BlurSource::Ipc);
+        assert!(run(&mut harness, r#"{"set-window-blur":"toggle"}"#).is_ok());
+        assert_eq!(effects(&harness, &second).blur, BlurSource::Off);
+        assert!(run(&mut harness, r#"{"set-window-blur":"on"}"#).is_ok());
+        assert_eq!(effects(&harness, &second).blur, BlurSource::Ipc);
+        assert!(run(&mut harness, r#"{"set-window-blur":"reset"}"#).is_ok());
+        assert_eq!(effects(&harness, &second).blur, BlurSource::Off);
+        assert_eq!(
+            effects(&harness, &first).blur,
+            BlurSource::Off,
+            "the other window is untouched"
+        );
+
+        assert_eq!(
+            run(&mut harness, r#"{"set-window-blur":{"state":"on","id":"nope"}}"#).unwrap_err(),
+            "no-such-window"
+        );
+    }
+
+    #[test]
+    fn a_blur_rule_shows_as_the_rule_until_the_ipc_overrides_it() {
+        let Some(mut harness) = one_output() else {
+            return;
+        };
+        let rules = crate::config::parse("[[window_rule]]\napp_id = \".*\"\nblur = \"on\"\n").unwrap();
+        harness.state.effects_apply_config(&rules);
+        let mut app = harness.connect();
+        let window = open(&mut harness, &mut app);
+        let blur = |harness: &Harness| harness.state.ipc_window(&window).unwrap().effects.blur;
+        assert_eq!(blur(&harness), BlurSource::Rule);
+        assert!(run(&mut harness, r#"{"set-window-blur":"off"}"#).is_ok());
+        assert_eq!(blur(&harness), BlurSource::Off, "off wins over the rule");
+        assert!(run(&mut harness, r#"{"set-window-blur":"toggle"}"#).is_ok());
+        assert_eq!(blur(&harness), BlurSource::Ipc);
     }
 
     #[test]

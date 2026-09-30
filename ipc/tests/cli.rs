@@ -277,6 +277,22 @@ fn every_command_sends_the_expected_request() {
             "action",
             json!({"volume": {"change": "40", "target": "input"}}),
         ),
+        // The effects' actions: an opacity reads as a JSON number, `reset` and the blur words as strings.
+        (
+            vec!["set-window-opacity", "0.8"],
+            "action",
+            json!({"set-window-opacity": 0.8}),
+        ),
+        (
+            vec!["set-window-opacity", "reset", "id=Qb3k"],
+            "action",
+            json!({"set-window-opacity": {"opacity": "reset", "id": "Qb3k"}}),
+        ),
+        (
+            vec!["set-window-blur", "toggle"],
+            "action",
+            json!({"set-window-blur": "toggle"}),
+        ),
         (vec!["lock"], "action", json!("lock")),
         (vec!["click"], "action", json!({"pointer-button": "left"})),
         (vec!["click", "right"], "action", json!({"pointer-button": "right"})),

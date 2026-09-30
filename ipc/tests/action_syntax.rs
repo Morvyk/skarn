@@ -275,6 +275,64 @@ fn every_action_parses_in_its_three_forms() {
         &[],
     ));
     add(forms(
+        Action::SetWindowOpacity {
+            opacity: OpacityArg::Set(0.8),
+            id: None,
+        },
+        &[
+            "{ set-window-opacity = 0.8 }",
+            "{ set-window-opacity = { opacity = 0.8 } }",
+        ],
+        &[
+            r#"{"set-window-opacity":0.8}"#,
+            r#"{"set-window-opacity":{"opacity":0.8}}"#,
+        ],
+    ));
+    forms(
+        Action::SetWindowOpacity {
+            opacity: OpacityArg::Set(1.0),
+            id: window.clone(),
+        },
+        &[&format!(r#"{{ set-window-opacity = {{ opacity = 1, id = "{W}" }} }}"#)],
+        &[],
+    );
+    forms(
+        Action::SetWindowOpacity {
+            opacity: OpacityArg::Reset,
+            id: None,
+        },
+        &[r#"{ set-window-opacity = "reset" }"#],
+        &[r#"{"set-window-opacity":"reset"}"#],
+    );
+    add(forms(
+        Action::SetWindowBlur {
+            state: BlurState::Toggle,
+            id: None,
+        },
+        &[
+            r#"{ set-window-blur = "toggle" }"#,
+            r#"{ set-window-blur = { state = "toggle" } }"#,
+        ],
+        &[r#"{"set-window-blur":"toggle"}"#],
+    ));
+    for (word, state) in [
+        ("on", BlurState::On),
+        ("off", BlurState::Off),
+        ("client", BlurState::Client),
+        ("reset", BlurState::Reset),
+    ] {
+        forms(
+            Action::SetWindowBlur {
+                state,
+                id: window.clone(),
+            },
+            &[&format!(
+                r#"{{ set-window-blur = {{ state = "{word}", id = "{W}" }} }}"#
+            )],
+            &[],
+        );
+    }
+    add(forms(
         Action::MoveWindowToWorkspace {
             workspace: WorkspaceRef::Number(4),
             id: None,
@@ -713,6 +771,18 @@ fn malformed_actions_are_errors() {
         r#"{ toggle-hdr = "" }"#,
         r#"{ resize-window = { width = "wide", height = 1 } }"#,
         r#"{ kill-window = { signal = "sigkill" } }"#,
+        // The opacity is 0.1 to 1.0 or `reset`; the blur one of five words; both are required.
+        "{ set-window-opacity = 0 }",
+        "{ set-window-opacity = 0.05 }",
+        "{ set-window-opacity = 1.5 }",
+        "{ set-window-opacity = -1 }",
+        r#"{ set-window-opacity = "0.8" }"#,
+        r#"{ set-window-opacity = "clear" }"#,
+        "{ set-window-opacity = true }",
+        r#""set-window-opacity""#,
+        r#"{ set-window-blur = "maybe" }"#,
+        "{ set-window-blur = true }",
+        r#""set-window-blur""#,
         // Rules beyond the types.
         r#""focus-window""#,
         r#"{ emit-event = "Bad Name" }"#,

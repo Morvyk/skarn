@@ -17,14 +17,14 @@
 
 use skarn_ipc::{
     model::{
-        DecorationMode, Focus, KeyboardHolder, PidSource, Rect, SandboxInfo, Size, Window, WindowIcon, Workspace,
-        X11Info,
+        BlurSource, DecorationMode, Effects, Focus, KeyboardHolder, PidSource, Rect, SandboxInfo, Size, Window,
+        WindowIcon, Workspace, X11Info,
     },
     LayerId, OutputName, WindowId, WorkspaceId,
 };
 use smithay::utils::{Logical, Rectangle, Transform};
 
-use crate::{capture::toplevels::clip, decor::FrameLayout, workspace::WorkspaceInfo};
+use crate::{capture::toplevels::clip, decor::FrameLayout, effects::BlurMode, workspace::WorkspaceInfo};
 
 /// A rectangle of the global layout on the wire.
 pub fn rect(rect: Rectangle<i32, Logical>) -> Rect {
@@ -174,6 +174,28 @@ pub struct WindowInput {
     pub captured: bool,
     pub tags: Vec<String>,
     pub icon: WindowIcon,
+    pub effects: Effects,
+}
+
+/// The `effects` object of a window or a layer surface (EFX contract §8.1).
+///
+/// `opacity` is the value the surface is drawn with now, rounded to four decimals so the wire does
+/// not carry `f32` noise (`0.92` not `0.9200000166893005`). `mode` is what the rules and the IPC
+/// override made of the blur: only `on` names a source Skarn knows by itself (`ipc` when
+/// `set-window-blur` set it, else a rule); `client` and the default both blur only while the client
+/// has a request that policy lets through (`client_blur`), and `off` blurs nothing.
+pub fn effects(opacity: f32, mode: BlurMode, ipc_blur: bool, client_blur: bool, rules: Vec<u32>) -> Effects {
+    let blur = match mode {
+        BlurMode::On if ipc_blur => BlurSource::Ipc,
+        BlurMode::On => BlurSource::Rule,
+        BlurMode::Client | BlurMode::Default if client_blur => BlurSource::Client,
+        BlurMode::Client | BlurMode::Default | BlurMode::Off => BlurSource::Off,
+    };
+    Effects {
+        opacity: (f64::from(opacity) * 1e4).round() / 1e4,
+        blur,
+        rules,
+    }
 }
 
 /// The window object of `input`, on the outputs `outputs`.
@@ -231,6 +253,7 @@ pub fn window(input: WindowInput, outputs: &[OutputArea]) -> Window {
         captured: input.captured,
         tags: input.tags,
         icon: input.icon,
+        effects: input.effects,
     }
 }
 
@@ -417,6 +440,23 @@ mod tests {
 
     fn at(x: i32, y: i32, width: i32, height: i32) -> Rect {
         Rect { x, y, width, height }
+    }
+
+    #[test]
+    fn effects_name_where_the_blur_comes_from() {
+        // A rule's `on` is `rule`, the IPC's `ipc`; `off` blurs nothing whatever the client asks.
+        assert_eq!(effects(1.0, BlurMode::On, false, false, vec![]).blur, BlurSource::Rule);
+        assert_eq!(effects(1.0, BlurMode::On, true, true, vec![]).blur, BlurSource::Ipc);
+        assert_eq!(effects(1.0, BlurMode::Off, false, true, vec![]).blur, BlurSource::Off);
+        // `client` and no opinion blur only while the client's request stands.
+        for mode in [BlurMode::Client, BlurMode::Default] {
+            assert_eq!(effects(1.0, mode, false, false, vec![]).blur, BlurSource::Off);
+            assert_eq!(effects(1.0, mode, false, true, vec![]).blur, BlurSource::Client);
+        }
+        // The opacity is the f32 the renderer reads, without its noise.
+        let shown = effects(0.92, BlurMode::Default, false, false, vec![1, 3]);
+        assert_eq!((shown.opacity, shown.rules), (0.92, vec![1, 3]));
+        assert_eq!(serde_json::to_string(&shown.opacity).unwrap(), "0.92");
     }
 
     /// A shown window at `geometry`.
