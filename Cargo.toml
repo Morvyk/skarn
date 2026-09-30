@@ -67,6 +67,9 @@ sha2 = { version = "0.10", default-features = false }
 # versions as Smithay's, so one crate instance each.
 wayland-client = { version = "0.31.15", default-features = false }
 wayland-protocols-misc = { version = "0.3.12", default-features = false, features = ["client"] }
+# KDE's `org_kde_kwin_blur` (src/effects/protocol/kde.rs): Smithay has no binding of it. The same minor
+# version as the e2e crate's, so one crate instance.
+wayland-protocols-plasma = { version = "0.3.12", default-features = false, features = ["server"] }
 # The private protocol with the panel's helpers (docs/design/panel/01-architecture-helpers.md
 # §4-§6): both links' messages, and the config structs Skarn builds from `[panel]` and sends them.
 skarn-panel-proto = { path = "panel-proto", default-features = false, features = ["panel", "auth"] }
@@ -82,6 +85,8 @@ wayland-protocols-wlr = { version = "0.3.12", default-features = false, features
 # The virtual-device harness (src/synthetic/virtual_tests.rs) speaks zwp_virtual_keyboard_v1 as
 # wtype does.
 wayland-protocols-misc = { version = "0.3.12", default-features = false, features = ["client"] }
+# The background effect harness (src/effects/protocol/tests.rs) speaks KDE's blur as Plasma clients do.
+wayland-protocols-plasma = { version = "0.3.12", default-features = false, features = ["client", "server"] }
 # The portal protocol's tests (src/portal/tests.rs) speak it as the portal does.
 skarn-protocols = { path = "protocols", default-features = false, features = ["server", "client"] }
 # examples/capture-probe.rs allocates its dma-bufs with GBM, as the portal does. The version

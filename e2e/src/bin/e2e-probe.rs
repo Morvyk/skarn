@@ -1711,4 +1711,51 @@ mod tests {
             Ok(())
         }
     }
+
+    scenario! {
+        /// Skarn implements both client protocols (EFX.5): the probes see `set`, not `unsupported`, and
+        /// the manager advertises `blur`.
+        fn skarn_accepts_the_client_blur_requests() -> Result<(), Skip> {
+            gate()?;
+            let s = SessionBuilder::new().start()?;
+            let wall = probes::spawn(
+                &s,
+                &[
+                    "layer", "--output", "HEADLESS-1", "--background", "--fill", "--namespace", "wall-probe",
+                    "--split", "ff0000", "0000ff", "--bg-effect", "0,0,10,10",
+                ],
+            );
+            let caps = wall.wait_json(|line| line["event"] == "bg-effect-capabilities");
+            assert_eq!(caps["blur"], true, "{caps}");
+            let asked = wall.wait_json(|line| line["event"] == "bg-effect");
+            assert_eq!(asked["status"], "set", "{asked}");
+            wall.wait_json(|line| line["event"] == "configured");
+
+            let mut window = s.solid_window_with(
+                "effects-probe",
+                [0, 255, 0],
+                &["--alpha", "0.5", "--bg-effect", "0,0,20,20;30,0,10,10", "--kde-blur"],
+            );
+            let ext = window.wait_json(|line| line["event"] == "bg-effect");
+            assert_eq!(ext["status"], "set", "{ext}");
+            let kde = window.wait_json(|line| line["event"] == "kde-blur");
+            assert_eq!(kde["status"], "set", "{kde}");
+            window.wait_json(|line| line["event"] == "configure");
+            // The window's output is cumulative: each answer is told by its status (and regions).
+            for (command, event, status, regions) in [
+                ("bg-effect null", "bg-effect", "removed", Value::Null),
+                ("bg-effect 1,2,3,4", "bg-effect", "set", json!([[1, 2, 3, 4]])),
+                ("bg-effect destroy", "bg-effect", "destroyed", Value::Null),
+                ("kde-blur off", "kde-blur", "unset", Value::Null),
+            ] {
+                window.send_line(command);
+                window.wait_json(|line| {
+                    line["event"] == event
+                        && line["status"] == status
+                        && (regions.is_null() || line["regions"] == regions)
+                });
+            }
+            Ok(())
+        }
+    }
 }

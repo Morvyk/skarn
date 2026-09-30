@@ -13,9 +13,11 @@
 //!   [`Effects`] state with its generation and counters, and where a window's and a layer
 //!   surface's resolution is stored and recomputed (EFX.4). Nothing draws from them yet.
 
+pub mod client;
 pub mod config;
 pub mod layer;
 pub mod pattern;
+pub mod protocol;
 pub mod rules;
 pub mod state;
 pub mod subject;

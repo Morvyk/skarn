@@ -21,7 +21,10 @@ use std::sync::Arc;
 use smithay::{
     desktop::Window,
     output::Output,
-    reexports::wayland_server::{protocol::wl_output::WlOutput, Client},
+    reexports::wayland_server::{
+        protocol::{wl_output::WlOutput, wl_surface::WlSurface},
+        Client,
+    },
     wayland::selection::SelectionSource,
 };
 
@@ -327,6 +330,25 @@ impl Skarn {
     /// with `result` saying whether it was applied or why not (the previous config then stays).
     pub fn on_config_reloaded(&mut self, result: &Result<(), String>) {
         self.ipc_config_reloaded(result);
+        self.effects_client_config_changed();
+    }
+
+    /// The blur request a client made through `ext-background-effect-v1` or KDE's blur protocol
+    /// became current with a commit (or was removed by one). Called from `CompositorHandler::commit`.
+    /// Bodies: a repaint of what shows the surface (EFX.5); EFX.8 adds the backdrop's invalidation.
+    pub fn on_client_blur_changed(&mut self, surface: &WlSurface) {
+        self.schedule_repaint_for_surface(surface);
+    }
+
+    /// The configuration was reloaded: `[blur] enabled` and `client_requests` decide whether
+    /// `ext-background-effect-v1` advertises `blur`, sent to every bound manager when it changed
+    /// (contract §7.1). Requests are kept while it is off and apply again when it returns, so a
+    /// change repaints everything.
+    fn effects_client_config_changed(&mut self) {
+        let allowed = crate::effects::client::client_requests_allowed(&self.config.blur);
+        if self.background_effect.set_blur_capability(allowed) {
+            self.schedule_repaint_all();
+        }
     }
 
     /// A reload changed something of the panel's: `[general] panel`, `[panel]`, the panel's
