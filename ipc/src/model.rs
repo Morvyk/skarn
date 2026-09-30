@@ -122,6 +122,56 @@ pub struct Window {
     /// Tags set with `tag-window` (sorted, unique).
     pub tags: Vec<String>,
     pub icon: WindowIcon,
+    /// Its opacity and blur now, and the rules behind them (EFX contract §8.1).
+    pub effects: Effects,
+}
+
+/// The effects on a window or a layer surface: what the rules and `set-window-opacity` and
+/// `set-window-blur` made of its opacity and blur (EFX contract §8.1). The object is the same for
+/// both; the answer to "why does this window look like this".
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Effects {
+    /// The alpha multiplier the window is drawn with in its current state (focus, fullscreen),
+    /// 1 when nothing sets one; a layer surface has one value. Rounded to four decimals.
+    pub opacity: f64,
+    /// Where the blur behind it comes from now. `off` also when a backdrop cannot show.
+    pub blur: BlurSource,
+    /// The 1-based indexes, in file order, of the `[[window_rule]]`s (for a layer surface the
+    /// `[[layer_rule]]`s) that match it.
+    pub rules: Vec<u32>,
+}
+
+/// Skarn only ever writes finite opacities, so equality is total and the objects holding one keep
+/// their `Eq`.
+impl Eq for Effects {}
+
+impl Default for Effects {
+    fn default() -> Effects {
+        Effects {
+            opacity: 1.0,
+            blur: BlurSource::Off,
+            rules: Vec::new(),
+        }
+    }
+}
+
+/// Where the blur behind a surface comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum BlurSource {
+    /// Not blurred.
+    #[default]
+    Off,
+    /// A `blur = "on"` rule.
+    Rule,
+    /// The client asked for it (`ext-background-effect-v1`, KDE blur) and policy allows it.
+    Client,
+    /// `set-window-blur on` (or `toggle`) overrides the rules.
+    Ipc,
+    #[serde(other)]
+    Unknown,
 }
 
 /// The X11 side of an XWayland window.
@@ -451,6 +501,8 @@ pub struct Layer {
     pub focused: bool,
     pub pid: Option<u32>,
     pub program: Option<String>,
+    /// Its opacity and blur now, and the `[[layer_rule]]`s behind them (EFX contract §8.1).
+    pub effects: Effects,
 }
 
 /// The edges a layer surface is anchored to.

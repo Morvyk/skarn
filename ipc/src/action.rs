@@ -131,6 +131,59 @@ keyword_enum! {
 }
 
 keyword_enum! {
+    /// What `set-window-blur` asks for (EFX contract §8.1): a setting that wins over the rules until
+    /// `reset`, or until the window closes.
+    pub enum BlurState {
+        On = "on",
+        Off = "off",
+        /// Only where the client asks for blur, whatever `[blur] client_requests` says.
+        Client = "client",
+        /// Off when the window is blurred now, on otherwise.
+        Toggle = "toggle",
+        /// Back to the rules.
+        Reset = "reset",
+    }
+}
+
+/// The opacity `set-window-opacity` sets: a number from 0.1 to 1.0, or the word `reset` (the
+/// rules' opacity again). A window's three opacity variants (focused, inactive, fullscreen) all
+/// take it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OpacityArg {
+    Set(f64),
+    Reset,
+}
+
+impl OpacityArg {
+    /// The smallest opacity a window may be given, as the config's `opacity` fields.
+    pub const MIN: f64 = 0.1;
+}
+
+impl Serialize for OpacityArg {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            OpacityArg::Set(opacity) => serializer.serialize_f64(*opacity),
+            OpacityArg::Reset => serializer.serialize_str("reset"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for OpacityArg {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<OpacityArg, D::Error> {
+        match Value::deserialize(deserializer)? {
+            Value::String(word) if word == "reset" => Ok(OpacityArg::Reset),
+            Value::Number(number) => number
+                .as_f64()
+                .map(OpacityArg::Set)
+                .ok_or_else(|| de::Error::custom("the opacity is not a number")),
+            other => Err(de::Error::custom(format!(
+                "expected an opacity from 0.1 to 1.0 or \"reset\", found {other}"
+            ))),
+        }
+    }
+}
+
+keyword_enum! {
     /// What `panel-toggle` opens on the native panel (S2 contract A5): the bar's popups, and the
     /// clipboard manager, the wallpaper picker and the power grid.
     pub enum PanelPopupName {
@@ -1060,6 +1113,20 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<WindowId>,
     },
+    /// Set the opacity of a window over its rules' (all three variants), or `"reset"` it. It lasts
+    /// until reset or until the window closes, and survives a config reload.
+    SetWindowOpacity {
+        opacity: OpacityArg,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<WindowId>,
+    },
+    /// Set the blur behind a window over its rules', or `"reset"` it. Same lifetime as
+    /// `set-window-opacity`.
+    SetWindowBlur {
+        state: BlurState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<WindowId>,
+    },
     /// Move a window to a workspace; with `follow` (the default) the workspace and the window are
     /// focused too.
     MoveWindowToWorkspace {
@@ -1284,6 +1351,8 @@ impl Action {
         "lower-window",
         "set-window-urgent",
         "tag-window",
+        "set-window-opacity",
+        "set-window-blur",
         "move-window-to-workspace",
         "move-window-to-output",
         "focus-workspace",
@@ -1367,6 +1436,8 @@ impl Action {
             Action::LowerWindow { .. } => "lower-window",
             Action::SetWindowUrgent { .. } => "set-window-urgent",
             Action::TagWindow { .. } => "tag-window",
+            Action::SetWindowOpacity { .. } => "set-window-opacity",
+            Action::SetWindowBlur { .. } => "set-window-blur",
             Action::MoveWindowToWorkspace { .. } => "move-window-to-workspace",
             Action::MoveWindowToOutput { .. } => "move-window-to-output",
             Action::FocusWorkspace { .. } => "focus-workspace",
@@ -1423,6 +1494,8 @@ impl Action {
             "maximize-window" | "fullscreen-window" | "minimize-window" | "set-window-urgent" | "set-output-power"
             | "inhibit-idle" => "state",
             "tag-window" => "tag",
+            "set-window-opacity" => "opacity",
+            "set-window-blur" => "state",
             "move-window-to-workspace" | "focus-workspace" => "workspace",
             "move-window-to-output" | "move-workspace-to-output" | "focus-output" | "toggle-hdr" => "output",
             "toggle-special-workspace" | "rename-workspace" => "name",
@@ -1468,6 +1541,8 @@ impl Action {
             | Action::LowerWindow { .. }
             | Action::SetWindowUrgent { .. }
             | Action::TagWindow { .. }
+            | Action::SetWindowOpacity { .. }
+            | Action::SetWindowBlur { .. }
             | Action::MoveWindowToWorkspace { .. }
             | Action::MoveWindowToOutput { .. }
             | Action::FocusWorkspace { .. }
@@ -1546,6 +1621,12 @@ impl Action {
                 ..
             } => {
                 return Err("focus-window needs `id`, `app_id` or `title`".into());
+            }
+            Action::SetWindowOpacity {
+                opacity: OpacityArg::Set(opacity),
+                ..
+            } if !(OpacityArg::MIN..=1.0).contains(opacity) => {
+                return Err(format!("opacity {opacity} is outside 0.1 ..= 1.0"));
             }
             Action::Key { key, code, .. } if key.is_some() == code.is_some() => {
                 return Err("key needs exactly one of `key` and `code`".into());

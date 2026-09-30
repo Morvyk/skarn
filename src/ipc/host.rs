@@ -16,9 +16,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use skarn_ipc::{
     model::{
-        Anchor, Bind, BindSource, CaptureSession, CaptureTarget, ConfigInfo, Cursor, CursorTarget, HdrInfo,
-        InputDevice, Keyboard, KeyboardLayout, Layer, Mode, Output as IpcOutput, Peer, PidSource, Power, SandboxInfo,
-        SessionState, Size as IpcSize, VrrInfo, Window as IpcWindow, Workspace, X11Info,
+        Anchor, Bind, BindSource, CaptureSession, CaptureTarget, ConfigInfo, Cursor, CursorTarget,
+        Effects as IpcEffects, HdrInfo, InputDevice, Keyboard, KeyboardLayout, Layer, Mode, Output as IpcOutput, Peer,
+        PidSource, Power, SandboxInfo, SessionState, Size as IpcSize, VrrInfo, Window as IpcWindow, Workspace, X11Info,
     },
     request::{
         BindsReply, CaptureSessionsReply, ConfigReply, CursorReply, FocusReply, InputDevicesReply, KeyboardReply,
@@ -51,6 +51,7 @@ use crate::{
     client::{process_name, ClientRole, ClientState},
     color::ColorMode,
     decor::PointerTarget,
+    effects::{layer::LayerEffects, window::WindowEffects, BlurSetting},
     power::OutputPower,
     state::{KeyboardFocusTarget, Skarn},
     window as win,
@@ -274,6 +275,23 @@ impl Skarn {
             .map(|info| info.identifier.to_string())
     }
 
+    /// The `effects` of a window: the opacity it is drawn with in its current state, the blur's
+    /// source and the `[[window_rule]]`s that match (EFX contract §8.1).
+    fn ipc_window_effects(&self, window: &Window) -> IpcEffects {
+        let data = WindowEffects::of(window);
+        let resolved = data.resolved();
+        let focused = self.ipc.active.get() == Some(window);
+        let ipc_blur = data.override_().blur == Some(BlurSetting::On);
+        // The client's own request is EFX.5's state; until it exists nothing blurs by request.
+        model::effects(
+            resolved.opacity_for(focused, win::is_fullscreen(window)),
+            resolved.blur,
+            ipc_blur,
+            false,
+            data.matched(),
+        )
+    }
+
     /// The outputs of the layout, for [`model::window_output`].
     fn ipc_output_areas(&self) -> Vec<OutputArea> {
         self.space
@@ -355,6 +373,7 @@ impl Skarn {
                 captured: self.capture.is_captured(info.identifier),
                 tags: data.tags(),
                 icon: data.icon(),
+                effects: self.ipc_window_effects(window),
             },
             outputs,
         )
@@ -689,6 +708,17 @@ impl Skarn {
             focused,
             pid: peer.pid,
             program: peer.program,
+            effects: {
+                let resolution = LayerEffects::of(layer).resolution();
+                let resolved = resolution.resolved();
+                model::effects(
+                    resolved.opacity_for(true, false),
+                    resolved.blur,
+                    false,
+                    false,
+                    resolution.matched,
+                )
+            },
         }
     }
 

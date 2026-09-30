@@ -8,8 +8,8 @@ use serde_json::Value;
 use crate::action::{Action, ActionReply};
 use crate::event::Event;
 use crate::model::{
-    Bind, CaptureSession, CaptureTarget, ConfigInfo, Cursor, Focus, InputDevice, Keyboard, Layer, Output, Peer,
-    Permissions, ScreenshotInfo, SessionState, Version, Window, Workspace,
+    Bind, CaptureSession, CaptureTarget, ConfigInfo, Cursor, Effects, Focus, InputDevice, Keyboard, Layer, Output,
+    Peer, Permissions, ScreenshotInfo, SessionState, Version, Window, Workspace,
 };
 use crate::request::{
     BatchReply, BatchResult, BindReply, BindsReply, CaptureSessionsReply, ConfigGetReply, ConfigReply, CursorReply,
@@ -309,6 +309,21 @@ pub fn window(window: &Window) -> String {
     write!(text, "\n  State: {}", state.join(", ")).unwrap();
     if !window.tags.is_empty() {
         write!(text, "\n  Tags: {}", window.tags.join(", ")).unwrap();
+    }
+    // Only when something is set, so a desktop without rules reads as before.
+    if window.effects != Effects::default() {
+        let effects = &window.effects;
+        write!(
+            text,
+            "\n  Effects: opacity {}, blur {}",
+            effects.opacity,
+            word(&effects.blur)
+        )
+        .unwrap();
+        if !effects.rules.is_empty() {
+            let rules: Vec<String> = effects.rules.iter().map(u32::to_string).collect();
+            write!(text, ", window rules {}", rules.join(", ")).unwrap();
+        }
     }
     text
 }
