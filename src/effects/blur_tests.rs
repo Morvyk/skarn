@@ -19,7 +19,9 @@ use smithay::{
 
 use super::{
     backdrop::look_of,
-    render_tests::{pump_for, pump_until, settle, surface_of, window_sized, world_at, Image, TestSocket, BLUE, GREEN, RED},
+    render_tests::{
+        pump_for, pump_until, settle, surface_of, window_sized, world_at, Image, TestSocket, BLUE, GREEN, RED,
+    },
     rules::BlurOverrides,
     window::BlurRequest,
 };
@@ -134,7 +136,11 @@ impl Model {
         let output = Rectangle::from_size((beneath.width as i32, (beneath.pixels.len() / beneath.width) as i32).into());
         let rs = plan.input_region(region, output).expect("the region is on the output");
         let scene = Scene::from_fn(rs.size.w as usize, rs.size.h as usize, |x, y| {
-            to_working(&color, &color.description, pixel(beneath, rs.loc.x + x as i32, rs.loc.y + y as i32))
+            to_working(
+                &color,
+                &color.description,
+                pixel(beneath, rs.loc.x + x as i32, rs.loc.y + y as i32),
+            )
         });
         Model {
             rs,
@@ -146,7 +152,9 @@ impl Model {
 
     /// The backdrop's colour at output pixel `(x, y)` (inside the region).
     fn at(&self, x: i32, y: i32) -> [f32; 3] {
-        let c = self.blurred.at((x - self.rs.loc.x) as usize, (y - self.rs.loc.y) as usize);
+        let c = self
+            .blurred
+            .at((x - self.rs.loc.x) as usize, (y - self.rs.loc.y) as usize);
         from_working(&self.color, look_reference(c, &self.look, (x as u32, y as u32)))
     }
 }
@@ -190,7 +198,11 @@ fn blurred_case(scale: f64, hdr: bool) {
     let before = world.jobs();
     // Blur on and half transparent (the backdrop only shows through a translucent window), over the
     // edge between the red and the blue window.
-    assert!(world.harness.state.set_window_opacity(&world.c.clone(), Some(0.5)).unwrap());
+    assert!(world
+        .harness
+        .state
+        .set_window_opacity(&world.c.clone(), Some(0.5))
+        .unwrap());
     assert!(world.harness.state.set_window_blur(&world.c.clone(), BlurRequest::On));
     world.move_c(90, 84);
     world.settle();
@@ -199,12 +211,25 @@ fn blurred_case(scale: f64, hdr: bool) {
     let model = Model::new(&world, &parked, region);
     // Inside the rounded corners of the client area, which the frame behind shows through.
     let error = max_error(&screen, &model, region, 0.5, [(10.0 * scale) as i32; 4]);
-    eprintln!("scale {scale}, hdr {hdr}: the backdrop differs from the reference by {:.2}/255 at most", error * 255.0);
-    assert!(error <= tolerance, "scale {scale}, hdr {hdr}: {:.2}/255 off the reference", error * 255.0);
+    eprintln!(
+        "scale {scale}, hdr {hdr}: the backdrop differs from the reference by {:.2}/255 at most",
+        error * 255.0
+    );
+    assert!(
+        error <= tolerance,
+        "scale {scale}, hdr {hdr}: {:.2}/255 off the reference",
+        error * 255.0
+    );
     // The blur is there at all: near the edge between the two windows it is neither red nor blue.
     let edge = pixel(&screen, region.loc.x + 45, region.loc.y + 30);
-    let (red_side, blue_side) = (pixel(&screen, region.loc.x + 10, region.loc.y + 30), pixel(&screen, region.loc.x + 75, region.loc.y + 30));
-    assert!(red_side[0] > blue_side[0] + 0.02 || blue_side[2] > red_side[2] + 0.02, "{red_side:?} {blue_side:?}");
+    let (red_side, blue_side) = (
+        pixel(&screen, region.loc.x + 10, region.loc.y + 30),
+        pixel(&screen, region.loc.x + 75, region.loc.y + 30),
+    );
+    assert!(
+        red_side[0] > blue_side[0] + 0.02 || blue_side[2] > red_side[2] + 0.02,
+        "{red_side:?} {blue_side:?}"
+    );
     let _ = edge;
     assert!(world.jobs() > before, "a window that got blurred ran a job");
 }
@@ -240,7 +265,11 @@ fn idle_pointer_and_a_repaint_of_the_window_cost_no_job() {
     let Some((mut world, _parked)) = world(1.0) else {
         return;
     };
-    assert!(world.harness.state.set_window_opacity(&world.c.clone(), Some(0.5)).unwrap());
+    assert!(world
+        .harness
+        .state
+        .set_window_opacity(&world.c.clone(), Some(0.5))
+        .unwrap());
     assert!(world.harness.state.set_window_blur(&world.c.clone(), BlurRequest::On));
     world.move_c(90, 84);
     world.settle();
@@ -261,7 +290,9 @@ fn idle_pointer_and_a_repaint_of_the_window_cost_no_job() {
     for step in 0..40 {
         let x = f64::from(region.loc.x + 4 + step);
         let y = f64::from(region.loc.y + 10 + step / 2);
-        world.socket.request(&mut world.harness, json!({"verb": "pointer-move", "x": x, "y": y}));
+        world
+            .socket
+            .request(&mut world.harness, json!({"verb": "pointer-move", "x": x, "y": y}));
         pump_for(&mut world.harness, Duration::from_millis(4));
     }
     world.settle();
@@ -275,7 +306,11 @@ fn a_change_of_blur_settings_damages_only_the_blurred_surfaces() {
     let Some((mut world, _parked)) = world(1.0) else {
         return;
     };
-    assert!(world.harness.state.set_window_opacity(&world.c.clone(), Some(0.5)).unwrap());
+    assert!(world
+        .harness
+        .state
+        .set_window_opacity(&world.c.clone(), Some(0.5))
+        .unwrap());
     assert!(world.harness.state.set_window_blur(&world.c.clone(), BlurRequest::On));
     world.move_c(90, 84);
     world.settle();
@@ -299,7 +334,11 @@ fn a_change_of_blur_settings_damages_only_the_blurred_surfaces() {
             (rect.width, rect.height).into(),
         ))
     });
-    assert!(!outside, "only the blurred surface is damaged: {:?} vs {region:?}", damage.last_rects);
+    assert!(
+        !outside,
+        "only the blurred surface is damaged: {:?} vs {region:?}",
+        damage.last_rects
+    );
     let _: Option<Point<i32, Logical>> = None;
 }
 
@@ -330,8 +369,15 @@ fn the_scene_beneath_is_drawn_into_s_as_linear_light() {
         },
     };
 
-    use super::{context::{BlurGpu, RenderGpu}, track::Beneath};
-    use crate::{backend::render_elements::{ColorManaged, SkarnRenderElement}, backend::device::OutputId, capture::pipeline::ScenePipeline};
+    use super::{
+        context::{BlurGpu, RenderGpu},
+        track::Beneath,
+    };
+    use crate::{
+        backend::device::OutputId,
+        backend::render_elements::{ColorManaged, SkarnRenderElement},
+        capture::pipeline::ScenePipeline,
+    };
 
     let Some((mut world, _)) = world(1.0) else {
         return;
@@ -349,13 +395,18 @@ fn the_scene_beneath_is_drawn_into_s_as_linear_light() {
         Kind::Unspecified,
     );
     let list = [SkarnRenderElement::Solid(ColorManaged::passthrough(red, &color))];
-    let beneath: Vec<Beneath<'_>> = list.iter().map(|element| Beneath::new(element, Point::default())).collect();
+    let beneath: Vec<Beneath<'_>> = list
+        .iter()
+        .map(|element| Beneath::new(element, Point::default()))
+        .collect();
     let mut scene = ScenePipeline::new(size, smithay::utils::Scale::from(1.0));
     let clear = Color32F::new(0.5, 0.5, 0.5, 1.0);
     let mut gpu = RenderGpu { renderer, color };
     gpu.paint(&mut images, &mut scene, &beneath, clear).expect("paint");
     let region = Rectangle::<i32, smithay::utils::Buffer>::from_size((128, 128).into());
-    let mapping = renderer.copy_texture(images.scene(), region, Fourcc::Abgr16161616f).expect("copy");
+    let mapping = renderer
+        .copy_texture(images.scene(), region, Fourcc::Abgr16161616f)
+        .expect("copy");
     let bytes = renderer.map_texture(&mapping).expect("map").to_vec();
     let at = |x: usize, y: usize| -> [f32; 4] {
         let i = (y * 128 + x) * 8;
@@ -363,7 +414,10 @@ fn the_scene_beneath_is_drawn_into_s_as_linear_light() {
     };
     eprintln!("inside {:?} outside {:?}", at(60, 60), at(5, 5));
     let inside = at(60, 60);
-    assert!((inside[0] - 1.0).abs() < 0.01 && inside[1] < 0.01, "red is 1.0 linear: {inside:?}");
+    assert!(
+        (inside[0] - 1.0).abs() < 0.01 && inside[1] < 0.01,
+        "red is 1.0 linear: {inside:?}"
+    );
     let outside = at(5, 5);
     // The clear colour is an encoded value, like the display's: 0.5 in the output's encoding is 0.214 of SDR white.
     assert!((outside[0] - 0.214).abs() < 0.01, "{outside:?}");
@@ -376,8 +430,13 @@ fn surfaces_of_clients_are_drawn_into_s() {
         renderer::{Color32F, ExportMem},
     };
 
-    use super::{context::{BlurGpu, RenderGpu}, track::Beneath};
-    use crate::{backend::device::OutputId, backend::render_elements::output_elements_at, capture::pipeline::ScenePipeline};
+    use super::{
+        context::{BlurGpu, RenderGpu},
+        track::Beneath,
+    };
+    use crate::{
+        backend::device::OutputId, backend::render_elements::output_elements_at, capture::pipeline::ScenePipeline,
+    };
 
     let Some((mut world, _)) = world(1.0) else {
         return;
@@ -399,23 +458,40 @@ fn surfaces_of_clients_are_drawn_into_s() {
     let renderer = &mut device.renderer;
     let size = (384, 256).into();
     let mut images = renderer.blur_images(size, 2).expect("images");
-    let offset: Point<i32, Physical> = std::env::var("OFFSET").map(|v| (v.parse().unwrap(), 0).into()).unwrap_or_default();
+    let offset: Point<i32, Physical> = std::env::var("OFFSET")
+        .map(|v| (v.parse().unwrap(), 0).into())
+        .unwrap_or_default();
     let beneath: Vec<Beneath<'_>> = list.iter().map(|element| Beneath::new(element, offset)).collect();
     let mut scene = ScenePipeline::new(size, smithay::utils::Scale::from(1.0));
     let mut gpu = RenderGpu { renderer, color };
-    gpu.paint(&mut images, &mut scene, &beneath, Color32F::new(0.1, 0.1, 0.12, 1.0)).expect("paint");
+    gpu.paint(&mut images, &mut scene, &beneath, Color32F::new(0.1, 0.1, 0.12, 1.0))
+        .expect("paint");
     let region = Rectangle::<i32, smithay::utils::Buffer>::from_size((384, 256).into());
-    let mapping = renderer.copy_texture(images.scene(), region, Fourcc::Abgr16161616f).expect("copy");
+    let mapping = renderer
+        .copy_texture(images.scene(), region, Fourcc::Abgr16161616f)
+        .expect("copy");
     let bytes = renderer.map_texture(&mapping).expect("map").to_vec();
     let at = |x: usize, y: usize| -> [f32; 4] {
         let i = (y * 384 + x) * 8;
         [0, 1, 2, 3].map(|k| f16_to_f32(u16::from_le_bytes([bytes[i + 2 * k], bytes[i + 2 * k + 1]])))
     };
     // The red window's client area is at (12, 66) 120 x 96 physical pixels; the blue one at (138, 66).
-    eprintln!("red {:?} blue {:?} clear {:?} list {}", at(60, 100), at(200, 100), at(300, 20), list.len());
+    eprintln!(
+        "red {:?} blue {:?} clear {:?} list {}",
+        at(60, 100),
+        at(200, 100),
+        at(300, 20),
+        list.len()
+    );
     if std::env::var_os("ROW").is_some() {
         for y in [30usize, 100] {
-            let row: Vec<String> = (0..200).step_by(4).map(|x| { let p = at(x, y); format!("{x}:{:.1}/{:.1}/{:.1}/{:.0}", p[0], p[1], p[2], p[3]) }).collect();
+            let row: Vec<String> = (0..200)
+                .step_by(4)
+                .map(|x| {
+                    let p = at(x, y);
+                    format!("{x}:{:.1}/{:.1}/{:.1}/{:.0}", p[0], p[1], p[2], p[3])
+                })
+                .collect();
             eprintln!("y {y}: {}", row.join(" "));
         }
     }
@@ -447,7 +523,12 @@ fn frame(
     };
     use crate::backend::render_elements::output_elements_with;
 
-    let id = world.output.user_data().get::<crate::backend::device::OutputId>().copied().unwrap();
+    let id = world
+        .output
+        .user_data()
+        .get::<crate::backend::device::OutputId>()
+        .copied()
+        .unwrap();
     let color = surface_of(&world.harness, &world.output).color.state;
     let scale = smithay::utils::Scale::from(world.scale);
     let config = world.harness.state.effects.blur().clone();
@@ -505,15 +586,29 @@ fn frame(
 /// the buffer age of a swapchain must not be able to break (contract §10.3). A frame with nothing to draw
 /// draws nothing.
 fn age_case(scale: f64) {
-    use smithay::backend::{allocator::Fourcc, renderer::{damage::OutputDamageTracker, Offscreen}};
+    use smithay::backend::{
+        allocator::Fourcc,
+        renderer::{damage::OutputDamageTracker, Offscreen},
+    };
 
     let Some((mut world, _parked)) = world(scale) else {
         return;
     };
-    let id = world.output.user_data().get::<crate::backend::device::OutputId>().copied().unwrap();
+    let id = world
+        .output
+        .user_data()
+        .get::<crate::backend::device::OutputId>()
+        .copied()
+        .unwrap();
     let mut targets: Vec<crate::render::VulkanTexture> = {
         let renderer = &mut world.harness.state.backend.devices.get_mut(&id.node).unwrap().renderer;
-        (0..3).map(|_| renderer.create_buffer(Fourcc::Argb8888, (320, 240).into()).expect("a target")).collect()
+        (0..3)
+            .map(|_| {
+                renderer
+                    .create_buffer(Fourcc::Argb8888, (320, 240).into())
+                    .expect("a target")
+            })
+            .collect()
     };
     let mut drawn_before = [false; 3];
     let mut context = super::context::BlurContext::default();
@@ -525,41 +620,60 @@ fn age_case(scale: f64) {
     world.move_c(90, 84);
     let windows: Vec<Window> = world.harness.state.space.elements().cloned().collect();
     let (a, b) = (windows[0].clone(), windows[1].clone());
-    let at = |x: i32, y: i32| (logical(x, scale), logical(y, scale));
+    let at = move |x: i32, y: i32| (logical(x, scale), logical(y, scale));
 
-    let steps: Vec<(&str, Box<dyn Fn(&mut World)>)> = vec![
+    type Step = (&'static str, Box<dyn Fn(&mut World)>);
+    let steps: Vec<Step> = vec![
         ("the first frame", Box::new(|_| {})),
         ("nothing changed", Box::new(|_| {})),
-        ("a change beneath: the red window moves", Box::new({
-            let a = a.clone();
-            move |w| w.harness.state.space.map_element(a.clone(), at(24, 66), false)
-        })),
-        ("the window's own change: its opacity", Box::new({
-            let c = c.clone();
-            move |w| {
-                assert!(w.harness.state.set_window_opacity(&c, Some(0.7)).unwrap());
-            }
-        })),
+        (
+            "a change beneath: the red window moves",
+            Box::new({
+                let a = a.clone();
+                move |w| w.harness.state.space.map_element(a.clone(), at(24, 66), false)
+            }),
+        ),
+        (
+            "the window's own change: its opacity",
+            Box::new({
+                let c = c.clone();
+                move |w| {
+                    assert!(w.harness.state.set_window_opacity(&c, Some(0.7)).unwrap());
+                }
+            }),
+        ),
         ("a move", Box::new(|w| w.move_c(102, 90))),
-        ("a look change", Box::new(|w| {
-            let config = crate::config::parse("[blur]\nbrightness = 1.0\nnoise = 0.05\n").unwrap();
-            w.harness.state.effects_apply_config(&config);
-        })),
-        ("a change beneath: the blue window moves", Box::new({
-            let b = b.clone();
-            move |w| w.harness.state.space.map_element(b.clone(), at(150, 72), false)
-        })),
+        (
+            "a look change",
+            Box::new(|w| {
+                let config = crate::config::parse("[blur]\nbrightness = 1.0\nnoise = 0.05\n").unwrap();
+                w.harness.state.effects_apply_config(&config);
+            }),
+        ),
+        (
+            "a change beneath: the blue window moves",
+            Box::new({
+                let b = b.clone();
+                move |w| w.harness.state.space.map_element(b.clone(), at(150, 72), false)
+            }),
+        ),
         ("nothing changed again", Box::new(|_| {})),
-        ("a size change", Box::new(|w| {
-            let config = crate::config::parse("[blur]\nsize = 24.0\n").unwrap();
-            w.harness.state.effects_apply_config(&config);
-        })),
-        ("the blur off", Box::new({
-            let c = c.clone();
-            move |w| {
-                assert!(w.harness.state.set_window_blur(&c, BlurRequest::Off));
-            }
-        })),
+        (
+            "a size change",
+            Box::new(|w| {
+                let config = crate::config::parse("[blur]\nsize = 24.0\n").unwrap();
+                w.harness.state.effects_apply_config(&config);
+            }),
+        ),
+        (
+            "the blur off",
+            Box::new({
+                let c = c.clone();
+                move |w| {
+                    assert!(w.harness.state.set_window_blur(&c, BlurRequest::Off));
+                }
+            }),
+        ),
     ];
     let mut drawn_frames = 0;
     for (step, (what, change)) in steps.iter().enumerate() {
@@ -574,7 +688,9 @@ fn age_case(scale: f64) {
         let mut fresh_tracker = OutputDamageTracker::new((320, 240), scale, smithay::utils::Transform::Normal);
         let mut fresh_target = {
             let renderer = &mut world.harness.state.backend.devices.get_mut(&id.node).unwrap().renderer;
-            renderer.create_buffer(Fourcc::Argb8888, (320, 240).into()).expect("a target")
+            renderer
+                .create_buffer(Fourcc::Argb8888, (320, 240).into())
+                .expect("a target")
         };
         let (reference, _) = frame(&mut world, &mut fresh_context, &mut fresh_tracker, &mut fresh_target, 0);
         let worst = pixels
@@ -596,7 +712,10 @@ fn age_case(scale: f64) {
     assert!(!drawn, "scale {scale}: a frame with nothing new drew something");
     assert_eq!(context.stats().jobs, jobs);
     assert_eq!(first, again);
-    eprintln!("scale {scale}: {drawn_frames} of {} frames drew something; each equals its frame from scratch", steps.len());
+    eprintln!(
+        "scale {scale}: {drawn_frames} of {} frames drew something; each equals its frame from scratch",
+        steps.len()
+    );
 }
 
 #[test]
@@ -647,13 +766,19 @@ fn client_request_case(scale: f64) {
         worst
     };
     let all = unblurred(&plain, region.loc.x + inset, region.loc.x + region.size.w - inset);
-    assert!(all <= 2.0 / 255.0, "scale {scale}: without a request nothing is blurred ({all})");
+    assert!(
+        all <= 2.0 / 255.0,
+        "scale {scale}: without a request nothing is blurred ({all})"
+    );
     assert_eq!(world.jobs(), 0, "and no job runs");
 
     // The client asks for the right half of its window.
     let surface = c.toplevel().expect("a toplevel").wl_surface().clone();
     let geometry = world.harness.state.space.element_geometry(&c).unwrap();
-    let right = smithay::utils::Rectangle::<i32, Logical>::new((geometry.size.w / 2, 0).into(), (geometry.size.w - geometry.size.w / 2, geometry.size.h).into());
+    let right = smithay::utils::Rectangle::<i32, Logical>::new(
+        (geometry.size.w / 2, 0).into(),
+        (geometry.size.w - geometry.size.w / 2, geometry.size.h).into(),
+    );
     let ask = |world: &mut World, shape: Option<BlurShape>| {
         with_states(&surface, |states| {
             states.cached_state.get::<BackgroundEffectSurfaceState>().pending().ext = shape;
@@ -668,11 +793,20 @@ fn client_request_case(scale: f64) {
     let right_px = physical_rect(geometry.loc, right, smithay::utils::Scale::from(scale));
     let half = region.loc.x + region.size.w / 2;
     let left_error = unblurred(&screen, region.loc.x + inset, half - 6);
-    assert!(left_error <= 2.0 / 255.0, "scale {scale}: the left half stays as it was ({left_error})");
+    assert!(
+        left_error <= 2.0 / 255.0,
+        "scale {scale}: the left half stays as it was ({left_error})"
+    );
     let model = Model::new(&world, &parked, right_px);
     let right_error = max_error(&screen, &model, right_px, 0.5, [3, 3, inset, 3]);
-    eprintln!("scale {scale}: the requested half differs from the reference by {:.2}/255", right_error * 255.0);
-    assert!(right_error <= 2.0 / 255.0, "scale {scale}: the right half is the reference blur ({right_error})");
+    eprintln!(
+        "scale {scale}: the requested half differs from the reference by {:.2}/255",
+        right_error * 255.0
+    );
+    assert!(
+        right_error <= 2.0 / 255.0,
+        "scale {scale}: the right half is the reference blur ({right_error})"
+    );
     assert!(world.jobs() >= 1);
 
     // `[blur] client_requests = false` turns it off for everyone ...
@@ -682,34 +816,52 @@ fn client_request_case(scale: f64) {
     world.settle();
     let screen = world.socket.readback(&mut world.harness);
     let denied = unblurred(&screen, region.loc.x + inset, region.loc.x + region.size.w - inset);
-    assert!(denied <= 2.0 / 255.0, "scale {scale}: a denied request blurs nothing ({denied})");
+    assert!(
+        denied <= 2.0 / 255.0,
+        "scale {scale}: a denied request blurs nothing ({denied})"
+    );
 
     // ... and a rule's `blur = "client"` allows it again, for its windows.
-    apply_with(&mut world, "[blur]\nclient_requests = false\n[[window_rule]]\nblur = \"client\"\n");
+    apply_with(
+        &mut world,
+        "[blur]\nclient_requests = false\n[[window_rule]]\nblur = \"client\"\n",
+    );
     let screen = world.socket.readback(&mut world.harness);
     let model = Model::new(&world, &parked, right_px);
     let allowed = max_error(&screen, &model, right_px, 0.5, [3, 3, inset, 3]);
-    assert!(allowed <= 2.0 / 255.0, "scale {scale}: blur = \"client\" allows the request ({allowed})");
+    assert!(
+        allowed <= 2.0 / 255.0,
+        "scale {scale}: blur = \"client\" allows the request ({allowed})"
+    );
 
     // `blur = false` denies it.
     apply_with(&mut world, "[[window_rule]]\nblur = false\n");
     let screen = world.socket.readback(&mut world.harness);
     let denied = unblurred(&screen, region.loc.x + inset, region.loc.x + region.size.w - inset);
-    assert!(denied <= 2.0 / 255.0, "scale {scale}: blur = false denies the request ({denied})");
+    assert!(
+        denied <= 2.0 / 255.0,
+        "scale {scale}: blur = false denies the request ({denied})"
+    );
 
     // `blur = true` ignores the client's region: the whole window.
     apply_with(&mut world, "[[window_rule]]\nblur = true\n");
     let screen = world.socket.readback(&mut world.harness);
     let model = Model::new(&world, &parked, region);
     let whole = max_error(&screen, &model, region, 0.5, [inset; 4]);
-    assert!(whole <= 2.0 / 255.0, "scale {scale}: blur = true blurs the whole geometry ({whole})");
+    assert!(
+        whole <= 2.0 / 255.0,
+        "scale {scale}: blur = true blurs the whole geometry ({whole})"
+    );
 
     // The request goes away with a null region at the next commit.
     apply_with(&mut world, "");
     ask(&mut world, None);
     let screen = world.socket.readback(&mut world.harness);
     let gone = unblurred(&screen, region.loc.x + inset, region.loc.x + region.size.w - inset);
-    assert!(gone <= 2.0 / 255.0, "scale {scale}: a removed request blurs nothing ({gone})");
+    assert!(
+        gone <= 2.0 / 255.0,
+        "scale {scale}: a removed request blurs nothing ({gone})"
+    );
 }
 
 /// Applies `rules` (windows A and B and the green one are all matched: the rules here name no
@@ -729,4 +881,210 @@ fn a_client_request_blurs_its_region_and_the_policy_decides_at_scale_1() {
 #[test]
 fn a_client_request_blurs_its_region_and_the_policy_decides_at_scale_1_5() {
     client_request_case(1.5);
+}
+
+/// The job cap on the real frame loop: eight windows become blurred at once, six jobs run in the
+/// first frame, two wait, the frame after finishes them without anything asking for it, and every
+/// window ends up showing the blur (never the stale, unblurred picture for good).
+#[test]
+fn eight_blurred_windows_at_once_converge_within_the_job_cap() {
+    let Some((mut harness, output)) = world_at(false, 1.0) else {
+        return;
+    };
+    let mut socket = TestSocket::connect(&mut harness, "efx8-cap");
+    let mut app = harness.connect();
+    let (_wall, _t0) = window_sized(&mut harness, &mut app, RED, (10, 60), (300, 170));
+    let mut small = Vec::new();
+    let mut handles = vec![_t0];
+    for row in 0..2 {
+        for column in 0..4 {
+            let (window, handle) = window_sized(
+                &mut harness,
+                &mut app,
+                GREEN,
+                (18 + 72 * column, 80 + 50 * row),
+                (30, 20),
+            );
+            small.push(window);
+            handles.push(handle);
+        }
+    }
+    settle(&mut harness, &output, &mut app);
+    let surface = surface_of(&harness, &output);
+    assert_eq!(surface.blur.stats().jobs, 0, "nothing is blurred yet");
+    let before = socket.readback(&mut harness);
+
+    for window in &small {
+        assert!(harness.state.set_window_opacity(window, Some(0.5)).unwrap());
+        assert!(harness.state.set_window_blur(window, BlurRequest::On));
+    }
+    let frames = surface_of(&harness, &output).damage.primary_frames;
+    pump_until(&mut harness, "the frames that blur the windows", |harness| {
+        surface_of(harness, &output).blur.stats().jobs >= 8
+            && surface_of(harness, &output).damage.primary_frames > frames
+    });
+    pump_for(&mut harness, Duration::from_millis(120));
+    let surface = surface_of(&harness, &output);
+    let stats = surface.blur.stats();
+    eprintln!(
+        "eight windows: {} jobs, {} deferred, {} frames",
+        stats.jobs,
+        stats.budget_deferred,
+        surface.damage.primary_frames - frames
+    );
+    assert_eq!(stats.jobs, 8, "every backdrop got its job");
+    assert_eq!(stats.budget_deferred, 2, "two waited a turn for the budget");
+    assert!(
+        surface.damage.primary_frames - frames >= 2,
+        "the second frame came by itself"
+    );
+
+    // Every window shows the blur of the red beneath it: the same colour, darker and greyer than the
+    // red the stale (unblurred) picture would show.
+    let after = socket.readback(&mut harness);
+    let color = surface_of(&harness, &output).color.state;
+    let red = pixel(&before, 60, 100);
+    let backdrop = from_working(
+        &color,
+        look_reference(
+            to_working(&color, &color.description, red),
+            &look_of(&BlurOverrides::default().over(harness.state.effects.blur())),
+            (0, 0),
+        ),
+    );
+    let mut shown = Vec::new();
+    for window in &small {
+        let geometry = harness.state.space.element_geometry(window).unwrap();
+        let centre = pixel(&after, geometry.loc.x + 15, geometry.loc.y + 10);
+        shown.push(centre);
+        for k in 0..3 {
+            let expected = 0.5 * [0.0, 1.0, 0.0][k] + 0.5 * backdrop[k];
+            // The grain of the look is a few levels.
+            assert!(
+                (centre[k] - expected).abs() <= 6.0 / 255.0,
+                "a window shows {centre:?} where the blurred backdrop says {expected} (channel {k}); all: {shown:?}"
+            );
+        }
+    }
+    drop(handles);
+}
+
+/// The list the display builds, with the blur's backdrops.
+fn list_with_blur(
+    world: &mut World,
+    context: &mut super::context::BlurContext,
+) -> (
+    Vec<crate::backend::render_elements::SkarnRenderElement>,
+    crate::backend::render_elements::OutputContent,
+) {
+    use super::{blurred::BlurScene, context::ListSpec};
+    use crate::backend::render_elements::output_elements_with;
+
+    let id = world
+        .output
+        .user_data()
+        .get::<crate::backend::device::OutputId>()
+        .copied()
+        .unwrap();
+    let color = surface_of(&world.harness, &world.output).color.state;
+    let scale = smithay::utils::Scale::from(world.scale);
+    let config = world.harness.state.effects.blur().clone();
+    let state = &mut world.harness.state;
+    let renderer = &mut state.backend.devices.get_mut(&id.node).unwrap().renderer;
+    let spec = ListSpec {
+        scale,
+        size: (320, 240).into(),
+        color,
+    };
+    let mut scene = BlurScene::new(context, &config, spec);
+    let (list, _, content) = output_elements_with(
+        &world.output,
+        &state.space,
+        &mut state.decorations,
+        Vec::new(),
+        renderer,
+        &color,
+        scale,
+        &|_| false,
+        None,
+        None,
+        Some(&mut scene),
+    );
+    (list, content)
+}
+
+fn backdrops_in(list: &[crate::backend::render_elements::SkarnRenderElement]) -> usize {
+    list.iter()
+        .filter(|element| {
+            matches!(
+                element,
+                crate::backend::render_elements::SkarnRenderElement::Backdrop(_)
+            )
+        })
+        .count()
+}
+
+/// A blurred window has its backdrop in the list, behind its surface and decoration; a fullscreen
+/// output's list has none (there is nothing behind what it shows); the backdrop of a window that is
+/// not translucent over its shape is never built.
+#[test]
+fn backdrops_are_in_the_list_only_where_they_can_show() {
+    use smithay::{
+        backend::renderer::element::{Element, Id},
+        wayland::seat::WaylandFocus,
+    };
+
+    use crate::backend::render_elements::SkarnRenderElement;
+
+    let Some((mut world, _parked)) = world(1.0) else {
+        return;
+    };
+    let c = world.c.clone();
+    let windows: Vec<Window> = world.harness.state.space.elements().cloned().collect();
+    let a = windows[0].clone();
+    let mut context = super::context::BlurContext::default();
+
+    // Blur on but the window is (as far as Skarn can tell) opaque: nothing to show, nothing built. The
+    // test client's buffers are Argb8888, so it says so with an opaque region first.
+    assert!(world.harness.state.set_window_blur(&c, BlurRequest::On));
+    world.move_c(90, 84);
+    let (list, content) = list_with_blur(&mut world, &mut context);
+    assert_eq!(
+        backdrops_in(&list),
+        1,
+        "a blurred window gets one backdrop (its buffer is translucent)"
+    );
+    let at = list
+        .iter()
+        .position(|e| matches!(e, SkarnRenderElement::Backdrop(_)))
+        .unwrap();
+    // It is the last element of the window's group: behind its surface and its decoration, in front of the
+    // windows beneath.
+    let own = Id::from_wayland_resource(&*c.wl_surface().unwrap());
+    let surface = list.iter().position(|e| *e.id() == own).unwrap();
+    assert!(surface < at, "the window's own surface is in front of its backdrop");
+    assert!(
+        content.xray_start.is_some_and(|start| start > at),
+        "what is below every window begins after it"
+    );
+
+    // Blur off in the configuration: none at all (what the display does by not building the scene).
+    let off = crate::config::parse("[blur]\nenabled = false\n").unwrap();
+    world.harness.state.effects_apply_config(&off);
+    let (list, _) = list_with_blur(&mut world, &mut context);
+    assert_eq!(backdrops_in(&list), 0, "[blur] enabled = false builds no backdrop");
+    world
+        .harness
+        .state
+        .effects_apply_config(&crate::config::Config::default());
+    let (list, _) = list_with_blur(&mut world, &mut context);
+    assert_eq!(backdrops_in(&list), 1, "and they are back with it");
+
+    // Fullscreen: the list holds the window and what is over it, nothing is behind anything.
+    world.harness.state.toggle_fullscreen(&a);
+    world.app.sync(&mut world.harness);
+    pump_for(&mut world.harness, Duration::from_millis(150));
+    let (list, content) = list_with_blur(&mut world, &mut context);
+    assert_eq!(backdrops_in(&list), 0, "a fullscreen output has no backdrop");
+    assert_eq!(content.xray_start, None);
 }

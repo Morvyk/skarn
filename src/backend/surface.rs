@@ -750,30 +750,31 @@ fn render_frame(
     if !blurring {
         surface.blur.release_all();
     }
-    let mut blur_scene = blurring.then(|| {
-        BlurScene::new(
-            &mut surface.blur,
-            context.blur,
-            ListSpec {
-                scale,
-                size: list_size,
-                color: color_state,
-            },
-        )
-    });
     let mut marks = Vec::new();
-    let (elements, clear_color, content) = output_elements(
-        &output,
-        context.space,
-        context.decorations,
-        custom,
-        renderer,
-        &color_state,
-        shell.as_mut(),
-        &mut marks,
-        blur_scene.as_mut(),
-    );
-    drop(blur_scene);
+    let (elements, clear_color, content) = {
+        let mut blur_scene = blurring.then(|| {
+            BlurScene::new(
+                &mut surface.blur,
+                context.blur,
+                ListSpec {
+                    scale,
+                    size: list_size,
+                    color: color_state,
+                },
+            )
+        });
+        output_elements(
+            &output,
+            context.space,
+            context.decorations,
+            custom,
+            renderer,
+            &color_state,
+            shell.as_mut(),
+            &mut marks,
+            blur_scene.as_mut(),
+        )
+    };
     // Groups that keep their size, so what appears in front of the windows does not redraw them.
     if surface.padded_for != Some((list_size, scale.x.to_bits())) {
         surface.padding.reset();

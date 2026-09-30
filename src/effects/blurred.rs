@@ -130,7 +130,12 @@ pub fn opaque_area(elements: &[SkarnRenderElement], scale: Scale<f64>) -> Vec<Re
             continue;
         }
         let origin = element.geometry(scale).loc;
-        area.extend(element.opaque_regions(scale).into_iter().map(|rect| Rectangle::new(rect.loc + origin, rect.size)));
+        area.extend(
+            element
+                .opaque_regions(scale)
+                .into_iter()
+                .map(|rect| Rectangle::new(rect.loc + origin, rect.size)),
+        );
     }
     area
 }
@@ -187,15 +192,21 @@ impl<'a> BlurScene<'a> {
         let resolved = super::window::resolved(window);
         // Only a Wayland toplevel can ask; an X11 window is blurred by its rules alone.
         let (surface, client) = match window.underlying_surface() {
-            WindowSurface::Wayland(toplevel) => (
-                Some(toplevel.wl_surface().clone()),
-                client_blur(toplevel.wl_surface()),
-            ),
+            WindowSurface::Wayland(toplevel) => {
+                (Some(toplevel.wl_surface().clone()), client_blur(toplevel.wl_surface()))
+            }
             WindowSurface::X11(_) => (window.wl_surface().map(|surface| surface.into_owned()), None),
         };
         let spec = blur_spec(&resolved, client.as_ref(), self.config)?;
         let owner = Id::from_wayland_resource(&surface?);
-        self.backdrop(owner, spec, place.origin, place.geometry, place.client_clip, surface_elements)
+        self.backdrop(
+            owner,
+            spec,
+            place.origin,
+            place.geometry,
+            place.client_clip,
+            surface_elements,
+        )
     }
 
     /// The backdrop for the layer surface `layer` whose geometry in the list is `geometry`
@@ -294,7 +305,10 @@ mod tests {
         // Unset: only a client's request, only while `client_requests`.
         assert!(wants(BlurMode::Default, None, &on).is_none());
         let spec = wants(BlurMode::Default, Some(&region), &on).unwrap();
-        assert_eq!((spec.source, spec.wanted), (BlurSource::Client, Wanted::Rects(vec![rect(0, 0, 10, 10)])));
+        assert_eq!(
+            (spec.source, spec.wanted),
+            (BlurSource::Client, Wanted::Rects(vec![rect(0, 0, 10, 10)]))
+        );
         assert!(wants(BlurMode::Default, Some(&region), &no_requests).is_none());
         // `blur = true` wins over the client's region and stands without one.
         for client in [None, Some(&region)] {
@@ -330,7 +344,10 @@ mod tests {
             ..BlurOverrides::default()
         };
         let spec = blur_spec(&rule, None, &BlurConfig::default()).unwrap();
-        assert_eq!((spec.params.size, spec.params.passes, spec.params.xray), (30.0, 3, true));
+        assert_eq!(
+            (spec.params.size, spec.params.passes, spec.params.xray),
+            (30.0, 3, true)
+        );
         assert_eq!(spec.params.radius, Some(8.0));
         assert_eq!(spec.params.brightness, BlurConfig::default().brightness);
     }
@@ -341,21 +358,39 @@ mod tests {
         let output = prect(0, 0, 1000, 800);
         let scale = Scale::from(1.0);
         // The rule's whole surface.
-        assert_eq!(shape_of(&Wanted::Whole, (90, 40).into(), geometry, scale, output), [geometry]);
+        assert_eq!(
+            shape_of(&Wanted::Whole, (90, 40).into(), geometry, scale, output),
+            [geometry]
+        );
         // A client rectangle in surface coordinates, clipped to the geometry (it sticks out of the top and the right).
         let wanted = Wanted::Rects(vec![rect(0, 0, 50, 30), rect(150, 20, 100, 200)]);
         let shape = shape_of(&wanted, (90, 40).into(), geometry, scale, output);
         assert_eq!(shape, [prect(100, 50, 40, 20), prect(240, 60, 60, 90)]);
         // The part of a window off the output is cut off; fully off is nothing.
-        assert_eq!(shape_of(&Wanted::Whole, (0, 0).into(), prect(900, 700, 200, 200), scale, output), [prect(900, 700, 100, 100)]);
+        assert_eq!(
+            shape_of(&Wanted::Whole, (0, 0).into(), prect(900, 700, 200, 200), scale, output),
+            [prect(900, 700, 100, 100)]
+        );
         assert!(shape_of(&Wanted::Whole, (0, 0).into(), prect(2000, 0, 10, 10), scale, output).is_empty());
         // At 1.5 the rectangles share edges with the decoration's rounding.
         let scale = Scale::from(1.5);
-        let shape = shape_of(&Wanted::Rects(vec![rect(0, 0, 3, 3)]), (1, 1).into(), prect(0, 0, 100, 100), scale, output);
+        let shape = shape_of(
+            &Wanted::Rects(vec![rect(0, 0, 3, 3)]),
+            (1, 1).into(),
+            prect(0, 0, 100, 100),
+            scale,
+            output,
+        );
         assert_eq!(shape, [physical_rect((1, 1).into(), rect(0, 0, 3, 3), scale)]);
         // More pieces than the limit become their bounding box.
         let many: Vec<_> = (0..20).map(|i| rect(i * 10, 0, 5, 5)).collect();
-        let shape = shape_of(&Wanted::Rects(many), (0, 0).into(), prect(0, 0, 400, 100), Scale::from(1.0), output);
+        let shape = shape_of(
+            &Wanted::Rects(many),
+            (0, 0).into(),
+            prect(0, 0, 400, 100),
+            Scale::from(1.0),
+            output,
+        );
         assert_eq!(shape, [prect(0, 0, 195, 5)]);
     }
 

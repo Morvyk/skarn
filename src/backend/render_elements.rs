@@ -729,6 +729,7 @@ pub fn padded_index(padded: &[SkarnRenderElement], original: usize) -> usize {
 ///
 /// A layer surface that is blurred (`blur`, a rule or its client's request) gets its backdrop
 /// right behind its own elements.
+#[allow(clippy::too_many_arguments)]
 fn layer_elements(
     map: &LayerMap,
     layers: &[smithay::wayland::shell::wlr_layer::Layer],

@@ -32,7 +32,7 @@ pub struct EffectOverride {
 
 impl EffectOverride {
     /// Whether nothing is overridden.
-    #[allow(dead_code)] // Read by the IPC (EFX.12).
+    #[allow(dead_code)] // Nothing asks yet: the IPC reads the two halves.
     pub fn is_empty(&self) -> bool {
         self.opacity.is_none() && self.blur.is_none()
     }
@@ -109,19 +109,17 @@ impl WindowEffects {
     }
 
     /// The effective effects, the override included.
-    #[allow(dead_code)] // Read by the IPC (EFX.12).
+    #[allow(dead_code)] // The renderer and the IPC read [`WindowEffects::resolved`].
     pub fn effects(&self) -> EffectSet {
         self.inner.borrow().effective
     }
 
     /// The 1-based indexes (file order) of the `[[window_rule]]`s that matched.
-    #[allow(dead_code)] // Read by the IPC (EFX.12).
     pub fn matched(&self) -> Vec<u32> {
         self.inner.borrow().rules.matched.clone()
     }
 
     /// What the IPC overrode.
-    #[allow(dead_code)] // Read by the IPC (EFX.12).
     pub fn override_(&self) -> EffectOverride {
         self.inner.borrow().over
     }
@@ -152,7 +150,6 @@ impl WindowEffects {
 }
 
 /// What the renderer reads for `window`: [`Resolved::NONE`] until it was evaluated.
-#[allow(dead_code)] // Read by the list builders (EFX.7, EFX.8).
 pub fn resolved(window: &Window) -> Resolved {
     window
         .user_data()

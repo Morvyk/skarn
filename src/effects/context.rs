@@ -52,7 +52,7 @@ use crate::{
     capture::pipeline::{PaintElement, ScenePipeline},
     color::OutputColorState,
     render::{
-        blur::{look::BlurLook, plan::BlurPlan, working_state, BlurImages},
+        blur::{working_state, BlurImages, BlurLook, BlurPlan},
         CornerClip, VulkanRenderer, VulkanTexture,
     },
 };
@@ -167,7 +167,9 @@ impl BlurGpu for RenderGpu<'_> {
     }
 
     fn chain(&mut self, images: &BlurImages, plan: &BlurPlan, valid: Size<i32, Physical>) -> Result<(), String> {
-        self.renderer.blur_chain(images, plan, valid).map_err(|err| err.to_string())
+        self.renderer
+            .blur_chain(images, plan, valid)
+            .map_err(|err| err.to_string())
     }
 }
 
@@ -410,7 +412,12 @@ impl<I: BlurImage> BlurContext<I> {
 
     /// The video memory the images take, the pool's included.
     pub fn allocated_bytes(&self) -> usize {
-        let used: usize = self.jobs.values().filter_map(|job| job.images.as_ref()).map(BlurImage::bytes).sum();
+        let used: usize = self
+            .jobs
+            .values()
+            .filter_map(|job| job.images.as_ref())
+            .map(BlurImage::bytes)
+            .sum();
         used + self.pool.iter().map(|pooled| pooled.images.bytes()).sum::<usize>()
     }
 
@@ -498,7 +505,13 @@ impl<I: BlurImage> BlurContext<I> {
     /// Bumps each backdrop element's damage and leaves the jobs [`BlurContext::execute`] has to run.
     /// Also gives back what nothing uses any more: backdrops that were not in this list, images
     /// unused for [`IDLE_FREE`].
-    pub fn track(&mut self, elements: &[SkarnRenderElement], xray_start: usize, clear: Color32F, now: Instant) -> Tracked {
+    pub fn track(
+        &mut self,
+        elements: &[SkarnRenderElement],
+        xray_start: usize,
+        clear: Color32F,
+        now: Instant,
+    ) -> Tracked {
         let Some(spec) = self.spec else {
             return Tracked::default();
         };
@@ -617,7 +630,11 @@ impl<I: BlurImage> BlurContext<I> {
                     // Where it was is damaged by Smithay's own geometry rule; what stays inside the new
                     // shape is ours.
                     damage.extend(record.shape.iter().flat_map(|old| {
-                        element.shape().iter().filter_map(|new| old.intersection(*new)).collect::<Vec<_>>()
+                        element
+                            .shape()
+                            .iter()
+                            .filter_map(|new| old.intersection(*new))
+                            .collect::<Vec<_>>()
                     }));
                 }
                 if shape_moved || record.look != Some(element.look()) {
@@ -639,7 +656,12 @@ impl<I: BlurImage> BlurContext<I> {
         // pool keeps the images for their next use).
         let turn = self.turn;
         self.backdrops.retain(|_, record| record.turn == turn);
-        let gone: Vec<JobKey> = self.jobs.iter().filter(|(_, job)| job.seen != turn).map(|(key, _)| key.clone()).collect();
+        let gone: Vec<JobKey> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.seen != turn)
+            .map(|(key, _)| key.clone())
+            .collect();
         for key in gone {
             if let Some(job) = self.jobs.remove(&key) {
                 if let Some(images) = job.images {
@@ -736,7 +758,10 @@ impl<I: BlurImage> BlurContext<I> {
             .is_some_and(|images| images.size() == alloc && images.levels() == levels);
         if !fits {
             if let Some(old) = job.images.take() {
-                self.pool.push(Pooled { images: old, since: now });
+                self.pool.push(Pooled {
+                    images: old,
+                    since: now,
+                });
             }
             job.images = Some(self.acquire(gpu, alloc, levels)?);
         }
@@ -755,7 +780,12 @@ impl<I: BlurImage> BlurContext<I> {
 
     /// Images of `size` with `levels`: from the pool, or new once the pool has been emptied as far
     /// as the byte cap asks.
-    fn acquire<G: BlurGpu<Images = I>>(&mut self, gpu: &mut G, size: Size<i32, Physical>, levels: u32) -> Result<I, String> {
+    fn acquire<G: BlurGpu<Images = I>>(
+        &mut self,
+        gpu: &mut G,
+        size: Size<i32, Physical>,
+        levels: u32,
+    ) -> Result<I, String> {
         if let Some(at) = self
             .pool
             .iter()
@@ -779,7 +809,8 @@ impl<I: BlurImage> BlurContext<I> {
 
     /// Frees the pooled images that waited longer than [`IDLE_FREE`].
     fn purge_pool(&mut self, now: Instant) {
-        self.pool.retain(|pooled| now.saturating_duration_since(pooled.since) < IDLE_FREE);
+        self.pool
+            .retain(|pooled| now.saturating_duration_since(pooled.since) < IDLE_FREE);
     }
 
     /// Gives everything back: no backdrop, no image. What `[blur] enabled = false` and a device
@@ -839,8 +870,14 @@ mod tests {
     #[derive(Clone, Debug, PartialEq)]
     enum Call {
         Allocate(Size<i32, Physical>, u32),
-        Paint { size: Size<i32, Physical>, beneath: Vec<Id> },
-        Chain { levels: u32, valid: Size<i32, Physical> },
+        Paint {
+            size: Size<i32, Physical>,
+            beneath: Vec<Id>,
+        },
+        Chain {
+            levels: u32,
+            valid: Size<i32, Physical>,
+        },
     }
 
     struct FakeImages {
@@ -874,11 +911,17 @@ mod tests {
 
     impl FakeGpu {
         fn chains(&self) -> usize {
-            self.calls.iter().filter(|call| matches!(call, Call::Chain { .. })).count()
+            self.calls
+                .iter()
+                .filter(|call| matches!(call, Call::Chain { .. }))
+                .count()
         }
 
         fn allocations(&self) -> usize {
-            self.calls.iter().filter(|call| matches!(call, Call::Allocate(..))).count()
+            self.calls
+                .iter()
+                .filter(|call| matches!(call, Call::Allocate(..)))
+                .count()
         }
     }
 
@@ -974,7 +1017,12 @@ mod tests {
         }
 
         /// A backdrop element for `owner` over `shape`; asks the context like a list builder does.
-        fn backdrop(&mut self, owner: &Id, shape: &[Rectangle<i32, Physical>], params: BlurParams) -> SkarnRenderElement {
+        fn backdrop(
+            &mut self,
+            owner: &Id,
+            shape: &[Rectangle<i32, Physical>],
+            params: BlurParams,
+        ) -> SkarnRenderElement {
             self.ctx
                 .element(request(owner, shape, params), None)
                 .expect("the backdrop is admitted")
@@ -982,7 +1030,11 @@ mod tests {
 
         /// Builds a list with `build` (front to back) and runs both phases on it; `xray_start` is where the
         /// elements below every window begin (the end of the list when `None`).
-        fn turn(&mut self, xray_start: Option<usize>, build: impl FnOnce(&mut World) -> Vec<SkarnRenderElement>) -> Turn {
+        fn turn(
+            &mut self,
+            xray_start: Option<usize>,
+            build: impl FnOnce(&mut World) -> Vec<SkarnRenderElement>,
+        ) -> Turn {
             self.ctx.begin(self.spec);
             let list = build(self);
             let xray_start = xray_start.unwrap_or(list.len());
@@ -1000,7 +1052,10 @@ mod tests {
 
     /// The damage the backdrop of `owner` reports since `since`, relative to its geometry.
     fn damage_since(list: &[SkarnRenderElement], owner: &Id, since: CommitCounter) -> Vec<Rectangle<i32, Physical>> {
-        backdrop_of(list, owner).damage_since(SCALE, Some(since)).into_iter().collect()
+        backdrop_of(list, owner)
+            .damage_since(SCALE, Some(since))
+            .into_iter()
+            .collect()
     }
 
     fn commit_of(list: &[SkarnRenderElement], owner: &Id) -> CommitCounter {
@@ -1051,7 +1106,11 @@ mod tests {
             assert_eq!(world.ctx.stats().reasons.last(), Some(&Reason::Beneath));
             let expected = grow(rect(300, 250, 200, 100), reach).intersection(window()).unwrap();
             let relative = Rectangle::new(expected.loc - window().loc, expected.size);
-            assert_eq!(damage_since(&third.list, &owner, since), [relative], "size {size}, reach {reach}");
+            assert_eq!(
+                damage_since(&third.list, &owner, since),
+                [relative],
+                "size {size}, reach {reach}"
+            );
             assert_eq!(world.ctx.stats().jobs, 2);
         }
     }
@@ -1062,7 +1121,11 @@ mod tests {
         let (owner, wall, far) = (Id::new(), Id::new(), Id::new());
         let scene = |world: &mut World, commit: usize| {
             let backdrop = world.backdrop(&owner, &[window()], params(12.0, false));
-            vec![backdrop, solid(&far, rect(800, 600, 100, 100), commit), solid(&wall, rect(0, 0, 1000, 800), 0)]
+            vec![
+                backdrop,
+                solid(&far, rect(800, 600, 100, 100), commit),
+                solid(&wall, rect(0, 0, 1000, 800), 0),
+            ]
         };
         world.turn(None, |world| scene(world, 0));
         let since = {
@@ -1104,7 +1167,11 @@ mod tests {
             assert_eq!(moved.executed.jobs, 0);
             assert!(damage_since(&moved.list, &owner, since).is_empty(), "step {step}");
         }
-        assert_eq!(world.ctx.stats().jobs, jobs, "no job for anything in front of the backdrop");
+        assert_eq!(
+            world.ctx.stats().jobs,
+            jobs,
+            "no job for anything in front of the backdrop"
+        );
     }
 
     #[test]
@@ -1179,7 +1246,10 @@ mod tests {
         assert!(world.ctx.allocated_bytes() > 0);
         assert_eq!(world.ctx.backdrops(), 1);
         world.ctx.release_all();
-        assert_eq!((world.ctx.allocated_bytes(), world.ctx.backdrops(), world.ctx.jobs()), (0, 0, 0));
+        assert_eq!(
+            (world.ctx.allocated_bytes(), world.ctx.backdrops(), world.ctx.jobs()),
+            (0, 0, 0)
+        );
         // A list without backdrops gives back what a window that left had.
         let mut world = World::new();
         world.turn(None, |world| {
@@ -1202,7 +1272,12 @@ mod tests {
         let scene = |world: &mut World, commit: usize| {
             let top = world.backdrop(&upper, &[rect(300, 250, 300, 200)], params(12.0, false));
             let bottom = world.backdrop(&lower, &[rect(200, 200, 300, 200)], params(12.0, false));
-            vec![top, bottom, solid(&video, rect(256, 300, 20, 20), commit), solid(&wall, rect(0, 0, 1000, 800), 0)]
+            vec![
+                top,
+                bottom,
+                solid(&video, rect(256, 300, 20, 20), commit),
+                solid(&wall, rect(0, 0, 1000, 800), 0),
+            ]
         };
         let first = world.turn(None, |world| scene(world, 0));
         assert_eq!(first.executed.jobs, 2);
@@ -1224,12 +1299,18 @@ mod tests {
         let before = world.gpu.calls.len();
         let turn = world.turn(None, |world| scene(world, 1));
         assert_eq!(turn.executed.jobs, 2);
-        let chains = world.gpu.calls[before..].iter().filter(|call| matches!(call, Call::Chain { .. })).count();
+        let chains = world.gpu.calls[before..]
+            .iter()
+            .filter(|call| matches!(call, Call::Chain { .. }))
+            .count();
         assert_eq!(chains, 2);
         assert!(!damage_since(&turn.list, &lower, since_lower).is_empty());
         // The video is farther from the upper one than its reach: only the lower's damage, which the
         // upper sees as a change of the element beneath it, gets there.
-        assert!(!damage_since(&turn.list, &upper, since_upper).is_empty(), "the upper sees the lower change");
+        assert!(
+            !damage_since(&turn.list, &upper, since_upper).is_empty(),
+            "the upper sees the lower change"
+        );
     }
 
     #[test]
@@ -1276,7 +1357,9 @@ mod tests {
             let mut list: Vec<SkarnRenderElement> = owners
                 .iter()
                 .enumerate()
-                .map(|(i, owner)| world.backdrop(owner, &[rect(10 + 105 * i as i32, 100, 100, 100)], params(12.0, false)))
+                .map(|(i, owner)| {
+                    world.backdrop(owner, &[rect(10 + 105 * i as i32, 100, 100, 100)], params(12.0, false))
+                })
                 .collect();
             list.push(solid(&wall, rect(0, 0, 1000, 800), 0));
             list
@@ -1300,7 +1383,9 @@ mod tests {
             let mut list: Vec<SkarnRenderElement> = owners
                 .iter()
                 .enumerate()
-                .map(|(i, owner)| world.backdrop(owner, &[rect(10 + 105 * i as i32, 100, 100, 100)], params(12.0, false)))
+                .map(|(i, owner)| {
+                    world.backdrop(owner, &[rect(10 + 105 * i as i32, 100, 100, 100)], params(12.0, false))
+                })
                 .collect();
             list.push(solid(&wall, rect(0, 0, 1000, 800), 0));
             list
@@ -1327,7 +1412,10 @@ mod tests {
             .enumerate()
             .filter(|(i, owner)| {
                 let shape = [rect(10 * *i as i32, 0, 8, 8)];
-                world.ctx.element(request(owner, &shape, params(12.0, false)), None).is_some()
+                world
+                    .ctx
+                    .element(request(owner, &shape, params(12.0, false)), None)
+                    .is_some()
             })
             .count();
         assert_eq!(admitted, MAX_BACKDROPS);
@@ -1337,7 +1425,10 @@ mod tests {
         let results: Vec<bool> = (0..5)
             .map(|_| {
                 let shape = [rect(0, 0, 1000, 800)];
-                world.ctx.element(request(&Id::new(), &shape, params(12.0, false)), None).is_some()
+                world
+                    .ctx
+                    .element(request(&Id::new(), &shape, params(12.0, false)), None)
+                    .is_some()
             })
             .collect();
         assert_eq!(results, [true, true, true, true, false]);
@@ -1346,13 +1437,19 @@ mod tests {
         huge.spec.size = (40000, 30000).into();
         huge.ctx.begin(huge.spec);
         let shape = [rect(0, 0, 40000, 30000)];
-        assert!(huge.ctx.element(request(&Id::new(), &shape, params(12.0, false)), None).is_none());
+        assert!(huge
+            .ctx
+            .element(request(&Id::new(), &shape, params(12.0, false)), None)
+            .is_none());
         assert_eq!(huge.ctx.stats().refused, 1);
         // A request that is off the output or empty is no backdrop either, and no refusal.
         let mut world = World::new();
         world.ctx.begin(world.spec);
         for shape in [vec![], vec![rect(2000, 0, 10, 10)]] {
-            assert!(world.ctx.element(request(&Id::new(), &shape, params(12.0, false)), None).is_none());
+            assert!(world
+                .ctx
+                .element(request(&Id::new(), &shape, params(12.0, false)), None)
+                .is_none());
         }
         assert_eq!(world.ctx.stats().refused, 0);
     }
@@ -1368,7 +1465,10 @@ mod tests {
         world.gpu.fail_chain = true;
         let failed = world.turn(None, |world| scene(world));
         assert_eq!((failed.executed.jobs, failed.executed.failed), (0, 1));
-        assert!(backdrop_of(&failed.list, &owner).opaque_regions(SCALE).is_empty(), "no picture: nothing is hidden");
+        assert!(
+            backdrop_of(&failed.list, &owner).opaque_regions(SCALE).is_empty(),
+            "no picture: nothing is hidden"
+        );
         world.gpu.fail_chain = false;
         let again = world.turn(None, |world| scene(world));
         assert_eq!(again.executed.jobs, 1);
@@ -1402,7 +1502,10 @@ mod tests {
             list
         });
         assert_eq!(turn.executed.deferred, 1);
-        assert!(backdrop_of(&turn.list, &owner).opaque_regions(SCALE).is_empty(), "no picture yet: what is beneath shows");
+        assert!(
+            backdrop_of(&turn.list, &owner).opaque_regions(SCALE).is_empty(),
+            "no picture yet: what is beneath shows"
+        );
         assert!(!backdrop_of(&turn.list, &others[0]).opaque_regions(SCALE).is_empty());
     }
 }

@@ -240,7 +240,11 @@ impl Element for BackdropElement {
         // and redraws a whole element whose `src` changed (and so do the trackers that probe the
         // list for another backdrop), so `src` is only the size and `draw` places the picture itself.
         Rectangle::from_size(
-            (f64::from(self.geometry.size.w) / 2.0, f64::from(self.geometry.size.h) / 2.0).into(),
+            (
+                f64::from(self.geometry.size.w) / 2.0,
+                f64::from(self.geometry.size.h) / 2.0,
+            )
+                .into(),
         )
     }
 
@@ -374,19 +378,27 @@ mod tests {
     fn a_fresh_element_is_damaged_whole_and_an_old_commit_falls_back_to_the_whole_geometry() {
         let e = element(vec![rect(10, 20, 100, 50)], 1.0);
         // The first tracker asks with no commit: everything, relative to the geometry.
-        assert_eq!(e.damage_since(SCALE, None).into_iter().collect::<Vec<_>>(), [rect(0, 0, 100, 50)]);
+        assert_eq!(
+            e.damage_since(SCALE, None).into_iter().collect::<Vec<_>>(),
+            [rect(0, 0, 100, 50)]
+        );
         let first = e.current_commit();
         // No damage since: nothing.
         assert!(e.damage_since(SCALE, Some(first)).is_empty());
         // Damage in output coordinates comes back relative and clipped to the geometry.
-        e.state().borrow_mut().add_damage([rect(0, 0, 40, 40), rect(50, 30, 10, 10)]);
+        e.state()
+            .borrow_mut()
+            .add_damage([rect(0, 0, 40, 40), rect(50, 30, 10, 10)]);
         let since: Vec<_> = e.damage_since(SCALE, Some(first)).into_iter().collect();
         assert_eq!(since, [rect(0, 0, 30, 20), rect(40, 10, 10, 10)]);
         // A commit the bag no longer holds: the whole geometry.
         for _ in 0..DAMAGE_DEPTH + 1 {
             e.state().borrow_mut().add_damage([rect(10, 20, 1, 1)]);
         }
-        assert_eq!(e.damage_since(SCALE, Some(first)).into_iter().collect::<Vec<_>>(), [rect(0, 0, 100, 50)]);
+        assert_eq!(
+            e.damage_since(SCALE, Some(first)).into_iter().collect::<Vec<_>>(),
+            [rect(0, 0, 100, 50)]
+        );
         // Empty damage moves nothing.
         let now = e.current_commit();
         e.state().borrow_mut().add_damage([rect(0, 0, 0, 0)]);
@@ -397,13 +409,19 @@ mod tests {
     fn opaque_regions_need_a_picture_and_no_fade() {
         let shape = vec![rect(10, 20, 100, 50), rect(200, 20, 30, 50)];
         let e = element(shape.clone(), 1.0);
-        assert!(e.opaque_regions(SCALE).is_empty(), "no picture yet: what is beneath shows");
+        assert!(
+            e.opaque_regions(SCALE).is_empty(),
+            "no picture yet: what is beneath shows"
+        );
         e.state().borrow_mut().publish(None, (0, 0).into());
         let regions: Vec<_> = e.opaque_regions(SCALE).into_iter().collect();
         assert_eq!(regions, [rect(0, 0, 100, 50), rect(190, 0, 30, 50)]);
         let faded = element(shape, 0.5);
         faded.state().borrow_mut().publish(None, (0, 0).into());
-        assert!(faded.opaque_regions(SCALE).is_empty(), "a fading backdrop is not opaque");
+        assert!(
+            faded.opaque_regions(SCALE).is_empty(),
+            "a fading backdrop is not opaque"
+        );
     }
 
     #[test]

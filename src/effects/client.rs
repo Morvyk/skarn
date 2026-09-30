@@ -97,8 +97,7 @@ impl ClientBlur {
     }
 
     /// The request of a `wl_region` (`None` when the region is empty).
-    // Read by the backdrops (EFX.8).
-    #[allow(dead_code)]
+    #[allow(dead_code)] // The protocols build their requests from shapes; only the tests start from a region.
     pub fn from_region(region: &RegionAttributes, source: BlurSource) -> Option<Self> {
         Self::new(BlurShape::from_region(region), source)
     }
@@ -106,8 +105,7 @@ impl ClientBlur {
     /// The rectangles to blur in a surface of `size`, in surface-local coordinates: clipped to the
     /// surface, empty pieces dropped. The caller converts them to physical pixels with the
     /// surface element's own rounding (`to_physical_precise_round`).
-    // Read by the backdrops (EFX.8).
-    #[allow(dead_code)]
+    #[allow(dead_code)] // The backdrops clip to the geometry and the output themselves ([`super::blurred::shape_of`]).
     pub fn rects_in(&self, size: Size<i32, Logical>) -> Vec<Rectangle<i32, Logical>> {
         let surface = Rectangle::from_size(size);
         match &self.shape {
@@ -153,8 +151,6 @@ impl Cacheable for BackgroundEffectSurfaceState {
 
 /// The committed blur request of `surface` (`None`: nothing asked). Not filtered by policy or by the
 /// surface's role: see the module documentation.
-// Read by the backdrops (EFX.8).
-#[allow(dead_code)]
 pub fn client_blur(surface: &WlSurface) -> Option<ClientBlur> {
     with_states(surface, |states| {
         states

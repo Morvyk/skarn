@@ -216,7 +216,12 @@ mod tests {
         let changed = [rect(200, 150, 200, 100)];
         for reach in [8, 20, 39] {
             let grown = expand_damage(&changed, reach, &shape);
-            assert_eq!(grown, [rect(200 - reach, 150 - reach, 200 + 2 * reach, 100 + 2 * reach).intersection(shape[0]).unwrap()]);
+            assert_eq!(
+                grown,
+                [rect(200 - reach, 150 - reach, 200 + 2 * reach, 100 + 2 * reach)
+                    .intersection(shape[0])
+                    .unwrap()]
+            );
         }
         // Clipped to the shape on the sides it reaches out of.
         let grown = expand_damage(&[rect(90, 90, 20, 20)], 20, &shape);
@@ -241,7 +246,10 @@ mod tests {
         let grown = expand_damage(&[rect(100, 100, 100, 100), rect(120, 120, 10, 10)], 0, &shape);
         assert_eq!(grown, [rect(100, 100, 100, 100)]);
         // The same rectangle twice is one.
-        assert_eq!(expand_damage(&[rect(1, 1, 5, 5), rect(1, 1, 5, 5)], 0, &shape), [rect(1, 1, 5, 5)]);
+        assert_eq!(
+            expand_damage(&[rect(1, 1, 5, 5), rect(1, 1, 5, 5)], 0, &shape),
+            [rect(1, 1, 5, 5)]
+        );
         // Seventeen scattered rectangles: their bounding box.
         let scattered: Vec<_> = (0..17).map(|i| rect(i * 50, i * 50, 10, 10)).collect();
         let grown = expand_damage(&scattered, 0, &shape);
