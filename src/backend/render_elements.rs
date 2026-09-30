@@ -1168,7 +1168,7 @@ pub fn output_elements_with(
     // What an `xray` backdrop blurs begins here: below every window.
     content.xray_start = Some(elements.len());
     elements.extend(below);
-    elements.extend(band(&mut shell, Band::Wallpaper, decorations, renderer, blur.as_deref_mut()));
+    elements.extend(band(&mut shell, Band::Wallpaper, decorations, renderer, blur));
     (elements, CLEAR_COLOR, content)
 }
 
