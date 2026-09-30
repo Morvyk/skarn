@@ -158,6 +158,20 @@ impl Scissored {
         }
     }
 
+    /// Adds the blur chains' passes of the turn's jobs (`chains`, taken between the jobs and the
+    /// frame): they run before the frame but are the frame's cost. The jobs' other draws (the
+    /// scene painted into each backdrop's private image) are not counted here: they are not
+    /// pixels of the output.
+    pub fn with_chains(mut self, chains: &RenderStats) -> Scissored {
+        let blur = PassCounts {
+            draws: chains.blur.draws,
+            area: chains.blur.area,
+        };
+        self.blur.add(blur);
+        self.total.add(blur);
+        self
+    }
+
     fn add(&mut self, other: &Scissored) {
         self.clear.add(other.clear);
         self.solid.add(other.solid);
@@ -535,6 +549,31 @@ mod tests {
         );
         assert_eq!(stats.scissored_total.total.area, 75);
         assert_eq!(stats.wakeups.repaint, 4);
+    }
+
+    #[test]
+    fn the_backdrop_and_blur_passes_are_listed_and_counted_in_the_total_once() {
+        use crate::render::PassStats;
+        let frame = RenderStats {
+            solid: PassStats { draws: 2, area: 20 },
+            backdrop: PassStats { draws: 1, area: 100 },
+            ..RenderStats::default()
+        };
+        let chains = RenderStats {
+            blur: PassStats { draws: 3, area: 70 },
+            // The jobs' own scene draws are not the frame's and are left out.
+            solid: PassStats { draws: 9, area: 999 },
+            ..RenderStats::default()
+        };
+        let scissored = Scissored::from_render(&frame).with_chains(&chains);
+        assert_eq!(scissored.backdrop, PassCounts { draws: 1, area: 100 });
+        assert_eq!(scissored.blur, PassCounts { draws: 3, area: 70 });
+        assert_eq!(scissored.solid, PassCounts { draws: 2, area: 20 });
+        assert_eq!(scissored.total, PassCounts { draws: 6, area: 190 });
+        let mut sum = Scissored::default();
+        sum.add(&scissored);
+        sum.add(&scissored);
+        assert_eq!(sum.blur.area, 140);
     }
 
     #[test]

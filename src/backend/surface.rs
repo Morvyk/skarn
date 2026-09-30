@@ -108,7 +108,7 @@ use crate::{
         config::BlurConfig,
         context::{BlurContext, ListSpec, RenderGpu},
     },
-    render::VulkanRenderer,
+    render::{RenderStats, VulkanRenderer},
     power::PowerState,
     state::{take_presentation_feedback, update_primary_scanout_output, DndIcon, Skarn},
 };
@@ -791,7 +791,11 @@ fn render_frame(
     // The blur's two phases (contract §5.2): what changed behind each backdrop, on the CPU, before
     // anything looks at the list's damage; then the GPU work, before the frame that samples it.
     let mut blur_deferred = false;
+    // What the jobs' chains drew (`damage-stats`' `blur` pass): not the frame's own draws, which are
+    // counted from the next `take_stats` on.
+    let mut chains = RenderStats::default();
     if blurring {
+        let _ = renderer.take_stats();
         let xray_start = content.xray_start.map_or(elements.len(), |start| padded_index(&elements, start));
         let now = std::time::Instant::now();
         surface.blur.track(&elements, xray_start, clear_color, now);
@@ -801,6 +805,7 @@ fn render_frame(
         };
         let executed = surface.blur.execute(&mut gpu, &elements, clear_color, now);
         blur_deferred = executed.deferred > 0;
+        chains = renderer.take_stats();
     }
 
     let changed = if tracing::enabled!(target: "skarn::damage", tracing::Level::TRACE) {
@@ -817,7 +822,7 @@ fn render_frame(
     } = surface
         .sink
         .render_frame(renderer, &elements, clear_color, flags, &mut surface.primary_commit)?;
-    let scissored = Scissored::from_render(&renderer.take_stats());
+    let scissored = Scissored::from_render(&renderer.take_stats()).with_chains(&chains);
     let output_px = output
         .current_mode()
         .map(|mode| u64::try_from(mode.size.w).unwrap_or(0) * u64::try_from(mode.size.h).unwrap_or(0))

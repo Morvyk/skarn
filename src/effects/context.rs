@@ -467,6 +467,13 @@ impl<I: BlurImage> BlurContext<I> {
         self.timing = on;
     }
 
+    /// Adds the GPU times (nanoseconds) of chains the GPU has finished.
+    pub fn record_timings(&mut self, timings: &[u64]) {
+        for ns in timings {
+            self.gpu.record(*ns);
+        }
+    }
+
     /// Zeroes the counters and the GPU time (`effects-state` with `reset`); what is live (the
     /// backdrops, the images, the generation) is untouched.
     pub fn reset_stats(&mut self) {
@@ -858,9 +865,7 @@ impl<I: BlurImage> BlurContext<I> {
         // The chains the GPU has finished since the last turn (the ones just submitted are read
         // with a later job: nothing waits, and an idle desktop reads nothing).
         if self.timing {
-            for ns in gpu.take_timings() {
-                self.gpu.record(ns);
-            }
+            self.record_timings(&gpu.take_timings());
         }
         if done.jobs > 0 {
             self.log_batch(&done, pixels, started.elapsed());

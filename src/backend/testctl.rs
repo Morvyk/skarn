@@ -1337,6 +1337,15 @@ impl Skarn {
     pub(crate) fn testctl_effects_state(&mut self, reset: bool) -> Result<Value, TestError> {
         let mut outputs = std::collections::BTreeMap::new();
         for device in self.backend.devices.values_mut() {
+            // The chains finished since the last frame (a frame reads them with its next job, which
+            // a test may wait a long time for). They belong to the renderer, not to an output: the
+            // first output of the device is given them, as the frames give them to whoever runs next.
+            if crate::effects::stats::timing_enabled() {
+                let timings = device.renderer.take_chain_timings();
+                if let Some(surface) = device.surfaces.values_mut().next() {
+                    surface.blur.record_timings(&timings);
+                }
+            }
             for surface in device.surfaces.values_mut() {
                 outputs.insert(surface.output.name(), surface.blur.snapshot());
                 if reset {
