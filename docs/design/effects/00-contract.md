@@ -1443,4 +1443,14 @@ EFX.16 copies this table into `docs/EFX-TTY-CHECKLIST.md`.
 Amendments made while building are appended here, one entry each, in the form of [S1]/[S2]'s logs (the
 lead writes them from package reports; a later package follows this section over the text above).
 
-(empty)
+* **L1 (the user's answers to §13.2, 2026-09-30; DMG.1 merged into `panel` as eb4d79d).**
+  Q1: the Hyprland look is the default (brightness 0.8172, contrast 0.8916, vibrancy 0.1696, noise 0.0117).
+  Q2: opacity blends in PQ like everything else until linear-light compositing exists (accepted).
+  Q3: not asked; the proposal stands: the `xdg_popup`s of a translucent window stay opaque.
+  Q4: not asked; the proposal stands: a window capture is the client's raw pixels, an output capture is
+  what is on screen. Q5: `xray` defaults to true for the bar only. Q6: KDE `org_kde_kwin_blur` is
+  included (EFX.5). Rule syntax, per-rule strength, client-requested blur and the targets (panel and its
+  popups, windows, layer surfaces; no titlebars or borders) are the user's earlier answers (§0.1).
+  DMG.1 landed: `src/backend/padding.rs` (stable element positions), `src/backend/damage.rs` (counters,
+  the `damage-stats` verb, `skarn::damage` log), `stable_order` in `render_elements.rs`; EFX.6/7/8/11/13
+  build on it (read those files first). The lanes are named `efx-<lane>` (target/lanes/efx-rules, ...).
