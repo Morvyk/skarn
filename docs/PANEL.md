@@ -199,6 +199,12 @@ The button opens a 560-px card:
 * the **system monitor**: four dials, CPU and RAM on the left, GPU and VRAM on the right (NVIDIA
   through NVML, AMD through sysfs; "No GPU" otherwise). It samples only while it is open.
 
+While the card is open its ring moves in half-pixel steps, so the output renders about 20 frames a
+second, each painting the ring's 126x126 pixels and nothing else; closed, nothing runs. Opening or
+closing a popup, a tooltip or a toast paints that surface, its shadow and (once per session, when the
+padding grows) the bar, never the windows behind them (`docs/ARCHITECTURE.md`, "Damage and frame
+accounting").
+
 When another program already is the session's polkit agent, the card shows the line "Handled by
 another program" (the bell's history and the tray say the same when another program owns the
 notification or tray name).
@@ -572,6 +578,7 @@ session is locked answers `input-blocked`; for an output without a bar `no-such-
 | `set-wall-clock` | `unix_ms` or `offset_ms` (neither: the system clock again), `utc_offset_s`, `frozen`: sets the panel's clock, so no test depends on the time of day |
 | `panel-layout {output}` | the bar's rectangle, every anchor (`key`, `rect`, `label`, `state`), the open popups and toasts and the lock's phase, as the next paint shows them; `no-panel` with the panel off |
 | `panel-stats` | counters (frames, layouts, timer wake-ups, last damage, images, the link's packets) and both helpers' state, pid, restarts and per-service states; `no-panel` with the panel off |
+| `damage-stats` | (not the panel's: every output's) frames rendered, submitted and empty, the area painted and scissored, and why each render ran; `{"reset": true}` zeroes them after reading |
 | `dialog` | the polkit dialog's state, for the scenarios that read it |
 
 **The test seams**, read once at start; none grants anything a same-user process could not do
@@ -635,6 +642,7 @@ Start with `skarn --check-config` (paths, helpers, PAM file, notes) and Skarn's 
 
 | Symptom | Cause and fix |
 |---------|---------------|
+| The screen seems to redraw completely on hover, tooltips or popups | run `RUST_LOG=skarn::damage=trace skarn` and read the `damage_percent` and `changed` of the frames; `SKARN_DISABLE_PADDING=1` shows what the padding of the element list saves (`docs/ARCHITECTURE.md`, "Damage and frame accounting") |
 | Icons are boxes | no Nerd Font: install one, or set `[panel] font` to one that is installed |
 | "Panel helper not installed", the launcher stays empty, no tray, no toasts | `--check-config` shows `NOT FOUND`: run `cargo build --workspace` (or `cargo run`), or `make install`, or set `SKARN_PANEL_HELPER` |
 | "Panel helper outdated" | the helper was built from another tree than Skarn: rebuild both (`cargo build --workspace`) |

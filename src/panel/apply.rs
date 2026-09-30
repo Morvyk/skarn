@@ -171,9 +171,19 @@ impl Skarn {
         self.panel.ui.applying = false;
     }
 
-    /// A tick of the wall clock (and every apply): the time the components show moves on, and
-    /// what shows something else is laid out again, the tooltip's text with it.
+    /// A tick of the wall clock: the time the components show moves on, and what shows something
+    /// else is laid out again, the tooltip's text with it.
     pub fn panel_ui_tick(&mut self) {
+        self.panel_ui_tick_of(true);
+    }
+
+    /// [`Skarn::panel_ui_tick`], for the wall clock's timer and a jump of it (`ticked`), or for
+    /// an apply, which only catches up with a time the components have not seen: within the same
+    /// second (and zone) nothing they show changes, and a component that always asks to be laid
+    /// out again (the control centre's ring) would otherwise invalidate its surface with every
+    /// apply, which repaints, which applies: a loop that pinned a core while it was open. The
+    /// moments in between are the surfaces' own wishes (`ShellHost::wall_tick`, the host timer).
+    fn panel_ui_tick_of(&mut self, ticked: bool) {
         if self.panel.stand_in.is_some() || self.panel.ui.surfaces.is_empty() {
             return;
         }
@@ -181,10 +191,16 @@ impl Skarn {
         let wall = self.panel.clock.now(mono);
         let panel = &mut self.panel;
         let ui = &mut panel.ui;
-        if ui.world.wall == wall {
+        let previous = std::mem::replace(&mut ui.world.wall, wall);
+        let same_second = previous.unix_s() == wall.unix_s()
+            && previous.utc_offset_s == wall.utc_offset_s
+            && previous.provisional == wall.provisional;
+        if same_second && !ticked {
             return;
         }
-        ui.world.wall = wall;
+        if previous == wall {
+            return;
+        }
         let mut bars = false;
         for component in &mut ui.components {
             bars |= component.wall_changed(&ui.world);
@@ -266,7 +282,7 @@ impl Skarn {
         }
         // The lock screen follows the lock (CMP.14).
         self.panel_lock_sync();
-        self.panel_ui_tick();
+        self.panel_ui_tick_of(false);
     }
 
     /// What input did to `widget` of surface `id`.

@@ -22,6 +22,8 @@
 //! It reports on stdout, one JSON object a line: `configure` (size and states), `pointer-enter`,
 //! `pointer-leave`, `button`, `keyboard-enter`, `keyboard-leave`, `key`, `closed`. Lines on stdin
 //! change it: `colour RRGGBB`, `title TEXT`, `size WxH` (a new preferred size), `quit`, and
+//! `patch X Y WxH RRGGBB`, which paints that rectangle of the window in a new buffer and damages
+//! only it (a client that changes a little, as a text cursor or a progress bar does), and
 //! `popup X Y WxH RRGGBB`, which opens an xdg_popup of that size and colour (a context menu, no
 //! grab) below and to the right of the point (X, Y) of the window, with the default constraint
 //! adjustments (flip and slide), and reports where the compositor put it (`popup-configure`, its
@@ -76,6 +78,8 @@ struct State {
     token: Option<String>,
     /// `--text`.
     text: Option<String>,
+    /// What the buffer holds, for `patch`.
+    canvas: Vec<u8>,
 }
 
 /// The popup of the `popup` command.
@@ -114,7 +118,35 @@ impl State {
         if let Some(old) = self.buffer.replace(buffer) {
             old.buffer.destroy();
         }
+        self.canvas = pixels;
         self.mapped = true;
+    }
+
+    /// Paints `rect` (x, y, width, height, in buffer pixels) with `colour` in a new buffer and
+    /// commits with that rectangle as the only damage.
+    fn patch(&mut self, qh: &QueueHandle<State>, rect: (u32, u32, u32, u32), colour: [u8; 3]) {
+        let (width, height) = self.size();
+        if self.canvas.len() != width as usize * height as usize * 4 {
+            self.paint(qh);
+        }
+        let (x, y, w, h) = rect;
+        let (x1, y1) = ((x + w).min(width), (y + h).min(height));
+        let pixel = u32::from_le_bytes([colour[2], colour[1], colour[0], 0xff]).to_le_bytes();
+        for row in y..y1 {
+            for column in x..x1 {
+                let at = (row as usize * width as usize + column as usize) * 4;
+                self.canvas[at..at + 4].copy_from_slice(&pixel);
+            }
+        }
+        let buffer = ShmBuffer::new(&self.shm, qh, width, height, wl_shm::Format::Xrgb8888, &self.canvas)
+            .expect("cannot make a buffer");
+        self.surface.attach(Some(&buffer.buffer), 0, 0);
+        self.surface
+            .damage_buffer(x as i32, y as i32, x1.saturating_sub(x) as i32, y1.saturating_sub(y) as i32);
+        self.surface.commit();
+        if let Some(old) = self.buffer.replace(buffer) {
+            old.buffer.destroy();
+        }
     }
 }
 
@@ -182,6 +214,7 @@ fn run(args: &[String]) -> Result<(), String> {
         popup: None,
         token: None,
         text: arg_value(args, "--text").map(str::to_owned),
+        canvas: Vec::new(),
     };
 
     // The icon is set before the first commit, so the window has it when it is listed.
@@ -230,6 +263,19 @@ fn run(args: &[String]) -> Result<(), String> {
                 "size" => {
                     state.default_size = wl::parse_size(rest)?;
                     state.paint(&qh);
+                }
+                "patch" => {
+                    let mut words = rest.split_whitespace();
+                    let mut number = |what: &str| -> Result<u32, String> {
+                        words
+                            .next()
+                            .and_then(|word| word.parse().ok())
+                            .ok_or_else(|| format!("patch: bad {what}"))
+                    };
+                    let (x, y) = (number("X")?, number("Y")?);
+                    let (w, h) = wl::parse_size(words.next().ok_or("patch: no size")?)?;
+                    let colour = wl::parse_colour(words.next().ok_or("patch: no colour")?)?;
+                    state.patch(&qh, (x, y, w, h), colour);
                 }
                 "popup" => open_popup(&mut state, &compositor, &wm_base, &xdg_surface, rest, &qh)?,
                 "quit" => state.closed = true,

@@ -192,17 +192,11 @@ pub fn start<D: Dispatcher>(d: &mut D, runtime_dir: Option<&Path>, display: &str
         })
         .map_err(|err| SocketError::Io("watch the admission workers", err.error.into()))?;
 
-    // Stalled writers are noticed even while nothing else wakes the loop.
-    let stall_timer = handle
-        .insert_source(Timer::from_duration(STALL_CHECK), |_, _, d: &mut D| {
-            check_deadlines(d, Instant::now());
-            TimeoutAction::ToDuration(STALL_CHECK)
-        })
-        .map_err(|err| SocketError::Io("arm the IPC stall timer", err.error.into()))?;
-
     let ipc = d.ipc();
     ipc.socket = Some(socket);
-    ipc.tokens = vec![listening, woken, answering, stall_timer];
+    // The stall timer is not among them: it only runs while some connection has output waiting
+    // ([`arm_stall_timer`]), so an idle Skarn's loop sleeps.
+    ipc.tokens = vec![listening, woken, answering];
     ipc.wake = Some(ping);
     ipc.answers = Some(sender);
     Ok(path)
@@ -268,7 +262,7 @@ pub fn disable<D: Dispatcher>(d: &mut D, reason: &str) {
 fn close_socket<D: Dispatcher>(d: &mut D) {
     let handle = d.loop_handle();
     let ipc = d.ipc();
-    for token in ipc.tokens.drain(..) {
+    for token in ipc.tokens.drain(..).chain(ipc.stall_timer.take()) {
         handle.remove(token);
     }
     for (_, admitting) in std::mem::take(&mut ipc.admitting) {
@@ -701,6 +695,30 @@ fn queue_reply<D: Dispatcher>(d: &mut D, conn: ConnId, reply: Reply, now: Instan
     }
 }
 
+/// Makes sure the stall check runs every [`STALL_CHECK`] while some connection has output
+/// waiting, which is all it looks at besides deadlines that have timers of their own; with none
+/// waiting it stops, and the next flush that leaves output behind arms it again. An idle Skarn's
+/// loop thus has nothing of the IPC's to wake for.
+fn arm_stall_timer<D: Dispatcher>(d: &mut D) {
+    if d.ipc().stall_timer.is_some() {
+        return;
+    }
+    let armed = d
+        .loop_handle()
+        .insert_source(Timer::from_duration(STALL_CHECK), |_, _, d: &mut D| {
+            d.ipc().stall_timer = None;
+            check_deadlines(d, Instant::now());
+            if d.ipc().connections.values().any(|conn| conn.out_bytes() > 0) {
+                arm_stall_timer(d);
+            }
+            TimeoutAction::Drop
+        });
+    match armed {
+        Ok(token) => d.ipc().stall_timer = Some(token),
+        Err(err) => warn!("cannot arm the IPC stall timer: {}", err.error),
+    }
+}
+
 /// Does a connection's I/O (see the [module docs](self)).
 pub fn service<D: Dispatcher>(d: &mut D, id: ConnId, now: Instant) {
     let mut processed = 0;
@@ -719,6 +737,14 @@ pub fn service<D: Dispatcher>(d: &mut D, id: ConnId, now: Instant) {
             close(d, id, Some("output"));
             return;
         }
+        // Output the flush could not write: a reader that stopped is noticed by the stall check.
+        if conn.out_bytes() > 0 {
+            arm_stall_timer(d);
+        }
+        let ipc = d.ipc();
+        let Some(conn) = ipc.connections.get_mut(&id) else {
+            return;
+        };
         let idle = conn.out_bytes() == 0 && conn.jobs == 0;
         if matches!(conn.state, ConnState::Closing { .. }) {
             if conn.out_bytes() == 0 {

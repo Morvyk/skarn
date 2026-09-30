@@ -688,6 +688,9 @@ pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
     // ---- (13) growable frame-slot ring: 32 frames back to back behind a slow one ---------
     slot_ring_checks(&mut renderer, &mut report, &gbm, &checker_tex, size)?;
 
+    // ---- (14) what a frame costs: the scissored area follows the damage, in SDR and in HDR --
+    cost_checks(&mut renderer, &mut report, &checker_tex)?;
+
     // Clean up so the renderer's cache pruning runs at least once with dead entries.
     drop(scanout_tex);
     renderer.cleanup_texture_cache()?;
@@ -696,6 +699,84 @@ pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
     if report.failed > 0 {
         return Err(format!("{} check(s) failed", report.failed).into());
     }
+    Ok(())
+}
+
+/// What a frame costs (DMG.1): the renderer counts the pixels its scissors cover
+/// ([`VulkanRenderer::take_stats`]), and a frame with one pixel of damage covers about one pixel
+/// per layer drawn over it, not the target, whatever the output's colour state: there is no
+/// full-target pass (no tone map, no encode, no copy) to add to it. A 4K target keeps the figure
+/// honest: a stray full-target draw would show as 8 294 400.
+fn cost_checks(
+    renderer: &mut VulkanRenderer,
+    report: &mut Report,
+    checker_tex: &VulkanTexture,
+) -> Result<(), Box<dyn Error>> {
+    const W: i32 = 3840;
+    const H: i32 = 2160;
+    let size: Size<i32, Physical> = Size::from((W, H));
+    for (name, format, state) in [
+        ("SDR", Fourcc::Argb8888, OutputColorState::SDR),
+        (
+            "HDR",
+            Fourcc::Abgr16161616f,
+            OutputColorState::hdr(None, None, None, 203.0, SdrTransfer::Gamma22),
+        ),
+    ] {
+        if !renderer.offscreen_formats().contains(&format) {
+            report.check(&format!("frame cost, {name}"), true, "skipped: no such offscreen format");
+            continue;
+        }
+        renderer.set_output_color(state);
+        let mut target_texture = renderer.create_buffer(format, Size::from((W, H)))?;
+        // The first frame fills the target, as any first frame does.
+        {
+            let mut target = renderer.bind(&mut target_texture)?;
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.clear(CLEAR, &[full_rect(size)])?;
+            frame.finish()?.wait()?;
+        }
+        let _ = renderer.take_stats();
+        // One pixel of damage under a solid, a texture and the clear behind them.
+        let sync = {
+            let mut target = renderer.bind(&mut target_texture)?;
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.clear(CLEAR, &[rect(1000, 500, 1, 1)])?;
+            frame.draw_solid(rect(900, 400, 300, 300), &[rect(100, 100, 1, 1)], RED)?;
+            frame.render_texture_from_to(
+                checker_tex,
+                buffer_rect(4.0, 4.0),
+                rect(900, 400, 300, 300),
+                &[rect(100, 100, 1, 1)],
+                &[],
+                Transform::Normal,
+                1.0,
+            )?;
+            frame.finish()?
+        };
+        sync.wait()?;
+        let stats = renderer.take_stats();
+        let total = stats.total();
+        report.check(
+            &format!("{name}: a frame with one pixel of damage covers one pixel per layer"),
+            stats.frames == 1 && total.draws == 3 && total.area == 3 && stats.clear.area == 1,
+            format!("{stats:?}"),
+        );
+        // Rectangles of damage: exactly their area, whatever the element around them.
+        {
+            let mut target = renderer.bind(&mut target_texture)?;
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.draw_solid(rect(0, 0, W, H), &[rect(10, 10, 40, 30), rect(200, 200, 8, 8)], RED)?;
+            frame.finish()?.wait()?;
+        }
+        let stats = renderer.take_stats();
+        report.check(
+            &format!("{name}: two damage rectangles cover exactly their area"),
+            stats.solid.draws == 2 && stats.solid.area == 40 * 30 + 64 && stats.total().area == stats.solid.area,
+            format!("{stats:?}"),
+        );
+    }
+    renderer.set_output_color(OutputColorState::SDR);
     Ok(())
 }
 

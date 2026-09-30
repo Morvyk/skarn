@@ -61,6 +61,7 @@ use smithay::{
 };
 use tracing::warn;
 
+use super::padding::{Mark, PadElement, Slot};
 use crate::{
     color::{protocol::ColorManagementState, ImageDescription, OutputColorState},
     cursor::{Cursor, CursorFrame},
@@ -245,6 +246,9 @@ smithay::backend::renderer::element::render_elements! {
     Physical = ColorManaged<PhysicalTexture>,
     /// The drop shadow of a shell surface or a kit card ([`ShadowElement`], sRGB SDR).
     Shadow = ColorManaged<ShadowElement>,
+    /// A pixel that draws nothing, to keep the damage tracker's z-indices where they were
+    /// ([`crate::backend::padding`]).
+    Pad = PadElement,
 }
 
 impl std::fmt::Debug for SkarnRenderElement {
@@ -256,6 +260,7 @@ impl std::fmt::Debug for SkarnRenderElement {
             Self::Thumbnail(e) => f.debug_tuple("Thumbnail").field(e).finish(),
             Self::Physical(e) => f.debug_tuple("Physical").field(e).finish(),
             Self::Shadow(e) => f.debug_tuple("Shadow").field(e).finish(),
+            Self::Pad(e) => f.debug_tuple("Pad").field(e).finish(),
             Self::_GenericCatcher(_) => f.write_str("_GenericCatcher"),
         }
     }
@@ -612,6 +617,17 @@ fn named_cursor_placement(
     (position.to_i32_round(), px, logical)
 }
 
+/// Whether the named pointer image of `pixels` across is drawn at exactly that size at `scale`. It
+/// is when rounding its logical size (`named_cursor_placement`) and scaling that back lands on the
+/// same pixel count; when it does not, the element is a pixel or so off its buffer's size and the DRM
+/// compositor cannot copy it to the cursor plane (its copy needs the element and the buffer the same
+/// size), so the pointer is composited into the primary plane. Themes have 24, 32, 48 px images:
+/// all fine at 1.5; 40 or 64 px are not.
+pub fn fits_cursor_plane(pixels: u32, scale: f64) -> bool {
+    let logical = (f64::from(pixels) / scale).round().max(1.0);
+    (logical * scale).round() as u32 == pixels
+}
+
 /// A [`Kind::Cursor`] element for a memory buffer already in the output's encoding.
 /// `mapping` = (texture size in pixels, logical size to draw it at) for buffers whose own
 /// scale is not the output's; `None` draws the buffer at its own scale.
@@ -721,6 +737,10 @@ fn lock_surface_elements(
 
 /// Assembles the element list the display shows on `output`: [`output_elements_at`] at the
 /// output's own scale.
+///
+/// `marks` receives the groups of the list (the overlays, the panel's front bands, the bar, each
+/// window), for [`crate::backend::padding::Padding::apply`].
+#[allow(clippy::too_many_arguments)]
 pub fn output_elements(
     output: &Output,
     space: &Space<Window>,
@@ -729,9 +749,21 @@ pub fn output_elements(
     renderer: &mut VulkanRenderer,
     output_color: &OutputColorState,
     shell: Option<&mut ShellScene<'_>>,
+    marks: &mut Vec<Mark>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
     let scale = Scale::from(output.current_scale().fractional_scale());
-    output_elements_at(output, space, decorations, custom, renderer, output_color, scale, shell)
+    output_elements_except(
+        output,
+        space,
+        decorations,
+        custom,
+        renderer,
+        output_color,
+        scale,
+        &|_| false,
+        shell,
+        Some(marks),
+    )
 }
 
 /// Assembles the complete element list for `output` drawn at `scale` for the colour state
@@ -761,7 +793,79 @@ pub fn output_elements_at(
     scale: Scale<f64>,
     shell: Option<&mut ShellScene<'_>>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
-    output_elements_except(output, space, decorations, custom, renderer, output_color, scale, &|_| false, shell)
+    output_elements_except(output, space, decorations, custom, renderer, output_color, scale, &|_| false, shell, None)
+}
+
+/// A number per window, in the order the display first drew it, that stays with it.
+struct WindowSeq(u64);
+
+fn window_seq(window: &Window) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    window
+        .user_data()
+        .get_or_insert_threadsafe(|| WindowSeq(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+        .0
+}
+
+/// The box around everything a group draws.
+fn bounding_box(group: &[SkarnRenderElement], scale: Scale<f64>) -> Rectangle<i32, Physical> {
+    let mut boxes = group.iter().map(|element| element.geometry(scale)).filter(|rect| !rect.is_empty());
+    let Some(first) = boxes.next() else {
+        return Rectangle::default();
+    };
+    let (mut x0, mut y0) = (first.loc.x, first.loc.y);
+    let (mut x1, mut y1) = (first.loc.x + first.size.w, first.loc.y + first.size.h);
+    for rect in boxes {
+        x0 = x0.min(rect.loc.x);
+        y0 = y0.min(rect.loc.y);
+        x1 = x1.max(rect.loc.x + rect.size.w);
+        y1 = y1.max(rect.loc.y + rect.size.h);
+    }
+    Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into())
+}
+
+/// Puts the windows of a display list (front to back) in the order that changes least: the order
+/// only matters between windows whose drawings overlap, shadows and popups included, so windows
+/// that do not overlap stay in the order they were first drawn in, whatever was raised last.
+/// Raising a window that overlaps nothing then changes nothing in the list, where it used to move
+/// the window to the front and redraw it and every window it passed over completely (the damage
+/// tracker damages an element whose position among the visible ones changed,
+/// [`crate::backend::padding`]). A window comes as soon as every window that overlaps it and is
+/// in front of it has come; among those that can, the oldest first.
+fn stable_order(groups: &mut Vec<(Window, Vec<SkarnRenderElement>)>, scale: Scale<f64>) {
+    if groups.len() < 2 {
+        return;
+    }
+    let boxes: Vec<Rectangle<i32, Physical>> = groups.iter().map(|(_, group)| bounding_box(group, scale)).collect();
+    let seqs: Vec<u64> = groups.iter().map(|(window, _)| window_seq(window)).collect();
+    let order = stable_permutation(&boxes, &seqs);
+    let mut taken: Vec<Option<(Window, Vec<SkarnRenderElement>)>> = std::mem::take(groups).into_iter().map(Some).collect();
+    groups.extend(order.into_iter().filter_map(|index| taken[index].take()));
+}
+
+/// The indices of `boxes` (front to back) in the order [`stable_order`] wants, `seqs` being the
+/// age of each.
+fn stable_permutation(boxes: &[Rectangle<i32, Physical>], seqs: &[u64]) -> Vec<usize> {
+    let n = boxes.len();
+    let mut placed = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    while order.len() < n {
+        let next = (0..n)
+            .filter(|&i| !placed[i])
+            .filter(|&i| !(0..i).any(|front| !placed[front] && boxes[front].overlaps(boxes[i])))
+            .min_by_key(|&i| seqs[i])
+            .expect("the frontmost window left can always come");
+        placed[next] = true;
+        order.push(next);
+    }
+    order
+}
+
+/// Records where a group of the list is, if the caller wants to know ([`crate::backend::padding`]).
+fn note(marks: &mut Option<&mut Vec<Mark>>, slot: Slot, range: std::ops::Range<usize>) {
+    if let Some(marks) = marks.as_deref_mut() {
+        marks.push(Mark { slot, range });
+    }
 }
 
 /// Which client surfaces a list leaves out: the screenshot tool's `hide_pid` (contract A36).
@@ -795,9 +899,14 @@ pub fn output_elements_except(
     scale: Scale<f64>,
     hidden: Hidden<'_>,
     mut shell: Option<&mut ShellScene<'_>>,
+    mut marks: Option<&mut Vec<Mark>>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
     let mut content = OutputContent::default();
     let mut elements = custom;
+    // The pointer leads the list; the overlays after it are the first group ([`crate::backend::padding`]).
+    let custom_len = elements.len();
+    let pointer_len = elements.iter().take_while(|element| element.kind() == Kind::Cursor).count();
+    note(&mut marks, Slot::Overlays, pointer_len..custom_len);
     let band = |shell: &mut Option<&mut ShellScene<'_>>,
                 band: Band,
                 decorations: &mut Decorations,
@@ -900,13 +1009,17 @@ pub fn output_elements_except(
     elements.extend(overlay_layer);
     elements.extend(band(&mut shell, Band::Toast, decorations, renderer));
     elements.extend(top_layer);
+    note(&mut marks, Slot::Front, custom_len..elements.len());
+    let bar_start = elements.len();
     elements.extend(band(&mut shell, Band::Bar, decorations, renderer));
+    note(&mut marks, Slot::Bar, bar_start..elements.len());
 
     // All windows overlapping the output by geometry, not only those the space already
     // attributes to it: a window that just moved here must be drawn before the next
     // `Space::refresh`. Front to back, like `Space::render_elements_for_output`.
+    let mut groups: Vec<(Window, Vec<SkarnRenderElement>)> = Vec::new();
     for window in space.elements().rev().filter(|window| !is_hidden(window, hidden)) {
-        elements.extend(framed_window_elements(
+        let group = framed_window_elements(
             window,
             space,
             decorations,
@@ -915,7 +1028,20 @@ pub fn output_elements_except(
             scale,
             output_color,
             &mut content,
-        ));
+        );
+        if !group.is_empty() {
+            groups.push((window.clone(), group));
+        }
+    }
+    // The display keeps windows that do not overlap in the same order whatever was raised last
+    // (see [`stable_order`]); captures keep the stacking order.
+    if marks.is_some() {
+        stable_order(&mut groups, scale);
+    }
+    for (window, group) in groups {
+        let start = elements.len();
+        elements.extend(group);
+        note(&mut marks, Slot::Window(window), start..elements.len());
     }
     elements.extend(below);
     elements.extend(band(&mut shell, Band::Wallpaper, decorations, renderer));
@@ -1061,6 +1187,42 @@ mod tests {
         assert_eq!(cursor_icon(&CursorImageStatus::Named(CursorIcon::Text)), CursorIcon::Text);
         assert_eq!(cursor_icon(&CursorImageStatus::default_named()), CursorIcon::Default);
         assert_eq!(cursor_icon(&CursorImageStatus::Hidden), CursorIcon::Default);
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn windows_that_do_not_overlap_keep_their_age_order_and_overlapping_ones_their_stacking() {
+        // a (old) and b apart; c over a only. Named by age: a 1, b 2, c 3.
+        let (a, b, c) = (rect(0, 0, 100, 50), rect(300, 0, 50, 50), rect(90, 0, 90, 50));
+        let names = |order: &[usize], names: &[char]| -> String { order.iter().map(|&i| names[i]).collect() };
+        // Front to back c, a, b: c stays in front of a; b, apart from both, comes first by age.
+        let order = stable_permutation(&[c, a, b], &[3, 1, 2]);
+        assert_eq!(names(&order, &['c', 'a', 'b']), "bca");
+        // Raising b to the front changes nothing: it overlaps nothing.
+        let order = stable_permutation(&[b, c, a], &[2, 3, 1]);
+        assert_eq!(names(&order, &['b', 'c', 'a']), "bca");
+        // Raising a over c puts a before c, as it must; b, apart from both, is drawn between.
+        let order = stable_permutation(&[a, c, b], &[1, 3, 2]);
+        assert_eq!(names(&order, &['a', 'c', 'b']), "abc");
+        // Two windows that overlap keep the order they are stacked in, old or not.
+        let boxes = [rect(0, 0, 100, 100), rect(50, 50, 100, 100)];
+        assert_eq!(stable_permutation(&boxes, &[2, 1]), vec![0, 1]);
+        assert_eq!(stable_permutation(&boxes, &[1, 2]), vec![0, 1]);
+    }
+
+    #[test]
+    fn cursor_images_that_are_not_drawn_at_their_size_cannot_use_the_cursor_plane() {
+        for pixels in [24, 32, 48, 72, 96] {
+            assert!(fits_cursor_plane(pixels, 1.5), "{pixels} px at 1.5");
+        }
+        for pixels in [40, 64] {
+            assert!(!fits_cursor_plane(pixels, 1.5), "{pixels} px at 1.5");
+        }
+        assert!(fits_cursor_plane(24, 1.0) && fits_cursor_plane(24, 2.0));
+        assert!(fits_cursor_plane(24, 1.25), "24 px at 1.25 are drawn as 19 * 1.25 = 23.75, which rounds back to 24");
     }
 
     #[test]

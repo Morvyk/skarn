@@ -200,6 +200,13 @@ pub enum TestRequest {
     /// The panel on an output (contract A13, 04 §2.2): the bar's rectangle, every anchor, the
     /// open popups and toasts, and the lock's phase. `no-panel` with the panel off.
     PanelLayout { output: String },
+    /// Every output's damage and frame accounting ([`crate::backend::damage`]): frames rendered,
+    /// submitted and skipped as empty, the painted area, what the renderer's scissors covered and
+    /// why each render ran. `reset` zeroes the counters after they were read.
+    DamageStats {
+        #[serde(default)]
+        reset: bool,
+    },
     /// The panel's counters and its helpers' states (04 §2.2.1, A13, A30). `no-panel` with the
     /// panel off.
     PanelStats,
@@ -1216,6 +1223,7 @@ impl Skarn {
             }
             TestRequest::PanelLayout { output } => Handled::Reply(self.testctl_panel_layout(&output)),
             TestRequest::PanelStats => Handled::Reply(self.testctl_panel_stats()),
+            TestRequest::DamageStats { reset } => Handled::Reply(self.testctl_damage_stats(reset)),
             TestRequest::Dialog => Handled::Reply(self.testctl_dialog()),
         }
     }
@@ -1294,6 +1302,23 @@ impl Skarn {
             "dots": model.typed_chars(),
             "line": line,
         }))
+    }
+
+    /// `damage-stats`: `{"outputs": {NAME: counters}}` for every output, the counters being
+    /// [`crate::backend::damage::DamageStats`]; zeroed afterwards with `reset`.
+    pub(crate) fn testctl_damage_stats(&mut self, reset: bool) -> Result<Value, TestError> {
+        let mut outputs = serde_json::Map::new();
+        for device in self.backend.devices.values_mut() {
+            for surface in device.surfaces.values_mut() {
+                let value = serde_json::to_value(&surface.damage)
+                    .map_err(|err| TestError::new(ErrorCode::Io, format!("cannot write the stats: {err}")))?;
+                outputs.insert(surface.output.name(), value);
+                if reset {
+                    surface.damage.reset();
+                }
+            }
+        }
+        Ok(json!({ "outputs": outputs }))
     }
 
     /// `panel-stats`: the counters as they stand, with what is read when asked (the image store,

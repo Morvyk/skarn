@@ -284,6 +284,20 @@ fn set_wall_clock_parses_into_an_override() {
     }
 }
 
+/// DMG.1: `damage-stats` takes an optional `reset`.
+#[test]
+fn damage_stats_parses_with_and_without_reset() {
+    assert_eq!(
+        request(r#"{"id":1,"verb":"damage-stats"}"#),
+        TestRequest::DamageStats { reset: false }
+    );
+    assert_eq!(
+        request(r#"{"id":1,"verb":"damage-stats","reset":true}"#),
+        TestRequest::DamageStats { reset: true }
+    );
+    assert!(parse_line(br#"{"id":1,"verb":"damage-stats","reset":"yes"}"#).is_err());
+}
+
 /// A13: `panel-layout` names its output, `panel-stats` takes nothing.
 #[test]
 fn the_panel_verbs_parse() {
