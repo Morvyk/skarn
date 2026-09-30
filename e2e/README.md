@@ -113,6 +113,51 @@ Nothing a session starts can reach the session the tests run from (04 TD9):
 * when a session ends, Skarn gets SIGTERM, then SIGKILL after 3 s, and every process it started is
   killed.
 
+## Panel sessions (S2)
+
+`panel.rs` runs the native panel (`docs/design/panel/04-testing-config-delivery.md` §2, the
+contract's A13 and A14). `SessionBuilder::panel()` turns `[general] panel = true` on and gives the
+session everything the panel needs, all private: a second `dbus-daemon` as the **system bus** with
+a fake `logind` and `PolicyKit1`, a fake polkit agent-helper socket, `TZ=UTC` and `LC_ALL=C.UTF-8`,
+the helpers' test seams, a `pam_exec` lock stack that accepts only `skarn-e2e`, a wallpaper folder
+and desktop entries of the session, and a fake `xdg-open` that logs what it was asked to open.
+`start` returns when both helpers run; `without_helper_wait()` skips that wait for the scenarios
+in which one never does.
+
+* **The seams.** The panel helper reads `SKARN_PANEL_OFFLINE`, `SKARN_PANEL_WEATHER_URL` (a
+  `file://` fixture, `fixtures/open-meteo.json`), `SKARN_PANEL_GPU_STATS` and `SKARN_PANEL_PROC`,
+  which only replace data sources. `SKARN_PANEL_HELPER` and `SKARN_AUTH_HELPER` name the helper
+  binaries; `skarn_env(name, value)` overrides them (PN-34 points the first at a script that exits
+  2, PN-34b at one that fails). `skarn-auth`'s seams exist only when it is built with
+  `--features test-seams`, which `make e2e-build` does and an install never does: run
+  `cargo build -p skarn-auth --features test-seams` (as `make e2e-build` does) before the panel
+  scenarios, since a plain `cargo test -p skarn-auth` rebuilds it without them.
+* **The fakes.** `SessionBuilder::pipewire()` runs a private PipeWire daemon (two null sinks, a
+  virtual source) and skips without `pipewire`; `bus_service(name, exec)` puts an activatable
+  service file in the session bus's directory (PN-39's canary); the notification and tray fakes
+  (`skarn_testkit::NotifyClient`, `FakeSniItem`) are clients of the session bus.
+* **Reading the panel.** `s.panel_layout(output)` (the bar, every anchor with its key, rect, label
+  and state, popups, toasts, the lock) and `s.panel_stats()` (frames, timer wake-ups, damage, the
+  link's packets, both helpers' state and pids) are the test socket's `panel-layout` and
+  `panel-stats`. `s.anchor(output, key)` waits for one, `s.click_anchor` clicks its centre, and
+  `s.set_wall_clock(..)` sets and freezes the panel's clock so that no scenario depends on the time
+  of day. Anchors are how a scenario finds anything: never a fixed position.
+* **What counts as a packet.** The helper's every batch is two packets on the link (its `Upsert`s
+  and a `Done`), so a stats sample at 1 Hz is two packets a second (PN-46).
+* **Needs.** PipeWire scenarios need the `pipewire` binary (the daemon runs without a session
+  manager); lock scenarios need `pam_exec.so`; each skips with `SKIP: <tool>` and passes,
+  and `SKARN_E2E_STRICT=1` fails it instead. Scenarios of the port's coexistence (PN-38…PN-42) need
+  `qs`.
+* **The preview.** `--ui-preview <dir>` draws the panel's scenes from the fixture model and checks
+  them against `tests/golden/panel/`. It skips a golden whose machine (GPU, driver) differs from
+  the blessed one unless `SKARN_PREVIEW_STRICT=1`, which turns that skip into a failure; the
+  damage and model checks decide either way.
+* **Tests never touch the user's session.** The helpers' environment has no `WAYLAND_DISPLAY`,
+  `DISPLAY` or `SKARN_SOCKET` (PN-55), and their bus is the private one (PN-50).
+
+Run them with `SKARN_E2E=1 cargo test -p skarn-e2e --test panel` after `make e2e-build`, also with
+`SKARN_E2E_VALIDATION=1`.
+
 ## Skips and failures
 
 A scenario that needs a tool this machine lacks prints `SKIP: <tool> not installed` and passes;
@@ -129,7 +174,8 @@ When a test fails, its session's directory is kept and its path printed
 
 Scenarios live in `e2e/tests/<area>.rs`, one file per area, each appended to by the packages that
 own its scenarios (the file's module docs name them): `headless.rs` (HL), `ipc.rs` (IPC),
-`workspaces.rs` (WS), `protocols.rs` (PR), `screenshot.rs` (SH), `port.rs` (QS), `portal.rs` (PO).
+`workspaces.rs` (WS), `protocols.rs` (PR), `screenshot.rs` (SH), `port.rs` (QS), `portal.rs` (PO),
+`panel.rs` (PN) and `kit.rs` (K).
 The catalogue with every scenario's assertions is 04 §4.7.
 
 ```rust
