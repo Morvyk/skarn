@@ -12,6 +12,7 @@ use smithay::{
         AsRenderElements, Kind,
     },
     desktop::{LayerSurface, PopupManager, Window, WindowSurface},
+    reexports::wayland_protocols::xdg::shell::server::xdg_toplevel,
     utils::{Physical, Point, Scale},
 };
 
@@ -30,8 +31,9 @@ pub enum EffectsMode {
 /// The alpha the rules give the surface tree of `window` in `mode`: 1.0 for [`EffectsMode::Raw`]
 /// and for a window no rule touches.
 ///
-/// Focus is the window's own activated state, which is also what draws its titlebar active, so
-/// the two change together. Smithay multiplies `wp_alpha_modifier_v1` into the element's alpha on
+/// Focus is the activated state the compositor last asked of the window (its pending state, not
+/// the one the client acknowledged and committed), so that the opacity follows a focus change in
+/// the frame the change asks for and does not wait for the client. Smithay multiplies `wp_alpha_modifier_v1` into the element's alpha on
 /// top of this number; the client's own buffer alpha is preserved by the shader.
 pub fn window_alpha(window: &Window, mode: EffectsMode) -> f32 {
     window_alpha_with(window, mode, crate::window::is_fullscreen(window))
@@ -42,9 +44,17 @@ pub fn window_alpha(window: &Window, mode: EffectsMode) -> f32 {
 pub fn window_alpha_with(window: &Window, mode: EffectsMode, fullscreen: bool) -> f32 {
     match mode {
         EffectsMode::Raw => 1.0,
-        EffectsMode::Display => {
-            super::window::resolved(window).opacity_for(crate::window::is_activated(window), fullscreen)
+        EffectsMode::Display => super::window::resolved(window).opacity_for(is_focused(window), fullscreen),
+    }
+}
+
+/// Whether the compositor has asked `window` to be the activated one.
+fn is_focused(window: &Window) -> bool {
+    match window.underlying_surface() {
+        WindowSurface::Wayland(toplevel) => {
+            toplevel.with_pending_state(|state| state.states.contains(xdg_toplevel::State::Activated))
         }
+        WindowSurface::X11(surface) => surface.is_activated(),
     }
 }
 
