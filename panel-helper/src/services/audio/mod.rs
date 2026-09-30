@@ -1093,11 +1093,17 @@ fn default_name(value: &str) -> Option<String> {
     Some(value.get("name")?.as_str()?.to_owned())
 }
 
-/// The volumes a node has: its route's when the route says any, else its own `Props`. (A route
-/// event without channel volumes is no reason to fall back to the mono `volume`, which is the
-/// master's 1.0: that would show 100 %.)
+/// The volumes a node has: the newer of its route's and its own `Props` that say any. A card
+/// backed node hears both, and PipeWire does not always repeat a write in both (the card's `Route`
+/// may not come back at all): the source heard last is the one a write reached, so a slider that
+/// was let go at 11 % reads 11 %, not the value the route last said. (A route event without
+/// channel volumes is no reason to fall back to the mono `volume`, which is the master's 1.0:
+/// that would show 100 %.)
 fn preferred_volumes<'a>(route: Option<&'a Volumes>, node: &'a Volumes) -> &'a Volumes {
-    route.filter(|volumes| !volumes.linear().is_empty()).unwrap_or(node)
+    match route.filter(|volumes| !volumes.linear().is_empty()) {
+        Some(route) if node.linear().is_empty() || route.heard >= node.heard || node.channels.is_none() => route,
+        _ => node,
+    }
 }
 
 /// The cubic UI volume of a linear one, capped at [`MAX_VOLUME`].
@@ -1436,6 +1442,67 @@ mod tests {
             pods::dump::route(Some(pods::dump::route_props(&[0.125, 0.125]))).pod(),
         );
         assert!((volume(&card) - 0.5).abs() < 1e-4);
+    }
+
+    /// What the real sink does after a write (S2.FIX.7): every write goes out as channel volumes,
+    /// and PipeWire echoes it as a `Props` of the node (with the master's 1.0 beside it), the card's
+    /// `Route`, the second empty `Props` and a route that says only the mute, in any order. Whatever
+    /// the order, what the mixer shows follows the write (its cube root) and never returns to the
+    /// master's 1.0 or to the value before the drag.
+    #[test]
+    fn a_write_and_its_echo_leave_the_shown_volume_at_the_write() {
+        let start = 0.262_143f32;
+        let node_echo = |linear: f32| pods::dump::adapter_props(&[linear, linear]);
+        let route_echo = |linear: f32| pods::dump::route(Some(pods::dump::route_props(&[linear, linear])));
+        let second = pods::dump::second_props();
+        let master = pods::dump::master_only();
+        let empty = pods::dump::no_channels();
+        let mute_route = pods::dump::route(Some(pods::dump::route_props_mute_only()));
+        let bare_route = pods::dump::route(None);
+        // Which of the echoes arrive after each write, and in which order.
+        let orders: [&[usize]; 7] = [
+            &[0, 1],
+            &[1, 0],
+            &[0],
+            &[1],
+            &[0, 2, 1, 3],
+            &[3, 1, 4, 0, 5],
+            &[5, 4, 1],
+        ];
+        for order in orders {
+            let mut node = Volumes::default();
+            node.merge(pods::parse_props(pods::dump::adapter_props(&[start, start]).pod()).unwrap());
+            let mut card = CardParams::default();
+            card.param(ParamType::Route, route_echo(start).pod());
+            // The user's drag, 100 % to 11 % by hundredths, each write computed from what the
+            // helper knows, then echoed in the order under test.
+            for percent in (11..=100).rev() {
+                let asked = percent as f32 / 100.0;
+                let route = card.routes.get(&4).and_then(|route| route.volumes.as_ref());
+                let written = volume_write(&preferred_volumes(route, &node).linear(), asked).unwrap();
+                let linear = written[0];
+                for echo in order {
+                    match echo {
+                        0 => node.merge(pods::parse_props(node_echo(linear).pod()).unwrap()),
+                        1 => card.param(ParamType::Route, route_echo(linear).pod()),
+                        2 => node.merge(pods::parse_props(second.pod()).unwrap()),
+                        3 => card.param(ParamType::Route, mute_route.pod()),
+                        4 => node.merge(pods::parse_props(master.pod()).unwrap()),
+                        _ => {
+                            node.merge(pods::parse_props(empty.pod()).unwrap());
+                            card.param(ParamType::Route, bare_route.pod());
+                        }
+                    }
+                }
+                let route = card.routes.get(&4).and_then(|route| route.volumes.as_ref());
+                let read = to_cubic(preferred_volumes(route, &node).linear().into_iter().fold(0.0, f32::max));
+                let heard = order.iter().any(|echo| matches!(echo, 0 | 1));
+                if heard {
+                    assert!((read - asked).abs() < 1e-3, "{order:?}: wrote {asked}, shown {read}");
+                }
+                assert!(read < 0.999 || percent == 100, "{order:?}: {asked} read as {read}");
+            }
+        }
     }
 
     /// The GB202's HDMI card as `pw-dump` lists it: the profiles (only `hdmi-stereo` and Off are

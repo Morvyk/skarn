@@ -40,6 +40,7 @@ use smithay::{
     input::{keyboard::Keysym, pointer::CursorIcon},
     utils::{Logical, Size},
 };
+use tracing::debug;
 
 use super::{
     bar::{BarItem, Slot, SlotPlace},
@@ -1252,22 +1253,36 @@ impl PanelPopup for MixerPopup {
             }
             return Vec::new();
         }
+        // A drag that ends lets go of its control whatever the audio is doing: an end dropped
+        // because the view went stale would leave the control held for good (showing its own
+        // value, never the model's) and the next drag with the last one's grab.
+        if let (Part::Slider(node, _), PanelActivation::DragEnd) = (part, how) {
+            debug!("mixer: the drag of node {} ended, its control is let go", node.0);
+            self.dragging = None;
+            return vec![Intent::ReleaseControl(ControlKey::Volume(node))];
+        }
         if self.view.stale || unavailable(cx.world) {
             return Vec::new();
         }
         match (part, how) {
             (Part::Mute(node), _) if pressed => self.node(node).map(toggle_mute).into_iter().collect(),
             (Part::Slider(node, width), PanelActivation::DragStart { x, .. } | PanelActivation::DragMove { x, .. }) => {
+                let starting = matches!(how, PanelActivation::DragStart { .. });
+                // A move with no drag begun (or ended) sets nothing: only a press starts a drag,
+                // so a stray motion cannot take the volume from the pointer after the release.
+                if !starting && self.dragging.map(|(dragged, _)| dragged) != Some(node) {
+                    return Vec::new();
+                }
                 let Some(row) = self.node(node).cloned() else {
                     return Vec::new();
                 };
                 let max = max_volume(cx.world);
                 let spec = SliderSpec::new(0.0);
                 let track = rect(0, 0, width, SLIDER);
-                let starting = self.dragging.map(|(dragged, _)| dragged) != Some(node);
                 if starting {
                     let at = fraction(shown_volume(cx.world, &row), max);
                     self.dragging = Some((node, grab_offset(&spec, track, at, x)));
+                    debug!("mixer: a drag of node {} starts at {x:.1}, its knob at {at:.3}", node.0);
                 }
                 let grab = self.dragging.map_or(0.0, |(_, grab)| grab);
                 let value = slider_value(track, &spec, x - grab);
@@ -1277,10 +1292,6 @@ impl PanelPopup for MixerPopup {
                     intents.retain(|intent| matches!(intent, Intent::SetControl { .. }));
                 }
                 intents
-            }
-            (Part::Slider(node, _), PanelActivation::DragEnd) => {
-                self.dragging = None;
-                vec![Intent::ReleaseControl(ControlKey::Volume(node))]
             }
             (Part::Slider(node, _) | Part::Mute(node), PanelActivation::Wheel { dy, .. }) => match self.node(node) {
                 Some(row) => wheel(cx.world, row, dy),
@@ -2263,6 +2274,295 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The user's gesture of S2.FIX.7: the knob at 100 % is pressed and dragged down to 11 % one
+    /// frame at a time, held for 300 ms, released, and the hand moves on across the popup; then the
+    /// panel runs for five seconds. The sink echoes each write back `delay` frames later, `reorder`
+    /// swapping neighbouring echoes, as the real helper's does (cubic, read back as the cube root).
+    /// After the release nothing may rise again: at most the last dragged value goes out once more,
+    /// and the slider, the percentage and the button settle on the value let go at.
+    fn drag_hold_release(scale: f64, delay: usize, reorder: bool) {
+        let Some(mut h) = user_output(scale, 100) else {
+            return;
+        };
+        let _watchdog = Watchdog::new("the drag, the hold and the release");
+        send_audio(&mut h);
+        let mut sink = CubicSink::at(1.0);
+        sink.echo(&mut h);
+        h.advance(Duration::from_millis(300));
+        h.click("mixer");
+        h.turn();
+        let (_, anchor) = h.anchor("mixer:output:slider");
+        let middle = h.anchor_point("mixer:output:slider");
+        let (width, left) = (
+            f64::from(anchor.rect.size.w),
+            middle.x - f64::from(anchor.rect.size.w) / 2.0,
+        );
+        let knob = |volume: f64| left + 7.0 + volume * (width - 14.0);
+        let context = format!("scale {scale}, echo delay {delay}, reorder {reorder}");
+        h.move_to((knob(1.0), middle.y));
+        h.button(MouseButton::Left, true);
+        let mut sent: Vec<(bool, f32)> = Vec::new();
+        let mut echoes: std::collections::VecDeque<(usize, f32)> = std::collections::VecDeque::new();
+        let mut tick = 0usize;
+        // One frame: what the helper was sent is answered, echoed when due, and time moves on.
+        let mut frame = |h: &mut PanelHarness, sink: &mut CubicSink, released: bool| {
+            while let Some((message, _)) = h.helper.try_next() {
+                if let skarn_panel_proto::panel::ToHelper::Request { req, body } = message {
+                    if let Req::SetVolume { volume, .. } = body {
+                        sent.push((released, volume));
+                        echoes.push_back((tick + delay, volume));
+                    }
+                    h.helper.reply(req, Ok(Answer::Ok));
+                }
+            }
+            tick += 1;
+            while echoes.front().is_some_and(|(due, _)| *due <= tick) {
+                let (_, mut volume) = echoes.pop_front().unwrap_or_default();
+                if reorder && echoes.front().is_some_and(|(due, _)| *due <= tick) {
+                    // The next one first, this one after it.
+                    if let Some((_, next)) = echoes.front_mut() {
+                        std::mem::swap(&mut volume, next);
+                    }
+                }
+                sink.write(volume);
+                sink.echo(h);
+            }
+            h.advance(Duration::from_millis(17));
+        };
+        for step in 0..=50 {
+            h.move_to((knob(1.0 - 0.89 * f64::from(step) / 50.0), middle.y));
+            frame(&mut h, &mut sink, false);
+        }
+        for _ in 0..18 {
+            frame(&mut h, &mut sink, false);
+        }
+        h.button(MouseButton::Left, false);
+        // The hand wanders off to the right, as it does after a release.
+        for step in 0..40 {
+            h.move_to((knob(0.11) + f64::from(step) * 12.0, middle.y));
+            frame(&mut h, &mut sink, true);
+        }
+        for _ in 0..300 {
+            frame(&mut h, &mut sink, true);
+        }
+        let dragged = sent
+            .iter()
+            .rev()
+            .find(|(after, _)| !after)
+            .map_or(1.0, |(_, volume)| *volume);
+        let after: Vec<f32> = sent
+            .iter()
+            .filter(|(after, _)| *after)
+            .map(|(_, volume)| *volume)
+            .collect();
+        assert!(
+            after.len() <= 1 && after.iter().all(|volume| (volume - dragged).abs() < 1e-6),
+            "after the release: {after:?}, dragged to {dragged}: {context}"
+        );
+        let ended = (dragged * 100.0).round() as u32;
+        assert!((10..=12).contains(&ended), "{ended}: {context}");
+        assert_eq!(shown_percent(&mut h), ended, "the percentage: {context}");
+        assert_eq!(
+            h.anchor("mixer").1.label,
+            Some(format!("{ended}%")),
+            "the button: {context}"
+        );
+    }
+
+    #[test]
+    fn a_drag_held_and_released_stays_where_it_was_let_go() {
+        for scale in [1.0, 1.5, 2.0] {
+            for (delay, reorder) in [(0, false), (1, false), (3, false), (20, false), (3, true)] {
+                drag_hold_release(scale, delay, reorder);
+            }
+        }
+    }
+
+    /// The release comes in the same batch of input as the motions before and after it (the
+    /// backend drains what libinput has, then draws a frame), with a stream leaving the popup
+    /// meanwhile: the drag still ends where the release found it.
+    #[test]
+    fn a_release_batched_with_motion_ends_the_drag() {
+        use smithay::backend::input::ButtonState;
+
+        use crate::input::InputSource;
+
+        for batch in [1usize, 3, 8] {
+            let Some(mut h) = user_output(1.5, 100) else {
+                return;
+            };
+            let _watchdog = Watchdog::new("the batched release");
+            send_audio(&mut h);
+            let mut sink = CubicSink::at(1.0);
+            sink.echo(&mut h);
+            h.advance(Duration::from_millis(300));
+            h.click("mixer");
+            h.turn();
+            let (_, anchor) = h.anchor("mixer:output:slider");
+            let middle = h.anchor_point("mixer:output:slider");
+            let (width, left) = (
+                f64::from(anchor.rect.size.w),
+                middle.x - f64::from(anchor.rect.size.w) / 2.0,
+            );
+            let knob = |volume: f64| left + 7.0 + volume * (width - 14.0);
+            h.move_to((knob(1.0), middle.y));
+            h.button(MouseButton::Left, true);
+            let mut time = 100u32;
+            let mut motion = |h: &mut PanelHarness, x: f64| {
+                time += 1;
+                h.state
+                    .pointer_motion_to((x, middle.y).into(), time, InputSource::Physical);
+                time
+            };
+            let mut sent = Vec::new();
+            let drain = |h: &mut PanelHarness, sent: &mut Vec<f32>, sink: &mut CubicSink| {
+                while let Some((message, _)) = h.helper.try_next() {
+                    if let skarn_panel_proto::panel::ToHelper::Request { req, body } = message {
+                        if let Req::SetVolume { volume, .. } = body {
+                            sent.push(volume);
+                            sink.write(volume);
+                            sink.echo(h);
+                        }
+                        h.helper.reply(req, Ok(Answer::Ok));
+                    }
+                }
+            };
+            for frame in 0..40usize {
+                if frame == 20 {
+                    h.helper
+                        .remove(skarn_panel_proto::panel::ObjectRef::AudioNode(MUSIC_STREAM));
+                    h.helper.done();
+                }
+                for k in 0..batch {
+                    let done = (frame * batch + k) as f64 / (40 * batch) as f64;
+                    motion(&mut h, knob(1.0 - 0.89 * done));
+                }
+                h.turn();
+                h.advance(Duration::from_millis(17));
+                drain(&mut h, &mut sent, &mut sink);
+            }
+            let dragged = sent.len();
+            assert!(dragged > 10, "the drag sent {dragged}");
+            let last = motion(&mut h, knob(0.11));
+            h.state
+                .pointer_button(0x110, ButtonState::Released, last + 1, InputSource::Physical);
+            for k in 0..30 {
+                motion(&mut h, knob(0.11) + 10.0 * f64::from(k));
+            }
+            for _ in 0..60 {
+                h.turn();
+                h.advance(Duration::from_millis(17));
+                drain(&mut h, &mut sent, &mut sink);
+            }
+            let after = &sent[dragged..];
+            assert!(
+                after.len() <= 1 && after.iter().all(|volume| *volume < 0.2),
+                "batch {batch}: {after:?}"
+            );
+            assert!(shown_percent(&mut h) <= 12, "batch {batch}");
+        }
+    }
+
+    /// The volume action right after a drag steps from the value let go at, in the echo window and
+    /// after it; so does a wheel notch, which reads the value the popup shows.
+    #[test]
+    fn the_action_and_the_wheel_after_a_drag_step_from_where_it_was_let_go() {
+        let Some(mut h) = user_output(1.5, 100) else {
+            return;
+        };
+        let _watchdog = Watchdog::new("the action after a drag");
+        send_audio(&mut h);
+        let mut sink = CubicSink::at(1.0);
+        sink.echo(&mut h);
+        h.advance(Duration::from_millis(300));
+        h.click("mixer");
+        h.turn();
+        let (_, anchor) = h.anchor("mixer:output:slider");
+        let middle = h.anchor_point("mixer:output:slider");
+        let (width, left) = (
+            f64::from(anchor.rect.size.w),
+            middle.x - f64::from(anchor.rect.size.w) / 2.0,
+        );
+        let knob = |volume: f64| left + 7.0 + volume * (width - 14.0);
+        h.move_to((knob(1.0), middle.y));
+        h.button(MouseButton::Left, true);
+        drain_volumes(&mut h, &mut sink);
+        h.move_to((knob(0.5), middle.y));
+        let last = drain_volumes(&mut h, &mut sink).last().copied();
+        assert_eq!(last.map(|volume| (volume * 100.0).round()), Some(50.0));
+        h.button(MouseButton::Left, false);
+        // In the echo window the action steps from 50, not from what the model said before.
+        run(&mut h, r#"{"volume":"-5"}"#).unwrap();
+        h.turn();
+        let sent: Vec<f64> = drain_volumes(&mut h, &mut sink)
+            .iter()
+            .map(|v| (v * 100.0).round())
+            .collect();
+        assert_eq!(sent, [45.0]);
+        h.advance(Duration::from_millis(400));
+        assert_eq!(shown_percent(&mut h), 45);
+        run(&mut h, r#"{"volume":"-5"}"#).unwrap();
+        h.turn();
+        let sent: Vec<f64> = drain_volumes(&mut h, &mut sink)
+            .iter()
+            .map(|v| (v * 100.0).round())
+            .collect();
+        assert_eq!(sent, [40.0]);
+
+        // A wheel notch reads what the popup shows: the held control's value, else the model's.
+        let mut world = world();
+        let mut speakers = row(&view(), SPEAKERS);
+        speakers.volume = 1.0;
+        world
+            .controls
+            .insert(ControlKey::Volume(SPEAKERS), ControlValue::Volume(0.4));
+        let down = wheel(&world, &speakers, 1.0);
+        assert!(
+            matches!(
+                down.as_slice(),
+                [Intent::SetControl { value: ControlValue::Volume(volume), .. }, Intent::ReleaseControl(_)]
+                    if (*volume - 0.35).abs() < 1e-6
+            ),
+            "{down:?}"
+        );
+    }
+
+    /// A motion that no press began sets nothing, and an end that arrives while the audio is
+    /// stale still lets go of the control (the popup was left dragging, the control held).
+    #[test]
+    fn only_a_press_starts_a_drag_and_an_end_always_lets_go() {
+        let mut mixer = Mixer::default();
+        let world = World {
+            changed: DomainSet::AUDIO,
+            ..world()
+        };
+        mixer.model_changed(&fixtures::model(), &world);
+        let cx = world.cx(fixtures::OUTPUT, None);
+        let mut popup = MixerPopup::new(mixer.view.clone(), mixer.dropdown.clone());
+        let slider = part_of(SLIDERS, SPEAKERS.0);
+        popup.parts.borrow_mut().insert(slider, Part::Slider(SPEAKERS, 200));
+        let start = PanelActivation::DragStart { x: 100.0, y: 10.0 };
+        let motion = PanelActivation::DragMove { x: 150.0, y: 10.0 };
+        let sets = |intents: &[Intent]| intents.iter().any(|intent| matches!(intent, Intent::SetControl { .. }));
+
+        assert!(popup.activate(&cx, slider, motion).is_empty(), "no press, no drag");
+        assert!(sets(&popup.activate(&cx, slider, start)));
+        assert!(sets(&popup.activate(&cx, slider, motion)));
+        let end = popup.activate(&cx, slider, PanelActivation::DragEnd);
+        assert_eq!(end, [Intent::ReleaseControl(ControlKey::Volume(SPEAKERS))]);
+        assert!(popup.activate(&cx, slider, motion).is_empty(), "after the end, no drag");
+
+        // The audio goes stale mid-drag: the end still releases the control.
+        assert!(sets(&popup.activate(&cx, slider, start)));
+        Arc::make_mut(&mut popup.view).stale = true;
+        assert!(popup.activate(&cx, slider, motion).is_empty());
+        assert_eq!(
+            popup.activate(&cx, slider, PanelActivation::DragEnd),
+            [Intent::ReleaseControl(ControlKey::Volume(SPEAKERS))]
+        );
+        assert_eq!(popup.dragging, None);
     }
 
     /// The Devices tab as a click on a card's profile shows it: the dropdown lists what can be
