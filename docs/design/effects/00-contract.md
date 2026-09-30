@@ -1514,3 +1514,73 @@ lead writes them from package reports; a later package follows this section over
   probe carries on. Requests go before the first commit. `wayland-protocols-plasma = "0.3.12"`
   (`default-features = false`, `client`) in e2e; `ext-background-effect-v1` needed no new feature
   (`staging` was already on). Two scenarios (`pn_20`, `qs9`) failed once under load and passed alone.
+* **L3 (waves 2 and 3: EFX.4, EFX.5, EFX.6, EFX.7, EFX.12 merged).**
+  **EFX.4 (src/effects/{state,subject,window,layer}.rs).** `Skarn::effects` (`Effects`: compiled `Rules`,
+  `BlurConfig`, `generation` starting at 1 and bumped on **every** config apply, `EvalCounts {window, layer,
+  panel, skipped}`); `WindowEffects` in `window.user_data()`, `LayerEffects` in `LayerSurface::user_data()`;
+  reads: `crate::effects::window::resolved(&Window) -> Resolved` (includes the IPC override; `Resolved::NONE`
+  before the first evaluation), `layer::resolved(&LayerSurface)`, `WindowEffects::of(&w).{resolved, effects,
+  matched, override_, evaluated}`, `LayerEffects::of(&l).resolution()`; panel: `Effects::resolve_panel(&
+  PanelSubject) -> Resolution` and `subject::panel_subject(&SurfaceSpec)`: **EFX.9 must make
+  `panel_kind_of` return `spec.kind`** (today a stopgap from the band: Bar, Toast, Secure→Lock, Popup→
+  Tooltip or `Popup`, Wallpaper→None), **pass the real `PanelConfig::effects` to `Effects::compile`**, and
+  cache the `generation` it resolved under. Triggers: window first change (map), `on_window_changed` when a
+  rule reads what changed, `on_focus_changed`, `tag-window`, config apply (`Skarn::effects_apply_config`,
+  called from `backend/apply.rs::apply_config`); layers: `new_layer_surface`, every layer commit, config
+  apply. The override API on `Skarn`: `set_window_opacity(&Window, Option<f32>) -> Result<bool, String>`
+  (0.1..=1.0), `set_window_blur(&Window, BlurRequest{On,Off,Client,Toggle,Reset}) -> bool`. X11: `x11_type`
+  holds at most one word (Smithay's `window_type()`), underscore spellings; pid/comm arrive late.
+  **EFX.5 (src/effects/{client,protocol}).** Both globals hand-written (`BackgroundEffectHandler`,
+  `delegate_background_effect!`); `crate::effects::client::client_blur(&WlSurface) -> Option<ClientBlur>`
+  (committed request, no policy or role filtering), `ClientBlur::rects_in(size)`, `MAX_RECTS = 64`
+  (a larger region becomes its bounding box; conversion bound 100 000 rects), `client_requests_allowed(&
+  BlurConfig)`; ext wins over KDE but an empty ext region is "no request" (so KDE's can show through);
+  `release` clears the request only if that object is the current one; `can_view` by role (Regular and
+  Sandboxed see both; Portal, PortalDialog, Typist and XWayland none); the `blur` capability flag is
+  `enabled && client_requests` (not gated on FP16 support); `on_client_blur_changed(surface)` is where
+  **EFX.8** adds backdrop invalidation (today it only repaints); EFX.8 uses only roots of toplevels, layers
+  and popups (subsurface requests are stored and ignored); a rule `blur = false` denies, `true` ignores the
+  client region (whole geometry), `"client"` allows a request even when `client_requests` is off; KDE
+  requests follow `[blur] enabled` and (suggested) `client_requests`. The two items in `client.rs` EFX.8 uses
+  (`from_region`, `rects_in`, `client_blur`) carry a temporary `#[allow(dead_code)]` (lead's merge edit).
+  **EFX.6 (src/render/blur/{image,pass}.rs, shaders/blur_*.frag, backdrop.frag).** `renderer.
+  blur_images(size, levels) -> BlurImages` (allocation rounded up to a multiple of 2^levels; every level
+  `Abgr16161616f`, resting in `SHADER_READ_ONLY_OPTIMAL`), `renderer.blur_chain(&images, &plan, valid)`
+  (one command buffer, one submit, no CPU wait; needs `plan.levels <= images.levels()`; errors if `S`
+  was never drawn), `frame.set_source_color(working_state(&output).description)`, `set_corner_clip`,
+  `frame.draw_backdrop(images.backdrop(), src, dst, damage, &look, alpha) -> Result` (`src` in B texels;
+  pixel (X,Y) of the region maps to ((X+0.5)/2,(Y+0.5)/2); `damage` relative to `dst`; grain hash uses the
+  frame position `v_pos`); drawing S: `bind(images.scene_mut())`, `set_output_color(working_state(out))`,
+  paint the beneath list, finish, restore the display colour state; an opaque draw over S must pass
+  `opaque_regions`; dropping `BlurImages` retires through the deferred queue. The 240-byte push block is
+  enough (composite: `color` = (brightness, contrast, vibrancy, vibrancy_darkness), `uv_off.w` = grain;
+  blur passes: `color.x` = offset, `color.zw` = the source level's valid size, identity `mvp`). **Taps are
+  fetched and weighted by hand** (`texelFetch` ×4 per tap; ~1.7× the chain time of hardware bilinear,
+  vendor-independent). GPU vs the CPU reference: 1.7e-3 against the FP16-stored reference, 5.4e-3 against
+  FP32 (the 2e-3 FP32 bound is unreachable: the ROP truncates FP16 stores; the test measures the device once).
+  3840×2160 chains: 0.038 (1 level) … 0.103 ms (6); a full-screen composite 0.05 ms (with validation on).
+  `is_passthrough` (src/color/mod.rs) is now false for an `ExtLinear` output and an extended-linear output
+  no longer rolls off (math.rs). **`MAX_JOBS_PER_TURN = 6`** (a job is S paint + chain = 2 ring slots; eight
+  jobs + a display frame need 17 of 16). `mod blur` is `pub`; `RenderStats` gained `backdrop` and `blur`
+  (counted in `total()`; `Scissored::from_render` in `backend/damage.rs` does not list them: EFX.13).
+  `renderer.blocked_waits` counts waits on a full ring. **EFX.7 (src/effects/view.rs, render_elements.rs).**
+  `EffectsMode{Display, Raw}`, `window_alpha(window, mode)`, `window_alpha_with(window, mode, fullscreen)`,
+  `layer_alpha(layer, mode)`; `framed_window_elements(.., mode)`; popups built at 1.0 (`window_surface_
+  elements`); fullscreen windows use `opacity_fullscreen`; `ColorManaged::underlying_storage` is `None` when
+  `inner.alpha() < 1` (no scanout of a translucent element); window captures are `Raw`, output captures show
+  it. Focus is the window's **pending Activated state** (the list builders have no `Skarn`), so the opacity
+  can lag the titlebar by a frame, and `effects_focus_changed` does not repaint by itself (the client's
+  commit does); the window/layer `resolved` allows in src/effects are now stale. **Where EFX.8 inserts a
+  backdrop:** `output_elements_except` is the single assembly point (front to back: custom/pointer, popup
+  band, overlay layer, toast band, top layer, `Slot::Front`, bar band `Slot::Bar`, one group per window
+  `Slot::Window`, layers below `layer::BELOW`, wallpaper band); a window's backdrop goes at the end of its
+  surface elements, before the decoration elements (after the `.map` that builds `elements`, before `if let
+  Some((rect, layout)) = frame`); for a layer surface, inside `layer_elements`' `for surface in ...` loop
+  right before `elements.extend(surface_elements...)`. An element's `alpha()` is the truthful translucency
+  test. **EFX.12 (IPC).** `effects: {opacity, blur: "off"|"rule"|"client"|"ipc", rules: [..]}` on window and
+  layer objects (opacity = `opacity_for(focused, fullscreen)` rounded to 4 places, focus = `ipc.active`);
+  `window-changed`/`layer-changed` name `"effects"`; actions `set-window-opacity` (`opacity` 0.1..=1.0 or
+  `reset`; parse-time range check) and `set-window-blur` (`state` on/off/client/toggle/reset), class
+  `Window`, bindable, optional `id`, no-focused-window error, reply `{window: id}`. `blur: "client"` is never
+  reported yet (`ipc_window_effects` in `src/ipc/host.rs` passes `false`: **EFX.8 passes the real value**, and
+  "off when a backdrop cannot show"). The blur look and the override are not in `effects` (additive later).
