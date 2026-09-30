@@ -18,7 +18,9 @@
 //!   decision ([`blurred::blur_spec`]) and the list builders' [`blurred::BlurScene`], the
 //!   [`backdrop::BackdropElement`] in the list, the tracking arithmetic, and the
 //!   [`context::BlurContext`] that keeps every backdrop's picture current (`track`, `execute`),
-//!   its pool and its budgets.
+//!   its pool and its budgets;
+//! * [`stats`]: what is counted and shown: the `effects-state` reply, the `skarn::effects` log's rate
+//!   limit and `SKARN_EFFECTS_TIMING` (EFX.13).
 
 pub mod backdrop;
 pub mod blurred;
@@ -30,6 +32,7 @@ pub mod pattern;
 pub mod protocol;
 pub mod rules;
 pub mod state;
+pub mod stats;
 pub mod subject;
 pub mod track;
 pub mod view;

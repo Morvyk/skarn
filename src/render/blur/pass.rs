@@ -23,6 +23,13 @@
 //!   `SHADER_READ_ONLY_OPTIMAL`; nothing is ever sampled while it is a colour attachment.
 //! * Nothing here waits for a fence or the timeline: a busy ring grows (`acquire_slot`) up to
 //!   `MAX_FRAME_SLOTS` before any CPU wait, and the test in `selftest.rs` counts the waits.
+//!
+//! # Timing
+//!
+//! With `SKARN_EFFECTS_TIMING=1` every chain is bracketed by two GPU timestamps ([`ChainTimer`]);
+//! the figures are read back once the timeline has passed the chain's submit, never by waiting,
+//! and a chain whose query slot is still unread is simply not timed. Without the variable no query
+//! pool is ever created and [`VulkanRenderer::blur_chain`] does one `bool` test more.
 
 use ash::vk;
 use smithay::backend::renderer::TextureFilter;
@@ -32,7 +39,7 @@ use super::plan::{BlurPlan, Pass, PassKind};
 use super::BlurImages;
 use crate::render::frame::{self, image_barrier, Pass as StatPass};
 use crate::render::pipeline::{PushConstants, BLUR_FORMAT};
-use crate::render::{VulkanError, VulkanRenderer};
+use crate::render::{Device, VulkanError, VulkanRenderer};
 
 /// The `mvp` that maps the unit quad onto the whole render target: `(0, 0)` to the top-left
 /// corner, `(1, 1)` to the bottom-right (Vulkan's clip space has y down).
@@ -69,6 +76,146 @@ fn discard_barrier(image: vk::Image) -> vk::ImageMemoryBarrier2<'static> {
         vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
         vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
     )
+}
+
+/// How many chains may be waiting for their timestamps to be read at once.
+const TIMING_RING: usize = 16;
+
+/// Which of a ring of query-slot pairs are waiting for the GPU: the bookkeeping of [`ChainTimer`],
+/// free of Vulkan so that it can be tested.
+#[derive(Debug, Default)]
+struct TimingRing {
+    /// The timeline value the slot's chain signals; `None` when the slot is free.
+    waiting: [Option<u64>; TIMING_RING],
+    next: usize,
+}
+
+impl TimingRing {
+    /// A free slot for a chain about to be recorded, or `None` when the next one in line still
+    /// holds figures nobody read (the chain goes untimed rather than wait). Until
+    /// [`TimingRing::submitted`] says otherwise the slot waits for a value that never comes.
+    fn claim(&mut self) -> Option<usize> {
+        let slot = self.next;
+        if self.waiting[slot].is_some() {
+            return None;
+        }
+        self.waiting[slot] = Some(u64::MAX);
+        self.next = (slot + 1) % TIMING_RING;
+        Some(slot)
+    }
+
+    /// The chain of `slot` was submitted and signals `value`.
+    fn submitted(&mut self, slot: usize, value: u64) {
+        self.waiting[slot] = Some(value);
+    }
+
+    /// The chain of `slot` was never submitted.
+    fn release(&mut self, slot: usize) {
+        self.waiting[slot] = None;
+    }
+
+    /// The slots whose chains the timeline (at `completed`) has passed, oldest first, freed.
+    fn finished(&mut self, completed: u64) -> Vec<usize> {
+        let mut done: Vec<(u64, usize)> = (0..TIMING_RING)
+            .filter_map(|slot| self.waiting[slot].filter(|value| *value <= completed).map(|value| (value, slot)))
+            .collect();
+        done.sort_unstable();
+        for (_, slot) in &done {
+            self.waiting[*slot] = None;
+        }
+        done.into_iter().map(|(_, slot)| slot).collect()
+    }
+}
+
+/// GPU timestamps around the blur chains (`SKARN_EFFECTS_TIMING=1`, contract §9.2). Off by
+/// default, in which case nothing of it ever touches Vulkan.
+#[derive(Debug)]
+pub(crate) struct ChainTimer {
+    enabled: bool,
+    /// The pool of `2 * TIMING_RING` timestamps, created on the first timed chain.
+    pool: vk::QueryPool,
+    /// Nanoseconds per timestamp tick.
+    period: f32,
+    /// The bits of a timestamp that mean something.
+    mask: u64,
+    /// The device cannot time (said once).
+    unsupported: bool,
+    ring: TimingRing,
+    /// Query pools created: what "off costs nothing" counts.
+    created: u32,
+}
+
+impl ChainTimer {
+    pub(crate) fn new(enabled: bool) -> ChainTimer {
+        ChainTimer {
+            enabled,
+            pool: vk::QueryPool::null(),
+            period: 0.0,
+            mask: u64::MAX,
+            unsupported: false,
+            ring: TimingRing::default(),
+            created: 0,
+        }
+    }
+
+    /// Makes the pool the first time it is needed; `false` when the device cannot time chains.
+    fn ready(&mut self, device: &Device) -> bool {
+        if self.pool != vk::QueryPool::null() {
+            return true;
+        }
+        if self.unsupported {
+            return false;
+        }
+        // SAFETY: the instance and the physical device are alive as long as `device` is.
+        let bits = unsafe {
+            device
+                .instance
+                .get_physical_device_queue_family_properties(device.physical)
+                .get(device.queue_family as usize)
+                .map_or(0, |family| family.timestamp_valid_bits)
+        };
+        if bits == 0 || device.limits.timestamp_period <= 0.0 || device.limits.timestamp_compute_and_graphics == 0 {
+            tracing::warn!(target: "skarn::effects", "SKARN_EFFECTS_TIMING=1, but this queue cannot write timestamps");
+            self.unsupported = true;
+            return false;
+        }
+        let info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(2 * TIMING_RING as u32);
+        // SAFETY: valid create info.
+        match unsafe { device.device.create_query_pool(&info, None) } {
+            Ok(pool) => {
+                self.pool = pool;
+                self.created += 1;
+                self.period = device.limits.timestamp_period;
+                self.mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                true
+            }
+            Err(err) => {
+                tracing::warn!(target: "skarn::effects", ?err, "cannot create the timestamp pool, chains go untimed");
+                self.unsupported = true;
+                false
+            }
+        }
+    }
+
+    /// How many query pools were ever created (none, with timing off).
+    #[cfg(test)]
+    pub(crate) fn created(&self) -> u32 {
+        self.created
+    }
+
+    /// Destroys the pool. The device must be idle.
+    ///
+    /// # Safety
+    ///
+    /// No submitted command buffer may still use the pool.
+    pub(crate) unsafe fn destroy(&mut self, device: &ash::Device) {
+        if self.pool != vk::QueryPool::null() {
+            device.destroy_query_pool(self.pool, None);
+            self.pool = vk::QueryPool::null();
+        }
+    }
 }
 
 impl VulkanRenderer {
@@ -120,7 +267,11 @@ impl VulkanRenderer {
         let (cb_acquire, cb_render) = (self.slots[slot].cb_acquire, self.slots[slot].cb_render);
 
         let passes = plan.passes();
+        let timed = self.begin_chain_timing(cb_render);
         if let Err(err) = self.record_chain(slot, images, &passes, valid, blur) {
+            if let Some(query) = timed {
+                self.chain_timer.ring.release(query);
+            }
             // Abandon the half-recorded buffers (`prepare_slot` begins them anew next time).
             // SAFETY: the slot's previous submit has completed and nothing was submitted.
             unsafe {
@@ -129,13 +280,27 @@ impl VulkanRenderer {
             }
             return Err(err);
         }
+        if let Some(query) = timed {
+            self.end_chain_timing(cb_render, query);
+        }
         // SAFETY: both buffers are recording and no rendering instance is open.
         unsafe {
             dev.end_command_buffer(cb_render)?;
             dev.end_command_buffer(cb_acquire)?;
         }
         let fence = self.slots[slot].fence;
-        let value = self.submit(&[cb_acquire, cb_render], fence)?;
+        let value = match self.submit(&[cb_acquire, cb_render], fence) {
+            Ok(value) => value,
+            Err(err) => {
+                if let Some(query) = timed {
+                    self.chain_timer.ring.release(query);
+                }
+                return Err(err);
+            }
+        };
+        if let Some(query) = timed {
+            self.chain_timer.ring.submitted(query, value);
+        }
         self.slots[slot].value = value;
         self.next_slot = (slot + 1) % self.slots.len();
         // From this submit on the levels hold content and rest in `SHADER_READ_ONLY_OPTIMAL`.
@@ -143,6 +308,69 @@ impl VulkanRenderer {
             images.level(level).mark_initialized();
         }
         Ok(())
+    }
+
+    /// Writes the first timestamp of a chain into `cb` and returns the query pair it uses; `None`
+    /// (and no Vulkan call at all) when timing is off, the device cannot time, or the ring of
+    /// unread figures is full.
+    fn begin_chain_timing(&mut self, cb: vk::CommandBuffer) -> Option<usize> {
+        if !self.chain_timer.enabled || !self.chain_timer.ready(&self.device) {
+            return None;
+        }
+        let query = self.chain_timer.ring.claim()?;
+        let first = (2 * query) as u32;
+        // SAFETY: `cb` is recording outside a rendering instance and the pool is ours; the pair is
+        // free (its last figures were read), so resetting it cannot race a pending read.
+        unsafe {
+            let dev = &self.device.device;
+            dev.cmd_reset_query_pool(cb, self.chain_timer.pool, first, 2);
+            dev.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, self.chain_timer.pool, first);
+        }
+        Some(query)
+    }
+
+    /// The last timestamp of the chain whose first one [`Self::begin_chain_timing`] wrote.
+    fn end_chain_timing(&mut self, cb: vk::CommandBuffer, query: usize) {
+        // SAFETY: as in `begin_chain_timing`; no rendering instance is open.
+        unsafe {
+            self.device.device.cmd_write_timestamp2(
+                cb,
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                self.chain_timer.pool,
+                (2 * query + 1) as u32,
+            );
+        }
+    }
+
+    /// The GPU time, in nanoseconds, of every timed chain the GPU has finished since the last
+    /// call, oldest first. Never waits: a chain still running is read next time. Empty, and no
+    /// Vulkan call, while timing is off.
+    pub fn take_chain_timings(&mut self) -> Vec<u64> {
+        if !self.chain_timer.enabled || self.chain_timer.pool == vk::QueryPool::null() {
+            return Vec::new();
+        }
+        let Ok(completed) = self.completed_value() else {
+            return Vec::new();
+        };
+        let mut times = Vec::new();
+        for query in self.chain_timer.ring.finished(completed) {
+            let mut ticks = [0u64; 2];
+            // SAFETY: the pair was written by a submit the timeline has passed, so both results
+            // are available and the call does not wait.
+            let read = unsafe {
+                self.device.device.get_query_pool_results(
+                    self.chain_timer.pool,
+                    (2 * query) as u32,
+                    &mut ticks,
+                    vk::QueryResultFlags::TYPE_64,
+                )
+            };
+            if read.is_ok() {
+                let span = ticks[1].wrapping_sub(ticks[0]) & self.chain_timer.mask;
+                times.push((span as f64 * f64::from(self.chain_timer.period)) as u64);
+            }
+        }
+        times
     }
 
     /// Records every pass of a chain into the slot's render command buffer.
@@ -230,5 +458,45 @@ impl VulkanRenderer {
             counted.area += u64::from(extent.width) * u64::from(extent.height);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ring_hands_out_each_slot_until_the_figures_are_read() {
+        let mut ring = TimingRing::default();
+        let slots: Vec<usize> = (0..TIMING_RING).map(|_| ring.claim().expect("a free slot")).collect();
+        assert_eq!(slots, (0..TIMING_RING).collect::<Vec<_>>());
+        assert_eq!(ring.claim(), None, "a full ring leaves the chain untimed instead of waiting");
+        // Submitted out of slot order, read oldest first.
+        ring.submitted(3, 10);
+        ring.submitted(1, 12);
+        ring.submitted(2, 30);
+        assert_eq!(ring.finished(11), [3]);
+        assert!(ring.finished(11).is_empty(), "read once");
+        assert_eq!(ring.finished(12), [1]);
+        // The next in line is slot 0 again, which still waits for a submit that never came.
+        assert_eq!(ring.claim(), None);
+        ring.release(0);
+        assert_eq!(ring.claim(), Some(0));
+    }
+
+    #[test]
+    fn a_chain_not_yet_submitted_is_not_finished_and_a_released_one_is_free() {
+        let mut ring = TimingRing::default();
+        let slot = ring.claim().unwrap();
+        assert!(ring.finished(u64::MAX - 1).is_empty());
+        ring.release(slot);
+        assert_eq!(ring.waiting[slot], None);
+    }
+
+    #[test]
+    fn a_timer_that_is_off_creates_nothing() {
+        let timer = ChainTimer::new(false);
+        assert_eq!(timer.created(), 0);
+        assert_eq!(timer.pool, vk::QueryPool::null());
     }
 }

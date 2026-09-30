@@ -335,6 +335,7 @@ impl SurfaceData {
         color: OutputColor,
         vrr: crate::backend::vrr::VrrState,
     ) -> Self {
+        let blur = BlurContext::named(output.name());
         SurfaceData {
             output,
             connector,
@@ -350,7 +351,7 @@ impl SurfaceData {
             client_cursor_cache: None,
             damage: DamageStats::default(),
             watch: ElementWatch::default(),
-            blur: BlurContext::default(),
+            blur,
             padding: Padding::default(),
             padded_for: None,
             cursor_size_warned: None,

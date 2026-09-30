@@ -130,6 +130,11 @@ pub struct Scissored {
     pub solid: PassCounts,
     pub texture: PassCounts,
     pub shadow: PassCounts,
+    /// The composites of blurred backdrops (EFX.6): what the display frame spent on them.
+    pub backdrop: PassCounts,
+    /// The blur chains' own passes (they run in the turn's jobs, before the frame, into the
+    /// backdrops' private images: pixels of those images, not of the output).
+    pub blur: PassCounts,
     /// Every pass together.
     pub total: PassCounts,
 }
@@ -147,6 +152,8 @@ impl Scissored {
             solid: count(stats.solid),
             texture: count(stats.texture),
             shadow: count(stats.shadow),
+            backdrop: count(stats.backdrop),
+            blur: count(stats.blur),
             total: count(total),
         }
     }
@@ -156,6 +163,8 @@ impl Scissored {
         self.solid.add(other.solid);
         self.texture.add(other.texture);
         self.shadow.add(other.shadow);
+        self.backdrop.add(other.backdrop);
+        self.blur.add(other.blur);
         self.total.add(other.total);
     }
 }
@@ -444,6 +453,8 @@ impl DamageStats {
             damage_percent = format_args!("{percent:.3}"),
             scissored_px = note.scissored.total.area,
             draws = note.scissored.total.draws,
+            backdrop_px = note.scissored.backdrop.area,
+            blur_px = note.scissored.blur.area,
             overlays = note.planes.overlays,
             pointer = note.pointer,
             cursor_plane = note.planes.cursor_plane,

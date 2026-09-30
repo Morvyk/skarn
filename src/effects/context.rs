@@ -45,6 +45,7 @@ use tracing::{debug, warn};
 
 use super::{
     backdrop::{bounding_box, BackdropElement, BackdropRequest, BackdropState},
+    stats::{timing_enabled, BackdropInfo, EffectsStats, GpuTime, LogGate},
     track::{area, beneath, bucket, expand_damage, tidy, Beneath},
 };
 use crate::{
@@ -129,6 +130,12 @@ pub(crate) trait BlurGpu {
 
     /// Runs the blur chain over the `valid` part of `S`.
     fn chain(&mut self, images: &Self::Images, plan: &BlurPlan, valid: Size<i32, Physical>) -> Result<(), String>;
+
+    /// The GPU time in nanoseconds of the chains the GPU has finished since the last call
+    /// (`SKARN_EFFECTS_TIMING=1`; nothing is asked of a GPU that is not timing).
+    fn take_timings(&mut self) -> Vec<u64> {
+        Vec::new()
+    }
 }
 
 /// The real GPU: the display's renderer, and the colour state of the output the list is for.
@@ -171,6 +178,10 @@ impl BlurGpu for RenderGpu<'_> {
             .blur_chain(images, plan, valid)
             .map_err(|err| err.to_string())
     }
+
+    fn take_timings(&mut self) -> Vec<u64> {
+        self.renderer.take_chain_timings()
+    }
 }
 
 /// What the lists of this context are drawn for.
@@ -195,7 +206,19 @@ pub enum Reason {
     Beneath,
 }
 
-/// What the counters say (contract §9.2; EFX.13 shows them).
+impl Reason {
+    /// The word the log and `effects-state` use.
+    pub fn name(self) -> &'static str {
+        match self {
+            Reason::New => "new",
+            Reason::Key => "key",
+            Reason::Beneath => "beneath",
+        }
+    }
+}
+
+/// What the counters say (contract §9.2; [`BlurContext::snapshot`] shows them, `effects-state`
+/// and the `skarn::effects` log carry them out).
 #[derive(Clone, Debug, Default)]
 pub struct BlurStats {
     /// Jobs run (an `S` draw and a chain).
@@ -312,6 +335,10 @@ struct Backdrop {
     look: Option<BlurLook>,
     /// The list it was last asked for in.
     turn: u64,
+    /// What `effects-state` says of it: the plan, `xray` and the alpha of the last request.
+    plan: BlurPlan,
+    xray: bool,
+    alpha: f32,
 }
 
 struct Pooled<I> {
@@ -329,6 +356,13 @@ pub struct BlurContext<I: BlurImage = BlurImages> {
     order: Vec<JobKey>,
     pool: Vec<Pooled<I>>,
     stats: BlurStats,
+    /// The output (or capture) the context is for, as the log names it.
+    name: String,
+    /// `SKARN_EFFECTS_TIMING=1`: the GPU's chain times are read back and reported.
+    timing: bool,
+    gpu: GpuTime,
+    /// The rate limit of the `skarn::effects` line.
+    log: LogGate,
     /// Moves on when the renderer's images may be gone (a session resume, a device reset).
     generation: u64,
     /// The number of the list being built.
@@ -349,6 +383,10 @@ impl<I: BlurImage> Default for BlurContext<I> {
             order: Vec::new(),
             pool: Vec::new(),
             stats: BlurStats::default(),
+            name: String::new(),
+            timing: timing_enabled(),
+            gpu: GpuTime::default(),
+            log: LogGate::default(),
             generation: 1,
             turn: 0,
             admitted: 0,
@@ -405,9 +443,88 @@ impl<I: BlurImage> BlurContext<I> {
         Self::default()
     }
 
+    /// A context for the output called `name`, which is how its log lines say whose they are.
+    pub fn named(name: impl Into<String>) -> Self {
+        BlurContext {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+
     /// The counters.
     pub fn stats(&self) -> &BlurStats {
         &self.stats
+    }
+
+    /// The GPU time of the chains (all zero unless `SKARN_EFFECTS_TIMING=1`).
+    pub fn gpu_time(&self) -> GpuTime {
+        self.gpu
+    }
+
+    /// Whether the GPU's chain times are being read back.
+    #[cfg(test)]
+    fn set_timing(&mut self, on: bool) {
+        self.timing = on;
+    }
+
+    /// Zeroes the counters and the GPU time (`effects-state` with `reset`); what is live (the
+    /// backdrops, the images, the generation) is untouched.
+    pub fn reset_stats(&mut self) {
+        self.stats = BlurStats::default();
+        self.gpu = GpuTime::default();
+    }
+
+    /// Everything `effects-state` says of this output (see [`EffectsStats`]).
+    pub fn snapshot(&self) -> EffectsStats {
+        let mut list: Vec<BackdropInfo> = self
+            .backdrops
+            .iter()
+            .map(|(owner, record)| {
+                let job = self
+                    .jobs
+                    .values()
+                    .find(|job| job.members.iter().any(|member| Rc::ptr_eq(member, &record.state)));
+                let (state, reason) = match job {
+                    Some(job) if job.pending.is_some() => ("pending", job.key.as_ref().map(|_| job.reason)),
+                    Some(job) if job.key.is_some() => ("current", Some(job.reason)),
+                    _ => ("none", None),
+                };
+                BackdropInfo {
+                    owner: format!("{:?}", owner),
+                    shape: record.shape.iter().map(|rect| (*rect).into()).collect(),
+                    levels: record.plan.levels,
+                    offset: record.plan.offset,
+                    reach: record.plan.reach,
+                    xray: record.xray,
+                    alpha: record.alpha,
+                    state,
+                    reason: reason.map(Reason::name),
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            let key = |info: &BackdropInfo| (info.shape.first().map(|r| (r.y, r.x)), info.owner.clone());
+            key(a).cmp(&key(b))
+        });
+        EffectsStats {
+            backdrops: self.backdrops.len(),
+            planned_jobs: self.order.len(),
+            jobs: self.stats.jobs,
+            job_pixels: self.stats.job_pixels,
+            cache_hits: self.stats.cache_hits,
+            budget_deferred: self.stats.budget_deferred,
+            pool_hits: self.stats.pool_hits,
+            pool_misses: self.stats.pool_misses,
+            pooled: self.pool.len(),
+            allocated_bytes: self.allocated_bytes(),
+            refusals: self.stats.refused,
+            failures: self.stats.failures,
+            reasons: self.stats.reasons.iter().copied().map(Reason::name).collect(),
+            generation: self.generation,
+            timing: self.timing,
+            gpu: self.gpu,
+            list,
+        }
     }
 
     /// The video memory the images take, the pool's included.
@@ -493,8 +610,14 @@ impl<I: BlurImage> BlurContext<I> {
             shape: Vec::new(),
             look: None,
             turn: 0,
+            plan,
+            xray: request.params.xray,
+            alpha: request.alpha,
         });
         record.turn = self.turn;
+        record.plan = plan;
+        record.xray = request.params.xray;
+        record.alpha = request.alpha;
         let working = working_state(&spec.color).description;
         let element = BackdropElement::new(record.id.clone(), request, plan, working, record.state.clone());
         Some(SkarnRenderElement::Backdrop(
@@ -732,19 +855,47 @@ impl<I: BlurImage> BlurContext<I> {
             }
             self.jobs.insert(key, job);
         }
+        // The chains the GPU has finished since the last turn (the ones just submitted are read
+        // with a later job: nothing waits, and an idle desktop reads nothing).
+        if self.timing {
+            for ns in gpu.take_timings() {
+                self.gpu.record(ns);
+            }
+        }
         if done.jobs > 0 {
-            debug!(
-                target: "skarn::effects",
-                backdrops = self.backdrops.len(),
-                jobs = done.jobs,
-                px = pixels,
-                deferred = done.deferred,
-                cpu_us = started.elapsed().as_micros() as u64,
-                reason = ?self.stats.reasons.last(),
-                "blur jobs"
-            );
+            self.log_batch(&done, pixels, started.elapsed());
         }
         done
+    }
+
+    /// The `skarn::effects` line of one batch of jobs: at most one per [`super::stats::LOG_INTERVAL`]
+    /// at `debug` (the lines left out are counted in the next), every batch at `trace`.
+    fn log_batch(&mut self, done: &Executed, pixels: u64, cpu: Duration) {
+        if !tracing::enabled!(target: "skarn::effects", tracing::Level::DEBUG) {
+            return;
+        }
+        let unlimited = tracing::enabled!(target: "skarn::effects", tracing::Level::TRACE);
+        let Some(skipped) = self.log.admit(Instant::now(), unlimited) else {
+            return;
+        };
+        let gpu_ms = if self.gpu.chains > 0 {
+            format!("{:.3}", self.gpu.last_ns as f64 / 1e6)
+        } else {
+            "-".to_string()
+        };
+        debug!(
+            target: "skarn::effects",
+            output = %self.name,
+            backdrops = self.backdrops.len(),
+            jobs = done.jobs,
+            px = pixels,
+            deferred = done.deferred,
+            reason = self.stats.reasons.last().map_or("-", |reason| reason.name()),
+            cpu_us = cpu.as_micros() as u64,
+            gpu_ms = %gpu_ms,
+            skipped_lines = skipped,
+            "blur jobs"
+        );
     }
 
     /// One job: images, `S`, the chain, the picture handed to the backdrops.
