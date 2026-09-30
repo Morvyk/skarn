@@ -6,11 +6,14 @@
 //!                  [--icon-colour RRGGBB] [--fullscreen] [--maximized]
 //!                  [--request-activation] [--request-activation-after MS]
 //!                  [--change-colour-after MS] [--then-colour RRGGBB] [--inhibit-idle]
-//!                  [--text TEXT]
+//!                  [--text TEXT] [--alpha A] [--bg-effect X,Y,W,H[;…] | --bg-effect-null]
+//!                  [--kde-blur [X,Y,W,H[;…]]]
 //! ```
 //!
-//! The buffer is Xrgb8888 at scale 1, so an opaque colour passes through Skarn bit-exact. It
-//! follows the size the compositor configures (the given size while that is 0×0).
+//! The buffer is Xrgb8888 at scale 1, so an opaque colour passes through Skarn bit-exact. With
+//! `--alpha A` (0 to 1) it is Argb8888 of the colour at that uniform alpha, premultiplied (the
+//! byte is `round(A * 255)`: 0.5 is 128). It follows the size the compositor configures (the
+//! given size while that is 0×0).
 //! `--icon-colour` sets an xdg_toplevel_icon_v1 of that colour (64×64); `--request-activation`
 //! asks xdg-activation to activate it with a token it asked for itself without an input serial,
 //! as a program in the background does, which a compositor answers by
@@ -18,6 +21,13 @@
 //! `--inhibit-idle` holds a zwp_idle_inhibitor_v1 on its surface, as a video player does;
 //! `--text` writes TEXT in black over the colour, 48 px high from (24, 24), for the OCR scenario
 //! (only the letters of `SKARN`, the digits 1 to 3 and spaces: [`GLYPHS`]).
+//!
+//! The blur flags ask the compositor for the effect behind the window, before its first commit:
+//! `--bg-effect` makes an `ext_background_effect_surface_v1` with that blur region (surface-local
+//! rectangles, `;` between them), `--bg-effect-null` one with the null region, `--kde-blur` an
+//! `org_kde_kwin_blur` (no region: the null region, KDE's whole surface). A compositor without
+//! the global is not an error: the probe prints `{"event":"bg-effect","status":"unsupported"}` (or
+//! `kde-blur`) and carries on. `bg-effect-capabilities` reports the manager's capabilities event.
 //!
 //! It reports on stdout, one JSON object a line: `configure` (size and states), `pointer-enter`,
 //! `pointer-leave`, `button`, `keyboard-enter`, `keyboard-leave`, `key`, `closed`. Lines on stdin
@@ -27,7 +37,10 @@
 //! `popup X Y WxH RRGGBB`, which opens an xdg_popup of that size and colour (a context menu, no
 //! grab) below and to the right of the point (X, Y) of the window, with the default constraint
 //! adjustments (flip and slide), and reports where the compositor put it (`popup-configure`, its
-//! position relative to the window).
+//! position relative to the window), and `alpha A` (repaints at that alpha: `{"event":"alpha",
+//! "alpha":A,"byte":N}`), `bg-effect X,Y,W,H[;…]|null|destroy` and `kde-blur [X,Y,W,H[;…]|off]`
+//! (each sends its request, commits, and prints its `bg-effect` or `kde-blur` line:
+//! `set` with the `regions`, `removed`, `destroyed`, `unset` or `unsupported`).
 
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -37,10 +50,14 @@ use skarn_e2e::wl::{self, ShmBuffer, StdinLines, arg_value, emit, has_flag};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_keyboard, wl_keyboard::WlKeyboard, wl_pointer,
-    wl_pointer::WlPointer, wl_registry::WlRegistry, wl_seat, wl_seat::WlSeat, wl_shm, wl_shm::WlShm,
-    wl_shm_pool::WlShmPool, wl_surface::WlSurface,
+    wl_pointer::WlPointer, wl_region::WlRegion, wl_registry::WlRegistry, wl_seat, wl_seat::WlSeat, wl_shm,
+    wl_shm::WlShm, wl_shm_pool::WlShmPool, wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::ext::background_effect::v1::client::{
+    ext_background_effect_manager_v1::{self, ExtBackgroundEffectManagerV1},
+    ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+};
 use wayland_protocols::wp::idle_inhibit::zv1::client::{
     zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
 };
@@ -58,12 +75,19 @@ use wayland_protocols::xdg::shell::client::{
 use wayland_protocols::xdg::toplevel_icon::v1::client::{
     xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1, xdg_toplevel_icon_v1::XdgToplevelIconV1,
 };
+use wayland_protocols_plasma::blur::client::{
+    org_kde_kwin_blur::OrgKdeKwinBlur, org_kde_kwin_blur_manager::OrgKdeKwinBlurManager,
+};
 
 /// The size of the icon buffer.
 const ICON_SIZE: u32 = 64;
 
 struct State {
     shm: WlShm,
+    /// `--bg-effect`, `--kde-blur` and their commands.
+    effects: wl::EffectClient,
+    /// `--alpha` (the byte of the uniform premultiplied alpha); `None`: an opaque Xrgb8888 buffer.
+    alpha: Option<u8>,
     surface: WlSurface,
     colour: [u8; 3],
     default_size: (u32, u32),
@@ -106,11 +130,11 @@ impl State {
     /// Attaches a buffer of the current size and colour and commits.
     fn paint(&mut self, qh: &QueueHandle<State>) {
         let (width, height) = self.size();
-        let mut pixels = wl::solid(wl_shm::Format::Xrgb8888, width, height, self.colour.map(u16::from));
+        let mut pixels = wl::tinted(width, height, self.colour, None, self.alpha);
         if let Some(text) = &self.text {
             draw_text(&mut pixels, width, height, text);
         }
-        let buffer = ShmBuffer::new(&self.shm, qh, width, height, wl_shm::Format::Xrgb8888, &pixels)
+        let buffer = ShmBuffer::new(&self.shm, qh, width, height, wl::tinted_format(self.alpha), &pixels)
             .expect("cannot make a buffer");
         self.surface.attach(Some(&buffer.buffer), 0, 0);
         self.surface.damage_buffer(0, 0, width as i32, height as i32);
@@ -131,14 +155,14 @@ impl State {
         }
         let (x, y, w, h) = rect;
         let (x1, y1) = ((x + w).min(width), (y + h).min(height));
-        let pixel = u32::from_le_bytes([colour[2], colour[1], colour[0], 0xff]).to_le_bytes();
+        let pixel = wl::argb_pixel(colour, self.alpha.unwrap_or(0xff));
         for row in y..y1 {
             for column in x..x1 {
                 let at = (row as usize * width as usize + column as usize) * 4;
                 self.canvas[at..at + 4].copy_from_slice(&pixel);
             }
         }
-        let buffer = ShmBuffer::new(&self.shm, qh, width, height, wl_shm::Format::Xrgb8888, &self.canvas)
+        let buffer = ShmBuffer::new(&self.shm, qh, width, height, wl::tinted_format(self.alpha), &self.canvas)
             .expect("cannot make a buffer");
         self.surface.attach(Some(&buffer.buffer), 0, 0);
         self.surface
@@ -203,6 +227,8 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let mut state = State {
         shm,
+        effects: wl::EffectClient::bind(&globals, &qh),
+        alpha: arg_value(args, "--alpha").map(wl::parse_alpha).transpose()?,
         surface: surface.clone(),
         colour,
         default_size,
@@ -243,6 +269,20 @@ fn run(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
+    // Before the first commit, so the requests are part of the state the first buffer applies.
+    let mut requests = Vec::new();
+    if let Some(text) = arg_value(args, "--bg-effect") {
+        let request = wl::BgEffect::parse(text)?;
+        requests.push(state.effects.bg_effect(&compositor, &surface, &qh, &request));
+    }
+    if has_flag(args, "--bg-effect-null") {
+        requests.push(state.effects.bg_effect(&compositor, &surface, &qh, &wl::BgEffect::Null));
+    }
+    if let Some(text) = wl::optional_value(args, "--kde-blur") {
+        let request = wl::KdeBlur::parse(text)?;
+        requests.push(state.effects.kde_blur(&compositor, &surface, &qh, &request));
+    }
+    requests.into_iter().for_each(emit);
     surface.commit();
 
     let mut stdin = StdinLines::default();
@@ -276,6 +316,22 @@ fn run(args: &[String]) -> Result<(), String> {
                     let (w, h) = wl::parse_size(words.next().ok_or("patch: no size")?)?;
                     let colour = wl::parse_colour(words.next().ok_or("patch: no colour")?)?;
                     state.patch(&qh, (x, y, w, h), colour);
+                }
+                "alpha" => {
+                    let byte = wl::parse_alpha(rest)?;
+                    state.alpha = Some(byte);
+                    state.paint(&qh);
+                    emit(json!({ "event": "alpha", "alpha": rest.parse::<f64>().ok(), "byte": byte }));
+                }
+                "bg-effect" => {
+                    let line = state.effects.bg_effect(&compositor, &surface, &qh, &wl::BgEffect::parse(rest)?);
+                    surface.commit();
+                    emit(line);
+                }
+                "kde-blur" => {
+                    let line = state.effects.kde_blur(&compositor, &surface, &qh, &wl::KdeBlur::parse(rest)?);
+                    surface.commit();
+                    emit(line);
                 }
                 "popup" => open_popup(&mut state, &compositor, &wm_base, &xdg_surface, rest, &qh)?,
                 "quit" => state.closed = true,
@@ -501,6 +557,21 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
     }
 }
 
+impl Dispatch<ExtBackgroundEffectManagerV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ExtBackgroundEffectManagerV1,
+        event: ext_background_effect_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_background_effect_manager_v1::Event::Capabilities { flags } = event {
+            emit(wl::capabilities_json(flags.into()));
+        }
+    }
+}
+
 impl Dispatch<XdgWmBase, ()> for State {
     fn event(
         _: &mut Self,
@@ -682,6 +753,10 @@ impl Dispatch<WlKeyboard, ()> for State {
 
 delegate_noop!(State: ignore WlCompositor);
 delegate_noop!(State: ignore WlSurface);
+delegate_noop!(State: ignore WlRegion);
+delegate_noop!(State: ignore ExtBackgroundEffectSurfaceV1);
+delegate_noop!(State: ignore OrgKdeKwinBlurManager);
+delegate_noop!(State: ignore OrgKdeKwinBlur);
 delegate_noop!(State: ignore WlShm);
 delegate_noop!(State: ignore WlShmPool);
 delegate_noop!(State: ignore WlBuffer);
