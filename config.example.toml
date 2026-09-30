@@ -335,7 +335,8 @@ vrr = "auto"
 #                               microphone's
 #   "toggle-mute"               mute the default speakers; { toggle-mute = "input" } the
 #                               microphone
-#   { media = "play-pause" }    the media player: "play-pause", "next", "previous", "stop"
+#   { media = "play-pause" }    the media player (the first that is playing, else the first
+#                               listed): "play-pause", "next", "previous", "stop"
 # and a second set of default bindings, added after the one below (so this table
 # overrides them the same way, and default_binds = false drops them too;
 # `skarn --check-config` notes an entry here that overrides one):
@@ -823,7 +824,9 @@ clock_format = "%H:%M"
 clock_tooltip_format = "%H:%M:%S"
 date_format = "%d/%m/%Y"
 
-# The calendar's first column: "monday" ... "sunday". Week numbers are ISO 8601's.
+# The calendar's first column: "monday" ... "sunday". Accepted and checked, but not
+# honoured yet: the calendar starts on Monday whatever this says. Its week numbers are
+# ISO 8601's.
 first_weekday = "monday"
 
 # Answer polkit's password requests (an application asking for administrator rights)

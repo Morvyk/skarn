@@ -214,6 +214,8 @@ but moves nothing: workspaces go home when their output is next plugged in.
 Skarn binds a universal set for a floating compositor that needs nothing but Skarn and a terminal
 (`$TERMINAL`, else kitty). It does not bind media or volume keys, a launcher, a lock screen,
 special workspaces or `Super+0`: those depend on what the user runs, and are the user's to add.
+With the native panel on (`[general] panel = true`, [docs/PANEL.md](PANEL.md)) a second set adds a
+launcher, the clipboard manager, the lock, the wallpaper picker and the media keys, below.
 
 | Chord | Action | |
 |-------|--------|-|
@@ -240,6 +242,29 @@ special workspaces or `Super+0`: those depend on what the user runs, and are the
 
 `Ctrl+Alt+F1` … `F12` (virtual terminal switching) is built in and not a binding.
 
+### The panel's layer
+
+With `[general] panel = true` and `default_binds = true`, these are added after the set above (none
+is on a chord of it) and before `[binds]`; the table is `PANEL_DEFAULT_BINDS` in `src/config/mod.rs`
+(`panel_default_bind_table()`), the same list `skarn --check-config` reads to note a `[binds]` entry
+that overrides one. With the panel off none exists, and the actions answer `unsupported`.
+
+| Chord | Action | Flags | |
+|-------|--------|-------|-|
+| `Super+Space` | `{ panel-toggle = "launcher" }` | | the launcher, above its button |
+| `Super+C` | `{ panel-toggle = "clipboard" }` | | the clipboard manager, at the pointer |
+| `Super+L` | `"lock"` | | the panel's lock screen |
+| `Super+W` | `{ panel-toggle = "wallpaper" }` | | the wallpaper picker |
+| `XF86AudioRaiseVolume` / `XF86AudioLowerVolume` | `{ volume = "+5" }` / `{ volume = "-5" }` | `repeat`, `when-locked` | the default output's volume |
+| `XF86AudioMute` | `{ toggle-mute = "output" }` | `when-locked` | mute the default output |
+| `XF86AudioMicMute` | `{ toggle-mute = "input" }` | `when-locked` | mute the microphone |
+| `XF86AudioPlay`, `XF86AudioPause` | `{ media = "play-pause" }` | `when-locked` | the first playing player, else the first |
+| `XF86AudioNext` / `XF86AudioPrev` | `{ media = "next" }` / `{ media = "previous" }` | `when-locked` | |
+
+There is no default for the control centre or the power grid (`"Super+A" = { panel-toggle =
+"control-centre" }` is the user's to add). A `"Super+Space" = { spawn = "rofi -show drun" }` in
+`[binds]` keeps that chord until it is deleted.
+
 Global shortcuts that applications request through the portal come after Skarn's bindings, so a
 chord the defaults use (`Super+1`, `Print`, `Alt+F4`) is not available to them; `"none"` frees it.
 
@@ -252,7 +277,8 @@ chord the defaults use (`Super+1`, `Print`, `Alt+F4`) is not available to them; 
 * the value `"none"` removes a default (`"Alt+F4" = "none"`);
 * every other entry is added.
 
-So a config lists only what it adds or changes. `[general] default_binds = false` starts from no
+The merge order is the universal set, then the panel's layer (chord by chord, only with the panel
+on), then `[binds]`. So a config lists only what it adds or changes. `[general] default_binds = false` starts from no
 defaults instead, key and pointer bindings alike: only `[binds]` binds anything.
 
 Something must stay bound to `"exit"`: when nothing is after the merge (or the exit binding does
@@ -535,6 +561,23 @@ A lock screen (Quickshell's `WlSessionLock`, swaylock) takes the session through
 
 A change applies at the next lock.
 
+**The panel's own lock screen** (`[general] panel = true`, [docs/PANEL.md](PANEL.md)) is Skarn's, not
+a client's: `Super+L`, the `lock` action, the power grid, `[idle] lock_after`, `loginctl lock-session`
+and going to sleep lock the session; only a PAM success in skarn-auth unlocks it (there is no
+`unlock` action, and a client's `unlock_and_destroy` or logind's `Unlock` does nothing to it). Its
+whole UI is drawn in a band that screenshots and screencasts never contain: a locked output captures
+as `[lock] color`. The keyboard focus is none for the whole lock; physical keys reach the password
+field. A client locker is refused while it holds, unless skarn-auth has failed. If skarn-auth dies
+the lock stays and comes back with it; starting a lock is refused ("Locking is unavailable") when
+skarn-auth cannot check passwords at all. These keys belong to it:
+
+| `[lock]` key | Default | |
+|--------------|---------|-|
+| `pam_service` | `"skarn-lock"` | the PAM service that checks the password (`/etc/pam.d/skarn-lock`, `pam_unix` only: typos never lock the account) |
+| `pam_config_dir` | unset | a directory of your own for that service, which it and its file must own or be root's and not writable by others |
+| `lock_on_sleep` | `true` | lock before suspend or hibernate: logind's delay inhibitor is held until the lock is drawn (4 s at most) |
+| `lock_on_logind_request` | `true` | lock on `loginctl lock-session` |
+
 ## Idle and idle inhibitors
 
 ext-idle-notify tells idle daemons when nobody has used the machine for their timeout. **Activity**
@@ -552,7 +595,7 @@ Idle is **inhibited** while the session is not locked and either:
   nothing awake; or
 * something holds `inhibit-idle`: each IPC connection holds at most one inhibitor, released when
   it disconnects (a crashed script cannot keep the screens on for ever), and all bindings share one
-  (a caffeine toggle: `"Super+C" = "inhibit-idle"`).
+  (a caffeine toggle: `"Super+I" = "inhibit-idle"`).
 
 Inhibition only holds back notifications that asked to respect it
 (`get_idle_notification`, Quickshell's `respectInhibitors`); `get_input_idle_notification` ignores
@@ -579,8 +622,18 @@ off, else every one off.
 | `wake_on_key` | `true` | a key press turns outputs that are off back on |
 | `wake_on_pointer` | `true` | pointer motion, a button or a scroll does too |
 
-Skarn has no idle timeout of its own: an idle daemon (swayidle, Quickshell's `IdleMonitor`) decides
-when to lock and when to switch the screens off, through these protocols or `skarn msg`.
+Without the native panel Skarn has no idle timeout of its own: an idle daemon (swayidle,
+Quickshell's `IdleMonitor`) decides when to lock and when to switch the screens off, through these
+protocols or `skarn msg`. With `[general] panel = true` two more keys act, counted from the last
+activity (or the last config save), held off by the inhibitors above, and both `0 … 86400` seconds
+with 0 meaning never:
+
+| `[idle]` key | Default | |
+|--------------|---------|-|
+| `lock_after` | `300` | lock the session with the panel's lock screen |
+| `screen_off_after` | `600` | turn every output off (a key turns them back on, still locked) |
+
+An idle daemon of your own beside the panel is redundant: drop it.
 
 ## Selections
 

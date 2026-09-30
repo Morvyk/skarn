@@ -2202,4 +2202,114 @@ gpu = "nvidia"
             Some("JetBrainsMono Nerd Font")
         );
     }
+
+    /// Every S2 key of the configuration, as `(table, key)`: `[panel]` and its sub-tables from the
+    /// serialised defaults (so a key added to a struct cannot be forgotten here), the two coordinates
+    /// the defaults leave out, and the S2 keys of the tables S1 owns.
+    fn s2_keys() -> Vec<(String, String)> {
+        fn walk(table: &str, value: &serde_json::Value, keys: &mut Vec<(String, String)>) {
+            for (key, value) in value.as_object().expect("a table") {
+                if value.is_object() {
+                    walk(&format!("{table}.{key}"), value, keys);
+                } else {
+                    keys.push((table.to_owned(), key.clone()));
+                }
+            }
+        }
+        let mut keys = Vec::new();
+        walk("panel", &serde_json::to_value(PanelConfig::default()).unwrap(), &mut keys);
+        keys.push(("panel.weather".into(), "latitude".into()));
+        keys.push(("panel.weather".into(), "longitude".into()));
+        let decorations = serde_json::to_value(DecorationsConfig::default()).unwrap();
+        for key in decorations.as_object().unwrap().keys() {
+            if key == "accent" || key.starts_with("panel_") {
+                keys.push(("decorations".into(), key.clone()));
+            }
+        }
+        for (table, key) in [
+            ("general", "panel"),
+            ("idle", "lock_after"),
+            ("idle", "screen_off_after"),
+            ("lock", "pam_service"),
+            ("lock", "pam_config_dir"),
+            ("lock", "lock_on_sleep"),
+            ("lock", "lock_on_logind_request"),
+        ] {
+            keys.push((table.into(), key.into()));
+        }
+        keys
+    }
+
+    /// The text of `[table]` in `config.example.toml`: from its header line to the next one.
+    fn example_table<'a>(example: &'a str, table: &str) -> &'a str {
+        let header = format!("\n[{table}]\n");
+        let start = example
+            .find(&header)
+            .unwrap_or_else(|| panic!("config.example.toml has no [{table}]"));
+        let body = &example[start + header.len()..];
+        &body[..body.find("\n[").unwrap_or(body.len())]
+    }
+
+    /// The first-cell code spans of the table rows in `### `[table]`` of `docs/PANEL.md`.
+    fn documented_keys<'a>(doc: &'a str, table: &str) -> Vec<&'a str> {
+        let heading = format!("\n### `[{table}]`\n");
+        let start = doc
+            .find(&heading)
+            .unwrap_or_else(|| panic!("docs/PANEL.md has no ### `[{table}]`"));
+        let body = &doc[start + heading.len()..];
+        let body = &body[..body.find("\n#").unwrap_or(body.len())];
+        body.lines()
+            .filter_map(|line| line.strip_prefix('|'))
+            .filter_map(|row| row.split('|').next())
+            .filter_map(|cell| cell.split('`').nth(1))
+            .collect()
+    }
+
+    /// The two documents of the panel state every S2 key: `config.example.toml` has it (set, or
+    /// commented out) in its table, and `docs/PANEL.md` a row for it in the table's section, so a
+    /// key added to the code without either fails here (contract §2.1, DOC.1).
+    #[test]
+    fn every_s2_key_is_in_the_example_and_in_the_guide() {
+        let example = include_str!("../../config.example.toml");
+        let guide = include_str!("../../docs/PANEL.md");
+        let mut missing = Vec::new();
+        for (table, key) in s2_keys() {
+            let text = example_table(example, &table);
+            let set = text.lines().any(|line| {
+                let line = line.trim_start_matches('#').trim_start();
+                line.strip_prefix(key.as_str())
+                    .is_some_and(|rest| rest.trim_start().starts_with('='))
+            });
+            if !set {
+                missing.push(format!("config.example.toml [{table}] {key}"));
+            }
+            if !documented_keys(guide, &table).contains(&key.as_str()) {
+                missing.push(format!("docs/PANEL.md ### `[{table}]` {key}"));
+            }
+        }
+        assert!(missing.is_empty(), "S2 keys missing from the documents: {missing:#?}");
+    }
+
+    /// The reverse for the guide: a row that names no key of its table is a typo or a key that was
+    /// removed. `[idle]`, `[lock]` and `[decorations]` also hold S1 keys, so they are left out of
+    /// this direction.
+    #[test]
+    fn the_guide_lists_no_panel_key_that_does_not_exist() {
+        let guide = include_str!("../../docs/PANEL.md");
+        let keys = s2_keys();
+        let mut tables: Vec<&str> = keys
+            .iter()
+            .map(|(table, _)| table.as_str())
+            .filter(|table| table.starts_with("panel") || *table == "general")
+            .collect();
+        tables.dedup();
+        for table in tables {
+            for key in documented_keys(guide, table) {
+                assert!(
+                    keys.iter().any(|(t, k)| t == table && k == key),
+                    "docs/PANEL.md documents [{table}] {key}, which is not an S2 key"
+                );
+            }
+        }
+    }
 }
