@@ -992,3 +992,117 @@ enable = true
 # Where the GPU's load and memory come from: "auto" (NVIDIA's NVML, then AMD's
 # driver), "nvidia", "amd" or "none".
 gpu = "auto"
+
+
+# ---------------------------------------------------------------------------
+# [blur]: the look of blurred backgrounds (frosted glass behind translucent
+# windows, layer surfaces and panel surfaces). Which surfaces are blurred is
+# decided by the rules below, or by the application itself when it asks for blur
+# (ext-background-effect-v1). The numbers are Hyprland's: a slightly darkened glass.
+# ---------------------------------------------------------------------------
+[blur]
+
+# The master switch. false builds no blur anywhere and withdraws the protocol's
+# capability; opacity rules are not affected.
+enabled = true
+
+# The blur radius in logical pixels (1 ... 128; the same on every scale) and the most
+# down/up levels it may use (1 ... 6): a small size uses fewer levels by itself, so
+# `passes` is a ceiling on the cost, not a quality knob.
+size = 12.0
+passes = 3
+
+# The look, per blurred surface: grain amplitude (0 ... 0.2, hides banding), a
+# multiplier on the blurred colour (0 ... 2), contrast about mid-grey (0 ... 2),
+# a saturation boost (0 ... 1) and how much of it dark colours get (0 ... 1).
+# For plain blur: noise = 0.0, brightness = 1.0, contrast = 1.0, vibrancy = 0.0.
+noise = 0.0117
+brightness = 0.8172
+contrast = 0.8916
+vibrancy = 0.1696
+vibrancy_darkness = 0.0
+
+# Blur only what is below the windows (the wallpaper and the bottom layers): much
+# cheaper while windows move, but a window behind another one is not seen through.
+xray = false
+
+# Honour applications that ask for blur behind their windows (ext-background-effect-v1
+# and KDE's org_kde_kwin_blur). A rule's `blur` still wins over the request.
+client_requests = true
+
+
+# ---------------------------------------------------------------------------
+# [[window_rule]], [[layer_rule]], [[panel_rule]]: opacity and blur by rule.
+#
+# A rule has match fields and effect fields. Rules are read in file order; every rule
+# that matches contributes the fields it sets, and a later rule's field replaces an
+# earlier one's (per field). A rule without match fields matches everything. At most
+# 256 rules in all.
+#
+# Patterns are regular expressions matched against the WHOLE value, case-sensitively
+# (app_id = "kitty" is ^(?:kitty)$; "(?i)kitty" ignores case; "org\\.gnome\\..*" is a
+# prefix). A list matches when any element does, `exclude = { ... }` takes the same
+# match fields and turns the rule off where it matches. Several fields must all match.
+#
+# [[window_rule]] match fields: app_id, title, x11_class, x11_instance, x11_type,
+#   program (the process name), sandbox_app_id (Flatpak), workspace, output, tag, and
+#   true/false tests: xwayland, focused, fullscreen, maximized, minimized, urgent,
+#   floating, modal, dialog, server_decorated.
+# [[layer_rule]] match fields: namespace, layer ("background", "bottom", "top",
+#   "overlay" or a list), output, program.
+# [[panel_rule]] match fields: kind (bar, launcher, calendar, notifications, mixer,
+#   control_centre, task_preview, task_overflow, clipboard, wallpaper_picker,
+#   power_grid, task_menu, tray_menu, tooltip, toast, lock, or the groups popups,
+#   menus, covers, all; a list is allowed), output.
+#
+# Effect fields (all optional):
+#   opacity             0.1 ... 1.0, multiplies the surface's own alpha
+#   opacity_inactive    used instead while the window is not focused (windows)
+#   opacity_fullscreen  used instead of both while it is fullscreen (windows)
+#   blur                true/"on": blur behind it; false/"off": never (also refuses
+#                       the application's request); "client": only when the application
+#                       asks (not for panel surfaces; the lock screen is never blurred)
+#   blur_size 1 ... 128, blur_passes 1 ... 6, blur_noise 0 ... 0.2,
+#   blur_brightness 0 ... 2, blur_contrast 0 ... 2, blur_vibrancy 0 ... 1,
+#   blur_xray true/false: this surface's own look instead of [blur]'s
+#   blur_radius         0 ... 64, corner radius of the blurred shape (windows, layers)
+#   unset               give earlier rules' values back: ["opacity"], ["blur"] (blur and
+#                       every blur_*) or any single field name
+#
+# Popups of a translucent window stay opaque; a window capture shows the window's own
+# pixels, a screenshot of a screen shows what the screen shows.
+# ---------------------------------------------------------------------------
+
+# A translucent terminal, frosted:
+# [[window_rule]]
+# app_id = "kitty"
+# opacity = 0.92
+# opacity_inactive = 0.85
+# blur = true
+# blur_size = 6.0
+
+# A browser is opaque and never blurred, except its picture-in-picture window:
+# [[window_rule]]
+# app_id = ["firefox", "org\\.mozilla\\..*"]
+# exclude = { title = "Picture-in-Picture" }
+# opacity_fullscreen = 1.0
+# blur = false
+
+# A launcher, blurred harder than the rest:
+# [[layer_rule]]
+# namespace = "rofi"
+# layer = "overlay"
+# blur = true
+# blur_size = 20.0
+# opacity = 0.95
+
+# A shell's surfaces are blurred only where the shell asks:
+# [[layer_rule]]
+# namespace = "quickshell.*"
+# blur = "client"
+
+# Skarn's own toasts and tooltips, on one output:
+# [[panel_rule]]
+# kind = ["toast", "tooltip"]
+# output = "DP-1"
+# opacity = 0.9
