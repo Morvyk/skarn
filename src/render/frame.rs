@@ -34,6 +34,59 @@ pub(super) const COLOR_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRa
     layer_count: 1,
 };
 
+/// What a draw is for, to tell the work of a frame apart in [`RenderStats`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pass {
+    /// The background clear of the damaged regions.
+    Clear,
+    /// A solid colour quad.
+    Solid,
+    /// A textured quad (client surfaces, images, thumbnails).
+    Texture,
+    /// A drop shadow.
+    Shadow,
+}
+
+/// The draws of one kind and the pixels their scissors covered (a pixel drawn twice counts
+/// twice: the figure is the fragment work the frame asked for).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PassStats {
+    pub draws: u64,
+    pub area: u64,
+}
+
+/// What the frames drew, per pass: kept by the renderer, read with `take_stats`. Counting is a few
+/// integer additions per draw in every build, so the figures are those of the binary that ships.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderStats {
+    /// Frames begun.
+    pub frames: u64,
+    pub clear: PassStats,
+    pub solid: PassStats,
+    pub texture: PassStats,
+    pub shadow: PassStats,
+}
+
+impl RenderStats {
+    /// Every pass together.
+    pub fn total(&self) -> PassStats {
+        let passes = [self.clear, self.solid, self.texture, self.shadow];
+        PassStats {
+            draws: passes.iter().map(|pass| pass.draws).sum(),
+            area: passes.iter().map(|pass| pass.area).sum(),
+        }
+    }
+
+    fn pass_mut(&mut self, pass: Pass) -> &mut PassStats {
+        match pass {
+            Pass::Clear => &mut self.clear,
+            Pass::Solid => &mut self.solid,
+            Pass::Texture => &mut self.texture,
+            Pass::Shadow => &mut self.shadow,
+        }
+    }
+}
+
 /// Builds a synchronization2 image barrier.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn image_barrier(
@@ -347,6 +400,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
 
         let slot = renderer.acquire_slot()?;
         renderer.prepare_slot(slot)?;
+        renderer.stats.frames += 1;
         let pipelines = renderer.pipelines.get(&renderer.device.device, target.vk_format())?;
 
         let device = &renderer.device;
@@ -511,13 +565,16 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
     }
 
     /// Draws the unit quad mapped to `rect` (absolute output-space pixels) with `pc`.
-    fn draw_quad(&mut self, rect: Rectangle<i32, Physical>, pc: &mut PushConstants) {
+    fn draw_quad(&mut self, pass: Pass, rect: Rectangle<i32, Physical>, pc: &mut PushConstants) {
         if rect.size.w <= 0 || rect.size.h <= 0 {
             return;
         }
         let Some(scissor) = self.scissor_for(rect) else {
             return;
         };
+        let counted = self.renderer.stats.pass_mut(pass);
+        counted.draws += 1;
+        counted.area += u64::from(scissor.extent.width) * u64::from(scissor.extent.height);
         pc.quad_rect = [
             rect.loc.x as f32,
             rect.loc.y as f32,
@@ -547,6 +604,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
 
     /// Draws `color` (converted with `conversion`) over the clamped damage rectangles of
     /// `dest`.
+    #[allow(clippy::too_many_arguments)]
     fn draw_solid_internal(
         &mut self,
         dest: Rectangle<i32, Physical>,
@@ -555,6 +613,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         blend: bool,
         conversion: &Conversion,
         clip: Option<CornerClip>,
+        pass: Pass,
     ) {
         if damage.is_empty() {
             return;
@@ -574,7 +633,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
         for rect in damage {
             let rect = clamp_damage(*rect, dest.size);
             let abs = Rectangle::new(dest.loc + rect.loc, rect.size);
-            self.draw_quad(abs, &mut pc);
+            self.draw_quad(pass, abs, &mut pc);
         }
     }
 
@@ -646,7 +705,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             pc.uv_mat = [uv.0[0][0], uv.0[0][1], uv.0[1][0], uv.0[1][1]];
             pc.uv_off = [uv.0[2][0], uv.0[2][1], alpha, tint];
             let abs = Rectangle::new(dest.loc + rect.loc, rect.size);
-            self.draw_quad(abs, &mut pc);
+            self.draw_quad(Pass::Texture, abs, &mut pc);
         }
     }
 
@@ -767,7 +826,7 @@ impl VulkanFrame<'_, '_> {
         for rect in damage {
             let rect = clamp_damage(*rect, dst.size);
             let abs = Rectangle::new(dst.loc + rect.loc, rect.size);
-            self.draw_quad(abs, &mut pc);
+            self.draw_quad(Pass::Shadow, abs, &mut pc);
         }
     }
 }
@@ -788,7 +847,7 @@ impl Frame for VulkanFrame<'_, '_> {
             return Ok(());
         }
         let dest = Rectangle::from_size(self.output_size);
-        self.draw_solid_internal(dest, at, color, false, &conversion, None);
+        self.draw_solid_internal(dest, at, color, false, &conversion, None, Pass::Clear);
         Ok(())
     }
 
@@ -800,7 +859,7 @@ impl Frame for VulkanFrame<'_, '_> {
     ) -> Result<(), VulkanError> {
         let conversion = self.take_conversion();
         let clip = self.take_clip();
-        self.draw_solid_internal(dst, damage, color, !color.is_opaque(), &conversion, clip);
+        self.draw_solid_internal(dst, damage, color, !color.is_opaque(), &conversion, clip, Pass::Solid);
         Ok(())
     }
 

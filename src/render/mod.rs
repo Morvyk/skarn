@@ -99,7 +99,7 @@ use upload::UploadBatch;
 // Public API re-exports (the backend and shell modules compile against these names).
 #[allow(unused_imports)]
 pub use export::{PendingReadback, VulkanTextureMapping};
-pub use frame::{shadow_coverage, CornerClip, ShadowParams, VulkanFrame};
+pub use frame::{shadow_coverage, CornerClip, PassStats, RenderStats, ShadowParams, VulkanFrame};
 pub use sync::VulkanFence;
 pub use texture::{VulkanTarget, VulkanTexture};
 
@@ -237,6 +237,8 @@ pub struct VulkanRenderer {
     output_color: OutputColorState,
     /// The conversion computed for the last source description drawn (with `output_color`).
     conversion_cache: Option<(ImageDescription, Conversion)>,
+    /// What the frames since the last [`VulkanRenderer::take_stats`] drew.
+    stats: RenderStats,
 }
 
 impl fmt::Debug for VulkanRenderer {
@@ -333,6 +335,7 @@ impl VulkanRenderer {
             scratch_opaque: Vec::new(),
             output_color: OutputColorState::SDR,
             conversion_cache: None,
+            stats: RenderStats::default(),
         };
         // From here on `Drop` cleans up whatever has been created.
 
@@ -455,6 +458,13 @@ impl VulkanRenderer {
             .min(limits.max_framebuffer_width)
             .min(limits.max_framebuffer_height);
         i32::try_from(side).unwrap_or(i32::MAX)
+    }
+
+    /// What the frames drew since the last call (draws and the pixels their scissors covered, per
+    /// pass), and starts counting anew. The backend takes it around one output's render, so the
+    /// figures are that frame's: the measure of how much GPU work a frame cost.
+    pub fn take_stats(&mut self) -> RenderStats {
+        std::mem::take(&mut self.stats)
     }
 
     /// Sets how the render targets of the following frames are encoded (SDR sRGB passthrough
