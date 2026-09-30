@@ -201,9 +201,11 @@ it reached. Made of the same elements, a hover change is two colours changing an
 widgets.
 
 Components follow the same rule: emit the same elements in every state (transparent when off).
-Adding or removing an element damages the whole output once. Two quirks worth knowing: equal texts
-share one texture, so a label that changes to another label's text damages both; and opening a
-popup damages the whole output once, because every element behind it changes z-index (L40).
+Adding or removing an element damages the whole output once. Two things worth knowing: opening a
+popup damages the whole output once, because every element behind it changes z-index (L40); and
+every texture primitive draws from a buffer of its own, however many show the same text or icon,
+because the tracker follows an element by its buffer's id and forgets where the first of two
+elements of one id was (a label that changed then left its old picture on screen, L58).
 
 ## 4. Layout with measurement
 

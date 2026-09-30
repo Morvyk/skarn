@@ -483,8 +483,6 @@ pub enum Prim {
 
 impl Prim {
     /// The primitive's identity.
-    // Read by the tests; the painter takes it apart itself.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn key(&self) -> PrimKey {
         match self {
             Prim::Fill { key, .. }

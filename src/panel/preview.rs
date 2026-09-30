@@ -626,7 +626,11 @@ pub(crate) fn preview_clock(
     let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
     let (elements, whole) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
     render(renderer, &mut tracker, &mut target, 0, &elements)?;
-    report.check(&format!("{name}: elements"), whole, "one element per primitive but missing icons");
+    report.check(
+        &format!("{name}: elements"),
+        whole,
+        "one element per primitive but missing icons",
+    );
     let clock = scene.widget(CLOCK);
     let bubble = scene.host.rect(tooltip).unwrap_or_default();
     let label = scene.ui.tooltip.as_ref().map(|open| open.text.to_plain());
@@ -681,7 +685,11 @@ pub(crate) fn preview_clock(
     let (elements, whole) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
     println!("  {name}: paint {:?}", started.elapsed());
     render(renderer, &mut tracker, &mut target, 0, &elements)?;
-    report.check(&format!("{name}: elements"), whole, "one element per primitive but missing icons");
+    report.check(
+        &format!("{name}: elements"),
+        whole,
+        "one element per primitive but missing icons",
+    );
     let card = scene.host.rect(popup).unwrap_or_default();
     let clock = scene.widget(CLOCK);
     let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
@@ -753,6 +761,19 @@ pub(crate) fn preview_clock(
         format!("damage {damage:?} at {clock:?} and {time:?}"),
     );
     Ok(())
+}
+
+/// Whether two renders of one frame are the same picture: within a level of 255 on an SDR output
+/// and a few units of the last place of each half-float channel on an HDR one (a rounded edge
+/// drawn twice, or blending in another order, rounds differently). A stale glyph is far more.
+fn same_picture(a: &[u8], b: &[u8], bytes_per_pixel: usize) -> bool {
+    if bytes_per_pixel != 8 {
+        return a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= 1);
+    }
+    a.chunks_exact(2).zip(b.chunks_exact(2)).all(|(x, y)| {
+        let (x, y) = (u16::from_le_bytes([x[0], x[1]]), u16::from_le_bytes([y[0], y[1]]));
+        x.abs_diff(y) <= 16
+    })
 }
 
 /// Whether `damage` touches each of `widgets` and nothing outside them (a pixel for rounding).
@@ -1378,9 +1399,14 @@ pub(crate) fn preview_mixer(
     dir: &Path,
     report: &mut Report,
 ) -> Result<(), Box<dyn Error>> {
+    use skarn_panel_proto::{
+        common::DomainSet,
+        panel::{AudioDevice, Object},
+    };
+
     use super::{
         component::PanelActivation,
-        core::{ControlKey, ControlValue},
+        core::{model::Staged, ControlKey, ControlValue},
         host::MouseButton,
     };
 
@@ -1468,9 +1494,7 @@ pub(crate) fn preview_mixer(
     );
 
     // The output at 65 %, as its control shows it while dragged: its toggle (past 50 %), its
-    // percentage and its slider change, and the button's glyph and caption; nothing else. Not
-    // 60 %: the painter shares one texture between equal texts, and a stream already shows 60 %,
-    // whose element would then be damaged too.
+    // percentage and its slider change, and the button's glyph and caption; nothing else.
     let widgets: Vec<Rect> = mixer::node_widgets(fixtures::SPEAKERS)
         .iter()
         .filter_map(|widget| scene.host.widget_rect(popup, *widget))
@@ -1495,6 +1519,38 @@ pub(crate) fn preview_mixer(
         &format!("{name}: a volume damages its level and the button only"),
         widgets.len() == 4 && level.as_deref() == Some("65%") && damaged_exactly(&damage, &widgets, scale),
         format!("{level:?}, damage {damage:?} within {widgets:?}"),
+    );
+
+    // A drag walked down from 100 %, where the output's percentage reads what a stream's does:
+    // every frame the damage tracker draws must be the picture a fresh full draw makes of the
+    // same elements. (Two elements of one texture had one id, the tracker forgot where the
+    // first was, and the old "100%"'s leading 1 stayed for good: "190%", "150%", "130%".) The
+    // CPU model above knows fills, not text, so only this comparison sees it.
+    let mut fresh_target = renderer.create_buffer(output.fourcc(), (output.size.w, output.size.h).into())?;
+    let mut stale = Vec::new();
+    for percent in (50..=100).rev() {
+        scene.ui.world.controls.insert(
+            ControlKey::Volume(fixtures::SPEAKERS),
+            ControlValue::Volume(percent as f32 / 100.0),
+        );
+        scene.ui.bump(&mut scene.host, scene.bar);
+        scene.ui.bump(&mut scene.host, popup);
+        scene.settle(&mut deco);
+        let (elements, _) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+        render(renderer, &mut tracker, &mut target, 1, &elements)?;
+        let drawn = read(renderer, &target, output.fourcc())?;
+        let mut fresh_tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+        render(renderer, &mut fresh_tracker, &mut fresh_target, 0, &elements)?;
+        let fresh = read(renderer, &fresh_target, output.fourcc())?;
+        let bytes_per_pixel = drawn.len() / (output.size.w as usize * output.size.h as usize).max(1);
+        if !same_picture(&drawn, &fresh, bytes_per_pixel) {
+            stale.push(percent);
+        }
+    }
+    report.check(
+        &format!("{name}: a drag from 100 % to 50 % leaves no stale pixels"),
+        stale.is_empty(),
+        format!("the incremental draw differs from a fresh one at {stale:?}"),
     );
 
     // The Devices tab: a block per card, the headset's Off.
@@ -1550,6 +1606,52 @@ pub(crate) fn preview_mixer(
         &format!("{name}: idle second render"),
         damage.is_none(),
         format!("damage {damage:?}"),
+    );
+
+    // Profiles switched as a click does it, the headset's "Off" staying on show: the HDMI card
+    // goes Off (and reads what the headset's dropdown reads), back, and Off again. Every frame
+    // must be what a fresh draw makes of it, or the card would show its old profile after the
+    // click.
+    let mut stale = Vec::new();
+    for (step, active) in [(1, 0), (2, 3), (3, 0), (4, 3)] {
+        let hdmi = fixtures::audio()
+            .into_iter()
+            .find_map(|object| match object {
+                Object::AudioDevice(card) if card.id == fixtures::HDMI_CARD => Some(card),
+                _ => None,
+            })
+            .expect("the fixture has the HDMI card");
+        let mut model = fixtures::model();
+        model
+            .stage(Staged::Upsert(Object::AudioDevice(AudioDevice { active, ..hdmi })))
+            .expect("the fixture stays within the bounds");
+        model.apply_done().expect("the fixture applies");
+        scene.ui.world.changed = DomainSet::AUDIO;
+        for component in &mut scene.ui.components {
+            component.model_changed(&model, &scene.ui.world);
+        }
+        let ui = &mut scene.ui;
+        if let Some(open) = ui.popup.as_mut() {
+            open.popup.model_changed(&model, &ui.world);
+        }
+        scene.ui.bump(&mut scene.host, scene.bar);
+        scene.ui.bump(&mut scene.host, popup);
+        scene.settle(&mut deco);
+        let (elements, _) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
+        render(renderer, &mut tracker, &mut target, 1, &elements)?;
+        let drawn = read(renderer, &target, output.fourcc())?;
+        let mut fresh_tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
+        render(renderer, &mut fresh_tracker, &mut fresh_target, 0, &elements)?;
+        let fresh = read(renderer, &fresh_target, output.fourcc())?;
+        let bytes_per_pixel = drawn.len() / (output.size.w as usize * output.size.h as usize).max(1);
+        if !same_picture(&drawn, &fresh, bytes_per_pixel) {
+            stale.push(step);
+        }
+    }
+    report.check(
+        &format!("{name}: a card's profile switched leaves no stale pixels"),
+        stale.is_empty(),
+        format!("the incremental draw differs from a fresh one at steps {stale:?}"),
     );
     Ok(())
 }
@@ -1966,7 +2068,11 @@ pub(crate) fn preview_launcher(
     let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
     let (elements, whole) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
     render(renderer, &mut tracker, &mut target, 0, &elements)?;
-    report.check(&format!("{name}: elements"), whole, "one element per primitive but missing icons");
+    report.check(
+        &format!("{name}: elements"),
+        whole,
+        "one element per primitive but missing icons",
+    );
     let card = scene.host.rect(popup).unwrap_or_default();
     let bar_top = scene.origin().y;
     let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
@@ -2069,7 +2175,11 @@ pub(crate) fn preview_launcher(
     let mut tracker = OutputDamageTracker::new(output.size, scale, Transform::Normal);
     let (elements, whole) = layers.elements(renderer, &mut deco, &scene, &surfaces, output);
     render(renderer, &mut tracker, &mut target, 0, &elements)?;
-    report.check(&format!("{name}: elements"), whole, "one element per primitive but missing icons");
+    report.check(
+        &format!("{name}: elements"),
+        whole,
+        "one element per primitive but missing icons",
+    );
     let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
     let anchor = |key: &str| anchors.iter().find(|anchor| anchor.key == key);
     let apps: Vec<&str> = anchors
@@ -2947,7 +3057,9 @@ pub(crate) fn preview_control_centre(
     let anchors = scene.host.anchors(fixtures::OUTPUT, &scene.ui);
     let anchor = |key: &str| anchors.iter().find(|anchor| anchor.key == key);
     let label = |key: &str| anchor(key).and_then(|anchor| anchor.label.clone());
-    let power = anchor("control-centre:power").map(|anchor| anchor.rect).unwrap_or_default();
+    let power = anchor("control-centre:power")
+        .map(|anchor| anchor.rect)
+        .unwrap_or_default();
     report.check(
         &format!("{name}: the control centre"),
         anchors
@@ -2975,10 +3087,15 @@ pub(crate) fn preview_control_centre(
             && label("control-centre:title").as_deref() == Some("Aurora")
             && label("control-centre:dial:cpu").as_deref() == Some("37%")
             && label("control-centre:dial:vram").as_deref() == Some("94%"),
-        format!("card {card:?} above the button {button:?}, power {power:?}, {} anchors", anchors.len()),
+        format!(
+            "card {card:?} above the button {button:?}, power {power:?}, {} anchors",
+            anchors.len()
+        ),
     );
     // Two cards side by side under the weather: the media card left, the monitor right.
-    let media_card = anchor("control-centre:media").map(|anchor| anchor.rect).unwrap_or_default();
+    let media_card = anchor("control-centre:media")
+        .map(|anchor| anchor.rect)
+        .unwrap_or_default();
     let dial = |name: &str| {
         anchor(&format!("control-centre:dial:{name}"))
             .map(|anchor| anchor.rect)
@@ -2992,7 +3109,12 @@ pub(crate) fn preview_control_centre(
             && dial("cpu").loc.y < dial("ram").loc.y
             && dial("gpu").loc.y < dial("vram").loc.y
             && dial("cpu").loc.x > media_card.loc.x + media_card.size.w,
-        format!("media {media_card:?}, dials {:?} {:?} {:?}", dial("cpu"), dial("gpu"), dial("ram")),
+        format!(
+            "media {media_card:?}, dials {:?} {:?} {:?}",
+            dial("cpu"),
+            dial("gpu"),
+            dial("ram")
+        ),
     );
 
     let pixels = read(renderer, &target, output.fourcc())?;
@@ -3022,10 +3144,7 @@ pub(crate) fn preview_control_centre(
         .widget_rect(popup, clock_card::RING_WIDGET)
         .unwrap_or_default();
     let seek = scene.host.widget_rect(popup, media::SEEK).unwrap_or_default();
-    let times = Rect::new(
-        (seek.loc.x, seek.loc.y + seek.size.h).into(),
-        (seek.size.w, 18).into(),
-    );
+    let times = Rect::new((seek.loc.x, seek.loc.y + seek.size.h).into(), (seek.size.w, 18).into());
 
     // The pointer on the power button: its disc lights `negative`, nothing else changes but the
     // slider's position, which moves with the scene's clock.
@@ -3066,7 +3185,9 @@ pub(crate) fn preview_control_centre(
     // The CPU at 80 %: its dial eases over 300 ms, damaging its own cell; then nothing changes.
     let mut hot: Stats = fixtures::stats();
     hot.cpu_percent = Some(80.0);
-    model.stage(Staged::Upsert(Object::Stats(hot))).expect("the fixture stays within the bounds");
+    model
+        .stage(Staged::Upsert(Object::Stats(hot)))
+        .expect("the fixture stays within the bounds");
     model.apply_done().expect("the fixture applies");
     scene.ui.world.changed = DomainSet::STATS;
     for component in &mut scene.ui.components {
