@@ -13,16 +13,25 @@
 //!   [`Effects`] state with its generation and counters, and where a window's and a layer
 //!   surface's resolution is stored and recomputed (EFX.4);
 //! * [`view`]: what the list builders read: the alpha of a window or a layer surface, the
-//!   [`view::EffectsMode`] of a list, and a window's surfaces with its popups left opaque (EFX.7).
+//!   [`view::EffectsMode`] of a list, and a window's surfaces with its popups left opaque (EFX.7);
+//! * [`blurred`], [`backdrop`], [`track`], [`context`]: blur as the display draws it (EFX.8): the
+//!   decision ([`blurred::blur_spec`]) and the list builders' [`blurred::BlurScene`], the
+//!   [`backdrop::BackdropElement`] in the list, the tracking arithmetic, and the
+//!   [`context::BlurContext`] that keeps every backdrop's picture current (`track`, `execute`),
+//!   its pool and its budgets.
 
+pub mod backdrop;
+pub mod blurred;
 pub mod client;
 pub mod config;
+pub mod context;
 pub mod layer;
 pub mod pattern;
 pub mod protocol;
 pub mod rules;
 pub mod state;
 pub mod subject;
+pub mod track;
 pub mod view;
 pub mod window;
 

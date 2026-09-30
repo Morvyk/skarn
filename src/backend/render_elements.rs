@@ -66,8 +66,12 @@ use crate::{
     color::{protocol::ColorManagementState, ImageDescription, OutputColorState},
     cursor::{Cursor, CursorFrame},
     decor::Decorations,
+    effects::{
+        backdrop::BackdropElement,
+        blurred::{BlurScene, WindowPlace},
+        view::{layer_alpha, window_alpha, window_alpha_with, window_surface_elements, EffectsMode},
+    },
     panel::host::{scene::ShellScene, Band},
-    effects::view::{layer_alpha, window_alpha, window_alpha_with, window_surface_elements, EffectsMode},
     render::{CornerClip, ShadowParams, VulkanError, VulkanFrame, VulkanRenderer, VulkanTexture},
 };
 
@@ -142,7 +146,6 @@ impl<E: Element> ColorManaged<E> {
     }
 
     /// The wrapped element.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn inner(&self) -> &E {
         &self.inner
     }
@@ -249,6 +252,9 @@ smithay::backend::renderer::element::render_elements! {
     Physical = ColorManaged<PhysicalTexture>,
     /// The drop shadow of a shell surface or a kit card ([`ShadowElement`], sRGB SDR).
     Shadow = ColorManaged<ShadowElement>,
+    /// The blurred picture of what is behind a surface ([`BackdropElement`], the output's linear
+    /// working state).
+    Backdrop = ColorManaged<BackdropElement>,
     /// A pixel that draws nothing, to keep the damage tracker's z-indices where they were
     /// ([`crate::backend::padding`]).
     Pad = PadElement,
@@ -263,6 +269,7 @@ impl std::fmt::Debug for SkarnRenderElement {
             Self::Thumbnail(e) => f.debug_tuple("Thumbnail").field(e).finish(),
             Self::Physical(e) => f.debug_tuple("Physical").field(e).finish(),
             Self::Shadow(e) => f.debug_tuple("Shadow").field(e).finish(),
+            Self::Backdrop(e) => f.debug_tuple("Backdrop").field(e).finish(),
             Self::Pad(e) => f.debug_tuple("Pad").field(e).finish(),
             Self::_GenericCatcher(_) => f.write_str("_GenericCatcher"),
         }
@@ -667,12 +674,32 @@ pub struct OutputContent {
     /// The session is locked: the generation of the lock the list shows, and whether the
     /// output's lock surface is in it ([`crate::lock`]; the backend reports it for `locked`).
     pub lock: Option<(u64, bool)>,
+    /// Where the elements below every window begin in the list (the layers below the windows and
+    /// the wallpaper band): the start of what an `xray` backdrop blurs. `None` in the fullscreen and
+    /// lock lists, which have no backdrops. The index is in the list as built; the padding moves it
+    /// ([`padded_index`]).
+    pub xray_start: Option<usize>,
+}
+
+/// The index in `padded` of the element that was at `original` in the list before
+/// [`crate::backend::padding::Padding::apply`] put pads into it (or `padded.len()` when there are
+/// not that many elements).
+pub fn padded_index(padded: &[SkarnRenderElement], original: usize) -> usize {
+    padded
+        .iter()
+        .enumerate()
+        .filter(|(_, element)| !matches!(element, SkarnRenderElement::Pad(_)))
+        .nth(original)
+        .map_or(padded.len(), |(index, _)| index)
 }
 
 /// The elements of the layer surfaces of `map` that are on one of `layers`, front to back.
 ///
 /// `layers` is a set rather than one layer so that the caller keeps the stacking order the map
 /// gives (overlay above top, and within a layer the most recently mapped in front).
+///
+/// A layer surface that is blurred (`blur`, a rule or its client's request) gets its backdrop
+/// right behind its own elements.
 fn layer_elements(
     map: &LayerMap,
     layers: &[smithay::wayland::shell::wlr_layer::Layer],
@@ -681,6 +708,7 @@ fn layer_elements(
     output_color: &OutputColorState,
     content: &mut OutputContent,
     hidden: Hidden<'_>,
+    mut blur: Option<&mut BlurScene<'_>>,
 ) -> Vec<SkarnRenderElement> {
     let mut elements = Vec::new();
     for surface in map
@@ -701,11 +729,18 @@ fn layer_elements(
                 scale,
                 layer_alpha(surface, EffectsMode::Display),
             );
-        elements.extend(surface_elements.into_iter().map(|element| {
-            let source = descriptions.get(element.id());
-            content.hdr_content |= source.is_hdr();
-            SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color))
-        }));
+        let surface_elements: Vec<SkarnRenderElement> = surface_elements
+            .into_iter()
+            .map(|element| {
+                let source = descriptions.get(element.id());
+                content.hdr_content |= source.is_hdr();
+                SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color))
+            })
+            .collect();
+        let backdrop = blur.as_deref_mut().and_then(|blur| blur.layer(surface, geometry, &surface_elements));
+        elements.extend(surface_elements);
+        // Behind the surface's own elements: what is in front of the backdrop is drawn over it.
+        elements.extend(backdrop);
     }
     elements
 }
@@ -742,7 +777,9 @@ fn lock_surface_elements(
 /// output's own scale.
 ///
 /// `marks` receives the groups of the list (the overlays, the panel's front bands, the bar, each
-/// window), for [`crate::backend::padding::Padding::apply`].
+/// window), for [`crate::backend::padding::Padding::apply`]. `blur` is the display's blur
+/// ([`crate::effects::blurred`]): the backdrops of the blurred windows and layer surfaces go into the
+/// list; a capture's list has none.
 #[allow(clippy::too_many_arguments)]
 pub fn output_elements(
     output: &Output,
@@ -753,9 +790,10 @@ pub fn output_elements(
     output_color: &OutputColorState,
     shell: Option<&mut ShellScene<'_>>,
     marks: &mut Vec<Mark>,
+    blur: Option<&mut BlurScene<'_>>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
     let scale = Scale::from(output.current_scale().fractional_scale());
-    output_elements_except(
+    output_elements_with(
         output,
         space,
         decorations,
@@ -766,6 +804,7 @@ pub fn output_elements(
         &|_| false,
         shell,
         Some(marks),
+        blur,
     )
 }
 
@@ -901,8 +940,29 @@ pub fn output_elements_except(
     output_color: &OutputColorState,
     scale: Scale<f64>,
     hidden: Hidden<'_>,
+    shell: Option<&mut ShellScene<'_>>,
+    marks: Option<&mut Vec<Mark>>,
+) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
+    output_elements_with(output, space, decorations, custom, renderer, output_color, scale, hidden, shell, marks, None)
+}
+
+/// [`output_elements_except`] with the blur: every window and layer surface that is blurred has its
+/// backdrop placed behind its own elements (contract §4.7), and a fullscreen or locked output's
+/// list has none (there is nothing behind what it shows). `blur` is the display's; captures pass
+/// `None` until they have a context of their own.
+#[allow(clippy::too_many_arguments)]
+pub fn output_elements_with(
+    output: &Output,
+    space: &Space<Window>,
+    decorations: &mut Decorations,
+    custom: Vec<SkarnRenderElement>,
+    renderer: &mut VulkanRenderer,
+    output_color: &OutputColorState,
+    scale: Scale<f64>,
+    hidden: Hidden<'_>,
     mut shell: Option<&mut ShellScene<'_>>,
     mut marks: Option<&mut Vec<Mark>>,
+    mut blur: Option<&mut BlurScene<'_>>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
     let mut content = OutputContent::default();
     let mut elements = custom;
@@ -954,6 +1014,7 @@ pub fn output_elements_except(
             output_color,
             &mut content,
             hidden,
+            None,
         ));
         // Its dialogs, front to back, between the overlay layer and the window.
         if let Some(output_geometry) = space.output_geometry(output) {
@@ -1006,14 +1067,32 @@ pub fn output_elements_except(
         // Each layer on its own, so the toast band goes between them.
         let (overlay, top) = crate::layer::ABOVE.split_at(1);
         (
-            layer_elements(&map, overlay, renderer, scale, output_color, &mut content, hidden),
-            layer_elements(&map, top, renderer, scale, output_color, &mut content, hidden),
+            layer_elements(&map, overlay, renderer, scale, output_color, &mut content, hidden, blur.as_deref_mut()),
+            layer_elements(&map, top, renderer, scale, output_color, &mut content, hidden, blur.as_deref_mut()),
         )
     } else {
-        let above = layer_elements(&map, &crate::layer::ABOVE, renderer, scale, output_color, &mut content, hidden);
+        let above = layer_elements(
+            &map,
+            &crate::layer::ABOVE,
+            renderer,
+            scale,
+            output_color,
+            &mut content,
+            hidden,
+            blur.as_deref_mut(),
+        );
         (above, Vec::new())
     };
-    let below = layer_elements(&map, &crate::layer::BELOW, renderer, scale, output_color, &mut content, hidden);
+    let below = layer_elements(
+        &map,
+        &crate::layer::BELOW,
+        renderer,
+        scale,
+        output_color,
+        &mut content,
+        hidden,
+        blur.as_deref_mut(),
+    );
     drop(map);
     elements.extend(band(&mut shell, Band::Popup, decorations, renderer));
     elements.extend(overlay_layer);
@@ -1029,7 +1108,7 @@ pub fn output_elements_except(
     // `Space::refresh`. Front to back, like `Space::render_elements_for_output`.
     let mut groups: Vec<(Window, Vec<SkarnRenderElement>)> = Vec::new();
     for window in space.elements().rev().filter(|window| !is_hidden(window, hidden)) {
-        let group = framed_window_elements(
+        let group = framed_window_elements_blurred(
             window,
             space,
             decorations,
@@ -1039,6 +1118,7 @@ pub fn output_elements_except(
             output_color,
             &mut content,
             EffectsMode::Display,
+            blur.as_deref_mut(),
         );
         if !group.is_empty() {
             groups.push((window.clone(), group));
@@ -1054,6 +1134,8 @@ pub fn output_elements_except(
         elements.extend(group);
         note(&mut marks, Slot::Window(window), start..elements.len());
     }
+    // What an `xray` backdrop blurs begins here: below every window.
+    content.xray_start = Some(elements.len());
     elements.extend(below);
     elements.extend(band(&mut shell, Band::Wallpaper, decorations, renderer));
     (elements, CLEAR_COLOR, content)
@@ -1077,6 +1159,38 @@ pub(crate) fn framed_window_elements(
     output_color: &OutputColorState,
     content: &mut OutputContent,
     mode: EffectsMode,
+) -> Vec<SkarnRenderElement> {
+    framed_window_elements_blurred(
+        window,
+        space,
+        decorations,
+        output_geometry,
+        renderer,
+        scale,
+        output_color,
+        content,
+        mode,
+        None,
+    )
+}
+
+/// [`framed_window_elements`] with the window's backdrop: when `blur` has one for it (a rule or its
+/// client's request, and something of it translucent), it is the last element of the group, behind
+/// the surfaces and the decoration: what it blurs is everything behind the window, so the window's
+/// own titlebar and border, which a backdrop never covers, are in front of it and in no beneath
+/// list (a hover on the titlebar re-blurs nothing).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn framed_window_elements_blurred(
+    window: &Window,
+    space: &Space<Window>,
+    decorations: &mut Decorations,
+    output_geometry: Rectangle<i32, Logical>,
+    renderer: &mut VulkanRenderer,
+    scale: Scale<f64>,
+    output_color: &OutputColorState,
+    content: &mut OutputContent,
+    mode: EffectsMode,
+    blur: Option<&mut BlurScene<'_>>,
 ) -> Vec<SkarnRenderElement> {
     let (Some(bbox), Some(location)) = (space.element_bbox(window), space.element_location(window)) else {
         return Vec::new();
@@ -1124,6 +1238,26 @@ pub(crate) fn framed_window_elements(
             SkarnRenderElement::Surface(ColorManaged::new(element, source, output_color).with_corner(corner))
         })
         .collect();
+    // The blur is the display's: a window capture has none.
+    let backdrop = match blur.filter(|_| mode == EffectsMode::Display) {
+        Some(blur) => {
+            let geometry = match &frame {
+                Some((rect, layout)) => crate::decor::physical_rect(rect.loc - output_geometry.loc, layout.client, scale),
+                None => crate::decor::physical_rect(
+                    location - output_geometry.loc,
+                    Rectangle::from_size(window.geometry().size),
+                    scale,
+                ),
+            };
+            let place = WindowPlace {
+                origin: render_location,
+                geometry,
+                client_clip,
+            };
+            blur.window(window, &place, &elements)
+        }
+        None => None,
+    };
     if let Some((rect, layout)) = frame {
         elements.extend(decorations.window_elements(
             renderer,
@@ -1135,6 +1269,7 @@ pub(crate) fn framed_window_elements(
             output_color,
         ));
     }
+    elements.extend(backdrop);
     elements
 }
 

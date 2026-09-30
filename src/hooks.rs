@@ -335,8 +335,17 @@ impl Skarn {
 
     /// The blur request a client made through `ext-background-effect-v1` or KDE's blur protocol
     /// became current with a commit (or was removed by one). Called from `CompositorHandler::commit`.
-    /// Bodies: a repaint of what shows the surface (EFX.5); EFX.8 adds the backdrop's invalidation.
+    /// Bodies: a repaint of what shows the surface (EFX.5); the window's (or the layer's) IPC object
+    /// says whether its blur comes from the client now (`effects.blur`), so it is rebuilt. The
+    /// backdrop itself needs no invalidation: the list builder reads the committed request afresh
+    /// for every list, and a region that changed changes the backdrop's shape, which is part of
+    /// what the context damages and re-blurs (EFX.8).
     pub fn on_client_blur_changed(&mut self, surface: &WlSurface) {
+        if self.layer_for_surface(surface).is_some() {
+            self.ipc.touch(skarn_ipc::Topic::Layers);
+        } else if let Some(window) = self.window_for_surface_tree(surface) {
+            self.ipc.touch_window(&window);
+        }
         self.schedule_repaint_for_surface(surface);
     }
 
