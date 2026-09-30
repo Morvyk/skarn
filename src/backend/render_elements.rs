@@ -1394,6 +1394,36 @@ mod tests {
     }
 
     #[test]
+    fn the_xray_start_follows_the_padding() {
+        use crate::backend::padding::{Mark, Padding, Slot};
+
+        let solid = |x: i32| {
+            let element = SolidColorRenderElement::new(
+                Id::new(),
+                rect(x, 0, 10, 10),
+                CommitCounter::default(),
+                Color32F::new(1.0, 1.0, 1.0, 1.0),
+                Kind::Unspecified,
+            );
+            SkarnRenderElement::Solid(ColorManaged::passthrough(element, &OutputColorState::SDR))
+        };
+        let scale = Scale::from(1.0);
+        // The front group (2 elements), a window group (1), then what is below every window (2).
+        let list = vec![solid(0), solid(20), solid(40), solid(60), solid(80)];
+        let marks = [
+            Mark { slot: Slot::Front, range: 0..2 },
+            Mark { slot: Slot::Bar, range: 2..3 },
+        ];
+        let below = list[3].id().clone();
+        let padded = Padding::default().apply(list, &marks, scale, (1000, 100).into());
+        assert!(padded.len() > 5, "the groups were padded");
+        let start = padded_index(&padded, 3);
+        assert_eq!(padded[start].id(), &below, "the start is the same element, wherever the pads put it");
+        // Past the end: the end.
+        assert_eq!(padded_index(&padded, 5), padded.len());
+    }
+
+    #[test]
     fn cursor_images_that_are_not_drawn_at_their_size_cannot_use_the_cursor_plane() {
         for pixels in [24, 32, 48, 72, 96] {
             assert!(fits_cursor_plane(pixels, 1.5), "{pixels} px at 1.5");

@@ -180,6 +180,27 @@ impl<'a> BlurScene<'a> {
         }
     }
 
+    /// A backdrop for a surface of the compositor's own (a panel surface, [`crate::panel`]): `request`
+    /// as the list builder made it, `corner` rounding it when it is a single rectangle. Nothing is
+    /// decided here: the caller asked, the limits may refuse. The element goes in front of what it
+    /// blurs, which is everything after it in the list.
+    #[allow(dead_code)] // The panel host asks for its surfaces' backdrops through these three (EFX.10).
+    pub fn request(&mut self, request: BackdropRequest, corner: Option<CornerClip>) -> Option<SkarnRenderElement> {
+        self.context.element(request, corner)
+    }
+
+    /// The scale and the size of the list this scene was begun for.
+    #[allow(dead_code)]
+    pub fn list(&self) -> (Scale<f64>, Rectangle<i32, Physical>) {
+        (self.scale, self.output)
+    }
+
+    /// The global `[blur]`: the look a surface without a rule gets, and whether there is a blur at all.
+    #[allow(dead_code)]
+    pub fn config(&self) -> &BlurConfig {
+        self.config
+    }
+
     /// The backdrop for `window`, to go behind the surface elements `surface_elements` it was just
     /// given (and, in the list, after its decoration); `None` when the window is not blurred or
     /// the blur could not show.

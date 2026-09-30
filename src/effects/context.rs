@@ -475,6 +475,10 @@ impl<I: BlurImage> BlurContext<I> {
         };
         if let Some(why) = refusal {
             self.stats.refused += 1;
+            // Once per surface, and never an unbounded list of them.
+            if self.warned.len() > 256 {
+                self.warned.clear();
+            }
             if self.warned.insert(request.owner.clone()) {
                 warn!("a surface is drawn without blur: {why}");
             }
@@ -688,6 +692,7 @@ impl<I: BlurImage> BlurContext<I> {
         let Some(spec) = self.spec else {
             return Executed::default();
         };
+        let started = Instant::now();
         let mut done = Executed::default();
         let mut pixels = 0u64;
         for key in self.order.clone() {
@@ -734,6 +739,7 @@ impl<I: BlurImage> BlurContext<I> {
                 jobs = done.jobs,
                 px = pixels,
                 deferred = done.deferred,
+                cpu_us = started.elapsed().as_micros() as u64,
                 reason = ?self.stats.reasons.last(),
                 "blur jobs"
             );
@@ -1452,6 +1458,80 @@ mod tests {
                 .is_none());
         }
         assert_eq!(world.ctx.stats().refused, 0);
+    }
+
+    #[test]
+    fn a_change_of_the_output_colour_state_or_scale_reblurs_and_a_repeated_list_does_not() {
+        use crate::color::{MasteringDisplay, SdrTransfer};
+
+        let mut world = World::new();
+        let (owner, wall) = (Id::new(), Id::new());
+        let scene = |world: &mut World| {
+            let backdrop = world.backdrop(&owner, &[window()], params(12.0, false));
+            vec![backdrop, solid(&wall, rect(0, 0, 1000, 800), 0)]
+        };
+        let first = world.turn(None, |world| scene(world));
+        assert_eq!(first.executed.jobs, 1);
+        let quiet = world.turn(None, |world| scene(world));
+        assert_eq!(quiet.executed.jobs, 0);
+        // An HDR toggle (or a change of SDR white): the working state is another one.
+        world.spec.color = OutputColorState::hdr(None::<MasteringDisplay>, None, None, 203.0, SdrTransfer::Gamma22);
+        let since = commit_of(&quiet.list, &owner);
+        let hdr = world.turn(None, |world| scene(world));
+        assert_eq!(hdr.executed.jobs, 1);
+        assert_eq!(world.ctx.stats().reasons.last(), Some(&Reason::Key));
+        assert_eq!(damage_since(&hdr.list, &owner, since), [rect(0, 0, 400, 300)]);
+        world.spec.color.sdr_white = 300.0;
+        assert_eq!(
+            world.turn(None, |world| scene(world)).executed.jobs,
+            1,
+            "so is another SDR white"
+        );
+        // A scale change: the plan (in physical pixels) and the region move.
+        world.spec.scale = Scale::from(2.0);
+        let scaled = world.turn(None, |world| scene(world));
+        assert_eq!(scaled.executed.jobs, 1);
+        assert_eq!(world.turn(None, |world| scene(world)).executed.jobs, 0);
+    }
+
+    /// Not an assertion (a debug build on a busy machine proves nothing): the CPU cost of `track` for four
+    /// backdrops over fifty elements, printed for the report (the budget is 50 us, contract §9.1).
+    #[test]
+    fn track_cost_is_small() {
+        let mut world = World::new();
+        let owners: Vec<Id> = (0..4).map(|_| Id::new()).collect();
+        let ids: Vec<Id> = (0..46).map(|_| Id::new()).collect();
+        let wall = Id::new();
+        let scene = |world: &mut World| {
+            let mut list: Vec<SkarnRenderElement> = owners
+                .iter()
+                .enumerate()
+                .map(|(i, owner)| {
+                    world.backdrop(owner, &[rect(50 + 230 * i as i32, 100, 200, 300)], params(12.0, false))
+                })
+                .collect();
+            list.extend(
+                ids.iter()
+                    .enumerate()
+                    .map(|(i, id)| solid(id, rect(10 * i as i32, 500, 8, 8), 0)),
+            );
+            list.push(solid(&wall, rect(0, 0, 1000, 800), 0));
+            list
+        };
+        world.turn(None, |world| scene(world));
+        // The list is rebuilt every turn, which is not what is timed: `track` alone, on a settled list.
+        world.ctx.begin(world.spec);
+        let list = scene(&mut world);
+        world.ctx.track(&list, list.len(), CLEAR, world.now);
+        world.ctx.execute(&mut world.gpu, &list, CLEAR, world.now);
+        let rounds = 200;
+        let started = Instant::now();
+        for _ in 0..rounds {
+            world.ctx.track(&list, list.len(), CLEAR, world.now);
+        }
+        let per = started.elapsed().as_secs_f64() * 1e6 / f64::from(rounds);
+        eprintln!("track over 4 backdrops and {} elements: {per:.1} us", list.len());
+        assert_eq!(world.ctx.stats().jobs, 4, "nothing ran again");
     }
 
     #[test]
