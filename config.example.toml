@@ -995,6 +995,41 @@ gpu = "auto"
 
 
 # ---------------------------------------------------------------------------
+# [panel.effects.<kind or group>]: opacity and blur of the panel's own surfaces,
+# by kind (see [[panel_rule]] below for the match by output and for lists).
+#
+# Kinds: bar, launcher, calendar, notifications, mixer, control_centre, task_preview,
+# task_overflow, clipboard, wallpaper_picker, power_grid, task_menu, tray_menu, tooltip,
+# toast, lock. Groups: popups (launcher ... task_overflow and clipboard), menus
+# (task_menu, tray_menu), covers (wallpaper_picker, power_grid), all.
+#
+# A surface takes, in this order, the built-in defaults (the bar blurs only what is
+# below the windows: blur_xray = true), [panel.effects.all], its group, its kind, then
+# every matching [[panel_rule]]: a later table's field replaces an earlier one's. A
+# table takes the effect fields of [[panel_rule]] below (opacity, blur, blur_size ...
+# blur_xray; no "client", no blur_radius: a surface takes its card's corner radius).
+# `opacity` multiplies the whole surface: its card, shadow and text fade together.
+#
+# The panel is drawn OVER its blur: to see it, lower the alpha of panel_background
+# (the bar) or panel_popup_background (popups, menus and toasts) in [decorations]. The
+# popups' background is held at 90 % opaque, or at 40 % while a table here turns blur
+# on for them (a [[panel_rule]] does not lift it). The lock screen takes opacity only:
+# nothing is drawn behind it, so blur = true for "lock" is an error.
+# ---------------------------------------------------------------------------
+# A frosted bar (with panel_background = "#202326b8") and frosted popups:
+# [panel.effects.bar]
+# blur = true
+# blur_size = 30.0
+# blur_xray = true
+#
+# [panel.effects.popups]
+# blur = true
+#
+# [panel.effects.tooltip]
+# opacity = 0.9
+
+
+# ---------------------------------------------------------------------------
 # [blur]: the look of blurred backgrounds (frosted glass behind translucent
 # windows, layer surfaces and panel surfaces). Which surfaces are blurred is
 # decided by the rules below, or by the application itself when it asks for blur
@@ -1101,7 +1136,7 @@ client_requests = true
 # namespace = "quickshell.*"
 # blur = "client"
 
-# Skarn's own toasts and tooltips, on one output:
+# Skarn's own toasts and tooltips, on one output (a rule overrides [panel.effects]):
 # [[panel_rule]]
 # kind = ["toast", "tooltip"]
 # output = "DP-1"

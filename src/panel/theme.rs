@@ -13,12 +13,18 @@
 
 use crate::{
     decor::{DecorationsConfig, Rgba},
+    effects::{config::BlurSetting, PanelEffects},
     panel::config::PanelConfig,
     ui::kit::{Font, FontFamily, Theme, LINE_HEIGHT_SCALE},
 };
 
 /// The least alpha of `panel_popup_background`: 90 %.
 const POPUP_MIN_ALPHA: u8 = 230;
+
+/// The least alpha of `panel_popup_background` while a `[panel.effects]` table blurs the popups:
+/// 40 %. The HDR blending reason for the 90 % ([`POPUP_MIN_ALPHA`]) is the desktop showing
+/// through; with blur it is the backdrop that shows, which is what the user asked to see.
+const POPUP_BLURRED_MIN_ALPHA: u8 = 102;
 
 /// The size the port's type scale is written for (`common/Theme.qml`'s `fontSize: 13`).
 const BASE_SIZE: f32 = 13.0;
@@ -47,7 +53,7 @@ pub enum PanelText {
 pub struct PanelTheme {
     /// The bar: `panel_background`.
     pub bar: Rgba,
-    /// Popups, toasts, menus: `panel_popup_background`, at least 90 % opaque.
+    /// Popups, toasts, menus: `panel_popup_background`, at least 90 % opaque (40 % while `[panel.effects]` blurs popups).
     pub popup: Rgba,
     /// Cards, tiles, fields: `panel_card`.
     pub card: Rgba,
@@ -87,6 +93,16 @@ pub struct PanelTheme {
     pub generation: u64,
 }
 
+/// Whether a `[panel.effects]` table switches blur on for a surface that is drawn with the popup
+/// background: any table but the bar's and the lock screen's (a `[[panel_rule]]` lives outside
+/// `[panel]` and does not lift the clamp, effects contract §6.3).
+fn blurs_popups(effects: &PanelEffects) -> bool {
+    effects
+        .tables()
+        .into_iter()
+        .any(|(name, table)| !matches!(name, "bar" | "lock") && table.blur == Some(BlurSetting::On))
+}
+
 impl Default for PanelTheme {
     fn default() -> Self {
         PanelTheme::from_config(&DecorationsConfig::default(), &PanelConfig::default(), 0)
@@ -97,9 +113,14 @@ impl PanelTheme {
     /// The theme of `decorations` and `panel`, as generation `generation`.
     pub fn from_config(decorations: &DecorationsConfig, panel: &PanelConfig, generation: u64) -> Self {
         let popup = decorations.panel_popup_background;
+        let least = if blurs_popups(&panel.effects) {
+            POPUP_BLURRED_MIN_ALPHA
+        } else {
+            POPUP_MIN_ALPHA
+        };
         PanelTheme {
             bar: decorations.panel_background,
-            popup: popup.with_alpha(popup.a.max(POPUP_MIN_ALPHA)),
+            popup: popup.with_alpha(popup.a.max(least)),
             card: decorations.panel_card,
             card_hover: decorations.panel_card_hover,
             card_active: decorations.panel_card_active,
@@ -207,6 +228,45 @@ mod tests {
             PanelTheme::from_config(&opaque, &PanelConfig::default(), 0).popup,
             Rgba::rgb(1, 1, 1)
         );
+    }
+
+    #[test]
+    fn a_blurred_popup_table_lowers_the_popup_clamp_to_forty_percent() {
+        let decorations = DecorationsConfig {
+            panel_popup_background: Rgba::rgba(10, 20, 30, 0x20),
+            ..DecorationsConfig::default()
+        };
+        let popup = |effects: &str| {
+            let panel = PanelConfig {
+                effects: toml::from_str(effects).unwrap(),
+                ..PanelConfig::default()
+            };
+            PanelTheme::from_config(&decorations, &panel, 0).popup.a
+        };
+        assert_eq!(popup(""), 230, "no blur: 90 %");
+        // Any table for what is drawn with the popup background lifts it, to 40 % at least.
+        for table in ["popups", "menus", "covers", "all", "toast", "tooltip", "launcher", "tray_menu"] {
+            assert_eq!(popup(&format!("[{table}]\nblur = true\n")), 102, "{table}");
+        }
+        // Not the bar's or the lock screen's, not blur off, not opacity.
+        for other in [
+            "[bar]\nblur = true\n",
+            "[lock]\nopacity = 0.5\n",
+            "[popups]\nblur = false\n",
+            "[popups]\nopacity = 0.5\n",
+        ] {
+            assert_eq!(popup(other), 230, "{other}");
+        }
+        // A popup background above the floor is left as it is.
+        let clear = DecorationsConfig {
+            panel_popup_background: Rgba::rgba(10, 20, 30, 0x80),
+            ..DecorationsConfig::default()
+        };
+        let panel = PanelConfig {
+            effects: toml::from_str("[popups]\nblur = true\n").unwrap(),
+            ..PanelConfig::default()
+        };
+        assert_eq!(PanelTheme::from_config(&clear, &panel, 0).popup.a, 0x80);
     }
 
     #[test]

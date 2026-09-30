@@ -251,6 +251,8 @@ impl Skarn {
     /// stay). Panel surfaces notice the generation when they next paint.
     pub fn effects_apply_config(&mut self, config: &crate::config::Config) {
         self.effects.apply_config(config);
+        // The panel's surfaces resolve against their own share of the rules (EFX.9).
+        self.panel.host.set_effects(self.effects.panel_rules());
         let windows: Vec<Window> = self.managed_windows().cloned().collect();
         for window in &windows {
             self.effects_evaluate_window(window);

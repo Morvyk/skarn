@@ -22,6 +22,7 @@ use tracing::{debug, info};
 use crate::{
     config::Config,
     decor::DecorationsConfig,
+    effects::PanelEffects,
     lock::LockConfig,
     screenshot::config::{pieces, PathEnv, Piece, Variables},
     state::Skarn,
@@ -102,6 +103,18 @@ pub struct PanelConfig {
     pub mixer: MixerConfig,
     pub tray: TrayConfig,
     pub system_monitor: SystemMonitorConfig,
+    /// `[panel.effects.<kind|group>]`: opacity and blur per panel surface kind, under
+    /// `[[panel_rule]]` (effects contract §2.7). A table of the lock screen may not switch blur on.
+    #[serde(deserialize_with = "effects_checked")]
+    pub effects: PanelEffects,
+}
+
+/// `[panel.effects]` with the check that needs several keys (the lock screen takes no blur), as a
+/// `deserialize_with` of the table: the error points at it.
+fn effects_checked<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PanelEffects, D::Error> {
+    let effects = PanelEffects::deserialize(deserializer)?;
+    effects.check().map_err(de::Error::custom)?;
+    Ok(effects)
 }
 
 impl Default for PanelConfig {
@@ -127,6 +140,7 @@ impl Default for PanelConfig {
             mixer: MixerConfig::default(),
             tray: TrayConfig::default(),
             system_monitor: SystemMonitorConfig::default(),
+            effects: PanelEffects::default(),
         }
     }
 }
@@ -1181,6 +1195,10 @@ pub struct PanelConfigDiff {
     /// The panel's colours: `[decorations] accent` and the `panel_*` keys (the theme rebuilt, a
     /// restyle at the next frame). The titlebar keys are not the panel's.
     pub theme: bool,
+    /// `[panel.effects]`: the popups' least background alpha follows whether a table blurs them
+    /// (the theme rebuilt); the surfaces' own resolution follows the effects' generation, which
+    /// every apply moves, `[[panel_rule]]` and `[blur]` included.
+    pub effects: bool,
     /// `[panel.launcher] search_url` and `terminal`: read at their next use.
     pub launcher: bool,
     /// What the components read when they next need it: the toasts' timing
@@ -1211,6 +1229,7 @@ impl PanelConfigDiff {
             layout: layout_keys(&old.panel) != layout_keys(&new.panel),
             clock: clock_keys(&old.panel) != clock_keys(&new.panel),
             theme: theme_keys(&old.decorations) != theme_keys(&new.decorations),
+            effects: old.panel.effects != new.panel.effects,
             launcher: launcher_keys(&old.panel) != launcher_keys(&new.panel),
             components: component_keys(&old.panel) != component_keys(&new.panel),
             idle: (old.idle.lock_after, old.idle.screen_off_after) != (new.idle.lock_after, new.idle.screen_off_after),
@@ -1231,6 +1250,7 @@ impl PanelConfigDiff {
             ("layout", self.layout),
             ("clock", self.clock),
             ("theme", self.theme),
+            ("effects", self.effects),
             ("launcher", self.launcher),
             ("components", self.components),
             ("idle", self.idle),
@@ -1373,6 +1393,32 @@ mod tests {
         let config = panel("").unwrap();
         assert_eq!(config, PanelConfig::default());
         assert!(!parse("").unwrap().general.panel, "L1: the panel is off by default");
+        // `[panel.effects]`: a table for every group and kind, all empty (built apart: the `json!`
+        // macro's recursion limit).
+        let tables = [
+            "all",
+            "popups",
+            "menus",
+            "covers",
+            "bar",
+            "launcher",
+            "calendar",
+            "notifications",
+            "mixer",
+            "control_centre",
+            "task_preview",
+            "task_overflow",
+            "clipboard",
+            "wallpaper_picker",
+            "power_grid",
+            "task_menu",
+            "tray_menu",
+            "tooltip",
+            "toast",
+            "lock",
+        ];
+        let effects: serde_json::Map<String, serde_json::Value> =
+            tables.into_iter().map(|name| (name.to_owned(), json!({}))).collect();
         assert_eq!(
             serde_json::to_value(&config).unwrap(),
             json!({
@@ -1393,7 +1439,8 @@ mod tests {
                               "transition_ms": 400},
                 "mixer": {"max_volume": 100, "step": 5},
                 "tray": {"enable": true},
-                "system_monitor": {"gpu": "auto"}
+                "system_monitor": {"gpu": "auto"},
+                "effects": effects
             })
         );
         let env = env();
@@ -2072,6 +2119,8 @@ gpu = "nvidia"
             (&[("panel.wallpaper.fill", json!("stretch"))], "components"),
             (&[("panel.wallpaper.transition_ms", json!(0))], "components"),
             (&[("panel.clipboard.ignore_apps", json!([]))], "components"),
+            (&[("panel.effects.popups.blur", json!(true))], "effects"),
+            (&[("panel.effects.bar.opacity", json!(0.9))], "effects"),
             (&[("idle.lock_after", json!(0))], "idle"),
             (&[("idle.screen_off_after", json!(60))], "idle"),
             (&[("panel.sandbox", json!(false))], "helper"),

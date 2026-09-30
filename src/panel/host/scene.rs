@@ -231,6 +231,8 @@ impl ShellScene<'_> {
         if !self.host.ensure_layout(id, source, deco, self.theme, now, self.stats) {
             return Vec::new();
         }
+        // What the rules say of the surface, stored by the host: the engine never runs here (§2.6).
+        let rule = self.host.opacity(id);
         let Some(surface) = self.host.surfaces.get_mut(&id) else {
             return Vec::new();
         };
@@ -250,7 +252,9 @@ impl ShellScene<'_> {
             offset: step.map_or(Point::default(), |step| {
                 Point::from((f64::from(step.offset.0), f64::from(step.offset.1)))
             }),
-            opacity: step.map_or(1.0, |step| step.opacity),
+            // The open transition's factor times the rule's: the whole card, its shadow and its
+            // text fade together (§3.3).
+            opacity: step.map_or(1.0, |step| step.opacity) * rule,
             scale,
             renderer,
             deco,

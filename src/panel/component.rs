@@ -43,6 +43,7 @@ use super::{
     strings,
     theme::PanelTheme,
 };
+use crate::effects::PanelKind;
 use crate::ui::{
     kit::{
         layout::LayoutCx,
@@ -85,6 +86,37 @@ pub enum PopupId {
     PowerGrid,
     /// The clipboard manager, at the pointer (CMP.12, 03 §6.10.2).
     Clipboard,
+}
+
+impl PopupId {
+    /// The kind the effects rules know the popup's surface by (`[panel.effects.<kind>]`,
+    /// `[[panel_rule]] kind`): a task group's hover preview and its context menu are told apart,
+    /// as are the tray's menus.
+    pub fn kind(&self) -> PanelKind {
+        match self {
+            PopupId::Launcher => PanelKind::Launcher,
+            PopupId::Calendar => PanelKind::Calendar,
+            PopupId::Notifications => PanelKind::Notifications,
+            PopupId::Mixer => PanelKind::Mixer,
+            PopupId::ControlCentre => PanelKind::ControlCentre,
+            PopupId::TaskPreview(_) => PanelKind::TaskPreview,
+            PopupId::TaskMenu(_) => PanelKind::TaskMenu,
+            PopupId::TrayMenu { .. } => PanelKind::TrayMenu,
+            PopupId::TaskOverflow => PanelKind::TaskOverflow,
+            PopupId::WallpaperPicker => PanelKind::WallpaperPicker,
+            PopupId::PowerGrid => PanelKind::PowerGrid,
+            PopupId::Clipboard => PanelKind::Clipboard,
+        }
+    }
+
+    /// The kind of a menu this popup opens: the tray's for a tray item's, else the task bar's
+    /// (a menu of the launcher or the clipboard manager is a context menu like a task's).
+    pub fn menu_kind(&self) -> PanelKind {
+        match self {
+            PopupId::TrayMenu { .. } => PanelKind::TrayMenu,
+            _ => PanelKind::TaskMenu,
+        }
+    }
 }
 
 /// What the components draw from besides their own state (see the module documentation).
