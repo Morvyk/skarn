@@ -174,8 +174,12 @@ Sliders go to `max_volume` (100 to 150 percent). Changing a volume unmutes.
 ### Clock and calendar
 
 The clock shows `clock_format` (`%H:%M`); hovering for half a second shows `clock_tooltip_format`
-(`%H:%M:%S`, ticking each second). Clicking opens the calendar: months by the arrows, the wheel or
-Page Up/Down, Home for today, ISO 8601 week numbers in a column of their own. The grid is
+(`%H:%M:%S`, ticking each second). Clicking opens the calendar popup, which shows, top to bottom:
+the time as `HH:MM:SS` in large bold type (ticking each second while the popup is open), the full date
+("Sunday 27 September 2026"), how far through the year it is ("Day 270 of 365", the percentage to one
+decimal and a progress bar), and the month grid. Months change by the arrows, the wheel or Page
+Up/Down; a click on the month's title, or Home, returns to today. ISO 8601 week numbers sit in an
+accent-coloured column of their own and today is filled with the accent. The grid is
 **Monday-first with English headings**: `first_weekday` is accepted and checked but not honoured yet.
 
 The wall clock wakes the panel once a minute, and once a second only while something visible shows

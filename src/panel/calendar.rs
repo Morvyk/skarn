@@ -1,13 +1,17 @@
-//! The calendar popup (03 §6.9, UX §4, C22: "very standard"), which the clock opens above itself:
-//! today's full date, a row to turn the months, and the kit's month grid ([`calendar`]) with ISO
-//! week numbers, Monday first.
+//! The calendar popup (03 §6.9, UX §4, C22), which the clock opens above itself. It follows the
+//! user's Hyprland widget: a big ticking time, the full date, how far through the year it is, and
+//! the kit's month grid ([`calendar`]) with ISO week numbers, Monday first.
 //!
 //! ```text
-//! ┌ 300 ───────────────────────────────┐
+//! ┌ 344 (320 of content) ──────────────┐
+//! │              14:05:10              │  28 px, bold; ticks each second while open
 //! │      Sunday 27 September 2026      │  subtext
-//! │ [‹]   September 2026   [›] [Today] │  28 tall; the title returns to today's month
+//! │ Day 270 of 365              73.9%  │  small; the percentage bold
+//! │ ▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱ │  6 px track, accent fill
+//! │ ────────────────────────────────── │
+//! │ [‹]     September 2026        [›]  │  the title returns to today's month
 //! │  W  Mo Tu We Th Fr Sa Su           │
-//! │ 36  31  1  2  3  4  5  6           │  six weeks, always
+//! │ 36  31  1  2  3  4  5  6           │  six weeks, always, 30 px tall
 //! │ …                                  │
 //! └────────────────────────────────────┘
 //! ```
@@ -15,15 +19,19 @@
 //! One day is highlighted (`card_active`): today when it opens, then the one clicked or walked to
 //! with the arrows, which cross into the next or previous month and show it. Page Up and Down and
 //! the wheel over the grid turn the month (the highlight keeps its day of the month, cut to the
-//! month's length), Home and the Today button go back to today, Escape closes. The grid is one
+//! month's length), Home and a click on the title go back to today, Escape closes. The grid is one
 //! focus stop (KIT.12): the kit walks its cells by index, and the arrows, Page Up and Down and
 //! Home reach [`CalendarPopup`] as keys that moved no focus, so the popup keeps the highlighted
 //! date and gives it to the grid as its focus (after a click, the first arrow only brings the focus
 //! back to the grid). Clicking a day highlights it; there are no events.
 //!
+//! While it is open it asks the wall clock for seconds (A15) and shows the same elements in every
+//! state, so a tick damages only the time's text (and the year block when its text or fill moves,
+//! which is once a day for the text and about every 8.6 minutes for the tenths of a percent).
+//!
 //! The popup lists the anchors 04 §2.2 names: `calendar` (the surface, labelled with the header),
 //! `calendar:day:<date>` (labelled with the day's number, `selected` when highlighted) and
-//! `calendar:week:<n>`, with the header, the title and the three buttons.
+//! `calendar:week:<n>`, with `calendar:{header, time, year, month, previous, next}`.
 
 use chrono::{Datelike, Duration, NaiveDate};
 use smithay::{
@@ -32,62 +40,75 @@ use smithay::{
 };
 
 use super::{
-    clock::local_date,
+    clock::{local_date, year_progress},
     component::{Cx, Intent, PanelActivation, PanelPopup, PopupId, World},
-    host::{AnchorSpec, AnchorState, MouseButton},
+    host::{AnchorSpec, AnchorState, MouseButton, WallWants},
     strings,
     theme::PanelText,
 };
-use crate::{
-    decor::Rgba,
-    ui::{
-        kit::{
-            layout::LayoutCx,
-            rect, widget_id,
-            widgets::{
-                calendar::{calendar, cell_date, cell_id, month_grid, Month, MonthGrid, WEEK_COLUMN},
-                row::{panel_button, ButtonContent, Label, PanelButton},
-                Ctx,
-            },
-            Align, Frame, Rect, WidgetId,
+use crate::ui::{
+    kit::{
+        layout::LayoutCx,
+        rect, widget_id,
+        widgets::{
+            calendar::{calendar, cell_date, cell_id, month_grid, Month, MonthGrid, CALENDAR_SIZE, WEEK_COLUMN},
+            row::{panel_button, ButtonContent, Label, PanelButton},
+            Ctx,
         },
-        UiKey,
+        Align, Font, Frame, Rect, WidgetId, LINE_HEIGHT_SCALE,
     },
+    UiKey,
 };
 
-/// The card's width (03 §6.9).
-pub const WIDTH: i32 = 300;
-/// The room around the content, and between its rows.
+/// The content's width (03 §6.9); the card adds [`PADDING`] either side.
+const CONTENT: i32 = 320;
+/// The card's width.
+pub const WIDTH: i32 = CONTENT + 2 * PADDING;
+/// The room around the content.
 const PADDING: i32 = 12;
+/// Between the rows.
 const ROW_GAP: i32 = 8;
+/// The year block's extra room above, and between its text row and its track.
+const YEAR_TOP: i32 = 4;
+const YEAR_GAP: i32 = 4;
+/// The year track's height (its radius is half).
+const TRACK: i32 = 6;
 /// The navigation row's height, and the square arrows' side.
 const NAV: i32 = 28;
-/// Between the navigation row's buttons.
-const NAV_GAP: i32 = 4;
-/// The Today button's room either side of its text.
-const TODAY_PADDING: i32 = 10;
-/// A day cell (the grid's header row is one more of these).
-const CELL: (i32, i32) = (34, 28);
-/// The grid: the week column and seven days, the header row and six weeks.
-const GRID: (i32, i32) = (WEEK_COLUMN + 7 * CELL.0, 7 * CELL.1);
+/// The time's size, at a 13 px font (the port's 28).
+const TIME_SIZE: u16 = 28;
 
 const CARD: WidgetId = widget_id("calendar/card");
 const HEADER: WidgetId = widget_id("calendar/header");
+const TIME: WidgetId = widget_id("calendar/time");
+const YEAR: WidgetId = widget_id("calendar/year");
+const YEAR_PERCENT: WidgetId = widget_id("calendar/year-percent");
+const TRACK_BG: WidgetId = widget_id("calendar/track");
+const TRACK_FILL: WidgetId = widget_id("calendar/track-fill");
+const RULE: WidgetId = widget_id("calendar/rule");
 const TITLE: WidgetId = widget_id("calendar/title");
 const PREVIOUS: WidgetId = widget_id("calendar/previous");
 const NEXT: WidgetId = widget_id("calendar/next");
-const TODAY: WidgetId = widget_id("calendar/today");
 /// The grid; its cells are [`cell_id`]s of it.
 const DAYS: WidgetId = widget_id("calendar/days");
 /// The week numbers' anchors, one per row.
 const WEEKS: WidgetId = widget_id("calendar/weeks");
 
+/// The chevrons of the month row (Nerd Font: chevron-left, chevron-right).
+const CHEVRON_LEFT: &str = "\u{f053}";
+const CHEVRON_RIGHT: &str = "\u{f054}";
+
 /// A transparent fill: a week number's anchor, which the kit's grid draws in its own widget.
-const NONE: Rgba = Rgba::rgba(0, 0, 0, 0);
+const NONE: crate::decor::Rgba = crate::decor::Rgba::rgba(0, 0, 0, 0);
 
 /// The anchor widget of the week number in row `row`.
 fn week_id(row: usize) -> WidgetId {
     WEEKS.wrapping_add(row as u64)
+}
+
+/// The height of a line of `font`.
+fn line(font: Font) -> i32 {
+    (font.size * LINE_HEIGHT_SCALE).ceil().max(1.0) as i32
 }
 
 /// The day of `month` numbered as `day`, cut to the month's length.
@@ -97,11 +118,33 @@ fn same_day_in(month: Month, day: u32) -> Option<NaiveDate> {
     first.with_day(day.min(last))
 }
 
+/// The time as the popup shows it, `14:05:10` (nothing before the local offset is known).
+fn time_text(now: &crate::ui::kit::time::WallTime) -> String {
+    if now.provisional {
+        String::new()
+    } else {
+        now.local().format("%H:%M:%S").to_string()
+    }
+}
+
+/// The year block's two texts and the fraction: "Day 270 of 365", "73.9%".
+fn year_texts(now: &crate::ui::kit::time::WallTime) -> (String, String, f64) {
+    if now.provisional {
+        return (String::new(), String::new(), 0.0);
+    }
+    let (day, days, fraction) = year_progress(now.local());
+    (strings::year_day(day, days), strings::year_percent(fraction), fraction)
+}
+
 /// The calendar popup (see the module documentation).
 #[derive(Debug)]
 pub struct CalendarPopup {
     /// The local date, as of the last tick.
     today: NaiveDate,
+    /// The time text shown, as of the last tick.
+    time: String,
+    /// The year block's texts as of the last tick (the day count, the percentage).
+    year: (String, String),
     /// The month shown.
     shown: Month,
     /// The highlighted day (it may lie in the grid outside the month shown).
@@ -113,9 +156,22 @@ impl CalendarPopup {
     pub fn new(today: NaiveDate) -> CalendarPopup {
         CalendarPopup {
             today,
+            time: String::new(),
+            year: Default::default(),
             shown: Month::of(today),
             highlight: today,
         }
+    }
+
+    /// Notes what `now` shows of the time and the year block; whether either differs from the
+    /// last time (the popup is drawn again only then).
+    pub fn see(&mut self, now: &crate::ui::kit::time::WallTime) -> bool {
+        let time = time_text(now);
+        let (day, percent, _) = year_texts(now);
+        let changed = time != self.time || day != self.year.0 || percent != self.year.1;
+        self.time = time;
+        self.year = (day, percent);
+        changed
     }
 
     /// The grid shown, the highlighted day selected.
@@ -148,39 +204,57 @@ impl CalendarPopup {
         }
     }
 
-    /// Where its parts go in a card `width` wide: the header, the previous and next arrows, the
-    /// title, the Today button and the grid.
-    fn parts(&self, cx: &Cx<'_>, lcx: &mut LayoutCx<'_, '_>, width: i32) -> Parts {
-        let header_h = cx.theme.line(PanelText::Body);
-        let header = rect(PADDING, PADDING, width - 2 * PADDING, header_h);
-        let y = header.loc.y + header_h + ROW_GAP;
-        let today_font = cx.theme.font(PanelText::Body);
-        let today_w = lcx.measure.width(strings::CALENDAR_TODAY, today_font) + 2 * TODAY_PADDING;
-        let today = rect(width - PADDING - today_w, y, today_w, NAV);
-        let next = rect(today.loc.x - NAV_GAP - NAV, y, NAV, NAV);
-        let previous = rect(PADDING, y, NAV, NAV);
-        let title_x = previous.loc.x + NAV + NAV_GAP;
-        let title = rect(title_x, y, next.loc.x - NAV_GAP - title_x, NAV);
-        let grid = rect((width - GRID.0) / 2, y + NAV + ROW_GAP, GRID.0, GRID.1);
+    /// Where its parts go in a card `width` wide.
+    fn parts(&self, cx: &Cx<'_>, width: i32) -> Parts {
+        let theme = cx.theme;
+        let big = Font {
+            bold: true,
+            ..theme.font(PanelText::Display(TIME_SIZE))
+        };
+        let inner = width - 2 * PADDING;
+        let mut y = PADDING;
+        let mut take = |h: i32, gap: i32| {
+            let at = rect(PADDING, y, inner, h);
+            y += h + gap;
+            at
+        };
+        let time = take(line(big), ROW_GAP);
+        let header = take(theme.line(PanelText::Body), ROW_GAP + YEAR_TOP);
+        let year = take(theme.line(PanelText::Caption), YEAR_GAP);
+        let track = take(TRACK, ROW_GAP);
+        let rule = take(1, ROW_GAP);
+        let nav = take(NAV, ROW_GAP);
+        // The day columns share what the week column and its gap leave, as the port's do.
+        let grid = rect(PADDING, y, inner, CALENDAR_SIZE.1);
         Parts {
+            big,
+            time,
             header,
-            previous,
-            title,
-            next,
-            today,
+            year,
+            track,
+            rule,
+            previous: rect(nav.loc.x, nav.loc.y, NAV, NAV),
+            title: rect(nav.loc.x + NAV, nav.loc.y, nav.size.w - 2 * NAV, NAV),
+            next: rect(nav.loc.x + nav.size.w - NAV, nav.loc.y, NAV, NAV),
             grid,
+            height: grid.loc.y + grid.size.h + PADDING,
         }
     }
 }
 
 /// Where the popup's parts are (card-local).
 struct Parts {
+    big: Font,
+    time: Rect,
     header: Rect,
+    year: Rect,
+    track: Rect,
+    rule: Rect,
     previous: Rect,
     title: Rect,
     next: Rect,
-    today: Rect,
     grid: Rect,
+    height: i32,
 }
 
 impl PanelPopup for CalendarPopup {
@@ -189,14 +263,14 @@ impl PanelPopup for CalendarPopup {
     }
 
     fn size(&self, cx: &Cx<'_>, _lcx: &mut LayoutCx<'_, '_>) -> Size<i32, Logical> {
-        let height = PADDING + cx.theme.line(PanelText::Body) + ROW_GAP + NAV + ROW_GAP + GRID.1 + PADDING;
-        (WIDTH, height).into()
+        (WIDTH, self.parts(cx, WIDTH).height).into()
     }
 
     fn layout(&self, cx: &Cx<'_>, size: Size<i32, Logical>, lcx: &mut LayoutCx<'_, '_>) -> Frame {
         let mut frame = Frame::new(size);
-        let parts = self.parts(cx, lcx, size.w);
+        let parts = self.parts(cx, size.w);
         let theme = lcx.theme;
+        let panel = cx.theme;
         let ctx = Ctx {
             theme,
             state: lcx.state,
@@ -204,52 +278,78 @@ impl PanelPopup for CalendarPopup {
         // No border: the popup's shadow draws its edge, as the menus'.
         frame.fill((CARD, 0), frame.bounds(), theme.card, [theme.radius as f32; 4]);
         frame.text(
+            (TIME, 0),
+            parts.time,
+            &time_text(&cx.now),
+            parts.big,
+            panel.text,
+            Align::Centre,
+        );
+        frame.text(
             (HEADER, 0),
             parts.header,
             &strings::full_date(self.today),
-            cx.theme.font(PanelText::Body),
-            theme.text_dim,
+            panel.font(PanelText::Body),
+            panel.subtext,
             Align::Centre,
         );
+
+        // How far through the year: the day count and the percentage over a track.
+        let (day, percent, fraction) = year_texts(&cx.now);
+        let small = panel.font(PanelText::Caption);
+        frame.text((YEAR, 0), parts.year, &day, small, panel.subtext, Align::Start);
+        frame.text(
+            (YEAR_PERCENT, 0),
+            parts.year,
+            &percent,
+            Font { bold: true, ..small },
+            panel.text,
+            Align::End,
+        );
+        let radius = [TRACK as f32 / 2.0; 4];
+        frame.fill((TRACK_BG, 0), parts.track, panel.divider, radius);
+        let filled = (f64::from(parts.track.size.w) * fraction).round() as i32;
+        let fill = rect(parts.track.loc.x, parts.track.loc.y, filled, TRACK);
+        // Always emitted (L45): an empty fill is transparent, not missing.
+        frame.fill(
+            (TRACK_FILL, 0),
+            fill,
+            if filled > 0 { panel.accent } else { NONE },
+            radius,
+        );
+        frame.fill((RULE, 0), parts.rule, panel.divider, [0.0; 4]);
 
         let nav = PanelButton {
             highlight: NAV,
             padding: 0,
             ..PanelButton::default()
         };
-        let strong = cx.theme.font(PanelText::Strong);
+        let strong = panel.font(PanelText::Strong);
+        let glyph = panel.font(PanelText::GlyphSmall);
         let title = strings::month_title(self.shown.year, self.shown.month);
         let buttons = [
-            (PREVIOUS, parts.previous, "‹", strong),
-            (TITLE, parts.title, title.as_str(), strong),
-            (NEXT, parts.next, "›", strong),
             (
-                TODAY,
-                parts.today,
-                strings::CALENDAR_TODAY,
-                cx.theme.font(PanelText::Body),
+                PREVIOUS,
+                parts.previous,
+                ButtonContent::Glyph(Label::new(CHEVRON_LEFT, glyph)),
             ),
+            (TITLE, parts.title, ButtonContent::Text(Label::new(&title, strong))),
+            (NEXT, parts.next, ButtonContent::Glyph(Label::new(CHEVRON_RIGHT, glyph))),
         ];
-        for (id, r, text, font) in buttons {
-            panel_button(
-                &mut frame,
-                &ctx,
-                id,
-                r,
-                &ButtonContent::Text(Label::new(text, font)),
-                &nav,
-            );
+        for (id, r, content) in &buttons {
+            panel_button(&mut frame, &ctx, *id, *r, content, &nav);
         }
 
         let grid = self.grid();
         calendar(&mut frame, &ctx, DAYS, parts.grid, &grid, Some(self.highlight));
         // The week numbers' anchors, over the numbers the grid drew in its week column.
+        let cell_h = parts.grid.size.h / 7;
         for row in 0..6 {
             let at = rect(
                 parts.grid.loc.x,
-                parts.grid.loc.y + (row as i32 + 1) * CELL.1,
+                parts.grid.loc.y + (row as i32 + 1) * cell_h,
                 WEEK_COLUMN,
-                CELL.1,
+                cell_h,
             );
             frame.fill((week_id(row), 0), at, NONE, [0.0; 4]);
         }
@@ -267,7 +367,7 @@ impl PanelPopup for CalendarPopup {
             | PanelActivation::Key(_) => match widget {
                 PREVIOUS => self.turn_to(self.shown.previous()),
                 NEXT => self.turn_to(self.shown.next()),
-                TITLE | TODAY => self.go_to(self.today),
+                TITLE => self.go_to(self.today),
                 _ => {
                     let clicked = matches!(how, PanelActivation::Click { .. });
                     if let Some(date) = cell
@@ -311,12 +411,21 @@ impl PanelPopup for CalendarPopup {
 
     fn wall_changed(&mut self, world: &World) -> bool {
         let today = local_date(&world.wall);
-        let changed = today != self.today;
+        let changed = today != self.today || self.see(&world.wall);
         self.today = today;
         changed
     }
 
-    fn anchors(&self, _cx: &Cx<'_>) -> Vec<AnchorSpec> {
+    /// Seconds while open: the time line ticks each second (A15).
+    fn wall_wants(&self, _cx: &Cx<'_>) -> WallWants {
+        WallWants {
+            seconds: true,
+            at_unix_ms: None,
+        }
+    }
+
+    fn anchors(&self, cx: &Cx<'_>) -> Vec<AnchorSpec> {
+        let (day, percent, _) = year_texts(&cx.now);
         let header = strings::full_date(self.today);
         let mut anchors = vec![
             // The first: a popup's kind in `panel-layout` (L31).
@@ -325,7 +434,8 @@ impl PanelPopup for CalendarPopup {
             AnchorSpec::widget("calendar:month", TITLE).label(strings::month_title(self.shown.year, self.shown.month)),
             AnchorSpec::widget("calendar:previous", PREVIOUS),
             AnchorSpec::widget("calendar:next", NEXT),
-            AnchorSpec::widget("calendar:today", TODAY).label(strings::CALENDAR_TODAY),
+            AnchorSpec::widget("calendar:time", TIME).label(time_text(&cx.now)),
+            AnchorSpec::widget("calendar:year", YEAR).label(format!("{day}, {percent}")),
         ];
         let (days, weeks) = self.grid();
         anchors.extend(weeks.iter().enumerate().map(|(row, week)| {
@@ -419,6 +529,12 @@ mod tests {
         let mut world = World::new(Default::default(), Default::default());
         world.wall = crate::panel::fixtures::wall(std::time::Duration::ZERO);
         let mut popup = CalendarPopup::new(local_date(&world.wall));
+        popup.see(&world.wall);
+        assert!(!popup.wall_changed(&world));
+        // A second changes the time line; the year block's text and the date do not change.
+        world.wall.unix_ms += 1000;
+        assert!(popup.wall_changed(&world));
+        assert_eq!(popup.year.1, "73.9%");
         assert!(!popup.wall_changed(&world));
         world.wall.unix_ms += 10 * 3600 * 1000;
         assert!(popup.wall_changed(&world));
@@ -453,6 +569,18 @@ mod tests {
             Some("Sunday 27 September 2026")
         );
         assert_eq!(h.anchor("calendar:month").1.label.as_deref(), Some("September 2026"));
+        assert_eq!(h.anchor("calendar:time").1.label.as_deref(), Some("14:05:10"));
+        assert_eq!(
+            h.anchor("calendar:year").1.label.as_deref(),
+            Some("Day 270 of 365, 73.9%")
+        );
+        // Open, it asks for seconds and the time line ticks; closed, the clock is back to minutes.
+        assert_eq!(
+            h.state.panel.clock.resolution(),
+            crate::ui::kit::time::Resolution::Second
+        );
+        h.advance(std::time::Duration::from_secs(1));
+        assert_eq!(h.anchor("calendar:time").1.label.as_deref(), Some("14:05:11"));
         let keys: Vec<String> = h.anchors().into_iter().map(|(_, anchor)| anchor.key).collect();
         for week in 36..=41 {
             assert!(
@@ -477,7 +605,7 @@ mod tests {
         h.key("Page_Up");
         h.key("Page_Up");
         assert_eq!(h.anchor("calendar:month").1.label.as_deref(), Some("August 2026"));
-        h.click("calendar:today");
+        h.click("calendar:month");
         assert_eq!(h.anchor("calendar:month").1.label.as_deref(), Some("September 2026"));
         // The click left the focus on the button: the first arrow brings it to the grid (its
         // ring on the highlighted day), the next ones walk.

@@ -1471,7 +1471,8 @@ mod test7 {
     }
 
     scenario! {
-        /// PN-8: a click on the clock opens the calendar with the date in its header, the ISO weeks
+        /// PN-8: a click on the clock opens the calendar with the ticking time, the date in its header,
+        /// the year's progress, the ISO weeks
         /// of the month's six rows and the day selected; Page Down shows October and Esc closes
         /// the calendar, so the clock is no longer open.
         fn pn_8_the_clock_opens_the_calendar() -> Result<(), Skip> {
@@ -1482,6 +1483,8 @@ mod test7 {
             let calendar = anchor(&s, "calendar");
             assert_eq!(calendar.label.as_deref(), Some("Sunday 27 September 2026"), "{calendar:?}");
             assert_eq!(label(&s, "calendar:header"), "Sunday 27 September 2026");
+            assert_eq!(label(&s, "calendar:time"), "14:05:10");
+            assert_eq!(label(&s, "calendar:year"), "Day 270 of 365, 73.9%");
             assert!(anchor(&s, "clock").is("open"), "the clock is not open");
             for week in 36..=41 {
                 anchor(&s, &format!("calendar:week:{week}"));
