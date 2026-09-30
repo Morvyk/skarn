@@ -52,6 +52,10 @@ skarn-protocols = { path = "protocols", default-features = false, features = ["s
 skarn-ipc = { path = "ipc", default-features = false, features = ["cli"] }
 # The `data` of IPC errors (`{"feature": …}`), which skarn-ipc types as JSON.
 serde_json = { version = "1", default-features = false, features = ["std"] }
+# Window, layer and panel rule patterns (src/effects/pattern.rs): the regex crate's linear-time
+# matcher, so a careless pattern cannot stall the compositor. `unicode-perl` is `\d`, `\w` and `\s`,
+# `unicode-case` is `(?i)`; no `perf-*` (the subjects are short strings).
+regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 # Screenshot file names: strftime items in the local time zone, and the home and pictures
 # directories (user-dirs.dirs). The versions the portal already locks.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

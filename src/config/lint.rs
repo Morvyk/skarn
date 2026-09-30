@@ -17,6 +17,10 @@ use skarn_ipc::{Action, BindValue};
 
 use super::Config;
 use crate::{
+    effects::{
+        config::{BlurSetting, EffectFields, PanelEffects, PanelGroup, PanelSel},
+        rules::Rules,
+    },
     helpers,
     lock::{self, LockConfig},
     panel::config::Calculator,
@@ -248,6 +252,12 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
     lines.push(format!("  workspaces: {}", cfg.workspaces.describe()));
     lines.push(format!("  ipc: {}", cfg.ipc.describe()));
     lines.push(format!("  screenshot: {}", cfg.screenshot.describe()));
+    // `[panel.effects]` is `[panel]`'s (EFX.9): until it exists the tables are the defaults.
+    let panel_effects = PanelEffects::default();
+    lines.push(format!("  blur: {}", cfg.blur.describe()));
+    for line in Rules::from_config(cfg, &panel_effects).describe() {
+        lines.push(format!("  {line}"));
+    }
     for line in panel_lines(cfg, env, facts) {
         lines.push(format!("  {line}"));
     }
@@ -325,7 +335,7 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
         let (chord, origin) = (bind.chord.describe(), bind.origin.as_str());
         lines.push(format!("  bind {chord} -> {} ({origin})", bind.action.name()));
     }
-    for note in notes(cfg) {
+    for note in notes(cfg).into_iter().chain(effect_notes(cfg, &panel_effects)) {
         lines.push(format!("  note: {note}"));
     }
     lines
@@ -485,6 +495,186 @@ pub fn notes(cfg: &Config) -> Vec<String> {
         );
     }
     notes.extend(panel_chord_notes(cfg));
+    notes
+}
+
+/// One rule of the effect tables as the notes see it.
+struct RuleView {
+    /// `window_rule 2 (line 40)`.
+    name: String,
+    table: &'static str,
+    effects: EffectFields,
+    /// No match field and no `exclude`: it applies to every subject.
+    catch_all: bool,
+    /// A `[[panel_rule]]` that names the group `all` (which has the lock screen in it).
+    names_all: bool,
+}
+
+fn rule_views(cfg: &Config) -> Vec<RuleView> {
+    fn name(table: &str, index: usize, line: u32) -> String {
+        if line == 0 {
+            format!("{table} {}", index + 1)
+        } else {
+            format!("{table} {} (line {line})", index + 1)
+        }
+    }
+    let mut views = Vec::new();
+    for (at, rule) in cfg.window_rule.iter().enumerate() {
+        views.push(RuleView {
+            name: name("window_rule", at, rule.line.0),
+            table: "window_rule",
+            effects: rule.effects(),
+            catch_all: rule.matcher().is_empty() && rule.exclude.is_none(),
+            names_all: false,
+        });
+    }
+    for (at, rule) in cfg.layer_rule.iter().enumerate() {
+        views.push(RuleView {
+            name: name("layer_rule", at, rule.line.0),
+            table: "layer_rule",
+            effects: rule.effects(),
+            catch_all: rule.matcher().is_empty() && rule.exclude.is_none(),
+            names_all: false,
+        });
+    }
+    for (at, rule) in cfg.panel_rule.iter().enumerate() {
+        views.push(RuleView {
+            name: name("panel_rule", at, rule.line.0),
+            table: "panel_rule",
+            effects: rule.effects(),
+            catch_all: rule.matcher().is_empty() && rule.exclude.is_none(),
+            names_all: rule
+                .kind
+                .as_ref()
+                .is_some_and(|kind| kind.any(|sel| *sel == PanelSel::Group(PanelGroup::All))),
+        });
+    }
+    views
+}
+
+/// The physical-pixel reach of a blur of `passes` levels at the largest offset the plan allows
+/// (`o = 4`, contract §4.3's `R(P, o)`), which no larger `size` can exceed: the `size` where a blur
+/// saturates is this divided by the scale. EFX.2's `BlurPlan` owns the exact plan; this mirrors its
+/// offset clamp so that the note needs no renderer crate.
+fn saturation_px(passes: u32) -> f32 {
+    4.5 * (3.0 * 2f32.powi(passes as i32) - 5.0) + 1.0
+}
+
+/// The most levels a target radius in physical pixels can use (`R(p, 0.5) <= target`, at least 1).
+fn levels_needed(target_px: f32, cap: u32) -> u32 {
+    (1..=cap)
+        .rev()
+        .find(|&levels| 3.0 * 2f32.powi(levels as i32) - 4.0 <= target_px)
+        .unwrap_or(1)
+}
+
+/// `--check-config`'s notes on the effect tables (contract EFX §8.2): rules that do nothing or
+/// cannot do what they say, and blur parameters the plan cannot honour. Never errors. Everything
+/// here is read from the configuration alone; `panel_effects` is `[panel.effects]`.
+pub fn effect_notes(cfg: &Config, panel_effects: &PanelEffects) -> Vec<String> {
+    let mut notes = Vec::new();
+    // The largest configured output scale: the most demanding for what a size can reach.
+    let scale = cfg
+        .outputs
+        .values()
+        .filter_map(|output| output.scale)
+        .fold(1.0f64, f64::max) as f32;
+    let at_scale = if scale == 1.0 {
+        String::new()
+    } else {
+        format!(" at scale {scale}")
+    };
+    let reach = |who: &str, size: Option<f32>, passes: Option<u32>, explicit_passes: bool| -> Option<String> {
+        let (size, passes) = (size.unwrap_or(cfg.blur.size), passes.unwrap_or(cfg.blur.passes));
+        let limit = saturation_px(passes) / scale;
+        if size > limit {
+            Some(format!(
+                "{who}: size {size} is more than {passes} passes reach{at_scale}: it will saturate at {} px{}",
+                limit.floor(),
+                if passes < 6 { " (raise the passes for more)" } else { "" }
+            ))
+        } else if explicit_passes && passes > levels_needed(size * scale, passes) {
+            Some(format!(
+                "{who}: size {size} needs at most {} passes{at_scale}: blur_passes = {passes} is a ceiling and \
+                 changes nothing here",
+                levels_needed(size * scale, passes)
+            ))
+        } else {
+            None
+        }
+    };
+    notes.extend(reach("[blur]", None, None, false));
+    let views = rule_views(cfg);
+    for view in &views {
+        let fx = &view.effects;
+        if fx.is_empty() {
+            notes.push(format!("{} sets no effect", view.name));
+            continue;
+        }
+        if !cfg.blur.enabled && fx.sets_blur() && fx.blur != Some(BlurSetting::Off) {
+            notes.push(format!(
+                "{} sets blur, but [blur] enabled = false: nothing is blurred",
+                view.name
+            ));
+        }
+        if fx.blur_size.is_some() || fx.blur_passes.is_some() {
+            notes.extend(reach(&view.name, fx.blur_size, fx.blur_passes, fx.blur_passes.is_some()));
+        }
+        if view.names_all && fx.blur == Some(BlurSetting::On) {
+            notes.push(format!(
+                "{} turns blur on for kind \"all\", which skips the lock screen: nothing is drawn behind it",
+                view.name
+            ));
+        }
+    }
+    // Panel surfaces are drawn over their blur, so an opaque panel colour hides it.
+    if cfg.decorations.panel_background.a >= 240 {
+        let blurs = |fx: &EffectFields| fx.blur == Some(BlurSetting::On);
+        let mut blurring: Vec<String> = views
+            .iter()
+            .filter(|view| view.table == "panel_rule" && blurs(&view.effects))
+            .map(|view| view.name.clone())
+            .collect();
+        blurring.extend(
+            panel_effects
+                .tables()
+                .into_iter()
+                .filter(|(_, fields)| blurs(&fields.effects()))
+                .map(|(name, _)| format!("[panel.effects.{name}]")),
+        );
+        for who in blurring {
+            notes.push(format!(
+                "{who} blurs panel surfaces, but [decorations] panel_background is at least 94% opaque: the panel \
+                 is drawn over the blur: lower panel_background's alpha to show it"
+            ));
+        }
+    }
+    if panel_effects.all.blur == Some(BlurSetting::On) {
+        notes.push(
+            "[panel.effects.all] turns blur on, which skips the lock screen: nothing is drawn behind it".to_owned(),
+        );
+    }
+    // A rule for every subject after a rule that set the same field replaces the earlier value
+    // everywhere, which is rarely meant.
+    for (at, later) in views.iter().enumerate().filter(|(_, view)| view.catch_all) {
+        let set = later.effects.set_names();
+        for earlier in views[..at].iter().filter(|earlier| earlier.table == later.table) {
+            let shared: Vec<&str> = earlier
+                .effects
+                .set_names()
+                .into_iter()
+                .filter(|name| set.contains(name))
+                .collect();
+            if !shared.is_empty() {
+                notes.push(format!(
+                    "{} matches everything and replaces {} of {}",
+                    later.name,
+                    shared.join(", "),
+                    earlier.name
+                ));
+            }
+        }
+    }
     notes
 }
 
@@ -694,6 +884,11 @@ mod tests {
             "workspaces",
             "ipc",
             "screenshot",
+            "blur",
+            "window_rules",
+            "layer_rules",
+            "panel_rules",
+            "panel effects",
             "panel",
             "panel.launcher",
             "panel.weather",
@@ -854,5 +1049,167 @@ mod tests {
         for family in ["", " ", "monospace", "sans-serif", "serif"] {
             assert_eq!(font_check(family), FontCheck::Generic, "{family:?}");
         }
+    }
+
+    /// The lines of `text` the report prints for the effect tables (`blur:` to `panel effects:`).
+    fn effect_lines(text: &str) -> Vec<String> {
+        let config = parse(text).unwrap();
+        let lines = report(Path::new("c.toml"), &config, &env(), &facts());
+        let start = lines.iter().position(|line| line.starts_with("  blur: ")).unwrap();
+        let end = lines.iter().position(|line| line.starts_with("  panel effects: ")).unwrap();
+        lines[start..=end].to_vec()
+    }
+
+    fn effect_notes_of(text: &str) -> Vec<String> {
+        effect_notes(&parse(text).unwrap(), &PanelEffects::default())
+    }
+
+    #[test]
+    fn the_report_shows_the_effect_tables_after_screenshot() {
+        let example = effect_lines(include_str!("../../config.example.toml"));
+        assert_eq!(
+            example,
+            [
+                "  blur: enabled=true size=12 passes=3 noise=0.0117 brightness=0.8172 contrast=0.8916 vibrancy=0.1696 \
+                 vibrancy_darkness=0 xray=false client_requests=true",
+                "  window_rules: 0",
+                "  layer_rules: 0",
+                "  panel_rules: 0",
+                "  panel effects: -",
+            ]
+        );
+        let text = "[blur]\nsize = 20\n\n[[window_rule]]\napp_id = \"kitty\"\nopacity = 0.92\nopacity_inactive = 0.85\n\
+                    blur = true\nblur_size = 6\n\n[[layer_rule]]\nnamespace = \"rofi\"\nlayer = \"overlay\"\n\
+                    blur = true\nblur_size = 20\nopacity = 0.95\n\n[[panel_rule]]\nkind = [\"toast\", \"tooltip\"]\n\
+                    output = \"DP-1\"\nopacity = 0.9\n";
+        let lines = effect_lines(text);
+        assert_eq!(lines[0].split(' ').nth(4), Some("size=20"));
+        assert_eq!(
+            &lines[1..],
+            [
+                "  window_rules: 1",
+                "    window_rule 1 (line 4): app_id=^(?:kitty)$ -> opacity=0.92 opacity_inactive=0.85 blur=on blur_size=6",
+                "  layer_rules: 1",
+                "    layer_rule 1 (line 11): namespace=^(?:rofi)$ layer=[overlay] -> opacity=0.95 blur=on blur_size=20",
+                "  panel_rules: 1",
+                "    panel_rule 1 (line 18): kind=[toast, tooltip] output=^(?:DP-1)$ -> opacity=0.9",
+                "  panel effects: -",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_examples_commented_rules_parse_and_lint_clean() {
+        let example = include_str!("../../config.example.toml");
+        // Uncomment what follows the rules' prose: the recipes.
+        let start = example.find("# A translucent terminal, frosted:").unwrap();
+        let (head, recipes) = example.split_at(start);
+        let uncommented: String = recipes
+            .lines()
+            .map(|line| match line.strip_prefix("# ") {
+                Some(rest) if rest.starts_with('[') || rest.contains(" = ") => format!("{rest}\n"),
+                _ => format!("{line}\n"),
+            })
+            .collect();
+        let text = format!("{head}{uncommented}");
+        let config = parse(&text).unwrap();
+        assert_eq!((config.window_rule.len(), config.layer_rule.len(), config.panel_rule.len()), (2, 2, 1));
+        let lines = report(Path::new("config.example.toml"), &config, &env(), &facts());
+        assert!(!lines.iter().any(|line| line.contains("note:")), "{lines:#?}");
+        assert!(lines.iter().any(|line| line == "  window_rules: 2"));
+        // The first recipe is on its own line of the file, which the report names.
+        let line_of_first = text.lines().position(|line| line == "[[window_rule]]").unwrap() + 1;
+        assert!(lines.iter().any(|line| line.starts_with(&format!("    window_rule 1 (line {line_of_first}): app_id=^(?:kitty)$ -> "))), "{lines:#?}");
+    }
+
+    #[test]
+    fn a_rule_that_sets_nothing_is_noted() {
+        let notes = effect_notes_of("[[window_rule]]\napp_id = \"a\"\n\n[[layer_rule]]\nnamespace = \"b\"\nopacity = 0.9\n");
+        assert_eq!(notes, ["window_rule 1 (line 1) sets no effect"]);
+    }
+
+    #[test]
+    fn blur_rules_with_blur_disabled_are_noted() {
+        let text = "[blur]\nenabled = false\n[[window_rule]]\nblur = true\n[[window_rule]]\nblur = false\n\
+                    [[window_rule]]\nopacity = 0.9\n[[layer_rule]]\nblur_size = 5\n";
+        assert_eq!(
+            effect_notes_of(text).into_iter().filter(|note| note.contains("enabled = false")).collect::<Vec<_>>(),
+            [
+                "window_rule 1 (line 3) sets blur, but [blur] enabled = false: nothing is blurred",
+                "layer_rule 1 (line 9) sets blur, but [blur] enabled = false: nothing is blurred",
+            ]
+        );
+    }
+
+    #[test]
+    fn sizes_beyond_the_passes_and_passes_beyond_the_size_are_noted() {
+        // Three passes reach (4.5 * 19 + 1) = 86.5 physical pixels.
+        let notes = effect_notes_of("[[window_rule]]\napp_id = \"a\"\nblur_size = 100\n[[window_rule]]\napp_id = \"b\"\nblur_size = 80\n");
+        assert_eq!(
+            notes,
+            ["window_rule 1 (line 1): size 100 is more than 3 passes reach: it will saturate at 86 px (raise the passes for more)"]
+        );
+        // The scale shrinks the reach in logical pixels.
+        let notes = effect_notes_of("[outputs.\"DP-1\"]\nscale = 2\n[[window_rule]]\nblur_size = 50\n");
+        assert_eq!(
+            notes,
+            ["window_rule 1 (line 3): size 50 is more than 3 passes reach at scale 2: it will saturate at 43 px (raise the passes for more)"]
+        );
+        let notes = effect_notes_of("[[window_rule]]\napp_id = \"a\"\nblur_size = 6\nblur_passes = 4\n[[window_rule]]\napp_id = \"b\"\nblur_size = 9\nblur_passes = 2\n");
+        assert_eq!(notes, ["window_rule 1 (line 1): size 6 needs at most 1 passes: blur_passes = 4 is a ceiling and changes nothing here"]);
+        // The default `[blur]` (size 12, passes 3) is not noted: passes are a ceiling.
+        assert!(effect_notes_of("").is_empty());
+        let notes = effect_notes_of("[blur]\nsize = 128\npasses = 1\n");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("[blur]: size 128 is more than 1 passes reach: it will saturate at 5 px"), "{notes:?}");
+    }
+
+    #[test]
+    fn an_opaque_panel_colour_hides_panel_blur() {
+        let text = "[[panel_rule]]\nkind = \"bar\"\nblur = true\n";
+        let notes = effect_notes_of(text);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("panel_rule 1 (line 1) blurs panel surfaces, but [decorations] panel_background is at least 94% opaque"), "{notes:?}");
+        assert!(notes[0].ends_with("lower panel_background's alpha to show it"));
+        assert!(effect_notes_of(&format!("[decorations]\npanel_background = \"#202326c0\"\n{text}")).is_empty());
+        assert!(effect_notes_of(&format!("[decorations]\npanel_background = \"#202326ef\"\n{text}")).is_empty());
+        let edge = effect_notes_of(&format!("[decorations]\npanel_background = \"#202326f0\"\n{text}"));
+        assert_eq!(edge.len(), 1);
+        // Opacity alone has nothing to hide, and `[panel.effects]` is read the same way.
+        assert!(effect_notes_of("[[panel_rule]]\nkind = \"bar\"\nopacity = 0.9\n").is_empty());
+        let effects: PanelEffects = toml::from_str("[bar]\nblur = true\n[all]\nblur = true\n").unwrap();
+        let notes = effect_notes(&parse("").unwrap(), &effects);
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(notes.iter().any(|note| note.starts_with("[panel.effects.bar] blurs panel surfaces")));
+        assert!(notes.iter().any(|note| note.starts_with("[panel.effects.all] blurs panel surfaces")));
+        assert!(notes.iter().any(|note| note == "[panel.effects.all] turns blur on, which skips the lock screen: nothing is drawn behind it"));
+    }
+
+    #[test]
+    fn a_panel_rule_for_all_with_blur_skips_the_lock_screen() {
+        let text = "[decorations]\npanel_background = \"#20232680\"\n[[panel_rule]]\nkind = [\"all\"]\nblur = true\n\
+                    [[panel_rule]]\nkind = \"popups\"\nblur = true\n";
+        assert_eq!(
+            effect_notes_of(text),
+            ["panel_rule 1 (line 3) turns blur on for kind \"all\", which skips the lock screen: nothing is drawn behind it"]
+        );
+    }
+
+    #[test]
+    fn a_catch_all_after_a_specific_rule_is_noted() {
+        let text = "[[window_rule]]\napp_id = \"a\"\nopacity = 0.8\nblur = true\n\
+                    [[window_rule]]\napp_id = \"b\"\nopacity = 0.7\n\
+                    [[window_rule]]\nopacity = 0.9\nblur_size = 4\n\
+                    [[layer_rule]]\nopacity = 0.5\n";
+        assert_eq!(
+            effect_notes_of(text),
+            [
+                "window_rule 3 (line 8) matches everything and replaces opacity of window_rule 1 (line 1)",
+                "window_rule 3 (line 8) matches everything and replaces opacity of window_rule 2 (line 5)",
+            ]
+        );
+        // With an `exclude` or a match field the rule is not for everyone; before the rule is fine.
+        assert!(effect_notes_of("[[window_rule]]\nopacity = 0.9\n[[window_rule]]\napp_id = \"a\"\nopacity = 0.8\n").is_empty());
+        assert!(effect_notes_of("[[window_rule]]\nopacity = 0.8\n[[window_rule]]\nexclude = { app_id = \"a\" }\nopacity = 0.9\n").is_empty());
     }
 }

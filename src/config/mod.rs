@@ -73,6 +73,14 @@ pub struct Config {
     pub lock: crate::lock::LockConfig,
     /// Skarn's own panel, which `[general] panel` switches on (see [`crate::panel::config`]).
     pub panel: crate::panel::config::PanelConfig,
+    /// The global blur look (see [`crate::effects`]).
+    pub blur: crate::effects::config::BlurConfig,
+    /// Rules for windows: opacity and blur by app id, title, class, state... in file order.
+    pub window_rule: Vec<crate::effects::config::WindowRule>,
+    /// Rules for layer-shell surfaces, matched by namespace and layer.
+    pub layer_rule: Vec<crate::effects::config::LayerRule>,
+    /// Rules for the native panel's surfaces, matched by kind.
+    pub panel_rule: Vec<crate::effects::config::PanelRule>,
 }
 
 /// `[capture]`: who may capture the screen directly, and whether sharing is shown.
@@ -766,8 +774,38 @@ pub fn parse(text: &str) -> Result<Config, String> {
                 .collect(),
             _ => Vec::new(),
         };
+    // Where each rule of the effect tables is, for `--check-config` and the checks across rules.
+    let rule_spans = |key: &str| -> Vec<std::ops::Range<usize>> {
+        match document.get_ref().get(key).map(|rules| rules.get_ref()) {
+            Some(toml::de::DeValue::Array(rules)) => rules.iter().map(|rule| rule.span()).collect(),
+            _ => Vec::new(),
+        }
+    };
+    let (window_spans, layer_spans, panel_spans) =
+        (rule_spans("window_rule"), rule_spans("layer_rule"), rule_spans("panel_rule"));
     // The document keeps its spans, so errors still point into `text`.
-    let config = Config::deserialize(toml::de::Deserializer::from(document)).map_err(located)?;
+    let mut config = Config::deserialize(toml::de::Deserializer::from(document)).map_err(located)?;
+    let rules = (&config.window_rule, &config.layer_rule, &config.panel_rule);
+    if let Err(problem) = crate::effects::config::check_rules(rules.0, rules.1, rules.2) {
+        let spans = match problem.table {
+            "window_rule" => &window_spans,
+            "layer_rule" => &layer_spans,
+            _ => &panel_spans,
+        };
+        let offset = spans.get(problem.index).map_or(0, |span| span.start);
+        let (line, column) = line_column(text, offset);
+        return Err(format!("line {line}, column {column}: {}: {}", problem.table, problem.message));
+    }
+    let line_of = |span: &std::ops::Range<usize>| crate::effects::config::SourceLine(line_column(text, span.start).0 as u32);
+    for (span, rule) in window_spans.iter().zip(&mut config.window_rule) {
+        rule.line = line_of(span);
+    }
+    for (span, rule) in layer_spans.iter().zip(&mut config.layer_rule) {
+        rule.line = line_of(span);
+    }
+    for (span, rule) in panel_spans.iter().zip(&mut config.panel_rule) {
+        rule.line = line_of(span);
+    }
     for (chord, chord_span, value_span) in &bind_spans {
         let Some(value) = config.binds.get(chord) else {
             continue;
@@ -3248,5 +3286,91 @@ longitude = 18.07
         assert_eq!(value_at(&root, "general.bogus"), None);
         assert_eq!(value_at(&root, "bogus"), None);
         assert_eq!(value_at(&root, ""), None);
+    }
+
+    #[test]
+    fn the_effect_tables_round_trip_through_json() {
+        let config = parse(
+            "[blur]\nsize = 20\nxray = true\n\
+             [[window_rule]]\napp_id = [\"a\", \"b.*\"]\nexclude = { title = \"t\", focused = true }\nopacity = 0.92\n\
+             blur = \"client\"\nunset = [\"opacity_inactive\"]\n\
+             [[layer_rule]]\nnamespace = \"rofi\"\nlayer = [\"top\", \"overlay\"]\nblur = true\nblur_radius = 8\n\
+             [[panel_rule]]\nkind = [\"toast\", \"popups\"]\noutput = \"DP-1\"\nblur = false\nblur_xray = true\n",
+        )
+        .unwrap();
+        assert_eq!(config.blur.size, 20.0);
+        assert_eq!((config.window_rule.len(), config.layer_rule.len(), config.panel_rule.len()), (1, 1, 1));
+        assert_eq!(through_json(&config), config);
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            json["window_rule"][0],
+            serde_json::json!({
+                "app_id": ["a", "b.*"], "exclude": { "title": "t", "focused": true },
+                "opacity": 0.92, "blur": "client", "unset": ["opacity_inactive"]
+            })
+        );
+        assert_eq!(json["layer_rule"][0]["layer"], serde_json::json!(["top", "overlay"]));
+        assert_eq!(json["panel_rule"][0]["blur"], serde_json::json!(false));
+        assert_eq!(json["blur"]["brightness"], serde_json::json!(0.8172));
+        assert_eq!(through_json(&Config::default()).blur, crate::effects::config::BlurConfig::default());
+    }
+
+    #[test]
+    fn rule_errors_name_the_line_and_column() {
+        let err = |text: &str| parse(text).unwrap_err();
+        // A misspelt key: serde lists the keys the table accepts.
+        let error = err("[general]\n\n[[window_rule]]\napp_id = \"a\"\nopacty = 0.5\n");
+        assert!(error.starts_with("line 5, column 1: unknown field `opacty`, expected one of `app_id`"), "{error}");
+        // A key of another kind of rule.
+        let error = err("[[layer_rule]]\nnamespace = \"a\"\nopacity_inactive = 0.5\n");
+        assert!(error.starts_with("line 3, column 1: unknown field `opacity_inactive`"), "{error}");
+        let error = err("[[panel_rule]]\nblur = \"client\"\n");
+        assert!(error.starts_with("line 2, column 8:") && error.contains("does not apply to panel surfaces"), "{error}");
+        // A value outside its range, at the value.
+        let error = err("[[window_rule]]\nopacity = 0.09\n");
+        assert_eq!(error, "line 2, column 11: opacity 0.09 is outside 0.1 ..= 1");
+        let error = err("[blur]\nsize = 129\n");
+        assert_eq!(error, "line 2, column 8: size 129 is outside 1 ..= 128");
+        assert!(err("[blur]\npasses = 0\n").starts_with("line 2, column 10: passes 0 is outside 1 ..= 6"));
+        assert!(err("[blur]\npasses = 7\n").starts_with("line 2, column 10: passes 7 is outside"));
+        // A regular expression that does not compile points at the value.
+        let error = err("[[window_rule]]\napp_id = \"(\"\n");
+        assert_eq!(error, "line 2, column 10: invalid pattern \"(\": unclosed group");
+        let error = err("[[window_rule]]\napp_id = [\"a\", \"[\"]\n");
+        assert!(error.starts_with("line 2, column 10: invalid pattern \"[\""), "{error}");
+        let error = err(&format!("[[window_rule]]\ntitle = \"{}\"\n", "a".repeat(513)));
+        assert!(error.starts_with("line 2, column 9: pattern of 513 bytes"), "{error}");
+        // Unknown names.
+        assert!(err("[[window_rule]]\nunset = [\"opacty\"]\n").contains("unknown variant `opacty`"));
+        assert!(err("[[layer_rule]]\nlayer = \"middle\"\n").contains("unknown variant `middle`"));
+        assert!(err("[[panel_rule]]\nkind = \"popup\"\n").contains("unknown panel kind `popup`"));
+        // Blur on for the lock screen: at the rule.
+        let error = err("[[panel_rule]]\nopacity = 0.9\n\n[[panel_rule]]\nkind = \"lock\"\nblur = true\n");
+        assert!(error.starts_with("line 4, column 1: panel_rule: nothing is drawn behind the lock screen"), "{error}");
+        assert!(parse("[[panel_rule]]\nkind = \"lock\"\nopacity = 0.9\n").is_ok());
+    }
+
+    #[test]
+    fn at_most_256_rules_in_all() {
+        let rules = |windows: usize, layers: usize| {
+            let mut text = "[[window_rule]]\nopacity = 0.9\n".repeat(windows);
+            text.push_str(&"[[layer_rule]]\nopacity = 0.9\n".repeat(layers));
+            text
+        };
+        assert!(parse(&rules(256, 0)).is_ok());
+        assert!(parse(&rules(200, 56)).is_ok());
+        let error = parse(&rules(257, 0)).unwrap_err();
+        assert!(error.starts_with("line 513, column 1: window_rule: more than 256 rules"), "{error}");
+        let error = parse(&rules(200, 57)).unwrap_err();
+        assert!(error.starts_with("line 513, column 1: layer_rule: more than 256 rules"), "{error}");
+    }
+
+    #[test]
+    fn a_rule_remembers_its_line() {
+        let config = parse("\n[[window_rule]]\nopacity = 0.9\n\n[[window_rule]]\nopacity = 0.8\n[[panel_rule]]\nopacity = 0.7\n").unwrap();
+        assert_eq!(
+            (config.window_rule[0].line.0, config.window_rule[1].line.0, config.panel_rule[0].line.0),
+            (2, 5, 7)
+        );
     }
 }

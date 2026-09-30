@@ -3326,6 +3326,7 @@ dependencies = [
  "inotify",
  "libc",
  "png 0.18.1",
+ "regex",
  "resvg 0.47.0",
  "rustix 1.1.4",
  "serde",
