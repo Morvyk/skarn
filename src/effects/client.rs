@@ -125,8 +125,15 @@ pub struct BackgroundEffectSurfaceState {
 impl BackgroundEffectSurfaceState {
     /// What the surface asks for: the ext request, else KDE's.
     pub fn request(&self) -> Option<ClientBlur> {
-        let ext = self.ext.clone().and_then(|shape| ClientBlur::new(shape, BlurSource::Ext));
-        ext.or_else(|| self.kde.clone().and_then(|shape| ClientBlur::new(shape, BlurSource::Kde)))
+        let ext = self
+            .ext
+            .clone()
+            .and_then(|shape| ClientBlur::new(shape, BlurSource::Ext));
+        ext.or_else(|| {
+            self.kde
+                .clone()
+                .and_then(|shape| ClientBlur::new(shape, BlurSource::Kde))
+        })
     }
 }
 
@@ -248,7 +255,13 @@ mod tests {
 
     #[test]
     fn exactly_the_limit_is_kept_exactly() {
-        let cells = |n: i32| region(&(0..n).map(|i| (RectangleKind::Add, rect(i * 4, 0, 2, 2))).collect::<Vec<_>>());
+        let cells = |n: i32| {
+            region(
+                &(0..n)
+                    .map(|i| (RectangleKind::Add, rect(i * 4, 0, 2, 2)))
+                    .collect::<Vec<_>>(),
+            )
+        };
         assert_eq!(rects(BlurShape::from_region(&cells(MAX_RECTS as i32))).len(), MAX_RECTS);
         let over = rects(BlurShape::from_region(&cells(MAX_RECTS as i32 + 1)));
         assert_eq!(over, [rect(0, 0, MAX_RECTS as i32 * 4 + 2, 2)]);
@@ -261,7 +274,10 @@ mod tests {
             BlurSource::Ext,
         )
         .unwrap();
-        assert_eq!(blur.rects_in((100, 50).into()), [rect(0, 0, 5, 5), rect(90, 40, 10, 10)]);
+        assert_eq!(
+            blur.rects_in((100, 50).into()),
+            [rect(0, 0, 5, 5), rect(90, 40, 10, 10)]
+        );
         let whole = ClientBlur::new(BlurShape::Whole, BlurSource::Kde).unwrap();
         assert_eq!(whole.rects_in((100, 50).into()), [rect(0, 0, 100, 50)]);
         assert!(whole.rects_in((0, 0).into()).is_empty());

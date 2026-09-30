@@ -23,6 +23,9 @@
 pub mod ext;
 pub mod kde;
 
+#[cfg(test)]
+mod tests;
+
 use std::sync::Mutex;
 
 use smithay::{
@@ -158,7 +161,9 @@ pub struct SurfaceObjects {
 
 /// The surface's [`SurfaceObjects`].
 fn surface_data(states: &SurfaceData) -> &Mutex<SurfaceObjects> {
-    states.data_map.get_or_insert_threadsafe(|| Mutex::new(SurfaceObjects::default()))
+    states
+        .data_map
+        .get_or_insert_threadsafe(|| Mutex::new(SurfaceObjects::default()))
 }
 
 /// Runs `f` on the surface's [`SurfaceObjects`].
@@ -170,7 +175,10 @@ fn with_objects<R>(surface: &WlSurface, f: impl FnOnce(&mut SurfaceObjects) -> R
 
 /// Whether `client` may see the globals (see the [module docs](self)).
 fn may_see(client: &Client) -> bool {
-    matches!(client_role(client), Some(ClientRole::Regular | ClientRole::Sandboxed(_)))
+    matches!(
+        client_role(client),
+        Some(ClientRole::Regular | ClientRole::Sandboxed(_))
+    )
 }
 
 /// Delegates the two protocols' objects to [`BackgroundEffectState`].

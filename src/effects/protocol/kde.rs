@@ -12,8 +12,8 @@ use std::sync::Mutex;
 
 use smithay::{
     reexports::wayland_server::{
-        backend::ClientId, protocol::wl_surface::WlSurface, Client, DataInit, Dispatch, DisplayHandle,
-        GlobalDispatch, New, Resource, Weak,
+        backend::ClientId, protocol::wl_surface::WlSurface, Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch,
+        New, Resource, Weak,
     },
     wayland::compositor::{get_parent, get_region_attributes, with_states},
 };

@@ -92,7 +92,10 @@ impl<D: BackgroundEffectHandler> Dispatch<ExtBackgroundEffectManagerV1, (), D> f
 
     fn destroyed(state: &mut D, _client: ClientId, manager: &ExtBackgroundEffectManagerV1, _data: &()) {
         let id = manager.id();
-        state.background_effect_state().managers.retain(|other| other.id() != id);
+        state
+            .background_effect_state()
+            .managers
+            .retain(|other| other.id() != id);
     }
 }
 
