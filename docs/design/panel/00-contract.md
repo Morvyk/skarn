@@ -1073,6 +1073,45 @@ packages must do.`
   Closed removes the owner (no PolkitCancel); Esc, Cancel and a refusal cancel. skarn-auth ends a request
   after three failures. Not done: "polkit: Taken" in the control centre. TEST.8's scenario reads
   `h.state.panel.polkit.model()` in process or the overlay, with physical keys.
+* **L51 (wave 12, TEST.5).** Goldens: `tests/golden/panel/<scene>-<scale>x.png` (63 PNGs = 21 scenes at
+  1, 1.5, 2; SDR only, 8-bit RGB, ~2.75 MiB of the 3 MiB budget) and `manifest.json` (font digest over the
+  faces the panel font, sans-serif, monospace and the Nerd symbols resolve to
+  (`TextRenderer::font_digest`), the cosmic-text version from Cargo.lock, `FIXTURE_VERSION` in
+  `src/panel/preview/golden.rs`). Each golden is cropped to the union of the scene's own prim rects plus a
+  32 px margin; icon prims (grown by 1 px) are masked out. A channel step over 2 counts a pixel; a scene
+  fails at over 0.2 % of pixels or any step over 48. A different font digest or cosmic-text skips the
+  goldens with one line; `SKARN_PREVIEW_STRICT=1` makes that a failure. `--bless` and `--golden-dir` are
+  parsed in `main.rs` (`preview_args`, `configure_goldens` through a `OnceLock`). A bless is its own
+  commit with the PNGs looked at; bump `FIXTURE_VERSION` when the fixture changes wholesale.
+  Goldens depend on this machine's fonts (JetBrainsMono Nerd Font); PQ is covered by the model checks.
+* **L52 (wave 12, TEST.6).** PN-1…6, 33, 34, 34b, 38…50, 52, 55 in `mod test6` of e2e/tests/panel.rs;
+  e2e/README.md has a "Panel sessions (S2)" section. PN-46 counts 8…12 packets in 5 s (a sample is an
+  Upsert and its Done: two packets). PN-1 blends over Skarn's clear colour (26,26,31), since
+  `panel_desktop` only shows behind a wallpaper picture. PN-39's gate part is DEL.2's. `SessionBuilder`
+  gains `bus_service`, `skarn_env` and `without_helper_wait`.
+* **L53 (wave 12, TEST.7).** PN-7…21, 23, 24, 53, 54 in `mod test7`. **Bug found and fixed:** the panel
+  helper published `Prefs` as an upsert, so Skarn's Prefs replica was never `synced` and the chosen
+  wallpaper never showed in a real session; `PrefsStore::publish` now sends a snapshot
+  (panel-helper/src/services/prefs.rs). **Amendment to L49:** the clipboard default bind is `Super+C`
+  (`PANEL_DEFAULT_BINDS`, config.example.toml, docs/IPC.md, 04 A14), not `Super+V`. PN-19 matches the
+  stream by application name (a native client's pid is the test process's; `object.serial` is the
+  panel's id, not `TestStream::node_id()`); a `TestStream` run from a child process of the window would
+  exercise the pid path. `e2e-probe layer --background --fill`. Scenarios run at 1280×720, scale 1,
+  wall clock frozen at 14:05:10.
+* **L54 (wave 12, TEST.8).** PN-22, 25…32, 35…37, 51 in `mod test8` (13 scenarios, including
+  `panel_idle_locks_and_blanks` and `panel_polkit_fake_authority`); the power tiles go to the fake
+  logind only. **Harness bug fixed:** the panel session's lock PAM stack used `auth required pam_exec.so`,
+  which answers a wrong password with PAM_SYSTEM_ERR ("System error"); it is now
+  `auth [success=1 default=ignore] pam_exec.so type=auth expose_authtok quiet <script>`, `auth requisite
+  pam_deny.so`, `auth required pam_permit.so`, then the account line (as auth/tests/pam.rs).
+  e2e/src/quickshell.rs still has the old shape. `SessionBuilder::skarn_alone` runs a copy of Skarn's
+  binary where no helper sits beside it (PN-36). PN-37's state string is `unavailable:not-installed`.
+  Skarn's own "Locking is unavailable" notice goes through the portal's `skarn_notifier_v1`, so with
+  `panel = true` and no portal it is dropped although the panel helper owns the notification name
+  (follow-up: route to the panel's history). PN-29 cannot read the dialog's label (no anchors, no test
+  socket hook); PN-31's "Handled by another program" line is not drawn. PN-32 scans the session's text
+  files and skips the harness's `pam/check-password` and Skarn's debug echo of test-socket `type`
+  requests; process memory is not scanned.
 
 ---
 
