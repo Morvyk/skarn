@@ -82,9 +82,36 @@ use crate::{
             },
             Frame, Prim, Rect, RichText, WidgetId,
         },
-        preview::{backdrop, check_pixels, read, render, write_png, Pictures, PreviewOutput, Report},
+        preview::{backdrop, read, render, Pictures, PreviewOutput, Report},
     },
 };
+
+mod golden;
+
+pub(crate) use golden::configure as configure_goldens;
+
+/// `ui::preview::write_png`, which also keeps an SDR render for its golden (see [`golden`]).
+fn write_png(path: &Path, output: &PreviewOutput, pixels: &[u8]) -> Result<(), Box<dyn Error>> {
+    crate::ui::preview::write_png(path, output, pixels)?;
+    if let Some(name) = path.file_stem().and_then(|name| name.to_str()) {
+        golden::rendered(name, output, pixels);
+    }
+    Ok(())
+}
+
+/// `ui::preview::check_pixels`, then the golden of the render of the same name, cropped to and
+/// masked by the frames the model was built from.
+fn check_pixels(
+    name: &str,
+    output: &PreviewOutput,
+    pixels: &[u8],
+    frames: &[(&Frame, Point<i32, Logical>)],
+    pictures: &Pictures,
+    report: &mut Report,
+) {
+    crate::ui::preview::check_pixels(name, output, pixels, frames, pictures, report);
+    golden::checked(report, name, output, frames);
+}
 
 /// The scales every scene is drawn at.
 pub const SCALES: [f64; 3] = [1.0, 1.5, 2.0];
@@ -288,6 +315,8 @@ pub(crate) fn run(
     dir: &Path,
     report: &mut Report,
 ) -> Result<(), Box<dyn Error>> {
+    // The goldens' fingerprint: the fonts this machine draws the text with.
+    golden::begin(&mut Decorations::new(decorations))?;
     for scale in SCALES {
         for hdr in [false, true] {
             let size = (
@@ -311,7 +340,7 @@ pub(crate) fn run(
             preview_polkit(renderer, decorations, &output, dir, report)?;
         }
     }
-    Ok(())
+    golden::finish(report)
 }
 
 /// The bar scenes at `output`: `panel-bar` and `panel-bar-hover`, with their checks.

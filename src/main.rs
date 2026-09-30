@@ -6,7 +6,8 @@
 //!   skarn --check-config [path]   parse a config file (default ~/.config/skarn/config.toml) and
 //!                                 print what it sets, or the error
 //!   skarn --ui-preview [out-dir]  render Skarn's dialogs offscreen, check them and write PNGs
-//!                                 (no KMS needed)
+//!                                 (no KMS needed); `--bless` rewrites the panel's goldens,
+//!                                 `--golden-dir <dir>` reads and writes them elsewhere
 //!   skarn --headless [options]    run the compositor on offscreen outputs, for tests (no KMS, no
 //!                                 seat; see `backend::headless`)
 //!   skarn msg [options] <command> talk to a running Skarn over its IPC socket (see skarn msg --help)
@@ -73,6 +74,27 @@ fn log_filter(rust_log: Option<&str>) -> (EnvFilter, Option<String>) {
 
 /// Sends panics through `tracing` before the default hook prints them.
 ///
+/// The arguments after `--ui-preview`: the output directory, and the panel goldens' `--bless` and
+/// `--golden-dir <dir>` (04 §2.5), which are handed to the preview here.
+fn preview_args(args: &[String]) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let (mut out_dir, mut bless, mut golden_dir) = (None, false, None);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--bless" => bless = true,
+            "--golden-dir" => {
+                let dir = args.next().ok_or("--golden-dir needs a directory")?;
+                golden_dir = Some(PathBuf::from(dir));
+            }
+            flag if flag.starts_with("--") => return Err(format!("unknown option {flag}").into()),
+            dir if out_dir.is_none() => out_dir = Some(dir.to_owned()),
+            extra => return Err(format!("unexpected argument {extra}").into()),
+        }
+    }
+    panel::preview::configure_goldens(bless, golden_dir);
+    Ok(out_dir)
+}
+
 /// A panic message otherwise only reaches the terminal Skarn was started from, which is the
 /// one place a compositor crash makes unreadable; with this it lands in journald and the log
 /// file (`journalctl --user -t skarn`) together with a backtrace.
@@ -285,7 +307,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some("--ui-preview") => match ui::preview::run(args.get(1).map(String::as_str)) {
+        Some("--ui-preview") => match preview_args(&args[1..]).and_then(|dir| ui::preview::run(dir.as_deref())) {
             Ok(dir) => {
                 eprintln!("ui preview: PASS (PNGs in {})", dir.display());
                 ExitCode::SUCCESS
@@ -323,7 +345,7 @@ fn main() -> ExitCode {
         }
         Some("--help") | Some("-h") => {
             eprintln!(
-                "usage: skarn [--test-renderer [/dev/dri/renderD128]] [--check-config [path]] [--ui-preview [out-dir]]"
+                "usage: skarn [--test-renderer [/dev/dri/renderD128]] [--check-config [path]] [--ui-preview [out-dir] [--bless] [--golden-dir dir]]"
             );
             eprintln!("       {}", backend::headless::USAGE);
             eprintln!("       skarn msg [options] <command> [args]    talk to a running Skarn (see skarn msg --help)");

@@ -362,6 +362,37 @@ impl TextRenderer {
                 .any(|face| face.families.iter().any(|(family, _)| family.eq_ignore_ascii_case(name)))
     }
 
+    /// A SHA-256 (lower-case hex) over the bytes of the regular and bold faces that `families`
+    /// resolve to, so a golden comparison can tell that the machine draws with other fonts than the
+    /// machine that blessed the goldens (04 §2.5). Families the system does not have contribute
+    /// nothing but their name; the digest covers the fonts, not fontconfig's fallbacks.
+    pub fn font_digest(&self, families: &[Family<'_>]) -> String {
+        use sha2::{Digest, Sha256};
+        let db = self.font_system.db();
+        let mut hasher = Sha256::new();
+        let mut seen = Vec::new();
+        for family in families {
+            hasher.update(format!("{family:?}\n").as_bytes());
+            for weight in [Weight::NORMAL, Weight::BOLD] {
+                let query = cosmic_text::fontdb::Query {
+                    families: std::slice::from_ref(family),
+                    weight,
+                    ..Default::default()
+                };
+                let Some(id) = db.query(&query) else { continue };
+                if seen.contains(&id) {
+                    continue;
+                }
+                seen.push(id);
+                db.with_face_data(id, |data, index| {
+                    hasher.update(index.to_le_bytes());
+                    hasher.update(data);
+                });
+            }
+        }
+        hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     /// The family to draw Nerd Font icon glyphs with when the panel font is `panel` (02 §4.4):
     /// the panel font if it is an installed Nerd Font, else the first installed of the Nerd
     /// symbol fonts; `None` when there is none of them (the caller draws with the panel font and
