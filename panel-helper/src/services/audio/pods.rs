@@ -72,6 +72,15 @@ pub struct Volumes {
     pub channels: Option<Vec<f32>>,
     pub mute: Option<bool>,
     pub volume: Option<f32>,
+    /// When the channel volumes were heard, on [`hearing`]'s clock: a card-backed node has two
+    /// sources (its own `Props` and its route's) and the one heard last is the newer.
+    pub heard: u64,
+}
+
+/// A number that grows with every call: the order in which volumes were heard.
+fn hearing() -> u64 {
+    static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Volumes {
@@ -89,6 +98,7 @@ impl Volumes {
     pub fn merge(&mut self, newer: Volumes) {
         if newer.channels.is_some() {
             self.channels = newer.channels;
+            self.heard = newer.heard;
         }
         if newer.mute.is_some() {
             self.mute = newer.mute;
@@ -189,7 +199,8 @@ pub fn parse_props(pod: &Pod) -> Option<Volumes> {
         match prop.key().0 {
             // An empty array says nothing (the mono `volume` beside it is the master's 1.0).
             spa::sys::SPA_PROP_channelVolumes => {
-                volumes.channels = floats(value).filter(|channels| !channels.is_empty())
+                volumes.channels = floats(value).filter(|channels| !channels.is_empty());
+                volumes.heard = hearing();
             }
             spa::sys::SPA_PROP_mute => volumes.mute = value.get_bool().ok(),
             spa::sys::SPA_PROP_volume => volumes.volume = value.get_float().ok().and_then(sane),

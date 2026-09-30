@@ -1193,6 +1193,25 @@ packages must do.`
   nothing (the compositor test from click to echo to card row, dropdown and Mixer tab passes; the ghost
   of L58 could hide a label change but was not shown to for the log's clicks); a private PipeWire cannot
   make a card with profiles, so the real `Profile` echo stays untested.
+* **L59 (fix wave, S2.FIX.7: the slider "goes back to 100 %" after a release).** Skarn's side is cleared by
+  test: at 2560 x 1440 (scales 1, 1.5, 2) a drag from 100 % to 11 %, a 300 ms hold, the release and a hand
+  wandering across the popup send nothing after the release but the last dragged value once, with the
+  sink's echo immediate, 1, 3 and 20 frames late or swapped, with the release batched between motions of one
+  frame and with a stream leaving the popup mid-drag; the model, label and button settle on the released
+  value; the `volume` action after it steps from that value. The sends after a release in the user's log (a
+  smooth climb of +0.03 per frame to the stale 100 %) can only come from pointer motion with the drag still
+  active (`Controls` sends only what a `SetControl` put there, and only a drag, a wheel notch or the action
+  make one), so that release never reached the host; the log cannot say why (a mouse or touchpad that held
+  the button, a tap-and-drag lock), and the mixer now logs each drag's start and end at debug (`mixer: a drag
+  of node N starts`, `... ended`) to settle it on the next recording. **Found and fixed:** (a) the helper
+  preferred a card-backed node's route volumes over its own `Props` whatever arrived last, so when PipeWire
+  echoed a write in the node's `Props` only, the model kept the route's old value for good and the slider
+  snapped back to it when the echo window ended (`Volumes.heard`, `preferred_volumes`: the newer of the two
+  wins; tested with seven echo orders of the real pods); (b) the mixer popup read a `DragMove` with no drag
+  begun as the start of one (a stray motion after the release took the volume from the pointer) and dropped a
+  `DragEnd` while the audio was stale, leaving the control held (its own value shown for good): only a press
+  starts a drag and an end always lets go. Neither is proved to be the user's cause; (a) is the one that shows
+  as "goes back to where it was".
 
 ---
 
