@@ -150,6 +150,7 @@ pub fn composite(b: &Image, w: usize, h: usize) -> Image {
 }
 
 /// The whole blur as the display shows it: [`blur`] then [`composite`] at the scene's size.
+#[allow(dead_code)] // The oracle of the effects' pixel tests (`src/effects/blur_tests.rs`).
 pub fn blurred(scene: &Image, plan: &BlurPlan) -> Image {
     composite(&blur(scene, plan), scene.w, scene.h)
 }

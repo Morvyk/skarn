@@ -25,7 +25,6 @@
 //! state are premultiplied RGB with alpha 1 (the scene beneath is opaque), linear light, 1.0 = SDR
 //! white, in the output's primaries.
 
-#![allow(dead_code)] // The GPU side (EFX.6) and the tracker (EFX.8) call it; until they land only the tests do.
 
 pub mod image;
 pub mod look;
@@ -38,11 +37,8 @@ use smithay::backend::allocator::Fourcc;
 use crate::color::math;
 use crate::color::{ImageDescription, Luminance, OutputColorState, TransferFunction};
 
-#[allow(unused_imports)] // Re-exported for EFX.8.
 pub use image::BlurImages;
-#[allow(unused_imports)]
 pub use look::{look_reference, BlurLook};
-#[allow(unused_imports)]
 pub use plan::BlurPlan;
 
 /// The format of `S` and of every level: FP16, so values above 1.0 (HDR highlights in units of SDR

@@ -37,26 +37,23 @@ impl LayerEffects {
     }
 
     /// Whether the surface was evaluated at least once.
-    #[allow(dead_code)] // Read by the list builders (EFX.7, EFX.8) and the IPC (EFX.12).
+    #[allow(dead_code)] // The IPC reads the resolution, which is empty until then.
     pub fn evaluated(&self) -> bool {
         self.with(|stored| stored.stamp.is_some())
     }
 
     /// What the renderer reads.
-    #[allow(dead_code)] // Read by the list builders (EFX.7, EFX.8) and the IPC (EFX.12).
     pub fn resolved(&self) -> Resolved {
         self.with(|stored| stored.resolution.resolved())
     }
 
     /// The resolution: the effects and the indexes of the `[[layer_rule]]`s that matched.
-    #[allow(dead_code)] // Read by the list builders (EFX.7, EFX.8) and the IPC (EFX.12).
     pub fn resolution(&self) -> Resolution {
         self.with(|stored| stored.resolution.clone())
     }
 }
 
 /// What the renderer reads for `layer`: [`Resolved::NONE`] until it was evaluated.
-#[allow(dead_code)] // Read by the list builders (EFX.7, EFX.8).
 pub fn resolved(layer: &LayerSurface) -> Resolved {
     layer
         .user_data()

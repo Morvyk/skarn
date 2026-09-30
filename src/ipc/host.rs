@@ -51,7 +51,10 @@ use crate::{
     client::{process_name, ClientRole, ClientState},
     color::ColorMode,
     decor::PointerTarget,
-    effects::{layer::LayerEffects, window::WindowEffects, BlurSetting},
+    effects::{
+        blurred::client_blur_stands, client::client_blur, layer::LayerEffects, window::WindowEffects, BlurMode,
+        BlurSetting,
+    },
     power::OutputPower,
     state::{KeyboardFocusTarget, Skarn},
     window as win,
@@ -282,12 +285,20 @@ impl Skarn {
         let resolved = data.resolved();
         let focused = self.ipc.active.get() == Some(window);
         let ipc_blur = data.override_().blur == Some(BlurSetting::On);
-        // The client's own request is EFX.5's state; until it exists nothing blurs by request.
+        // A blur stands by the client's request when the policy lets it through; and
+        // `[blur] enabled = false` withdraws every blur, so nothing is reported as blurred.
+        let global = self.effects.blur();
+        let client = window.toplevel().and_then(|toplevel| client_blur(toplevel.wl_surface()));
+        let (mode, stands) = if global.enabled {
+            (resolved.blur, client_blur_stands(&resolved, client.as_ref(), global))
+        } else {
+            (BlurMode::Off, false)
+        };
         model::effects(
             resolved.opacity_for(focused, win::is_fullscreen(window)),
-            resolved.blur,
+            mode,
             ipc_blur,
-            false,
+            stands,
             data.matched(),
         )
     }
@@ -711,13 +722,14 @@ impl Skarn {
             effects: {
                 let resolution = LayerEffects::of(layer).resolution();
                 let resolved = resolution.resolved();
-                model::effects(
-                    resolved.opacity_for(true, false),
-                    resolved.blur,
-                    false,
-                    false,
-                    resolution.matched,
-                )
+                let global = self.effects.blur();
+                let client = client_blur(layer.wl_surface());
+                let (mode, stands) = if global.enabled {
+                    (resolved.blur, client_blur_stands(&resolved, client.as_ref(), global))
+                } else {
+                    (BlurMode::Off, false)
+                };
+                model::effects(resolved.opacity_for(true, false), mode, false, stands, resolution.matched)
             },
         }
     }

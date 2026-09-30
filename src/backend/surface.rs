@@ -95,12 +95,19 @@ use super::{
     hdr::{ColorChangeReason, OutputColor},
     padding::Padding,
     overlay::{overlay_elements, OverlayContext},
-    render_elements::{output_elements, pointer_elements, surface_tree_elements, OutputContent, SkarnRenderElement},
+    render_elements::{
+        output_elements, padded_index, pointer_elements, surface_tree_elements, OutputContent, SkarnRenderElement,
+    },
     sink::{OutputSink, SinkFrame},
 };
 use crate::{
     color::{math::convert_argb8888, protocol::ColorManagementState, ImageDescription, OutputColorState},
     cursor::CursorFrame,
+    effects::{
+        blurred::BlurScene,
+        config::BlurConfig,
+        context::{BlurContext, ListSpec, RenderGpu},
+    },
     render::VulkanRenderer,
     power::PowerState,
     state::{take_presentation_feedback, update_primary_scanout_output, DndIcon, Skarn},
@@ -276,6 +283,9 @@ pub struct SurfaceData {
     pub damage: DamageStats,
     /// Which elements changed since the last frame, kept at `skarn::damage=trace` only.
     watch: ElementWatch,
+    /// The backdrops of the blurred windows and layer surfaces of this output: their pictures, what
+    /// keeps them current, and the images they use ([`crate::effects::context`]).
+    pub blur: BlurContext,
     /// The sizes of the groups of elements the display keeps padded ([`crate::backend::padding`]),
     /// and the output size and scale they were made for.
     padding: Padding,
@@ -340,6 +350,7 @@ impl SurfaceData {
             client_cursor_cache: None,
             damage: DamageStats::default(),
             watch: ElementWatch::default(),
+            blur: BlurContext::default(),
             padding: Padding::default(),
             padded_for: None,
             cursor_size_warned: None,
@@ -585,6 +596,9 @@ struct RenderOutcome {
     content: OutputContent,
     /// Surfaces whose primary scanout output changed with this frame.
     output_changed_surfaces: Vec<WlSurface>,
+    /// Blur jobs waited for the next turn (the per-turn budget): the frame after this one owes them a
+    /// repaint, or their backdrops stay a frame stale until something else draws.
+    blur_deferred: bool,
 }
 
 /// The parts of the compositor state a render pass reads.
@@ -601,6 +615,8 @@ struct RenderContext<'a> {
     capture: &'a crate::capture::CaptureState,
     /// The panel, whose bands go into the list (02 §11.1).
     panel: &'a mut crate::panel::Panel,
+    /// `[blur]`: whether backdrops are built and the look they get.
+    blur: &'a BlurConfig,
     /// The monotonic time of the render.
     now: Duration,
 }
@@ -726,20 +742,40 @@ fn render_frame(
     };
     custom.extend(overlay_elements(&mut overlay, &output, renderer, scale, &color_state, shell.as_mut()));
 
-    let mut marks = Vec::new();
-    let (elements, clear_color, content) = output_elements(
-        &output,
-        context.space,
-        context.decorations,
-        custom,
-        renderer,
-        &color_state,
-        shell.as_mut(),
-        &mut marks,
-    );
-    // Groups that keep their size, so what appears in front of the windows does not redraw them.
     let mode_size = output.current_mode().map(|mode| mode.size).unwrap_or_default();
     let list_size = output.current_transform().invert().transform_size(mode_size);
+    // The blurred surfaces' backdrops: none when `[blur] enabled = false` or the device cannot draw
+    // FP16 (what they held is given back at once).
+    let blurring = context.blur.enabled && renderer.blur_supported();
+    if !blurring {
+        surface.blur.release_all();
+    }
+    let mut marks = Vec::new();
+    let (elements, clear_color, content) = {
+        let mut blur_scene = blurring.then(|| {
+            BlurScene::new(
+                &mut surface.blur,
+                context.blur,
+                ListSpec {
+                    scale,
+                    size: list_size,
+                    color: color_state,
+                },
+            )
+        });
+        output_elements(
+            &output,
+            context.space,
+            context.decorations,
+            custom,
+            renderer,
+            &color_state,
+            shell.as_mut(),
+            &mut marks,
+            blur_scene.as_mut(),
+        )
+    };
+    // Groups that keep their size, so what appears in front of the windows does not redraw them.
     if surface.padded_for != Some((list_size, scale.x.to_bits())) {
         surface.padding.reset();
         surface.padded_for = Some((list_size, scale.x.to_bits()));
@@ -750,6 +786,21 @@ fn render_frame(
     }
 
     let flags = frame_flags(surface.disable_direct_scanout, surface.extra_frame_flags, color_state.is_hdr());
+
+    // The blur's two phases (contract §5.2): what changed behind each backdrop, on the CPU, before
+    // anything looks at the list's damage; then the GPU work, before the frame that samples it.
+    let mut blur_deferred = false;
+    if blurring {
+        let xray_start = content.xray_start.map_or(elements.len(), |start| padded_index(&elements, start));
+        let now = std::time::Instant::now();
+        surface.blur.track(&elements, xray_start, clear_color, now);
+        let mut gpu = RenderGpu {
+            renderer: &mut *renderer,
+            color: color_state,
+        };
+        let executed = surface.blur.execute(&mut gpu, &elements, clear_color, now);
+        blur_deferred = executed.deferred > 0;
+    }
 
     let changed = if tracing::enabled!(target: "skarn::damage", tracing::Level::TRACE) {
         surface.watch.changed(&elements, scale)
@@ -828,6 +879,7 @@ fn render_frame(
         states,
         content,
         output_changed_surfaces,
+        blur_deferred,
     })
 }
 
@@ -929,6 +981,9 @@ impl Skarn {
             .iter_mut()
             .map(|(crtc, surface)| {
                 timers.extend(surface.take_timers());
+                // The device was not ours for a while: its images may be gone (contract §5.4, the
+                // renderer's generation).
+                surface.blur.invalidate();
                 surface.reset_scheduling();
                 surface.repaint_scheduled = true;
                 *crtc
@@ -1074,6 +1129,7 @@ impl Skarn {
             ui: &mut self.ui,
             capture: &self.capture,
             panel: &mut self.panel,
+            blur: self.effects.blur(),
             now: now.into(),
         };
         let result = render_frame(surface, &mut device.renderer, context, wake);
@@ -1115,6 +1171,10 @@ impl Skarn {
                     (Some(a), None) | (None, Some(a)) => Some(a),
                     (None, None) => None,
                 };
+                // Blur jobs the budget left for this turn: one more frame finishes them.
+                if outcome.blur_deferred {
+                    delay = Some(delay.map_or(frame_duration, |delay| delay.min(frame_duration)));
+                }
                 // A panel surface that animates, or changes at a later instant (02 §10.2): within
                 // a frame this render loop draws it, further away the panel's own timer wakes for
                 // it, so an idle output renders nothing in between.
