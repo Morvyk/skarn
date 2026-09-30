@@ -130,6 +130,11 @@ pub struct Scissored {
     pub solid: PassCounts,
     pub texture: PassCounts,
     pub shadow: PassCounts,
+    /// The composites of blurred backdrops (EFX.6): what the display frame spent on them.
+    pub backdrop: PassCounts,
+    /// The blur chains' own passes (they run in the turn's jobs, before the frame, into the
+    /// backdrops' private images: pixels of those images, not of the output).
+    pub blur: PassCounts,
     /// Every pass together.
     pub total: PassCounts,
 }
@@ -147,8 +152,24 @@ impl Scissored {
             solid: count(stats.solid),
             texture: count(stats.texture),
             shadow: count(stats.shadow),
+            backdrop: count(stats.backdrop),
+            blur: count(stats.blur),
             total: count(total),
         }
+    }
+
+    /// Adds the blur chains' passes of the turn's jobs (`chains`, taken between the jobs and the
+    /// frame): they run before the frame but are the frame's cost. The jobs' other draws (the
+    /// scene painted into each backdrop's private image) are not counted here: they are not
+    /// pixels of the output.
+    pub fn with_chains(mut self, chains: &RenderStats) -> Scissored {
+        let blur = PassCounts {
+            draws: chains.blur.draws,
+            area: chains.blur.area,
+        };
+        self.blur.add(blur);
+        self.total.add(blur);
+        self
     }
 
     fn add(&mut self, other: &Scissored) {
@@ -156,6 +177,8 @@ impl Scissored {
         self.solid.add(other.solid);
         self.texture.add(other.texture);
         self.shadow.add(other.shadow);
+        self.backdrop.add(other.backdrop);
+        self.blur.add(other.blur);
         self.total.add(other.total);
     }
 }
@@ -444,6 +467,8 @@ impl DamageStats {
             damage_percent = format_args!("{percent:.3}"),
             scissored_px = note.scissored.total.area,
             draws = note.scissored.total.draws,
+            backdrop_px = note.scissored.backdrop.area,
+            blur_px = note.scissored.blur.area,
             overlays = note.planes.overlays,
             pointer = note.pointer,
             cursor_plane = note.planes.cursor_plane,
@@ -524,6 +549,31 @@ mod tests {
         );
         assert_eq!(stats.scissored_total.total.area, 75);
         assert_eq!(stats.wakeups.repaint, 4);
+    }
+
+    #[test]
+    fn the_backdrop_and_blur_passes_are_listed_and_counted_in_the_total_once() {
+        use crate::render::PassStats;
+        let frame = RenderStats {
+            solid: PassStats { draws: 2, area: 20 },
+            backdrop: PassStats { draws: 1, area: 100 },
+            ..RenderStats::default()
+        };
+        let chains = RenderStats {
+            blur: PassStats { draws: 3, area: 70 },
+            // The jobs' own scene draws are not the frame's and are left out.
+            solid: PassStats { draws: 9, area: 999 },
+            ..RenderStats::default()
+        };
+        let scissored = Scissored::from_render(&frame).with_chains(&chains);
+        assert_eq!(scissored.backdrop, PassCounts { draws: 1, area: 100 });
+        assert_eq!(scissored.blur, PassCounts { draws: 3, area: 70 });
+        assert_eq!(scissored.solid, PassCounts { draws: 2, area: 20 });
+        assert_eq!(scissored.total, PassCounts { draws: 6, area: 190 });
+        let mut sum = Scissored::default();
+        sum.add(&scissored);
+        sum.add(&scissored);
+        assert_eq!(sum.blur.area, 140);
     }
 
     #[test]

@@ -243,6 +243,8 @@ pub struct VulkanRenderer {
     /// How many times a frame or blur chain had to wait on the CPU for the GPU to free its slot
     /// (every slot of a full ring in flight): the no-stall promise of the blur, counted.
     blocked_waits: u64,
+    /// GPU timestamps around the blur chains (`SKARN_EFFECTS_TIMING=1`; inert otherwise).
+    chain_timer: blur::pass::ChainTimer,
 }
 
 impl fmt::Debug for VulkanRenderer {
@@ -341,6 +343,7 @@ impl VulkanRenderer {
             conversion_cache: None,
             stats: RenderStats::default(),
             blocked_waits: 0,
+            chain_timer: blur::pass::ChainTimer::new(crate::effects::stats::timing_enabled()),
         };
         // From here on `Drop` cleans up whatever has been created.
 
@@ -828,6 +831,7 @@ impl Drop for VulkanRenderer {
                 dev.destroy_fence(slot.fence, None);
                 dev.free_command_buffers(pool, &[slot.cb_acquire, slot.cb_render]);
             }
+            self.chain_timer.destroy(&dev);
             self.pipelines.destroy(&dev);
             self.samplers.destroy(&dev);
             if self.timeline != vk::Semaphore::null() {

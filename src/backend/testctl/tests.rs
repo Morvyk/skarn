@@ -298,6 +298,102 @@ fn damage_stats_parses_with_and_without_reset() {
     assert!(parse_line(br#"{"id":1,"verb":"damage-stats","reset":"yes"}"#).is_err());
 }
 
+/// EFX.13: `effects-state` takes an optional `reset`.
+#[test]
+fn effects_state_parses_with_and_without_reset() {
+    assert_eq!(
+        request(r#"{"id":1,"verb":"effects-state"}"#),
+        TestRequest::EffectsState { reset: false }
+    );
+    assert_eq!(
+        request(r#"{"id":1,"verb":"effects-state","reset":true}"#),
+        TestRequest::EffectsState { reset: true }
+    );
+    assert!(parse_line(br#"{"id":1,"verb":"effects-state","reset":1}"#).is_err());
+}
+
+/// The keys of a JSON object, sorted.
+fn keys(value: &Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = value.as_object().expect("an object").keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// EFX.13: the `effects-state` reply's schema, which `e2e/src/testctl.rs` decodes.
+#[test]
+fn the_effects_state_reply_has_the_documented_keys() {
+    use crate::effects::{context::BlurContext, stats::EffectsState};
+    let mut outputs = std::collections::BTreeMap::new();
+    outputs.insert("HEADLESS-1".to_string(), BlurContext::<crate::render::blur::BlurImages>::new().snapshot());
+    let reply = serde_json::to_value(EffectsState {
+        generation: 1,
+        eval: Default::default(),
+        outputs,
+    })
+    .unwrap();
+    assert_eq!(keys(&reply), ["eval", "generation", "outputs"]);
+    assert_eq!(keys(&reply["eval"]), ["layer", "panel", "skipped", "window"]);
+    assert_eq!(
+        keys(&reply["outputs"]["HEADLESS-1"]),
+        [
+            "allocated_bytes",
+            "backdrops",
+            "budget_deferred",
+            "cache_hits",
+            "failures",
+            "generation",
+            "gpu",
+            "job_pixels",
+            "jobs",
+            "list",
+            "planned_jobs",
+            "pool_hits",
+            "pool_misses",
+            "pooled",
+            "reasons",
+            "refusals",
+            "timing",
+        ]
+    );
+    assert_eq!(keys(&reply["outputs"]["HEADLESS-1"]["gpu"]), ["chains", "last_ns", "max_ns", "total_ns"]);
+}
+
+/// EFX.13: `damage-stats` is extended additively: every key DMG.1 wrote is still there, and the
+/// `scissored_*` objects gain `backdrop` and `blur`.
+#[test]
+fn the_damage_stats_reply_keeps_its_keys_and_gains_the_blur_passes() {
+    let reply = serde_json::to_value(crate::backend::damage::DamageStats::default()).unwrap();
+    assert_eq!(
+        keys(&reply),
+        [
+            "bounds",
+            "cursor_plane_frames",
+            "damage_px_last",
+            "damage_px_max",
+            "damage_px_total",
+            "empty_frames",
+            "frames_rendered",
+            "frames_submitted",
+            "last_rects",
+            "output_px",
+            "plane_only_frames",
+            "primary_frames",
+            "renders",
+            "scanout_frames",
+            "scissored_last",
+            "scissored_px_max",
+            "scissored_total",
+            "wakeups",
+        ]
+    );
+    for scissored in ["scissored_total", "scissored_last"] {
+        assert_eq!(
+            keys(&reply[scissored]),
+            ["backdrop", "blur", "clear", "shadow", "solid", "texture", "total"]
+        );
+    }
+}
+
 /// A13: `panel-layout` names its output, `panel-stats` takes nothing.
 #[test]
 fn the_panel_verbs_parse() {

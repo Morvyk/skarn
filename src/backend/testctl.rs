@@ -207,6 +207,15 @@ pub enum TestRequest {
         #[serde(default)]
         reset: bool,
     },
+    /// The effects' counters and state ([`crate::effects::stats`], contract §9.2): per output the
+    /// backdrops of the last list, jobs run, pixels processed, cache hits, budget deferrals, pool
+    /// hits and misses, video memory, refusals, failures and the GPU time of the chains
+    /// (`SKARN_EFFECTS_TIMING=1`), and the rule engine's evaluation counters. `reset` zeroes the
+    /// outputs' counters after they were read.
+    EffectsState {
+        #[serde(default)]
+        reset: bool,
+    },
     /// The panel's counters and its helpers' states (04 §2.2.1, A13, A30). `no-panel` with the
     /// panel off.
     PanelStats,
@@ -1224,6 +1233,7 @@ impl Skarn {
             TestRequest::PanelLayout { output } => Handled::Reply(self.testctl_panel_layout(&output)),
             TestRequest::PanelStats => Handled::Reply(self.testctl_panel_stats()),
             TestRequest::DamageStats { reset } => Handled::Reply(self.testctl_damage_stats(reset)),
+            TestRequest::EffectsState { reset } => Handled::Reply(self.testctl_effects_state(reset)),
             TestRequest::Dialog => Handled::Reply(self.testctl_dialog()),
         }
     }
@@ -1319,6 +1329,37 @@ impl Skarn {
             }
         }
         Ok(json!({ "outputs": outputs }))
+    }
+
+    /// `effects-state`: [`crate::effects::stats::EffectsState`], `{"generation", "eval",
+    /// "outputs": {NAME: stats}}`; the outputs' counters are zeroed afterwards with `reset` (the
+    /// rule engine's are the compositor's and only ever grow: a test takes a delta).
+    pub(crate) fn testctl_effects_state(&mut self, reset: bool) -> Result<Value, TestError> {
+        let mut outputs = std::collections::BTreeMap::new();
+        for device in self.backend.devices.values_mut() {
+            // The chains finished since the last frame (a frame reads them with its next job, which
+            // a test may wait a long time for). They belong to the renderer, not to an output: the
+            // first output of the device is given them, as the frames give them to whoever runs next.
+            if crate::effects::stats::timing_enabled() {
+                let timings = device.renderer.take_chain_timings();
+                if let Some(surface) = device.surfaces.values_mut().next() {
+                    surface.blur.record_timings(&timings);
+                }
+            }
+            for surface in device.surfaces.values_mut() {
+                outputs.insert(surface.output.name(), surface.blur.snapshot());
+                if reset {
+                    surface.blur.reset_stats();
+                }
+            }
+        }
+        let state = crate::effects::stats::EffectsState {
+            generation: self.effects.generation(),
+            eval: self.effects.counts().into(),
+            outputs,
+        };
+        serde_json::to_value(&state)
+            .map_err(|err| TestError::new(ErrorCode::Io, format!("cannot write the stats: {err}")))
     }
 
     /// `panel-stats`: the counters as they stand, with what is read when asked (the image store,
