@@ -1454,3 +1454,63 @@ lead writes them from package reports; a later package follows this section over
   DMG.1 landed: `src/backend/padding.rs` (stable element positions), `src/backend/damage.rs` (counters,
   the `damage-stats` verb, `skarn::damage` log), `stable_order` in `render_elements.rs`; EFX.6/7/8/11/13
   build on it (read those files first). The lanes are named `efx-<lane>` (target/lanes/efx-rules, ...).
+* **L2 (wave 1: EFX.1, EFX.2, EFX.3 merged).**
+  **EFX.2 (blur plan, look, CPU reference; src/render/blur/).** §4.3's `R(P,o) = (o+0.5)(3·2^P−5)+1` is the
+  kernel radius, not the support; the measured support is larger (up to half a coarsest block). The plan
+  therefore computes the exact support (`plan::support_for`; `BlurPlan::reach`): the three worked plans
+  reach **20, 39 and 73** (the contract said 18, 36, 72). **Damage expansion and `input_region` use
+  `plan.reach`, never R.** `BlurPlan::new(size_logical, passes_max, scale) -> {levels, offset, reach,
+  target}`, `passes()`, `level_size`, `allocation_size`, `input_region(region, output)`. Tap geometry (the
+  shaders must match `reference.rs`): down into level i: centre c=(2x+1,2y+1) in input texels, result
+  (4·T(c)+Σ T(c+(±o,±o)))/8; up into level i−1: c=((x+0.5)/2,(y+0.5)/2) in level-i texels, result
+  (Σ T(c±(o,0)) + Σ T(c±(0,o)) + 2·Σ T(c+(±o/2,±o/2)))/12; composite samples B bilinearly at
+  ((X+0.5)/2,(Y+0.5)/2); all taps bilinear, clamp-to-edge. The §10.2 Gaussian bound is 0.03 for o ≥ 1 (one
+  level at o ≤ 2: 0.029; two levels up: 0.021) but 0.07 at o = 0.5 and for one level at o ≥ 3. §10.2
+  item 5's "0.51 vs 0.36" is wrong (PQ(500) ≈ 0.679, mean of the PQ codes ≈ 0.376; the test asserts the
+  relation) and the sRGB "188" holds only with `SdrTransfer::Srgb` (186 with the default `Gamma22`).
+  **§4.4's `dst_scale` fix is incomplete:** `OutputColorState::is_passthrough` treats an sRGB/gamma-2.2
+  source on an `ExtLinear` working state as a passthrough, so `conversion` is the identity and the scene
+  would enter S still encoded: **EFX.6 must make `is_passthrough` (or `conversion`) false when the output
+  description is `ExtLinear`** (`to_working` decodes those two curves by hand on the CPU and overrides
+  `dst_scale`). Look: luma is Rec. 709 on the encoded signal, noise is one value on all channels,
+  noise/vibrancy clamp to [0,1] before `^2.2`; `noise_hash(x,y)` is lowbias32 (`mix(x ^ mix(y ^
+  0x68bc21eb))`, top 24 bits / 2^24), which the GLSL must reproduce with `uint` arithmetic. The look
+  function is `render::blur::look::look_reference` (re-exported at `render::blur`; the contract said
+  `backdrop::look_reference`). `working_state`, `to_working`, `from_working`, `WORKING_FORMAT =
+  Abgr16161616f` in `render::blur`. The module carries `#![allow(dead_code)]` until EFX.6/EFX.8 use it.
+  **EFX.1 (config, patterns, engine; src/effects/{mod,config,pattern,rules}.rs, config/lint).** Nothing
+  draws yet. `regex` 1 with `std`, `unicode-case`, `unicode-perl` only. A bad pattern's error reads
+  `invalid pattern "(": unclosed group` (line/column of the value; a list element points at the whole
+  array). `--check-config` prints effects in a fixed order (opacity, blur); `blur = "on"`/`true` both
+  serialise `true`, `"off"`/`false` serialise `false`, only `"client"` stays a word. An `exclude = {}`
+  that names nothing excludes nothing. The lock screen takes no blur from any source: `resolve_panel`
+  clears every blur field for kind `lock`; a `[[panel_rule]]` naming `lock` with `blur = on` and
+  `[panel.effects.lock]` blur are parse errors. `PanelConfig` has no `effects` field yet: **EFX.9** adds
+  `pub effects: PanelEffects`, passes it to `Rules::from_config` and to `lint::report`/`effect_notes`
+  (today they use `PanelEffects::default()`). The size/passes notes assume the highest `[outputs]` scale
+  and mirror EFX.2's offset clamp locally: switch them to `BlurPlan`. `config-get` prints the new `f32`
+  fields short (`0.92`). Public API for EFX.4 and later (all `crate::effects`): config types `BlurConfig`,
+  `BlurSetting{On,Off,Client}`, `PanelKind`/`PanelGroup`/`PanelSel`/`PanelKindSet`, `LayerSet`,
+  `WindowRule`/`LayerRule`/`PanelRule` (`.effects()`, `.matcher()`, `.describe_match()`, `.line`);
+  subjects `WindowSubject` (Default has `floating: true`), `X11Subject`, `LayerSubject`, `PanelSubject`
+  (missing facts are `None` and match no pattern); `Rules::new`/`Rules::from_config(&Config,
+  &PanelEffects)`; `resolve_window/layer/panel(&Rules, &Subject) -> Resolution{effects, matched}`;
+  `Resolution::resolved() -> Resolved{opacity, opacity_inactive, opacity_fullscreen, blur: BlurMode,
+  look: BlurOverrides}` with `opacity_for(focused, fullscreen)` (fullscreen > inactive > opacity > 1.0)
+  and `BlurOverrides::over(&BlurConfig) -> BlurParams`; evaluation skipping: `Rules::window_uses()`
+  (`uses_title/focus/urgent/workspace/tag/state/parent`) and `window_hash/layer_hash/panel_hash`
+  (deterministic within a process only; store an `Option` and evaluate the first time);
+  `EffectSet::overlay` for the IPC override layer; `Rules::describe()`. `src/effects/mod.rs` carries
+  `#![allow(dead_code)]`/`#[allow(unused_imports)]`: **EFX.4 removes them.**
+  **EFX.3 (probes; e2e/src/wl.rs `EffectClient`).** `e2e-solid-window`: `--alpha A` (Argb8888, byte
+  `round(A*255)`, colour premultiplied `round(c*a/255)`: 0.5 is 128/255, so models use byte/255),
+  `--bg-effect X,Y,W,H[;…]`, `--bg-effect-null`, `--kde-blur [REGIONS]` (none = null region = whole
+  surface); stdin `alpha A`, `bg-effect REGIONS|null|destroy`, `kde-blur [REGIONS|off]`; `e2e-probe layer`:
+  `--split RRGGBB RRGGBB` (left half `x < width/2` first colour), `--alpha A`, `--bg-effect REGIONS`
+  (no stdin, no `--kde-blur`). Output, one JSON object per line: `{"event":"bg-effect","status":
+  "set"|"removed"|"destroyed"|"unsupported","regions":[[x,y,w,h]…]}`, `{"event":"kde-blur","status":
+  "set"|"unset"|"unsupported","regions":null|[…]}`, `{"event":"bg-effect-capabilities","flags":N,
+  "blur":bool}`, `{"event":"alpha","alpha":A,"byte":N}`; a missing global prints `unsupported` and the
+  probe carries on. Requests go before the first commit. `wayland-protocols-plasma = "0.3.12"`
+  (`default-features = false`, `client`) in e2e; `ext-background-effect-v1` needed no new feature
+  (`staging` was already on). Two scenarios (`pn_20`, `qs9`) failed once under load and passed alone.
