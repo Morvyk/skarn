@@ -81,6 +81,16 @@ impl FontSpec {
     }
 }
 
+/// A line of text with the ink that lies outside its boxes ([`TextRenderer::render_inked`]).
+#[derive(Debug)]
+pub struct InkedLine {
+    pub image: Image,
+    /// Where the advance box's top-left corner is in `image`.
+    pub origin: (i32, i32),
+    /// The advance box: the advance width and the line height.
+    pub advance: (u32, u32),
+}
+
 /// Rasterises single lines of text. Holds the font database and the glyph cache, both of which
 /// are expensive to build and cheap to keep.
 pub struct TextRenderer {
@@ -146,6 +156,27 @@ impl TextRenderer {
     /// caller only has to centre the image box itself. Returns `None` for empty or
     /// whitespace-only text, when nothing fits or when no font is available.
     pub fn render(&mut self, text: &str, spec: &FontSpec, max_width: u32, color: Rgba) -> Option<Image> {
+        self.render_line(text, spec, max_width, color, false)
+            .map(|inked| inked.image)
+    }
+
+    /// [`render`](Self::render) for the panel: the image also holds the ink that lies outside
+    /// the advance box and the line box (a Nerd Font icon is often wider than the advance it is
+    /// given and taller than the line), so nothing of a glyph is cut off. Where the advance
+    /// box's top-left corner is in the image, and its size, are in the result: the caller aligns
+    /// the box as it does text without overflow and draws the image that much further up and left.
+    pub fn render_inked(&mut self, text: &str, spec: &FontSpec, max_width: u32, color: Rgba) -> Option<InkedLine> {
+        self.render_line(text, spec, max_width, color, true)
+    }
+
+    fn render_line(
+        &mut self,
+        text: &str,
+        spec: &FontSpec,
+        max_width: u32,
+        color: Rgba,
+        grow: bool,
+    ) -> Option<InkedLine> {
         if self.face_count == 0 || max_width == 0 {
             return None;
         }
@@ -191,8 +222,60 @@ impl TextRenderer {
         }
 
         let image_width = (width.ceil() as u32).clamp(1, max_width);
-        let mut image = Image::new(image_width, line_height);
-        self.rasterise(&mut image, color).then_some(image)
+        // The ink's overflow past the advance box on each side, when it is wanted.
+        let (left, top, right, bottom) = match self.ink_bounds().filter(|_| grow) {
+            Some((x0, y0, x1, y1)) => (
+                (-x0).max(0),
+                (-y0).max(0),
+                (x1 - image_width as i32).max(0),
+                (y1 - line_height as i32).max(0),
+            ),
+            None => (0, 0, 0, 0),
+        };
+        let mut image = Image::new(image_width + (left + right) as u32, line_height + (top + bottom) as u32);
+        let ink = [Ink {
+            color,
+            underline: false,
+        }];
+        self.rasterise_runs(&mut image, 0..usize::MAX, (left, top), &ink, Underline::NONE)
+            .then_some(InkedLine {
+                image,
+                origin: (left, top),
+                advance: (image_width, line_height),
+            })
+    }
+
+    /// The box (left, top, right, bottom; pixels from the layout's top-left corner) that holds
+    /// the ink of every glyph of the current buffer contents; `None` without ink.
+    fn ink_bounds(&mut self) -> Option<(i32, i32, i32, i32)> {
+        let TextRenderer {
+            font_system,
+            cache,
+            buffer,
+            ..
+        } = self;
+        let mut bounds: Option<(i32, i32, i32, i32)> = None;
+        for run in buffer.layout_runs() {
+            let baseline = run.line_y.round() as i32;
+            for glyph in run.glyphs {
+                let physical = glyph.physical((0.0, 0.0), 1.0);
+                let Some(glyph_image) = cache.get_image(font_system, physical.cache_key) else {
+                    continue;
+                };
+                let placement = glyph_image.placement;
+                if placement.width == 0 || placement.height == 0 {
+                    continue;
+                }
+                let x0 = physical.x + placement.left;
+                let y0 = baseline + physical.y - placement.top;
+                let (x1, y1) = (x0 + placement.width as i32, y0 + placement.height as i32);
+                bounds = Some(match bounds {
+                    Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
+                    None => (x0, y0, x1, y1),
+                });
+            }
+        }
+        bounds
     }
 
     /// Rasterises `text` with its '\n' line breaks and no wrapping, for the screenshot tool's text
@@ -276,18 +359,18 @@ impl TextRenderer {
             color,
             underline: false,
         }];
-        self.rasterise_runs(image, 0..usize::MAX, 0, &ink, Underline::NONE)
+        self.rasterise_runs(image, 0..usize::MAX, (0, 0), &ink, Underline::NONE)
     }
 
     /// Blends the glyphs of the layout runs (visual lines) `runs` of the current buffer contents
-    /// into `image`, `y_offset` pixels lower than laid out. A glyph is drawn in the ink its
+    /// into `image`, `offset` pixels right and lower than laid out. A glyph is drawn in the ink its
     /// metadata indexes (the last one when out of range), and the glyphs of an underlined ink get
     /// `underline` under them. Returns whether at least one glyph image was produced.
     fn rasterise_runs(
         &mut self,
         image: &mut Image,
         runs: Range<usize>,
-        y_offset: i32,
+        offset: (i32, i32),
         inks: &[Ink],
         underline: Underline,
     ) -> bool {
@@ -300,7 +383,7 @@ impl TextRenderer {
         let ink_of = |metadata: usize| inks.get(metadata).or(inks.last()).copied();
         let mut drawn = false;
         for run in buffer.layout_runs().skip(runs.start).take(runs.len()) {
-            let baseline = run.line_y.round() as i32 + y_offset;
+            let baseline = run.line_y.round() as i32 + offset.1;
             for glyph in run.glyphs {
                 let Some(ink) = ink_of(glyph.metadata) else {
                     continue;
@@ -313,7 +396,7 @@ impl TextRenderer {
                 if placement.width == 0 || placement.height == 0 {
                     continue;
                 }
-                let x0 = physical.x + placement.left;
+                let x0 = physical.x + placement.left + offset.0;
                 let y0 = baseline + physical.y - placement.top;
                 match glyph_image.content {
                     SwashContent::Mask => {
@@ -339,7 +422,10 @@ impl TextRenderer {
             let underlined = |metadata: usize| ink_of(metadata).filter(|ink| ink.underline).map(|ink| ink.color);
             for (from, to, color) in stretches(run.glyphs, underlined) {
                 let src = color.premultiplied_bytes();
-                let (x0, x1) = (from.floor().max(0.0) as u32, (to.ceil().max(0.0) as u32).min(image.width));
+                let (x0, x1) = (
+                    (from.floor() as i32 + offset.0).max(0) as u32,
+                    ((to.ceil() as i32 + offset.0).max(0) as u32).min(image.width),
+                );
                 for y in top.max(0)..(top + underline.thickness as i32).min(image.height as i32) {
                     for x in x0..x1 {
                         image.blend(x, y as u32, src, 255);
@@ -549,7 +635,7 @@ impl TextRenderer {
         let mut image = colors.map(|_| Image::new(width_px, line_height * kept as u32));
         let mut drawn = false;
         if let Some(image) = &mut image {
-            drawn |= self.rasterise_runs(image, 0..whole, 0, &inks, underline);
+            drawn |= self.rasterise_runs(image, 0..whole, (0, 0), &inks, underline);
         }
         let mut boxes = Vec::new();
         link_boxes(&self.buffer, 0..whole, 0.0, &links, &mut boxes);
@@ -598,7 +684,7 @@ impl TextRenderer {
                 fits(self, prefix, alignment);
                 let y = (whole as u32 * line_height) as i32;
                 if let Some(image) = &mut image {
-                    drawn |= self.rasterise_runs(image, 0..1, y, &inks, underline);
+                    drawn |= self.rasterise_runs(image, 0..1, (0, y), &inks, underline);
                 }
                 link_boxes(&self.buffer, 0..1, y as f32, &links, &mut boxes);
                 widest = widest.max(w);
@@ -1348,6 +1434,87 @@ mod tests {
                 Some("JetBrainsMono Nerd Font")
             );
         }
+    }
+
+    /// The alpha of every glyph bitmap of the current buffer contents, summed: what a canvas
+    /// large enough for all the ink would hold.
+    fn glyph_alpha_total(r: &mut TextRenderer) -> u64 {
+        let TextRenderer {
+            font_system,
+            cache,
+            buffer,
+            ..
+        } = r;
+        let mut total = 0u64;
+        for run in buffer.layout_runs() {
+            for glyph in run.glyphs {
+                let physical = glyph.physical((0.0, 0.0), 1.0);
+                if let Some(image) = cache.get_image(font_system, physical.cache_key) {
+                    if image.content == SwashContent::Mask {
+                        total += image.data.iter().map(|&a| u64::from(a)).sum::<u64>();
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    fn alpha_total(image: &Image) -> u64 {
+        image.pixels.chunks_exact(4).map(|p| u64::from(p[3])).sum()
+    }
+
+    #[test]
+    fn icon_glyphs_keep_all_their_ink_where_they_overflow_the_advance() {
+        // The panel's Nerd Font icons at the sizes the bar draws them (16 px at scales 1 to 2.5),
+        // in the families a machine may resolve them to: the ink of a glyph wider or taller than
+        // its advance and line box must not be cut at the image's edge.
+        let mut r = renderer().lock().unwrap();
+        let glyphs = "\u{f08c7} \u{f0f3} \u{f057e} \u{f0581} \u{f075f} \u{f04ad} \u{f1064} \u{f0425} \
+                      \u{f0709} \u{f0e08} \u{f303} \u{f1f6} \u{f110} \u{f062e} \u{f0a7a} \u{f0349}";
+        let families = [
+            None,
+            Some("monospace"),
+            Some("JetBrainsMono Nerd Font"),
+            Some("Noto Sans Mono"),
+        ];
+        let mut cut_by_plain = 0;
+        for family in families {
+            for size in [14.0, 16.0, 20.0, 24.0, 28.0, 32.0, 40.0] {
+                let spec = FontSpec {
+                    family: family.map(str::to_owned),
+                    size_px: size,
+                    bold: false,
+                };
+                for glyph in glyphs.split(' ') {
+                    let Some(inked) = r.render_inked(glyph, &spec, 1000, Rgba::rgb(255, 255, 255)) else {
+                        continue;
+                    };
+                    let all = glyph_alpha_total(&mut r);
+                    assert_eq!(
+                        alpha_total(&inked.image),
+                        all,
+                        "{glyph:?} at {size} px in {family:?} lost ink"
+                    );
+                    // The advance box is where `render` puts it, inside the image.
+                    let plain = r.render(glyph, &spec, 1000, Rgba::rgb(255, 255, 255)).unwrap();
+                    assert_eq!(inked.advance, (plain.width, plain.height));
+                    assert!(inked.origin.0 >= 0 && inked.origin.1 >= 0);
+                    assert!(inked.image.width >= plain.width && inked.image.height >= plain.height);
+                    cut_by_plain += usize::from(alpha_total(&plain) < all);
+                }
+            }
+        }
+        eprintln!("{cut_by_plain} renders were cut by the advance box");
+    }
+
+    #[test]
+    fn text_without_overflow_is_the_size_it_was() {
+        let mut r = renderer().lock().unwrap();
+        let spec = spec(16.0);
+        let plain = r.render("Hello", &spec, 400, Rgba::rgb(255, 255, 255)).unwrap();
+        let inked = r.render_inked("Hello", &spec, 400, Rgba::rgb(255, 255, 255)).unwrap();
+        assert_eq!(inked.advance, (plain.width, plain.height));
+        assert_eq!(alpha_total(&inked.image), glyph_alpha_total(&mut r));
     }
 
     #[test]
