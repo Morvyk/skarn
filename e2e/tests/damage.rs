@@ -8,8 +8,9 @@
 //! with the cursor plane is the user's to check with the `skarn::damage` log (docs/ARCHITECTURE.md,
 //! "Damage and frame accounting").
 //!
-//! The `matrix_*` scenarios print the table of the whole matrix (run with `--nocapture`); the others
-//! assert one guarantee each.
+//! The `matrix_*` and `diag_*` scenarios print (`DMG_MATRIX=1`, and `--nocapture` to see it): the
+//! table of the whole matrix, what an idle session wakes for, what the control centre logs. The
+//! others assert one guarantee each.
 
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,17 @@ const OUT: &str = "HEADLESS-1";
 /// The user's output: 3840x2160 (2560x1440 logical at 1.5).
 const WIDTH: i32 = 3840;
 const HEIGHT: i32 = 2160;
+
+/// The gate of the scenarios that only print (`matrix_*`, `diag_*`): they also need `DMG_MATRIX=1`,
+/// so `make e2e` does not spend minutes on tables.
+fn printing() -> Result<(), Skip> {
+    gate()?;
+    if std::env::var_os("DMG_MATRIX").is_none() {
+        println!("skipped: DMG_MATRIX=1 prints the measurement tables");
+        return Err(Skip("DMG_MATRIX is not set".into()));
+    }
+    Ok(())
+}
 
 /// A session on one output of the given kind.
 fn session(hdr: bool, scale: f64, panel: bool) -> Result<Session, Skip> {
@@ -235,7 +247,7 @@ fn logical(scale: f64) -> (f64, f64) {
 
 /// The whole matrix on one kind of session.
 fn matrix(title: &str, hdr: bool, scale: f64, panel: bool) -> Result<(), Skip> {
-    gate()?;
+    printing()?;
     let s = session(hdr, scale, panel)?;
     let (lw, lh) = logical(scale);
     let mut rows = Vec::new();
@@ -314,15 +326,73 @@ fn matrix(title: &str, hdr: bool, scale: f64, panel: bool) -> Result<(), Skip> {
         s.ctl().pointer_button(BTN_LEFT, Press::Released);
     }));
     let (_second, second_window) = open(&s, "dmg-b", &["--size", "500x400"]);
-    let second = second_window.geometry;
-    rows.push(measure(&s, "focus a, then b", || {
+    rows.push(measure(&s, "focus a, then b (overlap)", || {
         let a = window_now(&s, "dmg-a").geometry;
+        let b = window_now(&s, "dmg-b").geometry;
         s.ctl().click(f64::from(a.x) + 40.0, f64::from(a.y) + 40.0);
         std::thread::sleep(Duration::from_millis(300));
-        s.ctl().click(f64::from(second.x) + 40.0, f64::from(second.y) + 40.0);
+        s.ctl().click(f64::from(b.x) + 40.0, f64::from(b.y) + 40.0);
     }));
+    // The same two windows apart.
+    for (window, x, y) in [(&window, 200, 300), (&second_window, 1200, 300)] {
+        s.ipc()
+            .action(serde_json::json!({ "move-window": { "id": window.id, "x": x, "y": y } }))
+            .expect("move-window failed");
+    }
+    s.ctl().wait_idle();
+    rows.push(measure(&s, "focus a, then b (apart)", || {
+        let a = window_now(&s, "dmg-a").geometry;
+        let b = window_now(&s, "dmg-b").geometry;
+        s.ctl().click(f64::from(a.x) + 40.0, f64::from(a.y) + 40.0);
+        std::thread::sleep(Duration::from_millis(300));
+        s.ctl().click(f64::from(b.x) + 40.0, f64::from(b.y) + 40.0);
+    }));
+    if panel {
+        let clock = s.anchor(OUT, "clock");
+        let control = s.anchor(OUT, "control-centre");
+        s.park_pointer();
+        rows.push(measure(&s, "tooltip over windows", || {
+            s.ctl().pointer_move(
+                f64::from(clock.x + clock.width / 2),
+                f64::from(clock.y + clock.height / 2),
+            );
+            wait_until("the tooltip", PATIENCE, || {
+                s.panel_layout(OUT).anchor("tooltip").map(|_| ())
+            });
+            std::thread::sleep(Duration::from_millis(400));
+        }));
+        let (x, y) = (
+            f64::from(control.x + control.width / 2),
+            f64::from(control.y + control.height / 2),
+        );
+        s.ctl().pointer_move(x, y);
+        s.ctl().wait_idle();
+        rows.push(measure_live(
+            &s,
+            "control centre opens",
+            Duration::from_millis(1200),
+            || {
+                s.ctl().click(x, y);
+                wait_until("the control centre", PATIENCE, || {
+                    (!s.panel_layout(OUT).popups.is_empty()).then_some(())
+                });
+            },
+        ));
+        rows.push(measure_live(
+            &s,
+            "control centre closes",
+            Duration::from_millis(800),
+            || {
+                s.ctl().tap("Escape");
+                wait_until("the control centre to close", PATIENCE, || {
+                    s.panel_layout(OUT).popups.is_empty().then_some(())
+                });
+            },
+        ));
+        s.park_pointer();
+        s.ctl().wait_idle();
+    }
     client.terminate();
-    let _ = second_window;
     let (_full, _) = open(&s, "dmg-full", &["--fullscreen"]);
     rows.push(measure(&s, "fullscreen, idle 3 s", || {
         std::thread::sleep(Duration::from_secs(3))
@@ -368,7 +438,7 @@ scenario! {
 scenario! {
     /// Diagnostic: a big window behind the panel, and the pointer along the bar.
     fn diag_window_behind_bar() -> Result<(), Skip> {
-        gate()?;
+        printing()?;
         let scale = 1.5;
         let s = session(false, scale, true)?;
         s.set_wall_clock(WallClockSet::at(1_790_517_910_000).frozen());
@@ -430,7 +500,7 @@ scenario! {
 scenario! {
     /// Diagnostic: the damage log while the control centre is open, 3 s.
     fn diag_control_centre_log() -> Result<(), Skip> {
-        gate()?;
+        printing()?;
         let s = SessionBuilder::new()
             .no_outputs()
             .output(OUT, WIDTH, HEIGHT, 60)
@@ -464,7 +534,7 @@ scenario! {
 scenario! {
     /// Diagnostic: what an idle Skarn logs at trace level over 5 s (each line is a wakeup's cause).
     fn diag_idle_log() -> Result<(), Skip> {
-        gate()?;
+        printing()?;
         let mut builder = SessionBuilder::new().skarn_env("RUST_LOG", "trace").config("[panel.wallpaper]\nenable = false\n");
         if std::env::var_os("DMG_PANEL").is_some() {
             builder = builder.panel();
@@ -489,7 +559,7 @@ scenario! {
 scenario! {
     /// Diagnostic: which thread of an idle Skarn wakes, over 4 s.
     fn diag_idle_threads() -> Result<(), Skip> {
-        gate()?;
+        printing()?;
         let s = session(false, 1.5, false)?;
         s.park_pointer();
         s.ctl().wait_idle();

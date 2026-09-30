@@ -158,6 +158,19 @@ in which one never does.
 Run them with `SKARN_E2E=1 cargo test -p skarn-e2e --test panel` after `make e2e-build`, also with
 `SKARN_E2E_VALIDATION=1`.
 
+## Damage scenarios (DMG.1)
+
+`damage.rs` measures what Skarn draws and wakes for, on the real Vulkan renderer of the headless backend
+at the user's 3840x2160 and scale 1.5 (`damage-stats`, `docs/ARCHITECTURE.md`, "Damage and frame
+accounting"): `dmg1` an idle session, `dmg2` the pointer, `dmg3` a client's small change (SDR and HDR),
+`dmg4` a window drag, `dmg5` a fullscreen window, `dmg6` the pointer along the bar, `dmg7` popups and toasts,
+`dmg8` a tooltip and titlebar hover with windows behind, `dmg9` focus between windows apart. The
+`matrix_*` scenarios print the whole table and `diag_*` what an idle session wakes for and what the control
+centre logs (both only with `DMG_MATRIX=1`, `E2E_ARGS="matrix --nocapture"`). `DMG_NO_PAD=1` runs any of them with
+`SKARN_DISABLE_PADDING=1`, to see what the element list's padding saves. The headless backend has no planes:
+the pointer is the software cursor, so what a real KMS device does with the cursor plane is read from the
+`skarn::damage` log instead.
+
 ## Skips and failures
 
 A scenario that needs a tool this machine lacks prints `SKIP: <tool> not installed` and passes;
