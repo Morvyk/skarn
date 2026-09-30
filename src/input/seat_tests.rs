@@ -632,6 +632,25 @@ impl App {
         }
     }
 
+    /// Draws `menu` (as [`App::menu`] made it: 100 × 60) with every pixel `pixel` (ARGB8888 in
+    /// memory: B, G, R, A), so that the compositor has something of it to show.
+    pub(crate) fn draw_menu(&mut self, harness: &mut Harness, menu: &Menu, pixel: [u8; 4]) {
+        let (width, height) = (100, 60);
+        let fd = rustix::fs::memfd_create("skarn-test-shm", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let size = width * height * 4;
+        rustix::fs::ftruncate(&fd, size as u64).unwrap();
+        let pixels: Vec<u8> = pixel.iter().copied().cycle().take(size as usize).collect();
+        rustix::io::pwrite(&fd, &pixels, 0).unwrap();
+        let pool = self.globals().shm.create_pool(fd.as_fd(), size, &self.qh, ());
+        let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, &self.qh, ());
+        pool.destroy();
+        menu.surface.attach(Some(&buffer), 0, 0);
+        menu.surface.damage_buffer(0, 0, width, height);
+        menu.surface.commit();
+        self.sync(harness);
+        self.sync(harness);
+    }
+
     /// The events received since the last call.
     pub(crate) fn events(&mut self) -> Vec<String> {
         std::mem::take(&mut self.seen.events)

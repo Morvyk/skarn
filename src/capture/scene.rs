@@ -67,6 +67,7 @@ use crate::{
     color::OutputColorState,
     cursor::Cursor,
     decor::Decorations,
+    effects::view::EffectsMode,
     panel::host::scene::ShellScene,
     render::{VulkanRenderer, VulkanTexture},
     state::DndIcon,
@@ -382,6 +383,7 @@ pub(crate) fn framed_window_scene(
         scale,
         &sdr,
         &mut content,
+        EffectsMode::Raw,
     ));
     CaptureScene {
         hdr_content: hdr_content || content.hdr_content,
