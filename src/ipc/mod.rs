@@ -96,7 +96,7 @@ pub const MAX_ASYNC_ICONS: usize = 16;
 pub const REPLY_HARD_LIMIT: usize = 16 << 20;
 /// Output pending with no byte written for this long closes the connection.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often stalls are looked for while nothing else wakes the loop.
+/// How often stalls are looked for while a connection has output waiting (never otherwise).
 pub const STALL_CHECK: Duration = Duration::from_secs(5);
 /// Received file descriptors kept unclaimed per connection; more are closed on receipt.
 pub const MAX_FDS_PENDING: usize = 4;
@@ -192,8 +192,10 @@ pub struct IpcState {
     pub(crate) config: IpcConfig,
     /// `None` while off (disabled, or the runtime directory was refused).
     pub(crate) socket: Option<IpcSocket>,
-    /// The listener, the wake-up, the admission channel and the stall timer in the loop.
+    /// The listener, the wake-up and the admission channel in the loop.
     pub(crate) tokens: Vec<RegistrationToken>,
+    /// The check for writers that stopped reading, while any connection has output waiting.
+    pub(crate) stall_timer: Option<RegistrationToken>,
     pub(crate) wake: Option<Ping>,
     pub(crate) answers: Option<Sender<admission::Answer>>,
     pub(crate) connections: BTreeMap<ConnId, Connection>,
@@ -238,6 +240,7 @@ impl IpcState {
             config,
             socket: None,
             tokens: Vec::new(),
+            stall_timer: None,
             wake: None,
             answers: None,
             connections: BTreeMap::new(),
