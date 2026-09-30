@@ -2557,7 +2557,7 @@ fn popup_band(harness: &mut Harness, output: &Output) -> Vec<(Id, CommitCounter,
     let mut shell = state.panel.scene(now, false).expect("the panel has surfaces");
     shell.begin(output, &mut device.renderer, &mut state.decorations);
     shell
-        .band(Band::Popup, output, &mut device.renderer, &mut state.decorations, scale, &sdr)
+        .band(Band::Popup, output, &mut device.renderer, &mut state.decorations, scale, &sdr, None)
         .iter()
         .map(|element| {
             let alpha = match element {

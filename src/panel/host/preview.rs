@@ -345,7 +345,7 @@ impl HostScene {
     fn paint(&mut self, renderer: &mut VulkanRenderer, deco: &mut Decorations, output: &PreviewOutput) -> Painted {
         let scale = Scale::from(self.scale);
         let mut shell = self.panel.scene(self.now, false).expect("the host has surfaces");
-        let mut band = |band: Band| shell.band(band, &self.output, renderer, deco, scale, &output.color);
+        let mut band = |band: Band| shell.band(band, &self.output, renderer, deco, scale, &output.color, None);
         Painted {
             popup: band(Band::Popup),
             toast: band(Band::Toast),

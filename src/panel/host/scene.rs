@@ -24,6 +24,17 @@
 //! slides with it, and is in every list the surface is in (captures included). The frame the
 //! source laid out is left alone: the shadow is the host's, not the component's (02 §6.2, A31).
 //!
+//! # Blur
+//!
+//! A surface the rules blur ([`SurfaceEffects::blurred`](super::SurfaceEffects::blurred)) asks the
+//! display's [`BlurScene`] for a backdrop of its card (effects contract §6.3): the element goes
+//! behind the frame's primitives and in front of the card's shadow, so it is in the surface's own
+//! group (the bar's padding group, the popup band) and covers the shadow under the card. The
+//! surface's own elements damage as before; the backdrop only damages what changed beneath it, so
+//! a hover, the clock or a caret in a blurred bar re-blur nothing. Its alpha is the open
+//! transition's, so a fading popup fades its blur with it. A capture's list, the fullscreen branch
+//! and the secure band (the lock screen: nothing is drawn behind it) pass no scene.
+//!
 //! # After a display frame
 //!
 //! A display list (not a capture) records, per output, the earliest instant a visible surface
@@ -38,18 +49,19 @@
 use std::time::Duration;
 
 use smithay::{
-    backend::renderer::element::Element,
+    backend::renderer::element::{Element, Id},
     output::Output,
     utils::{Logical, Physical, Point, Rectangle, Scale},
 };
 
-use super::{Band, Drawn, OutputView, ShadowStyle, ShellHost, ShellId, ShellSource};
+use super::{Band, Drawn, OutputView, ShadowStyle, ShellHost, ShellId, ShellSource, SurfaceEffects};
 use crate::{
     backend::render_elements::SkarnRenderElement,
     color::OutputColorState,
-    decor::Decorations,
+    decor::{physical_rect, Decorations},
+    effects::{backdrop::BackdropRequest, blurred::BlurScene},
     panel::{stats::PanelStats, theme::PanelTheme, Panel},
-    render::VulkanRenderer,
+    render::{CornerClip, VulkanRenderer},
     ui::kit::{
         paint::{PaintCx, ThumbImage, ThumbSource},
         widget_id, Frame, Prim, PrimKey, ThumbKey,
@@ -182,7 +194,10 @@ impl ShellScene<'_> {
     }
 
     /// `band`'s elements on `output`, front to back, drawn at `scale` for `output_color`;
-    /// nothing when the band does not show there.
+    /// nothing when the band does not show there. `blur` is the display's blur for the list
+    /// (`None` in a capture, over a fullscreen window and for the secure band): the surfaces the
+    /// rules blur get their backdrop from it.
+    #[allow(clippy::too_many_arguments)]
     pub fn band(
         &mut self,
         band: Band,
@@ -191,6 +206,7 @@ impl ShellScene<'_> {
         deco: &mut Decorations,
         scale: Scale<f64>,
         output_color: &OutputColorState,
+        mut blur: Option<&mut BlurScene<'_>>,
     ) -> Vec<SkarnRenderElement> {
         let name = output.name();
         if !self.host.visible(&name).band(band) {
@@ -199,7 +215,9 @@ impl ShellScene<'_> {
         let stack = self.host.stack(band, &name);
         let mut elements = Vec::new();
         for id in stack.iter().rev() {
-            elements.extend(self.paint(*id, &name, renderer, deco, scale, output_color));
+            // The lock screen has nothing behind it (§6.4): its band never reaches a builder.
+            let blur = blur.as_deref_mut().filter(|_| band != Band::Secure);
+            elements.extend(self.paint(*id, &name, renderer, deco, scale, output_color, blur));
         }
         if !self.capture {
             if let Some(frames) = self.host.frames.get_mut(&name) {
@@ -216,7 +234,9 @@ impl ShellScene<'_> {
         elements
     }
 
-    /// `id`'s elements, laid out first if needed.
+    /// `id`'s elements, laid out first if needed, with its backdrop when `blur` is given and the
+    /// rules blur it.
+    #[allow(clippy::too_many_arguments)]
     fn paint(
         &mut self,
         id: ShellId,
@@ -225,6 +245,7 @@ impl ShellScene<'_> {
         deco: &mut Decorations,
         scale: Scale<f64>,
         output_color: &OutputColorState,
+        blur: Option<&mut BlurScene<'_>>,
     ) -> Vec<SkarnRenderElement> {
         let (now, capture, source) = (self.now, self.capture, self.source);
         let pictures = self.thumbnails;
@@ -262,7 +283,21 @@ impl ShellScene<'_> {
             output_color,
         };
         let shadow = surface.spec.shadow.map(|style| surface_shadow(&laid.frame, style));
-        let elements = painter.paint_under(shadow.as_ref(), &laid.frame, &mut cx);
+        let mut elements = painter.paint_under(shadow.as_ref(), &laid.frame, &mut cx);
+        if let (Some(blur), Some(fx)) = (blur, surface.fx.as_ref().filter(|fx| fx.blurred())) {
+            let card = physical_rect(rect.loc, laid.frame.bounds(), scale);
+            let alpha = step.map_or(1.0, |step| step.opacity);
+            let backdrop = backdrop_request(&surface.backdrop, fx, card, surface.spec.corner_radii, alpha, blur);
+            if let Some(backdrop) = backdrop {
+                // Behind the frame, in front of the shadow the painter put last: the card's own
+                // backdrop covers the shadow under it (§4.7).
+                let at = match (shadow.is_some(), elements.last()) {
+                    (true, Some(SkarnRenderElement::Shadow(_))) => elements.len() - 1,
+                    _ => elements.len(),
+                };
+                elements.insert(at, backdrop);
+            }
+        }
         let pending = painter.pending();
         let painted = (laid.serial, (scale.x * 1000.0).round() as u32);
         if surface.painted != Some(painted) {
@@ -291,6 +326,39 @@ impl ShellScene<'_> {
             frames.wish = Some(frames.wish.map_or(at, |wish| wish.min(at)));
         }
     }
+}
+
+/// The backdrop of the card `card` (physical, in the list's space) of the surface `owner`: the
+/// rules' parameters over `[blur]`, the card's corner `radii` (logical pixels, times the list's
+/// scale) when all of it is on the output, `alpha` the open transition's. `None` when `[blur]` is
+/// off, the card is off the output or a limit of the context refuses it.
+fn backdrop_request(
+    owner: &Id,
+    fx: &SurfaceEffects,
+    card: Rectangle<i32, Physical>,
+    radii: [f32; 4],
+    alpha: f32,
+    blur: &mut BlurScene<'_>,
+) -> Option<SkarnRenderElement> {
+    if !blur.config().enabled {
+        return None;
+    }
+    let (scale, output) = blur.list();
+    let shape = card.intersection(output).filter(|rect| !rect.is_empty())?;
+    let corner = (shape == card).then(|| CornerClip {
+        rect: card,
+        radii: radii.map(|radius| radius * scale.x as f32),
+    });
+    let params = fx.resolved.look.over(blur.config());
+    blur.request(
+        BackdropRequest {
+            owner: owner.clone(),
+            shape: vec![shape],
+            params,
+            alpha,
+        },
+        corner,
+    )
 }
 
 impl ShellHost {
@@ -445,6 +513,7 @@ mod tests {
                 &mut state.decorations,
                 scale,
                 &sdr,
+                None,
             );
             let shadows = elements
                 .iter()
