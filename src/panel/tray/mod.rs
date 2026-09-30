@@ -11,8 +11,10 @@
 //!
 //! While the helper is gone (the tray's replica is stale) the cells keep their last icons at half
 //! opacity and take no input, until its next snapshot replaces them; their open menu closes. When
-//! another program holds the StatusNotifierWatcher name, the tray is one inert cell saying so
-//! (03 §10, C26).
+//! another program holds the StatusNotifierWatcher name the helper is a host of that watcher, so
+//! its items are cells like any other; whatever the helper says of the name, no cell is drawn for
+//! it, and a tray without items takes no room (the 2026-09 fix of L38: an inert "handled by
+//! another program" cell read as an error on a machine whose bar was another program's).
 //!
 //! # Input
 //!
@@ -32,8 +34,7 @@
 
 pub mod menu;
 
-use skarn_panel_proto::panel::{ActivateKind, Domain, IconRef, ItemId, Req, Service, TrayItem, TrayStatus, WatchSet};
-use smithay::input::pointer::CursorIcon;
+use skarn_panel_proto::panel::{ActivateKind, Domain, IconRef, ItemId, Req, TrayItem, TrayStatus, WatchSet};
 
 use super::{
     bar::{BarItem, Slot, SlotPlace, TRAY_WIDTH},
@@ -68,11 +69,6 @@ pub const STALE_OPACITY: f32 = 0.5;
 const PART_OVERLAY: u8 = 10;
 const PART_STALE: u8 = 11;
 const PART_DIM: u8 = 12;
-
-/// The one cell shown while another program is the tray's watcher.
-pub const ELSEWHERE: WidgetId = widget_id("bar/tray/elsewhere");
-/// Its glyph: the Nerd Font's `nf-md-alert_circle_outline`.
-const ELSEWHERE_GLYPH: &str = "\u{f05d6}";
 
 /// The widget of `item`'s cell.
 pub fn widget(item: ItemId) -> WidgetId {
@@ -187,11 +183,6 @@ impl Tray {
         self.cells.iter().find(|cell| cell.widget() == widget)
     }
 
-    /// Whether the tray is the one inert cell of another program's watcher.
-    fn elsewhere(&self, world: &World) -> bool {
-        self.cells.is_empty() && world.handled_elsewhere(Service::TrayWatcher).is_some()
-    }
-
     /// Draws `cell` in `r`.
     fn draw_cell(&self, cx: &Cx<'_>, cell: &Cell, r: Rect, paint: &mut BarPaint<'_>) {
         let id = cell.widget();
@@ -304,7 +295,7 @@ impl Component for Tray {
         if !cx.config.tray.enable {
             return None;
         }
-        let count = if self.elsewhere(cx.world) { 1 } else { self.cells.len() };
+        let count = self.cells.len();
         // No items: neither the tray nor its divider take room (UX §5).
         (count > 0).then_some(BarItem::Cells {
             count,
@@ -314,51 +305,12 @@ impl Component for Tray {
     }
 
     fn draw_bar(&self, cx: &Cx<'_>, place: &SlotPlace, paint: &mut BarPaint<'_>) {
-        if self.elsewhere(cx.world) {
-            let Some(r) = place.cells.first() else {
-                return;
-            };
-            let glyph = cx.theme.font(PanelText::Glyph);
-            let line = paint
-                .kit
-                .line(crate::ui::kit::TextStyle::Body)
-                .max(glyph.size.ceil() as i32);
-            let at = rect(r.loc.x, r.loc.y + (r.size.h - line) / 2, r.size.w, line);
-            paint.frame.text(
-                (ELSEWHERE, 0),
-                at,
-                ELSEWHERE_GLYPH,
-                glyph,
-                cx.theme.subtext,
-                Align::Centre,
-            );
-            // Inert, but its tooltip says why.
-            paint.frame.hit_with(
-                ELSEWHERE,
-                *r,
-                CursorIcon::Default,
-                HitOpts {
-                    tooltip: true,
-                    ..HitOpts::default()
-                },
-            );
-            return;
-        }
         for (cell, r) in self.cells.iter().zip(&place.cells) {
             self.draw_cell(cx, cell, *r, paint);
         }
     }
 
-    fn bar_anchors(&self, cx: &Cx<'_>) -> Vec<AnchorSpec> {
-        if self.elsewhere(cx.world) {
-            let state = AnchorState {
-                disabled: true,
-                ..AnchorState::default()
-            };
-            return vec![AnchorSpec::widget("tray:elsewhere", ELSEWHERE)
-                .label(strings::HANDLED_ELSEWHERE)
-                .state(state)];
-        }
+    fn bar_anchors(&self, _cx: &Cx<'_>) -> Vec<AnchorSpec> {
         self.cells
             .iter()
             .map(|cell| {
@@ -376,7 +328,7 @@ impl Component for Tray {
     }
 
     fn owns(&self, widget: WidgetId) -> bool {
-        widget == ELSEWHERE || self.cell(widget).is_some()
+        self.cell(widget).is_some()
     }
 
     fn activate(&mut self, cx: &Cx<'_>, widget: WidgetId, how: PanelActivation) -> Vec<Intent> {
@@ -424,10 +376,7 @@ impl Component for Tray {
         }
     }
 
-    fn tooltip(&self, cx: &Cx<'_>, widget: WidgetId) -> Option<String> {
-        if widget == ELSEWHERE {
-            return cx.world.handled_elsewhere(Service::TrayWatcher).map(str::to_owned);
-        }
+    fn tooltip(&self, _cx: &Cx<'_>, widget: WidgetId) -> Option<String> {
         // Not while its menu is open.
         let cell = self.cell(widget).filter(|cell| !self.menus.is_open_for(cell.id))?;
         Some(cell.tooltip_text())

@@ -2767,6 +2767,102 @@ mod tests {
         helper.finish();
     }
 
+    /// Serves a [`Foreign`] watcher on `address` from a runtime of its own (kept with it: the
+    /// connection's tasks run there); `Err` when the name is not free.
+    fn serve_foreign(address: &str, items: Vec<String>) -> zbus::Result<(tokio::runtime::Runtime, zbus::Connection)> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let foreign = Foreign {
+            items: Arc::new(Mutex::new(items)),
+            hosts: Arc::default(),
+        };
+        let connection = runtime.block_on(async move {
+            zbus::connection::Builder::address(address)?
+                .name(WATCHER)?
+                .serve_at(WATCHER_PATH, foreign)?
+                .build()
+                .await
+        })?;
+        Ok((runtime, connection))
+    }
+
+    #[test]
+    fn a_foreign_watcher_with_two_items_shows_both_and_none_when_empty() {
+        let Ok(bus) = PrivateBus::session() else {
+            return;
+        };
+        let one = FakeSniItem::start(
+            bus.address(),
+            SniOptions {
+                id: "one".into(),
+                ..SniOptions::default()
+            },
+        );
+        let two = FakeSniItem::start(
+            bus.address(),
+            SniOptions {
+                id: "two".into(),
+                ..SniOptions::default()
+            },
+        );
+        // The items registered with the watcher that was there first (the fake's own bus name
+        // and default path, as Plasma lists them).
+        let listed = vec![one.service_name().to_owned(), two.service_name().to_owned()];
+        let watcher = serve_foreign(bus.address(), listed).unwrap();
+        let mut helper = Helper::start(bus.address(), true, WatchSet::empty());
+        helper.ready();
+        helper.item("the first item", |item| item.sni_id == "one");
+        helper.item("the second item", |item| item.sni_id == "two");
+        helper.finish();
+
+        // A foreign watcher that lists nothing: the tray is `Ready` and empty, no error state.
+        let bus = PrivateBus::session().unwrap();
+        let empty = serve_foreign(bus.address(), Vec::new()).unwrap();
+        let mut helper = Helper::start(bus.address(), true, WatchSet::empty());
+        helper.ready();
+        let late = helper.quiet();
+        assert!(
+            !late
+                .iter()
+                .any(|msg| matches!(msg, ToSkarn::Upsert(_))),
+            "{late:?}"
+        );
+        assert!(helper.items.is_empty());
+        helper.finish();
+        drop(watcher);
+        drop(empty);
+    }
+
+    #[test]
+    fn a_foreign_watcher_that_appears_later_does_not_take_the_name() {
+        let Ok(bus) = PrivateBus::session() else {
+            return;
+        };
+        let mut helper = Helper::start(bus.address(), true, WatchSet::empty());
+        helper.ready();
+        let _fake = FakeSniItem::start(bus.address(), SniOptions::default());
+        let shown = helper.item("the item", |item| item.sni_id == "fixture-tray");
+
+        // Names are asked for without replacement: the latecomer is refused, and the helper keeps
+        // the watcher and its items.
+        assert!(serve_foreign(bus.address(), Vec::new()).is_err());
+        let after = helper.quiet();
+        assert!(
+            !after
+                .iter()
+                .any(|msg| matches!(msg, ToSkarn::Remove(_) | ToSkarn::Status { .. })),
+            "{after:?}"
+        );
+        assert!(watcher_owned(bus.address()));
+        let entries: Vec<String> = watcher_property(bus.address(), "RegisteredStatusNotifierItems");
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(helper.items.contains_key(&shown.id));
+        helper.finish();
+    }
+
     #[test]
     fn a_restarted_helper_gets_its_items_back() {
         let Ok(bus) = PrivateBus::session() else {

@@ -907,7 +907,7 @@ enable = false
 
     scenario! {
         /// PN-40: the port started after the helpers run leaves them their names; it logs no QML
-        /// error beyond S1's expected ones; a maximised window ends above both bars, and the
+        /// error beyond S1's expected ones; the panel's tray shows no alert cell; a maximised window ends above both bars, and the
         /// native bar's top rows still show `panel_background` (zone option A: the port's bar is
         /// drawn over the lower part of the native one).
         fn pn_40_the_port_and_the_native_panel_coexist() -> Result<(), Skip> {
@@ -926,6 +926,14 @@ enable = false
             assert!(s.qs_pid().is_some(), "the port did not stay up:\n{}", s.qs_log());
             let problems = port_problems(&s);
             assert!(problems.is_empty(), "the port logged problems: {problems:#?}");
+            // The port's tray items, if it has any, are the panel's cells too; with none, the
+            // panel's tray takes no room and shows no alert cell (never "handled by another program").
+            s.wait_idle();
+            let anchors = s.panel_layout(OUT);
+            assert!(
+                !format!("{anchors:?}").contains("tray:elsewhere"),
+                "the panel drew an inert tray cell: {anchors:?}"
+            );
 
             let _red = s.solid_window_with("red", [255, 0, 0], &["--maximized"]);
             let window = s.wait_window(|w| w.app_id == "red" && w.maximized && w.visible);
