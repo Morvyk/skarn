@@ -550,6 +550,25 @@ mod tests {
         assert_eq!(profile(3).bytes(), &SET_PROFILE.0[..]);
     }
 
+    /// The Profile a card is asked for is the one `pipewire-pulse` and `wpctl` ask for: the
+    /// profile object with its index (0, Off, included) and the save flag, no name needed.
+    #[test]
+    fn a_profile_request_is_an_index_and_the_save_flag() {
+        for index in [0u32, 1, 7, 30] {
+            let buf = profile(index);
+            let parsed = parse_profile(buf.pod()).expect("a profile object");
+            assert_eq!(parsed.index, index);
+            let object = buf.pod().as_object().unwrap();
+            assert_eq!(object.type_(), SpaTypes::ObjectParamProfile);
+            assert_eq!(object.id().0, ParamType::Profile.as_raw());
+            let keys: Vec<u32> = object.props().map(|prop| prop.key().0).collect();
+            assert_eq!(
+                keys,
+                [spa::sys::SPA_PARAM_PROFILE_index, spa::sys::SPA_PARAM_PROFILE_save]
+            );
+        }
+    }
+
     #[test]
     fn what_is_written_reads_back() {
         let written = route(7, 1, Some(&[0.3, 0.4]), Some(true));
