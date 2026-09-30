@@ -863,11 +863,9 @@ impl Model {
 
     fn set_volume(&self, id: NodeId, volume: f32) -> Result<Answer, Failure> {
         let node = self.node_by_serial(id).ok_or(Failure::Gone)?;
-        let target = from_cubic(volume.clamp(0.0, MAX_VOLUME));
-        let channels = scaled(&self.volumes_of(node).linear(), target);
-        if channels.is_empty() {
-            return Err(Failure::Failed("the node has no volume to set yet".into()));
-        }
+        let channels = volume_write(&self.volumes_of(node).linear(), volume)
+            .ok_or_else(|| Failure::Failed("the node has no volume to set yet".into()))?;
+        tracing::debug!("audio: volume of node {} to {volume:.3} (channels {channels:?})", id.0);
         match self.route_of(node) {
             Some((device, route, card_device)) => device.proxy.set_param(
                 ParamType::Route,
@@ -931,6 +929,9 @@ impl Model {
         if !device.profiles.is_empty() && !device.profiles.contains_key(&index) {
             return Err(Failure::Invalid(format!("the card has no profile {index}")));
         }
+        // PipeWire answers a bad `set_param` only with an error event (logged by the core
+        // listener); the card's `Profile` param coming back is what confirms it.
+        tracing::debug!("audio: card {} to profile {index}", id.0);
         device
             .proxy
             .set_param(ParamType::Profile, 0, pods::profile(index).pod());
@@ -1067,6 +1068,18 @@ pub fn to_cubic(linear: f32) -> f32 {
 pub fn from_cubic(cubic: f32) -> f32 {
     let cubic = cubic.max(0.0);
     cubic * cubic * cubic
+}
+
+/// The linear channel volumes that make a node sound at `volume` on the cubic UI scale (what
+/// `wpctl`, pavucontrol and KDE show), the balance of `current` kept; `None` when there is no
+/// volume to scale yet. Reading is [`to_cubic`] of the loudest channel, so what is written reads
+/// back as itself, at every step from 0 to [`MAX_VOLUME`].
+pub fn volume_write(current: &[f32], volume: f32) -> Option<Vec<f32>> {
+    if current.is_empty() {
+        return None;
+    }
+    let volume = if volume.is_finite() { volume } else { 0.0 };
+    Some(scaled(current, from_cubic(volume.clamp(0.0, MAX_VOLUME))))
 }
 
 /// `channels` scaled by one factor so that the loudest becomes `loudest` (the balance is kept);
@@ -1269,6 +1282,32 @@ mod tests {
         assert_eq!(scaled(&[0.5, 0.25], 0.125), vec![0.125, 0.0625]);
         assert_eq!(scaled(&[0.0, 0.0], 0.3), vec![0.3, 0.3]);
         assert!(scaled(&[], 0.3).is_empty());
+    }
+
+    /// What a write reads back as, from 100 % to 0: every step is the one asked for (to a
+    /// hundredth of a percent), the balance stays, and nothing rises.
+    #[test]
+    fn a_written_volume_reads_back_as_itself_all_the_way_down() {
+        let mut current = vec![1.0, 0.5];
+        let mut last = 1.0f32;
+        for percent in (0..=100).rev() {
+            let asked = percent as f32 / 100.0;
+            let written = volume_write(&current, asked).unwrap();
+            let read = to_cubic(written.iter().copied().fold(0.0, f32::max));
+            assert!((read - asked).abs() < 1e-4, "{asked} read back as {read}");
+            assert!(read <= last + 1e-4, "{read} after {last}");
+            if percent > 0 {
+                assert!((written[1] / written[0] - 0.5).abs() < 1e-4, "{written:?}");
+            }
+            last = read;
+            current = written;
+        }
+        assert_eq!(current, [0.0, 0.0]);
+        // From silence every channel comes back together; nonsense is clamped; no volume, no write.
+        assert_eq!(volume_write(&current, 0.5), Some(vec![0.125, 0.125]));
+        assert_eq!(volume_write(&[1.0], f32::NAN), Some(vec![0.0]));
+        assert_eq!(volume_write(&[1.0], 9.0), Some(vec![MAX_VOLUME.powi(3)]));
+        assert_eq!(volume_write(&[], 0.5), None);
     }
 
     #[test]

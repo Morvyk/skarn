@@ -390,13 +390,15 @@ fn fraction(volume: f32, max: f32) -> f32 {
 }
 
 /// The volume `change` makes of `current` (percentage points), within `0 ..= max`; a volume already
-/// above `max` (set elsewhere) is not lowered by raising it.
+/// above `max` (set elsewhere) is not lowered by raising it, and lowering it counts down from
+/// `max`, as the slider (which cannot show more) does: 130 % lowered by 5 is 95 %, not 125 %, so
+/// a step down always lands on the scale the sliders show.
 pub fn changed_volume(current: f32, change: VolumeChange, max: f32) -> f32 {
     let current = if current.is_finite() { current.max(0.0) } else { 0.0 };
     let volume = match change {
         VolumeChange::Raise(_) if current >= max => current,
         VolumeChange::Raise(n) => (current + f32::from(n) / 100.0).min(max),
-        VolumeChange::Lower(n) => (current - f32::from(n) / 100.0).max(0.0),
+        VolumeChange::Lower(n) => (current.min(max) - f32::from(n) / 100.0).max(0.0),
         VolumeChange::Set(n) => (f32::from(n) / 100.0).min(max),
     };
     quantised(volume)
@@ -434,6 +436,20 @@ fn toggle_mute(node: &NodeRow) -> Intent {
             mute: !node.mute,
         },
         target: ReplyTarget::None,
+    }
+}
+
+/// How far from a knob at `fraction` of `track` a press at `x` is, when it landed on the knob (it
+/// keeps that offset while dragging, so the value does not jump by up to half a knob under the
+/// pointer); 0 anywhere else on the track, where the knob comes to the pointer.
+fn grab_offset(spec: &SliderSpec, track: Rect, fraction: f32, x: f64) -> f64 {
+    let travel = f64::from((track.size.w - spec.knob).max(1));
+    let centre = f64::from(spec.knob) / 2.0 + f64::from(fraction.clamp(0.0, 1.0)) * travel;
+    let offset = x - centre;
+    if offset.abs() <= f64::from(spec.knob) / 2.0 {
+        offset
+    } else {
+        0.0
     }
 }
 
@@ -755,8 +771,10 @@ pub struct MixerPopup {
     parts: RefCell<BTreeMap<WidgetId, Part>>,
     /// The sliders' knobs (L26: the owner tweens them; a layout takes `&self`).
     anim: RefCell<AnimState>,
-    /// The node whose slider is being dragged.
-    dragging: Option<NodeId>,
+    /// The node whose slider is being dragged, and how far from the knob's centre the pointer took
+    /// hold of it (0 when it landed on the track): the knob follows the pointer at that offset
+    /// instead of jumping under it.
+    dragging: Option<(NodeId, f64)>,
 }
 
 /// The height of a line of `font`.
@@ -1245,9 +1263,14 @@ impl PanelPopup for MixerPopup {
                 };
                 let max = max_volume(cx.world);
                 let spec = SliderSpec::new(0.0);
-                let value = slider_value(rect(0, 0, width, SLIDER), &spec, x);
-                let starting = self.dragging != Some(node);
-                self.dragging = Some(node);
+                let track = rect(0, 0, width, SLIDER);
+                let starting = self.dragging.map(|(dragged, _)| dragged) != Some(node);
+                if starting {
+                    let at = fraction(shown_volume(cx.world, &row), max);
+                    self.dragging = Some((node, grab_offset(&spec, track, at, x)));
+                }
+                let grab = self.dragging.map_or(0.0, |(_, grab)| grab);
+                let value = slider_value(track, &spec, x - grab);
                 let mut intents = set_volume(&row, quantised(value * max), false);
                 if !starting {
                     // Unmuted as the drag started.
@@ -1366,7 +1389,7 @@ impl PanelPopup for MixerPopup {
         // A drag cut short by the popup closing lets go of its control.
         self.dragging
             .take()
-            .map(|node| Intent::ReleaseControl(ControlKey::Volume(node)))
+            .map(|(node, _)| Intent::ReleaseControl(ControlKey::Volume(node)))
             .into_iter()
             .collect()
     }
@@ -1510,7 +1533,10 @@ pub(crate) fn node_widgets(id: NodeId) -> [WidgetId; 3] {
 #[cfg(test)]
 mod tests {
     use skarn_ipc::{action::Action, ErrorCode};
-    use skarn_panel_proto::{common::Unavailable, panel::Answer};
+    use skarn_panel_proto::{
+        common::Unavailable,
+        panel::{Answer, AudioNode, Object},
+    };
 
     use super::*;
     use crate::{
@@ -1638,9 +1664,11 @@ mod tests {
         assert_eq!(changed_volume(0.45, VolumeChange::Set(80), 1.0), 0.8);
         assert_eq!(changed_volume(0.45, VolumeChange::Set(100), 1.0), 1.0);
         assert_eq!(changed_volume(1.0, VolumeChange::Raise(5), 1.5), 1.05);
-        // Set above the top elsewhere: raising leaves it, lowering lowers it.
+        // Set above the top elsewhere: raising leaves it, lowering counts down from the top (the
+        // scale the sliders show), so a step down never lands on a value they cannot draw.
         assert_eq!(changed_volume(1.3, VolumeChange::Raise(5), 1.0), 1.3);
-        assert_eq!(changed_volume(1.3, VolumeChange::Lower(5), 1.0), 1.25);
+        assert_eq!(changed_volume(1.3, VolumeChange::Lower(5), 1.0), 0.95);
+        assert_eq!(changed_volume(1.3, VolumeChange::Lower(5), 1.5), 1.25);
         assert_eq!(changed_volume(f32::NAN, VolumeChange::Raise(5), 1.0), 0.05);
     }
 
@@ -1913,5 +1941,197 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// The Devices tab: a card's profile dropdown opens, and its choice goes out as `SetProfile`.
+    #[test]
+    fn the_devices_tab_switches_a_cards_profile() {
+        let Some(mut h) = PanelHarness::new() else {
+            return;
+        };
+        let _watchdog = Watchdog::new("the profile dropdown");
+        send_audio(&mut h);
+        h.click("mixer");
+        h.turn();
+        h.click("mixer:tab:devices");
+        h.turn();
+        let key = format!("mixer:device:{}", HEADSET_CARD.0);
+        h.click(&key);
+        h.turn();
+        // Analog Stereo Output is the headset's first profile.
+        h.click("menu:item:0");
+        loop {
+            if let Req::SetProfile { device, index } = h.helper_request().1 {
+                assert_eq!((device, index), (HEADSET_CARD, 1));
+                break;
+            }
+        }
+    }
+
+    // ---- the volume on the scale every other tool shows (S2.FIX.5) ----
+
+    /// A sink that keeps its volume as PipeWire does, linear (the cube of what the tools show),
+    /// and echoes it back on the cubic scale: what the helper publishes for one.
+    struct CubicSink {
+        linear: f32,
+    }
+
+    impl CubicSink {
+        fn at(volume: f32) -> CubicSink {
+            CubicSink { linear: volume.powi(3) }
+        }
+
+        fn write(&mut self, volume: f32) {
+            self.linear = volume.powi(3);
+        }
+
+        /// The helper's echo of the speakers: the volume as read back.
+        fn echo(&self, h: &mut PanelHarness) {
+            let Some(Object::AudioNode(node)) = fixtures::audio()
+                .into_iter()
+                .find(|object| matches!(object, Object::AudioNode(node) if node.id == SPEAKERS))
+            else {
+                panic!("the fixture has the speakers");
+            };
+            h.helper.upsert(Object::AudioNode(AudioNode {
+                volume: self.linear.cbrt(),
+                mute: false,
+                ..node
+            }));
+            h.helper.done();
+            h.turn();
+        }
+    }
+
+    /// Runs `action` and returns the volume the helper is asked to set the speakers to, having
+    /// answered it and echoed it from `sink`; the mixer button's label follows.
+    fn step(h: &mut PanelHarness, sink: &mut CubicSink, action: &str) -> (f32, String) {
+        run(h, action).unwrap();
+        let (req, body) = h.helper_request();
+        let (node, volume) = set_volume_of(&body);
+        assert_eq!(node, SPEAKERS);
+        h.helper.reply(req, Ok(Answer::Ok));
+        sink.write(volume);
+        sink.echo(h);
+        // The echo window over: the model's volume shows.
+        h.advance(Duration::from_millis(300));
+        h.turn();
+        (volume, h.anchor("mixer").1.label.unwrap_or_default())
+    }
+
+    /// 100 % down to 0 by the volume action, each step echoed by a nonlinear sink: the volume
+    /// and the label only fall, by a step each, never rising or leaving 0..=100.
+    #[test]
+    fn the_volume_action_walks_100_to_0_without_a_jump() {
+        let Some(mut h) = PanelHarness::new() else {
+            return;
+        };
+        let _watchdog = Watchdog::new("the volume walk");
+        send_audio(&mut h);
+        let mut sink = CubicSink::at(1.0);
+        sink.echo(&mut h);
+        h.advance(Duration::from_millis(300));
+        h.turn();
+        assert_eq!(h.anchor("mixer").1.label.as_deref(), Some("100%"));
+        let mut last = (1.0f32, 100u32);
+        for expected in (0..20).rev().map(|n| n * 5) {
+            let (volume, label) = step(&mut h, &mut sink, r#"{"volume":"-5"}"#);
+            let shown: u32 = label
+                .trim_end_matches('%')
+                .parse()
+                .unwrap_or_else(|_| panic!("{label:?}"));
+            assert_eq!(shown, expected, "{label}");
+            assert!(volume < last.0 && shown < last.1, "{volume} after {}: {label}", last.0);
+            last = (volume, shown);
+        }
+        // At 0 it stays 0.
+        let (volume, label) = step(&mut h, &mut sink, r#"{"volume":"-5"}"#);
+        assert_eq!((volume, label.as_str()), (0.0, "0%"));
+    }
+
+    /// A sink another tool left at 130 %: the first step down lands on the sliders' scale (95 %),
+    /// not at 125 %.
+    #[test]
+    fn stepping_down_from_above_the_top_lands_on_the_scale() {
+        let Some(mut h) = PanelHarness::new() else {
+            return;
+        };
+        let _watchdog = Watchdog::new("the volume from 130");
+        send_audio(&mut h);
+        let mut sink = CubicSink::at(1.3);
+        sink.echo(&mut h);
+        h.advance(Duration::from_millis(300));
+        h.turn();
+        assert_eq!(h.anchor("mixer").1.label.as_deref(), Some("130%"));
+        let (volume, label) = step(&mut h, &mut sink, r#"{"volume":"-5"}"#);
+        assert!((volume - 0.95).abs() < 1e-6, "{volume}");
+        assert_eq!(label, "95%");
+    }
+
+    /// The wheel from 100 % down: every notch a step lower, echoed back by a nonlinear sink.
+    #[test]
+    fn the_wheel_walks_100_to_0_without_a_jump() {
+        let world = world();
+        let mut row = row(&view(), SPEAKERS);
+        row.volume = 1.0;
+        let mut sink = CubicSink::at(1.0);
+        let mut last = 1.0f32;
+        for expected in (0..20).rev().map(|n| n * 5) {
+            let intents = wheel(&world, &row, 1.0);
+            let Some(Intent::SetControl {
+                value: ControlValue::Volume(volume),
+                ..
+            }) = intents
+                .iter()
+                .find(|intent| matches!(intent, Intent::SetControl { .. }))
+            else {
+                panic!("a notch sets the volume: {intents:?}");
+            };
+            assert_eq!(percent(*volume), expected);
+            assert!(*volume < last, "{volume} after {last}");
+            last = *volume;
+            sink.write(*volume);
+            row.volume = sink.linear.cbrt();
+        }
+        assert!(wheel(&world, &row, 1.0).is_empty(), "nothing below 0");
+    }
+
+    /// A drag that takes hold of the knob at 100 % and goes left: the press does not move the
+    /// volume, then it only falls.
+    #[test]
+    fn dragging_from_100_only_goes_down() {
+        let Some(mut h) = PanelHarness::new() else {
+            return;
+        };
+        let _watchdog = Watchdog::new("the slider drag from 100");
+        send_audio(&mut h);
+        let mut sink = CubicSink::at(1.0);
+        sink.echo(&mut h);
+        h.click("mixer");
+        h.turn();
+        let (_, anchor) = h.anchor("mixer:output:slider");
+        let middle = h.anchor_point("mixer:output:slider");
+        let knob_centre = middle.x + f64::from(anchor.rect.size.w) / 2.0 - 7.0;
+        // Pressed on the knob's left edge: the volume stays where it is.
+        h.move_to((knob_centre - 7.0, middle.y));
+        h.button(MouseButton::Left, true);
+        let mut sent = Vec::new();
+        let mut collect = |h: &mut PanelHarness, sink: &mut CubicSink| {
+            let (req, body) = h.helper_request();
+            let (_, volume) = set_volume_of(&body);
+            sent.push(volume);
+            h.helper.reply(req, Ok(Answer::Ok));
+            sink.write(volume);
+            sink.echo(h);
+        };
+        collect(&mut h, &mut sink);
+        for at in [30.0, 60.0, 120.0, 200.0] {
+            h.move_to((knob_centre - at, middle.y));
+            collect(&mut h, &mut sink);
+        }
+        h.button(MouseButton::Left, false);
+        assert_eq!(sent[0], 1.0, "the press moved it");
+        assert!(sent.iter().all(|volume| *volume <= 1.0), "{sent:?}");
+        assert!(sent.windows(2).all(|pair| pair[1] < pair[0]), "{sent:?}");
     }
 }
