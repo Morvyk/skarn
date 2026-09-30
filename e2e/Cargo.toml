@@ -37,6 +37,8 @@ wayland-scanner = { version = "0.31.11", default-features = false }
 bitflags = { version = "2", default-features = false }
 wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3.12", default-features = false, features = ["client"] }
+# org_kde_kwin_blur, the client side of the KDE blur request (the version already in Cargo.lock).
+wayland-protocols-plasma = { version = "0.3.12", default-features = false, features = ["client"] }
 # e2e-x11-window, an X11 client of Skarn's Xwayland (the version already in Cargo.lock).
 x11rb = { version = "0.13", default-features = false }
 # The fake notification daemon and MPRIS player on the private bus (the portal's zbus, on a

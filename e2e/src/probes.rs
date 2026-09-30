@@ -8,6 +8,7 @@
 //! |---------|--------|
 //! | `outputs` | `{"outputs":[names]}`: the wl_output globals |
 //! | `layer --output NAME [--background --fill] …` | `{"event":"configured"}`, then `{"event":"closed"}` when closed |
+//! | `layer … [--split A B] [--alpha A] [--bg-effect REGIONS]` | as `layer`; the left half (`x < w/2`) in A and the right in B, an Argb8888 buffer at that premultiplied alpha, an `ext_background_effect_v1` blur region before the first commit: `{"event":"bg-effect","status":"set"\|"unsupported",…}` |
 //! | `toplevels` | `{"toplevel":{identifier,title,app_id}}` a window (ext-foreign-toplevel-list) |
 //! | `wlr-toplevels [--activate APP_ID]` | `{"toplevel":{title,app_id,states,outputs}}` a handle, in order |
 //! | `ext-workspaces [--activate NAME]` | `{"groups":[…],"workspaces":[…]}` at every `done` |
@@ -19,6 +20,19 @@
 //! | `clip-get [--mime M] [--out PATH]` | `{"mimes","mime","bytes","text"}` |
 //! | `bus-owners --out FILE NAME…` | `{"owners":{NAME:PID\|null}}`; FILE holds `NAME PID` lines |
 //! | `canary FILE` | `{"canary":FILE}` once FILE is written |
+//!
+//! `e2e-solid-window` (a client, not a probe: start it with `session.spawn`) gains
+//! the effect requests of EFX.3. A compositor without the protocol is not an error: the line says
+//! `"status":"unsupported"` and the window carries on. REGIONS is `X,Y,W,H[;X,Y,W,H…]` in surface
+//! coordinates; A is 0 to 1 and becomes the byte `round(A * 255)` (0.5 is 128), premultiplied.
+//!
+//! | Flag or stdin command | Does, and prints |
+//! |-----------------------|------------------|
+//! | `--alpha A`, `alpha A` | an Argb8888 buffer of the colour at alpha A (the command repaints): `{"event":"alpha","alpha":A,"byte":N}` for the command |
+//! | `--bg-effect REGIONS`, `--bg-effect-null` | an `ext_background_effect_surface_v1` with that blur region, or the null region, before the first commit |
+//! | `bg-effect REGIONS\|null\|destroy` | the same later, then a commit: `{"event":"bg-effect","status":"set","regions":[[x,y,w,h],…]}`, `"removed"`, `"destroyed"` or `"unsupported"` |
+//! | `--kde-blur [REGIONS]`, `kde-blur [REGIONS\|off]` | an `org_kde_kwin_blur` (no REGIONS: the null region, the whole surface; `off`: `unset`): `{"event":"kde-blur","status":"set","regions":null\|[…]}`, `"unset"` or `"unsupported"` |
+//! | (on bind) | `{"event":"bg-effect-capabilities","flags":N,"blur":bool}` for each `capabilities` event of the manager |
 
 use std::path::Path;
 use std::time::Duration;

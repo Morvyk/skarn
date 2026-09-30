@@ -3,6 +3,7 @@
 //! ```text
 //! e2e-probe outputs                                     the wl_output globals: their names
 //! e2e-probe layer --output NAME [--namespace NS] [--height N] [--colour RRGGBB] [--background --fill]
+//!                 [--split RRGGBB RRGGBB] [--alpha A] [--bg-effect X,Y,W,H[;…]]
 //!                                                       a layer-shell bar until it is closed
 //! e2e-probe toplevels                                   ext-foreign-toplevel-list: the windows
 //! e2e-probe wlr-toplevels [--activate APP_ID]           wlr-foreign-toplevel: the handles
@@ -36,7 +37,15 @@
 //! surfaces, one an output, painted in `--colour`), then holds the lock until a line `unlock` on
 //! stdin: a probe killed while it holds the lock leaves the session locked, as a crashed locker
 //! must; meanwhile it prints the keys its lock surfaces get (`{"event":"key","key":N,"state":
-//! "pressed"|"released"}`, evdev codes). `layer` prints `{"event":"configured",…}` and `{"event":"closed"}` (then exits 0) when
+//! "pressed"|"released"}`, evdev codes). `layer --split A B` paints its left half (columns
+//! `x < width / 2`) in A and the rest in B (a "wallpaper" with an edge for the blur scenarios),
+//! `--alpha A` (0 to 1) makes the buffer Argb8888 at that uniform premultiplied alpha (the byte is
+//! `round(A * 255)`), and `--bg-effect` asks `ext_background_effect_v1` for a blur region
+//! (surface-local rectangles, `;` between them) before the first commit; a compositor without
+//! that global gets `{"event":"bg-effect","status":"unsupported"}` and the probe carries on
+//! (`{"event":"bg-effect","status":"set","regions":[[x,y,w,h],…]}` when the request was made;
+//! `{"event":"bg-effect-capabilities","flags":N,"blur":bool}` for the manager's capabilities).
+//! `layer` prints `{"event":"configured",…}` and `{"event":"closed"}` (then exits 0) when
 //! the compositor closes it, as it does when its output goes. `idle` prints `{"event":"idled"}`
 //! and `{"event":"resumed"}` until it is killed.
 
@@ -54,10 +63,14 @@ use skarn_e2e::wl::{self, ShmBuffer, StdinLines, arg_value, emit};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_keyboard, wl_keyboard::WlKeyboard, wl_output,
-    wl_output::WlOutput, wl_registry::WlRegistry, wl_seat::WlSeat, wl_shm, wl_shm::WlShm, wl_shm_pool::WlShmPool,
-    wl_surface::WlSurface,
+    wl_output::WlOutput, wl_region::WlRegion, wl_registry::WlRegistry, wl_seat::WlSeat, wl_shm, wl_shm::WlShm,
+    wl_shm_pool::WlShmPool, wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child};
+use wayland_protocols::ext::background_effect::v1::client::{
+    ext_background_effect_manager_v1::{self, ExtBackgroundEffectManagerV1},
+    ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
+};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
     ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
     ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1},
@@ -84,6 +97,9 @@ use wayland_protocols::ext::workspace::v1::client::{
     ext_workspace_group_handle_v1::{self, ExtWorkspaceGroupHandleV1},
     ext_workspace_handle_v1::{self, ExtWorkspaceHandleV1},
     ext_workspace_manager_v1::{self, ExtWorkspaceManagerV1},
+};
+use wayland_protocols_plasma::blur::client::{
+    org_kde_kwin_blur::OrgKdeKwinBlur, org_kde_kwin_blur_manager::OrgKdeKwinBlurManager,
 };
 use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
@@ -170,7 +186,13 @@ struct State {
     lock_colour: [u8; 3],
     layer_surface: Option<WlSurface>,
     layer_buffer: Option<ShmBuffer>,
+    /// `layer --split`: the colour of the right half (`lock_colour` is the left).
+    layer_split: Option<[u8; 3]>,
+    /// `layer --alpha`: the byte of the uniform premultiplied alpha.
+    layer_alpha: Option<u8>,
     layer_closed: bool,
+    /// Keeps the `--bg-effect` object alive for as long as the layer surface.
+    effects: wl::EffectClient,
     shm: Option<WlShm>,
     capture: Capture,
     clipboard: Clipboard,
@@ -459,6 +481,13 @@ fn layer(
         .parse()
         .map_err(|_| "bad --height")?;
     state.lock_colour = wl::parse_colour(arg_value(args, "--colour").unwrap_or("204080"))?;
+    if let Some(colours) = wl::arg_values(args, "--split", 2) {
+        state.lock_colour = wl::parse_colour(colours[0])?;
+        state.layer_split = Some(wl::parse_colour(colours[1])?);
+    } else if wl::has_flag(args, "--split") {
+        return Err("--split takes two colours (RRGGBB RRGGBB)".into());
+    }
+    state.layer_alpha = arg_value(args, "--alpha").map(wl::parse_alpha).transpose()?;
     let output = state
         .outputs
         .iter()
@@ -484,6 +513,12 @@ fn layer(
         layer.set_size(0, height);
         layer.set_anchor(Anchor::Bottom | Anchor::Left | Anchor::Right);
         layer.set_exclusive_zone(height as i32);
+    }
+    // Before the first commit, so the request is part of the state the first buffer applies.
+    if let Some(text) = arg_value(args, "--bg-effect") {
+        let mut effects = wl::EffectClient::bind::<State>(globals, &qh);
+        emit(effects.bg_effect(&compositor, &surface, &qh, &wl::BgEffect::parse(text)?));
+        state.effects = effects;
     }
     surface.commit();
     state.layer_surface = Some(surface);
@@ -1194,13 +1229,8 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
                     return;
                 };
                 let (width, height) = (width.max(1), height.max(1));
-                let pixels = wl::solid(
-                    wl_shm::Format::Xrgb8888,
-                    width,
-                    height,
-                    state.lock_colour.map(u16::from),
-                );
-                match ShmBuffer::new(&shm, qh, width, height, wl_shm::Format::Xrgb8888, &pixels) {
+                let pixels = wl::tinted(width, height, state.lock_colour, state.layer_split, state.layer_alpha);
+                match ShmBuffer::new(&shm, qh, width, height, wl::tinted_format(state.layer_alpha), &pixels) {
                     Ok(buffer) => {
                         surface.attach(Some(&buffer.buffer), 0, 0);
                         surface.damage_buffer(0, 0, width as i32, height as i32);
@@ -1213,6 +1243,21 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
             }
             zwlr_layer_surface_v1::Event::Closed => state.layer_closed = true,
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtBackgroundEffectManagerV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ExtBackgroundEffectManagerV1,
+        event: ext_background_effect_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_background_effect_manager_v1::Event::Capabilities { flags } = event {
+            emit(wl::capabilities_json(flags.into()));
         }
     }
 }
@@ -1308,6 +1353,10 @@ impl Dispatch<HyprlandToplevelExportFrameV1, ()> for State {
 
 delegate_noop!(State: ignore WlCompositor);
 delegate_noop!(State: ignore WlSurface);
+delegate_noop!(State: ignore WlRegion);
+delegate_noop!(State: ignore ExtBackgroundEffectSurfaceV1);
+delegate_noop!(State: ignore OrgKdeKwinBlurManager);
+delegate_noop!(State: ignore OrgKdeKwinBlur);
 delegate_noop!(State: ignore WlShm);
 delegate_noop!(State: ignore WlShmPool);
 delegate_noop!(State: ignore WlBuffer);
@@ -1424,7 +1473,7 @@ impl Dispatch<ZwlrDataControlSourceV1, ()> for State {
 mod tests {
     use super::*;
     use skarn_e2e::services::FakeService;
-    use skarn_e2e::{Session, SessionBuilder, Skip, gate, probes, scenario};
+    use skarn_e2e::{Rgb, Session, SessionBuilder, Skip, gate, probes, scenario};
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| arg.to_string()).collect()
@@ -1607,6 +1656,58 @@ mod tests {
             first.wait_json(|line| line["event"] == "cancelled");
             assert!(first.wait_exit(skarn_e2e::PATIENCE).is_some_and(|status| status.success()));
             assert_eq!(clip_get_json(&s, &[])["text"], "beta");
+            Ok(())
+        }
+    }
+
+    scenario! {
+        /// The effect requests of EFX.3 against whatever the compositor offers: a `--split` layer
+        /// paints its halves, and `--bg-effect` and the `bg-effect` and `kde-blur` commands answer
+        /// `set` or (a compositor without the protocol) `unsupported`, never an error.
+        fn effect_requests_report_what_the_compositor_did() -> Result<(), Skip> {
+            gate()?;
+            let s = SessionBuilder::new().start()?;
+            let status = |line: &Value| line["status"].as_str().map(str::to_owned);
+            let settled = |line: &Value| matches!(status(line).as_deref(), Some("set" | "unsupported"));
+
+            let wall = probes::spawn(
+                &s,
+                &[
+                    "layer", "--output", "HEADLESS-1", "--background", "--fill", "--namespace", "wall-probe",
+                    "--split", "ff0000", "0000ff", "--bg-effect", "0,0,10,10",
+                ],
+            );
+            let asked = wall.wait_json(|line| line["event"] == "bg-effect");
+            assert!(settled(&asked), "{asked}");
+            wall.wait_json(|line| line["event"] == "configured");
+            s.wait_idle();
+            let shot = s.readback("HEADLESS-1", None);
+            let (left, right) = (shot.pixel(40, shot.height / 2), shot.pixel(shot.width - 40, shot.height / 2));
+            assert!(left.near(Rgb(255, 0, 0), 2) && right.near(Rgb(0, 0, 255), 2), "{left:?} {right:?}");
+
+            let mut window = s.solid_window_with(
+                "effects-probe",
+                [0, 255, 0],
+                &["--alpha", "0.5", "--bg-effect", "0,0,20,20;30,0,10,10", "--kde-blur"],
+            );
+            let ext = window.wait_json(|line| line["event"] == "bg-effect");
+            assert!(settled(&ext), "{ext}");
+            let kde = window.wait_json(|line| line["event"] == "kde-blur");
+            assert!(settled(&kde), "{kde}");
+            window.wait_json(|line| line["event"] == "configure");
+            for (command, event) in [
+                ("bg-effect null", "bg-effect"),
+                ("bg-effect 1,2,3,4", "bg-effect"),
+                ("kde-blur 5,6,7,8", "kde-blur"),
+                ("kde-blur off", "kde-blur"),
+            ] {
+                window.send_line(command);
+                let line = window.wait_json(|line| line["event"] == event);
+                assert!(line["status"].is_string(), "{command}: {line}");
+            }
+            window.send_line("alpha 0.25");
+            let alpha = window.wait_json(|line| line["event"] == "alpha");
+            assert_eq!(alpha["byte"], 64, "{alpha}");
             Ok(())
         }
     }
