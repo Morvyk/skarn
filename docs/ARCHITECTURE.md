@@ -11,8 +11,9 @@ This document is the contract between the modules. Exact Smithay 0.7 signatures
 live in the API maps produced during design (`docs/apimaps/`), which are the
 ground truth for trait shapes. What the user sees is described elsewhere:
 `docs/WORKSPACES.md` (workspaces, bindings, the shell protocols, lock, idle,
-DPMS, selections), `docs/IPC.md`, `docs/SCREENSHOT.md`, `docs/PORTAL.md` and
-`docs/HDR.md`; the designs the code was built from are in `docs/design/`
+DPMS, selections), `docs/IPC.md`, `docs/SCREENSHOT.md`, `docs/PORTAL.md`,
+`docs/HDR.md`, `docs/PANEL.md` (the native panel) and `docs/UI-KIT.md` (the widget kit and the
+panel host); the designs the code was built from are in `docs/design/`
 (`shell/00-contract.md` is authoritative for milestone S1).
 
 ## Glossary
@@ -68,7 +69,9 @@ DPMS, selections), `docs/IPC.md`, `docs/SCREENSHOT.md`, `docs/PORTAL.md` and
 
 ## Crate layout
 
-The repository is a Cargo workspace: the compositor (`skarn`, the root package) and five members,
+The repository is a Cargo workspace: the compositor (`skarn`, the root package) and nine members,
+the five below and the four of the native panel (`panel-proto/`, `panel-helper/`, `auth/`,
+`testkit/`, described in "The native panel"),
 `protocols/` (`skarn-protocols`: the private `skarn_portal_v1` protocol and the vendored
 hyprland-toplevel-export, generated with wayland-scanner, server bindings for Skarn and client
 bindings for the portal and the tests), `ipc/` (`skarn-ipc`: every type of the IPC's wire, the
@@ -122,6 +125,10 @@ src/
                      (PNG, saving, OCR), notifications, [screenshot]
   portal/            The portal's supervisor and session environment, skarn_portal_v1,
                      shortcut grabs, dialog clients, parent windows, skarn_notifier_v1
+  helpers/           The supervisor shared by the portal and the panel's helpers: restart policy,
+                     process spawning, the binary lookup
+  panel/             The native panel (see "The native panel"): config, the link and model replica,
+                     the shell host, the bar and every component, the lock screen, the preview
   ui/                Skarn's own dialogs (picker, shortcuts dialog, colour and window pickers,
                      the screenshot editor), the sharing indicator, the modal manager, the widget
                      kit (ui/kit/), --ui-preview
@@ -160,8 +167,14 @@ protocols/           skarn-protocols: skarn-portal-v1.xml, hyprland-toplevel-exp
 ipc/                 skarn-ipc (see "The IPC" below)
 portal/              xdg-desktop-portal-skarn (see below)
 file-chooser/        skarn-file-chooser (see below)
+panel-proto/         skarn-panel-proto: the wire of the panel's helpers (see "The native panel")
+panel-helper/        skarn-panel-helper: D-Bus, PipeWire, the network and every image decode
+auth/                skarn-auth: PAM and the polkit agent
+testkit/             skarn-testkit: private buses, PipeWire and fakes for the helpers' tests and e2e
 e2e/                 skarn-e2e (see "Headless backend and the end-to-end suite" below)
-data/                skarn.portal, skarn-portals.conf, skarn.desktop, skarn-file-chooser.desktop
+data/                skarn.portal, skarn-portals.conf, skarn.desktop, skarn-file-chooser.desktop,
+                     pam/skarn-lock (the lock screen's PAM service), weather/ (the control
+                     centre's ten drawings)
 ```
 
 ## Renderer design
@@ -874,9 +887,11 @@ draws the view sees only what changed. The all-outputs source is composed of one
 translucent window spanning two outputs is not blended twice and nothing shows in the gaps.
 Mirrors are updated in every repaint of their output while an all-outputs session or a
 thumbnail needs them, and dropped otherwise (each holds a whole output's worth of video
-memory). Thumbnails, the pictures in Skarn's picker, are not sessions: they are drawn in two
-steps (a view at twice the size, then halved, a box filter), at most 15 times a second, only
-when their source changed, and never show overlays. `SKARN_DEBUG_THUMBNAILS=1` shows them all
+memory). Thumbnails are not sessions: they are drawn in two
+steps (a view at twice the size, then halved, a box filter), only when their source changed, and
+never show overlays. Each thumbnail set has its own frame cap, at most `MAX_THUMBNAIL_FPS` (30):
+Skarn's pickers (`thumbs::PICKER_FPS`) draw at most 15 times a second, the panel's hover previews
+of the open applications (`PanelUi::task_preview`) up to 30. `SKARN_DEBUG_THUMBNAILS=1` shows them all
 in a strip.
 
 **Cursor sessions (`cursor.rs`).** For the portal's Metadata cursor mode: `enter`/`leave` as
@@ -1290,10 +1305,102 @@ port's committed `main` to `$(CARGO_TARGET_DIR)/e2e-qs` and runs them (`SKARN_E2
 under the Vulkan validation layer). A stale-binary guard refuses a `skarn` older than its sources.
 `e2e/README.md` has the harness; `docs/S1-TTY-CHECKLIST.md` what only the real machine can check.
 
+## The native panel (src/panel, src/helpers, panel-proto/, panel-helper/, auth/)
+
+`[general] panel = true` makes Skarn draw a desktop panel itself (user guide: `docs/PANEL.md`; the kit
+and the host: `docs/UI-KIT.md`; the design and its decisions: `docs/design/panel/00-contract.md`).
+With it false there is no helper process, no D-Bus name, no reserved zone, no image held and no extra
+bind: every hook body starts with a test of `self.panel.enabled`, and S1's behaviour is untouched.
+
+**Processes.** Skarn owns all panel state and draws every pixel; two unprivileged helpers, started
+and supervised by Skarn (`src/helpers/`, the generalisation of the portal's supervisor), do what must
+not block or be trusted:
+
+| Process | Crate | Does | Sandbox |
+|---------|-------|------|---------|
+| `skarn-panel-helper` | `panel-helper/` | D-Bus (notification server, tray watcher and host, dbusmenu, MPRIS, logind, desktop activation), PipeWire (own thread), the application catalogue, calculator, stats, weather over `curl`, the clipboard store, the wallpaper scan, and **every untrusted image decode** | Landlock and `no_new_privs`, applied on the first thread before any other exists |
+| `skarn-auth` | `auth/` | PAM for the lock screen, the polkit agent on the system bus | non-dumpable, no core dumps, locked and zeroed secret pages, reduced environment; no `no_new_privs` (`unix_chkpwd` is setuid) |
+
+Each has one `SOCK_SEQPACKET` socket pair to Skarn, its end inherited as an open descriptor: there is
+no path to connect to, and the helpers' environment has no `WAYLAND_DISPLAY`, `DISPLAY` or
+`SKARN_SOCKET`. They are found like the portal (override variable, beside Skarn, `LIBEXECDIR`), and
+`--build-info` gives their 16-byte build id, which must equal Skarn's (a helper built from another
+tree is refused, not restarted). `RestartPolicy` restarts a helper after 1 s, doubling to 30 s, and
+gives up after five restarts in 60 s. A lock that is held never depends on either helper (starting one
+does need skarn-auth to be able to unlock, else it is refused).
+
+**The protocol** (`panel-proto/`, `skarn-panel-proto`) is postcard over the link, with descriptors:
+`Snapshot`, `Upsert`, `Remove` and `Done` batches per domain (apps, tray, audio, notifications,
+players, stats, weather, clipboard, power, wallpapers, prefs and each service's `Status`), typed
+`Req`/`Answer`/`Failure` round trips, latest-wins controls for sliders, transient `Event`s and
+`Watch` sets that switch the expensive domains (stats, weather refresh) on only while a popup shows
+them. Images are premultiplied ARGB8888 in a memfd sealed against shrinking, growing and writing;
+Skarn maps them read-only into the kit's `ImageStore` (a 96 MiB LRU, wallpapers apart, uploads banded
+to 4 MiB a frame). Every message is bounded and validated on receipt (`Validate`, fuzzed): a
+violation is a protocol error and restarts the helper. Secrets travel only from Skarn to skarn-auth,
+in a `Secret` held in one `mlock`ed, `MADV_DONTDUMP` page and zeroed on drop.
+
+**Skarn's side** is `Skarn::panel: Panel`. The link is one non-blocking calloop source with a budget
+per turn; `PanelCore` (`src/panel/core/`) applies batches to the model replica, sends requests and
+controls, and holds the image and clipboard glue, the skarn-auth conversations and the launcher's
+spawns. S1's hooks gain three (`on_panel_config_changed`, `on_panel_service_changed`,
+`on_clipboard_changed`), and `StartupGate` waits for `Portal`, `PanelNames` and `AuthAgent`, for at
+most two seconds, so `[general] startup` runs once the helper owns the notification and tray names.
+
+**Layout of `src/panel/`:**
+
+```
+mod.rs, config.rs   Panel, [panel] and its tables, PanelConfigDiff (what a reload changes)
+stats.rs            the counters of the test socket's panel-stats
+theme.rs            PanelTheme: [decorations] accent and panel_* keys, fonts
+core/               the link, the model replica, requests and controls, images, the clipboard
+                    feed, the skarn-auth glue (auth/), launching
+host.rs, host/      the shell host: surfaces in bands, placement, input and focus, anchors,
+                    timers, the scene (docs/UI-KIT.md section 9)
+zone.rs             the bar's exclusive zone, subtracted in Skarn::work_area
+component.rs        PanelUi (the one ShellSource), Component, PanelPopup, Intent, World
+apply.rs, desk.rs   applying the model to the UI each turn; DeskView (windows, workspaces)
+bar.rs              the bar's items and their order
+workspaces.rs, tasks/, tray/, notifications/, mixer.rs, clock.rs, calendar.rs, control_centre/,
+power_grid.rs, launcher/, clipboard.rs, wallpaper/, lock_screen.rs, idle.rs, polkit.rs, tooltip.rs,
+strings.rs          one module per component (tasks/: grouping, hover previews, the menu, matching
+                    streams and players to windows)
+fixtures.rs, preview.rs, preview/, testkit.rs
+                    the fixture model, the --ui-preview scenes and goldens, the in-process
+                    harness (FakeHelper, FakeAuth, PanelHarness)
+```
+
+**What draws where.** The kit draws (`src/ui/kit/`); the host places kit-drawn surfaces in *bands* of
+the scene: the wallpaper band (below the background layer), the bar, toasts and popups, and the
+**secure band**, which holds the whole lock screen and which captures never contain (the lock branch
+of the scene draws only the lock colour). The clipboard manager, the power grid and the wallpaper
+picker are popups (captured); the polkit dialog is one of S1's modal dialogs (overlay: never
+captured). The bar reserves its strip through `Skarn::work_area`; a layer-shell bar anchored to the
+bottom overlaps it and both zones come out of the windows' area. The wall clock (`WallClock`,
+`src/ui/kit/time.rs`) is a `timerfd` on `CLOCK_REALTIME` with `TFD_TIMER_CANCEL_ON_SET`, armed at the
+next minute, or second while something visible shows seconds: an idle desktop has no timer wake-ups
+and draws no frame. The hover previews and the pickers' thumbnails come from the capture engine's
+views ("Mirrors and thumbnails"): 30 fps for the panel's, 15 for the pickers'.
+
+**The native lock** is `LockPhase::Internal` in `src/lock.rs`: physical keys become
+`KeyAction::LockUi`, the keyboard focus stays none, a client locker is refused unless skarn-auth has
+failed, and only a PAM success in skarn-auth (`unlock_internal(generation)`) ends it. `lock_ready`
+counts a presented frame that held the secure surface of this generation, which is what lets the
+sleep inhibitor go. The idle timers are the panel's (`src/panel/idle.rs`, `[idle] lock_after` and
+`screen_off_after`).
+
+**Tests.** Unit tests beside the code; the helpers' crate tests on private buses (`testkit/`,
+`skarn-testkit`: `PrivateBus`, `PrivatePipeWire`, a fake logind, polkit authority and agent helper,
+MPRIS players, StatusNotifier items, a notification client); the in-process `PanelHarness` on the
+seat harness; `--ui-preview` scenes with model, damage and golden checks (`tests/golden/panel/`);
+the headless scenarios PN-0…PN-55 and K-1…K-7 (`e2e/tests/panel.rs`, `kit.rs`). The test socket's
+`set-wall-clock`, `panel-layout` and `panel-stats` serve them (`docs/PANEL.md`).
+
 ## The Quickshell port
 
-The desktop shell Skarn was built for is not in this repository: it is a Quickshell configuration
-in a git repository of its own, the user's `~/.config/quickshell/skarn`, run as `qs -c skarn` from
+The native panel (above) replaces this shell, which remains available with `[general] panel = false`
+(or beside the panel, see `docs/PANEL.md`). The desktop shell Skarn was built for in S1 is not in this
+repository: it is a Quickshell configuration in a repository of its own, the user's `~/.config/quickshell/skarn`, run as `qs -c skarn` from
 `[general] startup`. It is an ordinary regular client and uses only what Skarn offers every shell,
 so it doubles as the proof that those interfaces suffice:
 
@@ -1322,8 +1429,10 @@ and `main` returns 0. A crash restores nothing.
 
 ## Roadmap
 
-S2: a panel drawn by Skarn itself, fed by a supervised helper (the `skarn-ipc` client and
-`Replica` are ready for it). Window rules, pinned or sticky and always-on-top
-windows; wheel bindings and touchpad workspace swipes; EIS/libei and a RemoteDesktop portal; an
+S2, the native panel, is done. Follow-ups it left: a vendored layer-shell arrange so a client bar can
+stack above the native panel, panel positions other than the bottom, backdrop blur of the panel and
+its popups, smooth scrolling, compose and dead keys in the panel's text fields, a volume OSD,
+`first_weekday`, seccomp for the panel helper. Remaining from before: window rules, pinned or sticky
+and always-on-top windows; wheel bindings and touchpad workspace swipes; EIS/libei and a RemoteDesktop portal; an
 HDR file beside the SDR screenshot; blur and animations; a window switcher; keyboard-driven window
 placement; linear-light compositing (blending currently happens in the encoded space); multi-GPU.
