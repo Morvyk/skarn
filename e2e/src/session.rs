@@ -119,7 +119,10 @@ pub struct SessionBuilder {
     panel: bool,
     pipewire: bool,
     bus_services: bool,
+    bus_service_files: Vec<(String, String)>,
     startup: Vec<String>,
+    skarn_env: Vec<(OsString, OsString)>,
+    wait_helpers: bool,
 }
 
 impl Default for SessionBuilder {
@@ -150,7 +153,10 @@ impl SessionBuilder {
             panel: false,
             pipewire: false,
             bus_services: false,
+            bus_service_files: Vec::new(),
             startup: Vec::new(),
+            skarn_env: Vec::new(),
+            wait_helpers: true,
         }
     }
 
@@ -275,9 +281,35 @@ impl SessionBuilder {
         self
     }
 
+    /// Puts `<name>.service` (`Exec=` `exec`) into the session bus's service directory before the
+    /// bus starts, so that a name nobody owns is activatable from the first moment (PN-39's
+    /// canary: a startup command that reaches the bus before the panel owns the name would start
+    /// it). Implies [`SessionBuilder::bus_services_dir`].
+    pub fn bus_service(mut self, name: &str, exec: &str) -> SessionBuilder {
+        self.bus_services = true;
+        self.bus_service_files.push((name.into(), exec.into()));
+        self
+    }
+
     /// Adds `command` to `[general] startup`, after any a config snippet lists.
     pub fn startup(mut self, command: &str) -> SessionBuilder {
         self.startup.push(command.into());
+        self
+    }
+
+    /// Sets `name` in Skarn's own environment, over the seams a panel session gets anyway
+    /// ([`SessionBuilder::panel`]): `SKARN_PANEL_HELPER` naming a script that fails on purpose
+    /// (PN-34), `SKARN_AUTH_HELPER=/nonexistent` (PN-36). Skarn's helpers inherit it.
+    pub fn skarn_env(mut self, name: &str, value: impl Into<OsString>) -> SessionBuilder {
+        self.skarn_env.push((name.into(), value.into()));
+        self
+    }
+
+    /// Makes [`SessionBuilder::start`] return when Skarn is ready, without waiting for both
+    /// helpers to run: for the scenarios in which one of them never does (`outdated`, `missing`).
+    /// The panel and `skarn_env` scenarios of a broken helper use it.
+    pub fn without_helper_wait(mut self) -> SessionBuilder {
+        self.wait_helpers = false;
         self
     }
 
@@ -313,6 +345,13 @@ impl SessionBuilder {
         let bus_services = self.bus_services.then(|| {
             let dir = dirs.path().join("dbus-services");
             fs::create_dir_all(&dir).expect("cannot make the bus's service directory");
+            for (name, exec) in &self.bus_service_files {
+                fs::write(
+                    dir.join(format!("{name}.service")),
+                    format!("[D-BUS Service]\nName={name}\nExec={exec}\n"),
+                )
+                .expect("cannot write a bus service file");
+            }
             dir
         });
         let bus = bus::start(BusKind::Session, &dirs.run, &bus_env, bus_services.as_deref())?;
@@ -359,6 +398,9 @@ impl SessionBuilder {
             for (name, value) in panel_seams(&panel.helpers, &dirs.run, panel.dirs.proc.as_deref()) {
                 skarn_env.insert(name.into(), value);
             }
+        }
+        for (name, value) in &self.skarn_env {
+            skarn_env.insert(name.clone(), value.clone());
         }
         if validation {
             for (name, value) in validation_env(&parent) {
@@ -411,6 +453,7 @@ impl SessionBuilder {
             bus,
             dirs,
             finished: AtomicBool::new(false),
+            wait_helpers: self.wait_helpers,
         };
         session.connect(ready_read);
         if let Some(source) = &self.quickshell {
@@ -790,6 +833,8 @@ pub struct Session {
     dirs: PrivateDirs,
     /// The validation check already ran (it runs once, on drop or when asked).
     finished: AtomicBool,
+    /// [`SessionBuilder::without_helper_wait`] not called: `connect` waits for both helpers.
+    wait_helpers: bool,
 }
 
 impl Session {
@@ -814,7 +859,7 @@ impl Session {
         }
         self.ipc = ipc_socket.map(|path| Ipc::connect(&path).expect("cannot connect to the IPC"));
         self.x_display = self.xwayland.then(|| self.wait_x_display());
-        if self.panel.is_some() {
+        if self.panel.is_some() && self.wait_helpers {
             self.wait_helpers_running();
         }
     }
