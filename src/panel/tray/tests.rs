@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use skarn_panel_proto::panel::{
-    ActivateKind, Answer, Domain, Event, Failure, MenuEventKind, Object, Req, ServiceState, ToHelper, WatchSet,
+    ActivateKind, Answer, Domain, Event, Failure, MenuEventKind, Object, Req, Service, ServiceState, ToHelper, WatchSet,
 };
 
 use super::*;
@@ -451,7 +451,7 @@ fn tooltips_are_watched_while_hovered_and_a_crash_dims_the_tray() {
 }
 
 #[test]
-fn another_watcher_leaves_one_cell_saying_so() {
+fn another_watcher_leaves_no_cell_of_its_own() {
     let Some(mut h) = PanelHarness::new() else {
         return;
     };
@@ -468,11 +468,13 @@ fn another_watcher_leaves_one_cell_saying_so() {
     h.turn_until("the taken watcher", |state| {
         state.panel.ui.handled_elsewhere(Service::TrayWatcher).is_some()
     });
-    let (_, cell) = h.anchor("tray:elsewhere");
-    assert_eq!(cell.label.as_deref(), Some(strings::HANDLED_ELSEWHERE));
-    h.hover("tray:elsewhere", TOOLTIP_DELAY);
-    assert_eq!(h.anchor("tooltip").1.label.as_deref(), Some(strings::HANDLED_ELSEWHERE));
-    // Inert: a click asks nothing of the helper.
-    h.click("tray:elsewhere");
-    h.helper.nothing_for(Duration::from_millis(50));
+    // The helper hosts the other watcher: with nothing registered there is nothing to draw, and
+    // no alert cell either.
+    assert!(anchors(&mut h, "tray:").is_empty(), "an empty tray takes no room");
+    let bar = h.state.panel.host.bar(crate::panel::testkit::OUT).unwrap();
+    let frame = h.state.panel.host.frame(bar).unwrap();
+    assert!(
+        !frame.hits.iter().any(|hit| hit.id == widget_id("bar/tray/elsewhere")),
+        "no inert cell"
+    );
 }

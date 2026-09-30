@@ -506,7 +506,9 @@ notification name find it).
 **D-Bus names** are asked for without queueing and never taken from another owner: the helper claims
 `org.freedesktop.Notifications` and `org.kde.StatusNotifierWatcher` (the latter's host name too),
 skarn-auth the polkit agent registration. A name someone else holds is reported as taken (the panel
-shows "Handled by another program"), and claimed when it is freed. No D-Bus activation file is installed
+shows "Handled by another program"), and claimed when it is freed. The tray is the exception: next to
+another program's `org.kde.StatusNotifierWatcher` the helper is a host of that watcher and the panel shows its
+items itself, so there is nothing to say. No D-Bus activation file is installed
 for any of them.
 
 ## Files the panel keeps
