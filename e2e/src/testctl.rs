@@ -100,6 +100,12 @@ pub struct Scissored {
     pub solid: PassCounts,
     pub texture: PassCounts,
     pub shadow: PassCounts,
+    /// The composites of blurred backdrops in the display frame (EFX.13).
+    #[serde(default)]
+    pub backdrop: PassCounts,
+    /// The blur chains' passes, into the backdrops' private images (EFX.13).
+    #[serde(default)]
+    pub blur: PassCounts,
     pub total: PassCounts,
 }
 
@@ -166,6 +172,82 @@ impl DamageStats {
     /// The counters of `output`; panics when Skarn has no such output.
     pub fn of(&self, output: &str) -> &OutputDamage {
         self.outputs.get(output).unwrap_or_else(|| panic!("damage-stats has no output {output}"))
+    }
+}
+
+/// One backdrop of the last list in `effects-state` (`src/effects/stats.rs`).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct BackdropInfo {
+    /// The element id of the surface it belongs to (opaque; stable while the surface lives).
+    pub owner: String,
+    /// What it blurs: disjoint rectangles, physical pixels of the output.
+    pub shape: Vec<LogicalRect>,
+    pub levels: u32,
+    pub offset: f32,
+    pub reach: u32,
+    pub xray: bool,
+    pub alpha: f32,
+    /// `current`, `pending` or `none`.
+    pub state: String,
+    /// `new`, `key` or `beneath`: why the job behind its picture ran (or is owed).
+    pub reason: Option<String>,
+}
+
+/// The GPU time of the blur chains (`SKARN_EFFECTS_TIMING=1`; zeroes otherwise).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct GpuTime {
+    pub chains: u64,
+    pub total_ns: u64,
+    pub last_ns: u64,
+    pub max_ns: u64,
+}
+
+/// One output's effects counters in `effects-state`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct OutputEffects {
+    pub backdrops: usize,
+    pub planned_jobs: usize,
+    /// Jobs run (an `S` draw and a chain each).
+    pub jobs: u64,
+    pub job_pixels: u64,
+    pub cache_hits: u64,
+    pub budget_deferred: u64,
+    pub pool_hits: u64,
+    pub pool_misses: u64,
+    pub pooled: usize,
+    pub allocated_bytes: usize,
+    pub refusals: u64,
+    pub failures: u64,
+    /// The reasons of the most recent jobs, oldest first, at most eight.
+    pub reasons: Vec<String>,
+    pub generation: u64,
+    pub timing: bool,
+    pub gpu: GpuTime,
+    pub list: Vec<BackdropInfo>,
+}
+
+/// How often the rule engine ran (compositor-wide, never reset).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Evaluations {
+    pub window: u64,
+    pub layer: u64,
+    pub panel: u64,
+    pub skipped: u64,
+}
+
+/// `effects-state`'s answer: the rule engine's counters and every output's effects counters.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct EffectsState {
+    /// The configuration generation of the rules.
+    pub generation: u64,
+    pub eval: Evaluations,
+    pub outputs: BTreeMap<String, OutputEffects>,
+}
+
+impl EffectsState {
+    /// The counters of `output`; panics when Skarn has no such output.
+    pub fn of(&self, output: &str) -> &OutputEffects {
+        self.outputs.get(output).unwrap_or_else(|| panic!("effects-state has no output {output}"))
     }
 }
 
@@ -508,6 +590,17 @@ impl TestCtl {
             .expect("a malformed damage-stats reply")
     }
 
+    /// `effects-state`: every output's backdrops, blur jobs, cache and memory counters (EFX.13).
+    pub fn effects_state(&self) -> EffectsState {
+        serde_json::from_value(self.call("effects-state", Value::Null)).expect("a malformed effects-state reply")
+    }
+
+    /// `effects-state` with `reset`: the counters as they stand, zeroed afterwards.
+    pub fn effects_state_reset(&self) -> EffectsState {
+        serde_json::from_value(self.call("effects-state", json!({ "reset": true })))
+            .expect("a malformed effects-state reply")
+    }
+
     /// `dialog`: the polkit dialog that is open, or `None` when Skarn answers `no-dialog`. Panics
     /// on any other error (the panel off is one).
     pub fn dialog(&self) -> Option<DialogInfo> {
@@ -684,6 +777,38 @@ mod tests {
     }
 
     /// The panel verbs' replies as Skarn writes them (`src/backend/testctl.rs`).
+    #[test]
+    fn effects_state_decodes_and_damage_stats_keeps_decoding_without_the_new_passes() {
+        let state: EffectsState = serde_json::from_value(json!({
+            "generation": 2,
+            "eval": {"window": 3, "layer": 1, "panel": 0, "skipped": 4},
+            "outputs": {"HEADLESS-1": {
+                "backdrops": 1, "planned_jobs": 1, "jobs": 2, "job_pixels": 345600, "cache_hits": 5,
+                "budget_deferred": 0, "pool_hits": 1, "pool_misses": 1, "pooled": 0,
+                "allocated_bytes": 2097152, "refusals": 0, "failures": 0, "reasons": ["new", "beneath"],
+                "generation": 1, "timing": true,
+                "gpu": {"chains": 2, "total_ns": 130000, "last_ns": 40000, "max_ns": 90000},
+                "list": [{"owner": "Id(1)", "shape": [{"x": 200, "y": 200, "width": 400, "height": 300}],
+                          "levels": 3, "offset": 1.5, "reach": 39, "xray": false, "alpha": 1.0,
+                          "state": "current", "reason": "beneath"}]
+            }}
+        }))
+        .unwrap();
+        let out = state.of("HEADLESS-1");
+        assert_eq!((state.generation, state.eval.skipped, out.jobs, out.gpu.max_ns), (2, 4, 2, 90000));
+        assert_eq!(out.list[0].shape, [LogicalRect::new(200, 200, 400, 300)]);
+        assert_eq!(out.list[0].reason.as_deref(), Some("beneath"));
+
+        // DMG.1's reply from before the two passes existed.
+        let old: Scissored = serde_json::from_value(json!({
+            "clear": {"draws": 1, "area": 2}, "solid": {"draws": 0, "area": 0},
+            "texture": {"draws": 0, "area": 0}, "shadow": {"draws": 0, "area": 0},
+            "total": {"draws": 1, "area": 2}
+        }))
+        .unwrap();
+        assert_eq!((old.backdrop, old.blur), (PassCounts::default(), PassCounts::default()));
+    }
+
     #[test]
     fn panel_replies_decode() {
         let layout: PanelLayout = serde_json::from_value(json!({

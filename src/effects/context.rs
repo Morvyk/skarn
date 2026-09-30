@@ -1064,6 +1064,10 @@ mod tests {
     struct FakeGpu {
         calls: Vec<Call>,
         fail_chain: bool,
+        /// What the fake's timestamps say, read once.
+        timings: Vec<u64>,
+        /// How often the context asked for them.
+        timing_asks: usize,
     }
 
     impl FakeGpu {
@@ -1114,6 +1118,11 @@ mod tests {
                 valid,
             });
             Ok(())
+        }
+
+        fn take_timings(&mut self) -> Vec<u64> {
+            self.timing_asks += 1;
+            std::mem::take(&mut self.timings)
         }
     }
 
@@ -1738,5 +1747,85 @@ mod tests {
             "no picture yet: what is beneath shows"
         );
         assert!(!backdrop_of(&turn.list, &others[0]).opaque_regions(SCALE).is_empty());
+    }
+
+    /// One backdrop over a wall whose lower-left `video` square has commit `video_commit`.
+    fn one_window(world: &mut World, owner: &Id, wall: &Id, video: &Id, video_commit: usize) -> Turn {
+        world.turn(None, |world| {
+            vec![
+                world.backdrop(owner, &[window()], params(12.0, false)),
+                solid(video, rect(300, 250, 200, 100), video_commit),
+                solid(wall, rect(0, 0, 1000, 800), 0),
+            ]
+        })
+    }
+
+    #[test]
+    fn the_counters_equal_what_the_fake_gpu_was_asked() {
+        let mut world = World::new();
+        let (owner, wall, video) = (Id::new(), Id::new(), Id::new());
+        one_window(&mut world, &owner, &wall, &video, 0);
+        one_window(&mut world, &owner, &wall, &video, 0);
+        one_window(&mut world, &owner, &wall, &video, 1);
+        one_window(&mut world, &owner, &wall, &video, 2);
+        let stats = world.ctx.snapshot();
+        assert_eq!(stats.jobs as usize, world.gpu.chains());
+        assert_eq!(stats.jobs, 3);
+        assert_eq!(stats.pool_misses as usize, world.gpu.allocations());
+        assert_eq!(stats.pool_misses, 1);
+        assert_eq!(stats.cache_hits, 1);
+        let paints = world.gpu.calls.iter().filter(|call| matches!(call, Call::Paint { .. })).count();
+        assert_eq!(paints as u64, stats.jobs);
+        let plan = BlurPlan::new(12.0, 3, 1.0);
+        let region = plan.input_region(window(), rect(0, 0, 1000, 800)).unwrap();
+        assert_eq!(stats.job_pixels, 3 * area(region.size) as u64);
+        assert_eq!(stats.reasons, ["new", "beneath", "beneath"]);
+        assert_eq!(stats.backdrops, 1);
+        assert_eq!(stats.allocated_bytes, world.ctx.allocated_bytes());
+        assert_eq!((stats.refusals, stats.failures, stats.budget_deferred), (0, 0, 0));
+        assert_eq!(stats.generation, 1);
+    }
+
+    #[test]
+    fn the_snapshot_describes_each_backdrop_and_a_reset_zeroes_only_the_counters() {
+        let mut world = World::new();
+        let (owner, wall, video) = (Id::new(), Id::new(), Id::new());
+        one_window(&mut world, &owner, &wall, &video, 0);
+        let plan = BlurPlan::new(12.0, 3, 1.0);
+        let stats = world.ctx.snapshot();
+        assert_eq!(stats.list.len(), 1);
+        let info = &stats.list[0];
+        assert_eq!(info.shape, [window().into()]);
+        assert_eq!((info.levels, info.offset, info.reach), (plan.levels, plan.offset, plan.reach));
+        assert_eq!((info.xray, info.alpha, info.state, info.reason), (false, 1.0, "current", Some("new")));
+        assert_eq!(stats.planned_jobs, 1);
+
+        world.ctx.reset_stats();
+        let after = world.ctx.snapshot();
+        assert_eq!((after.jobs, after.job_pixels, after.pool_misses, after.cache_hits), (0, 0, 0, 0));
+        assert!(after.reasons.is_empty());
+        assert_eq!((after.backdrops, after.list.len()), (1, 1), "what is live stays");
+        assert!(after.allocated_bytes > 0);
+    }
+
+    #[test]
+    fn timing_off_never_asks_the_gpu_and_timing_on_reports_what_it_says() {
+        let mut world = World::new();
+        world.ctx.set_timing(false);
+        let (owner, wall, video) = (Id::new(), Id::new(), Id::new());
+        world.gpu.timings = vec![123];
+        one_window(&mut world, &owner, &wall, &video, 0);
+        one_window(&mut world, &owner, &wall, &video, 1);
+        assert_eq!(world.gpu.timing_asks, 0, "no readback while timing is off");
+        assert_eq!(world.ctx.gpu_time(), GpuTime::default());
+
+        world.ctx.set_timing(true);
+        world.gpu.timings = vec![90_000, 40_000];
+        one_window(&mut world, &owner, &wall, &video, 2);
+        assert_eq!(world.gpu.timing_asks, 1);
+        let gpu = world.ctx.snapshot().gpu;
+        assert_eq!((gpu.chains, gpu.total_ns, gpu.last_ns, gpu.max_ns), (2, 130_000, 40_000, 90_000));
+        world.ctx.reset_stats();
+        assert_eq!(world.ctx.gpu_time(), GpuTime::default());
     }
 }
