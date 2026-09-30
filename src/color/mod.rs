@@ -338,9 +338,11 @@ impl OutputColorState {
     ///   applies itself: sRGB (the framebuffer's own encoding), or the very curve the output
     ///   uses to decode SDR content (`gamma22` by default), since decoding and re-encoding
     ///   with the same curve is the identity. Sources tagged with a wider luminance range
-    ///   have to be scaled and go through the shader.
+    ///   have to be scaled and go through the shader;
+    /// * on an extended-linear output (the blur's working state, never a display): nothing, every
+    ///   source is decoded into linear light, sRGB and gamma-2.2 ones included.
     pub fn is_passthrough(&self, source: &ImageDescription) -> bool {
-        if source.primaries != self.description.primaries {
+        if source.primaries != self.description.primaries || self.description.transfer == TransferFunction::ExtLinear {
             return false;
         }
         if self.is_hdr() {

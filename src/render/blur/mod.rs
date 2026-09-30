@@ -22,16 +22,20 @@
 
 #![allow(dead_code)] // The GPU side (EFX.6) and the tracker (EFX.8) call it; until they land only the tests do.
 
+pub mod image;
 pub mod look;
+pub mod pass;
 pub mod plan;
 pub mod reference;
 
 use smithay::backend::allocator::Fourcc;
 
-use crate::color::math::{self, TfId};
+use crate::color::math;
 use crate::color::{ImageDescription, Luminance, OutputColorState, TransferFunction};
 
-#[allow(unused_imports)] // Re-exported for EFX.6 and EFX.8.
+#[allow(unused_imports)] // Re-exported for EFX.8.
+pub use image::BlurImages;
+#[allow(unused_imports)]
 pub use look::{look_reference, BlurLook};
 #[allow(unused_imports)]
 pub use plan::BlurPlan;
@@ -76,31 +80,12 @@ pub fn working_state(output: &OutputColorState) -> OutputColorState {
 /// A source colour (straight RGB, `source`'s encoding) as the scene pass writes it into `S`: linear
 /// light, 1.0 = SDR white, in the output's primaries.
 ///
-/// This is the CPU statement of what the renderer's conversion to [`working_state`] has to do.
-/// It is `math::conversion` with the destination scale pinned to `1 / sdr_white` for *every*
-/// source: the existing scale is `1 / sdr_peak`, which for a PQ or HLG source is the source's own
-/// reference white (right for an SDR display target, wrong for a working space that has to be
-/// undone). It also decodes the sRGB and gamma-2.2 sources that `math::conversion` calls a
-/// passthrough of an SDR-range output (they would otherwise come out still encoded), with the
-/// output's `sdr_transfer` for sRGB the way the display would.
+/// This is the CPU statement of what the renderer's conversion to [`working_state`] does, which is
+/// just `math::conversion`: on an extended-linear output it decodes every source (the sRGB and
+/// gamma-2.2 ones too) and scales by `1 / sdr_white` whatever the source's own reference white is.
 pub fn to_working(output: &OutputColorState, source: &ImageDescription, rgb: [f32; 3]) -> [f32; 3] {
-    let working = working_state(output);
-    let conversion = math::conversion(source, &working);
-    let rgba = if conversion.is_identity() {
-        // `is_passthrough` ignores that the working state is not encoded like the framebuffer;
-        // decode the two SDR curves by hand.
-        let tf = match source.transfer {
-            TransferFunction::Gamma22 => TfId::Gamma22,
-            _ => TfId::from_sdr_transfer(output.sdr_transfer),
-        };
-        let rgb = rgb.map(|v| v.clamp(0.0, 1.0));
-        let lin = math::decode_rgb(tf, 1.0, rgb);
-        [lin[0], lin[1], lin[2], 1.0]
-    } else {
-        let mut c = conversion;
-        c.dst_scale = 1.0 / output.sdr_white;
-        math::convert_pixel(&c, [rgb[0], rgb[1], rgb[2], 1.0])
-    };
+    let conversion = math::conversion(source, &working_state(output));
+    let rgba = math::convert_pixel(&conversion, [rgb[0], rgb[1], rgb[2], 1.0]);
     [rgba[0], rgba[1], rgba[2]]
 }
 
