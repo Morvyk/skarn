@@ -1136,6 +1136,35 @@ packages must do.`
   (no packet from 1.5 s after the control centre closed) is unchanged.
   Open clean-ups: the blanket `allow(dead_code)` of L47; the "no component provides a popup" note in
   IPC.md's `panel-toggle` row is unreachable now; `first_weekday` accepted but not honoured (L35).
+* **L57 (fix wave, after the user's first real-hardware test 2026-09-30).** FIX.2 (icons cut off):
+  `TextRenderer::render_inked` keeps a glyph's ink where it overhangs its advance box (the panel's Nerd
+  Font glyphs were cut at the image edge: 318 of 448 test renders lost ink); `Painter::text` aligns the
+  advance box and draws the texture hanging off it (`Texture.origin/advance`, `text_box`); `square()` no
+  longer overhangs a clip by one physical pixel at fractional scales; a non-square icon is centred on a
+  transparent square, not stretched (`squared()`). This amends 02's "physical length of the shorter side".
+  The user's panel font is monospace (Noto Sans Mono) and no Symbols Nerd Font is installed, so glyphs fall
+  back to JetBrainsMono Nerd Font (non-Mono, overflowing the advance); "Symbols Nerd Font Mono" would give
+  the intended metrics. FIX.3 (tray): the helper already became a host of a foreign
+  StatusNotifierWatcher (`Mode::Foreign`); the panel drew the "handled elsewhere" alert cell whenever the
+  cells were empty and the watcher `Taken`: the cell, its glyph, anchor and tooltip are gone (an empty tray
+  takes no room, no divider); PN-40 asserts it. **Amends L38.** FIX.4 (clock): the popup follows the
+  Quickshell port's design: bold 28 px `HH:MM:SS` ticking each second while open, the full date, a
+  year-progress block ("Day N of 365/366", `NN.N%`, a 6 px track), a divider, a month row with chevron
+  buttons (the title returns to the current month), the grid with an accent `W` and week column (36 px, 6 px
+  gap), 30 px cells, dimmed neighbour days and a rounded accent today cell; the card is 344 px wide; the
+  Today button is gone (Home stays). **Amends L35:** anchors `calendar:{header, time, year, month,
+  previous, next}`, no `calendar:today`; the kit calendar's week numbers are accent-coloured.
+  FIX.5 (audio): **partly fixed.** `changed_volume(Lower)` counts down from the slider's top when the
+  volume is above `max_volume` (130 % lowered gives 95 % at max 100, not 125 %; **amends L43**); a slider
+  drag keeps its grab offset (no jump under the pointer); the scale is cubic end to end (already so).
+  The user's "goes up to 130 %" is not confirmed as either; the likeliest cause is a sink left above 100 %
+  by another tool. **The profile click has no found fault** (the compositor test passes from the tab click
+  to `Req::SetProfile`; the pod is `Profile{index, save=true}`; no fake card with profiles exists in the
+  private graph, so a real switch is untested); helper failures are dropped (`ReplyTarget::None`), so a
+  real failure is invisible; debug lines `audio: card N to profile M` and SetVolume were added.
+  Follow-ups: a testkit fake card device with profiles; surface helper `Failure`s for SetProfile,
+  SetMute, SetDefault, SetVolume (a toast); `ECHO_WINDOW` (250 ms) may be short for hardware volumes.
+  Goldens were re-blessed (tests/golden/panel, 2.94 MB of 3 MiB).
 
 ---
 
