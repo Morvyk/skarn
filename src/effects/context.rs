@@ -52,7 +52,7 @@ use crate::{
     capture::pipeline::{PaintElement, ScenePipeline},
     color::OutputColorState,
     render::{
-        blur::{look::BlurLook, plan::BlurPlan, to_working, working_state, BlurImages},
+        blur::{look::BlurLook, plan::BlurPlan, working_state, BlurImages},
         CornerClip, VulkanRenderer, VulkanTexture,
     },
 };
@@ -115,7 +115,9 @@ pub(crate) trait BlurGpu {
     /// passes.
     fn allocate(&mut self, size: Size<i32, Physical>, levels: u32) -> Result<Self::Images, String>;
 
-    /// Draws `beneath` (relocated to the region's corner) on `clear`, in the working state, into `S`
+    /// Draws `beneath` (relocated to the region's corner) on `clear`, which is the display's clear
+    /// colour as it is (the renderer converts it to the working state as it converts every source),
+    /// into `S`
     /// with `scene`'s painter: only what changed since its last frame.
     fn paint(
         &mut self,
@@ -364,13 +366,6 @@ fn image_bytes(alloc: Size<i32, Physical>, levels: u32) -> usize {
     total
 }
 
-/// The clear colour of the display as `S` draws it: the same encoded value the framebuffer is
-/// cleared to, in the working state.
-fn working_clear(color: &OutputColorState, clear: Color32F) -> Color32F {
-    let rgb = to_working(color, &color.description, [clear.r(), clear.g(), clear.b()]);
-    Color32F::new(rgb[0], rgb[1], rgb[2], 1.0)
-}
-
 /// The region a job keeps: an xray slot grows with its members and gives space back only when a
 /// lot of it is unused, so that a bar that resizes or a second one that appears does not make the
 /// slot jump about; any other job holds exactly what it needs.
@@ -508,7 +503,6 @@ impl<I: BlurImage> BlurContext<I> {
             return Tracked::default();
         };
         self.purge_pool(now);
-        let clear = working_clear(&spec.color, clear);
         let output = Rectangle::from_size(spec.size);
         let scale_bits = spec.scale.x.to_bits();
 
@@ -672,7 +666,6 @@ impl<I: BlurImage> BlurContext<I> {
         let Some(spec) = self.spec else {
             return Executed::default();
         };
-        let clear = working_clear(&spec.color, clear);
         let mut done = Executed::default();
         let mut pixels = 0u64;
         for key in self.order.clone() {

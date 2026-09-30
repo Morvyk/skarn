@@ -204,6 +204,35 @@ impl<E: Element> Element for ColorManaged<E> {
     }
 }
 
+impl<E: RenderElement<VulkanRenderer>> ColorManaged<E> {
+    /// [`RenderElement::draw`] for an element that is drawn `offset` further to the top-left than it
+    /// is placed in its list: `dst` and `damage` are already where it lands, and the rounded clip,
+    /// which is in the list's coordinates, goes with them (a blurred backdrop's scene is drawn
+    /// relative to its region's corner).
+    pub fn draw_moved(
+        &self,
+        frame: &mut VulkanFrame<'_, '_>,
+        src: Rectangle<f64, BufferCoords>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+        offset: Point<i32, Physical>,
+    ) -> Result<(), VulkanError> {
+        frame.set_source_color(self.source);
+        frame.set_corner_clip(self.corner.map(|clip| CornerClip {
+            rect: Rectangle::new(clip.rect.loc - offset, clip.rect.size),
+            radii: clip.radii,
+        }));
+        let result = self.inner.draw(frame, src, dst, damage, opaque_regions);
+        // Leave the frame in the default state for anything drawn without a wrapper.
+        if self.source != ImageDescription::SDR_SRGB {
+            frame.set_source_color(ImageDescription::SDR_SRGB);
+        }
+        frame.set_corner_clip(None);
+        result
+    }
+}
+
 impl<E: RenderElement<VulkanRenderer>> RenderElement<VulkanRenderer> for ColorManaged<E> {
     fn draw(
         &self,

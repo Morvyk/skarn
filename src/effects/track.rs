@@ -91,7 +91,18 @@ impl RenderElement<VulkanRenderer> for Beneath<'_> {
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
     ) -> Result<(), VulkanError> {
-        self.element.draw(frame, src, dst, damage, opaque_regions)
+        // A rounded clip is in the list's coordinates, like the element: it moves with it.
+        let offset = self.offset;
+        match self.element {
+            SkarnRenderElement::Surface(e) => e.draw_moved(frame, src, dst, damage, opaque_regions, offset),
+            SkarnRenderElement::Texture(e) => e.draw_moved(frame, src, dst, damage, opaque_regions, offset),
+            SkarnRenderElement::Solid(e) => e.draw_moved(frame, src, dst, damage, opaque_regions, offset),
+            SkarnRenderElement::Thumbnail(e) => e.draw_moved(frame, src, dst, damage, opaque_regions, offset),
+            SkarnRenderElement::Physical(e) => e.draw_moved(frame, src, dst, damage, opaque_regions, offset),
+            SkarnRenderElement::Shadow(e) => e.draw_moved(frame, src, dst, damage, opaque_regions, offset),
+            SkarnRenderElement::Backdrop(e) => e.draw_moved(frame, src, dst, damage, opaque_regions, offset),
+            other => other.draw(frame, src, dst, damage, opaque_regions),
+        }
     }
 
     fn underlying_storage(&self, _renderer: &mut VulkanRenderer) -> Option<UnderlyingStorage<'_>> {
