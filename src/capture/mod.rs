@@ -94,7 +94,7 @@ use std::{collections::HashMap, sync::Arc, time::Instant};
 use smithay::{
     backend::{allocator::format::FormatSet, drm::DrmNode},
     desktop::{utils::surface_primary_scanout_output, Window},
-    output::Output,
+    output::{Output, WeakOutput},
     reexports::{
         wayland_protocols::ext::{
             image_capture_source::v1::server::ext_image_capture_source_v1::ExtImageCaptureSourceV1,
@@ -152,6 +152,9 @@ pub struct CaptureState {
     /// What the capture renderer keeps per session between frames: its damage tracking and,
     /// for shm buffers, a staging texture.
     renders: HashMap<SessionId, render::SessionRender>,
+    /// The blur of the scenes of outputs that are captured (contract §5.7): one context per output,
+    /// shared by the scene's sessions and its mirror, dropped with the last of them.
+    blurs: HashMap<WeakOutput, render::OutputBlur>,
     /// Captures the GPU is still drawing.
     in_flight: HashMap<render::InFlightId, render::InFlight>,
     /// The windows sessions capture, by identifier.
@@ -224,6 +227,7 @@ impl CaptureState {
             render_device: None,
             cursor_device: None,
             renders: HashMap::new(),
+            blurs: HashMap::new(),
             in_flight: HashMap::new(),
             windows: HashMap::new(),
             schedule: render::WindowSchedule::default(),
@@ -312,6 +316,32 @@ impl CaptureState {
         let sessions = &self.sessions;
         self.renders
             .retain(|session, _| sessions.get(session).is_some_and(|session| !session.stopped));
+    }
+
+    /// Gives back the blur of the outputs nothing needs it for any more: no live session captures
+    /// them, no session captures all outputs and no thumbnail is drawn from their mirror (the
+    /// hook builds the scene for those, and only those). The backdrops' images go with it.
+    fn prune_blurs(&mut self) {
+        let all_outputs = self.is_capturing(&CaptureSource::AllOutputs);
+        let wanted: Vec<bool> = self
+            .blurs
+            .keys()
+            .map(|output| {
+                output.upgrade().is_some_and(|strong| {
+                    all_outputs || self.thumbnails.needs_mirror(output) || !self.output_sessions(&strong).is_empty()
+                })
+            })
+            .collect();
+        let mut wanted = wanted.into_iter();
+        self.blurs.retain(|_, _| wanted.next().unwrap_or(false));
+    }
+
+    /// The renderer's images may be gone (the session was paused): every output's backdrops are
+    /// drawn again from scratch.
+    fn invalidate_blurs(&mut self) {
+        for blur in self.blurs.values_mut() {
+            blur.0.invalidate();
+        }
     }
 
     /// Forgets the windows no session captures any more: one captured again starts over at its
@@ -485,6 +515,14 @@ impl Skarn {
         }
         if !self.capture.windows.is_empty() {
             self.capture.prune_windows();
+        }
+        if !self.capture.blurs.is_empty() {
+            self.capture.prune_blurs();
+            // The device is not ours while the session is inactive: its images may be gone when
+            // it comes back (contract §5.4), as the display's backdrops are.
+            if !self.backend.is_active() {
+                self.capture.invalidate_blurs();
+            }
         }
         // After the constraints: a frame is drawn at the size its session has now.
         self.capture_windows();
