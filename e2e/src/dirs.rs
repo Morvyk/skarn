@@ -396,11 +396,15 @@ fn xdg_open_script(log: &Path) -> String {
     )
 }
 
-/// The lock screen's PAM stack in a panel session: the test password, never the user's.
+/// The lock screen's PAM stack in a panel session: the test password, never the user's. A wrong
+/// one must reach `pam_deny` (`PAM_AUTH_ERR`, "Wrong password"): `pam_exec` alone answers a
+/// failing script with `PAM_SYSTEM_ERR`, which the lock shows as "System error".
 fn pam_stack(script: &Path) -> String {
     format!(
         "# skarn-e2e: the test password, never the user's (04 §2.6.4).\n\
-         auth required pam_exec.so expose_authtok quiet {}\n\
+         auth [success=1 default=ignore] pam_exec.so type=auth expose_authtok quiet {}\n\
+         auth requisite pam_deny.so\n\
+         auth required pam_permit.so\n\
          account required pam_permit.so\n",
         script.display()
     )
@@ -671,7 +675,9 @@ mod tests {
         let stack = fs::read_to_string(panel.pam.join("skarn-lock")).unwrap();
         let script = stack
             .lines()
-            .find_map(|line| line.strip_prefix("auth required pam_exec.so expose_authtok quiet "))
+            .find_map(|line| {
+                line.strip_prefix("auth [success=1 default=ignore] pam_exec.so type=auth expose_authtok quiet ")
+            })
             .expect("a pam_exec line");
         assert!(stack.contains("account required pam_permit.so"));
         let mode = fs::metadata(panel.pam.join("skarn-lock")).unwrap().permissions().mode();

@@ -123,6 +123,7 @@ pub struct SessionBuilder {
     startup: Vec<String>,
     skarn_env: Vec<(OsString, OsString)>,
     wait_helpers: bool,
+    alone: bool,
 }
 
 impl Default for SessionBuilder {
@@ -157,6 +158,7 @@ impl SessionBuilder {
             startup: Vec::new(),
             skarn_env: Vec::new(),
             wait_helpers: true,
+            alone: false,
         }
     }
 
@@ -291,6 +293,15 @@ impl SessionBuilder {
         self
     }
 
+    /// Runs a copy of Skarn's binary from a directory of the session's own, where no helper sits
+    /// beside it: Skarn looks a helper up next to its executable when its variable names nothing
+    /// that runs, so this is what makes `SKARN_AUTH_HELPER=/nonexistent` leave skarn-auth
+    /// `missing` (PN-36).
+    pub fn skarn_alone(mut self) -> SessionBuilder {
+        self.alone = true;
+        self
+    }
+
     /// Adds `command` to `[general] startup`, after any a config snippet lists.
     pub fn startup(mut self, command: &str) -> SessionBuilder {
         self.startup.push(command.into());
@@ -339,6 +350,15 @@ impl SessionBuilder {
         let validation = std::env::var_os("SKARN_E2E_VALIDATION").is_some_and(|v| v == "1");
 
         let dirs = PrivateDirs::new().expect("cannot make the session's directories");
+        let skarn = if self.alone {
+            let dir = dirs.path().join("skarn-alone");
+            fs::create_dir(&dir).expect("cannot make the directory of Skarn's copy");
+            let copy = dir.join("skarn");
+            fs::copy(&skarn, &copy).expect("cannot copy Skarn's binary");
+            copy
+        } else {
+            skarn
+        };
         let parent = self.parent_env.clone().unwrap_or_else(dirs::process_env);
         // The buses themselves get the base environment with addresses that lead nowhere.
         let bus_env = dirs::base_env(&parent, &dirs, "unix:path=/nonexistent", None);
