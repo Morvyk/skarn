@@ -54,6 +54,7 @@
 
 pub mod selftest;
 
+mod blur;
 mod device;
 mod dmabuf;
 mod export;
