@@ -11,7 +11,9 @@
 //!   let an evaluation be skipped (EFX.1);
 //! * [`subject`], [`state`], [`window`], [`layer`]: the subjects read from live objects, the
 //!   [`Effects`] state with its generation and counters, and where a window's and a layer
-//!   surface's resolution is stored and recomputed (EFX.4). Nothing draws from them yet.
+//!   surface's resolution is stored and recomputed (EFX.4);
+//! * [`view`]: what the list builders read: the alpha of a window or a layer surface, the
+//!   [`view::EffectsMode`] of a list, and a window's surfaces with its popups left opaque (EFX.7).
 
 pub mod config;
 pub mod layer;
@@ -19,6 +21,7 @@ pub mod pattern;
 pub mod rules;
 pub mod state;
 pub mod subject;
+pub mod view;
 pub mod window;
 
 // The re-exports are the API of the packages that follow (the list builders, the panel host, the

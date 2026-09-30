@@ -67,6 +67,7 @@ use crate::{
     cursor::{Cursor, CursorFrame},
     decor::Decorations,
     panel::host::{scene::ShellScene, Band},
+    effects::view::{layer_alpha, window_alpha, window_alpha_with, window_surface_elements, EffectsMode},
     render::{CornerClip, ShadowParams, VulkanError, VulkanFrame, VulkanRenderer, VulkanTexture},
 };
 
@@ -221,7 +222,9 @@ impl<E: RenderElement<VulkanRenderer>> RenderElement<VulkanRenderer> for ColorMa
     }
 
     fn underlying_storage(&self, renderer: &mut VulkanRenderer) -> Option<UnderlyingStorage<'_>> {
-        if self.passthrough && self.corner.is_none() {
+        // A translucent element (a rule's opacity, `wp_alpha_modifier_v1`) is blended by the shader:
+        // a plane would show it opaque.
+        if self.passthrough && self.corner.is_none() && self.inner.alpha() >= 1.0 {
             self.inner.underlying_storage(renderer)
         } else {
             None
@@ -696,7 +699,7 @@ fn layer_elements(
                 renderer,
                 geometry.loc.to_physical_precise_round(scale),
                 scale,
-                1.0,
+                layer_alpha(surface, EffectsMode::Display),
             );
         elements.extend(surface_elements.into_iter().map(|element| {
             let source = descriptions.get(element.id());
@@ -966,6 +969,7 @@ pub fn output_elements_except(
                     scale,
                     output_color,
                     &mut content,
+                    EffectsMode::Display,
                 ));
             }
         }
@@ -978,7 +982,13 @@ pub fn output_elements_except(
             .wl_surface()
             .and_then(|surface| ColorManagementState::surface_description(&surface));
         let window_elements: Vec<WaylandSurfaceRenderElement<VulkanRenderer>> =
-            AsRenderElements::<VulkanRenderer>::render_elements(&window, renderer, (0, 0).into(), scale, 1.0);
+            window_surface_elements(
+                &window,
+                renderer,
+                (0, 0).into(),
+                scale,
+                window_alpha_with(&window, EffectsMode::Display, true),
+            );
         elements.extend(window_elements.into_iter().map(|element| {
             let source = descriptions.get(element.id());
             content.hdr_content |= source.is_hdr();
@@ -1028,6 +1038,7 @@ pub fn output_elements_except(
             scale,
             output_color,
             &mut content,
+            EffectsMode::Display,
         );
         if !group.is_empty() {
             groups.push((window.clone(), group));
@@ -1051,6 +1062,10 @@ pub fn output_elements_except(
 /// The elements of `window` on the output at `output_geometry`, front to back: its surfaces and
 /// popups, then its decoration. Nothing when neither the window nor its frame overlaps the
 /// output. `content` learns whether any of its surfaces is HDR.
+///
+/// `mode` says whether the window shows its rules' opacity ([`EffectsMode::Display`]: the display
+/// and every output capture) or the client's own pixels ([`EffectsMode::Raw`]: a capture of the
+/// window). Its popups are never translucent, and neither is its decoration.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn framed_window_elements(
     window: &Window,
@@ -1061,6 +1076,7 @@ pub(crate) fn framed_window_elements(
     scale: Scale<f64>,
     output_color: &OutputColorState,
     content: &mut OutputContent,
+    mode: EffectsMode,
 ) -> Vec<SkarnRenderElement> {
     let (Some(bbox), Some(location)) = (space.element_bbox(window), space.element_location(window)) else {
         return Vec::new();
@@ -1085,14 +1101,13 @@ pub(crate) fn framed_window_elements(
         let radii = layout.client_radii().map(|radius| radius * scale.x as f32);
         Some(CornerClip { rect: client, radii }).filter(CornerClip::rounds)
     });
-    let window_elements: Vec<WaylandSurfaceRenderElement<VulkanRenderer>> =
-        AsRenderElements::<VulkanRenderer>::render_elements(
-            window,
-            renderer,
-            render_location.to_physical_precise_round(scale),
-            scale,
-            1.0,
-        );
+    let window_elements = window_surface_elements(
+        window,
+        renderer,
+        render_location.to_physical_precise_round(scale),
+        scale,
+        window_alpha(window, mode),
+    );
     let mut elements: Vec<SkarnRenderElement> = window_elements
         .into_iter()
         .map(|element| {
