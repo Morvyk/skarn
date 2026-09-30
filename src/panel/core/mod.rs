@@ -1258,11 +1258,22 @@ impl Skarn {
                 // A restore's memfds, one per entry, are the clipboard feed's.
                 let mut restore = None;
                 match core.requests.answer(req) {
-                    Answered::Pending(ReplyTarget::Control(key)) => core.controls.replied(key),
+                    Answered::Pending(ReplyTarget::Control(key)) => {
+                        // A slider whose value the helper refuses would otherwise just not move.
+                        if let Err(failure) = &result {
+                            warn!(?key, ?failure, "the helper refused a control's value");
+                        }
+                        core.controls.replied(key);
+                    }
                     Answered::Pending(ReplyTarget::Wallpaper { generation, .. }) => {
                         core.images.answers.push((generation, result));
                     }
                     Answered::Pending(target) => {
+                        // Nobody waits for these (a mute, a default sink, a card's profile): a
+                        // refusal must not be silent.
+                        if let (ReplyTarget::None, Err(failure)) = (&target, &result) {
+                            warn!(req = req.0, ?failure, "the helper refused a request");
+                        }
                         if let (ReplyTarget::Menu { item, .. }, Ok(skarn_panel_proto::panel::Answer::Menu(_))) =
                             (&target, &result)
                         {

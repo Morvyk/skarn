@@ -1545,7 +1545,8 @@ mod tests {
         panel::{
             config::PanelConfig,
             fixtures::{
-                self, BUILT_IN, FIREFOX_STREAM, HDMI, HEADSET, HEADSET_CARD, MICROPHONE, MUSIC_STREAM, SPEAKERS,
+                self, BUILT_IN, FIREFOX_STREAM, HDMI, HDMI_CARD, HEADSET, HEADSET_CARD, MICROPHONE, MUSIC_STREAM,
+                SPEAKERS,
             },
             testkit::PanelHarness,
             theme::PanelTheme,
@@ -2133,5 +2134,265 @@ mod tests {
         assert_eq!(sent[0], 1.0, "the press moved it");
         assert!(sent.iter().all(|volume| *volume <= 1.0), "{sent:?}");
         assert!(sent.windows(2).all(|pair| pair[1] < pair[0]), "{sent:?}");
+    }
+
+    // ---- the popup at the user's geometry (S2.FIX.6) ----
+
+    /// A harness with one 2560 x 1440 output at `scale` (the user's 3840 x 2160 panel is 1.5) and
+    /// the sliders' top at `max` percent; the popup opens above the volume button, at the right.
+    fn user_output(scale: f64, max: u32) -> Option<PanelHarness> {
+        use crate::{
+            config::Config,
+            panel::testkit::{Options, TestOutput, OUT},
+        };
+        let mut config = Config::default();
+        config.panel.mixer.max_volume = max;
+        PanelHarness::with(Options {
+            outputs: vec![TestOutput::new(OUT, (2560, 1440), scale)],
+            config,
+            ..Options::default()
+        })
+    }
+
+    /// The percentage the output's slider shows, as a number.
+    fn shown_percent(h: &mut PanelHarness) -> u32 {
+        let label = h
+            .anchor("mixer:output:slider")
+            .1
+            .label
+            .expect("the slider's percentage");
+        label
+            .trim_end_matches('%')
+            .parse()
+            .unwrap_or_else(|_| panic!("{label:?}"))
+    }
+
+    /// Answers what the helper was sent so far, echoing each volume from `sink`: the volumes asked for.
+    fn drain_volumes(h: &mut PanelHarness, sink: &mut CubicSink) -> Vec<f64> {
+        let mut sent = Vec::new();
+        while let Some((message, _)) = h.helper.try_next() {
+            if let skarn_panel_proto::panel::ToHelper::Request { req, body } = message {
+                if let Req::SetVolume { volume, .. } = body {
+                    sent.push(f64::from(volume));
+                    sink.write(volume);
+                }
+                h.helper.reply(req, Ok(Answer::Ok));
+            }
+        }
+        sink.echo(h);
+        sent
+    }
+
+    /// The knob at 64 % is pressed and the pointer goes left: the press does not move the volume,
+    /// the value and the percentage follow the pointer one for one, nothing shows more than the
+    /// top, and on release the popup shows what the drag ended on, in the echo window and after
+    /// it. At every scale, with the sliders' top at 100 % and at 150 %, with the pointer's grab
+    /// on the knob's left, middle and right.
+    #[test]
+    fn a_drag_takes_hold_of_the_knob_follows_the_pointer_and_ends_where_it_was() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5] {
+            for max in [100u32, 150] {
+                for grab in [-6.7f64, 0.0, 5.3] {
+                    let Some(mut h) = user_output(scale, max) else {
+                        return;
+                    };
+                    let _watchdog = Watchdog::new("the slider drag at the user's geometry");
+                    send_audio(&mut h);
+                    let mut sink = CubicSink::at(0.64);
+                    sink.echo(&mut h);
+                    h.advance(Duration::from_millis(300));
+                    h.click("mixer");
+                    h.turn();
+                    let (_, anchor) = h.anchor("mixer:output:slider");
+                    let middle = h.anchor_point("mixer:output:slider");
+                    let (width, left) = (
+                        f64::from(anchor.rect.size.w),
+                        middle.x - f64::from(anchor.rect.size.w) / 2.0,
+                    );
+                    let travel = width - 14.0;
+                    let top = f64::from(max) / 100.0;
+                    let knob = |volume: f64| left + 7.0 + volume / top * travel;
+                    let context = format!("scale {scale}, top {max}, grab {grab}");
+                    assert_eq!(shown_percent(&mut h), 64, "{context}");
+
+                    h.move_to((knob(0.64) + grab, middle.y));
+                    h.button(MouseButton::Left, true);
+                    let mut sent = Vec::new();
+                    sent.extend(drain_volumes(&mut h, &mut sink));
+                    assert!(
+                        sent.len() == 1 && (sent[0] - 0.64).abs() < 1e-6,
+                        "the press moved the volume: {sent:?}, {context}"
+                    );
+                    for at in [0.6f64, 0.5, 0.4, 0.3] {
+                        // The knob is where the pointer is, less the offset it took hold at, and
+                        // the percentage is the knob's: at once, not at the helper's echo.
+                        h.move_to((knob(at) + grab, middle.y));
+                        let label = shown_percent(&mut h);
+                        assert!(label <= max, "{label}% over the top: {context}");
+                        assert_eq!(
+                            label,
+                            (at * 100.0).round() as u32,
+                            "the label follows the pointer: {context}"
+                        );
+                        sent.extend(drain_volumes(&mut h, &mut sink));
+                    }
+                    h.button(MouseButton::Left, false);
+                    for _ in 0..3 {
+                        h.turn();
+                        sent.extend(drain_volumes(&mut h, &mut sink));
+                    }
+                    // What went out is the drag's values, only falling, ending on the last.
+                    assert!(
+                        sent.windows(2).all(|pair| pair[1] <= pair[0] + 1e-6),
+                        "{sent:?}: {context}"
+                    );
+                    assert!(sent.iter().all(|volume| *volume <= 0.64 + 1e-6), "{sent:?}: {context}");
+                    assert!((sent[sent.len() - 1] - 0.3).abs() <= 0.011, "{sent:?}: {context}");
+                    let ended = shown_percent(&mut h);
+                    assert_eq!(ended, 30, "{context}");
+                    // During the echo window and after it, with the sink's own echo.
+                    h.advance(Duration::from_millis(100));
+                    assert_eq!(shown_percent(&mut h), ended, "the window: {context}");
+                    h.advance(Duration::from_millis(300));
+                    assert_eq!(shown_percent(&mut h), ended, "after the window: {context}");
+                    assert_eq!(
+                        h.anchor("mixer").1.label,
+                        Some(format!("{ended}%")),
+                        "the button: {context}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The Devices tab as a click on a card's profile shows it: the dropdown lists what can be
+    /// chosen (an unplugged output is not), the choice goes out, and the card row, its dropdown
+    /// and the Mixer tab follow PipeWire's `Profile`: Off takes the card's sink out of the Mixer
+    /// tab and the profile back puts it there.
+    #[test]
+    fn a_profile_click_shows_in_the_card_row_the_dropdown_and_the_mixer_tab() {
+        use skarn_panel_proto::panel::{AudioDevice, Availability, Profile};
+
+        let Some(mut h) = user_output(1.5, 100) else {
+            return;
+        };
+        let _watchdog = Watchdog::new("the profile click");
+        let profile = |index, name: &str, description: &str, priority, available| Profile {
+            index,
+            name: name.into(),
+            description: description.into(),
+            priority,
+            available,
+        };
+        let card = |active| AudioDevice {
+            id: HDMI_CARD,
+            name: "alsa_card.pci-0000_01_00.1".into(),
+            description: "GB202 High Definition Audio Controller".into(),
+            icon_name: Some("audio-card-analog-pci".into()),
+            profiles: vec![
+                profile(
+                    1,
+                    "output:hdmi-stereo",
+                    "Digital Stereo (HDMI) Output",
+                    5900,
+                    Availability::Yes,
+                ),
+                profile(
+                    2,
+                    "output:hdmi-stereo-extra1",
+                    "Digital Stereo (HDMI 2) Output",
+                    5700,
+                    Availability::No,
+                ),
+                profile(11, "pro-audio", "Pro Audio", 1, Availability::Unknown),
+                profile(0, "off", "Off", 0, Availability::Yes),
+            ],
+            active,
+        };
+        let mut objects: Vec<Object> = fixtures::audio()
+            .into_iter()
+            .filter(|object| !matches!(object, Object::AudioDevice(other) if other.id == HDMI_CARD))
+            .collect();
+        objects.push(Object::AudioDevice(card(0)));
+        h.helper.snapshot(Domain::Audio, objects);
+        h.helper.done();
+        h.turn_until("the audio domain", |state| {
+            state.panel.core.model.audio_defaults().is_some()
+        });
+        h.turn();
+
+        let key = format!("mixer:device:{}", HDMI_CARD.0);
+        let label = |h: &mut PanelHarness| h.anchor(&key).1.label.expect("the card's label");
+        let items = |h: &mut PanelHarness| -> Vec<String> {
+            h.anchors()
+                .into_iter()
+                .filter(|(_, anchor)| anchor.key.starts_with("menu:item:"))
+                .filter_map(|(_, anchor)| anchor.label)
+                .collect()
+        };
+        // Echoes what PipeWire does after a `SetProfile`: the card's `Profile` comes back.
+        let switch = |h: &mut PanelHarness, index: u32| {
+            let (req, body) = h.helper_request();
+            assert_eq!(
+                body,
+                Req::SetProfile {
+                    device: HDMI_CARD,
+                    index
+                }
+            );
+            h.helper.reply(req, Ok(Answer::Ok));
+            h.helper.upsert(Object::AudioDevice(card(index)));
+            h.helper.done();
+            h.turn();
+        };
+        let sinks = |h: &mut PanelHarness| {
+            h.click("mixer:tab:mixer");
+            h.turn();
+            h.click("mixer:output");
+            h.turn();
+            let sinks = items(h);
+            h.key("Escape");
+            h.turn();
+            sinks
+        };
+
+        h.click("mixer");
+        h.turn();
+        assert_eq!(
+            sinks(&mut h).len(),
+            1,
+            "Off: only the speakers' sink is on the Mixer tab"
+        );
+        h.click("mixer:tab:devices");
+        h.turn();
+        assert_eq!(label(&mut h), "GB202 High Definition Audio Controller · Off");
+        assert!(h.anchor(&key).1.state.disabled, "Off shows dimmed");
+
+        // Its dropdown: what can be chosen by priority, Off last, the unplugged output left out.
+        h.click(&key);
+        h.turn();
+        assert_eq!(items(&mut h), ["Digital Stereo (HDMI) Output", "Pro Audio", "Off"]);
+        h.click("menu:item:0");
+        switch(&mut h, 1);
+        assert_eq!(
+            label(&mut h),
+            "GB202 High Definition Audio Controller · Digital Stereo (HDMI) Output"
+        );
+        assert!(!h.anchor(&key).1.state.disabled);
+        assert_eq!(sinks(&mut h).len(), 2, "its sink is back on the Mixer tab");
+
+        h.click("mixer:tab:devices");
+        h.turn();
+        h.click(&key);
+        h.turn();
+        h.click("menu:item:1");
+        switch(&mut h, 11);
+        assert_eq!(label(&mut h), "GB202 High Definition Audio Controller · Pro Audio");
+        h.click(&key);
+        h.turn();
+        h.click("menu:item:2");
+        switch(&mut h, 0);
+        assert_eq!(label(&mut h), "GB202 High Definition Audio Controller · Off");
+        assert_eq!(sinks(&mut h).len(), 1, "Off again");
     }
 }

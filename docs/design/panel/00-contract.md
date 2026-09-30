@@ -1016,7 +1016,8 @@ packages must do.`
   button (panel-bar counts 1 + 4 + 4 + 1 + 1 + 1 hits; `panel-bar-hover` hovers it). Changing a
   volume unmutes. Fixture audio: sinks 40/41/43, source 42, streams 50 (Firefox, pid 1000)/51/52,
   cards 30–32. A focused slider cannot be stepped from the keyboard. Painter quirk: equal texts
-  share a texture, so a label changing to another label's text damages both.
+  share a texture, so a label changing to another label's text damages both (**amended by L58**: it
+  also left the old picture on screen; every texture primitive now has its own buffer).
 * **L44 (wave 10, CMP.7).** The launcher keeps its own selection and grid scroll (the field is its
   only focus stop; Tab moves nothing, panes by Ctrl+Tab or click). `Intent::{CopyText, WebSearch}`,
   `PanelPopup::take_intents()`. `apply.rs`: an `OnOpen` popup focuses its first text field; Ctrl+V /
@@ -1165,6 +1166,33 @@ packages must do.`
   Follow-ups: a testkit fake card device with profiles; surface helper `Failure`s for SetProfile,
   SetMute, SetDefault, SetVolume (a toast); `ECHO_WINDOW` (250 ms) may be short for hardware volumes.
   Goldens were re-blessed (tests/golden/panel, 2.94 MB of 3 MiB).
+* **L58 (fix wave, S2.FIX.6: the mixer slider, from the user's real graph).** The slider's numbers were
+  right; the popup's *pixels* were not. Root cause: the painter cached a texture by content and gave every
+  primitive of that content the one buffer, so two elements of a frame had one id (the output's "100%" and
+  the input's or a stream's "100%"; two "Off" dropdowns; one icon in two rows). The damage tracker follows
+  an element by id and remembers one place per id: when one of the two changed, the old picture was not
+  redrawn, and the "1" of "100%" stayed under "30%" ("130%", "190%") until the popup was drawn afresh. The
+  user's real graph has a source at 100 %, so dragging the output through 100 % did it. Nothing caught it:
+  the preview's pixel check models fills, not text, and the one damage check moved 45 % to 65 %.
+  `Painter::buffer` gives each texture primitive a buffer of its own, kept while it is drawn from the same
+  texture (`Painter.buffers`, swept with the rest); `Texture` holds the pixels (`Arc<Image>`) and a token.
+  **Amends L43's quirk.** Preview checks (`panel-mixer-*`): a drag from 100 % to 50 % and a card's profile
+  switched, each frame the tracker's incremental draw against a fresh full draw of the same elements (SDR
+  within one level, HDR within 16 half-float steps); the first failed at all six outputs before the fix.
+  The compositor tests at 2560 x 1440 (scales 1 to 2.5, top 100 and 150 %) show press, drag, release and the
+  echo window are right: a press on the knob keeps the value, the label follows the pointer and never
+  exceeds the top. Helper: `Volumes` no longer takes an empty `channelVolumes` array (the mono 1.0 beside
+  it then read as 100 %), a `Route` event that leaves the volumes out keeps the route's (`keep_volumes_of`),
+  and a route with none falls back to the node's `Props` (`preferred_volumes`); tested with pods shaped as
+  the user's `pw-dump` (both `Props` objects in every order). `CardParams` (profiles, active, routes) is
+  the pure part of a card; a profile PipeWire marks unavailable is refused with a reason (Off and the
+  active one never are; the mixer does not list them either, 03 §6.7.3); after `SetProfile` the helper
+  asks for the `Profile` param at once instead of only waiting for the subscription. Failures: the helper
+  logs `audio: the <what> request failed` at info; Skarn warns for a reply that fails when nobody waits
+  (`ReplyTarget::None`) and for a refused control value. **Not found:** why a real profile click showed
+  nothing (the compositor test from click to echo to card row, dropdown and Mixer tab passes; the ghost
+  of L58 could hide a label change but was not shown to for the log's clicks); a private PipeWire cannot
+  make a card with profiles, so the real `Profile` echo stays untested.
 
 ---
 
