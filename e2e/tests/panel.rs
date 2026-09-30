@@ -1276,8 +1276,12 @@ enable = false
             let open = open_to.packets_in - open_from.packets_in;
             eprintln!("control centre open: {open} packets in 5 s");
             // A sample is two packets (the `Upsert` and its batch's `Done`): 1 Hz is 8…12 of them,
-            // not the 4…6 the design counts.
-            assert!((8..=12).contains(&open), "{open} packets while the control centre was open");
+            // not the 4…6 the design counts. Other domains' first answers and refreshes (the
+            // weather, the players' positions, the apps) land in the same window and, with 58
+            // scenarios running at once, more of them do (14 and 22 were seen): the point of the
+            // upper bound is "about 1 Hz, not 10 Hz" (that would be 100), and the strict half is
+            // the closed count below.
+            assert!((8..=30).contains(&open), "{open} packets while the control centre was open");
 
             s.ctl().tap("Escape");
             wait_until("the control centre to close", PATIENCE, || s.panel_layout(OUT).popups.is_empty().then_some(()));

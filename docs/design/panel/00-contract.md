@@ -1112,6 +1112,30 @@ packages must do.`
   socket hook); PN-31's "Handled by another program" line is not drawn. PN-32 scans the session's text
   files and skips the harness's `pam/check-password` and Skarn's debug echo of test-socket `type`
   requests; process memory is not scanned.
+* **L55 (wave 13, FIX.1; unplanned).** The control centre's clock card draws "Polkit: Handled by another
+  program" at its foot, left-aligned under the date block in caption style, and exposes the anchor
+  `control-centre:polkit` only while `World::handled_elsewhere(Service::Polkit)` holds (the text element
+  is always emitted, empty otherwise, L45); this closes L50's "Not done" and 03 §6.12's `[revisit]`. New
+  test-socket verb `dialog` (error `no-dialog`), reply `{title, message, dots, line: null | {text,
+  error}}`: the dot COUNT only, never text; e2e `TestCtl::dialog()` and `Session::dialog()`; PN-29
+  asserts the message and "Authentication failed, try again" through it. e2e/src/quickshell.rs's
+  `pam_config` has the corrected stack. **Not done:** routing Skarn's own notifications (refused lock,
+  sleep-lock info) to the panel when no portal is bound: `Skarn::notify` only reaches the portal's
+  `skarn_notifier_v1`, the helper owns `org.freedesktop.Notifications`, and `panel-proto`'s `Req` has no
+  request to post one; it needs a `Req::Notify`, a helper handler and a fallback in `Skarn::notify`
+  (a wire change: a package of its own). PN-36/PN-37 keep `.portal()`.
+* **L56 (wave 13, DOC.1).** docs/PANEL.md, docs/S2-TTY-CHECKLIST.md (27 rows P1…P27; P12 and P15 are
+  marked DESTRUCTIVE; Reboot and Shut down are pressed once and never confirmed), and updates to
+  README, ARCHITECTURE (the panel section; thumbnails 15 fps for the picker, 30 for hover previews),
+  WORKSPACES (the panel's key layer), IPC (`media` acts on the first playing player, else the first
+  listed; Super+C), config.example.toml. WORKSPACES' caffeine example moved from Super+C to Super+I.
+  Tests `every_s2_key_is_in_the_example_and_in_the_guide` and
+  `the_guide_lists_no_panel_key_that_does_not_exist` (src/panel/config.rs) keep the key lists equal.
+  PN-46's open-phase bound is 8…30 packets (was 8…12): with all 58 panel scenarios running at once other
+  domains' first answers land in the window (14 and 22 were seen; alone it reads about 10); the strict half
+  (no packet from 1.5 s after the control centre closed) is unchanged.
+  Open clean-ups: the blanket `allow(dead_code)` of L47; the "no component provides a popup" note in
+  IPC.md's `panel-toggle` row is unreachable now; `first_weekday` accepted but not honoured (L35).
 
 ---
 
