@@ -7,7 +7,7 @@
 //! | Command | Prints |
 //! |---------|--------|
 //! | `outputs` | `{"outputs":[names]}`: the wl_output globals |
-//! | `layer --output NAME …` | `{"event":"configured"}`, then `{"event":"closed"}` when closed |
+//! | `layer --output NAME [--background --fill] …` | `{"event":"configured"}`, then `{"event":"closed"}` when closed |
 //! | `toplevels` | `{"toplevel":{identifier,title,app_id}}` a window (ext-foreign-toplevel-list) |
 //! | `wlr-toplevels [--activate APP_ID]` | `{"toplevel":{title,app_id,states,outputs}}` a handle, in order |
 //! | `ext-workspaces [--activate NAME]` | `{"groups":[…],"workspaces":[…]}` at every `done` |
