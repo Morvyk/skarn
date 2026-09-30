@@ -20,16 +20,18 @@ use smithay::{
             damage::{Error as DamageError, OutputDamageTracker},
             element::RenderElementStates,
             sync::SyncPoint,
+            utils::CommitCounter,
             Bind, Color32F, Offscreen,
         },
     },
     output::Output,
     reexports::calloop::RegistrationToken,
-    utils::{Physical, Size},
+    utils::{Buffer as BufferCoords, Physical, Rectangle, Size},
 };
 use tracing::{trace, warn};
 
 use super::{
+    damage::{PlaneUse, Primary},
     render_elements::SkarnRenderElement,
     surface::{classify_frame_error, classify_render_error, FrameUserData, RenderFailure, SkarnDrmOutput},
 };
@@ -52,18 +54,22 @@ pub struct SinkFrame {
     pub rendered: bool,
     /// Presentation states of the elements (for feedback and primary scanout outputs).
     pub states: RenderElementStates,
+    /// What the frame did to the planes and how much of the primary one it painted.
+    pub planes: PlaneUse,
 }
 
 impl OutputSink {
     /// Renders `elements` into the sink's next buffer. The render fence is waited for on the CPU
     /// when the sink cannot hand it on (KMS without in-fences), so the returned frame can always
-    /// be queued at once.
+    /// be queued at once. `primary_commit` is the accounting's memory of the primary plane's
+    /// damage bag: which of its entries the last frame already counted.
     pub fn render_frame(
         &mut self,
         renderer: &mut VulkanRenderer,
         elements: &[SkarnRenderElement],
         clear: Color32F,
         flags: FrameFlags,
+        primary_commit: &mut Option<CommitCounter>,
     ) -> Result<SinkFrame, RenderFailure> {
         match self {
             OutputSink::Drm(drm_output) => {
@@ -80,9 +86,33 @@ impl OutputSink {
                         }
                     }
                 }
+                // What the frame did to the planes. The swapchain's damage bag gets an entry
+                // whenever the primary plane was painted (and only then), newest first.
+                let (primary, damage) = match &result.primary_element {
+                    PrimaryPlaneElement::Swapchain(element) => {
+                        let commit = element.damage.current_commit();
+                        let painted = *primary_commit != Some(commit);
+                        *primary_commit = Some(commit);
+                        let damage = if painted {
+                            let newest = element.damage.raw().next();
+                            newest.map(|rects| rects.map(as_physical).collect()).unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        (if painted { Primary::Painted } else { Primary::Untouched }, damage)
+                    }
+                    PrimaryPlaneElement::Element(_) => (Primary::Scanout, Vec::new()),
+                };
+                let planes = PlaneUse {
+                    primary,
+                    damage,
+                    overlays: result.overlay_elements.len(),
+                    cursor_plane: result.cursor_element.is_some(),
+                };
                 Ok(SinkFrame {
                     rendered: !result.is_empty,
                     states: result.states,
+                    planes,
                 })
             }
             OutputSink::Headless(sink) => sink.render_frame(renderer, elements, clear),
@@ -304,6 +334,7 @@ impl HeadlessSink {
             return Ok(SinkFrame {
                 rendered: false,
                 states: RenderElementStates::default(),
+                planes: PlaneUse::none(),
             });
         }
         // Age 1: the target holds the previous frame. Age 0: it holds nothing to build on.
@@ -317,6 +348,7 @@ impl HeadlessSink {
                 DamageError::OutputNoMode(_) => RenderFailure::Other("output has no mode".into()),
             })?;
         let rendered = result.damage.is_some();
+        let planes = PlaneUse::painted(result.damage.cloned().unwrap_or_default());
         if rendered {
             self.full_redraw = false;
             self.last_sync = Some(result.sync);
@@ -326,6 +358,7 @@ impl HeadlessSink {
         Ok(SinkFrame {
             rendered,
             states: result.states,
+            planes,
         })
     }
 
@@ -380,6 +413,13 @@ impl HeadlessSink {
         self.last_sync = Some(result.sync);
         Ok(())
     }
+}
+
+/// A rectangle of the primary plane's damage bag as one of the output's physical pixels. The bag
+/// keeps the output's own orientation, which a transform would only turn: the areas are what the
+/// accounting counts.
+fn as_physical(rect: &Rectangle<i32, BufferCoords>) -> Rectangle<i32, Physical> {
+    Rectangle::new((rect.loc.x, rect.loc.y).into(), (rect.size.w, rect.size.h).into())
 }
 
 /// How a failed headless render is handled: a lost device ends Skarn (tests must not go on

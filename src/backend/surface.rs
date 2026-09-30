@@ -90,6 +90,7 @@ use smithay::{
 use tracing::{debug, error, info, trace, warn};
 
 use super::{
+    damage::{DamageStats, FrameNote, Scissored, Wake},
     device::OutputId,
     hdr::{ColorChangeReason, OutputColor},
     overlay::{overlay_elements, OverlayContext},
@@ -269,6 +270,11 @@ pub struct SurfaceData {
     pub color: OutputColor,
     cursor_cache: CursorCache,
     client_cursor_cache: Option<ClientCursorCache>,
+    /// What every render of this output cost and why it ran (`damage-stats`, the `skarn::damage`
+    /// log target).
+    pub damage: DamageStats,
+    /// The primary plane's damage bag as of the last frame the accounting read.
+    primary_commit: Option<CommitCounter>,
     last_presentation_time: Option<Time<Monotonic>>,
     vblank_throttle_timer: Option<RegistrationToken>,
     repaint_timer: Option<RegistrationToken>,
@@ -278,6 +284,9 @@ pub struct SurfaceData {
     repaint_scheduled: bool,
     /// Something changed while a frame was in flight.
     needs_repaint: bool,
+    /// The frame in flight was rendered while something time-based (an animation, a deadline)
+    /// wanted a repaint soon: its flip is followed by a render even if nothing else asks.
+    followup: bool,
     consecutive_errors: u32,
     last_scanout_stats: Option<ScanoutStats>,
     /// Variable refresh rate mode and state.
@@ -320,12 +329,15 @@ impl SurfaceData {
             vrr,
             cursor_cache: CursorCache::default(),
             client_cursor_cache: None,
+            damage: DamageStats::default(),
+            primary_commit: None,
             last_presentation_time: None,
             vblank_throttle_timer: None,
             repaint_timer: None,
             pending_frame: false,
             repaint_scheduled: false,
             needs_repaint: false,
+            followup: false,
             consecutive_errors: 0,
             last_scanout_stats: None,
             power: PowerState::default(),
@@ -455,6 +467,7 @@ impl SurfaceData {
         self.pending_frame = false;
         self.repaint_scheduled = false;
         self.needs_repaint = true;
+        self.followup = false;
         self.consecutive_errors = 0;
     }
 
@@ -616,6 +629,7 @@ fn render_frame(
     surface: &mut SurfaceData,
     renderer: &mut VulkanRenderer,
     context: RenderContext<'_>,
+    wake: Wake,
 ) -> Result<RenderOutcome, RenderFailure> {
     let output = surface.output.clone();
     let Some(output_geometry) = context.space.output_geometry(&output) else {
@@ -633,13 +647,14 @@ fn render_frame(
     let mut custom: Vec<SkarnRenderElement> = Vec::new();
     let pointer_location = context.pointer_location;
     let mut client_cursor: Option<MemoryRenderBuffer> = None;
+    let mut pointer_shown = false;
     if output_geometry.to_f64().contains(pointer_location) {
         let cursor_position = pointer_location - output_geometry.loc.to_f64();
         let cursor_buffer = surface.cursor_buffer(context.cursor_frame);
         if let CursorImageStatus::Surface(cursor_surface) = context.cursor_status {
             client_cursor = surface.client_cursor_buffer(cursor_surface);
         }
-        custom.extend(pointer_elements(
+        let pointer = pointer_elements(
             renderer,
             context.cursor_status,
             context.cursor_frame,
@@ -648,7 +663,9 @@ fn render_frame(
             cursor_position,
             scale,
             &color_state,
-        ));
+        );
+        pointer_shown = !pointer.is_empty();
+        custom.extend(pointer);
         if let Some(icon) = context.dnd_icon.filter(|icon| icon.surface.alive()) {
             let icon_position = (cursor_position + icon.offset.to_f64())
                 .to_physical(scale)
@@ -689,7 +706,29 @@ fn render_frame(
 
     let flags = frame_flags(surface.disable_direct_scanout, surface.extra_frame_flags, color_state.is_hdr());
 
-    let SinkFrame { rendered, states } = surface.sink.render_frame(renderer, &elements, clear_color, flags)?;
+    // Only this render's draws are counted: whatever the renderer did before was not this frame's.
+    let _ = renderer.take_stats();
+    let SinkFrame {
+        rendered,
+        states,
+        planes,
+    } = surface
+        .sink
+        .render_frame(renderer, &elements, clear_color, flags, &mut surface.primary_commit)?;
+    let scissored = Scissored::from_render(&renderer.take_stats());
+    let output_px = output
+        .current_mode()
+        .map(|mode| u64::try_from(mode.size.w).unwrap_or(0) * u64::try_from(mode.size.h).unwrap_or(0))
+        .unwrap_or(0);
+    surface.damage.render(&FrameNote {
+        output: &output.name(),
+        output_px,
+        wake,
+        rendered,
+        planes: &planes,
+        scissored,
+        pointer: pointer_shown,
+    });
     // The sink's result is gone: `elements` may be moved into the frame user data now.
 
     // A converted client cursor is drawn from a memory buffer with its own element id: mirror
@@ -728,6 +767,7 @@ fn render_frame(
             elements,
         })?;
         surface.pending_frame = true;
+        surface.damage.submitted();
         // Whether the frame shows the lock, for `locked` once it is on screen.
         surface.lock_queued = content.lock;
     }
@@ -854,7 +894,7 @@ impl Skarn {
     pub(crate) fn schedule_render_now(&mut self, node: DrmNode, crtc: crtc::Handle) {
         self.handle.insert_idle(move |state| {
             let now = state.clock.now();
-            state.render_surface(node, crtc, now);
+            state.render_surface(node, crtc, now, Wake::Repaint);
         });
         // Idle callbacks only run once the loop wakes up, and a pending one does not wake it.
         // On KMS some device always has something to say soon enough; a headless Skarn with no
@@ -865,7 +905,14 @@ impl Skarn {
     }
 
     /// Schedules a render of `crtc` after `delay`, targeting `frame_target`.
-    fn schedule_render_after(&mut self, node: DrmNode, crtc: crtc::Handle, delay: Duration, frame_target: Time<Monotonic>) {
+    fn schedule_render_after(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        delay: Duration,
+        frame_target: Time<Monotonic>,
+        wake: Wake,
+    ) {
         let Some(surface) = self
             .backend
             .devices
@@ -880,7 +927,7 @@ impl Skarn {
         surface.repaint_scheduled = true;
         let timer = Timer::from_duration(delay);
         match self.handle.insert_source(timer, move |_, _, state| {
-            state.render_surface(node, crtc, frame_target);
+            state.render_surface(node, crtc, frame_target, wake);
             TimeoutAction::Drop
         }) {
             Ok(token) => {
@@ -908,7 +955,7 @@ impl Skarn {
     }
 
     /// Renders one frame for the CRTC and queues it for scanout.
-    pub fn render_surface(&mut self, node: DrmNode, crtc: crtc::Handle, frame_target: Time<Monotonic>) {
+    pub fn render_surface(&mut self, node: DrmNode, crtc: crtc::Handle, frame_target: Time<Monotonic>, wake: Wake) {
         let Some(output) = self
             .backend
             .devices
@@ -961,6 +1008,7 @@ impl Skarn {
         if surface.pending_frame {
             // A page flip is still in flight; the vblank handler schedules the next render.
             surface.needs_repaint = true;
+            surface.damage.wakeups.deferred += 1;
             return;
         }
 
@@ -977,7 +1025,7 @@ impl Skarn {
             panel: &mut self.panel,
             now: now.into(),
         };
-        let result = render_frame(surface, &mut device.renderer, context);
+        let result = render_frame(surface, &mut device.renderer, context, wake);
         let frame_duration = frame_duration(&output);
 
         match result {
@@ -999,16 +1047,8 @@ impl Skarn {
                 self.capture_after_output_render(node, crtc, frame_target.into());
                 trace!(output = output.name(), elapsed = ?started.elapsed(), rendered = outcome.rendered, "rendered");
 
-                if outcome.rendered {
-                    // A headless output has no vblank: a timer stands in for it.
-                    self.arm_headless_frame_timer(node, crtc, frame_target, frame_duration);
-                    // The vblank handler schedules the next render (and applies a colour
-                    // state the content may request now).
-                    self.update_auto_hdr(node, crtc);
-                    return;
-                }
-
-                // Nothing changed: stay idle unless something time-based needs a repaint.
+                // Whether something time-based needs a repaint, rendered or not: an animated
+                // cursor, a commit-timing deadline, a panel surface that animates.
                 let pointer_on_output = self
                     .space
                     .output_geometry(&output)
@@ -1036,11 +1076,32 @@ impl Skarn {
                         self.panel_wake_at(at);
                     }
                 }
+                if outcome.rendered {
+                    // A frame is on its way: what wants a repaint soon is drawn by the render
+                    // after its flip, which only runs when something asks for it (a request
+                    // that came while the flip was in flight, or this).
+                    if let Some(surface) = self
+                        .backend
+                        .devices
+                        .get_mut(&node)
+                        .and_then(|device| device.surfaces.get_mut(&crtc))
+                    {
+                        surface.followup = delay.is_some();
+                    }
+                    // A headless output has no vblank: a timer stands in for it.
+                    self.arm_headless_frame_timer(node, crtc, frame_target, frame_duration);
+                    // The vblank handler schedules the next render (and applies a colour
+                    // state the content may request now).
+                    self.update_auto_hdr(node, crtc);
+                    return;
+                }
+
+                // Nothing changed: stay idle unless something time-based needs a repaint.
                 if let Some(delay) = delay {
                     // Bounded by one frame: while this timer is armed the surface counts as
                     // busy, so input-driven repaints wait for it instead of rendering at once.
                     let delay = delay.clamp(frame_duration / 4, frame_duration);
-                    self.schedule_render_after(node, crtc, delay, now + delay);
+                    self.schedule_render_after(node, crtc, delay, now + delay, Wake::Animation);
                 }
                 // After the scheduling above: a colour state change applied right away
                 // requests its own repaint only if none is scheduled yet.
@@ -1164,7 +1225,7 @@ impl Skarn {
         let factor = 1u32 << errors.min(6);
         let delay = (frame_duration * factor).min(Duration::from_secs(1));
         let now = self.clock.now();
-        self.schedule_render_after(node, crtc, delay, now + delay);
+        self.schedule_render_after(node, crtc, delay, now + delay, Wake::Retry);
     }
 
     /// Handles the page-flip completion of `crtc`.
@@ -1249,8 +1310,16 @@ impl Skarn {
         // A colour state change requested while the flip was in flight (or a connector
         // property check after a reset) is applied now that no frame is pending.
         let mut color_change: Option<(OutputColorState, ColorChangeReason)> = None;
+        // Whether a render must follow the flip. A failed flip is retried by one; after a good
+        // one the output goes idle unless something changed while it was in flight or something
+        // time-based wants a repaint soon: a render that finds nothing to draw costs the loop's
+        // time (the element list, the damage) and, at every flip, doubled the loop's wakeups.
+        let mut render_next = true;
         let schedule = match surface.sink.frame_submitted() {
             Ok(user_data) => {
+                surface.damage.flipped();
+                let followup = std::mem::take(&mut surface.followup);
+                render_next = surface.needs_repaint || followup;
                 // Dropping `user_data` releases the previous frame's elements and buffers.
                 if let Some(FrameUserData {
                     presentation_feedback: Some(mut feedback),
@@ -1306,10 +1375,14 @@ impl Skarn {
 
         // Render the next frame a bit before the next vblank so clients that react to the
         // frame callback / presentation feedback we just sent can still make it.
+        if !render_next {
+            trace!(?crtc, "flip done, nothing to draw: idle");
+            return;
+        }
         let next_frame_target = presented_at + frame_duration;
         let repaint_delay = Duration::from_secs_f64(frame_duration.as_secs_f64() * 0.6);
         trace!(?crtc, ?repaint_delay, "scheduling repaint after vblank");
-        self.schedule_render_after(node, crtc, repaint_delay, next_frame_target);
+        self.schedule_render_after(node, crtc, repaint_delay, next_frame_target, Wake::AfterFlip);
     }
 }
 

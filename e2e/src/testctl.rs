@@ -86,6 +86,87 @@ pub struct FrameCounters {
     pub presented: u64,
 }
 
+/// The draws of one kind and the pixels their scissors covered, in `damage-stats`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct PassCounts {
+    pub draws: u64,
+    pub area: u64,
+}
+
+/// What the renderer's scissors covered, per pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Scissored {
+    pub clear: PassCounts,
+    pub solid: PassCounts,
+    pub texture: PassCounts,
+    pub shadow: PassCounts,
+    pub total: PassCounts,
+}
+
+/// Renders started, by cause, and the flips that retired frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Wakeups {
+    pub repaint: u64,
+    pub after_flip: u64,
+    pub animation: u64,
+    pub retry: u64,
+    pub deferred: u64,
+    pub flip: u64,
+}
+
+/// One output's counters in `damage-stats` (`src/backend/damage.rs`; areas are physical pixels).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct OutputDamage {
+    pub output_px: u64,
+    /// Renders that built the element list.
+    pub renders: u64,
+    /// Renders that produced a frame to queue.
+    pub frames_rendered: u64,
+    /// Frames handed to the display.
+    pub frames_submitted: u64,
+    /// Renders with nothing to show.
+    pub empty_frames: u64,
+    pub primary_frames: u64,
+    pub scanout_frames: u64,
+    pub plane_only_frames: u64,
+    pub cursor_plane_frames: u64,
+    pub damage_px_total: u64,
+    pub damage_px_max: u64,
+    pub damage_px_last: u64,
+    pub last_rects: Vec<LogicalRect>,
+    pub scissored_total: Scissored,
+    pub scissored_last: Scissored,
+    pub scissored_px_max: u64,
+    pub wakeups: Wakeups,
+}
+
+impl OutputDamage {
+    /// The damaged area of all frames since the counters were last reset, as a fraction of one
+    /// output's worth of pixels.
+    pub fn damage_fraction(&self) -> f64 {
+        self.damage_px_total as f64 / self.output_px.max(1) as f64
+    }
+
+    /// The scissored area of all frames since the counters were last reset, as a fraction of one
+    /// output's worth of pixels.
+    pub fn scissored_fraction(&self) -> f64 {
+        self.scissored_total.total.area as f64 / self.output_px.max(1) as f64
+    }
+}
+
+/// `damage-stats`' answer: every output's counters by name.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct DamageStats {
+    pub outputs: BTreeMap<String, OutputDamage>,
+}
+
+impl DamageStats {
+    /// The counters of `output`; panics when Skarn has no such output.
+    pub fn of(&self, output: &str) -> &OutputDamage {
+        self.outputs.get(output).unwrap_or_else(|| panic!("damage-stats has no output {output}"))
+    }
+}
+
 /// `panel-layout`'s answer (contract A13, 04 §2.2): what the panel shows on an output, in
 /// logical coordinates of the output.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -412,6 +493,17 @@ impl TestCtl {
     /// `panel-stats` (contract A13): the panel's counters and both helpers' states.
     pub fn panel_stats(&self) -> PanelStats {
         serde_json::from_value(self.call("panel-stats", Value::Null)).expect("a malformed panel-stats reply")
+    }
+
+    /// `damage-stats`: every output's damage and frame accounting.
+    pub fn damage_stats(&self) -> DamageStats {
+        serde_json::from_value(self.call("damage-stats", Value::Null)).expect("a malformed damage-stats reply")
+    }
+
+    /// `damage-stats` with `reset`: the counters as they stand, zeroed afterwards.
+    pub fn damage_stats_reset(&self) -> DamageStats {
+        serde_json::from_value(self.call("damage-stats", json!({ "reset": true })))
+            .expect("a malformed damage-stats reply")
     }
 
     /// `dialog`: the polkit dialog that is open, or `None` when Skarn answers `no-dialog`. Panics
