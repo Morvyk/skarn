@@ -955,6 +955,65 @@ scenario! {
     }
 }
 
+/// Two windows side by side that do not overlap, `first` on the left. Returns their ids.
+fn two_apart(s: &Session) -> (Client, Client, Window, Window) {
+    let (a, wa) = open(s, "dmg-left", &["--size", "600x400"]);
+    let (b, wb) = open(s, "dmg-right", &["--size", "600x400"]);
+    for (window, x, y) in [(&wa, 200, 300), (&wb, 1200, 300)] {
+        s.ipc()
+            .action(serde_json::json!({ "move-window": { "id": window.id, "x": x, "y": y } }))
+            .expect("move-window failed");
+    }
+    s.ctl().wait_idle();
+    let (wa, wb) = (
+        s.wait_window(|w| w.app_id == "dmg-left"),
+        s.wait_window(|w| w.app_id == "dmg-right"),
+    );
+    (a, b, wa, wb)
+}
+
+scenario! {
+    /// DMG-9: focusing one of two windows that do not overlap paints the two frames' titlebars
+    /// and borders and nothing of what is inside the windows (raising one used to move it to the
+    /// front of the list and redraw both completely).
+    fn dmg9_focus_between_windows_apart_paints_only_their_frames() -> Result<(), Skip> {
+        gate()?;
+        let scale = 1.5;
+        let s = session(false, scale, false)?;
+        s.park_pointer();
+        let (_a, _b, wa, wb) = two_apart(&s);
+        let screen = u64::from(WIDTH.unsigned_abs()) * u64::from(HEIGHT.unsigned_abs());
+        let phys = |v: i32| (f64::from(v) * scale).round() as i32;
+        for round in 0..3 {
+            for (name, window) in [("left", &wa), ("right", &wb)] {
+                let (x, y) = (f64::from(window.geometry.x + 100), f64::from(window.geometry.y + 100));
+                let row = measure(&s, &format!("focus {name} (round {round})"), || s.ctl().click(x, y));
+                let d = &row.damage;
+                eprintln!("{}: {} frames, max {} px, {:?}", row.label, d.frames_rendered, d.damage_px_max, d.last_rects);
+                assert!(d.frames_rendered >= 1);
+                assert!(
+                    d.damage_px_max < screen * 5 / 200,
+                    "{}: a frame painted {} px ({:.1} % of the screen)",
+                    row.label,
+                    d.damage_px_max,
+                    d.damage_px_max as f64 * 100.0 / screen as f64
+                );
+                // The middle of each window's client area is what a redraw of the window would hit.
+                for other in [&wa, &wb] {
+                    let mid_x = phys(other.geometry.x + other.geometry.width / 2);
+                    let mid_y = phys(other.geometry.y + other.geometry.height / 2);
+                    for rect in &d.last_rects {
+                        let inside = rect.x <= mid_x && mid_x < rect.x + rect.width;
+                        let inside = inside && rect.y <= mid_y && mid_y < rect.y + rect.height;
+                        assert!(!inside, "{}: the inside of {} was painted: {rect:?}", row.label, other.app_id);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Keeps the compiler quiet about what only some scenarios use.
 #[allow(dead_code)]
 fn _uses(_: OutputDamage) {}

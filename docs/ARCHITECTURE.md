@@ -385,7 +385,8 @@ type:
   in the vblank handler, after KMS has waited on the render fence.
 * Overlay planes stay enabled (anvil and cosmic-comp clear them on NVIDIA);
   `SKARN_NO_OVERLAY_PLANES=1` is the kill switch and
-  `SKARN_DISABLE_DIRECT_SCANOUT=1` forces full composition.
+  `SKARN_DISABLE_DIRECT_SCANOUT=1` forces full composition, `SKARN_DISABLE_PADDING=1` turns off the
+  element list's padding ([Damage and frame accounting](#damage-and-frame-accounting-srcbackenddamagers-paddingrs)).
 * Render: `elements = cursor element(s) ++ space_render_elements(...)`, then
   `compositor.render_frame(renderer, &elements, CLEAR_COLOR, FrameFlags::DEFAULT)`
   (DEFAULT allows primary, overlay and cursor plane scanout). If the result is
@@ -600,6 +601,151 @@ already has the focus (region permitting). `on_pointer_motion` sends relative mo
 then keeps a locked pointer in place or slides a confined one along its region/surface edge;
 Smithay deactivates constraints when the focus leaves the surface. Cursor position hints warp
 the pointer while the lock is active so it is in the right place when the lock ends.
+
+## Damage and frame accounting (src/backend/damage.rs, padding.rs)
+
+**What is counted.** Every output keeps a `DamageStats` (in its `SurfaceData`), fed by the frame
+loop in `surface.rs`: renders that built an element list (`renders`), frames the sink produced
+(`frames_rendered`), frames queued (`frames_submitted`), renders that found nothing to draw
+(`empty_frames`: no frame is queued for them), and what each frame did to the planes: the primary
+plane painted (`primary_frames`, with its damage), a client buffer scanned out on it
+(`scanout_frames`), only a cursor or overlay plane changed (`plane_only_frames`). The area painted
+on the primary plane is kept as `damage_px_total`, `damage_px_max`, `damage_px_last`,
+`last_rects` and `bounds` (the box around everything painted, the padding's pixels aside), in
+physical pixels; `output_px` is the output's size, so a fraction is one division. The renderer counts
+what its scissors covered per pass (`clear`, `solid`, `texture`, `shadow`; `VulkanRenderer::take_stats`)
+around each output's render: `scissored_total` and `scissored_last` are the fragment work a frame asked
+for (every draw is one quad through one scissor, so a pixel drawn under three layers counts three
+times). `wakeups` counts renders by why they ran (`repaint`: a request with nothing in flight;
+`after_flip`: the render a fraction of a frame after a page flip; `animation`: a timer for an animated
+cursor, a commit deadline or a panel animation; `retry`), those that arrived while a flip was in flight
+(`deferred`), and the flips themselves. All of it is a few integer additions per frame in every build.
+
+**Where it is read.** The test socket's `damage-stats` verb (`{"reset": true}` zeroes the counters
+after they were read) answers `{"outputs": {NAME: counters}}`; the e2e client is
+`TestCtl::damage_stats()` / `damage_stats_reset()` (`e2e/src/testctl.rs`) and `e2e/tests/damage.rs`
+holds the scenarios (`matrix_*` print the table below, `dmg1`..`dmg8` assert). The IPC has no
+diagnostics topic, so `skarn msg` does not show them.
+
+**The log.** `RUST_LOG=skarn::damage=debug` writes one line per frame, at most one every 100 ms
+(`skipped_lines` says how many were left out); `skarn::damage=trace` writes every frame and adds
+`changed`, the elements that appeared, moved or changed content since the last frame, which is how the
+cause of a large damage is found. A line reads
+
+```text
+frame output="DP-1" wake="repaint" frame="primary" rects=2 damage_px=2416 damage_percent=0.029
+  scissored_px=6520 draws=6 overlays=0 pointer=true cursor_plane=false skipped_lines=0
+  damage=0,0 32x35 | 3688,2119 36x36 changed=texture new 3688,2119 36x36 | gone -4,-1 36x36
+```
+
+`frame` is `primary` (the primary plane was painted), `scanout` (a client buffer is on it), `planes`
+(only a cursor or overlay plane changed) or `empty`. `pointer` says the pointer's element was in the
+list and `cursor_plane` whether the DRM compositor put it on the cursor plane
+(`RenderFrameResult::cursor_element`); `overlays` counts elements on overlay planes.
+
+**Measured** (headless, real Vulkan renderer, 3840x2160 at scale 1.5, `e2e/tests/damage.rs`). Areas are
+fractions of the output, per frame.
+
+| scenario | before | after |
+|----------|--------|-------|
+| idle 5 s, panel and a window | 0 renders; the event loop woke 14 times (the IPC stall timer, the harness's calls) | 0 renders, 0 wakeups |
+| pointer over desktop, window, titlebar | 31 frames plus 31 empty renders after the flips; 0.031 % a frame (the pointer's two 36x36 rectangles) | 32 frames, no empty render; 0.031 % |
+| client changes 16x16 px, 40 commits | 40 frames plus 40 empty renders; 0.0069 % a frame | 40 frames, no empty render; 0.0069 % |
+| 1x1 px commit, SDR and HDR | not measured | 1 px damaged, at most 2 px scissored |
+| window drag | 11.4 % mean (old and new outline) | the same |
+| the clock's tooltip, two windows behind | 52.7 % of the screen in a frame | 0.056 % |
+| control centre opens over a window | 63 % in a frame; about 13 000 empty renders a second while open | 12.8 % (its card, sliding in); its ring's 126x126 px frames |
+| control centre closes | 63 % | 12.8 % |
+
+The 12.8 % frames are the popup's card sliding in and out: every element of it moves, so the tracker
+paints old and new place. The window behind is not touched.
+
+**Three things the measurement found.**
+
+1. *A render after every flip.* `frame_finish` scheduled a render 0.6 frames after each page flip
+   whether or not anything asked for one, and each found nothing to draw (one empty render per frame drawn:
+   the element list, the panel scene and the tracker's damage, twice the loop's wakeups). A flip now
+   schedules the next render only if something asked for one while it was in flight
+   (`needs_repaint`) or something time-based wants one soon (`followup`, set by the render that
+   queued the frame: an animated cursor, a commit deadline, a panel animation). Everything that changes
+   state already requests a repaint, so nothing waits longer than before, and a commit still gets its
+   frame callback from the render it asks for.
+2. *The z-index rule of smithay's damage tracker.* `OutputDamageTracker` (inside `DrmCompositor` and
+   in `HeadlessSink`) remembers for every element its geometry, source, transform, alpha **and its
+   position among the visible elements** of the front-to-back list; an element whose remembered position
+   differs is damaged completely (smithay 0.7.0, `backend/renderer/damage/mod.rs`: `instance_matches`
+   and the loop "if the element has been moved or it's alpha or z index changed, damage it"). Any visible
+   element appearing or leaving in front of others (a tooltip, a popup, a toast, a titlebar button's
+   highlight, a window's own decoration changing) therefore redrew every element behind it in full, however
+   far away: the numbers above. It cannot be switched off from outside and `DrmCompositor`'s own tracker
+   is private, so `padding.rs` keeps the positions still. The display's list is made of *groups*: the
+   overlays and the drag icon, the panel's popup band with the two layers and the toast band around
+   it, the bar band, and each window with its decoration (`Mark`s recorded by `output_elements_except`).
+   Each group is padded, behind its own elements, with `PadElement`s (one pixel, draw nothing, no
+   storage) up to a size that only grows (at least 16 visible elements, and when it grows rounded up to 8
+   with a quarter of room), so the group always contributes the same number of visible elements. Visibility
+   is worked out the way the tracker does it (front to back, minus the opaque regions of what came before;
+   `DrmCompositor` does the same first, in `backend/drm/compositor/mod.rs` at the "completely obscured"
+   test), and a pad sits on a pixel nothing opaque covers, so it counts; a group that is hidden altogether
+   still pads. A group that grows (the first popup of a session) shifts what is behind it once. Not
+   padded: the pointer (the DRM compositor takes it out of the tracker's list when it goes on the cursor
+   plane) and a fullscreen or locked list, where the window alone in the list is what lets the compositor
+   scan it out. `SKARN_DISABLE_PADDING=1` turns it off; with it off the `dmg8` scenario paints 47.8 % of
+   the screen for a tooltip.
+3. *The control centre spun.* `panel_ui_tick` ran with every apply and compared the whole `WallTime`,
+   whose monotonic field changes at every read; the control centre's `wall_changed` always answers
+   "lay me out again" (its ring), so each apply invalidated the popup, which marked a repaint and pinged the
+   host, which applied: about 13 000 renders a second for as long as it was open. Only the wall clock's
+   timer (and a jump of it) ticks the components now; an apply catches up with the time only when the
+   second or the zone changed. The ring itself still moves in half-pixel steps (`clock_card::ring_steps`),
+   which keeps an output rendering about 20 frames a second, 126x126 px each, while the control centre
+   is open: that is the design.
+
+**Idle.** With the panel on, a window open and nothing moving, the main thread does not return from its
+wait once in 5 s (`dmg1`). What kept it awake was the IPC's stall check, a 5 s timer for the life of the
+server; it now runs only while a connection has output waiting (`arm_stall_timer`). The NVIDIA driver's
+own helper threads wake about a hundred times a second inside Skarn's process whatever it does (an unnamed
+thread created right after Vulkan initialisation, beside `[vkps] Update`); they are not Skarn's, which
+is why the scenarios count only the main thread's voluntary context switches
+(`/proc/<pid>/task/<pid>/status`). The timers in the tree are all event-driven: the wall clock's (next
+minute, or second while a visible surface shows seconds), the panel host's (only for a wish further than
+a frame), the tooltip's, key repeats, the idle notifier's flush, the power pacer (only for an output that
+is off), the screenshot and lock deadlines, the HDR auto-mode debounce.
+
+**What the DRM compositor does with the pointer**, read from smithay 0.7.0 (`backend/drm/compositor/mod.rs`)
+and `cursor.rs`/`render_elements.rs`. The pointer is a `Kind::Cursor` `MemoryRenderBufferRenderElement` of a
+`MemoryRenderBuffer` made once per cursor frame and colour state (`SurfaceData::cursor_buffer` keeps the
+CPU-converted PQ copies), so its `Id` and commit counter are stable: the element is rebuilt every frame
+but is the same element. `try_assign_cursor_plane` puts it on the cursor plane if
+`ALLOW_CURSOR_PLANE_SCANOUT` is set (it is in `FrameFlags::DEFAULT`, which `frame_flags` passes except with
+`SKARN_DISABLE_DIRECT_SCANOUT`), the element is `Kind::Cursor` and not larger than the device's cursor size,
+and `copy_element_to_cursor_bo` can copy it: no crop, **the element's physical size equal to its buffer's
+pixel size** (`element_src.size / element_size == 1`), no transform, `Argb8888`, `UnderlyingStorage::Memory`.
+`ColorManaged` keeps `underlying_storage` for a passthrough element without a corner clip and the pointer
+image is tagged as already in the output's encoding, so HDR does not take it off the plane. Skarn builds no
+`renderer_pixman` fallback, so an element that fails the copy is composited into the primary plane (damage:
+its old and new rectangle, the software cursor measured above). The BO is copied again only when the
+element's id, commit or size, the output scale or transform, or the plane's size change (a new cursor shape);
+a move is "repositioning cursor plane", a plane property change with no primary-plane render, and
+`render_frame` reports a non-empty frame (a commit is queued and waits for its flip, so the flip rate follows
+the pointer up to the refresh rate). The named cursor is drawn 1:1 (`named_cursor_placement` takes its
+logical size from `round(pixels / scale)`), which is exactly its pixel size when
+`round(round(P / scale) * scale) == P`: true for 24, 32 and 48 px images at scale 1.5, false for 64 or 40 px.
+The e2e suite cannot show any of this: the headless backend has no planes and its pointer is the software
+cursor, the case measured above.
+
+*What to look for in a real session.* `RUST_LOG=skarn::damage=debug skarn` and move the pointer over the desktop,
+a window and the bar: with the cursor on its plane the lines read `frame="planes" pointer=true cursor_plane=true
+damage_px=0`; `frame="primary" cursor_plane=false` with two damage rectangles of the pointer's size means it was
+composited (add `smithay::backend::drm::compositor=trace` for the reason: "too big for cursor plane", "failed
+to copy element to cursor bo", "failed to create cursor buffer"); a `damage_percent` near 100 on a pointer move
+is a full redraw, and `skarn::damage=trace` names the elements (`changed=`). `wake="after-flip" frame="empty"`
+in a stream of pointer moves should not appear any more.
+
+*Not done, and why.* `FrameFlags::SKIP_CURSOR_ONLY_UPDATES` would skip cursor-only commits while VRR is on;
+it also freezes the pointer over an idle fullscreen window under `vrr = "auto"`, so it stays off. The capture
+pipelines (`ScenePipeline`, `SceneView`) build their lists with the same function but are not padded: a popup
+appearing over a captured window redraws it in the capture's own trackers.
 
 ## Layer shell (src/layer.rs)
 

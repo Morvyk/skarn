@@ -785,6 +785,71 @@ pub fn output_elements_at(
     output_elements_except(output, space, decorations, custom, renderer, output_color, scale, &|_| false, shell, None)
 }
 
+/// A number per window, in the order the display first drew it, that stays with it.
+struct WindowSeq(u64);
+
+fn window_seq(window: &Window) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    window
+        .user_data()
+        .get_or_insert_threadsafe(|| WindowSeq(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+        .0
+}
+
+/// The box around everything a group draws.
+fn bounding_box(group: &[SkarnRenderElement], scale: Scale<f64>) -> Rectangle<i32, Physical> {
+    let mut boxes = group.iter().map(|element| element.geometry(scale)).filter(|rect| !rect.is_empty());
+    let Some(first) = boxes.next() else {
+        return Rectangle::default();
+    };
+    let (mut x0, mut y0) = (first.loc.x, first.loc.y);
+    let (mut x1, mut y1) = (first.loc.x + first.size.w, first.loc.y + first.size.h);
+    for rect in boxes {
+        x0 = x0.min(rect.loc.x);
+        y0 = y0.min(rect.loc.y);
+        x1 = x1.max(rect.loc.x + rect.size.w);
+        y1 = y1.max(rect.loc.y + rect.size.h);
+    }
+    Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into())
+}
+
+/// Puts the windows of a display list (front to back) in the order that changes least: the order
+/// only matters between windows whose drawings overlap, shadows and popups included, so windows
+/// that do not overlap stay in the order they were first drawn in, whatever was raised last.
+/// Raising a window that overlaps nothing then changes nothing in the list, where it used to move
+/// the window to the front and redraw it and every window it passed over completely (the damage
+/// tracker damages an element whose position among the visible ones changed,
+/// [`crate::backend::padding`]). A window comes as soon as every window that overlaps it and is
+/// in front of it has come; among those that can, the oldest first.
+fn stable_order(groups: &mut Vec<(Window, Vec<SkarnRenderElement>)>, scale: Scale<f64>) {
+    if groups.len() < 2 {
+        return;
+    }
+    let boxes: Vec<Rectangle<i32, Physical>> = groups.iter().map(|(_, group)| bounding_box(group, scale)).collect();
+    let seqs: Vec<u64> = groups.iter().map(|(window, _)| window_seq(window)).collect();
+    let order = stable_permutation(&boxes, &seqs);
+    let mut taken: Vec<Option<(Window, Vec<SkarnRenderElement>)>> = std::mem::take(groups).into_iter().map(Some).collect();
+    groups.extend(order.into_iter().filter_map(|index| taken[index].take()));
+}
+
+/// The indices of `boxes` (front to back) in the order [`stable_order`] wants, `seqs` being the
+/// age of each.
+fn stable_permutation(boxes: &[Rectangle<i32, Physical>], seqs: &[u64]) -> Vec<usize> {
+    let n = boxes.len();
+    let mut placed = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    while order.len() < n {
+        let next = (0..n)
+            .filter(|&i| !placed[i])
+            .filter(|&i| !(0..i).any(|front| !placed[front] && boxes[front].overlaps(boxes[i])))
+            .min_by_key(|&i| seqs[i])
+            .expect("the frontmost window left can always come");
+        placed[next] = true;
+        order.push(next);
+    }
+    order
+}
+
 /// Records where a group of the list is, if the caller wants to know ([`crate::backend::padding`]).
 fn note(marks: &mut Option<&mut Vec<Mark>>, slot: Slot, range: std::ops::Range<usize>) {
     if let Some(marks) = marks.as_deref_mut() {
@@ -941,9 +1006,9 @@ pub fn output_elements_except(
     // All windows overlapping the output by geometry, not only those the space already
     // attributes to it: a window that just moved here must be drawn before the next
     // `Space::refresh`. Front to back, like `Space::render_elements_for_output`.
+    let mut groups: Vec<(Window, Vec<SkarnRenderElement>)> = Vec::new();
     for window in space.elements().rev().filter(|window| !is_hidden(window, hidden)) {
-        let start = elements.len();
-        elements.extend(framed_window_elements(
+        let group = framed_window_elements(
             window,
             space,
             decorations,
@@ -952,10 +1017,20 @@ pub fn output_elements_except(
             scale,
             output_color,
             &mut content,
-        ));
-        if elements.len() > start {
-            note(&mut marks, Slot::Window(window.clone()), start..elements.len());
+        );
+        if !group.is_empty() {
+            groups.push((window.clone(), group));
         }
+    }
+    // The display keeps windows that do not overlap in the same order whatever was raised last
+    // (see [`stable_order`]); captures keep the stacking order.
+    if marks.is_some() {
+        stable_order(&mut groups, scale);
+    }
+    for (window, group) in groups {
+        let start = elements.len();
+        elements.extend(group);
+        note(&mut marks, Slot::Window(window), start..elements.len());
     }
     elements.extend(below);
     elements.extend(band(&mut shell, Band::Wallpaper, decorations, renderer));
@@ -1101,6 +1176,30 @@ mod tests {
         assert_eq!(cursor_icon(&CursorImageStatus::Named(CursorIcon::Text)), CursorIcon::Text);
         assert_eq!(cursor_icon(&CursorImageStatus::default_named()), CursorIcon::Default);
         assert_eq!(cursor_icon(&CursorImageStatus::Hidden), CursorIcon::Default);
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn windows_that_do_not_overlap_keep_their_age_order_and_overlapping_ones_their_stacking() {
+        // a (old) and b apart; c over a only. Named by age: a 1, b 2, c 3.
+        let (a, b, c) = (rect(0, 0, 100, 50), rect(300, 0, 50, 50), rect(90, 0, 90, 50));
+        let names = |order: &[usize], names: &[char]| -> String { order.iter().map(|&i| names[i]).collect() };
+        // Front to back c, a, b: c stays in front of a; b, apart from both, comes first by age.
+        let order = stable_permutation(&[c, a, b], &[3, 1, 2]);
+        assert_eq!(names(&order, &['c', 'a', 'b']), "bca");
+        // Raising b to the front changes nothing: it overlaps nothing.
+        let order = stable_permutation(&[b, c, a], &[2, 3, 1]);
+        assert_eq!(names(&order, &['b', 'c', 'a']), "bca");
+        // Raising a over c puts a before c, as it must; b, apart from both, is drawn between.
+        let order = stable_permutation(&[a, c, b], &[1, 3, 2]);
+        assert_eq!(names(&order, &['a', 'c', 'b']), "abc");
+        // Two windows that overlap keep the order they are stacked in, old or not.
+        let boxes = [rect(0, 0, 100, 100), rect(50, 50, 100, 100)];
+        assert_eq!(stable_permutation(&boxes, &[2, 1]), vec![0, 1]);
+        assert_eq!(stable_permutation(&boxes, &[1, 2]), vec![0, 1]);
     }
 
     #[test]
