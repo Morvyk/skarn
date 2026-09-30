@@ -22,8 +22,15 @@
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use smithay::utils::{Physical, Rectangle};
+use smithay::{
+    backend::renderer::{
+        element::{Element, Id},
+        utils::CommitCounter,
+    },
+    utils::{Physical, Rectangle, Scale},
+};
 
+use super::render_elements::SkarnRenderElement;
 use crate::{panel::stats::DamageRect, render::RenderStats};
 
 /// The shortest time between two log lines (the ones in between are counted, not written).
@@ -194,6 +201,9 @@ pub struct DamageStats {
     /// The last painted frame's area and rectangles.
     pub damage_px_last: u64,
     pub last_rects: Vec<DamageRect>,
+    /// The bounding box of everything painted since the counters began, the pads' pixels aside
+    /// (`null` when nothing was).
+    pub bounds: Option<DamageRect>,
     /// What the renderer's scissors covered, all frames and the last painted one.
     pub scissored_total: Scissored,
     pub scissored_last: Scissored,
@@ -217,6 +227,78 @@ pub struct FrameNote<'a> {
     pub scissored: Scissored,
     /// The pointer is on this output with a compositor-drawn or converted image.
     pub pointer: bool,
+    /// The elements that changed since the last frame (only kept at trace level).
+    pub changed: &'a [String],
+}
+
+/// One element of the last frame, as [`ElementWatch`] remembers it.
+struct Seen {
+    id: Id,
+    geometry: Rectangle<i32, Physical>,
+    commit: CommitCounter,
+}
+
+/// Which elements of the list changed from one frame to the next: where the damage of a frame
+/// comes from. Only run at `skarn::damage=trace`, which writes the answer into the frame's line.
+#[derive(Default)]
+pub struct ElementWatch {
+    last: Vec<Seen>,
+}
+
+impl ElementWatch {
+    /// Notes `elements` (drawn at `scale`) and describes those that appeared, moved or changed
+    /// their content since the last call, and those that went.
+    pub fn changed(&mut self, elements: &[SkarnRenderElement], scale: Scale<f64>) -> Vec<String> {
+        let now: Vec<Seen> = elements
+            .iter()
+            .map(|element| Seen {
+                id: element.id().clone(),
+                geometry: element.geometry(scale),
+                commit: element.current_commit(),
+            })
+            .collect();
+        let mut changed = Vec::new();
+        for (element, seen) in elements.iter().zip(&now) {
+            let before = self.last.iter().find(|before| before.id == seen.id);
+            let what = match before {
+                None => "new",
+                Some(before) if before.geometry != seen.geometry => "moved",
+                Some(before) if before.commit != seen.commit => "content",
+                Some(_) => continue,
+            };
+            let g = seen.geometry;
+            changed.push(format!(
+                "{} {what} {},{} {}x{}",
+                variant(element),
+                g.loc.x,
+                g.loc.y,
+                g.size.w,
+                g.size.h
+            ));
+        }
+        for before in &self.last {
+            if !now.iter().any(|seen| seen.id == before.id) {
+                let g = before.geometry;
+                changed.push(format!("gone {},{} {}x{}", g.loc.x, g.loc.y, g.size.w, g.size.h));
+            }
+        }
+        self.last = now;
+        changed
+    }
+}
+
+/// The kind of an element, for the log.
+fn variant(element: &SkarnRenderElement) -> &'static str {
+    match element {
+        SkarnRenderElement::Surface(_) => "surface",
+        SkarnRenderElement::Texture(_) => "texture",
+        SkarnRenderElement::Solid(_) => "solid",
+        SkarnRenderElement::Thumbnail(_) => "thumbnail",
+        SkarnRenderElement::Physical(_) => "picture",
+        SkarnRenderElement::Shadow(_) => "shadow",
+        SkarnRenderElement::Pad(_) => "pad",
+        SkarnRenderElement::_GenericCatcher(_) => "other",
+    }
 }
 
 /// The area of `rects`, which the damage tracker gives without overlaps.
@@ -260,6 +342,12 @@ impl DamageStats {
                         .take(MAX_RECTS)
                         .map(|rect| DamageRect::from(*rect))
                         .collect();
+                    // Not the pixels of the pads that keep the tracker's z-indices still
+                    // ([`crate::backend::padding`]): they are damaged where they move and say nothing
+                    // of where the frame drew.
+                    for rect in note.planes.damage.iter().filter(|rect| rect.size.w * rect.size.h > 4) {
+                        self.grow_bounds(rect);
+                    }
                     self.scissored_last = note.scissored;
                     self.scissored_px_max = self.scissored_px_max.max(note.scissored.total.area);
                     "primary"
@@ -276,6 +364,24 @@ impl DamageStats {
         };
         self.scissored_total.add(&note.scissored);
         self.log(kind, note);
+    }
+
+    /// Grows [`DamageStats::bounds`] to hold `rect`.
+    fn grow_bounds(&mut self, rect: &Rectangle<i32, Physical>) {
+        let (x1, y1) = (rect.loc.x + rect.size.w, rect.loc.y + rect.size.h);
+        self.bounds = Some(match self.bounds {
+            None => DamageRect::from(*rect),
+            Some(old) => {
+                let (x0, y0) = (old.x.min(rect.loc.x), old.y.min(rect.loc.y));
+                let (x1, y1) = ((old.x + old.width).max(x1), (old.y + old.height).max(y1));
+                DamageRect {
+                    x: x0,
+                    y: y0,
+                    width: x1 - x0,
+                    height: y1 - y0,
+                }
+            }
+        });
     }
 
     /// Records a frame handed to the display.
@@ -342,6 +448,7 @@ impl DamageStats {
             cursor_plane = note.planes.cursor_plane,
             skipped_lines = self.suppressed,
             damage = %rects.join(" | "),
+            changed = %note.changed.iter().take(8).cloned().collect::<Vec<_>>().join(" | "),
             "frame"
         );
         self.suppressed = 0;
@@ -365,6 +472,7 @@ mod tests {
             planes,
             scissored,
             pointer: false,
+            changed: &[],
         }
     }
 
@@ -403,6 +511,15 @@ mod tests {
         assert_eq!(stats.damage_px_total, 75);
         assert_eq!(stats.damage_px_max, 75);
         assert_eq!(stats.last_rects.len(), 2);
+        assert_eq!(
+            stats.bounds,
+            Some(DamageRect {
+                x: 0,
+                y: 0,
+                width: 25,
+                height: 5
+            })
+        );
         assert_eq!(stats.scissored_total.total.area, 75);
         assert_eq!(stats.wakeups.repaint, 4);
     }

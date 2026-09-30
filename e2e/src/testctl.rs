@@ -134,6 +134,8 @@ pub struct OutputDamage {
     pub damage_px_max: u64,
     pub damage_px_last: u64,
     pub last_rects: Vec<LogicalRect>,
+    /// The bounding box of everything painted since the counters began (physical pixels).
+    pub bounds: Option<LogicalRect>,
     pub scissored_total: Scissored,
     pub scissored_last: Scissored,
     pub scissored_px_max: u64,

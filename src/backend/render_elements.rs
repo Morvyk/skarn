@@ -61,6 +61,7 @@ use smithay::{
 };
 use tracing::warn;
 
+use super::padding::{Mark, PadElement, Slot};
 use crate::{
     color::{protocol::ColorManagementState, ImageDescription, OutputColorState},
     cursor::{Cursor, CursorFrame},
@@ -245,6 +246,9 @@ smithay::backend::renderer::element::render_elements! {
     Physical = ColorManaged<PhysicalTexture>,
     /// The drop shadow of a shell surface or a kit card ([`ShadowElement`], sRGB SDR).
     Shadow = ColorManaged<ShadowElement>,
+    /// A pixel that draws nothing, to keep the damage tracker's z-indices where they were
+    /// ([`crate::backend::padding`]).
+    Pad = PadElement,
 }
 
 impl std::fmt::Debug for SkarnRenderElement {
@@ -256,6 +260,7 @@ impl std::fmt::Debug for SkarnRenderElement {
             Self::Thumbnail(e) => f.debug_tuple("Thumbnail").field(e).finish(),
             Self::Physical(e) => f.debug_tuple("Physical").field(e).finish(),
             Self::Shadow(e) => f.debug_tuple("Shadow").field(e).finish(),
+            Self::Pad(e) => f.debug_tuple("Pad").field(e).finish(),
             Self::_GenericCatcher(_) => f.write_str("_GenericCatcher"),
         }
     }
@@ -721,6 +726,10 @@ fn lock_surface_elements(
 
 /// Assembles the element list the display shows on `output`: [`output_elements_at`] at the
 /// output's own scale.
+///
+/// `marks` receives the groups of the list (the overlays, the panel's front bands, the bar, each
+/// window), for [`crate::backend::padding::Padding::apply`].
+#[allow(clippy::too_many_arguments)]
 pub fn output_elements(
     output: &Output,
     space: &Space<Window>,
@@ -729,9 +738,21 @@ pub fn output_elements(
     renderer: &mut VulkanRenderer,
     output_color: &OutputColorState,
     shell: Option<&mut ShellScene<'_>>,
+    marks: &mut Vec<Mark>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
     let scale = Scale::from(output.current_scale().fractional_scale());
-    output_elements_at(output, space, decorations, custom, renderer, output_color, scale, shell)
+    output_elements_except(
+        output,
+        space,
+        decorations,
+        custom,
+        renderer,
+        output_color,
+        scale,
+        &|_| false,
+        shell,
+        Some(marks),
+    )
 }
 
 /// Assembles the complete element list for `output` drawn at `scale` for the colour state
@@ -761,7 +782,14 @@ pub fn output_elements_at(
     scale: Scale<f64>,
     shell: Option<&mut ShellScene<'_>>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
-    output_elements_except(output, space, decorations, custom, renderer, output_color, scale, &|_| false, shell)
+    output_elements_except(output, space, decorations, custom, renderer, output_color, scale, &|_| false, shell, None)
+}
+
+/// Records where a group of the list is, if the caller wants to know ([`crate::backend::padding`]).
+fn note(marks: &mut Option<&mut Vec<Mark>>, slot: Slot, range: std::ops::Range<usize>) {
+    if let Some(marks) = marks.as_deref_mut() {
+        marks.push(Mark { slot, range });
+    }
 }
 
 /// Which client surfaces a list leaves out: the screenshot tool's `hide_pid` (contract A36).
@@ -795,9 +823,14 @@ pub fn output_elements_except(
     scale: Scale<f64>,
     hidden: Hidden<'_>,
     mut shell: Option<&mut ShellScene<'_>>,
+    mut marks: Option<&mut Vec<Mark>>,
 ) -> (Vec<SkarnRenderElement>, Color32F, OutputContent) {
     let mut content = OutputContent::default();
     let mut elements = custom;
+    // The pointer leads the list; the overlays after it are the first group ([`crate::backend::padding`]).
+    let custom_len = elements.len();
+    let pointer_len = elements.iter().take_while(|element| element.kind() == Kind::Cursor).count();
+    note(&mut marks, Slot::Overlays, pointer_len..custom_len);
     let band = |shell: &mut Option<&mut ShellScene<'_>>,
                 band: Band,
                 decorations: &mut Decorations,
@@ -900,12 +933,16 @@ pub fn output_elements_except(
     elements.extend(overlay_layer);
     elements.extend(band(&mut shell, Band::Toast, decorations, renderer));
     elements.extend(top_layer);
+    note(&mut marks, Slot::Front, custom_len..elements.len());
+    let bar_start = elements.len();
     elements.extend(band(&mut shell, Band::Bar, decorations, renderer));
+    note(&mut marks, Slot::Bar, bar_start..elements.len());
 
     // All windows overlapping the output by geometry, not only those the space already
     // attributes to it: a window that just moved here must be drawn before the next
     // `Space::refresh`. Front to back, like `Space::render_elements_for_output`.
     for window in space.elements().rev().filter(|window| !is_hidden(window, hidden)) {
+        let start = elements.len();
         elements.extend(framed_window_elements(
             window,
             space,
@@ -916,6 +953,9 @@ pub fn output_elements_except(
             output_color,
             &mut content,
         ));
+        if elements.len() > start {
+            note(&mut marks, Slot::Window(window.clone()), start..elements.len());
+        }
     }
     elements.extend(below);
     elements.extend(band(&mut shell, Band::Wallpaper, decorations, renderer));

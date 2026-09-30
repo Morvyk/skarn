@@ -182,7 +182,7 @@ pub(crate) fn output_scene(
         }
     }
     let (elements, clear, content) = match hidden {
-        Some(hidden) => output_elements_except(output, space, decorations, front, renderer, &sdr, scale, hidden, shell),
+        Some(hidden) => output_elements_except(output, space, decorations, front, renderer, &sdr, scale, hidden, shell, None),
         None => output_elements_at(output, space, decorations, front, renderer, &sdr, scale, shell),
     };
     CaptureScene {

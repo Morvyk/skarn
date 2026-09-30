@@ -90,9 +90,10 @@ use smithay::{
 use tracing::{debug, error, info, trace, warn};
 
 use super::{
-    damage::{DamageStats, FrameNote, Scissored, Wake},
+    damage::{DamageStats, ElementWatch, FrameNote, Scissored, Wake},
     device::OutputId,
     hdr::{ColorChangeReason, OutputColor},
+    padding::Padding,
     overlay::{overlay_elements, OverlayContext},
     render_elements::{output_elements, pointer_elements, surface_tree_elements, OutputContent, SkarnRenderElement},
     sink::{OutputSink, SinkFrame},
@@ -273,6 +274,12 @@ pub struct SurfaceData {
     /// What every render of this output cost and why it ran (`damage-stats`, the `skarn::damage`
     /// log target).
     pub damage: DamageStats,
+    /// Which elements changed since the last frame, kept at `skarn::damage=trace` only.
+    watch: ElementWatch,
+    /// The sizes of the groups of elements the display keeps padded ([`crate::backend::padding`]),
+    /// and the output size and scale they were made for.
+    padding: Padding,
+    padded_for: Option<(smithay::utils::Size<i32, smithay::utils::Physical>, u64)>,
     /// The primary plane's damage bag as of the last frame the accounting read.
     primary_commit: Option<CommitCounter>,
     last_presentation_time: Option<Time<Monotonic>>,
@@ -330,6 +337,9 @@ impl SurfaceData {
             cursor_cache: CursorCache::default(),
             client_cursor_cache: None,
             damage: DamageStats::default(),
+            watch: ElementWatch::default(),
+            padding: Padding::default(),
+            padded_for: None,
             primary_commit: None,
             last_presentation_time: None,
             vblank_throttle_timer: None,
@@ -698,14 +708,36 @@ fn render_frame(
     };
     custom.extend(overlay_elements(&mut overlay, &output, renderer, scale, &color_state, shell.as_mut()));
 
-    let (elements, clear_color, content) =
-        output_elements(&output, context.space, context.decorations, custom, renderer, &color_state, shell.as_mut());
+    let mut marks = Vec::new();
+    let (elements, clear_color, content) = output_elements(
+        &output,
+        context.space,
+        context.decorations,
+        custom,
+        renderer,
+        &color_state,
+        shell.as_mut(),
+        &mut marks,
+    );
+    // Groups that keep their size, so what appears in front of the windows does not redraw them.
+    let mode_size = output.current_mode().map(|mode| mode.size).unwrap_or_default();
+    let list_size = output.current_transform().invert().transform_size(mode_size);
+    if surface.padded_for != Some((list_size, scale.x.to_bits())) {
+        surface.padding.reset();
+        surface.padded_for = Some((list_size, scale.x.to_bits()));
+    }
+    let elements = surface.padding.apply(elements, &marks, scale, list_size);
     if let Some(shell) = shell.as_mut() {
         shell.end(&output, renderer, context.decorations);
     }
 
     let flags = frame_flags(surface.disable_direct_scanout, surface.extra_frame_flags, color_state.is_hdr());
 
+    let changed = if tracing::enabled!(target: "skarn::damage", tracing::Level::TRACE) {
+        surface.watch.changed(&elements, scale)
+    } else {
+        Vec::new()
+    };
     // Only this render's draws are counted: whatever the renderer did before was not this frame's.
     let _ = renderer.take_stats();
     let SinkFrame {
@@ -728,6 +760,7 @@ fn render_frame(
         planes: &planes,
         scissored,
         pointer: pointer_shown,
+        changed: &changed,
     });
     // The sink's result is gone: `elements` may be moved into the frame user data now.
 
