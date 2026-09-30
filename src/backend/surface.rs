@@ -280,6 +280,8 @@ pub struct SurfaceData {
     /// and the output size and scale they were made for.
     padding: Padding,
     padded_for: Option<(smithay::utils::Size<i32, smithay::utils::Physical>, u64)>,
+    /// The pointer image size and scale a warning about the cursor plane was written for.
+    cursor_size_warned: Option<(u32, u64)>,
     /// The primary plane's damage bag as of the last frame the accounting read.
     primary_commit: Option<CommitCounter>,
     last_presentation_time: Option<Time<Monotonic>>,
@@ -340,6 +342,7 @@ impl SurfaceData {
             watch: ElementWatch::default(),
             padding: Padding::default(),
             padded_for: None,
+            cursor_size_warned: None,
             primary_commit: None,
             last_presentation_time: None,
             vblank_throttle_timer: None,
@@ -675,6 +678,21 @@ fn render_frame(
             &color_state,
         );
         pointer_shown = !pointer.is_empty();
+        // An image the plane cannot take is composited: say so once, since it costs the pointer its
+        // plane (`docs/ARCHITECTURE.md`, "Damage and frame accounting").
+        if matches!(context.cursor_status, CursorImageStatus::Named(_)) && pointer_shown {
+            let key = (context.cursor_frame.width, scale.x.to_bits());
+            if surface.cursor_size_warned != Some(key) && !crate::backend::render_elements::fits_cursor_plane(key.0, scale.x)
+            {
+                surface.cursor_size_warned = Some(key);
+                warn!(
+                    output = output.name(),
+                    pixels = key.0,
+                    scale = scale.x,
+                    "the pointer image is not drawn at its pixel size at this scale, so it cannot go on the cursor plane"
+                );
+            }
+        }
         custom.extend(pointer);
         if let Some(icon) = context.dnd_icon.filter(|icon| icon.surface.alive()) {
             let icon_position = (cursor_position + icon.offset.to_f64())

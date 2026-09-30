@@ -741,6 +741,10 @@ logical size from `round(pixels / scale)`), which is exactly its pixel size when
 The e2e suite cannot show any of this: the headless backend has no planes and its pointer is the software
 cursor, the case measured above.
 
+When the image would not be drawn at its pixel size (a 40 or 64 px image at scale 1.5) Skarn warns once per
+output: "the pointer image is not drawn at its pixel size at this scale, so it cannot go on the cursor plane"
+(`fits_cursor_plane`).
+
 *What to look for in a real session.* `RUST_LOG=skarn::damage=debug skarn` and move the pointer over the desktop,
 a window and the bar: with the cursor on its plane the lines read `frame="planes" pointer=true cursor_plane=true
 damage_px=0`; `frame="primary" cursor_plane=false` with two damage rectangles of the pointer's size means it was

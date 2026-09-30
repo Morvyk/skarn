@@ -617,6 +617,17 @@ fn named_cursor_placement(
     (position.to_i32_round(), px, logical)
 }
 
+/// Whether the named pointer image of `pixels` across is drawn at exactly that size at `scale`. It
+/// is when rounding its logical size (`named_cursor_placement`) and scaling that back lands on the
+/// same pixel count; when it does not, the element is a pixel or so off its buffer's size and the DRM
+/// compositor cannot copy it to the cursor plane (its copy needs the element and the buffer the same
+/// size), so the pointer is composited into the primary plane. Themes have 24, 32, 48 px images:
+/// all fine at 1.5; 40 or 64 px are not.
+pub fn fits_cursor_plane(pixels: u32, scale: f64) -> bool {
+    let logical = (f64::from(pixels) / scale).round().max(1.0);
+    (logical * scale).round() as u32 == pixels
+}
+
 /// A [`Kind::Cursor`] element for a memory buffer already in the output's encoding.
 /// `mapping` = (texture size in pixels, logical size to draw it at) for buffers whose own
 /// scale is not the output's; `None` draws the buffer at its own scale.
@@ -1200,6 +1211,18 @@ mod tests {
         let boxes = [rect(0, 0, 100, 100), rect(50, 50, 100, 100)];
         assert_eq!(stable_permutation(&boxes, &[2, 1]), vec![0, 1]);
         assert_eq!(stable_permutation(&boxes, &[1, 2]), vec![0, 1]);
+    }
+
+    #[test]
+    fn cursor_images_that_are_not_drawn_at_their_size_cannot_use_the_cursor_plane() {
+        for pixels in [24, 32, 48, 72, 96] {
+            assert!(fits_cursor_plane(pixels, 1.5), "{pixels} px at 1.5");
+        }
+        for pixels in [40, 64] {
+            assert!(!fits_cursor_plane(pixels, 1.5), "{pixels} px at 1.5");
+        }
+        assert!(fits_cursor_plane(24, 1.0) && fits_cursor_plane(24, 2.0));
+        assert!(fits_cursor_plane(24, 1.25), "24 px at 1.25 are drawn as 19 * 1.25 = 23.75, which rounds back to 24");
     }
 
     #[test]
