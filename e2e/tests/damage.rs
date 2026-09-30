@@ -40,6 +40,10 @@ fn session(hdr: bool, scale: f64, panel: bool) -> Result<Session, Skip> {
     if panel {
         builder = builder.panel();
     }
+    // `DMG_NO_PAD=1` runs the same scenarios without the padding, to see what it saves.
+    if std::env::var_os("DMG_NO_PAD").is_some() {
+        builder = builder.skarn_env("SKARN_DISABLE_PADDING", "1");
+    }
     builder.config(&config).start()
 }
 
@@ -139,6 +143,23 @@ fn measure(s: &Session, label: &str, f: impl FnOnce()) -> Row {
     let before = process_load(s.pid());
     f();
     ctl.wait_idle();
+    let after = process_load(s.pid());
+    let stats = ctl.damage_stats();
+    Row {
+        label: label.to_owned(),
+        damage: stats.of(OUT).clone(),
+        load: (after.0 - before.0, after.1 - before.1),
+    }
+}
+
+/// [`measure`] for something that never goes quiet while it lasts (a popup with a live ring): the
+/// counters are read `hold` after `f`, without waiting for the output to idle.
+fn measure_live(s: &Session, label: &str, hold: Duration, f: impl FnOnce()) -> Row {
+    let ctl = s.ctl();
+    let _ = ctl.damage_stats_reset();
+    let before = process_load(s.pid());
+    f();
+    std::thread::sleep(hold);
     let after = process_load(s.pid());
     let stats = ctl.damage_stats();
     Row {
@@ -341,6 +362,102 @@ scenario! {
     /// The matrix at scale 1, no panel.
     fn matrix_sdr_scale_1() -> Result<(), Skip> {
         matrix("SDR, scale 1, no panel", false, 1.0, false)
+    }
+}
+
+scenario! {
+    /// Diagnostic: a big window behind the panel, and the pointer along the bar.
+    fn diag_window_behind_bar() -> Result<(), Skip> {
+        gate()?;
+        let scale = 1.5;
+        let s = session(false, scale, true)?;
+        s.set_wall_clock(WallClockSet::at(1_790_517_910_000).frozen());
+        s.park_pointer();
+        let (_client, window) = open(&s, "dmg-big", &["--size", "1800x1000"]);
+        eprintln!("window {:?}", window.frame);
+        let bar = s.panel_layout(OUT).bar.expect("the panel shows no bar");
+        let y = f64::from(bar.y) + f64::from(bar.height) / 2.0;
+        s.ctl().pointer_move(f64::from(bar.x) + 10.0, y);
+        settle(&s, Duration::from_millis(1500));
+        let row = measure(&s, "bar sweep over a window", || {
+            sweep(&s, (f64::from(bar.x) + 10.0, y), (f64::from(bar.x + bar.width) - 10.0, y), 60)
+        });
+        print(&row);
+        eprintln!("bounds {:?} last {:?}", row.damage.bounds, row.damage.last_rects);
+        let control = s.anchor(OUT, "control-centre");
+        let (x, y) = (f64::from(control.x + control.width / 2), f64::from(control.y + control.height / 2));
+        s.ctl().pointer_move(x, y);
+        settle(&s, Duration::from_millis(1500));
+        let open = measure_live(&s, "popup over a window", Duration::from_millis(1200), || {
+            s.ctl().click(x, y);
+            wait_until("the control centre", PATIENCE, || (!s.panel_layout(OUT).popups.is_empty()).then_some(()));
+        });
+        print(&open);
+        eprintln!("bounds {:?} popup {:?}", open.damage.bounds, s.panel_layout(OUT).popups[0].rect);
+        let shut = measure_live(&s, "popup closes", Duration::from_millis(800), || {
+            s.ctl().tap("Escape");
+            wait_until("the control centre to close", PATIENCE, || s.panel_layout(OUT).popups.is_empty().then_some(()));
+        });
+        print(&shut);
+        s.ctl().wait_idle();
+        for again in ["popup over a window (again)", "popup closes (again)"] {
+            let live = measure_live(&s, again, Duration::from_millis(1000), || {
+                if again.contains("closes") {
+                    s.ctl().tap("Escape");
+                    wait_until("the control centre to close", PATIENCE, || s.panel_layout(OUT).popups.is_empty().then_some(()));
+                } else {
+                    s.ctl().click(x, y);
+                    wait_until("the control centre", PATIENCE, || (!s.panel_layout(OUT).popups.is_empty()).then_some(()));
+                }
+            });
+            print(&live);
+        }
+        s.ctl().wait_idle();
+        s.park_pointer();
+        settle(&s, Duration::from_millis(1500));
+        let clock = s.anchor(OUT, "clock");
+        let tip = measure(&s, "tooltip over a window", || {
+            s.ctl().pointer_move(f64::from(clock.x + clock.width / 2), f64::from(clock.y + clock.height / 2));
+            wait_until("the tooltip", PATIENCE, || s.panel_layout(OUT).anchor("tooltip").map(|_| ()));
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        print(&tip);
+        eprintln!("bounds {:?}", tip.damage.bounds);
+        Ok(())
+    }
+}
+
+scenario! {
+    /// Diagnostic: the damage log while the control centre is open, 3 s.
+    fn diag_control_centre_log() -> Result<(), Skip> {
+        gate()?;
+        let s = SessionBuilder::new()
+            .no_outputs()
+            .output(OUT, WIDTH, HEIGHT, 60)
+            .scale(OUT, 1.5)
+            .skarn_env("RUST_LOG", "skarn::damage=trace")
+            .config("[panel.wallpaper]\nenable = false\n")
+            .panel()
+            .start()?;
+        s.set_wall_clock(WallClockSet::at(1_790_517_910_000).frozen());
+        s.park_pointer();
+        std::thread::sleep(Duration::from_secs(2));
+        let before = s.log().lines().count();
+        s.click_anchor(OUT, "control-centre");
+        let mut seen = 0;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(15));
+            let stats = s.panel_stats();
+            if stats.frames_of(OUT) != seen {
+                seen = stats.frames_of(OUT);
+                eprintln!("cc panel damage: {:?}", stats.last_damage.get(OUT));
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        for line in s.log().lines().skip(before) {
+            eprintln!("cc log: {line}");
+        }
+        Ok(())
     }
 }
 
@@ -683,6 +800,157 @@ scenario! {
         // A frame paints the pointer and a button or two, a small part of the bar's strip.
         let strip = u64::from(bar.width.unsigned_abs()) * u64::from(bar.height.unsigned_abs()) * 9 / 4;
         assert!(painted < strip / 4, "a frame painted {painted} px of a {strip} px bar");
+        Ok(())
+    }
+}
+
+/// Whether the physical rectangle `bounds` lies inside `rect` (logical) grown by `reach` logical
+/// pixels all round, at `scale`.
+fn inside(bounds: Option<LogicalRect>, rect: LogicalRect, reach: i32, scale: f64) -> bool {
+    let Some(b) = bounds else { return true };
+    let phys = |v: i32| (f64::from(v) * scale).round() as i32;
+    b.x >= phys(rect.x - reach)
+        && b.y >= phys(rect.y - reach)
+        && b.x + b.width <= phys(rect.x + rect.width + reach)
+        && b.y + b.height <= phys(rect.y + rect.height + reach)
+}
+
+scenario! {
+    /// DMG-7: the panel's popups and toasts damage themselves and nothing else: the control centre
+    /// opening and closing paints inside its card and shadow (the pointer's own places aside: the
+    /// click's), a notification's toast inside its card and shadow, once each way.
+    fn dmg7_popups_and_toasts_paint_their_own_place() -> Result<(), Skip> {
+        gate()?;
+        let scale = 1.5;
+        let s = session(false, scale, true)?;
+        s.park_pointer();
+        let bar = s.panel_layout(OUT).bar.expect("the panel shows no bar");
+        let notifier = skarn_testkit::NotifyClient::connect(s.bus_address());
+        // Put the pointer on the button first: the click itself moves nothing.
+        let control = s.anchor(OUT, "control-centre");
+        let (x, y) = (f64::from(control.x + control.width / 2), f64::from(control.y + control.height / 2));
+        s.ctl().pointer_move(x, y);
+        settle(&s, Duration::from_millis(1500));
+        // The shadow's reach and the slide of a popup: generous, but far from a screen.
+        let reach = 80;
+
+        // The control centre's ring moves for as long as it is open: it never goes quiet.
+        let open = measure_live(&s, "control centre opens", Duration::from_millis(1500), || {
+            s.ctl().click(x, y);
+            wait_until("the control centre", PATIENCE, || (!s.panel_layout(OUT).popups.is_empty()).then_some(()));
+        });
+        let popup = s.panel_layout(OUT).popups[0].rect;
+        let d = &open.damage;
+        eprintln!("control centre opens: {} frames, {} empty, bounds {:?}, popup {popup:?}", d.frames_rendered, d.empty_frames, d.bounds);
+        assert!(d.frames_rendered >= 1);
+        // The card, its shadow, the button that lights up, and the bar around it.
+        let card = LogicalRect::new(popup.x.min(bar.x), popup.y.min(bar.y), popup.width.max(bar.width), popup.height + bar.height);
+        assert!(inside(d.bounds, card, reach, scale), "the popup's damage {:?} is outside {card:?} (+{reach})", d.bounds);
+        let screen = u64::from(WIDTH.unsigned_abs()) * u64::from(HEIGHT.unsigned_abs());
+        // A frame paints the card (it slides in) and the bar, never the screen behind them.
+        assert!(d.damage_px_max < screen / 5, "a popup frame painted {} px", d.damage_px_max);
+
+        let shut = measure_live(&s, "control centre closes", Duration::from_millis(600), || {
+            s.ctl().tap("Escape");
+            wait_until("the control centre to close", PATIENCE, || s.panel_layout(OUT).popups.is_empty().then_some(()));
+        });
+        let d = &shut.damage;
+        eprintln!("control centre closes: {} frames, {} empty, bounds {:?}", d.frames_rendered, d.empty_frames, d.bounds);
+        assert!(inside(d.bounds, card, reach, scale), "the closing damage {:?} is outside {card:?} (+{reach})", d.bounds);
+
+        s.park_pointer();
+        settle(&s, Duration::from_millis(1500));
+        let toast_rect = std::cell::Cell::new(None);
+        let toast_in = measure_live(&s, "toast appears", Duration::from_millis(600), || {
+            notifier.notify("dmg", "Damage test", "A notification body");
+            let toast = wait_until("the toast", PATIENCE, || s.panel_layout(OUT).toasts.first().map(|toast| toast.rect));
+            toast_rect.set(Some(toast));
+        });
+        let toast = toast_rect.get().expect("the toast");
+        let d = &toast_in.damage;
+        eprintln!("toast appears: {} frames, {} empty, bounds {:?}, toast {toast:?}", d.frames_rendered, d.empty_frames, d.bounds);
+        assert!(d.frames_rendered >= 1);
+        // The toast and its shadow, and the bell in the bar that counts it.
+        let toast_and_bar = LogicalRect::new(
+            toast.x.min(bar.x),
+            toast.y.min(bar.y),
+            toast.x.max(bar.x + bar.width) - toast.x.min(bar.x),
+            toast.y.max(bar.y + bar.height) - toast.y.min(bar.y) + bar.height,
+        );
+        assert!(
+            inside(d.bounds, toast_and_bar, reach, scale),
+            "the toast's damage {:?} is outside the toast and the bar {toast_and_bar:?} (+{reach})",
+            d.bounds
+        );
+        assert!(d.damage_px_max < screen / 8, "a toast frame painted {} px", d.damage_px_max);
+        Ok(())
+    }
+}
+
+scenario! {
+    /// DMG-8: what appears or goes in front of a window does not redraw the window: with a big
+    /// window behind the bar, a tooltip opening (over the clock) and closing again, and the
+    /// pointer along the titlebar of one window with another behind it, each frame paints its own
+    /// small place. (Smithay's damage tracker redraws every element whose position among the
+    /// visible ones changed: `docs/ARCHITECTURE.md`, "Damage and frame accounting".)
+    fn dmg8_what_appears_in_front_does_not_redraw_what_is_behind() -> Result<(), Skip> {
+        gate()?;
+        let scale = 1.5;
+        let s = session(false, scale, true)?;
+        s.set_wall_clock(WallClockSet::at(1_790_517_910_000).frozen());
+        s.park_pointer();
+        let (_a, behind) = open(&s, "dmg-behind", &["--size", "1800x900"]);
+        let (_b, front) = open(&s, "dmg-front", &["--size", "600x400"]);
+        let screen = u64::from(WIDTH.unsigned_abs()) * u64::from(HEIGHT.unsigned_abs());
+        let clock = s.anchor(OUT, "clock");
+        let (cx, cy) = (f64::from(clock.x + clock.width / 2), f64::from(clock.y + clock.height / 2));
+        settle(&s, Duration::from_millis(1500));
+
+        // The first tooltip may grow the front group (one redraw, once); the second is the test.
+        for round in 0..2 {
+            s.park_pointer();
+            s.ctl().wait_idle();
+            let tip = measure_live(&s, "tooltip over windows", Duration::from_millis(600), || {
+                s.ctl().pointer_move(cx, cy);
+                wait_until("the tooltip", PATIENCE, || s.panel_layout(OUT).anchor("tooltip").map(|_| ()));
+            });
+            let gone = measure_live(&s, "tooltip closes", Duration::from_millis(600), || {
+                s.park_pointer();
+                wait_until("the tooltip to go", PATIENCE, || s.panel_layout(OUT).anchor("tooltip").is_none().then_some(()));
+            });
+            for row in [&tip, &gone] {
+                let d = &row.damage;
+                eprintln!("round {round}: {}: {} frames, max {} px, total {} px", row.label, d.frames_rendered, d.damage_px_max, d.damage_px_total);
+                if round == 1 {
+                    assert!(
+                        d.damage_px_max < screen / 100,
+                        "{}: a frame painted {} px ({:.1} % of the screen): {:?}",
+                        row.label,
+                        d.damage_px_max,
+                        d.damage_px_max as f64 * 100.0 / screen as f64,
+                        d.last_rects
+                    );
+                }
+            }
+        }
+
+        // The titlebar of the front window, over the window behind.
+        let f = front.frame;
+        let g = front.geometry;
+        let title_y = f64::from(f.y) + f64::from(g.y - f.y) / 2.0;
+        let title = measure(&s, "pointer, titlebar over a window", || {
+            sweep(&s, (f64::from(f.x) + 4.0, title_y), (f64::from(f.x + f.width) - 4.0, title_y), 80)
+        });
+        let d = &title.damage;
+        eprintln!("titlebar: {} frames, max {} px", d.frames_rendered, d.damage_px_max);
+        assert!(d.frames_rendered > 10);
+        assert!(
+            d.damage_px_max < screen / 200,
+            "a frame painted {} px, {:?}: something in front redrew what is behind ({:?})",
+            d.damage_px_max,
+            d.last_rects,
+            behind.frame
+        );
         Ok(())
     }
 }
