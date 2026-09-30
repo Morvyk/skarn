@@ -1,8 +1,8 @@
-//! Backdrop blur: the plan, the look and the CPU reference.
+//! Backdrop blur: the plan, the look, the CPU reference, and the GPU chain that runs them.
 //!
-//! This is the pure-CPU half of the blur (`docs/design/effects/00-contract.md` §4): the numbers
-//! and the oracle, with no Vulkan in them. The GPU chain (EFX.6) and the backdrop tracker (EFX.8)
-//! are written against this interface and tested against [`reference`].
+//! The pure-CPU half of the blur (`docs/design/effects/00-contract.md` §4) is the numbers and the
+//! oracle, with no Vulkan in them; the GPU half ([`image`], [`pass`]) is written against it and
+//! tested against [`reference`] by `--test-renderer`. The backdrop tracker (EFX.8) drives both.
 //!
 //! * [`plan`]: [`BlurPlan::new`] turns a radius in logical pixels, a pass ceiling and an output
 //!   scale into `levels`, `offset` and `reach`; it also says which passes run, how big each level
@@ -11,6 +11,11 @@
 //! * [`look`]: [`BlurLook`] and [`look_reference`], what the composite does to `B` on the way to
 //!   the frame.
 //! * [`reference`]: the exact chain in FP32 ([`reference::blur`], [`reference::composite`]).
+//! * [`image`]: [`BlurImages`], the FP16 textures of one blurred region (`S` and the levels), made
+//!   by [`VulkanRenderer::blur_images`](crate::render::VulkanRenderer::blur_images).
+//! * [`pass`]: [`VulkanRenderer::blur_chain`](crate::render::VulkanRenderer::blur_chain), which
+//!   runs the down and up passes over them in one command buffer with no CPU wait; the composite is
+//!   [`VulkanFrame::draw_backdrop`](crate::render::VulkanFrame::draw_backdrop).
 //! * this file: the colour working state ([`working_state`]) the blur runs in, and the CPU helpers
 //!   [`to_working`] and [`from_working`] that say how the scene enters and leaves it.
 //!

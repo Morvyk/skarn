@@ -45,8 +45,8 @@ const BACKDROP_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/backdrop.
 /// range): the shadow pipeline as above; the backdrop composite (`shaders/backdrop.frag`) takes
 /// `color` = (brightness, contrast, vibrancy, vibrancy darkness) and `uv_off.w` = the grain
 /// amplitude instead of the debug tint; the blur passes (`shaders/blur_down.frag`, `blur_up.frag`)
-/// take `color.x` = the offset, `color.zw` = the source level's valid size and `color_params.xy`
-/// = its allocated size, with no colour conversion.
+/// take `color.x` = the offset and `color.zw` = the source level's valid size, with no colour
+/// conversion.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PushConstants {

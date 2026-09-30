@@ -11,7 +11,6 @@
 // The push block is the shared one (quad.vert draws one quad over the whole target), read as:
 //   color.x          offset, in texels of the source level
 //   color.zw         the source level's valid size in texels (taps clamp to it)
-//   color_params.xy  the source texture's allocated size in texels (to normalise the taps)
 #include "push_constants.glsl"
 
 layout(set = 0, binding = 0) uniform sampler2D u_tex;
@@ -19,12 +18,27 @@ layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec2 v_pos;
 layout(location = 0) out vec4 out_color;
 
-// A bilinear tap at `c` (source texel coordinates, a texel centre is at k + 0.5). Clamping the
-// coordinate to the centres of the outermost valid texels is what clamp-to-edge does at the
-// valid rectangle, which is smaller than the allocated texture.
+// A bilinear tap at `c` (source texel coordinates, a texel centre is at k + 0.5), clamped to the
+// valid rectangle like a clamp-to-edge sampler of that size, and computed by hand from four
+// texelFetch reads instead of the sampler's filter. The sampler keeps only a few fraction bits of
+// the weights (eight on the desktop GPUs: an error of 2^-9 of the difference between two
+// neighbouring texels, several per mille of a noisy image's value, differing from vendor to
+// vendor), and this is a blur whose result the CPU reference and the goldens compare: the
+// hand-written weights are exact, so the pass equals reference::Image::sample up to FP32
+// rounding on every GPU. It costs four fetches a tap where the filter costs one: a whole chain
+// takes about 1.7 times as long (0.08 ms instead of 0.045 at 3840x2160 and three levels on an RTX
+// 5090). Nothing
+// beyond the valid rectangle is ever read, so the rest of a level or of S may hold anything.
 vec4 tap(vec2 c) {
-    vec2 u = clamp(c, vec2(0.5), pc.color.zw - 0.5);
-    return texture(u_tex, u / pc.color_params.xy);
+    vec2 u = clamp(c, vec2(0.5), pc.color.zw - 0.5) - 0.5;
+    vec2 f = fract(u);
+    ivec2 i = ivec2(floor(u));
+    ivec2 hi = ivec2(pc.color.zw) - 1;
+    vec4 a = texelFetch(u_tex, min(i, hi), 0);
+    vec4 b = texelFetch(u_tex, min(i + ivec2(1, 0), hi), 0);
+    vec4 c2 = texelFetch(u_tex, min(i + ivec2(0, 1), hi), 0);
+    vec4 d = texelFetch(u_tex, min(i + ivec2(1, 1), hi), 0);
+    return mix(mix(a, b, f.x), mix(c2, d, f.x), f.y);
 }
 
 void main() {

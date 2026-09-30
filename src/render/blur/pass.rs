@@ -12,7 +12,7 @@
 //!   any later frame that samples an offscreen texture. A frame that redraws part of `S` later
 //!   acquires it from `SHADER_READ_ONLY_OPTIMAL` and so waits for this chain's reads (its
 //!   acquire barrier's first scope holds fragment-shader reads).
-//! * Every level the chain writes is **discarded and fully rewritten**: its acquire barrier goes
+//! * Every level the chain writes is **discarded and rewritten over its valid size**: its acquire barrier goes
 //!   from `UNDEFINED` to `COLOR_ATTACHMENT_OPTIMAL` (no content to keep, so nothing is
 //!   decompressed or copied) and waits for whatever sampled or wrote it before (the previous
 //!   chain, or a display frame sampling `B`: write after read); the release barrier after its
@@ -43,14 +43,12 @@ const FULL_TARGET: [f32; 16] = [
     -1.0, -1.0, 0.0, 1.0, // column 3
 ];
 
-/// The size of a pass's render area: the valid size of the level it writes plus one texel, so
-/// that the texel a bilinear tap at the very edge reads with weight 0 is defined too (a
-/// never-written half float may be a NaN, and `0 * NaN` is one), but never more than the level
-/// holds.
-fn written_extent(valid: (u32, u32), allocated: Size<i32, smithay::utils::Buffer>) -> vk::Extent2D {
+/// The size of a pass's render area: the valid size of the level it writes. The taps clamp to the
+/// valid rectangle, so nothing beyond it is ever read, and nothing is written there.
+fn written_extent(valid: (u32, u32)) -> vk::Extent2D {
     vk::Extent2D {
-        width: (valid.0 + 1).min(allocated.w as u32),
-        height: (valid.1 + 1).min(allocated.h as u32),
+        width: valid.0,
+        height: valid.1,
     }
 }
 
@@ -79,9 +77,8 @@ impl VulkanRenderer {
     ///
     /// `valid` is the size of the region `S` holds, in physical pixels (at most the images'
     /// size): every tap clamps to it and its level-by-level halving (`ceil(n / 2^i)`), so the
-    /// edge of the region repeats instead of reading what lies beyond. `S` must hold the scene
-    /// over `valid` plus one texel where the images are larger (a scene drawn over the whole
-    /// of `S` does).
+    /// edge of the region repeats instead of reading what lies beyond. Nothing outside `valid`
+    /// is read, so the rest of `S` (a pooled image larger than the region) may hold anything.
     ///
     /// Records into a slot of the frame ring and submits at once; it neither waits for the
     /// GPU nor makes the CPU wait unless every one of the ring's sixteen slots is in flight. `B`
@@ -168,17 +165,16 @@ impl VulkanRenderer {
             let (src, dst) = (images.level(pass.from), images.level(pass.to));
             let src_valid = BlurPlan::level_size(valid, pass.from);
             let dst_valid = BlurPlan::level_size(valid, pass.to);
-            let extent = written_extent(dst_valid, dst.0.size);
-            let descriptor = self.slots[slot]
-                .descriptors
-                .alloc(&dev, set_layout, src.0.view, sampler, src.sample_layout())?;
+            let extent = written_extent(dst_valid);
+            let descriptor =
+                self.slots[slot]
+                    .descriptors
+                    .alloc(&dev, set_layout, src.0.view, sampler, src.sample_layout())?;
 
             let mut pc = PushConstants::new();
             pc.mvp = FULL_TARGET;
             pc.quad_rect = [0.0, 0.0, extent.width as f32, extent.height as f32];
             pc.color = [pass.offset, 0.0, src_valid.0 as f32, src_valid.1 as f32];
-            pc.color_params[0] = src.0.size.w as f32;
-            pc.color_params[1] = src.0.size.h as f32;
 
             let attachment = vk::RenderingAttachmentInfo::default()
                 .image_view(dst.0.view)
