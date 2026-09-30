@@ -97,6 +97,11 @@ pub use self::place::{CrossAlign, Edge, Place, ToastStack};
 use super::{stats::PanelStats, theme::PanelTheme};
 use crate::{
     decor::{Decorations, Rgba},
+    effects::{
+        rules::{BlurMode, BlurParams, Resolved},
+        state::PanelRules,
+        PanelKind,
+    },
     state::Skarn,
     ui::{
         kit::{
@@ -199,6 +204,15 @@ pub struct SurfaceSpec {
     pub parent: Option<ShellId>,
     /// How it opens (a fade and a slide); closing is immediate.
     pub animation: Option<Transition>,
+    /// What the effects rules call it (`[panel.effects.<kind>]`, `[[panel_rule]]`): derived from
+    /// the band by the constructors, refined by whoever opens a named popup, a menu or a tooltip
+    /// ([`PopupId::kind`](super::component::PopupId::kind)). The wallpaper band has no kind
+    /// (nothing is behind it) and [`PanelKind::Popup`] stands here, unused.
+    pub kind: PanelKind,
+    /// The card's corner radii (top-left, top-right, bottom-right, bottom-left; logical pixels):
+    /// the shape of the blurred backdrop. The shadow style's radii for what casts one, 0 for the
+    /// bar and what covers the output.
+    pub corner_radii: [f32; 4],
 }
 
 impl SurfaceSpec {
@@ -215,6 +229,16 @@ impl SurfaceSpec {
             shadow: None,
             parent: None,
             animation: None,
+            kind: match band {
+                Band::Bar => PanelKind::Bar,
+                Band::Toast => PanelKind::Toast,
+                Band::Secure => PanelKind::Lock,
+                Band::Popup | Band::Wallpaper => PanelKind::Popup,
+            },
+            corner_radii: match band {
+                Band::Popup | Band::Toast => ShadowStyle::POPUP.radii,
+                Band::Bar | Band::Wallpaper | Band::Secure => [0.0; 4],
+            },
         }
     }
 
@@ -235,7 +259,8 @@ impl SurfaceSpec {
     }
 
     /// A menu level (02 §7.5, KIT.11) on `output` placed as `place`: a popup that takes the
-    /// keyboard as it opens, with the popups' shadow. A root menu (no `parent`, or the popup it
+    /// keyboard as it opens, with the popups' shadow. Its kind is `task_menu` until the opener of
+    /// the menu says otherwise ([`ShellHost::open`] hands a submenu its parent's). A root menu (no `parent`, or the popup it
     /// was opened from) fades in; a submenu (`parent`: the menu level it opens from) appears at
     /// once, as KDE's do.
     pub fn menu(output: &str, place: Place, parent: Option<ShellId>, submenu: bool) -> SurfaceSpec {
@@ -244,6 +269,7 @@ impl SurfaceSpec {
             shadow: Some(ShadowStyle::POPUP),
             parent,
             animation: (!submenu).then_some(Transition::POPUP),
+            kind: PanelKind::TaskMenu,
             ..SurfaceSpec::new(Band::Popup, output, place)
         }
     }
@@ -255,6 +281,7 @@ impl SurfaceSpec {
         SurfaceSpec {
             input: false,
             parent: Some(parent),
+            kind: PanelKind::Tooltip,
             ..SurfaceSpec::new(
                 Band::Popup,
                 output,
@@ -492,6 +519,42 @@ struct Surface {
     due: Option<Duration>,
     /// Cleared when it closes: its keyboard focus is dead then ([`focus::ShellFocus`]).
     alive: Arc<AtomicBool>,
+    /// What the effects rules made of it, as of the rules' generation ([`ShellHost::effects`]).
+    fx: Option<SurfaceEffects>,
+}
+
+/// What the effects rules give one panel surface (contract §6.3): the stored result of
+/// [`ShellHost::effects`], current for one [`PanelRules::generation`] and one subject.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurfaceEffects {
+    /// The kind the surface was resolved as.
+    pub kind: PanelKind,
+    /// The 1-based indexes (file order) of the `[[panel_rule]]`s that matched.
+    pub matched: Vec<u32>,
+    /// Opacity and blur as the rules left them: `resolved.opacity_for(true, false)` is the
+    /// multiplier of the whole surface ([`SurfaceEffects::opacity`]).
+    pub resolved: Resolved,
+    /// Every blur parameter, the rules' fields laid over `[blur]`.
+    pub blur: BlurParams,
+    /// The rules' generation it was made under.
+    generation: u64,
+    /// The subject hash it was made from (with the kind, which `[panel.effects]` reads even when
+    /// no rule does).
+    hash: u64,
+}
+
+impl SurfaceEffects {
+    /// The multiplier of the surface's alpha, 0.1 ..= 1.0; the open transition's factor comes
+    /// on top ([`PaintCx::opacity`](crate::ui::kit::paint::PaintCx::opacity)).
+    pub fn opacity(&self) -> f32 {
+        self.resolved.opacity_for(true, false)
+    }
+
+    /// Whether the rules switch blur on for the surface: a `[panel.effects]` table or a
+    /// `[[panel_rule]]` with `blur = true`. Never for the lock screen (the engine clears it).
+    pub fn blurred(&self) -> bool {
+        self.resolved.blur == BlurMode::On
+    }
 }
 
 impl fmt::Debug for Surface {
@@ -538,7 +601,6 @@ struct Frames {
 }
 
 /// The panel's non-modal host (see the module documentation).
-#[derive(Default)]
 pub struct ShellHost {
     next_id: u64,
     surfaces: BTreeMap<ShellId, Surface>,
@@ -557,6 +619,33 @@ pub struct ShellHost {
     timer: timers::HostTimer,
     /// The seat on the surfaces: presses, drags, hover, the keyboard ([`input`], [`focus`]).
     pub(crate) input: input::HostInput,
+    /// What surfaces are resolved against ([`ShellHost::set_effects`]).
+    rules: PanelRules,
+    /// How many surface resolutions the host ran, for the tests: a hover or a repaint must not
+    /// run the engine.
+    resolutions: u64,
+}
+
+impl Default for ShellHost {
+    fn default() -> ShellHost {
+        ShellHost {
+            next_id: 0,
+            surfaces: BTreeMap::new(),
+            outputs: BTreeMap::new(),
+            frames: BTreeMap::new(),
+            measure: MeasureCache::default(),
+            layouts: 0,
+            events: Vec::new(),
+            keys: Vec::new(),
+            dismissed: Vec::new(),
+            repaint: BTreeSet::new(),
+            wake: None,
+            timer: timers::HostTimer::default(),
+            input: input::HostInput::default(),
+            rules: PanelRules::none(),
+            resolutions: 0,
+        }
+    }
 }
 
 impl fmt::Debug for ShellHost {
@@ -581,7 +670,15 @@ impl ShellHost {
 
     /// Opens a surface as `spec` says at monotonic time `now`. One that opens `OnOpen` takes the
     /// keyboard as soon as the seat is free ([`focus`]).
-    pub fn open(&mut self, spec: SurfaceSpec, now: Duration) -> ShellId {
+    pub fn open(&mut self, mut spec: SurfaceSpec, now: Duration) -> ShellId {
+        // A submenu is a menu of its parent's kind (the tray's, the task bar's).
+        if spec.kind == PanelKind::TaskMenu {
+            if let Some(parent) = spec.parent.and_then(|parent| self.surfaces.get(&parent)) {
+                if matches!(parent.spec.kind, PanelKind::TaskMenu | PanelKind::TrayMenu) {
+                    spec.kind = parent.spec.kind;
+                }
+            }
+        }
         self.next_id += 1;
         let id = ShellId(self.next_id);
         // A submenu of a menu that has the keyboard (or is about to) takes it by being where the
@@ -605,8 +702,10 @@ impl ShellHost {
                 painted: None,
                 due: None,
                 alive: Arc::new(AtomicBool::new(true)),
+                fx: None,
             },
         );
+        self.resolve(id);
         id
     }
 
@@ -684,6 +783,8 @@ impl ShellHost {
         let after = (surface.spec.output.clone(), surface.spec.band);
         self.mark(&before.0, before.1);
         self.mark(&after.0, after.1);
+        // Its kind or its output may be another now.
+        self.resolve(id);
     }
 
     /// Lays `id` out again at its next use.
@@ -723,6 +824,76 @@ impl ShellHost {
     /// `id`'s spec.
     pub fn spec(&self, id: ShellId) -> Option<&SurfaceSpec> {
         self.surfaces.get(&id).map(|surface| &surface.spec)
+    }
+
+    /// What the effects rules give `id` (contract §6.3), always current: a surface is resolved as
+    /// it opens, when its spec changes ([`ShellHost::update`]) and when the compositor hands the
+    /// host new rules ([`ShellHost::set_effects`]). `None` for the wallpaper, which has no kind,
+    /// and for a surface that is gone. This is what panel blur (EFX.10) reads: [`SurfaceEffects::
+    /// blurred`], [`SurfaceEffects::blur`], with the card's radii in [`SurfaceSpec::corner_radii`].
+    pub fn effects(&self, id: ShellId) -> Option<&SurfaceEffects> {
+        self.surfaces.get(&id)?.fx.as_ref()
+    }
+
+    /// The alpha multiplier the rules give `id`: 1.0 for what they do not touch.
+    pub(crate) fn opacity(&self, id: ShellId) -> f32 {
+        self.effects(id).map_or(1.0, SurfaceEffects::opacity)
+    }
+
+    /// Hands the host the rules of a new [`Effects::generation`](crate::effects::Effects::generation)
+    /// (every config apply): every surface is resolved again, and the outputs of those whose
+    /// result changed are repainted, the others not. Nothing else runs the engine: painting
+    /// reads the stored results.
+    pub fn set_effects(&mut self, rules: PanelRules) {
+        self.rules = rules;
+        let ids: Vec<ShellId> = self.surfaces.keys().copied().collect();
+        for id in ids {
+            self.resolve(id);
+        }
+    }
+
+    /// How many surface resolutions the host ran (for the tests).
+    #[cfg(test)]
+    pub(crate) fn resolutions(&self) -> u64 {
+        self.resolutions
+    }
+
+    /// Resolves `id` if what its result was made from changed: the rules' generation, its kind,
+    /// or the facts the rules read of it (its output). Marks its output for a repaint when the
+    /// result changed.
+    fn resolve(&mut self, id: ShellId) {
+        let Some(surface) = self.surfaces.get(&id) else {
+            return;
+        };
+        let Some(subject) = crate::effects::subject::panel_subject(&surface.spec) else {
+            return;
+        };
+        let (generation, hash) = (self.rules.generation(), self.rules.rules().panel_hash(&subject));
+        let current = |fx: &SurfaceEffects| fx.generation == generation && fx.kind == subject.kind && fx.hash == hash;
+        if surface.fx.as_ref().is_some_and(current) {
+            return;
+        }
+        let resolution = self.rules.resolve(&subject);
+        self.resolutions += 1;
+        let resolved = resolution.resolved();
+        let fx = SurfaceEffects {
+            kind: subject.kind,
+            matched: resolution.matched,
+            resolved,
+            blur: resolved.look.over(self.rules.blur()),
+            generation,
+            hash,
+        };
+        let surface = self.surfaces.get_mut(&id).expect("looked up above");
+        let changed = surface
+            .fx
+            .as_ref()
+            .map_or(Resolved::NONE != fx.resolved, |old| old.resolved != fx.resolved || old.blur != fx.blur);
+        surface.fx = Some(fx);
+        if changed {
+            let (output, band) = (surface.spec.output.clone(), surface.spec.band);
+            self.mark(&output, band);
+        }
     }
 
     /// Where `id` was last placed (output-local logical).
@@ -1194,7 +1365,7 @@ impl Skarn {
         if !self.panel.enabled {
             return;
         }
-        if diff.layout || diff.theme {
+        if diff.layout || diff.theme || diff.effects {
             self.panel_host_theme();
         }
         if diff.layout {

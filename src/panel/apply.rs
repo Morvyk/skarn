@@ -596,6 +596,8 @@ impl Skarn {
             keyboard: popup.keyboard(),
             shadow: Some(ShadowStyle::POPUP),
             animation: Some(Transition::POPUP),
+            kind: id.kind(),
+            corner_radii: ShadowStyle::POPUP.radii,
             ..SurfaceSpec::new(Band::Popup, output, place)
         };
         // CMP.13: a popup that places itself (the wallpaper picker) fades in where it says,
@@ -603,6 +605,8 @@ impl Skarn {
         if let Some(place) = popup.place() {
             spec.place = place;
             spec.shadow = None;
+            // It covers the output: no card to round.
+            spec.corner_radii = [0.0; 4];
             spec.animation = Some(Transition {
                 slide: (0, 0),
                 ..Transition::POPUP
@@ -697,8 +701,11 @@ impl Skarn {
         let parent = self.panel.ui.popup.as_ref().map(|open| open.id);
         let stack = MenuStack::open(&mut self.panel.host, model, place, output, parent, now);
         let ui = &mut self.panel.ui;
+        let kind = owner.menu_kind();
         for level in stack.levels() {
             ui.surfaces.insert(level, UiSurface::Menu);
+            // Its submenus take the kind of this level as they open.
+            self.panel.host.update(level, |spec| spec.kind = kind);
         }
         ui.menus.push(OpenMenu {
             owner: component,

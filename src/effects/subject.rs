@@ -54,26 +54,15 @@ fn x11_type_word(kind: WmWindowType) -> &'static str {
     }
 }
 
-/// The kind of a panel surface as far as its spec says today: the band, and for the popup band
-/// whether it is a tooltip. A named popup (launcher, calendar, ...) or a menu is told apart only by
-/// the `kind` field EFX.9 adds to [`SurfaceSpec`]; until then every other popup-band surface is the
-/// catch-all [`PanelKind::Popup`]. EFX.9 replaces this function's body with `spec.kind`.
-#[allow(dead_code)] // Called by the panel host (EFX.9).
+/// The kind of a panel surface: what its spec says ([`SurfaceSpec::kind`], set from the band and
+/// refined by whoever opens a named popup); `None` for the wallpaper band, which has no kind
+/// because nothing is behind it (contract §2.7).
 pub fn panel_kind_of(spec: &SurfaceSpec) -> Option<PanelKind> {
-    match spec.band {
-        // Nothing is behind the wallpaper band: it has no kind (contract §2.7).
-        Band::Wallpaper => None,
-        Band::Bar => Some(PanelKind::Bar),
-        Band::Toast => Some(PanelKind::Toast),
-        Band::Secure => Some(PanelKind::Lock),
-        Band::Popup if spec.is_tooltip() => Some(PanelKind::Tooltip),
-        Band::Popup => Some(PanelKind::Popup),
-    }
+    (spec.band != Band::Wallpaper).then_some(spec.kind)
 }
 
 /// The subject of a panel surface described by `spec`; `None` for a surface the rules do not
 /// address (the wallpaper band).
-#[allow(dead_code)] // Called by the panel host (EFX.9).
 pub fn panel_subject(spec: &SurfaceSpec) -> Option<PanelSubject> {
     Some(PanelSubject {
         kind: panel_kind_of(spec)?,

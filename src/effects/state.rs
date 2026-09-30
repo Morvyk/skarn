@@ -6,12 +6,12 @@
 //! in the host's `Surface` and compares the [`Effects::generation`] it resolved under with the
 //! current one. The engine never runs at render time.
 
-use std::cell::Cell;
+use std::{cell::Cell, sync::Arc};
 
 use smithay::desktop::Window;
 
 use super::{
-    config::{BlurConfig, PanelEffects},
+    config::BlurConfig,
     rules::{resolve_panel, PanelSubject, Resolution, Rules},
 };
 use crate::config::Config;
@@ -33,7 +33,7 @@ pub struct EvalCounts {
 /// The effects state of the compositor (`Skarn::effects`).
 #[derive(Debug)]
 pub struct Effects {
-    rules: Rules,
+    rules: Arc<Rules>,
     blur: BlurConfig,
     generation: u64,
     /// The window the evaluation believes has the focus, so that a focus change re-evaluates the
@@ -60,10 +60,9 @@ impl Effects {
         }
     }
 
-    /// `[panel.effects]` lives in `[panel]`, which EFX.9 extends with the field; until then the
-    /// tables are empty.
-    fn compile(config: &Config) -> Rules {
-        Rules::from_config(config, &PanelEffects::default())
+    /// The rules of `config`: its three rule tables and `[panel.effects]`.
+    fn compile(config: &Config) -> Arc<Rules> {
+        Arc::new(Rules::from_config(config, &config.panel.effects))
     }
 
     /// Replaces the rules and the global look with those of `config` and moves the generation on:
@@ -78,6 +77,17 @@ impl Effects {
     /// The compiled rules.
     pub fn rules(&self) -> &Rules {
         &self.rules
+    }
+
+    /// What the panel's host resolves its surfaces with: a share of the compiled rules and of
+    /// `[blur]`, tagged with the [`Effects::generation`] they belong to. The host keeps its own
+    /// copy (the list builders have no `Skarn`), handed over at every config apply.
+    pub fn panel_rules(&self) -> PanelRules {
+        PanelRules {
+            rules: self.rules.clone(),
+            blur: self.blur.clone(),
+            generation: self.generation,
+        }
     }
 
     /// The global `[blur]` look: what a surface's resolved overrides are laid over
@@ -120,6 +130,47 @@ impl Effects {
     /// [`Rules::panel_hash`] is the host's too, as it owns the stored subject.
     pub fn resolve_panel(&self, subject: &PanelSubject) -> Resolution {
         self.count(|counts| counts.panel += 1);
+        resolve_panel(&self.rules, subject)
+    }
+}
+
+/// The rules and the global blur look a panel host resolves its surfaces with, as of one
+/// [`Effects::generation`] ([`Effects::panel_rules`]).
+#[derive(Clone, Debug)]
+pub struct PanelRules {
+    rules: Arc<Rules>,
+    blur: BlurConfig,
+    generation: u64,
+}
+
+impl PanelRules {
+    /// No rule, no table, the default `[blur]`, generation 0: what a host resolves with until the
+    /// compositor hands it the real ones (a host built by a test).
+    pub fn none() -> PanelRules {
+        PanelRules {
+            rules: Arc::new(Rules::default()),
+            blur: BlurConfig::default(),
+            generation: 0,
+        }
+    }
+
+    /// The generation these were compiled under.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The compiled rules.
+    pub fn rules(&self) -> &Rules {
+        &self.rules
+    }
+
+    /// The global `[blur]` look.
+    pub fn blur(&self) -> &BlurConfig {
+        &self.blur
+    }
+
+    /// Resolves one panel surface.
+    pub fn resolve(&self, subject: &PanelSubject) -> Resolution {
         resolve_panel(&self.rules, subject)
     }
 }

@@ -22,6 +22,7 @@ use tracing::{debug, info};
 use crate::{
     config::Config,
     decor::DecorationsConfig,
+    effects::PanelEffects,
     lock::LockConfig,
     screenshot::config::{pieces, PathEnv, Piece, Variables},
     state::Skarn,
@@ -102,6 +103,18 @@ pub struct PanelConfig {
     pub mixer: MixerConfig,
     pub tray: TrayConfig,
     pub system_monitor: SystemMonitorConfig,
+    /// `[panel.effects.<kind|group>]`: opacity and blur per panel surface kind, under
+    /// `[[panel_rule]]` (effects contract §2.7). A table of the lock screen may not switch blur on.
+    #[serde(deserialize_with = "effects_checked")]
+    pub effects: PanelEffects,
+}
+
+/// `[panel.effects]` with the check that needs several keys (the lock screen takes no blur), as a
+/// `deserialize_with` of the table: the error points at it.
+fn effects_checked<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PanelEffects, D::Error> {
+    let effects = PanelEffects::deserialize(deserializer)?;
+    effects.check().map_err(de::Error::custom)?;
+    Ok(effects)
 }
 
 impl Default for PanelConfig {
@@ -127,6 +140,7 @@ impl Default for PanelConfig {
             mixer: MixerConfig::default(),
             tray: TrayConfig::default(),
             system_monitor: SystemMonitorConfig::default(),
+            effects: PanelEffects::default(),
         }
     }
 }
@@ -1181,6 +1195,10 @@ pub struct PanelConfigDiff {
     /// The panel's colours: `[decorations] accent` and the `panel_*` keys (the theme rebuilt, a
     /// restyle at the next frame). The titlebar keys are not the panel's.
     pub theme: bool,
+    /// `[panel.effects]`: the popups' least background alpha follows whether a table blurs them
+    /// (the theme rebuilt); the surfaces' own resolution follows the effects' generation, which
+    /// every apply moves, `[[panel_rule]]` and `[blur]` included.
+    pub effects: bool,
     /// `[panel.launcher] search_url` and `terminal`: read at their next use.
     pub launcher: bool,
     /// What the components read when they next need it: the toasts' timing
@@ -1211,6 +1229,7 @@ impl PanelConfigDiff {
             layout: layout_keys(&old.panel) != layout_keys(&new.panel),
             clock: clock_keys(&old.panel) != clock_keys(&new.panel),
             theme: theme_keys(&old.decorations) != theme_keys(&new.decorations),
+            effects: old.panel.effects != new.panel.effects,
             launcher: launcher_keys(&old.panel) != launcher_keys(&new.panel),
             components: component_keys(&old.panel) != component_keys(&new.panel),
             idle: (old.idle.lock_after, old.idle.screen_off_after) != (new.idle.lock_after, new.idle.screen_off_after),
@@ -1231,6 +1250,7 @@ impl PanelConfigDiff {
             ("layout", self.layout),
             ("clock", self.clock),
             ("theme", self.theme),
+            ("effects", self.effects),
             ("launcher", self.launcher),
             ("components", self.components),
             ("idle", self.idle),
