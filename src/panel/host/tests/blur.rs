@@ -165,7 +165,7 @@ fn popup(
 const POPUPS: &str = "[popups]\nblur = true\n";
 
 #[test]
-fn the_backdrop_is_above_the_shadow_and_below_the_frame() {
+fn the_backdrop_is_below_the_shadow_which_is_below_the_frame() {
     let Some(mut world) = world(1.0, POPUPS, "") else {
         return;
     };
@@ -179,14 +179,17 @@ fn the_backdrop_is_above_the_shadow_and_below_the_frame() {
         .iter()
         .position(|e| matches!(e, SkarnRenderElement::Shadow(_)))
         .unwrap();
-    assert_eq!(shadow, at + 1, "the shadow is right behind the backdrop");
-    assert!(list[..at].iter().all(|e| !matches!(e, SkarnRenderElement::Shadow(_))));
-    // The frame's own fills are in front of it, at the card.
+    assert_eq!(
+        at,
+        shadow + 1,
+        "the backdrop is right behind the shadow, so the shadow is not beneath it"
+    );
+    // The frame's own fills are in front of the shadow, at the card.
     let scale = Scale::from(1.0);
     assert!(
-        at > 0 && matches!(list[at - 1], SkarnRenderElement::Solid(_)),
+        shadow > 0 && matches!(list[shadow - 1], SkarnRenderElement::Solid(_)),
         "{:?}",
-        list[at - 1]
+        list[shadow - 1]
     );
     let card = world.harness.state.panel.host.rect(id).unwrap();
     assert_eq!(list[at].geometry(scale), card.to_physical_precise_round(1.0));
@@ -227,9 +230,9 @@ fn a_fading_popup_blurs_with_the_transitions_alpha() {
 }
 
 #[test]
-fn a_card_with_a_shadow_blurs_its_own_shadow_and_so_re_blurs_while_it_fades() {
-    // §4.7 puts the backdrop in front of the shadow, so the shadow is in the backdrop's beneath
-    // list: the card's shadow (whose alpha follows the transition) is a change beneath it.
+fn a_card_with_a_shadow_blurs_once_while_it_fades() {
+    // The shadow is in front of the backdrop, not in its beneath list: its alpha, which follows
+    // the transition, is no change beneath the blur.
     let Some(mut world) = world(1.0, POPUPS, "") else {
         return;
     };
@@ -239,8 +242,7 @@ fn a_card_with_a_shadow_blurs_its_own_shadow_and_so_re_blurs_while_it_fades() {
         .iter()
         .map(|ms| run(&mut world, opened + Duration::from_millis(*ms)).1)
         .collect();
-    eprintln!("jobs per frame of a fading card with a shadow: {jobs:?}");
-    assert_eq!(jobs[4], 0, "it settles once the transition is done");
+    assert_eq!(jobs, [1, 0, 0, 0, 0]);
 }
 
 #[test]
@@ -374,6 +376,7 @@ fn error_against_reference(
     params: &crate::effects::BlurParams,
     inset: i32,
     over: Option<([f32; 3], f32)>,
+    shadow: Option<Rectangle<i32, Physical>>,
 ) -> f32 {
     let color = surface_of(&world.harness, &world.output).color.state;
     let plan = BlurPlan::new(params.size, params.passes, world.scale);
@@ -396,6 +399,26 @@ fn error_against_reference(
         while x < region.loc.x + region.size.w - inset {
             let c = model.at((x - rs.loc.x) as usize, (y - rs.loc.y) as usize);
             let mut expected = from_working(&color, look_reference(c, &look, (x as u32, y as u32)));
+            if let Some(card) = shadow {
+                // The card's shadow is drawn over the blur (black, POPUP's alpha, blurred box).
+                let style = ShadowStyle::POPUP;
+                let f = world.scale as f32;
+                let rect = [
+                    card.loc.x as f32,
+                    card.loc.y as f32 + style.offset.1 as f32 * f,
+                    card.size.w as f32,
+                    card.size.h as f32,
+                ];
+                let coverage = crate::render::shadow_coverage(
+                    (x as f32 + 0.5, y as f32 + 0.5),
+                    rect,
+                    style.radii.map(|r| r * f),
+                    style.blur * f,
+                );
+                for k in 0..3 {
+                    expected[k] *= 1.0 - coverage * f32::from(style.color.a) / 255.0;
+                }
+            }
             if let Some((colour, alpha)) = over {
                 // The card's own translucent fill, over the backdrop, in the output's encoding.
                 for k in 0..3 {
@@ -419,23 +442,45 @@ fn transparent() -> &'static str {
     "panel_background = \"#00000000\"\npanel_card = \"#00000000\"\npanel_border = \"#00000000\"\n"
 }
 
-fn bar_case(scale: f64) {
+fn bar_case(scale: f64, shadow: bool) {
     let Some(mut world) = world(scale, "[bar]\nblur = true\n", transparent()) else {
         return;
     };
     let mut socket = TestSocket::connect(&mut world.harness, "efx10-bar");
-    let shown = screen(&mut world, &mut socket);
     let bar = world.harness.state.panel.host.bar(HEADLESS).unwrap();
     let rect = world.harness.state.panel.host.rect(bar).unwrap();
     let region = physical_rect((0, 0).into(), rect, Scale::from(scale));
     let fx = world.harness.state.panel.host.effects(bar).unwrap().clone();
     assert!(fx.blur.xray && fx.blurred());
-    // What is beneath an xray bar is the wallpaper: the same scene with the blur off.
+    // What is beneath an xray bar is the wallpaper: the same scene with the blur off (and no shadow).
     let off = crate::config::parse("[panel.effects.bar]\nblur = false\n").unwrap();
     world.harness.state.effects_apply_config(&off);
     let beneath = screen(&mut world, &mut socket);
-    let error = error_against_reference(&world, &shown, &beneath, region, &fx.blur, (3.0 * scale) as i32, None);
-    eprintln!("bar at {scale}: {:.2}/255 off the reference", error * 255.0);
+    let on = crate::config::parse("[panel.effects.bar]\nblur = true\n").unwrap();
+    world.harness.state.effects_apply_config(&on);
+    if shadow {
+        world
+            .harness
+            .state
+            .panel
+            .host
+            .update(bar, |spec| spec.shadow = Some(ShadowStyle::POPUP));
+    }
+    let shown = screen(&mut world, &mut socket);
+    let error = error_against_reference(
+        &world,
+        &shown,
+        &beneath,
+        region,
+        &fx.blur,
+        (3.0 * scale) as i32,
+        None,
+        shadow.then_some(region),
+    );
+    eprintln!(
+        "bar at {scale}, shadow {shadow}: {:.2}/255 off the reference",
+        error * 255.0
+    );
     assert!(error <= 2.0 / 255.0, "{:.2}/255", error * 255.0);
     // It is a blur: the split's edge is not sharp inside the bar.
     let mid = region.loc.y + region.size.h / 2;
@@ -445,15 +490,25 @@ fn bar_case(scale: f64) {
 
 #[test]
 fn a_blurred_bar_reads_back_the_reference_at_scale_1() {
-    bar_case(1.0);
+    bar_case(1.0, false);
+}
+
+#[test]
+fn a_blurred_bar_with_a_shadow_reads_back_the_reference_at_scale_1() {
+    bar_case(1.0, true);
+}
+
+#[test]
+fn a_blurred_bar_with_a_shadow_reads_back_the_reference_at_scale_1_5() {
+    bar_case(1.5, true);
 }
 
 #[test]
 fn a_blurred_bar_reads_back_the_reference_at_scale_1_5() {
-    bar_case(1.5);
+    bar_case(1.5, false);
 }
 
-fn popup_case(scale: f64) {
+fn popup_case(scale: f64, shadow: bool) {
     // 40 % is the clamp's floor with blur on: the popup background lifts to it.
     let decorations = format!("{}panel_popup_background = \"#30609010\"\n", transparent());
     let Some(mut world) = world(scale, POPUPS, &decorations) else {
@@ -470,7 +525,7 @@ fn popup_case(scale: f64) {
         &mut world,
         PanelKind::Launcher,
         (100, 60),
-        false,
+        shadow,
         false,
         opened - Duration::from_secs(5),
     );
@@ -487,6 +542,7 @@ fn popup_case(scale: f64) {
         &fx.blur,
         (48.0 * scale) as i32,
         Some(([0x30, 0x60, 0x90].map(|v| v as f32 / 255.0), 102.0 / 255.0)),
+        shadow.then_some(region),
     );
     eprintln!("popup at {scale}: {:.2}/255 off the reference", error * 255.0);
     assert!(error <= 2.0 / 255.0, "{:.2}/255", error * 255.0);
@@ -494,10 +550,20 @@ fn popup_case(scale: f64) {
 
 #[test]
 fn a_blurred_popup_reads_back_the_reference_at_scale_1() {
-    popup_case(1.0);
+    popup_case(1.0, false);
 }
 
 #[test]
 fn a_blurred_popup_reads_back_the_reference_at_scale_1_5() {
-    popup_case(1.5);
+    popup_case(1.5, false);
+}
+
+#[test]
+fn a_blurred_popup_with_a_shadow_reads_back_the_reference_at_scale_1() {
+    popup_case(1.0, true);
+}
+
+#[test]
+fn a_blurred_popup_with_a_shadow_reads_back_the_reference_at_scale_1_5() {
+    popup_case(1.5, true);
 }

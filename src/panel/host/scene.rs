@@ -28,8 +28,9 @@
 //!
 //! A surface the rules blur ([`SurfaceEffects::blurred`](super::SurfaceEffects::blurred)) asks the
 //! display's [`BlurScene`] for a backdrop of its card (effects contract §6.3): the element goes
-//! behind the frame's primitives and in front of the card's shadow, so it is in the surface's own
-//! group (the bar's padding group, the popup band) and covers the shadow under the card. The
+//! behind the frame's primitives and behind the card's shadow, so it is in the surface's own
+//! group (the bar's padding group, the popup band) and what it blurs is what is behind the card,
+//! not the card's own shadow, which is drawn over the blur like any shadow. The
 //! surface's own elements damage as before; the backdrop only damages what changed beneath it, so
 //! a hover, the clock or a caret in a blurred bar re-blur nothing. Its alpha is the open
 //! transition's, so a fading popup fades its blur with it. A capture's list, the fullscreen branch
@@ -289,13 +290,10 @@ impl ShellScene<'_> {
             let alpha = step.map_or(1.0, |step| step.opacity);
             let backdrop = backdrop_request(&surface.backdrop, fx, card, surface.spec.corner_radii, alpha, blur);
             if let Some(backdrop) = backdrop {
-                // Behind the frame, in front of the shadow the painter put last: the card's own
-                // backdrop covers the shadow under it (§4.7).
-                let at = match (shadow.is_some(), elements.last()) {
-                    (true, Some(SkarnRenderElement::Shadow(_))) => elements.len() - 1,
-                    _ => elements.len(),
-                };
-                elements.insert(at, backdrop);
+                // The last of the surface's elements: behind the frame and behind the shadow, so
+                // the shadow is drawn over the blur like a real one and is not in the backdrop's
+                // own beneath list (it would be blurred into it and re-blur it while it fades).
+                elements.push(backdrop);
             }
         }
         let pending = painter.pending();
