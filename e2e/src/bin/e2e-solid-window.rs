@@ -317,6 +317,13 @@ fn run(args: &[String]) -> Result<(), String> {
                     let colour = wl::parse_colour(words.next().ok_or("patch: no colour")?)?;
                     state.patch(&qh, (x, y, w, h), colour);
                 }
+                "repaint-offset" => {
+                    // `wl_surface.offset` with the given amount (0 0 by default), then a repaint:
+                    // what Qt sends with every frame of some windows.
+                    let mut words = rest.split_whitespace().map(|word| word.parse::<i32>().unwrap_or(0));
+                    surface.offset(words.next().unwrap_or(0), words.next().unwrap_or(0));
+                    state.paint(&qh);
+                }
                 "alpha" => {
                     let byte = wl::parse_alpha(rest)?;
                     state.alpha = Some(byte);
