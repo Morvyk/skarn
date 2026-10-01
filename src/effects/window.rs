@@ -248,6 +248,15 @@ impl Skarn {
     /// stay). Panel surfaces notice the generation when they next paint.
     pub fn effects_apply_config(&mut self, config: &crate::config::Config) {
         self.effects.apply_config(config);
+        // The globals are made before the file is read (`Skarn::new` has the defaults), and startup
+        // does not go through `reload_config`: bring what they advertise in line with `[blur]`, so a
+        // client binding after startup is not told `blur` under `client_requests = false`.
+        if self
+            .background_effect
+            .set_blur_capability(crate::effects::client::client_requests_allowed(&config.blur))
+        {
+            self.schedule_repaint_all();
+        }
         // The panel's surfaces resolve against their own share of the rules (EFX.9).
         self.panel.host.set_effects(self.effects.panel_rules());
         let windows: Vec<Window> = self.managed_windows().cloned().collect();
