@@ -47,9 +47,10 @@ use crate::{
     capture::{
         geometry::SourceGeometry,
         render::fence_fd,
-        scene::{self, CapturePointer, CaptureScene},
+        scene::{self, CaptureBlur, CapturePointer, CaptureScene},
     },
     color::{ImageDescription, OutputColorState, SdrTransfer},
+    effects::context::BlurContext,
     render::{VulkanError, VulkanRenderer, VulkanTexture},
     screenshot::request::ScreenshotError,
     state::Skarn,
@@ -263,9 +264,14 @@ impl Skarn {
         let mut frozen_views = Vec::new();
         let mut kept: Vec<(Option<std::os::fd::OwnedFd>, Rc<CaptureScene>)> = Vec::new();
         let mut failure = None;
+        // A still shows the blur as the screen does. The context lives for this screenshot only: it
+        // is cold, blurs once, and gives its images back when it is dropped.
+        let blurring = self.effects.blur().enabled && renderer.blur_supported();
+        let now = std::time::Instant::now();
         for plan in plans {
             let scale = plan.geometry.scale;
             renderer.set_output_color(plan.still);
+            let mut context = BlurContext::default();
             let hidden = hidden.as_ref().map(|hidden| hidden as &dyn Fn(&WlSurface) -> bool);
             let scene = Rc::new(scene::output_scene(
                 renderer,
@@ -277,7 +283,15 @@ impl Skarn {
                 scale,
                 hidden,
                 self.panel.scene(pointer.now, true).as_mut(),
+                blurring.then(|| CaptureBlur {
+                    context: &mut context,
+                    config: self.effects.blur(),
+                }),
             ));
+            if blurring {
+                scene.track(&mut context, now);
+                scene.execute(&mut context, renderer, now);
+            }
             let hdr_content = scene.hdr_content();
             let (texture, sync) =
                 match render_scene_into(renderer, &scene, cursor, Fourcc::Abgr8888, plan.geometry.size, scale) {

@@ -855,6 +855,7 @@ pub fn output_elements(
 /// `shell` is the panel's part (02 §11.1): its bands go where they belong in the list, drawn at
 /// the list's scale. `None` (the panel is off, or has no surface) is S1's list.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))] // Captures go through `output_elements_with` now; tests use these.
 pub fn output_elements_at(
     output: &Output,
     space: &Space<Window>,
@@ -961,6 +962,7 @@ fn is_hidden(window: &Window, hidden: Hidden<'_>) -> bool {
 /// to a plane). While the session is locked none: the lock screen's UI is the secure band, an
 /// overlay, which is in `custom` for the display and in no capture (A10, L3).
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))] // Captures go through `output_elements_with` now; tests use these.
 pub fn output_elements_except(
     output: &Output,
     space: &Space<Window>,

@@ -66,6 +66,14 @@
 //! The source's scene is built once per repaint or pass, in SDR ([`scene`]), and every
 //! pending frame is drawn from it:
 //!
+//! An output's scene has the backdrops of its blurred windows and layer surfaces, as the display's
+//! list has (contract §5.7). Their pictures are kept by a [`BlurContext`] per output
+//! ([`OutputBlur`]), which every session of the output and its mirror share because they share the
+//! scene: the hook tracks the scene before any probe, so the probes see what changed behind the
+//! backdrops, and runs the context's jobs only once something is going to be drawn (a probe that
+//! found new content, or a mirror that is brought up to date). An idle output costs no job. The
+//! context ends with the last thing that needed it ([`CaptureState::prune_blurs`]).
+//!
 //! * a **dma-buf** is rendered into directly (`Bind<Dmabuf>`; the renderer keeps the import
 //!   cached for as long as the dma-buf lives), with whatever that buffer missed redrawn;
 //! * an **shm** buffer gets its frame through a staging texture of the session, which always
@@ -91,7 +99,9 @@
 //! a frame the client destroys while the GPU draws it: the probe took its changes as delivered.
 
 use std::{
+    cell::RefCell,
     collections::HashSet,
+    fmt,
     os::fd::OwnedFd,
     rc::Rc,
     time::{Duration, Instant},
@@ -134,7 +144,7 @@ use super::{
     cursor::{CursorKey, PointerImage},
     geometry::SourceGeometry,
     pipeline::{PaintElement, ScenePipeline},
-    scene::{self, CapturePointer, CaptureScene},
+    scene::{self, CaptureBlur, CapturePointer, CaptureScene},
     session::{CaptureBuffer, CursorSessionId, FrameId, PendingFrame, SessionId, SessionKind},
     source::CaptureSource,
     toplevels::ToplevelId,
@@ -143,6 +153,7 @@ use super::{
 };
 use crate::{
     color::OutputColorState,
+    effects::context::BlurContext,
     render::{PendingReadback, VulkanError, VulkanRenderer, VulkanTexture, VulkanTextureMapping},
     state::Skarn,
 };
@@ -182,6 +193,52 @@ impl SessionRender {
             staging: None,
             drawn: None,
             shown: None,
+        }
+    }
+}
+
+/// The blur of an output's captures: the backdrops' pictures of the scene its sessions and its
+/// mirror draw. Dropped with the last of them ([`CaptureState::prune_blurs`]), which gives the images
+/// back to the renderer.
+#[derive(Default)]
+pub struct OutputBlur(pub(super) BlurContext);
+
+impl fmt::Debug for OutputBlur {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutputBlur")
+            .field("backdrops", &self.0.backdrops())
+            .field("bytes", &self.0.allocated_bytes())
+            .finish()
+    }
+}
+
+/// The blur of one pass over an output's scene: the output's context, out of the capture state for
+/// the pass, and whether its jobs ran yet.
+struct PassBlur {
+    context: BlurContext,
+    now: Instant,
+    /// The jobs ran: they run once per scene, for whichever draw comes first.
+    executed: bool,
+    /// Jobs the budget left for the next turn: the output owes a repaint.
+    deferred: usize,
+}
+
+impl PassBlur {
+    fn new(context: BlurContext) -> Self {
+        PassBlur {
+            context,
+            now: Instant::now(),
+            executed: false,
+            deferred: 0,
+        }
+    }
+
+    /// Runs the jobs `scene`'s backdrops need, unless they ran already in this pass. Called when
+    /// something is about to be drawn from the scene, and not before.
+    fn execute(&mut self, renderer: &mut VulkanRenderer, scene: &CaptureScene) {
+        if !self.executed {
+            self.executed = true;
+            self.deferred = scene.execute(&mut self.context, renderer, self.now).deferred;
         }
     }
 }
@@ -252,6 +309,8 @@ struct CapturePass {
     presented: Duration,
     /// The window captured, for its frame callbacks ([`InFlight::window`]).
     window: Option<(ToplevelId, Window)>,
+    /// The blur of the scene's backdrops, for an output's scene that has tracked them.
+    blur: Option<RefCell<PassBlur>>,
 }
 
 /// When the frames of window captures are drawn ([`Skarn::capture_windows`]).
@@ -386,6 +445,11 @@ impl Skarn {
         // own state again, but nothing else should find the renderer changed behind its back.
         let display_color = renderer.output_color();
         renderer.set_output_color(OutputColorState::SDR);
+        // The scene shows the blur as the display does, from a context of the capture's own
+        // (contract §5.7); it is given back when the pass is over, or dropped with `[blur]` off.
+        let blurring = self.effects.blur().enabled && renderer.blur_supported();
+        let taken = self.capture.blurs.remove(&output.downgrade());
+        let mut blur = blurring.then(|| PassBlur::new(taken.unwrap_or_default().0));
         let scene = scene::output_scene(
             renderer,
             &output,
@@ -396,14 +460,23 @@ impl Skarn {
             geometry.scale,
             None,
             self.panel.scene(pointer.now, true).as_mut(),
+            blur.as_mut().map(|blur| CaptureBlur {
+                context: &mut blur.context,
+                config: self.effects.blur(),
+            }),
         );
-        let pass = CapturePass {
+        // Before any probe: they see the backdrops' damage.
+        if let Some(blur) = blur.as_mut() {
+            scene.track(&mut blur.context, blur.now);
+        }
+        let mut pass = CapturePass {
             node,
             scene: Rc::new(scene),
             size: geometry.size,
             scale: geometry.scale,
             presented: frame_target,
             window: None,
+            blur: blur.map(RefCell::new),
         };
         let submitted: Vec<(InFlightId, Option<OwnedFd>)> = frames
             .into_iter()
@@ -413,6 +486,10 @@ impl Skarn {
         // thumbnails draw that themselves, over every output.
         let mut mirrored = None;
         if mirror {
+            // Its update draws what changed, which is where the backdrops' jobs are needed.
+            if let Some(blur) = &pass.blur {
+                blur.borrow_mut().execute(renderer, &pass.scene);
+            }
             let elements = pass.scene.elements(false);
             let clear = pass.scene.clear();
             match self.capture.mirrors.update(renderer, &output, geometry.size, geometry.scale, &elements, clear) {
@@ -425,11 +502,24 @@ impl Skarn {
             }
         }
         renderer.set_output_color(display_color);
+        let deferred = match pass.blur.take() {
+            Some(blur) => {
+                let blur = blur.into_inner();
+                self.capture.blurs.insert(output.downgrade(), OutputBlur(blur.context));
+                blur.deferred
+            }
+            None => 0,
+        };
         for (id, fence) in submitted {
             self.capture_watch(id, fence);
         }
         if let Some(fence) = mirrored {
             self.capture_keep(fence, &pass.scene);
+        }
+        if deferred > 0 {
+            // The budget left backdrops a frame behind: the output repaints, and the next scene
+            // draws them.
+            self.schedule_repaint_output(&output);
         }
     }
 
@@ -702,6 +792,8 @@ impl Skarn {
                 // A minimized window is suspended: it freezes on its last frame. A hidden one is
                 // not while it is captured, and draws at the capture's pace.
                 window: (!place.minimized).then_some((identifier, place.window)),
+                // A window's scene is the client's raw pixels: no backdrops.
+                blur: None,
             };
             let (session, pending) = (frame.session, frame.frame);
             match draw_frame(&mut self.capture, renderer, &pass, frame) {
@@ -882,6 +974,7 @@ impl Skarn {
             scale: geometry.scale,
             presented,
             window: None,
+            blur: None,
         };
         let mut submitted: Vec<(InFlightId, Option<OwnedFd>)> = Vec::new();
         for frame in frames {
@@ -1003,6 +1096,7 @@ impl Skarn {
                 scale: pointer.scale(),
                 presented,
                 window: None,
+                blur: None,
             };
             let (session, pending) = (frame.session, frame.frame);
             let drawn = draw_frame(&mut self.capture, renderer, &pass, frame);
@@ -1177,6 +1271,10 @@ fn draw_frame(
     let clear = pass.scene.clear();
     // Nothing new: the frame waits for the source to change.
     let new = render.pipeline.probe(&elements, clear)?;
+    // The frame will be drawn: the backdrops' pictures are brought up to date first.
+    if let Some(blur) = &pass.blur {
+        blur.borrow_mut().execute(renderer, &pass.scene);
+    }
     let client: Vec<Rectangle<i32, Physical>> = frame.damage.iter().copied().map(as_physical).collect();
     let buffer_id = frame.buffer.id();
     let stale = render.pipeline.history.stale(&buffer_id, &client, &new);
@@ -1238,6 +1336,7 @@ pub(super) fn draw_test_frame(
         scale: Scale::from(1.0),
         presented: Duration::ZERO,
         window: None,
+        blur: None,
     };
     draw_frame(capture, renderer, &pass, frame)
 }

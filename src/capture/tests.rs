@@ -1423,6 +1423,36 @@ fn stop_all_stops_every_image_session() {
     assert!(!harness.state.capture.is_capturing(&output));
 }
 
+/// An output's blur (contract §5.7) lives exactly as long as something draws its scene: a live
+/// session, the mirror's users; no leak across sessions.
+#[test]
+fn the_blur_of_an_output_ends_with_its_last_session() {
+    let mut harness = Harness::new();
+    let output = harness.output.clone();
+    let blur = || capture_render::OutputBlur::default();
+
+    // Nothing captures the output: a context left over is dropped.
+    harness.state.capture.blurs.insert(output.downgrade(), blur());
+    harness.state.capture.prune_blurs();
+    assert!(harness.state.capture.blurs.is_empty());
+
+    let (_peer, _manager, session) = live_session(&mut harness, Options::empty());
+    let id = session_id(&harness, &_peer, &session);
+    harness.state.capture.blurs.insert(output.downgrade(), blur());
+    harness.state.capture.prune_blurs();
+    assert_eq!(harness.state.capture.blurs.len(), 1, "a live session keeps it");
+
+    harness.state.capture.stop_session(id);
+    harness.state.capture.prune_blurs();
+    assert!(harness.state.capture.blurs.is_empty(), "the stopped session took it along");
+
+    // An output that is gone takes its context too.
+    harness.state.capture.blurs.insert(output.downgrade(), blur());
+    drop(output);
+    harness.state.capture.prune_blurs();
+    assert!(harness.state.capture.blurs.is_empty());
+}
+
 /// Stopping all sharing holds: a replacement the client had on its way (the portal restarting a
 /// capture destroys the session and creates another on the same source object in one flush)
 /// opens stopped, and so does a cursor session on that object. A new share, on a new source

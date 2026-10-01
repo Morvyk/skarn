@@ -549,7 +549,9 @@ Skarn's overlays are never in it) drawn whole into a new `Abgr8888` texture in t
 thumbnails and mirrors keep `Clip` (portal D30). For the editor, `screenshot_ui_prepare` also draws
 each output's *display copy* in the output's own colour state and a lossless offscreen format
 (FP16 for HDR), unless the still can double as it, and sets `OutputColor::hold` so `hdr = "auto"`
-waits until `screenshot_ui_closed`. Window stills come from `window_scene`, with the frame from
+waits until `screenshot_ui_closed`. An output still shows the blur and the rule opacity as the screen does (its blurred surfaces' backdrops
+are drawn once, from a context that lives for the screenshot); a window still is the client's raw
+pixels. Window stills come from `window_scene`, with the frame from
 `decoration_frame` when asked for.
 
 **The editor (`src/ui/screenshot/`).** `ScreenshotUi` is a `Dialog` of the modal manager
