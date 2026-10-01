@@ -63,7 +63,12 @@ SDR white level and the transfer curve used to decode SDR content.
   window shadows, fades and anti-aliased edges are blended in PQ rather than in the
   gamma-2.2-ish space of SDR mode; the result differs slightly from SDR mode for
   such pixels (opaque pixels are unaffected). Compositing in linear light or in an
-  intermediate buffer is on the roadmap.
+  intermediate buffer is on the roadmap. The `opacity` of a window or layer rule
+  (`docs/EFFECTS.md`) is one more such element: the surface's alpha is multiplied by the rule's
+  and the result blends in PQ, so a dark window at `opacity = 0.85` over a bright desktop looks a
+  little darker than the same rule in SDR mode (the figures of "Translucent panels" below apply:
+  tens of codes for a 50 % dark fill over white, a few for 90 %). A surface with an opacity
+  below 1 is composited and never put on a plane. Blur is the exception, see "Blur" below.
 * **Translucent panels**: the panel's bar, popups, menus, toasts and cards are translucent
   sRGB SDR fills (the bar's default background is 94 % opaque, a popup's 96 %, a card's fill 5 %
   white, the wallpaper picker's and the polkit dialog's scrim 35 % black) and, like every
@@ -81,8 +86,34 @@ SDR white level and the transfer curve used to decode SDR content.
   what is behind it differs. The panel keeps its popups at least 90 % opaque
   (`PanelTheme::from_config`), which also bounds this effect; a user who sets a much more
   translucent `panel_background` sees the HDR/SDR difference grow. The fix is the
-  roadmap item above: compositing in linear light or in an intermediate buffer.
-  See `docs/UI-KIT.md` for how the kit draws.
+  roadmap item above: compositing in linear light or in an intermediate buffer. With
+  `[panel.effects]` blur on, the floor of the popups' background drops from 90 % to 40 %
+  opaque, because the blurred backdrop, not the desktop, is then what shows through (the
+  difference above applies to the fill's blend with that backdrop, which is an opaque,
+  correctly blurred picture: "Blur" below). See `docs/UI-KIT.md` for how the kit draws and
+  `docs/EFFECTS.md` for the panel's blur.
+* **Blur** (`docs/EFFECTS.md`): a blurred surface has a private backdrop, a copy of what is
+  behind it that is blurred in **linear light**, for SDR and PQ outputs alike. The copy is an FP16
+  texture in a *working colour state* (`render::blur::working_state`): extended-linear transfer in
+  the output's own primaries (BT.2020 on a PQ output, sRGB on an SDR one), 1.0 = the output's
+  `sdr_white` (203 cd/m² by default), values above 1.0 HDR highlights, nothing clamped. The scene
+  beneath is drawn into it by the ordinary shader path, which decodes every source to linear
+  light (`is_passthrough` is false for an extended-linear target, so even an sRGB source is
+  decoded); the blurred result is drawn into the frame tagged with the same working state, so the
+  ordinary conversion encodes it as PQ (or gamma 2.2/sRGB) with the usual `sdr_white` scale. The
+  blur of a 0 / 1000 cd/m² edge is therefore 500 cd/m² at its middle, where a blur of the PQ
+  codes would give about 90; an sRGB 0 / 255 edge gives the linear mean (about 186 of 255 in gamma 2.2), not 128. The
+  composite is opaque, so what a translucent window or panel blends with is an already
+  correct picture; only the final fill's blend is in PQ, as above. `brightness` scales the linear
+  colour (highlights included), `contrast` and `vibrancy` act on the SDR range (as a gamma 2.2
+  signal) and leave the part above SDR white alone, and `noise` is added in the encoded signal at
+  a fixed pixel position, so it never moves. Measured on the headless renderer against the CPU
+  reference (`render/blur/reference.rs`), at scales 1, 1.5 and 2: about 0.8/255 of error in SDR and
+  0.1/255 in PQ. On an **SDR** output HDR content under a blurred surface is not clipped at white
+  before it is blurred (the working state does not roll off or clip), so a bright highlight
+  can bleed into the blur; `hdr = "auto"` puts the output in HDR mode while HDR content is visible,
+  so this is a transient. Captures render in SDR, so a blurred or translucent surface in a
+  capture blends in the sRGB encoding, not in PQ as on your screen.
 * **Passthrough**: when `OutputColorState::is_passthrough` accepts a source (same
   curve and primaries as the framebuffer, or the SDR `gamma22` rule above), no
   arithmetic is done at all. PQ/BT.2020 client buffers on an HDR output are
