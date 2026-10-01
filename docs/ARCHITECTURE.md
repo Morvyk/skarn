@@ -1763,3 +1763,45 @@ HDR format changes. A connector registry retains disabled monitors independently
 It owns no modal session or input region. Hardware brightness lives in the settings application's
 private helper; its subprocess cancellation, device permissions and debounce logic never run on
 the compositor thread.
+
+## Settings application
+
+`settings/` builds `skarn-settings`, a normal iced 0.14 Wayland toplevel using tiny-skia, plus the
+private `skarn-settings-hardware` helper. The library needs only serde/toml_edit: `schema.rs` loads
+274 descriptors from `fields.toml`, `model.rs` owns draft/undo/rebase state, `document.rs` performs
+surgical comment-preserving edits and guarded atomic saves, `monitors.rs` implements pure layout
+geometry and `rules.rs` edits ordered effect arrays. The UI and hardware features are optional.
+
+The compositor's `config/settings_tests.rs` independently probes actual serde fields/defaults,
+checks every descriptor and panel kind, and validates the action-form seeds against the common IPC
+catalogue. `settings/tests/cli_fields.rs` additionally passes Model-produced samples, enum choices,
+numeric boundaries and resets to an explicitly selected real `skarn --check-config` binary.
+
+`app.rs` adapts the model to iced tasks/subscriptions; `view.rs` composes navigation, generated
+controls and the dedicated monitor/hotkey/rule editors. Slow work stays off the UI thread:
+validation and bounded subprocesses, installed choices/geocoding, cancellable portal requests,
+icon lookup and hardware writes. inotify and IPC subscriptions block on events instead of polling.
+Icon results carry the selected theme so a stale worker cannot overwrite newer icons. Optional
+startup tracing removes its frame subscription after the first frame. The only periodic task is
+the active preview countdown.
+
+A save prepares and validates a same-directory candidate, verifies the original bytes and file
+identity, retains one backup, then atomically renames and fsyncs. The inotify snapshot is reconciled
+after completion. External non-conflicting edits rebase; ordered-rule conflicts retain the whole
+list as the resolution unit. Imports are explicit whole-document drafts; ordinary fields only
+change their own TOML spans.
+
+For live output changes, `output_editor.rs` resolves wildcard inheritance and prepares a patch;
+`live.rs` owns a persistent query connection and a separate event stream. The compositor-owned
+preview lease restores prior overrides on cancellation, timeout or owner failure. Keep permits a
+bounded file handoff, and the exact candidate hash must reload and reach the requested state.
+`chord_capture.rs` uses its own cancellable connection so intercepted physical chords never leak
+into normal shortcuts. Hardware brightness uses a separate bounded JSON-lines worker with opaque
+discovered handles; the compositor never waits for DDC or sysfs access.
+
+`iced_test` simulators cover pages, forms, capture reducer/conflicts and canvas interactions.
+`e2e/tests/settings.rs` covers the real compositor additions; `settings_gui.rs` drives actual iced
+widgets as a client of a private headless session, verifies disk and live state, and optionally
+captures guide images. `settings/bench-startup.sh` uses the same isolation for startup/RSS/idle CPU
+measurements. The [user guide](SETTINGS.md), [design record](design/settings/01-design.md) and
+[real-display checklist](SETTINGS-TTY-CHECKLIST.md) describe usage and physical-hardware limits.

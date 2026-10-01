@@ -1,8 +1,9 @@
 # Skarn Settings: design and implementation contract
 
-Status: design, before implementation. Based on `cfa20cb` (the settings brief), checked on
-2026-10-01. Work starts on `pkg/SET.1`; nothing in this document describes shipped functionality
-unless it is explicitly labelled as existing. The governing brief is [00-brief.md](00-brief.md).
+Status: implemented through SET.9; acceptance results are recorded below. The original design
+baseline was `cfa20cb` on 2026-10-01. Sections describing the pre-settings checkout are historical;
+the implementation record, current source and user guide describe the delivered behavior.
+The governing brief is [00-brief.md](00-brief.md).
 
 `skarn-settings` is a normal Wayland toplevel, built with the file chooser's iced/tiny-skia stack.
 It edits Skarn's TOML and shows separately what the compositor is actually doing. Every supported
@@ -15,7 +16,7 @@ dark decoration presets, per-setting wildcard output inheritance, and release-tr
 hotkeys. The user subsequently approved the entire application, including the disconnect-safe
 monitor preview transaction and its headless backend support (§6).
 
-## 1. What the current checkout establishes
+## 1. What the original checkout established
 
 The implementation and existing tests take precedence over examples in the brief.
 
@@ -568,8 +569,8 @@ cleanup. Add client fixtures for unknown optional fields and unavailable feature
 |--------|-------------------|
 | `Output.brightness`, `Output.enabled`, HDR EDID metadata | Required monitor fields; SET.2 / SET.4. |
 | Runtime patch coverage for all colour parameters and clearing optional overrides | A preview must match the eventual file; SET.4. Absent means unchanged, an explicit clear list removes an override. |
-| Preview lease methods/status | Server-owned countdown, original-override restoration and persistence handoff; SET.4, pending approval. |
-| Headless output reconfiguration | Real process-boundary preview tests; SET.4, pending approval. |
+| Preview lease methods/status | Server-owned countdown, original-override restoration and persistence handoff; SET.4, approved and implemented. |
+| Headless output reconfiguration | Real process-boundary preview tests; SET.4, approved and implemented. |
 | `identify-outputs` | Brief per-output label via native overlay; SET.4. |
 | Capture lifecycle | One connection's bounded chord capture and modifier feedback; SET.5. |
 | Bind origin/flags/pointer rows | All effective hotkeys with editable source attribution; SET.5. |
@@ -677,8 +678,8 @@ behavior and any remaining work; it cannot declare all nine packages complete af
 | 2026-10-01 D9 | Press/release is a new config `on` flag; runtime IPC's existing `both` remains distinct. Custom descriptions use comments. | Avoids writing currently unsupported bind keys; implementation tests/documentation required. |
 | 2026-10-01 D10 | Physical brightness remains device state; software brightness is the persistent compositor setting. Captures remain undimmed. | Proposed implementation semantics, documented in §7. |
 | 2026-10-01 Q1 | Add compositor-owned preview leases with bounded persistence handoff, restore previous overrides, and extend headless reconfiguration. | **Approved.** After the KDE comparison the user said “yeah go ahead and make the entire application.” |
-| 2026-10-01 D11 | Install private helper binaries plus a public settings command symlink and icon; use preview PNG tests as the chooser currently does. | Reconciles command/install requirements with actual repository conventions. |
-| 2026-10-01 D12 | Consulted KScreen/KWin 6.7.5 and development sources at the user's request. Adopt the 15-second confirmation UX and prior-state restoration; KDE's timer is client-owned, whereas this brief also requires rollback after disconnection. | Evidence and recommendation added to §6; Q1 remains pending. |
+| 2026-10-01 D11 | Install the public settings binary in BINDIR, private hardware helper in SKARN_LIBEXECDIR and icon; use preview PNG tests as the chooser currently does. | Reconciles command/install requirements with actual repository conventions. |
+| 2026-10-01 D12 | Consulted KScreen/KWin 6.7.5 and development sources at the user's request. Adopt the 15-second confirmation UX and prior-state restoration; KDE's timer is client-owned, whereas this brief also requires rollback after disconnection. | Evidence and recommendation added to §6; Q1 subsequently approved. |
 
 All questions are settled. Proceed through the package gates without asking for these approvals again.
 
@@ -801,3 +802,74 @@ any-of, exclusions, flags and panel groups. Results are invalidated after editin
 different rule. IPC clips long titles and exposes only the primary X11 type, so the UI labels the
 snapshot's limits. Native panel results are possible kind/output pairs, not a claim those surfaces
 are currently open. Simulator tests cover all rule types and every per-kind defaults table.
+
+2026-10-01, SET.9: installed-file rules, desktop entry and native SVG icon, expandable long help,
+selected sidebar styling, search-result heading and stale icon-result protection. Added isolated
+real-window coverage for a field save/live readback, preserved comments/backup, Super+L capture,
+conflict replacement/new bind and display Preview/Keep persistence. The CLI matrix validates 840
+Model-produced files across all 274 fields. Screenshots are generated by that private scenario.
+The startup runner clears inherited sockets and creates temporary HOME/XDG/bus environments;
+five warm launches on the optimised development build measured first frames 39.4/39.9/40.0/40.2/
+52.8 ms, median RSS 41,388 KiB, and zero process CPU ticks over a two-second idle sample, at
+3840×2160 scale 1.5. These are local measurements, not release or physical presentation guarantees.
+
+Delivered qualifications: all connected-output changes, including position/brightness, use the
+same confirmation transaction (more conservative than optional immediate placement). Clock/date
+previews refresh on edits, keeping idle windows timer-free. The blur sample is an illustrative CPU
+preview. The rule tester documents clipped titles/primary X11 types and lists potential panel
+kinds. Hardware brightness is device state and uses existing permissions, not persistent TOML or
+privilege escalation. The GUI requires Wayland even when its compositor IPC connection is offline.
+No real DRM modeset/HDR/VRR/hotplug/input/DDC/backlight claims are made; see the unchecked
+[TTY checklist](../../SETTINGS-TTY-CHECKLIST.md), including unallocated CRTC inventory and physical
+rollback failure cases. Final acceptance evidence follows the package gate.
+
+### Delivered package commits
+
+All packages used their `pkg/SET.n` branches and merged only after their check/clippy/test gates.
+The implementation commits (chronological within each row) are:
+
+| Package | Commits | Scope |
+| --- | --- | --- |
+| Design | `32f6a4b`, `814e7d9` | Brief decisions and KDE comparison |
+| SET.1 | `0f2bbc1`, `2bf6e35` | Shell/schema and safe file editing/reconciliation |
+| SET.2 | `6ac6f68`, `8c537af` | Linear-light brightness and hardware helper |
+| SET.3 | `1972b3a`, `0a79521` | Layout geometry and interactive canvas |
+| SET.4 | `233d6b5`, `dee5588`, `d42d3d0` | Server preview lease, prepared saves, monitor controls |
+| SET.5 | `243b4a0`, `fb4d558`, `eed69b4`, `9ed604f` | Capture/release binds, origins and protocol fixtures |
+| SET.6 | `4ede63e` | Unified shortcuts and typed action forms |
+| SET.7 | `724ba10` | Typed pages, appearance, portal, import/export |
+| SET.8 | `f58261d` | Ordered effect rules and match testing |
+| SET.9 | `c7d9073` | Delivery, polish, GUI/CLI scenarios and startup benchmark; accompanying documentation commit completes the package |
+
+### Final acceptance, 2026-10-01
+
+- `cargo check --workspace --all-targets`: passed.
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed, zero warnings.
+- `RUST_TEST_THREADS=4 settings/run-isolated.py cargo test --workspace`: passed, process exit 0.
+  The compositor ran 2,065 tests with 36 intentionally ignored; opt-in e2e scenarios were then
+  run separately. The settings binary's 40 tests passed, along with the library/file/model/
+  geometry/hardware/schema tests. Delivery fixtures verify the new binaries, desktop entry and
+  icon under a temporary staging directory and remove them again; no system installation occurred.
+- Explicit real CLI: 840 Model-generated files across 274 fields accepted, including resets,
+  choices and numeric boundaries. Drift tests and action-form parser checks passed.
+- `settings.rs`: all eight real headless compositor scenarios passed under Vulkan/sync validation.
+  `settings_gui.rs`: the real application save/live readback, Super+L capture/conflict replacement,
+  Preview/Keep and Esc/Revert scenario passed under the same validation. Screenshots were refreshed.
+- `skarn --test-renderer`: 329 checks passed, zero failures, with Khronos validation and sync
+  validation enabled; no VUID errors or synchronization hazards.
+- Five-run fractional-scale startup benchmark passed; values are recorded above. Desktop entry
+  validation and interrupted-runner cleanup checks passed. All test processes and private
+  directories were removed. The user's running compositor/configuration was not accessed.
+
+The first workspace attempt was interrupted during compilation. Two later attempts completed all
+2,065 root tests but then reported SIGSEGV at process shutdown. This was **not counted as a pass**.
+The same binary subsequently exited normally in a direct run, under GDB directly and through Cargo,
+and in the final normal full-workspace run. No cause was established and no speculative compositor
+change was made. Preserve this as a test-infrastructure follow-up if it recurs; successful assertion
+counts alone must never mask a nonzero process exit. Logs for the gate, investigation, generated-file
+matrix, benchmark and validated scenarios are in the dedicated settings build lane as `SET.9-*.log`.
+
+Physical acceptance remains the explicit follow-up in `docs/SETTINGS-TTY-CHECKLIST.md`: real DRM
+modesets/rollback, HDR/VRR, hotplug, physical keyboards, DDC/CI and laptop backlights, plus portal and
+installed-theme integration. The application and its automated acceptance are complete; those
+checks require an authorised disposable hardware session.

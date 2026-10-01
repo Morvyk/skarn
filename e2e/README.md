@@ -350,3 +350,22 @@ scenario! {
 A new test client or probe is a `[[bin]]` of `e2e/Cargo.toml` in `src/bin/`. The crate is edition
 2024; format a new file with `rustfmt --edition 2024 --config max_width=120 <file>`, never
 `cargo fmt` over the tree.
+
+### Settings application
+
+Build the GUI as well as the usual test binaries. The wrapper clears inherited display/socket
+variables, creates private HOME/XDG directories and explicitly selects the Quickshell fixture:
+
+```sh
+export CARGO_TARGET_DIR=/home/morvyk/.cache/skarn/target/lanes/settings
+settings/run-isolated.py cargo build -p skarn -p skarn-e2e -p skarn-settings --bins
+SKARN_E2E=1 SKARN_E2E_VALIDATION=1 settings/run-isolated.py cargo test -p skarn-e2e --test settings --test settings_gui
+```
+
+`settings` covers brightness/captures, output preview Keep/Revert/timeout/disconnection, headless
+HDR/modes/reload/hotplug, identify, chord capture and release binds. `settings_gui` launches the
+real Wayland application, edits and saves a field, captures Super+L, replaces a conflict and keeps
+a display preview; it asserts preserved comments, the backup, file contents and live IPC values.
+Set `SKARN_SETTINGS_SCREENSHOTS` to an explicit directory to export screenshots from that scenario.
+No helper discovers or changes actual hardware. `settings/bench-startup.sh [--release] [RUNS]`
+runs `settings_startup` on a private 3840×2160 output at scale 1.5 and prints JSON measurements.

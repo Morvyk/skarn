@@ -652,6 +652,12 @@ browser the same way. Install qt6-wayland then, or set `chromium_prefer_qt6 = fa
 
 ## Configuration
 
+Open **Skarn Settings** from the application launcher or run `skarn-settings` for the graphical
+editor: monitor arrangement and safe display previews, unified hotkeys, appearance, effects rules,
+and every configuration field. Apply validates edits and preserves handwritten comments; offline
+file editing is available. See the [Settings guide](docs/SETTINGS.md) for screenshots and usage.
+
+
 Skarn reads `$XDG_CONFIG_HOME/skarn/config.toml` (usually `~/.config/skarn/config.toml`). The file is
 optional: without it every output runs at its preferred mode in SDR and the
 [default bindings](#key-bindings) apply. `config.example.toml` in this repository documents every key
@@ -670,7 +676,7 @@ The tables, briefly (see the example file for details):
 | Table | Keys |
 |-------|------|
 | `[general]` | `panel` (false: draw the native panel, see [The native panel](#the-native-panel)), `cursor_theme`, `cursor_size`, `repeat_delay` (600 ms), `repeat_rate` (25 Hz), `keyboard_layout`/`keyboard_variant`/`keyboard_model`/`keyboard_options`/`keyboard_rules` (the system's layout when unset), `xwayland` (true), `portal` (true: start xdg-desktop-portal-skarn, see [The portal](#the-portal)), `export_environment` (true: export the session environment to D-Bus and systemd), `chromium_prefer_qt6` (true, see [Chromium-based browsers and Qt](#chromium-based-browsers-and-qt)), `startup` (commands run once through `sh -c`, once the portal is ready or after 2 s), `env` (variables for every program Skarn starts), `default_binds` (true: start from the [default bindings](#key-bindings)) |
-| `[outputs."DP-1"]` (or `"*"` for defaults) | `enabled`, `mode` (`"3840x2160@144"`, `"max"`), `position`, `scale` (`1.5`), `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` (`"off"`/`"on"`/`"auto"`) |
+| `[outputs."DP-1"]` (or `"*"` for defaults) | `brightness` (0.05–1.0), `enabled`, `mode` (`"3840x2160@144"`, `"max"`), `position`, `scale` (`1.5`), `transform`, `hdr` (`"off"`/`"on"`/`"auto"`), `sdr_white` (203 cd/m²), `sdr_transfer`, `max_luminance`, `min_luminance`, `max_fall`, `auto_hdr_timeout`, `vrr` (`"off"`/`"on"`/`"auto"`) |
 | `[input]` | `accel_profile` (`"adaptive"`/`"flat"`), `accel_speed` (-1 to 1, 0), `virtual_devices` (true: unsandboxed programs may add virtual keyboards and pointers), `shortcuts_inhibit` (true: honour an application's keyboard-shortcuts-inhibit), `focus_follows_mouse` (false) |
 | `[binds]` | `"Chord" = action` entries merged over the defaults, see [Key bindings](#key-bindings) |
 | `[decorations]` | `titlebar_height` (30), `border_width` (4), `resize_handle_width` (8), `corner_radius` (10), `font`, `font_size` (13), `bold`, `icon_theme`, `active_background`, `active_text`, `inactive_background`, `inactive_text`, `active_border`, `inactive_border`, `button_hover`, `close_hover` (`"#rrggbb[aa]"`), `accent` and fourteen `panel_*` colours (the panel's; Breeze Dark defaults); Skarn's dialogs, the screenshot editor, the file chooser and the panel use them too |
