@@ -47,6 +47,8 @@
 
 mod dispatch;
 pub mod params;
+#[cfg(test)]
+mod scrgb_tests;
 
 use std::{
     collections::HashMap,
