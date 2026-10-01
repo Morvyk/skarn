@@ -42,7 +42,6 @@ use smithay::{
     backend::{
         allocator::{format::FormatSet, Modifier},
         drm::{compositor::FrameFlags, DrmDeviceFd, DrmNode, NodeType, VrrSupport},
-        renderer::ImportDma,
     },
     output::{Mode as WlMode, Output, PhysicalProperties, Subpixel},
     reexports::{
@@ -580,7 +579,7 @@ fn open_render_node(node: DrmNode) -> Result<DrmDeviceFd, String> {
 fn add_render_device(state: &mut Skarn, render_node: DrmNode, renderer: VulkanRenderer) {
     // Explicit modifiers only, as on KMS.
     let dmabuf_formats: FormatSet = renderer
-        .dmabuf_formats()
+        .client_dmabuf_formats()
         .iter()
         .filter(|format| format.modifier != Modifier::Invalid)
         .copied()

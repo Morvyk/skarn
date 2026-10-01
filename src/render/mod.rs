@@ -457,6 +457,25 @@ impl VulkanRenderer {
         self.formats.render_formats.clone()
     }
 
+    /// DMA-BUF formats advertised to clients, with device-specific presentation workarounds.
+    /// `ImportDma::dmabuf_formats` still describes every format the renderer can sample.
+    pub fn client_dmabuf_formats(&self) -> FormatSet {
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // SAFETY: the physical device belongs to this live instance.
+        unsafe {
+            self.device.instance.get_physical_device_properties2(self.device.physical, &mut properties);
+        }
+        let formats = format::client_dmabuf_formats(&self.formats.dmabuf_formats, driver.driver_id);
+        if formats.iter().count() != self.formats.dmabuf_formats.iter().count() {
+            tracing::info!(
+                device = %self.device.name,
+                "withholding XR30/AR30 from client dmabuf feedback to avoid NVIDIA red/blue swaps"
+            );
+        }
+        formats
+    }
+
     /// The longest side of an image this renderer renders into, offscreen texture or imported
     /// dma-buf: the device's image and framebuffer limits (window captures stay within it).
     pub fn max_target_side(&self) -> i32 {

@@ -640,6 +640,9 @@ pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
         report.pixel("copy_texture texel (3,3) blue (RGBA)", texel(3, 3), [0, 0, 255, 255], 0);
     }
 
+    // ---- (9b) packed 10-bit source channel order, including alpha-less formats ----------
+    ten_bit_channel_checks(&mut renderer, &mut report)?;
+
     // ---- (10) HDR: FP16 PQ/BT.2020 target, conversion, passthrough, PQ on SDR ------------
     let fp16_modifiers: Vec<Modifier> = renderer
         .render_formats()
@@ -1296,6 +1299,57 @@ const ROLLOFF: HdrToSdr = HdrToSdr::Rolloff {
     knee: math::ROLLOFF_KNEE,
     peak_cap: 1015.0,
 };
+
+/// Feed known packed pixels through the sampler and fragment shader. In particular, hiding
+/// XR30 from NVIDIA client negotiation must not change the renderer's interpretation of it.
+fn ten_bit_channel_checks(renderer: &mut VulkanRenderer, report: &mut Report) -> Result<(), Box<dyn Error>> {
+    let colors: [[u32; 3]; 3] = [[1023, 128, 32], [7, 1023, 255], [31, 3, 1023]];
+    for (format, red_high, alpha) in [
+        (Fourcc::Argb2101010, true, 3),
+        (Fourcc::Xrgb2101010, true, 0),
+        (Fourcc::Abgr2101010, false, 3),
+        (Fourcc::Xbgr2101010, false, 0),
+    ] {
+        if !renderer.mem_formats().any(|f| f == format) {
+            println!("note: skipping 10-bit channel check for unsupported {format:?}");
+            continue;
+        }
+        let bytes: Vec<u8> = colors
+            .iter()
+            .flat_map(|&[r, g, b]| {
+                let word = if red_high {
+                    (alpha << 30) | (r << 20) | (g << 10) | b
+                } else {
+                    (alpha << 30) | (b << 20) | (g << 10) | r
+                };
+                word.to_le_bytes()
+            })
+            .collect();
+        let source = renderer.import_memory(&bytes, format, Size::from((3, 1)), false)?;
+        let name = format!("10-bit {format:?} channel order");
+        let pixels = render_abgr(renderer, report, &name, OutputColorState::SDR, (3, 1), |frame| {
+            frame.render_texture_from_to(
+                &source,
+                buffer_rect(3.0, 1.0),
+                rect(0, 0, 3, 1),
+                &[rect(0, 0, 3, 1)],
+                &[],
+                Transform::Normal,
+                1.0,
+            )
+        })?;
+        for (i, color) in colors.iter().enumerate() {
+            let rgb = color.map(|c| (c as f32 * 255.0 / 1023.0).round() as u8);
+            report.pixel(
+                &format!("{name}, pixel {i}"),
+                pixels[i * 4..i * 4 + 4].try_into().unwrap(),
+                [rgb[0], rgb[1], rgb[2], 255],
+                1,
+            );
+        }
+    }
+    Ok(())
+}
 
 /// Draws `draw` into a fresh `w`x`h` Abgr8888 texture with the renderer in `state`, and reads
 /// it back as R, G, B, A bytes.

@@ -222,6 +222,22 @@ the content then on screen. Explicit changes (`toggle-hdr`, a reload, hotplug) a
 held.
 Clients with a colour-management surface feedback object get `preferred_changed`.
 
+## NVIDIA 10-bit client buffers
+
+With NVIDIA's proprietary Vulkan driver, the linux-dmabuf global and surface
+feedback omit `XRGB2101010` (XR30)
+and `ARGB2101010` (AR30). DOOM: The Dark Ages selected XR30 on an RTX 5090 with
+driver 615.71.09 and displayed red and blue swapped, including with Wineland
+20260930. This workaround steers client format negotiation to `XBGR2101010` /
+`ABGR2101010` or FP16. It needs a compositor restart because the advertised format
+table is built at startup. Confirm the selected format in Skarn's dma-buf import
+log when retesting a game.
+
+The renderer retains the standard DRM-to-Vulkan mapping and full import/render
+support for all four 10-bit formats. Other drivers, including NVK, keep their advertised
+formats. The swapchain recreation loop observed alongside DOOM's swapped colours
+has not yet been established to have the same cause.
+
 ## wp_color_management_v1
 
 Implemented in `src/color/protocol/` (version 1 of the protocol; the bindings in

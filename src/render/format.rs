@@ -62,6 +62,23 @@ pub fn format_entry(fourcc: Fourcc) -> Option<FormatEntry> {
     FORMAT_TABLE.iter().copied().find(|e| e.fourcc == fourcc)
 }
 
+/// Formats offered to Wayland clients, which may be narrower than our import capabilities.
+///
+/// NVIDIA's native Vulkan WSI can select XR30 for HDR games and produce swapped red/blue
+/// channels (observed with DOOM: The Dark Ages on 615.71.09). Offer the XB30/AB30 ordering
+/// instead. Keep the actual import and render-target tables intact: this is a client format
+/// negotiation workaround, not a different interpretation of DRM's packed pixel layout.
+pub fn client_dmabuf_formats(formats: &FormatSet, driver_id: vk::DriverId) -> FormatSet {
+    formats
+        .iter()
+        .copied()
+        .filter(|format| {
+            driver_id != vk::DriverId::NVIDIA_PROPRIETARY
+                || !matches!(format.code, Fourcc::Argb2101010 | Fourcc::Xrgb2101010)
+        })
+        .collect()
+}
+
 /// The component swizzle for an image view: `X` formats read alpha as one.
 pub fn component_mapping(has_alpha: bool) -> vk::ComponentMapping {
     vk::ComponentMapping {
@@ -224,5 +241,36 @@ impl FormatSupport {
         self.plane_count
             .get(&(vk, u64::from(effective_modifier(modifier))))
             .copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvidia_client_formats_preserve_other_orderings_and_import_support() {
+        let formats: FormatSet = FORMAT_TABLE
+            .iter()
+            .flat_map(|entry| {
+                [Modifier::Linear, Modifier::from(0x0300_0000_00e0_8014)].map(|modifier| Format {
+                    code: entry.fourcc,
+                    modifier,
+                })
+            })
+            .collect();
+        let advertised = client_dmabuf_formats(&formats, vk::DriverId::NVIDIA_PROPRIETARY);
+        let support = FormatSupport {
+            dmabuf_formats: formats.clone(),
+            ..Default::default()
+        };
+        for format in formats.iter() {
+            let rgb10 = matches!(format.code, Fourcc::Argb2101010 | Fourcc::Xrgb2101010);
+            assert_eq!(advertised.contains(format), !rgb10, "{format:?}");
+            assert!(support.supports_texture(*format), "withheld formats remain importable");
+        }
+        for driver in [vk::DriverId::MESA_RADV, vk::DriverId::INTEL_OPEN_SOURCE_MESA, vk::DriverId::MESA_NVK] {
+            assert!(client_dmabuf_formats(&formats, driver).iter().eq(formats.iter()));
+        }
     }
 }

@@ -24,7 +24,6 @@ use smithay::{
             output::{DrmOutputManager, DrmOutputRenderElements},
             CreateDrmNodeError, DrmDevice, DrmDeviceFd, DrmError, DrmEvent, DrmNode, DrmSurface,
         },
-        renderer::ImportDma,
         session::{libseat, Session},
     },
     desktop::{Space, Window},
@@ -249,7 +248,7 @@ impl Skarn {
             .copied()
             .collect();
         let dmabuf_formats: FormatSet = renderer
-            .dmabuf_formats()
+            .client_dmabuf_formats()
             .iter()
             .filter(|format| format.modifier != Modifier::Invalid)
             .copied()
