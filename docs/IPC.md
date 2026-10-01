@@ -281,6 +281,7 @@ peer may call it. Params in *italics* are optional, with their defaults. Every m
 | `focused-workspace` | *`output`* (default: the focused output) | `{workspace: Workspace \| null}`: that output's active workspace | read |
 | `outputs` | – | `{outputs: [Output]}` by position (x, then y) | read |
 | `output-settings` | – | `{outputs: [OutputSettings], revision, config_reloads}`, including disabled connectors | read |
+| `capture-chord` | – | `{chord?, clear, reason}` after one physical chord or ten seconds | binds |
 | `identify-outputs` | – | `{}`, shows connector labels for three seconds | output |
 | `preview-outputs` | `outputs`: complete patches, `revision`, `config_reloads`, `candidate_sha256` | `{lease, state, remaining_ms, message}`, after applying the trial | output |
 | `keep-output-preview` | `lease` | preview state; enters one five-second persistence window | output |
@@ -579,7 +580,7 @@ canonical form `{"name":{fields}}`, fields at their defaults left out.
 
 Names are kebab-case, fields snake_case. `center-window` is the one alias (of `centre-window`).
 
-In `[binds]` a value may also carry the bind flags `repeat`, `when-locked` and `when-inhibited`
+In `[binds]` a value may also carry the bind flags `repeat`, `when-locked`, `when-inhibited` and `on`
 as extra keys of the same table, and `"none"` removes a default binding. Flags belong to bindings,
 not to actions: the IPC does not accept them. They, the default bindings and the key filter are
 described in `docs/WORKSPACES.md` ("Key bindings").
@@ -864,6 +865,7 @@ own binds, subscribed or not.
 | `bind-added` | `bind` | a bind exists or changed (a reload, a runtime bind, a global shortcut) |
 | `bind-removed` | `id` | a bind is gone |
 | `bind-triggered` | `id`, `state`: `"press"` \| `"release"` | a notification: a runtime bind of this connection was pressed or released |
+| `chord-capture-progress` | `modifiers`: canonical held modifier prefix | owner-only progress while `capture-chord` is pending |
 | `bind-revoked` | `id`, `reason`: `"config"` | a runtime bind of this connection was taken away by a reload |
 | `config-changed` | `config` | the snapshot of `config`, and every load or reload attempt |
 | `capture-changed` | `sessions` | the snapshot of `capture`, and any change of the capture sessions |
@@ -1642,3 +1644,27 @@ replacement request clears them. The method replies with `{}` immediately.
 The outputs event topic also carries `output-settings-changed {}` when the physical connector
 inventory changes, including disabled connectors. Settings clients refresh `output-settings` in
 response; existing replicas may ignore this notification without changing their enabled outputs.
+
+### Chord capture and bind origins
+
+`capture-chord {}` (class `binds`, feature `capture-chord`) waits for one **physical** chord.
+The connection alone receives `chord-capture-progress {modifiers}` while it waits. The reply has
+`chord` in config canonical spelling, `clear = true` for Backspace/Delete, or a `reason` for
+cancellation. Escape cancels. Ten seconds, connection loss, lock, a dialog, an input device
+removal or a VT change also ends capture. Only one connection may capture; another gets `busy`.
+The captured presses and their releases are suppressed before config, runtime and portal binds.
+VT switching remains available. Mouse chords need a modifier; unmodified clicks keep waiting.
+Synthetic input cannot satisfy capture. Rust clients can use `Client::call_with_events` for progress.
+
+`binds` and its snapshot include keyboard and pointer defaults and explicit unbinds. Each config
+entry exposes `origin` (`default`, `panel-default`, `config`, `switcher`), `value` (the exact bind
+value including flags), `default_value` (the built-in value it replaces, if any) and `on`.
+An explicit unbind has `value = "none"` and no action. Client/portal binds remain read-only and
+keep their owner/application. The `bind-origins` feature advertises this addition.
+
+In `[binds]`, `on = "release"` latches a keyboard action on the matching press and fires once when
+that same key is released, even when a modifier was released first. `on = "press"` is the default
+and is omitted by the editor. Release cannot combine with `repeat`; interactive pointer binds
+remain press-only. Lock/dialog transitions, reload, input device removal and VT switching cancel
+held release actions. Synthetic actions retain the originating connection's permissions.
+The `release-binds` feature advertises support.

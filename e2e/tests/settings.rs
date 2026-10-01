@@ -1,5 +1,6 @@
 //! Settings changes exercised through a real isolated headless compositor.
 use skarn_e2e::*;
+use skarn_e2e::testctl::Press;
 
 scenario! {
     /// Display dimming includes the final scene, while a native still stays undimmed.
@@ -203,6 +204,100 @@ scenario! {
         let status = s.ipc().call(&OutputPreviewStatusParams { lease: trial.lease }).unwrap();
         assert_eq!(status.state, "reverted");
         assert_eq!(s.ipc().outputs()[0].scale, 1.25);
+        Ok(())
+    }
+}
+
+scenario! {
+    /// Capture owns physical input before config shortcuts, reports modifiers only to its
+    /// connection, and suppresses both halves of keyboard and mouse chords.
+    fn settings_capture_chords_and_release_bindings() -> Result<(), Skip> {
+        use skarn_ipc::{Client as IpcClient, Event};
+        use skarn_ipc::request::*;
+        use std::{sync::mpsc, time::Duration};
+        gate()?;
+        let s = SessionBuilder::new().no_outputs().output("TEST", 1024, 768, 60)
+            .config("[binds]\n\"Super+L\" = { configure-output = { output = \"TEST\", brightness = 0.6 }, on = \"release\" }\n").start()?;
+        let client = s.solid_window("capture-target", [60, 80, 100]);
+        s.wait_window(|w| w.app_id == "capture-target" && w.focused);
+        let capture = |chord: &str| {
+            let path = s.ipc().path().to_owned();
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let mut client = IpcClient::connect_with(&path, "capture-test", Some(Duration::from_secs(12))).unwrap();
+                let mut progress = Vec::new();
+                let reply = client.call_with_events(&CaptureChordParams {}, |event| {
+                    if let Event::ChordCaptureProgress { modifiers } = event { progress.push(modifiers); let _ = tx.send(()); }
+                }).unwrap();
+                (reply, progress)
+            });
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(s.ipc().call(&CaptureChordParams {}).is_err(), "another capture cannot take the seat");
+            if chord == "Super+MouseLeft" {
+                s.ctl().pointer_button(0x110, Press::Tap); // A bare click keeps capturing.
+                s.ctl().key(125, Press::Pressed);
+                s.ctl().pointer_button(0x110, Press::Tap);
+                s.ctl().key(125, Press::Released);
+            } else { s.ctl().chord(chord, Press::Tap); }
+            worker.join().unwrap()
+        };
+        let (reply, progress) = capture("Super+L");
+        assert_eq!(reply.chord.as_deref(), Some("Super+l"));
+        assert!(progress.iter().any(|mods| mods == "Super"));
+        assert_eq!(s.ipc().outputs()[0].brightness, 1.0);
+        let (reply, _) = capture("Alt+Tab");
+        assert_eq!(reply.chord.as_deref(), Some("Alt+Tab"));
+        let (reply, _) = capture("XF86AudioRaiseVolume");
+        assert_eq!(reply.chord.as_deref(), Some("XF86AudioRaiseVolume"));
+        assert_eq!(capture("Super+MouseLeft").0.chord.as_deref(), Some("Super+MouseLeft"));
+        assert!(capture("BackSpace").0.clear);
+        assert_eq!(capture("Escape").0.reason, "cancelled");
+        s.wait_idle();
+        assert!(!client.json_lines().iter().any(|event| event["event"] == "key"), "captured presses and releases stay out of the client");
+
+        // A release bind remembers the matching press, even if its modifiers came up first.
+        s.ctl().key(125, Press::Pressed);
+        s.ctl().key(38, Press::Pressed);
+        assert_eq!(s.ipc().outputs()[0].brightness, 1.0);
+        s.ctl().key(125, Press::Released);
+        s.ctl().key(38, Press::Released);
+        assert_eq!(s.ipc().outputs()[0].brightness, 0.6);
+        let binds = s.ipc().call(&BindsParams::default()).unwrap().binds;
+        let bind = binds.iter().find(|b| b.chord == "Super+l").unwrap();
+        assert_eq!(bind.origin, "config");
+        assert_eq!(bind.on, Some(skarn_ipc::model::BindOn::Release));
+        assert!(bind.value.as_ref().unwrap().to_value()["on"] == "release");
+        Ok(())
+    }
+
+    /// A dead capture owner relinquishes the seat; a timeout is also a terminal cancellation.
+    fn settings_capture_disconnect_and_timeout() -> Result<(), Skip> {
+        use skarn_ipc::{Client as IpcClient, Event};
+        use skarn_ipc::request::*;
+        use std::{os::fd::AsFd, sync::mpsc, time::Duration};
+        gate()?;
+        let s = SessionBuilder::new().start()?;
+        let path = s.ipc().path().to_owned();
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut client = IpcClient::connect_with(&path, "capture-cancel", Some(Duration::from_secs(12))).unwrap();
+            let cancel = client.as_fd().try_clone_to_owned().unwrap();
+            let mut cancel = Some(cancel);
+            client.call_with_events(&CaptureChordParams {}, |event| if matches!(event, Event::ChordCaptureProgress { .. }) {
+                if let Some(cancel) = cancel.take() { tx.send(cancel).unwrap(); }
+            })
+        });
+        let cancel = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        rustix::net::shutdown(&cancel, rustix::net::Shutdown::Both).unwrap();
+        assert!(worker.join().unwrap().is_err());
+        drop(cancel);
+        // Sync on a separate connection ensures the closed owner's requests have drained.
+        s.ipc().call(&SyncParams {}).unwrap();
+        let path = s.ipc().path().to_owned();
+        let mut client = IpcClient::connect_with(&path, "capture-timeout", Some(Duration::from_secs(12))).unwrap();
+        let reply = client.call(&CaptureChordParams {}).unwrap();
+        assert_eq!(reply.reason, "timed out");
+        assert!(!client.call(&SessionParams {}).unwrap().session.locked);
         Ok(())
     }
 }

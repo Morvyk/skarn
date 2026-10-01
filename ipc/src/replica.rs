@@ -134,7 +134,7 @@ impl Replica {
             | Event::Custom { .. }
             | Event::EventsLost { .. }
             | Event::Shutdown { .. }
-            | Event::OutputSettingsChanged {} | Event::Unknown => false,
+            | Event::OutputSettingsChanged {} | Event::ChordCaptureProgress { .. } | Event::Unknown => false,
         };
         match topic {
             Some(topic) if changed => topic.into(),

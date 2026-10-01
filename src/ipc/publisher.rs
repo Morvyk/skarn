@@ -181,7 +181,7 @@ fields!(Output; name, description, make, model, serial, pnp_id, physical_size_mm
     overridden);
 fields!(Layer; id, namespace, output, layer, geometry, anchor, exclusive_zone, keyboard_interactivity, focused,
     pid, program, effects);
-fields!(Bind; id, chord, description, source, action, owner, app_id, on);
+fields!(Bind; id, chord, description, source, action, owner, app_id, on, origin, value, default_value);
 
 /// An object of a keyed topic.
 pub trait Object: Clone + PartialEq + Fields {

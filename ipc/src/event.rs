@@ -240,6 +240,8 @@ pub enum Event {
     },
     /// Physical connector inventory changed, including disabled monitors. Query output-settings.
     OutputSettingsChanged {},
+    /// Held modifiers during an owner-only physical chord capture.
+    ChordCaptureProgress { modifiers: String },
     FocusChanged {
         focus: Focus,
     },
@@ -347,6 +349,7 @@ impl Event {
         "output-changed",
         "output-removed",
         "output-settings-changed",
+        "chord-capture-progress",
         "focus-changed",
         "keyboard-changed",
         "cursor-changed",
@@ -388,6 +391,7 @@ impl Event {
             Event::OutputChanged { .. } => "output-changed",
             Event::OutputRemoved { .. } => "output-removed",
             Event::OutputSettingsChanged {} => "output-settings-changed",
+            Event::ChordCaptureProgress { .. } => "chord-capture-progress",
             Event::FocusChanged { .. } => "focus-changed",
             Event::KeyboardChanged { .. } => "keyboard-changed",
             Event::CursorChanged { .. } => "cursor-changed",
@@ -453,7 +457,7 @@ impl Event {
             | Event::EventsLost { .. }
             | Event::Unsubscribed { .. }
             | Event::Shutdown { .. }
-            | Event::Unknown => return None,
+            | Event::ChordCaptureProgress { .. } | Event::Unknown => return None,
         })
     }
 

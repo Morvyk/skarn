@@ -841,16 +841,42 @@ impl Skarn {
     /// Every bind in match order (contract A28): `[binds]`, the connections' runtime binds, then
     /// the portal's global shortcuts, the switcher's chords.
     pub(crate) fn ipc_binds(&self) -> Vec<Bind> {
+        let defaults = |chord: &crate::config::Chord| {
+            crate::config::panel_default_binds().into_iter().chain(crate::config::default_binds())
+                .find(|bind| bind.chord() == *chord)
+        };
+        let value = |bind: &crate::config::Keybind| skarn_ipc::bind::BindValue::Bind {
+            action: bind.action.clone(), flags: skarn_ipc::bind::BindFlags {
+                repeat: bind.repeat, on_release: bind.on_release, when_locked: bind.locked, when_inhibited: bind.inhibited,
+            }
+        };
         let config = self.binds.iter().map(|bind| {
             let chord = bind.chord();
+            let panel_default = crate::config::panel_default_binds().iter().any(|default| default.chord() == chord && default.action == bind.action);
             Bind {
                 id: super::binds::config_bind_id(&chord),
-                chord: chord.canonical(),
-                description: chord.describe(),
-                source: BindSource::Config,
-                action: Some(bind.action.clone()),
+                chord: chord.canonical(), description: chord.describe(), source: BindSource::Config,
+                origin: if bind.origin == crate::config::BindOrigin::Config { "config" } else if panel_default { "panel-default" } else { "default" }.into(),
+                action: Some(bind.action.clone()), value: Some(value(bind)), default_value: defaults(&chord).map(|bind| value(&bind)),
+                on: Some(if bind.on_release { skarn_ipc::model::BindOn::Release } else { skarn_ipc::model::BindOn::Press }),
                 ..Bind::default()
             }
+        });
+        let pointer = self.pointer_binds.iter().map(|bind| {
+            let chord = bind.chord.describe();
+            let action = skarn_ipc::Action::from_value(serde_json::Value::String(bind.action.name().into())).expect("pointer action");
+            let default_value = crate::config::default_bind_table().iter().find(|(name, _)| crate::pointer_binds::parse_pointer_chord(name).is_some_and(|c| c == Ok(bind.chord))).map(|(_, value)| value.clone());
+            Bind { id: format!("config:{chord}"), description: chord.clone(), chord, origin: bind.origin.as_str().into(),
+                source: BindSource::Config, action: Some(action.clone()), value: Some(skarn_ipc::bind::BindValue::action(action)), default_value,
+                on: Some(skarn_ipc::model::BindOn::Press), ..Bind::default() }
+        });
+        let disabled = self.config.binds.iter().filter(|(_, value)| **value == skarn_ipc::bind::BindValue::Unbind).map(|(name, unbind)| {
+            let (chord, default_value) = match crate::config::parse_chord(name) {
+                Ok(chord) => (chord.canonical(), defaults(&chord).map(|bind| value(&bind))),
+                Err(_) => (name.clone(), crate::config::default_bind_table().get(name).cloned()),
+            };
+            Bind { id: format!("disabled:{chord}"), description: chord.clone(), chord, origin: "config".into(),
+                source: BindSource::Config, value: Some(unbind.clone()), default_value, ..Bind::default() }
         });
         let client = self.ipc.client_binds.iter().map(super::binds::ClientBind::to_model);
         let portal = self.portal.grabs.iter().map(|grab| Bind {
@@ -870,10 +896,12 @@ impl Skarn {
                 description: chord.describe(),
                 source: BindSource::Config,
                 action: Some(bind.action.clone()),
+                origin: "switcher".into(), value: Some(value(bind)),
+                on: Some(if bind.on_release { skarn_ipc::model::BindOn::Release } else { skarn_ipc::model::BindOn::Press }),
                 ..Bind::default()
             }
         });
-        config.chain(client).chain(portal).chain(switcher).collect()
+        config.chain(pointer).chain(client).chain(portal).chain(switcher).chain(disabled).collect()
     }
 
     /// The config file's state (02 §7.9).

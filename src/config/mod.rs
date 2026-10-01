@@ -373,15 +373,32 @@ fn env_vars<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMa
     Ok(vars)
 }
 
+/// Unlike `Option<T>`, this wrapper remembers that a JSON null was explicitly present.
+/// Config JSON round trips must preserve the same per-setting inheritance as TOML.
+struct Written<T>(Option<T>);
+impl<T> Default for Written<T> { fn default() -> Self { Self(None) } }
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Written<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        T::deserialize(deserializer).map(|value| Self(Some(value)))
+    }
+}
+
 /// Keep the accepted fields, resolved defaults and inheritance in one declaration.
 /// The presence set distinguishes an explicitly written default from an absent key.
 macro_rules! output_config {
     ($( $(#[$meta:meta])* $field:ident: $ty:ty = $default:expr; )+) => {
-        #[derive(Clone, Debug, Serialize, PartialEq)]
+        #[derive(Clone, Debug, PartialEq)]
         pub struct OutputConfig {
             $( $(#[$meta])* pub $field: $ty, )+
-            #[serde(skip)]
             pub(crate) specified: std::collections::BTreeSet<&'static str>,
+        }
+        impl Serialize for OutputConfig {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(Some(self.specified.len()))?;
+                $( if self.specified.contains(stringify!($field)) { map.serialize_entry(stringify!($field), &self.$field)?; } )+
+                map.end()
+            }
         }
         impl Default for OutputConfig {
             fn default() -> Self {
@@ -392,11 +409,11 @@ macro_rules! output_config {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
                 #[derive(Default, Deserialize)]
                 #[serde(default, deny_unknown_fields)]
-                struct Entry { $( $field: Option<$ty>, )+ }
+                struct Entry { $( $field: Written<$ty>, )+ }
                 let entry = Entry::deserialize(deserializer)?;
                 let mut value = Self::default();
                 value.specified.clear();
-                $( if let Some(field) = entry.$field { value.$field = field; value.specified.insert(stringify!($field)); } )+
+                $( if let Some(field) = entry.$field.0 { value.$field = field; value.specified.insert(stringify!($field)); } )+
                 if !value.brightness.is_finite() || !(0.05..=1.0).contains(&value.brightness) {
                     return Err(serde::de::Error::custom("brightness must be a finite number in 0.05 ..= 1.0"));
                 }
@@ -469,6 +486,8 @@ pub struct Keybind {
     pub inhibited: bool,
     /// `repeat`: repeats while the chord is held, at the keyboard's repeat delay and rate (WM.16).
     pub repeat: bool,
+    /// Latch the action on press and run it on the matching release.
+    pub on_release: bool,
     /// Whether the bind is one of Skarn's defaults or the config's, for `--check-config`.
     pub origin: BindOrigin,
 }
@@ -729,6 +748,7 @@ pub fn parse_bind(chord: &str, action: Action, flags: BindFlags) -> Result<Keybi
         locked: flags.when_locked,
         inhibited: flags.when_inhibited,
         repeat: flags.repeat,
+        on_release: flags.on_release,
         origin: BindOrigin::Config,
     })
 }

@@ -561,6 +561,12 @@ pub struct Bind {
     pub source: BindSource,
     /// The action of a config bind.
     pub action: Option<Action>,
+    /// Config origin: default, panel-default, config, or switcher; empty on older servers.
+    pub origin: String,
+    /// Exact config value, including flags.
+    pub value: Option<crate::bind::BindValue>,
+    /// The built-in value replaced by this chord, when one exists.
+    pub default_value: Option<crate::bind::BindValue>,
     /// The connection owning a client bind.
     pub owner: Option<Peer>,
     /// The application of a portal global shortcut.

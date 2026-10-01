@@ -281,6 +281,7 @@ vrr = "auto"
 #   "XF86AudioMute" = { spawn = "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle", when-locked = true }
 #   repeat = true          repeat while the chord is held, at the keyboard's rate
 #   when-locked = true     also fire while the session is locked
+#   on = "release"        fire once on key release (default "press"; incompatible with repeat)
 #   when-inhibited = true  also fire while an application inhibits shortcuts
 # A string action takes flags through its table form: { exit = {}, when-locked = true }.
 #

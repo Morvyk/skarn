@@ -73,6 +73,7 @@ fn reply_round_trip(method: &str, ok: &Value) {
         "input-devices" => InputDevicesParams,
         "cursor" => CursorParams,
         "binds" => BindsParams,
+        "capture-chord" => CaptureChordParams,
         "config" => ConfigParams,
         "config-get" => ConfigGetParams,
         "capture-sessions" => CaptureSessionsParams,
@@ -202,7 +203,7 @@ fn every_method_has_its_class() {
             "cursor" => Some(Class::Cursor),
             "identify-outputs" | "preview-outputs" | "keep-output-preview" | "revert-output-preview" | "output-preview-status" => Some(Class::Output),
             "screenshot" | "pick-color" => Some(Class::Capture),
-            "register-bind" | "unregister-bind" => Some(Class::Binds),
+            "capture-chord" | "register-bind" | "unregister-bind" => Some(Class::Binds),
             _ => Some(Class::Read),
         }
     };

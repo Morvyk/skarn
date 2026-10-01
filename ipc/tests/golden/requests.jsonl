@@ -49,3 +49,4 @@
 {"id":47,"method":"keep-output-preview","params":{"lease":1}}
 {"id":48,"method":"revert-output-preview","params":{"lease":1}}
 {"id":49,"method":"output-preview-status","params":{"lease":1}}
+{"id":50,"method":"capture-chord","params":{}}

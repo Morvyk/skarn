@@ -35,6 +35,7 @@ pub mod host;
 pub mod icons;
 pub mod model;
 pub mod output_settings;
+mod chord_capture;
 pub mod publisher;
 pub mod server;
 pub mod shot;
@@ -232,6 +233,8 @@ pub struct IpcState {
     /// The connections' runtime binds (02 §16).
     pub(crate) client_binds: binds::ClientBinds,
     pub(crate) output_previews: output_settings::OutputPreviews,
+    pub(crate) chord_capture: Option<chord_capture::Capture>,
+    pub(crate) captured_buttons: std::collections::HashSet<u32>,
 }
 
 impl IpcState {
@@ -268,6 +271,8 @@ impl IpcState {
             icons: icons::IconService::default(),
             client_binds: binds::ClientBinds::default(),
             output_previews: output_settings::OutputPreviews::default(),
+            chord_capture: None,
+            captured_buttons: Default::default(),
         }
     }
 
@@ -418,6 +423,7 @@ impl Dispatcher for Skarn {
             return Handled::Done(result);
         }
         let feature = match request {
+            Request::CaptureChord(_) => return self.ipc_capture_chord(conn),
             Request::IdentifyOutputs(_) => return Handled::Done(self.identify_outputs(conn)),
             Request::OutputSettings(_) => return Handled::Done(serde_json::to_value(self.ipc_output_settings()).map_err(|e| IpcError::new(skarn_ipc::ErrorCode::InternalError, e.to_string()))),
             Request::PreviewOutputs(params) => return self.ipc_preview_outputs(conn, params),
@@ -447,7 +453,7 @@ impl Dispatcher for Skarn {
         if self.synthetic.virtual_devices() {
             features.extend(["virtual-keyboard", "virtual-pointer"]);
         }
-        features.push("typing");
+        features.extend(["typing", "capture-chord", "bind-origins", "release-binds"]);
         if self.ipc.icons.running() {
             features.push("icons");
             // `_NET_WM_ICON` pixels (the X11 helper connected to XWayland).
@@ -817,8 +823,14 @@ mod feature_tests {
             "virtual-keyboard",
             "virtual-pointer",
             "typing",
+            "capture-chord",
+            "bind-origins",
+            "release-binds",
             "runtime-binds",
             "configure-output",
+            "output-settings",
+            "output-preview",
+            "identify-outputs",
         ];
         assert_eq!(features(&harness), all);
 

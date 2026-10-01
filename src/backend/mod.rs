@@ -457,6 +457,8 @@ fn init_udev(
                     state.ipc.touch(skarn_ipc::Topic::Input);
                 }
                 InputEvent::DeviceRemoved { device } => {
+                    state.release_binds.clear();
+                    state.cancel_chord_capture("input device removed");
                     info!(name = device.name(), "input device removed");
                     state.backend.keyboards.retain(|keyboard| keyboard != device);
                     state.backend.pointers.retain(|pointer| pointer != device);
@@ -472,6 +474,8 @@ fn init_udev(
     handle
         .insert_source(session_notifier, move |event, _, state| match event {
             SessionEvent::PauseSession => {
+                state.cancel_chord_capture("session paused");
+                state.release_binds.clear();
                 info!("session paused");
                 libinput_context.suspend();
                 // No key reaches Skarn while another virtual terminal has the keyboard: global

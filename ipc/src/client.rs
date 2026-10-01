@@ -158,6 +158,18 @@ impl Client {
         typed(value)
     }
 
+    /// A typed call that delivers owner events while waiting for the terminal reply.
+    /// Useful for interactive requests such as chord capture; callbacks must return promptly.
+    pub fn call_with_events<M: Method>(&mut self, params: &M, mut event: impl FnMut(Event)) -> Result<M::Reply, ClientError> {
+        let id = self.take_id();
+        let message = ClientMessage::call(id, params).map_err(ClientError::Server)?;
+        typed(self.exchange_events(&to_line(&message), &RequestId::Number(id), None, &mut |value| {
+            let parsed = serde_json::from_value(value).map_err(|err| ClientError::Protocol(format!("malformed event: {err}")))?;
+            event(parsed);
+            Ok(())
+        })?)
+    }
+
     /// A typed call with a file descriptor attached to its line (the `screenshot` method's `fd`).
     pub fn call_with_fd<M: Method>(&mut self, params: &M, fd: BorrowedFd<'_>) -> Result<M::Reply, ClientError> {
         let value = self.call_value(params, Some(fd))?;
@@ -227,6 +239,13 @@ impl Client {
 
     /// Writes one request line and waits for its reply, keeping the events that come first.
     fn exchange(&mut self, line: &[u8], id: &RequestId, fd: Option<BorrowedFd<'_>>) -> Result<Value, ClientError> {
+        let mut pending = VecDeque::new();
+        let result = self.exchange_events(line, id, fd, &mut |event| { pending.push_back(event); Ok(()) });
+        self.pending.extend(pending);
+        result
+    }
+
+    fn exchange_events(&mut self, line: &[u8], id: &RequestId, fd: Option<BorrowedFd<'_>>, event: &mut dyn FnMut(Value) -> Result<(), ClientError>) -> Result<Value, ClientError> {
         self.write_line(line, fd)?;
         let deadline = self.timeout.map(|timeout| Instant::now() + timeout);
         loop {
@@ -234,7 +253,7 @@ impl Client {
                 return Err(ClientError::Closed);
             };
             if message.get("event").is_some() {
-                self.pending.push_back(message);
+                event(message)?;
                 continue;
             }
             let reply: Reply = serde_json::from_value(message)

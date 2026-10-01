@@ -734,3 +734,13 @@ prior override, competing writers and stale revisions are rejected, Keep require
 candidate reload, fractional refresh survives a resized HDR target, disabled outputs can be
 re-enabled, and Identify neither changes focus nor enters captures. Further gates and the remaining
 application packages follow before this work is considered complete.
+
+### SET.5 implementation
+
+Chord capture is one pending IPC request with owner-only modifier events and a fixed ten-second
+server timer. The Rust client exposes event callbacks during a pending call. Existing key release
+suppression drains captured keys even after the capture has completed; pointer captures keep a
+separate drain set. Lock, dialog, device removal and VT boundaries cancel captures and latched
+release actions. The config `on` flag accepts press/release; release+repeat and pointer flags are
+rejected. Effective bind metadata now includes pointer defaults, explicit unbinds, origins and
+the built-in value needed for Restore default. User descriptions remain comments (SET.6).

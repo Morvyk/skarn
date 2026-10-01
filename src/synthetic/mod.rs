@@ -534,6 +534,8 @@ impl Skarn {
 
     /// Releases every key (last pressed first) and button source `id` holds.
     pub fn synthetic_release_all(&mut self, id: SyntheticId) {
+        // Forced cleanup is cancellation, never a user-requested release action.
+        self.release_binds.retain(|(_, _, owner, _)| *owner != InputSource::Synthetic(id));
         let Some(source) = self.synthetic.sources.get_mut(&id) else {
             return;
         };

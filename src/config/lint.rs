@@ -323,6 +323,7 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
     for bind in binds.iter().chain(&switcher_binds) {
         let flags = [
             (bind.repeat, " repeat"),
+            (bind.on_release, " on=release"),
             (bind.locked, " when-locked"),
             (bind.inhibited, " when-inhibited"),
         ]

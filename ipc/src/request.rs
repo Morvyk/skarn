@@ -60,6 +60,8 @@ no_params! {
     OutputSettingsParams,
     /// `identify-outputs`: nonmodal labels for three seconds.
     IdentifyOutputsParams,
+    /// `capture-chord`: capture one physical chord, bounded to ten seconds.
+    CaptureChordParams,
     /// `focused-output`.
     FocusedOutputParams,
     /// `focus`.
@@ -80,6 +82,15 @@ no_params! {
     PickColorParams,
     /// `pick-window`: a crosshair; a click picks a window, Esc cancels.
     PickWindowParams,
+}
+
+/// Result of a chord capture. A cancelled capture has neither chord nor clear.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptureChordReply {
+    pub chord: Option<String>,
+    pub clear: bool,
+    pub reason: String,
 }
 
 /// A physically connected monitor, including one disabled by configuration. Unknown hardware
@@ -781,6 +792,7 @@ requests! {
     FocusedWorkspace(FocusedWorkspaceParams) => "focused-workspace", MaybeWorkspaceReply;
     Outputs(OutputsParams) => "outputs", OutputsReply;
     IdentifyOutputs(IdentifyOutputsParams) => "identify-outputs", EmptyReply;
+    CaptureChord(CaptureChordParams) => "capture-chord", CaptureChordReply;
     OutputSettings(OutputSettingsParams) => "output-settings", OutputSettingsReply;
     PreviewOutputs(PreviewOutputsParams) => "preview-outputs", OutputPreviewReply;
     KeepOutputPreview(KeepOutputPreviewParams) => "keep-output-preview", OutputPreviewReply;
@@ -841,7 +853,7 @@ impl Request {
             | Request::PickWindow(_) => Some(Class::Read),
             Request::Cursor(_) => Some(Class::Cursor),
             Request::Screenshot(_) | Request::PickColor(_) => Some(Class::Capture),
-            Request::RegisterBind(_) | Request::UnregisterBind(_) => Some(Class::Binds),
+            Request::CaptureChord(_) | Request::RegisterBind(_) | Request::UnregisterBind(_) => Some(Class::Binds),
             Request::IdentifyOutputs(_) | Request::PreviewOutputs(_) | Request::KeepOutputPreview(_)
             | Request::RevertOutputPreview(_) | Request::OutputPreviewStatus(_) => Some(Class::Output),
         }

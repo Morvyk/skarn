@@ -579,6 +579,8 @@ impl Skarn {
 
     /// Switches to virtual terminal `vt` (the `vt` action and the `Ctrl+Alt+F1..F12` keys).
     pub fn switch_vt(&mut self, vt: i32) {
+        self.cancel_chord_capture("VT switch");
+        self.release_binds.clear();
         info!(vt, "switching virtual terminal");
         if let Err(err) = self.backend.change_vt(vt) {
             error!(vt, "failed to switch virtual terminal: {err}");

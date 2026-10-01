@@ -18,8 +18,8 @@
 {"event":"layer-added","layer":{"id":3,"namespace":"quickshell","output":"DP-1","layer":"top","geometry":{"x":0,"y":1400,"width":2560,"height":40},"anchor":{"top":false,"bottom":true,"left":true,"right":true},"exclusive_zone":40,"keyboard_interactivity":"on-demand","focused":false,"pid":5120,"program":"qs","effects":{"opacity":1.0,"blur":"off","rules":[]}}}
 {"event":"layer-changed","layer":{"id":3,"namespace":"quickshell","output":"DP-1","layer":"top","geometry":{"x":0,"y":1400,"width":2560,"height":40},"anchor":{"top":false,"bottom":true,"left":true,"right":true},"exclusive_zone":40,"keyboard_interactivity":"on-demand","focused":false,"pid":5120,"program":"qs","effects":{"opacity":1.0,"blur":"off","rules":[]}},"changed":["geometry"]}
 {"event":"layer-removed","id":3}
-{"event":"binds-snapshot","binds":[{"id":"config:Super+Shift+E","chord":"Super+Shift+E","description":"Super+Shift+E","source":"config","action":{"exit":{}},"owner":null,"app_id":null,"on":null},{"id":"client:1","chord":"Alt+Tab","description":"switcher","source":"client","action":null,"owner":{"pid":5120,"program":"qs"},"app_id":null,"on":"both"}]}
-{"event":"bind-added","bind":{"id":"portal:org.example.App:mute","chord":"Super+Shift+M","description":"Mute","source":"portal","action":null,"owner":null,"app_id":"org.example.App","on":null}}
+{"event":"binds-snapshot","binds":[{"id":"config:Super+Shift+E","chord":"Super+Shift+E","description":"Super+Shift+E","source":"config","action":{"exit":{}},"owner":null,"app_id":null,"on":null,"origin":"","value":null,"default_value":null},{"id":"client:1","chord":"Alt+Tab","description":"switcher","source":"client","action":null,"owner":{"pid":5120,"program":"qs"},"app_id":null,"on":"both","origin":"","value":null,"default_value":null}]}
+{"event":"bind-added","bind":{"id":"portal:org.example.App:mute","chord":"Super+Shift+M","description":"Mute","source":"portal","action":null,"owner":null,"app_id":"org.example.App","on":null,"origin":"","value":null,"default_value":null}}
 {"event":"bind-removed","id":"client:1"}
 {"event":"bind-triggered","id":"client:1","state":"press"}
 {"event":"bind-revoked","id":"client:1","reason":"config"}
@@ -35,3 +35,4 @@
 {"event":"unsubscribed","topics":["cursor"],"reason":"permission"}
 {"event":"shutdown","reason":"exit"}
 {"event":"output-settings-changed"}
+{"event":"chord-capture-progress","modifiers":"Super+Shift"}

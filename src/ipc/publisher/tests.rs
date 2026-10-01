@@ -1013,6 +1013,7 @@ fn changed_fields_names_every_field() {
         },
     });
     check_fields(Bind {
+        origin: "config".into(), value: Some(skarn_ipc::bind::BindValue::Unbind), default_value: Some(skarn_ipc::bind::BindValue::Unbind),
         id: "config:Super+Q".into(),
         chord: "Super+Q".into(),
         description: "d".into(),

@@ -345,6 +345,7 @@ pub struct Skarn {
     pub pointer_constraints_state: PointerConstraintsState,
     /// Key codes whose press was intercepted by a binding; the matching release is swallowed too.
     pub suppressed_keys: Vec<Keycode>,
+    pub release_binds: Vec<(Keycode, crate::config::Action, crate::input::InputSource, crate::input::RepeatScope)>,
     /// The drag-and-drop icon surface while a drag is in progress.
     pub dnd_icon: Option<DndIcon>,
 
@@ -635,6 +636,7 @@ impl Skarn {
             cursor_shape_manager_state,
             pointer_constraints_state,
             suppressed_keys: Vec::new(),
+            release_binds: Vec::new(),
             dnd_icon: None,
             backend,
             config,

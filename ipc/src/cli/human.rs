@@ -176,7 +176,7 @@ pub fn reply(request: &Request, ok: Value) -> Result<String, String> {
         }
         Request::RegisterBind(_) => bind(&parse::<BindReply>(ok)?.bind),
         Request::IdentifyOutputs(_) | Request::OutputSettings(_) | Request::PreviewOutputs(_) | Request::KeepOutputPreview(_)
-        | Request::RevertOutputPreview(_) | Request::OutputPreviewStatus(_) => serde_json::to_string_pretty(&ok).map_err(|e| e.to_string())?,
+        | Request::RevertOutputPreview(_) | Request::OutputPreviewStatus(_) | Request::CaptureChord(_) => serde_json::to_string_pretty(&ok).map_err(|e| e.to_string())?,
     })
 }
 
@@ -633,6 +633,7 @@ pub fn event_line(event: &Event) -> Option<String> {
         Event::OutputChanged { output, changed } => {
             format!("Output changed: {} ({})", output.name, changed.join(", "))
         }
+        Event::ChordCaptureProgress { modifiers } => format!("Press the keys: {modifiers}"),
         Event::OutputSettingsChanged {} => "Connected monitor inventory changed".into(),
         Event::OutputRemoved { name } => format!("Output removed: {name}"),
         Event::FocusChanged { focus } => format!("Focus: {}", focus.window.clone().unwrap_or_else(|| "none".into())),

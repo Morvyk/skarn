@@ -31,6 +31,8 @@ use crate::action::Action;
 pub struct BindFlags {
     /// Repeat the action at the keyboard's repeat delay and rate while the chord is held.
     pub repeat: bool,
+    /// Run once when the key is released; incompatible with repeat.
+    pub on_release: bool,
     /// Fire while the session is locked (01's `locked`).
     pub when_locked: bool,
     /// Fire while keyboard shortcuts are inhibited (01's `inhibited`).
@@ -39,7 +41,7 @@ pub struct BindFlags {
 
 impl BindFlags {
     /// The keys, as written next to the action.
-    pub const KEYS: [&'static str; 3] = ["repeat", "when-locked", "when-inhibited"];
+    pub const KEYS: [&'static str; 4] = ["repeat", "when-locked", "when-inhibited", "on"];
 }
 
 /// What a `[binds]` entry holds.
@@ -73,6 +75,10 @@ impl BindValue {
         if let Value::Object(map) = &mut value {
             for key in BindFlags::KEYS {
                 let Some(flag) = map.remove(key) else { continue };
+                if key == "on" {
+                    flags.on_release = match flag.as_str() { Some("press") => false, Some("release") => true, _ => return Err("`on` must be press or release".into()) };
+                    continue;
+                }
                 let on = flag
                     .as_bool()
                     .ok_or_else(|| format!("`{key}` must be true or false, found {flag}"))?;
@@ -86,6 +92,7 @@ impl BindValue {
                 return Err("a bind needs an action next to its flags".into());
             }
         }
+        if flags.repeat && flags.on_release { return Err("release bindings cannot repeat".into()); }
         let action = Action::from_value(value)?;
         if !action.bindable() {
             return Err(format!("`{}` is an IPC-only action and cannot be bound", action.name()));
@@ -101,6 +108,7 @@ impl BindValue {
             BindValue::Bind { action, flags } => {
                 let mut value = action.to_value();
                 let map = value.as_object_mut().expect("an action serialises to a table");
+                if flags.on_release { map.insert("on".into(), Value::String("release".into())); }
                 for (key, on) in [
                     ("repeat", flags.repeat),
                     ("when-locked", flags.when_locked),
@@ -144,6 +152,16 @@ mod tests {
     use crate::action::Command;
 
     #[test]
+    fn release_is_explicit_and_never_repeats() {
+        let value = BindValue::from_value(json!({"close-window": {}, "on": "release"})).unwrap();
+        assert_eq!(value.to_value()["on"], "release");
+        assert_eq!(BindValue::from_value(value.to_value()).unwrap(), value);
+        assert_eq!(BindValue::from_value(json!({"close-window": {}, "on": "press"})).unwrap(), BindValue::action(Action::from_value(json!("close-window")).unwrap()));
+        assert!(BindValue::from_value(json!({"close-window": {}, "on": "both"})).is_err());
+        assert!(BindValue::from_value(json!({"close-window": {}, "on": "release", "repeat": true})).is_err());
+    }
+
+    #[test]
     fn flags_are_stripped_and_none_unbinds() {
         let value = BindValue::from_value(json!({"spawn": "wpctl", "repeat": true, "when-locked": true})).unwrap();
         let BindValue::Bind { action, flags } = &value else {
@@ -155,7 +173,8 @@ mod tests {
             BindFlags {
                 repeat: true,
                 when_locked: true,
-                when_inhibited: false
+                when_inhibited: false,
+                on_release: false
             }
         );
         assert_eq!(

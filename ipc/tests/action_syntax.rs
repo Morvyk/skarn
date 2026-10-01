@@ -871,7 +871,8 @@ fn bind_values_strip_flags_and_unbind() {
             flags: BindFlags {
                 repeat: true,
                 when_locked: true,
-                when_inhibited: false
+                when_inhibited: false,
+                on_release: false
             },
         }
     );

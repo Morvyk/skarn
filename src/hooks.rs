@@ -238,6 +238,8 @@ impl Skarn {
     /// blanks the screens, `finish_unlock` when the locker unlocked. A new locker taking over
     /// an abandoned lock is no change.
     pub fn on_lock_changed(&mut self, locked: bool) {
+        self.cancel_chord_capture("lock state changed");
+        self.release_binds.clear();
         self.synthetic_lock_changed(locked);
         self.ipc_session_changed();
         if locked {
@@ -254,6 +256,8 @@ impl Skarn {
     /// and pointer are grabbed) or gave it back (the last one closed). Called by the modal
     /// manager's `ui_start_session` and `ui_end_session` ([`crate::ui`]).
     pub fn on_modal_changed(&mut self, modal: bool) {
+        self.cancel_chord_capture("dialog state changed");
+        self.release_binds.clear();
         self.synthetic_refresh();
         self.ipc_modal_changed();
         self.panel_host_modal_changed(modal);
@@ -331,6 +335,8 @@ impl Skarn {
     /// The config file was read again (`reload_config`: the file changed, `reload-config`),
     /// with `result` saying whether it was applied or why not (the previous config then stays).
     pub fn on_config_reloaded(&mut self, result: &Result<(), String>) {
+        self.release_binds.clear();
+        self.cancel_chord_capture("configuration reloaded");
         self.ipc_config_reloaded(result);
         self.effects_client_config_changed();
     }
@@ -407,6 +413,7 @@ impl Skarn {
     /// and buttons (IPC.9), its colour or window picker (IPC.15). Called by the IPC server
     /// ([`crate::ipc::server`]) once per connection.
     pub fn on_ipc_connection_closed(&mut self, conn: crate::ipc::ConnId) {
+        if self.ipc.chord_capture.as_ref().is_some_and(|capture| capture.owner == conn) { self.cancel_chord_capture("connection closed"); }
         self.output_preview_connection_closed(conn);
         if self.ui.identify.owner == Some(conn) { self.clear_identify(); }
         self.synthetic_ipc_closed(conn);

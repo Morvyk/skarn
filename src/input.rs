@@ -169,6 +169,8 @@ pub enum KeyAction {
     /// A configured binding with `repeat = true` fired: it runs now, and again while its key is
     /// held ([`BindRepeat`]).
     RepeatBind(Action),
+    /// A release-triggered binding latches its action without running it yet.
+    ReleaseBind(Action),
     /// Switch to the given virtual terminal (`Ctrl+Alt+F1..F12`).
     VtSwitch(i32),
     /// A key pressed while one of Skarn's dialogs is up: it goes to the dialog.
@@ -240,6 +242,7 @@ pub fn key_action(
 
 /// What a matching binding asks for: its action, repeated while held if it says so.
 fn fired(bind: &Keybind) -> KeyAction {
+    if bind.on_release { return KeyAction::ReleaseBind(bind.action.clone()); }
     match bind.repeat {
         true => KeyAction::RepeatBind(bind.action.clone()),
         false => KeyAction::Bind(bind.action.clone()),
@@ -723,6 +726,10 @@ impl Skarn {
         }
 
         let mut suppressed = std::mem::take(&mut self.suppressed_keys);
+        if key_state == KeyState::Pressed {
+            // A fresh press replaces an old pair whose release was lost.
+            suppressed.retain(|code| *code != keycode);
+        }
         // Read before the keyboard's lock is taken for the filter, on the panel's surfaces as they
         // are now.
         self.panel_ensure_layouts();
@@ -733,8 +740,20 @@ impl Skarn {
             _ => None,
         });
         // A runtime bind on a modifier key, whose key the client gets as well.
+        let mut captured = None;
         let mut observed = None;
         let action = keyboard.input::<KeyAction, _>(self, keycode, key_state, serial, time, |state, mods, handle| {
+            let key = UiKey::new(keycode, mods, &handle);
+            if source == InputSource::Physical && state.ipc.chord_capture.is_some() && !state.is_locked() {
+                let vt = (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&key.modified.raw());
+                if !vt {
+                    captured = Some(key);
+                    if key_state == KeyState::Pressed {
+                        if !suppressed.contains(&keycode) { suppressed.push(keycode); }
+                        return FilterResult::Intercept(KeyAction::Swallowed);
+                    }
+                }
+            }
             let filter = KeyFilter {
                 binds: &state.binds,
                 switcher: &state.switcher_binds,
@@ -766,6 +785,14 @@ impl Skarn {
         });
         let action = action.or(observed);
         self.suppressed_keys = suppressed;
+        if let Some(key) = captured { self.capture_chord_key(&key, key_state); }
+        let held = self.release_binds.iter().position(|(code, _, owner, _)| *code == keycode && *owner == source)
+            .map(|index| self.release_binds.remove(index));
+        if key_state == KeyState::Released {
+            if let Some((_, action, owner, scope)) = held {
+                if scope == self.repeat_scope() { self.run_bind(&action, owner); }
+            }
+        }
         // A repeating binding stops when another key goes down or its own comes up.
         match key_state {
             KeyState::Pressed => self.bind_repeat.stop(),
@@ -773,6 +800,7 @@ impl Skarn {
         }
 
         match action {
+            Some(KeyAction::ReleaseBind(action)) => self.release_binds.push((keycode, action, source, self.repeat_scope())),
             Some(KeyAction::Bind(action)) => self.run_bind(&action, source),
             // The switcher's chords step it while it is up (`passes_modal`): the first one opens it,
             // and the repeat that walks the windows while Tab is held is armed once it is.
@@ -1213,6 +1241,10 @@ impl Skarn {
             _ => self.pointer_input_allowed(source, ActivityKind::Pointer),
         };
         if !deliver {
+            return;
+        }
+        if source == InputSource::Physical && self.capture_chord_button(button, state) {
+            self.finish_seat_input();
             return;
         }
         // A pointer bind (`Super` + drag) takes a physical press before the focus-on-click.
