@@ -189,3 +189,37 @@ fn a_candidate_changed_during_validation_is_never_committed() {
     assert_eq!(result.unwrap_err(), SaveError::Conflict);
     assert_eq!(fs::read_to_string(path).unwrap(), "# base\n");
 }
+
+#[test]
+fn prepared_save_keeps_file_unchanged_and_checks_the_lease_at_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, "# baseline\n").unwrap();
+    let mut save = SaveSession::open(path.clone()).unwrap();
+    let prepared = save
+        .prepare(b"# candidate\n", |_| Ok("validated".into()))
+        .unwrap();
+    assert_eq!(prepared.bytes(), b"# candidate\n");
+    assert_eq!(fs::read(&path).unwrap(), b"# baseline\n");
+    assert_eq!(prepared.report(), "validated");
+    let result = save.commit(prepared, || Err("connection lost".into()));
+    assert_eq!(
+        result.unwrap_err(),
+        SaveError::Validation("connection lost".into())
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"# baseline\n");
+    assert!(!dir.path().join("config.toml.settings-lock").exists());
+    let prepared = save
+        .prepare(b"# candidate\n", |_| Ok(String::new()))
+        .unwrap();
+    fs::write(&path, "# external while previewing\n").unwrap();
+    assert_eq!(
+        save.commit(prepared, || panic!("conflict first"))
+            .unwrap_err(),
+        SaveError::Conflict
+    );
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "# external while previewing\n"
+    );
+}

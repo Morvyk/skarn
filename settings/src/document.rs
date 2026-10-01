@@ -294,7 +294,30 @@ pub struct Saved {
     pub durability_warning: Option<String>,
 }
 
+/// A validated, synced candidate held across the monitor trial. Dropping it cancels the save
+/// and releases its cooperative lock; commit rechecks both file identities and exact bytes.
+#[derive(Debug)]
+pub struct Prepared {
+    target: PathBuf,
+    source: PathBuf,
+    base: Snapshot,
+    committed: Snapshot,
+    candidate: Temporary,
+    _lock: Temporary,
+    report: String,
+}
+
+impl Prepared {
+    pub fn bytes(&self) -> &[u8] {
+        &self.committed.bytes
+    }
+    pub fn report(&self) -> &str {
+        &self.report
+    }
+}
+
 /// Removes only the path this operation created, including during unwinding.
+#[derive(Debug)]
 struct Temporary(PathBuf);
 impl Drop for Temporary {
     fn drop(&mut self) {
@@ -350,6 +373,15 @@ impl SaveSession {
                 durability_warning: None,
             });
         }
+        let prepared = self.prepare(bytes, validate)?;
+        self.commit(prepared, || Ok(()))
+    }
+
+    pub fn prepare(
+        &self,
+        bytes: &[u8],
+        validate: impl FnOnce(&Path) -> Result<String, String>,
+    ) -> Result<Prepared, SaveError> {
         if Snapshot::read(&self.path)? != self.base {
             return Err(SaveError::Conflict);
         }
@@ -394,6 +426,45 @@ impl SaveSession {
         {
             return Err(SaveError::Conflict);
         }
+        Ok(Prepared {
+            target,
+            source: self.path.clone(),
+            base: self.base.clone(),
+            committed,
+            candidate,
+            _lock,
+            report,
+        })
+    }
+
+    /// `permit` runs immediately before rename, after all filesystem checks and backup work.
+    /// The GUI uses a connection/deadline guard here; validation never consumes the Keep window.
+    pub fn commit(
+        &mut self,
+        prepared: Prepared,
+        permit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Saved, SaveError> {
+        let Prepared {
+            target,
+            source,
+            base,
+            committed,
+            candidate,
+            _lock,
+            report,
+        } = prepared;
+        if source != self.path
+            || base != self.base
+            || Snapshot::read(&candidate.0)? != committed
+            || Snapshot::read(&self.path)? != self.base
+            || (self.path.is_symlink() && fs::canonicalize(&self.path)? != target)
+        {
+            return Err(SaveError::Conflict);
+        }
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         if !self.backed_up {
             let (mut backup, backup_temp) = temporary(parent, 0o600)?;
             backup.write_all(&self.base.bytes)?;
@@ -406,6 +477,7 @@ impl SaveSession {
         if Snapshot::read(&self.path)? != self.base {
             return Err(SaveError::Conflict);
         }
+        permit().map_err(SaveError::Validation)?;
         fs::rename(&candidate.0, &target)?;
         self.backed_up = true;
         let durability_warning = File::open(parent)
