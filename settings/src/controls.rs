@@ -37,6 +37,8 @@ impl Target {
 #[derive(Clone, Debug)]
 pub enum Edit {
     Set(Target, String),
+    PatternText(Target, String),
+    UseList(Target, bool),
     Reset(Target),
     Resolve(Target, bool),
     Colour(Target, usize, f32),
@@ -57,6 +59,9 @@ fn msg(edit: Edit) -> Message {
     Message::Control(edit)
 }
 fn array(app: &App, target: &Target) -> Result<toml_edit::Array, String> {
+    if app.model.field_text(&target.field()).trim().is_empty() {
+        return Ok(toml_edit::Array::new());
+    }
     app.model
         .field_text(&target.field())
         .parse::<toml_edit::Value>()
@@ -93,6 +98,32 @@ pub fn update(app: &mut App, edit: Edit) -> iced::Task<Message> {
     let result: Result<(), String> = (|| {
         match edit {
             Edit::Set(target, value) => stage(app, &target, value),
+            Edit::PatternText(target, value) => {
+                stage(app, &target, toml_edit::Value::from(value).to_string())
+            }
+            Edit::UseList(target, list) => {
+                let current = app
+                    .model
+                    .field_text(&target.field())
+                    .parse::<toml_edit::Value>()
+                    .unwrap_or_else(|_| "".into());
+                let value = if list {
+                    if current.is_array() {
+                        current
+                    } else {
+                        let mut array = toml_edit::Array::new();
+                        array.push(current);
+                        array.into()
+                    }
+                } else {
+                    current
+                        .as_array()
+                        .and_then(|a| a.get(0))
+                        .cloned()
+                        .unwrap_or(current)
+                };
+                stage(app, &target, value.to_string());
+            }
             Edit::Reset(target) => {
                 app.model.commit_field(&target.field(), true)?;
                 app.pages.errors.remove(&target.id());
@@ -242,6 +273,10 @@ pub fn update(app: &mut App, edit: Edit) -> iced::Task<Message> {
     if let Err(error) = result {
         app.report = error;
     }
+    app.rules.generation += 1;
+    app.rules.testing = false;
+    app.rules.results.clear();
+    app.rules.error.clear();
     pages::refresh_theme(app)
 }
 
@@ -369,6 +404,40 @@ pub fn view<'a>(app: &'a App, target: Target) -> Element<'a, Message> {
             }
             group.into()
         }
+        Kind::Pattern => {
+            let parsed = value.parse::<toml_edit::Value>().ok();
+            if parsed.as_ref().is_some_and(toml_edit::Value::is_array) {
+                column![
+                    list(app, &target),
+                    button("Use one pattern").on_press(msg(Edit::UseList(target.clone(), false)))
+                ]
+                .spacing(8)
+                .into()
+            } else {
+                let pattern = parsed
+                    .as_ref()
+                    .and_then(toml_edit::Value::as_str)
+                    .unwrap_or("");
+                let t = target.clone();
+                column![
+                    text_input("Whole-value regular expression", pattern)
+                        .id(format!("field-{}", target.id()))
+                        .on_input(move |v| msg(Edit::PatternText(t.clone(), v))),
+                    button("Match any of several patterns")
+                        .on_press(msg(Edit::UseList(target.clone(), true)))
+                ]
+                .spacing(8)
+                .into()
+            }
+        }
+        Kind::Union
+            if matches!(
+                field.path.last().map(String::as_str),
+                Some("blur" | "kind" | "layer" | "outputs")
+            ) =>
+        {
+            union(app, &target)
+        }
         Kind::List => list(app, &target),
         Kind::Map => map(app, &target),
         Kind::Path => row![
@@ -447,6 +516,72 @@ pub fn view<'a>(app: &'a App, target: Target) -> Element<'a, Message> {
         .style(container::bordered_box)
         .into()
 }
+fn union<'a>(app: &'a App, target: &Target) -> Element<'a, Message> {
+    let value = app
+        .model
+        .field_text(&target.field())
+        .parse::<toml_edit::Value>()
+        .ok();
+    let key = target.path.last().unwrap().as_str();
+    if value.as_ref().is_some_and(toml_edit::Value::is_array) {
+        return column![
+            list(app, target),
+            button("Use one value").on_press(msg(Edit::UseList(target.clone(), false)))
+        ]
+        .spacing(8)
+        .into();
+    }
+    let names: Vec<String> = match key {
+        "blur" => {
+            if target.path[0] == "panel_rule" || target.path[0] == "panel" {
+                vec!["on".into(), "off".into()]
+            } else {
+                vec!["on".into(), "off".into(), "client".into()]
+            }
+        }
+        "kind" => schema::PANEL_KINDS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        "layer" => ["background", "bottom", "top", "overlay"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        _ => vec!["all".into()],
+    };
+    let mut choices = vec!["Automatic".to_owned()];
+    choices.extend(names);
+    let selected = value
+        .as_ref()
+        .and_then(toml_edit::Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            value
+                .as_ref()
+                .and_then(toml_edit::Value::as_bool)
+                .map(|on| if on { "on".into() } else { "off".into() })
+        })
+        .unwrap_or_else(|| "Automatic".into());
+    let t = target.clone();
+    let mut group = column![pick_list(
+        choices,
+        Some(selected),
+        move |value: String| msg(Edit::Set(
+            t.clone(),
+            if value == "Automatic" {
+                String::new()
+            } else {
+                toml_edit::Value::from(value).to_string()
+            }
+        ))
+    )]
+    .spacing(8);
+    if key != "blur" {
+        group = group.push(button("Use a list").on_press(msg(Edit::UseList(target.clone(), true))));
+    }
+    group.into()
+}
+
 fn installed_picker<'a>(
     app: &'a App,
     target: &Target,

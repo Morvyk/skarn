@@ -265,6 +265,26 @@ impl Document {
         result
     }
 
+    /// Replace one semantic unit during a rebase or conflict resolution. Ordered rule arrays
+    /// are indivisible across external edits, because numeric indices are not identities.
+    pub fn replace_item(&mut self, path: &[Segment], item: Option<Item>) -> Result<(), String> {
+        match item {
+            None | Some(Item::None) => self.set(path, None),
+            Some(Item::Value(value)) => self.set(path, Some(value)),
+            Some(mut replacement) => {
+                if let Some(array) = replacement.as_array_of_tables_mut() {
+                    for table in array.iter_mut() {
+                        crate::rules::clear_positions(table);
+                    }
+                }
+                self.edit_item(path, |item| {
+                    *item = replacement;
+                    Ok(())
+                })
+            }
+        }
+    }
+
     /// A renamed key keeps its position, attached comments and the original value formatting.
     pub fn rename_key(&mut self, parent: &[Segment], old: &str, new: &str) -> Result<(), String> {
         if old == new {
@@ -423,6 +443,56 @@ impl Document {
         };
         self.rendered.replace_range(start..end, &changed);
     }
+}
+
+/// Extract only syntax trivia, never a # inside a string value, when removing a whole rule.
+pub(crate) fn item_comments(item: &Item) -> String {
+    fn decor(decor: &toml_edit::Decor, out: &mut String) {
+        for raw in [decor.prefix(), decor.suffix()].into_iter().flatten() {
+            for line in raw.as_str().unwrap_or("").lines() {
+                if let Some(index) = line.find('#') {
+                    out.push_str(&line[index..]);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    fn visit_value(value: &Value, out: &mut String) {
+        decor(value.decor(), out);
+        if let Some(array) = value.as_array() {
+            for child in array.iter() {
+                visit_value(child, out);
+            }
+        }
+        if let Some(table) = value.as_inline_table() {
+            for (key, child) in table.iter() {
+                if let Some(key) = table.key(key) {
+                    decor(key.leaf_decor(), out);
+                }
+                visit_value(child, out);
+            }
+        }
+    }
+    fn visit(item: &Item, out: &mut String) {
+        if let Some(table) = item.as_table() {
+            decor(table.decor(), out);
+            for (key, child) in table.iter() {
+                if let Some(key) = table.key(key) {
+                    decor(key.leaf_decor(), out);
+                }
+                visit(child, out);
+            }
+        } else if let Some(array) = item.as_array_of_tables() {
+            for table in array.iter() {
+                visit(&Item::Table(table.clone()), out);
+            }
+        } else if let Some(v) = item.as_value() {
+            visit_value(v, out);
+        }
+    }
+    let mut result = String::new();
+    visit(item, &mut result);
+    result
 }
 
 fn comments_of(key: Option<&toml_edit::Key>, item: &Item) -> String {

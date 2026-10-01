@@ -781,3 +781,23 @@ approximation, not a reproduction of HDR output rendering.
 The new control simulator tests cover each generated page, workspace/preset/reset interactions,
 partial numeric list entries, variable renames, import undo, and diagnostic paths. They found and
 fixed the first-insertion case for comment-only files: their header now remains above new tables.
+
+### SET.8 implementation record
+
+The Effects page now edits every ordered window/layer/panel rule and every panel-kind defaults
+table, with separate Match, Exclude and Effects sections. Pattern controls switch explicitly
+between one expression and an any-of list; blur/layer/kind unions have named choices. Structural
+edits commit indexed drafts first and refuse invalid partial input. Rule arrays written inline
+remain inline. Reordering adjusts TOML table positions so an exclusion stays with its owner;
+deleting a rule retains its comments as standalone text.
+
+External edits treat an ordered list as one conflict unit. This avoids reapplying a local field
+draft to a different rule after an external insertion or reorder. The user can keep either list;
+choosing the file also removes indexed drafts belonging to the old list.
+
+The explicit match tester takes an IPC snapshot on a worker and compiles patterns using Skarn's
+own `src/effects/pattern.rs`, including the same anchors and resource limits. It implements AND,
+any-of, exclusions, flags and panel groups. Results are invalidated after editing or selecting a
+different rule. IPC clips long titles and exposes only the primary X11 type, so the UI labels the
+snapshot's limits. Native panel results are possible kind/output pairs, not a claim those surfaces
+are currently open. Simulator tests cover all rule types and every per-kind defaults table.

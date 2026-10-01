@@ -68,6 +68,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     }
     if app.model.search.is_empty() {
         content = content.push(crate::pages::extra(app));
+        if app.model.page == "Effects" {
+            content = content.push(crate::rule_view::view(app));
+        }
     }
     if app.model.page == "Advanced" {
         content = content.push(
@@ -94,6 +97,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
         }
         if !app.model.search.trim().is_empty() {
             for target in crate::pages::workspace_targets(app)
+                .into_iter()
+                .filter(|target| target.field().matches(&app.model.search))
+            {
+                content = content.push(crate::controls::view(app, target));
+            }
+            for target in crate::rule_view::all_targets(app)
                 .into_iter()
                 .filter(|target| target.field().matches(&app.model.search))
             {

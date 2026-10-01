@@ -124,3 +124,103 @@ fn union_strings_remain_toml_and_dynamic_workspace_drafts_are_resolved() {
     model.commit_field(&drafts[0], false).unwrap();
     assert_eq!(model.field_text(&field), "DP.1");
 }
+
+#[test]
+fn ordered_rule_lists_rebase_atomically_and_conflicts_can_keep_either_side() {
+    use skarn_settings::{document::key_path, rules};
+    let source = "[input]\naccel_speed = 0.0\n[[window_rule]]\napp_id = 'one'\nopacity = 0.9\n[[window_rule]]\napp_id = 'two'\nopacity = 0.8\n";
+    let mut model = Model::new(source).unwrap();
+    model
+        .transaction(|doc| rules::move_rule(doc, "window_rule", 1, 0))
+        .unwrap();
+    model
+        .rebase(&source.replace("accel_speed = 0.0", "accel_speed = 0.3"))
+        .unwrap();
+    assert!(model.conflicts.is_empty());
+    assert!(
+        model.document.text().find("'two'").unwrap() < model.document.text().find("'one'").unwrap()
+    );
+    model
+        .rebase(&source.replace("app_id = 'one'", "app_id = 'external'"))
+        .unwrap();
+    assert!(model.conflicts.contains("window_rule"));
+    let mut group = field("window_rule.{rule}.app_id").clone();
+    group.path = vec!["window_rule".into()];
+    model.resolve_conflict(&group, false).unwrap();
+    assert!(model.conflicts.is_empty());
+    assert!(model.document.text().contains("'external'"));
+    assert!(!model.document.text().contains("'one'"));
+    assert_eq!(
+        model
+            .document
+            .value(&key_path(&["window_rule"]))
+            .unwrap()
+            .as_array_of_tables()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn partial_rule_drafts_conflict_with_external_reordering_instead_of_changing_identity() {
+    let source = "[[window_rule]]\napp_id = 'one'\nopacity = 0.9\n[[window_rule]]\napp_id = 'two'\nopacity = 0.8\n";
+    let mut model = Model::new(source).unwrap();
+    let mut edit = field("window_rule.{rule}.opacity").clone();
+    edit.path[1] = "0".into();
+    model.edit(&edit, "-".into());
+    model
+        .rebase(&source.replace("app_id = 'one'", "app_id = 'replacement'"))
+        .unwrap();
+    assert!(model.conflicts.contains("window_rule"));
+    assert_eq!(model.field_text(&edit), "-");
+    let mut group = edit.clone();
+    group.path = vec!["window_rule".into()];
+    model.resolve_conflict(&group, false).unwrap();
+    assert!(model.drafts.is_empty());
+    assert_eq!(model.field_text(&edit), "0.9");
+}
+
+#[test]
+fn inline_rule_arrays_remain_editable_and_keep_their_original_style() {
+    use skarn_settings::{
+        document::{key_path, Segment},
+        rules,
+    };
+    let mut model = Model::new(
+        "# header\nwindow_rule = [{app_id='one', opacity=0.9}, {app_id='two'}] # inline list\n",
+    )
+    .unwrap();
+    assert_eq!(rules::count(&model.document, "window_rule"), 2);
+    model
+        .transaction(|doc| rules::move_rule(doc, "window_rule", 1, 0))
+        .unwrap();
+    model
+        .transaction(|doc| {
+            rules::add(doc, "window_rule")?;
+            Ok(())
+        })
+        .unwrap();
+    let mut field = field("window_rule.{rule}.app_id").clone();
+    field.path[1] = "2".into();
+    model.edit(&field, "'three'".into());
+    model.commit_field(&field, false).unwrap();
+    assert!(model.document.text().contains("# inline list"));
+    assert!(model.document.text().contains("window_rule = ["));
+    let path = vec![
+        Segment::Key("window_rule".into()),
+        Segment::Index(0),
+        Segment::Key("app_id".into()),
+    ];
+    assert_eq!(model.document.value(&path).unwrap().as_str(), Some("two"));
+    assert_eq!(
+        model
+            .document
+            .value(&key_path(&["window_rule"]))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}

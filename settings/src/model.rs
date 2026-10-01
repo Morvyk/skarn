@@ -58,10 +58,12 @@ impl Model {
             .value(&path)
             .and_then(|item| item.as_value())
             .map(|value| {
-                if let Some(text) = value
-                    .as_str()
-                    .filter(|_| field.kind != crate::schema::Kind::Union)
-                {
+                if let Some(text) = value.as_str().filter(|_| {
+                    !matches!(
+                        field.kind,
+                        crate::schema::Kind::Union | crate::schema::Kind::Pattern
+                    )
+                }) {
                     text.to_owned()
                 } else {
                     value_text(value)
@@ -74,7 +76,12 @@ impl Model {
                     .and_then(|v| v.parse::<toml_edit::Value>().ok())
                     .map(|v| {
                         v.as_str()
-                            .filter(|_| field.kind != crate::schema::Kind::Union)
+                            .filter(|_| {
+                                !matches!(
+                                    field.kind,
+                                    crate::schema::Kind::Union | crate::schema::Kind::Pattern
+                                )
+                            })
                             .map(str::to_owned)
                             .unwrap_or_else(|| v.to_string())
                     })
@@ -123,13 +130,9 @@ impl Model {
             None
         } else {
             let value = match field.kind {
-                Kind::String
-                | Kind::Color
-                | Kind::Font
-                | Kind::Path
-                | Kind::Chord
-                | Kind::Enum
-                | Kind::Pattern => toml_edit::Value::from(text),
+                Kind::String | Kind::Color | Kind::Font | Kind::Path | Kind::Chord | Kind::Enum => {
+                    toml_edit::Value::from(text)
+                }
                 _ => text
                     .parse::<toml_edit::Value>()
                     .map_err(|err| err.to_string())?,
@@ -200,12 +203,6 @@ impl Model {
                     leaves(item, path, found);
                     path.pop();
                 }
-            } else if let Some(array) = item.as_array_of_tables() {
-                for (index, table) in array.iter().enumerate() {
-                    path.push(Segment::Index(index));
-                    leaves(&toml_edit::Item::Table(table.clone()), path, found);
-                    path.pop();
-                }
             } else {
                 found.insert(path.clone());
             }
@@ -223,14 +220,26 @@ impl Model {
                 paths.insert(field.key_path());
             }
         }
-        let equal = |a: Option<&toml_edit::Item>, b: Option<&toml_edit::Item>| match (
-            a.and_then(|i| i.as_value()),
-            b.and_then(|i| i.as_value()),
-        ) {
-            (Some(a), Some(b)) => same_value(a, b),
-            (None, None) => true,
-            _ => false,
-        };
+        fn equal(a: Option<&toml_edit::Item>, b: Option<&toml_edit::Item>) -> bool {
+            match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => match (a.as_value(), b.as_value()) {
+                    (Some(a), Some(b)) => same_value(a, b),
+                    (None, None) => a.to_string() == b.to_string(),
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        let paths: BTreeSet<_> = paths
+            .into_iter()
+            .map(|mut path| {
+                if let Some(index) = path.iter().position(|p| matches!(p, Segment::Index(_))) {
+                    path.truncate(index);
+                }
+                path
+            })
+            .collect();
         for path in paths {
             let id = path
                 .iter()
@@ -242,18 +251,17 @@ impl Model {
                 .join(".");
             let local = self.document.value(&path);
             let old = base.value(&path);
-            if equal(local, old) && !self.drafts.contains_key(&id) {
+            let has_draft = self
+                .draft_paths
+                .iter()
+                .any(|(id, draft)| self.drafts.contains_key(id) && draft.starts_with(&path));
+            if equal(local, old) && !has_draft {
                 continue;
             }
             if !equal(incoming.value(&path), old) && !equal(incoming.value(&path), local) {
                 self.conflicts.insert(id.clone());
             }
-            if path.iter().any(|p| matches!(p, Segment::Index(_))) {
-                // A list's numeric indices are not identities across an external edit.
-                self.conflicts.insert(id);
-                return Err("Rules changed while a local rule draft exists. Reload or export the draft before continuing.".into());
-            }
-            incoming.set(&path, local.and_then(|i| i.as_value()).cloned())?;
+            incoming.replace_item(&path, local.cloned())?;
         }
         let old_labels = base.descriptions();
         let local_labels = self.document.descriptions();
@@ -285,13 +293,21 @@ impl Model {
             let disk = Document::parse(self.document.original())?;
             let path: Vec<_> = field.key_path();
             self.document
-                .set(&path, disk.value(&path).and_then(|i| i.as_value()).cloned())?;
+                .replace_item(&path, disk.value(&path).cloned())?;
             if field.path.first().is_some_and(|p| p == "binds") {
                 self.document
                     .set_description(&path, &disk.description(&path).unwrap_or_default())?;
             }
-            self.drafts.remove(&field.id());
-            self.draft_paths.remove(&field.id());
+            let discarded: Vec<_> = self
+                .draft_paths
+                .iter()
+                .filter(|(_, draft)| draft.starts_with(&path))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in discarded {
+                self.drafts.remove(&id);
+                self.draft_paths.remove(&id);
+            }
         }
         self.conflicts.remove(&field.id());
         Ok(())

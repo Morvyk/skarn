@@ -191,7 +191,11 @@ pub fn commit_drafts(app: &mut App) -> Result<(), String> {
     Ok(())
 }
 pub fn update(app: &mut App, edit: Edit) -> Task<Message> {
-    if app.saving
+    if (app.saving
+        && !matches!(
+            edit,
+            Edit::Installed(_) | Edit::WeatherFound(_) | Edit::Validated(_) | Edit::Opened(_)
+        ))
         || (app.pages.io_busy
             && !matches!(
                 edit,

@@ -15,3 +15,5 @@ pub mod hardware_protocol;
 
 pub mod geometry;
 pub mod monitors;
+
+pub mod rules;

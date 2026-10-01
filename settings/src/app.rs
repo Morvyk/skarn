@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Debug)]
 pub enum Message {
     Page(String),
+    Rule(crate::rule_view::Edit),
     Control(crate::controls::Edit),
     PageEdit(crate::pages::Edit),
     Hotkey(crate::hotkey_view::Edit),
@@ -66,6 +67,7 @@ pub struct Trial {
 
 pub struct App {
     pub model: Model,
+    pub rules: crate::rule_view::State,
     pub pages: crate::pages::State,
     pub hotkeys: crate::hotkeys::Editor,
     pub programs: Option<Vec<(String, String)>>,
@@ -108,6 +110,7 @@ impl App {
         };
         let monitors = skarn_settings::monitors::Layout::configured(&model.document);
         Ok(Self {
+            rules: Default::default(),
             pages: crate::pages::State {
                 font: theme::font(&model.document),
                 ..Default::default()
@@ -143,6 +146,7 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Rule(edit) => return crate::rule_view::update(self, edit),
             Message::PageEdit(edit) => return crate::pages::update(self, edit),
             Message::Control(crate::controls::Edit::Choices) => {
                 return Task::perform(async { crate::choices::installed() }, |items| {

@@ -3555,6 +3555,7 @@ dependencies = [
  "freedesktop-icons",
  "iced",
  "iced_test",
+ "regex",
  "rustix 1.1.4",
  "serde",
  "serde_json",
