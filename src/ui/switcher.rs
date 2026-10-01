@@ -214,8 +214,8 @@ fn slot_height(width: i32) -> i32 {
 /// high besides its picture slot ([`switch_tile_height`] with no slot), with at most
 /// `columns_max` tiles to a row: of the arrangements in which everything shows, the one with the
 /// widest tiles (at most [`MAX_TILE`]); among those the one that leaves the fewest empty cells,
-/// then the squarest. When not even [`MIN_TILE`]-wide tiles fit, the tiles are that wide and the
-/// grid scrolls.
+/// then the one whose shape is nearest the output's. When not even [`MIN_TILE`]-wide tiles fit,
+/// the tiles are that wide and the grid scrolls.
 pub fn fit(count: usize, host: Size<i32, Logical>, columns_max: Option<u32>, chrome: i32) -> Metrics {
     let count = count.max(1) as i32;
     let avail_w = (host.w - 2 * SCREEN_MARGIN - 2 * PAD).max(MIN_TILE);
@@ -231,6 +231,8 @@ pub fn fit(count: usize, host: Size<i32, Logical>, columns_max: Option<u32>, chr
             .into();
         (rows, slot, content)
     };
+    // How far a grid's shape is from the output's, in thousandths of a doubling.
+    let wanted = f64::from(host.w) / f64::from(host.h.max(1));
     let mut best: Option<((i32, i32, i32), i32, i32)> = None;
     for columns in 1..=most {
         let rows = (count + columns - 1) / columns;
@@ -242,7 +244,9 @@ pub fn fit(count: usize, host: Size<i32, Logical>, columns_max: Option<u32>, chr
             continue;
         }
         let (_, _, content) = size(columns, tile);
-        let score = (tile, -(rows * columns - count), -(content.w - content.h).abs());
+        let shape = f64::from(content.w) / f64::from(content.h.max(1));
+        let off = ((shape / wanted).ln().abs() * 1000.0).round() as i32;
+        let score = (tile, -(rows * columns - count), -off);
         if best.map_or(true, |(best, ..)| score > best) {
             best = Some((score, columns, tile));
         }
@@ -312,11 +316,13 @@ impl Switcher {
     }
 
     /// Whether the card is drawn.
+    #[cfg(test)]
     pub fn is_visible(&self) -> bool {
         self.visible
     }
 
     /// The offered windows, in order.
+    #[cfg(test)]
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
@@ -556,5 +562,534 @@ impl Dialog for Switcher {
     /// Gives the pictures back.
     fn closed(&mut self, skarn: &mut Skarn) {
         self.thumbs.clear(&mut skarn.capture);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use smithay::input::keyboard::Keycode;
+
+    use super::*;
+    use crate::{
+        decor::DecorationsConfig,
+        ui::kit::{Prim, Rect},
+    };
+
+    fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    fn theme() -> Theme {
+        Theme::new(&DecorationsConfig::default(), 1)
+    }
+
+    fn entry(n: usize) -> Entry {
+        Entry {
+            identifier: format!("w{n}"),
+            title: format!("Window {n}"),
+            icon: IconSource::default(),
+            minimized: false,
+        }
+    }
+
+    fn entries(count: usize) -> Vec<Entry> {
+        (0..count).map(entry).collect()
+    }
+
+    fn alt() -> ModifiersState {
+        ModifiersState {
+            alt: true,
+            ..ModifiersState::default()
+        }
+    }
+
+    fn spec(delay: u64, hold: Hold) -> Spec {
+        Spec {
+            delay: ms(delay),
+            hold,
+            columns_max: None,
+            show_titles: true,
+            host: None,
+        }
+    }
+
+    /// A switcher of `count` windows opened with Alt held, shown at `now`.
+    fn opened(count: usize, delay: u64, now: Duration) -> (Switcher, WidgetState) {
+        let mut switcher = Switcher::new(spec(delay, Hold::of(&alt())), entries(count), 1);
+        let mut state = WidgetState::default();
+        switcher.shown(&mut state, now);
+        (switcher, state)
+    }
+
+    fn key(modified: Keysym, mods: ModifiersState) -> UiKey {
+        UiKey {
+            keycode: Keycode::new(23),
+            modified,
+            raw_latin: Some(modified),
+            mods,
+            text: None,
+        }
+    }
+
+    fn selected(switcher: &Switcher) -> &str {
+        &switcher.selected().expect("a selection").identifier
+    }
+
+    fn activated(reaction: Reaction) -> Option<String> {
+        match reaction {
+            Reaction::Answer(Outcome::Switcher(SwitcherOutcome::Activate(identifier))) => Some(identifier),
+            _ => None,
+        }
+    }
+
+    /// The hosts (logical size) of the outputs the grid is tried on, with their scales: 1080p, a
+    /// 1440p output at 1.5, a 4K one at 2, a 4K one at 1.5, a small laptop panel.
+    const HOSTS: [((i32, i32), f64); 5] = [
+        ((1920, 1080), 1.0),
+        ((1707, 960), 1.5),
+        ((1920, 1080), 2.0),
+        ((2560, 1440), 1.5),
+        ((1366, 768), 1.0),
+    ];
+
+    #[test]
+    fn the_selection_starts_one_on_going_forward_and_at_the_end_going_back() {
+        // The window that has the focus leads: a tap goes to the one used before.
+        assert_eq!(first_selection(3, true, false), 1);
+        assert_eq!(first_selection(3, true, true), 2);
+        assert_eq!(first_selection(2, true, false), 1);
+        // Nothing of the list has the focus: the first window is the next one.
+        assert_eq!(first_selection(3, false, false), 0);
+        assert_eq!(first_selection(3, false, true), 2);
+        assert_eq!(first_selection(1, true, false), 0);
+    }
+
+    #[test]
+    fn stepping_wraps_around_both_ways() {
+        let (mut switcher, _) = opened(3, 0, ms(0));
+        assert_eq!(selected(&switcher), "w1");
+        assert!(switcher.step(false));
+        assert_eq!(selected(&switcher), "w2");
+        assert!(switcher.step(false));
+        assert_eq!(selected(&switcher), "w0", "past the last");
+        assert!(switcher.step(true));
+        assert_eq!(selected(&switcher), "w2", "before the first");
+        let (mut one, _) = opened(1, 0, ms(0));
+        assert!(!one.step(false), "nowhere to go");
+    }
+
+    #[test]
+    fn arrows_walk_the_grid_by_its_rows_and_wrap() {
+        // Seven tiles in rows of three: 0 1 2 / 3 4 5 / 6.
+        assert_eq!(arrow(0, 7, 3, 1, 0), 1);
+        assert_eq!(arrow(2, 7, 3, 1, 0), 3, "right at the end of a row goes on to the next");
+        assert_eq!(arrow(6, 7, 3, 1, 0), 0, "and wraps");
+        assert_eq!(arrow(0, 7, 3, -1, 0), 6);
+        assert_eq!(arrow(1, 7, 3, 0, 1), 4, "down keeps the column");
+        assert_eq!(arrow(4, 7, 3, 0, 1), 6, "the last row is short: its only tile");
+        assert_eq!(arrow(5, 7, 3, 0, 1), 6);
+        assert_eq!(arrow(6, 7, 3, 0, 1), 0, "down from the last row wraps to the first");
+        assert_eq!(arrow(1, 7, 3, 0, -1), 6, "up from the first row wraps to the last");
+        assert_eq!(arrow(4, 7, 3, 0, -1), 1);
+        assert_eq!(arrow(0, 1, 1, 1, 0), 0);
+        assert_eq!(arrow(0, 0, 3, 1, 0), 0);
+        // A row count that is wider than the list is the list.
+        assert_eq!(arrow(1, 3, 9, 0, 1), 1);
+    }
+
+    #[test]
+    fn the_modifiers_it_waits_for_are_those_it_was_opened_with() {
+        let shift_alt = ModifiersState { shift: true, ..alt() };
+        assert_eq!(
+            Hold::of(&alt()),
+            Hold {
+                alt: true,
+                ..Hold::default()
+            }
+        );
+        assert_eq!(Hold::of(&shift_alt), Hold::of(&alt()), "Alt+Shift+Tab waits for Alt");
+        let shift = ModifiersState {
+            shift: true,
+            ..ModifiersState::default()
+        };
+        assert_eq!(
+            Hold::of(&shift),
+            Hold {
+                shift: true,
+                ..Hold::default()
+            }
+        );
+        let logo = ModifiersState {
+            logo: true,
+            ..ModifiersState::default()
+        };
+        assert!(Hold::of(&ModifiersState::default()).is_empty());
+
+        assert!(!Hold::of(&alt()).released(&alt()));
+        assert!(!Hold::of(&alt()).released(&shift_alt));
+        assert!(Hold::of(&alt()).released(&shift), "Shift is not what it waits for");
+        assert!(Hold::of(&alt()).released(&ModifiersState::default()));
+        assert!(Hold::of(&logo).released(&ModifiersState::default()));
+        let both = ModifiersState {
+            ctrl: true,
+            alt: true,
+            ..ModifiersState::default()
+        };
+        assert!(!Hold::of(&both).released(&alt()), "Ctrl has gone, Alt has not");
+        assert!(!Hold::of(&ModifiersState::default()).released(&ModifiersState::default()));
+    }
+
+    #[test]
+    fn it_pends_for_the_delay_then_appears_once() {
+        let (mut switcher, _) = opened(3, 150, ms(1000));
+        assert!(
+            !switcher.is_visible() && !switcher.scrim(),
+            "nothing is drawn while it pends"
+        );
+        let pending = switcher.layout(&theme(), &WidgetState::default(), (1920, 1080).into());
+        assert!(pending.prims.is_empty() && pending.stops.is_empty());
+        assert!(!switcher.tick(ms(1100)));
+        assert!(!switcher.is_visible());
+        assert_eq!(switcher.take_damage(), DamagedOutputs::None);
+
+        assert!(switcher.tick(ms(1150)), "the model changed: the card is laid out");
+        assert!(switcher.is_visible() && switcher.scrim());
+        assert_eq!(
+            switcher.take_damage(),
+            DamagedOutputs::All,
+            "every output gets the scrim"
+        );
+        assert_eq!(switcher.take_damage(), DamagedOutputs::None, "once");
+        assert!(!switcher.tick(ms(1200)), "and it does not change again");
+    }
+
+    #[test]
+    fn a_switcher_opened_without_keys_to_wait_for_or_without_delay_shows_at_once() {
+        let (switcher, _) = opened(3, 0, ms(0));
+        assert!(switcher.is_visible());
+        let mut sticky = Switcher::new(spec(150, Hold::default()), entries(3), 1);
+        sticky.shown(&mut WidgetState::default(), ms(0));
+        assert!(sticky.is_visible());
+        // It waits for Enter, a click or Esc: no release confirms it.
+        assert!(matches!(
+            sticky.modifiers_released(&ModifiersState::default(), ms(10)),
+            Reaction::Ignored
+        ));
+    }
+
+    #[test]
+    fn letting_go_of_the_modifiers_confirms_pending_or_shown() {
+        // Pending: a quick tap.
+        let (mut switcher, _) = opened(3, 150, ms(0));
+        assert!(matches!(switcher.modifiers_released(&alt(), ms(10)), Reaction::Ignored));
+        let answer = switcher.modifiers_released(&ModifiersState::default(), ms(40));
+        assert_eq!(activated(answer).as_deref(), Some("w1"));
+        assert!(!switcher.is_visible(), "it was never drawn");
+
+        // Shown, after more steps.
+        let (mut switcher, _) = opened(3, 0, ms(0));
+        switcher.step(false);
+        let answer = switcher.modifiers_released(&ModifiersState::default(), ms(900));
+        assert_eq!(activated(answer).as_deref(), Some("w2"));
+    }
+
+    #[test]
+    fn keys_move_the_selection_and_enter_confirms() {
+        let (mut switcher, mut state) = opened(7, 0, ms(0));
+        let none = ModifiersState::default();
+        // Laid out once, so that it knows how many tiles a row has.
+        let frame = switcher.layout(&theme(), &state, (1920, 1080).into());
+        assert_eq!(frame.stops.len(), 7);
+        let columns = switcher.columns.get();
+        assert!(columns >= 2, "{columns}");
+        let mut press = |switcher: &mut Switcher, sym: Keysym, mods: ModifiersState| {
+            let reaction = switcher.key(&key(sym, mods), &mut state, ms(0));
+            assert!(!matches!(reaction, Reaction::Ignored), "{sym:?} is taken");
+        };
+        press(&mut switcher, Keysym::Tab, none);
+        assert_eq!(selected(&switcher), "w2");
+        press(
+            &mut switcher,
+            Keysym::ISO_Left_Tab,
+            ModifiersState { shift: true, ..none },
+        );
+        assert_eq!(selected(&switcher), "w1");
+        press(&mut switcher, Keysym::Right, none);
+        press(&mut switcher, Keysym::Left, none);
+        assert_eq!(selected(&switcher), "w1");
+        press(&mut switcher, Keysym::Down, none);
+        assert_eq!(switcher.selected, (1 + columns).min(6));
+        press(&mut switcher, Keysym::Up, none);
+        assert_eq!(selected(&switcher), "w1");
+        press(&mut switcher, Keysym::End, none);
+        assert_eq!(selected(&switcher), "w6");
+        press(&mut switcher, Keysym::Home, none);
+        assert_eq!(selected(&switcher), "w0");
+        press(&mut switcher, Keysym::KP_Right, none);
+        assert_eq!(selected(&switcher), "w1");
+        assert!(matches!(
+            switcher.key(&key(Keysym::a, none), &mut state, ms(0)),
+            Reaction::Ignored
+        ));
+        let answer = switcher.key(&key(Keysym::Return, none), &mut state, ms(0));
+        assert_eq!(activated(answer).as_deref(), Some("w1"));
+        // The keys the manager repeats are the ones that move.
+        assert!(switcher.repeats(&key(Keysym::Tab, none)));
+        assert!(switcher.repeats(&key(Keysym::Left, none)));
+        assert!(!switcher.repeats(&key(Keysym::Return, none)));
+        assert!(!switcher.repeats(&key(Keysym::Home, none)));
+    }
+
+    #[test]
+    fn a_pointer_that_moves_onto_a_tile_selects_it_and_a_click_confirms_it() {
+        let (mut switcher, _) = opened(4, 0, ms(0));
+        let third = tile_id("w3");
+        assert!(switcher.hover_changed(Some(third)));
+        assert_eq!(selected(&switcher), "w3");
+        assert_eq!(switcher.selection(), Some(third));
+        assert!(!switcher.hover_changed(Some(third)), "no change");
+        assert!(!switcher.hover_changed(None), "leaving a tile keeps the selection");
+        assert!(!switcher.hover_changed(Some(widget_id("elsewhere"))));
+        assert_eq!(selected(&switcher), "w3");
+        let click = switcher.activate(tile_id("w0"), Activation::Click { double: false }, ms(5));
+        assert_eq!(activated(click).as_deref(), Some("w0"));
+        assert!(matches!(
+            switcher.activate(widget_id("elsewhere"), Activation::Enter, ms(5)),
+            Reaction::Ignored
+        ));
+    }
+
+    #[test]
+    fn windows_that_go_leave_the_grid_and_the_selection_moves_on() {
+        let (mut switcher, _) = opened(5, 0, ms(0));
+        assert_eq!(selected(&switcher), "w1");
+        // The selected window closed: the tile that took its place.
+        let fresh: Vec<Entry> = entries(5)
+            .into_iter()
+            .filter(|entry| entry.identifier != "w1")
+            .collect();
+        assert!(switcher.update(&fresh));
+        assert_eq!(selected(&switcher), "w2");
+        // One before it closed: the selection stays on its window.
+        let fresh: Vec<Entry> = fresh.into_iter().filter(|entry| entry.identifier != "w0").collect();
+        assert!(switcher.update(&fresh));
+        assert_eq!(selected(&switcher), "w2");
+        assert_eq!(switcher.entries().len(), 3);
+        // The last, selected, one closed: the one before.
+        switcher.step(false);
+        switcher.step(false);
+        assert_eq!(selected(&switcher), "w4");
+        let fresh: Vec<Entry> = fresh.into_iter().filter(|entry| entry.identifier != "w4").collect();
+        assert!(switcher.update(&fresh));
+        assert_eq!(selected(&switcher), "w3");
+        // Windows that opened meanwhile are not added; titles are brought up to date.
+        let mut news = fresh.clone();
+        news.push(entry(9));
+        news[0].title = "Renamed".into();
+        assert!(switcher.update(&news));
+        assert_eq!(switcher.entries().len(), 2);
+        assert_eq!(switcher.entries()[0].title, "Renamed");
+        assert!(!switcher.update(&news), "nothing more to change");
+        // Nothing is left: it ends.
+        assert_eq!(switcher.done(), None);
+        assert!(switcher.update(&[]));
+        assert_eq!(
+            switcher.done(),
+            Some(Outcome::Switcher(SwitcherOutcome::Cancel(Cancel::Dismissed)))
+        );
+    }
+
+    #[test]
+    fn the_grid_fits_every_window_on_every_output_or_scrolls_at_the_smallest_tiles() {
+        let chrome = switch_tile_height(&theme(), 0, true);
+        for ((w, h), scale) in HOSTS {
+            let host: Size<i32, Logical> = (w, h).into();
+            let mut widest = i32::MAX;
+            for count in 1..=60usize {
+                let m = fit(count, host, None, chrome);
+                let what = format!("{count} windows on {w}x{h} at {scale}: {m:?}");
+                // Shape: every window has a cell and no row is empty.
+                assert!(m.columns * m.rows >= count as i32, "{what}");
+                assert!(m.columns * (m.rows - 1) < count as i32, "{what}");
+                // Tiles: bounded, in the shape of a window, whose caption fits.
+                assert!((MIN_TILE..=MAX_TILE).contains(&m.tile.w), "{what}");
+                assert_eq!(m.tile.h, chrome + m.slot, "{what}");
+                let shape = f64::from(m.tile.w - 2 * TILE_PADDING) / f64::from(m.slot);
+                assert!((shape - ASPECT).abs() < 0.03, "{shape}: {what}");
+                // The card keeps off the edges of its output.
+                let (card_w, card_h) = (m.content.w + 2 * PAD, m.viewport + 2 * PAD);
+                assert!(card_w <= w - 2 * SCREEN_MARGIN || m.columns == 1, "{what}");
+                assert!(card_h <= h - 2 * SCREEN_MARGIN || m.tile.w == MIN_TILE, "{what}");
+                // It scrolls only when the smallest tiles do not fit.
+                if m.viewport < m.content.h {
+                    assert_eq!(m.tile.w, MIN_TILE, "{what}");
+                }
+                // More windows never make bigger tiles.
+                assert!(m.tile.w <= widest, "{what}");
+                widest = m.tile.w;
+                // The pictures' pixel sizes are whole at every scale.
+                let slot: Size<i32, Logical> = (m.tile.w - 2 * TILE_PADDING, m.slot).into();
+                let pixels = slot.to_f64().to_physical(scale).to_i32_round::<i32>();
+                assert!(pixels.w > 0 && pixels.h > 0, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_few_windows_get_big_tiles_in_a_grid_like_the_output_and_many_get_small_ones() {
+        let chrome = switch_tile_height(&theme(), 0, true);
+        let host: Size<i32, Logical> = (1920, 1080).into();
+        let one = fit(1, host, None, chrome);
+        assert_eq!((one.columns, one.rows, one.tile.w), (1, 1, MAX_TILE));
+        let two = fit(2, host, None, chrome);
+        assert_eq!((two.columns, two.rows, two.tile.w), (2, 1, MAX_TILE), "side by side");
+        let four = fit(4, host, None, chrome);
+        assert_eq!((four.columns, four.rows), (2, 2));
+        let nine = fit(9, host, None, chrome);
+        assert_eq!((nine.columns, nine.rows), (3, 3));
+        let thirty = fit(30, host, None, chrome);
+        assert!(
+            thirty.tile.w < MAX_TILE && thirty.viewport == thirty.content.h,
+            "{thirty:?}"
+        );
+        let sixty = fit(60, host, None, chrome);
+        assert!(sixty.tile.w < thirty.tile.w || sixty.tile.w == MIN_TILE, "{sixty:?}");
+        // So many on a small panel that the grid scrolls, at the smallest tiles.
+        let crowded = fit(60, (1024, 600).into(), None, chrome);
+        assert_eq!(crowded.tile.w, MIN_TILE);
+        assert!(crowded.viewport < crowded.content.h, "{crowded:?}");
+        // `columns_max` caps a row.
+        let capped = fit(8, host, Some(3), chrome);
+        assert!(capped.columns <= 3 && capped.columns * capped.rows >= 8, "{capped:?}");
+        let single = fit(5, host, Some(1), chrome);
+        assert_eq!((single.columns, single.rows), (1, 5));
+        // Without titles a tile is shorter, so more fit.
+        let bare = switch_tile_height(&theme(), 0, false);
+        assert!(bare < chrome);
+        assert!(fit(40, host, None, bare).tile.w >= fit(40, host, None, chrome).tile.w);
+    }
+
+    /// The tiles of a laid-out card: their focus stops' rectangles.
+    fn tiles(frame: &Frame) -> Vec<Rect> {
+        frame.stops.iter().map(|stop| stop.rect).collect()
+    }
+
+    #[test]
+    fn the_card_holds_every_tile_without_overlap_and_the_selected_one_has_a_ring() {
+        for count in [2, 3, 7, 30, 60] {
+            let host: Size<i32, Logical> = (1920, 1080).into();
+            let (switcher, state) = opened(count, 0, ms(0));
+            let frame = switcher.layout(&theme(), &state, host);
+            let what = format!("{count} windows");
+            assert_eq!(frame.stops.len(), count, "{what}");
+            assert!(frame.size.w <= host.w && frame.size.h <= host.h, "{what}");
+            let tiles = tiles(&frame);
+            for (i, tile) in tiles.iter().enumerate() {
+                assert!(frame.bounds().contains_rect(*tile), "{what}: {tile:?}");
+                for other in &tiles[i + 1..] {
+                    assert!(!tile.overlaps(*other), "{what}: {tile:?} {other:?}");
+                }
+            }
+            // One selection ring is lit, on the selected tile.
+            let lit: Vec<WidgetId> = frame
+                .prims
+                .iter()
+                .filter_map(|prim| match prim {
+                    Prim::Fill { key, color, .. } if key.1 == 1 && color.a > 0 && key.0 != widget_id("card") => {
+                        Some(key.0)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(lit, [tile_id("w1")], "{what}");
+            // A title and a picture slot each.
+            let titles = frame
+                .prims
+                .iter()
+                .filter(|prim| matches!(prim, Prim::Text { .. }))
+                .count();
+            let pictures = frame
+                .prims
+                .iter()
+                .filter(|prim| matches!(prim, Prim::Thumb { .. }))
+                .count();
+            assert_eq!((titles, pictures), (count, count), "{what}");
+        }
+    }
+
+    #[test]
+    fn titles_can_be_left_out() {
+        let mut bare = spec(0, Hold::of(&alt()));
+        bare.show_titles = false;
+        let mut switcher = Switcher::new(bare, entries(4), 1);
+        let mut state = WidgetState::default();
+        switcher.shown(&mut state, ms(0));
+        let frame = switcher.layout(&theme(), &state, (1920, 1080).into());
+        assert!(!frame
+            .prims
+            .iter()
+            .any(|prim| matches!(prim, Prim::Text { .. } | Prim::Icon { .. })));
+        assert_eq!(frame.stops.len(), 4);
+    }
+
+    #[test]
+    fn a_tile_without_a_title_is_named_untitled() {
+        let mut nameless = entry(0);
+        nameless.title = "  ".into();
+        assert_eq!(nameless.name(), strings::UNTITLED);
+        assert_eq!(entry(1).name(), "Window 1");
+    }
+
+    #[test]
+    fn a_grid_that_scrolls_keeps_the_selected_tile_in_view_and_gives_pictures_to_a_few() {
+        let host: Size<i32, Logical> = (1024, 600).into();
+        let (mut switcher, mut state) = opened(60, 0, ms(0));
+        let frame = switcher.layout(&theme(), &state, host);
+        assert_eq!(frame.scrolls.len(), 1);
+        assert!(frame.scrolls[0].max_offset() > 0);
+        // Selected from the end: the manager scrolls it into view.
+        switcher.selected = 59;
+        let id = switcher.selection().unwrap();
+        let frame = switcher.layout(&theme(), &state, host);
+        assert!(crate::ui::kit::nav::scroll_into_view(&frame, &mut state, id));
+        let frame = switcher.layout(&theme(), &state, host);
+        let stop = frame.stop_of(id).unwrap().rect;
+        let viewport = frame.scrolls[0].viewport;
+        assert!(stop.overlaps(viewport), "{stop:?} {viewport:?}");
+        assert!(stop.loc.y + stop.size.h <= viewport.loc.y + viewport.size.h);
+        // Pictures: the slots in view and a row around them, not every window's.
+        let slots = thumbs::in_view(&frame, 1.5);
+        assert!(!slots.is_empty() && slots.len() < 60, "{}", slots.len());
+        for slot in &slots {
+            assert!(slot.size.w > 0 && slot.size.h > 0);
+        }
+    }
+
+    #[test]
+    fn pictures_are_made_at_the_pixel_size_of_their_slot_at_every_scale() {
+        // The host a scale gives: a 3840x2160 output at 2 is 1920x1080 logical pixels.
+        for (host, scale) in [((1920, 1080), 1.0), ((2560, 1440), 1.5), ((1920, 1080), 2.0)] {
+            let (switcher, state) = opened(6, 0, ms(0));
+            let frame = switcher.layout(&theme(), &state, host.into());
+            let slots = thumbs::in_view(&frame, scale);
+            assert_eq!(slots.len(), 6, "every picture of a grid that fits has a slot");
+            let first = frame.prims.iter().find_map(|prim| match prim {
+                Prim::Thumb { rect, .. } => Some(*rect),
+                _ => None,
+            });
+            let rect = first.unwrap();
+            let expected = rect.size.to_f64().to_physical(scale).to_i32_round::<i32>();
+            assert_eq!(slots[0].size, expected, "at {scale}");
+            assert!(slots.iter().all(|slot| slot.size == expected), "one size for all");
+        }
+    }
+
+    #[test]
+    fn it_goes_on_the_output_asked_for() {
+        let mut asked = spec(0, Hold::default());
+        asked.host = Some("DP-2".into());
+        let switcher = Switcher::new(asked, entries(2), 0);
+        assert_eq!(switcher.preferred_host().as_deref(), Some("DP-2"));
+        assert_eq!(opened(2, 0, ms(0)).0.preferred_host(), None);
     }
 }
