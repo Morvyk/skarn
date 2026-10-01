@@ -876,3 +876,232 @@ scenario! {
         Ok(())
     }
 }
+
+/// The effects and damage counters of what `act` caused: both are zeroed once the session is quiet, `act`
+/// runs, and the counters are read when at least one frame was rendered and the output is quiet again.
+fn measure(s: &Session, act: impl FnOnce()) -> (OutputEffects, skarn_e2e::testctl::OutputDamage) {
+    settle(s);
+    s.ctl().effects_state_reset();
+    s.ctl().damage_stats_reset();
+    act();
+    eventually("a frame to be rendered", || {
+        let frames = s.ctl().damage_stats().of(OUT).frames_rendered;
+        if frames > 0 { Ok(()) } else { Err("no frame yet".into()) }
+    });
+    let fx = settle(s);
+    (fx, s.ctl().damage_stats().of(OUT).clone())
+}
+
+/// The window rule that blurs the `glass` windows of EF-9 and EF-10.
+const GLASS_RULE: &str = "[[window_rule]]\napp_id = \"glass\"\nblur = true\n";
+
+scenario! {
+    /// EF-9: idle stays idle. A blurred, translucent window over a static wallpaper: three seconds
+    /// after the last commit no blur job ran, no frame was rendered and the output's counters did not
+    /// move.
+    fn ef9_a_blurred_window_is_idle() -> Result<(), Skip> {
+        gate()?;
+        let s = session(GLASS_RULE)?;
+        let _wall = wallpaper(&s, LEFT, RIGHT, &[]);
+        let (_client, window) = glass(&s, "glass", EDGE - 200, &[]);
+        s.park_pointer();
+        let y = window.geometry.y + 100;
+        eventually("the blur", || {
+            settle(&s);
+            match edge_of(&s, y) {
+                Edge::Blurred => Ok(()),
+                other => Err(format!("{other:?}")),
+            }
+        });
+        let before_fx = settle(&s);
+        assert!(before_fx.jobs >= 1, "the window was never blurred: {before_fx:?}");
+        s.ctl().effects_state_reset();
+        s.ctl().damage_stats_reset();
+        let frames = s.ctl().frame_counters(OUT);
+        std::thread::sleep(Duration::from_secs(3));
+        let fx = state(&s);
+        let damage = s.ctl().damage_stats().of(OUT).clone();
+        assert_eq!(fx.jobs, 0, "a blur job ran while idle: {fx:?}");
+        assert_eq!(fx.job_pixels, 0);
+        assert_eq!(damage.renders, 0, "a render while idle: {damage:?}");
+        assert_eq!(damage.frames_rendered, 0, "a frame while idle: {damage:?}");
+        assert_eq!(damage.damage_px_total, 0);
+        assert_eq!(s.ctl().frame_counters(OUT), frames, "the output's frame counters moved");
+        Ok(())
+    }
+}
+
+scenario! {
+    /// EF-10: damage. The window repaints (`colour`): no job, damage no larger than the window; a
+    /// window beneath it paints a patch: exactly one job (reason `beneath`) over the patch grown by
+    /// the reach, and the frame's damage is that rectangle (inside the blurred window); 200 pointer moves
+    /// over the window: no job.
+    fn ef10_blur_follows_what_is_beneath_and_nothing_else() -> Result<(), Skip> {
+        gate()?;
+        let s = session(GLASS_RULE)?;
+        let _wall = wallpaper(&s, LEFT, RIGHT, &[]);
+        // A big opaque window beneath stands in for "the layer under it" (the layer probe cannot
+        // repaint a rectangle); the glass window sits inside it.
+        let (mut under, wu) = place(&s, "under", [40, 120, 200], (100, 60), (800, 500), &[]);
+        let (mut glass_client, wg) = glass_at(&s, "glass", (300, 200), &[]);
+        s.park_pointer();
+        let y = wg.geometry.y + 100;
+        eventually("the blur", || {
+            settle(&s);
+            if state(&s).backdrops == 1 { Ok(()) } else { Err("no backdrop".into()) }
+        });
+        let _ = (y, &wu);
+
+        // The glass window repaints: its own pixels, no blur.
+        let (fx, damage) = measure(&s, || glass_client.send_line("colour 303030"));
+        assert_eq!(fx.jobs, 0, "the window's own repaint re-blurred: {fx:?}");
+        assert!(
+            damage.damage_px_total <= 400 * 200 + 400,
+            "the window's repaint damaged {} px (the window is {}): {:?}",
+            damage.damage_px_total,
+            400 * 200,
+            damage.last_rects
+        );
+
+        // A patch in the window beneath, 40 x 40 inside the glass window's area.
+        let reach = i64::from(state(&s).list[0].reach);
+        let (fx, damage) = measure(&s, || under.send_line("patch 250 180 40x40 ff8000"));
+        assert_eq!(fx.jobs, 1, "one patch beneath must be one job: {fx:?}");
+        assert_eq!(fx.reasons.last().map(String::as_str), Some("beneath"), "{:?}", fx.reasons);
+        let side = 40 + 2 * reach;
+        // The job re-blurs the backdrop's picture (the whole region and its reach), which holds the patch.
+        assert!(fx.job_pixels >= (side * side) as u64, "the job does not cover the patch grown by the reach: {fx:?}");
+        assert_eq!(
+            damage.damage_px_total,
+            (side * side) as u64,
+            "the frame's damage is the patch grown by the reach, inside the window: {:?}",
+            damage.last_rects
+        );
+        let bounds = damage.bounds.expect("bounds");
+        assert_eq!(
+            (bounds.x, bounds.y, bounds.width, bounds.height),
+            (
+                (wu.geometry.x + 250 - reach as i32),
+                (wu.geometry.y + 180 - reach as i32),
+                side as i32,
+                side as i32
+            ),
+            "{bounds:?}"
+        );
+
+        // 200 pointer moves over the window: no job.
+        let (fx, _damage) = measure(&s, || {
+            for n in 0..200 {
+                s.ctl().pointer_move(f64::from(wg.geometry.x + 20 + n), f64::from(wg.geometry.y + 20 + n / 2));
+            }
+        });
+        assert_eq!(fx.jobs, 0, "the pointer re-blurred: {fx:?}");
+        assert_eq!(fx.budget_deferred, 0);
+        Ok(())
+    }
+}
+
+scenario! {
+    /// EF-11: stacked blurs. A blurred window B inside a blurred window A, over the split: B's backdrop
+    /// is the blur of what is beneath it including A's already blurred one (so it is wider than A's
+    /// alone, and still the closed form: point-symmetric in linear light, scaled by what A's glass lets
+    /// through).
+    fn ef11_a_blur_over_a_blur() -> Result<(), Skip> {
+        gate()?;
+        let s = session("[[window_rule]]\napp_id = \"stack.*\"\nblur = true\n")?;
+        let _wall = wallpaper(&s, LEFT, RIGHT, &[]);
+        let alpha = GLASS.to_string();
+        let opts = ["--alpha", alpha.as_str()];
+        let (_a, wa) = place(&s, "stack.a", BLACK, (EDGE - 300, 150), (600, 300), &opts);
+        let (_b, wb) = place(&s, "stack.b", BLACK, (EDGE - 200, 200), (400, 200), &opts);
+        s.park_pointer();
+        let (ya, yb) = (wa.geometry.y + 20, wb.geometry.y + 100);
+        let (single, double) = eventually("both blurs", || {
+            let fx = settle(&s);
+            if fx.backdrops != 2 {
+                return Err(format!("{} backdrops", fx.backdrops));
+            }
+            Ok((profile(&s, ya), profile(&s, yb)))
+        });
+        // A alone: the closed form of one blur.
+        let widths = |p: &[Rgb]| {
+            let (lo, hi) = (f64::from(p[0].0), f64::from(p[p.len() - 1].0));
+            let span = hi - lo;
+            p.iter()
+                .filter(|q| f64::from(q.0) > lo + 0.1 * span && f64::from(q.0) < lo + 0.9 * span)
+                .count()
+        };
+        eventually("A's single blur", || check_blurred_split(&single, 10..=120));
+        // B sees A through A's glass in linear light: 80 % of the doubly blurred split.
+        let w1 = widths(&single);
+        let w2 = widths(&double);
+        assert!(w2 * 10 >= w1 * 13, "B's blur is not wider than A's alone: {w2} px against {w1}");
+        let (a, b) = (f64::from(LEFT[0]), f64::from(RIGHT[0]));
+        let total = linear(a) + linear(b);
+        let centre = double.len() / 2;
+        let through = GLASS_SHOWS;
+        // Far ends: the flat colours, through A's glass (in the encoded display blend, B's own glass
+        // twice over A's: A is blended in linear light inside B's picture, and B's in the display's).
+        let lin_far_left = 0.8 * linear(a);
+        let have_left = linear(f64::from(double[0].0) / through);
+        assert!((have_left - lin_far_left).abs() <= 0.02, "left end: {have_left:.4} against {lin_far_left:.4}");
+        for d in 0..SPAN as usize {
+            let sum = linear(f64::from(double[centre + d].0) / through)
+                + linear(f64::from(double[centre - 1 - d].0) / through);
+            assert!(
+                (sum - 0.8 * total).abs() <= 0.035 * total,
+                "d = {d}: the linear sum is {sum:.4}, expected {:.4}",
+                0.8 * total
+            );
+        }
+        Ok(())
+    }
+}
+
+scenario! {
+    /// EF-12: xray. Two xray windows share one blur: a change of what is below all windows (a new
+    /// wallpaper) costs one job for both, and a window moving under them costs none.
+    fn ef12_xray_windows_share_one_job() -> Result<(), Skip> {
+        gate()?;
+        let s = session("[[window_rule]]\napp_id = \"x\\\\..*\"\nblur = true\nblur_xray = true\n")?;
+        let _wall = wallpaper(&s, LEFT, RIGHT, &[]);
+        // An ordinary opaque window beneath the xray ones (mapped first, so they are above it).
+        let (mut plain, wp) = place(&s, "plain", [40, 120, 200], (100, 60), (800, 500), &[]);
+        let alpha = GLASS.to_string();
+        let opts = ["--alpha", alpha.as_str()];
+        let (_a, wa) = place(&s, "x.a", BLACK, (200, 100), (400, 200), &opts);
+        let (_b, wb) = place(&s, "x.b", BLACK, (500, 350), (400, 200), &opts);
+        s.park_pointer();
+        let fx = eventually("two xray backdrops", || {
+            let fx = settle(&s);
+            if fx.backdrops == 2 { Ok(fx) } else { Err(format!("{} backdrops", fx.backdrops)) }
+        });
+        assert!(fx.list.iter().all(|b| b.xray), "{:?}", fx.list);
+        let _ = (&wa, &wb);
+
+        // A new wallpaper over the old: one job for the both.
+        let pixel_before = sample(&s, 1200, 40);
+        let mut second = None;
+        let (fx, _) = measure(&s, || {
+            second = Some(s.spawn(&[
+                "e2e-probe", "layer", "--output", OUT, "--background", "--fill", "--namespace", "wall-two", "--split",
+                "208040", "e0e040",
+            ]));
+            wait_pixel(&s, "the new wallpaper", 1200, 40, exact([0xe0, 0xe0, 0x40]), 1.0);
+        });
+        let _second = second;
+        assert_ne!(sample(&s, 1200, 40), pixel_before);
+        assert_eq!(fx.jobs, 1, "two xray windows must share the job of a wallpaper change: {fx:?}");
+        assert_eq!(fx.reasons.last().map(String::as_str), Some("beneath"), "{:?}", fx.reasons);
+
+        // A window moving below them (and above the wallpaper): nothing re-blurs.
+        let (fx, _) = measure(&s, || {
+            s.ipc()
+                .action(json!({ "move-window": { "id": wp.id, "x": 400, "y": 120 } }))
+                .expect("move-window failed");
+            plain.send_line("colour 4080c0");
+        });
+        assert_eq!(fx.jobs, 0, "a window moved under xray windows: {fx:?}");
+        Ok(())
+    }
+}
