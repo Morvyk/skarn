@@ -59,13 +59,14 @@ The documents:
 | `docs/WORKSPACES.md` | workspaces, the default bindings and how `[binds]` merges over them, pointer bindings, the shell protocols, the lock, idle, DPMS and selections |
 | `docs/IPC.md` | the socket, every method, action and event, the security classes, `skarn msg`, using it from Quickshell and from Rust |
 | `docs/SCREENSHOT.md` | the screenshot tool and its editor, `[screenshot]`, taking screenshots from programs |
+| `docs/SWITCHER.md` | the Alt+Tab window switcher: keys, `[switcher]`, which windows and in which order, limitations |
 | `docs/PORTAL.md` | the portal backend |
 | `docs/PANEL.md` | the native panel: enabling it, every part, every `[panel]` key, the helpers and their sandbox, moving from the Quickshell port, troubleshooting |
 | `docs/UI-KIT.md` | the widget kit and the panel host: for people who change what Skarn draws itself |
 | `docs/EFFECTS.md` | window, layer and panel effects: every key of `[blur]`, the rule tables and `[panel.effects]`, matching, how opacity and blur work, recipes (the bar, kitty, rofi, a Quickshell bar), performance, troubleshooting |
 | `docs/HDR.md` | the colour pipeline, HDR output, blending and blur in PQ, and the screenshot's tone curve |
 | `docs/ARCHITECTURE.md` | the design: how the modules fit together |
-| `e2e/README.md`, `docs/S1-TTY-CHECKLIST.md`, `docs/S2-TTY-CHECKLIST.md`, `docs/EFX-TTY-CHECKLIST.md` | the headless end-to-end suite, and what only a real session can check (S1's shell, S2's panel, the effects) |
+| `e2e/README.md`, `docs/S1-TTY-CHECKLIST.md`, `docs/S2-TTY-CHECKLIST.md`, `docs/EFX-TTY-CHECKLIST.md`, `docs/ALT-TAB-TTY-CHECKLIST.md` | the headless end-to-end suite, and what only a real session can check (S1's shell, S2's panel, the effects, the window switcher) |
 | `docs/design/` | the designs and contracts the code was built from; `docs/apimaps/` the verified Smithay 0.7 API notes |
 
 ## Requirements
@@ -676,6 +677,7 @@ The tables, briefly (see the example file for details):
 | `[capture]` | `clients` (`"unsandboxed"`/`"portal"`: who may capture without the portal, see [Screen capture](#screen-capture)), `indicator` (true: show the sharing indicator), `indicator_previews` (false: live window previews do not count as sharing) |
 | `[workspaces]` | `on_other_output` (`"swap"`/`"pull"`/`"jump"`), `back_and_forth` (false), `wrap` (true), `hide_special_on_switch` (true), `suspend_hidden` (true), `focus_follows_pointer` (true), `rules` (per workspace: `name`, `output`, `persistent`); see `docs/WORKSPACES.md` |
 | `[ipc]` | `enable` (true), `allow` (every class), `sandboxed_read` (none), `audit` (true); see `docs/IPC.md` |
+| `[switcher]` | `enabled` (true), `forward` (`"Alt+Tab"`), `backward` (`"Alt+Shift+Tab"`), `delay_ms` (150), `scope` (`"workspace"`/`"output"`/`"all"`), `include_minimized` (true), `columns_max` (unset), `show_titles` (true); see `docs/SWITCHER.md` |
 | `[screenshot]` | `path`, `save`, `clipboard`, `notify`, `copy_saves`, `freeze`, `cursor`, `tone_mapping`, `tone_mapping_knee`, `tone_mapping_peak`, `png_compression`, `ocr_command`, `ocr_language`, `ocr_save`, `colors`, `widths`, `text_sizes`, `text_font`, `text_bold`, `dim`, `window_snap`; see `docs/SCREENSHOT.md` |
 | `[idle]` | `wake_on_key`, `wake_on_pointer` (true: input turns outputs that are off back on), and with the panel `lock_after` (300 s) and `screen_off_after` (600 s), 0 = never |
 | `[lock]` | `color` (`"#000000"`: what a locked output shows before the lock screen has drawn), `recovery` (a command run when the lock screen dies), and for the panel's lock screen `pam_service` (`"skarn-lock"`), `pam_config_dir`, `lock_on_sleep` (true), `lock_on_logind_request` (true) |

@@ -592,3 +592,42 @@ fn over_a_fullscreen_window_the_card_draws_only_while_shown_and_a_tap_draws_noth
     rig.up(ALT);
     assert!(!rig.draws(), "and gone with it");
 }
+
+#[test]
+fn a_config_reload_changes_the_chords_and_the_switcher_at_once() {
+    const CTRL: u32 = 37;
+    let Some(mut rig) = Rig::new(3) else {
+        return;
+    };
+    show_at_once(&mut rig);
+    let reload = |rig: &mut Rig, text: &str| {
+        let config = crate::config::parse(text).unwrap();
+        rig.harness.state.apply_input_config(&config);
+        rig.harness.state.config = config;
+    };
+
+    reload(
+        &mut rig,
+        "[switcher]\nforward = \"Ctrl+Tab\"\nbackward = \"Ctrl+Shift+Tab\"\ndelay_ms = 0\n",
+    );
+    rig.alt_tab();
+    assert!(!rig.modal(), "Alt+Tab is not the switcher's any more");
+    rig.up(ALT);
+    rig.down(CTRL);
+    rig.tap(TAB);
+    assert!(rig.modal() && rig.draws(), "Ctrl+Tab is");
+    rig.up(CTRL);
+    assert!(!rig.modal());
+    assert_eq!(rig.focused(), Some(rig.windows[1].clone()));
+
+    reload(&mut rig, "[switcher]\nenabled = false\n");
+    rig.down(CTRL);
+    rig.tap(TAB);
+    assert!(!rig.modal(), "disabled: no chord opens it");
+    rig.up(CTRL);
+
+    reload(&mut rig, "");
+    rig.alt_tab();
+    assert!(rig.modal(), "and the defaults are back");
+    rig.up(ALT);
+}

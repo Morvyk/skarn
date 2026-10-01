@@ -289,6 +289,9 @@ vrr = "auto"
 #   "restore-window"            bring back the most recently minimized window
 #   "cycle-window"              focus the least recently used window (minimized ones
 #                               first), raising it; press repeatedly to walk through all
+#   { switch-window = "forward" }
+#                               the Alt+Tab switcher, opened from a script or a bind (see
+#                               [switcher] below); "backward" goes the other way
 #   { focus-workspace = 3 }     show workspace 3 on the focused output; "+1" and "-1"
 #                               are the output's next and previous workspace
 #   { move-window-to-workspace = 3 }

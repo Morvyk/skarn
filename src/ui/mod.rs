@@ -1,7 +1,8 @@
 //! The compositor's own UI: dialogs Skarn draws itself instead of leaving them to a client, so
 //! that no client can cover, imitate or answer them — the screencast (and screenshot) picker,
 //! the global shortcuts dialog and the colour picker xdg-desktop-portal-skarn asks for (see
-//! [`crate::portal`]) — and the indicator that shows while the screen is shared ([`indicator`]).
+//! [`crate::portal`]), and the Alt+Tab window switcher ([`switcher`]) — and the indicator that
+//! shows while the screen is shared ([`indicator`]).
 //!
 //! What the UI shows is drawn by
 //! [`overlay_elements`](crate::backend::overlay::overlay_elements), in front of every client on
@@ -446,7 +447,7 @@ pub fn key_text(keysym: Keysym) -> Option<char> {
 }
 
 /// A dialog the modal manager shows: the screencast picker, the global shortcuts dialog, the
-/// colour picker, the screenshot editor, the window picker.
+/// colour picker, the screenshot editor, the window picker, the window switcher.
 ///
 /// The manager keeps the dialog's [`WidgetState`] and its laid-out [`Frame`], which it lays out
 /// again only when the dialog, the state, the host output or the theme changed; it handles

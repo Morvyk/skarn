@@ -164,7 +164,8 @@ Minimizing (`Super+N`) keeps the window a member of its workspace, parked. `rest
 output shows, else the most recently minimized one anywhere, whose workspace is then shown.
 `cycle-window` (`Super+Tab`) focuses and raises the least recently used window of the workspaces
 the focused output shows, a minimized one first, so pressing it again and again walks through all
-of them.
+of them. For the other way, most recently used first and with a card of live pictures, see the
+window switcher (`Alt+Tab`, [SWITCHER.md](SWITCHER.md)).
 
 **Activating** a window (a taskbar's click through wlr-foreign-toplevel-management, xdg-activation,
 the IPC's `focus-window` and `restore-window`, the screen sharing picker) restores it if it is
@@ -402,6 +403,7 @@ the field a non-table value fills (`{ focus-workspace = 3 }`); a window is the f
 | `move-workspace-to-output` | **`output`**, `workspace` | move a workspace to an output, its new home |
 | `focus-output` | **`output`**, `warp_pointer` = true | make an output the focused output |
 | `cycle-window` | – | focus the least recently used window of the focused output's workspaces |
+| `switch-window` | **`direction`** = `"forward"` | the window switcher: open it on the next (or `"backward"`, the last) window used, or move it on ([SWITCHER.md](SWITCHER.md)) |
 | `minimize-window` / `restore-window` | **`state`** / **`id`** | minimize the focused window / restore the last minimized one (or `id`) |
 | `set-output-power` | **`state`** (`"on"`, `"off"`, `"toggle"`), `output` = `"*"` | switch outputs off or on (DPMS) |
 | `inhibit-idle` | **`state`** = `"toggle"`, `reason` | keep the session from going idle |
