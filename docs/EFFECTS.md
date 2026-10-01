@@ -485,6 +485,10 @@ every matching `[[panel_rule]]` in file order. A later layer's field replaces an
 `opacity` applies.
 
 ```toml
+[decorations]             # translucent colours, or the blur is hidden under them
+panel_background = "#202326b8"
+panel_popup_background = "#202326c0"
+
 [panel.effects.bar]       # the bar: the wallpaper, blurred, free while windows move
 blur = true
 blur_size = 30.0

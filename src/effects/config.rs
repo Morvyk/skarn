@@ -1595,15 +1595,19 @@ mod tests {
         };
         let flush = |current: &mut Vec<&str>, blocks: &mut Vec<String>| {
             if !current.is_empty() {
-                blocks.push(current.drain(..).map(|line| &line[2..]).collect::<Vec<_>>().join("\n"));
+                blocks.push(
+                    current
+                        .drain(..)
+                        .map(|line| line.get(2..).unwrap_or(""))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
             }
         };
         let (mut blocks, mut current) = (Vec::new(), Vec::new());
         for line in text.lines() {
-            if header(line) {
-                flush(&mut current, &mut blocks);
-                current.push(line);
-            } else if !current.is_empty() && assignment(line) {
+            // A bare `#` keeps a block together; a blank line or prose ends it.
+            if header(line) || (!current.is_empty() && (assignment(line) || line == "#")) {
                 current.push(line);
             } else {
                 flush(&mut current, &mut blocks);
@@ -1615,20 +1619,32 @@ mod tests {
 
     #[test]
     fn the_recipes_parse() {
-        // The commented recipes of config.example.toml's effects part, one block at a time.
+        let parses = |block: &str| crate::config::parse(block).unwrap_or_else(|err| panic!("{err}\n{block}"));
+        let clean = |block: &str| {
+            let config = parses(block);
+            let notes = crate::config::lint::effect_notes(&config, &config.panel.effects);
+            assert!(notes.is_empty(), "{notes:?}\n{block}");
+        };
+        // The commented recipes of config.example.toml's effects part, one block at a time; the
+        // "More recipes" are also free of `--check-config` notes.
         let example = include_str!("../../config.example.toml");
         let start = example.find("# [panel.effects.<kind or group>]").unwrap();
         let blocks = commented_blocks(&example[start..]);
         assert!(blocks.len() >= 8, "the recipes were not found: {blocks:#?}");
         for block in &blocks {
-            crate::config::parse(block).unwrap_or_else(|err| panic!("{err}\n{block}"));
+            parses(block);
+        }
+        let more = example.find("# More recipes").unwrap();
+        let blocks = commented_blocks(&example[more..]);
+        assert!(blocks.len() >= 7, "the more recipes were not found: {blocks:#?}");
+        for block in &blocks {
+            clean(block);
         }
         // And every ```toml block of the guide.
         let doc = include_str!("../../docs/EFFECTS.md");
         let mut seen = 0;
         for chunk in doc.split("```toml\n").skip(1) {
-            let block = &chunk[..chunk.find("```").expect("an unclosed fence")];
-            crate::config::parse(block).unwrap_or_else(|err| panic!("{err}\n{block}"));
+            clean(&chunk[..chunk.find("```").expect("an unclosed fence")]);
             seen += 1;
         }
         assert!(seen >= 12, "only {seen} toml blocks in docs/EFFECTS.md");
