@@ -524,6 +524,17 @@ source = "src/config/mod.rs"
 default = "true"
 
 [[field]]
+path = ["general", "fullscreen_unfocus"]
+kind = "enum"
+page = "General"
+label = "Fullscreen window loses focus"
+help = "What a fullscreen window does when another window on its output takes the focus: \"lower\" puts it behind that window (it keeps running and covers the output again, with direct scanout, when focused); \"minimize\" minimizes it and restores it fullscreen when focused or restored; \"keep\" leaves it covering the output."
+sample = "\"lower\""
+source = "src/config/mod.rs"
+default = "\"lower\""
+choices = ["lower", "minimize", "keep"]
+
+[[field]]
 path = ["general", "keyboard_layout"]
 kind = "string"
 page = "Input"
