@@ -299,7 +299,7 @@ pub struct Workspace {
 }
 
 /// A connected output.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Output {
     /// Connector name, the wl_output name.
@@ -324,6 +324,9 @@ pub struct Output {
     pub power: Power,
     pub vrr: VrrInfo,
     pub hdr: HdrInfo,
+    /// Software presentation multiplier; 1.0 leaves native scanout eligible.
+    #[serde(default = "default_brightness")]
+    pub brightness: f32,
     /// The logical output minus the exclusive zones of layer surfaces.
     pub work_area: Rect,
     pub active_workspace: Option<WorkspaceId>,
@@ -333,6 +336,37 @@ pub struct Output {
     /// A `configure-output` override is in effect.
     pub overridden: bool,
 }
+
+impl Default for Output {
+    fn default() -> Self {
+        Self {
+            name: Default::default(),
+            description: Default::default(),
+            make: Default::default(),
+            model: Default::default(),
+            serial: Default::default(),
+            pnp_id: Default::default(),
+            physical_size_mm: Default::default(),
+            logical: Default::default(),
+            scale: Default::default(),
+            transform: Default::default(),
+            mode: Default::default(),
+            modes: Default::default(),
+            focused: Default::default(),
+            power: Default::default(),
+            vrr: Default::default(),
+            hdr: Default::default(),
+            brightness: 1.0,
+            work_area: Default::default(),
+            active_workspace: Default::default(),
+            special_workspace: Default::default(),
+            workspaces: Default::default(),
+            overridden: Default::default(),
+        }
+    }
+}
+
+fn default_brightness() -> f32 { 1.0 }
 
 /// A display mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

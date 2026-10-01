@@ -428,6 +428,25 @@ pub fn conversion(source: &ImageDescription, output: &OutputColorState) -> Conve
     }
 }
 
+/// Final display resolve: decode the already composed output, multiply linear light
+/// once, then encode with the same curve. No gamut conversion or tone mapping.
+/// Captures never use this conversion, nor do client preferred image descriptions.
+pub fn presentation_brightness(output: &OutputColorState, brightness: f32) -> Conversion {
+    if brightness == 1.0 { return Conversion::IDENTITY; }
+    let tf = match output.description.transfer {
+        TransferFunction::Pq => TfId::Pq,
+        TransferFunction::ExtLinear => TfId::Linear,
+        _ => TfId::from_sdr_transfer(output.sdr_transfer),
+    };
+    Conversion {
+        src_tf: tf,
+        dst_tf: tf,
+        src_scale: brightness,
+        identity: false,
+        ..Conversion::IDENTITY
+    }
+}
+
 /// Applies `conversion` to one premultiplied RGBA pixel on the CPU (reference path).
 ///
 /// `rgba` is in the source encoding with premultiplied alpha; the result is in the output
@@ -808,6 +827,25 @@ mod tests {
 
     fn hdr_output() -> OutputColorState {
         OutputColorState::hdr(None, None, None, 203.0, SdrTransfer::Gamma22)
+    }
+
+    #[test]
+    fn display_brightness_is_one_final_linear_multiplier_with_unchanged_alpha() {
+        for state in [OutputColorState::SDR, OutputColorState { sdr_transfer: SdrTransfer::Srgb, ..OutputColorState::SDR }, OutputColorState::hdr(None, None, None, 203.0, SdrTransfer::Gamma22)] {
+            assert_eq!(presentation_brightness(&state, 1.0), Conversion::IDENTITY);
+            for brightness in [0.05, 0.2, 0.5, 0.9] {
+                let conv = presentation_brightness(&state, brightness);
+                for value in [0.0, 0.1, 0.4, 0.8, 1.0] {
+                    let px = convert_pixel(&conv, [value, value * 0.5, value * 0.25, 1.0]);
+                    let expected = decode_channel(conv.src_tf, 1.0, value) * brightness;
+                    let actual = decode_channel(conv.dst_tf, 1.0, px[0]);
+                    assert!((actual - expected).abs() < 1e-4, "{actual} {expected}");
+                    assert_eq!(px[3], 1.0);
+                    let translucent = convert_pixel(&conv, [value * 0.5; 4]);
+                    assert_eq!(translucent[3], value * 0.5);
+                }
+            }
+        }
     }
 
     #[test]

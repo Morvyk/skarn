@@ -700,6 +700,8 @@ pub fn run(node: Option<&str>) -> Result<(), Box<dyn Error>> {
     // ---- (15) the backdrop blur: chain, composite and working state against the CPU reference --
     blur_checks(&mut renderer, &mut report, &path)?;
 
+    brightness_checks(&mut renderer, &mut report)?;
+
     // Clean up so the renderer's cache pruning runs at least once with dead entries.
     drop(scanout_tex);
     renderer.cleanup_texture_cache()?;
@@ -3334,6 +3336,46 @@ fn print_formats(renderer: &VulkanRenderer) {
     println!("render formats: {}", summarize(renderer.render_formats()));
     println!("mem formats: {:?}", renderer.mem_formats().collect::<Vec<_>>());
     println!("offscreen formats: {:?}", renderer.offscreen_formats());
+}
+
+/// Both display transfer curves, with a composed translucent scene and an opaque
+/// cursor, resolved once. The original texture is read back as well (capture invariant).
+fn brightness_checks(renderer: &mut VulkanRenderer, report: &mut Report) -> Result<(), VulkanError> {
+    let size = (WIDTH, HEIGHT).into();
+    for state in [OutputColorState::SDR, OutputColorState { sdr_transfer: SdrTransfer::Srgb, ..OutputColorState::SDR }, OutputColorState::hdr(None, None, None, 203.0, SdrTransfer::Gamma22)] {
+        renderer.set_output_color(state);
+        let mut scene = renderer.create_buffer(Fourcc::Abgr16161616f, (WIDTH, HEIGHT).into())?;
+        let original = {
+            let mut target = renderer.bind(&mut scene)?;
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.clear(Color32F::new(0.4, 0.6, 0.8, 1.0), &[full_rect(size)])?;
+            frame.draw_solid(rect(20, 20, 100, 50), &[rect(0, 0, 100, 50)], Color32F::new(0.4, 0.1, 0.2, 0.5))?;
+            frame.draw_solid(rect(25, 25, 5, 5), &[rect(0, 0, 5, 5)], Color32F::new(1.0, 1.0, 1.0, 1.0))?;
+            frame.finish()?.wait().map_err(|e| VulkanError::Other(e.to_string()))?;
+            readback_f16(renderer, &target)?
+        };
+        for brightness in [1.0, 0.5, 0.05] {
+            let conv = math::presentation_brightness(&state, brightness);
+            let mut resolved = renderer.create_buffer(Fourcc::Abgr16161616f, (WIDTH, HEIGHT).into())?;
+            let pixels = {
+                let mut target = renderer.bind(&mut resolved)?;
+                let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+                frame.set_source_color(state.description);
+                frame.set_presentation_brightness(brightness);
+                frame.render_texture_from_to(&scene, buffer_rect(WIDTH as f64, HEIGHT as f64), full_rect(size), &[full_rect(size)], &[full_rect(size)], Transform::Normal, 1.0)?;
+                frame.finish()?.wait().map_err(|e| VulkanError::Other(e.to_string()))?;
+                readback_f16(renderer, &target)?
+            };
+            for (x, y) in [(0, 0), (50, 40), (26, 26)] {
+                let expected = math::convert_pixel(&conv, pixel_f16(&original, x, y));
+                report.pixel_f32(&format!("brightness {brightness} {:?} at {x},{y}", state.description.transfer), pixel_f16(&pixels, x, y), expected, 0.002);
+            }
+        }
+        let target = renderer.bind(&mut scene)?;
+        report.check("display brightness leaves the capture scene untouched", readback_f16(renderer, &target)? == original, "same undimmed FP16 bytes");
+    }
+    renderer.set_output_color(OutputColorState::SDR);
+    Ok(())
 }
 
 #[cfg(test)]

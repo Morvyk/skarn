@@ -472,6 +472,8 @@ pub struct OutputColor {
     pub display_primaries: Option<Primaries>,
     /// Luminance of SDR white in HDR mode, cd/m².
     pub sdr_white: f32,
+    /// Presentation only: excluded from colour descriptions and captures.
+    pub brightness: f32,
     /// Curve used to decode SDR content in HDR mode.
     pub sdr_transfer: SdrTransfer,
     /// Config override of the display's maximum luminance.
@@ -544,6 +546,7 @@ impl OutputColor {
             capabilities,
             display_primaries,
             sdr_white: OutputColorState::DEFAULT_SDR_WHITE,
+            brightness: 1.0,
             sdr_transfer: SdrTransfer::Gamma22,
             max_luminance: None,
             min_luminance: None,
@@ -599,6 +602,7 @@ impl OutputColor {
     /// Takes the colour settings of `config` (mode, SDR mapping, metadata overrides, timeout)
     /// and drops any `toggle-hdr` override and failure memory.
     pub fn apply_config(&mut self, config: &OutputConfig) {
+        self.brightness = config.brightness;
         self.mode = config.hdr;
         self.override_mode = None;
         self.failed = None;

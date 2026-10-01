@@ -793,6 +793,9 @@ pub struct ConfigureOutput {
     /// cd/m².
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdr_white: Option<f32>,
+    /// Final linear-light presentation multiplier, 0.05 ..= 1.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<f32>,
     /// Drop the override: the output goes back to `[outputs]`.
     #[serde(default)]
     pub reset: bool,

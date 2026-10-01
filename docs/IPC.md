@@ -230,6 +230,7 @@ from the version. Skarn reports, in this order:
 | `typing` | always: the typist's `type` and `send-keys` |
 | `icons` | the icon thread runs: window icon descriptors and `window-icon` |
 | `x11-icons` | besides `icons`, the X11 helper is connected to XWayland, so X11 windows' `_NET_WM_ICON` pixels are read |
+| `software-brightness` | final linear-light display dimming through `[outputs] brightness` and `configure-output brightness`; captures remain undimmed |
 | `runtime-binds` | always: [`register-bind`](#runtime-binds) and `unregister-bind` |
 | `configure-output` | the backend applies `configure-output` (not with `--headless`) |
 
@@ -444,6 +445,7 @@ How workspaces behave is `docs/WORKSPACES.md`.
 | `power` | `"on"` \| `"off"` | whether it is lit (DPMS) |
 | `vrr` | object | `{supported, mode: "off" \| "on" \| "auto", active}` |
 | `hdr` | object | `{capable, mode: "off" \| "on" \| "auto", active, sdr_white (cd/m²), sdr_transfer: "gamma22" \| "srgb"}`; `active` is whether it is in HDR (PQ) mode now |
+| `brightness` | number | final software brightness, 0.05–1.0 (default 1.0); distinct from hardware brightness and HDR SDR white |
 | `work_area` | Rect | `logical` minus the exclusive zones of layer surfaces |
 | `active_workspace` | string \| null | the numbered workspace it shows |
 | `special_workspace` | string \| null | the special workspace shown over it |
@@ -680,7 +682,7 @@ What these do in detail, and their errors (`no-outputs`, `no-such-output`, `no-s
 | Action | Fields | Class | Does | Reply |
 |--------|--------|-------|------|-------|
 | `set-output-power` | **`state`**: toggle, *`output`* = `"*"` | output | switches outputs off or on (DPMS); `"*"` is every output; `"toggle"` turns every output on if any is off, else every one off | `{outputs}` |
-| `configure-output` | `output`, *`mode`*, *`scale`*, *`transform`*, *`position`*: `[x, y]`, *`enabled`*, *`vrr`*, *`hdr`*, *`sdr_white`*, *`reset`* = false | output | a runtime override over `[outputs]` in the file's own spellings (`mode = "3840x2160@144"`, `"3840x2160"` or `"max"`; `vrr`/`hdr` = `"off"`, `"on"`, `"auto"`), checked by the config's parsers; `reset` drops it. Only that output is re-applied. The next successful reload clears every override. A bad value or a mode the monitor lacks is `invalid-params` before anything changes; a modeset the driver refuses keeps the previous state and is `io-error`; the last lit output cannot be disabled; with `--headless` it is `unsupported` (`configure-output-headless`) | `{output}` |
+| `configure-output` | `output`, *`mode`*, *`scale`*, *`transform`*, *`position`*: `[x, y]`, *`enabled`*, *`vrr`*, *`hdr`*, *`sdr_white`*, *`brightness`*, *`reset`* = false | output | a runtime override over `[outputs]` in the file's own spellings (`mode = "3840x2160@144"`, `"3840x2160"` or `"max"`; `vrr`/`hdr` = `"off"`, `"on"`, `"auto"`), checked by the config's parsers; `reset` drops it. Only that output is re-applied. The next successful reload clears every override. A bad value or a mode the monitor lacks is `invalid-params` before anything changes; a modeset the driver refuses keeps the previous state and is `io-error`; the last lit output cannot be disabled; with `--headless` it is `unsupported` (`configure-output-headless`) | `{output}` |
 | `toggle-hdr` | **`output`**: a connector name, or `"*"` for the output **under the pointer** | output | switches HDR on or off until the next reload. Other output references are `unsupported` (`data.feature = "output-references"`) | `{}` |
 | `inhibit-idle` | **`state`** = toggle, *`reason`* | output | holds or releases an idle inhibitor: one per IPC connection, released when it closes; bindings share one (a caffeine toggle), and a binding fired by an IPC `key` holds the connection's | `{}` |
 | `switch-keyboard-layout` | **`layout`** | window | sets the active layout; an unknown name or index is `invalid-params` | `{layout}` |

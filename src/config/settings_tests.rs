@@ -248,3 +248,13 @@ fn print_settings_reference() {
         serde_json::to_string(&reference()).unwrap()
     );
 }
+
+#[test]
+fn software_brightness_rejects_nonfinite_and_out_of_range_files() {
+    for value in ["nan", "inf", "-inf", "0.0", "0.049", "1.001"] {
+        assert!(
+            parse(&format!("[outputs.TEST]\nbrightness = {value}\n")).is_err(),
+            "{value}"
+        );
+    }
+}

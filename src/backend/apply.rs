@@ -239,6 +239,7 @@ pub struct OutputConfigPatch {
     pub transform: Option<String>,
     pub hdr: Option<ColorMode>,
     pub sdr_white: Option<f32>,
+    pub brightness: Option<f32>,
     pub vrr: Option<VrrMode>,
 }
 
@@ -262,6 +263,11 @@ impl OutputConfigPatch {
                 return Err(format!(
                     r#"transform {transform:?}: expected "normal", "90", "180", "270", "flipped" or "flipped-90/180/270""#
                 ));
+            }
+        }
+        if let Some(value) = action.brightness {
+            if !value.is_finite() || !(0.05..=1.0).contains(&value) {
+                return Err("brightness must be a finite number in 0.05 ..= 1.0".into());
             }
         }
         if let Some(sdr_white) = action.sdr_white {
@@ -289,6 +295,7 @@ impl OutputConfigPatch {
             transform: action.transform.clone(),
             hdr,
             sdr_white: action.sdr_white,
+            brightness: action.brightness,
             vrr,
         })
     }
@@ -312,6 +319,7 @@ impl OutputConfigPatch {
         take(&mut self.transform, newer.transform);
         take(&mut self.hdr, newer.hdr);
         take(&mut self.sdr_white, newer.sdr_white);
+        take(&mut self.brightness, newer.brightness);
         take(&mut self.vrr, newer.vrr);
     }
 
@@ -334,6 +342,9 @@ impl OutputConfigPatch {
         }
         if let Some(hdr) = self.hdr {
             config.hdr = hdr;
+        }
+        if let Some(brightness) = self.brightness {
+            config.brightness = brightness;
         }
         if let Some(sdr_white) = self.sdr_white {
             config.sdr_white = sdr_white;
@@ -715,6 +726,10 @@ impl Skarn {
             surface.vrr.reset();
         }
 
+        // Brightness changes final presentation even when the colour encoding stays the same.
+        if surface.color.brightness != config.brightness {
+            surface.sink.reset_buffers();
+        }
         // Colour.
         surface.color.apply_config(config);
         if surface.color.effective_mode() != ColorMode::Auto {
@@ -1039,6 +1054,12 @@ mod tests {
             })
             .contains("sdr_white"));
         }
+        for brightness in [0.0, 0.049, 1.01, f32::NAN, f32::INFINITY] {
+            assert!(refused(ConfigureOutput { brightness: Some(brightness), ..configure("DP-1") }).contains("brightness"));
+        }
+        let mut config = OutputConfig::default();
+        OutputConfigPatch::from_action(&ConfigureOutput { brightness: Some(0.5), ..configure("DP-1") }).unwrap().apply_to(&mut config);
+        assert_eq!(config.brightness, 0.5);
         // The file's aliases are accepted.
         let patch = OutputConfigPatch::from_action(&ConfigureOutput {
             mode: Some("max".into()),

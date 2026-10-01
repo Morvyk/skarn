@@ -587,6 +587,7 @@ impl Skarn {
             },
             vrr,
             hdr,
+            brightness: surface.map(|surface| surface.color.brightness).unwrap_or(1.0),
             work_area: self.work_area(output).map(rect).unwrap_or(logical),
             active_workspace: reference(active),
             special_workspace: reference(special),

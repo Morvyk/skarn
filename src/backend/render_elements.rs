@@ -315,6 +315,7 @@ impl std::fmt::Debug for SkarnRenderElement {
 /// element variant after `Thumbnail`, and its owner is the screenshot area).
 #[derive(Debug)]
 pub struct PhysicalTexture {
+    brightness: f32,
     id: Id,
     context_id: ContextId<VulkanTexture>,
     texture: VulkanTexture,
@@ -335,6 +336,7 @@ impl PhysicalTexture {
         opaque: bool,
     ) -> Self {
         PhysicalTexture {
+            brightness: 1.0,
             id,
             context_id,
             texture,
@@ -342,6 +344,12 @@ impl PhysicalTexture {
             opaque,
             damage: DamageSnapshot::empty(),
         }
+    }
+
+    /// Apply a final display multiplier, after the entire scene was composed.
+    pub fn with_brightness(mut self, brightness: f32) -> Self {
+        self.brightness = brightness;
+        self
     }
 
     /// The texture's changes (texture pixels) with the commit that counts them: a texture drawn
@@ -414,6 +422,7 @@ impl RenderElement<VulkanRenderer> for PhysicalTexture {
             warn!("cannot draw a physical texture of another renderer");
             return Ok(());
         }
+        if self.brightness != 1.0 { frame.set_presentation_brightness(self.brightness); }
         frame.render_texture_from_to(&self.texture, src, dst, damage, opaque_regions, Transform::Normal, 1.0)
     }
 

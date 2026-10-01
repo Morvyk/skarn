@@ -22,6 +22,7 @@
 //! which headless does not have.
 
 pub mod apply;
+mod brightness;
 pub mod damage;
 pub mod device;
 pub mod hdr;

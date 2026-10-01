@@ -216,6 +216,8 @@ hdr = "off"
 
 # Luminance of SDR reference white in HDR mode, cd/m² (ITU-R BT.2408 says 203).
 sdr_white = 203
+# Software display dimming in linear light (0.05–1.0). Captures are unchanged.
+brightness = 1.0
 
 # How sRGB-tagged SDR content is decoded in HDR mode: "gamma22" reproduces what an SDR
 # display shows; "srgb" uses the piecewise sRGB curve.

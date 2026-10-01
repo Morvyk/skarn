@@ -248,6 +248,7 @@ pub struct VulkanFrame<'frame, 'buffer> {
     foreign: Vec<VulkanTexture>,
     /// The image description of the next draw's source (reset to sRGB SDR after every draw).
     source_color: ImageDescription,
+    presentation_brightness: Option<f32>,
     /// The rounded rectangle the next draw is clipped to (cleared after every draw).
     corner_clip: Option<CornerClip>,
     finished: bool,
@@ -513,6 +514,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             used_textures: Vec::new(),
             foreign: Vec::new(),
             source_color: ImageDescription::SDR_SRGB,
+            presentation_brightness: None,
             corner_clip: None,
             finished: false,
         })
@@ -522,6 +524,9 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
     /// conversion into the output encoding for the draw about to be recorded.
     fn take_conversion(&mut self) -> Conversion {
         let source = std::mem::replace(&mut self.source_color, ImageDescription::SDR_SRGB);
+        if let Some(brightness) = self.presentation_brightness.take() {
+            return crate::color::math::presentation_brightness(&self.renderer.output_color(), brightness);
+        }
         self.renderer.conversion_for(&source)
     }
 
@@ -898,6 +903,11 @@ impl VulkanFrame<'_, '_> {
 
     pub fn set_source_color(&mut self, description: ImageDescription) {
         self.source_color = description;
+    }
+
+    /// Final display resolve only. The next draw consumes the multiplier.
+    pub fn set_presentation_brightness(&mut self, value: f32) {
+        self.presentation_brightness = Some(value);
     }
 
     /// The image description the next draw will be tagged with.

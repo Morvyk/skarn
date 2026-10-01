@@ -447,6 +447,7 @@ impl Dispatcher for Skarn {
             }
         }
         features.push("runtime-binds");
+        features.push("software-brightness");
         // Headless outputs keep the configuration they were created with.
         if self.backend.headless.is_none() {
             features.push("configure-output");

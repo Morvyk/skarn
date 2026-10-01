@@ -2743,3 +2743,15 @@ help = "\"+1\" and \"-1\" (the output's next and previous workspace) wrap around
 sample = "true"
 source = "src/workspace/config.rs"
 default = "true"
+
+[[field]]
+path = ["outputs", "{output}", "brightness"]
+kind = "number"
+page = "Monitors"
+label = "Software brightness"
+help = "Dims the complete display in linear light. 100% preserves direct scanout; lower values composite the cursor and every plane. Screenshots and recordings retain their original brightness. This is separate from hardware backlight and SDR white."
+default = "1.0"
+sample = "0.75"
+min = 0.05
+max = 1.0
+source = "src/config/mod.rs"

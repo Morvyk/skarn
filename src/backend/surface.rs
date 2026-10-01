@@ -276,6 +276,7 @@ pub struct SurfaceData {
     pub extra_frame_flags: FrameFlags,
     /// Colour mode, capabilities and the current colour state of the output.
     pub color: OutputColor,
+    brightness_scene: Option<super::brightness::Scene>,
     cursor_cache: CursorCache,
     client_cursor_cache: Option<ClientCursorCache>,
     /// What every render of this output cost and why it ran (`damage-stats`, the `skarn::damage`
@@ -346,7 +347,7 @@ impl SurfaceData {
             disable_direct_scanout,
             extra_frame_flags,
             color,
-            vrr,
+            brightness_scene: None,            vrr,
             cursor_cache: CursorCache::default(),
             client_cursor_cache: None,
             damage: DamageStats::default(),
@@ -786,7 +787,7 @@ fn render_frame(
         shell.end(&output, renderer, context.decorations);
     }
 
-    let flags = frame_flags(surface.disable_direct_scanout, surface.extra_frame_flags, color_state.is_hdr());
+    let flags = frame_flags(surface.disable_direct_scanout || surface.color.brightness != 1.0, surface.extra_frame_flags, color_state.is_hdr());
 
     // The blur's two phases (contract §5.2): what changed behind each backdrop, on the CPU, before
     // anything looks at the list's damage; then the GPU work, before the frame that samples it.
@@ -819,9 +820,18 @@ fn render_frame(
         rendered,
         states,
         planes,
-    } = surface
-        .sink
-        .render_frame(renderer, &elements, clear_color, flags, &mut surface.primary_commit)?;
+    } = if surface.color.brightness == 1.0 {
+        surface.brightness_scene = None;
+        surface.sink.render_frame(renderer, &elements, clear_color, flags, &mut surface.primary_commit)?
+    } else {
+        let (resolved, states) = super::brightness::compose(
+            &mut surface.brightness_scene, renderer, &output, &elements, clear_color, surface.color.brightness,
+        )?;
+        let mut frame = surface.sink.render_frame(renderer, &[resolved], clear_color, flags, &mut surface.primary_commit)?;
+        // Feedback still belongs to the original surfaces, all composited in the scene.
+        frame.states = states;
+        frame
+    };
     let scissored = Scissored::from_render(&renderer.take_stats()).with_chains(&chains);
     let output_px = output
         .current_mode()

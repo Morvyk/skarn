@@ -392,6 +392,9 @@ pub struct OutputConfig {
     pub hdr: ColorMode,
     /// Luminance of SDR white in HDR mode, cd/m².
     pub sdr_white: f32,
+    /// Final linear-light presentation multiplier, 0.05 ..= 1.0.
+    #[serde(deserialize_with = "software_brightness")]
+    pub brightness: f32,
     /// `"gamma22" | "srgb"`: how sRGB content is decoded in HDR mode.
     pub sdr_transfer: SdrTransfer,
     /// Override of the display's maximum luminance for `HDR_OUTPUT_METADATA`, cd/m².
@@ -416,6 +419,7 @@ impl Default for OutputConfig {
             transform: None,
             hdr: ColorMode::Sdr,
             sdr_white: crate::color::OutputColorState::DEFAULT_SDR_WHITE,
+            brightness: 1.0,
             sdr_transfer: SdrTransfer::Gamma22,
             max_luminance: None,
             min_luminance: None,
@@ -423,6 +427,15 @@ impl Default for OutputConfig {
             auto_hdr_timeout: 3.0,
             vrr: crate::backend::vrr::VrrMode::Off,
         }
+    }
+}
+
+fn software_brightness<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    let value = f32::deserialize(deserializer)?;
+    if value.is_finite() && (0.05..=1.0).contains(&value) {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom("brightness must be a finite number in 0.05 ..= 1.0"))
     }
 }
 
