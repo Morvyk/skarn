@@ -35,9 +35,9 @@ use crate::{
     state::Skarn,
 };
 
-pub(super) const RED: [u8; 4] = [0, 0, 255, 255];
-pub(super) const BLUE: [u8; 4] = [255, 0, 0, 255];
-pub(super) const GREEN: [u8; 4] = [0, 255, 0, 255];
+pub(crate) const RED: [u8; 4] = [0, 0, 255, 255];
+pub(crate) const BLUE: [u8; 4] = [255, 0, 0, 255];
+pub(crate) const GREEN: [u8; 4] = [0, 255, 0, 255];
 
 /// A compositor with one 320x240 output, in HDR (PQ) when `hdr`, that has shown its first frame;
 /// `None` (and why, printed) where that cannot be had.
@@ -46,7 +46,7 @@ fn world(hdr: bool) -> Option<(Harness, Output)> {
 }
 
 /// [`world`] with the output at `scale`: its mode is 320x240 pixels, so the layout is 320/scale wide.
-pub(super) fn world_at(hdr: bool, scale: f64) -> Option<(Harness, Output)> {
+pub(crate) fn world_at(hdr: bool, scale: f64) -> Option<(Harness, Output)> {
     let mut harness = Harness::new()?;
     if let Err(why) = headless_for_tests(&mut harness.state) {
         eprintln!("skipped: {why}");
@@ -85,12 +85,12 @@ pub(super) fn world_at(hdr: bool, scale: f64) -> Option<(Harness, Output)> {
     Some((harness, output))
 }
 
-pub(super) fn surface_of<'a>(harness: &'a Harness, output: &Output) -> &'a crate::backend::surface::SurfaceData {
+pub(crate) fn surface_of<'a>(harness: &'a Harness, output: &Output) -> &'a crate::backend::surface::SurfaceData {
     let id = output.user_data().get::<OutputId>().copied().expect("a backend output");
     &harness.state.backend.devices[&id.node].surfaces[&id.crtc]
 }
 
-pub(super) fn presented(harness: &Harness, output: &Output) -> u64 {
+pub(crate) fn presented(harness: &Harness, output: &Output) -> u64 {
     surface_of(harness, output)
         .sink
         .headless()
@@ -98,7 +98,7 @@ pub(super) fn presented(harness: &Harness, output: &Output) -> u64 {
         .presented
 }
 
-pub(super) fn format_of(harness: &Harness, output: &Output) -> smithay::backend::allocator::Fourcc {
+pub(crate) fn format_of(harness: &Harness, output: &Output) -> smithay::backend::allocator::Fourcc {
     surface_of(harness, output)
         .sink
         .headless()
@@ -106,7 +106,7 @@ pub(super) fn format_of(harness: &Harness, output: &Output) -> smithay::backend:
         .format
 }
 
-pub(super) fn pump_until(harness: &mut Harness, what: &str, mut done: impl FnMut(&mut Harness) -> bool) {
+pub(crate) fn pump_until(harness: &mut Harness, what: &str, mut done: impl FnMut(&mut Harness) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !done(harness) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
@@ -124,13 +124,13 @@ pub(super) fn pump_until(harness: &mut Harness, what: &str, mut done: impl FnMut
     }
 }
 
-pub(super) fn pump_for(harness: &mut Harness, time: Duration) {
+pub(crate) fn pump_for(harness: &mut Harness, time: Duration) {
     let until = Instant::now() + time;
     pump_until(harness, "time to pass", |_| Instant::now() >= until);
 }
 
 /// Waits for the frame the last change asks for, and for the ones after it to settle.
-pub(super) fn settle(harness: &mut Harness, output: &Output, app: &mut App) {
+pub(crate) fn settle(harness: &mut Harness, output: &Output, app: &mut App) {
     // The client answers what the compositor asked of it (a focus change configures the window).
     app.sync(harness);
     let before = presented(harness, output);
@@ -138,7 +138,7 @@ pub(super) fn settle(harness: &mut Harness, output: &Output, app: &mut App) {
     pump_for(harness, Duration::from_millis(60));
 }
 
-pub(super) struct Dir(PathBuf);
+pub(crate) struct Dir(PathBuf);
 
 impl Dir {
     fn new(name: &str) -> Dir {
@@ -156,18 +156,18 @@ impl Drop for Dir {
 }
 
 /// A frame read back through the test socket: RGB in 0..=1 (8-bit sRGB or 16-bit PQ samples).
-pub(super) struct Image {
-    pub(super) width: usize,
-    pub(super) pixels: Vec<[f32; 3]>,
+pub(crate) struct Image {
+    pub(crate) width: usize,
+    pub(crate) pixels: Vec<[f32; 3]>,
 }
 
 impl Image {
-    pub(super) fn at(&self, point: Point<i32, Logical>) -> [f32; 3] {
+    pub(crate) fn at(&self, point: Point<i32, Logical>) -> [f32; 3] {
         self.pixels[point.y as usize * self.width + point.x as usize]
     }
 }
 
-pub(super) struct TestSocket {
+pub(crate) struct TestSocket {
     stream: UnixStream,
     buffer: Vec<u8>,
     next_id: u64,
@@ -175,7 +175,7 @@ pub(super) struct TestSocket {
 }
 
 impl TestSocket {
-    pub(super) fn connect(harness: &mut Harness, name: &str) -> TestSocket {
+    pub(crate) fn connect(harness: &mut Harness, name: &str) -> TestSocket {
         let dir = Dir::new(name);
         let path = dir.0.join("test.sock");
         harness.state.start_test_socket(&path).expect("the test socket listens");
@@ -189,7 +189,7 @@ impl TestSocket {
         }
     }
 
-    pub(super) fn request(&mut self, harness: &mut Harness, mut request: Value) {
+    pub(crate) fn request(&mut self, harness: &mut Harness, mut request: Value) {
         let id = self.next_id;
         self.next_id += 1;
         request["id"] = json!(id);
@@ -220,7 +220,7 @@ impl TestSocket {
         assert!(reply.get("error").is_none(), "{request}: {reply}");
     }
 
-    pub(super) fn readback(&mut self, harness: &mut Harness) -> Image {
+    pub(crate) fn readback(&mut self, harness: &mut Harness) -> Image {
         let path = self.dir.0.join(format!("readback-{}.png", self.next_id));
         self.request(
             harness,
@@ -251,18 +251,18 @@ impl TestSocket {
     }
 }
 
-pub(super) fn apply(harness: &mut Harness, rules: &str) {
+pub(crate) fn apply(harness: &mut Harness, rules: &str) {
     let config = parse(rules).unwrap_or_else(|err| panic!("the test config parses: {err}"));
     harness.state.effects_apply_config(&config);
 }
 
 /// A window of `pixel`, mapped at `at`, with the client's handle of it.
-pub(super) fn window(harness: &mut Harness, app: &mut App, pixel: [u8; 4], at: (i32, i32)) -> (Window, Toplevel) {
+pub(crate) fn window(harness: &mut Harness, app: &mut App, pixel: [u8; 4], at: (i32, i32)) -> (Window, Toplevel) {
     window_sized(harness, app, pixel, at, (100, 80))
 }
 
 /// [`window`] with a client area of `size`.
-pub(super) fn window_sized(
+pub(crate) fn window_sized(
     harness: &mut Harness,
     app: &mut App,
     pixel: [u8; 4],
@@ -291,12 +291,12 @@ pub(super) fn window_sized(
 }
 
 /// A point of the client area of `window`, `(dx, dy)` from its corner.
-pub(super) fn inside(harness: &Harness, window: &Window, dx: i32, dy: i32) -> Point<i32, Logical> {
+pub(crate) fn inside(harness: &Harness, window: &Window, dx: i32, dy: i32) -> Point<i32, Logical> {
     harness.state.space.element_geometry(window).unwrap().loc + Point::from((dx, dy))
 }
 
 /// `channel` of `blended` is `opacity` of `over` and the rest of `under`, within `tolerance`.
-pub(super) fn assert_blend(blended: [f32; 3], over: [f32; 3], under: [f32; 3], opacity: f32, tolerance: f32, what: &str) {
+pub(crate) fn assert_blend(blended: [f32; 3], over: [f32; 3], under: [f32; 3], opacity: f32, tolerance: f32, what: &str) {
     for channel in 0..3 {
         let model = opacity * over[channel] + (1.0 - opacity) * under[channel];
         assert!(
@@ -307,7 +307,7 @@ pub(super) fn assert_blend(blended: [f32; 3], over: [f32; 3], under: [f32; 3], o
     }
 }
 
-pub(super) fn same(a: [f32; 3], b: [f32; 3], tolerance: f32, what: &str) {
+pub(crate) fn same(a: [f32; 3], b: [f32; 3], tolerance: f32, what: &str) {
     for channel in 0..3 {
         assert!(
             (a[channel] - b[channel]).abs() <= tolerance,

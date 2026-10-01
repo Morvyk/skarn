@@ -59,6 +59,8 @@ use crate::{
     },
 };
 
+mod blur;
+
 /*
  * The test source
  */
@@ -81,7 +83,13 @@ pub(crate) enum TestSurface {
     Controls,
     /// Nothing but what the host draws itself (the wallpaper of the compositor's cases).
     Blank,
+    /// A wallpaper of two opaque halves, red left and blue right: a known scene for blur to read back.
+    Split,
 }
+
+/// The halves of [`TestSurface::Split`].
+pub(crate) const SPLIT_LEFT: Rgba = Rgba::rgb(0xd0, 0x30, 0x30);
+pub(crate) const SPLIT_RIGHT: Rgba = Rgba::rgb(0x30, 0x40, 0xd0);
 
 /// The lock card's colour.
 pub(crate) const LOCK_CARD: Rgba = Rgba::rgb(0x20, 0x40, 0xa0);
@@ -174,7 +182,7 @@ impl TestSource {
 impl ShellSource for TestSource {
     fn size(&self, id: ShellId, _cx: &mut LayoutCx<'_, '_>) -> Size<i32, Logical> {
         match self.kind(id) {
-            TestSurface::Bar | TestSurface::Lock | TestSurface::Blank => Size::default(),
+            TestSurface::Bar | TestSurface::Lock | TestSurface::Blank | TestSurface::Split => Size::default(),
             TestSurface::Popup => (300, 200).into(),
             TestSurface::Menu => (240, 120).into(),
             TestSurface::Submenu => (200, 80).into(),
@@ -226,6 +234,11 @@ impl ShellSource for TestSource {
             }
             TestSurface::Tooltip => card(&mut frame, "test/tooltip"),
             TestSurface::Blank => {}
+            TestSurface::Split => {
+                let half = size.w / 2;
+                frame.fill((widget_id("test/split"), 0), rect(0, 0, half, size.h), SPLIT_LEFT, [0.0; 4]);
+                frame.fill((widget_id("test/split"), 1), rect(half, 0, size.w - half, size.h), SPLIT_RIGHT, [0.0; 4]);
+            }
             TestSurface::Lock => frame.fill((widget_id("test/lock"), 0), frame.bounds(), LOCK_CARD, [0.0; 4]),
             TestSurface::Controls => {
                 card(&mut frame, "test/controls");
@@ -311,7 +324,7 @@ impl ShellSource for TestSource {
                 anchors.push(AnchorSpec::widget("controls:tip", TIP));
                 anchors
             }
-            TestSurface::Blank => Vec::new(),
+            TestSurface::Blank | TestSurface::Split => Vec::new(),
         };
         let marks = self.marks.borrow();
         anchors
@@ -2557,7 +2570,7 @@ fn popup_band(harness: &mut Harness, output: &Output) -> Vec<(Id, CommitCounter,
     let mut shell = state.panel.scene(now, false).expect("the panel has surfaces");
     shell.begin(output, &mut device.renderer, &mut state.decorations);
     shell
-        .band(Band::Popup, output, &mut device.renderer, &mut state.decorations, scale, &sdr)
+        .band(Band::Popup, output, &mut device.renderer, &mut state.decorations, scale, &sdr, None)
         .iter()
         .map(|element| {
             let alpha = match element {

@@ -521,6 +521,9 @@ struct Surface {
     alive: Arc<AtomicBool>,
     /// What the effects rules made of it, as of the rules' generation ([`ShellHost::effects`]).
     fx: Option<SurfaceEffects>,
+    /// The owner of its blur backdrop: stable for the surface's life, so the backdrop keeps its
+    /// element, its damage and its cached picture from frame to frame.
+    backdrop: Id,
 }
 
 /// What the effects rules give one panel surface (contract §6.3): the stored result of
@@ -703,6 +706,7 @@ impl ShellHost {
                 due: None,
                 alive: Arc::new(AtomicBool::new(true)),
                 fx: None,
+                backdrop: Id::new(),
             },
         );
         self.resolve(id);

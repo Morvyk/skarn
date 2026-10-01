@@ -1556,6 +1556,7 @@ fn the_lock_screen_is_on_the_display_and_in_no_capture() {
         &mut state.decorations,
         scale,
         &sdr,
+        None,
     );
     assert!(secure.len() > 3, "the display's secure band: {} elements", secure.len());
 

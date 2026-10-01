@@ -1003,8 +1003,9 @@ pub fn output_elements_with(
     let band = |shell: &mut Option<&mut ShellScene<'_>>,
                 band: Band,
                 decorations: &mut Decorations,
-                renderer: &mut VulkanRenderer| match shell {
-        Some(shell) => shell.band(band, output, renderer, decorations, scale, output_color),
+                renderer: &mut VulkanRenderer,
+                blur: Option<&mut BlurScene<'_>>| match shell {
+        Some(shell) => shell.band(band, output, renderer, decorations, scale, output_color, blur),
         None => Vec::new(),
     };
 
@@ -1031,7 +1032,7 @@ pub fn output_elements_with(
         // An open popup of the panel is drawn over it (a key-opened launcher, 02 Q4); the bar,
         // the toasts and the wallpaper are not.
         if shell.as_ref().is_some_and(|shell| shell.has_popup(output)) {
-            elements.extend(band(&mut shell, Band::Popup, decorations, renderer));
+            elements.extend(band(&mut shell, Band::Popup, decorations, renderer, None));
         }
         // A fullscreen window covers the panels and the wallpaper, but never the overlay
         // layer: a notification or a lock screen has to stay visible. With nothing on that
@@ -1124,13 +1125,13 @@ pub fn output_elements_with(
         blur.as_deref_mut(),
     );
     drop(map);
-    elements.extend(band(&mut shell, Band::Popup, decorations, renderer));
+    elements.extend(band(&mut shell, Band::Popup, decorations, renderer, blur.as_deref_mut()));
     elements.extend(overlay_layer);
-    elements.extend(band(&mut shell, Band::Toast, decorations, renderer));
+    elements.extend(band(&mut shell, Band::Toast, decorations, renderer, blur.as_deref_mut()));
     elements.extend(top_layer);
     note(&mut marks, Slot::Front, custom_len..elements.len());
     let bar_start = elements.len();
-    elements.extend(band(&mut shell, Band::Bar, decorations, renderer));
+    elements.extend(band(&mut shell, Band::Bar, decorations, renderer, blur.as_deref_mut()));
     note(&mut marks, Slot::Bar, bar_start..elements.len());
 
     // All windows overlapping the output by geometry, not only those the space already
@@ -1167,7 +1168,7 @@ pub fn output_elements_with(
     // What an `xray` backdrop blurs begins here: below every window.
     content.xray_start = Some(elements.len());
     elements.extend(below);
-    elements.extend(band(&mut shell, Band::Wallpaper, decorations, renderer));
+    elements.extend(band(&mut shell, Band::Wallpaper, decorations, renderer, blur));
     (elements, CLEAR_COLOR, content)
 }
 

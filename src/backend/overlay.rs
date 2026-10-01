@@ -104,7 +104,7 @@ pub(crate) fn overlay_elements(
         output_color,
     ));
     if let Some(shell) = shell {
-        elements.extend(shell.band(Band::Secure, output, renderer, ctx.decorations, scale, output_color));
+        elements.extend(shell.band(Band::Secure, output, renderer, ctx.decorations, scale, output_color, None));
     }
     elements
 }
