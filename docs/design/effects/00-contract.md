@@ -1627,3 +1627,48 @@ lead writes them from package reports; a later package follows this section over
   returns before any builder (untested); `set_output_color` logs at debug twice per job; four allows in
   client/window/layer remain with reasons. `Scissored::from_render` does not list the `backdrop`/`blur` counters
   (EFX.13). The PanelConfig diff gains an `effects` class that rebuilds the theme for the clamp lift.
+* **L5 (wave 5: EFX.10, EFX.11, EFX.13 merged; verified: 3436 tests, e2e 224, strict goldens unchanged).**
+  **EFX.10 (panel blur).** `ShellScene::band`/`paint` take `Option<&mut BlurScene>` (the secure band, fullscreen and
+  capture lists pass `None`; `band` also drops it for `Band::Secure`); a surface the rules blur
+  (`fx.blurred()`) asks for a backdrop of its card (`physical_rect(rect.loc, frame.bounds(), scale)` clipped to
+  the output; corner clip = `corner_radii` × scale only when the card is wholly on the output; look =
+  `resolved.look.over(blur.config())`; nothing when `[blur] enabled = false`; stable `Surface.backdrop: Id`).
+  **Amends §4.7/§6.3 (the lead's decision): front to back it is frame fills, SHADOW, BACKDROP** (the backdrop is the
+  last element of the surface's group, behind the shadow, so the card's shadow is not in the backdrop's beneath
+  list: with the literal order the blur was ~20 % too dark and re-blurred on every frame of the fade). Alpha is the
+  transition's opacity only (a rule opacity fades the card's fill, not its blur); no slide offset on the backdrop
+  (up to 6 px off during the 110 ms rise; applying it would re-blur every frame); `panel-stats` `last_damage` shows
+  backdrop damage one frame late; HDR panel blur is not tested. Measured on the real headless renderer
+  (tolerance 2/255): bar 0.59 / 0.64, bar with shadow 1.11 / 1.20, popup 1.12 / 1.14, popup with shadow 1.18 /
+  1.18 at scale 1 / 1.5; a fade costs exactly 1 job; hover and a content bump cost 0 jobs; bar + xray toast = 2
+  backdrops, 1 job; the lock gets none. To blur in a test config: `[panel.effects.bar|popups|all] blur = true` and a
+  translucent `[decorations] panel_background`/`panel_card`/`panel_border` (e.g. `#00000000`); a blurred popup's
+  background alpha is clamped down to 40 % (`panel_popup_background`). Test fixtures: `TestSurface::Split`
+  (`SPLIT_LEFT = #d03030`, `SPLIT_RIGHT = #3040d0`), `world(scale, effects_toml, decorations_toml)`, `list`/`run`/
+  `screen` in src/panel/host/tests/blur.rs (`bar_case`, `popup_case`). **EFX.11 (captures).** `output_scene` takes an
+  optional `CaptureBlur { context, config }`; **one `BlurContext` per captured output** (not per session: the
+  scene is built once per repaint and shared by all the output's sessions and its mirror), pruned when no live
+  session, all-outputs session or thumbnail needs it (`prune_blurs`), invalidated while the backend is inactive
+  (`invalidate_blurs`; `schedule_repaint_device` untouched), dropped when `[blur] enabled = false` or no FP16;
+  `CaptureScene` has `xray_start`, `track`, `execute`; output captures, mirrors, output thumbnails and the
+  screenshot tool's stills (`screenshot_render_stills`, a cold one-shot context per output; the freeze display copy
+  reuses the SDR-pass blur) show blur as on screen; window captures and window thumbnails stay raw; output
+  capture == display frame to 0.00/255 (SDR) and an HDR output's capture equals an SDR one's (PQ display opacity
+  blends in PQ while a capture blends in sRGB, §3.5). A pending capture frame with budget-deferred jobs relies on
+  the output repaint to finish. Not tested: the `draw_frame` probe gate itself, mirrors/thumbnails by construction.
+  `output_elements_at`/`_except` are test-only now. The headless test harness holds a process-wide lock (one world
+  per test at a time). **EFX.13 (observability; src/effects/stats.rs).** Verb `effects-state` (optional
+  `{"reset":true}`), reply `{generation, eval:{window,layer,panel,skipped}, outputs:{NAME: {backdrops,
+  planned_jobs, jobs, job_pixels, cache_hits, budget_deferred, pool_hits, pool_misses, pooled, refusals,
+  failures, allocated_bytes, generation, reasons (≤8), timing, gpu:{chains,total_ns,last_ns,max_ns}, list:[{owner,
+  shape[{x,y,width,height}], levels, offset, reach, xray, alpha, state: current|pending|none, reason}]}}}`; e2e
+  `TestCtl::effects_state()`/`effects_state_reset()` with `EffectsState` (`.of(output)`), `OutputEffects`,
+  `BackdropInfo`, `GpuTime`, `Evaluations`; `damage-stats` gains `scissored_*.backdrop` and `.blur` additively
+  (`#[serde(default)]` in the client); the `skarn::effects` line (`output= backdrops= jobs= px= deferred= reason=
+  cpu_us= gpu_ms= skipped_lines=`) is rate-limited (100 ms at debug, every batch at trace) and the
+  `skarn::damage` line carries `backdrop_px`/`blur_px`; `SKARN_EFFECTS_TIMING=1` brackets each chain with two GPU
+  timestamps (`ChainTimer` in render/blur/pass.rs; never waits; with the variable unset no pool is created): in a
+  session use `SessionBuilder::skarn_env("SKARN_EFFECTS_TIMING","1")`. Gaps: composite GPU time is not measured
+  (it is inside the display frame's command buffer), `BackdropInfo.owner` is the `Id`'s debug string (no
+  `window:<id>`/`layer:<ns>`/`panel:<kind>` labels yet), no `blur_damage_px`, the `eval` counters are global and
+  never reset (tests take a delta), the jobs' scene-paint draws are not counted in `blur`.
