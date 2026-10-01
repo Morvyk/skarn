@@ -217,7 +217,7 @@ scenario! {
         use std::{sync::mpsc, time::Duration};
         gate()?;
         let s = SessionBuilder::new().no_outputs().output("TEST", 1024, 768, 60)
-            .config("[binds]\n\"Super+L\" = { configure-output = { output = \"TEST\", brightness = 0.6 }, on = \"release\" }\n").start()?;
+            .bind("Super+L", r#"{ configure-output = { output = "TEST", brightness = 0.6 }, on = "release" }"#).start()?;
         let client = s.solid_window("capture-target", [60, 80, 100]);
         s.wait_window(|w| w.app_id == "capture-target" && w.focused);
         let capture = |chord: &str| {
