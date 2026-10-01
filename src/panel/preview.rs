@@ -86,6 +86,7 @@ use crate::{
     },
 };
 
+mod effects;
 mod golden;
 
 pub(crate) use golden::configure as configure_goldens;
@@ -317,6 +318,7 @@ pub(crate) fn run(
 ) -> Result<(), Box<dyn Error>> {
     // The goldens' fingerprint: the fonts this machine draws the text with.
     golden::begin(&mut Decorations::new(decorations))?;
+    golden::begin_effects()?;
     for scale in SCALES {
         for hdr in [false, true] {
             let size = (
@@ -338,6 +340,8 @@ pub(crate) fn run(
             preview_power_grid(renderer, decorations, &output, dir, report)?;
             preview_clipboard(renderer, decorations, &output, dir, report)?;
             preview_polkit(renderer, decorations, &output, dir, report)?;
+            // The effects scenes: their own config and decorations, whatever the user's say.
+            effects::run(renderer, &output, dir, report)?;
         }
     }
     golden::finish(report)

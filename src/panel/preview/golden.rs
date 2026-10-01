@@ -12,6 +12,15 @@
 //! them), so every icon primitive's rectangle is left out of the comparison.
 //!
 //! `--bless` rewrites the PNGs and the manifest from this run; `--golden-dir <dir>` moves them.
+//!
+//! The effects scenes (`effects-*`, [`super::effects`], contract §10.4) are a second suite with its
+//! own directory (`tests/golden/effects`, and `<dir>/effects` under `--golden-dir <dir>`), its own
+//! `manifest.json` and a budget of 1 MiB. They draw rectangles and nothing else (no text, no icon), so
+//! no font digest gates them: the manifest holds only the fixture version, and a missing or stale
+//! manifest fails whether or not `SKARN_PREVIEW_STRICT` is set. Their crop keeps a small margin
+//! ([`EFFECTS_MARGIN`]) around the scene's own prims, and nothing is masked. `--bless` writes both
+//! suites; `SKARN_BLESS_SUITE=effects` (or `panel`) limits it to one, so that a machine with other
+//! fonts can bless the effects goldens without rewriting the panel's.
 
 use std::{
     cell::RefCell,
@@ -36,6 +45,8 @@ use crate::{
 
 /// Bumped by whoever changes the fixture so much that every golden is stale.
 const FIXTURE_VERSION: u32 = 1;
+/// The same for the effects scenes' geometry, colours and wallpaper patterns.
+const EFFECTS_FIXTURE_VERSION: u32 = 1;
 
 /// A channel differing by more than this makes a pixel differ.
 const CHANNEL_TOLERANCE: u8 = 2;
@@ -45,6 +56,44 @@ const MAX_DIFFERING: f64 = 0.002;
 const MAX_CHANNEL_DIFF: u8 = 48;
 /// How far a shadow may reach past its box, logical pixels (the crop keeps it).
 const CROP_MARGIN: i32 = 32;
+/// The effects scenes have no shadow to keep: a margin of the sharp wallpaper around a blurred card.
+const EFFECTS_MARGIN: i32 = 16;
+/// What the effects goldens may weigh together, bytes (contract §10.4).
+const EFFECTS_BUDGET: u64 = 1 << 20;
+
+/// The two suites of goldens a `--ui-preview` run keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Suite {
+    /// The panel's scenes: `tests/golden/panel`, gated by the fonts.
+    Panel,
+    /// The effects scenes: `tests/golden/effects`, rectangles only.
+    Effects,
+}
+
+impl Suite {
+    /// The suite a render named `name` belongs to.
+    fn of(name: &str) -> Suite {
+        if name.starts_with("effects-") {
+            Suite::Effects
+        } else {
+            Suite::Panel
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Suite::Panel => "panel",
+            Suite::Effects => "effects",
+        }
+    }
+
+    fn margin(self) -> i32 {
+        match self {
+            Suite::Panel => CROP_MARGIN,
+            Suite::Effects => EFFECTS_MARGIN,
+        }
+    }
+}
 
 /// What `--ui-preview` was asked about the goldens.
 struct Options {
@@ -60,30 +109,54 @@ pub(crate) fn configure(bless: bool, dir: Option<PathBuf>) {
     let _ = OPTIONS.set((bless, dir));
 }
 
-fn options() -> Options {
+fn options(suite: Suite) -> Options {
     let (bless, dir) = OPTIONS.get().cloned().unwrap_or_default();
+    // `SKARN_BLESS_SUITE` names the one suite `--bless` is for.
+    let only = std::env::var("SKARN_BLESS_SUITE").ok().filter(|only| !only.is_empty());
+    let bless = bless
+        && only
+            .as_deref()
+            .map_or(true, |only| only == "all" || only == suite.label());
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = match (suite, dir) {
+        (Suite::Panel, Some(dir)) => dir,
+        (Suite::Effects, Some(dir)) => dir.join("effects"),
+        (Suite::Panel, None) => manifest_dir.join("tests/golden/panel"),
+        (Suite::Effects, None) => manifest_dir.join("tests/golden/effects"),
+    };
     Options {
         bless,
-        dir: dir.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/panel")),
+        dir,
         strict: std::env::var_os("SKARN_PREVIEW_STRICT").is_some_and(|value| value != "0" && !value.is_empty()),
     }
 }
 
-/// What the goldens were made with.
+/// What the goldens were made with. The effects suite has no text: only its fixture version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Manifest {
-    font_sha256: String,
-    cosmic_text: String,
+    font_sha256: Option<String>,
+    cosmic_text: Option<String>,
     fixture_version: u32,
 }
 
 impl Manifest {
     fn to_json(&self) -> String {
-        let value = serde_json::json!({
-            "font_sha256": self.font_sha256,
-            "cosmic_text": self.cosmic_text,
-            "fixture_version": self.fixture_version,
-        });
+        let value = match (&self.font_sha256, &self.cosmic_text) {
+            (Some(font), Some(cosmic)) => serde_json::json!({
+                "font_sha256": font,
+                "cosmic_text": cosmic,
+                "fixture_version": self.fixture_version,
+            }),
+            // The effects suite: what the comparison is, for whoever reads the file.
+            _ => serde_json::json!({
+                "suite": "effects",
+                "fixture_version": self.fixture_version,
+                "channel_tolerance": CHANNEL_TOLERANCE,
+                "max_differing": MAX_DIFFERING,
+                "max_channel_diff": MAX_CHANNEL_DIFF,
+                "budget_bytes": EFFECTS_BUDGET,
+            }),
+        };
         let mut text = serde_json::to_string_pretty(&value).unwrap_or_default();
         text.push('\n');
         text
@@ -91,9 +164,10 @@ impl Manifest {
 
     fn parse(text: &str) -> Option<Manifest> {
         let value: serde_json::Value = serde_json::from_str(text).ok()?;
+        let text = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_owned);
         Some(Manifest {
-            font_sha256: value.get("font_sha256")?.as_str()?.to_owned(),
-            cosmic_text: value.get("cosmic_text")?.as_str()?.to_owned(),
+            font_sha256: text("font_sha256"),
+            cosmic_text: text("cosmic_text"),
             fixture_version: u32::try_from(value.get("fixture_version")?.as_u64()?).ok()?,
         })
     }
@@ -114,7 +188,7 @@ fn cosmic_text_version() -> String {
     "unknown".to_owned()
 }
 
-/// What to do with the goldens in this run.
+/// What to do with the goldens of a suite in this run.
 enum Mode {
     /// Compare.
     Check,
@@ -122,6 +196,8 @@ enum Mode {
     Bless,
     /// The goldens were made with other fonts: only the model and damage checks decide.
     Skip(String),
+    /// The suite has no usable manifest, and nothing excuses it (the effects suite is never skipped).
+    Stale(String),
 }
 
 /// A render waiting for its model check, which knows the frames to crop and mask by.
@@ -132,6 +208,7 @@ struct Pending {
 }
 
 struct State {
+    suite: Suite,
     options: Options,
     mode: Mode,
     fingerprint: Manifest,
@@ -141,13 +218,33 @@ struct State {
     bytes: u64,
 }
 
-thread_local! {
-    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+#[derive(Default)]
+struct Suites {
+    panel: Option<State>,
+    effects: Option<State>,
 }
 
-/// Starts a run: reads the manifest and decides whether goldens are compared, written or skipped.
+impl Suites {
+    fn get(&mut self, suite: Suite) -> Option<&mut State> {
+        match suite {
+            Suite::Panel => self.panel.as_mut(),
+            Suite::Effects => self.effects.as_mut(),
+        }
+    }
+
+    fn states(&mut self) -> impl Iterator<Item = &mut State> {
+        self.panel.iter_mut().chain(self.effects.iter_mut())
+    }
+}
+
+thread_local! {
+    static STATE: RefCell<Suites> = RefCell::new(Suites::default());
+}
+
+/// Starts a run of the panel suite: reads the manifest and decides whether goldens are compared,
+/// written or skipped.
 pub(crate) fn begin(deco: &mut Decorations) -> Result<(), Box<dyn Error>> {
-    let options = options();
+    let options = options(Suite::Panel);
     let panel = PanelConfig::default();
     let font_sha256 = deco
         .text_renderer()
@@ -161,18 +258,12 @@ pub(crate) fn begin(deco: &mut Decorations) -> Result<(), Box<dyn Error>> {
         })
         .unwrap_or_else(|| "no fonts".to_owned());
     let fingerprint = Manifest {
-        font_sha256,
-        cosmic_text: cosmic_text_version(),
+        font_sha256: Some(font_sha256.clone()),
+        cosmic_text: Some(cosmic_text_version()),
         fixture_version: FIXTURE_VERSION,
     };
     let mode = if options.bless {
-        fs::create_dir_all(&options.dir).map_err(|err| format!("cannot create {}: {err}", options.dir.display()))?;
-        // A scene that is gone must not leave its golden behind.
-        for entry in fs::read_dir(&options.dir)?.flatten() {
-            if entry.path().extension().is_some_and(|ext| ext == "png") {
-                fs::remove_file(entry.path())?;
-            }
-        }
+        prepare_bless(&options)?;
         Mode::Bless
     } else {
         match fs::read_to_string(options.dir.join("manifest.json"))
@@ -180,7 +271,7 @@ pub(crate) fn begin(deco: &mut Decorations) -> Result<(), Box<dyn Error>> {
             .and_then(|t| Manifest::parse(&t))
         {
             None => Mode::Skip(format!("no manifest in {}; run --bless", options.dir.display())),
-            Some(stored) if stored.font_sha256 != fingerprint.font_sha256 => {
+            Some(stored) if stored.font_sha256.as_deref() != Some(font_sha256.as_str()) => {
                 Mode::Skip("font differs; run --bless".to_owned())
             }
             Some(stored) if stored.cosmic_text != fingerprint.cosmic_text => {
@@ -189,18 +280,65 @@ pub(crate) fn begin(deco: &mut Decorations) -> Result<(), Box<dyn Error>> {
             Some(_) => Mode::Check,
         }
     };
-    STATE.with(|state| {
-        *state.borrow_mut() = Some(State {
-            options,
-            mode,
-            fingerprint,
-            pending: Vec::new(),
-            compared: 0,
-            written: 0,
-            bytes: 0,
-        })
-    });
+    start(Suite::Panel, options, mode, fingerprint);
     Ok(())
+}
+
+/// Starts a run of the effects suite. Nothing the machine has can change what these scenes draw
+/// (rectangles, no fonts), so the only thing the manifest vouches for is the fixture version.
+pub(crate) fn begin_effects() -> Result<(), Box<dyn Error>> {
+    let options = options(Suite::Effects);
+    let fingerprint = Manifest {
+        font_sha256: None,
+        cosmic_text: None,
+        fixture_version: EFFECTS_FIXTURE_VERSION,
+    };
+    let mode = if options.bless {
+        prepare_bless(&options)?;
+        Mode::Bless
+    } else {
+        match fs::read_to_string(options.dir.join("manifest.json"))
+            .ok()
+            .and_then(|t| Manifest::parse(&t))
+        {
+            None => Mode::Stale(format!("no manifest in {}; run --bless", options.dir.display())),
+            Some(stored) if stored.fixture_version != EFFECTS_FIXTURE_VERSION => {
+                Mode::Stale("the fixture version differs; run --bless".to_owned())
+            }
+            Some(_) => Mode::Check,
+        }
+    };
+    start(Suite::Effects, options, mode, fingerprint);
+    Ok(())
+}
+
+/// The directory of a bless exists and holds no golden of a scene that is gone.
+fn prepare_bless(options: &Options) -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all(&options.dir).map_err(|err| format!("cannot create {}: {err}", options.dir.display()))?;
+    // A scene that is gone must not leave its golden behind.
+    for entry in fs::read_dir(&options.dir)?.flatten() {
+        if entry.path().extension().is_some_and(|ext| ext == "png") {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn start(suite: Suite, options: Options, mode: Mode, fingerprint: Manifest) {
+    let state = State {
+        suite,
+        options,
+        mode,
+        fingerprint,
+        pending: Vec::new(),
+        compared: 0,
+        written: 0,
+        bytes: 0,
+    };
+    STATE.with(|states| match suite {
+        Suite::Panel => states.borrow_mut().panel = Some(state),
+        Suite::Effects => states.borrow_mut().effects = Some(state),
+    });
 }
 
 /// A scene's PNG was written: keeps its pixels for the model check that follows it (SDR only).
@@ -208,8 +346,8 @@ pub(crate) fn rendered(name: &str, output: &PreviewOutput, pixels: &[u8]) {
     if output.color.is_hdr() {
         return;
     }
-    STATE.with(|state| {
-        if let Some(state) = state.borrow_mut().as_mut() {
+    STATE.with(|states| {
+        if let Some(state) = states.borrow_mut().get(Suite::of(name)) {
             state.pending.push(Pending {
                 name: name.to_owned(),
                 output_size: (output.size.w, output.size.h),
@@ -227,9 +365,10 @@ pub(crate) fn checked(
     output: &PreviewOutput,
     frames: &[(&Frame, Point<i32, Logical>)],
 ) {
-    let pending = STATE.with(|state| {
-        let mut state = state.borrow_mut();
-        let state = state.as_mut()?;
+    let suite = Suite::of(name);
+    let pending = STATE.with(|states| {
+        let mut states = states.borrow_mut();
+        let state = states.get(suite)?;
         let at = state.pending.iter().position(|p| p.name == name)?;
         Some(state.pending.remove(at))
     });
@@ -237,58 +376,94 @@ pub(crate) fn checked(
     flush(report);
     if let Some(pending) = pending {
         let scale = Scale::from(output.scale);
-        let (crop, masks) = crop_and_masks(output, frames, scale);
-        judge(report, pending, crop, &masks);
+        let (crop, masks) = crop_and_masks(output, frames, scale, suite.margin());
+        judge(report, suite, pending, crop, &masks);
     }
 }
 
 /// A render nobody modelled (its check named it otherwise): the whole picture, nothing masked.
 pub(crate) fn flush(report: &mut Report) {
-    let pending = STATE.with(|state| {
-        state
+    let pending: Vec<(Suite, Pending)> = STATE.with(|states| {
+        states
             .borrow_mut()
-            .as_mut()
-            .map(|state| std::mem::take(&mut state.pending))
+            .states()
+            .flat_map(|state| {
+                let suite = state.suite;
+                std::mem::take(&mut state.pending).into_iter().map(move |p| (suite, p))
+            })
+            .collect()
     });
-    for pending in pending.unwrap_or_default() {
+    for (suite, pending) in pending {
         let full = Rectangle::new((0, 0).into(), (pending.output_size.0, pending.output_size.1).into());
-        judge(report, pending, full, &[]);
+        judge(report, suite, pending, full, &[]);
     }
 }
 
-/// Ends a run: writes the manifest when blessing, says once that goldens were skipped.
+/// Ends a run: writes the manifests when blessing, says once that goldens were skipped.
 pub(crate) fn finish(report: &mut Report) -> Result<(), Box<dyn Error>> {
     flush(report);
-    let Some(state) = STATE.with(|state| state.borrow_mut().take()) else {
-        return Ok(());
-    };
-    match &state.mode {
-        Mode::Bless => {
-            fs::write(state.options.dir.join("manifest.json"), state.fingerprint.to_json())?;
-            println!(
-                "blessed {} goldens ({} KiB) into {}",
-                state.written,
-                state.bytes / 1024,
-                state.options.dir.display()
-            );
+    let states: Vec<State> = STATE.with(|states| {
+        let mut states = states.borrow_mut();
+        [states.panel.take(), states.effects.take()]
+            .into_iter()
+            .flatten()
+            .collect()
+    });
+    for state in states {
+        let label = state.suite.label();
+        match &state.mode {
+            Mode::Bless => {
+                fs::write(state.options.dir.join("manifest.json"), state.fingerprint.to_json())?;
+                println!(
+                    "blessed {} {label} goldens ({} KiB) into {}",
+                    state.written,
+                    state.bytes / 1024,
+                    state.options.dir.display()
+                );
+            }
+            Mode::Skip(reason) => {
+                println!("{label} goldens skipped: {reason}");
+                report.check(
+                    &format!("{label} goldens: compared"),
+                    !state.options.strict,
+                    format!("skipped ({reason}); SKARN_PREVIEW_STRICT is {}", state.options.strict),
+                );
+            }
+            Mode::Stale(reason) => report.check(&format!("{label} goldens: compared"), false, reason),
+            Mode::Check => {
+                report.check(
+                    &format!("{label} goldens: compared"),
+                    state.compared > 0,
+                    format!("{} scenes compared", state.compared),
+                );
+            }
         }
-        Mode::Skip(reason) => {
-            println!("goldens skipped: {reason}");
+        if state.suite == Suite::Effects && !matches!(state.mode, Mode::Stale(_) | Mode::Skip(_)) {
+            let (bytes, files) = if matches!(state.mode, Mode::Bless) {
+                (state.bytes, state.written)
+            } else {
+                directory_size(&state.options.dir)
+            };
             report.check(
-                "panel goldens: compared",
-                !state.options.strict,
-                format!("skipped ({reason}); SKARN_PREVIEW_STRICT is {}", state.options.strict),
-            );
-        }
-        Mode::Check => {
-            report.check(
-                "panel goldens: compared",
-                state.compared > 0,
-                format!("{} scenes compared", state.compared),
+                "effects goldens: within the budget",
+                bytes <= EFFECTS_BUDGET && files > 0,
+                format!("{files} files, {} KiB of {} KiB", bytes / 1024, EFFECTS_BUDGET / 1024),
             );
         }
     }
     Ok(())
+}
+
+/// The PNGs in `dir` and what they weigh.
+fn directory_size(dir: &Path) -> (u64, usize) {
+    let mut total = (0, 0);
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.path().extension().is_some_and(|ext| ext == "png") {
+            total.0 += entry.metadata().map_or(0, |meta| meta.len());
+            total.1 += 1;
+        }
+    }
+    total
 }
 
 /// The golden's file name for the render `name` (`panel-bar-1.5x-sdr` is `panel-bar-1.5x.png`).
@@ -296,16 +471,22 @@ fn golden_file(name: &str) -> String {
     format!("{}.png", name.strip_suffix("-sdr").unwrap_or(name))
 }
 
-fn judge(report: &mut Report, pending: Pending, crop: Rectangle<i32, Physical>, masks: &[Rectangle<i32, Physical>]) {
-    let (options_dir, mode_is) = STATE.with(|state| {
-        let state = state.borrow();
-        let state = state.as_ref().expect("begun");
+fn judge(
+    report: &mut Report,
+    suite: Suite,
+    pending: Pending,
+    crop: Rectangle<i32, Physical>,
+    masks: &[Rectangle<i32, Physical>],
+) {
+    let (options_dir, mode_is) = STATE.with(|states| {
+        let mut states = states.borrow_mut();
+        let state = states.get(suite).expect("begun");
         (
             state.options.dir.clone(),
             match state.mode {
                 Mode::Bless => 1,
                 Mode::Check => 2,
-                Mode::Skip(_) => 0,
+                Mode::Skip(_) | Mode::Stale(_) => 0,
             },
         )
     });
@@ -313,8 +494,8 @@ fn judge(report: &mut Report, pending: Pending, crop: Rectangle<i32, Physical>, 
     let cropped = Picture::crop(&pending.pixels, pending.output_size, crop);
     match mode_is {
         1 => match write_golden(&path, &cropped) {
-            Ok(bytes) => STATE.with(|state| {
-                if let Some(state) = state.borrow_mut().as_mut() {
+            Ok(bytes) => STATE.with(|states| {
+                if let Some(state) = states.borrow_mut().get(suite) {
                     state.written += 1;
                     state.bytes += bytes;
                 }
@@ -343,8 +524,8 @@ fn judge(report: &mut Report, pending: Pending, crop: Rectangle<i32, Physical>, 
                             ),
                         ),
                     }
-                    STATE.with(|state| {
-                        if let Some(state) = state.borrow_mut().as_mut() {
+                    STATE.with(|states| {
+                        if let Some(state) = states.borrow_mut().get(suite) {
                             state.compared += 1;
                         }
                     });
@@ -362,6 +543,7 @@ fn crop_and_masks(
     output: &PreviewOutput,
     frames: &[(&Frame, Point<i32, Logical>)],
     scale: Scale<f64>,
+    margin: i32,
 ) -> (Rectangle<i32, Physical>, Vec<Rectangle<i32, Physical>>) {
     let backdrop = widget_id("backdrop");
     let whole = Rectangle::new((0, 0).into(), (output.size.w, output.size.h).into());
@@ -372,7 +554,7 @@ fn crop_and_masks(
             continue;
         }
         for prim in &frame.prims {
-            let area = physical_rect(*origin, grow(prim.rect(), CROP_MARGIN), scale);
+            let area = physical_rect(*origin, grow(prim.rect(), margin), scale);
             union = Some(union.map_or(area, |sum| sum.merge(area)));
             if matches!(prim, Prim::Icon { .. }) {
                 masks.push(physical_rect(*origin, grow(prim.rect(), 1), scale));
@@ -539,10 +721,26 @@ mod tests {
     }
 
     #[test]
+    fn the_effects_scenes_are_their_own_suite() {
+        assert_eq!(Suite::of("effects-bar-xray-1.5x-sdr"), Suite::Effects);
+        assert_eq!(Suite::of("panel-bar-1x-sdr"), Suite::Panel);
+        assert!(options(Suite::Effects).dir.ends_with("tests/golden/effects"));
+        assert!(options(Suite::Panel).dir.ends_with("tests/golden/panel"));
+        // The effects manifest holds no font: it round-trips as itself, and a panel one is not mistaken for it.
+        let manifest = Manifest {
+            font_sha256: None,
+            cosmic_text: None,
+            fixture_version: EFFECTS_FIXTURE_VERSION,
+        };
+        assert_eq!(Manifest::parse(&manifest.to_json()), Some(manifest));
+        assert!(Suite::Effects.margin() < CROP_MARGIN);
+    }
+
+    #[test]
     fn manifest_round_trips_and_names() {
         let manifest = Manifest {
-            font_sha256: "ab".into(),
-            cosmic_text: "0.15.0".into(),
+            font_sha256: Some("ab".into()),
+            cosmic_text: Some("0.15.0".into()),
             fixture_version: 1,
         };
         assert_eq!(Manifest::parse(&manifest.to_json()), Some(manifest));
