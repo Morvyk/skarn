@@ -1034,6 +1034,7 @@ gpu = "auto"
 # windows, layer surfaces and panel surfaces). Which surfaces are blurred is
 # decided by the rules below, or by the application itself when it asks for blur
 # (ext-background-effect-v1). The numbers are Hyprland's: a slightly darkened glass.
+# docs/EFFECTS.md is the guide to the rules and the blur.
 # ---------------------------------------------------------------------------
 [blur]
 
@@ -1141,3 +1142,87 @@ client_requests = true
 # kind = ["toast", "tooltip"]
 # output = "DP-1"
 # opacity = 0.9
+
+
+# ---------------------------------------------------------------------------
+# More recipes (docs/EFFECTS.md explains each, and how to find an app id or a
+# layer-shell namespace: `skarn msg windows`, `skarn msg layers`).
+# ---------------------------------------------------------------------------
+
+# A frosted panel: the bar and the popups must be translucent to show the blur.
+# [decorations]
+# panel_background = "#202326b8"
+# panel_popup_background = "#202326c0"
+#
+# [panel.effects.bar]
+# blur = true
+# blur_size = 30.0
+#
+# [panel.effects.popups]
+# blur = true
+#
+# [panel.effects.menus]
+# blur = true
+#
+# [panel.effects.toast]
+# blur = true
+
+# kitty with its own translucent background (background_opacity 0.85 in
+# kitty.conf): the text stays crisp, Skarn blurs what is behind it.
+# [[window_rule]]
+# app_id = "kitty"
+# blur = true
+# blur_size = 8.0
+
+# The same done entirely here (the text becomes translucent too):
+# [[window_rule]]
+# app_id = "kitty"
+# opacity = 0.85
+# opacity_inactive = 0.75
+# blur = true
+# blur_size = 8.0
+
+# rofi, a layer-shell surface (its own theme must be translucent; check the
+# namespace with `skarn msg layers` while it is open):
+# [[layer_rule]]
+# namespace = "rofi"
+# blur = true
+# blur_size = 20.0
+# blur_radius = 12.0
+
+# A Quickshell bar: it must draw a translucent background itself. Xray keeps the
+# blur free while windows move.
+# [[layer_rule]]
+# namespace = "quickshell.*"
+# layer = "top"
+# blur = true
+# blur_size = 24.0
+# blur_xray = true
+
+# Every window slightly transparent while it has no focus, a few exceptions, and
+# no translucent video:
+# [[window_rule]]
+# opacity_inactive = 0.92
+#
+# [[window_rule]]
+# app_id = ["firefox", "mpv", "org\\.mozilla\\..*"]
+# unset = ["opacity_inactive"]
+#
+# [[window_rule]]
+# fullscreen = true
+# opacity_fullscreen = 1.0
+
+# Let KDE and Qt applications ask for blur (the default), with this strength for
+# one of them and none for another:
+# [[window_rule]]
+# app_id = "org\\.kde\\.konsole"
+# blur_size = 16.0
+#
+# [[window_rule]]
+# app_id = "org\\.kde\\.kate"
+# blur = false
+
+# Keys for the runtime overrides (add them to [binds]; `skarn msg set-window-opacity
+# 0.7` and `skarn msg set-window-blur toggle` do the same):
+#   "Super+Shift+O" = { set-window-opacity = 0.7 }
+#   "Super+Shift+B" = { set-window-blur = "toggle" }

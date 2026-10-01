@@ -115,6 +115,8 @@ src/
   x11_helper.rs      A second X connection: _NET_WM_ICON, X client pids, XKillClient
   config/            The config file, the default bindings, bind compilation, spawning, live reload
   decor/             Titlebars and borders
+  effects/           Opacity and blur by rule: the config types, the rule engine, the client blur
+                     protocols, the backdrops and their cache (see "Window, layer and panel effects")
   color/             Colour management: wp_color_management_v1, conversions, tone mapping
   capture/           Screen capture: toplevel list, capture sources, copy-capture sessions,
                      cursor sessions, hyprland-toplevel-export, capture rendering, mirrors and
@@ -159,6 +161,7 @@ src/
     sync.rs          VulkanFence (Smithay `Fence` impl), sync_fd export/import
     upload.rs        Staging buffers for shm uploads (ImportMem)
     offscreen.rs     Offscreen textures (capture staging images, mirrors, thumbnails)
+    blur/            The blur: plan, look and CPU reference, the FP16 images, the chain's passes
     export.rs        Readback (ExportMem), synchronous and asynchronous
     selftest.rs      `--test-renderer`: render + readback on the render node, no KMS
 shaders/             GLSL sources, compiled by build.rs with glslc (prebuilt fallback)
@@ -757,6 +760,99 @@ in a stream of pointer moves should not appear any more.
 it also freezes the pointer over an idle fullscreen window under `vrr = "auto"`, so it stays off. The capture
 pipelines (`ScenePipeline`, `SceneView`) build their lists with the same function but are not padded: a popup
 appearing over a captured window redraws it in the capture's own trackers.
+
+## Window, layer and panel effects (src/effects, src/render/blur)
+
+Opacity and blur by rule. The user-facing guide is `docs/EFFECTS.md`; the design is
+`docs/design/effects/00-contract.md` (§14 is its log, and wins where it differs). Three decisions
+shape everything: **one rule engine** generic over three subjects (a window, a layer surface, a panel
+surface), so a later effect is a new field and not a new mechanism; **the blurred background is a cache
+of its own** (a private FP16 copy of what is beneath a surface, never a read of the framebuffer), which
+is what makes damage, buffer age and per-rect scissors correct without special cases; and **blur is
+computed in linear light** for SDR and PQ outputs alike (`docs/HDR.md`).
+
+**Module map.**
+
+| Module | What it is |
+|--------|------------|
+| `effects/config.rs`, `pattern.rs` | The serde types of `[blur]`, `[[window_rule]]`, `[[layer_rule]]`, `[[panel_rule]]` and `[panel.effects]` (every range an error, not a clamp; `Serialize` mirrors `Deserialize`), and the whole-value regular expressions (anchored, size-limited) |
+| `effects/rules.rs` | The pure engine: subject structs, `Rules` (the compiled tables), `resolve_window/layer/panel` (file order, per-field last writer wins, `unset`, `exclude`), `Resolved` (what the renderer reads), the `uses_*` bits and the subject hash that let an evaluation be skipped |
+| `effects/state.rs`, `subject.rs`, `window.rs`, `layer.rs` | `Skarn::effects` (`Effects`: the rules, `[blur]`, a `generation` bumped on every config apply, evaluation counters), the subjects built from live windows and layer surfaces, and where the result is stored (`WindowEffects` and `LayerEffects` in `user_data()`) with the IPC override |
+| `effects/view.rs` | What the list builders read: the alpha of a window or a layer surface (`window_alpha`, `layer_alpha`), `EffectsMode { Display, Raw }`, a window's surface elements with its popups at alpha 1 |
+| `effects/client.rs`, `protocol/{mod,ext,kde}.rs` | `ClientBlur` (a client's request as disjoint rectangles) and the two hand-written globals, `ext-background-effect-v1` and `org_kde_kwin_blur`, whose requests are Smithay cached surface state applied at the commit |
+| `effects/blurred.rs` | The decision: `blur_spec` (rule, client request and `[blur]` in, the surface's blur out), the shape, the visibility rule, and `BlurScene`, what a list builder holds |
+| `effects/backdrop.rs`, `track.rs`, `context.rs` | `BackdropElement` (the element in the list), the damage arithmetic, and `BlurContext` (per output: the backdrops, their pending work, the image pool and the budgets) |
+| `effects/stats.rs` | The counters' presentation: the test socket's `effects-state` reply, the `skarn::effects` log and its rate limit, `SKARN_EFFECTS_TIMING` |
+| `render/blur/` | `plan.rs` (`BlurPlan`: levels, offset, reach from size, passes and scale), `look.rs` (`BlurLook` and its CPU twin), `reference.rs` (the CPU chain every GPU test is compared with), `image.rs` (`BlurImages`), `pass.rs` (`blur_chain`, `draw_backdrop`, the optional GPU timestamps), `mod.rs` (`working_state`) |
+| `shaders/blur_down.frag`, `blur_up.frag`, `backdrop.frag` | The two passes of the dual-Kawase chain (taps fetched and weighted by hand, clamped to the level's valid rectangle) and the composite with the look |
+| `panel/host.rs`, `host/scene.rs`, `panel/config.rs` | `PanelKind` on every `SurfaceSpec`, the per-surface `SurfaceEffects` (resolved from a `PanelRules` snapshot the compositor pushes at each config apply), opacity in `PaintCx`, backdrop requests before the shadow, `PanelConfig::effects` |
+
+**Data flow.**
+
+1. *Configuration.* `config::parse` reads the tables (one `--check-config` line each, notes from
+   `config/lint.rs`); `apply_config` calls `effects_apply_config`, which rebuilds `Rules`, bumps the
+   generation, re-evaluates every window and layer surface, pushes a `PanelRules` snapshot to the panel
+   host and sets the protocols' capability (`blur` iff `[blur] enabled && client_requests`).
+2. *Evaluation, never at render time.* A window is evaluated when it maps and when a fact a rule reads
+   changes (`on_window_changed`, `on_focus_changed`, `tag-window`, a reload); a layer surface at creation
+   and at every commit; a panel surface when it opens or updates. An evaluation is skipped when the hash
+   of exactly the facts the rule set uses is unchanged. The result is stored with the object and a
+   change of it repaints (`window-changed` with `"effects"`).
+3. *The list.* `output_elements_except` is the one assembly point. A window's elements get the alpha
+   `Resolved::opacity_for(focused, fullscreen)` (popups at 1.0; decorations untouched), a layer surface's
+   its rule's; `ColorManaged::underlying_storage` is `None` for an element below alpha 1, so it is never
+   scanned out. After a surface's elements (and, for a window, its decoration) `BlurScene` asks
+   `blur_spec` and, when the surface needs a blur and is not opaque over its whole shape, inserts a
+   `BackdropElement` as the **last** element of the surface's group, so everything after it in the list is
+   what it blurs (`xray_start` marks where the layers below the windows begin). The fullscreen and lock
+   branches ask for nothing. The panel host does the same for its surfaces in `ShellScene::paint`, behind
+   the card's shadow.
+4. *Two phases per frame* (`backend/surface.rs`, around `sink.render_frame`): `BlurContext::track` (CPU)
+   asks a Smithay damage tracker, per backdrop, what changed in the elements behind it, grows that by the
+   plan's reach and clips it to the shape (the backdrop's own damage), and leaves a pending job;
+   `BlurContext::execute` (GPU) runs at most six pending jobs, back to front: it draws the scene beneath
+   into the backdrop's `S` (relocated to the region's corner, in the working colour state) and runs the
+   chain over it in one command buffer without a CPU wait; a job over the budget waits a frame. Then
+   the display frame draws each backdrop as one textured quad of its blurred level, through Smithay's
+   damage tracker like any element.
+5. *Idle.* Nothing in this owns a timer, an animation or a wake-up. A backdrop whose beneath did not
+   change costs neither GPU nor CPU; the cursor, hover and the surface's own contents are in front of the
+   backdrop and are in no beneath list.
+
+**The backdrop pipeline.** For a region `R` grown by the plan's reach and clipped to the output, `S` is
+an FP16 texture of `R` (rounded up to the pool's 128 px buckets and a multiple of `2^levels`), levels
+`1..P` are halved copies, and the chain is `P` down passes (5-tap) and `P-1` up passes (8-tap) back to
+level 1, which is kept (half the resolution of `S`) and sampled bilinearly by the composite. `levels` is
+the largest count the plan's `passes` ceiling allows for the target radius (a light blur is cheap by
+itself) and `reach` is the measured support, which is what the damage expansion uses. The working state is
+extended linear in the output's primaries with 1.0 = `sdr_white`; the composite applies brightness,
+contrast, vibrancy and the position-hashed noise (`render/blur/look.rs` is the CPU model of
+`backdrop.frag`). Xray backdrops of one plan on an output share one job over their bounding box. Limits:
+16 backdrops and 4x the output's area per list, `MAX_BLUR_BYTES` (768 MiB) of images per output
+(pooled, freed after 5 s), `MAX_JOBS_PER_TURN = 6`; a request beyond one is refused with one warning.
+
+**Damage and the cache.** A backdrop's key is (owner, region, scale, plan, colour state, renderer
+generation); a job runs when it is new, the key changed (a move, a resize, `[blur] size` or `passes`, an
+HDR toggle, a session resume) or the probe found beneath damage. The `look` (noise, brightness, ...) is
+in the composite only: changing it re-blurs nothing and damages the shapes. A change of a rule that leaves
+`Resolved` equal does nothing. `skarn::damage`'s frame line carries `backdrop_px` and `blur_px`.
+
+**Protocols.** Both globals are created at startup and shown only to regular and sandboxed clients
+(`can_view`); a client's region becomes `ClientBlur` at the commit that applies it, and only the roots of
+toplevels and layer surfaces use it. `blur_spec` is the policy table (rule `blur` unset, `true`,
+`"client"`, `false` against no request, a request and `[blur] enabled`/`client_requests`).
+
+**Captures.** An output capture builds its element list like the display's (`capture::scene::output_scene`)
+with one `BlurContext` per captured output (not per session), pruned when nothing needs it, so it
+contains opacity and blur; a window capture uses `EffectsMode::Raw` and shows the client's own pixels.
+Captures render in SDR. The screenshot tool's stills use a cold one-shot context per output.
+
+**Tests.** The pure engine and config have unit tests (and keep `docs/EFFECTS.md` and
+`config.example.toml` in step with the types); `BlurContext` runs over a fake GPU in unit tests and over
+the real renderer in `effects/blur_tests.rs`, `render_tests.rs` and `capture_tests.rs`; `--test-renderer`
+checks the chain against the reference; `--ui-preview` draws the `effects-*` scenes against the CPU model
+with goldens in `tests/golden/effects` (`docs/UI-KIT.md`); `e2e/tests/effects.rs` runs EF-1 to EF-17
+(`e2e/README.md`).
 
 ## Layer shell (src/layer.rs)
 
@@ -1586,10 +1682,13 @@ and `main` returns 0. A crash restores nothing.
 
 ## Roadmap
 
-S2, the native panel, is done. Follow-ups it left: a vendored layer-shell arrange so a client bar can
-stack above the native panel, panel positions other than the bottom, backdrop blur of the panel and
-its popups, smooth scrolling, compose and dead keys in the panel's text fields, a volume OSD,
-`first_weekday`, seccomp for the panel helper. Remaining from before: window rules, pinned or sticky
-and always-on-top windows; wheel bindings and touchpad workspace swipes; EIS/libei and a RemoteDesktop portal; an
-HDR file beside the SDR screenshot; blur and animations; a window switcher; keyboard-driven window
-placement; linear-light compositing (blending currently happens in the encoded space); multi-GPU.
+S2, the native panel, is done, and so is milestone EFX (window, layer and panel rules for opacity and
+blur, client-requested blur: `docs/EFFECTS.md`). Follow-ups they left: a vendored layer-shell arrange so a
+client bar can stack above the native panel, panel positions other than the bottom, smooth scrolling,
+compose and dead keys in the panel's text fields, a volume OSD, `first_weekday`, seccomp for the panel
+helper; for the effects, blur of popups of windows and layer surfaces, rules for titlebars and borders,
+and other rule effects than opacity and blur (workspace, size, position: the engine takes new fields).
+Remaining from before: pinned or sticky and always-on-top windows; wheel bindings and touchpad
+workspace swipes; EIS/libei and a RemoteDesktop portal; an HDR file beside the SDR screenshot;
+animations; a window switcher; keyboard-driven window placement; linear-light compositing (blending
+currently happens in the encoded space; only the blur is linear); multi-GPU.

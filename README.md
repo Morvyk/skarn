@@ -42,6 +42,11 @@ Current state:
   centre and a clock, plus the notification server, a lock screen checked by PAM, the polkit dialog,
   a clipboard history and the wallpaper with its picker, all drawn by Skarn itself, with two small
   sandboxed helper programs for D-Bus, PipeWire, the network and untrusted images.
+* **Window, layer and panel effects**: `[[window_rule]]`, `[[layer_rule]]` and the panel's
+  `[panel.effects]` give windows, layer-shell surfaces (rofi, a Quickshell bar) and the native panel an
+  opacity and a blurred background, with `ext-background-effect-v1` and KDE's blur protocol for
+  applications that ask; the blur is computed in linear light and only re-runs when something behind
+  it changes (`docs/EFFECTS.md`).
 * **Screen capture and the portal**: ext-image-copy-capture for grim-style tools, and its own
   xdg-desktop-portal backend (screen sharing, screenshots, global shortcuts and file dialogs, with the
   consent dialogs drawn by the compositor).
@@ -57,9 +62,10 @@ The documents:
 | `docs/PORTAL.md` | the portal backend |
 | `docs/PANEL.md` | the native panel: enabling it, every part, every `[panel]` key, the helpers and their sandbox, moving from the Quickshell port, troubleshooting |
 | `docs/UI-KIT.md` | the widget kit and the panel host: for people who change what Skarn draws itself |
-| `docs/HDR.md` | the colour pipeline, HDR output and the screenshot's tone curve |
+| `docs/EFFECTS.md` | window, layer and panel effects: every key of `[blur]`, the rule tables and `[panel.effects]`, matching, how opacity and blur work, recipes (the bar, kitty, rofi, a Quickshell bar), performance, troubleshooting |
+| `docs/HDR.md` | the colour pipeline, HDR output, blending and blur in PQ, and the screenshot's tone curve |
 | `docs/ARCHITECTURE.md` | the design: how the modules fit together |
-| `e2e/README.md`, `docs/S1-TTY-CHECKLIST.md`, `docs/S2-TTY-CHECKLIST.md` | the headless end-to-end suite, and what only a real session can check (S1's shell, S2's panel) |
+| `e2e/README.md`, `docs/S1-TTY-CHECKLIST.md`, `docs/S2-TTY-CHECKLIST.md`, `docs/EFX-TTY-CHECKLIST.md` | the headless end-to-end suite, and what only a real session can check (S1's shell, S2's panel, the effects) |
 | `docs/design/` | the designs and contracts the code was built from; `docs/apimaps/` the verified Smithay 0.7 API notes |
 
 ## Requirements
@@ -354,6 +360,35 @@ it when clicked and keeps it until a click elsewhere; `none` never receives keys
 popup that grabs them (a bar's menu, closed by Esc). When the surface goes away the focus returns
 to the window that had it.
 
+## Window and layer effects
+
+Rules in `config.toml` give a window, a layer-shell surface or Skarn's own panel an opacity and a
+blurred background; applications can ask for blur themselves and the rules decide whether they get it.
+
+```toml
+[[window_rule]]                       # kitty draws a translucent background; Skarn blurs behind it
+app_id = "kitty"
+blur = true
+blur_size = 8.0
+
+[[window_rule]]                       # slightly transparent while it has no focus
+opacity_inactive = 0.92
+
+[[layer_rule]]                        # rofi, matched by its layer-shell namespace
+namespace = "rofi"
+blur = true
+
+[panel.effects.bar]                   # Skarn's own bar (make panel_background translucent in [decorations])
+blur = true
+```
+
+`app_id` and the other match fields are regular expressions over the whole value; `skarn msg windows`
+shows a window's app id and which rules matched it, `skarn msg layers` a layer surface's namespace,
+and `skarn msg set-window-opacity 0.8` / `set-window-blur toggle` override a window at runtime. The
+blur is computed in linear light on a private copy of what is behind the surface, so it is correct on
+HDR (PQ) outputs and costs nothing while nothing behind it changes. `docs/EFFECTS.md` is the guide
+(every key, matching, recipes, troubleshooting); the TTY checklist is `docs/EFX-TTY-CHECKLIST.md`.
+
 ## The session: lock, idle and the screens
 
 With the native panel on, Skarn has a lock screen and idle timers of its own (`Super+L`, `[idle]
@@ -645,6 +680,9 @@ The tables, briefly (see the example file for details):
 | `[idle]` | `wake_on_key`, `wake_on_pointer` (true: input turns outputs that are off back on), and with the panel `lock_after` (300 s) and `screen_off_after` (600 s), 0 = never |
 | `[lock]` | `color` (`"#000000"`: what a locked output shows before the lock screen has drawn), `recovery` (a command run when the lock screen dies), and for the panel's lock screen `pam_service` (`"skarn-lock"`), `pam_config_dir`, `lock_on_sleep` (true), `lock_on_logind_request` (true) |
 | `[panel]` | with `[general] panel = true`: `position` (`"bottom"`), `height` (46), `font`, `font_size` (13), `outputs`, `workspace_pills`, `clock_format`, `clock_tooltip_format`, `date_format`, `first_weekday`, `polkit_agent`, `sandbox`; the sub-tables `[panel.launcher]`, `[panel.weather]`, `[panel.notifications]`, `[panel.clipboard]`, `[panel.wallpaper]`, `[panel.mixer]`, `[panel.tray]` and `[panel.system_monitor]`; every key is in `docs/PANEL.md` |
+| `[blur]` | the global blur look: `enabled` (true), `size` (12 logical px), `passes` (3), `noise` (0.0117), `brightness` (0.8172), `contrast` (0.8916), `vibrancy` (0.1696), `vibrancy_darkness` (0), `xray` (false), `client_requests` (true: honour `ext-background-effect-v1` and KDE's blur); see `docs/EFFECTS.md` |
+| `[[window_rule]]`, `[[layer_rule]]`, `[[panel_rule]]` | rules (at most 256): match fields (`app_id`, `title`, `namespace`, `kind`, ... as whole-value regular expressions, `exclude`) and effect fields (`opacity`, `opacity_inactive`, `opacity_fullscreen`, `blur`, `blur_size`, `blur_passes`, `blur_noise`, `blur_brightness`, `blur_contrast`, `blur_vibrancy`, `blur_xray`, `blur_radius`, `unset`); see `docs/EFFECTS.md` |
+| `[panel.effects.<kind>]` | opacity and blur per panel surface kind (`bar`, `launcher`, ..., `toast`, `lock`) or group (`popups`, `menus`, `covers`, `all`); see `docs/EFFECTS.md` |
 
 ## Logging
 
@@ -676,7 +714,10 @@ outputs and every binding, key and pointer, with `(default)` or `(config)` after
 with its line and column. The `panel` lines check the panel's font, wallpaper folder and calculator,
 say where the helpers and the lock's PAM file are, and add notes for what `[general] startup` runs
 beside the panel and for `[binds]` entries over its default keys. The `screenshot:` line shows the path the next screenshot would get and
-whether the OCR program is found. Exit status 1 on failure.
+whether the OCR program is found. The `blur`, `window_rules`, `layer_rules`, `panel_rules` and
+`panel effects` lines show the effects: each rule with its line, the anchored patterns it matches
+(`app_id=^(?:kitty)$`) and what it sets, followed by notes for rules that do nothing, blur sizes the
+passes cannot reach and panel colours that hide a blur. Exit status 1 on failure.
 
 ### Renderer self test and UI preview (no TTY needed)
 
@@ -825,6 +866,8 @@ src/ui/              Skarn's own dialogs (picker, shortcuts dialog, colour and w
 src/panel/           the native panel: config, the link to the helpers, the shell host, the bar and
                      its components, the lock screen; src/helpers/ supervises the helpers
 src/foreign.rs       xdg-foreign v1 and v2 (parent windows for portal dialogs)
+src/effects/         opacity and blur by rule: config types, the rule engine, the client blur
+                     protocols, the backdrops and their cache (src/render/blur/ is the renderer's half)
 src/hooks.rs         notifications that cross subsystems
 protocols/           skarn-protocols: skarn_portal_v1, the vendored hyprland-toplevel-export, portal-probe
 ipc/                 skarn-ipc: every type of the IPC's wire, the client and `skarn msg`
@@ -838,8 +881,8 @@ testkit/             skarn-testkit: private buses, PipeWire and fakes for the he
 data/                routing files, session entry, the chooser's desktop file, the lock's PAM service,
                      the control centre's weather drawings
 tools/cargo-runner.sh builds the portal and the chooser before `cargo run` starts Skarn
-docs/                ARCHITECTURE, WORKSPACES, IPC, SCREENSHOT, PORTAL, PANEL, UI-KIT, HDR, the TTY checklists
-docs/design/         the designs and contracts (portal/, shell/)
+docs/                ARCHITECTURE, WORKSPACES, IPC, SCREENSHOT, PORTAL, PANEL, UI-KIT, HDR, EFFECTS, the TTY checklists
+docs/design/         the designs and contracts (portal/, shell/, panel/, effects/)
 docs/apimaps/        Verified Smithay 0.7 API notes
 ```
 
@@ -863,9 +906,12 @@ Milestone S2, the native panel: a bar, launcher, tray, notifications, mixer, con
 clipboard manager, wallpaper, lock screen and polkit dialog drawn by Skarn, with two sandboxed
 helpers (`docs/PANEL.md`).
 
-Remaining: the panel at other edges, backdrop blur for it, a layer-shell arrange that lets a
-client bar stack above it; window rules (`app_id` → workspace, opacity), pinned
-or sticky and always-on-top windows; wheel bindings (`Super` + wheel through workspaces) and
-touchpad workspace swipes; EIS/libei and a RemoteDesktop portal; an HDR file next to the SDR
-screenshot; blur and animations; a window switcher; linear-light compositing (blending currently
-happens in the encoded space); multi-GPU.
+Milestone EFX, effects: opacity and blur rules for windows, layer-shell surfaces and the panel, and
+client-requested blur (`docs/EFFECTS.md`).
+
+Remaining: the panel at other edges, a layer-shell arrange that lets a client bar stack above it;
+window rules for more than opacity and blur (`app_id` → workspace, size, position), blur of the popups
+of windows and layer surfaces, pinned or sticky and always-on-top windows; wheel bindings (`Super` +
+wheel through workspaces) and touchpad workspace swipes; EIS/libei and a RemoteDesktop portal; an HDR
+file next to the SDR screenshot; animations; a window switcher; linear-light compositing (blending
+currently happens in the encoded space; only the blur is computed in linear light); multi-GPU.

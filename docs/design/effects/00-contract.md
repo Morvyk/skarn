@@ -384,7 +384,7 @@ The engine never runs at render time. Its result is stored, and a change of the 
 |---------|--------------|-----------|-------------------|
 | Window | map (`map_window`, `src/shell.rs:803`); `on_window_changed` with `TITLE` (only when a rule `uses_title`), `APP_ID`, `STATE` (when a rule uses `fullscreen`/`maximized`/`minimized`/`focused`), `WORKSPACE`/`OUTPUTS` (when a rule uses them), `URGENT` (when used), `PARENT` (when `dialog`/`modal` used); `on_focus_changed` for the old and the new focus (when `uses_focus`); a tag change; a config reload (all windows) | `WindowEffects` in `window.user_data()` next to `WindowFacts`: `{ resolution, override: EffectOverride, subject_hash }` | `schedule_repaint_for_surface` and IPC `window-changed` `["effects"]`; Smithay damages the alpha change itself (§1.5) |
 | Layer surface | `new_layer_surface` (`src/layer.rs:405`), a commit that changed its layer (`handle_commit`), an output move, a config reload | `LayerSurface::user_data()` | `schedule_repaint_output` |
-| Panel surface | `ShellHost::open` (the kind is in the spec), and lazily when `Effects::generation` (bumped by each config apply) differs from the surface's | the host's `Surface` | the host's own invalidation (the surface repaints) |
+| Panel surface | `ShellHost::open` (the kind is in the spec), and lazily when `Effects::generation` (bumped by each config apply) differs from the surface's *(superseded by L4: the compositor pushes a `PanelRules` snapshot at every config apply and surfaces re-resolve at `open`, `update` and on it)* | the host's `Surface` | the host's own invalidation (the surface repaints) |
 
 Each evaluation is skipped when the subject's `subject_hash` (over exactly the fields the rule set
 uses, from the `uses_*` bits) is unchanged; a terminal that retitles itself ten times a second costs
@@ -449,7 +449,7 @@ premultiplied pixels: the client's own alpha is preserved, so a terminal with `b
 `opacity_for(focused, fullscreen)`: fullscreen and `opacity_fullscreen` set → that; else not focused
 and `opacity_inactive` set → that; else `opacity`; else 1.0. Fullscreen beats inactive. The renderer
 calls it while building the list (focus and fullscreen are known there: `self.ipc.active`/
-`keyboard_focus`, `win::is_fullscreen`), so a focus change needs no re-evaluation, only the repaint
+`keyboard_focus`, `win::is_fullscreen`; *superseded by L3: focus is the window's pending Activated state*), so a focus change needs no re-evaluation, only the repaint
 the focus change already asks for; `opacity` on a *layer* or *panel* surface has one value.
 
 ### 3.3 What it applies to
@@ -562,7 +562,7 @@ maximum*, so a light blur is automatically cheap); `offset = clamp((target − 1
 0.5, 0.5, 4.0)`; `reach = ceil(R(levels, offset))`. The user-facing meaning: `size` is the radius in
 logical pixels and is scale-independent; `passes` is the quality/cost ceiling. Examples at scale 1.5
 (your 4K): `size 12` → target 18 px → 2 levels, o = 1.93, reach 18; `size 24, passes 3` → 3 levels,
-o = 1.34, reach 36; `size 48, passes 4` → 4 levels, o = 1.15, reach 72. A size the passes cannot
+o = 1.34, reach 36; `size 48, passes 4` → 4 levels, o = 1.15, reach 72. *(Superseded by L2: `reach` is the exact support and the three plans reach 20, 39 and 73.)* A size the passes cannot
 reach (`size 200`) saturates at `o = 4`; `--check-config` notes it (§8.2). `BlurLook` (noise,
 brightness, contrast, vibrancy, vibrancy_darkness) is not part of the plan: it changes the composite
 only, never `B`.
@@ -670,7 +670,7 @@ covered by its own backdrop for free); `alpha()` = the element alpha (a fading p
 unspecified; `underlying_storage` `None`. `RenderElement::draw` calls `VulkanFrame::draw_backdrop`
 (§4.8) once per rectangle of the shape intersected with the damage it is handed.
 
-**Insertion points** (front to back, so *after* the surface's own elements): `framed_window_elements`
+**Insertion points** *(Superseded by L4 and L5: a window's backdrop is the last element of its group, after the decoration elements; a layer surface's goes after its surface elements; a panel card's goes behind its shadow)* (front to back, so *after* the surface's own elements): `framed_window_elements`
 (after the decoration elements, so the beneath list excludes the window's own titlebar, border and
 frame and the client area blurs what is behind the whole window); `layer_elements` (after each layer
 surface's elements); `ShellScene::paint` (after the frame's primitives and **before** the shadow
@@ -717,7 +717,7 @@ impl VulkanFrame<'_, '_> {
   a bar 3840x69 with reach 40 is ≈ 2.7 MB. A pool (`src/effects/context.rs`) reuses images by size
   bucket (each dimension rounded up to 128 px, so an interactive resize does not allocate per pixel;
   shrinks only below 60 % or after 5 s unused), frees after 5 s without a use, and refuses new
-  backdrops beyond `MAX_BLUR_BYTES = 768 MiB` per renderer (the surface is then drawn without blur and
+  backdrops beyond `MAX_BLUR_BYTES = 768 MiB` per renderer (*L4: per output's `BlurContext`*; the surface is then drawn without blur and
   `warn!` says so once). 32 GB of VRAM makes this generous; the cap is for a misbehaving client.
 * **Formats other than FP16** (an RGB10A2 or 8-bit linear copy) are rejected: linear light in 8 bits
   bands visibly, and the saving is not needed on the target machine. A device without FP16 render
@@ -820,7 +820,7 @@ with three blurred windows keeps the DMG.1 idle budget: no frame, no job (§10.5
 
 ### 5.7 Captures
 
-Each capture pipeline owns a `BlurContext` of its own (`ContextKey::Capture(session)`), because its
+Each capture pipeline owns a `BlurContext` of its own (`ContextKey::Capture(session)`; *superseded by L5: one context per captured output, shared by its sessions and mirror*), because its
 scale and colour state (SDR) differ from the display's. `capture::scene::output_scene` builds a list
 with backdrop requests like the display's; the capture pass runs `track` before its probe (so the probe
 sees backdrop damage) and `execute` only when the probe found new content and the frame will be drawn.
@@ -856,7 +856,7 @@ backdrop on one has the wallpaper band (and lower layers) beneath it, which is w
 everything, and `xray` on a bar in the top layer blurs only the wallpaper and bottom layers. Overlay and
 top surfaces have the windows beneath. A `set_layer` from the client re-resolves at its commit. Popups of
 layer surfaces (Quickshell menus) are built by Smithay's popup path (`new_popup`, `layer.rs`), get alpha
-1.0 and, as stretch, their client-requested blur (§13.1).
+1.0 and, as stretch, their client-requested blur (§13.1; *not built, L4*).
 
 ### 6.2 The bar and popups: matching by kind
 
@@ -910,7 +910,7 @@ delegated in `src/state.rs`.
   `ClientRole::Regular` and `ClientRole::Sandboxed` clients only (not the typist, not the portal's
   dialog clients; XWayland is not a Wayland client of it).
 * **Capabilities.** Sent on bind and again to every bound manager when the policy changes (reload):
-  `blur` iff `[blur] enabled && client_requests` (the device also supports FP16 targets, §4.8). "When the
+  `blur` iff `[blur] enabled && client_requests` (the device also supports FP16 targets, §4.8; *superseded by L3: the flag is not gated on FP16 support*). "When the
   capability goes away, the effect is no longer applied": requests are kept but ignored while it is
   off, and applied again when it returns. Per-output capabilities do not exist in the protocol and the
   renderer is the same on every output, so one value serves all.
@@ -1009,6 +1009,7 @@ Report lines (per [S1]'s one line per table, after `screenshot:`):
   panel_rules: 0
   panel effects: bar(blur=on blur_size=30 xray=on) popups(blur=on)
 ```
+*(Superseded by L1 and L4: the report prints each table's own fields in groups-first order, e.g. `popups(blur=on) bar(blur=on blur_size=30)`, and not the bar's built-in `xray`; the effects of a rule are printed in a fixed order, opacity before blur.)*
 `note:` lines (never errors): a rule that sets no effect; a rule that sets `blur*` while `[blur] enabled =
 false`; `blur_size` beyond what `passes` can reach ("size 200 needs more than 6 passes: it will saturate at
 N px"); `blur_passes` above the size's need ("size 6 needs at most 2 passes"); a `blur` rule whose
@@ -1053,11 +1054,11 @@ config.example.toml` passes).
 (backdrop-frames that needed no job), `budget_deferred`, `allocated_bytes`, `pool_hits`,
 `pool_misses`, reasons of the last jobs (`new`, `key`, `beneath`), `backdrops` (present per list).
 Shown by (a) the `effects-state` verb of the headless test control (`src/backend/testctl.rs`,
-`e2e/src/testctl.rs`): per backdrop `owner` (`window:<id>`, `layer:<namespace>`, `panel:<kind>`), shape,
+`e2e/src/testctl.rs`): per backdrop `owner` (`window:<id>`, `layer:<namespace>`, `panel:<kind>`; *L5: the `Id`'s debug string for now*), shape,
 plan (`levels`, `offset`, `reach`), `xray`, state, last reason, counters; (b) `RUST_LOG=skarn::effects=debug`,
 one line per batch: `output=DP-1 backdrops=3 jobs=1 px=2073600 reason=beneath gpu_ms=0.09`; (c) DMG.1's
 `damage-stats` reply and `skarn::damage` line, **extended additively** with an `effects` object /
-field `blur_damage_px` (frame damage owed to backdrop expansion), by EFX.13 after reading DMG.1 as
+field `blur_damage_px` (frame damage owed to backdrop expansion; *L5: the `skarn::damage` line carries `backdrop_px` and `blur_px` instead*), by EFX.13 after reading DMG.1 as
 merged; if its shape does not fit, (a) alone carries it and only two counters are added to the log line.
 `SKARN_EFFECTS_TIMING=1` records GPU timestamps around `blur_chain` and reports `gpu_ms` in (b); off by
 default, no work while idle (the numbers are logged with the next job).
@@ -1349,23 +1350,45 @@ EFX.6/7/8. The design's compatibility promises to DMG.1 are §5.8.
 
 ### 12.1 Automated
 
-EFX is done when, on `panel` (then `main`), all of the following hold:
+EFX is done when, on `panel` (then `main`), all of the following hold. The boxes and notes are
+EFX.16's check on the machine of the lane (RTX 5090, headless, validation layer on):
 
-1. All 16 packages are merged, each with its acceptance, every merge gated on `cargo check` (§0.2).
-2. `cargo test --workspace` and `cargo clippy --workspace --all-targets --all-features` are clean;
-   `cargo test --workspace -- --ignored` (the GPU tests) passes on this machine.
-3. Under the validation layer: `skarn --test-renderer` (with EFX.6's cases) and `skarn --ui-preview
+1. [x] All 16 packages are merged, each with its acceptance, every merge gated on `cargo check` (§0.2).
+   *(15 were on `panel` when EFX.16 started; EFX.16 is the sixteenth.)*
+2. [x] `cargo test --workspace` and `cargo clippy --workspace --all-targets --all-features` are clean;
+   `cargo test --workspace -- --ignored` (the GPU tests) passes on this machine. *(`cargo test
+   --workspace`: 78 test binaries and doc tests, no failure; clippy on `skarn` with all targets and features: no
+   warning; the 31 Vulkan tests of `--ignored` pass once the stale PNG count of `ui::preview::
+   the_preview_passes_on_the_gpu` is fixed: the run also writes the panel's and the effects' scenes.
+   The system-icon probe, the text timing, the X-server test and the 100-window benchmark, ignored
+   for other reasons, were not run.)*
+3. [x] Under the validation layer: `skarn --test-renderer` (with EFX.6's cases) and `skarn --ui-preview
    <dir>` with `SKARN_PREVIEW_STRICT=1` pass — every S2 scene and every `effects-*` scene at 1, 1.5, 2
-   in SDR and PQ — with no `VUID-` and no hazard line.
-4. `skarn --check-config config.example.toml` passes and prints every EFX table; a file with each
-   error class of §8.2 fails with the right line.
-5. `SKARN_E2E_VALIDATION=1 make e2e` passes: every S1 and S2 scenario and EF-1 … EF-17 (skips only
-   where §11.1 says).
-6. The idle budget holds ([S2] PN-43 and EF-9): no frame, no job and no timer wake-up over 5 s of an
-   idle desktop with blurred windows and a blurred bar.
-7. **Buffer age and scissors**: §10.3's age test passes on DMG.1's merged renderer.
-8. The documents of §8.3 exist and agree with the code; `docs/IPC.md`'s name test passes.
-9. `python3 docs/design/effects/check-plan.py` passes on the final contract.
+   in SDR and PQ — with no `VUID-` and no hazard line. *(261 checks and the blur chain's timing, 0.044
+   to 0.176 ms for 1 to 6 levels at 3840x2160; the preview: 2205 checks, 63 panel and 21 effects
+   goldens compared, the effects ones 278 KiB of 1 MiB; both logs say "enabling
+   VK_LAYER_KHRONOS_validation" and contain no `VUID-` and no hazard.)*
+4. [x] `skarn --check-config config.example.toml` passes and prints every EFX table; a file with each
+   error class of §8.2 fails with the right line. *(Checked by hand: unknown key, wrong type, out of
+   range, bad regex, a pattern over 512 bytes, 257 rules, an unknown `unset` name, layer and panel
+   kind, `client` in a panel table, blur on for `lock` in a table and in a rule, `opacity_inactive`
+   in a layer rule and a panel table: each exits 1 with its line and column.)*
+5. [ ] `SKARN_E2E_VALIDATION=1 make e2e` passes: every S1 and S2 scenario and EF-1 … EF-17 (skips only
+   where §11.1 says). *(EFX.16 ran every file of `e2e/tests` under validation, with the Quickshell
+   config pointed at an empty directory because `make e2e` exports the user's
+   `~/.config/quickshell/skarn`, which the lane may not read: all pass, EF-1 … EF-17 with no skip,
+   except the 28 scenarios that need the port (`port.rs`, `pr1`, `pr3`, `ws4`, `ws5`). The lead's
+   `make e2e` closes this box.)*
+6. [x] The idle budget holds ([S2] PN-43 and EF-9): no frame, no job and no timer wake-up over 5 s of an
+   idle desktop with blurred windows and a blurred bar. *(`pn_43` and `ef9` pass.)*
+7. [x] **Buffer age and scissors**: §10.3's age test passes on DMG.1's merged renderer. *(`effects::
+   blur_tests::incremental_frames_equal_frames_from_scratch_at_every_buffer_age_at_scale_1` and its
+   scale-1.5 twin.)*
+8. [x] The documents of §8.3 exist and agree with the code; `docs/IPC.md`'s name test passes. *(`effects::
+   config::tests::the_guide_lists_every_key_and_no_other`, `the_example_names_every_key_and_every_
+   table` and `the_recipes_parse` keep `docs/EFFECTS.md`, `docs/EFX-TTY-CHECKLIST.md` and
+   `config.example.toml` in step with the config types; `cargo test -p skarn-ipc --test docs` passes.)*
+9. [x] `python3 docs/design/effects/check-plan.py` passes on the final contract.
 
 ### 12.2 The TTY checklist (the user, on the real machine)
 

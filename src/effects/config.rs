@@ -1453,4 +1453,204 @@ mod tests {
             assert_eq!(check_rules(&[], &[], &[fine]), Ok(()), "{text}");
         }
     }
+
+    // The documents. `docs/EFFECTS.md` and `config.example.toml` must name every key of the types
+    // above and nothing that does not exist, the way `src/panel/config.rs` keeps PANEL.md in step.
+
+    /// The names serde accepts where the unknown one is not: the backticked words of its "unknown
+    /// field `x`, expected one of `a`, `b`" message, so that a key added to a struct cannot be
+    /// forgotten by the lists below.
+    fn accepted(message: &str) -> Vec<String> {
+        let mut names: Vec<String> = message.split('`').skip(1).step_by(2).map(str::to_owned).collect();
+        assert!(names.len() > 1, "not an unknown-field message: {message}");
+        names.remove(0);
+        names
+    }
+
+    fn keys_of<T: de::DeserializeOwned + fmt::Debug>() -> Vec<String> {
+        accepted(&rule::<T>("zz_not_a_key = 1").unwrap_err())
+    }
+
+    /// The first-cell code spans of the table rows under `### <heading>` of `doc`, up to the next
+    /// heading of level 2 or 3 (a `####` heading inside it belongs to it).
+    fn documented<'a>(doc: &'a str, heading: &str) -> Vec<&'a str> {
+        let marker = format!("\n### {heading}\n");
+        let start = doc
+            .find(&marker)
+            .unwrap_or_else(|| panic!("docs/EFFECTS.md has no ### {heading}"));
+        let body = &doc[start + marker.len()..];
+        let end = [body.find("\n### "), body.find("\n## ")].into_iter().flatten().min();
+        let body = &body[..end.unwrap_or(body.len())];
+        body.lines()
+            .filter_map(|line| line.strip_prefix('|'))
+            .filter_map(|row| row.split('|').next())
+            .filter_map(|cell| cell.split('`').nth(1))
+            .collect()
+    }
+
+    fn assert_documented(doc: &str, heading: &str, mut real: Vec<String>) {
+        let mut found: Vec<String> = documented(doc, heading).into_iter().map(str::to_owned).collect();
+        found.sort();
+        real.sort();
+        assert_eq!(
+            found, real,
+            "the keys under ### {heading} of docs/EFFECTS.md are not the code's"
+        );
+    }
+
+    #[test]
+    fn the_guide_lists_every_key_and_no_other() {
+        let doc = include_str!("../../docs/EFFECTS.md");
+        let blur = serde_json::to_value(BlurConfig::default()).unwrap();
+        assert_documented(doc, "`[blur]`", blur.as_object().unwrap().keys().cloned().collect());
+        assert_documented(doc, "`[[window_rule]]`", keys_of::<WindowRule>());
+        assert_documented(doc, "`[[layer_rule]]`", keys_of::<LayerRule>());
+        assert_documented(doc, "`[[panel_rule]]`", keys_of::<PanelRule>());
+        assert_documented(doc, "`[panel.effects.<kind>]`", keys_of::<PanelEffectFields>());
+        assert_documented(doc, "`[panel.effects]`", keys_of::<PanelEffects>());
+        let unset = serde_json::from_value::<EffectName>("zz".into())
+            .unwrap_err()
+            .to_string();
+        assert_documented(doc, "The names `unset` takes", accepted(&unset));
+        // `exclude` takes the match fields: every key of the match struct is a key of its rule.
+        for (rule_keys, match_keys) in [
+            (keys_of::<WindowRule>(), keys_of::<WindowMatch>()),
+            (keys_of::<LayerRule>(), keys_of::<LayerMatch>()),
+            (keys_of::<PanelRule>(), keys_of::<PanelMatch>()),
+        ] {
+            assert!(match_keys.iter().all(|key| rule_keys.contains(key)), "{match_keys:?}");
+        }
+        // Every kind and group is named where the guide lists them.
+        for kind in PanelKind::NAMED.iter().map(|kind| kind.as_str()) {
+            assert!(
+                doc.contains(&format!("`{kind}`")),
+                "docs/EFFECTS.md never names `{kind}`"
+            );
+        }
+        for group in ["popups", "menus", "covers", "all"] {
+            assert!(
+                doc.contains(&format!("`{group}`")),
+                "docs/EFFECTS.md never names `{group}`"
+            );
+        }
+    }
+
+    /// The words of `text`, as keys and values are written in a TOML file.
+    fn words(text: &str) -> std::collections::HashSet<&str> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|word| !word.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn the_example_names_every_key_and_every_table() {
+        let example = include_str!("../../config.example.toml");
+        // `[blur]`: each key is set, or commented out, in the table itself.
+        let start = example.find("\n[blur]\n").expect("config.example.toml has no [blur]");
+        let table = &example[start + "\n[blur]\n".len()..];
+        let table = &table[..table.find("\n[").unwrap_or(table.len())];
+        let blur = serde_json::to_value(BlurConfig::default()).unwrap();
+        for key in blur.as_object().unwrap().keys() {
+            let set = table.lines().any(|line| {
+                line.trim_start_matches('#')
+                    .trim_start()
+                    .strip_prefix(key.as_str())
+                    .is_some_and(|rest| rest.trim_start().starts_with('='))
+            });
+            assert!(set, "config.example.toml [blur] has no `{key} =`");
+        }
+        // The rules and the panel's tables: the part of the file that documents them names each.
+        let start = example
+            .find("# [panel.effects.<kind or group>]")
+            .expect("config.example.toml has no [panel.effects] section");
+        let named = words(&example[start..]);
+        let missing: Vec<String> = keys_of::<WindowRule>()
+            .into_iter()
+            .chain(keys_of::<LayerRule>())
+            .chain(keys_of::<PanelRule>())
+            .chain(keys_of::<PanelEffectFields>())
+            .chain(keys_of::<PanelEffects>())
+            .chain(["background", "bottom", "top", "overlay", "client"].map(str::to_owned))
+            .filter(|key| !named.contains(key.as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "config.example.toml's effects section lacks {missing:?}"
+        );
+    }
+
+    /// The commented-out blocks of `text` that are TOML once uncommented: a table header alone on
+    /// its line (`# [[window_rule]]`) followed by `# key = value` lines, ended by anything else.
+    fn commented_blocks(text: &str) -> Vec<String> {
+        let header = |line: &str| {
+            line.strip_prefix("# ")
+                .is_some_and(|rest| rest.starts_with('[') && rest.ends_with(']') && !rest.contains([' ', '<']))
+        };
+        let assignment = |line: &str| {
+            line.strip_prefix("# ").is_some_and(|rest| {
+                rest.split_once(" = ").is_some_and(|(key, _)| {
+                    !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '"')
+                })
+            })
+        };
+        let flush = |current: &mut Vec<&str>, blocks: &mut Vec<String>| {
+            if !current.is_empty() {
+                blocks.push(
+                    current
+                        .drain(..)
+                        .map(|line| line.get(2..).unwrap_or(""))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+        };
+        let (mut blocks, mut current) = (Vec::new(), Vec::new());
+        for line in text.lines() {
+            // A bare `#` keeps a block together; a blank line or prose ends it.
+            if header(line) || (!current.is_empty() && (assignment(line) || line == "#")) {
+                current.push(line);
+            } else {
+                flush(&mut current, &mut blocks);
+            }
+        }
+        flush(&mut current, &mut blocks);
+        blocks
+    }
+
+    #[test]
+    fn the_recipes_parse() {
+        let parses = |block: &str| crate::config::parse(block).unwrap_or_else(|err| panic!("{err}\n{block}"));
+        let clean = |block: &str| {
+            let config = parses(block);
+            let notes = crate::config::lint::effect_notes(&config, &config.panel.effects);
+            assert!(notes.is_empty(), "{notes:?}\n{block}");
+        };
+        // The commented recipes of config.example.toml's effects part, one block at a time; the
+        // "More recipes" are also free of `--check-config` notes.
+        let example = include_str!("../../config.example.toml");
+        let start = example.find("# [panel.effects.<kind or group>]").unwrap();
+        let blocks = commented_blocks(&example[start..]);
+        assert!(blocks.len() >= 8, "the recipes were not found: {blocks:#?}");
+        for block in &blocks {
+            parses(block);
+        }
+        let more = example.find("# More recipes").unwrap();
+        let blocks = commented_blocks(&example[more..]);
+        assert!(blocks.len() >= 7, "the more recipes were not found: {blocks:#?}");
+        for block in &blocks {
+            clean(block);
+        }
+        // And every ```toml block of the guide.
+        let doc = include_str!("../../docs/EFFECTS.md");
+        let mut seen = 0;
+        for chunk in doc.split("```toml\n").skip(1) {
+            clean(&chunk[..chunk.find("```").expect("an unclosed fence")]);
+            seen += 1;
+        }
+        assert!(seen >= 12, "only {seen} toml blocks in docs/EFFECTS.md");
+        // The checklist's config is meant to be merged into a real file.
+        let checklist = include_str!("../../docs/EFX-TTY-CHECKLIST.md");
+        let first = checklist.split("```toml\n").nth(1).expect("the checklist has no config");
+        clean(&first[..first.find("```").unwrap()]);
+    }
 }

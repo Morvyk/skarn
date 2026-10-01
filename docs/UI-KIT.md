@@ -283,7 +283,10 @@ own.
 * **Groups.** `PaintCx { origin, offset, opacity, scale, renderer, deco, thumbs, output_color }`.
   `opacity` multiplies every fill's colour (the commit moves only when the product does) and every
   texture's alpha; `offset` moves every element by whole physical pixels, so a sliding surface keeps
-  its textures 1:1 and damages only the old and new geometry.
+  its textures 1:1 and damages only the old and new geometry. Since EFX the host sets `opacity`
+  to the open transition's factor **times the opacity the surface's effects rules resolve to**
+  (`[panel.effects]`, `[[panel_rule]]`, `docs/EFFECTS.md`), so a rule's opacity fades the card, its
+  shadow and its text together and a component needs to do nothing for it.
 * **Scales.** A painter keeps what one paint used, so `PainterSet::painter(scale, now)` keeps one per
   scale (the display and a capture at another scale), at most three, dropping one idle for 10 s.
 * **Icons** are looked up without blocking (`Decorations::icon_async`); one still pending leaves its
@@ -386,8 +389,14 @@ let id = host.open(SurfaceSpec::new(Band::Popup, "DP-1", place), now);
 host.close(id);   // closes what belongs to it (children first)
 ```
 
-`SurfaceSpec { band, output, place, keyboard, dismiss, input, shadow, parent, animation }`, with
-constructors `bar`, `wallpaper`, `menu`, `tooltip`. `KeyboardMode` is `None`, `OnOpen` (the
+`SurfaceSpec { band, output, place, keyboard, dismiss, input, shadow, parent, animation, kind,
+corner_radii }`, with constructors `bar`, `wallpaper`, `menu`, `tooltip`. The **kind**
+(`effects::PanelKind`) is what the effects rules call the surface: `new` derives it from the band
+(`Bar`, `Toast`, `Secure` is `lock`, a popup band surface the catch-all `Popup`), `menu` sets
+`task_menu` or `tray_menu` from what opened it, `tooltip` sets `tooltip`, and the code that opens a
+named popup refines it with `PopupId::kind()` (`panel/apply.rs`); a component never sets it. The
+`corner_radii` (logical pixels) are the shape of the surface's blurred backdrop: the shadow
+style's radii, 0 for the bar and the covers. `KeyboardMode` is `None`, `OnOpen` (the
 launcher) or `OnClick`. `Dismiss::Outside` closes on a click outside its chain; `Explicit` only
 its owner does. `input: false` lets the pointer through (tooltips). `parent` ties a surface to
 another: closing the parent closes it, and the pointer's chain is the surfaces linked by it. Ids
@@ -450,6 +459,23 @@ is in every list the surface is in, captures included. The frame the source laid
 the shadow is the host's, not the component's. Constants: `ShadowStyle::POPUP` (sigma 12, 4 px down,
 black at 40 %, radius 8) and `ShadowStyle::TOAST` (sigma 8). A card of the kit's frame that wants a
 shadow of its own inside the surface uses `Frame::shadow`.
+
+**The backdrop of a blurred surface** is the host's too. A surface whose effects resolve to
+`blur = true` (`ShellHost::effects(id)`: `kind`, `matched`, `resolved`, `blur`, `blurred()`,
+`opacity()`; the compositor pushes a `PanelRules` snapshot with `set_effects` at every config
+apply, and each surface re-resolves at `open`, `update` and on a new snapshot) asks the display's
+`BlurScene` for a `BackdropElement` of its card (`laid.frame.bounds()` placed at the surface's
+rectangle, rounded by `corner_radii`, in physical pixels). Front to back, a surface is: its frame's
+primitives, then its **shadow**, then its **backdrop**: the backdrop is the last element of the
+group, so it is behind the shadow (the shadow is not in what the backdrop blurs: with the other
+order the blur was about 20 % too dark and re-blurred on every frame of the fade). The backdrop's
+alpha is the open transition's opacity only (a rule's opacity fades the fill, not the blur) and it
+takes no slide offset (up to 6 px off during the 110 ms rise; applying it would re-blur every
+frame). `ShellScene::band` and `paint` take an `Option<&mut BlurScene>`: the secure band, the
+fullscreen list and the capture lists pass `None`, so a lock, a fullscreen window and a window
+capture never get a backdrop. A hover or a content change in a blurred surface damages its own
+rectangle and runs no blur job; a change beneath it runs one. The bar defaults to `blur_xray`, so
+its backdrop is shared with the other xray backdrops and costs nothing while windows move.
 
 ### 9.6 What the owner hears
 
@@ -527,7 +553,11 @@ white; the wallpaper picker's scrim 35 % black), and the kit draws everything as
 shaders convert. On an HDR output the fill blends in **PQ**, the output's encoding, so a translucent
 panel over a bright desktop looks slightly darker than in SDR mode. `docs/HDR.md` ("Translucent
 panels") has the numbers and the limits. Opaque pixels, text glyph interiors and the desktop
-backdrop are unaffected.
+backdrop are unaffected. These fills are drawn **over** a blurred surface's backdrop, which is why a
+blur only shows through a translucent `panel_background` or `panel_popup_background`; the theme
+holds the popup colour at 90 % opaque, or at 40 % while a `[panel.effects]` table blurs popups
+(`PanelTheme::from_config`, which reads `PanelConfig::effects`). The backdrop itself is an opaque,
+linear-light picture (`docs/HDR.md`, "Blur"), so only the fill's blend with it is in PQ.
 
 ## 11. The panel on top: components
 
@@ -543,6 +573,9 @@ lock) and asks the right component.
   `changed: DomainSet`), never the panel core: what it needs of the helper's model it copies in
   `model_changed(&PanelModel, &World)`, because the host lays out through `&self` of one source that
   cannot reach the core.
+* It has no **effects rules** either: opacity and blur are the host's, resolved from the surface's
+  kind (`PopupId::kind()`), and a component neither asks for a backdrop nor multiplies its own alpha
+  by a rule's.
 * It **has no effects**. What the user did comes as a `PanelActivation`; what should happen goes
   back as `Intent`s (`Helper`, `Action`, `Launch`, `TogglePopup`, `ClosePopup`, `Menu`, `Watch`,
   `TrayActivate`, `TrayMenuEvent`, `MenuModel`, `CloseMenu`, `NotifInvoke`, `OpenUrl`,
@@ -615,6 +648,39 @@ The host's five scenes (`src/panel/host/preview.rs`) use a stand-in source (the 
 
 Each scene prints the time its first layout and paint took.
 
+**The effects scenes** (`src/panel/preview/effects.rs`, EFX.15) draw blur and opacity as the display
+builds them: the panel's host, filled by a stand-in source of rectangles, over a wallpaper of known
+fills, with `[panel.effects]` tables of a TOML text the scene carries (so the surfaces are resolved
+by the real rules), the display's `BlurScene` and the real `BlurContext` (`track` and `execute`
+before the frame is drawn, as `render_frame` does). Each render is checked against a CPU model (the
+reference blur, then the look, then the working state's conversions, then the fills' blend in the
+target's encoding, PQ included; tolerance 2/255 in sRGB, 4e-3 in PQ), against the damage
+invariants (an idle second render damages nothing and runs no job; a change of the surface's own
+content runs no job; a change beneath it damages exactly the change grown by the blur's reach,
+clipped to the shape, and runs one job per blurred surface that saw it; a change above the xray line
+runs none) and against goldens. The scenes: `effects-bar-xray` (the bar over a two-colour
+wallpaper, a window half under it that the xray blur must not show), `effects-popup-real` (a popup
+over a window over the wallpaper), `effects-stack` (two blurred cards), `effects-opacity` (a card
+at 0.5 over a gradient), `effects-edge` (a card touching the output's corner), `effects-look` (the
+default look and a neutral one over colour bars) and `effects-rounded` (24 px corners).
+
+**The golden suites.** `--ui-preview` keeps two suites of goldens, compared after every SDR render:
+
+| Suite | Directory | Scenes | Gate |
+|-------|-----------|--------|------|
+| `panel` | `tests/golden/panel/` | the panel's scenes, with text and icons (icon rectangles are left out) | the font digest and the cosmic-text version in `manifest.json`: a mismatch skips the comparison with one line, and `SKARN_PREVIEW_STRICT=1` makes the skip a failure |
+| `effects` | `tests/golden/effects/` | the `effects-*` scenes: rectangles and gradients only, no text and no icon | the fixture version alone: strict everywhere, a missing or stale manifest fails whether or not `SKARN_PREVIEW_STRICT` is set |
+
+A golden is `<scene>-<scale>x.png` cropped to what the scene draws (the effects crop keeps a 16 px
+margin of the sharp wallpaper around a blurred card) and passes when no more than 0.2 % of its
+pixels differ by more than 2 per channel and none by more than 48. The effects suite has a budget
+of **1 MiB** for all its files together (the run checks it; 278 KiB today). To bless after a change
+of the scenes or the rendering, run `skarn --ui-preview <dir> --bless` and **look at the PNGs**; a
+bless is its own commit. `SKARN_BLESS_SUITE=effects`, `panel` or `all` (the default) limits
+`--bless` to one suite, so a machine with other fonts can bless the effects goldens without
+rewriting the panel's (the panel's are font-specific): `SKARN_BLESS_SUITE=effects skarn
+--ui-preview out --bless`. `--golden-dir <dir>` moves both suites (the effects one to `<dir>/effects`).
+
 With validation on (`SKARN_VK_VALIDATION=1` with `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true` and the
 layer's search paths; `e2e/README.md` lists the variables) the log must show "enabling VK_LAYER_KHRONOS_validation" and no "hazard" or
 "VUID-". e2e scenarios `K-1` to `K-5` and `K-7` (`e2e/tests/kit.rs`) run the bar, popups and toasts
@@ -635,3 +701,7 @@ on a panel session; `K-7` skips without `SKARN_E2E_VALIDATION=1`.
 7. Secrets: use `SecretEdit` and `secret_entry`; `take()` it into a `Secret` and never copy text.
 8. Test with `PanelHarness` by anchor; add a preview scene when the pixels matter and check the
    damage: idle, hover, the minute.
+9. A popup, menu or toast gets its kind from `PopupId::kind()` (add the new id there and to
+   `PanelKind` and `[panel.effects]` if it needs a table of its own); draw its background from the
+   theme's `popup`/`bar` colours, never an opaque literal, so that a user's blur can show; never
+   multiply your own alpha by an effects rule's: the host does.

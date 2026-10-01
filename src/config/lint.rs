@@ -1179,6 +1179,9 @@ mod tests {
         // Uncomment what follows the rules' prose: the recipes.
         let start = example.find("# A translucent terminal, frosted:").unwrap();
         let (head, recipes) = example.split_at(start);
+        // The "More recipes" after them repeat tables and are checked one block at a time
+        // (`effects::config::tests::the_recipes_parse`).
+        let recipes = recipes.split("# More recipes").next().unwrap();
         let uncommented: String = recipes
             .lines()
             .map(|line| match line.strip_prefix("# ") {
