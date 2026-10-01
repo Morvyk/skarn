@@ -460,12 +460,6 @@ const GLASS: f32 = 0.2;
 const GLASS_SHOWS: f64 = 204.0 / 255.0;
 const BLACK: [u8; 3] = [0, 0, 0];
 
-/// The backdrop's colour at `x` as the window shows it (the window's own 20 % undone), per channel
-/// (grey stage: channel 0).
-fn behind_glass(p: Rgb) -> f64 {
-    f64::from(p.0) / GLASS_SHOWS
-}
-
 /// A blurred black glass window `app_id` of 400x200 whose client area is at `(x, 200)`, asking
 /// `ext-background-effect` for `regions` (`window-local`, before its first commit).
 fn glass(s: &Session, app_id: &str, x: i32, extra: &[&str]) -> (Client, Window) {
@@ -492,6 +486,12 @@ fn profile(s: &Session, y: i32) -> Vec<Rgb> {
 /// the edge: flat far away, intermediate and monotonic near it, and point-symmetric about the edge in
 /// linear light (the blur's closed form), with its width in `width`.
 fn check_blurred_split(p: &[Rgb], width: std::ops::RangeInclusive<usize>) -> Result<(), String> {
+    check_profile(p, GLASS_SHOWS, width)
+}
+
+/// [`check_blurred_split`] for a layer that shows `shows` of what is behind it (1 for none).
+fn check_profile(p: &[Rgb], shows: f64, width: std::ops::RangeInclusive<usize>) -> Result<(), String> {
+    let behind = |q: Rgb| f64::from(q.0) / shows;
     macro_rules! ensure {
         ($cond:expr, $($why:tt)*) => {
             if !$cond {
@@ -500,7 +500,7 @@ fn check_blurred_split(p: &[Rgb], width: std::ops::RangeInclusive<usize>) -> Res
         };
     }
     let (a, b) = (f64::from(LEFT[0]), f64::from(RIGHT[0]));
-    let shown = |v: f64| v * GLASS_SHOWS;
+    let shown = |v: f64| v * shows;
     let far = 2.5;
     ensure!((f64::from(p[0].0) - shown(a)).abs() <= far, "left end {} is not the flat {a}", p[0].hex());
     ensure!(
@@ -520,7 +520,7 @@ fn check_blurred_split(p: &[Rgb], width: std::ops::RangeInclusive<usize>) -> Res
     // Point-symmetric in linear light: lin(p[c + d]) + lin(p[c - 1 - d]) = lin(a) + lin(b).
     let total = linear(a) + linear(b);
     for d in 0..SPAN as usize {
-        let sum = linear(behind_glass(p[centre + d])) + linear(behind_glass(p[centre - 1 - d]));
+        let sum = linear(behind(p[centre + d])) + linear(behind(p[centre - 1 - d]));
         ensure!(
             (sum - total).abs() <= 0.035 * total,
             "d = {d}: the linear sum is {sum:.4}, expected {total:.4}: {} and {}",
@@ -530,7 +530,7 @@ fn check_blurred_split(p: &[Rgb], width: std::ops::RangeInclusive<usize>) -> Res
     }
     // The midpoint is the mean in linear light.
     let mid = encode((linear(a) + linear(b)) / 2.0);
-    let have = (behind_glass(p[centre - 1]) + behind_glass(p[centre])) / 2.0;
+    let have = (behind(p[centre - 1]) + behind(p[centre])) / 2.0;
     ensure!((have - mid).abs() <= 4.0, "the midpoint is {have:.1}, the linear mean {mid:.1}");
     // A real blur: intermediate pixels near the edge, a transition of a sensible width.
     let (lo, hi) = (shown(a) + 0.1 * (shown(b) - shown(a)), shown(a) + 0.9 * (shown(b) - shown(a)));
@@ -1102,6 +1102,119 @@ scenario! {
             plain.send_line("colour 4080c0");
         });
         assert_eq!(fx.jobs, 0, "a window moved under xray windows: {fx:?}");
+        Ok(())
+    }
+}
+
+/// Runs the IPC action `action` and waits for the `window-changed` event that names `effects` for
+/// `id` (the change an action makes is announced, so a client need not poll).
+fn act_and_hear(s: &Session, id: impl serde::Serialize, action: Value) -> Value {
+    let id = json!(id);
+    let mark = s.ipc().mark();
+    s.ipc().action(action.clone()).unwrap_or_else(|err| panic!("{action} failed: {err}"));
+    s.ipc().wait_for_after(
+        mark,
+        |e| {
+            e["event"] == "window-changed"
+                && e["window"]["id"] == id
+                && e["changed"].as_array().is_some_and(|c| c.contains(&json!("effects")))
+        },
+        PATIENCE,
+    )
+}
+
+scenario! {
+    /// EF-13: the IPC. `set-window-opacity` and `set-window-blur` (`off`, `reset`, `on`, `toggle`,
+    /// `client`) change what the window shows and what its `effects` object says, each change comes as a
+    /// `window-changed` naming `effects`, the rules that matched are listed by index, and a bad opacity
+    /// is refused.
+    fn ef13_ipc_controls_and_reports_the_effects() -> Result<(), Skip> {
+        gate()?;
+        let s = session(
+            "[[window_rule]]\napp_id = \"nothing\"\nopacity = 0.5\n\n\
+             [[window_rule]]\napp_id = \"ipc.a\"\nopacity = 0.8\n\n\
+             [[window_rule]]\napp_id = \"ipc.g\"\nblur = \"client\"\n",
+        )?;
+        s.ipc().require_events()?;
+        let _wall = wallpaper(&s, LEFT, RIGHT, &[]);
+        let a = [0xff, 0x20, 0x80];
+        let behind = exact(LEFT);
+        let (_a, wa) = place(&s, "ipc.a", a, (100, 100), (300, 200), &[]);
+        let (_g, wg) = glass(&s, "ipc.g", EDGE - 200, &["--bg-effect", "0,0,400,200"]);
+        s.park_pointer();
+        let (xa, ya) = (wa.geometry.x + 150, wa.geometry.y + 100);
+        let yg = wg.geometry.y + 100;
+
+        // What the rules made of them.
+        let fa = effects_of(&s, "ipc.a");
+        assert_eq!((fa.opacity, fa.blur, fa.rules.clone()), (0.8, skarn_ipc::model::BlurSource::Off, vec![2]));
+        let fg = effects_of(&s, "ipc.g");
+        assert_eq!(fg.rules, vec![3], "{fg:?}");
+        assert_eq!(fg.opacity, 1.0);
+        wait_pixel(&s, "the rule's opacity", xa, ya, blend(a, 0.8, behind), 1.5);
+
+        // set-window-opacity: the pixels, the object and the event.
+        let event = act_and_hear(&s, &wa.id, json!({ "set-window-opacity": { "opacity": 0.6, "id": wa.id } }));
+        assert_eq!(event["window"]["effects"]["opacity"], json!(0.6), "{event}");
+        wait_pixel(&s, "the overridden opacity", xa, ya, blend(a, 0.6, behind), 1.5);
+        assert_eq!(effects_of(&s, "ipc.a").opacity, 0.6);
+        assert_eq!(effects_of(&s, "ipc.a").rules, vec![2], "an override does not hide the rules");
+        // It survives a reload (the rules are re-evaluated under it).
+        let text = std::fs::read_to_string(s.config_path()).unwrap();
+        reload(&s, &text).expect("reload-config failed");
+        s.wait_idle();
+        assert_eq!(effects_of(&s, "ipc.a").opacity, 0.6, "the override did not survive a reload");
+        wait_pixel(&s, "the opacity after a reload", xa, ya, blend(a, 0.6, behind), 1.5);
+        // `reset` gives the rule's back.
+        act_and_hear(&s, &wa.id, json!({ "set-window-opacity": { "opacity": "reset", "id": wa.id } }));
+        wait_pixel(&s, "the rule's opacity again", xa, ya, blend(a, 0.8, behind), 1.5);
+        assert_eq!(effects_of(&s, "ipc.a").opacity, 0.8);
+        // An opacity out of range is refused.
+        let err = s.ipc().action(json!({ "set-window-opacity": { "opacity": 2.0, "id": wa.id } })).expect_err("2.0");
+        assert!(err.to_string().contains("invalid-params"), "{err}");
+        let err = s.ipc().action(json!({ "set-window-opacity": { "opacity": 0.05, "id": wa.id } })).expect_err("0.05");
+        assert!(err.to_string().contains("invalid-params"), "{err}");
+
+        // set-window-blur: the client's request shows first (rule 3 is `client`).
+        use skarn_ipc::model::BlurSource::{Client, Off, Rule};
+        let _ = Rule;
+        let blur = |s: &Session| effects_of(s, "ipc.g").blur;
+        let shows = |s: &Session, want: Edge, what: &str| {
+            eventually(what, || {
+                settle(s);
+                let got = edge_of(s, yg);
+                if got == want { Ok(()) } else { Err(format!("{got:?}")) }
+            })
+        };
+        shows(&s, Edge::Blurred, "the client's blur");
+        assert_eq!(blur(&s), Client);
+        let set = |state: &str| {
+            act_and_hear(&s, &wg.id, json!({ "set-window-blur": { "state": state, "id": wg.id } }))
+        };
+        set("off");
+        shows(&s, Edge::Sharp, "blur off");
+        assert_eq!((blur(&s), state(&s).backdrops), (Off, 0));
+        set("reset");
+        shows(&s, Edge::Blurred, "blur reset");
+        assert_eq!(blur(&s), Client);
+        set("on");
+        shows(&s, Edge::Blurred, "blur on");
+        assert_eq!(blur(&s), skarn_ipc::model::BlurSource::Ipc);
+        set("toggle");
+        shows(&s, Edge::Sharp, "blur toggled off");
+        assert_eq!(blur(&s), Off);
+        set("toggle");
+        shows(&s, Edge::Blurred, "blur toggled on");
+        assert_eq!(blur(&s), skarn_ipc::model::BlurSource::Ipc);
+        set("client");
+        shows(&s, Edge::Blurred, "blur by the client's request only");
+        assert_eq!(blur(&s), Client);
+        // `reset` where nothing changes is no change, and no event.
+        s.ipc().action(json!({ "set-window-blur": { "state": "reset", "id": wg.id } })).expect("reset");
+        assert_eq!(blur(&s), Client);
+        // The same through the focused window: the last mapped is the glass window.
+        s.ipc().action(json!({ "set-window-blur": "off" })).expect("set-window-blur on the focused window");
+        shows(&s, Edge::Sharp, "blur off on the focused window");
         Ok(())
     }
 }
