@@ -1317,7 +1317,14 @@ mod tests {
         hlg.luminance = Luminance::HLG;
         let mut ext = ImageDescription::SDR_SRGB;
         ext.transfer = TransferFunction::ExtSrgb;
-        let sources = [ImageDescription::SDR_SRGB, gamma22, ImageDescription::HDR_PQ_BT2020, hlg, ext];
+        let sources = [
+            ImageDescription::SDR_SRGB,
+            gamma22,
+            ImageDescription::HDR_PQ_BT2020,
+            hlg,
+            ext,
+            ImageDescription::WINDOWS_SCRGB,
+        ];
         let outputs = [
             OutputColorState::SDR,
             OutputColorState {
@@ -1358,6 +1365,78 @@ mod tests {
             let white = convert_pixel(&c, [1.0, 1.0, 1.0, 1.0]);
             assert!(white[..3].iter().all(|v| (v - 1.0).abs() < 1e-4), "{white:?}");
         }
+    }
+
+    /// Windows scRGB on the PQ/BT.2020 output at the default SDR white: 1.0 is 80 cd/m², 125.0 is
+    /// 10 000 cd/m², chromaticity is kept, and values outside the BT.709 gamut survive the
+    /// primaries matrix (the CPU reference of `selftest`'s scRGB checks).
+    #[test]
+    fn windows_scrgb_on_an_hdr_output_is_absolute() {
+        let conv = conversion(&ImageDescription::WINDOWS_SCRGB, &hdr_output());
+        assert!(!conv.is_identity());
+        assert_eq!((conv.src_tf, conv.dst_tf), (TfId::Linear, TfId::Pq));
+        assert!(!conv.src_clamp, "scRGB is extended range");
+        let nits = |rgb: [f32; 3]| {
+            let out = convert_pixel(&conv, [rgb[0], rgb[1], rgb[2], 1.0]);
+            [0, 1, 2].map(|k| eotf(TransferFunction::Pq, out[k]) * PQ_PEAK)
+        };
+        // White: R=G=B=1.0 is 80 cd/m², 2.5375 is 203 cd/m², 125.0 is 10 000 cd/m², 0 is black.
+        for (value, expected) in [(1.0, 80.0), (2.5375, 203.0), (125.0, 10_000.0), (0.0, 0.0)] {
+            for n in nits([value; 3]) {
+                assert!(close(n, expected, expected * 2e-3 + 1e-3), "scRGB {value} is {n} cd/m², not {expected}");
+            }
+        }
+        // Red: the same chromaticity, so BT.2020 luma of the result is BT.709 luma of 80 cd/m² red.
+        let red = nits([1.0, 0.0, 0.0]);
+        let luma = |n: [f32; 3]| 0.2627 * n[0] + 0.6780 * n[1] + 0.0593 * n[2];
+        assert!(close(luma(red), 0.2126 * 80.0, 0.05), "{red:?}");
+        assert!(red[0] > red[1] && red[1] > red[2], "{red:?}");
+        // A colour outside BT.709: BT.2020 green-ish, written as a negative red and blue. The
+        // matrix runs on the unclamped values (a clamp first would give 73.56 cd/m² of green),
+        // and what is negative after it (blue here) is the framebuffer's to clip.
+        let out = nits([-0.2, 1.0, -0.1]);
+        let m = primaries_matrix(&Primaries::SRGB, &Primaries::BT2020);
+        let exact = mul_vec(&m, &[-16.0, 80.0, -8.0]);
+        assert!(exact[2] < 0.0 && exact[0] > 0.0 && exact[1] > 0.0, "{exact:?}");
+        assert!(close(out[0], exact[0], 0.2) && close(out[1], exact[1], 0.2), "{out:?} vs {exact:?}");
+        let clamped = mul_vec(&m, &[0.0, 80.0, 0.0]);
+        assert!((out[1] - clamped[1]).abs() > 1.0, "the negatives were clamped before the matrix");
+        assert_eq!(out[2], 0.0);
+        // Premultiplied alpha is undone and redone around it.
+        let half = convert_pixel(&conv, [0.5, 0.5, 0.5, 0.5]);
+        let full = convert_pixel(&conv, [1.0, 1.0, 1.0, 1.0]);
+        assert!(close(half[0], full[0] * 0.5, 1e-5) && half[3] == 0.5);
+    }
+
+    /// Windows scRGB on an SDR output: the protocol's assumed reference white, 2.5375 (203 cd/m²),
+    /// lands on white and everything brighter clips; 1.0 (80 cd/m²) is the gamma 2.2 share of it.
+    #[test]
+    fn windows_scrgb_on_an_sdr_output_puts_the_assumed_reference_white_on_white() {
+        for output in [
+            OutputColorState::SDR,
+            OutputColorState {
+                sdr_white: 300.0,
+                ..OutputColorState::SDR
+            },
+        ] {
+            let conv = conversion(&ImageDescription::WINDOWS_SCRGB, &output);
+            let encoded = |v: f32| convert_pixel(&conv, [v, v, v, 1.0])[0];
+            assert!(close(encoded(2.5375), 1.0, 1e-4), "{}", encoded(2.5375));
+            assert_eq!(encoded(125.0), 1.0);
+            assert_eq!(encoded(-1.0), 0.0);
+            assert!(close(encoded(1.0), (80.0f32 / 203.0).powf(1.0 / 2.2), 1e-4));
+        }
+    }
+
+    #[test]
+    fn windows_scrgb_description_is_extended_linear_srgb() {
+        let d = ImageDescription::WINDOWS_SCRGB;
+        assert_eq!(d.transfer, TransferFunction::ExtLinear);
+        assert_eq!(d.primaries, Primaries::SRGB);
+        assert_eq!((d.luminance.min, d.luminance.max, d.luminance.reference_white), (0.0, 80.0, 203.0));
+        assert!(d.is_hdr());
+        assert!(!hdr_output().is_passthrough(&d));
+        assert!(!OutputColorState::SDR.is_passthrough(&d));
     }
 
     #[test]
