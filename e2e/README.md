@@ -289,7 +289,7 @@ When a test fails, its session's directory is kept and its path printed
 Scenarios live in `e2e/tests/<area>.rs`, one file per area, each appended to by the packages that
 own its scenarios (the file's module docs name them): `headless.rs` (HL), `ipc.rs` (IPC),
 `workspaces.rs` (WS), `protocols.rs` (PR), `screenshot.rs` (SH), `port.rs` (QS), `portal.rs` (PO),
-`panel.rs` (PN), `kit.rs` (K), `damage.rs` (DMG) and `effects.rs` (EF).
+`panel.rs` (PN), `kit.rs` (K), `damage.rs` (DMG), `effects.rs` (EF) and `switcher.rs` (ALT).
 The catalogue with every scenario's assertions is 04 §4.7.
 
 ```rust
