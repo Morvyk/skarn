@@ -1018,6 +1018,8 @@ impl Skarn {
         let Some((output, geometry)) = self.output_geometry_of(window, output) else {
             return;
         };
+        // It covers the output however the focus was, before anything below looks at it.
+        win::stamp_cover(window);
         // Fullscreen is per workspace (01 W11): another fullscreen window of the same workspace
         // gives way.
         if let Some(previous) = self.workspaces.set.set_fullscreen(window, true) {
@@ -1028,9 +1030,7 @@ impl Skarn {
         self.save_geometry(window);
         win::set_fullscreen(window, true, Some(geometry), client_output);
         self.map_window(window, geometry.loc, true);
-        // It covers the output now, however the focus was: the output shows it alone while its
-        // workspace is what the output shows on top.
-        win::stamp_cover(window);
+        // The output shows it alone while its workspace is what the output shows on top.
         self.refresh_covering(&output.name());
         win::send_configure(window, false);
         debug!(output = output.name(), "window went fullscreen");

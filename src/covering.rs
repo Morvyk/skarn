@@ -56,7 +56,7 @@ impl Skarn {
             .and_then(|id| set.get(id));
         let fullscreen = workspace
             .and_then(|ws| ws.fullscreen.clone())
-            .filter(|window| win::is_fullscreen(window) && self.space.elements().any(|shown| shown == window));
+            .filter(|window| self.space.elements().any(|shown| shown == window));
         let mut covering = None;
         let mut raise = None;
         let mut minimize = None;
@@ -142,7 +142,7 @@ impl Skarn {
     /// `[general] fullscreen_unfocus = "minimize"`: hides `window`, which stopped covering, to
     /// bring it back fullscreen when it is restored. Not when it covers again by now.
     fn minimize_for_focus(&mut self, window: &Window) {
-        if !window.alive() || !win::is_fullscreen(window) || self.is_minimized(window) {
+        if !window.alive() || !self.is_fullscreen_in_model(window) || self.is_minimized(window) {
             return;
         }
         let covering = self
@@ -175,10 +175,18 @@ impl Skarn {
         });
     }
 
+    /// Whether the workspace model has `window` fullscreen (its configure may not be out yet).
+    fn is_fullscreen_in_model(&self, window: &Window) -> bool {
+        let set = &self.workspaces.set;
+        set.workspace_of(window)
+            .and_then(|id| set.get(id))
+            .is_some_and(|ws| ws.fullscreen.as_ref() == Some(window))
+    }
+
     /// Whether `window` is fullscreen but does not cover its output now: a pointer constraint
     /// of it stays inactive then.
     pub(crate) fn is_uncovered_fullscreen(&self, window: &Window) -> bool {
-        win::is_fullscreen(window)
+        self.is_fullscreen_in_model(window)
             && !self
                 .space
                 .outputs()

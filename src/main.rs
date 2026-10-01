@@ -21,6 +21,8 @@ mod client;
 mod color;
 mod config;
 mod covering;
+#[cfg(test)]
+mod covering_tests;
 mod cursor;
 mod dead_roles;
 mod decor;

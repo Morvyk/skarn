@@ -810,6 +810,10 @@ impl Skarn {
                 "the keyboard focus goes to a modal dialog"
             );
         }
+        // Chosen: it counts as focused after every other window from here on, also when the
+        // keyboard has it already, which is what a fullscreen window covering its output or
+        // not goes by ([`crate::covering`]).
+        crate::window::stamp_focus(&target, self.clock.now().into());
         let stack: Vec<Window> = self.space.elements().cloned().collect();
         let family = crate::window::family_raise_order(&stack, &target, crate::window::transient_parent_window);
         for member in &family {

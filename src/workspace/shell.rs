@@ -827,6 +827,7 @@ impl Skarn {
             return;
         }
         let target = self.modal_target(window);
+        win::stamp_focus(&target, self.clock.now().into());
         self.activate_only(&target);
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(
