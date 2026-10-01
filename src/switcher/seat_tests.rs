@@ -162,6 +162,14 @@ impl Rig {
         self.turn();
     }
 
+    fn focus_window(&mut self, window: &Window) {
+        let window = window.clone();
+        self.harness
+            .state
+            .activate_window(&window, crate::workspace::ActivationSource::Bind);
+        self.turn();
+    }
+
     /// The titles of the windows the switcher would offer now, in order.
     fn offered(&mut self) -> Vec<String> {
         self.harness
@@ -550,4 +558,37 @@ fn every_workspace_is_offered_with_scope_all_and_chosen_ones_are_shown() {
         area_of(&rig.harness.state, &focused).is_some(),
         "its workspace is shown"
     );
+}
+
+#[test]
+fn over_a_fullscreen_window_the_card_draws_only_while_shown_and_a_tap_draws_nothing() {
+    let Some(mut rig) = Rig::new(3) else {
+        return;
+    };
+    let _watchdog = Watchdog::new("the switcher over a fullscreen window");
+    let (c, b) = (rig.windows[2].clone(), rig.windows[1].clone());
+    rig.state().toggle_fullscreen(&c);
+    rig.turn();
+    let output = rig.harness.state.space.outputs().next().cloned().unwrap();
+    assert_eq!(crate::shell::fullscreen_window(&output), Some(c.clone()));
+
+    // A tap: the seat is held, but nothing of the switcher is ever drawn, so the fullscreen
+    // window keeps the output to itself (and its direct scanout) the whole time.
+    rig.alt_tab();
+    assert!(rig.modal() && !rig.draws());
+    rig.up(ALT);
+    assert!(!rig.modal() && !rig.draws());
+    assert_eq!(rig.focused(), Some(b));
+
+    // Held past the delay: the card and the scrim are drawn over it; when they close nothing
+    // is, and the output is drawn again at once (the scanout decision is the compositor's, per
+    // frame, from what is drawn).
+    rig.state().config.switcher.delay_ms = 20;
+    rig.focus_window(&c);
+    rig.alt_tab();
+    std::thread::sleep(Duration::from_millis(50));
+    rig.turn();
+    assert!(rig.draws(), "drawn over the fullscreen window");
+    rig.up(ALT);
+    assert!(!rig.draws(), "and gone with it");
 }
