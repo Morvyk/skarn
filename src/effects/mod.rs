@@ -50,6 +50,8 @@ pub use rules::{
 #[cfg(test)]
 mod blur_tests;
 #[cfg(test)]
+mod capture_tests;
+#[cfg(test)]
 mod render_tests;
 #[cfg(test)]
 mod seat_tests;

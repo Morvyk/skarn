@@ -21,6 +21,12 @@
 //! bind, a failed render or readback) replaces the pipeline, so the next frame is drawn and
 //! reported whole: a probe must never have taken damage the client did not get.
 //!
+//! An output's scene may hold the backdrops of blurred windows ([`PaintElement::Scene`] elements like
+//! any other, [`crate::effects::context::BlurContext`] keeps their pictures). The pipeline does
+//! not know them: the capture hook tracks the scene before the probe, so a change behind a
+//! backdrop is damage like any, and runs the context's jobs after the probe found something and
+//! before the painter draws ([`super::render`]).
+//!
 //! Captures are upright (`Transform::Normal`) with their origin at the buffer's top-left
 //! corner, so the physical coordinates the trackers work in are the buffer coordinates the
 //! protocol reports damage in.
