@@ -4721,10 +4721,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         result.expect("the preview passes");
         // Every dialog, the indicator, the colour picker and the screenshot editor's samples (the
-        // two-output one for both outputs), at every scale, SDR and HDR.
-        assert_eq!(
-            written,
-            (Sample::ALL.len() + 2 + Shot::ALL.len() + 1) * OUTPUTS.len() * 2
+        // two-output one for both outputs), at every scale, SDR and HDR. The run writes the panel's
+        // and the effects' scenes into the same directory too, so these are the least it holds.
+        assert!(
+            written >= (Sample::ALL.len() + 2 + Shot::ALL.len() + 1) * OUTPUTS.len() * 2,
+            "only {written} PNGs"
         );
     }
 }
