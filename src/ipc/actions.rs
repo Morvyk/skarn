@@ -307,6 +307,7 @@ impl Skarn {
                 self.cycle_window();
                 done()
             }
+            Action::SwitchWindow { direction } => ActionStart::Done(self.switcher_action(*direction, ctx)),
             Action::RestoreWindow { id: None } => {
                 self.restore_last_minimized();
                 done()

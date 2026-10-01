@@ -209,12 +209,12 @@ fn dev_tree_pam_dir(exe: &Path) -> Option<PathBuf> {
 /// newline: the summary, one line per table in the file's order (04 §1.7), the outputs and
 /// binds, then the notes.
 pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<String> {
-    let binds = super::compile_binds(cfg);
+    let (binds, switcher_binds) = super::compile_all_binds(cfg);
     let mut lines = vec![format!(
         "{}: OK ({} output entries, {} bindings)",
         path.display(),
         cfg.outputs.len(),
-        binds.len()
+        binds.len() + switcher_binds.len()
     )];
     let env_vars: Vec<String> = cfg
         .general
@@ -252,6 +252,7 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
     lines.push(format!("  workspaces: {}", cfg.workspaces.describe()));
     lines.push(format!("  ipc: {}", cfg.ipc.describe()));
     lines.push(format!("  screenshot: {}", cfg.screenshot.describe()));
+    lines.push(format!("  switcher: {}", cfg.switcher.describe()));
     let panel_effects = &cfg.panel.effects;
     lines.push(format!("  blur: {}", cfg.blur.describe()));
     for line in Rules::from_config(cfg, panel_effects).describe() {
@@ -318,7 +319,7 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
         ));
     }
     lines.push(format!("  binds: default_binds={}", cfg.general.default_binds));
-    for bind in &binds {
+    for bind in binds.iter().chain(&switcher_binds) {
         let flags = [
             (bind.repeat, " repeat"),
             (bind.locked, " when-locked"),
@@ -334,7 +335,12 @@ pub fn report(path: &Path, cfg: &Config, env: &PathEnv, facts: &Facts) -> Vec<St
         let (chord, origin) = (bind.chord.describe(), bind.origin.as_str());
         lines.push(format!("  bind {chord} -> {} ({origin})", bind.action.name()));
     }
-    for note in notes(cfg).into_iter().chain(effect_notes(cfg, panel_effects)) {
+    let switcher_notes = crate::switcher::notes(cfg);
+    for note in notes(cfg)
+        .into_iter()
+        .chain(effect_notes(cfg, panel_effects))
+        .chain(switcher_notes)
+    {
         lines.push(format!("  note: {note}"));
     }
     lines
@@ -958,6 +964,7 @@ mod tests {
             "workspaces",
             "ipc",
             "screenshot",
+            "switcher",
             "blur",
             "window_rules",
             "layer_rules",
@@ -989,6 +996,21 @@ mod tests {
         // The panel is off in the example: said, and its keys listed all the same.
         let panel = lines.iter().find(|line| line.starts_with("  panel: ")).unwrap();
         assert!(panel.starts_with("  panel: off (the [panel] keys apply when panel = true) "));
+    }
+
+    #[test]
+    fn the_report_has_the_switcher_line_and_notes_a_chord_the_user_keeps() {
+        let lines = report(Path::new("c"), &parse("").unwrap(), &env(), &facts());
+        assert!(lines.iter().any(|line| line
+            == "  switcher: enabled=true forward=\"Alt+Tab\" backward=\"Alt+Shift+Tab\" delay_ms=150 \
+                scope=workspace include_minimized=true columns_max=auto show_titles=true"));
+        assert!(lines.iter().any(|line| line.starts_with("  bind Alt+Tab -> ") && line.ends_with("(default)")));
+
+        let config = parse("[binds]\n\"Alt+Tab\" = { spawn = \"rofi\" }\n[switcher]\ncolumns_max = 3\n").unwrap();
+        let lines = report(Path::new("c"), &config, &env(), &facts());
+        assert!(lines.iter().any(|line| line.contains("columns_max=3")));
+        let note = lines.iter().find(|line| line.contains("note: [switcher] forward")).unwrap();
+        assert!(note.contains("[binds] binds it to"), "{note}");
     }
 
     #[test]

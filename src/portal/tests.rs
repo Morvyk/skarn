@@ -564,6 +564,7 @@ impl Harness {
         };
         let filter = KeyFilter {
             binds: &self.state.binds,
+            switcher: &[],
             modal: self.state.ui.is_modal(),
             runtime: &crate::ipc::binds::ClientBinds::default(),
             grabs: &self.state.portal.grabs,
@@ -586,6 +587,7 @@ impl Harness {
         self.state.now = Duration::from_millis(at);
         let filter = KeyFilter {
             binds: &self.state.binds,
+            switcher: &[],
             modal: self.state.ui.is_modal(),
             runtime: &crate::ipc::binds::ClientBinds::default(),
             grabs: &self.state.portal.grabs,
@@ -654,7 +656,8 @@ impl Harness {
             | ModalOwner::ColorPicker(_)
             | ModalOwner::Screenshot(_)
             | ModalOwner::Ipc { .. }
-            | ModalOwner::Polkit(_) => None,
+            | ModalOwner::Polkit(_)
+            | ModalOwner::Switcher => None,
         };
         self.state.ui.modals().filter_map(|(owner, _)| index(owner)).collect()
     }
@@ -678,6 +681,7 @@ impl Harness {
             ModalOwner::Screenshot(id) => format!("s{id}"),
             ModalOwner::Ipc { job, .. } => format!("i{}", job.0),
             ModalOwner::Polkit(req) => format!("k{req}"),
+            ModalOwner::Switcher => "w".to_owned(),
         };
         self.state.ui.modals().map(|(owner, _)| label(owner)).collect()
     }

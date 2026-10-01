@@ -237,7 +237,7 @@ pub struct WindowEntry {
 }
 
 /// Whether `icon` names anything to draw.
-fn has_icon(icon: &IconSource) -> bool {
+pub(super) fn has_icon(icon: &IconSource) -> bool {
     icon.name.is_some() || !icon.buffers.is_empty() || !icon.app_id.is_empty()
 }
 
@@ -1021,7 +1021,7 @@ fn window_tile(frame: &mut Frame, ctx: &Ctx<'_>, picker: &ScreencastPicker, wind
 
 /// Whether `window` belongs to one of the portal's dialog clients (the file chooser), which is
 /// never offered for sharing.
-fn is_portal_dialog(window: &Window) -> bool {
+pub(crate) fn is_portal_dialog(window: &Window) -> bool {
     window
         .wl_surface()
         .and_then(|surface| surface.client())

@@ -359,6 +359,9 @@ pub struct Skarn {
     pub keyboard_settings: crate::config::keyboard::XkbSettings,
     /// Key bindings compiled from the configuration.
     pub binds: Vec<Keybind>,
+    /// The switcher's chords, which the key filter tries after the runtime binds and the global
+    /// shortcuts ([`crate::switcher::claim_binds`]).
+    pub switcher_binds: Vec<Keybind>,
     /// Pointer bindings (`Super` + drag) compiled from the configuration: Skarn's defaults until
     /// the config file is applied ([`crate::pointer_binds`]).
     pub pointer_binds: Vec<crate::pointer_binds::PointerBind>,
@@ -638,6 +641,7 @@ impl Skarn {
             effects: crate::effects::Effects::default(),
             keyboard_settings,
             binds: Vec::new(),
+            switcher_binds: Vec::new(),
             pointer_binds: crate::pointer_binds::compile_pointer_binds(&Config::default()),
             cursor_selection: (None, None),
             children: Vec::new(),

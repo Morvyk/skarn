@@ -99,6 +99,8 @@ src/
   input.rs           The seat pipeline: libinput and synthetic events -> seat, the key filter,
                      key bindings, global shortcut grabs
   pointer_binds.rs   Pointer bindings (Super+drag), focus follows mouse
+  switcher.rs        The Alt+Tab window switcher: [switcher], its chords, the order and scope of
+                     the windows, the compositor's side of its dialog (ui/switcher.rs)
   synthetic/         Synthetic input: the gate and rates, the IPC's input actions, virtual
                      keyboards and pointers, the typist
   layer.rs           zwlr_layer_shell_v1
@@ -132,8 +134,8 @@ src/
   panel/             The native panel (see "The native panel"): config, the link and model replica,
                      the shell host, the bar and every component, the lock screen, the preview
   ui/                Skarn's own dialogs (picker, shortcuts dialog, colour and window pickers,
-                     the screenshot editor), the sharing indicator, the modal manager, the widget
-                     kit (ui/kit/), --ui-preview
+                     the window switcher, the screenshot editor), the sharing indicator, the modal
+                     manager, the widget kit (ui/kit/), --ui-preview
   backend/
     mod.rs           Backend: session, udev, devices, the main loop shared by both backends
     device.rs        Per-GPU state: DrmDevice, GbmDevice, VulkanRenderer, surfaces
@@ -533,7 +535,8 @@ records a pressed button that fires on release over the same button. Minimized w
 unmapped from the `Space` (parked), listed in `Skarn::minimized` with their global position and
 told they are `Suspended`, and stay members of their workspace, whose model holds the offset they
 return to; `cycle-window` walks the windows of the focused output's workspaces in
-least-recently-used order (the focus stamps of `src/window.rs`), a minimized one first.
+least-recently-used order (the focus stamps of `src/window.rs`), a minimized one first, while the
+Alt+Tab switcher (next to the dialogs) goes most recently used first.
 
 ## Windows and XWayland (src/window.rs, src/xwayland.rs)
 
@@ -1225,12 +1228,49 @@ indicator`), never in a capture, taking no input. `pick_window.rs`: the IPC's wi
 like the colour picker, outlining the window under the pointer on every output it is on.
 `screenshot/`: the screenshot editor ([Screenshots](#screenshots-srcscreenshot-srcuiscreenshot)).
 Dialogs asked for over the IPC (`ModalOwner::Ipc`, the screenshot editor for a program) say who
-asked. `skarn --ui-preview` (`preview.rs`) renders the dialogs, the editor and the indicator
-offscreen at scales 1, 1.5 and 2 into SDR and PQ targets, checks their pixels against a CPU model
-and their damage, and writes PNGs.
+asked. `switcher.rs`: the Alt+Tab window switcher (next section). `skarn --ui-preview`
+(`preview.rs`) renders the dialogs, the editor, the switcher and the indicator offscreen at scales
+1, 1.5 and 2 into SDR and PQ targets, checks their pixels against a CPU model and their damage, and
+writes PNGs.
 
 While the session is locked the modal manager is suspended (`Ui.suspended`): dialogs are neither
 drawn nor given the seat, and come back at unlock; an open screenshot editor is cancelled.
+
+## The window switcher (src/switcher.rs, src/ui/switcher.rs)
+
+Alt+Tab, user's guide in [SWITCHER.md](SWITCHER.md), design in `docs/design/switcher.md`. The
+switcher is an ordinary modal dialog (`ModalOwner::Switcher`) of the manager above, opened by the
+`switch-window` action, which the two chords of `[switcher]` (default `Alt+Tab` and
+`Alt+Shift+Tab`) and the IPC run. The chords are not among `Skarn::binds`: `compile_all_binds`
+keeps them in `Skarn::switcher_binds`, which the key filter tries after `[binds]`, the IPC's runtime
+binds and applications' global shortcuts (so a shell that registered Alt+Tab keeps it, and
+registering one is not refused) and which pass a dialog, so that they keep stepping the switcher
+while it is up. A chord only Skarn's defaults bind (`Super+Tab`) is taken over when `[switcher]`
+names it.
+
+**Windows and order.** The offered windows are the capture subsystem's toplevels (what the
+screencast picker lists), managed, not the portal's dialogs, a dialog only when its parent is not
+offered, in the workspaces `scope` says (`Skarn::switcher_candidates`). The order is the focus
+stamps of `src/window.rs` (most recently active first; a window never active follows in stacking
+order, topmost first): no history list that closes, minimizing or workspace moves could make wrong.
+The window with the keyboard focus leads, so the first step goes to the one used before. The set is
+fixed when the card opens; a window that closes leaves it.
+
+**Keys and time.** The dialog takes the seat when it opens, but while its delay (`delay_ms`) runs it
+*pends*: an empty layout and no scrim, so no overlay element exists and a fullscreen window keeps
+its direct scanout; a timer (`Skarn::ui_wake_after`) ends the delay, and letting go of the
+modifiers it was opened with confirms either way (`Dialog::modifiers_released`). Opened with no
+modifier held (the IPC) it appears at once and waits for Enter, a click or Esc. The scanout
+decision is Smithay's, per frame, from the element list: the card and the scrim end it while they
+are drawn and the first frame after they are gone gets it back, whatever window is on top. A pointer
+lock or confinement a game had is re-armed when the dialogs give the pointer back
+(`ui_end_session`).
+
+**Drawing.** `fit` sizes the grid (the widest tiles that show every window, 140 to 360 logical
+pixels, as square a grid as there is; scrolling at the smallest tiles); a tile is a live thumbnail
+(`ThumbSet`, 20 fps, at most 40 tiles around the selection) over its icon and title; the selection
+ring is always laid out, transparent when off, so Tab damages two tiles and an idle card nothing.
+Pictures go with the dialog (`Dialog::closed`).
 
 ## The portal, compositor side (src/portal, src/foreign.rs)
 

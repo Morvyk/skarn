@@ -145,7 +145,8 @@ All in `kit/widgets.rs` and `kit/widgets/`; all functions that append to a frame
 
 * **Dialog set** (`widgets.rs`): `card`, `label`, `section`, `separator`/`vseparator`, `button`
   (`ButtonKind::Primary | Secondary`, 36 px), `switch`, `tile` (a picture slot with a title and a
-  check badge), `chip`, `icon_button`, `swatch`, `dot`, `badge`, `scroll_view`.
+  check badge), `switch_tile` (the window switcher's: a picture slot, one caption line and an accent
+  ring for the selection), `chip`, `icon_button`, `swatch`, `dot`, `badge`, `scroll_view`.
 * **Panel buttons and rows** (`row.rs`): `panel_button(frame, ctx, id, rect, &ButtonContent,
   &PanelButton)` is the whole height of the bar for the pointer (the screen's edge counts) with a
   32 px highlight centred in it. `ButtonContent` is `Glyph`, `GlyphCaption`, `Icon`, `Image` or

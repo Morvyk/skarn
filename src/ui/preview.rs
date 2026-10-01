@@ -56,6 +56,11 @@
 //! both, each drawing its part of the ring and only the picker's output the card; over the
 //! desktop the ring goes and a click picks nothing, and a click on a window picks it at once.
 //!
+//! The window switcher ([`Switcher`](super::switcher::Switcher)) is shown for 2, 7, 30 and 60
+//! made-up windows the same way, written to `<out-dir>/switcher-<windows>-<scale>x-<sdr|hdr>.png`
+//! (`src/ui/preview/switcher.rs`): the pixels, that it draws nothing while it pends, and what Tab and
+//! the pointer damage.
+//!
 //! The kit's paragraphs and secrets (02 §4.2, §4.5) are drawn on a card of their own in the panel
 //! font: a notification body with a bold run, an italic one and a link, cut to three lines, the
 //! same body in one centred line, and a password field's dots, written to
@@ -172,6 +177,8 @@ use crate::{
     },
 };
 
+mod switcher;
+
 /// The outputs the dialogs are rendered for: size in pixels and scale.
 const OUTPUTS: [((i32, i32), f64); 3] = [((1920, 1080), 1.0), ((2560, 1440), 1.5), ((3840, 2160), 2.0)];
 
@@ -239,6 +246,7 @@ pub fn run(out_dir: Option<&str>) -> Result<PathBuf, Box<dyn Error>> {
             preview_pick_window(&mut renderer, &mut deco, &theme, &output, &dir, &mut report)?;
         }
     }
+    switcher::run(&mut renderer, &mut deco, &theme, &dir, &mut report)?;
     for (size, scale) in OUTPUTS {
         for hdr in [false, true] {
             let output = PreviewOutput::new(size.into(), scale, hdr);

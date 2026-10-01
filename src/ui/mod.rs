@@ -1,7 +1,8 @@
 //! The compositor's own UI: dialogs Skarn draws itself instead of leaving them to a client, so
 //! that no client can cover, imitate or answer them — the screencast (and screenshot) picker,
 //! the global shortcuts dialog and the colour picker xdg-desktop-portal-skarn asks for (see
-//! [`crate::portal`]) — and the indicator that shows while the screen is shared ([`indicator`]).
+//! [`crate::portal`]), and the Alt+Tab window switcher ([`switcher`]) — and the indicator that
+//! shows while the screen is shared ([`indicator`]).
 //!
 //! What the UI shows is drawn by
 //! [`overlay_elements`](crate::backend::overlay::overlay_elements), in front of every client on
@@ -83,6 +84,7 @@ pub mod preview;
 pub mod screenshot;
 pub mod shortcuts;
 pub mod strings;
+pub mod switcher;
 pub mod thumbs;
 
 use std::{
@@ -175,6 +177,9 @@ pub enum ModalOwner {
     /// own, answered on the main loop. It answers only a cancellation; the rest of its
     /// conversation goes through the panel.
     Polkit(u64),
+    /// The window switcher ([`switcher`], [`crate::switcher`]): Skarn's own, answered on the main
+    /// loop. There is at most one.
+    Switcher,
 }
 
 /// What an IPC dialog picks.
@@ -222,6 +227,7 @@ impl ModalOwner {
                 pick: IpcPick::Window, ..
             } => Outcome::PickWindow(WindowOutcome::Cancel(reason)),
             ModalOwner::Polkit(_) => Outcome::Polkit(reason),
+            ModalOwner::Switcher => Outcome::Switcher(SwitcherOutcome::Cancel(reason)),
         }
     }
 }
@@ -294,6 +300,15 @@ pub enum WindowOutcome {
     Cancel(Cancel),
 }
 
+/// The window switcher's answer ([`switcher`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SwitcherOutcome {
+    /// The user chose the window with this IPC id (its toplevel identifier).
+    Activate(String),
+    /// No window was chosen: the focus stays where it was.
+    Cancel(Cancel),
+}
+
 /// A dialog's answer to its owner.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
@@ -304,6 +319,7 @@ pub enum Outcome {
     PickWindow(WindowOutcome),
     /// The polkit dialog's request is cancelled, for this reason (S2 CMP.15).
     Polkit(Cancel),
+    Switcher(SwitcherOutcome),
 }
 
 /// Where the pointer is, for a dialog that follows it over every output (the colour picker).
@@ -431,7 +447,7 @@ pub fn key_text(keysym: Keysym) -> Option<char> {
 }
 
 /// A dialog the modal manager shows: the screencast picker, the global shortcuts dialog, the
-/// colour picker, the screenshot editor, the window picker.
+/// colour picker, the screenshot editor, the window picker, the window switcher.
 ///
 /// The manager keeps the dialog's [`WidgetState`] and its laid-out [`Frame`], which it lays out
 /// again only when the dialog, the state, the host output or the theme changed; it handles
@@ -467,6 +483,44 @@ pub trait Dialog {
     /// modifiers held (a shortcut being assigned) follows them.
     fn modifiers_changed(&mut self, _mods: &ModifiersState) -> bool {
         false
+    }
+
+    /// The modifiers held are `mods` now, after a key came up, at `now`: a dialog that confirms
+    /// when the modifiers that opened it are let go (the window switcher) answers here. Called
+    /// along with [`Dialog::modifiers_changed`].
+    fn modifiers_released(&mut self, _mods: &ModifiersState, _now: Duration) -> Reaction {
+        Reaction::Ignored
+    }
+
+    /// The pointer moved onto the widget `hover` (`None`: onto no widget): called only when the
+    /// pointer really moved, not when a dialog appeared or scrolled under a pointer at rest.
+    /// Returns whether the model changed.
+    fn hover_changed(&mut self, _hover: Option<WidgetId>) -> bool {
+        false
+    }
+
+    /// The widget the dialog has selected, if it keeps a selection of its own: the manager keeps
+    /// the keyboard focus on it and scrolls it into view when it changes.
+    fn selection(&self) -> Option<WidgetId> {
+        None
+    }
+
+    /// Whether the manager repeats `key`, which the dialog took ([`Dialog::key`] answered
+    /// anything but [`Reaction::Ignored`]), at the keyboard's rate while it is held.
+    fn repeats(&self, _key: &UiKey) -> bool {
+        false
+    }
+
+    /// The dialog is asked to move on (`backward`: or back), by the chord that opened it or the
+    /// IPC; `None` (the default) when it has no such thing.
+    fn cycle(&mut self, _backward: bool) -> Option<Reaction> {
+        None
+    }
+
+    /// The dialog has nothing left to show and ends with the outcome returned; asked after the
+    /// model was brought up to date ([`Dialog::refresh`]) and after every call into the dialog.
+    fn done(&mut self) -> Option<Outcome> {
+        None
     }
 
     /// Widget `id` was activated, `how`, at `now`.
@@ -807,6 +861,9 @@ struct ActiveModal {
     /// It answered and holds the seat until then, or until its owner goes
     /// ([`Dialog::hold_after`]): it draws nothing and takes no input.
     held: Option<Duration>,
+    /// The widget the dialog selected ([`Dialog::selection`]) that the focus and the scroll
+    /// views were last brought to.
+    synced: Option<WidgetId>,
 }
 
 impl ActiveModal {
@@ -880,13 +937,22 @@ impl ThumbSource for DialogPictures<'_> {
     }
 }
 
+/// What a held key does again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Repeated {
+    /// The manager's own navigation.
+    Nav(NavKey),
+    /// A key the dialog took ([`Dialog::repeats`]): the dialog is given it again.
+    Replay(UiKey),
+}
+
 /// A navigation key held down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Repeat {
     /// Tells this repeat's timer from those of earlier ones.
     serial: u64,
     keycode: Keycode,
-    key: NavKey,
+    key: Repeated,
     /// When it repeats next.
     next: Duration,
     interval: Duration,
@@ -1130,6 +1196,7 @@ impl Ui {
             on_card: false,
             kit_cursor: CursorIcon::Default,
             held: None,
+            synced: None,
         };
         if active.ensure_layout(&theme) {
             if let (Some(layout), Some(id)) = (&active.layout, active.state.focused) {
@@ -1304,6 +1371,15 @@ impl Ui {
         let Some(active) = self.active.as_mut().filter(|active| active.held.is_none()) else {
             return;
         };
+        if let Some(outcome) = active.entry.dialog.done() {
+            let now = self.now;
+            self.answer(outcome, now);
+            return;
+        }
+        self.sync_selection();
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
         let damage = active.entry.dialog.take_damage();
         let host = active.host.upgrade().map(|host| host.name());
         let wanted = active
@@ -1332,6 +1408,37 @@ impl Ui {
         }
         if raw {
             self.update_cursor();
+        }
+    }
+
+    /// Brings the keyboard focus and the scroll views to the widget the dialog selected
+    /// ([`Dialog::selection`]) when that changed.
+    fn sync_selection(&mut self) {
+        let (Some(active), Some(theme)) = (&mut self.active, &self.theme) else {
+            return;
+        };
+        let Some(id) = active.entry.dialog.selection() else {
+            return;
+        };
+        if active.synced == Some(id) {
+            return;
+        }
+        if active.state.focused != Some(id) {
+            active.state.focused = Some(id);
+            self.commands.push(UiCommand::RepaintHost);
+        }
+        if !active.ensure_layout(theme) {
+            return;
+        }
+        let Some(layout) = &active.layout else {
+            return;
+        };
+        // Not before the widget is laid out: a dialog that appears later scrolls to it then.
+        if layout.frame.stop_of(id).is_some() {
+            if nav::scroll_into_view(&layout.frame, &mut active.state, id) {
+                self.commands.push(UiCommand::RepaintHost);
+            }
+            active.synced = Some(id);
         }
     }
 
@@ -1365,8 +1472,12 @@ impl Ui {
             self.commands.push(UiCommand::RepaintHost);
         }
         let ignored = matches!(reaction, Reaction::Ignored);
+        let replayed = !ignored && active.entry.dialog.repeats(key);
         // Also for an ignored key: what the dialog draws may follow a modifier.
         self.react(reaction, now);
+        if replayed && self.active.is_some() {
+            self.start_repeat(key, Repeated::Replay(*key), now, repeat);
+        }
         if !ignored {
             return;
         }
@@ -1383,20 +1494,7 @@ impl Ui {
         }
         if let Some(nav) = nav_key(key) {
             self.navigate(nav);
-            if let Some(interval) = repeat.interval {
-                self.repeats += 1;
-                self.repeat = Some(Repeat {
-                    serial: self.repeats,
-                    keycode: key.keycode,
-                    key: nav,
-                    next: now + repeat.delay,
-                    interval,
-                });
-                self.commands.push(UiCommand::Repeat {
-                    serial: self.repeats,
-                    after: repeat.delay,
-                });
-            }
+            self.start_repeat(key, Repeated::Nav(nav), now, repeat);
             return;
         }
         let how = match key.modified {
@@ -1405,6 +1503,25 @@ impl Ui {
             _ => return,
         };
         self.activate_focused(how, now);
+    }
+
+    /// `key`, held, does `what` again after `repeat`'s delay and then at its rate.
+    fn start_repeat(&mut self, key: &UiKey, what: Repeated, now: Duration, repeat: RepeatInfo) {
+        let Some(interval) = repeat.interval else {
+            return;
+        };
+        self.repeats += 1;
+        self.repeat = Some(Repeat {
+            serial: self.repeats,
+            keycode: key.keycode,
+            key: what,
+            next: now + repeat.delay,
+            interval,
+        });
+        self.commands.push(UiCommand::Repeat {
+            serial: self.repeats,
+            after: repeat.delay,
+        });
     }
 
     /// A key went up.
@@ -1424,7 +1541,26 @@ impl Ui {
         {
             self.changed();
         }
-        self.dialog_called();
+        let now = self.now;
+        let reaction = match self.active.as_mut().filter(|active| active.held.is_none()) {
+            Some(active) => active.entry.dialog.modifiers_released(mods, now),
+            None => Reaction::Ignored,
+        };
+        self.react(reaction, now);
+    }
+
+    /// The visible dialog is asked to move on, or back ([`Dialog::cycle`]). False when none is
+    /// up or it has no such thing.
+    pub(crate) fn cycle(&mut self, backward: bool) -> bool {
+        let Some(active) = self.active.as_mut().filter(|active| active.held.is_none()) else {
+            return false;
+        };
+        let Some(reaction) = active.entry.dialog.cycle(backward) else {
+            return false;
+        };
+        let now = self.now;
+        self.react(reaction, now);
+        true
     }
 
     /// Repeat `serial`'s timer fired at `now`: the key repeats if it is due. Returns how long
@@ -1434,12 +1570,23 @@ impl Ui {
         if now < repeat.next {
             return Some(repeat.next - now);
         }
-        self.navigate(repeat.key);
-        self.repeat = Some(Repeat {
-            next: now + repeat.interval,
+        match repeat.key {
+            Repeated::Nav(nav) => self.navigate(nav),
+            Repeated::Replay(key) => {
+                if let Some(active) = self.active.as_mut().filter(|active| active.held.is_none()) {
+                    let reaction = active.entry.dialog.key(&key, &mut active.state, now);
+                    self.commands.push(UiCommand::RepaintHost);
+                    self.react(reaction, now);
+                }
+            }
+        }
+        // A repeat that answered the dialog is over with it.
+        let next = repeat.interval;
+        self.repeat = self.repeat.map(|_| Repeat {
+            next: now + next,
             ..repeat
         });
-        Some(repeat.interval)
+        self.repeat.map(|_| next)
     }
 
     /// Moves the keyboard focus as `nav` says.
@@ -1493,7 +1640,18 @@ impl Ui {
             return;
         };
         active.pointer = host_area.map(|area| (location, area));
-        self.hover();
+        self.hover(true);
+    }
+
+    /// The pointer is at `location` (global) without having moved: the dialog appeared, or moved
+    /// to another output, where the pointer is. What it hovers is worked out, but the dialog is
+    /// not told it moved onto it ([`Dialog::hover_changed`]).
+    pub(crate) fn pointer_placed(&mut self, location: Point<f64, Logical>, host_area: Option<Rectangle<i32, Logical>>) {
+        let Some(active) = self.active.as_mut().filter(|active| active.held.is_none()) else {
+            return;
+        };
+        active.pointer = host_area.map(|area| (location, area));
+        self.hover(false);
     }
 
     /// The pointer is at `spot` now (`None`: over no output), as the compositor works it out
@@ -1537,8 +1695,9 @@ impl Ui {
         self.dialog_called();
     }
 
-    /// Updates what the pointer hovers, after it or the dialog under it moved.
-    fn hover(&mut self) {
+    /// Updates what the pointer hovers, after it or the dialog under it moved; `moved`: the pointer
+    /// did.
+    fn hover(&mut self, moved: bool) {
         if self.held() {
             return;
         }
@@ -1555,10 +1714,18 @@ impl Ui {
         let before = active.state.hover;
         active.kit_cursor = nav::pointer_motion(&layout.frame, &mut active.state, point);
         active.on_card = point.is_some_and(|point| layout.frame.bounds().to_f64().contains(point));
-        if active.state.hover != before {
+        let hovered = active.state.hover != before;
+        if hovered {
+            self.commands.push(UiCommand::RepaintHost);
+        }
+        if hovered && moved && active.entry.dialog.hover_changed(active.state.hover) {
+            active.dirty = true;
             self.commands.push(UiCommand::RepaintHost);
         }
         self.update_cursor();
+        if hovered && moved {
+            self.dialog_called();
+        }
     }
 
     /// Asks for the pointer's shape over the dialogs where it is, if it changed: the dialog's
@@ -1705,7 +1872,7 @@ impl Ui {
         if nav::scroll(&layout.frame, &mut active.state, point, delta) {
             self.commands.push(UiCommand::RepaintHost);
             // The content moved under the pointer.
-            self.hover();
+            self.hover(false);
         }
     }
 
@@ -1799,6 +1966,25 @@ impl Ui {
 
 #[cfg(test)]
 impl Ui {
+    /// Whether the visible dialog draws anything: a card with something on it, or the scrim.
+    pub(crate) fn draws(&mut self) -> bool {
+        let (Some(theme), Some(active)) = (self.theme.clone(), self.active.as_mut()) else {
+            return false;
+        };
+        let card = active.ensure_layout(&theme) && active.layout.as_ref().is_some_and(|l| !l.frame.prims.is_empty());
+        card || active.entry.dialog.scrim()
+    }
+
+    /// Where widget `id` has its centre on the visible dialog's host output, output-local.
+    pub(crate) fn centre_of(&mut self, id: WidgetId) -> Option<Point<f64, Logical>> {
+        let (theme, active) = (self.theme.clone()?, self.active.as_mut()?);
+        active.ensure_layout(&theme);
+        let layout = active.layout.as_ref()?;
+        let at = layout.frame.stop_of(id)?.rect;
+        let origin = active.entry.dialog.card_origin(layout.key.host, layout.frame.size);
+        Some(origin.to_f64() + at.loc.to_f64() + Point::from((f64::from(at.size.w) / 2.0, f64::from(at.size.h) / 2.0)))
+    }
+
     /// What [`Skarn::ui_apply`] does with dialogs, for the tests of their owners (the portal
     /// protocol's): shows the next waiting dialog on `host` at `now` (refused as `unavailable`
     /// without one), ends the session when none is left, and returns the answers, which the
@@ -2012,6 +2198,7 @@ impl Skarn {
             (ModalOwner::Screenshot(id), Outcome::Screenshot(outcome)) => self.screenshot_ui_answered(id, outcome),
             (ModalOwner::Ipc { conn, job, pick }, outcome) => self.ipc_pick_answered(conn, job, pick, outcome),
             (ModalOwner::Polkit(req), Outcome::Polkit(_)) => self.panel_polkit_answered(req),
+            (ModalOwner::Switcher, Outcome::Switcher(outcome)) => self.switcher_answered(outcome),
             // A dialog answers in its own kind, and a cancelled one as its owner says
             // (`ModalOwner::cancelled`): anything else is a bug, and the owner gets nothing.
             (owner, outcome) => warn!(?owner, ?outcome, "a dialog answered what its owner does not take"),
@@ -2025,6 +2212,11 @@ impl Skarn {
         for owner in orphaned_pickers(self.ui.modals(), |parent| parent == window) {
             debug!(?owner, "the window a picker was asked from closed");
             self.ui.cancel(owner, Cancel::ParentClosed);
+        }
+        // The window switcher drops the tile of a window that went.
+        if self.ui.modals().any(|(owner, _)| *owner == ModalOwner::Switcher) {
+            self.ui_refresh_active();
+            self.ui.wake();
         }
     }
 
@@ -2084,7 +2276,7 @@ impl Skarn {
             // What the pointer is over, and its shape, from the start.
             let location = self.pointer.current_location();
             let area = self.space.output_geometry(&host);
-            self.ui.pointer_motion(location, area);
+            self.ui.pointer_placed(location, area);
             let spot = self.ui_pointer_spot(location);
             self.ui.pointer_spot(spot);
             return;
@@ -2105,7 +2297,7 @@ impl Skarn {
         }
         self.ui.rehost(&output);
         let area = self.space.output_geometry(&output);
-        self.ui.pointer_motion(self.pointer.current_location(), area);
+        self.ui.pointer_placed(self.pointer.current_location(), area);
     }
 
     /// Where the pointer at `location` (global) is, for the dialogs: the output under it and the
@@ -2243,6 +2435,7 @@ impl Skarn {
         let location = pointer.current_location();
         let under = self.surface_under(location);
         let over_surface = under.is_some();
+        let focus = under.as_ref().map(|(surface, _)| surface.clone());
         let motion = MotionEvent {
             location,
             serial: SERIAL_COUNTER.next_serial(),
@@ -2250,6 +2443,11 @@ impl Skarn {
         };
         pointer.motion(self, under, &motion);
         pointer.frame(self);
+        // A pointer lock or confinement the client asked for (a game's) ended when the dialogs took
+        // the pointer; it takes effect again now, not with the next motion.
+        if let Some(surface) = focus {
+            self.activate_pointer_constraint(&surface, location);
+        }
         self.ui_cursor = None;
         self.update_decoration_hover(location, over_surface);
         self.refresh_cursor_status();
@@ -2420,17 +2618,36 @@ impl Skarn {
         for owner in orphaned_pickers(self.ui.modals(), |parent| !parent.alive()) {
             self.ui.cancel(owner, Cancel::ParentClosed);
         }
+        self.ui_refresh_active();
+        self.ui.tick(self.clock.now().into());
+        // Pictures out of view for a while go, whether anything else changed or not.
+        self.ui_update_thumbnails();
+        self.ui_apply();
+        TimeoutAction::ToDuration(TICK)
+    }
+
+    /// Brings the visible dialog's model up to date with the compositor ([`Dialog::refresh`]).
+    fn ui_refresh_active(&mut self) {
         // The dialog reads the compositor while it is out of the `Ui`.
         if let Some(mut active) = self.ui.active.take() {
             let changed = active.entry.dialog.refresh(self);
             self.ui.active = Some(active);
             self.ui.refreshed(changed);
         }
-        self.ui.tick(self.clock.now().into());
-        // Pictures out of view for a while go, whether anything else changed or not.
-        self.ui_update_thumbnails();
-        self.ui_apply();
-        TimeoutAction::ToDuration(TICK)
+    }
+
+    /// Lets the visible dialog act on the time after `after`, once ([`Dialog::tick`]): for a dialog
+    /// that waits for a delay of its own, which the tick is too coarse for (the window switcher
+    /// appears after 150 ms).
+    pub(crate) fn ui_wake_after(&mut self, after: Duration) {
+        let inserted = self.handle.insert_source(Timer::from_duration(after), |_, _, state| {
+            state.ui.tick(state.clock.now().into());
+            state.ui_apply();
+            TimeoutAction::Drop
+        });
+        if let Err(err) = inserted {
+            warn!("the dialog appears with the next tick: {}", err.error);
+        }
     }
 
     /// Lets the visible dialog make and drop the thumbnails of its live pictures for its layout

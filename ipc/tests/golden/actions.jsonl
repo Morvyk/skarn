@@ -10,6 +10,7 @@
 {"focus-window-direction":{"direction":"left"}}
 {"focus-window-previous":{}}
 {"cycle-window":{}}
+{"switch-window":{"direction":"backward"}}
 {"close-window":{}}
 {"close-window":{"id":"Qb3kPz0f8uA1wX9cYt6eLm2nR5sH7jDv"}}
 {"kill-window":{"signal":"kill"}}

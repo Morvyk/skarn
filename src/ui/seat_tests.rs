@@ -444,6 +444,7 @@ impl Harness {
         keyboard.input(&mut self.state, keycode, state, serial, 0, |_, mods, handle| {
             let filter = KeyFilter {
                 binds,
+                switcher: &[],
                 modal,
                 runtime: &crate::ipc::binds::ClientBinds::default(),
                 grabs,

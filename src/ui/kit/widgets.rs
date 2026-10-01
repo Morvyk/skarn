@@ -339,9 +339,15 @@ pub fn tile_slot(r: Rect, thumb_height: i32) -> Rect {
     )
 }
 
-/// A selectable tile: a live picture with a two-line caption; `selected` adds the accent ring
-/// and a check badge.
-pub fn tile(frame: &mut Frame, ctx: &Ctx<'_>, id: WidgetId, r: Rect, content: &TileContent<'_>, selected: bool) {
+/// A tile's background, rings, picture and hover highlight; returns the picture's slot.
+fn tile_picture(
+    frame: &mut Frame,
+    ctx: &Ctx<'_>,
+    id: WidgetId,
+    r: Rect,
+    content: &TileContent<'_>,
+    selected: bool,
+) -> Rect {
     let theme = ctx.theme;
     let radius = theme.radius as f32;
     rings(frame, ctx, id, r, radius, selected.then_some(theme.accent), true);
@@ -358,6 +364,14 @@ pub fn tile(frame: &mut Frame, ctx: &Ctx<'_>, id: WidgetId, r: Rect, content: &T
         theme.text_dim,
     );
     hover(frame, ctx, id, r, radii(radius), true);
+    slot
+}
+
+/// A selectable tile: a live picture with a two-line caption; `selected` adds the accent ring
+/// and a check badge.
+pub fn tile(frame: &mut Frame, ctx: &Ctx<'_>, id: WidgetId, r: Rect, content: &TileContent<'_>, selected: bool) {
+    let theme = ctx.theme;
+    let slot = tile_picture(frame, ctx, id, r, content, selected);
 
     let strong = theme.line(TextStyle::Strong);
     let caption_x = r.loc.x + TILE_PADDING + 2;
@@ -399,6 +413,59 @@ pub fn tile(frame: &mut Frame, ctx: &Ctx<'_>, id: WidgetId, r: Rect, content: &T
         );
         frame.fill((id, PART_OWN + 5), badge, theme.accent, radii(CHECK_BADGE as f32 / 2.0));
         frame.glyph((id, PART_OWN + 6), inset(badge, 5), Glyph::Check, theme.on_accent);
+    }
+    frame.hit(id, r, CursorIcon::Pointer);
+    frame.stop(id, r);
+}
+
+/// The height of a [`switch_tile`] whose picture slot is `thumb_height` high: with its title line
+/// under the picture, or without one.
+pub fn switch_tile_height(theme: &Theme, thumb_height: i32, title: bool) -> i32 {
+    let caption = if title {
+        TILE_CAPTION_GAP + theme.line(TextStyle::Strong)
+    } else {
+        0
+    };
+    TILE_PADDING + thumb_height + caption + TILE_PADDING
+}
+
+/// A tile of the window switcher: a live picture, and with `title` set one caption line under it
+/// (`content.title` beside `content.icon`, ellipsised); `selected` rings it in the accent colour.
+/// The subtitle and the check badge of [`tile`] are not drawn.
+pub fn switch_tile(
+    frame: &mut Frame,
+    ctx: &Ctx<'_>,
+    id: WidgetId,
+    r: Rect,
+    content: &TileContent<'_>,
+    selected: bool,
+    title: bool,
+) {
+    let theme = ctx.theme;
+    let slot = tile_picture(frame, ctx, id, r, content, selected);
+    if title {
+        let strong = theme.line(TextStyle::Strong);
+        let caption_x = r.loc.x + TILE_PADDING + 2;
+        let caption_w = r.size.w - 2 * (TILE_PADDING + 2);
+        let title_y = slot.loc.y + slot.size.h + TILE_CAPTION_GAP;
+        let mut text_x = caption_x;
+        if let Some(icon) = content.icon {
+            let size = TILE_ICON.min(strong);
+            frame.icon(
+                (id, PART_OWN + 2),
+                rect(caption_x, title_y + (strong - size) / 2, size, size),
+                icon,
+            );
+            text_x += size + 6;
+        }
+        frame.text(
+            (id, PART_OWN + 3),
+            rect(text_x, title_y, caption_w - (text_x - caption_x), strong),
+            content.title,
+            theme.font(TextStyle::Strong),
+            theme.text,
+            Align::Start,
+        );
     }
     frame.hit(id, r, CursorIcon::Pointer);
     frame.stop(id, r);

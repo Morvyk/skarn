@@ -263,7 +263,11 @@ fn passes_modal(action: &KeyAction) -> bool {
         KeyAction::VtSwitch(_) => true,
         KeyAction::Bind(action) | KeyAction::RepeatBind(action) => matches!(
             action,
-            Action::Exit {} | Action::StopSharing {} | Action::Vt { .. } | Action::Screenshot(_)
+            Action::Exit {}
+                | Action::StopSharing {}
+                | Action::Vt { .. }
+                | Action::Screenshot(_)
+                | Action::SwitchWindow { .. }
         ),
         _ => false,
     }
@@ -284,6 +288,9 @@ fn is_modifier(key: &UiKey) -> bool {
 pub struct KeyFilter<'a, G: GrabObject<Id = ObjectId> = SkarnShortcutV1> {
     /// Skarn's own key bindings.
     pub binds: &'a [Keybind],
+    /// The switcher's chords: tried last, and the only bindings of Skarn's besides those of
+    /// [`passes_modal`] that a dialog lets through (they step the switcher while it is up).
+    pub switcher: &'a [Keybind],
     /// Whether one of Skarn's dialogs is up.
     pub modal: bool,
     /// The IPC's runtime binds.
@@ -318,6 +325,11 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
             return self.press_locked(key, true, true, suppressed);
         }
         let action = key_action(self.binds, &key.mods, key.raw_latin, key.modified);
+        // While a dialog is up the switcher's chords are the dialogs' to ignore or to follow.
+        let action = match (self.modal, action) {
+            (true, None) => key_action(self.switcher, &key.mods, key.raw_latin, key.modified),
+            (_, action) => action,
+        };
         if self.modal && !action.as_ref().is_some_and(passes_modal) {
             if is_modifier(&key) {
                 return None;
@@ -331,15 +343,27 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
         if self.inhibited && !self.modal {
             return self.press_inhibited(key, true, suppressed);
         }
+        self.press_bound(&key, action, suppressed)
+    }
+
+    /// Steps 4 to 6 for a key that presses the binding `action`, if any: the binding, else a
+    /// runtime bind, else a global shortcut, else one of the switcher's chords
+    /// ([`KeyFilter::switcher`]): a shell that registered Alt+Tab at run time, or an application
+    /// that grabbed it, keeps it, as a `[binds]` entry would.
+    fn press_bound(&self, key: &UiKey, action: Option<KeyAction>, suppressed: &mut Vec<Keycode>) -> Option<KeyAction> {
         if let Some(action) = action {
             suppressed.push(key.keycode);
             return Some(action);
         }
-        if let Some(action) = self.press_runtime(&key, suppressed) {
+        if let Some(action) = self.press_runtime(key, suppressed) {
             return Some(action);
         }
-        let grab = self.grabs.match_press(&key.mods, key.raw_latin, key.modified)?;
-        Some(KeyAction::ShortcutDown(key.keycode, grab))
+        if let Some(grab) = self.grabs.match_press(&key.mods, key.raw_latin, key.modified) {
+            return Some(KeyAction::ShortcutDown(key.keycode, grab));
+        }
+        let action = key_action(self.switcher, &key.mods, key.raw_latin, key.modified)?;
+        suppressed.push(key.keycode);
+        Some(action)
     }
 
     /// A key went down while one of the panel's surfaces has the keyboard (`action`: the binding
@@ -353,15 +377,8 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
             suppressed.push(key.keycode);
             return Some(KeyAction::Shell(key));
         }
-        if let Some(action) = action {
-            suppressed.push(key.keycode);
+        if let Some(action) = self.press_bound(&key, action, suppressed) {
             return Some(action);
-        }
-        if let Some(action) = self.press_runtime(&key, suppressed) {
-            return Some(action);
-        }
-        if let Some(grab) = self.grabs.match_press(&key.mods, key.raw_latin, key.modified) {
-            return Some(KeyAction::ShortcutDown(key.keycode, grab));
         }
         if is_modifier(&key) {
             return None;
@@ -443,19 +460,12 @@ impl<G: GrabObject<Id = ObjectId>> KeyFilter<'_, G> {
         if self.inhibited {
             return self.press_inhibited(key, false, suppressed);
         }
-        if let Some(bind) = self
+        let action = self
             .binds
             .iter()
             .find(|bind| bind.matches(&key.mods, key.raw_latin, key.modified))
-        {
-            suppressed.push(key.keycode);
-            return Some(fired(bind));
-        }
-        if let Some(action) = self.press_runtime(&key, suppressed) {
-            return Some(action);
-        }
-        let grab = self.grabs.match_press(&key.mods, key.raw_latin, key.modified)?;
-        Some(KeyAction::ShortcutDown(key.keycode, grab))
+            .map(fired);
+        self.press_bound(&key, action, suppressed)
     }
 
     /// A key went down while the session is locked: a VT switch key switches (`vt`: physical
@@ -727,6 +737,7 @@ impl Skarn {
         let action = keyboard.input::<KeyAction, _>(self, keycode, key_state, serial, time, |state, mods, handle| {
             let filter = KeyFilter {
                 binds: &state.binds,
+                switcher: &state.switcher_binds,
                 modal: state.ui.is_modal(),
                 runtime: &state.ipc.client_binds,
                 grabs: &state.portal.grabs,
@@ -763,6 +774,12 @@ impl Skarn {
 
         match action {
             Some(KeyAction::Bind(action)) => self.run_bind(&action, source),
+            // The switcher's chords step it while it is up (`passes_modal`): the first one opens it,
+            // and the repeat that walks the windows while Tab is held is armed once it is.
+            Some(KeyAction::RepeatBind(action @ Action::SwitchWindow { .. })) => {
+                self.run_bind(&action, source);
+                self.start_bind_repeat(keycode, action, source);
+            }
             Some(KeyAction::RepeatBind(action)) => {
                 // Armed first, with the seat as it was when the key went down: an action that
                 // locks the session or opens a dialog ends its own repeat.
@@ -1523,6 +1540,7 @@ mod tests {
     fn filter<'a>(binds: &'a [Keybind], grabs: &'a ShortcutGrabs<Grab>, modal: bool) -> KeyFilter<'a, Grab> {
         KeyFilter {
             binds,
+            switcher: &[],
             modal,
             runtime: &NO_RUNTIME,
             grabs,
@@ -1627,6 +1645,7 @@ mod tests {
         for modal in [false, true] {
             let locked = KeyFilter {
                 binds: &binds,
+                switcher: &[],
                 modal,
                 runtime: &NO_RUNTIME,
                 grabs: &grabs,
@@ -1667,6 +1686,7 @@ mod tests {
         // nowhere, and their releases neither.
         let nowhere = KeyFilter {
             binds: &binds,
+            switcher: &[],
             modal: false,
             runtime: &NO_RUNTIME,
             grabs: &grabs,
@@ -2189,6 +2209,91 @@ mod tests {
             filter.press_synthetic(terminal, true, &mut suppressed),
             Some(KeyAction::Bind(spawn))
         );
+    }
+
+    #[test]
+    fn the_switchers_chords_come_after_everything_else_and_pass_a_dialog() {
+        use crate::config::{parse_bind, BindFlags};
+        use skarn_ipc::action::SwitchDirection;
+
+        let repeating = BindFlags {
+            repeat: true,
+            ..BindFlags::default()
+        };
+        let forward = Action::SwitchWindow {
+            direction: SwitchDirection::Forward,
+        };
+        let backward = Action::SwitchWindow {
+            direction: SwitchDirection::Backward,
+        };
+        let switcher = vec![
+            parse_bind("Alt+Tab", forward.clone(), repeating).unwrap(),
+            parse_bind("Alt+Shift+Tab", backward.clone(), repeating).unwrap(),
+        ];
+        let alt = ModifiersState {
+            alt: true,
+            ..ModifiersState::default()
+        };
+        let alt_shift = ModifiersState { shift: true, ..alt };
+        let tab = key(KEY_TAB, alt, Keysym::Tab, Keysym::Tab);
+        let shift_tab = key(KEY_TAB, alt_shift, Keysym::Tab, Keysym::ISO_Left_Tab);
+        let none = grabs(&[]);
+        let mut suppressed = Vec::new();
+
+        // Nothing else has the chord: the switcher does, and its key is swallowed with its release.
+        let free = KeyFilter {
+            switcher: &switcher,
+            ..filter(&[], &none, false)
+        };
+        assert_eq!(free.press(tab, &mut suppressed), Some(KeyAction::RepeatBind(forward.clone())));
+        assert_eq!(free.press(shift_tab, &mut suppressed), Some(KeyAction::RepeatBind(backward)));
+        assert_eq!(suppressed, [KEY_TAB, KEY_TAB].map(Keycode::new));
+
+        // A runtime bind (a shell's own switcher), a global shortcut and a `[binds]` entry on the
+        // chord all come first.
+        let runtime = runtime(&["Alt+Tab"]);
+        let shell = KeyFilter {
+            runtime: &runtime,
+            switcher: &switcher,
+            ..filter(&[], &none, false)
+        };
+        assert_eq!(shell.press(tab, &mut Vec::new()), client_bind(KEY_TAB, "client:1", false));
+        let grabbed = grabs(&["Alt+Tab"]);
+        let app = KeyFilter {
+            switcher: &switcher,
+            ..filter(&[], &grabbed, false)
+        };
+        assert_eq!(
+            app.press(tab, &mut Vec::new()),
+            Some(KeyAction::ShortcutDown(Keycode::new(KEY_TAB), ObjectId::null()))
+        );
+        let spawn = Action::spawn(Command::Shell("rofi".into()));
+        let binds = vec![parse_keybind("Alt+Tab", spawn.clone()).unwrap()];
+        let user = KeyFilter {
+            switcher: &switcher,
+            ..filter(&binds, &none, false)
+        };
+        assert_eq!(user.press(tab, &mut Vec::new()), Some(KeyAction::Bind(spawn)));
+
+        // While a dialog is up they pass it (they step the switcher), and a synthetic press that
+        // asks for binds reaches them like a physical one; while shortcuts are inhibited the
+        // focused client has the key.
+        let modal = KeyFilter {
+            switcher: &switcher,
+            ..filter(&[], &none, true)
+        };
+        assert_eq!(modal.press(tab, &mut Vec::new()), Some(KeyAction::RepeatBind(forward.clone())));
+        assert_eq!(
+            free.press_synthetic(tab, true, &mut Vec::new()),
+            Some(KeyAction::RepeatBind(forward))
+        );
+        assert_eq!(free.press_synthetic(tab, false, &mut Vec::new()), None);
+        let inhibited = KeyFilter {
+            inhibited: true,
+            switcher: &switcher,
+            ..filter(&[], &none, false)
+        };
+        assert_eq!(inhibited.press(tab, &mut Vec::new()), None);
     }
 
     #[test]
