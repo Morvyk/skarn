@@ -356,7 +356,7 @@ impl FrameLayout {
     /// and the resize handle, which is what makes it resizable with the pointer, but gets no
     /// titlebar and no buttons. Its frame is still rounded, so the border follows the same
     /// outline as every other window instead of squaring off around a rounded client; without
-    /// a border there is nothing of ours to round, and the client keeps its own corners.
+    /// a border nothing is drawn, but the client area is still clipped to the same radius.
     pub fn new(
         config: &DecorationsConfig,
         client_size: Size<i32, Logical>,
@@ -374,8 +374,9 @@ impl FrameLayout {
         let height = client_size.h + h + 2 * b;
         // A maximized window is square, like a fullscreen one: its edges are the screen's,
         // so there is nothing to round, and a square client area keeps its buffer eligible
-        // for direct scanout.
-        let radius = if maximized || (!titlebar && b == 0) {
+        // for direct scanout. A self-decorated window without a border is still clipped to the
+        // configured radius, so every window has the same corners.
+        let radius = if maximized {
             0
         } else {
             config.corner_radius.clamp(0, width.min(height) / 2)
@@ -1975,14 +1976,14 @@ mod tests {
         assert_eq!(hit(200.0, 100.0), None, "inside the client area");
 
         // A self-decorated window gets an empty frame: the client at the origin, nothing
-        // drawn, nothing rounded (its own corners stay as the client drew them), and only the
-        // invisible handle around it.
+        // drawn, its corners clipped to the configured radius, and only the invisible handle
+        // around it.
         let bare = FrameLayout::new(&config, (400, 300).into(), false, false);
         assert_eq!(bare.size, Size::from((400, 300)));
         assert_eq!(bare.client, Rectangle::from_size((400, 300).into()));
         assert!(bare.borders.is_none() && bare.corner_patches.is_none());
-        assert_eq!(bare.radius, 0);
-        assert_eq!(bare.client_radii(), [0.0; 4]);
+        assert_eq!(bare.radius, 10);
+        assert_eq!(bare.client_radii(), [10.0; 4]);
         assert_eq!(bare.handle_margin, 8);
         let hit = |x: f64, y: f64| bare.hit_test((x, y).into());
         assert_eq!(hit(-1.0, 150.0), Some(DecorationHit::Resize(ResizeEdge::LEFT)));
