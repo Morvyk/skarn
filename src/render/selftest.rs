@@ -1286,6 +1286,129 @@ fn hdr_checks(
         bgra(0.1, 0.2, 0.3, 1.0),
         2,
     );
+
+    // (f) Windows scRGB (extended linear, sRGB primaries, 1.0 = 80 cd/m²) in an FP16 texture:
+    // white, BT.709 red, a colour outside the BT.709 gamut (negative red and blue, which must
+    // reach the primaries matrix unclamped), the 125.0 maximum (10 000 cd/m²), a half-transparent
+    // grey and 2.5375 (the protocol's assumed reference white), on the PQ target and on the SDR one.
+    let scrgb = ImageDescription::WINDOWS_SCRGB;
+    let scrgb_values: [[f32; 4]; 8] = [
+        [1.0, 1.0, 1.0, 1.0],
+        [1.0, 0.0, 0.0, 1.0],
+        [-0.2, 1.0, -0.1, 1.0],
+        [125.0, 125.0, 125.0, 1.0],
+        [0.5, 0.5, 0.5, 0.5],
+        [2.5375, 2.5375, 2.5375, 1.0],
+        [0.25, 0.5, 1.5, 1.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let (scrgb_bytes, _) = encode_f16(&scrgb_values);
+    let scrgb_tex = renderer.import_memory(&scrgb_bytes, Fourcc::Abgr16161616f, Size::from((4, 2)), false)?;
+    let scrgb_hdr = math::conversion(&scrgb, &hdr_state);
+    report.check(
+        "scRGB on the HDR target is extended linear at 80 cd/m² per unit, unclamped",
+        scrgb_hdr.src_tf == math::TfId::Linear && !scrgb_hdr.src_clamp && scrgb_hdr.src_scale == 80.0,
+        format!("{scrgb_hdr:?}"),
+    );
+    renderer.set_output_color(hdr_state);
+    let frame_f = {
+        let mut target = renderer.bind(&mut hdr_buf)?;
+        let sync = {
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.clear(CLEAR, &[full_rect(size)])?;
+            frame.set_source_color(scrgb);
+            frame.render_texture_from_to(
+                &scrgb_tex,
+                buffer_rect(4.0, 2.0),
+                rect(10, 10, 32, 16),
+                &[rect(0, 0, 32, 16)],
+                &[],
+                Transform::Normal,
+                1.0,
+            )?;
+            frame.finish()?
+        };
+        report.check("HDR frame F sync point wait", sync.wait().is_ok(), "");
+        readback_f16(renderer, &target)?
+    };
+    let scrgb_texel = |frame: &[u8], i: usize| pixel_f16(frame, 10 + (i as i32 % 4) * 8 + 4, 10 + (i as i32 / 4) * 8 + 4);
+    let names = ["white", "red", "out-of-gamut", "125.0", "half alpha", "2.5375", "blue-ish", "black"];
+    for (i, value) in scrgb_values.iter().enumerate() {
+        let mut expected = math::convert_pixel(&scrgb_hdr, *value);
+        if value[3] < 1.0 {
+            expected = blend_over(expected, expect(CLEAR));
+        }
+        report.pixel_f32(
+            &format!("scRGB {} on the PQ target matches the CPU reference", names[i]),
+            scrgb_texel(&frame_f, i),
+            expected,
+            3e-3,
+        );
+    }
+    let nits = |v: f32| math::eotf(TransferFunction::Pq, v) * math::PQ_PEAK;
+    report.check(
+        "scRGB 1.0 is 80 cd/m², 2.5375 is 203 cd/m², 125.0 is 10 000 cd/m² on the PQ target",
+        (nits(scrgb_texel(&frame_f, 0)[0]) - 80.0).abs() < 1.0
+            && (nits(scrgb_texel(&frame_f, 5)[0]) - 203.0).abs() < 2.0
+            && (nits(scrgb_texel(&frame_f, 3)[0]) - 10_000.0).abs() < 100.0,
+        format!(
+            "{:.1} / {:.1} / {:.1}",
+            nits(scrgb_texel(&frame_f, 0)[0]),
+            nits(scrgb_texel(&frame_f, 5)[0]),
+            nits(scrgb_texel(&frame_f, 3)[0])
+        ),
+    );
+    // The negatives took part in the matrix: green is the unclamped sum, not that of (0, 1, 0).
+    let m = math::primaries_matrix(&scrgb.primaries, &hdr_state.description.primaries);
+    let green_exact = math::mul_vec(&m, &[-16.0, 80.0, -8.0])[1];
+    let green_clamped = math::mul_vec(&m, &[0.0, 80.0, 0.0])[1];
+    let green_shown = nits(scrgb_texel(&frame_f, 2)[1]);
+    report.check(
+        "scRGB negative components reach the primaries matrix unclamped",
+        (green_shown - green_exact).abs() < 0.5 && (green_shown - green_clamped).abs() > 0.5,
+        format!("shown {green_shown:.2}, exact {green_exact:.2}, clamped first {green_clamped:.2} cd/m²"),
+    );
+
+    // The same texture on the SDR target: 2.5375 is white, 125.0 clips, 1.0 is 80/203 of white.
+    renderer.set_output_color(OutputColorState::SDR);
+    let scrgb_sdr = math::conversion(&scrgb, &OutputColorState::SDR);
+    let frame_g = {
+        let mut target = renderer.bind(scanout)?;
+        let sync = {
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.clear(CLEAR, &[full_rect(size)])?;
+            frame.set_source_color(scrgb);
+            frame.render_texture_from_to(
+                &scrgb_tex,
+                buffer_rect(4.0, 2.0),
+                rect(10, 10, 32, 16),
+                &[rect(0, 0, 32, 16)],
+                &[],
+                Transform::Normal,
+                1.0,
+            )?;
+            frame.finish()?
+        };
+        report.check("SDR frame G sync point wait", sync.wait().is_ok(), "");
+        readback(renderer, &target)?
+    };
+    for (i, value) in scrgb_values.iter().enumerate().filter(|(i, _)| *i != 4) {
+        let [r, g, b, a] = quantised(&scrgb_sdr, *value);
+        report.pixel(
+            &format!("scRGB {} on the SDR target matches the CPU reference", names[i]),
+            pixel(&frame_g, 10 + (i as i32 % 4) * 8 + 4, 10 + (i as i32 / 4) * 8 + 4),
+            [b, g, r, a],
+            1,
+        );
+    }
+    for (what, x, y) in [("2.5375", 22, 22), ("125.0", 38, 14)] {
+        report.pixel(
+            &format!("scRGB {what} is white on the SDR target"),
+            pixel(&frame_g, x, y),
+            bgra(1.0, 1.0, 1.0, 1.0),
+            1,
+        );
+    }
     Ok(())
 }
 
