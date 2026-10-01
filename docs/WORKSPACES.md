@@ -176,6 +176,19 @@ Each workspace has at most one **fullscreen** window. An output shows it fullscr
 workspace is shown; a special workspace shown over it covers it (and is composited normally unless
 it has a fullscreen window itself).
 
+A fullscreen window **covers its output** (nothing else is drawn there, no bar, no wallpaper; direct
+scanout and `vrr = "auto"` apply) only while it holds the focus of that output: when another window of
+the same workspace takes the focus (Alt+Tab, a click, a bind, `cycle-window`, the task list, a window
+that opens and is allowed to take the focus), it stays fullscreen-sized and keeps running but goes
+behind that window, and the wallpaper, the bar and the windows are drawn as usual. Focusing it again
+raises it and it covers again. A window of another output, a layer-shell surface (rofi) or a popup of the
+panel taking the keyboard changes nothing, a dialog of the fullscreen window keeps it covering, and when
+the window that took the focus closes the fullscreen one covers again. `[general] fullscreen_unfocus`
+changes what happens: `"lower"` (default), `"minimize"` (it is minimized when another window takes the
+focus and fullscreen again when restored) or `"keep"` (it covers whatever has the focus, as before). Its
+fullscreen state (xdg, `skarn msg windows`) does not change while it is behind. The design is in
+[design/fullscreen-focus.md](design/fullscreen-focus.md).
+
 ### `[workspaces]`
 
 | Key | Default | |

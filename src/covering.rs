@@ -36,7 +36,10 @@ pub fn covers(cover_stamp: u64, windows: &[Ranked]) -> bool {
         .filter(|window| window.family)
         .map(|window| window.stamp)
         .fold(cover_stamp, u64::max);
-    windows.iter().filter(|window| !window.family).all(|window| window.stamp <= rank)
+    windows
+        .iter()
+        .filter(|window| !window.family)
+        .all(|window| window.stamp <= rank)
 }
 
 impl Skarn {
@@ -64,7 +67,9 @@ impl Skarn {
             let on_screen: Vec<&Window> = ws
                 .members
                 .iter()
-                .filter(|member| member.parked.is_none() && !win::is_override_redirect(&member.window))
+                .filter(|member| {
+                    member.parked.is_none() && !win::is_override_redirect(&member.window)
+                })
                 .map(|member| &member.window)
                 .collect();
             let stack: Vec<Window> = self
@@ -107,7 +112,8 @@ impl Skarn {
             );
             // The swapchain buffers are stale after direct scanout: force a full redraw.
             self.backend.reset_buffers(&output);
-            if let Some(previous) = previous.filter(|previous| covering.as_ref() != Some(previous)) {
+            if let Some(previous) = previous.filter(|previous| covering.as_ref() != Some(previous))
+            {
                 self.release_pointer_constraint_of(&previous);
             }
             self.ipc.touch(skarn_ipc::Topic::Outputs);
@@ -153,7 +159,11 @@ impl Skarn {
             return;
         }
         self.minimize_window(window);
-        if let Some(minimized) = self.minimized.iter_mut().find(|minimized| minimized.window == *window) {
+        if let Some(minimized) = self
+            .minimized
+            .iter_mut()
+            .find(|minimized| minimized.window == *window)
+        {
             minimized.refullscreen = true;
         }
     }
@@ -168,11 +178,15 @@ impl Skarn {
             return;
         }
         let pointer = self.pointer.clone();
-        smithay::wayland::pointer_constraints::with_pointer_constraint(&surface, &pointer, |constraint| {
-            if let Some(constraint) = constraint.filter(|constraint| constraint.is_active()) {
-                constraint.deactivate();
-            }
-        });
+        smithay::wayland::pointer_constraints::with_pointer_constraint(
+            &surface,
+            &pointer,
+            |constraint| {
+                if let Some(constraint) = constraint.filter(|constraint| constraint.is_active()) {
+                    constraint.deactivate();
+                }
+            },
+        );
     }
 
     /// Whether the workspace model has `window` fullscreen (its configure may not be out yet).
@@ -224,15 +238,24 @@ mod tests {
 
     #[test]
     fn a_window_nothing_focused_does_not_uncover() {
-        assert!(covers(2, &[ranked(2, true), ranked(0, false), ranked(0, false)]));
+        assert!(covers(
+            2,
+            &[ranked(2, true), ranked(0, false), ranked(0, false)]
+        ));
     }
 
     #[test]
     fn a_dialog_of_the_fullscreen_window_keeps_it_covering() {
         // The dialog (family) focused last.
-        assert!(covers(1, &[ranked(3, true), ranked(5, true), ranked(4, false)]));
+        assert!(covers(
+            1,
+            &[ranked(3, true), ranked(5, true), ranked(4, false)]
+        ));
         // Another window after the dialog.
-        assert!(!covers(1, &[ranked(3, true), ranked(5, true), ranked(6, false)]));
+        assert!(!covers(
+            1,
+            &[ranked(3, true), ranked(5, true), ranked(6, false)]
+        ));
     }
 
     #[test]
