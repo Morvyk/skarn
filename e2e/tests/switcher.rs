@@ -26,7 +26,7 @@ const PAST_THE_DELAY: Duration = Duration::from_millis(400);
 /// `c`, `b`, `a`. Each one is waited for before the next starts, because clients started together
 /// map in no fixed order.
 fn three_windows(s: &Session) -> [Client; 3] {
-    let mut open = |app: &str, rgb: [u8; 3]| {
+    let open = |app: &str, rgb: [u8; 3]| {
         let client = s.solid_window(app, rgb);
         s.wait_window(|w| w.app_id == app && w.visible && w.focused);
         client
