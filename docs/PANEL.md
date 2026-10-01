@@ -443,7 +443,7 @@ The S1 keys `wake_on_key` and `wake_on_pointer` are unchanged; these two act onl
 |-----|---------|---------|
 | `accent` | `#3daee9` | the accent of the panel and of Skarn's dialogs |
 | `panel_background` | `#202326f0` | the bar |
-| `panel_popup_background` | `#202326f5` | popups and menus (kept at 90 percent opacity or more) |
+| `panel_popup_background` | `#202326f5` | popups and menus (kept at 90 percent opacity or more; 40 percent or more while a `[panel.effects]` table blurs popups) |
 | `panel_card` | `#ffffff0d` | a card or button |
 | `panel_card_hover` | `#ffffff1a` | hovered |
 | `panel_card_active` | `#3daee940` | selected or pressed |
@@ -457,6 +457,63 @@ The S1 keys `wake_on_key` and `wake_on_pointer` are unchanged; these two act onl
 | `panel_positive` | `#27ae60` | success |
 | `panel_desktop` | `#1b1e20` | behind the wallpaper, and the lock screen without one (always opaque) |
 
+### `[panel.effects]`
+
+Opacity and blur of the panel's own surfaces, by kind. `docs/EFFECTS.md` is the guide (the rule
+language, how blur works and what it costs, recipes); this is what is specific to the panel.
+
+Every surface of the panel has a **kind**: `bar`, `launcher`, `calendar`, `notifications`, `mixer`,
+`control_centre`, `task_preview`, `task_overflow`, `clipboard`, `wallpaper_picker`, `power_grid`,
+`task_menu`, `tray_menu`, `tooltip`, `toast` or `lock`. The groups `popups` (the first eight popups
+of the list, and any popup nothing names), `menus` (the two menus), `covers` (the wallpaper picker
+and the power grid) and `all` stand for several. A table `[panel.effects.<kind or group>]` takes
+`opacity`, `blur`, `blur_size`, `blur_passes`, `blur_noise`, `blur_brightness`, `blur_contrast`,
+`blur_vibrancy`, `blur_xray` and `unset` (no `"client"`, no inactive or fullscreen opacity, no
+`blur_radius`: a surface takes its card's corner radius, 8 px for popups and toasts and none for the
+bar and the covers). `[[panel_rule]]` blocks (`kind`, `output`, `exclude` and the same effect fields)
+match on top of them. The wallpaper and Skarn's modal dialogs (polkit, the pickers) have no kind and
+take no effects.
+
+| Table | Default | Meaning |
+|-------|---------|---------|
+| `[panel.effects.bar]` | nothing set (the bar blurs only what is below the windows: `blur_xray = true` is built in) | `blur = true` blurs the wallpaper under the bar, and costs nothing while windows move |
+| `[panel.effects.popups]` and the named popups | nothing set | `blur = true` blurs what is behind a popup, windows included |
+| `[panel.effects.menus]`, `tooltip`, `toast` | nothing set | the same for menus, tooltips and notification toasts |
+| `[panel.effects.lock]` | nothing set | `opacity` only: `blur = true` is an error ("nothing is drawn behind the lock screen") |
+
+A surface takes, weakest first: the built-in defaults, `[panel.effects.all]`, its group, its kind,
+every matching `[[panel_rule]]` in file order; a later layer's field replaces an earlier one's.
+
+* **The panel is drawn over its blur**, so a blur is seen only through translucent colours: lower the
+  alpha of `panel_background` (the bar; `#202326b8` is a good start) and `panel_popup_background`. The
+  defaults are 94 % and 96 % opaque, which barely show a blur; `--check-config` notes a blurred table
+  or rule that an at-least-94 %-opaque colour hides.
+* **The popup clamp lifts.** `panel_popup_background` is held at 90 % opaque or more (the HDR reason
+  in `docs/HDR.md`, "Translucent panels"). While a table of `[panel.effects]` other than `bar` and
+  `lock` has `blur = true`, it is held at 40 % or more. A `[[panel_rule]]` does not lift it (it lives
+  outside `[panel]`); `--check-config` says so.
+* **Opacity** multiplies the whole surface (card, shadow and text) with the open transition's fade; a
+  blur fades with the transition only. The backdrop sits behind the card's shadow, so the shadow is
+  not part of what is blurred, and a hover in a blurred bar repaints the button and not the blur.
+* **Covers are full-screen.** Blurring `wallpaper_picker` or `power_grid` is a full-output backdrop.
+* **The lock screen** is never blurred (nothing is drawn behind a locked session), and a captured
+  locked output shows only the lock colour.
+
+```toml
+[decorations]
+panel_background = "#202326b8"
+panel_popup_background = "#202326c0"
+
+[panel.effects.bar]
+blur = true
+blur_size = 30.0
+[panel.effects.popups]
+blur = true
+[panel.effects.toast]
+blur = true
+opacity = 0.95
+```
+
 ## Colours
 
 The panel's colours are `[decorations]` keys with Breeze Dark defaults (from `BreezeDark.colors`), so
@@ -465,7 +522,8 @@ what selections, focus rings and primary buttons use everywhere in Skarn; `activ
 border now. The titlebar defaults are Breeze Dark's too (`active_background = "#272c31"`,
 `inactive_background = "#202428"`, `close_hover = "#da4453"`, `active_border = "#3daee9"`): a config
 that sets the eight titlebar colours explicitly keeps them, delete those lines for the new look.
-Translucent panels over HDR are discussed in [HDR.md](HDR.md).
+Translucent panels over HDR are discussed in [HDR.md](HDR.md); blurring what is behind them is
+[`[panel.effects]`](#paneleffects) and [EFFECTS.md](EFFECTS.md).
 
 ## The helpers and their sandbox
 
@@ -658,5 +716,6 @@ Start with `skarn --check-config` (paths, helpers, PAM file, notes) and Skarn's 
 | The weather says to set a place, or is stale | no place, coordinates or IP lookup; or no `curl`, no network, or `SKARN_PANEL_OFFLINE` set |
 | The calendar starts on Monday whatever I set | `first_weekday` is not honoured yet |
 | The wallpaper does not show | `[panel.wallpaper] enable = false`, the folder does not exist (the picker says so), or a wallpaper program covers it |
+| `[panel.effects]` blur is not visible | the panel is drawn over the blur: lower the alpha of `panel_background` or `panel_popup_background` (`--check-config` notes an opaque one); `[blur] enabled = false` switches blur off everywhere; see `docs/EFFECTS.md`, "Troubleshooting" |
 | A second bar is over or under the panel | a layer-shell bar of your own overlaps the native one; remove it or use `[panel] outputs` to exclude an output |
 | Media keys or `Super+L` do nothing | the panel is off, or your `[binds]` overrides them (`--check-config` notes it) |
