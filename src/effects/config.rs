@@ -1648,5 +1648,9 @@ mod tests {
             seen += 1;
         }
         assert!(seen >= 12, "only {seen} toml blocks in docs/EFFECTS.md");
+        // The checklist's config is meant to be merged into a real file.
+        let checklist = include_str!("../../docs/EFX-TTY-CHECKLIST.md");
+        let first = checklist.split("```toml\n").nth(1).expect("the checklist has no config");
+        clean(&first[..first.find("```").unwrap()]);
     }
 }
