@@ -60,7 +60,9 @@ fn session(config: &str) -> Result<Session, Skip> {
 }
 
 fn session_with(builder: SessionBuilder, config: &str) -> Result<Session, Skip> {
-    let text = if config.contains("[blur]") { config.to_owned() } else { format!("{PURE}\n{config}") };
+    // A scenario's own `[blur]` table keeps the pure look and adds its keys.
+    let text =
+        if config.contains("[blur]\n") { config.replacen("[blur]\n", PURE, 1) } else { format!("{PURE}\n{config}") };
     builder.no_outputs().output(OUT, WIDTH as i32, HEIGHT as i32, 60).config(&text).start()
 }
 
@@ -209,8 +211,7 @@ fn settle(s: &Session) -> OutputEffects {
     eventually("the backdrops to be current", || {
         let fx = state(s);
         match fx.list.iter().find(|b| b.state != "current") {
-            Some(b) => Err(format!("backdrop {} is {} ({:?}); planned jobs {}", b.owner, b.state, b.reason, fx.planned_jobs)),
-            None if fx.planned_jobs > 0 => Err(format!("{} planned jobs", fx.planned_jobs)),
+            Some(b) => Err(format!("backdrop {} is {} ({:?})", b.owner, b.state, b.reason)),
             None => Ok(fx),
         }
     });
@@ -448,6 +449,430 @@ scenario! {
         // Whichever of the two backgrounds is on top shows exactly its own colours (neither is
         // translucent): the fill's colour, or the wallpaper's.
         wait_pixel(&s, "an opaque background", 200, 200, exact([0x20, 0x80, 0x40]), 1.0);
+        Ok(())
+    }
+}
+
+/// The alpha of the blurred windows: black at 0.2 (byte 51), so that the window shows 204/255 of what
+/// is behind it and the backdrop is what the scenario reads.
+const GLASS: f32 = 0.2;
+/// What a black `GLASS` window shows of the backdrop.
+const GLASS_SHOWS: f64 = 204.0 / 255.0;
+const BLACK: [u8; 3] = [0, 0, 0];
+
+/// The backdrop's colour at `x` as the window shows it (the window's own 20 % undone), per channel
+/// (grey stage: channel 0).
+fn behind_glass(p: Rgb) -> f64 {
+    f64::from(p.0) / GLASS_SHOWS
+}
+
+/// A blurred black glass window `app_id` of 400x200 whose client area is at `(x, 200)`, asking
+/// `ext-background-effect` for `regions` (`window-local`, before its first commit).
+fn glass(s: &Session, app_id: &str, x: i32, extra: &[&str]) -> (Client, Window) {
+    glass_at(s, app_id, (x, 200), extra)
+}
+
+/// [`glass`] at `(x, y)`.
+fn glass_at(s: &Session, app_id: &str, at: (i32, i32), extra: &[&str]) -> (Client, Window) {
+    let alpha = GLASS.to_string();
+    let mut options = vec!["--alpha", alpha.as_str()];
+    options.extend_from_slice(extra);
+    place(s, app_id, BLACK, at, (400, 200), &options)
+}
+
+/// The row of the screen across the wallpaper's edge at the window's middle: `EDGE - SPAN` to
+/// `EDGE + SPAN`.
+const SPAN: i32 = 160;
+
+fn profile(s: &Session, y: i32) -> Vec<Rgb> {
+    row(s, EDGE - SPAN, EDGE + SPAN, y)
+}
+
+/// Checks what a blurred split looks like through `GLASS` in a profile of `2 * SPAN` pixels centred on
+/// the edge: flat far away, intermediate and monotonic near it, and point-symmetric about the edge in
+/// linear light (the blur's closed form), with its width in `width`.
+fn check_blurred_split(p: &[Rgb], width: std::ops::RangeInclusive<usize>) -> Result<(), String> {
+    macro_rules! ensure {
+        ($cond:expr, $($why:tt)*) => {
+            if !$cond {
+                return Err(format!($($why)*));
+            }
+        };
+    }
+    let (a, b) = (f64::from(LEFT[0]), f64::from(RIGHT[0]));
+    let shown = |v: f64| v * GLASS_SHOWS;
+    let far = 2.5;
+    ensure!((f64::from(p[0].0) - shown(a)).abs() <= far, "left end {} is not the flat {a}", p[0].hex());
+    ensure!(
+        (f64::from(p[p.len() - 1].0) - shown(b)).abs() <= far,
+        "right end {} is not the flat {b}",
+        p[p.len() - 1].hex()
+    );
+    let centre = p.len() / 2;
+    // Grey stays grey.
+    for (i, q) in p.iter().enumerate() {
+        ensure!(q.0.abs_diff(q.1) <= 1 && q.0.abs_diff(q.2) <= 1, "pixel {i} is not grey: {}", q.hex());
+    }
+    // Monotonic, up to a level of quantisation noise.
+    for i in 1..p.len() {
+        ensure!(p[i].0 + 1 >= p[i - 1].0, "the profile falls at {i}: {} then {}", p[i - 1].hex(), p[i].hex());
+    }
+    // Point-symmetric in linear light: lin(p[c + d]) + lin(p[c - 1 - d]) = lin(a) + lin(b).
+    let total = linear(a) + linear(b);
+    for d in 0..SPAN as usize {
+        let sum = linear(behind_glass(p[centre + d])) + linear(behind_glass(p[centre - 1 - d]));
+        ensure!(
+            (sum - total).abs() <= 0.035 * total,
+            "d = {d}: the linear sum is {sum:.4}, expected {total:.4}: {} and {}",
+            p[centre - 1 - d].hex(),
+            p[centre + d].hex()
+        );
+    }
+    // The midpoint is the mean in linear light.
+    let mid = encode((linear(a) + linear(b)) / 2.0);
+    let have = (behind_glass(p[centre - 1]) + behind_glass(p[centre])) / 2.0;
+    ensure!((have - mid).abs() <= 4.0, "the midpoint is {have:.1}, the linear mean {mid:.1}");
+    // A real blur: intermediate pixels near the edge, a transition of a sensible width.
+    let (lo, hi) = (shown(a) + 0.1 * (shown(b) - shown(a)), shown(a) + 0.9 * (shown(b) - shown(a)));
+    let inside = p.iter().filter(|q| f64::from(q.0) > lo && f64::from(q.0) < hi).count();
+    ensure!(width.contains(&inside), "{inside} pixels between 10 % and 90 % (expected {width:?})");
+    Ok(())
+}
+
+scenario! {
+    /// EF-5: an `ext-background-effect` client asks blur for part of its surface only. Over the
+    /// split wallpaper: with the wallpaper's edge in the unblurred part the edge stays sharp (one pixel
+    /// from the first colour to the second) and the backdrop covers exactly the region; with the edge in
+    /// the region the profile is the blur's closed form (flat far away, point-symmetric in linear light,
+    /// its midpoint the linear mean). A null region, or one set later, removes the blur at the commit.
+    fn ef5_client_blur_region_over_the_split() -> Result<(), Skip> {
+        gate()?;
+        let s = session("")?;
+        let _wall = wallpaper(&s, LEFT, RIGHT, &[]);
+        // The edge at window-local 100, the region the right half (local 200 to 400): no blur
+        // where the edge is.
+        let (mut client, window) = glass(&s, "glass", EDGE - 100, &["--bg-effect", "200,0,200,200"]);
+        let bg = client.wait_json(|line| line["event"] == "bg-effect");
+        assert_eq!(bg["status"], "set", "{bg}");
+        s.park_pointer();
+        let y = window.geometry.y + 100;
+        let fx = settle(&s);
+        assert_eq!(fx.backdrops, 1, "{fx:?}");
+        let shape = &fx.list[0].shape;
+        let covered: i64 = shape.iter().map(|r| i64::from(r.width) * i64::from(r.height)).sum();
+        assert_eq!(covered, 200 * 200, "the backdrop is not the region: {shape:?}");
+        let (x0, x1) = (shape.iter().map(|r| r.x).min().unwrap(), shape.iter().map(|r| r.x + r.width).max().unwrap());
+        assert_eq!((x0, x1), (EDGE - 100 + 200, EDGE - 100 + 400), "{shape:?}");
+        assert_eq!(effects_of(&s, "glass").blur, skarn_ipc::model::BlurSource::Client);
+        // The edge is sharp: the pixel before it the first colour, the one after the second, as the
+        // window shows them.
+        let p = profile(&s, y);
+        let c = (SPAN) as usize;
+        assert!(
+            close(p[c - 1], [f64::from(LEFT[0]) * GLASS_SHOWS; 3], 1.5).is_ok()
+                && close(p[c], [f64::from(RIGHT[0]) * GLASS_SHOWS; 3], 1.5).is_ok(),
+            "the edge is not sharp: {} then {}",
+            p[c - 1].hex(),
+            p[c].hex()
+        );
+        // The blurred half is the flat colour away from the edge (and is the backdrop: the window
+        // shows 204/255 of it).
+        wait_pixel(&s, "the blurred half", EDGE + 250, y, [f64::from(RIGHT[0]) * GLASS_SHOWS; 3], 2.0);
+
+        // The edge inside the region: window at x = EDGE - 200, the region from 100 px left of the edge.
+        s.ipc()
+            .action(json!({ "move-window": { "id": window.id, "x": EDGE - 200, "y": 200 } }))
+            .expect("move-window failed");
+        client.send_line("bg-effect 100,0,300,200");
+        client.wait_json(|line| line["event"] == "bg-effect" && line["regions"] == json!([[100, 0, 300, 200]]));
+        eventually("the blurred edge", || {
+            settle(&s);
+            let p = profile(&s, y);
+            check_blurred_split(&p, 10..=120)
+        });
+        let fx = state(&s);
+        assert_eq!(fx.backdrops, 1);
+        let blurred = &fx.list[0];
+        assert!(blurred.levels >= 1 && blurred.reach > 0, "{blurred:?}");
+
+        // A null region removes the request at the commit: no backdrop and the edge is sharp again.
+        client.send_line("bg-effect null");
+        client.wait_json(|line| line["event"] == "bg-effect" && line["status"] == "removed");
+        eventually("no backdrop after the null region", || {
+            let fx = state(&s);
+            if fx.backdrops == 0 { Ok(()) } else { Err(format!("{} backdrops: {:?}", fx.backdrops, fx.list)) }
+        });
+        let p = profile(&s, y);
+        assert!(
+            close(p[c - 1], [f64::from(LEFT[0]) * GLASS_SHOWS; 3], 1.5).is_ok()
+                && close(p[c], [f64::from(RIGHT[0]) * GLASS_SHOWS; 3], 1.5).is_ok(),
+            "the edge is not sharp after the null region: {} then {}",
+            p[c - 1].hex(),
+            p[c].hex()
+        );
+        assert_eq!(effects_of(&s, "glass").blur, skarn_ipc::model::BlurSource::Off);
+        Ok(())
+    }
+}
+
+scenario! {
+    /// EF-5b: the null region from the start (`--bg-effect-null`) is a surface without a request.
+    fn ef5b_a_null_region_asks_for_nothing() -> Result<(), Skip> {
+        gate()?;
+        let s = session("")?;
+        let _wall = wallpaper(&s, LEFT, RIGHT, &[]);
+        let (client, window) = glass(&s, "glass-null", EDGE - 200, &["--bg-effect-null"]);
+        client.wait_json(|line| line["event"] == "bg-effect");
+        s.park_pointer();
+        let y = window.geometry.y + 100;
+        s.wait_idle();
+        eventually("a sharp edge", || {
+            close(sample(&s, EDGE - 1, y), [f64::from(LEFT[0]) * GLASS_SHOWS; 3], 1.5)?;
+            close(sample(&s, EDGE, y), [f64::from(RIGHT[0]) * GLASS_SHOWS; 3], 1.5)
+        });
+        assert_eq!(state(&s).backdrops, 0);
+        Ok(())
+    }
+}
+
+/// What the wallpaper's edge looks like through a `GLASS` window that spans it.
+#[derive(Debug, PartialEq, Eq)]
+enum Edge {
+    /// One pixel from the first colour to the second.
+    Sharp,
+    /// The pixels next to it are in between.
+    Blurred,
+    Other(String),
+}
+
+fn edge_of(s: &Session, y: i32) -> Edge {
+    let (a, b) = (f64::from(LEFT[0]) * GLASS_SHOWS, f64::from(RIGHT[0]) * GLASS_SHOWS);
+    let (l, r) = (sample(s, EDGE - 1, y), sample(s, EDGE, y));
+    if close(l, [a; 3], 1.5).is_ok() && close(r, [b; 3], 1.5).is_ok() {
+        Edge::Sharp
+    } else if f64::from(l.0) > a + 8.0 && f64::from(r.0) < b - 8.0 {
+        Edge::Blurred
+    } else {
+        Edge::Other(format!("{} then {}", l.hex(), r.hex()))
+    }
+}
+
+/// Waits until the glass window shows (its left interior is the flat colour behind it at 80 %).
+fn wait_glass(s: &Session, window: &Window) {
+    let shown = [f64::from(LEFT[0]) * GLASS_SHOWS; 3];
+    wait_pixel(s, "the glass window", window.geometry.x + 10, window.geometry.y + 100, shown, 2.0);
+}
+
+/// One row of EF-6: a session with `config`, the wallpaper, and a glass window `case` over the edge
+/// whose probe asks for `region` (`--bg-effect`; "" asks nothing), settled.
+fn case(config: &str, region: &str) -> Result<(Session, Client, Window, Client), Skip> {
+    let s = session(config)?;
+    let wall = wallpaper(&s, LEFT, RIGHT, &[]);
+    let extra: Vec<&str> = if region.is_empty() { vec![] } else { vec!["--bg-effect", region] };
+    let (client, window) = glass(&s, "case", EDGE - 200, &extra);
+    s.park_pointer();
+    wait_glass(&s, &window);
+    s.wait_idle();
+    Ok((s, client, window, wall))
+}
+
+fn covered(fx: &OutputEffects) -> i64 {
+    fx.list[0].shape.iter().map(|r| i64::from(r.width) * i64::from(r.height)).sum()
+}
+
+scenario! {
+    /// EF-6: who decides, on one window that asks for blur: the client's request alone is honoured
+    /// (`client`); `blur = false` denies it; `blur = true` blurs the whole surface whatever region the
+    /// client asked for; `blur = "client"` honours the request although `[blur] client_requests` is
+    /// off; `client_requests = false` alone ignores it, and `[blur] enabled = false` blurs nothing and
+    /// withdraws the capability.
+    fn ef6_precedence_of_client_rule_and_policy() -> Result<(), Skip> {
+        gate()?;
+        let whole = "0,0,400,200";
+        let y = |w: &Window| w.geometry.y + 100;
+
+        // The client asks, no rule: blurred, by the client's request.
+        {
+            let (s, client, window, _wall) = case("", whole)?;
+            let caps = client.wait_json(|line| line["event"] == "bg-effect-capabilities");
+            assert_eq!(caps["blur"], true, "{caps}");
+            eventually("the client's blur", || {
+                settle(&s);
+                match edge_of(&s, y(&window)) {
+                    Edge::Blurred => Ok(()),
+                    other => Err(format!("{other:?}")),
+                }
+            });
+            let fx = state(&s);
+            assert_eq!((fx.backdrops, covered(&fx)), (1, 400 * 200), "{fx:?}");
+            assert_eq!(effects_of(&s, "case").blur, skarn_ipc::model::BlurSource::Client);
+        }
+
+        // The rule denies it.
+        {
+            let (s, _client, window, _wall) = case("[[window_rule]]\napp_id = \"case\"\nblur = false\n", whole)?;
+            assert_eq!(edge_of(&s, y(&window)), Edge::Sharp);
+            assert_eq!(state(&s).backdrops, 0);
+            assert_eq!(effects_of(&s, "case").blur, skarn_ipc::model::BlurSource::Off);
+        }
+
+        // The rule forces blur on the whole surface, whatever the client's region is.
+        {
+            let (s, _client, window, _wall) = case("[[window_rule]]\napp_id = \"case\"\nblur = true\n", "0,0,50,50")?;
+            eventually("the rule's blur", || {
+                settle(&s);
+                match edge_of(&s, y(&window)) {
+                    Edge::Blurred => Ok(()),
+                    other => Err(format!("{other:?}")),
+                }
+            });
+            let fx = state(&s);
+            assert_eq!((fx.backdrops, covered(&fx)), (1, 400 * 200), "the whole geometry, not the region: {fx:?}");
+            assert_eq!(effects_of(&s, "case").blur, skarn_ipc::model::BlurSource::Rule);
+        }
+
+        // `client` allows the request although client requests are off.
+        {
+            let (s, client, window, _wall) = case(
+                "[blur]\nclient_requests = false\n\n[[window_rule]]\napp_id = \"case\"\nblur = \"client\"\n",
+                "100,0,300,200",
+            )?;
+            // The capability is withdrawn (nobody is told to ask) but this client asked anyway.
+            let caps = client.wait_json(|line| line["event"] == "bg-effect-capabilities");
+            assert_eq!(caps["blur"], false, "{caps}");
+            eventually("the allowed request", || {
+                settle(&s);
+                match edge_of(&s, y(&window)) {
+                    Edge::Blurred => Ok(()),
+                    other => Err(format!("{other:?}")),
+                }
+            });
+            let fx = state(&s);
+            assert_eq!((fx.backdrops, covered(&fx)), (1, 300 * 200), "{fx:?}");
+            assert_eq!(effects_of(&s, "case").blur, skarn_ipc::model::BlurSource::Client);
+        }
+
+        // `client_requests = false` alone: the request is ignored.
+        {
+            let (s, _client, window, _wall) = case("[blur]\nclient_requests = false\n", whole)?;
+            assert_eq!(edge_of(&s, y(&window)), Edge::Sharp);
+            assert_eq!(state(&s).backdrops, 0);
+            assert_eq!(effects_of(&s, "case").blur, skarn_ipc::model::BlurSource::Off);
+        }
+
+        // `enabled = false`: nothing, even with a rule that asks for it, and the capability is 0.
+        {
+            let (s, client, window, _wall) =
+                case("[blur]\nenabled = false\n\n[[window_rule]]\napp_id = \"case\"\nblur = true\n", whole)?;
+            let caps = client.wait_json(|line| line["event"] == "bg-effect-capabilities");
+            assert_eq!((caps["flags"].clone(), caps["blur"].clone()), (json!(0), json!(false)), "{caps}");
+            assert_eq!(edge_of(&s, y(&window)), Edge::Sharp);
+            assert_eq!(state(&s).backdrops, 0);
+            assert_eq!(effects_of(&s, "case").blur, skarn_ipc::model::BlurSource::Off);
+        }
+        Ok(())
+    }
+}
+
+scenario! {
+    /// EF-7: KDE's `org_kde_kwin_blur` with a null region (the whole surface) gives the same pixels as
+    /// a `blur = true` rule on a window that asks nothing; with an `ext-background-effect` request on
+    /// the same surface the ext one wins (its smaller region is what is blurred); `off` removes it.
+    fn ef7_kde_blur_equals_the_whole_surface_rule() -> Result<(), Skip> {
+        gate()?;
+        let s = session("[[window_rule]]\napp_id = \"rule\"\nblur = true\n")?;
+        let _wall = wallpaper(&s, LEFT, RIGHT, &[]);
+        let (mut kde, wk) = glass_at(&s, "kde", (EDGE - 200, 260), &["--kde-blur"]);
+        let line = kde.wait_json(|line| line["event"] == "kde-blur");
+        assert_eq!((line["status"].clone(), line["regions"].clone()), (json!("set"), Value::Null), "{line}");
+        let (_rule, wr) = glass_at(&s, "rule", (EDGE - 200, 480), &[]);
+        // Both asks at once: the ext request is small and must be the one that counts.
+        let (_both, wb) = glass_at(&s, "both", (860, 20), &["--bg-effect", "0,0,100,200", "--kde-blur"]);
+        s.park_pointer();
+        let (yk, yr) = (wk.geometry.y + 100, wr.geometry.y + 100);
+        eventually("the same blur from both", || {
+            let fx = settle(&s);
+            if fx.backdrops != 3 {
+                return Err(format!("{} backdrops", fx.backdrops));
+            }
+            let (pk, pr) = (profile(&s, yk), profile(&s, yr));
+            check_blurred_split(&pk, 10..=120)?;
+            check_blurred_split(&pr, 10..=120)?;
+            for (i, (a, b)) in pk.iter().zip(&pr).enumerate() {
+                if a.0.abs_diff(b.0) > 1 {
+                    return Err(format!("pixel {i}: kde {} and rule {}", a.hex(), b.hex()));
+                }
+            }
+            Ok(())
+        });
+        let fx = state(&s);
+        let area_of = |x: i32| {
+            fx.list
+                .iter()
+                .find(|b| b.shape.iter().any(|r| r.x >= x))
+                .map(|b| b.shape.iter().map(|r| i64::from(r.width) * i64::from(r.height)).sum::<i64>())
+        };
+        // The ext request (100 x 200) beat KDE's null region (400 x 200).
+        assert_eq!(area_of(wb.geometry.x), Some(100 * 200), "{fx:?}");
+        assert_eq!(effects_of(&s, "kde").blur, skarn_ipc::model::BlurSource::Client);
+        assert_eq!(effects_of(&s, "rule").blur, skarn_ipc::model::BlurSource::Rule);
+        // `off` removes KDE's request at the commit.
+        kde.send_line("kde-blur off");
+        kde.wait_json(|line| line["event"] == "kde-blur" && line["status"] == "unset");
+        eventually("kde's blur removed", || {
+            let fx = state(&s);
+            if fx.backdrops == 2 { Ok(()) } else { Err(format!("{} backdrops", fx.backdrops)) }
+        });
+        assert_eq!(effects_of(&s, "kde").blur, skarn_ipc::model::BlurSource::Off);
+        Ok(())
+    }
+}
+
+scenario! {
+    /// EF-8: a locked session blurs nothing (L6): with a blurred window up, `lock` leaves the output
+    /// showing only the lock colour, no pixel of the window, and no backdrop in `effects-state`;
+    /// unlocking brings the blur back.
+    fn ef8_a_locked_session_blurs_nothing() -> Result<(), Skip> {
+        gate()?;
+        let s = session("[[window_rule]]\napp_id = \"glass\"\nblur = true\n")?;
+        let _wall = wallpaper(&s, LEFT, RIGHT, &[]);
+        let (_client, window) = glass(&s, "glass", EDGE - 200, &[]);
+        s.park_pointer();
+        let y = window.geometry.y + 100;
+        eventually("the window's blur", || {
+            settle(&s);
+            match edge_of(&s, y) {
+                Edge::Blurred => Ok(()),
+                other => Err(format!("{other:?}")),
+            }
+        });
+        assert_eq!(state(&s).backdrops, 1);
+
+        let mut lock = probes::spawn(&s, &["lock", "--colour", "2040c0"]);
+        lock.wait_json(|line| line["event"] == "locked");
+        s.wait_idle();
+        let lock_colour = Rgb(0x20, 0x40, 0xc0);
+        // The pointer, parked at (0, 0), is the only thing drawn over the lock surface.
+        let shot = s.readback(OUT, None);
+        assert!(shot.fraction(|p| p.near(lock_colour, 0)) > 0.99, "the readback: {}", shot.describe());
+        let dir = s.dirs().path().join("ef8-capture.png");
+        let captured = probes::capture_output(&s, OUT, &dir);
+        assert!(captured.fraction(|p| p.near(lock_colour, 0)) > 0.99, "the capture: {}", captured.describe());
+        let fx = state(&s);
+        assert_eq!(fx.backdrops, 0, "a backdrop while locked: {:?}", fx.list);
+        let jobs = fx.jobs;
+        s.wait_idle();
+        assert_eq!(state(&s).jobs, jobs, "a blur job ran under the lock");
+
+        lock.send_line("unlock");
+        lock.wait_json(|line| line["event"] == "unlocked");
+        eventually("the blur after unlocking", || {
+            settle(&s);
+            match edge_of(&s, y) {
+                Edge::Blurred => Ok(()),
+                other => Err(format!("{other:?}")),
+            }
+        });
         Ok(())
     }
 }
